@@ -4177,11 +4177,12 @@ fn draw_capsule_grid(
         // underneath the chooser. Restore them in the next ordinary frame.
         if spread == 0.0 {
             let unit = input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
-            gallery_paint::paint_live_card_decorations(ui.painter(), shown, unit,
+            let badges = live_card_badges(input.family_state, item);
+            gallery_paint::paint_library_card_decorations(ui.painter(), shown, unit,
                 gallery_paint::RecentCardDecor {
-                    focused: false, rim: None, badges: live_card_badges(input.family_state, item),
+                    focused: false, rim: None, badges: badges.standard,
                     date: None, reserve_date_strip: false,
-                }, None);
+                }, None, badges.demo, false);
             if let Some(unix) = timestamp(item_idx) {
                 if let Some(unit) = measured {
                     let date = format_recent_card_date(unix, today);
@@ -4262,29 +4263,20 @@ fn draw_capsule_grid(
                     sample
                 });
                 let decor = gallery_paint::RecentCardDecor {
-                    focused: true, rim, badges,
+                    focused: true, rim, badges: badges.standard,
                     date: date.as_deref(), reserve_date_strip: false,
                 };
-                if ordinary_steam && ready_material.is_none() {
-                    gallery_paint::paint_raster_card_decorations(ui.painter(), painted, unit, decor,
-                        live_deck_status(item));
-                } else {
-                    gallery_paint::paint_live_card_decorations(ui.painter(), painted, unit, decor,
-                        live_deck_status(item));
-                }
+                gallery_paint::paint_library_card_decorations(ui.painter(), painted, unit, decor,
+                    live_deck_status(item), badges.demo, ordinary_steam && ready_material.is_none());
             } else {
                 let unit = input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
+                let badges = live_card_badges(input.family_state, item);
                 let decor = gallery_paint::RecentCardDecor {
-                    focused: true, rim: None, badges: live_card_badges(input.family_state, item),
+                    focused: true, rim: None, badges: badges.standard,
                     date: None, reserve_date_strip: false,
                 };
-                if ordinary_steam {
-                    gallery_paint::paint_raster_card_decorations(ui.painter(), painted, unit, decor,
-                        live_deck_status(item));
-                } else {
-                    gallery_paint::paint_live_card_decorations(ui.painter(), painted, unit, decor,
-                        live_deck_status(item));
-                }
+                gallery_paint::paint_library_card_decorations(ui.painter(), painted, unit, decor,
+                    live_deck_status(item), badges.demo, ordinary_steam);
                 if let Some(unix) = timestamp(item_idx) {
                     let focus_date_h = date_h * (shown.width() / card_size.x);
                     paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s,
@@ -4849,18 +4841,40 @@ fn paint_missing_game_title(p: &Painter, shown: Rect, title: &str, scale: f32, s
     p.with_clip_rect(clip).galley(pos, galley, ink);
 }
 
+// Keep the shared Recent badge ABI for existing headless and non-Library
+// users. The corner ribbon is separately derived from this live Library row.
+#[derive(Clone, Copy)]
+struct LiveLibraryBadges {
+    standard: gallery_paint::RecentBadgeState,
+    demo: bool,
+}
+
 /// Verified live family pool only. Missing/offline/ambiguous rows never show
 /// a guessed count, and installation does not imply compatibility.
-fn live_card_badges(state: Option<&client::state::State>, item: &LibraryCapsuleItem) -> gallery_paint::RecentBadgeState {
+fn live_card_badges(state: Option<&client::state::State>, item: &LibraryCapsuleItem) -> LiveLibraryBadges {
     let group_count = u8::try_from(item.family_copy_count(state)).ok().filter(|&n| n >= 2);
     let steam_os_compatible = !item.soundtrack
         && state
             .and_then(|s| s.apps.as_ref()?.get(&item.app_id))
             .is_some_and(|o| o.steamos_compat == 2);
-    gallery_paint::RecentBadgeState {
-        controller_full: !item.soundtrack && item.full_controller,
-        steam_os_compatible,
-        group_count,
+    // Steam's real DemoBanner requires typed demo metadata and a parent.
+    // A cached title, install bit, non-Steam shortcut or old account row is
+    // not that evidence. The catalogue witness is read-only: never used to
+    // gain launch, purchase or other permission in this paint path.
+    let demo = !item.soundtrack && item.app_id != 0 && !model::art::is_shortcut_app_id(item.app_id)
+        && state.is_some_and(|state| {
+            state.has_current_catalog_license(item.app_id)
+                && state.apps.as_ref().and_then(|apps| apps.get(&item.app_id))
+                    .is_some_and(|row| row.app_id == item.app_id && row.kind == "demo"
+                        && row.parent.is_some_and(|parent| parent != 0 && parent != item.app_id))
+        });
+    LiveLibraryBadges {
+        standard: gallery_paint::RecentBadgeState {
+            controller_full: !item.soundtrack && item.full_controller,
+            steam_os_compatible,
+            group_count,
+        },
+        demo,
     }
 }
 
@@ -11951,6 +11965,76 @@ mod tests {
     }
 
     #[test]
+    fn w52_library_demo_badge_needs_current_typed_game_and_never_title_or_shortcut() {
+        use client::{Event, Link};
+        let mut game = sample_games().remove(0);
+        let app = game.app_id;
+        let shortcut = 0x8000_2101;
+        let mut state = client::state::State::default();
+        let login = |owner| Event::LoggedIn { steam_id: owner, account: "synthetic".into() };
+        let receipt = |owner, epoch, turn, apps: Option<&[AppId]>| Event::CurrentCatalogLicense(
+            client::CurrentCatalogLicense { owner, epoch, turn,
+                apps: apps.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())) });
+        let row = |id, kind: &str, parent| model::OwnedApp {
+            app_id: id, kind: kind.into(), parent, name: "Synthetic title".into(), ..Default::default()
+        };
+        let ids = [app, shortcut];
+        state.apply(&login(7));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 1 });
+        state.apply(&Event::Apps(vec![row(app, "demo", Some(app + 1)), row(shortcut, "demo", Some(app))]));
+        assert!(!live_card_badges(None, &game).demo);
+        assert!(!live_card_badges(Some(&state), &game).demo, "metadata alone is not current receipt");
+        state.apply(&receipt(7, 1, 1, None));
+        state.apply(&receipt(8, 1, 1, Some(&ids)));
+        assert!(!live_card_badges(Some(&state), &game).demo);
+        state.apply(&receipt(7, 1, 1, Some(&ids)));
+        assert!(live_card_badges(Some(&state), &game).demo);
+        let mut other = game.clone();
+        other.app_id = shortcut;
+        assert!(!live_card_badges(Some(&state), &other).demo);
+        other.app_id = app + 2;
+        assert!(!live_card_badges(Some(&state), &other).demo);
+        game.soundtrack = true;
+        assert!(!live_card_badges(Some(&state), &game).demo);
+        game.soundtrack = false;
+        game.title = "Synthetic DEMO title without evidence".into();
+        for kind in ["game", "music", "tool", "", "demo_something"] {
+            let value = state.apps.as_mut().unwrap().get_mut(&app).unwrap();
+            value.kind = kind.into();
+            assert!(!live_card_badges(Some(&state), &game).demo);
+        }
+        for parent in [None, Some(0), Some(app)] {
+            let value = state.apps.as_mut().unwrap().get_mut(&app).unwrap();
+            value.kind = "demo".into();
+            value.parent = parent;
+            assert!(!live_card_badges(Some(&state), &game).demo);
+        }
+        state.apps.as_mut().unwrap().get_mut(&app).unwrap().parent = Some(app + 1);
+        assert!(live_card_badges(Some(&state), &game).demo);
+        state.apps.as_mut().unwrap().get_mut(&app).unwrap().app_id = app + 3;
+        assert!(!live_card_badges(Some(&state), &game).demo, "miskeyed metadata is not same app");
+        state.apps.as_mut().unwrap().get_mut(&app).unwrap().app_id = app;
+        state.apply(&receipt(7, 1, 2, None));
+        assert!(!live_card_badges(Some(&state), &game).demo, "refresh retires old proof");
+        state.apply(&receipt(7, 1, 1, Some(&ids)));
+        assert!(!live_card_badges(Some(&state), &game).demo);
+        state.apply(&receipt(7, 1, 2, Some(&ids)));
+        assert!(live_card_badges(Some(&state), &game).demo);
+        state.apply(&Event::Link(Link::Offline));
+        assert!(!live_card_badges(Some(&state), &game).demo);
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&login(9));
+        state.apply(&Event::LaunchEpoch { owner: 9, epoch: 2 });
+        state.apply(&Event::Apps(vec![row(app, "demo", Some(app + 1))]));
+        state.apply(&receipt(7, 1, 2, Some(&ids)));
+        assert!(!live_card_badges(Some(&state), &game).demo, "new account has no old receipt");
+        state.apply(&receipt(9, 2, 1, None));
+        state.apply(&receipt(9, 2, 1, Some(&[app])));
+        assert!(live_card_badges(Some(&state), &game).demo);
+    }
+
+    #[test]
     fn re6_library_family_copy_badges_require_verified_owner_pool_and_paint_both_focus_states() {
         let mut game = sample_games().remove(0);
         let app = game.app_id;
@@ -11985,36 +12069,36 @@ mod tests {
             let mut state = fixture(owners, excluded);
             // Membership/ownership alone, missing connection identity, and an
             // omitted app cannot prove availability. An authenticated idle row can.
-            assert_eq!(live_card_badges(Some(&state), &game).group_count, None);
+            assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None);
             state.apply(&client::Event::FamilyRunningApps {
                 steam_id: 7, family_id: 42, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
             });
-            assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+            assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None,
                 "an unbound occupancy report cannot authorize a copy badge");
             // Same synthetic public connection event as the client family fixtures.
             state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
-            assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+            assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None,
                 "issuing a connection key cannot retroactively trust the old report");
             state.apply(&client::Event::FamilyRunningApps {
                 steam_id: 7, family_id: 43, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
             });
-            assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+            assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None,
                 "a different family cannot authorize a copy badge");
             state.apply(&client::Event::FamilyRunningApps {
                 steam_id: 7, family_id: 42, apps: vec![],
             });
-            assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+            assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None,
                 "an omitted app cannot authorize a copy badge");
             state.apply(&client::Event::FamilyRunningApps {
                 steam_id: 7, family_id: 42, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
             });
             let badges = live_card_badges(Some(&state), &game);
-            assert_eq!(badges.group_count, expected);
+            assert_eq!(badges.standard.group_count, expected);
             for focused in [false, true] {
                 let ctx = egui::Context::default();
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     gallery_paint::paint_live_card_decorations(ui.painter(), card, 1.0,
-                        gallery_paint::RecentCardDecor { focused, rim: None, badges, date: None, reserve_date_strip: false }, None);
+                        gallery_paint::RecentCardDecor { focused, rim: None, badges: badges.standard, date: None, reserve_date_strip: false }, None);
                 });
                 out.textures_delta.clear();
                 let shapes = flatten_clipped_shapes(&out.shapes);
@@ -12039,27 +12123,27 @@ mod tests {
         state.apply(&client::Event::FamilyRunningApps {
             steam_id: 7, family_id: 42, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
         });
-        assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+        assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None,
             "a different owner's connection cannot authorize a copy badge");
         state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
         state.apply(&client::Event::FamilyRunningApps {
             steam_id: 7, family_id: 42, apps: vec![],
         });
-        assert_eq!(live_card_badges(Some(&state), &game).group_count, None);
+        assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None);
         state.apply(&client::Event::FamilyRunningApps {
             steam_id: 7, family_id: 42, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
         });
-        assert_eq!(live_card_badges(Some(&state), &game).group_count, Some(2));
+        assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, Some(2));
         game.soundtrack = true;
-        assert_eq!(live_card_badges(Some(&state), &game).group_count, None);
+        assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None);
         game.soundtrack = false;
         state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
-        assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+        assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, None,
             "a replaced live connection retires the previous occupancy badge");
         state.apply(&client::Event::FamilyRunningApps {
             steam_id: 7, family_id: 42, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
         });
-        assert_eq!(live_card_badges(Some(&state), &game).group_count, Some(2));
+        assert_eq!(live_card_badges(Some(&state), &game).standard.group_count, Some(2));
         state.apply(&client::Event::LoggedIn { steam_id: 9, account: "other".into() });
         assert_eq!(game.family_copy_count(Some(&state)), 0);
     }
