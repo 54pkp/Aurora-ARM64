@@ -55,6 +55,30 @@ fn try_external_open(blocked: bool, open: impl FnOnce() -> bool) -> bool {
     !blocked && open()
 }
 
+const STORE_PREFERENCES_URL: &str = "https://store.steampowered.com/account/preferences/";
+
+/// This handoff has no caller-provided URL, account identifier or token.
+pub(crate) fn store_preferences_url() -> &'static str {
+    STORE_PREFERENCES_URL
+}
+
+fn store_preferences_browser_allowed(standalone_arm: bool, blocked: bool) -> bool {
+    // No native controller-safe browser return/portal has been verified in
+    // standalone ARM. Do not bypass the ordinary Odin external-process guard.
+    !standalone_arm && !blocked
+}
+
+pub(crate) fn store_preferences_browser_available() -> bool {
+    store_preferences_browser_allowed(client::STANDALONE_ARM, external_browser_blocked_in_session())
+}
+
+/// True is only a queued desktop handoff, not a successful Steam write or
+/// even a page-load receipt. The current account UI must independently read.
+pub(crate) fn open_store_preferences(ctx: &egui::Context, visit: &std::sync::Weak<()>) -> bool {
+    store_preferences_browser_available() && visit.strong_count() != 0
+        && handoff(ctx, STORE_PREFERENCES_URL, false, Some(visit.clone()))
+}
+
 /// The validated URL suitable for an explicit clipboard handoff.
 pub(crate) fn safe_web_target(raw: &str) -> Option<reqwest::Url> {
     page_url(raw, false)
@@ -1245,6 +1269,22 @@ mod tests {
             assert_eq!(called, !expected);
         }
         assert!(!try_external_open(false, || false));
+    }
+
+    #[test]
+    fn w52_store_portal_only_fixed_public_target_and_no_unverified_browser() {
+        let url = page_url(store_preferences_url(), false).unwrap();
+        assert_eq!(url.as_str(), "https://store.steampowered.com/account/preferences/");
+        assert_eq!(url.host_str(), Some("store.steampowered.com"));
+        assert_eq!(url.path(), "/account/preferences/");
+        assert!(url.username().is_empty() && url.password().is_none());
+        assert!(url.port().is_none() && url.query().is_none() && url.fragment().is_none());
+        for (arm, blocked, allowed) in [
+            (false, false, true), (true, false, false),
+            (false, true, false), (true, true, false),
+        ] {
+            assert_eq!(store_preferences_browser_allowed(arm, blocked), allowed);
+        }
     }
 
     #[test]

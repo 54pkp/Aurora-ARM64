@@ -49,6 +49,9 @@ impl Pane {
     fn account_readback(self) -> bool {
         matches!(self, Self::Platform | Self::Exclusions | Self::Broadcasts)
     }
+    fn official_editor(self) -> bool {
+        self.account_readback() || self == Self::Mature
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -116,6 +119,7 @@ struct Active {
     account_values: Option<client::StoreAccountPreferences>,
     account_pending: Option<AccountPending>,
     account_editor: AccountEditor,
+    editor_lease: Arc<()>,
 }
 struct BackFence {
     scope: Scope, ctx: egui::Context, viewport: egui::ViewportId,
@@ -322,7 +326,7 @@ fn open(pane:Pane,scope:Scope,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context
     let mut view=Active{scope,pane,serial,revision:0,rendered_revision:0,viewport:ctx.viewport_id(),ctx:ctx.clone(),
         frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr(),opener,old_scroll,
         values:None,pending:None,notice:Notice::Idle,
-        account_values:None,account_pending:None,account_editor:AccountEditor::Idle};
+        account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(())};
     // Explicit Manage opens its exact kind. The two sources do not proxy
     // for each other (global account vs. per-queue).
     if pane.queue().is_some(){request(&mut view,&f.app.client,None);}
@@ -435,21 +439,29 @@ fn queue_rows(view:&Active)->Vec<Row>{
     rows
 }
 
-const STORE_EDITOR: &str = "https://store.steampowered.com/account/preferences/";
-
-fn account_editor_supported() -> bool {
-    // The existing desktop OpenUrl route is safe; do not claim an external
-    // browser handoff on the standalone handheld without a verified host.
-    !client::STANDALONE_ARM
+fn account_copy_available(scope: Scope, pane: Pane) -> bool {
+    // The destination is public, but only the current eligible account panel
+    // may issue this action. Offline is allowed without asserting a connection.
+    pane.official_editor() && !scope.demo && scope.owner.is_some() && scope.epoch != 0
 }
 
-fn account_editor_clicked(view: &mut Active) {
-    // Opening a browser cannot be a Steam write acknowledgement, nor certify
-    // the old snapshot. No credentials, implicit redirect or account payload.
+fn account_editor_available(view: &Active) -> bool {
+    view.pane.official_editor() && view.scope.remote().is_some()
+        && view.account_pending.is_none() && crate::links::store_preferences_browser_available()
+}
+
+fn account_editor_clicked(view: &mut Active, browser_queued: bool) {
+    // Neither opening nor copying a URL acknowledges a Steam write or
+    // certifies the old snapshot. Expire pending reads even if copying offline.
     view.account_pending = None;
     view.account_values = None;
     view.notice = Notice::Idle;
-    view.account_editor = AccountEditor::AwaitBlur;
+    if !browser_queued { view.editor_lease = Arc::new(()); }
+    view.account_editor = if browser_queued && view.pane.account_readback() {
+        AccountEditor::AwaitBlur
+    } else {
+        AccountEditor::Idle // copy requires an explicit subsequent refresh
+    };
     view.revision = view.revision.saturating_add(1);
     view.ctx.request_repaint();
 }
@@ -518,37 +530,63 @@ fn account_rows(view: &Active) -> Vec<Row> {
                 NAV.with(|slot| {
                     if let Some(active) = slot.borrow_mut().as_mut().filter(|v|v.serial==serial && v.revision==revision) {
                         active.account_editor = AccountEditor::Idle;
+                        active.editor_lease = Arc::new(());
                         request_account(active,&f.app.client);
                     }
                 });
             })));
     }
-    if account_editor_supported() && view.scope.remote().is_some() && view.account_pending.is_none() {
-        rows.push(info(t!("Steam account"),t!("Check which Steam account is signed in in your browser.")));
+    rows
+}
+
+fn account_editor_rows(view: &Active) -> Vec<Row> {
+    let serial = view.serial;
+    let revision = view.revision;
+    let mut rows = Vec::new();
+    if !account_copy_available(view.scope, view.pane) { return rows; }
+    rows.push(info(t!("Steam account"),t!("Check which account is signed in to Steam in your browser before making changes.")));
+    if !crate::links::store_preferences_browser_available() {
+        rows.push(info(t!("Open in browser"),t!("Not available in Aurora")));
+    }
+    if account_editor_available(view) {
         rows.push(action_row(&child_key(serial,revision,"account-editor"),icons::CARET_RIGHT,t!("Open in browser"),
             act(move|bp,f,ctx| {
-                if !panel_current(serial,bp,f,ctx) || !account_editor_supported() { return; }
+                if !panel_current(serial,bp,f,ctx) { return; }
                 NAV.with(|slot| {
                     if let Some(active) = slot.borrow_mut().as_mut().filter(|v|v.serial==serial && v.revision==revision
-                        && v.scope.remote().is_some() && v.account_pending.is_none()) {
-                        // Confirmed, fixed public Steam editor. No session
-                        // tokens or private account IDs passed to the browser.
-                        account_editor_clicked(active);
-                        ctx.open_url(egui::OpenUrl::new_tab(STORE_EDITOR));
+                        && account_editor_available(v)) {
+                        active.editor_lease = Arc::new(());
+                        if crate::links::open_store_preferences(ctx,&Arc::downgrade(&active.editor_lease)) {
+                            account_editor_clicked(active,true);
+                        }
                     }
                 });
             })));
-    } else if !account_editor_supported() {
-        rows.push(info(t!("Open in browser"),t!("Browser availability not verified")));
+    }
+    // Explicit, fixed public link only. Copy is never an automatic fallback
+    // for a failed open, and is not a browser or preference-save receipt.
+    rows.push(action_row(&child_key(serial,revision,"account-copy"),icons::COPY,t!("Copy link"),
+        act(move|bp,f,ctx| {
+            if !panel_current(serial,bp,f,ctx) { return; }
+            NAV.with(|slot| {
+                if let Some(active) = slot.borrow_mut().as_mut().filter(|v|v.serial==serial && v.revision==revision
+                    && account_copy_available(v.scope,v.pane)) {
+                    account_editor_clicked(active,false);
+                    ctx.copy_text(crate::links::store_preferences_url().into());
+                }
+            });
+        })));
+    if view.pane.account_readback() {
+        rows.push(info(t!("Steam account"),t!("Details reflect the last refresh. Refresh to check for changes.")));
     }
     rows
 }
 
 fn account_revision_focus(
-    serial:u64,from:u64,to:u64,current:Option<Id>,refresh:bool,editor:bool,
+    serial:u64,from:u64,to:u64,current:Option<Id>,refresh:bool,editor:bool,copy:bool,
 ) -> Option<Id> {
     if from == to { return None; }
-    for (control,enabled) in [("account-refresh",refresh),("account-editor",editor)] {
+    for (control,enabled) in [("account-refresh",refresh),("account-editor",editor),("account-copy",copy)] {
         if current == Some(row_id(&child_key(serial,from,control))) {
             return Some(if enabled { row_id(&child_key(serial,to,control)) }
                 else { row_id(&child_key(serial,0,"back")) });
@@ -626,11 +664,12 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
             active.rendered_revision=active.revision;
             rows.extend(queue_rows(active));
         }
-        else if active.pane.account_readback() {
-            let refresh_available = active.account_pending.is_none() && active.scope.remote().is_some();
+        else if active.pane.official_editor() {
+            let refresh_available = active.pane.account_readback()
+                && active.account_pending.is_none() && active.scope.remote().is_some();
             if let Some(target) = account_revision_focus(
                 serial,active.rendered_revision,active.revision,bp.focus.current,
-                refresh_available,refresh_available && account_editor_supported(),
+                refresh_available,account_editor_available(active),account_copy_available(active.scope,active.pane),
             ) {
                 bp.focus.take_press();
                 bp.focus.redirect_direction(target);
@@ -639,7 +678,8 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
                 bp.settings.pending_step=None;
             }
             active.rendered_revision=active.revision;
-            rows.extend(account_rows(active));
+            if active.pane.account_readback() { rows.extend(account_rows(active)); }
+            rows.extend(account_editor_rows(active));
         } else if active.pane != Pane::Mature {
             rows.push(info(active.pane.title(),t!("This preference is unavailable.")));
         }
@@ -673,7 +713,9 @@ mod tests {
         assert!(account_editor_foreground(&mut state,true));
         assert!(!account_editor_foreground(&mut state,true));
         let id=|rev,key|row_id(&child_key(7,rev,key));
-        assert_eq!(account_revision_focus(7,4,5,Some(id(4,"account-editor")),false,false),Some(id(0,"back")));
+        assert_eq!(account_revision_focus(7,4,5,Some(id(4,"account-editor")),false,false,true),Some(id(0,"back")));
+        assert_eq!(account_revision_focus(7,4,5,Some(id(4,"account-copy")),true,false,true),Some(id(5,"account-copy")));
+        assert_eq!(account_revision_focus(7,4,5,Some(id(4,"account-copy")),false,false,false),Some(id(0,"back")));
         assert_ne!(id(4,"account-editor"),id(5,"account-editor"));
     }
 
@@ -691,7 +733,7 @@ mod tests {
                 frame:0,pass:0,opener:row_id(&scope.root_key(Pane::Platform)),old_scroll:(0.0,0.0),
                 values:None,pending:None,notice:Notice::Checking,account_values:None,
                 account_pending:Some(AccountPending{_lease:lease,reply:rx,deadline:now+MAX_REQUEST}),
-                account_editor:AccountEditor::Idle};
+                account_editor:AccountEditor::Idle,editor_lease:Arc::new(())};
             assert!(tx.send(Ok(value)).is_ok());
             if cross_deadline {
                 let mut times=[now,now+MAX_REQUEST].into_iter();
@@ -703,7 +745,7 @@ mod tests {
             assert_eq!(v.account_values.map(|r|r.platform_linux),(!late && !cross_deadline).then_some(Some(true)));
             assert_eq!(v.revision,5);
             if blur {
-                account_editor_clicked(&mut v);
+                account_editor_clicked(&mut v,true);
                 assert!(v.account_values.is_none());
                 assert_eq!(v.notice,Notice::Idle);
                 assert!(v.account_editor==AccountEditor::AwaitBlur);
@@ -714,6 +756,42 @@ mod tests {
         assert!(!account_editor_foreground(&mut state,false));
         assert!(account_editor_foreground(&mut state,true));
         assert!(!account_editor_foreground(&mut state,true));
+    }
+
+    #[test]
+    fn w52_store_portal_copy_offline_and_stale_read_retirement() {
+        let offline=Scope{owner:Some(7),epoch:1,connection:None,generation:3,visit:4,since:0,online:false,demo:false};
+        assert!(account_copy_available(offline,Pane::Platform));
+        assert!(account_copy_available(offline,Pane::Mature));
+        assert!(!account_copy_available(offline,Pane::Discovery));
+        assert!(!account_copy_available(Scope{owner:None,..offline},Pane::Platform));
+        assert!(!account_copy_available(Scope{demo:true,..offline},Pane::Platform));
+        assert!(!account_copy_available(Scope{epoch:0,..offline},Pane::Platform));
+        assert_eq!(offline.remote(),None);
+        let live=Scope{online:true,connection:Some(2),..offline};
+        let ctx=egui::Context::default();
+        let (tx,reply)=oneshot::channel();
+        let lease=Arc::new(());
+        let weak=Arc::downgrade(&lease);
+        let mut view=Active{scope:live,pane:Pane::Platform,serial:7,revision:4,rendered_revision:4,
+            viewport:ctx.viewport_id(),ctx:ctx.clone(),frame:0,pass:0,
+            opener:row_id(&live.root_key(Pane::Platform)),old_scroll:(0.0,0.0),
+            values:None,pending:None,notice:Notice::Checking,
+            account_values:Some(client::StoreAccountPreferences{platform_linux:Some(true),..Default::default()}),
+            account_pending:Some(AccountPending{_lease:lease,reply,deadline:Instant::now()+MAX_REQUEST}),
+            account_editor:AccountEditor::AwaitBlur,editor_lease:Arc::new(())};
+        // Model the explicit copy action only; no actual clipboard or browser.
+        let previous_editor=Arc::downgrade(&view.editor_lease);
+        account_editor_clicked(&mut view,false);
+        assert!(weak.upgrade().is_none() && tx.is_closed());
+        assert!(previous_editor.upgrade().is_none());
+        assert!(view.account_pending.is_none() && view.account_values.is_none());
+        assert_eq!(view.notice,Notice::Idle);
+        assert!(view.account_editor==AccountEditor::Idle);
+        assert_eq!(view.revision,5);
+        assert!(!account_editor_foreground(&mut view.account_editor,false));
+        assert!(!account_editor_foreground(&mut view.account_editor,true));
+        assert_ne!(live.root_key(Pane::Platform),Scope{owner:Some(8),..live}.root_key(Pane::Platform));
     }
 
     #[test]
@@ -742,7 +820,7 @@ mod tests {
                 scope:owner,pane:Pane::Discovery,serial:7,revision:0,rendered_revision:0,viewport:c.viewport_id(),ctx:c.clone(),
                 frame:c.cumulative_frame_nr(),pass:c.cumulative_pass_nr(),opener,
                 old_scroll:(32.0,49.0),values:None,pending:pending.take(),notice:Notice::Checking,
-                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,
+                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),
             }));
             let scroll=bp.scroller("rows");scroll.pos=0.0;scroll.target=0.0;
             bp.focus.current=Some(child);
@@ -785,7 +863,7 @@ mod tests {
                 opener:row_id(&scope.root_key(Pane::Discovery)),old_scroll:(0.0,0.0),
                 values:Some([Some(false);6]),notice:Notice::Checking,
                 pending:Some(Pending{_lease:lease,reply:receiver,change:Some((4,true)),deadline:now+MAX_REQUEST}),
-                account_values:None,account_pending:None,account_editor:AccountEditor::Idle};
+                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(())};
             if send_reply { assert!(reply.send(Ok(values)).is_ok()); }
             else {
                 // The receiver and weak lease stay alive while still in time.
