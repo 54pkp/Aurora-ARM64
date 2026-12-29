@@ -152,8 +152,15 @@ fn uncertain_status(online: bool) -> String {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn title(state: &client::State, id: AppId) -> String {
-    state.app_name(id).map(str::trim).filter(|s| !s.is_empty())
-        .map_or_else(|| format!("#{id}"), |name| format!("{name} · #{id}"))
+    readout_title(id, state.app_name(id))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn readout_title(id: AppId, name: Option<&str>) -> String {
+    // The reference readout caps the label galley. Keep the actual AppID
+    // visible before a long/localized name rather than losing it to ellipsis.
+    name.map(str::trim).filter(|name| !name.is_empty())
+        .map_or_else(|| format!("#{id}"), |name| format!("#{id} · {name}"))
 }
 
 // Preserve typed held evidence without copying a path, URL, error body,
@@ -376,7 +383,7 @@ fn format_observation(
     };
     let [network_amount, disk_amount] = observed_amounts(&observed);
     let progress = match (network_amount, disk_amount) {
-        (Some(network), Some(disk)) => format!("{} · {}", network.label(), disk.label()),
+        (Some(network), Some(disk)) => format!("{}\n{}", network.label(), disk.label()),
         (Some(amount), None) | (None, Some(amount)) => amount.label(),
         (None, None) => t!("Unknown").to_owned(),
     };
@@ -390,9 +397,12 @@ fn format_observation(
     } else {
         t!("Unknown").to_owned()
     };
-    let mut value = format!("{activity} · {progress}\n{} {network} · {} {disk}", t!("Network"), t!("Disk"));
+    // Preserve each actual axis/phase on its own line for the existing
+    // wrapped readout. Never let a long title or the first axis stand in
+    // for a different metric; leave the same Unknown/ETA admission above.
+    let mut value = format!("{activity}\n{progress}\n{} {network}\n{} {disk}", t!("Network"), t!("Disk"));
     if let Some(seconds) = observed.eta_seconds.filter(|_| ready) {
-        value.push_str(&format!(" · {}", t!("{time} left", time = ui::playtime(seconds.div_ceil(60)))));
+        value.push_str(&format!("\n{}", t!("{time} left", time = ui::playtime(seconds.div_ceil(60)))));
     }
     value
 }
@@ -1066,6 +1076,23 @@ mod tests {
         let value = read(&rows)[1].1;
         assert!(value.starts_with(t!("Downloads paused while you play")));
         assert!(!value.ends_with(&eta) && !value.contains(&format!("{}/s", ui::bytes(500))));
+    }
+
+    #[test]
+    fn w50_readout_long_title_keeps_actual_app_identity_and_independent_rate_lines() {
+        let title = "Synthetic multilingual download name 合成长标题 ".repeat(32);
+        let a = readout_title(41, Some(&title));
+        let b = readout_title(42, Some(&title));
+        assert!(a.starts_with("#41 · ") && b.starts_with("#42 · "));
+        assert_ne!(a,b);
+        assert_eq!(readout_title(41, Some("  ")), "#41");
+        let d = DownloadStatus { phase: Phase::Downloading, downloaded: 25,
+            download_total: 100, disk_done: 14, disk_total: 200, speed: 1000,
+            disk_speed: 500, ..Default::default() };
+        let value = active_value(&d, true, &|n| format!("{n}/s"));
+        assert!(value.lines().any(|line| line.starts_with(t!("Network")) && line.contains("1000/s")));
+        assert!(value.lines().any(|line| line.starts_with(t!("Disk")) && line.contains(&ui::bytes(500))));
+        assert!(value.contains("25%") && value.contains("7%"));
     }
 
     #[test]
