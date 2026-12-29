@@ -4484,6 +4484,26 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && steam_launcher && section == DOWNLOADS
+                            && let Act::OpenDownloadCap(offer) = &act
+                        {
+                            let h = quick_chat_host::row_height(control_scale, field_label_font.size);
+                            let r = column.next(&mut y, h, row_gap);
+                            let Some(geometry) = quick_chat_host::field_geometry(r, control_scale) else { continue; };
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
+                                &mut first_row, &mut reveal, &key, r, &label);
+                            let allowed = offer.editable() && !skin_overlay && child.is_enabled();
+                            let value = offer.display();
+                            if let Some(response) = &hit.response {
+                                response.widget_info(|| egui::WidgetInfo::labeled(
+                                    egui::Role::Button, allowed, format!("{label}: {value}")));
+                            }
+                            quick_chat_host::paint_field(&q, geometry, row_clip, &label,
+                                Some(&value), hit.focused && allowed, control_scale, field_label_font.clone());
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, shown, Some(geometry.field),
+                                allowed && row_clip.contains_rect(geometry.field), None, act);
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section==SYSTEM
                             && matches!(key.as_str(),"sys-os-update-read-retry"|"sys-os-review-release")
                         {
@@ -5805,6 +5825,7 @@ mod categories {
                         ctx.request_repaint();
                     }
                 }
+                (Some(Act::OpenDownloadCap(offer)), _) => downloads::open_cap_editor(bp, f, &ctx, offer),
                 (_, Some((s_act, change))) => (s_act.run)(bp, f, &ctx, change),
                 (Some(Act::Effect(effect)), None) => effect(bp, f, &ctx),
                 (None, None) => {}
@@ -7056,6 +7077,9 @@ mod page_session {
             self.reset_themes_navigation();
             self.last_focus = None;
             self.last_row_index = None;
+            self.download_cap_editor = None;
+            self.download_cap_back_pending = false;
+            self.download_cap_fenced_on = None;
             self.download_readout_rows.clear();
             self.root_row_ids.clear();
             self.root_rendered = false;

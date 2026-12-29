@@ -2,6 +2,7 @@
 use super::*;
 use super::super::Tab;
 use super::system::{report_settings_save, save_settings_json};
+use crate::bigpicture::steam_skin::SpPalette;
 use crate::builtin::downloads::RegionProbeStatus;
 
 mod queue_readout;
@@ -307,12 +308,13 @@ fn download_settings_rows(
     auto_updates: bool, snapshot: Option<DownloadSnapshot>, scope: Option<DownloadScope>,
     last_known: Option<&DownloadSettings>,
 ) -> Vec<Row> {
-    assemble_download_rows(auto_updates, snapshot, scope, last_known, append_platform_download_rows)
+    assemble_download_rows(auto_updates, snapshot, scope, last_known, true, append_platform_download_rows)
 }
 
 fn assemble_download_rows(
     auto_updates: bool, snapshot: Option<DownloadSnapshot>, scope: Option<DownloadScope>,
-    last_known: Option<&DownloadSettings>, independent: impl FnOnce(&mut Vec<Row>, bool),
+    last_known: Option<&DownloadSettings>, cap_editor: bool,
+    independent: impl FnOnce(&mut Vec<Row>, bool),
 ) -> Vec<Row> {
     let mut out = vec![scope.map_or_else(|| toggle(
         "dl-auto-updates",
@@ -335,7 +337,7 @@ fn assemble_download_rows(
         ));
     }
     if let Some(snapshot) = snapshot {
-        append_extension_download_rows(&mut out, snapshot, scope);
+        append_extension_download_rows(&mut out, snapshot, scope, cap_editor);
     } else {
         append_missing_download_rows(&mut out, last_known, scope);
     }
@@ -481,9 +483,6 @@ impl DownloadRateUnit {
     // One quantization to the nearest representable whole KiB/s. Reject
     // the raw decimal if outside the real engine bounds BEFORE rounding.
     // The editor can show this exact resulting cap before confirmation.
-    // Validation fixture for a future authorized arbitrary-input host. No
-    // currently reachable preset selector accepts free-form text.
-    #[cfg(test)]
     fn parse(self, text: &str) -> Option<u32> {
         let text = text.trim();
         let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
@@ -500,6 +499,276 @@ impl DownloadRateUnit {
         if !(256 * factor..=100_000 * factor).contains(&micro) { return None; }
         u32::try_from((micro + factor / 2) / factor).ok()
     }
+}
+
+const DOWNLOAD_CAP_ROW: &str = "dl-speed";
+
+#[derive(Clone, Copy)]
+pub(super) struct DownloadCapOffer {
+    scope: DownloadScope,
+    before: u32,
+    unit: DownloadRateUnit,
+}
+
+impl DownloadCapOffer {
+    pub(super) fn editable(self) -> bool {
+        self.scope.online && self.scope.owner != 0 && self.scope.login_epoch != 0
+            && self.scope.preference_origin.is_some()
+            && (256..=100_000).contains(&self.before)
+    }
+
+    pub(super) fn display(self) -> String {
+        self.unit.display(self.before)
+    }
+
+    fn matches(self, settings: &DownloadSettings) -> bool {
+        self.scope.preference_origin == Some(DownloadPreferenceOrigin::from_settings(settings))
+            && settings.limit_bandwidth && settings.limit_kbps == self.before
+            && self.unit == DownloadRateUnit::for_bits(settings.show_bits)
+    }
+
+    // The adapter invokes the engine's existing write once, then reads it
+    // back. Even a valid draft is never used as a readback.
+    fn confirm(self, text: &str, mut latest: DownloadSettings,
+        write_read: impl FnOnce(DownloadSettings) -> DownloadSettings) -> Option<String> {
+        if !self.matches(&latest) { return None; }
+        let after = self.unit.parse(text)?;
+        let edit = DownloadEdit::Limit { before: self.before, after, show_bits: latest.show_bits };
+        if edit.apply(&mut latest) {
+            latest = write_read(latest);
+        }
+        Some(DownloadRateUnit::for_bits(latest.show_bits).display(latest.limit_kbps))
+    }
+}
+
+type CapFrame = (egui::ViewportId, u64, u64);
+
+fn cap_frame(ctx: &egui::Context) -> CapFrame {
+    (ctx.viewport_id(), ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapVisit(u64, u64, egui::ViewportId);
+
+impl CapVisit {
+    fn current(bp: &BigPicture, ctx: &egui::Context) -> Self {
+        Self(bp.page_focus_epoch, bp.page_since.to_bits(), ctx.viewport_id())
+    }
+}
+
+pub(super) struct DownloadCapEditor {
+    offer: DownloadCapOffer,
+    visit: CapVisit,
+    id: Id,
+    // A captured batch can be consumed only by this editor's real draw pass.
+    input: Option<(CapFrame, super::super::osk::OskInput)>,
+    keyboard: super::super::osk::OskState,
+    text: String,
+}
+
+impl DownloadCapEditor {
+    fn new(offer: DownloadCapOffer, visit: CapVisit, id: Id) -> Self {
+        let mut keyboard = super::super::osk::OskState::game_draft();
+        let text = offer.unit.decimal(offer.before);
+        keyboard.sync_target(id, &text);
+        keyboard.selected_all = true;
+        Self { offer, visit, id, input: None, keyboard, text }
+    }
+
+    fn take_input(&mut self, frame: CapFrame) -> Option<super::super::osk::OskInput> {
+        self.input.take().filter(|(at, _)| *at == frame).map(|(_, nav)| nav)
+    }
+}
+
+fn cap_page(bp: &BigPicture) -> bool {
+    bp.active && bp.is_steam_skin() && !bp.in_game() && bp.page() == Page::Settings
+        && bp.settings.section == DOWNLOADS
+}
+
+pub(super) fn cap_editor_visible(bp: &BigPicture) -> bool {
+    cap_page(bp) && bp.settings.download_cap_editor.is_some()
+}
+
+pub(super) fn reserve_cap_back(bp: &mut BigPicture) -> bool {
+    if !cap_editor_visible(bp) { return false; }
+    // This root entry point has no Context; the next capture discards the draft
+    // and owns that whole input batch rather than navigating to another row.
+    bp.settings.download_cap_back_pending = true;
+    true
+}
+
+fn cap_row_id() -> Id {
+    Id::unique(("bp-set-row", DOWNLOADS, DOWNLOAD_CAP_ROW))
+}
+
+fn restore_cap_row(bp: &mut BigPicture, ctx: &egui::Context, visit: CapVisit, row_exists: bool) {
+    bp.settings.download_cap_back_pending = false;
+    bp.settings.download_cap_fenced_on = Some((ctx.viewport_id(), ctx.cumulative_frame_nr()));
+    bp.focus.suppress_drawer_pointer();
+    if cap_page(bp) && visit == CapVisit::current(bp, ctx) {
+        // If the toggle itself changed, the numeric row no longer exists.
+        let row = if row_exists { cap_row_id() }
+            else { Id::unique(("bp-set-row", DOWNLOADS, "dl-limit-bw")) };
+        restore_listed_choice(bp, DOWNLOADS, row);
+    }
+    ctx.request_repaint();
+}
+
+pub(super) fn open_cap_editor(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, offer: DownloadCapOffer) {
+    if !cap_page(bp) || !offer.editable() || !offer.scope.owns_policy_row(bp, f) || f.app.exiting
+        || ctx.current_pass_index() != 0 || ctx.will_discard() || bp.settings.download_cap_editor.is_some()
+        || bp.settings.download_cap_fenced_on == Some((ctx.viewport_id(), ctx.cumulative_frame_nr()))
+    { return; }
+    let current = with_downloads(f, |d, _| d.tv_settings());
+    if !current.as_ref().is_some_and(|live| offer.matches(live)) { return; }
+
+    let visit = CapVisit::current(bp, ctx);
+    let id = cap_row_id().with((visit.0, visit.1, visit.2, ctx.cumulative_frame_nr()));
+    bp.settings.download_cap_back_pending = false;
+    bp.settings.download_cap_editor = Some(DownloadCapEditor::new(offer, visit, id));
+    bp.focus.suppress_drawer_pointer();
+    ctx.request_repaint();
+}
+
+pub(super) fn capture_cap_editor(bp: &mut BigPicture, ctx: &egui::Context,
+    presses: &mut Vec<(super::super::Press, bool)>, foreground: bool, focused: bool) -> bool {
+    use super::super::{Press, osk::OskInput};
+    let fenced = bp.settings.download_cap_fenced_on == Some((ctx.viewport_id(), ctx.cumulative_frame_nr()));
+    let Some(visit) = bp.settings.download_cap_editor.as_ref().map(|edit| edit.visit) else {
+        if fenced && foreground { presses.clear(); }
+        return fenced && foreground;
+    };
+    let back = bp.settings.download_cap_back_pending || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        || presses.iter().any(|(press, _)| matches!(press, Press::B | Press::ToggleOsk));
+    if !foreground {
+        // Do not fence or refocus a higher-priority existing owner.
+        bp.settings.download_cap_editor = None;
+        bp.settings.download_cap_back_pending = false;
+        return false;
+    }
+    if !focused || !cap_page(bp) || visit != CapVisit::current(bp, ctx) || back {
+        bp.settings.download_cap_editor = None;
+        restore_cap_row(bp, ctx, visit, true);
+        presses.clear();
+        return true;
+    }
+    let mut nav = OskInput::default();
+    if ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        for (press, from_keys) in presses.iter().copied() {
+            // Direct keyboard Enter is handled by the local OSK. Do not
+            // replay the keyboard repeat synthesized into the root batch.
+            if !(from_keys && press == Press::A) { nav.handle_press(press, from_keys); }
+        }
+        if let Some(editor) = &mut bp.settings.download_cap_editor {
+            editor.input = Some((cap_frame(ctx), nav));
+        }
+    }
+    presses.clear();
+    true
+}
+
+pub(super) fn draw_cap_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect) {
+    use super::super::osk;
+    let ctx = ui.ctx();
+    let Some(mut editor) = bp.settings.download_cap_editor.take() else { return; };
+    let visit = editor.visit;
+    let offer = editor.offer;
+    let live = with_downloads(f, |d, _| d.tv_settings());
+    let current = DownloadScope::observe(f).record_preferences(live.as_ref());
+    if f.app.exiting || f.app.demo || !cap_page(bp) || visit != CapVisit::current(bp, ctx)
+        || !primitives::rect_is_finite(screen) || !screen.is_positive()
+        || !offer.scope.accepts_policy_origin(current) || !live.as_ref().is_some_and(|s| offer.matches(s))
+    {
+        restore_cap_row(bp, ctx, visit, live.as_ref().is_some_and(|s| s.limit_bandwidth));
+        return;
+    }
+    let nav = editor.take_input(cap_frame(ctx));
+    let active = nav.is_some() && ui.is_enabled() && ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let mut confirm = false;
+    let mut cancel = false;
+    if active && let Some(nav) = nav {
+        osk::edit_physical_segment(&mut editor.keyboard, &mut editor.text, ctx, true, false, false, false);
+        let actions = osk::draw_overlay(&mut editor.keyboard, ui, &f.t, f.s, screen, f.now, t!("Confirm"), nav);
+        // Cancel outranks any simultaneous submit, independent of input device.
+        cancel = actions.iter().any(|action| matches!(action, osk::OverlayAction::Hide | osk::OverlayAction::Escape));
+        if !cancel {
+            for action in actions {
+                let result = osk::apply_overlay_action(&mut editor.keyboard, &mut editor.text, action, Some(32), false);
+                if result.submitted { confirm = true; break; }
+            }
+        }
+    } else {
+        // No root input receipt on the opening frame. Paint the field but
+        // do not accept either the opening click or a pending key release.
+        ctx.request_repaint();
+    }
+    // Overlay layout itself can request a rerun. A discarded pass is
+    // never a valid source of an affirmative write.
+    confirm &= !ctx.will_discard();
+    if confirm && !cancel {
+        let result = with_downloads(f, |d, cx| {
+            offer.confirm(&editor.text, d.tv_settings(), |next| {
+                d.tv_apply(cx, next);
+                d.tv_settings()
+            })
+        }).flatten();
+        let message = match result {
+            Some(actual) => format!("{}: {actual}", t!("Speed limit")),
+            None => format!("{}: {}–{}", t!("Invalid value"),
+                offer.unit.decimal(256), offer.unit.display(100_000)),
+        };
+        f.actions.push(Action::Toast(message));
+    }
+    if cancel || confirm {
+        restore_cap_row(bp, ctx, visit, true);
+        return;
+    }
+
+    paint_cap_draft(&mut editor, ui, f, screen, active);
+    bp.settings.download_cap_editor = Some(editor);
+}
+
+fn paint_cap_draft(editor: &mut DownloadCapEditor, ui: &Ui, f: &Frame, screen: Rect, active: bool) {
+    use super::super::osk;
+    let ctx = ui.ctx();
+    let scale = primitives::sanitize_scale(f.s);
+    let keyboard = osk::painted_keyboard_rect(ctx).map(|r| r.intersect(screen)).filter(|r| r.is_positive());
+    let (top, bottom) = keyboard.map_or((screen.top(), screen.center().y), |r| {
+        if r.top() - screen.top() >= screen.bottom() - r.bottom() {
+            (screen.top(), r.top())
+        } else {
+            (r.bottom(), screen.bottom())
+        }
+    });
+    let height = (74.0 * scale).min(bottom - top - 8.0);
+    let width = (380.0 * scale).min(screen.width() - 16.0);
+    if height < 44.0 || width < 144.0 { return; }
+    let pos = pos2(screen.center().x - width * 0.5, (top + bottom - height) * 0.5);
+    egui::Area::new(editor.id.with("draft")).order(egui::Order::Foreground)
+        .fixed_pos(pos).show(ctx, |panel| {
+            let (rect, _) = panel.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+            let p = panel.painter().with_clip_rect(rect);
+            p.rect_filled(rect, paint::radius(4.0 * scale), Color32::from_rgb(35, 38, 46));
+            let label = format!("{} ({})", t!("Speed limit"), editor.offer.unit.label());
+            let inset = (10.0 * scale).min(height * 0.13);
+            let label_height = (22.0 * scale).min(height * 0.34);
+            let font = w::font((16.0 * scale).min(label_height));
+            paint::line(&p, pos2(rect.left() + inset, rect.top() + inset), Align2::LEFT_TOP,
+                &label, font.clone(), SpPalette::HIGH_EMPHASIS, width - 2.0 * inset);
+            let field = Rect::from_min_max(pos2(rect.left() + inset, rect.top() + label_height + inset),
+                rect.right_bottom() - vec2(inset, inset));
+            p.rect_filled(field, paint::radius(2.0 * scale), Color32::from_rgb(14, 20, 27));
+            let inner = field.shrink2(vec2(inset, 0.0));
+            let response = panel.interact(field, editor.id, if active { egui::Sense::click() } else { egui::Sense::hover() });
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, active, &label));
+            if active && response.clicked() && let Some(at) = response.interact_pointer_pos() {
+                editor.keyboard.caret = osk::library_launcher_caret_at(&p, inner, &editor.text, font.clone(),
+                    SpPalette::HIGH_EMPHASIS, editor.keyboard.caret, at);
+                editor.keyboard.selected_all = false;
+            }
+            osk::paint_single_line_field(&p, inner, &editor.text, "", font, &f.t,
+                f.now, true, editor.keyboard.caret, editor.keyboard.selected_all);
+        });
 }
 
 fn shown_download_cap(kib: u32, bits: bool, steam_launcher: bool) -> String {
@@ -593,7 +862,7 @@ fn scoped_download_edit(scope: Option<DownloadScope>, edit: DownloadEdit) -> Act
     act(move |bp, f, ctx| commit_download_edit(scope, bp, f, ctx, edit))
 }
 
-fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot, scope: Option<DownloadScope>) {
+fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot, scope: Option<DownloadScope>, cap_editor: bool) {
     let DownloadSnapshot { settings: s, regions, status, view } = snapshot;
     out.extend([
         toggle(
@@ -606,7 +875,11 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
         native_region_row(s.region.clone(), regions, view, status),
         toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, scoped_download_edit(scope, DownloadEdit::LimitEnabled { enabled: s.limit_bandwidth, kib: s.limit_kbps })),
     ]);
-    if s.limit_bandwidth {
+    if s.limit_bandwidth && let Some(scope) = scope.filter(|_| cap_editor) {
+        out.push(action_row(DOWNLOAD_CAP_ROW, "", t!("Speed limit"), Act::OpenDownloadCap(DownloadCapOffer {
+            scope, before: s.limit_kbps, unit: DownloadRateUnit::for_bits(s.show_bits),
+        })));
+    } else if s.limit_bandwidth {
         let speeds: &'static [u32] = if client::STANDALONE_ARM {
             &[256, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000]
         } else { &SPEEDS_KBPS };
@@ -832,6 +1105,94 @@ mod extension_availability_tests {
         }
     }
 
+    fn cap_offer_for(settings: &DownloadSettings) -> DownloadCapOffer {
+        let view = DownloadScope::next(None, 17, true, 9)
+            .with_preference_origin(Some(DownloadPreferenceOrigin::from_settings(settings)));
+        let rows = download_settings_rows(true, Some(DownloadSnapshot {
+            settings: settings.clone(), regions: vec![], status: RegionProbeStatus::Empty, view,
+        }), Some(view), None);
+        rows.into_iter().find_map(|row| match row {
+            Row::Button { key, act: Act::OpenDownloadCap(offer), .. } if key == DOWNLOAD_CAP_ROW => Some(offer),
+            _ => None,
+        }).expect("the Steam launcher cap is a real editor, not a preset")
+    }
+
+    #[test]
+    fn w52_cap_confirms_arbitrary_rate_once_and_shows_only_the_reread() {
+        let old = DownloadSettings {
+            limit_bandwidth: true, limit_kbps: 500, show_bits: false, region: "42".into(), ..Default::default()
+        };
+        let offer = cap_offer_for(&old);
+        assert!(offer.editable());
+        assert_eq!(offer.display(), "0.512 MB/s");
+        let mut writes = 0;
+        let result = offer.confirm("0.729088", old.clone(), |next| {
+            writes += 1;
+            assert_eq!(next.limit_kbps, 712);
+            assert_eq!(next.region, "42");
+            // Fake an authoritative adjusted result, distinct from the draft.
+            DownloadSettings { limit_kbps: 713, ..next }
+        });
+        assert_eq!(writes, 1);
+        assert_eq!(result.as_deref(), Some("0.730112 MB/s"));
+
+        let actual = DownloadSettings { limit_kbps: 712, ..old };
+        assert_eq!(offer.confirm("0.729088", actual.clone(), |_| panic!("old offer wrote again")), None);
+        let fresh = cap_offer_for(&actual);
+        assert_eq!(fresh.display(), "0.729088 MB/s");
+        assert_eq!(fresh.confirm("0.729088", actual, |_| panic!("unchanged input wrote"))
+            .as_deref(), Some("0.729088 MB/s"));
+    }
+
+    #[test]
+    fn w52_cap_rejects_invalid_or_obsolete_numeric_drafts() {
+        let old = DownloadSettings { limit_bandwidth: true, limit_kbps: 712, show_bits: false, ..Default::default() };
+        let offer = cap_offer_for(&old);
+        for text in ["", " ", "-1", "NaN", "1e3", "0.262143", "102.400001"] {
+            assert_eq!(offer.confirm(text, old.clone(), |_| panic!("invalid cap wrote")), None, "{text}");
+        }
+        let bits = DownloadSettings { show_bits: true, ..old.clone() };
+        assert_eq!(offer.confirm("1.25", bits.clone(), |_| panic!("old unit wrote")), None);
+        let new_offer = cap_offer_for(&bits);
+        assert_eq!(new_offer.display(), "5.832704 Mbps");
+        assert_eq!(new_offer.confirm("5.832704", bits, |_| panic!("changing unit rewrote rate"))
+            .as_deref(), Some("5.832704 Mbps"));
+        let returned = offer.scope.with_preference_origin(None)
+            .with_preference_origin(offer.scope.preference_origin);
+        assert!(!offer.scope.accepts_policy_origin(returned), "a vanished provider cannot rearm the old session");
+    }
+
+    #[test]
+    fn w52_cap_back_wins_over_confirm_and_stale_input_cannot_reenter() {
+        use super::super::super::{Press, osk::OskInput};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(DOWNLOADS, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.active = true;
+        let visit = CapVisit::current(&bp, &ctx);
+        let offer = cap_offer_for(&DownloadSettings {
+            limit_bandwidth: true, limit_kbps: 712, show_bits: false, ..Default::default()
+        });
+        let mut old = DownloadCapEditor::new(offer, visit, cap_row_id());
+        let at = cap_frame(&ctx);
+        old.input = Some((at, OskInput { confirm: true, ..Default::default() }));
+        assert!(old.take_input((at.0, at.1 + 1, at.2)).is_none());
+        assert!(old.take_input(at).is_none(), "rejecting a stale receipt consumes it");
+        bp.settings.download_cap_editor = Some(old);
+        assert!(consume_active_settings_back(&mut bp));
+        let mut simultaneous = vec![(Press::A, false)];
+        assert!(capture_cap_editor(&mut bp, &ctx, &mut simultaneous, true, true));
+        assert!(simultaneous.is_empty());
+        assert!(bp.settings.download_cap_editor.is_none());
+        assert_eq!(bp.focus.current, Some(cap_row_id()));
+        assert_eq!(bp.page(), Page::Settings);
+        let mut old = vec![(Press::B, false)];
+        assert!(capture_cap_editor(&mut bp, &ctx, &mut old, true, true));
+        assert!(old.is_empty(), "the same frame cannot navigate the parent");
+    }
+
     #[test]
     fn w52_download_pref_generation_retires_replaced_and_returned_snapshots() {
         let first = DownloadScope::next(None, 17, true, 9);
@@ -890,7 +1251,7 @@ mod extension_availability_tests {
             limit_bandwidth: true, limit_kbps: 712, ..Default::default() };
         let rows = |settings: DownloadSettings, view: DownloadScope| {
             assemble_download_rows(true, Some(DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view }),
-                Some(view), None, |_, _| {})
+                Some(view), None, false, |_, _| {})
         };
         let menu = |rows: &[Row], name: &str| rows.iter().find_map(|r| match r {
             Row::Choice { key, step, .. } if key == name => step.menu.clone(),
@@ -950,7 +1311,7 @@ mod extension_availability_tests {
             let mut rows = Vec::new();
             append_extension_download_rows(&mut rows, DownloadSnapshot {
                 settings: old.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope,
-            }, Some(scope));
+            }, Some(scope), false);
             ["dl-speed", "dl-from", "dl-to"].map(|name| rows.iter().find_map(|row| match row {
                 Row::Choice { key, step, .. } if key == name => step.menu.clone(),
                 _ => None,
@@ -960,7 +1321,7 @@ mod extension_availability_tests {
             let mut rows = Vec::new();
             append_extension_download_rows(&mut rows, DownloadSnapshot {
                 settings: old.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope,
-            }, Some(scope));
+            }, Some(scope), false);
             rows.into_iter().filter_map(|row| match row {
                 Row::Choice { key, .. } if key == "dl-speed" || key == "dl-from" || key == "dl-to" => Some(key),
                 _ => None,
@@ -990,7 +1351,7 @@ mod extension_availability_tests {
     fn ui_w07_downloads_policy_uses_two_choices_and_keeps_exception_navigation() {
         let scope = DownloadScope::next(None, 17, true, 1);
         for auto in [false, true] {
-            let rows = assemble_download_rows(auto, None, Some(scope), None, |_, show_advanced| assert!(!show_advanced));
+            let rows = assemble_download_rows(auto, None, Some(scope), None, false, |_, show_advanced| assert!(!show_advanced));
             assert!(matches!(&rows[0], Row::Choice { key, step, .. } if key == "dl-auto-updates"
                 && step.menu.as_ref().is_some_and(|menu| menu.entries.len() == 2 && menu.selected == Some(usize::from(auto)))));
             assert!(matches!(&rows[1], Row::Button { key, .. } if key == "dl-update-exceptions"));
@@ -1033,7 +1394,7 @@ mod extension_availability_tests {
     fn missing_downloads_keeps_independent_actions_and_inert_control_shapes() {
         for auto in [false, true] {
             let saved = DownloadSettings { region: "41".into(), while_playing: true, ..Default::default() };
-            let rows = assemble_download_rows(auto, None, None, Some(&saved), |out, _| {
+            let rows = assemble_download_rows(auto, None, None, Some(&saved), false, |out, _| {
                 out.push(toggle("independent-platform-pref", "fixture", "", true, act(|_, _, _| {})));
             });
             assert!(matches!(&rows[0], Row::Toggle { key, enabled: true, on, .. } if key == "dl-auto-updates" && *on == auto));
@@ -1042,7 +1403,7 @@ mod extension_availability_tests {
                 && value == "41" && step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
             assert!(matches!(rows.last(), Some(Row::Toggle { key, enabled: true, .. }) if key == "independent-platform-pref"));
 
-            let first = assemble_download_rows(auto, None, None, None, |_, _| {});
+            let first = assemble_download_rows(auto, None, None, None, false, |_, _| {});
             assert!(matches!(&first[2], Row::Choice { value, step, .. } if value == t!("Unavailable")
                 && step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
         }
@@ -1054,7 +1415,7 @@ mod extension_availability_tests {
         for saved in ["41", "host:cdn.example", "auto"] {
             let settings = DownloadSettings { region: saved.into(), ..Default::default() };
             let snapshot = DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view: current };
-            let rows = assemble_download_rows(true, Some(snapshot), None, None, |_, _| {});
+            let rows = assemble_download_rows(true, Some(snapshot), None, None, false, |_, _| {});
             assert!(rows.iter().any(|r| matches!(r, Row::Choice { key, value, step, .. }
                 if key == "dl-region" && step.menu.as_ref().is_some_and(|menu| {
                     if saved == "auto" {
