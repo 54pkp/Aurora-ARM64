@@ -1738,6 +1738,30 @@ mod tests {
     }
 
     #[test]
+    fn w52_exact_dsi_frequency_switch_never_borrows_external_ninety_hz_or_stale_roster() {
+        use serde_json::json;
+        let mode=|mhz|json!({"width":1080,"height":1920,"refresh":mhz});
+        let panel=|mhz,roster|json!({"name":"DSI-1","active":true,"power":true,
+            "current_mode":mode(mhz),"modes":roster});
+        let external=json!({"name":"DP-1","active":true,"power":true,
+            "current_mode":{"width":1920,"height":1080,"refresh":89910}});
+        let roster=json!([mode(119880),mode(59940)]);
+        let first=panel(119880,roster.clone());
+        let changed=panel(59940,roster.clone());
+        let stale=panel(59940,json!([mode(119880)]));
+        let unsupported=panel(89910,json!([mode(89910)]));
+        let external_only=json!([external.clone()]);
+        assert_eq!(observed_native_panel_mhz(&json!([external.clone(),first])),Some(119880));
+        assert_eq!(observed_native_panel_mhz(&json!([external.clone(),changed])),Some(59940));
+        assert_eq!(observed_native_panel_mhz(&json!([external.clone(),stale])),None);
+        assert_eq!(observed_native_panel_mhz(&external_only),None);
+        assert_eq!(observed_native_panel_mhz(&json!([unsupported,external])),None);
+        // A display switch is a new witness; 90Hz on another connector
+        // cannot become a fabricated Odin internal manual refresh family.
+        assert_eq!(parse_sway_get_outputs_refresh(&external_only.to_string(),ODIN3_SWAY_OUTPUT),None);
+    }
+
+    #[test]
     fn panel_nominal_readback_uses_the_same_native_witness_through_hotplug() {
         use serde_json::json;
         let mode = |refresh| json!({"width": 1080, "height": 1920, "refresh": refresh});
