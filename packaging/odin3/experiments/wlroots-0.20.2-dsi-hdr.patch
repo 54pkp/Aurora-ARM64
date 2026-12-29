@@ -601,7 +601,16 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  		free(wlr_conn);
  		return NULL;
  	}
-@@ -2111,13 +2269,13 @@
+@@ -1866,6 +2024,8 @@
+ 	wl_list_insert_list(&output->modes, &modes);
+ 
+ 	wlr_output_set_name(output, wlr_conn->name);
++	output->odin_native_g22_709_supported = drm_odin_native_embedded() &&
++		drm->odin_native_lab && !drm->odin_native_headroom && strcmp(wlr_conn->name, "DSI-1") == 0;
+ 
+ 	output->phys_width = drm_conn->mmWidth;
+ 	output->phys_height = drm_conn->mmHeight;
+@@ -2111,13 +2271,13 @@
  	for (size_t i = 0; i < output_states_len; i++) {
  		const struct wlr_backend_output_state *output_state = &output_states[i];
  		struct wlr_output *output = output_state->output;
@@ -617,7 +626,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  
  		if (output_pending_enabled(output, &output_state->base) && !drm_connector_alloc_crtc(conn)) {
  			wlr_drm_conn_log(conn, WLR_DEBUG,
-@@ -2175,7 +2333,9 @@
+@@ -2175,7 +2335,9 @@
  		unsigned tv_sec, unsigned tv_usec, unsigned crtc_id, void *data) {
  	struct wlr_drm_page_flip *page_flip = data;
  
@@ -628,7 +637,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  	if (conn != NULL) {
  		conn->pending_page_flip = NULL;
  	}
-@@ -2196,6 +2356,7 @@
+@@ -2196,6 +2358,7 @@
  	struct wlr_drm_backend *drm = conn->backend;
  
  	if (conn->status != DRM_MODE_CONNECTED || conn->crtc == NULL) {
@@ -636,7 +645,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  		wlr_drm_conn_log(conn, WLR_DEBUG,
  			"Ignoring page-flip event for disabled connector");
  		return;
-@@ -2244,6 +2405,10 @@
+@@ -2244,6 +2407,10 @@
  		.refresh = mhz_to_nsec(conn->refresh),
  		.flags = present_flags,
  	};
@@ -647,7 +656,7 @@ diff --git a/backend/drm/drm.c b/backend/drm/drm.c
  	// Match the physical completion event to wp_presentation. The KMS
  	// backend alone cannot tell whether the client bypassed composition.
  	if (plane->odin_trace_left && plane->current_fb && present_event.presented) {
-@@ -2326,6 +2491,11 @@
+@@ -2326,6 +2493,11 @@
  	struct wlr_drm_backend *drm =
  			get_drm_backend_from_backend(outputs[0]->backend);
  
@@ -877,7 +886,7 @@ diff --git a/backend/drm/odin_dsi_native.h b/backend/drm/odin_dsi_native.h
 new file mode 100644
 --- /dev/null
 +++ b/backend/drm/odin_dsi_native.h
-@@ -0,0 +1,669 @@
+@@ -0,0 +1,693 @@
 +/* Native encoded internal-panel experiment, independent of standard PQ output.
 + * Included in atomic.c after odin_dsi_hdr.h. No connector signaling or modeset. */
 +#include "odin_native_policy.h"
@@ -942,6 +951,16 @@ new file mode 100644
 +	uint64_t edid=0;
 +	if(!internal || (conn->props.edid && (!get_drm_prop(drm->fd,conn->id,conn->props.edid,&edid) || edid))) return false;
 +	return odin_native_board(drm);
++}
++
++// Report the build capability from the same translation unit as the
++// trusted tables. Never advertise file-backed LUTs to a preset client.
++bool drm_odin_native_embedded(void) {
++#if defined(WLR_ODIN_W135_LUTS) && WLR_ODIN_W135_LUTS == 1
++	return true;
++#else
++	return false;
++#endif
 +}
 +#if defined(WLR_ODIN_W135_LUTS) && WLR_ODIN_W135_LUTS == 1
 +/* Only the isolated ARM experiment supplies this header on its include path. */
@@ -1407,6 +1426,15 @@ new file mode 100644
 +		ok ? "verified" : "UNVERIFIED", seq, e->commit_seq, e->kind, crtc_id,
 +		pl ? pl->id : 0, fb, e->fb, head, data[0], data[1], bypass[0], bypass[1], hash,
 +		ok && !e->kind && drm->odin_origin.anchor.plane ? " origin=dormant-original" : "");
++	// Consume the request once, including a failed or mismatched readback.
++	// This runs independently of opt-in headroom transition reporting.
++	struct wlr_output *out = &conn->output;
++	uint64_t revision = odin_g22_take_revision(ok && out->odin_native_g22_709_supported &&
++		!drm->odin_native_failed && !drm->odin_origin_lost, e->kind, e->commit_seq,
++		out->odin_native_g22_pending_seq, &out->odin_native_g22_pending_revision);
++	out->odin_native_g22_applied_preset = 0;
++	out->odin_native_g22_applied_seq = 0;
++	out->odin_native_g22_applied_revision = 0;
 +	if (!ok) {
 +		if (!e->kind && drm->odin_origin.anchor.plane) odin_origin_lost(drm);
 +		drm_odin_native_fail(drm, "transition readback");
@@ -1415,6 +1443,11 @@ new file mode 100644
 +		return odin_native_present_transition(conn, 0);
 +	}
 +	pl->odin_native_verified_kind = e->kind;
++	if (revision) {
++		out->odin_native_g22_applied_preset = ODIN_G22_PRESET_709;
++		out->odin_native_g22_applied_seq = e->commit_seq;
++		out->odin_native_g22_applied_revision = revision;
++	}
 +	if (!e->kind) {
 +		pl->odin_native_restore_unverified = false;
 +		pl->odin_native_connector = 0;
@@ -1899,11 +1932,12 @@ diff --git a/include/types/odin_native_source.h b/include/types/odin_native_sour
 new file mode 100644
 --- /dev/null
 +++ b/include/types/odin_native_source.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,66 @@
 +#ifndef ODIN_NATIVE_SOURCE_H
 +#define ODIN_NATIVE_SOURCE_H
 +#include <stdbool.h>
 +#include <time.h>
++#include <stdint.h>
 +enum odin_native_kind {
 +	ODIN_NATIVE_NONE, ODIN_NATIVE_UNIFORM, ODIN_NATIVE_PQ,
 +	ODIN_NATIVE_SRGB, ODIN_NATIVE_G22_709, ODIN_NATIVE_COUNT
@@ -1939,11 +1973,36 @@ new file mode 100644
 +	}
 +	return ODIN_NATIVE_NONE;
 +}
++
++// Only the reviewed 709 mapping can replace an already committed uniform
++// mapping. 0 keeps the original policy. 1 has no approved table.
++enum { ODIN_G22_PRESET_709 = 2 };
++static inline bool odin_g22_select_709(uint32_t preset, uint64_t revision,
++		enum odin_native_kind source, enum odin_native_kind baseline,
++		bool auto_sdr, bool bound, bool uniform_committed, bool supported) {
++	return supported && preset == ODIN_G22_PRESET_709 && revision != 0 && auto_sdr &&
++		bound && uniform_committed && source == ODIN_NATIVE_G22_709 &&
++		baseline == ODIN_NATIVE_UNIFORM;
++}
++
++// Called only with the result of an existing transition readback. Zero
++// revision is the empty sentinel; commit_seq itself can wrap through zero.
++static inline bool odin_g22_receipt_matches(bool verified, unsigned kind,
++		uint32_t flip_seq, uint32_t pending_seq, uint64_t pending_revision) {
++	return verified && kind == ODIN_NATIVE_G22_709 && pending_revision != 0 &&
++		flip_seq == pending_seq;
++}
++static inline uint64_t odin_g22_take_revision(bool verified, unsigned kind,
++		uint32_t flip_seq, uint32_t pending_seq, uint64_t *pending_revision) {
++	uint64_t revision = *pending_revision;
++	*pending_revision = 0;
++	return odin_g22_receipt_matches(verified, kind, flip_seq, pending_seq, revision) ? revision : 0;
++}
 +#endif
 diff --git a/include/types/wlr_output.h b/include/types/wlr_output.h
 --- a/include/types/wlr_output.h
 +++ b/include/types/wlr_output.h
-@@ -9,6 +9,15 @@
+@@ -9,6 +9,16 @@
  #define OUTPUT_ODIN_ROTATE_90 (1u << 29)
  #define OUTPUT_ODIN_ROTATE_270 (1u << 30)
  #define OUTPUT_ODIN_ROTATION (OUTPUT_ODIN_ROTATE_90 | OUTPUT_ODIN_ROTATE_270)
@@ -1955,6 +2014,7 @@ diff --git a/include/types/wlr_output.h b/include/types/wlr_output.h
 +#define OUTPUT_ODIN_NATIVE_G22_709 (1u << 24)
 +#define OUTPUT_ODIN_NATIVE_LUT (OUTPUT_ODIN_NATIVE_UNIFORM | OUTPUT_ODIN_NATIVE_PQ | OUTPUT_ODIN_NATIVE_SRGB | OUTPUT_ODIN_NATIVE_G22_709)
 +bool drm_output_odin_native_ready(struct wlr_output *output, const struct wlr_output_state *state);
++bool drm_odin_native_embedded(void);
 +bool drm_output_odin_hdr_ready(struct wlr_output *output, const struct wlr_output_state *state);
  
  bool drm_output_can_rotate_odin(struct wlr_output *output, uint32_t flag);
@@ -1962,16 +2022,30 @@ diff --git a/include/types/wlr_output.h b/include/types/wlr_output.h
 diff --git a/include/wlr/types/wlr_output.h b/include/wlr/types/wlr_output.h
 --- a/include/wlr/types/wlr_output.h
 +++ b/include/wlr/types/wlr_output.h
-@@ -271,6 +271,8 @@
+@@ -160,6 +160,8 @@
+ 	struct wlr_color_transform *color_transform;
+ 
+ 	struct wlr_output_image_description *image_description;
++	// Receipt metadata belongs to this exact direct-scanout buffer.
++	uint64_t odin_native_g22_revision;
+ };
+ 
+ struct wlr_output_impl;
+@@ -271,6 +273,13 @@
  		struct wlr_output_image_description image_description_value;
  		struct wlr_color_transform *color_transform;
  		struct wlr_color_primaries default_primaries_value;
 +		// A failed, exactly same-table native flip was allowed one skip.
 +		uint32_t odin_native_busy_seq;
++		bool odin_native_g22_709_supported;
++		uint32_t odin_native_g22_pending_seq;
++		uint64_t odin_native_g22_pending_revision;
++		uint32_t odin_native_g22_applied_preset, odin_native_g22_applied_seq;
++		uint64_t odin_native_g22_applied_revision;
  	} WLR_PRIVATE;
  };
  
-@@ -320,6 +322,8 @@
+@@ -320,6 +329,8 @@
  	// refresh may occur. Zero if unknown.
  	int refresh; // nsec
  	uint32_t flags; // enum wlr_output_present_flag
@@ -2010,7 +2084,7 @@ diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
  	} WLR_PRIVATE;
  };
  
-@@ -597,6 +603,17 @@
+@@ -597,6 +603,19 @@
  
  struct wlr_scene_output_state_options {
  	struct wlr_scene_timer *timer;
@@ -2025,6 +2099,8 @@ diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
 +	bool odin_native_untagged_sdr;
 +	// Separate render preference, never a source tag. Zero preserves baseline.
 +	struct timespec odin_native_g22_apply_after;
++	uint32_t odin_native_g22_preset;
++	uint64_t odin_native_g22_revision;
  
  	/**
  	 * Color transform to apply before the output's color transform. Cannot be
@@ -2082,7 +2158,7 @@ diff --git a/tests/odin-dsi-hdr-policy.c b/tests/odin-dsi-hdr-policy.c
 new file mode 100644
 --- /dev/null
 +++ b/tests/odin-dsi-hdr-policy.c
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,163 @@
 +/* Standalone C11 test: no wlroots, DRM fd, dependencies or hardware. */
 +#include <assert.h>
 +#include "../backend/drm/odin_hdr_policy.h"
@@ -2138,6 +2214,38 @@ new file mode 100644
 +    assert(odin_native_select_lut(revoked, true, preview, later, true) == ODIN_NATIVE_NONE);
 +    assert(odin_native_select_lut(ODIN_NATIVE_SRGB, true, preview, later, true) == ODIN_NATIVE_SRGB);
 +    assert(odin_native_select_lut(ODIN_NATIVE_PQ, true, preview, later, true) == ODIN_NATIVE_PQ);
++
++    for (uint32_t preset = 0; preset <= 3; ++preset) {
++        for (unsigned source = 0; source < ODIN_NATIVE_COUNT; ++source) {
++            for (unsigned gates = 0; gates < 32; ++gates) {
++                bool automatic = gates & 1, owner = gates & 2, committed = gates & 4;
++                uint64_t revision = gates & 8 ? UINT64_MAX : 0;
++                enum odin_native_kind original = odin_native_select_lut(source, automatic,
++                    bound, later, committed);
++                assert(odin_g22_select_709(preset, revision, source, original,
++                    automatic, owner, committed, (gates & 16) != 0) ==
++                    (preset == 2 && source == g22 && gates == 31));
++            }
++        }
++    }
++    assert(!odin_g22_select_709(2, 9, g22, ODIN_NATIVE_NONE, true, true, true, true));
++    assert(!odin_g22_select_709(2, 9, g22, g22, true, true, true, true));
++    assert(!odin_g22_select_709(UINT32_MAX, 9, g22, ODIN_NATIVE_UNIFORM, true, true, true, true));
++    uint64_t pending = UINT64_MAX;
++    assert(odin_g22_take_revision(true, g22, 0, 0, &pending) == UINT64_MAX);
++    assert(!odin_g22_take_revision(true, g22, 0, 0, &pending));
++    pending = 12;
++    assert(!odin_g22_take_revision(false, g22, 1, 1, &pending));
++    assert(!odin_g22_take_revision(true, g22, 1, 1, &pending));
++    pending = 14;
++    assert(!odin_g22_take_revision(true, g22, 2, 3, &pending));
++    assert(!odin_g22_take_revision(true, g22, 3, 3, &pending));
++    assert(odin_g22_receipt_matches(true, g22, 0, 0, UINT64_MAX));
++    assert(!odin_g22_receipt_matches(false, g22, 1, 1, 7));
++    assert(!odin_g22_receipt_matches(true, g22, 1, 1, 0));
++    assert(!odin_g22_receipt_matches(true, g22, 0, UINT32_MAX, 7));
++    assert(!odin_g22_receipt_matches(true, ODIN_NATIVE_UNIFORM, 1, 1, 7));
++    assert(!odin_g22_receipt_matches(true, ODIN_NATIVE_NONE, 1, 1, 7));
 +
 +    uint64_t data[2]={0}, bypass[2]={1,0};
 +    uint32_t blobs[2]={88,99};
@@ -2217,30 +2325,35 @@ new file mode 100644
 diff --git a/types/output/state.c b/types/output/state.c
 --- a/types/output/state.c
 +++ b/types/output/state.c
-@@ -79,7 +79,7 @@
+@@ -79,7 +79,8 @@
  
  void wlr_output_state_set_buffer(struct wlr_output_state *state,
  		struct wlr_buffer *buffer) {
 -	state->committed &= ~OUTPUT_ODIN_ROTATION;
 +	state->committed &= ~(OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT | OUTPUT_ODIN_NATIVE_LUT);
++	state->odin_native_g22_revision = 0;
  	state->committed |= WLR_OUTPUT_STATE_BUFFER;
  	wlr_buffer_unlock(state->buffer);
  	state->buffer = wlr_buffer_lock(buffer);
-@@ -145,7 +145,7 @@
+@@ -145,7 +146,8 @@
  bool wlr_output_state_copy(struct wlr_output_state *dst,
  		const struct wlr_output_state *src) {
  	struct wlr_output_state copy = *src;
++	copy.odin_native_g22_revision = 0;
 -	copy.committed &= ~(WLR_OUTPUT_STATE_BUFFER | OUTPUT_ODIN_ROTATION |
 +	copy.committed &= ~(WLR_OUTPUT_STATE_BUFFER | OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT | OUTPUT_ODIN_NATIVE_LUT |
  		WLR_OUTPUT_STATE_DAMAGE |
  		WLR_OUTPUT_STATE_WAIT_TIMELINE |
  		WLR_OUTPUT_STATE_SIGNAL_TIMELINE |
-@@ -162,7 +162,7 @@
+@@ -162,7 +164,10 @@
  
  	if (src->committed & WLR_OUTPUT_STATE_BUFFER) {
  		wlr_output_state_set_buffer(&copy, src->buffer);
 -		copy.committed |= src->committed & OUTPUT_ODIN_ROTATION;
 +		copy.committed |= src->committed & (OUTPUT_ODIN_ROTATION | OUTPUT_ODIN_DSI_HDR_LUT | OUTPUT_ODIN_NATIVE_LUT);
++		if ((src->committed & OUTPUT_ODIN_NATIVE_LUT) == OUTPUT_ODIN_NATIVE_G22_709) {
++			copy.odin_native_g22_revision = src->odin_native_g22_revision;
++		}
  		copy.buffer_src_box = src->buffer_src_box;
  		copy.buffer_dst_box = src->buffer_dst_box;
  	}
@@ -2313,17 +2426,18 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  
  #if WLR_HAS_XWAYLAND
  #include <wlr/xwayland/xwayland.h>
-@@ -329,6 +336,9 @@
+@@ -329,6 +336,10 @@
  	int trans_width, trans_height;
  
  	struct wlr_scene_output *output;
 +	struct wlr_scene_node *odin_hdr_base; // non-owning within this render pass
 +	enum odin_native_kind odin_scanout_source; // real, verified source, independent of the LUT
 +	uint32_t odin_native_flag; // output LUT for the sole verified direct-scanout entry
++	uint64_t odin_native_g22_revision;
  
  	struct wlr_render_pass *render_pass;
  	pixman_region32_t damage;
-@@ -1443,6 +1453,129 @@
+@@ -1443,6 +1454,129 @@
  	int x, y;
  };
  
@@ -2453,7 +2567,7 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  static float get_luminance_multiplier(const struct wlr_color_luminances *src_lum,
  		const struct wlr_color_luminances *dst_lum) {
  	return (dst_lum->reference / src_lum->reference) * (src_lum->max / dst_lum->max);
-@@ -1537,6 +1670,13 @@
+@@ -1537,6 +1671,13 @@
  		wlr_color_transfer_function_get_default_luminance(
  			WLR_COLOR_TRANSFER_FUNCTION_SRGB, &srgb_lum);
  		float luminance_multiplier = get_luminance_multiplier(&src_lum, &srgb_lum);
@@ -2467,7 +2581,7 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  
  		wlr_render_pass_add_texture(data->render_pass, &(struct wlr_render_texture_options) {
  			.texture = texture,
-@@ -1549,7 +1689,7 @@
+@@ -1549,7 +1690,7 @@
  			.blend_mode = !data->output->scene->calculate_visibility ||
  					!pixman_region32_empty(&opaque) ?
  				WLR_RENDER_BLEND_MODE_PREMULTIPLIED : WLR_RENDER_BLEND_MODE_NONE,
@@ -2476,10 +2590,28 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  			.primaries = scene_buffer->primaries != 0 ? &primaries : NULL,
  			.color_encoding = scene_buffer->color_encoding,
  			.color_range = scene_buffer->color_range,
-@@ -1707,6 +1847,13 @@
+@@ -1704,9 +1845,31 @@
+ 	const struct wlr_output_state *state = event->state;
+ 
++	// No TEST_ONLY or failed commit reaches this event. Retain a request
++	// only for its exact buffer and retire the previous flip receipt.
++	struct wlr_output *out = scene_output->output;
++	uint64_t revision = (state->committed & WLR_OUTPUT_STATE_BUFFER) &&
++		(state->committed & OUTPUT_ODIN_NATIVE_LUT) == OUTPUT_ODIN_NATIVE_G22_709 ?
++		state->odin_native_g22_revision : 0;
++	out->odin_native_g22_pending_seq = out->commit_seq;
++	out->odin_native_g22_pending_revision = revision;
++	out->odin_native_g22_applied_preset = 0;
++	out->odin_native_g22_applied_seq = 0;
++	out->odin_native_g22_applied_revision = 0;
++
+ 	// if the output has been committed with a certain damage, we know that region
  	// will be acknowledged by the backend so we don't need to keep track of it
  	// anymore
  	if (state->committed & WLR_OUTPUT_STATE_BUFFER) {
++		if (revision) {
++			scene_output->odin_native_last_flag = OUTPUT_ODIN_NATIVE_G22_709;
++		}
 +		if ((state->committed & OUTPUT_ODIN_NATIVE_UNIFORM) &&
 +				scene_output->scene->odin_native_g22_content_root) {
 +			// This event is emitted only after the backend commit succeeds.
@@ -2490,7 +2622,7 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  		if (state->committed & WLR_OUTPUT_STATE_DAMAGE) {
  			pixman_region32_subtract(&scene_output->pending_commit_damage,
  				&scene_output->pending_commit_damage, &state->damage);
-@@ -2149,7 +2296,8 @@
+@@ -2149,7 +2312,8 @@
  	}
  
  	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
@@ -2500,16 +2632,17 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  		return SCANOUT_INELIGIBLE;
  	}
  
-@@ -2200,6 +2348,8 @@
+@@ -2200,6 +2364,9 @@
  	}
  
  	wlr_output_state_set_buffer(&pending, wlr_buffer);
 +	if (data->odin_hdr_base == node) pending.committed |= OUTPUT_ODIN_DSI_HDR_LUT;
 +	pending.committed |= data->odin_native_flag;
++	pending.odin_native_g22_revision = data->odin_native_g22_revision;
  	if (odin_rotation) {
  		// transform_output_box already produced the physical KMS rectangle.
  		// Accept native 1:1 and TEST_ONLY-validated hardware-scaled
-@@ -2458,6 +2608,38 @@
+@@ -2458,6 +2625,49 @@
  
  	struct render_list_entry *list_data = list_con.render_list->data;
  	int list_len = list_con.render_list->size / sizeof(*list_data);
@@ -2529,6 +2662,17 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
 +		enum odin_native_kind lut = odin_native_select_lut(render_data.odin_scanout_source,
 +			options->odin_native_untagged_sdr, options->odin_native_g22_apply_after,
 +			content_commit, scene_output->scene->odin_native_g22_uniform_committed);
++#if WLR_HAS_DRM_BACKEND && WLR_HAS_VULKAN_RENDERER
++		if (odin_g22_select_709(options->odin_native_g22_preset, options->odin_native_g22_revision,
++				render_data.odin_scanout_source, lut, options->odin_native_untagged_sdr,
++				options->odin_native_game_surface &&
++					options->odin_native_game_surface == scene_output->scene->odin_native_g22_content_root,
++				scene_output->scene->odin_native_g22_uniform_committed,
++				scene_output->output->odin_native_g22_709_supported)) {
++			lut = ODIN_NATIVE_G22_709;
++			render_data.odin_native_g22_revision = options->odin_native_g22_revision;
++		}
++#endif
 +		switch (lut) {
 +		case ODIN_NATIVE_UNIFORM: render_data.odin_native_flag = OUTPUT_ODIN_NATIVE_UNIFORM; break;
 +		case ODIN_NATIVE_G22_709: render_data.odin_native_flag = OUTPUT_ODIN_NATIVE_G22_709; break;
@@ -2537,9 +2681,9 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
 +		default: break;
 +		}
 +	}
-+	// Uniform rides the natural game frame; don't queue an extra repaint.
++	// Uniform and its bound preset ride the natural game frame without an extra repaint.
 +	// Record it only on a successful commit. Preserve normal damage on exit.
-+	if (render_data.odin_native_flag != OUTPUT_ODIN_NATIVE_UNIFORM) {
++	if (render_data.odin_native_flag != OUTPUT_ODIN_NATIVE_UNIFORM && !render_data.odin_native_g22_revision) {
 +		if (render_data.odin_native_flag != scene_output->odin_native_last_flag) {
 +			scene_output_damage_whole(scene_output);
 +		}
