@@ -331,14 +331,14 @@ mod tests {
             opened: 15,
             viewport: ViewportId::ROOT,
         };
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() == 0 {
                 store_draft(ctx, Some(Draft::new(
                     scope, Which::Guide, MenuChords::default(), ctx.cumulative_frame_nr(),
                 )));
             }
-        });
+        }).textures_delta.clear();
         scope
     }
 
@@ -351,7 +351,7 @@ mod tests {
             if !competing_pad {
                 events.push(edge(Key::Enter, false, false, false));
             }
-            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 assert!(retain_draft(ctx, Some(scope)));
@@ -360,7 +360,7 @@ mod tests {
                 assert_eq!(take_draft_edge(ctx, &mut current), DraftEdge::Cancel);
                 assert_eq!(current.replacement(), Some(MenuChords::default()));
                 assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { .. }))));
-            });
+            }).textures_delta.clear();
         }
     }
 
@@ -373,7 +373,7 @@ mod tests {
             let pointer = Event::PointerMoved(egui::pos2(30.0, 30.0));
             let mut events = vec![guide, Event::Text("fixture".into()), pointer.clone()];
             if focus_lost { events.push(Event::WindowFocused(false)); }
-            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 let ctx = ui.ctx();
                 if ctx.current_pass_index() != 0 { return; }
                 if focus_lost {
@@ -390,7 +390,7 @@ mod tests {
                     assert!(i.events.contains(&pointer));
                     assert!(!i.events.iter().any(|e| matches!(e, Event::Key { .. } | Event::Text(_))));
                 });
-            });
+            }).textures_delta.clear();
         }
     }
 

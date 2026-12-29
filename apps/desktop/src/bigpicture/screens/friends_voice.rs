@@ -4992,7 +4992,7 @@ mod tests {
         let replacement = leave_row_id(VoiceCallScope { generation: 10, ..call }, 11);
         let fallback = Id::new("voice-fallback");
         let mut focus = Focus::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             focus.begin(ui, None, true);
             focus.current = Some(leave);
             let rect = Rect::from_min_size(ui.min_rect().min, vec2(260.0, 70.0));
@@ -5006,7 +5006,7 @@ mod tests {
             assert!(!focus.end(&[fallback], fallback));
             assert_eq!(focus.current, Some(leave));
             assert!(!focus.controller_press_on(leave));
-        });
+        }).textures_delta.clear();
 
         let surface = VoiceSurface { visit: 11, call: Some(call), ..w26_surface() };
         let waiting = VoiceGate::new(None, surface, 20, true, false);
