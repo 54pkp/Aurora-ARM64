@@ -869,7 +869,7 @@ mod tests {
             keyboard.sync_target(field_id(7), &value);
             keyboard.caret = value.chars().count();
 
-            let render = |now, state: &mut osk::OskState, nav, expect_settled, top, scale| {
+            let render = |now: f64, state: &mut osk::OskState, nav: osk::OskInput, expect_settled: bool, top: bool, scale: f32| {
                 let mut first = true;
                 let mut boxes = None;
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
