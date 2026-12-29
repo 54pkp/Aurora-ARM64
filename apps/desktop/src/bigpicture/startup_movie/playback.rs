@@ -1,7 +1,7 @@
 //! Wrapper around the existing streaming Player. No clips are persisted,
 //! no external decoder/network is touched by the pure fixture tests.
 use egui::{Align2,Color32,Context,Rect,Sense,Ui};
-use std::sync::mpsc::{Receiver,TryRecvError};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use tokio::runtime::Handle;
 use std::time::Instant;
 
@@ -30,6 +30,13 @@ pub(super) struct Movie {
     clock:PlaybackClock,
 }
 
+fn publish_probe_result(tx: SyncSender<bool>, supported: bool, wake: impl FnOnce()) {
+    // An abandoned attempt must not schedule another ROOT frame.
+    if tx.send(supported).is_ok() {
+        wake();
+    }
+}
+
 /// Called after the original owned item, login epoch and AppID checks, both
 /// while selecting a candidate and immediately before opening its decoder.
 pub(super) fn source(url:&str)->Option<video::Source> {
@@ -50,8 +57,9 @@ impl Movie {
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         let repaint=ctx.clone();
         rt.spawn_blocking(move || {
-            let _=tx.send(video::supported());
-            repaint.request_repaint();
+            publish_probe_result(tx, video::supported(), || {
+                repaint.request_repaint_of(egui::ViewportId::ROOT);
+            });
         });
         Self {probe:Some(rx),player:None,shown:false,clock:PlaybackClock::default()}
     }
@@ -114,36 +122,69 @@ fn back_rect(inner:Rect,scale:f32,label:egui::Vec2,padding:f32)->Rect {
     Rect::from_min_size(inner.right_bottom()-size,size)
 }
 
-pub(super) fn paint(ui:&mut Ui,screen:Rect,scale:f32,movie:Option<&Movie>,attempt:Option<Instant>)->bool {
-    let view=screen.intersect(ui.clip_rect());
-    if !view.is_finite() || !view.is_positive() {return false;}
-    let p=ui.painter().with_clip_rect(view);
-    let (back,label)=back_layout(&p,view,scale,format!("B / Esc  {}",i18n::t!("Back")));
-    if let Some(at)=attempt {
-        let id=ui.id().with(("startup-movie-back",at,
-            [back.min,back.max].map(|p|(p.x.to_bits(),p.y.to_bits()))));
-        // The same pass immediately draws the underlying page on skip.
-        // Do not paint an opaque cover on top of that transition.
-        if ui.interact(back,id,Sense::click()).clicked() {return true;}
+pub(super) struct Cover {
+    painter: egui::Painter,
+    view: Rect,
+    back: Rect,
+    label: std::sync::Arc<egui::Galley>,
+}
+
+impl Cover {
+    pub(super) fn layout(ui: &Ui, screen: Rect, scale: f32) -> Option<Self> {
+        let view = screen.intersect(ui.clip_rect());
+        if !view.is_finite() || !view.is_positive() {
+            return None;
+        }
+        let painter = ui.painter().with_clip_rect(view);
+        let (back, label) =
+            back_layout(&painter, view, scale, format!("B / Esc  {}", i18n::t!("Back")));
+        Some(Self { painter, view, back, label })
     }
-    p.rect_filled(view,0.0,Color32::BLACK);
-    if let Some((texture,size))=movie.and_then(Movie::texture)
-        && let Some(rect)=fitted(view,size)
-    {
-        p.image(texture,rect,Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),Color32::WHITE);
-    } else {
-        p.text(view.center(),Align2::CENTER_CENTER,i18n::t!("Loading…"),
-            egui::FontId::proportional(22.0*scale),Color32::WHITE);
+
+    pub(super) fn skip(&self, ui: &mut Ui, attempt: Instant) -> bool {
+        let back = self.back;
+        let id = ui.id().with((
+            "startup-movie-back",
+            attempt,
+            [back.min, back.max].map(|p| (p.x.to_bits(), p.y.to_bits())),
+        ));
+        ui.interact(back, id, Sense::click()).clicked()
     }
-    p.rect_filled(back,4.0*scale,Color32::from_black_alpha(180));
-    let start=back.center()-label.size()*0.5;
-    p.with_clip_rect(back).galley(start,label,Color32::WHITE);
-    false
+
+    pub(super) fn paint(self, scale: f32, movie: Option<&Movie>) {
+        let Self { painter: p, view, back, label } = self;
+        p.rect_filled(view, 0.0, Color32::BLACK);
+        if let Some((texture, size)) = movie.and_then(Movie::texture)
+            && let Some(rect) = fitted(view, size)
+        {
+            p.image(texture, rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+        } else {
+            p.text(view.center(), Align2::CENTER_CENTER, i18n::t!("Loading…"),
+                egui::FontId::proportional(22.0 * scale), Color32::WHITE);
+        }
+        p.rect_filled(back, 4.0 * scale, Color32::from_black_alpha(180));
+        let start = back.center() - label.size() * 0.5;
+        p.with_clip_rect(back).galley(start, label, Color32::WHITE);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_probe_completion_only_wakes_a_live_attempt() {
+        let wakes = std::cell::Cell::new(0);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        publish_probe_result(tx, true, || wakes.set(wakes.get() + 1));
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert_eq!(wakes.get(), 1);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        drop(rx);
+        publish_probe_result(tx, false, || wakes.set(wakes.get() + 1));
+        assert_eq!(wakes.get(), 1);
+    }
+
     #[test]
     fn w51_stalled_movie_releases_cover_even_with_cached_texture() {
         let t=Instant::now();
@@ -193,12 +234,16 @@ mod tests {
                         button:egui::PointerButton::Primary,pressed:step%2==1,modifiers:Default::default()});
                 }
                 ctx.run_ui(input, |ui| {
-                    let view=screen.intersect(ui.clip_rect());
-                    let (back,_)=back_layout(ui.painter(),view,scale,format!("B / Esc  {}",i18n::t!("Back")));
-                    pos=back.center();
+                    let cover = Cover::layout(ui, screen, scale).unwrap();
+                    pos = cover.back.center();
                     // A release over the same rectangle from another attempt must not skip.
                     let current=if step==4 { attempt+std::time::Duration::from_secs(1) } else { attempt };
-                    assert_eq!(paint(ui,screen,scale,None,Some(current)),step==2);
+                    let skipped = cover.skip(ui, current);
+                    assert_eq!(skipped, step == 2);
+                    // Only the covered branch paints: skip reveals the next surface.
+                    if !skipped {
+                        cover.paint(scale, None);
+                    }
                 }).textures_delta.clear();
             }
         }

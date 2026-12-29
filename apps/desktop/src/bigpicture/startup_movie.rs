@@ -144,6 +144,7 @@ struct Attempt {
     prefs:Prefs,
     at:Instant,
     requested:bool,
+    retiring: bool,
     preview:Option<Preview>,
     selected:Option<Choice>,
     player:Option<playback::Movie>,
@@ -151,14 +152,19 @@ struct Attempt {
 
 impl Attempt {
     fn current(&self,scope:Scope,prefs:Prefs,visit:Option<u64>)->bool {
-        self.scope==scope && if let Cause::Preview(id)=self.cause {
+        !self.retiring && self.scope==scope && if let Cause::Preview(id)=self.cause {
             prefs.owner==scope.owner && prefs.id==id
                 && self.preview.as_ref().is_some_and(|ticket|Some(ticket.visit)==visit)
         } else { self.prefs==prefs }
     }
 
-    fn expired(&self,elapsed:Duration)->bool {
-        elapsed>=PLAY_LIMIT || (elapsed>=LOAD_LIMIT && !self.player.as_ref().is_some_and(|p|p.has_frame()))
+    fn remaining(&self, elapsed: Duration) -> Duration {
+        let limit = if self.player.as_ref().is_some_and(playback::Movie::has_frame) {
+            PLAY_LIMIT
+        } else {
+            LOAD_LIMIT
+        };
+        limit.saturating_sub(elapsed)
     }
 }
 
@@ -241,13 +247,7 @@ impl Runtime {
         self.gate.last_safe=Some(scope);
         let preview=take_preview(ctx,scope,last,preview_visit);
         let wake=self.gate.take_wake(scope);
-        if let Some(a)=&self.active {
-            if !a.current(scope,prefs,preview_visit) {
-                self.active=None;
-                self.suppress_legacy=true;
-                return false;
-            }
-            // No replacement or replay of a current movie on another request.
+        if self.owns_existing_frame(scope, prefs, preview_visit) {
             return true;
         }
         let cause=if let Some(preview)=&preview {
@@ -263,16 +263,44 @@ impl Runtime {
             // same fallback even when no paid/owned movie was selected.
             if cause==Cause::Wake && prefs.owner==scope.owner {
                 self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
-                    requested:false,preview:None,selected:None,player:None});
+                    requested:false,retiring:false,preview:None,selected:None,player:None});
                 self.suppress_legacy=true;
                 return true;
             }
             return false;
         }
         self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
-            requested:false,preview,selected:None,player:None});
+            requested:false,retiring:false,preview,selected:None,player:None});
         if !cause.preview(){self.suppress_legacy=true;}
         true
+    }
+
+    fn owns_existing_frame(&mut self, scope: Scope, prefs: Prefs, visit: Option<u64>) -> bool {
+        let Some(attempt) = self.active.as_mut() else {
+            return false;
+        };
+        if !attempt.current(scope, prefs, visit) {
+            // A still-safe ROOT surface must take the normal movie-completion
+            // path so queued pad/key presses and the pointer edge are retired.
+            // Do not start a replacement or poll the retired decoder.
+            attempt.retiring = true;
+            self.suppress_legacy = true;
+        }
+        true
+    }
+
+    fn finish_if_due(&mut self, skip: bool, now: Instant) -> Option<FrameResult> {
+        let attempt = self.active.as_ref()?;
+        let fallback = if skip || attempt.retiring {
+            false
+        } else if (attempt.cause == Cause::Wake && !attempt.prefs.shuffle && attempt.prefs.id == 0)
+            || attempt.remaining(now.saturating_duration_since(attempt.at)).is_zero()
+        {
+            true
+        } else {
+            return None;
+        };
+        Some(self.finish(fallback))
     }
 
     fn finish(&mut self,fallback:bool)->FrameResult {
@@ -289,19 +317,23 @@ impl Runtime {
 
     pub(super) fn frame(&mut self,app:&SteamApp,ui:&mut Ui,screen:Rect,cancel:bool,muted:bool,scale:f32)->FrameResult {
         let ctx=ui.ctx().clone();
-        if self.active.is_none(){return FrameResult::Pass;}
+        let Some(attempt) = self.active.as_ref() else {
+            return FrameResult::Pass;
+        };
+        let cover = playback::Cover::layout(ui, screen, scale);
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
-            playback::paint(ui,screen,scale,self.active.as_ref().and_then(|a|a.player.as_ref()),None);
+            if let Some(cover) = cover {
+                cover.paint(scale, attempt.player.as_ref());
+            }
             return FrameResult::Covered;
         }
-        if cancel {return self.finish(false);}
-        let a=self.active.as_mut().unwrap();
-        if a.cause==Cause::Wake && !a.prefs.shuffle && a.prefs.id==0 {
-            return self.finish(true);
+        // All skip inputs win over an expiring load or a late decoder result.
+        // No catch-up decoder poll or cover paint on a transitioning frame.
+        let skip = cancel || cover.as_ref().is_some_and(|cover| cover.skip(ui, attempt.at));
+        if let Some(result) = self.finish_if_due(skip, Instant::now()) {
+            return result;
         }
-        let elapsed=a.at.elapsed();
-        // Enforce the budget before a late catalog/probe can open a decoder.
-        if a.expired(elapsed) {return self.finish(true);}
+        let a=self.active.as_mut().unwrap();
         // The renderer may not use a stale list after logout, reconnect or a
         // changed owned-item response. Never retain or read a user movie URI
         // from preference text; only the actor's current checked collection.
@@ -339,10 +371,13 @@ impl Runtime {
                 _=>{}
             }
         }
-        if playback::paint(ui,screen,scale,a.player.as_ref(),Some(a.at)) {
-            return self.finish(false);
+        if let Some(cover) = cover {
+            cover.paint(scale, a.player.as_ref());
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
+        // Catalog receipts and capability probes wake ROOT on arrival.
+        // Player::poll already owns playback cadence; only the hard deadline
+        // needs an extra wake if none of those producers can make progress.
+        ctx.request_repaint_after_for(a.remaining(a.at.elapsed()), egui::ViewportId::ROOT);
         FrameResult::Covered
     }
 }
@@ -409,7 +444,7 @@ mod tests {
         let make=|shown|Runtime {
             active:Some(Attempt{scope,cause:Cause::Launch,
                 prefs:Prefs{owner:12,id:9,shuffle:false,resume:false},
-                at:Instant::now(),requested:true,preview:None,selected:None,
+                at:Instant::now(),requested:true,retiring:false,preview:None,selected:None,
                 player:Some(playback::Movie::synthetic(shown))}),
             suppress_legacy:true,
             ..Default::default()
@@ -438,16 +473,69 @@ mod tests {
         let prefs=Prefs{owner:12,id:9,shuffle:false,resume:false};
         let preview=Preview{scope,visit:8,choice:Choice{id:9,app_id:10,url:"fixture".into()},frame:4};
         let attempt=Attempt{scope,prefs,cause:Cause::Preview(9),at:Instant::now(),requested:false,
-            preview:Some(preview),selected:None,player:None};
+            retiring:false,preview:Some(preview),selected:None,player:None};
         assert!(attempt.current(scope,prefs,Some(8)));
         assert!(!attempt.current(scope,Prefs{id:5,..prefs},Some(8)));
         assert!(!attempt.current(scope,Prefs{owner:13,..prefs},Some(8)));
         assert!(!attempt.current(scope,prefs,Some(9)));
-        assert!(!attempt.expired(LOAD_LIMIT-Duration::from_millis(1)));
-        assert!(attempt.expired(LOAD_LIMIT));
+        assert_eq!(attempt.remaining(LOAD_LIMIT - Duration::from_millis(1)), Duration::from_millis(1));
+        assert!(attempt.remaining(LOAD_LIMIT).is_zero());
         let mut runtime=Runtime{active:Some(attempt),..Default::default()};
         assert_eq!(runtime.finish(true),FrameResult::PreviewFailed);
         assert_eq!(runtime.finish(true),FrameResult::Pass);
+    }
+
+    fn synthetic_launch(at: Instant, shown: bool) -> Runtime {
+        Runtime {
+            active: Some(Attempt {
+                scope: Scope { owner: 12, epoch: 4 },
+                cause: Cause::Launch,
+                prefs: Prefs { owner: 12, id: 9, shuffle: false, resume: false },
+                at,
+                requested: false,
+                retiring: false,
+                preview: None,
+                selected: None,
+                player: shown.then(|| playback::Movie::synthetic(true)),
+            }),
+            suppress_legacy: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w52_skip_wins_at_the_load_deadline_and_play_budget_cannot_loop() {
+        let at = Instant::now();
+        let just_before = at + LOAD_LIMIT - Duration::from_millis(1);
+        let mut skipped = synthetic_launch(at, false);
+        assert_eq!(skipped.finish_if_due(false, just_before), None);
+        assert_eq!(skipped.finish_if_due(true, at + LOAD_LIMIT), Some(FrameResult::Completed));
+        assert_eq!(skipped.finish_if_due(false, at + LOAD_LIMIT), None);
+        assert!(!skipped.legacy_intro());
+
+        let mut unshown = synthetic_launch(at, false);
+        assert_eq!(unshown.finish_if_due(false, at + LOAD_LIMIT), Some(FrameResult::RestartIntro));
+        assert!(unshown.legacy_intro());
+
+        let mut shown = synthetic_launch(at, true);
+        assert_eq!(shown.active.as_ref().unwrap().remaining(LOAD_LIMIT), PLAY_LIMIT - LOAD_LIMIT);
+        assert_eq!(shown.finish_if_due(false, at + PLAY_LIMIT), Some(FrameResult::Completed));
+        assert_eq!(shown.finish_if_due(false, at + PLAY_LIMIT), None);
+        assert!(!shown.legacy_intro());
+    }
+
+    #[test]
+    fn w52_changed_safe_attempt_uses_the_input_retirement_result_once() {
+        let now = Instant::now();
+        let mut runtime = synthetic_launch(now, true);
+        let attempt = runtime.active.as_ref().unwrap();
+        let (scope, prefs) = (attempt.scope, attempt.prefs);
+        assert!(runtime.owns_existing_frame(scope, prefs, None));
+        assert_eq!(runtime.finish_if_due(false, now), None);
+        assert!(runtime.owns_existing_frame(scope, Prefs { id: 10, ..prefs }, None));
+        assert_eq!(runtime.finish_if_due(false, now), Some(FrameResult::Completed));
+        assert!(!runtime.owns_existing_frame(scope, prefs, None));
+        assert_eq!(runtime.finish_if_due(false, now), None);
     }
 
     #[test]
