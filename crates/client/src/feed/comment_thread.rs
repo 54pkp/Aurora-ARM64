@@ -128,6 +128,49 @@ impl FriendStatusThread {
         Self::for_status(view, source.actor, u64::from(source.post_id), source.app)
     }
 
+    /// Bind the actual selected row, not a copy from a preview or an
+    /// unscoped cache. The Home feed must still be current and contain
+    /// exactly one signed control for this author/status.
+    ///
+    /// This is a presentation-source check only. The current visit,
+    /// privacy/access policy and authenticated CM actor must still admit
+    /// the resulting owner before any read.
+    pub fn from_current_home_activity(
+        view: FriendThreadView,
+        state: &crate::State,
+        selected: &super::Post,
+    ) -> Option<Self> {
+        if !state.online() || state.account == "demo" || state.launch_epoch != view.login_generation {
+            return None;
+        }
+        let target = Self::from_activity_post(view, state, selected)?;
+        let feed = state.hub.home_activity(target.view.viewer, &target.view.language)?.as_ref().ok()?;
+        let mut candidates = feed.posts.iter().filter(|post| {
+            post.kind == super::PostKind::Status && post.author == target.actor
+                && post.status_thread_source.as_ref().is_some_and(|source| {
+                    source.actor == target.actor && source.post_id == target.post_id
+                        && matches!(&source.feed, Some((viewer, language))
+                            if *viewer == target.view.viewer && language == &target.view.language)
+                })
+        });
+        // A forged/replayed input may carry the same values, but only the
+        // exact row from the current authenticated projection is eligible.
+        let current = candidates.next()?;
+        (std::ptr::eq(selected, current) && candidates.next().is_none()).then_some(target)
+    }
+
+    pub(crate) fn still_current_home_activity(
+        &self, state: &crate::State, post: &super::Post, language: &str,
+    ) -> bool {
+        self.view.language == language
+            && Self::from_current_home_activity(self.view.clone(), state, post).as_ref() == Some(self)
+    }
+
+    pub(crate) fn home_transport(&self, viewer: SteamId, epoch: u64) -> Option<SteamId> {
+        (self.view.viewer == viewer && self.view.login_generation == epoch
+            && self.view.link_generation == epoch && epoch != 0).then_some(self.actor)
+    }
+
     fn for_status(
         view: FriendThreadView, actor: SteamId, id: u64, app: AppId,
     ) -> Option<Self> {
@@ -153,6 +196,7 @@ pub struct FriendThreadCursor {
     total: i32,
     start: i32,
     overlap: u64,
+    overlap_was_visible: bool,
 }
 
 pub struct FriendThreadComment {
@@ -377,15 +421,19 @@ fn checked_page(
     let mut last = None;
     for (index, row) in body.comments.into_iter().enumerate() {
         let id = row.id.filter(|id| *id != 0 && keys.insert(*id)).ok_or(Failure::Unverified)?;
-        last = Some(id);
+        let visible = ![row.hidden, row.hidden_by_user, row.deleted].contains(&Some(true));
+        last = Some((id, visible));
         if index < overlap {
-            if cursor.is_none_or(|prior| id != prior.overlap) {
+            // A previously published row is not safe to retain if its
+            // overlap now proves it hidden or deleted. Restart the reader
+            // instead of silently appending to that old projection.
+            if cursor.is_none_or(|prior| id != prior.overlap || (prior.overlap_was_visible && !visible)) {
                 return Err(Failure::PageChanged);
             }
             continue;
         }
         // Do not decode a privileged projection back into the renderer.
-        if row.hidden == Some(true) || row.hidden_by_user == Some(true) || row.deleted == Some(true) {
+        if !visible {
             continue;
         }
         let text: String = row.text.ok_or(Failure::Unverified)?.chars()
@@ -406,9 +454,9 @@ fn checked_page(
         if cursor.is_some_and(|prior| start <= prior.start) {
             return Err(Failure::PageChanged);
         }
+        let (overlap, overlap_was_visible) = last.ok_or(Failure::Unverified)?;
         Some(FriendThreadCursor {
-            owner: target.clone(), thread_id, total, start,
-            overlap: last.ok_or(Failure::Unverified)?,
+            owner: target.clone(), thread_id, total, start, overlap, overlap_was_visible,
         })
     } else {
         None
@@ -577,6 +625,53 @@ mod tests {
         assert!(FriendStatusThread::from_activity_post(view(), &signed_in(), &web).is_none());
     }
 
+    fn current_home_with(posts: Vec<super::super::Post>) -> crate::State {
+        let mut state = crate::State::default();
+        state.apply(&crate::Event::LoggedIn { steam_id: viewer(), account: "fixture".into() });
+        state.apply(&crate::Event::Link(crate::Link::Online));
+        state.apply(&crate::Event::LaunchEpoch { owner: viewer(), epoch: view().login_generation });
+        state.apply(&crate::Event::Friends(vec![(actor(), model::Relationship::Friend)]));
+        let crate::hub::Request::ScopedHomeActivity(ticket) = state.hub
+            .begin_home_activity(viewer(), view().login_generation, "english", false)
+            .expect("signed Home fixture scope") else { panic!("wrong request kind") };
+        state.apply(&crate::Event::Hub(crate::hub::Response::ScopedHomeActivity {
+            ticket, result: Ok(super::super::Feed { posts, next: 0 }),
+        }));
+        state
+    }
+
+    fn home_status(id: u32, text: &str) -> super::super::Post {
+        let url = format!("https://steamcommunity.com/profiles/{}/status/{id}", actor());
+        let mut source = StatusThreadSource::from_control(actor(), 42, &url).unwrap();
+        source.bind_feed(viewer(), "english");
+        super::super::Post {
+            kind: super::super::PostKind::Status, author: actor(), app_id: 42, url,
+            text: text.into(), status_thread_source: Some(source), ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w52_home_thread_rejects_copies_duplicate_controls_and_retired_home() {
+        let current_row = |state: &crate::State| {
+            state.hub.home_activity(viewer(), "english").unwrap().as_ref().unwrap().posts[0].clone()
+        };
+        let check = |state: &crate::State, supplied: FriendThreadView| {
+            let row = &state.hub.home_activity(viewer(), "english")
+                .unwrap().as_ref().unwrap().posts[0];
+            FriendStatusThread::from_current_home_activity(supplied, state, row)
+        };
+        let mut current = current_home_with(vec![home_status(101, "fixture"), home_status(102, "other")]);
+        let copy = current_row(&current);
+        assert!(check(&current, view()).is_some());
+        assert!(FriendStatusThread::from_current_home_activity(view(), &current, &copy).is_none());
+        assert!(check(&current, FriendThreadView { login_generation: 3, ..view() }).is_none());
+        assert!(check(&current, FriendThreadView { language: "french".into(), ..view() }).is_none());
+        let ambiguous = current_home_with(vec![home_status(101, "first"), home_status(101, "second")]);
+        assert!(check(&ambiguous, view()).is_none());
+        current.apply(&crate::Event::Link(crate::Link::Offline));
+        assert!(FriendStatusThread::from_current_home_activity(view(), &current, &copy).is_none());
+    }
+
     #[test]
     fn w52_friend_thread_exact_wire_and_explicit_cm_result() {
         let req = thread_request(&target(), 0);
@@ -642,6 +737,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn w52_friend_thread_revoked_overlap_cannot_leave_old_text_on_accepted_append() {
+        let exact = target();
+        let first = checked_page(&exact, None, page(0, 18, (1..=16).map(row).collect())).unwrap();
+        assert_eq!(first.comments.last().map(|comment| comment.id), Some(16));
+        let cursor = first.next.unwrap();
+        for revoked in [
+            WireComment { hidden: Some(true), ..row(16) },
+            WireComment { hidden_by_user: Some(true), ..row(16) },
+            WireComment { deleted: Some(true), ..row(16) },
+        ] {
+            let res = checked_page(&exact, Some(&cursor), page(15, 18, vec![revoked, row(17), row(18)]));
+            assert!(matches!(res, Err(Failure::PageChanged)));
+        }
+        assert!(checked_page(&exact, Some(&cursor), page(15, 18, vec![row(16), row(17), row(18)])).is_ok());
+    }
+
     #[tokio::test]
     async fn w52_friend_thread_scope_cuts_dispatch_and_late_body() {
         let exact = target();
@@ -681,12 +793,30 @@ mod tests {
         assert!(matches!(read_scoped(&exact, None, || true, wrong_post, &thread).await, Err(Failure::Unverified)));
         let mut other = exact.clone();
         other.view.reader_visit += 1;
-        let cursor = FriendThreadCursor { owner: other, thread_id: 55, start: 15, total: 18, overlap: 16 };
+        let cursor = FriendThreadCursor { owner: other, thread_id: 55, start: 15, total: 18, overlap: 16, overlap_was_visible: true };
         let precluded = |_: CPlayerGetPostedStatusRequest| -> std::future::Ready<Result<CPlayerGetPostedStatusResponse, Failure>> {
             panic!("retired cursor must not send a status request")
         };
         assert!(matches!(read_scoped(&exact, Some(&cursor), || true, precluded, &thread).await, Err(Failure::PageChanged)));
         assert_eq!(count.get(), 0);
+    }
+
+    #[test]
+    fn w52_home_thread_receipt_matches_actual_viewer_friend_post_language_and_link() {
+        let exact = target();
+        let receipt = || FriendThreadReceipt {
+            owner: exact.clone(), attempt: 13, result: checked_page(&exact, None, page(0, 0, vec![])),
+        };
+        for altered in [
+            FriendStatusThread { view: FriendThreadView { viewer: actor(), ..exact.view.clone() }, ..exact.clone() },
+            FriendStatusThread { actor: viewer(), ..exact.clone() },
+            FriendStatusThread { post_id: 102, ..exact.clone() },
+            FriendStatusThread { view: FriendThreadView { language: "french".into(), ..exact.view.clone() }, ..exact.clone() },
+            FriendStatusThread { view: FriendThreadView { link_generation: 99, ..exact.view.clone() }, ..exact.clone() },
+        ] {
+            assert!(receipt().into_current(Some((&altered, 13))).is_none());
+        }
+        assert!(receipt().into_current(Some((&exact, 13))).unwrap().unwrap().confirmed_empty);
     }
 
     #[test]
