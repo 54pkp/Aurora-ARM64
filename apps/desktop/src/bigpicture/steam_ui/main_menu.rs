@@ -769,7 +769,7 @@ pub(crate) fn draw(
     idle_grid: Option<IdleLauncherGrid>,
 ) -> (Option<MainMenuTarget>, bool) {
     draw_with_shortcut(focus, scroll, selection, scope, ui, screen, scale, extent,
-        stick_delta, stick_input, active, is_ingame_drawer, running_panel, model, None, idle_grid, None)
+        stick_delta, stick_input, active, is_ingame_drawer, running_panel, model, None, idle_grid, None, false)
 }
 
 /// Same presentation/admission as the Steam-only entry point, with an
@@ -793,6 +793,7 @@ pub(crate) fn draw_with_shortcut(
     shortcut: Option<&MainMenuRunningShortcut>,
     idle_grid: Option<IdleLauncherGrid>,
     chrome_body: Option<Rect>,
+    accessibility_high_contrast: bool,
 ) -> (Option<MainMenuTarget>, bool) {
     // An actual Steam game takes the existing Steam-only path, even if a
     // background shortcut is still present.
@@ -836,7 +837,11 @@ pub(crate) fn draw_with_shortcut(
         0.0
     };
     let left_width = layout.width.min(layout.bounds.width() - right_width);
-    if !is_ingame_drawer && extent.is_finite() && extent > 0.0 {
+    // Match QAM's real global accessibility gate, not a Decky/FPS hint or
+    // a geometry fallback. High-contrast chrome owns its opaque footer;
+    // neither body nor that invisible footer needs Gaussian sampling.
+    // The existing body tint/scrim below still paints exactly once.
+    if !is_ingame_drawer && !accessibility_high_contrast && extent.is_finite() && extent > 0.0 {
         let e = extent.clamp(0.0, 1.0);
         let drawer_w = (left_width + right_width).min(layout.bounds.width());
         let panel_right = (layout.bounds.left() + drawer_w * e)
@@ -1414,7 +1419,7 @@ mod tests {
             focus.begin_drawer(ui, None, false, |_| false, true);
             let result = draw_with_shortcut(&mut focus, &mut scroll, &mut selection,
                 MainMenuScope::default(), ui, drawer, s, 1.0, 0.0, false, true, false, false,
-                &model, None, Some(grid), Some(body));
+                &model, None, Some(grid), Some(body), false);
             assert_eq!(result, (None, false));
             let (hit, _) = focus.focused().expect("painted Home hit");
             assert!(body.contains_rect(hit));
@@ -2130,6 +2135,87 @@ mod tests {
             out.textures_delta.clear();
             assert!(!out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Callback(_))),
                 "unexpected blur callback for in_game={in_game}, extent={extent}");
+        }
+    }
+
+    #[test]
+    fn w51_actual_left_and_qam_respect_global_contrast_not_noisy_decky_and_retain_default_glass() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let drawer = Rect::from_min_max(full.min, pos2(1920.0, 1021.0));
+        let scale = 1.42;
+        let bounds = compute_main_menu_bounds(drawer, scale, false);
+        let footer = super::super::modal_backdrop_paint::background_glass_footer_band(bounds, full);
+        let body_veil = egui::Color32::from_black_alpha(179);
+        let model = sample_idle_model(MainMenuRoute::Home);
+        let ctx = egui::Context::default();
+        let _owner = super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+        let right_ctx = egui::Context::default();
+        let _right_owner = super::super::modal_backdrop_gl::PowerBackdrop::new(&right_ctx, true);
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut selection = MainMenuSelection::default();
+        let right_panel = bounds.right() - 350.0;
+        let right_exposed = Rect::from_min_max(bounds.min, pos2(right_panel, bounds.bottom()));
+        let count_dim = |out: &egui::FullOutput, rect| out.shapes.iter().filter(|sh|
+            matches!(&sh.shape, egui::Shape::Rect(r) if r.rect == rect && r.fill == body_veil)).count();
+        let callback_count = |out: &egui::FullOutput| out.shapes.iter().filter(|sh|
+            matches!(&sh.shape, egui::Shape::Callback(_))).count();
+        for (contrast, noise) in [(false,true),(true,false),(true,true),(false,false)] {
+            for c in [&ctx,&right_ctx] {
+                c.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), noise));
+            }
+            let mut left = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui,None,false, |_| false,true);
+                let _ = draw_with_shortcut(&mut focus,&mut scroll,&mut selection,
+                    MainMenuScope::default(),ui,drawer,scale,1.0,0.0,false,true,false,false,
+                    &model,None,None,None,contrast);
+            });
+            left.textures_delta.clear();
+            let mut right = right_ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                // The real root footer is inside this explicit full clip.
+                let p = ui.painter().with_clip_rect(full);
+                p.rect_filled(full,0.0,egui::Color32::BLUE);
+                super::super::modal_backdrop_gl::paint_launcher_qam_backdrop(&p,bounds,
+                    right_panel,scale,1.0,!contrast);
+            });
+            right.textures_delta.clear();
+            assert_eq!(callback_count(&left), if contrast {0} else {2});
+            assert_eq!(callback_count(&right), if contrast {0} else {2});
+            assert_eq!(count_dim(&left,bounds),1);
+            assert_eq!(count_dim(&right,right_exposed),1);
+            assert_eq!(count_dim(&left,footer),usize::from(!contrast));
+            assert_eq!(count_dim(&right,footer),usize::from(!contrast));
+        }
+        // Preserve the actual opacity ramp without emitting a blur during
+        // a high-contrast open or close. A zero extent emits no mask.
+        for extent in [0.4_f32, 0.0, 0.65] {
+            let mut left = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui,None,false, |_| false,true);
+                let _ = draw_with_shortcut(&mut focus,&mut scroll,&mut selection,
+                    MainMenuScope::default(),ui,drawer,scale,extent,0.0,false,true,false,false,
+                    &model,None,None,None,true);
+            });
+            left.textures_delta.clear();
+            assert_eq!(callback_count(&left),0);
+            let alpha = egui::Color32::from_black_alpha((255.0 * 0.70 * extent).round() as u8);
+            assert_eq!(left.shapes.iter().filter(|sh| matches!(&sh.shape,
+                egui::Shape::Rect(r) if r.rect == bounds && r.fill == alpha)).count(),
+                usize::from(extent > 0.0));
+            assert_eq!(left.shapes.iter().filter(|sh| matches!(&sh.shape,
+                egui::Shape::Rect(r) if r.rect == footer && r.fill == alpha)).count(),0);
+        }
+        // In-game left still uses its preexisting scrim and never samples the
+        // game buffer, even during the high-contrast setting transition.
+        for contrast in [false,true] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui,None,false, |_| false,true);
+                let _ = draw_with_shortcut(&mut focus,&mut scroll,&mut selection,
+                    MainMenuScope::default(),ui,drawer,scale,1.0,0.0,false,true,true,false,
+                    &model,None,None,None,contrast);
+            });
+            out.textures_delta.clear();
+            assert_eq!(callback_count(&out),0);
+            assert_eq!(count_dim(&out,footer),0);
         }
     }
 
