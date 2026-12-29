@@ -18,7 +18,63 @@ enum Phase {
     Done,
 }
 
-use super::super::ui_motion::{TabMotionBoundary, css_tab_transition, lerp, tab_motion_boundary};
+use super::super::ui_motion::{css_tab_transition, lerp};
+
+/// Identity of the existing native resume/input monitor, not a new clock or
+/// route. A window can resume with no intervening paint and a still-valid
+/// page id; old translated ink and pointer fences must not cross that edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TabMotionBoundary {
+    wake: u64,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    input: Option<crate::odin_resume::InputStamp>,
+}
+
+fn tab_motion_boundary(ctx: &egui::Context) -> (TabMotionBoundary, bool) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let wake = crate::odin_resume::recovery::global_wake_epoch();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let wake = 0;
+    tab_motion_boundary_at(ctx, wake)
+}
+
+fn tab_motion_boundary_at(ctx: &egui::Context, wake: u64) -> (TabMotionBoundary, bool) {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let input = ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(egui::Id::NULL));
+        let stamp = input.as_ref().map(crate::odin_resume::Input::stamp);
+        // The read-only stamp already belongs to the native input owner.
+        // Never keep a motion source while that owner is preparing/retired.
+        let blocked = input.as_ref().zip(stamp)
+            .is_some_and(|(input, stamp)| !input.accepts(stamp));
+        (TabMotionBoundary { wake, input: stamp }, blocked)
+    }
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    { let _ = ctx; (TabMotionBoundary { wake }, false) }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_tab_boundary_keeps_real_input_epochs_across_sleep() {
+    use crate::odin_resume::{Action, Input};
+
+    let ctx = egui::Context::default();
+    let (input, notify) = Input::test_pair();
+    ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, input));
+
+    let (before, blocked) = tab_motion_boundary_at(&ctx, 1);
+    assert!(!blocked);
+    notify(Action::PrepareForSleep);
+    let (sleeping, blocked) = tab_motion_boundary_at(&ctx, 1);
+    assert!(blocked);
+    assert_ne!(sleeping, before);
+    notify(Action::Resume);
+    let (resumed, blocked) = tab_motion_boundary_at(&ctx, 1);
+    assert!(!blocked);
+    assert_ne!(resumed, before);
+    assert_ne!(resumed, sleeping);
+    assert_ne!(tab_motion_boundary_at(&ctx, 2).0, resumed);
+}
 
 // Store segment origins and the absolute monotonic deadline, not a frame
 // counter. A new logical tab can redirect the still-visible outgoing ink.
@@ -797,7 +853,6 @@ mod tests {
 
     #[test]
     fn w51_native_tab_boundary_retires_ink_even_without_intervening_paint() {
-        use crate::bigpicture::ui_motion::tab_motion_boundary_at;
         let ctx = Context::default();
         let (input, notify) = crate::odin_resume::Input::test_pair();
         ctx.data_mut(|d| d.insert_temp(Id::NULL, input));
