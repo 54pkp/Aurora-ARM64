@@ -1785,6 +1785,10 @@ fn move_row_galley(p: &egui::Painter, text: &str, font: egui::FontId,
     job.wrap.break_anywhere = true;
     p.layout_job(job)
 }
+fn move_target_clip(ui_clip: Rect, view: Rect, content: Rect) -> Rect {
+    ui_clip.intersect(view).intersect(content)
+}
+
 fn move_target_height_limit(clip: Rect, min_h: f32, s: f32) -> f32 {
     if !clip.is_finite() || !clip.is_positive() {
         return 0.0;
@@ -2057,9 +2061,10 @@ fn missing_source_row(
     let paths = move_targets(ctx, &scope, f, None);
     let labels = move_drive_labels(paths.iter().map(PathBuf::as_path));
     let (h, gap) = move_row_metrics(f.is_steam_skin(), s);
-    for (path, caption) in paths.iter().zip(labels) {
-        let (_, rect) = draw_move_target_row(bp, ui, f, Id::unique(("bp-manage-move", game, path)),
-            left, *y, width, h, &t!("Move to {path}", path = caption),
+    let row_clip = move_target_clip(ui.clip_rect(), f.view, ctx.content_rect());
+    for (index, (path, caption)) in paths.iter().zip(labels).enumerate() {
+        let (_, rect, _) = draw_move_target_row(bp, ui, f, Id::unique(("bp-manage-move", game, path)),
+            left, *y, width, h, row_clip, index + 1, &t!("Move to {path}", path = caption),
             t!("Original game library unavailable"));
         *y = rect.bottom() + gap;
     }
@@ -3027,7 +3032,7 @@ pub(super) fn show(
     }
     let labels = move_drive_labels(targets.iter().map(PathBuf::as_path));
     let (move_h, move_gap) = move_row_metrics(f.is_steam_skin(), s);
-    let row_clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+    let row_clip = move_target_clip(ui.clip_rect(), f.view, ui.ctx().content_rect());
     for (index, (dest, caption)) in targets.into_iter().zip(labels).enumerate() {
         let dest_present = f.app.local.libraries.contains(&dest);
         let dest_lib = dest_present
@@ -3434,7 +3439,14 @@ fn w52_move_target_150_percent_long_duplicate_caption_can_reveal_one_row() {
     let ctx = egui::Context::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let scale = 1.5;
-        let clip = Rect::from_min_size(pos2(15.0, 30.0), vec2(180.0, 128.0));
+        // Both available and unavailable-source rows use the intersection of
+        // the parent UI clip, actual view and content bounds.
+        let clip = move_target_clip(
+            Rect::from_min_max(pos2(5.0, 10.0), pos2(195.0, 200.0)),
+            Rect::from_min_max(pos2(15.0, 20.0), pos2(210.0, 158.0)),
+            Rect::from_min_max(pos2(0.0, 30.0), pos2(220.0, 190.0)),
+        );
+        assert_eq!(clip, Rect::from_min_size(pos2(15.0, 30.0), vec2(180.0, 128.0)));
         let min_h = move_row_metrics(true, scale).0;
         let limit = move_target_height_limit(clip, min_h, scale);
         let full = format!("Common volume prefix {}", "nested-library-directory".repeat(20));

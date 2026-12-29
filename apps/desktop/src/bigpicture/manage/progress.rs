@@ -876,7 +876,7 @@ fn open_downloads_recovery(bp: &mut super::BigPicture, now: f64) -> bool {
 pub(super) fn show(
     bp: &mut super::BigPicture,
     ui: &egui::Ui,
-    f: &super::Frame,
+    f: &mut super::Frame,
     id: model::AppId,
     y: &mut f32,
     width: f32,

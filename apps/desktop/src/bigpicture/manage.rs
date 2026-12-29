@@ -1343,7 +1343,7 @@ pub(crate) fn move_ui_show(
 pub(crate) fn progress_show(
     bp: &mut BigPicture,
     ui: &Ui,
-    f: &Frame,
+    f: &mut Frame,
     id: AppId,
     y: &mut f32,
     width: f32,
