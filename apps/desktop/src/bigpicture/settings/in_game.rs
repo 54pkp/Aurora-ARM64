@@ -7,8 +7,51 @@ mod hotkeys;
 #[path = "in_game/network_privacy.rs"]
 mod network_privacy;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EditAccess {
+    Unavailable,
+    Busy,
+    Ready(ScreenshotUiScope),
+}
+
+impl EditAccess {
+    fn resolve(owner: Option<ScreenshotUiScope>, demo: bool, exiting: bool,
+        playing: bool, launching: bool) -> Self
+    {
+        match owner.filter(|_| !demo && !exiting) {
+            None => Self::Unavailable,
+            Some(_) if playing || launching => Self::Busy,
+            Some(owner) => Self::Ready(owner),
+        }
+    }
+
+    fn current(app: &crate::app::SteamApp) -> Self {
+        Self::resolve(ScreenshotUiScope::current(&app.state), app.demo, app.exiting,
+            app.state.playing.is_some(), app.state.launching.is_some())
+    }
+
+    fn owner(self) -> Option<ScreenshotUiScope> {
+        match self {
+            Self::Ready(owner) => Some(owner),
+            _ => None,
+        }
+    }
+
+    fn card(self, caption: (String, bool)) -> (String, bool) {
+        match self {
+            // The lookup without a verified owner returns built-in defaults.
+            // Never present those as this session's bindings.
+            Self::Unavailable => (t!("Unavailable").into(), false),
+            Self::Busy => (t!("Busy").into(), false),
+            Self::Ready(_) => caption,
+        }
+    }
+}
+
 pub(super) fn hotkey_card_value(app: &crate::app::SteamApp, key: &str) -> Option<(String,bool)> {
-    hotkeys::card_value(app,key)
+    // Keep the original card identity as it becomes available again. The
+    // paint/dispatch face must not advertise a visit that cannot open.
+    hotkeys::card_value(app, key).map(|caption| EditAccess::current(app).card(caption))
 }
 pub(super) fn hotkey_card_geometry(card: Rect,scale:f32)->Option<(Rect,Rect)> {
     hotkeys::card_geometry(card,scale)
@@ -30,14 +73,13 @@ struct Visit {
 impl Visit {
     fn current(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Self> {
         if !bp.active || !bp.is_steam_skin() || bp.in_game() || bp.page() != Page::Settings
-            || f.app.state.playing.is_some() || f.app.state.launching.is_some()
             || ctx.viewport_id() != egui::ViewportId::ROOT
             || bp.settings.section != OVERLAY || !listed_dropdown_root(bp)
-            || settings_dropdown_open(bp) || f.app.demo || f.app.exiting
+            || settings_dropdown_open(bp)
             || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
             || !crate::bigpicture::handoff::focused(ctx)
         { return None; }
-        Some(Self { owner: ScreenshotUiScope::current(&f.app.state)?,
+        Some(Self { owner: EditAccess::current(f.app).owner()?,
             visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(), viewport: ctx.viewport_id() })
     }
 }
@@ -149,6 +191,44 @@ mod tests {
     fn visit() -> Visit {
         Visit { owner: ScreenshotUiScope::synthetic(1001, 3, Some(4)),
             visit: 1, opened: 2, viewport: egui::ViewportId::ROOT }
+    }
+
+    #[test]
+    fn w52_hotkey_card_uses_the_same_runtime_access_as_the_edit() {
+        let original = visit().owner;
+        let replacement = ScreenshotUiScope::synthetic(1002, 5, Some(6));
+        let default_guide = ("Shift+Tab".to_owned(), true);
+        for (owner, demo, exiting, playing, launching, expected, hint) in [
+            (None, false, false, false, false, None, t!("Unavailable")),
+            (None, false, false, true, false, None, t!("Unavailable")),
+            (Some(original), true, false, false, false, None, t!("Unavailable")),
+            (Some(original), false, true, false, false, None, t!("Unavailable")),
+            (Some(original), false, false, true, false, None, t!("Busy")),
+            (Some(original), false, false, false, true, None, t!("Busy")),
+            (Some(original), false, false, true, true, None, t!("Busy")),
+            (Some(original), false, false, false, false, Some(original), "Shift+Tab"),
+            (Some(replacement), false, false, false, false, Some(replacement), "Shift+Tab"),
+        ] {
+            let access = EditAccess::resolve(owner, demo, exiting, playing, launching);
+            assert_eq!(access.owner(), expected);
+            let (label, available) = access.card(default_guide.clone());
+            assert_eq!(label, hint);
+            assert_eq!(available, expected.is_some());
+        }
+    }
+
+    #[test]
+    fn w52_hotkey_idle_preserves_exact_readback_and_failure_or_pending() {
+        let original = visit().owner;
+        let resumed = EditAccess::resolve(Some(original), false, false, false, false);
+        for readback in [
+            ("Ctrl+K".to_owned(), true),
+            (t!("Not bound").to_owned(), true),
+            (format!("Shift+Ctrl+Tab · {}", t!("Pending")), false),
+            (format!("Ctrl+K · {}", t!("Failed")), true),
+        ] {
+            assert_eq!(resumed.card(readback.clone()), readback);
+        }
     }
 
     #[test]
