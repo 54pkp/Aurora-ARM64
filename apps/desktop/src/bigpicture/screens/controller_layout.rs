@@ -7299,6 +7299,21 @@ fn gyro_overview_state_label(status:&client::pads::GyroOverview,empty:bool)->&'s
     }
 }
 
+// The managed target can report changing axes without a sensor timestamp.
+// It is independent of the connected pad list and never supplies an editor ID.
+fn managed_gyro_hint(status: &client::pads::GyroOverview,
+    read: impl FnOnce() -> Option<client::pads::OdinGyroStatus>) -> Option<&'static str> {
+    use client::pads::{GyroOverview as G, OdinGyroStatus as O};
+    match status {
+        G::Ready(_) | G::SelectDevice | G::Stale => None,
+        G::Missing | G::NoSensor | G::SensorOnly => match read()? {
+            O::Waiting => Some(t!("Odin · Waiting for motion")),
+            O::Reporting => Some(t!("Odin motion · No sample clock")),
+            O::Unavailable => Some(t!("Odin · Read unavailable")),
+        },
+    }
+}
+
 // This is solely an explicit chooser-navigation identity, not an edit proof.
 fn gyro_chooser_identity(status:&client::pads::GyroOverview,mut candidates:Vec<String>)->Option<String>{
     use client::pads::GyroOverview as G;
@@ -7320,6 +7335,19 @@ fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     let label=gyro_overview_state_label(&status,snapshot.controllers.is_empty());
     let Some(scope)=visit(bp,f,id)else{return (label,None);};
     if !overview_interactive(bp,ui,f,id)||overview_busy(f,id){return (t!("Read only"),None);}
+    if ui.is_visible() && ui.opacity() > 0.0 && !bp.pin_modal_open() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && let Some(hint) = managed_gyro_hint(&status, || {
+            // The inventory cache can sleep for 3 s. Renew the 500 ms demand
+            // while awaiting discovery, and re-read short-lived motion evidence.
+            let state = client::pads::odin_gyro_status();
+            let ms = if state.is_some() { 100 } else { 300 };
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(ms));
+            state
+        })
+    {
+        return (hint, None);
+    }
     let login=catalog_login(f);
     let wake=ui.ctx().data(|d|d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
     let saved=client::app_binding(id);
@@ -12875,6 +12903,63 @@ mod w25_native_card_tests {
         }),..Default::default()};
         assert!(picker.back());
         assert_eq!(picker.config_return.unwrap().id(visit,10),origin.id(visit,10));
+    }
+
+    #[test]
+    fn w52_managed_gyro_status_never_replaces_chooser_or_creates_edit_identity() {
+        use client::pads::{GyroOverview as G, OdinGyroStatus as O};
+        for status in [G::SelectDevice, G::Stale] {
+            assert_eq!(managed_gyro_hint(&status, || panic!("chooser owns this row")), None);
+        }
+        for status in [G::Missing, G::NoSensor, G::SensorOnly] {
+            assert_eq!(managed_gyro_hint(&status, || None), None);
+            for (state, text) in [
+                (O::Waiting, t!("Odin · Waiting for motion")),
+                (O::Reporting, t!("Odin motion · No sample clock")),
+                (O::Unavailable, t!("Odin · Read unavailable")),
+            ] {
+                assert_eq!(managed_gyro_hint(&status, || Some(state)), Some(text));
+                assert_eq!(gyro_chooser_identity(&status, vec!["fixture".into()]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_managed_gyro_dropdown_is_readable_and_inert_at_four_scales() {
+        use crate::bigpicture::{focus::Focus, steam_ui::controller as c};
+        use client::pads::{GyroOverview as G, OdinGyroStatus as O};
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1800.0));
+        let opener = c::overview_gyro_id(42);
+        for state in [O::Waiting, O::Reporting, O::Unavailable] {
+            let label = managed_gyro_hint(&G::NoSensor, || Some(state)).unwrap();
+            let model = c::ControllerOverviewModel {
+                app_id: 42, game_title: "Fixture", steam_input_preference: c::ControllerInputPreference::Enabled,
+                virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+                device_preset_label: None, observed: None, layout_name: "Auto", can_edit: true,
+                can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
+                quick: Some(c::ControllerQuickSummary {
+                    extended_buttons_enabled: false, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
+                    r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
+                    gyro_mode: label, gyro_proof: None, action_sets: vec![], active_action_set: None,
+                    saved_layout: None, axes: None,
+                }),
+            };
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let mut focus = Focus::default();
+                let mut action = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+                    ..Default::default() }, |ui| {
+                    focus.current = Some(opener);
+                    focus.begin(ui, None, true);
+                    action = c::draw_controller_overview_mode(ui, &mut focus, view, 0.0, scale, &model, None).1;
+                });
+                out.textures_delta.clear();
+                assert!(action.is_none() && ctx.read_response(opener).is_none());
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == label && !t.galley.elided)), "{label} at {scale}");
+            }
+        }
     }
 
     #[test]
