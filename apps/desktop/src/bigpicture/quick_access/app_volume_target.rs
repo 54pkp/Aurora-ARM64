@@ -3047,6 +3047,22 @@ mod tests {
         let a_id = a.row_id();
         let b_id = b.row_id();
         let b_mute = qa_id(&format!("{}:mute", b.row_key()));
+        // Step.delta selects a direction. Check the real QAM
+        // level control separately from the mixer's visit and dispatch gates.
+        let start = streams[1].observed_pulse_volume().unwrap();
+        assert_eq!((streams[1].stream_id.as_str(), start), ("42", 21));
+        let one_right = {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(b_id);
+            let key = b.row_key();
+            let mut step = |delta| slider(&ctx, &mut focus, &key, start, delta, vec![]).0;
+            assert_eq!(step(0), None);
+            assert_eq!(step(-1), Some(start - 5));
+            let raised = step(1).unwrap();
+            assert_eq!(raised, start + 5);
+            raised
+        };
         let ctx = egui::Context::default();
         let theme = Theme::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
@@ -3081,15 +3097,38 @@ mod tests {
         };
         assert!(frame(true, 0, None).is_none());
         let old = frame(true, 1, None).expect("same exact second stream");
-        assert_eq!(old.authorize(publication), Some(("42", TrackChange::Volume(22))));
+        assert_eq!(old.authorize(publication), Some(("42", TrackChange::Volume(one_right))));
         // A master action elsewhere closes the dispatch budget for one pass,
         // but must not redirect focus to the adjacent identical-name app.
         assert!(frame(false, 1, None).is_none());
         assert!(old.authorize(publication).is_none());
         assert!(frame(true, 1, None).is_none(), "new visible visit required");
-        assert_eq!(frame(true, 1, None).unwrap().authorize(publication),
-            Some(("42", TrackChange::Volume(22))));
+        let fresh = frame(true, 1, None).expect("new key on the rearmed second stream");
+        assert!(!Arc::ptr_eq(&old.visit, &fresh.visit));
+        assert_eq!(fresh.authorize(publication), Some(("42", TrackChange::Volume(one_right))));
+        assert!(!execute_pulse(&old, 100, || true, |_, _| panic!("retired visit reached the backend")));
+
+        // Exercise the normal identity checks, command and mandatory readback
+        // against an in-memory sink. No other track or operation may be written.
+        let mut inventory = format!("{first}{second}");
+        let mut writes = 0;
+        assert!(execute_pulse(&fresh, 100, || true, |tool, args| match (tool, args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+            ("pactl", ["list", "sink-inputs"]) => Some(inventory.clone()),
+            ("/usr/bin/cat", ["/proc/20/stat"]) => Some(w15_start(20, 733)),
+            ("pactl", ["set-sink-input-volume", "42", gain]) => {
+                writes += 1;
+                assert_eq!(*gain, "17039"); // round((21 + 5) * 65536 / 100)
+                inventory = format!("{first}{}", w33_track(42, Some(75), 19, Some(20), one_right));
+                Some(String::new())
+            }
+            _ => panic!("unexpected synthetic command {tool} {args:?}"),
+        }));
+        assert_eq!(writes, 1);
+        assert!(frame(true, 0, None).is_none(), "one key must not emit another intent");
         assert!(frame(false, 0, Some(b_mute)).is_none());
+        assert!(fresh.authorize(publication).is_none());
         assert!(frame(true, 0, None).is_none());
     }
 
