@@ -344,6 +344,9 @@ impl InspectionBook {
 
     fn read(&self, choice: &BindingChoice, root: &Path, owner: u64, login: u64,
         app: AppId, install: &Path, revision: u64, preferences: u64) -> Option<LayoutDocument> {
+        // An inspected automatic default is browse-only, not this game's
+        // selected device layout and never an editing or runtime authority.
+        if *choice == BindingChoice::Auto { return None; }
         let snapshot = self.scoped_document(choice, root, owner, login, app, install, revision, preferences)?;
         (snapshot.digest == layout_sha256(&snapshot.document)).then(|| snapshot.document.clone())
     }
@@ -671,6 +674,51 @@ impl ActionSetSummary {
         } else {
             Err("controller display scope changed".into())
         }
+    }
+
+    /// The actor's exact current Auto source generation for the display worker.
+    /// No disk access, no launch/physical device claim and no editing authority.
+    pub fn auto_display_stamp(steam_root: &Path, owner: u64, login: u64,
+        app_id: AppId, install_dir: &Path) -> Option<(u8, u64, u64, String)> {
+        if owner == 0 || login == 0 || app_id == 0 || model::account_id(owner) == 0 { return None; }
+        let (revision, choice) = selection(app_id);
+        if choice != BindingChoice::Auto { return None; }
+        if !inspection_book().lock().ok()?.display_session_not_retired(owner, login) { return None; }
+        if let Some(current) = current_action_publication(app_id)
+            && display_publication_matches(&current, &choice, steam_root, owner, login, app_id, install_dir, revision)
+        {
+            return Some((1, current.launch.key.instance, current.active_epoch, current.proof.digest.clone()));
+        }
+        let book = inspection_book().lock().ok()?;
+        let snapshot = book.scoped_document(&choice, steam_root, owner, login, app_id, install_dir,
+            revision, crate::preferences_revision())?;
+        Some((2, snapshot.ticket.request, snapshot.ticket.login, snapshot.digest.clone()))
+    }
+
+    /// A verified, unambiguous app-wide official default may be browsed, never
+    /// treated as the selected device or fed into selected_document_scoped.
+    /// Call only after the regular current/strict cold display has no source.
+    pub fn selected_auto_default_display_scoped(steam_root: &Path, owner: u64, login: u64,
+        app_id: AppId, install_dir: &Path) -> Result<Option<(LayoutDocument, Vec<ActionSetSummary>, String)>, String> {
+        let account = model::account_id(owner);
+        if owner == 0 || account == 0 || login == 0 || app_id == 0 { return Ok(None); }
+        let (revision, choice) = selection(app_id);
+        let preferences = crate::preferences_revision();
+        if choice != BindingChoice::Auto { return Ok(None); }
+        let (ticket, display) = {
+            let book = inspection_book().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(snapshot) = book.scoped_document(&choice, steam_root, owner, login,
+                app_id, install_dir, revision, preferences) else { return Ok(None); };
+            (snapshot.ticket.clone(), snapshot.display())
+        };
+        // Repeat the complete higher-priority read, including non-Xbox
+        // device configuration selectors; do not guess that they disappeared.
+        if !auto_default_higher_sources_absent(&ticket) { return Ok(None); }
+        if !inspection_is_current(&ticket)
+            || current_action_publication(app_id).is_some_and(|current|
+                 display_publication_matches(&current, &choice, steam_root, owner, login, app_id, install_dir, revision))
+        { return Err("controller display publication changed".into()); }
+        Ok(Some(display))
     }
 
     fn selected_document_inner(choice: &BindingChoice, steam_root: &Path, account: u32, scope: Option<(u64,u64)>,
@@ -1197,6 +1245,9 @@ fn cold_mapping(dir: &Path, depth: u32) -> ColdRead<LayoutDocument> {
 }
 
 fn cold_workshop(steam_root: &Path, account: u32, app_id: AppId) -> ColdRead<Vec<u64>> {
+    cold_workshop_scoped(steam_root, account, app_id, false)
+}
+fn cold_workshop_scoped(steam_root: &Path, account: u32, app_id: AppId, all_devices: bool) -> ColdRead<Vec<u64>> {
     let Some(dir) = player_config_dir(steam_root, account, app_id).parent().map(Path::to_path_buf) else {
         return ColdRead::Incomplete;
     };
@@ -1217,7 +1268,7 @@ fn cold_workshop(steam_root: &Path, account: u32, app_id: AppId) -> ColdRead<Vec
         if !name.starts_with("configset_") || !name.ends_with(".vdf") { continue; }
         let relevant = name.starts_with("configset_45e-")
             || name.starts_with("configset_controller_generic") || name.starts_with("configset_controller_xbox");
-        if !relevant { continue; }
+        if !all_devices && !relevant { continue; }
         let Ok(raw) = storage::read_file(&path) else { return ColdRead::Incomplete; };
         let Ok(root) = vdf::parse(&raw) else { return ColdRead::Incomplete; };
         let Some(config) = root.obj("controller_config") else { return ColdRead::Incomplete; };
@@ -1788,9 +1839,10 @@ fn populate(report: &mut InputConfigReport, resolved: ResolvedLayout) {
 /// Legacy caller may receive its own raw report but never publish or clear
 /// the scoped inspection cache. Only an actor-issued ticket can do that.
 pub async fn inspect(conn: &Connection, app_id: AppId, me: u64, steam_root: &Path, install_dir: &Path) -> InputConfigReport {
-    inspect_core(conn, app_id, me, steam_root, install_dir).await
+    inspect_core(conn, app_id, me, steam_root, install_dir).await.0
 }
-async fn inspect_core(conn: &Connection, app_id: AppId, me: u64, steam_root: &Path, install_dir: &Path) -> InputConfigReport {
+async fn inspect_core(conn: &Connection, app_id: AppId, me: u64, steam_root: &Path, install_dir: &Path)
+    -> (InputConfigReport, Vec<(usize,u64,String)>) {
     let account = model::account_id(me);
     let mut report = inspect_local(steam_root, account, app_id, install_dir);
     let officials = official_list(conn, app_id).await;
@@ -1808,14 +1860,46 @@ async fn inspect_core(conn: &Connection, app_id: AppId, me: u64, steam_root: &Pa
     }
     let resolved = resolve_layout_inner(Some(conn), app_id, account, steam_root, install_dir, &report.active_choice, Some(&officials)).await;
     populate(&mut report, resolved);
-    report
+    (report, officials)
+}
+
+// Only an authenticated actor's same-app official list with precisely one
+// generic default can qualify as a neutral browse source. If a specific
+// device's candidate or another equally plausible default exists, wait for
+// actual runtime publication rather than choosing by filename/rank.
+fn auto_default_candidate(report: &InputConfigReport, officials: &[(usize,u64,String)], app: AppId)
+    -> Option<LayoutDocument> {
+    let [(_, id, kind)] = officials else { return None; };
+    if app == 0 || report.app_id != app || report.active_choice != BindingChoice::Auto
+        || *id == 0 || kind != "controller_generic" || report.active_workshop_id != Some(*id)
+        || report.active_path.is_some() || report.active_source != format!("Official Workshop #{id}")
+    { return None; }
+    let document = report.document.as_ref()?;
+    if document.mappings().str("controller_type") != Some(kind.as_str())
+        || !summarize_layout_document(document).1.iter().any(|s| !s.is_layer && !s.name.is_empty())
+    { return None; }
+    Some(document.clone())
+}
+
+fn auto_default_higher_sources_absent(ticket: &InspectionTicket) -> bool {
+    let account = model::account_id(ticket.owner);
+    account != 0 && ticket.app != 0 && ticket.choice == BindingChoice::Auto
+        && !ticket.steam_root.as_os_str().is_empty() && !ticket.install_dir.as_os_str().is_empty()
+        && cold_directory(&ticket.steam_root).is_ok_and(|d| d.is_some())
+        && cold_directory(&ticket.install_dir).is_ok_and(|d| d.is_some())
+        && matches!(cold_mapping(&player_config_dir(&ticket.steam_root, account, ticket.app), 1), ColdRead::Absent)
+        && matches!(cold_workshop_scoped(&ticket.steam_root, account, ticket.app, true), ColdRead::Absent)
+        && matches!(cold_mapping(&ticket.install_dir, 3), ColdRead::Absent)
 }
 
 pub async fn inspect_scoped(conn: &Connection, ticket: InspectionTicket) -> InputConfigReport {
     if !inspection_is_current(&ticket) || conn.is_closed() || conn.steam_id() != ticket.owner {
         return InputConfigReport { app_id: ticket.app, ..Default::default() };
     }
-    let report = inspect_core(conn, ticket.app, ticket.owner, &ticket.steam_root, &ticket.install_dir).await;
+    let (report, officials) = inspect_core(conn, ticket.app, ticket.owner, &ticket.steam_root, &ticket.install_dir).await;
+    let auto_default = (ticket.choice == BindingChoice::Auto)
+        .then(|| auto_default_candidate(&report, &officials, ticket.app)).flatten()
+        .filter(|_| auto_default_higher_sources_absent(&ticket));
     let mut book = inspection_book().lock().unwrap_or_else(|e| e.into_inner());
     // Only the same live ticket may clear/publish current evidence. A failed
     // or delayed worker cannot evict a later check or relabel its document.
@@ -1824,7 +1908,7 @@ pub async fn inspect_scoped(conn: &Connection, ticket: InspectionTicket) -> Inpu
     }
     let document = if report.active_choice == ticket.choice
         && matches!(&report.active_choice, BindingChoice::Workshop(id) if Some(*id) == report.active_workshop_id)
-    { report.document.clone() } else { None };
+    { report.document.clone() } else { auto_default };
     if !book.finish(&ticket,document) {
         return InputConfigReport { app_id: ticket.app, ..Default::default() };
     }
@@ -3316,6 +3400,31 @@ mod tests {
         book.retire(b.owner, b.login);
         assert!(!book.display_session_not_retired(b.owner, b.login));
         assert!(read(&book, &b).is_none());
+    }
+
+    #[test]
+    fn w51_auto_inspected_generic_default_is_current_app_browse_only() {
+        let generic = LayoutDocument::parse(&SAMPLE_VDF.replace("controller_xboxone", "controller_generic")).unwrap();
+        assert_eq!(generic.mappings().str("controller_type"), Some("controller_generic"));
+        let a = InspectionTicket { choice: BindingChoice::Auto, ..inspect_ticket_fixture(10,1) };
+        let report = InputConfigReport { app_id:a.app, active_choice:BindingChoice::Auto,
+            active_source:"Official Workshop #77".into(), active_workshop_id:Some(77),
+            document:Some(generic.clone()), ..Default::default() };
+        let officials = [(0,77,"controller_generic".to_owned())];
+        assert!(auto_default_candidate(&report,&officials,a.app).is_some());
+        assert!(auto_default_candidate(&report,&officials,a.app+1).is_none());
+        assert!(auto_default_candidate(&report,&[(0,77,"controller_xboxone".to_owned())],a.app).is_none());
+        assert!(auto_default_candidate(&report,&[(0,77,"controller_generic".to_owned()),(1,78,"controller_xboxone".to_owned())],a.app).is_none());
+        let mut book = InspectionBook::default();
+        assert!(book.register(a.clone()));
+        assert!(book.finish(&a,Some(generic.clone())));
+        assert!(book.scoped_document(&a.choice,&a.steam_root,a.owner,a.login,a.app,
+            &a.install_dir,a.revision,a.preferences).is_some());
+        assert!(inspect_doc_for(&book,&a).is_none());
+        let b = InspectionTicket { request:a.request+1,..a.clone() };
+        assert!(book.register(b));
+        assert!(book.scoped_document(&a.choice,&a.steam_root,a.owner,a.login,a.app,
+            &a.install_dir,a.revision,a.preferences).is_none());
     }
 
     #[test]
