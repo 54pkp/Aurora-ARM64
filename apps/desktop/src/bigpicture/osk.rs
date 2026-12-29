@@ -4825,7 +4825,7 @@ fn draw_overlay_pass(
             }
             draw_panel(
                 state, panel_ui, t, effective_s, screen, panel, dock_top, key_h, master_h, gap, pad_y, steam_metrics,
-                now, go_label, input, shortcut, deferred_triggers, armed, physical_draft, passive_offset, assets, picked, scratch,
+                now, go_label, input, shortcut, deferred_triggers, armed, physical_draft, native_extended_competing, passive_offset, assets, picked, scratch,
             )
         })
         .inner
@@ -4885,6 +4885,8 @@ fn draw_panel(
     armed: bool,
     // The same frame sampled at draw_overlay before controller dispatch.
     physical_draft: bool,
+    // Original competing batch, before popup/draft/trigger routing consumes edges.
+    native_extended_competing: bool,
     passive_offset: Option<egui::Vec2>,
     assets: Option<ChatOskAssets<'_>>,
     picked: &mut Option<usize>,
@@ -14352,7 +14354,7 @@ mod tests {
 
     #[test]
     fn w52_extended_touch_revocation_keeps_original_release_inert() {
-        for revoke in 0..5 {
+        for revoke in 0..6 {
             let ctx = m5_steam_context();
             let mut state = w52_native_extended_fixture(&ctx, 1.0, OskPositionMode::DockBottom);
             let pos = state.native_extended_touch.as_ref().unwrap().strip.as_ref().unwrap().pills[1].center();
@@ -14363,7 +14365,8 @@ mod tests {
                 1 => events.push(egui::Event::WindowFocused(false)),
                 2 => { input.confirm = true; input.rt = true; }
                 3 => { state.sync_target(Id::unique("w52-other-extended-owner"), ""); }
-                _ => { input.back = true; }
+                4 => { input.back = true; }
+                _ => { input.lt = true; input.rt = true; input.physical_triggers = [true, true]; }
             }
             assert!(w41_steam_synthetic_frame(&ctx, &mut state, 1.0, 1.7, events, input).0.is_empty());
             assert!(state.native_extended_touch.is_none());
