@@ -1,25 +1,16 @@
-//! Local, account-bound report review. No report service is configured in
-//! this build. Never treat a preview or local ticket as external acceptance.
-use super::Press;
+//! Local, account-bound optional draft review for the public discussions link.
+//! The draft never leaves this app; the only action copies the fixed public URL.
+use super::{Press, help_discussions};
 use crate::bigpicture::osk;
 use egui::{Context, Event, ImeEvent, Key, Rect, Ui};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const LIMIT: usize = 1024;
-static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Scope { pub account: u64, pub login: u64, pub drawer: u64, pub visit: u64 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Stage { #[default] Home, Editing, Review, Confirm, Sending, Failed, Accepted }
-
-/// A transport adapter must supply its verified identity; there is no
-/// default endpoint, inferred URL, debug service, or auto-submit fallback.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Service(u64);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Ticket { scope: Scope, request: u64, service: Service }
+pub(super) enum Stage { #[default] Home, Editing, Review, Confirm }
 
 #[derive(Default)]
 struct Presentation {
@@ -54,8 +45,7 @@ pub(super) struct Flow {
     scope: Option<Scope>,
     pub stage: Stage,
     draft: String,
-    request: Option<Ticket>,
-    receipt: Option<String>,
+    discussions: help_discussions::LinkCopy,
     presentation: Presentation,
     editor: Option<Editor>,
     retired_editor: bool,
@@ -75,9 +65,8 @@ impl Flow {
     }
     pub(super) fn leave(&mut self) {
         self.retired_editor |= self.editor.take().is_some();
-        self.request = None;
+        self.discussions.observe(None);
         self.presentation = Presentation::default();
-        self.receipt = None;
         self.stage = Stage::Home;
         self.tour = None;
         self.scope = None;
@@ -86,16 +75,30 @@ impl Flow {
     pub(super) fn owner(&self) -> Option<(u64, u64)> { self.account }
     pub(super) fn restore_draft(&mut self, draft: String) { self.commit_draft(draft); }
     pub(super) fn draft(&self) -> &str { &self.draft }
-    pub(super) fn receipt(&self) -> Option<&str> {
-        (self.stage == Stage::Accepted && self.scope.is_some()).then_some(())?;
-        self.receipt.as_deref()
+    pub(super) fn observe_discussions(&mut self, scope: Option<help_discussions::Visit>) {
+        self.discussions.observe(scope);
+    }
+    pub(super) fn copy_available(&self) -> bool { self.discussions.available() }
+    pub(super) fn copy_requested(&self) -> bool { self.discussions.requested() }
+    pub(super) fn record_queued_copy(&mut self, frame: u64) { self.discussions.record_queued_copy(frame); }
+    pub(super) fn present_copy(&mut self, frame: u64, visible: bool, activated: bool, neutral: bool)
+        -> Option<&'static str>
+    {
+        let surface = match self.stage {
+            Stage::Home => help_discussions::Surface::Entry,
+            Stage::Confirm => help_discussions::Surface::DraftReview,
+            _ => return None,
+        };
+        self.discussions.present(surface, frame, visible, activated, neutral)
     }
     pub(super) fn open(&mut self) -> bool {
         if self.scope.is_none() || self.stage != Stage::Home { return false; }
+        self.discussions.reset_action();
         self.stage = Stage::Editing; true
     }
     pub(super) fn edit_from_review(&mut self) {
-        if matches!(self.stage, Stage::Review | Stage::Confirm | Stage::Failed) {
+        if matches!(self.stage, Stage::Review | Stage::Confirm) {
+            self.discussions.reset_action();
             self.stage = Stage::Editing; self.presentation = Presentation::default();
         }
     }
@@ -114,61 +117,33 @@ impl Flow {
         if self.stage != Stage::Editing || self.scope.is_none() || self.draft.trim().is_empty() || !Self::valid_text(&self.draft) {
             return false;
         }
+        self.discussions.reset_action();
         self.stage = Stage::Review;
         self.presentation = Presentation::default();
         true
     }
     pub(super) fn presented(&mut self, frame: u64, visible: bool, activated: bool, neutral: bool) {
-        if !matches!(self.stage, Stage::Review | Stage::Confirm) { return; }
+        if self.stage != Stage::Review { return; }
         self.presentation.observe(frame, visible, activated, neutral);
     }
     pub(super) fn confirm(&mut self, frame: u64) -> bool {
         if self.stage != Stage::Review || self.scope.is_none() || !self.presentation.authorizes(frame) { return false; }
+        self.discussions.reset_action();
         self.stage = Stage::Confirm;
         self.presentation = Presentation::default();
-        true
-    }
-    fn begin_send(&mut self, frame: u64, service: Option<Service>) -> Option<Ticket> {
-        if self.stage != Stage::Confirm || !self.presentation.authorizes(frame) { return None; }
-        let scope = self.scope?;
-        self.presentation = Presentation::default();
-        let Some(service) = service else { self.stage = Stage::Failed; return None; };
-        let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
-        if request == 0 { self.stage = Stage::Failed; return None; }
-        let ticket = Ticket { scope, request, service };
-        self.request = Some(ticket);
-        self.stage = Stage::Sending;
-        Some(ticket)
-    }
-    // No configured verified receiver in the product. Local retry rechecks
-    // the capability and always returns through review+fresh confirmation.
-    pub(super) fn submit(&mut self, frame: u64) {
-        let _ = self.begin_send(frame, None);
-    }
-    fn terminal(&mut self, ticket: Ticket, response: Result<String, ()>) -> bool {
-        if self.stage != Stage::Sending || self.scope != Some(ticket.scope) || self.request != Some(ticket) { return false; }
-        self.request = None;
-        self.receipt = response.ok().filter(|id| !id.is_empty() && id.len() <= 128
-            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)));
-        self.stage = if self.receipt.is_some() { Stage::Accepted } else { Stage::Failed };
         true
     }
     pub(super) fn back(&mut self) -> bool {
         if self.tour.take().is_some() { return true; }
         match self.stage {
-            Stage::Home => return false,
+            Stage::Home => { self.discussions.reset_action(); return false; },
             Stage::Confirm => self.stage = Stage::Review,
             Stage::Review => self.stage = Stage::Editing,
-            _ => { self.stage = Stage::Home; self.request = None; self.receipt = None; }
+            Stage::Editing => self.stage = Stage::Home,
         }
+        self.discussions.reset_action();
         self.presentation = Presentation::default();
         true
-    }
-    pub(super) fn retry(&mut self) {
-        if self.stage == Stage::Failed && self.scope.is_some() {
-            self.stage = Stage::Review;
-            self.presentation = Presentation::default();
-        }
     }
     pub(super) fn owns_input(&self) -> bool { self.editor.is_some() || self.retired_editor }
     pub(super) fn editor_open(&self) -> bool { self.editor.is_some() }
@@ -450,14 +425,17 @@ impl Editor {
 mod tests {
     use super::*;
     fn scope() -> Scope { Scope { account: 1, login: 2, drawer: 3, visit: 4 } }
+    fn copy_visit(s: Scope, online: bool) -> help_discussions::Visit {
+        help_discussions::Visit { owner: Some((s.account,s.login)), transport: 1,
+            drawer: s.drawer, visit: s.visit, page: 5, viewport: egui::ViewportId::ROOT, online }
+    }
     fn confirm(flow: &mut Flow, at: u64) {
         assert!(flow.review());
         flow.presented(at, true, false, true);
         assert!(!flow.confirm(at));
         flow.presented(at+1, true, true, false);
         assert!(flow.confirm(at+1));
-        flow.presented(at+2, true, false, true);
-        flow.presented(at+3, true, true, false);
+        flow.observe_discussions(Some(copy_visit(scope(), true)));
     }
     fn key(key: Key, repeat: bool) -> Event {
         Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE }
@@ -583,7 +561,7 @@ mod tests {
             assert!(flow.owns_input(), "retirement still shields the underlying help row");
             assert_eq!(flow.stage, Stage::Editing, "do not close the underlying Report visit");
             assert_eq!(flow.draft(), "retained synthetic draft");
-            assert!(flow.receipt().is_none());
+            assert!(!flow.copy_requested());
             paint(&mut flow, 1.18, vec![key(Key::Escape, true)], false, false);
             assert!(!flow.owns_input());
             assert_eq!(flow.stage, Stage::Editing, "repeat does not back out a second time");
@@ -591,24 +569,22 @@ mod tests {
     }
 
     #[test]
-    fn w52_offline_retry_needs_fresh_review_and_back_retains_local_draft() {
+    fn w52_offline_copy_needs_fresh_visible_review_and_back_retains_local_draft() {
         let mut flow = Flow::default();
         flow.observe(Some(scope()), true);
         assert!(flow.open());
         flow.restore_draft("synthetic offline reproduction".into());
         confirm(&mut flow, 1);
-        flow.submit(4);
-        assert_eq!(flow.stage, Stage::Failed);
-        assert!(flow.request.is_none() && flow.receipt().is_none());
-        flow.retry();
-        assert_eq!(flow.stage, Stage::Review);
-        flow.presented(4, true, true, false);
-        assert!(!flow.confirm(4), "the failed attempt cannot arm a retry");
-        flow.presented(5, false, true, false);
-        assert!(!flow.confirm(5), "a clipped action does not arm or confirm");
-        flow.presented(6, true, false, true);
-        flow.presented(7, true, true, false);
-        assert!(flow.confirm(7));
+        flow.observe_discussions(Some(copy_visit(scope(), false)));
+        assert_eq!(flow.present_copy(4,true,true,false), None);
+        assert!(!flow.copy_requested());
+        assert_eq!(flow.present_copy(5,false,true,false), None);
+        assert_eq!(flow.present_copy(6,true,false,true), None);
+        assert_eq!(flow.present_copy(7,true,true,false), Some(help_discussions::URL));
+        assert!(!flow.copy_requested());
+        flow.record_queued_copy(7);
+        assert!(flow.copy_requested());
+        assert_eq!(flow.present_copy(7,true,true,false), None);
         assert!(flow.back());
         assert_eq!(flow.stage, Stage::Review);
         assert!(flow.back());
@@ -617,7 +593,7 @@ mod tests {
         assert_eq!(flow.stage, Stage::Home);
         assert!(!flow.back(), "next Back is available to the owner");
         assert_eq!(flow.draft(), "synthetic offline reproduction");
-        assert!(flow.request.is_none() && flow.receipt().is_none());
+        assert!(!flow.copy_requested());
     }
 
     #[test]
@@ -686,7 +662,7 @@ mod tests {
         assert_eq!(flow.stage, Stage::Editing);
         assert!(flow.review());
         assert_eq!(flow.stage, Stage::Review);
-        assert!(flow.receipt().is_none());
+        assert!(!flow.copy_requested());
     }
 
     #[test]
@@ -723,7 +699,7 @@ mod tests {
         assert!(!flow.editor_open(), "Back wins over competing Done");
         assert_eq!(flow.draft(), "prior unsent");
         assert_eq!(flow.stage, Stage::Editing);
-        assert!(flow.receipt().is_none());
+        assert!(!flow.copy_requested());
     }
 
     struct W52ReportLanguage {
@@ -819,7 +795,7 @@ mod tests {
         assert!(!flow.editor_open());
         assert_eq!(flow.draft(), "Synthetic draft");
         assert_eq!(flow.stage, Stage::Editing);
-        assert!(flow.request.is_none() && flow.receipt().is_none());
+        assert!(!flow.copy_requested());
     }
 
     #[test]
@@ -844,7 +820,7 @@ mod tests {
         let k = &flow.editor.as_ref().unwrap().keyboard;
         assert_eq!(k.qa_language(), "EnUsQwerty");
         assert!(!k.focus.exists(W52ReportLanguage::globe()));
-        assert!(flow.request.is_none() && flow.receipt().is_none());
+        assert!(!flow.copy_requested());
     }
 
     #[test]
@@ -876,55 +852,56 @@ mod tests {
         assert!(!flow.editor_open());
         assert_eq!(flow.stage, Stage::Editing);
         assert_eq!(flow.draft(), "Earlier local draft");
-        assert!(flow.request.is_none() && flow.receipt().is_none());
+        assert!(!flow.copy_requested());
     }
 
     #[test]
-    fn w13_report_unconfigured_fails_without_send_and_retains_draft() {
+    fn w13_report_without_managed_scope_cannot_copy_and_retains_draft() {
         let mut f = Flow::default();
         f.observe(Some(scope()), true);
         assert!(f.open());
         f.commit_draft("Synthetic issue".into());
         confirm(&mut f, 1);
-        assert!(f.begin_send(4, None).is_none());
-        assert_eq!(f.stage, Stage::Failed);
+        f.observe_discussions(None);
+        assert_eq!(f.present_copy(4,true,false,true),None);
+        assert_eq!(f.present_copy(5,true,true,false),None);
+        assert!(!f.copy_requested());
         assert_eq!(f.draft(), "Synthetic issue");
-        f.retry();
+        assert!(f.back());
         assert_eq!(f.stage, Stage::Review);
-        assert!(!f.confirm(5));
+        assert!(!f.confirm(6));
     }
     #[test]
-    fn w13_report_rejected_retry_and_late_receipt_after_visit_or_login() {
+    fn w13_report_explicit_copy_and_late_activation_after_visit_or_login() {
         let mut f = Flow::default();
         let a = scope();
         f.observe(Some(a), true);
         assert!(f.open());
         f.commit_draft("Fixture".into());
         confirm(&mut f, 1);
-        let old = f.begin_send(4, Some(Service(8))).unwrap();
-        assert_eq!(f.stage, Stage::Sending);
-        assert!(f.begin_send(4, Some(Service(8))).is_none());
-        assert!(f.begin_send(5, Some(Service(8))).is_none());
-        assert_eq!(f.request, Some(old));
-        assert!(f.terminal(old, Err(())));
-        assert_eq!(f.stage, Stage::Failed);
-        f.retry();
-        f.presented(5, true, false, true);
-        f.presented(6, true, true, false);
-        assert!(f.confirm(6));
-        f.presented(7, true, false, true);
-        f.presented(8, true, true, false);
-        let new = f.begin_send(8, Some(Service(8))).unwrap();
-        assert_ne!(old, new);
-        assert!(!f.terminal(old, Ok("stale".into())));
-        assert!(f.terminal(new, Ok("CASE-12".into())));
-        assert_eq!(f.receipt(), Some("CASE-12"));
+        assert_eq!(f.present_copy(4,true,false,true),None);
+        assert_eq!(f.present_copy(5,true,true,false),Some(help_discussions::URL));
+        assert!(!f.copy_requested());
+        f.record_queued_copy(5);
+        assert!(f.copy_requested());
+        assert_eq!(f.present_copy(5,true,true,false),None);
+        assert_eq!(f.present_copy(6,true,true,false),None);
         f.leave();
-        f.observe(Some(Scope { visit: 5, ..a }), true);
-        assert_eq!(f.draft(), "Fixture");
-        assert!(!f.terminal(new, Ok("stale".into())));
-        f.observe(Some(Scope { login: 3, visit: 6, ..a }), true);
+        let b = Scope { visit:5,..a };
+        f.observe(Some(b),true);
+        f.observe_discussions(Some(copy_visit(b,true)));
+        assert_eq!(f.stage,Stage::Home);
+        assert_eq!(f.draft(),"Fixture");
+        assert!(!f.copy_requested());
+        assert_eq!(f.present_copy(7,true,true,false),None);
+        assert_eq!(f.present_copy(8,true,false,true),None);
+        assert_eq!(f.present_copy(9,true,true,false),Some(help_discussions::URL));
+        f.record_queued_copy(9);
+        assert!(f.copy_requested());
+        f.observe(Some(Scope { login:3,visit:6,..a }),true);
+        assert!(!f.copy_requested());
         assert!(f.draft().is_empty());
+        assert_eq!(f.present_copy(10,true,true,false),None);
     }
     #[test]
     fn w37_report_cannot_confirm_from_skipped_paint_or_new_visit() {
@@ -940,14 +917,14 @@ mod tests {
         f.presented(5, true, false, false); // holds are allowed across visible frames
         f.presented(6, true, true, false);
         assert!(f.confirm(6));
-        f.presented(7, true, false, true);
-        f.presented(8, false, true, false);
-        assert!(f.begin_send(8, Some(Service(8))).is_none());
-        f.observe(Some(Scope { visit: a.visit + 1, ..a }), true);
-        assert!(f.begin_send(8, Some(Service(8))).is_none());
-        assert_eq!(f.stage, Stage::Home);
-        assert_eq!(f.draft(), "Fixture");
-        assert!(f.receipt().is_none());
+        f.observe_discussions(Some(copy_visit(a,true)));
+        assert_eq!(f.present_copy(7,true,false,true),None);
+        assert_eq!(f.present_copy(8,false,true,false),None);
+        f.observe(Some(Scope { visit: a.visit+1,..a }),true);
+        assert_eq!(f.present_copy(8,true,true,false),None);
+        assert_eq!(f.stage,Stage::Home);
+        assert_eq!(f.draft(),"Fixture");
+        assert!(!f.copy_requested());
     }
 
     #[test]
@@ -961,8 +938,9 @@ mod tests {
         f.presented(4, true, false, true);
         f.presented(5, true, true, false);
         assert!(f.confirm(5));
-        f.presented(5, true, true, true);
-        assert!(f.begin_send(5, Some(Service(1))).is_none());
+        f.observe_discussions(Some(copy_visit(scope(),true)));
+        assert_eq!(f.present_copy(5,true,true,true),None);
         assert_eq!(f.stage, Stage::Confirm);
+        assert!(!f.copy_requested());
     }
 }

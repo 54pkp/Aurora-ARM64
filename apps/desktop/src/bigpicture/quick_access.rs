@@ -74,6 +74,7 @@ mod perf_status;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod hud_state;
 mod help_report;
+mod help_discussions;
 mod lobby_invites;
 
 const OPEN_SECS: f32 = 0.24;
@@ -6594,6 +6595,19 @@ fn show_with_geometry(
     let restore_report = report_scope.filter(|scope| drawer.report.owner() != Some((scope.account, scope.login)))
         .and_then(|scope| f.app.qam_report_draft(scope.account, scope.login).map(str::to_owned));
     drawer.report.observe(report_scope, help_active && focused && modal_clear && !f.app.exiting);
+    // Public link copying is local and does not require an account or a network.
+    // It still belongs to this exact visible Help visit and retires on any
+    // session/transport/modal change. Private draft authority stays separate.
+    let discussions_visit = (help_active && matches!(&drawer.help_visit, HelpVisit::Report { .. })
+        && focused && modal_clear && bp.active && !f.app.exiting && !f.app.demo
+        && !f.app.login.cancelling && f.app.login.signing_in.is_none())
+        .then_some(help_discussions::Visit {
+            owner: report_scope.map(|scope| (scope.account, scope.login)),
+            transport: f.app.state.launch_epoch,
+            drawer: drawer.instance, visit: drawer.visit, page: bp.page_focus_epoch,
+            viewport: ui.ctx().viewport_id(), online: f.app.state.online(),
+        });
+    drawer.report.observe_discussions(discussions_visit);
     if let Some(draft) = restore_report { drawer.report.restore_draft(draft); }
 
 
@@ -7457,7 +7471,8 @@ fn show_with_geometry(
         } else if nav == HelpNav::Enter(HelpEntry::Report)
             && matches!(&drawer.help_visit, HelpVisit::Report { .. })
         {
-            drawer.report.open();
+            // The public destination is primary; entering Report must not
+            // automatically enter the optional private draft editor.
             enter_help_view(section, scoped_help_report_focus(&drawer.report));
         }
         if steam_skin { drawer.body_input_gate.selected(SteamRailTab::Help); }
@@ -17176,16 +17191,11 @@ fn report_text(rows: &mut DrawerRows<'_>, text: &str) {
 
 fn scoped_help_report_focus(report: &help_report::Flow) -> Id {
     use help_report::Stage;
-    if report.scope().is_none() {
-        return qa_id("help-detail-back");
-    }
     qa_id(match report.stage {
-        Stage::Home => "help-report-open",
+        Stage::Home => "help-report-copy",
         Stage::Editing => "help-report-edit",
         Stage::Review => "help-report-confirm",
-        Stage::Confirm => "help-report-send",
-        Stage::Failed => "help-report-retry",
-        Stage::Sending | Stage::Accepted => "help-detail-back",
+        Stage::Confirm => "help-report-copy-confirm",
     })
 }
 
@@ -17213,84 +17223,80 @@ fn draw_scoped_help_report(
     };
     help_caption(rows, &HelpEntry::Report.label());
     let stage = report.stage;
-    if report.scope().is_none() {
-        if logged_in {
-            draw_qam_recording_note(rows, t!("Report unavailable"));
-        } else {
-            draw_qam_recording_note(rows, t!("Sign in"));
+    let mut copy = None;
+    let draw_link = |rows: &mut DrawerRows<'_>, report: &mut help_report::Flow, key: &str| {
+        draw_qam_recording_note(rows, t!("Report a Bug opens Steam's public Big Picture discussions."));
+        draw_qam_recording_note(rows, t!("Native discussion browsing is unavailable in Aurora."));
+        // The complete immutable destination is part of the same measured
+        // action; a narrow/zoomed viewport must reveal this row before copy.
+        let label = format!("{}\n{}", t!("Copy link"), help_discussions::URL);
+        let (activated, full) = action(rows, key, &label, report.copy_available());
+        let current_pass = rows.ui.ctx().current_pass_index() == 0;
+        let copy = if current_pass {
+            report.present_copy(frame, rows.active && full, rows.active && activated, neutral)
+        } else { None };
+        if report.copy_requested() {
+            // egui queues CopyText for the platform; it has no clipboard
+            // readback here. Do not claim that a URL was opened or sent.
+            draw_qam_recording_note(rows, t!("Link copy requested. Paste it into your browser."));
         }
-    } else {
-        match stage {
-            Stage::Home => {
-                if action(rows, "help-report-open", &HelpEntry::Report.label(), true).0 {
+        copy
+    };
+
+    match stage {
+        Stage::Home => {
+            copy = draw_link(rows, report, "help-report-copy");
+            if report.scope().is_some() {
+                draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
+                if action(rows, "help-report-open", t!("Edit local draft"), true).0 {
                     report.open();
                 }
+            } else if !logged_in {
+                draw_qam_recording_note(rows, t!("Sign in to edit a local draft."));
             }
-            Stage::Editing => {
-                draw_qam_recording_note(rows, t!("Describe the issue. Do not include passwords or personal information."));
-                report_text(rows, report.draft());
-                if action(rows, "help-report-edit", t!("Edit report"), true).0 {
-                    report.edit(frame);
-                }
-                let can_review = !report.owns_input() && !report.draft().trim().is_empty();
-                if action(rows, "help-report-review", t!("Review report"), can_review).0 {
-                    report.review();
-                }
+        }
+        _ if report.scope().is_none() => {
+            draw_qam_recording_note(rows, if logged_in { t!("Report unavailable") } else { t!("Sign in") });
+        }
+        Stage::Editing => {
+            draw_qam_recording_note(rows, t!("Describe the issue. Do not include passwords or personal information."));
+            draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
+            report_text(rows, report.draft());
+            if action(rows, "help-report-edit", t!("Edit report"), true).0 {
+                report.edit(frame);
             }
-            Stage::Review => {
-                draw_qam_recording_note(rows, t!("Review the report before submitting."));
-                report_text(rows, report.draft());
-                let (activated, full) = action(rows, "help-report-confirm", t!("Confirm report"), true);
-                let active = rows.active;
-                report.presented(frame, active && full, active && activated, neutral);
-                if active && activated {
-                    report.confirm(frame);
-                }
-                if action(rows, "help-report-revise", t!("Edit report"), true).0 {
-                    report.edit_from_review();
-                }
+            let can_review = !report.owns_input() && !report.draft().trim().is_empty();
+            if action(rows, "help-report-review", t!("Review report"), can_review).0 {
+                report.review();
             }
-            Stage::Confirm => {
-                draw_qam_recording_note(rows, t!("No verified report submission service is configured. The report cannot be sent."));
-                report_text(rows, report.draft());
-                let (activated, full) = action(rows, "help-report-send", t!("Check submission availability"), true);
-                let active = rows.active;
-                report.presented(frame, active && full, active && activated, neutral);
-                if active && activated {
-                    report.submit(frame);
-                }
-                if action(rows, "help-report-revise", t!("Edit report"), true).0 {
-                    report.edit_from_review();
-                }
+        }
+        Stage::Review => {
+            draw_qam_recording_note(rows, t!("Review your local draft. Aurora will not send it."));
+            report_text(rows, report.draft());
+            let (activated, full) = action(rows, "help-report-confirm", t!("Continue to discussion link"), true);
+            let active = rows.active;
+            report.presented(frame, active && full, active && activated, neutral);
+            if active && activated { report.confirm(frame); }
+            if action(rows, "help-report-revise", t!("Edit report"), true).0 {
+                report.edit_from_review();
             }
-            Stage::Sending => {
-                draw_qam_recording_note(rows, t!("Sending report…"));
-            }
-            Stage::Failed => {
-                draw_qam_recording_note(rows, t!("Report not sent. Your draft is retained."));
-                draw_qam_recording_note(rows, t!("Submission is unavailable until a verified service is configured."));
-                if action(rows, "help-report-retry", t!("Try again"), true).0 {
-                    report.retry();
-                }
-                if action(rows, "help-report-revise", t!("Edit report"), true).0 {
-                    report.edit_from_review();
-                }
-            }
-            Stage::Accepted => {
-                if let Some(id) = report.receipt() {
-                    draw_qam_recording_note(rows, &format!("{}: {}", t!("Report accepted"), id));
-                }
+        }
+        Stage::Confirm => {
+            draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
+            copy = draw_link(rows, report, "help-report-copy-confirm");
+            if action(rows, "help-report-revise", t!("Edit report"), true).0 {
+                report.edit_from_review();
             }
         }
     }
-    let back_label = if stage == Stage::Accepted { t!("Done") } else { t!("Back") };
-    let clicked_back = action(rows, "help-detail-back", back_label, !report.owns_input()).0;
+    let clicked_back = action(rows, "help-detail-back", t!("Back"), !report.owns_input()).0;
     rows.active = before;
     if pending_back || clicked_back {
-        if !report.back() || report.stage == Stage::Home {
-            return Some(HelpNav::Back);
-        }
-        let id = if stage == Stage::Review
+        // B wins over a simultaneous copy/edit action; no CopyText output.
+        if !report.back() { return Some(HelpNav::Back); }
+        let id = if stage == Stage::Editing && report.stage == Stage::Home {
+            qa_id("help-report-open")
+        } else if stage == Stage::Review
             && report.stage == Stage::Editing
             && report.scope().is_some()
             && !report.owns_input()
@@ -17301,6 +17307,13 @@ fn draw_scoped_help_report(
             scoped_help_report_focus(report)
         };
         return Some(HelpNav::ReportFocus { id, back: true });
+    }
+    // Copy is intentionally deferred until all competing Back/route actions
+    // have been checked. Only the fixed public URL may ever be emitted.
+    if report.stage == stage && let Some(url) = copy {
+        rows.ui.ctx().copy_text(url.to_owned());
+        report.record_queued_copy(frame);
+        rows.ui.ctx().request_repaint();
     }
     (report.stage != stage).then(|| HelpNav::ReportFocus {
         id: scoped_help_report_focus(report),
@@ -17364,35 +17377,93 @@ fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
     assert_eq!(paint_report(&mut state, &mut report, visible, confirm, false, false), None);
     assert_eq!(
         paint_report(&mut state, &mut report, visible, confirm, true, false),
-        Some(HelpNav::ReportFocus { id: qa_id("help-report-send"), back: false }),
+        Some(HelpNav::ReportFocus { id: qa_id("help-report-copy-confirm"), back: false }),
     );
     assert_eq!(report.stage, Stage::Confirm);
-    assert!(report.receipt().is_none());
+    assert!(!report.copy_requested());
 
     for (old, next, expected, target) in [
-        (Stage::Confirm, Stage::Review, "help-report-send", "help-report-confirm"),
+        (Stage::Confirm, Stage::Review, "help-report-copy-confirm", "help-report-confirm"),
         (Stage::Review, Stage::Editing, "help-report-confirm", "help-report-review"),
-        (Stage::Editing, Stage::Home, "help-report-edit", "gap12-report"),
+        (Stage::Editing, Stage::Home, "help-report-edit", "help-report-open"),
     ] {
         assert_eq!(report.stage, old);
         // Keep the original narrow viewport and simultaneous A + Cancel.
         let returned = paint_report(&mut state, &mut report, screen, qa_id(expected), true, true);
         assert_eq!(report.stage, next);
         assert_eq!(report.draft(), draft);
-        assert!(report.receipt().is_none());
+        assert!(!report.copy_requested());
         let nav = returned.expect("real report view returned a Back intent");
         assert_eq!(
             nav,
-            if next == Stage::Home {
-                HelpNav::Back
-            } else {
-                HelpNav::ReportFocus { id: qa_id(target), back: true }
-            }
+            HelpNav::ReportFocus { id: qa_id(target), back: true }
         );
         apply_help_nav(&mut visit, &mut state, nav, HelpSupport::Offline);
         assert_eq!(state.focus.current, Some(qa_id(target)));
     }
+    assert!(matches!(visit, HelpVisit::Report { .. }));
+    // A second Back from the actual public-link entry returns to the original
+    // Help row, preserving the local draft.
+    let returned = paint_report(&mut state, &mut report, screen, qa_id("help-report-open"), true, true);
+    assert_eq!(returned, Some(HelpNav::Back));
+    apply_help_nav(&mut visit, &mut state, HelpNav::Back, HelpSupport::Offline);
+    assert_eq!(state.focus.current, Some(HelpEntry::Report.id()));
     assert!(matches!(visit, HelpVisit::Root));
+    assert_eq!(report.draft(), draft);
+}
+
+#[test]
+fn w52_qam_report_public_link_actual_copy_command_and_cancel_scope() {
+    let screen = Rect::from_min_size(pos2(0.0,0.0), vec2(900.0,1080.0));
+    let theme = Theme::daylight();
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut state = SectionState::default();
+    let mut report = help_report::Flow::default();
+    let scope = help_discussions::Visit {
+        owner: None, transport:0, drawer:1, visit:2, page:3, viewport:egui::ViewportId::ROOT, online:false,
+    };
+    report.observe(None,true);
+    report.observe_discussions(Some(scope));
+    let id=qa_id("help-report-copy");
+    let paint = |state:&mut SectionState, report:&mut help_report::Flow, press:bool, back:bool| {
+        state.focus.current=Some(id);
+        let mut nav=None;
+        let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), focused:true, ..Default::default() },|ui|{
+            let child=clipped_child(ui,screen,screen);
+            state.focus.begin(&child,None,press);
+            let mut rows=DrawerRows {
+                ui:&child, theme:&theme, focus:&mut state.focus, clip:screen,
+                span:Rangef::new(40.0,420.0), y:30.0, s:1.495*1.5,
+                active:true, place:Place::Page, open_style:true,
+            };
+            nav=draw_scoped_help_report(&mut rows,None,report,false,true,back);
+            if !back {
+                let (rect,place)=rows.focus.focused().expect("visible fixed link action");
+                assert_eq!(place,Place::Page);
+                assert!(screen.contains_rect(rect));
+            }
+            state.focus.end(&[id],id);
+        });
+        out.textures_delta.clear();
+        let commands=out.platform_output.commands.into_iter().filter_map(|cmd|match cmd {
+            egui::OutputCommand::CopyText(text)=>Some(text),
+            _=>None,
+        }).collect::<Vec<_>>();
+        (nav,commands)
+    };
+    assert!(paint(&mut state,&mut report,true,false).1.is_empty());
+    assert!(paint(&mut state,&mut report,false,false).1.is_empty());
+    assert_eq!(paint(&mut state,&mut report,true,false).1,vec![help_discussions::URL.to_owned()]);
+    assert!(report.copy_requested());
+    assert!(paint(&mut state,&mut report,true,false).1.is_empty());
+    report.observe_discussions(Some(help_discussions::Visit { online:true,..scope }));
+    assert!(!report.copy_requested());
+    assert!(paint(&mut state,&mut report,true,false).1.is_empty());
+    assert!(paint(&mut state,&mut report,false,false).1.is_empty());
+    let (nav,copy)=paint(&mut state,&mut report,true,true);
+    assert_eq!(nav,Some(HelpNav::Back));
+    assert!(copy.is_empty());
 }
 
 fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pad_mode: bool) {
