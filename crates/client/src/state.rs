@@ -49,7 +49,7 @@ struct PropertiesQuotaObservation {
     visit: (u64, u64),
     live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ticket: crate::cloud::PropertiesQuotaTicket,
-    status: crate::cloud::PropertiesQuotaStatus,
+    status: crate::cloud::PropertiesQuotaReadStatus,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1374,6 +1374,9 @@ impl State {
             Event::PropertiesQuotaResult { ticket, result } => {
                 self.finish_properties_quota(ticket, *result);
             }
+            Event::PropertiesQuotaTypedResult { ticket, outcome } => {
+                self.finish_properties_quota_readout(ticket, *outcome);
+            }
             Event::CloudSourceReadRejected { source, request, busy } => {
                 if *request != 0 && source.is_owner(self.steam_id, self.launch_epoch)
                     && self.online() && self.phase == Phase::LoggedIn
@@ -2674,24 +2677,26 @@ impl State {
     pub fn properties_quota_status(&self, app: AppId, visit: (u64, u64))
         -> Option<crate::cloud::PropertiesQuotaStatus>
     {
+        self.properties_quota_read_status(app, visit).map(crate::cloud::PropertiesQuotaReadStatus::legacy)
+    }
+
+    pub fn properties_quota_read_status(&self, app: AppId, visit: (u64, u64))
+        -> Option<crate::cloud::PropertiesQuotaReadStatus>
+    {
         let obs = self.properties_quota.as_ref()?;
         (self.properties_quota_allowed(app) && obs.visit == visit && obs.ticket.app == app
             && obs.ticket.current(self.steam_id, self.launch_epoch)).then_some(obs.status)
     }
 
-    /// One initial request for this view; a retry requires the current incomplete/
-    /// failed result and replaces the old ticket before it can be observed again.
+    /// One initial request per view. Only a deliberate retry on an eligible
+    /// current readout replaces the ticket; never retry denied or retired scope.
     pub fn begin_properties_quota(&mut self, app: AppId, visit: (u64, u64), retry: bool)
         -> Option<crate::cloud::PropertiesQuotaTicket>
     {
-        use crate::cloud::PropertiesQuotaStatus::*;
+        use crate::cloud::PropertiesQuotaReadStatus::*;
         if !self.properties_quota_allowed(app) { self.retire_properties_quota(); return None; }
-        let current = self.properties_quota_status(app, visit);
-        let admissible = match (retry, current) {
-            (false, None) | (true, Some(Failed)) => true,
-            (true, Some(Ready(q))) => q.used.is_none() || q.limit.is_none(),
-            _ => false,
-        };
+        let current = self.properties_quota_read_status(app, visit);
+        let admissible = if retry { current.is_some_and(|status| status.can_retry()) } else { current.is_none() };
         if !admissible { return None; }
         self.retire_properties_quota();
         let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2701,18 +2706,24 @@ impl State {
         Some(ticket)
     }
 
-    /// A failed send may retire Pending as Failed, never manufacture capacity.
+    /// The queue did not accept this attempt; never manufacture capacity.
     pub fn properties_quota_send_failed(&mut self, ticket: &crate::cloud::PropertiesQuotaTicket) {
-        self.finish_properties_quota(ticket, None);
+        self.finish_properties_quota_readout(ticket, crate::cloud::PropertiesQuotaOutcome::TransportUnavailable);
     }
 
     fn finish_properties_quota(&mut self, ticket: &crate::cloud::PropertiesQuotaTicket,
         result: Option<crate::cloud::PropertiesQuota>)
     {
-        use crate::cloud::PropertiesQuotaStatus::*;
+        self.finish_properties_quota_readout(ticket, crate::cloud::PropertiesQuotaOutcome::from_legacy(result));
+    }
+
+    fn finish_properties_quota_readout(&mut self, ticket: &crate::cloud::PropertiesQuotaTicket,
+        outcome: crate::cloud::PropertiesQuotaOutcome)
+    {
+        use crate::cloud::PropertiesQuotaReadStatus::*;
         if !self.properties_quota_allowed(ticket.app) || !ticket.current(self.steam_id, self.launch_epoch) { return; }
         if let Some(obs) = &mut self.properties_quota && obs.ticket.same(ticket) && obs.status == Pending {
-            obs.status = result.map_or(Failed, Ready);
+            obs.status = Finished(outcome);
         }
     }
 
@@ -6049,6 +6060,47 @@ mod w44_properties_quota_tests {
         assert_eq!(s.properties_quota_status(10, visit), Some(Pending));
         s.apply(&Event::PropertiesQuotaResult { ticket: new, result });
         assert_eq!(s.properties_quota_status(10, visit), Some(Ready(result.unwrap())));
+    }
+
+    #[test]
+    fn w52_properties_quota_typed_states_are_per_ticket_with_explicit_retry_only() {
+        use crate::cloud::{PropertiesQuotaOutcome as R, PropertiesQuotaReadout as Readout,
+            PropertiesQuotaReadStatus as Status};
+        let mut s = fixture();
+        let bytes = |used, limit| Readout { bytes: Q { used, limit },
+            existing_files: None, max_files: None };
+        let zero = R::Complete(bytes(Some(0), Some(0)));
+        let cases = [
+            (zero, false),
+            (R::Partial(bytes(Some(0), None)), true),
+            (R::Empty, true),
+            (R::Conflict(bytes(Some(17), Some(3))), true),
+            (R::TimedOut, true),
+            (R::ServerUnavailable, true),
+            (R::TransportUnavailable, true),
+            (R::ScopeUnavailable, true),
+            (R::PermissionDenied, false),
+            (R::IdentityLost, false),
+            (R::InvalidReply, true),
+            (R::RequestFailed, true),
+        ];
+        for (idx, (outcome, can_retry)) in cases.into_iter().enumerate() {
+            let visit = (1, idx as u64 + 1);
+            let first = s.begin_properties_quota(10, visit, false).unwrap();
+            assert_eq!(s.properties_quota_read_status(10, visit), Some(Status::Pending));
+            s.apply(&Event::PropertiesQuotaTypedResult { ticket: first.clone(), outcome });
+            assert_eq!(s.properties_quota_read_status(10, visit), Some(Status::Finished(outcome)));
+            assert!(s.begin_properties_quota(10, visit, false).is_none(), "no automatic second request");
+            assert_eq!(s.begin_properties_quota(10, visit, true).is_some(), can_retry);
+            s.apply(&Event::PropertiesQuotaTypedResult { ticket: first, outcome: zero });
+            assert_eq!(s.properties_quota_read_status(10, visit),
+                Some(if can_retry { Status::Pending } else { Status::Finished(outcome) }));
+        }
+        let visit = (2, 1);
+        let first = s.begin_properties_quota(10, visit, false).unwrap();
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 21 });
+        s.apply(&Event::PropertiesQuotaTypedResult { ticket: first, outcome: zero });
+        assert!(s.properties_quota_read_status(10, visit).is_none(), "retired identity publishes no quota");
     }
 
     #[test]
