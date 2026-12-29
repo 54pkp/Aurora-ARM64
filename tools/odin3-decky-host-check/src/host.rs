@@ -267,6 +267,7 @@ pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> Con
     let (post, events) = mpsc::channel(8);
     let frames = Arc::new(Mutex::new(None));
     let client = runtime::Client {
+        modal_hub: None,
         events: post,
         ctx: egui::Context::default(),
         frames: frames.clone(),
