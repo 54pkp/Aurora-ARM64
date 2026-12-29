@@ -97,6 +97,13 @@
         fn installed_panel_available(base_enabled: bool, copy_live: bool, busy: bool) -> bool {
             base_enabled && copy_live && !busy
         }
+        fn installed_verify_needs_reveal(target: Rect, viewport: Rect) -> bool {
+            target.is_finite() && target.is_positive() && viewport.is_finite()
+                && target.height() <= viewport.height()
+                && target.left() >= viewport.left() && target.right() <= viewport.right()
+                && !viewport.contains_rect(target)
+        }
+
         fn installed_root_retired(row: Id, availability: [(Id, bool); 4]) -> bool {
             availability.into_iter().any(|(id, available)| id == row && !available)
         }
@@ -217,6 +224,14 @@
             assert!(installed_root_retired(scan, after));
             assert!(!installed_root_retired(move_id, after));
             assert!(!installed_root_retired(Id::new("unrelated"), after));
+            for scale in [1.0, 1.25, 1.5] {
+                let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 160.0) * scale);
+                let target = |y: f32, h: f32| Rect::from_min_size(pos2(8.0, y * scale), vec2(240.0, h) * scale);
+                assert!(installed_verify_needs_reveal(target(-16.0, 48.0), viewport));
+                assert!(installed_verify_needs_reveal(target(172.0, 48.0), viewport));
+                assert!(!installed_verify_needs_reveal(target(24.0, 48.0), viewport));
+                assert!(!installed_verify_needs_reveal(target(-16.0, 168.0), viewport));
+            }
             assert_eq!(installed_return_target(Some(scan),move_id,verify_id,manage_id,true,true,true,None),move_id);
             assert_eq!(installed_return_target(Some(scan),move_id,verify_id,manage_id,true,true,true,Some(scan)),scan);
             assert_eq!(installed_return_target(None,move_id,verify_id,manage_id,false,false,false,Some(scan)),scan);
@@ -622,6 +637,21 @@
             };
             let is_scoped_move_action = |row| odin_body && (row == move_id || row == move_back
                 || row == scan_id || row == manage_id || row == manage_back);
+            let verify_id = Id::unique(("bp-manage-verify", id));
+            let reveal_verify = |ui: &Ui, focus: &mut Focus, row: Id, target: Rect| {
+                // Partial visibility reaches Focus::item, but the integrity
+                // witness correctly rejects it. Turn the edge into a reveal,
+                // not an activation of either Verify or Cancel verification.
+                if odin_body && row == verify_id && fresh && ui.is_enabled() && ui.is_visible()
+                    && !ui.ctx().will_discard() && focus.last_dir.is_none() && !focus.moved
+                    && focus.controller_press_on(row)
+                    && installed_verify_needs_reveal(target, clip.intersect(ui.clip_rect()))
+                {
+                    focus.take_press();
+                    focus.redirect_direction(row);
+                    ui.ctx().request_repaint();
+                }
+            };
             let draw_action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
                                title: &str, caption: &str, disabled: Option<&str>| {
                 let base_h = if odin_body { card_detail_h } else { row_h };
@@ -656,6 +686,7 @@
                             title, caption, reason, odin_body, s);
                         return (false, target);
                     }
+                    reveal_verify(ui, focus, row, target);
                     let move_gesture = is_scoped_move_action(row).then(||
                         begin_complete_property_row(ui,focus,row,target,clip,move_action_scope(row)));
                     let hit = if odin_body {
@@ -700,6 +731,7 @@
                     return (false, target);
                 }
                 let (focus_here, pressed) = if disabled.is_none() {
+                    reveal_verify(ui, focus, row, target);
                     let move_gesture = is_scoped_move_action(row).then(||
                         begin_complete_property_row(ui,focus,row,target,clip,move_action_scope(row)));
                     let hit = focus.item(ui, row, target, clip, Place::Page);
@@ -776,7 +808,6 @@
                 None
             };
             let manage_ready = allow_scoped_panel;
-            let verify_id=Id::unique(("bp-manage-verify",id));
             let legacy_verify_ready=has_manage_snapshot&&!busy&&!running&&copy_live&&base_enabled;
             #[cfg(all(target_os="linux",target_arch="aarch64"))]
             let verify_ready=if qa_legacy{legacy_verify_ready}else{

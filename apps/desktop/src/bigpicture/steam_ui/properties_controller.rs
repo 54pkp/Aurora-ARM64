@@ -37,6 +37,25 @@
         assert!(!controller_property_action_pass(true, true, true));
     };
 
+    fn controller_selector_needs_reveal(target: Rect, viewport: Rect) -> bool {
+        target.is_finite() && target.is_positive() && viewport.is_finite()
+            && target.height() <= viewport.height()
+            && target.left() >= viewport.left() && target.right() <= viewport.right()
+            && !viewport.contains_rect(target)
+    }
+
+    #[cfg(test)]
+    {
+        for scale in [1.0, 1.25, 1.5] {
+            let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 160.0) * scale);
+            let target = |y: f32, h: f32| Rect::from_min_size(pos2(8.0, y * scale), vec2(240.0, h) * scale);
+            assert!(controller_selector_needs_reveal(target(-16.0, 48.0), viewport));
+            assert!(controller_selector_needs_reveal(target(172.0, 48.0), viewport));
+            assert!(!controller_selector_needs_reveal(target(24.0, 48.0), viewport));
+            assert!(!controller_selector_needs_reveal(target(-16.0, 168.0), viewport));
+        }
+    }
+
     // The classic layout measures the configurator link after the selectors.
     // Fence the return before any row can consume an edge, but still record
     // the actual link geometry where it is painted.
@@ -198,8 +217,20 @@
         let normal_h = if odin_body { card_h } else { row_h };
         let h = stacked.as_ref().map_or(normal_h, |layout| layout.height.max(normal_h));
         let r = Rect::from_min_size(pos2(left, top), vec2(width, h));
+        let viewport = clip.intersect(ui.clip_rect());
         let hit_rect = properties_customization::selector_hit_rect(
-            r, stacked.as_ref().map(|layout| layout.well), clip.intersect(ui.clip_rect()));
+            r, stacked.as_ref().map(|layout| layout.well), viewport);
+        // The complete-row guard consumes A before Focus::item can reveal a
+        // scrolled selector. Use that edge only to reveal its measured target;
+        // a subsequent press on settled geometry is still required to open it.
+        if odin_body && input_scope.is_some() && ui.is_enabled() && ui.is_visible()
+            && focus.last_dir.is_none() && !focus.moved && focus.controller_press_on(row_id)
+            && controller_selector_needs_reveal(hit_rect, viewport)
+        {
+            focus.take_press();
+            focus.redirect_direction(row_id);
+            ui.ctx().request_repaint();
+        }
         let activated = guarded_complete_property_row(ui, focus, row_id,
             hit_rect, clip, input_scope, |ui, focus| {
             if let Some(layout) = stacked {
