@@ -2732,7 +2732,7 @@ pub(crate) mod live_output {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn snapshot() -> Vec<Output> {
-        sway(&["-r", "-t", "get_outputs"]).as_ref().map(parse).unwrap_or_default()
+        dock_profile::sway_outputs().ok().as_ref().map(parse).unwrap_or_default()
     }
 
     #[cfg(target_os = "linux")]

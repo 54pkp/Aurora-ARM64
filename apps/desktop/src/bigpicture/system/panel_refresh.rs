@@ -487,7 +487,7 @@ fn build_swaymsg_command(swaymsg_bin: &Path, swaysock: Option<&Path>) -> std::pr
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn build_sway_get_outputs_command(
+pub(super) fn build_sway_get_outputs_command(
     swaymsg_bin: &Path,
     swaysock: Option<&Path>,
 ) -> std::process::Command {

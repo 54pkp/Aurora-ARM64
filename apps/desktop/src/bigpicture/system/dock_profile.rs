@@ -1028,11 +1028,17 @@ fn ipc_ack(raw: &serde_json::Value) -> Result<(),String> {
 
 #[cfg(target_os="linux")]
 fn command_output<S: AsRef<std::ffi::OsStr>>(tool: &str, args: &[S]) -> Result<String,String> {
+    let mut cmd = tokio::process::Command::new(tool);
+    cmd.args(args);
+    run_command_output(tool, cmd)
+}
+
+#[cfg(target_os="linux")]
+fn run_command_output(tool: &str, mut cmd: tokio::process::Command) -> Result<String,String> {
     // Called only on our blocking workers. Cancellation kills the subprocess,
     // not just its waiter, so a wedged compositor cannot hold the controller.
     let rt = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
-    let mut cmd = tokio::process::Command::new(tool);
-    cmd.args(args).env("LC_ALL","C").kill_on_drop(true);
+    cmd.env("LC_ALL","C").kill_on_drop(true);
     let out = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3),cmd.output()).await })
         .map_err(|_| format!("{tool} timed out"))?.map_err(|e| format!("{tool}: {e}"))?;
     if !out.status.success() {
@@ -1044,8 +1050,13 @@ fn command_output<S: AsRef<std::ffi::OsStr>>(tool: &str, args: &[S]) -> Result<S
 }
 
 #[cfg(target_os="linux")]
-fn sway_outputs() -> Result<serde_json::Value,String> {
-    let v: serde_json::Value = serde_json::from_str(&command_output("swaymsg",&["-r","-t","get_outputs"])?)
+pub(super) fn sway_outputs() -> Result<serde_json::Value,String> {
+    if !live_dock_session() { return Err("Managed display session unavailable".into()); }
+    // The Odin bundle need not be on PATH. Resolve only this fixed read
+    // command and inherit the managed session's SWAYSOCK without discovery.
+    let bin = super::panel_refresh::resolve_swaymsg_bin();
+    let read = super::panel_refresh::build_sway_get_outputs_command(&bin, None);
+    let v: serde_json::Value = serde_json::from_str(&run_command_output("swaymsg", read.into())?)
         .map_err(|e| e.to_string())?;
     if !v.is_array() { return Err("invalid Sway output list".into()); }
     Ok(v)
@@ -1605,6 +1616,27 @@ mod tests {
             assert_eq!(old_error.clone().for_current(&source).detail, "old output failure");
             assert!(!old_error.for_current(&changed).detail.contains("old output failure"));
         }
+    }
+
+    #[test]
+    fn w51_settings_and_dock_share_read_only_outputs_without_losing_the_panel() {
+        use super::super::{display_ergonomics::live_output, panel_refresh};
+        let bin = Path::new("bundle/libexec/sway-rotation/swaymsg");
+        let read = panel_refresh::build_sway_get_outputs_command(bin, None);
+        assert_eq!(read.get_program(), bin.as_os_str());
+        assert!(read.get_args().eq(["-t", "get_outputs", "-r"].map(std::ffi::OsStr::new)));
+        assert!(read.get_envs().next().is_none());
+
+        let reply = serde_json::json!([
+            {"name":"DSI-1","active":true,"power":true,"transform":"90",
+             "current_mode":{"width":1080,"height":1920,"refresh":120088}},
+            {"name":"DP-1","active":false}
+        ]);
+        let outputs = live_output::parse(&reply);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].id.0, HANDHELD_CONNECTOR);
+        assert_eq!(outputs[0].mode, Some((1080, 1920, 120088)));
+        assert!(parse_sway_get_outputs_external(&reply.to_string()).is_empty());
     }
 
     #[test]
