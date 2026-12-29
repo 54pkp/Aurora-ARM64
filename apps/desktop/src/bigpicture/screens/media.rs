@@ -2318,26 +2318,53 @@ fn ordered_steam_rows<'a>(local: &'a [SteamMediaRow], cloud: &'a [SteamMediaRow]
     rows
 }
 
-// Calibrate with the official layout once (the four columns plus one tile of the
-// next row). Inventory length only sets the scroll extent; it never allocates a
-// tile rectangle or requests a decoder for every album record.
+// The official wide layout is unchanged; on compact viewports drop columns
+// before the thumbnails become too short to operate. Only one row is stored.
 struct SteamGridWindow {
     template: Vec<steam_skin_views::MediaTileLayout>,
+    cols: usize,
     stride: f32,
     count: usize,
 }
 
 impl SteamGridWindow {
     fn new(area: Rect, count: usize, scale: f32) -> Self {
-        let cols = steam_skin_views::MEDIA_GRID_COLUMNS;
-        let template = steam_skin_views::layout_media_grid_direct(area, if count == 0 { 0 } else { cols + 1 }, scale);
-        let stride = template.get(cols).zip(template.first()).map_or(0.0, |(b, a)| b.rect.top() - a.rect.top());
-        Self { template, stride, count }
+        let max_cols = steam_skin_views::MEDIA_GRID_COLUMNS;
+        if count == 0 {
+            return Self { template: Vec::new(), cols: max_cols, stride: 0.0, count };
+        }
+        let mut template = steam_skin_views::layout_media_grid_direct(area, max_cols + 1, scale);
+        let first = template[0].rect;
+        let gap = template[1].rect.left() - first.right();
+        let row_gap = template[max_cols].rect.top() - first.bottom();
+        let content_w = (area.width() - 2.0 * (first.left() - area.left())).max(0.0);
+        let min_width = steam_skin_views::MIN_INTERACTIVE_HEIGHT * scale.max(1.0)
+            * steam_skin_views::MEDIA_TILE_ASPECT;
+        let cols = (1..=max_cols).rev()
+            .find(|&n| content_w >= n as f32 * min_width + (n - 1) as f32 * gap)
+            .unwrap_or(1);
+        let mut stride = template[max_cols].rect.top() - first.top();
+        template.truncate(cols);
+        if cols < max_cols && first.is_positive() {
+            let width = (content_w - (cols - 1) as f32 * gap) / cols as f32;
+            let height = width / steam_skin_views::MEDIA_TILE_ASPECT;
+            let factor = width / first.width();
+            stride = height + row_gap;
+            for (col, tile) in template.iter_mut().enumerate() {
+                let old_min = tile.rect.min;
+                let min = pos2(first.left() + col as f32 * (width + gap), first.top());
+                let badge = tile.local_badge_rect;
+                tile.rect = Rect::from_min_size(min, vec2(width, height));
+                tile.local_badge_rect = Rect::from_min_max(
+                    min + (badge.min - old_min) * factor, min + (badge.max - old_min) * factor);
+            }
+        }
+        Self { template, cols, stride, count }
     }
 
     fn tile(&self, index: usize, offset: f32) -> Option<steam_skin_views::MediaTileLayout> {
         if index >= self.count { return None; }
-        let cols = steam_skin_views::MEDIA_GRID_COLUMNS;
+        let cols = self.cols;
         let mut tile = self.template.get(index % cols)?.clone();
         let shift = vec2(0.0, (index / cols) as f32 * self.stride - offset);
         tile.rect = tile.rect.translate(shift);
@@ -2355,7 +2382,7 @@ impl SteamGridWindow {
         let top = first.rect.top() - offset;
         let lo = (((clip.top() - top) / self.stride).floor().max(0.0) as usize).saturating_sub(1);
         let hi = (((clip.bottom() - top) / self.stride).ceil().max(0.0) as usize).saturating_add(1);
-        let cols = steam_skin_views::MEDIA_GRID_COLUMNS;
+        let cols = self.cols;
         lo.saturating_mul(cols).min(self.count)..hi.saturating_mul(cols).min(self.count)
     }
 
@@ -2363,7 +2390,7 @@ impl SteamGridWindow {
         if pos >= self.count || self.stride <= 0.0 || !viewport_height.is_finite() || viewport_height <= 0.0 {
             return None;
         }
-        let cols = steam_skin_views::MEDIA_GRID_COLUMNS;
+        let cols = self.cols;
         let rows = (viewport_height / self.stride).floor().max(1.0) as usize;
         let last = (self.count - 1) / cols;
         let row = if down { (pos / cols).saturating_add(rows).min(last) }
@@ -2373,7 +2400,7 @@ impl SteamGridWindow {
 
     fn indices(&self, clip: Rect, offset: f32, focused: Option<usize>) -> impl Iterator<Item=usize> {
         let near = self.near_view(clip, offset);
-        let cols = steam_skin_views::MEDIA_GRID_COLUMNS;
+        let cols = self.cols;
         // A large wheel jump must not destroy gamepad focus. Register its own
         // neighbors separately, without materializing intervening offscreen rows.
         let keep = focused.filter(|&i| i < self.count).map(|i| {
@@ -2429,6 +2456,21 @@ fn steam_grid_scroll(offset: f32, viewport: f32, content: f32, manual: f32, reve
         offset
     };
     target.clamp(0.0, limit)
+}
+
+fn steam_shelf_restore_offset(offset: f32, viewport: f32, content: f32,
+    reveal: Option<(f32, f32)>, fraction: Option<f32>) -> f32
+{
+    // Rebuild the scroll position from the resolved row's new location,
+    // then use ordinary reveal/clamping if the previous placement cannot fit.
+    let restored = reveal.zip(fraction).map_or(offset, |((top, _), y)| top - y * viewport);
+    steam_grid_scroll(restored, viewport, content, 0.0, reveal)
+}
+
+fn steam_shelf_input_fence(fenced: &mut bool, projection_changed: bool, contact_busy: bool) -> bool {
+    let block = *fenced || projection_changed;
+    *fenced = block && contact_busy;
+    block
 }
 
 fn use_steam_media_loading_grid(same_scope: bool, pending: bool, failed: bool, error: Option<ShotError>) -> bool {
@@ -3891,7 +3933,11 @@ pub(in crate::bigpicture) struct Gallery {
     steam_grid_offset: f32,
     steam_grid_window: Option<(steam_skin_views::MediaViewMode, SortOrder, MediaTab)>,
     steam_grid_focus: Option<(Id, usize)>,
-    steam_grid_geometry: Option<(f32, f32, f32)>,
+    steam_grid_geometry: Option<(Rect, Rect, f32)>,
+    steam_shelf_signature: Option<u64>,
+    steam_shelf_pointer_fence: bool,
+    steam_shelf_anchor: Option<(Id, f32)>,
+    asset_return_y: Option<(Id, f32)>,
     asset_return: Option<MediaAssetReturn>,
     asset_return_pending: bool,
     asset_return_reveal: bool,
@@ -4196,6 +4242,7 @@ struct MediaAssetReturn {
     stamp: FileStamp,
     index: usize,
     offset: f32,
+    anchor_fraction: Option<f32>,
 }
 
 fn media_asset_return_index(
@@ -4491,6 +4538,7 @@ impl Gallery {
         self.asset_return = None;
         self.asset_return_pending = false;
         self.asset_return_reveal = false;
+        self.asset_return_y = None;
         self.fullscreen = true;
         self.cloud_fullscreen = None;
         self.focus_before_fullscreen = Some(origin);
@@ -4790,13 +4838,16 @@ impl Gallery {
 
     fn remember_asset_return_with_scan(&mut self, login: u64, visit: u64, deleted: bool) {
         self.asset_return_pending=false;self.asset_return_reveal=false;
+        self.asset_return_y = None;
         self.asset_return=(||{
             let album=self.album.as_ref()?;
             let stamp = album.inspected.or_else(|| deleted.then(||
                 album.thumb_stamps.get(album.at).copied().flatten()).flatten())?;
             Some(MediaAssetReturn{scope:self.scope.clone()?,login,visit,
                 path:album.entry_path(album.at)?,stamp,index:album.at,
-                offset:self.steam_grid_offset})
+                offset:self.steam_grid_offset,
+                 anchor_fraction: self.steam_shelf_anchor
+                     .filter(|(id, _)| *id == album.tile_focus_id(album.at)).map(|(_, y)| y)})
         })();
     }
 
@@ -4858,6 +4909,7 @@ impl Gallery {
         self.asset_return = None;
         self.asset_return_pending = false;
         self.asset_return_reveal = false;
+        self.asset_return_y = None;
         self.trim_focus_job = Some(job_id);
         self.pending_focus = Some(target);
         restore_focus(focus, target);
@@ -5023,6 +5075,7 @@ impl Gallery {
         self.pending_focus_clip = Some(path);
         // The existing authenticated explicit export-output focus takes priority.
         self.asset_return=None;self.asset_return_pending=false;self.asset_return_reveal=false;
+        self.asset_return_y = None;
     }
 
     fn start_playback(&mut self, origin: Id, source: PathBuf, f: &mut Frame, ctx: &egui::Context, view_epoch:u64) {
@@ -5098,6 +5151,10 @@ impl Gallery {
         self.trim_focus_job = None;
         self.trim_child_return_edge = false;
         self.asset_return=None;self.asset_return_pending=false;self.asset_return_reveal=false;
+        self.asset_return_y = None;
+        self.steam_shelf_anchor = None;
+        self.steam_shelf_signature = None;
+        self.steam_shelf_pointer_fence = false;
         self.confirm = None;
         self.trim = None;
         self.trim_review=None;
@@ -5241,6 +5298,8 @@ impl Gallery {
             self.page_step = 0;
             self.select_index = None;
             self.asset_return=None;self.asset_return_pending=false;self.asset_return_reveal=false;
+            self.asset_return_y = None;
+            self.steam_shelf_anchor = None;
         }
         let shared = self.shared;
         let tab = self.tab;
@@ -5256,7 +5315,10 @@ impl Gallery {
                         self.steam_grid_offset=anchor.offset;
                         self.steam_grid_focus=None;
                         self.asset_return_reveal=focus_new_clip&&album.inspected.is_some()&&!album.names.is_empty();
-                        self.pending_focus=Some(if self.asset_return_reveal{album.tile_focus_id(album.at)}else{shot_focus_id()});
+                        let target = if self.asset_return_reveal { album.tile_focus_id(album.at) } else { shot_focus_id() };
+                        self.asset_return_y = self.asset_return_reveal.then_some(anchor.anchor_fraction)
+                            .flatten().map(|y| (target, y));
+                        self.pending_focus = Some(target);
                     }else if focus_new_clip && !tab_changed && !sort_changed && self.step == 0
                         && self.page_step == 0 && self.select_index.is_none()
                         && !self.fullscreen && !self.filter_dropdown_open
@@ -5266,6 +5328,7 @@ impl Gallery {
                         if self.pending_recording_focus && is_steam_skin(ctx) {
                             self.steam_grid_focus = None;
                             self.asset_return_reveal = true;
+                            self.asset_return_y = None;
                         }
                         self.pending_focus = Some(if album.names.is_empty() {
                             if is_steam_skin(ctx) { shot_focus_id() } else { control_id(0) }
@@ -5302,6 +5365,7 @@ impl Gallery {
                 Ok(Ok(None)) => {
                     if self.asset_return_pending{
                         self.asset_return_pending=false;self.asset_return=None;self.asset_return_reveal=false;
+                        self.asset_return_y = None;
                         self.pending_focus=Some(shot_focus_id());self.d01_cancel_edge=true;
                     }
                     self.failed = false;
@@ -5314,6 +5378,7 @@ impl Gallery {
                 _ => {
                     if self.asset_return_pending{
                         self.asset_return_pending=false;self.asset_return=None;self.asset_return_reveal=false;
+                        self.asset_return_y = None;
                         self.pending_focus=Some(shot_focus_id());self.d01_cancel_edge=true;
                     }
                     self.failed = true;
@@ -7297,12 +7362,26 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         bp.media.steam_grid_offset = 0.0;
     }
     let old_offset = bp.media.steam_grid_offset;
-    let geometry=(viewport.width(),viewport.height(),scale);
+    let geometry = (viewport, grid_clip, scale);
     let geometry_changed=bp.media.steam_grid_geometry!=Some(geometry);
     bp.media.steam_grid_geometry=Some(geometry);
     let grid = SteamGridWindow::new(area,
         if view_mode == steam_skin_views::MediaViewMode::Grid { page_items.len() } else { 0 }, scale);
-    let focused_pos = page_items.iter().position(|row| bp.focus.current == Some(row.focus_id()));
+    // Bind both the visible layout and input to path+stamp IDs, not array
+    // positions. A recording arriving during a contact invalidates the old hit.
+    let mut focused_pos = None;
+    let shelf_signature = {
+        use std::hash::{Hash, Hasher};
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        page_items.len().hash(&mut digest);
+        for (pos, row) in page_items.iter().enumerate() {
+            let id = row.focus_id();
+            id.hash(&mut digest);
+            if bp.focus.current == Some(id) && focused_pos.is_none() { focused_pos = Some(pos); }
+        }
+        digest.finish()
+    };
+    let inventory_changed = bp.media.steam_shelf_signature.replace(shelf_signature) != Some(shelf_signature);
     let retired_focus = browse && focused_pos.is_none()
         && bp.media.steam_grid_focus.is_some_and(|(id, _)| bp.focus.current == Some(id));
     if retired_focus {
@@ -7385,6 +7464,18 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             MediaListEntry::Item { layout, .. } => layout.container.bottom() - viewport.top(),
         }),
     };
+    let force_reveal = content_bottom_rel.is_some() && same && browse
+        && std::mem::take(&mut bp.media.asset_return_reveal);
+    let item_rect = |pos: usize| match view_mode {
+        steam_skin_views::MediaViewMode::Grid => grid.tile(pos, 0.0).map(|tile| tile.rect),
+        steam_skin_views::MediaViewMode::List => list_item_positions
+            .get(pos)
+            .and_then(|&entry_idx| list_entries.get(entry_idx))
+            .and_then(|entry| match entry {
+                MediaListEntry::Item { layout, .. } => Some(layout.container),
+                _ => None,
+            }),
+    };
     if let Some(content_h) = content_bottom_rel {
         let allow_scroll = same && browse;
         let wheel = ui.input(|i| {
@@ -7394,8 +7485,6 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 0.0
             }
         });
-        let force_reveal=allow_scroll&&std::mem::take(&mut bp.media.asset_return_reveal);
-        if force_reveal{bp.focus.take_press();}
         let manual = if allow_scroll && !force_reveal {
             (if focused_pos.is_some() { f.stick_scroll } else { 0.0 }) - wheel
         } else {
@@ -7413,22 +7502,24 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         } else {
             None
         };
-        let reveal = reveal_pos.and_then(|pos| match view_mode {
-            steam_skin_views::MediaViewMode::Grid => grid.tile(pos, 0.0)
-                .map(|tile| (tile.rect.top() - viewport.top(), tile.rect.bottom() - viewport.top())),
-            steam_skin_views::MediaViewMode::List => list_item_positions
-                .get(pos)
-                .and_then(|&entry_idx| list_entries.get(entry_idx))
-                .and_then(|entry| match entry {
-                    MediaListEntry::Item { layout, .. } => Some((
-                        layout.container.top() - viewport.top(),
-                        layout.container.bottom() - viewport.top(),
-                    )),
-                    _ => None,
-                }),
-        });
-        bp.media.steam_grid_offset =
-            steam_grid_scroll(old_offset, viewport.height(), content_h, manual, reveal);
+        let reveal = reveal_pos.and_then(&item_rect)
+            .map(|rect| (rect.top() - viewport.top(), rect.bottom() - viewport.top()));
+        bp.media.steam_grid_offset = if force_reveal {
+            let fraction = bp.media.asset_return_y.take()
+                .filter(|(target, _)| bp.focus.current == Some(*target)).map(|(_, y)| y);
+            steam_shelf_restore_offset(old_offset, viewport.height(), content_h, reveal, fraction)
+        } else {
+            steam_grid_scroll(old_offset, viewport.height(), content_h, manual, reveal)
+        };
+        if browse && same {
+            bp.media.steam_shelf_anchor = page_items.iter().enumerate()
+                .find(|(_, row)| row.cloud.is_none() && row.index == active_idx)
+                .and_then(|(pos, row)| {
+                    let shown = item_rect(pos)?.translate(vec2(0.0, -bp.media.steam_grid_offset));
+                    (viewport.height() > 0.0 && shown.intersect(grid_clip).is_positive())
+                        .then(|| (row.focus_id(), (shown.top() - viewport.top()) / viewport.height()))
+                });
+        }
         let shift = vec2(0.0, -bp.media.steam_grid_offset);
         match view_mode {
             steam_skin_views::MediaViewMode::Grid => {} // tiles are projected at the final offset below
@@ -7452,10 +7543,16 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     } else {
         bp.media.steam_grid_offset = 0.0;
+        bp.media.steam_shelf_anchor = None;
     }
-    if bp.media.steam_grid_offset != old_offset {
-        ui.ctx().request_repaint();
-    }
+    let scrolled = bp.media.steam_grid_offset != old_offset;
+    if scrolled { ui.ctx().request_repaint(); }
+    let projection_changed = page_changed || geometry_changed || inventory_changed || force_reveal || scrolled;
+    let pointer_busy = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    let pointer_fenced = steam_shelf_input_fence(&mut bp.media.steam_shelf_pointer_fence,
+        projection_changed || !browse, pointer_busy);
+    if browse && projection_changed { bp.focus.take_press(); }
+    if browse && pointer_fenced { bp.focus.retire_drawer_pointer_for_repaint(); }
 
     if same && !page_items.is_empty() {
         bp.media.card_thumbs.set_visible_budget(grid.near_view(grid_clip, bp.media.steam_grid_offset).len());
@@ -8753,7 +8850,7 @@ mod tests {
         let original_path = album.entry_path(0).unwrap();
         let anchor = MediaAssetReturn {
             scope: (7, 42, temp.path().to_path_buf()), login: 3, visit: 4,
-            path: original_path, stamp: a, index: 0, offset: 137.0,
+            path: original_path, stamp: a, index: 0, offset: 137.0, anchor_fraction: None,
         };
         assert_eq!(anchor.resolve(&album), Some(0));
         assert_eq!(anchor.resolve_after_action(&album, true), Some(1));
@@ -8800,6 +8897,7 @@ mod tests {
             scope_login_epoch: 3, steam_grid_offset: 137.0, ..Default::default()
         };
         let original = gallery.album.as_ref().unwrap().tile_focus_id(0);
+        gallery.steam_shelf_anchor = Some((original, 0.25));
         let mut focus = crate::bigpicture::focus::Focus::default();
         gallery.open_local_steam_fullscreen(&mut focus, original, 3, 4);
         assert!(gallery.fullscreen);
@@ -8808,6 +8906,7 @@ mod tests {
         assert!(!anchor.current(gallery.scope.as_ref(), 9, 4));
         assert!(!anchor.current(gallery.scope.as_ref(), 3, 5));
         assert_eq!(anchor.offset, 137.0);
+        assert_eq!(anchor.anchor_fraction, Some(0.25));
         let album = gallery.album.as_mut().unwrap();
         album.at = 1;
         album.inspected = Some(b);
@@ -10249,6 +10348,54 @@ mod tests {
     }
 
     #[test]
+    fn w52_media_grid_restores_original_after_reflow_and_replay_insert() {
+        let area = Rect::from_min_size(pos2(20.0, 35.0), vec2(410.0, 270.0));
+        let old = SteamGridWindow::new(area, 50, 1.0);
+        let next = SteamGridWindow::new(area, 54, 1.5);
+        assert_eq!((old.cols, next.cols), (4, 2));
+        let original = PathBuf::from("one/same.mp4");
+        let other = PathBuf::from("two/same.mp4");
+        let stamp = FileStamp(1, 2, 3, 4, 5);
+        let replacement = FileStamp(1, 12, 3, 4, 5);
+        let index = media_asset_return_index(&original, stamp, 21, [
+            (21, other.clone(), stamp), (32, original.clone(), stamp),
+        ]).unwrap();
+        assert_eq!(index, 32);
+        let bounds = |grid: &SteamGridWindow, index| {
+            let rect = grid.tile(index, 0.0).unwrap().rect;
+            let top = grid.tile(0, 0.0).unwrap().rect.top();
+            (rect.top() - top, rect.bottom() - top)
+        };
+        let view_before = 270.0;
+        let view_after = 210.0;
+        let saved_offset = bounds(&old, 21).0 - 0.25 * view_before;
+        let fraction = (bounds(&old, 21).0 - saved_offset) / view_before;
+        let reveal = bounds(&next, index);
+        let content = bounds(&next, 53).1;
+        let restored = steam_shelf_restore_offset(saved_offset, view_after, content, Some(reveal), Some(fraction));
+        assert!((reveal.0 - restored - view_after * 0.25).abs() < 0.01);
+        assert!(next.tile(index, restored).unwrap().rect.height() >= steam_skin_views::MIN_INTERACTIVE_HEIGHT);
+        assert!(next.jump(index, view_after, true).unwrap() > index);
+        assert_ne!(local_media_focus_id(&original, stamp), local_media_focus_id(&other, stamp));
+        assert_eq!(media_asset_return_index(&original, stamp, 21, [
+            (21, other, stamp), (32, original.clone(), replacement),
+        ]), Some(21), "a replacement at the same path is never restored");
+        assert_eq!(media_asset_return_index(&original, stamp, 21, [
+            (32, original.clone(), replacement),
+        ]), None);
+    }
+
+    #[test]
+    fn w52_media_grid_drains_held_contact_across_projection_change() {
+        let mut fenced = false;
+        assert!(!steam_shelf_input_fence(&mut fenced, false, true)); // legitimate down
+        assert!(steam_shelf_input_fence(&mut fenced, true, true));  // reorder while held
+        assert!(steam_shelf_input_fence(&mut fenced, false, true)); // stable release frame
+        assert!(steam_shelf_input_fence(&mut fenced, false, false)); // neutral pass
+        assert!(!steam_shelf_input_fence(&mut fenced, false, true)); // independent tap
+    }
+
+    #[test]
     fn media_provider_missing_last_file_stays_unavailable_not_empty() {
         let root = tempfile::tempdir().unwrap();
         let path = location(root.path(), 42, 730).unwrap();
@@ -11027,6 +11174,7 @@ mod tests {
             stamp: FileStamp(1, 2, 3, 4, 5),
             index: 0,
             offset: 17.0,
+            anchor_fraction: None,
         });
 
         // Manual Back still rescans with the original asset/tile identity.
