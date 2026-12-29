@@ -3251,6 +3251,9 @@ struct LibraryGridFocusObservation {
     tab: LibraryTab,
     collection: Option<CollectionKey>,
     focused: Option<(Id, f32)>,
+    // The last presented tile and its actual body clip, not the outer page
+    // viewport. A resize can clip the same row without changing its ordinal.
+    geometry: Option<(Rect, Rect)>,
     anchor: Option<super::super::screens::library_search::GridAnchor<Id>>,
     revealing: Option<Id>,
     opened_detail: bool,
@@ -3332,8 +3335,22 @@ fn recover_repacked_game_focus(
                 && (rect.top() < interact.top() || rect.bottom() > interact.bottom()));
         let relocated = previous.and_then(|p| p.focused).is_some_and(|(old_id, old_y)|
             old_id == id && (old_y - (rect.top() - grid_top)).abs() > 0.5);
+        // A previously whole tile may lose its lower edge when the body
+        // shrinks, or grow in place at a different zoom. Its row offset can
+        // remain bit-for-bit identical (especially on a short final row).
+        // Do not infer a resize from scrolling the tile alone, and never
+        // wrest control from a deliberate manual scroll of this owner.
+        let reflowed = manual_owner != Some(id) && previous.is_some_and(|p| {
+            p.focused.is_some_and(|(old_id, _)| old_id == id)
+                && p.geometry.is_some_and(|(old_rect, old_clip)| {
+                    old_clip.contains_rect(old_rect)
+                        && ((old_rect.height() - rect.height()).abs() > 0.5
+                            || (old_clip.top() - interact.top()).abs() > 0.5
+                            || (old_clip.bottom() - interact.bottom()).abs() > 0.5)
+                })
+        });
         let manual_confirm = manual_owner == Some(id) && bp.focus.controller_press_on(id);
-        if !outside || (!manual_confirm && !relocated_on_return && !relocated
+        if !outside || (!manual_confirm && !relocated_on_return && !relocated && !reflowed
             && !previous.is_some_and(|p| p.revealing == Some(id))) {
             return None;
         }
@@ -3588,6 +3605,7 @@ fn draw_capsule_grid(
                 if let Some(mut old) = keep {
                     old.scope = scope;
                     old.empty = true;
+                    old.geometry = None;
                     old.opened_detail = false;
                     old.revealing = None;
                     old.manual_owner = None;
@@ -3813,6 +3831,7 @@ fn draw_capsule_grid(
         ui.ctx().data_mut(|data| data.insert_temp(observation_key, LibraryGridFocusObservation {
             scope, tab: model.active_tab, collection: collection.cloned(),
             focused: paint_focus.zip(index.map(|i| tile(i).top() - top)),
+            geometry: index.map(|i| (tile(i), clip.intersect(input.view))),
             anchor,
             revealing: recovering.filter(|id| Some(*id) == paint_focus),
             manual_owner: manual_owner.filter(|id| Some(*id) == paint_focus),
@@ -6907,6 +6926,7 @@ mod tests {
             tab: super::LibraryTab::Collections,
             collection: Some(key.clone()),
             focused: Some((card, 2.0)),
+            geometry: None,
             anchor: None,
             revealing: None,
             opened_detail: false,
@@ -6980,6 +7000,86 @@ mod tests {
         state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 4 });
         assert_eq!(state.launch_epoch, 4);
         state
+    }
+
+    #[test]
+    fn w51_stationary_short_final_row_reflows_without_stealing_manual_scroll() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let tight = Rect::from_min_max(view.min, view.right_bottom() - vec2(0.0, 96.0));
+        let scale = 1.0;
+        let metrics = compute_library_grid_metrics(view, scale);
+        let stride = metrics.card_h + metrics.row_gap;
+        let (mut model, _, _) = multirow_fixture(view);
+        model.games.truncate(metrics.cols * 2 + 1);
+        model.counts.all_games = model.games.len();
+        model.filter_scope = Some(FilterScope { owner: 7, visit: 3, epoch: 2 });
+        let selected = model.games.last().unwrap();
+        let id = selected.focus_id;
+        let app = selected.app_id;
+        let state = w41_fixture_identity();
+        let theme = Theme::default();
+        // Row 2, column 0: exactly the single card in the final short row.
+        // Keep layout and row y constant while the painted body loses space.
+        let offset = 12.0 + 2.0 * stride + metrics.card_h - (view.bottom() - 16.0);
+
+        for manual in [false, true] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            bp.scroller("page").pos = offset;
+            bp.scroller("page").target = offset;
+            let frame = |bp: &mut BigPicture, clip: Rect, stick: f32, confirm: bool| {
+                let mut action = None;
+                let resized = compute_library_grid_metrics(clip, scale);
+                assert_eq!(resized.cols, metrics.cols);
+                assert_eq!(resized.card_h, metrics.card_h);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), focused: true,
+                    ..Default::default() }, |ui| {
+                    ui.set_clip_rect(clip);
+                    bp.preferred = None;
+                    bp.focus.begin(ui, None, confirm);
+                    let mut input = base_draw_input(clip, &theme);
+                    input.family_state = Some(&state);
+                    input.stick_scroll = stick;
+                    let top = view.top() + 12.0 - bp.scroller("page").pos;
+                    let (bottom, dispatched) = draw_capsule_grid(bp, ui, clip.left() + resized.gutter, top,
+                        clip.width() - 2.0 * resized.gutter, clip, &input, &resized, &model, scale);
+                    action = dispatched;
+                    let tail = capsule_scroll_tail(resized.card_h,
+                        recent_date_strip_height(resized.card_w, resized.row_gap), scale);
+                    // Same content floor and last-row tail as draw_inner;
+                    // the host clamps before its scroll animation advances.
+                    bp.scroller("page").clamp((bottom - top + 12.0 + tail).max(clip.height()), clip.height());
+                    let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                    bp.focus.end(&preferred, model.active_tab.id());
+                });
+                out.textures_delta.clear();
+                action
+            };
+            assert_eq!(frame(&mut bp, view, 0.0, false), None);
+            let old = bp.focus.focused().unwrap().0;
+            assert!(view.contains_rect(old) && !tight.contains_rect(old));
+            if manual {
+                // A live wheel/stick owner retains the offset even through a
+                // reflow. Do not count the clip change as controller input.
+                assert_eq!(frame(&mut bp, view, 1.0, false), None);
+            }
+            assert_eq!(frame(&mut bp, tight, 0.0, false), None);
+            assert_eq!(bp.focus.current, Some(id));
+            assert_eq!(bp.focus.focused().unwrap().0, old,
+                "no scroll step yet: exactly the same registered tile, new clip");
+            let restored = bp.scroller("page").target;
+            if manual {
+                assert_eq!(restored, offset);
+                continue;
+            }
+            assert!(restored > offset, "reveal a newly clipped selected card without an extra A");
+            bp.scroller("page").pos = restored;
+            assert_eq!(frame(&mut bp, tight, 0.0, false), None);
+            assert!(tight.contains_rect(bp.focus.focused().unwrap().0));
+            assert_eq!(frame(&mut bp, tight, 0.0, true), Some(LibraryAction::OpenGame(app)),
+                "only a fresh A on the settled exact card activates");
+        }
     }
 
     #[test]
