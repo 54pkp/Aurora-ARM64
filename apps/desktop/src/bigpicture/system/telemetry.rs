@@ -149,7 +149,7 @@ pub(crate) enum Wifi {
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WifiDetails {
-    /// Sanitized active SSID when connected and readable (read-only).
+    /// Sanitized active SSID when connected and readable; spacing participates in association identity.
     pub ssid: Option<String>,
     /// Cached signal percentage `0..=100` when connected and readable.
     pub signal: Option<u8>,
@@ -366,7 +366,11 @@ impl SystemStatus {
         let label = if pending {
             t!("Wi-Fi operation pending").to_string()
         } else { match self.visible_wifi_link() {
-            Wifi::Connected => match (&self.health.wifi_details.ssid, self.health.wifi_details.signal) {
+            // Keep whitespace-only names in the link identity, not in the UI label.
+            Wifi::Connected => match (
+                self.health.wifi_details.ssid.as_deref().filter(|ssid| !ssid.trim().is_empty()),
+                self.health.wifi_details.signal,
+            ) {
                 (Some(ssid), Some(signal)) => format!("{} · {ssid} ({signal}%)", t!("Connected")),
                 (Some(ssid), None) => format!("{} · {ssid}", t!("Connected")),
                 (None, Some(signal)) => format!("{} ({signal}%)", t!("Connected")),
@@ -516,6 +520,21 @@ fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+// Unlike a Bluetooth friendly name, an nmcli SSID is also compared for
+// association changes. Leading and trailing whitespace is significant.
+fn sanitize_wifi_ssid(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(*c, '\u{061c}' | '\u{200e}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(64)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
 fn unescape_nmcli_terse(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
@@ -653,7 +672,7 @@ pub(super) fn parse_active_wifi(text: &str) -> (Option<String>, Option<u8>) {
         let line = line.trim_end_matches('\r');
         let Some(rest) = line.strip_prefix("yes:") else { continue };
         let Some((raw_ssid, raw_signal)) = rest.rsplit_once(':') else { continue };
-        let ssid = sanitize_label(&unescape_nmcli_terse(raw_ssid), 64);
+        let ssid = sanitize_wifi_ssid(&unescape_nmcli_terse(raw_ssid));
         let signal = raw_signal.trim().parse::<u8>().ok().filter(|&s| s <= 100);
         match &best {
             None => best = Some((ssid, signal)),
