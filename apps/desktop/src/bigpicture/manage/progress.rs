@@ -1,5 +1,6 @@
 //! Transfer summary. Only Downloads owns download recovery and queue actions.
-use client::download::held::Reason;
+use client::download::{TransferActivity, TransferPause, TransferReadback, held::Reason};
+use crate::builtin::downloads::{NativeQueueFrame, NativeTransferOutcome};
 use model::{DownloadPhase, DownloadStatus};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,11 +78,75 @@ fn is_paused_download(status: &DownloadStatus) -> bool {
     )
 }
 
-fn transfer_activity(status: &DownloadStatus) -> &'static str {
-    if status.verifying() {
-        "Verifying files…"
+fn transfer_activity(activity: TransferActivity) -> &'static str {
+    use TransferActivity::*;
+    match activity {
+        Preparing => "Preparing…",
+        Checking => "Checking existing files…",
+        Downloading => "Downloading",
+        DiskWrite | DiskReuse => "Writing to disk",
+        Waiting => "Waiting for content servers…",
+        Paused(TransferPause::Gameplay) => "Downloads paused while you play",
+        Paused(_) => "Paused",
+        Offline => "Offline",
+        Finishing => "Finishing…",
+        LocalVerify => "Verifying files…",
+        Failed => "The last download did not finish.",
+        Queued => "Queued",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferPresentation {
+    Observed(TransferReadback),
+    Pending(TransferActivity),
+}
+
+// Match the current job admitted by Downloads, not an AppId-only historical
+// DownloadStatus. A worker may legitimately have no first admitted sample.
+fn scoped_worker_transfer(
+    owner: model::SteamId, epoch: u64, id: model::AppId,
+    worker: Option<(model::AppId, u64)>, frame: Option<&NativeQueueFrame>,
+    online: bool, pause: Option<TransferPause>,
+) -> Option<TransferPresentation> {
+    let (app, job) = worker?;
+    if owner == 0 || epoch == 0 || id == 0 || app != id || job == 0 { return None; }
+    // A terminal result is independently scoped to the exact same job, not
+    // an error from the previous worker for this AppId.
+    if let Some(result) = frame.and_then(|frame| frame.last_result)
+        .filter(|result| (result.owner, result.login_epoch, result.app, result.job)
+            == (owner, epoch, app, job))
+    {
+        return Some(TransferPresentation::Pending(match result.outcome {
+            NativeTransferOutcome::Completed => TransferActivity::Finishing,
+            NativeTransferOutcome::Cancelled | NativeTransferOutcome::Failed => TransferActivity::Failed,
+        }));
+    }
+    if let Some(metrics) = frame.filter(|frame| frame.worker == Some((app, job)))
+        .and_then(|frame| frame.current)
+        .filter(|sample| (sample.owner, sample.login_epoch, sample.app, sample.job)
+            == (owner, epoch, app, job))
+        .map(|sample| sample.metrics)
+    {
+        return Some(TransferPresentation::Observed(metrics));
+    }
+    // Hold may precede the first progress receipt. It is a current worker
+    // condition, not a licence to borrow the previous worker's byte counters.
+    Some(TransferPresentation::Pending(if let Some(reason) = pause {
+        TransferActivity::Paused(reason)
+    } else if !online {
+        TransferActivity::Offline
     } else {
-        crate::builtin::downloads::held_ui::activity(status)
+        TransferActivity::Preparing
+    }))
+}
+
+fn property_worker_pause(gameplay: bool, storage: bool) -> Option<TransferPause> {
+    match (gameplay, storage) {
+        (true, false) => Some(TransferPause::Gameplay),
+        (false, true) => Some(TransferPause::Storage),
+        (true, true) => Some(TransferPause::Unspecified),
+        (false, false) => None,
     }
 }
 
@@ -220,6 +285,8 @@ enum Summary {
     BackingUp((u64, u64)),
     Restoring((u64, u64)),
     Transfer(&'static str, (u64, u64)),
+    TransferReceived(&'static str, u64),
+    PendingTransfer(&'static str),
     Queued(usize),
     Paused,
     PausedFailure,
@@ -256,12 +323,26 @@ impl Summary {
         download: Option<&DownloadStatus>,
         held: Option<(&Reason, bool)>,
         queue_index: Option<usize>,
+        transfer: Option<TransferPresentation>,
     ) -> Option<Self> {
         if storage.is_some() {
             return storage;
         }
-        if let Some(d) = download.filter(|d| is_active_download(d)) {
-            return Some(Self::Transfer(transfer_activity(d), d.shown()));
+        // Local verification is independent of the network-worker queue and
+        // must not inherit its pause, offline state, or wire denominator.
+        if let Some(d) = download.filter(|d| d.verifying()) {
+            return Some(Self::Transfer("Verifying files…", (d.disk_done, d.disk_total)));
+        }
+        if let Some(TransferPresentation::Observed(metrics)) = transfer {
+            let label = transfer_activity(metrics.phase);
+            return Some(match metrics.phase {
+                TransferActivity::Failed => Self::Incomplete,
+                TransferActivity::LocalVerify => Self::Transfer(label, (metrics.disk.done, metrics.disk.total.unwrap_or(0))),
+                _ => match metrics.network.total {
+                    Some(total) => Self::Transfer(label, (metrics.network.done, total)),
+                    None => Self::TransferReceived(label, metrics.network.done),
+                },
+            });
         }
         // A saved/queued request supersedes the previous session result.
         if let Some((reason, has_target)) = held {
@@ -277,6 +358,9 @@ impl Summary {
         if let Some(index) = queue_index {
             return Some(Self::Queued(index + 1));
         }
+        if let Some(TransferPresentation::Pending(activity)) = transfer {
+            return Some(Self::PendingTransfer(transfer_activity(activity)));
+        }
         // Cancellation also reports Failed. Neither this phase nor an error
         // string proves the old request can be retried.
         download
@@ -288,6 +372,13 @@ impl Summary {
         match self {
             Self::Moving((done, total)) | Self::BackingUp((done, total))
             | Self::Restoring((done, total)) | Self::Transfer(_, (done, total)) if total > 0 => Some((done.min(total), total)),
+            _ => None,
+        }
+    }
+
+    fn received_bytes(self) -> Option<u64> {
+        match self {
+            Self::TransferReceived(_, done) => Some(done),
             _ => None,
         }
     }
@@ -336,7 +427,7 @@ fn receipt_location<'a>(
     }
 }
 
-fn transfer_receipt_label(location: ReceiptLocation<'_>, label: String, verifying: bool) -> String {
+fn transfer_receipt_label(location: ReceiptLocation<'_>, label: String, known_app_phase: bool) -> String {
     use i18n::t;
 
     let scope = match location {
@@ -348,9 +439,10 @@ fn transfer_receipt_label(location: ReceiptLocation<'_>, label: String, verifyin
             t!("Open Downloads to check which installation this task belongs to.").to_owned()
         }
     };
-    if verifying {
-        // Scope stays explicit, but don't erase the independently known
-        // verify phase. Copy-specific byte counters remain suppressed.
+    if known_app_phase {
+        // Scope stays explicit, but don't erase an independently verified
+        // local verify or app-wide pending-worker phase. Copy-specific byte
+        // counters remain suppressed.
         format!("{scope}\n{label}")
     } else {
         scope
@@ -601,6 +693,19 @@ pub(super) fn show(
     use egui::{Rect, pos2, vec2};
     use i18n::t;
 
+    // Query only the already published native readback. This closure sends
+    // no command and reads no new worker data; Downloads owns the same-job
+    // admission and the transfer_readback online/game/storage pause logic.
+    let native = if f.app.state.held.worker().is_some_and(|(app, _)| app == id) {
+        let app = &mut *f.app;
+        let env = extensions::Env {
+            state: &app.state, local: &app.local, theme: &app.prefs.theme,
+            zoom: app.prefs.zoom, client: &app.client, actions: &mut *f.actions,
+        };
+        app.registry.with_ext::<crate::builtin::downloads::Downloads, _>(
+            "downloads", env, |downloads, cx| downloads.native_queue_frame(cx.state),
+        ).flatten()
+    } else { None };
     let state = &f.app.state;
     let held = state.held.rows.iter().find(|row| row.request.app_id == id);
     let storage = Summary::storage(state, id);
@@ -610,12 +715,19 @@ pub(super) fn show(
     let worker = crate::builtin::downloads::held_ui::worker_active(state, id);
     let download = current_download(state.downloads.get(&id), queue_index.is_some(), held.is_some(), worker);
     let lifecycle = observe_lifecycle(ui.ctx(), state.steam_id, id, download, queue_index.is_some(), worker);
+    let pause = property_worker_pause(state.held.paused_for_game(id),
+        state.held.paused.as_ref().is_some_and(|(app, _)| *app == id));
+    let transfer = (state.phase == client::state::Phase::LoggedIn && state.account != "demo"
+        && !f.app.demo && !state.download_held(id) && queue_index.is_none())
+        .then(|| scoped_worker_transfer(state.steam_id, state.launch_epoch, id,
+            state.held.worker(), native.as_ref(), state.online(), pause)).flatten();
     let summary = Summary::read(
         storage,
         download,
         held.map(|row| (&row.reason, row.request.target.is_some())),
         queue_index,
-    ).or_else(|| worker.then_some(Summary::Transfer("Preparing…", (0, 0))));
+        transfer,
+    );
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let summary = summary.or_else(|| {
         let snapshot = scoped_move?;
@@ -637,11 +749,13 @@ pub(super) fn show(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let missing_choice = false;
     let location = match summary {
-        Summary::Transfer(..) | Summary::Incomplete => receipt_location(
+        Summary::Transfer(..) | Summary::TransferReceived(..) | Summary::Incomplete => receipt_location(
             selected_copy.map(|game| game.install_dir.as_path()),
             missing_choice,
             download.and_then(|status| status.install_dir.as_deref()),
         ),
+        Summary::PendingTransfer(_) => receipt_location(
+            selected_copy.map(|game| game.install_dir.as_path()), missing_choice, None),
         Summary::Paused | Summary::PausedFailure | Summary::Waiting | Summary::Review | Summary::Unverified => {
             receipt_location(
                 selected_copy.map(|game| game.library.as_path()),
@@ -664,10 +778,21 @@ pub(super) fn show(
         Summary::MoveAwaitingStorage => t!("Move status pending. Check both libraries.").to_owned(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Summary::MoveTerminal(phase, failure) => move_terminal_label(phase, failure),
-        Summary::Transfer(key, _) => download
-            .filter(|d| is_paused_download(d))
-            .and_then(|_| crate::builtin::downloads::held_ui::pause_error(&state.held, id))
-            .unwrap_or_else(|| i18n::tr(key).to_owned()),
+        Summary::Transfer(key, _) | Summary::TransferReceived(key, _) | Summary::PendingTransfer(key) => {
+            let storage_pause = match transfer {
+                Some(TransferPresentation::Observed(metrics)) => metrics.phase == TransferActivity::Paused(TransferPause::Storage),
+                Some(TransferPresentation::Pending(activity)) => activity == TransferActivity::Paused(TransferPause::Storage),
+                None => false,
+            };
+            // The shared readback deliberately treats simultaneous storage and
+            // gameplay markers as Unspecified, not a single inferred cause.
+            if storage_pause && !download.is_some_and(DownloadStatus::verifying) {
+                crate::builtin::downloads::held_ui::pause_error(&state.held, id)
+                    .unwrap_or_else(|| i18n::tr(key).to_owned())
+            } else {
+                i18n::tr(key).to_owned()
+            }
+        },
         Summary::Queued(n) => t!("Queued · position {n}", n = n),
         Summary::Paused => t!("Paused").to_owned(),
         Summary::PausedFailure => {
@@ -693,7 +818,7 @@ pub(super) fn show(
     };
     let verifying = matches!(summary, Summary::Transfer(..))
         && download.is_some_and(DownloadStatus::verifying);
-    text = transfer_receipt_label(location, text, verifying);
+    text = transfer_receipt_label(location, text, verifying || matches!(summary, Summary::PendingTransfer(_)));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(snapshot) = scoped_move {
         let ticket = &snapshot.ticket;
@@ -721,6 +846,8 @@ pub(super) fn show(
     let fraction = show_bar.then(|| summary.progress_fraction()).flatten();
     if let Some((done, total)) = bytes {
         text.push_str(&format!("  ·  {} / {}", ui::bytes(done), ui::bytes(total)));
+    } else if same_copy && let Some(done) = summary.received_bytes() {
+        text.push_str(&format!("  ·  {}", t!("{size} downloaded", size = ui::bytes(done))));
     }
     let steam_skin = f.is_steam_skin();
     let c_text = if steam_skin {
@@ -858,7 +985,7 @@ mod tests {
         // No move or held request. A failure belongs only to its own game.
         let summary = |s: &State| {
             let index = s.download_queue.iter().position(|app| *app == selected);
-            Summary::read(None, s.downloads.get(&selected), None, index)
+            Summary::read(None, s.downloads.get(&selected), None, index, None)
         };
         let failed = |app_id| Event::Download(DownloadStatus {
             app_id,
@@ -887,7 +1014,7 @@ mod tests {
             phase: DownloadPhase::Failed,
             ..Default::default()
         };
-        let moving = Summary::read(Some(Summary::Moving((12, 10))), Some(&old), None, None).unwrap();
+        let moving = Summary::read(Some(Summary::Moving((12, 10))), Some(&old), None, None, None).unwrap();
         assert!(!moving.opens_downloads());
         assert_eq!(moving.bytes(), Some((10, 10)));
         assert_eq!(Summary::Moving((1, 0)).bytes(), None);
@@ -898,7 +1025,7 @@ mod tests {
         let download = DownloadStatus { phase: DownloadPhase::Failed, ..Default::default() };
         let active = Summary::Moving((16, 64));
         assert_eq!(active.with_move_storage(true).bytes(), Some((16, 64)));
-        let pending = Summary::read(Some(active), Some(&download), None, None)
+        let pending = Summary::read(Some(active), Some(&download), None, None, None)
             .unwrap().with_move_storage(false);
         assert_eq!(pending, Summary::MoveAwaitingStorage);
         assert_eq!(pending.bytes(), None);
@@ -923,7 +1050,7 @@ mod tests {
             disk_total: 7,
             ..Default::default()
         };
-        let summary = Summary::read(None, Some(&d), Some((&Reason::Paused, true)), None).unwrap();
+        let summary = Summary::read(None, Some(&d), Some((&Reason::Paused, true)), None, None).unwrap();
         assert_eq!(summary, Summary::Transfer("Verifying files…", (3, 7)));
         assert!(summary.opens_downloads());
     }
@@ -935,14 +1062,115 @@ mod tests {
             paused: true,
             ..Default::default()
         };
-        assert_eq!(Summary::read(None, Some(&d), None, None).unwrap().bytes(), None);
+        assert_eq!(Summary::read(None, Some(&d), None, None, Some(TransferPresentation::Observed(client::download::transfer_readback(&d, true, None)))).unwrap().bytes(), None);
         d.downloaded = 6;
         d.download_total = 12;
         assert_eq!(
-            Summary::read(None, Some(&d), None, None),
+            Summary::read(None, Some(&d), None, None, Some(TransferPresentation::Observed(client::download::transfer_readback(&d, true, None)))),
             Some(Summary::Transfer("Paused", (6, 12)))
         );
         assert!(d.paused);
+    }
+
+    #[test]
+    fn w52_property_transfer_readback_preserves_wire_unknown_and_real_pause() {
+        let mut d = DownloadStatus {
+            app_id: 42, phase: DownloadPhase::Downloading,
+            downloaded: 10, download_total: 100, speed: 1024,
+            disk_done: 80, disk_total: 100, disk_speed: 5,
+            ..Default::default()
+        };
+        let observed = |d: &DownloadStatus, online, pause| Summary::read(
+            None, Some(d), None, None,
+            Some(TransferPresentation::Observed(client::download::transfer_readback(d, online, pause))),
+        ).unwrap();
+        assert_eq!(observed(&d, true, None), Summary::Transfer("Downloading", (10, 100)));
+        assert_eq!(observed(&d, false, None), Summary::Transfer("Offline", (10, 100)));
+        assert_eq!(observed(&d, true, property_worker_pause(true, false)),
+            Summary::Transfer("Downloads paused while you play", (10, 100)));
+        assert_eq!(observed(&d, false, property_worker_pause(false, true)),
+            Summary::Transfer("Paused", (10, 100)));
+        assert_eq!(observed(&d, true, property_worker_pause(true, true)),
+            Summary::Transfer("Paused", (10, 100)));
+        // A measured 80% local disk counter must not substitute for the wire total.
+        d.download_total = 0;
+        let unknown = observed(&d, true, None);
+        assert_eq!(unknown, Summary::TransferReceived("Downloading", 10));
+        assert_eq!(unknown.received_bytes(), Some(10));
+        assert_eq!(unknown.bytes(), None);
+        assert_eq!(unknown.progress_fraction(), None);
+        d.downloaded = 0;
+        d.disk_done = 0;
+        d.disk_total = 0;
+        d.disk_speed = 0;
+        d.speed = 0;
+        let unknown = observed(&d, true, None);
+        assert_eq!(unknown, Summary::TransferReceived("Waiting for content servers…", 0));
+        assert_eq!(unknown.progress_fraction(), None);
+        // A raw active row without any admitted transfer must not regain bytes.
+        assert_eq!(Summary::read(None, Some(&d), None, None, None), None);
+    }
+
+    #[test]
+    fn w52_property_transfer_requires_current_worker_and_pause_before_first_sample() {
+        use crate::builtin::downloads::{NativeTransfer, NativeTransferResult};
+        let id = 42;
+        let owner = 7;
+        let epoch = 11;
+        let worker = Some((id, 9));
+        let d = DownloadStatus {
+            app_id: id, phase: DownloadPhase::Downloading,
+            downloaded: 10, download_total: 100, speed: 1024,
+            ..Default::default()
+        };
+        let metrics = client::download::transfer_readback(&d, true, None);
+        let sample = NativeTransfer { owner, login_epoch: epoch, app: id, job: 9, metrics,
+            cancellable: false, pausable: false, resumable: false };
+        let mut frame = NativeQueueFrame {
+            worker, current: Some(sample), upcoming: Vec::new(),
+            queue_published: true, catalog_ready: true, last_result: None,
+        };
+        assert_eq!(scoped_worker_transfer(owner, epoch, id, worker, Some(&frame), true, None),
+            Some(TransferPresentation::Observed(metrics)));
+        for stale in [
+            NativeTransfer { job: 8, ..sample },
+            NativeTransfer { owner: 8, ..sample },
+            NativeTransfer { login_epoch: 10, ..sample },
+            NativeTransfer { app: id + 1, ..sample },
+        ] {
+            frame.current = Some(stale);
+            let pending = scoped_worker_transfer(owner, epoch, id, worker, Some(&frame), true, None);
+            assert_eq!(pending, Some(TransferPresentation::Pending(TransferActivity::Preparing)));
+            let summary = Summary::read(None, Some(&d), None, None, pending).unwrap();
+            assert_eq!(summary, Summary::PendingTransfer("Preparing…"));
+            assert_eq!(summary.bytes(), None);
+            assert_eq!(summary.received_bytes(), None);
+        }
+        frame.current = Some(sample);
+        frame.worker = Some((id, 8));
+        assert_eq!(scoped_worker_transfer(owner, epoch, id, worker, Some(&frame), true, None),
+            Some(TransferPresentation::Pending(TransferActivity::Preparing)));
+        assert_eq!(scoped_worker_transfer(owner, epoch, id, Some((id+1, 9)), Some(&frame), true, None), None);
+        assert_eq!(scoped_worker_transfer(owner, 0, id, worker, Some(&frame), true, None), None);
+        let before = scoped_worker_transfer(owner, epoch, id, worker, None, false, property_worker_pause(true, false));
+        assert_eq!(Summary::read(None, None, None, None, before), Some(Summary::PendingTransfer("Downloads paused while you play")));
+        let scope = i18n::t!("Open Downloads to check which installation this task belongs to.");
+        let label = i18n::t!("Downloads paused while you play");
+        assert_eq!(transfer_receipt_label(ReceiptLocation::Unknown, label.to_owned(), true),
+            format!("{scope}\n{label}"));
+        let offline = scoped_worker_transfer(owner, epoch, id, worker, None, false, None);
+        assert_eq!(Summary::read(None, None, None, None, offline), Some(Summary::PendingTransfer("Offline")));
+        let paused = scoped_worker_transfer(owner, epoch, id, worker, None, true, property_worker_pause(false, true));
+        assert_eq!(Summary::read(None, Some(&d), None, None, paused).unwrap().progress_fraction(), None);
+        frame.worker = worker;
+        frame.current = None;
+        frame.last_result = Some(NativeTransferResult { owner, login_epoch: epoch, app: id, job: 9,
+            outcome: NativeTransferOutcome::Failed });
+        let failed = scoped_worker_transfer(owner, epoch, id, worker, Some(&frame), true, None);
+        assert_eq!(Summary::read(None, None, None, None, failed), Some(Summary::PendingTransfer("The last download did not finish.")));
+        frame.last_result = Some(NativeTransferResult { job: 8, ..frame.last_result.unwrap() });
+        assert_eq!(scoped_worker_transfer(owner, epoch, id, worker, Some(&frame), true, None),
+            Some(TransferPresentation::Pending(TransferActivity::Preparing)));
     }
 
     #[test]
@@ -952,13 +1180,13 @@ mod tests {
             paused: true,
             ..Default::default()
         };
-        let row = |reason: &Reason, target| Summary::read(None, Some(&old), Some((reason, target)), None);
+        let row = |reason: &Reason, target| Summary::read(None, Some(&old), Some((reason, target)), None, None);
         assert_eq!(row(&Reason::PausedFailure(None), true), Some(Summary::PausedFailure));
         assert_eq!(row(&Reason::Paused, true), Some(Summary::Paused));
         assert_eq!(row(&Reason::Saved, true), Some(Summary::Waiting));
         assert_eq!(row(&Reason::Storage("offline".into()), true), Some(Summary::Review));
         assert_eq!(row(&Reason::NotReady, false), Some(Summary::Unverified));
-        assert_eq!(Summary::read(None, Some(&old), None, Some(2)), Some(Summary::Queued(3)));
+        assert_eq!(Summary::read(None, Some(&old), None, Some(2), None), Some(Summary::Queued(3)));
     }
 
     #[test]
@@ -969,7 +1197,7 @@ mod tests {
                 error: Some(message.into()),
                 ..Default::default()
             };
-            let summary = Summary::read(None, Some(&d), None, None).unwrap();
+            let summary = Summary::read(None, Some(&d), None, None, None).unwrap();
             assert_eq!(summary, Summary::Incomplete);
             assert!(summary.opens_downloads());
             assert_eq!(summary.bytes(), None);
@@ -982,8 +1210,8 @@ mod tests {
             phase: DownloadPhase::Done,
             ..Default::default()
         };
-        assert_eq!(Summary::read(None, Some(&done), None, None), None);
-        assert_eq!(Summary::read(None, None, None, None), None);
+        assert_eq!(Summary::read(None, Some(&done), None, None, None), None);
+        assert_eq!(Summary::read(None, None, None, None, None), None);
     }
 }
 
@@ -1067,7 +1295,7 @@ fn local_storage_progress_supersedes_previous_download_failure() {
     state.apply(&client::Event::BackupProgress { app_id: 1, done_bytes: 3, total_bytes: 6 });
     state.apply(&client::Event::RestoreProgress { app_id: 2, name: "Demo".into(), done_bytes: 4, total_bytes: 7 });
     let failed = DownloadStatus { phase: DownloadPhase::Failed, ..Default::default() };
-    let current = |id| Summary::read(Summary::storage(&state, id), Some(&failed), None, None).unwrap();
+    let current = |id| Summary::read(Summary::storage(&state, id), Some(&failed), None, None, None).unwrap();
     assert_eq!(current(1), Summary::BackingUp((3, 6)));
     assert_eq!(current(2), Summary::Restoring((4, 7)));
     assert!(!current(2).opens_downloads());
@@ -1084,13 +1312,13 @@ fn queued_phase_shows_queue_position_without_stale_progress_bar() {
         download_total: 1000,
         ..Default::default()
     };
-    let summary = Summary::read(None, Some(&queued), None, Some(1)).expect("queued summary");
+    let summary = Summary::read(None, Some(&queued), None, Some(1), None).expect("queued summary");
     assert_eq!(summary, Summary::Queued(2));
     assert_eq!(summary.bytes(), None);
     assert_eq!(summary.progress_fraction(), None);
 
     // A dequeued/cancelled Queued status with no error leaves nothing stale behind.
-    assert_eq!(Summary::read(None, Some(&queued), None, None), None);
+    assert_eq!(Summary::read(None, Some(&queued), None, None, None), None);
     assert_eq!(lifecycle_from_status(Some(&queued), true, false), TransferLifecycle::Queued);
     assert!(!TransferLifecycle::Queued.shows_progress_bar());
     assert_eq!(lifecycle_from_status(Some(&queued), false, false), TransferLifecycle::Idle);
@@ -1244,7 +1472,7 @@ fn w52_move_verify_keeps_its_phase_beside_an_unscoped_receipt() {
     };
     assert!(!is_paused_download(&status));
     assert_eq!(
-        Summary::read(None, Some(&status), Some((&Reason::Paused, true)), None),
+        Summary::read(None, Some(&status), Some((&Reason::Paused, true)), None, None),
         Some(Summary::Transfer("Verifying files…", (60, 200))),
     );
     assert_eq!(lifecycle_from_status(Some(&status), true, false), TransferLifecycle::Active);
@@ -1258,10 +1486,10 @@ fn w52_move_verify_keeps_its_phase_beside_an_unscoped_receipt() {
 
     status.phase = DownloadPhase::Finishing;
     assert!(!is_paused_download(&status));
-    assert_eq!(transfer_activity(&status), "Finishing…");
+    assert_eq!(transfer_activity(client::download::transfer_readback(&status, true, None).phase), "Finishing…");
     status.phase = DownloadPhase::Downloading;
     assert!(is_paused_download(&status));
-    assert_eq!(transfer_activity(&status), "Paused");
+    assert_eq!(transfer_activity(client::download::transfer_readback(&status, true, None).phase), "Paused");
 }
 
 #[cfg(test)]
