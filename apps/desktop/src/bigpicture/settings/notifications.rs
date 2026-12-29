@@ -1064,7 +1064,7 @@ const NOTIFICATION_PREVIEW_EVENTS: [(EventCategory, &str, fn() -> &'static str);
     (EventCategory::DownloadComplete, "download", || t!("Download complete")),
     (EventCategory::ScreenshotSaved, "screenshot", || t!("Screenshot saved")),
     (EventCategory::RecordingSaved, "recording", || t!("Recording or replay saved")),
-    (EventCategory::ChatMessage, "chat", || t!("New chat messages")),
+    (EventCategory::ChatMessage, "chat", || t!("Direct chat messages")),
     (EventCategory::FriendOnline, "friend-online", || t!("Friend online")),
     (EventCategory::FriendInGame, "friend-ingame", || t!("Friend game start")),
 ];
@@ -1088,6 +1088,8 @@ fn notification_preview_channels_for(
     );
     let local_popup = policy.allows_category_for(category, in_game, key);
     let local_sound = policy.allows_sound_for(category, in_game, key);
+    // ChatMessage is the live direct-message route, not the Steam
+    // type-13 inbox copy (which requires steam && chat and owns no sound).
     match category {
         EventCategory::ScreenshotSaved => (popup.screenshots, !flags.do_not_disturb && local_sound),
         // Explicit recording feedback bypasses quiet mode visually only.
@@ -1196,7 +1198,7 @@ fn notification_preview_rows(
         choice(
             "notif-preview-category", t!("Notification preview"),
             if available {
-                t!("Reflects saved and shared notification settings. Display and system audio can still limit delivery.")
+                t!("Local pop-up and sound eligibility only. The Steam notification feed and unread badge are separate.")
             } else {
                 t!("Notifications unavailable")
             },
@@ -1287,7 +1289,7 @@ fn notification_app_rows(
     );
     let mut rows = vec![choice(
         "notif-game", t!("Per-game notifications"),
-        t!("Overrides apply only to events that identify this game, for this account."),
+        t!("Local pop-ups and sounds only, for events that identify this game and account."),
         game_title.unwrap_or_else(|| t!("Choose a game")).into(),
         selected == 0, selected == games.len(), game_step,
     )];
@@ -1349,7 +1351,16 @@ fn notification_app_rows(
                 }
             },
         );
-        rows.push(choice(row, label, "", app_rule_label(stored).into(),
+        let note = if channel == Channel::WhilePlaying
+            && observed.policy.cell_value(category, Channel::WhilePlaying) == Some(false)
+        {
+            t!("The global category setting currently blocks in-game pop-ups and sounds.")
+        } else if channel == Channel::WhilePlaying {
+            save_while_playing_note(category)
+        } else {
+            ""
+        };
+        rows.push(choice(row, label, note, app_rule_label(stored).into(),
             selected == 0, selected + 1 == options.len(), step));
     }
     for (label, in_game) in [(t!("Outside games"), false), (t!("While playing"), true)] {
@@ -2634,6 +2645,44 @@ mod notif_persist_tests {
         assert_eq!(current.cell_value(ScreenshotSaved, Channel::Sound), Some(true));
         assert_eq!(NOTIF_FILE_STATE.get().1, Some(notif_rules::PolicyWriteError::Conflict));
         NOTIF_FILE_STATE.set(prior);
+    }
+
+    #[test]
+    fn w52_per_title_preview_distinguishes_event_scope_from_playing_state() {
+        use EventCategory::{ChatMessage, FriendInGame, RecordingSaved};
+
+        let mut policy: notif_rules::NotificationPolicy = serde_json::from_value(serde_json::json!({
+            "app_rules": {
+                "7:12": {
+                    "FriendInGame": {"show_toast": false, "play_sound": true},
+                    "RecordingSaved": {"show_in_game": true}
+                }
+            }
+        })).unwrap();
+        let title = AppNotificationKey::new(7, 12);
+        let other_title = AppNotificationKey::new(7, 13);
+        let other_owner = AppNotificationKey::new(8, 12);
+        let flags = AppFlags { toast_notifications: true, toast_messages: true, ..Default::default() };
+
+        assert_eq!(notification_preview_channels_for(&policy, FriendInGame, flags, true, title),
+            (false, true));
+        for scope in [None, other_title, other_owner] {
+            assert_eq!(notification_preview_channels_for(&policy, FriendInGame, flags, true, scope),
+                (true, false));
+        }
+        assert!(policy.toggle_cell(RecordingSaved, Channel::WhilePlaying));
+        assert_eq!(notification_preview_channels_for(&policy, RecordingSaved, flags, true, title),
+            (false, false));
+        assert_eq!(notification_preview_channels_for(&policy, RecordingSaved, flags, false, title),
+            (true, true));
+
+        // An inbox copy is not this preview: its popup is also controlled by
+        // Steam notifications, while direct chat can still show silently.
+        let steam_muted = AppFlags { toast_notifications: false, ..flags };
+        for scope in [title, other_title, None] {
+            assert_eq!(notification_preview_channels_for(&policy, ChatMessage, steam_muted, true, scope),
+                (true, false));
+        }
     }
 
     #[test]
