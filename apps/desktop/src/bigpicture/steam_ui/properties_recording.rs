@@ -1,7 +1,8 @@
 {
             use super::super::settings::recording_property_input::{
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
-                recording_property_presentation_scope, recording_property_stack,
+                recording_property_presentation_scope, recording_property_presentation_is_current,
+                recording_property_stack, recording_property_info_layout,
             };
             use super::super::settings::property_input::{
                 PropertyCommit, commit_property_value, recording_preference_readout,
@@ -90,10 +91,10 @@
                         // picker paints. Recheck before the real owner CAS.
                         let global_now=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().mode;
                         let owner_now=super::super::signed_recording_owner(f.app);
-                        let scope_now=property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm)
-                            .map(|scope| presentation_scope(scope, i18n::language().code()));
+                        let scope_now = property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
                         let current = (global_now == global_mode && global_now != RecordingMode::Off
-                            && scope_now.is_some() && scope_now == preference_scope
+                            && recording_property_presentation_is_current(preference_scope, scope_now,
+                                i18n::language().code(), &snap.language)
                             && owner_now == Some(sheet.owner))
                             .then(|| super::super::game_recording_policy(f.app, id).ok()).flatten();
                         let result = commit_property_value(&sheet.initial, current, next, |wanted| -> Result<Option<GameRecordingPolicy>, &'static str> {
@@ -398,6 +399,36 @@
                 return (y - top + 36.0 * s).max(orig_view.height());
             }
 
+            // Keep short values inline; stack and fully wrap instructions and
+            // failures when the native page cannot fit their real text.
+            let paint_recording_info = |ui: &Ui, top: f32, label: &str, value: &str| {
+                let info = recording_property_info_layout(
+                    ui.painter(), label, value, w::font(SpTypography::FIELD_LABEL * s),
+                    w::font(SpTypography::ACTIVITY_META * s), width, card_detail_h, s,
+                );
+                let row = Rect::from_min_size(pos2(left, top), vec2(width, info.height));
+                let visible = row.intersect(clip).intersect(ui.clip_rect());
+                if visible.is_positive() {
+                    let p = ui.painter().with_clip_rect(visible);
+                    p.rect_filled(row, primitives::corner_radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
+                    if info.stacked {
+                        let content_h = info.label.size().y + info.line_gap + info.value.size().y;
+                        let text_top = row.center().y - content_h * 0.5;
+                        let value_top = text_top + info.label.size().y + info.line_gap;
+                        paint::line_galley(&p, pos2(row.left() + info.pad, text_top),
+                            Align2::LEFT_TOP, label, info.label, SpPalette::FIELD_LABEL);
+                        paint::line_galley(&p, pos2(row.left() + info.pad, value_top),
+                            Align2::LEFT_TOP, value, info.value, SpPalette::HIGH_EMPHASIS);
+                    } else {
+                        paint::line_galley(&p, pos2(row.left() + info.pad, row.center().y),
+                            Align2::LEFT_CENTER, label, info.label, SpPalette::FIELD_LABEL);
+                        paint::line_galley(&p, pos2(row.right() - info.pad, row.center().y),
+                            Align2::RIGHT_CENTER, value, info.value, SpPalette::HIGH_EMPHASIS);
+                    }
+                }
+                row.bottom() + card_gap
+            };
+
             // An explicit saved choice remains visible under master Off,
             // independent of the effective-disabled dropdown and capture grant.
             let mode_detail = if global_mode == RecordingMode::Off {
@@ -411,9 +442,7 @@
             };
             if let Some((label, detail)) = mode_detail {
                 if odin_body {
-                    paint_properties_card_info(ui, Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h)),
-                        clip, label, detail, s);
-                    y += card_detail_h + card_gap;
+                    y = paint_recording_info(ui, y, label, detail);
                 } else {
                     primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                         label, detail, s);
@@ -557,9 +586,11 @@
                         let live=super::super::recording_controls(f.app,RecordingSurface::Settings);
                         let live_owner=super::super::signed_recording_owner(f.app);
                         let global_now=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().mode;
+                        let scope_now = property_preference_key(bp,ui,id,live_owner,&f.app.state,has_inline_confirm);
                         let same_launch=global_now==global_mode && global_now!=RecordingMode::Off
                             && launch.is_some() && super::super::recording_identity(f.app)==launch
-                            && property_preference_key(bp,ui,id,live_owner,&f.app.state,has_inline_confirm)==preference_scope
+                            && recording_property_presentation_is_current(preference_scope, scope_now,
+                                i18n::language().code(), &snap.language)
                             && live_owner==owner && live.mode==mode && live.app_id==Some(id)
                             && super::super::game_recording_policy(f.app,id)==policy;
                         let same_action=match action{
@@ -593,29 +624,28 @@
                     _=>None,
                 };
                 if let Some((label,value))=recent{
-                    let r=Rect::from_min_size(pos2(left,y),vec2(width,rec_row_h));
-                    if odin_body {paint_properties_card_info(ui,r,clip,label,&value,s);}
-                    else {primitives::sp_row_info(ui.painter(),r,label,&value,s);}
-                    y=r.bottom()+rec_row_gap;
+                    if odin_body {
+                        y = paint_recording_info(ui, y, label, &value);
+                    } else {
+                        let r = Rect::from_min_size(pos2(left, y), vec2(width, rec_row_h));
+                        primitives::sp_row_info(ui.painter(), r, label, &value, s);
+                        y = r.bottom() + rec_row_gap;
+                    }
                 }
             }
 
             if !super::super::property_recording_audio_available() {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, if odin_body { card_detail_h } else { row_h }));
-                y = r.bottom() + if odin_body { card_gap } else { 0.0 };
                 if odin_body {
-                    paint_properties_card_info(ui, r, clip, t!("Game audio"), t!("Unavailable"), s);
+                    y = paint_recording_info(ui, y, t!("Game audio"), t!("Unavailable"));
                 } else {
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                     primitives::sp_row_info(ui.painter(), r, t!("Game audio"), t!("Unavailable"), s);
+                    y = r.bottom();
                 }
             }
             if odin_body {
-                paint_properties_card_info(
-                    ui, Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h)),
-                    clip, t!("Capture settings"),
-                    t!("Aurora on this device, not Steam cloud settings"), s,
-                );
-                y += card_detail_h + card_gap;
+                y = paint_recording_info(ui, y, t!("Capture settings"),
+                    t!("Aurora on this device, not Steam cloud settings"));
             } else {
                 primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                     t!("Capture settings"),
