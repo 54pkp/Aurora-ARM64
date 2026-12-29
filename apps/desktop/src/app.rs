@@ -2797,6 +2797,21 @@ fn unseen_notification_previews<'a>(
     }).take(3)
 }
 
+/// Feed the existing guard only a percentage with a known discharge direction.
+fn update_low_battery_guard(
+    guard: &mut crate::bigpicture::system::display_ergonomics::BatteryGuard,
+    now: std::time::Instant,
+    percent: Option<u8>,
+    discharging: Option<bool>,
+) -> crate::bigpicture::system::display_ergonomics::BatteryAlertAction {
+    match discharging {
+        Some(known) => guard.update(now, percent, known),
+        // Reuse evidence loss: retire an unconfirmed deadline without undoing
+        // dismissed/triggered or already-shown alerts for the same discharge.
+        None => guard.update(now, None, false),
+    }
+}
+
 /// Consume only the cancel controls, and only when the countdown banner owns input.
 fn consume_critical_cancel(
     guard: &mut crate::bigpicture::system::display_ergonomics::BatteryGuard,
@@ -3391,6 +3406,148 @@ mod popup_policy_tests {
         assert_eq!(queue, [Press::X]);
         assert_eq!(guard.update(deadline, Some(5), true), BatteryAlertAction::TriggerCriticalSleep);
         assert_eq!(guard.update(deadline, Some(5), true), BatteryAlertAction::None);
+    }
+
+    #[test]
+    fn w52_unknown_battery_direction_keeps_manual_cancel_and_fired_edges() {
+        use super::{consume_critical_cancel, update_low_battery_guard as update};
+        use crate::bigpicture::input::Press;
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction as A, BatteryAlertLevel, BatteryGuard,
+        };
+        use std::time::{Duration, Instant};
+
+        for cancel in [true, false] {
+            let t0 = Instant::now();
+            let start = t0 + Duration::from_secs(1);
+            let deadline = start + Duration::from_secs(15);
+            let mut guard = BatteryGuard::default();
+            assert_eq!(
+                update(&mut guard, t0, Some(5), Some(true)),
+                A::Toast(BatteryAlertLevel::Critical5)
+            );
+            assert_eq!(
+                update(&mut guard, start, Some(5), Some(true)),
+                A::StartCriticalCountdown { secs_remaining: 15 }
+            );
+            if cancel {
+                let mut banner = Some(15);
+                let mut queue = vec![Press::X, Press::B];
+                assert!(consume_critical_cancel(
+                    &mut guard,
+                    &mut banner,
+                    &mut queue,
+                    || false
+                ));
+                assert_eq!(banner, None);
+                assert_eq!(queue, [Press::X]);
+            } else {
+                // Inspect the pure action, never dispatch it.
+                assert_eq!(
+                    update(&mut guard, deadline, Some(5), Some(true)),
+                    A::TriggerCriticalSleep
+                );
+            }
+            for percent in [Some(5), Some(20), None] {
+                assert_eq!(update(&mut guard, deadline, percent, None), A::None);
+                assert_eq!(update(&mut guard, deadline, Some(5), Some(true)), A::None);
+                assert_eq!(guard.countdown_remaining_secs(deadline), None);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_unknown_battery_direction_revokes_old_deadline_and_restarts_full() {
+        use super::update_low_battery_guard as update;
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction as A, BatteryAlertLevel, BatteryGuard,
+        };
+        use std::time::{Duration, Instant};
+
+        for loss_s in [2, 16, 40] {
+            let t0 = Instant::now();
+            let lost = t0 + Duration::from_secs(loss_s);
+            let recovered = lost + Duration::from_secs(1);
+            let mut guard = BatteryGuard::default();
+            assert_eq!(
+                update(&mut guard, t0, Some(5), Some(true)),
+                A::Toast(BatteryAlertLevel::Critical5)
+            );
+            assert_eq!(
+                update(&mut guard, t0 + Duration::from_secs(1), Some(5), Some(true)),
+                A::StartCriticalCountdown { secs_remaining: 15 }
+            );
+            assert_eq!(
+                update(&mut guard, lost, Some(5), None),
+                A::CancelCriticalCountdown
+            );
+            assert_eq!(guard.countdown_remaining_secs(lost), None);
+            assert_eq!(
+                update(&mut guard, lost + Duration::from_millis(1), Some(5), None),
+                A::None
+            );
+            assert_eq!(
+                update(&mut guard, recovered, Some(5), Some(true)),
+                A::StartCriticalCountdown { secs_remaining: 15 }
+            );
+            let almost = recovered + Duration::from_millis(14_999);
+            assert_eq!(update(&mut guard, almost, Some(5), Some(true)), A::None);
+            assert_eq!(guard.countdown_remaining_secs(almost), Some(1));
+            assert_eq!(
+                update(
+                    &mut guard,
+                    recovered + Duration::from_secs(15),
+                    Some(5),
+                    Some(true)
+                ),
+                A::TriggerCriticalSleep
+            );
+        }
+    }
+
+    #[test]
+    fn w52_known_charge_and_original_hysteresis_still_rearm_low_battery() {
+        use super::update_low_battery_guard as update;
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction as A, BatteryAlertLevel as L, BatteryGuard,
+        };
+        use std::time::Instant;
+
+        for (low, rebound, level) in [
+            (15, 20, L::Low15),
+            (10, 15, L::VeryLow10),
+            (5, 10, L::Critical5),
+        ] {
+            let t0 = Instant::now();
+            let mut guard = BatteryGuard::default();
+            assert_eq!(
+                update(&mut guard, t0, Some(low), Some(true)),
+                A::Toast(level)
+            );
+            if low == 5 {
+                assert_eq!(
+                    update(&mut guard, t0, Some(low), Some(true)),
+                    A::StartCriticalCountdown { secs_remaining: 15 }
+                );
+                assert!(guard.cancel_countdown());
+            }
+            assert_eq!(update(&mut guard, t0, Some(rebound), None), A::None);
+            assert_eq!(
+                update(&mut guard, t0, Some(rebound - 1), Some(true)),
+                A::None
+            );
+            assert_eq!(update(&mut guard, t0, Some(low), Some(true)), A::None);
+            assert_eq!(update(&mut guard, t0, Some(rebound), Some(true)), A::None);
+            assert_eq!(
+                update(&mut guard, t0, Some(low), Some(true)),
+                A::Toast(level)
+            );
+            assert_eq!(update(&mut guard, t0, Some(low), Some(false)), A::None);
+            assert_eq!(
+                update(&mut guard, t0, Some(low), Some(true)),
+                A::Toast(level)
+            );
+        }
     }
 
     #[test]
@@ -7453,7 +7610,26 @@ impl SteamApp {
         let transfer_changed = std::mem::replace(&mut self.last_download_mode_request, live_transfer) != live_transfer;
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let transfer_changed = false;
+        let battery_percent = self.bigpicture.sys_status.battery_percent;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let discharging = self.bigpicture.sys_status.battery_discharge_direction();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let discharging =
+            Some(battery_percent.is_some() && !self.bigpicture.sys_status.battery_charging);
+
         if !periodic_due && !rev_changed && !sleep_release_started && !transfer_changed {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if discharging.is_none()
+                && update_low_battery_guard(
+                    &mut self.battery_guard,
+                    now,
+                    battery_percent,
+                    discharging,
+                ) == BatteryAlertAction::CancelCriticalCountdown
+            {
+                // Do not keep a stale deadline visible until the next policy tick.
+                self.critical_battery_banner_secs = None;
+            }
             return;
         }
         self.last_power_policy_tick = Some(now);
@@ -7467,12 +7643,6 @@ impl SteamApp {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let on_ac = self.bigpicture.sys_status.battery_charging
             || self.bigpicture.sys_status.battery_percent.is_none();
-
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let discharging = self.bigpicture.sys_status.battery_discharging();
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let discharging = self.bigpicture.sys_status.battery_percent.is_some()
-            && !self.bigpicture.sys_status.battery_charging;
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let shortcut_running = self.bigpicture.is_shortcut_running();
@@ -7536,11 +7706,7 @@ impl SteamApp {
 
         // Low-battery hysteresis alerts & cancellable 15s critical-battery auto-sleep.
         let now_f64 = ctx.input(|i| i.time);
-        match self.battery_guard.update(
-            now,
-            self.bigpicture.sys_status.battery_percent,
-            discharging,
-        ) {
+        match update_low_battery_guard(&mut self.battery_guard, now, battery_percent, discharging) {
             BatteryAlertAction::Toast(BatteryAlertLevel::Low15) => {
                 self.toast(now_f64, i18n::t!("Low battery"), i18n::t!("Battery at 15%"));
             }
