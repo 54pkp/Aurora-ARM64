@@ -3771,7 +3771,7 @@ mod property_keyboard_tests {
             assert!(!field.matches(&page, visit, Some(who), login, launch));
         }
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |_| {
+        ctx.run_ui(Default::default(), |_| {
             for other in [PropertyKeyboard { slot: 3, ..owner() }, PropertyKeyboard { opened: 13, ..owner() }] {
                 let mut edges = vec![(Press::B, false)];
                 route_property_keyboard(&ctx, owner(), &mut edges);
@@ -3779,7 +3779,7 @@ mod property_keyboard_tests {
                 assert!(take_property_input(&ctx, &other).is_none());
                 assert!(take_property_input(&ctx, &field).is_none());
             }
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -3808,7 +3808,7 @@ mod property_keyboard_tests {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let _ = ctx.run_ui(raw, |ui| {
+            ctx.run_ui(raw, |ui| {
                 if ctx.current_pass_index() != 0 { return; }
                 let mut edges = if escape { vec![] } else {
                     vec![(Press::A, false), (Press::B, false), (Press::Rt, false)]
@@ -3831,7 +3831,7 @@ mod property_keyboard_tests {
                 }
                 assert!(!state.composing());
                 assert_eq!(draft, "fixture");
-            });
+            }).textures_delta.clear();
         }
     }
 }
