@@ -1000,6 +1000,140 @@ impl HostHudSensorSample {
 
 static HOST_HUD_SENSORS: Mutex<Option<HostHudSensorSample>> = Mutex::new(None);
 
+const HOST_HUD_MEMINFO_MAX_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy)]
+struct HostHudRamSample {
+    stamp: HostReadStamp,
+    // Keep the pair from a single read. Missing samples also carry a stamp
+    // so an older in-flight observation cannot restore a value.
+    mib: Option<(u32, u32)>,
+}
+
+impl HostHudRamSample {
+    fn at(self, now: Instant, wake_epoch: u64) -> Option<((u32, u32), Duration)> {
+        let age = self.stamp.age(now, wake_epoch, HOST_HUD_SENSOR_MAX_AGE)?;
+        let remaining = HOST_HUD_SENSOR_MAX_AGE.checked_sub(age).filter(|left| !left.is_zero())?;
+        Some((self.mib?, remaining))
+    }
+}
+
+static HOST_HUD_RAM: Mutex<Option<HostHudRamSample>> = Mutex::new(None);
+
+fn host_ram_from_meminfo(text: &str) -> Option<(u32, u32)> {
+    // Check the entire bounded observation, not only the first occurrences.
+    // Linux names these units kB but emits KiB. Subtract before converting.
+    if text.len() > HOST_HUD_MEMINFO_MAX_BYTES || !text.ends_with('\n') {
+        return None;
+    }
+    let mut total = None;
+    let mut available = None;
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let slot = match name.trim_ascii() {
+            "MemTotal" => &mut total,
+            "MemAvailable" => &mut available,
+            _ => continue,
+        };
+        if name != name.trim_ascii() || slot.is_some() {
+            return None;
+        }
+        let mut tokens = value.split_ascii_whitespace();
+        let number = tokens.next()?;
+        if !ascii_digits(number) || tokens.next() != Some("kB") || tokens.next().is_some() {
+            return None;
+        }
+        *slot = Some(number.parse::<u64>().ok()?);
+    }
+    let total_kib = total?;
+    let used_kib = total_kib.checked_sub(available?)?;
+    let total_mib = u32::try_from(total_kib / 1024).ok().filter(|total| *total != 0)?;
+    let used_mib = u32::try_from(used_kib / 1024).ok()?;
+    Some((used_mib, total_mib))
+}
+
+#[cfg(not(test))]
+fn read_host_hud_ram() -> Option<(u32, u32)> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open("/proc/meminfo")
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take((HOST_HUD_MEMINFO_MAX_BYTES + 1) as u64).read_to_string(&mut text).ok()?;
+    host_ram_from_meminfo(&text)
+}
+
+#[cfg(test)]
+mod host_hud_ram_tests {
+    use super::*;
+
+    #[test]
+    fn w52_meminfo_projects_one_exact_used_total_pair_and_keeps_zero() {
+        assert_eq!(
+            host_ram_from_meminfo("MemFree: 1 kB\nMemAvailable: 1026 kB\nMemTotal: 4097 kB\n"),
+            Some((2, 4)),
+        );
+        assert_eq!(host_ram_from_meminfo("MemTotal: 16384 kB\nMemAvailable: 16384 kB\n"), Some((0, 16)));
+        assert_eq!(host_ram_from_meminfo("MemAvailable: 0 kB\nMemTotal: 16384 kB\n"), Some((16, 16)));
+    }
+
+    #[test]
+    fn w52_meminfo_rejects_missing_duplicate_invalid_and_truncated_observations() {
+        for rejected in [
+            "",
+            "MemTotal: 2048 kB\nMemFree: 1024 kB\n",
+            "MemAvailable: 1024 kB\n",
+            "MemTotal: 2048 kB\nMemAvailable: 1024 kB",
+            "MemTotal: 2048 kB\nMemAvailable: 2049 kB\n",
+            "MemTotal: 0 kB\nMemAvailable: 0 kB\n",
+            "MemTotal: 1023 kB\nMemAvailable: 0 kB\n",
+            "MemTotal: 4398046511104 kB\nMemAvailable: 0 kB\n",
+            "MemTotal: 18446744073709551616 kB\nMemAvailable: 0 kB\n",
+            "MemTotal: 2048 kB\nMemAvailable: -1 kB\n",
+            "MemTotal: 2048 kB\nMemAvailable: +1 kB\n",
+            "MemTotal: 2048 kB\nMemAvailable: 1 KB\n",
+            "MemTotal: 2048 kB\nMemAvailable: 1 kB extra\n",
+            "MemTotal: 2048 kB\nMemAvailable: 1 kB\nMemTotal: 2048 kB\n",
+            "MemTotal: 2048 kB\nMemAvailable: 1 kB\nMemAvailable: 1 kB\n",
+            "MemTotal: 2048 kB\nMemAvailable: 1 kB\nMemTotal: missing\n",
+            "MemTotal: 2048 kB\nMemAvailable : 1 kB\n",
+        ] {
+            assert_eq!(host_ram_from_meminfo(rejected), None, "{rejected:?}");
+        }
+        let oversized = format!(
+            "MemTotal: 2048 kB\nMemAvailable: 1024 kB\n{}",
+            "MemFree: 1024 kB\n".repeat(HOST_HUD_MEMINFO_MAX_BYTES / 4),
+        );
+        assert_eq!(host_ram_from_meminfo(&oversized), None);
+    }
+
+    #[test]
+    fn w52_host_ram_only_sample_retires_at_its_original_boundary_or_wake() {
+        let now = Instant::now();
+        let stamp = HostReadStamp { started: now, wake_epoch: 7 };
+        let sample = HostHudRamSample { stamp, mib: Some((0, 16)) };
+        let almost = now + HOST_HUD_SENSOR_MAX_AGE - Duration::from_millis(1);
+        assert_eq!(sample.at(now, 7), Some(((0, 16), HOST_HUD_SENSOR_MAX_AGE)));
+        assert_eq!(sample.at(almost, 7), Some(((0, 16), Duration::from_millis(1))));
+        assert_eq!(sample.at(now + HOST_HUD_SENSOR_MAX_AGE, 7), None);
+        assert_eq!(sample.at(now, 8), None);
+        let later = now + Duration::from_millis(10);
+        let missing = HostHudRamSample {
+            stamp: HostReadStamp { started: later, wake_epoch: 7 },
+            mib: None,
+        };
+        assert!(missing.stamp.can_publish(Some(stamp), later, 7, HOST_HUD_SENSOR_MAX_AGE));
+        assert!(!stamp.can_publish(Some(missing.stamp), later, 7, HOST_HUD_SENSOR_MAX_AGE));
+        assert_eq!(missing.at(later, 7), None);
+    }
+}
+
 fn single_hud_tachometer(samples: &[u32], candidates: usize, complete: bool) -> Option<u32> {
     match (samples, candidates, complete) {
         ([rpm], 1, true) => Some(*rpm),
@@ -1283,6 +1417,13 @@ impl SystemStatus {
             .and_then(|sample| sample.at(Instant::now(), crate::odin_resume::recovery::global_wake_epoch()))
     }
 
+    /// The fresh host-wide pair, without a device read or waiting on the worker.
+    #[cfg(not(test))]
+    pub(crate) fn cached_hud_ram() -> Option<((u32, u32), Duration)> {
+        HOST_HUD_RAM.try_lock().ok().and_then(|cached| *cached)
+            .and_then(|sample| sample.at(Instant::now(), crate::odin_resume::recovery::global_wake_epoch()))
+    }
+
     /// Strict window; never bridge a reset, duplicate timestamp or suspend gap.
     /// Share W09.01's actual nearest-rank and millisecond rounding implementation.
     pub(crate) fn joined_interval_stats(times: &[u64]) -> Option<crate::odin_kwin::FrameTimePercentiles> {
@@ -1304,6 +1445,7 @@ fn update_host_load() {
         HOST_LOAD.lock().unwrap_or_else(|error| error.into_inner()).clear();
         *HOST_TEMPERATURES.lock().unwrap_or_else(|error| error.into_inner()) = None;
         *HOST_HUD_SENSORS.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        *HOST_HUD_RAM.lock().unwrap_or_else(|error| error.into_inner()) = None;
         return;
     }
     let line = |path: &str| -> Option<String> {
@@ -1358,6 +1500,17 @@ fn update_host_load() {
         Instant::now(), wake_epoch, HOST_HUD_SENSOR_MAX_AGE)
     {
         *cached = Some(HostHudSensorSample { stamp, readout });
+    }
+    drop(cached);
+
+    // Same worker and lifetime as the existing sensors, but independently
+    // stamped so a slow RAM observation cannot restamp or block sensor data.
+    let stamp = HostReadStamp::begin();
+    let mib = read_host_hud_ram();
+    let mut ram = HOST_HUD_RAM.lock().unwrap_or_else(|error| error.into_inner());
+    let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
+    if stamp.can_publish(ram.as_ref().map(|last| last.stamp), Instant::now(), wake_epoch, HOST_HUD_SENSOR_MAX_AGE) {
+        *ram = Some(HostHudRamSample { stamp, mib });
     }
 }
 

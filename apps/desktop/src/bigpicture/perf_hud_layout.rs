@@ -1069,8 +1069,8 @@ fn layout_with_pack(
             rows.extend(sensor_row());
             rows.push(HudRow::single(HudSegment::new(
                 l.ram,
-                format_memory_mib(snapshot.ram_used_mib, snapshot.ram_total_mib),
-                if snapshot.ram_used_mib.is_some() { MetricTone::Normal } else { MetricTone::Muted },
+                format_memory_mib(rates.ram_mib.0, rates.ram_mib.1),
+                if rates.ram_mib.0.is_some() { MetricTone::Normal } else { MetricTone::Muted },
             )));
             rows.push(HudRow::single(HudSegment::new(
                 l.vram,
@@ -1313,8 +1313,8 @@ fn managed_standalone_observation(
     (written == stamp && launch.0 != 0 && launch.1 != 0 && observed.launch == launch).then_some(observed)
 }
 
-/// Independent scoped frame rates and processor load. Frame history and long
-/// text remain borrowed from the original measured snapshot.
+/// Independent scoped frame rates, processor load and RAM. Frame history and
+/// long text remain borrowed from the original measured snapshot.
 #[derive(Clone, Copy)]
 struct HudRates {
     native_fps: Option<f32>,
@@ -1325,6 +1325,7 @@ struct HudRates {
     cpu_percent: Option<f32>,
     gpu_percent: Option<f32>,
     host_sensors: Option<HudSensorReadout>,
+    ram_mib: (Option<u32>, Option<u32>),
 }
 
 impl HudRates {
@@ -1347,6 +1348,7 @@ impl HudRates {
                 cpu_percent: snapshot.cpu_percent,
                 gpu_percent: snapshot.gpu_percent,
                 host_sensors: snapshot.host_sensors,
+                ram_mib: (snapshot.ram_used_mib, snapshot.ram_total_mib),
             }
         } else {
             Self {
@@ -1358,8 +1360,29 @@ impl HudRates {
                 cpu_percent: snapshot.cpu_percent,
                 gpu_percent: snapshot.gpu_percent,
                 host_sensors: snapshot.host_sensors,
+                ram_mib: (snapshot.ram_used_mib, snapshot.ram_total_mib),
             }
         }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn with_host_ram(
+        mut self,
+        level: PerfOverlayLevel,
+        managed_game: bool,
+        read: impl FnOnce() -> Option<((u32, u32), std::time::Duration)>,
+    ) -> (Self, Option<std::time::Duration>) {
+        // Never fill only one field: a game observation (even a partial one)
+        // cannot be combined with the host's different measurement ticket.
+        if !managed_game || level != PerfOverlayLevel::FullVertical || self.ram_mib != (None, None) {
+            return (self, None);
+        }
+        let Some(((used, total), remaining)) = read() else { return (self, None) };
+        if remaining.is_zero() {
+            return (self, None);
+        }
+        self.ram_mib = (Some(used), Some(total));
+        (self, Some(remaining))
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1412,6 +1435,16 @@ fn paint_perf_hud_with_observation(
         }
         HudRates { host_sensors: Some(live.map(|(readout, _)| readout).unwrap_or_default()), ..rates }
     } else {
+        rates
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+    let rates = {
+        let (rates, remaining) = rates.with_host_ram(level, managed_game, super::system::SystemStatus::cached_hud_ram);
+        if let Some(remaining) = remaining {
+            // Withdraw an expired RAM-only value even with no other live
+            // sensor or input. This schedules no read and never restamps it.
+            ctx.request_repaint_after(remaining);
+        }
         rates
     };
     // Production overlay snapshots carry the battery percent but not its terminal
@@ -2653,6 +2686,63 @@ mod tests {
         let l4_text = flat_text(&l4);
         assert!(l4_text.contains("原生 FPS --"), "text={l4_text}");
         assert!(l4_text.contains("插帧输出 120"), "text={l4_text}");
+    }
+
+    #[test]
+    fn w52_host_ram_only_fills_managed_l4_and_does_not_populate_vram() {
+        use std::time::Duration;
+
+        let snap = PerfHudSnapshot::default();
+        let ttl = Duration::from_secs(9);
+        let rates = HudRates::from_snapshot(&snap, None);
+        for level in PerfOverlayLevel::ALL {
+            if level != PerfOverlayLevel::FullVertical {
+                let (unchanged, deadline) = rates.with_host_ram(level, true, || panic!("lower level read RAM"));
+                assert_eq!((unchanged.ram_mib, deadline), ((None, None), None));
+            }
+        }
+        let (unmanaged, deadline) = rates.with_host_ram(PerfOverlayLevel::FullVertical, false, || {
+            panic!("unmanaged HUD read RAM");
+        });
+        assert_eq!((unmanaged.ram_mib, deadline), ((None, None), None));
+        let (live, deadline) = rates.with_host_ram(PerfOverlayLevel::FullVertical, true, || Some(((0, 16), ttl)));
+        assert_eq!(deadline, Some(ttl), "RAM alone must schedule withdrawal");
+        let layout = layout_with_pack(PerfOverlayLevel::FullVertical, &snap, snap.pack, viewport_1080p(),
+            HudCorner::TopLeft, HudLocale::En, live, None).unwrap();
+        let metric = |label: &str| layout.rows.iter().flat_map(|row| &row.segments)
+            .find(|segment| segment.label == label).unwrap();
+        assert_eq!((metric("RAM").value.as_str(), metric("RAM").tone), ("0/16 MiB", MetricTone::Normal));
+        assert_eq!((metric("VRAM").value.as_str(), metric("VRAM").tone), (MISSING_METRIC, MetricTone::Muted));
+        assert_eq!((snap.ram_used_mib, snap.ram_total_mib), (None, None));
+    }
+
+    #[test]
+    fn w52_host_ram_keeps_game_values_and_expires_without_leaving_a_resident_value() {
+        use std::time::Duration;
+
+        for (used, total) in [(Some(0), Some(16)), (Some(8), None), (None, Some(16))] {
+            let snap = PerfHudSnapshot { ram_used_mib: used, ram_total_mib: total, ..Default::default() };
+            let (rates, deadline) = HudRates::from_snapshot(&snap, None).with_host_ram(
+                PerfOverlayLevel::FullVertical, true, || panic!("borrowed host data over game data"),
+            );
+            assert_eq!((rates.ram_mib, deadline), ((used, total), None));
+        }
+        let snap = PerfHudSnapshot::default();
+        let fresh = Duration::from_millis(1);
+        for (ticket, expected, tone, expected_deadline) in [
+            (Some(((0, 16), fresh)), "0/16 MiB", MetricTone::Normal, Some(fresh)),
+            (Some(((0, 16), Duration::ZERO)), MISSING_METRIC, MetricTone::Muted, None),
+            (None, MISSING_METRIC, MetricTone::Muted, None),
+        ] {
+            let (rates, deadline) = HudRates::from_snapshot(&snap, None)
+                .with_host_ram(PerfOverlayLevel::FullVertical, true, || ticket);
+            assert_eq!(deadline, expected_deadline);
+            let layout = layout_with_pack(PerfOverlayLevel::FullVertical, &snap, snap.pack, viewport_1080p(),
+                HudCorner::TopLeft, HudLocale::En, rates, None).unwrap();
+            let ram = layout.rows.iter().flat_map(|row| &row.segments)
+                .find(|metric| metric.label == "RAM").unwrap();
+            assert_eq!((ram.value.as_str(), ram.tone), (expected, tone));
+        }
     }
 
     #[test]
