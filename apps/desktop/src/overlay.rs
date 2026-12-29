@@ -556,6 +556,8 @@ mod menu_tests {
 pub(crate) enum GameStopReview<T = client::StopReviewTicket> {
     Legacy,
     Reviewed(T),
+    /// An informational native Exit prompt never carries command authority.
+    Informational { submitted: bool },
 }
 
 impl<T: Copy + Eq> GameStopReview<T> {
@@ -571,25 +573,41 @@ impl<T: Copy + Eq> GameStopReview<T> {
         match self {
             Self::Legacy => !required && live.is_none(),
             Self::Reviewed(original) => live == Some(original),
+            Self::Informational { .. } => required,
         }
     }
 }
 
 impl GameStopReview {
-    fn native_ticket_required(state: &client::State, app: AppId) -> bool {
-        // Match the actor's managed observer admission, not a UI theme, and
-        // preserve the explicitly legacy official/host routes on this platform.
-        cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
-            && std::env::var_os("AURORA_SWAY_PID").is_some()
-            && std::env::var_os("AURORA_ISOLATED_PROBE").is_none()
-            && std::env::var_os("AURORA_WAYLAND_PROBE").is_none()
-            && !matches!(state.launch_modes.get(&app),
-                Some(client::LaunchMode::OfficialSteam { .. } | client::LaunchMode::HeadlessHost { .. }))
+    pub(crate) fn native_ticket_required(state: &client::State, _app: AppId) -> bool {
+        // The actor requires a reviewed route on native ARM64. Shell variables,
+        // skin and launch-mode guesses cannot grant a fallback certificate.
+        cfg!(all(target_os = "linux", target_arch = "aarch64")) && state.account != "demo"
+    }
+
+    pub(crate) fn status_text(state: &client::State, app: AppId, submitted: bool) -> &'static str {
+        use client::GameExitStatus::*;
+        match state.game_exit_status(app) {
+            Available if submitted => t!("Exit request sent; not yet confirmed."),
+            Available => t!("Normal exit is available."),
+            Closing => t!("Exiting game..."),
+            Rejected => t!("Exit request was refused. Exit from inside the game."),
+            Failed => t!("Could not close the game. Exit from inside the game."),
+            Unavailable => t!("Exit from inside the game."),
+        }
+    }
+
+    pub(crate) fn information(self) -> Option<bool> {
+        match self { Self::Informational { submitted } => Some(submitted), _ => None }
     }
 
     pub(crate) fn capture(state: &client::State, app: AppId) -> Option<Self> {
         Self::capture_route(Self::native_ticket_required(state, app), state.stop_review_ticket(app))
+    }
+
+    pub(crate) fn capture_with_info(state: &client::State, app: AppId) -> Option<Self> {
+        Self::capture(state, app).or_else(|| (Self::native_ticket_required(state, app)
+            && state.playing == Some(app)).then_some(Self::Informational { submitted: false }))
     }
 
     pub(crate) fn is_current(self, state: &client::State, app: AppId) -> bool {
@@ -603,6 +621,7 @@ impl GameStopReview {
         Some(match self {
             Self::Legacy => Command::StopGame { app_id: app },
             Self::Reviewed(ticket) => Command::StopGameReviewed { ticket },
+            Self::Informational { .. } => return None,
         })
     }
 }
@@ -2839,7 +2858,15 @@ impl Overlay {
         use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
         self.steam_drawer_focus = OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame);
         if button != ConfirmStopChoice::Stop { return None; }
-        prompt.route.command(state, prompt.game.0)
+        let command = prompt.route.command(state, prompt.game.0)?;
+        if matches!(&command, Command::StopGameReviewed { .. }) {
+            // The real actor receipt, not dispatch, controls the closing display.
+            self.confirm_stop = Some(ConfirmStopPrompt {
+                route: GameStopReview::Informational { submitted: true },
+                focus: ConfirmStopChoice::Cancel, first_frame: None, presented: None, ..prompt
+            });
+        }
+        Some(command)
     }
 
     pub(crate) fn is_recording(&self) -> bool {
@@ -5361,6 +5388,50 @@ fn take_confirm_stop_key(events: &mut Vec<egui::Event>) -> Option<ConfirmStopInp
     else { accept.then_some(ConfirmStopInput::Accept) }
 }
 
+/// Only native ordinary Exit uses this complete, visible disclosure.
+/// The other platform's original confirm component remains unchanged.
+fn draw_native_exit_confirmation(ctx: &egui::Context, theme: &Theme,
+    focus: ConfirmStopChoice, move_focus: bool) -> (Option<ConfirmStopChoice>, bool) {
+    let viewport = ctx.content_rect();
+    let outer = (viewport.width() * 0.90).clamp(1.0, 480.0);
+    let pad = (outer * 0.055).min(20.0).round() as i8;
+    let width = (outer - 2.0 * (f32::from(pad) + 1.0)).max(1.0);
+    let height = (viewport.height() * 0.14).clamp(24.0, 48.0);
+    egui::Modal::new(egui::Id::unique("ingame-confirm-native-exit"))
+        .backdrop_color(Color32::from_black_alpha(155))
+        .frame(egui::Frame::new().fill(theme.surface)
+            .stroke(Stroke::new(1.0, theme.border)).corner_radius(theme.corner_small())
+            .inner_margin(egui::Margin::same(pad)))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            let title = ui.add(egui::Label::new(w::text_bold(t!("Stop this game?"), 21.0, theme.text)).wrap());
+            ui.add_space(6.0);
+            let body = ui.add(egui::Label::new(w::text(t!("Unsaved game progress may be lost."), 15.0, theme.text_dim)).wrap());
+            ui.add_space(12.0);
+            let gap = width.min(64.0) * 0.125;
+            let (cancel, stop) = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let size = vec2(((width - gap) * 0.5).max(1.0), height);
+                let mut button = |choice, label, ink| {
+                    let outline = if choice == focus { Stroke::new(2.0, theme.accent) }
+                        else { Stroke::new(1.0, theme.border) };
+                    let response = ui.add_sized(size, egui::Button::new(w::text_semibold(label, 15.0, ink))
+                        .truncate().fill(theme.raised).stroke(outline).corner_radius(theme.corner_small()));
+                    if move_focus && choice == focus { response.request_focus(); }
+                    response
+                };
+                (button(ConfirmStopChoice::Cancel, t!("Cancel"), theme.text),
+                 button(ConfirmStopChoice::Stop, t!("Stop game"), theme.danger))
+            }).inner;
+            let shown = [title.rect, body.rect, cancel.rect, stop.rect].into_iter().all(|rect|
+                rect.is_positive() && viewport.contains_rect(rect) && ui.clip_rect().contains_rect(rect));
+            let choice = if cancel.clicked_by(egui::PointerButton::Primary) { Some(ConfirmStopChoice::Cancel) }
+                else if stop.clicked_by(egui::PointerButton::Primary) { Some(ConfirmStopChoice::Stop) }
+                else { None };
+            (choice, shown && ui.is_visible() && ui.is_enabled())
+        }).inner
+}
+
 fn confirm_stop_frame(
     app: &mut SteamApp, ctx: &egui::Context, theme: &Theme, exit: bool,
 ) -> bool {
@@ -5382,6 +5453,33 @@ fn confirm_stop_frame(
         return false;
     }
     let Some(prompt) = app.overlay.confirm_stop.as_mut() else { return false };
+    if let Some(submitted) = prompt.route.information() {
+        let explanation = GameStopReview::status_text(&app.state, prompt.game.0, submitted);
+        let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
+        let first = prompt.first_frame.is_none();
+        let opened = *prompt.first_frame.get_or_insert(frame);
+        let ready = primary && frame > opened;
+        let clicked = egui::Modal::new(egui::Id::unique("ingame-exit-status"))
+            .backdrop_color(Color32::from_black_alpha(155))
+            .frame(egui::Frame::new().fill(theme.surface).stroke(Stroke::new(1.0, theme.border))
+                .corner_radius(theme.corner_small()).inner_margin(egui::Margin::same(20)))
+            .show(ctx, |ui| {
+                ui.set_max_width((ctx.content_rect().width() * 0.8).min(440.0));
+                ui.label(w::text_bold(t!("Exit game"), 21.0, theme.text));
+                ui.label(egui::RichText::new(explanation).color(theme.text_dim));
+                ui.add_space(8.0);
+                let response = ui.button(t!("Back"));
+                if first { response.request_focus(); }
+                response.clicked_by(egui::PointerButton::Primary)
+            }).inner;
+        if exit || matches!(key, Some(ConfirmStopInput::Back))
+            || (ready && (clicked || matches!(key, Some(ConfirmStopInput::Accept)))) {
+            app.overlay.confirm_stop = None;
+            ctx.data_mut(|d| d.insert_temp(confirm_stop_dismiss_id(ctx), frame));
+        }
+        ctx.request_repaint();
+        return false;
+    }
     let first = prompt.first_frame.is_none();
     let opened = *prompt.first_frame.get_or_insert(frame);
     let primary_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
@@ -5394,15 +5492,26 @@ fn confirm_stop_frame(
         _ => prompt.focus,
     };
     let move_focus = first || matches!(key, Some(ConfirmStopInput::Select(_)));
-    let click = crate::bigpicture::steam_skin_overlay::draw_confirm_stop(ctx, theme, focus, move_focus);
+    let native = GameStopReview::native_ticket_required(&app.state, prompt.game.0);
+    let (click, complete) = if native {
+        draw_native_exit_confirmation(ctx, theme, focus, move_focus)
+    } else {
+        (crate::bigpicture::steam_skin_overlay::draw_confirm_stop(ctx, theme, focus, move_focus), true)
+    };
     let stable = !ctx.will_discard();
-    if can_present && stable && click.is_none() && prompt.presented.is_none() {
+    if native && (!complete || !stable) {
+        prompt.presented = None;
+    } else if can_present && click.is_none() && prompt.presented.is_none() {
         prompt.presented = Some(frame);
     }
     // Ignore the edge that opened the prompt even across a second layout pass.
+    // Cancel is always the priority, including a simultaneous pointer/keyboard edge.
     let input = match key {
         Some(ConfirmStopInput::Back) => key,
         _ if !stable => None,
+        _ if native && click == Some(ConfirmStopChoice::Cancel) =>
+            Some(ConfirmStopInput::Click(ConfirmStopChoice::Cancel)),
+        _ if !complete => None,
         Some(ConfirmStopInput::Select(_)) => key,
         _ => click.filter(|_| ready).map(ConfirmStopInput::Click).or(key),
     };
@@ -5414,8 +5523,10 @@ fn confirm_stop_frame(
             ctx.data_mut(|d| d.insert_temp(id, frame));
         }
         if let Some(command) = command {
+            let native = matches!(&command, Command::StopGameReviewed { .. });
             app.client.send(command);
-            return true;
+            // A native game stays visible until the actual GameStopped event.
+            return !native;
         }
     }
     if ctx.embed_viewports() { software_cursor(ctx); }
@@ -5558,7 +5669,7 @@ fn content(
                                 && crate::bigpicture::handoff::focused(&ctx)
                                 && ctx.current_pass_index() == 0 && !ctx.will_discard()
                             {
-                                if let Some(route) = GameStopReview::capture(&app.state, app_id) {
+                                if let Some(route) = GameStopReview::capture_with_info(&app.state, app_id) {
                                     let stamp = OverlayStopStamp::current(&app.state, app.qam_identity_epochs());
                                     app.overlay.open_stop_review(app_id, stamp, route);
                                 } else {
@@ -7880,6 +7991,13 @@ mod overlay_return_tests {
         assert!(legacy.matches_route(false, None));
         assert!(!legacy.matches_route(true, None));
         assert!(!legacy.matches_route(false, Some(49)));
+        let unavailable = Route::Informational { submitted: false };
+        let sent = Route::Informational { submitted: true };
+        assert!(unavailable.matches_route(true, None));
+        assert!(sent.matches_route(true, Some(49)));
+        assert!(!sent.matches_route(false, None));
+        let state = client::State::default();
+        assert!(GameStopReview::Informational { submitted: true }.command(&state, 48).is_none());
     }
 
     #[test]

@@ -259,6 +259,7 @@ pub struct State {
     /// are opaque even though State is publicly constructible for fixtures.
     pub stop_review_binding: Option<(crate::StopReviewTicket, u64)>,
     pub stop_review_floor: u64,
+    pub stop_review_outcome: Option<(crate::StopReviewTicket, u64, crate::GameExitStatus)>,
     /// The running game's lobby, if it's in one ("Invite to lobby").
     pub game_lobby: Option<u64>,
     /// The running game's join string, rich presence `connect` ("Invite to game").
@@ -374,6 +375,17 @@ impl State {
         (self.phase == Phase::LoggedIn && self.account != "demo" && self.playing == Some(app_id)
             && self.playing_revision == revision && ticket.matches(self.steam_id, self.launch_epoch, app_id))
             .then_some(ticket)
+    }
+    /// Current instance's ordinary exit readback. Absence of proof never
+    /// means that a legacy fallback is allowed.
+    pub fn game_exit_status(&self, app_id: AppId) -> crate::GameExitStatus {
+        use crate::GameExitStatus::*;
+        if self.stop_review_ticket(app_id).is_some() { return Available; }
+        self.stop_review_outcome.filter(|(ticket, revision, _)|
+            self.phase == Phase::LoggedIn && self.account != "demo"
+            && self.playing == Some(app_id) && self.playing_revision == *revision
+            && ticket.matches(self.steam_id, self.launch_epoch, app_id))
+            .map(|(_, _, status)| status).unwrap_or(Unavailable)
     }
     fn retire_voice(&mut self) {
         self.voice = Default::default();
@@ -1016,6 +1028,7 @@ impl State {
             }
             Event::Connecting => {
                 self.stop_review_binding = None;
+                self.stop_review_outcome = None;
                 self.retire_voice();
                 self.phase = Phase::Connecting;
                 self.last_error = None;
@@ -1041,6 +1054,7 @@ impl State {
             }
             Event::LoggedIn { steam_id, account } => {
                 self.stop_review_binding = None;
+                self.stop_review_outcome = None;
                 self.retire_cloud_choice_views();
                 self.other_device_playing = None;
                 self.steam_collection_rules = None;
@@ -1902,6 +1916,7 @@ impl State {
                         ready: None,
                     };
                     self.stop_review_binding = None;
+                    self.stop_review_outcome = None;
                     self.retire_store_recs();
                     if *owner != 0 && self.account != "demo" {
                         self.store_recs_identity = Some((*owner, *epoch));
@@ -1990,6 +2005,7 @@ impl State {
             }
             Event::GameStarted { app_id } => {
                 self.stop_review_binding = None;
+                self.stop_review_outcome = None;
                 if self.launching == Some(*app_id) {
                     self.launching = None;
                 }
@@ -2011,6 +2027,7 @@ impl State {
                     && ticket.matches(self.steam_id, self.launch_epoch, ticket.app_id)
                     && ticket.route_nonce > self.stop_review_floor {
                     self.stop_review_floor = ticket.route_nonce;
+                    self.stop_review_outcome = None;
                     self.stop_review_binding = Some((*ticket, self.playing_revision));
                 }
             }
@@ -2019,10 +2036,27 @@ impl State {
                     self.stop_review_binding = None;
                 }
             }
+            Event::StopReviewOutcome { ticket, status } => {
+                use crate::GameExitStatus::*;
+                let current = self.phase == Phase::LoggedIn && self.account != "demo"
+                    && self.playing == Some(ticket.app_id)
+                    && ticket.matches(self.steam_id, self.launch_epoch, ticket.app_id);
+                let revision = self.playing_revision;
+                let admitted = self.stop_review_binding == Some((*ticket, revision));
+                let closing = self.stop_review_outcome == Some((*ticket, revision, Closing));
+                if current && ((admitted && matches!(status, Closing | Rejected))
+                    || (closing && *status == Failed)) {
+                    self.stop_review_binding = None;
+                    self.stop_review_outcome = Some((*ticket, revision, *status));
+                }
+            }
             // The terminal marker carries evidence only. The immediately
             // following ordinary stop still owns all lifecycle/Cloud cleanup.
             Event::NativeLauncherExit { .. } => {}
             Event::GameStopped { app_id } => {
+                if self.stop_review_outcome.is_some_and(|(ticket, _, _)| ticket.app_id == *app_id) {
+                    self.stop_review_outcome = None;
+                }
                 if self.stop_review_binding.is_some_and(|(ticket, _)| ticket.app_id == *app_id) {
                     self.stop_review_binding = None;
                 }
@@ -5480,6 +5514,49 @@ mod w32_stop_review_state_tests {
     fn ticket(owner: SteamId, epoch: u64, app: AppId, nonce: u64) -> crate::StopReviewTicket {
         crate::StopReviewTicket { owner, launch_epoch: epoch, app_id: app, route_nonce: nonce, worker_nonce: nonce + 1 }
     }
+    #[test]
+    fn w50_exit_readback_is_not_lifecycle_and_rejects_late_or_duplicate_outcomes() {
+        use crate::GameExitStatus::*;
+        let mut s = State { steam_id: 7, launch_epoch: 9, phase: Phase::LoggedIn,
+            account: "fixture".into(), ..Default::default() };
+        let a = ticket(7, 9, 42, 10);
+        let b = ticket(7, 9, 42, 20);
+        let outcome = |ticket, status| Event::StopReviewOutcome { ticket, status };
+        s.apply(&Event::GameStarted { app_id: 42 });
+        assert_eq!(s.game_exit_status(42), Unavailable);
+        s.apply(&outcome(a, Closing));
+        assert_eq!(s.game_exit_status(42), Unavailable);
+        s.apply(&Event::StopReviewReady { ticket: a });
+        assert_eq!(s.game_exit_status(42), Available);
+        s.apply(&outcome(a, Failed));
+        assert_eq!(s.game_exit_status(42), Available);
+        s.apply(&outcome(a, Closing));
+        s.apply(&Event::StopReviewRevoked { ticket: a });
+        assert_eq!(s.game_exit_status(42), Closing);
+        assert_eq!(s.playing, Some(42));
+        s.apply(&outcome(a, Rejected));
+        assert_eq!(s.game_exit_status(42), Closing);
+        s.apply(&outcome(a, Failed));
+        assert_eq!(s.game_exit_status(42), Failed);
+        s.apply(&outcome(a, Closing));
+        assert_eq!(s.game_exit_status(42), Failed);
+        assert_eq!(s.playing, Some(42));
+        s.apply(&Event::GameStopped { app_id: 42 });
+        assert_eq!(s.playing, None);
+        assert_eq!(s.game_exit_status(42), Unavailable);
+        s.apply(&Event::GameStarted { app_id: 42 });
+        s.apply(&Event::StopReviewReady { ticket: b });
+        s.apply(&outcome(a, Closing));
+        assert_eq!(s.game_exit_status(42), Available);
+        s.apply(&outcome(b, Rejected));
+        assert_eq!(s.game_exit_status(42), Rejected);
+        assert_eq!(s.playing, Some(42));
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+        assert_eq!(s.game_exit_status(42), Unavailable);
+        s.apply(&outcome(b, Closing));
+        assert_eq!(s.game_exit_status(42), Unavailable);
+    }
+
     #[test]
     fn w32_review_state_never_adopts_old_same_title_or_other_login() {
         let mut s = State { steam_id: 7, launch_epoch: 9, phase: Phase::LoggedIn,

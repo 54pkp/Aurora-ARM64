@@ -1568,6 +1568,19 @@ enum LibraryStop {
 }
 
 impl LibraryStop {
+    fn label(state: &client::State, id: AppId) -> &'static str {
+        if crate::overlay::GameStopReview::native_ticket_required(state, id)
+            && state.game_exit_status(id) != client::GameExitStatus::Available {
+            crate::overlay::GameStopReview::status_text(state, id, false)
+        } else { t!("Stop") }
+    }
+
+    fn unavailable_text(state: &client::State, id: AppId) -> &'static str {
+        if crate::overlay::GameStopReview::native_ticket_required(state, id) {
+            crate::overlay::GameStopReview::status_text(state, id, false)
+        } else { t!("Unavailable") }
+    }
+
     fn host(state: &client::State, id: AppId) -> Option<Self> {
         (!client::STANDALONE_ARM || state.account == "demo").then_some(Self::Host(id))
     }
@@ -4182,8 +4195,8 @@ impl Library {
             };
             if running {
                 let response = ui.push_id(("library-menu-stop", id), |ui| {
-                    ui.add_enabled_ui(offer.is_some(), |ui| w::menu_item(ui, t, icons::X, t!("Stop"))).inner
-                }).inner.on_disabled_hover_text(t!("Unavailable"));
+                    ui.add_enabled_ui(offer.is_some(), |ui| w::menu_item(ui, t, icons::X, LibraryStop::label(ctx.state, id))).inner
+                }).inner.on_disabled_hover_text(LibraryStop::unavailable_text(ctx.state, id));
                 if let Some(original) = activate_library_stop(ui, &response, offer, false) {
                     pick.set(Some(MenuAct::Stop(original)));
                     ui.close();
@@ -7161,9 +7174,9 @@ impl Library {
                                 let offer = LibraryStop::offered(ctx.state, id);
                                 let response = ui.push_id(("library-detail-stop", id), |ui| {
                                     ui.add_enabled_ui(offer.is_some(), |ui| {
-                                        w::button(ui, t, Some(icons::X), t!("Stop"), w::Kind::Danger, w::Size::Lg)
+                                        w::button(ui, t, Some(icons::X), LibraryStop::label(ctx.state, id), w::Kind::Danger, w::Size::Lg)
                                     }).inner
-                                }).inner.on_hover_text(t!("Close the game")).on_disabled_hover_text(t!("Unavailable"));
+                                }).inner.on_hover_text(t!("Close the game")).on_disabled_hover_text(LibraryStop::unavailable_text(ctx.state, id));
                                 if let Some(command) = activate_library_stop(ui, &response, offer, false)
                                     .and_then(|original| original.command(ctx.state))
                                 {
@@ -10850,7 +10863,7 @@ impl crate::theme_renderer::LibraryHost for Library {
                     if stop_offer.is_some() {
                         (t.danger, icons::STOP, t!("Stop"))
                     } else {
-                        (t.raised, icons::STOP, t!("Unavailable"))
+                        (t.raised, icons::STOP, LibraryStop::label(ctx.state, *fid))
                     }
                 } else if flaunching {
                     (t.danger, icons::CLOCK, t!("Launching…"))
