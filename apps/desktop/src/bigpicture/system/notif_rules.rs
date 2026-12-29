@@ -376,6 +376,7 @@ impl FriendPresenceScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FriendPresenceNotice {
     scope: FriendPresenceScope,
+    edge: u64,
     pub(crate) friend: model::SteamId,
     pub(crate) kind: FriendPresenceKind,
 }
@@ -386,6 +387,8 @@ struct FriendPresenceSample {
     app_id: Option<model::AppId>,
     unresolved_game: bool,
     last_logoff: Option<u64>,
+    online_edge: Option<u64>,
+    game_edge: Option<u64>,
 }
 
 #[derive(Default)]
@@ -393,9 +396,21 @@ pub(crate) struct FriendPresenceFeed {
     scope: Option<FriendPresenceScope>,
     roster_observed: bool,
     seen: BTreeMap<model::SteamId, FriendPresenceSample>,
+    // Keep advancing across roster removals and same-login reconnects. A
+    // later return to the same game must not reauthorize an earlier toast.
+    last_edge: u64,
 }
 
 impl FriendPresenceFeed {
+    fn issue(&mut self, scope: FriendPresenceScope, friend: model::SteamId,
+        kind: FriendPresenceKind, notices: &mut Vec<FriendPresenceNotice>) -> Option<u64>
+    {
+        let edge = self.last_edge.checked_add(1)?;
+        self.last_edge = edge;
+        notices.push(FriendPresenceNotice { scope, friend, kind, edge });
+        Some(edge)
+    }
+
     /// Called after the app has accepted and applied this FIFO event. Only
     /// Persona changes following a current roster can create notices. Cached
     /// State personas, initial observations, and policy unmute never replay.
@@ -460,23 +475,29 @@ impl FriendPresenceFeed {
             } else {
                 confirmed_app
             };
-            let after = FriendPresenceSample {
+            let mut after = FriendPresenceSample {
                 visible_online, app_id, unresolved_game,
                 last_logoff: last_logoff.or(before.and_then(|sample| sample.last_logoff)),
+                online_edge: None, game_edge: None,
             };
+            // Initial snapshots seed state silently. An online edge survives
+            // game changes, but a game edge needs continuous confirmation of
+            // that exact app. Title-only enrichment never starts a new edge.
+            if let Some(before) = before && visible_online {
+                after.online_edge = if before.visible_online {
+                    before.online_edge
+                } else {
+                    self.issue(scope, friend, FriendPresenceKind::Online, &mut notices)
+                };
+                if !before.unresolved_game && !unresolved_game && let Some(app) = app_id {
+                    after.game_edge = if Some(app) == before.app_id {
+                        before.game_edge
+                    } else {
+                        self.issue(scope, friend, FriendPresenceKind::InGame(app), &mut notices)
+                    };
+                }
+            }
             self.seen.insert(friend, after);
-            let Some(before) = before else { continue; }; // first known snapshot is silent
-
-            if !before.visible_online && after.visible_online {
-                notices.push(FriendPresenceNotice { scope, friend, kind: FriendPresenceKind::Online });
-            }
-            // Do not report a disappearing game, an unresolved title being
-            // enriched, a rename, or a game ID from an offline/hidden row.
-            if !before.unresolved_game && !after.unresolved_game
-                && let Some(app) = after.app_id && Some(app) != before.app_id
-            {
-                notices.push(FriendPresenceNotice { scope, friend, kind: FriendPresenceKind::InGame(app) });
-            }
         }
         notices
     }
@@ -485,6 +506,11 @@ impl FriendPresenceFeed {
         self.roster_observed && self.scope == Some(notice.scope)
             && FriendPresenceScope::current(state) == Some(notice.scope)
             && notice.scope.accepts_friend(state, notice.friend)
+            && self.seen.get(&notice.friend).is_some_and(|sample| match notice.kind {
+                FriendPresenceKind::Online => sample.online_edge == Some(notice.edge),
+                FriendPresenceKind::InGame(app) => sample.app_id == Some(app)
+                    && sample.game_edge == Some(notice.edge),
+            })
     }
 }
 
@@ -1086,7 +1112,78 @@ mod tests {
         }
     }
 
-#[test]
+    #[test]
+    fn w51_friend_queue_retires_only_the_superseded_presence_edge() {
+        use client::Event;
+        use model::{PersonaState::{Busy, Invisible, Offline, Online}, Relationship};
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        w41_log_in(&mut feed, &mut state, 7, 1);
+        let roster = Event::Friends(vec![(9, Relationship::Friend)]);
+        let p = |status, app| Event::Personas(vec![w41_persona(9, status, app)]);
+        w41_apply_presence(&mut feed, &mut state, roster);
+        w41_apply_presence(&mut feed, &mut state, p(Offline, None));
+        let first = w41_apply_presence(&mut feed, &mut state, p(Online, Some(10)));
+        assert_eq!(first.len(), 2);
+        let (online, game) = (first[0], first[1]);
+        assert!(w41_apply_presence(&mut feed, &mut state, p(Busy, Some(10))).is_empty());
+        // This named partial row has no newer logoff, so it cannot cancel either edge.
+        assert!(w41_apply_presence(&mut feed, &mut state, p(Offline, None)).is_empty());
+        assert!(first.iter().all(|&n| feed.keeps_visible(&state, n)));
+
+        let second = w41_apply_presence(&mut feed, &mut state, p(Online, Some(11)));
+        assert_eq!(second.len(), 1);
+        assert!(!feed.keeps_visible(&state, game));
+        assert!(feed.keeps_visible(&state, online) && feed.keeps_visible(&state, second[0]));
+        assert!(w41_apply_presence(&mut feed, &mut state, p(Online, None)).is_empty());
+        assert!(!feed.keeps_visible(&state, second[0]));
+        let restarted = w41_apply_presence(&mut feed, &mut state, p(Online, Some(10)));
+        assert_eq!(restarted.len(), 1);
+        assert!(feed.keeps_visible(&state, restarted[0]) && !feed.keeps_visible(&state, game));
+
+        let mut unknown = w41_persona(9, Online, None);
+        unknown.game_name = Some("Unconfirmed".into());
+        assert!(w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![unknown])).is_empty());
+        assert!(w41_apply_presence(&mut feed, &mut state, p(Online, Some(10))).is_empty());
+        assert!(!feed.keeps_visible(&state, restarted[0]) && feed.keeps_visible(&state, online));
+        assert!(w41_apply_presence(&mut feed, &mut state, p(Invisible, Some(10))).is_empty());
+        assert!(!feed.keeps_visible(&state, online));
+    }
+
+    #[test]
+    fn w51_friend_queue_never_revives_after_same_login_reconnect_or_refriend() {
+        use client::{Event, Link};
+        use model::{PersonaState::{Offline, Online}, Relationship};
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        w41_log_in(&mut feed, &mut state, 7, 1);
+        let roster = || Event::Friends(vec![(9, Relationship::Friend)]);
+        let live = || Event::Personas(vec![w41_persona(9, Online, Some(10))]);
+        w41_apply_presence(&mut feed, &mut state, roster());
+        w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![w41_persona(9, Offline, None)]));
+        let mut old = w41_apply_presence(&mut feed, &mut state, live());
+        for boundary in [Event::Link(Link::Offline), Event::Friends(vec![(9, Relationship::Blocked)])] {
+            assert_eq!(old.len(), 2);
+            assert!(old.iter().all(|&n| feed.keeps_visible(&state, n)));
+            w41_apply_presence(&mut feed, &mut state, boundary);
+            assert!(old.iter().all(|&n| !feed.keeps_visible(&state, n)));
+            if !state.online() {
+                assert!(w41_apply_presence(&mut feed, &mut state, live()).is_empty());
+                w41_apply_presence(&mut feed, &mut state, Event::Link(Link::Online));
+            }
+            w41_apply_presence(&mut feed, &mut state, roster());
+            assert!(w41_apply_presence(&mut feed, &mut state, live()).is_empty());
+            assert!(old.iter().all(|&n| !feed.keeps_visible(&state, n)));
+            w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![w41_persona(9, Offline, None)]));
+            let next = w41_apply_presence(&mut feed, &mut state, live());
+            assert_eq!(next.len(), 2);
+            assert!(next.iter().all(|&n| feed.keeps_visible(&state, n)));
+            assert!(old.iter().all(|&n| !feed.keeps_visible(&state, n)));
+            old = next;
+        }
+    }
+
+    #[test]
     fn w41_named_partial_and_old_logoff_do_not_create_false_online_edges() {
         use client::Event;
         use model::{PersonaState::{Offline, Online}, Relationship};
@@ -1396,6 +1493,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w51_game_schedule_readback_preserves_event_choices_and_screenshot_exception() {
+        use NotificationCategory::*;
+        use PopupSchedule::*;
+        let events = [AchievementUnlocked, ScreenshotSaved, FriendOnline, FriendInGame, DownloadComplete];
+        let mut saved = NotificationPolicy::default();
+        for friend in [FriendOnline, FriendInGame] {
+            assert!(saved.toggle_cell(friend, PresentationChannel::Sound));
+        }
+        assert!(saved.toggle_cell(DownloadComplete, PresentationChannel::Popup));
+        let original = saved.clone();
+        let mut raw = serde_json::to_value(&saved).unwrap();
+        for schedule in [OutsideGames, Never, Always] {
+            let next = edit_latest(&mut raw, &saved, &saved, PolicyEdit::Schedule(schedule)).unwrap();
+            let bytes = serde_json::to_vec(&raw).unwrap();
+            let (_, readback) = canonical_from_revision(Some(&bytes)).unwrap();
+            assert_eq!(readback, next);
+            assert_eq!(readback.rules, original.rules);
+            assert_eq!(readback.popup_schedule(), schedule);
+            for playing in [false, true] {
+                let quiet = schedule == Never || (schedule == OutsideGames && playing);
+                for category in events {
+                    assert_eq!(readback.allows_sound(category, playing), !quiet);
+                    assert_eq!(readback.allows_category(category, playing),
+                        category == ScreenshotSaved || (!quiet && category != DownloadComplete));
+                }
+            }
+            saved = readback;
+        }
+        assert_eq!(saved, original);
     }
 
     #[test]
