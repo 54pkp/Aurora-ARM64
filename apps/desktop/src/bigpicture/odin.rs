@@ -606,6 +606,7 @@ pub(super) struct GameMenu {
     native_scaling_canonical: Option<client::perf_profile::PerformanceProfile>,
     native_render_selected: Option<client::perf_profile::PerformanceProfile>,
     native_render_root_selection: Option<NativeRenderChoice>,
+    native_render_panel_half: Option<NativeRenderHalfVisit>,
     native_scaling_last: Option<game_scaling::Status>,
     warm: Option<WarmLayer>,
     retry: BridgeRetry,
@@ -639,6 +640,62 @@ fn release_idle_controller<B>(target: Playback, controller: &mut Option<B>, draw
 
 type NativeRenderProfile = client::perf_profile::PerformanceProfile;
 type NativeRenderChoice = (bool, client::perf_profile::FpsLimit, bool);
+type NativeRenderOwner = (u64, u64, u32, u64);
+
+// A final drawer preference is not a receipt. Compare it only to the
+// preceding half-rate value that ROOT actually selected for this visit,
+// with the exact managed foreground and launch still in force.
+#[derive(Clone, Copy)]
+struct NativeRenderHalfVisit {
+    owner: NativeRenderOwner,
+    visit: u64,
+    scope: crate::overlay::ManagedRenderScope,
+    lease: (u64, u32),
+    half: bool,
+}
+impl NativeRenderHalfVisit {
+    fn new(owner: NativeRenderOwner, visit: u64, selected: NativeRenderProfile,
+        intent: crate::overlay::ManagedRenderIntent) -> Option<Self>
+    {
+        let scope = intent.scope;
+        (visit != 0 && owner.0 != 0 && owner.1 != 0 && owner.2 != 0 && owner.3 != 0
+            && (scope.owner, scope.app_id, scope.playing_revision) == (owner.0, owner.2, owner.3)
+            && scope.output_generation != 0 && scope.peer_pid > 1 && scope.peer_start_ticks != 0
+            && intent.foreground_lease.0 != 0 && intent.foreground_lease.1 != 0
+            && intent.half_rate == selected.half_rate_shading).then_some(Self {
+                owner, visit, scope, lease: intent.foreground_lease, half: selected.half_rate_shading,
+            })
+    }
+
+    fn matches(self, owner: NativeRenderOwner, visit: u64,
+        intent: crate::overlay::ManagedRenderIntent) -> bool
+    {
+        self.owner == owner && self.visit == visit
+            && self.scope == intent.scope && self.lease == intent.foreground_lease
+    }
+}
+
+// Only the departing half-rate lane is reconciled. A newly mapped,
+// authenticated drawer stays authoritative; ROOT's independently edited
+// FPS/tearing and every non-shading field come from the existing selection.
+fn departing_half_rate_profile(
+    previous: Option<NativeRenderHalfVisit>, owner: NativeRenderOwner, visit: Option<u64>,
+    departing: Option<NativeRenderProfile>, mapped: Option<NativeRenderProfile>,
+    prior_root: Option<NativeRenderChoice>, root: Option<NativeRenderProfile>,
+    selected: Option<NativeRenderProfile>, intent: Option<crate::overlay::ManagedRenderIntent>,
+) -> Option<(NativeRenderProfile, NativeRenderHalfVisit)> {
+    let previous = previous?;
+    let mut selected = selected?;
+    let current = intent?;
+    if mapped.is_some() || !previous.matches(owner, visit?, current)
+        || current.half_rate != selected.half_rate_shading
+    { return None; }
+    let delta = native_scaling_delta(Some(previous.half), Some(departing?.half_rate_shading), false)?;
+    let old = selected.half_rate_shading;
+    selected.half_rate_shading = choose_scale_lane(Some(previous.half), None, Some(delta), true,
+        prior_root.map(|v| v.0), root.map(|p| p.half_rate_shading), Some(old))?;
+    (selected.half_rate_shading != old).then_some((selected, previous))
+}
 
 fn choose_native_render_profile(
     panel: Option<NativeRenderProfile>,
@@ -692,6 +749,106 @@ mod w20_render_intent_selection_tests {
         assert_eq!(keep.fps_limit, Fps24);
         let restore = choose_native_render_profile(None, Some(fps), Some((false, Fps24, true)), Some(keep)).unwrap();
         assert!(!restore.allow_tearing);
+    }
+
+    const OWNER: NativeRenderOwner = (31, 32, 33, 34);
+    fn render_intent(profile: NativeRenderProfile) -> crate::overlay::ManagedRenderIntent {
+        crate::overlay::ManagedRenderIntent::from_profile(
+            crate::overlay::ManagedRenderScope {
+                owner: OWNER.0, app_id: OWNER.2, playing_revision: OWNER.3,
+                output_generation: 35, peer_pid: 36, peer_start_ticks: 37,
+            }, (38, 39), &profile, true, true)
+    }
+
+    #[test]
+    fn w52_departing_half_rate_preserves_same_poll_root_fps_tearing_and_unrelated_fields() {
+        for was_half in [false, true] {
+            let root = NativeRenderProfile { half_rate_shading: was_half, fps_limit: Off,
+                allow_tearing: false, ..Default::default() };
+            let panel = NativeRenderProfile { fps_limit: Fps60, ..root };
+            let witness = NativeRenderHalfVisit::new(OWNER, 40, panel, render_intent(panel)).unwrap();
+            let closing = NativeRenderProfile { half_rate_shading: !was_half,
+                sharpness: 2, ..panel };
+            let root_now = NativeRenderProfile { fps_limit: Fps24,
+                allow_tearing: true, sharpness: 4, ..root };
+            let prior_root = Some((was_half, Off, false));
+            // Existing teardown only consumes tearing from the departing
+            // profile. ROOT's actual edit still wins FPS and tearing.
+            let selected = choose_native_render_profile(None, Some(root_now), prior_root, Some(panel)).unwrap();
+            let (updated, stamp) = departing_half_rate_profile(Some(witness), OWNER, Some(40),
+                Some(closing), None, prior_root, Some(root_now), Some(selected),
+                Some(render_intent(selected))).unwrap();
+            assert_eq!(updated, NativeRenderProfile { half_rate_shading: !was_half, ..selected });
+            assert_eq!(updated.fps_limit, Fps24);
+            assert!(updated.allow_tearing);
+            assert_eq!(updated.sharpness, root_now.sharpness);
+            assert!(stamp.matches(OWNER, 40, render_intent(updated)));
+
+            // A profile snapshot after close is not a newer ROOT edit; a
+            // subsequent actual ROOT half-rate edit is still admitted.
+            let root_choice = Some((was_half, Fps24, true));
+            let closed = choose_native_render_profile(None, Some(root_now), root_choice, Some(updated)).unwrap();
+            assert_eq!(closed, updated);
+            let edited = NativeRenderProfile { half_rate_shading: !was_half, ..root_now };
+            let accepted = choose_native_render_profile(None, Some(edited), root_choice, Some(closed)).unwrap();
+            assert_eq!(accepted.half_rate_shading, !was_half);
+            let restored = choose_native_render_profile(None, Some(root_now),
+                Some((!was_half, Fps24, true)), Some(accepted)).unwrap();
+            assert_eq!(restored.half_rate_shading, was_half);
+
+            assert!(departing_half_rate_profile(None, OWNER, None, Some(closing), None,
+                root_choice, Some(root_now), Some(closed), Some(render_intent(closed))).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_departing_half_rate_requires_previous_current_view_and_exact_render_lease() {
+        let before = NativeRenderProfile { half_rate_shading: true, ..Default::default() };
+        let after = NativeRenderProfile { half_rate_shading: false, ..before };
+        let current = render_intent(before);
+        let witness = NativeRenderHalfVisit::new(OWNER, 40, before, current).unwrap();
+        let try_depart = |previous, owner, visit, departing, mapped, selected, intent|
+            departing_half_rate_profile(previous, owner, visit, departing, mapped,
+                Some((true, before.fps_limit, before.allow_tearing)), Some(before), selected, intent);
+        assert!(try_depart(Some(witness), OWNER, Some(40), Some(after), None, Some(before), Some(current)).is_some());
+        assert!(try_depart(None, OWNER, Some(40), Some(after), None, Some(before), Some(current)).is_none());
+        assert!(try_depart(Some(witness), OWNER, None, Some(after), None, Some(before), Some(current)).is_none());
+        assert!(try_depart(Some(witness), OWNER, Some(40), None, None, Some(before), Some(current)).is_none());
+        assert!(try_depart(Some(witness), OWNER, Some(40), Some(after), None, None, Some(current)).is_none());
+        assert!(try_depart(Some(witness), OWNER, Some(40), Some(after), None, Some(before), None).is_none());
+        assert!(try_depart(Some(witness), OWNER, Some(40), Some(before), None, Some(before), Some(current)).is_none());
+        // A new mapped view and a repeated/foreign close never consume old
+        // visit data. The later view gets its own freshly accepted baseline.
+        assert!(try_depart(Some(witness), OWNER, Some(40), Some(after), Some(before), Some(before), Some(current)).is_none());
+        assert!(try_depart(Some(witness), OWNER, Some(41), Some(after), None, Some(before), Some(current)).is_none());
+        let reopened = NativeRenderHalfVisit::new(OWNER, 41, before, current).unwrap();
+        assert!(try_depart(Some(reopened), OWNER, Some(40), Some(after), None, Some(before), Some(current)).is_none());
+        assert!(try_depart(Some(reopened), OWNER, Some(41), Some(after), None, Some(before), Some(current)).is_some());
+        for owner in [(30,32,33,34), (31,30,33,34), (31,32,30,34), (31,32,33,30)] {
+            assert!(try_depart(Some(witness), owner, Some(40), Some(after), None, Some(before), Some(current)).is_none());
+        }
+        for n in 0..8 {
+            let mut wrong = current;
+            match n {
+                0 => wrong.scope.owner += 1,
+                1 => wrong.scope.app_id += 1,
+                2 => wrong.scope.playing_revision += 1,
+                3 => wrong.scope.output_generation += 1,
+                4 => wrong.scope.peer_pid += 1,
+                5 => wrong.scope.peer_start_ticks += 1,
+                6 => wrong.foreground_lease.0 += 1,
+                _ => wrong.foreground_lease.1 += 1,
+            }
+            assert!(try_depart(Some(witness), OWNER, Some(40), Some(after), None, Some(before), Some(wrong)).is_none());
+            // The post-selection authority recheck is the exact same binding.
+            assert!(!witness.matches(OWNER, 40, wrong));
+        }
+        let wrong_half = render_intent(after);
+        assert!(try_depart(Some(witness), OWNER, Some(40), Some(after), None, Some(before), Some(wrong_half)).is_none());
+        assert!(NativeRenderHalfVisit::new(OWNER, 40, after, current).is_none());
+        assert!(NativeRenderHalfVisit::new(OWNER, 0, before, current).is_none());
+        assert!(NativeRenderHalfVisit::new(OWNER, 40, before,
+            crate::overlay::ManagedRenderIntent { foreground_lease: (0, 39), ..current }).is_none());
     }
 }
 
@@ -910,6 +1067,7 @@ impl GameMenu {
         self.game_scaling.revoke();
         self.native_render_selected = None;
         self.native_render_root_selection = None;
+        self.native_render_panel_half = None;
         let panel = self.native_scaling_drawer.take();
         if let Some((owner, _, app, playing_revision)) = self.native_scaling_context.take() {
             let context = NativePerfContext { owner, app, playing_revision };
@@ -969,6 +1127,8 @@ impl GameMenu {
             .and_then(|d| d.runtime.as_ref().map(|rt| (d.native_instance, rt.ctx.clone())));
         let changed_panel = panel.as_ref().map(|(id, _)| *id)
             != self.native_scaling_drawer.as_ref().map(|(id, _)| *id);
+        let previous_half = self.native_render_panel_half.take();
+        let departing_visit = changed_panel.then(|| self.native_scaling_drawer.as_ref().map(|(visit, _)| *visit)).flatten();
         let mut drawer_filter_edit = false;
         let departing_intent = if changed_panel {
             let previous = self.native_scaling_drawer.take().and_then(|(visit, old)| {
@@ -1062,23 +1222,40 @@ impl GameMenu {
         // Apply/result for scaling. No stale cached geometry on failed proof.
         self.game_scaling
             .sync_foreground(Some(scope), Instant::now());
-        let profile = self
-            .native_render_selected
-            .as_ref()
-            .or(self.native_scaling_canonical.as_ref());
+        let mut render_profile = self.native_render_selected.or(self.native_scaling_canonical);
         let selected = chosen.or(self
             .native_scaling_canonical
             .as_ref()
             .map(pair));
         let scale_change =
             selected.is_some_and(|v| self.native_scaling_intent.is_some_and(|old| old.0 != v.0));
-        let intent = if scale_change {
+        let mut intent = if scale_change {
             // Existing scaling lifecycle retires its exclusive compositor
             // object on a new selection. Withdraw until new Ready is sealed.
             None
         } else {
-            profile.and_then(|profile| self.game_scaling.managed_render_intent(scope, profile))
+            render_profile.as_ref().and_then(|profile| self.game_scaling.managed_render_intent(scope, profile))
         };
+        if let Some((next, previous)) = departing_half_rate_profile(previous_half, key,
+            departing_visit, departing_intent, panel_profile, previous_root, root_profile,
+            self.native_render_selected, intent)
+        {
+            // Rebuild via the existing authority lookup, not by editing the
+            // already issued intent. A reconfigure/loss between the two
+            // lookups withdraws this frame, and cannot retain the late edit.
+            intent = self.game_scaling.managed_render_intent(scope, &next)
+                .filter(|fresh| previous.matches(key, previous.visit, *fresh)
+                    && fresh.half_rate == next.half_rate_shading);
+            if intent.is_some() {
+                self.native_render_selected = Some(next);
+                render_profile = Some(next);
+            }
+        }
+        // Retire the old visit even if its final preference/readback is
+        // missing. Never lend its last value to a new visit or resource.
+        self.native_render_panel_half = self.native_scaling_drawer.as_ref().and_then(|(visit, _)|
+            NativeRenderHalfVisit::new(key, *visit, panel_profile?, intent?));
+        let profile = render_profile.as_ref();
         crate::overlay::sync_managed_render(ctx, intent.map(|intent| (login, intent)));
         crate::overlay::select_wayland_tearing(ctx,
             intent.zip(profile).map(|(intent, p)| (login, intent.scope, p.allow_tearing)));
