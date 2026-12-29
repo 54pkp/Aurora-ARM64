@@ -8369,6 +8369,7 @@ mod tests {
         let now = Instant::now();
         let mut host = Host {
             actions: Some(actions),
+            back_pressure_until: None,
             events,
             pending_notices: VecDeque::new(),
             ui_actions,
@@ -8415,6 +8416,7 @@ mod tests {
             ctx: egui::Context::default(),
             loopback_view: None,
         };
+        assert!(host.back_pressure_until.is_none());
         assert!(host.telemetry_retry_at.is_none());
         assert!(host.telemetry_attempt_frame.is_none());
         assert!(host.launch_options.scope().is_none());
@@ -8459,6 +8461,7 @@ mod tests {
         assert_eq!(host.reviews.front().map(|r| r.id), Some(7));
         assert_eq!(host.focused_review, Some(7));
         assert!(host.failure.is_none() && host.bridge.is_none());
+        assert!(host.back_pressure_until.is_none());
         assert!(matches!(input.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
