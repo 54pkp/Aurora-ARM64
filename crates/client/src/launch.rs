@@ -5963,7 +5963,26 @@ pub fn steam_settings_locked() -> Option<&'static str> {
 }
 
 /// Cached reads of Steam's settings (the Settings page asks every frame).
-static SETTINGS_CACHE: Mutex<Option<(std::time::Instant, Vec<(SteamSetting, Option<bool>)>)>> = Mutex::new(None);
+/// The install root is part of the receipt, not just the two-second age.
+type SteamSettingsCache = Option<(PathBuf, Instant, Vec<(SteamSetting, Option<bool>)>)>;
+static SETTINGS_CACHE: Mutex<SteamSettingsCache> = Mutex::new(None);
+
+fn cached_steam_setting(cache: &mut SteamSettingsCache, root: Option<PathBuf>, now: Instant,
+    s: SteamSetting, mut read: impl FnMut(&Path, SteamSetting) -> Option<bool>) -> Option<bool>
+{
+    let Some(root) = root else {
+        *cache = None;
+        return None;
+    };
+    if cache.as_ref().is_none_or(|(before, at, _)|
+        before != &root || now.checked_duration_since(*at).is_none_or(|age| age > Duration::from_secs(2)))
+    {
+        let all = [SteamSetting::DownloadsDuringGameplay, SteamSetting::ShaderPreCaching, SteamSetting::ShaderBackgroundProcessing];
+        let values = all.iter().map(|&s| (s, read(&root, s))).collect();
+        *cache = Some((root, now, values));
+    }
+    cache.as_ref().and_then(|(_, _, v)| v.iter().find(|(k, _)| *k == s)).and_then(|(_, v)| *v)
+}
 
 /// One of Steam's own settings, `None` without a Steam install.
 pub fn steam_setting(s: SteamSetting) -> Option<bool> {
@@ -5971,12 +5990,51 @@ pub fn steam_setting(s: SteamSetting) -> Option<bool> {
         return None;
     }
     let mut cache = SETTINGS_CACHE.lock().unwrap();
-    if cache.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(2)) {
-        let root = local::find_steam_root();
-        let all = [SteamSetting::DownloadsDuringGameplay, SteamSetting::ShaderPreCaching, SteamSetting::ShaderBackgroundProcessing];
-        *cache = Some((std::time::Instant::now(), all.iter().map(|&s| (s, root.as_deref().and_then(|r| local::steam_settings::get(r, s)))).collect()));
-    }
-    cache.as_ref().and_then(|(_, v)| v.iter().find(|(k, _)| *k == s)).and_then(|(_, v)| *v)
+    // Resolve the current install before consulting the cache. Canonicalize
+    // the root (including symlink/relative aliases) and read that same root;
+    // an unavailable root must not inherit the previous install's settings.
+    let root = local::find_steam_root().and_then(|root| std::fs::canonicalize(root).ok());
+    cached_steam_setting(&mut cache, root, Instant::now(), s, local::steam_settings::get)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_steam_pref_read_cache_never_crosses_resolved_install_root() {
+    // These strings are anonymous in-memory keys; the injected loader never
+    // opens a path, discovers Steam, or touches an account.
+    use std::cell::Cell;
+    let a = PathBuf::from("synthetic-root-a");
+    let b = PathBuf::from("synthetic-root-b");
+    let now = Instant::now();
+    let mut cache = None;
+    let reads = Cell::new(0);
+    let damaged = Cell::new(false);
+    let mut load = |root: &Path, setting: SteamSetting| {
+        reads.set(reads.get() + 1);
+        if damaged.get() { return None; }
+        Some(root == a.as_path() && setting == SteamSetting::ShaderPreCaching)
+    };
+    let s = SteamSetting::ShaderPreCaching;
+    assert_eq!(cached_steam_setting(&mut cache, Some(a.clone()), now, s, &mut load), Some(true));
+    assert_eq!(reads.get(), 3);
+    assert_eq!(cached_steam_setting(&mut cache, Some(a.clone()), now + Duration::from_millis(100), s, &mut load), Some(true));
+    assert_eq!(reads.get(), 3, "the same live root retains its TTL");
+    assert_eq!(cached_steam_setting(&mut cache, Some(b.clone()), now + Duration::from_millis(200), s, &mut load), Some(false));
+    assert_eq!(reads.get(), 6, "a different root must read despite the old TTL");
+    assert_eq!(cached_steam_setting(&mut cache, None, now + Duration::from_millis(300), s, &mut load), None);
+    assert!(cache.is_none());
+    assert_eq!(reads.get(), 6, "an unavailable install cannot borrow or read another root");
+    damaged.set(true);
+    assert_eq!(cached_steam_setting(&mut cache, Some(a.clone()), now + Duration::from_millis(400), s, &mut load), None);
+    assert_eq!(reads.get(), 9, "revisiting old root never restores stale values");
+    damaged.set(false);
+    assert_eq!(cached_steam_setting(&mut cache, Some(a.clone()), now + Duration::from_millis(500), s, &mut load), None);
+    assert_eq!(reads.get(), 9);
+    assert_eq!(cached_steam_setting(&mut cache, Some(a.clone()), now + Duration::from_secs(3), s, &mut load), Some(true));
+    assert_eq!(reads.get(), 12);
+    damaged.set(true);
+    assert_eq!(cached_steam_setting(&mut cache, Some(a.clone()), now + Duration::from_secs(6), s, &mut load), None);
+    assert_eq!(reads.get(), 15, "expired unreadable input must not retain a known value");
 }
 
 /// Change one of Steam's own settings (only while Steam isn't running).

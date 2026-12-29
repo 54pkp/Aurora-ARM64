@@ -120,12 +120,67 @@ fn get_from_str(text: &str, s: Setting) -> Option<bool> {
     Some(raw.and_then(parse_bool).unwrap_or_else(|| s.default()))
 }
 
-fn get_from_bytes(bytes: &[u8], s: Setting) -> Option<bool> {
-    let text = decode_vdf_lossy(bytes)?;
-    get_from_str(&text, s)
+// A read-only import is not the writer's historical defaulting rule.
+// Unknown or conflicting evidence must not replace a known UI preference.
+// Ordered VDF objects retain duplicates; the general parser's first-match
+// lookup cannot distinguish a unique key from a stale case-insensitive alias.
+fn import_field<'a>(object: &'a vdf::Obj, name: &str) -> Option<Option<&'a vdf::Value>> {
+    // A damaged direct key can stand in for a missing/duplicate spelling.
+    // Unrelated lossy *values* and unrelated nested objects remain readable.
+    if object.iter().any(|(key, _)| key.contains('\u{FFFD}')) {
+        return None;
+    }
+    let mut rows = object.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
+    let value = rows.next().map(|(_, value)| value);
+    if rows.next().is_some() { return None; }
+    Some(value)
 }
 
-/// The setting's value, `None` if Steam's config can't be read.
+fn import_bool(raw: &str) -> Option<bool> {
+    let value = raw.trim();
+    if value == "1" || value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if value == "0" || value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn read_preference(text: &str, s: Setting) -> Option<bool> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let doc = vdf::parse(body).ok()?;
+    // Confirm the actual install-wide Steam object before using defaults.
+    // Never fall back to another vendor, a userdata account, or any similarly
+    // named branch when the install document is missing or ambiguous.
+    let steam = STEAM.iter().try_fold(&doc, |parent, name|
+        import_field(parent, name)?.and_then(|v| v.as_obj()))?;
+    let (section, key) = s.place();
+    let mut parent = steam;
+    for name in section.strip_prefix(STEAM)? {
+        parent = match import_field(parent, name)? {
+            Some(value) => value.as_obj()?,
+            None => return Some(s.default()),
+        };
+    }
+    match import_field(parent, key)? {
+        Some(value) => import_bool(value.as_str()?),
+        None => Some(s.default()),
+    }
+}
+
+fn get_from_bytes(bytes: &[u8], s: Setting) -> Option<bool> {
+    let text = decode_vdf_lossy(bytes)?;
+    read_preference(&text, s)
+}
+
+/// The setting's value, `None` for unreadable or ambiguous import evidence.
+/// Steam's default is returned only for a genuinely absent setting in a
+/// confirmed install-wide Steam section.
 pub fn get(root: &Path, s: Setting) -> Option<bool> {
     let bytes = std::fs::read(config(root)).ok()?;
     get_from_bytes(&bytes, s)
@@ -488,11 +543,12 @@ mod tests {
         assert_eq!(get_from_bytes(partial.as_bytes(), Setting::ShaderPreCaching), Some(true));
         assert_eq!(get_from_bytes(partial.as_bytes(), Setting::ShaderBackgroundProcessing), Some(true));
 
-        // Empty or invalid boolean falls back to setting default; explicit "false" is honored.
+        // An explicit invalid boolean is unknown, not an absent key;
+        // the other valid fields and genuinely missing defaults still work.
         let weird_bools = FILE
             .replace("\"AllowDownloadsDuringGameplay\"\t\t\"1\"", "\"AllowDownloadsDuringGameplay\"\t\t\"\"")
             .replace("\"EnableShaderBackgroundProcessing\"\t\t\"1\"", "\"EnableShaderBackgroundProcessing\"\t\t\"false\"");
-        assert_eq!(get_from_bytes(weird_bools.as_bytes(), Setting::DownloadsDuringGameplay), Some(false));
+        assert_eq!(get_from_bytes(weird_bools.as_bytes(), Setting::DownloadsDuringGameplay), None);
         assert_eq!(get_from_bytes(weird_bools.as_bytes(), Setting::ShaderBackgroundProcessing), Some(false));
         assert_eq!(get_from_bytes(weird_bools.as_bytes(), Setting::ShaderPreCaching), Some(true));
 
@@ -530,6 +586,121 @@ mod tests {
         assert!(edited.starts_with('\u{feff}'));
         assert_eq!(get_from_str(&edited, Setting::DownloadsDuringGameplay), Some(false));
         assert_eq!(edited.matches("DownloadsDuringGameplay").count(), 1);
+    }
+
+    // Synthetic source text only: never read an installed Steam root.
+    fn preference_doc(steam: &str) -> String {
+        [r#""InstallConfigStore" { "Software" { "Valve" { "Steam" { "#,
+            steam, " } } } }"].concat()
+    }
+
+    #[test]
+    fn w52_steam_pref_read_unique_boolean_or_absent_not_first_alias_or_default() {
+        for setting in [
+            Setting::DownloadsDuringGameplay,
+            Setting::ShaderPreCaching,
+            Setting::ShaderBackgroundProcessing,
+        ] {
+            let (section, key) = setting.place();
+            let doc = |fields: &str| {
+                if section == SHADERS {
+                    preference_doc(&["\"ShaderCacheManager\" { ", fields, " }"].concat())
+                } else {
+                    preference_doc(fields)
+                }
+            };
+            let field = |value: &str| format!("\"{key}\" \"{value}\"");
+            let alias = key.to_ascii_lowercase();
+            assert_eq!(get_from_bytes(doc("").as_bytes(), setting), Some(setting.default()));
+            for (value, expected) in [("1", true), ("0", false), ("TrUe", true),
+                ("off", false), ("YES", true), ("no", false), (" on ", true)]
+            {
+                let text = doc(&format!("\"{alias}\" \"{value}\""));
+                assert_eq!(get_from_bytes(text.as_bytes(), setting), Some(expected));
+            }
+            for invalid in ["", "2", "-1", "01", "unknown", "1.0", "\u{FFFD}"] {
+                let text = doc(&field(invalid));
+                assert_eq!(get_from_bytes(text.as_bytes(), setting), None, "{key}: {invalid:?}");
+            }
+            for (first, second) in [("1", "0"), ("0", "1"), ("1", "1"), ("invalid", "1")] {
+                let text = doc(&format!("{} \"{alias}\" \"{second}\"", field(first)));
+                assert_eq!(get_from_bytes(text.as_bytes(), setting), None, "duplicate {key}");
+            }
+            let object = doc(&format!("\"{key}\" {{ \"old\" \"1\" }}"));
+            assert_eq!(get_from_bytes(object.as_bytes(), setting), None);
+        }
+    }
+
+    #[test]
+    fn w52_steam_pref_read_confirmed_install_scope_no_other_account_or_vendor() {
+        // Install-wide flags do not belong to a userdata account. This
+        // synthetic old account object and sibling vendor never fill a
+        // missing field, nor may a repeated case alias choose the first.
+        let settings = [
+            Setting::DownloadsDuringGameplay,
+            Setting::ShaderPreCaching,
+            Setting::ShaderBackgroundProcessing,
+        ];
+        let other = r#""UserLocalConfigStore" { "Software" { "Valve" { "Steam" {
+            "AllowDownloadsDuringGameplay" "1"
+            "ShaderCacheManager" { "EnableShaderManagement" "0" "EnableShaderBackgroundProcessing" "0" }
+        } } } }"#;
+        let global = preference_doc("");
+        let both = [other, &global].concat();
+        let wrong_vendor = r#""InstallConfigStore" { "Software" { "OtherVendor" { "Steam" {
+            "AllowDownloadsDuringGameplay" "1"
+            "ShaderCacheManager" { "EnableShaderManagement" "0" "EnableShaderBackgroundProcessing" "0" }
+        } } } }"#;
+        for setting in settings {
+            assert_eq!(get_from_bytes(wrong_vendor.as_bytes(), setting), None);
+            assert_eq!(get_from_bytes(other.as_bytes(), setting), None);
+            assert_eq!(get_from_bytes(both.as_bytes(), setting), Some(setting.default()));
+            assert_eq!(get_from_bytes(b"\"other\" {}", setting), None);
+            assert_eq!(get_from_bytes(b"// no install object", setting), None);
+        }
+        let duplicate_root = [global.as_str(), &global.to_ascii_lowercase()].concat();
+        let duplicate_steam = r#""InstallConfigStore" { "Software" { "Valve" {
+            "Steam" { "AllowDownloadsDuringGameplay" "1" }
+            "steam" { "AllowDownloadsDuringGameplay" "0" }
+        } } }"#;
+        for text in [duplicate_root.as_str(), duplicate_steam] {
+            for setting in settings {
+                assert_eq!(get_from_bytes(text.as_bytes(), setting), None);
+            }
+        }
+        let mixed = preference_doc(r#""AllowDownloadsDuringGameplay" "1"
+            "ShaderCacheManager" { "EnableShaderManagement" "0" }
+            "shadercachemanager" { "EnableShaderManagement" "1" }"#);
+        assert_eq!(get_from_bytes(mixed.as_bytes(), Setting::DownloadsDuringGameplay), Some(true));
+        for setting in [Setting::ShaderPreCaching, Setting::ShaderBackgroundProcessing] {
+            assert_eq!(get_from_bytes(mixed.as_bytes(), setting), None);
+        }
+        let wrong_type = preference_doc(r#""ShaderCacheManager" "broken""#);
+        assert_eq!(get_from_bytes(wrong_type.as_bytes(), Setting::ShaderPreCaching), None);
+    }
+
+    #[test]
+    fn w52_steam_pref_read_damaged_scoped_keys_and_unrelated_lossy_values() {
+        let mut broken = preference_doc(r#""AllowDownloadsDuringGameplaX" "1""#).into_bytes();
+        let index = broken.iter().position(|&b| b == b'X').unwrap();
+        broken[index] = 0xFF;
+        // A lost key byte must not look like an absent false default.
+        assert_eq!(get_from_bytes(&broken, Setting::DownloadsDuringGameplay), None);
+        let mut valid = preference_doc(r#""AllowDownloadsDuringGameplay" "1"
+            "ShaderCacheManager" { "EnableShaderManagement" "0" }
+            "unrelated" "X""#).into_bytes();
+        let index = valid.iter().position(|&b| b == b'X').unwrap();
+        valid[index] = 0xFF;
+        assert_eq!(get_from_bytes(&valid, Setting::DownloadsDuringGameplay), Some(true));
+        assert_eq!(get_from_bytes(&valid, Setting::ShaderPreCaching), Some(false));
+        assert_eq!(get_from_bytes(&valid, Setting::ShaderBackgroundProcessing), Some(true));
+        let damaged_value = preference_doc(r#""AllowDownloadsDuringGameplay" "X""#);
+        let mut bytes = damaged_value.into_bytes();
+        let index = bytes.iter().position(|&b| b == b'X').unwrap();
+        bytes[index] = 0xFF;
+        assert_eq!(get_from_bytes(&bytes, Setting::DownloadsDuringGameplay), None);
+        bytes.truncate(bytes.len() - 5);
+        assert_eq!(get_from_bytes(&bytes, Setting::DownloadsDuringGameplay), None);
     }
 
     #[test]
