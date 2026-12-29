@@ -48,8 +48,12 @@ fn encoders(path: &Path) -> Option<Vec<VideoEncoder>> {
 pub(super) fn probe_encoder(path: &Path) -> Option<VideoEncoder> {
     encoders(path)?.into_iter().next()
 }
-pub(super) fn probe_software_encoder(path:&Path)->Option<VideoEncoder>{
-    software_replay_candidate(encoders(path)?)
+pub(super) fn probe_software_encoder(path:&Path,current:&impl Fn()->bool)->Option<VideoEncoder>{
+    // Unlike the startup discovery hint, this query has an export permit and
+    // wake generation. Stop and reap it promptly if either is lost.
+    let listing=super::bounded_media_output_while(
+        media_command(path).args(["-hide_banner","-encoders"]),TIMEOUT,current)?;
+    software_replay_candidate(VideoEncoder::candidates(&listing))
 }
 fn software_replay_candidate(candidates: impl IntoIterator<Item = VideoEncoder>) -> Option<VideoEncoder> {
     candidates.into_iter().find(|e| *e != VideoEncoder::V4l2)
