@@ -1,5 +1,6 @@
 //! Read-only projections for the existing, device-bound calibration tester.
 use client::LiveInput;
+use client::pads::{GyroReportStamp, GYRO_REPORT_MAX_AGE};
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_SAMPLE_AGE: Duration = Duration::from_millis(500);
@@ -68,6 +69,11 @@ pub(super) struct Sample {
 }
 
 impl Sample {
+    fn hide_gyro(&mut self) {
+        self.raw_gyro = None;
+        self.gyro_rad_s = None;
+    }
+
     fn from_live(live: &LiveInput, motion_capable: bool) -> Self {
         let motion_available = motion_capable && live.has_motion;
         let motion = |axes: [f32; 3]| axes.map(|v| numeric(v, -999.0, 999.0, 10.0));
@@ -98,6 +104,9 @@ pub(super) struct Tracking {
     revision: u64,
     sample: Option<Sample>,
     at: Option<Instant>,
+    // The transport stamp belongs only to angular velocity, never the
+    // ordinary controller publication or independently reported accel.
+    gyro_report: Option<GyroReportStamp>,
 }
 
 impl Tracking {
@@ -139,21 +148,54 @@ impl Tracking {
         }
         self.section = next;
         self.motion_capable = motion_capable;
-        self.sample = Some(Sample::from_live(live, motion_capable));
+        let mut sample = Sample::from_live(live, motion_capable);
+        self.gyro_report = live.raw_gyro_report;
+        // Invalid/future/expired stamped data cannot become visible later
+        // merely by repainting. Preserve the legacy unstamped read-only getter.
+        if self.gyro_report.is_some_and(|stamp| !stamp.is_fresh_at(now)) {
+            sample.hide_gyro();
+        }
+        self.sample = Some(sample);
         self.at = Some(now);
     }
 
     pub(super) fn sample(&self, now: Instant) -> Option<(Sample, Duration)> {
         let age = now.checked_duration_since(self.at?)?;
-        let remaining = MAX_SAMPLE_AGE.checked_sub(age)?;
-        (!remaining.is_zero()).then_some((self.sample?, remaining))
+        let mut remaining = MAX_SAMPLE_AGE.checked_sub(age)?;
+        if remaining.is_zero() { return None; }
+        let mut sample = self.sample?;
+        if (sample.raw_gyro.is_some() || sample.gyro_rad_s.is_some())
+            && let Some(stamp) = self.gyro_report
+        {
+            if stamp.is_fresh_at(now) {
+                remaining = remaining.min(GYRO_REPORT_MAX_AGE - now.duration_since(stamp.received_at));
+            } else {
+                // Both displayed angular rates originate from this report;
+                // losing it does not invalidate sticks or acceleration.
+                sample.hide_gyro();
+            }
+        }
+        Some((sample, remaining))
     }
 
     // Do not wake the frame for every unchanged publication. After a genuine
     // expiration the next accepted sample must wake even if values match.
     pub(super) fn compare_at(&mut self, next: &Self, now: Instant) -> bool {
-        let resumed = self.sample(now).is_none() && next.sample(now).is_some();
+        let previous_visible = self.sample(now).map(|(sample, _)| sample);
+        let next_visible = next.sample(now).map(|(sample, _)| sample);
+        let resumed = match (previous_visible, next_visible) {
+            (None, Some(_)) => true,
+            (Some(old), Some(new)) => {
+                old.raw_gyro.is_some() != new.raw_gyro.is_some()
+                    || old.gyro_rad_s.is_some() != new.gyro_rad_s.is_some()
+            }
+            _ => false,
+        };
+        // The host compares the aligned previous View with the new one.
+        // Fresh identical rates need no extra frame, but expiry/reacquisition
+        // must repaint even when the raw numerical values are unchanged.
         self.at = next.at;
+        self.gyro_report = next.gyro_report;
         resumed
     }
 }
@@ -297,6 +339,107 @@ mod tests {
         assert_eq!(tracking.section, Section::General);
         tracking.ingest(&replacement, Some(0), reacquired + Duration::from_millis(40), true);
         assert_eq!(tracking.section, Section::Left);
+    }
+
+    fn stamped_motion(at: Instant, sequence: u64) -> LiveInput {
+        LiveInput {
+            has_motion: true, raw_lx: 0.75, lx: 0.5, raw_buttons: 0,
+            raw_gyro: [1.0, -2.0, 3.0], gyro: [0.1, -0.2, 0.3], accel: [0.0, 9.8, 0.0],
+            raw_gyro_report: Some(GyroReportStamp {
+                source: client::pads::GyroReportSource::SdlEvent,
+                generation: 1, timestamp_ns: sequence, received_at: at,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w52_gyro_details_stamp_expires_at_150ms_despite_button_only_publications() {
+        let t0 = Instant::now();
+        let mut live = stamped_motion(t0, 1);
+        let mut tracking = Tracking::default();
+        tracking.ingest(&live, None, t0, true);
+        assert_eq!(tracking.sample(t0).unwrap().1, GYRO_REPORT_MAX_AGE);
+        assert!(tracking.select(Section::Sensors));
+        for ms in [30, 60, 149, 150, 200, 400] {
+            let now = t0 + Duration::from_millis(ms);
+            let previous = live.raw_buttons;
+            // Only the button publication is new, not the sensor report.
+            live.raw_buttons ^= 0x1000;
+            tracking.ingest(&live, Some(previous), now, true);
+            let (sample, remaining) = tracking.sample(now).unwrap();
+            assert_eq!(tracking.section, Section::Sensors);
+            assert_eq!(sample.left.raw[0], Some(0.75));
+            assert_eq!(sample.left.calibrated[0], Some(0.5));
+            assert_eq!(sample.accel, Some([Some(0.0), Some(9.8), Some(0.0)]));
+            if ms < 150 {
+                assert_eq!(sample.raw_gyro, Some([Some(1.0), Some(-2.0), Some(3.0)]));
+                assert_eq!(sample.gyro_rad_s, Some([Some(0.1), Some(-0.2), Some(0.3)]));
+                assert_eq!(remaining, Duration::from_millis(150-ms));
+                if ms == 149 {
+                    let (expired, deadline) = tracking.sample(now + Duration::from_millis(1)).unwrap();
+                    assert!(expired.raw_gyro.is_none() && expired.gyro_rad_s.is_none());
+                    assert_eq!(expired.accel, sample.accel);
+                    assert_eq!(expired.left, sample.left);
+                    assert_eq!(deadline, MAX_SAMPLE_AGE - Duration::from_millis(1));
+                }
+            } else {
+                assert!(sample.raw_gyro.is_none() && sample.gyro_rad_s.is_none(), "{ms}");
+                assert_eq!(remaining, MAX_SAMPLE_AGE);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_gyro_details_same_value_new_report_wakes_only_after_expiration() {
+        let t0 = Instant::now();
+        let mut old = Tracking::default();
+        old.ingest(&stamped_motion(t0, 1), None, t0, true);
+        let t1 = t0 + Duration::from_millis(80);
+        let mut next = old.clone();
+        next.ingest(&stamped_motion(t1, 2), Some(0), t1, true);
+        assert!(!old.compare_at(&next, t1), "fresh identical rate is not an extra repaint");
+        assert_eq!(old, next);
+
+        let expiry = t1 + GYRO_REPORT_MAX_AGE;
+        let (expired, _) = next.sample(expiry).unwrap();
+        assert!(expired.raw_gyro.is_none() && expired.gyro_rad_s.is_none());
+        let mut reacquired = next.clone();
+        reacquired.ingest(&stamped_motion(expiry, 3), Some(0), expiry, true);
+        assert!(next.compare_at(&reacquired, expiry), "reacquired identical gyro must wake");
+        assert_eq!(next, reacquired, "only the timed visibility transition required a wake");
+        let (sample, next_deadline) = reacquired.sample(expiry).unwrap();
+        assert!(sample.raw_gyro.is_some() && sample.gyro_rad_s.is_some());
+        assert_eq!(next_deadline, GYRO_REPORT_MAX_AGE);
+    }
+
+    #[test]
+    fn w52_gyro_details_future_or_invalid_stamp_is_hidden_without_losing_accel() {
+        let now = Instant::now();
+        let future = now + Duration::from_millis(10);
+        for (received_at, generation, timestamp_ns) in [(future, 1, 1), (now, 0, 1), (now, 1, 0)] {
+            let mut live = stamped_motion(received_at, timestamp_ns);
+            live.raw_gyro_report.as_mut().unwrap().generation = generation;
+            let mut tracking = Tracking::default();
+            tracking.ingest(&live, None, now, true);
+            for at in [now, future] {
+                let (sample, remaining) = tracking.sample(at).unwrap();
+                assert!(sample.raw_gyro.is_none() && sample.gyro_rad_s.is_none());
+                assert_eq!(sample.accel, Some([Some(0.0), Some(9.8), Some(0.0)]));
+                assert_eq!(sample.left.raw[0], Some(0.75));
+                assert_eq!(remaining, MAX_SAMPLE_AGE - at.duration_since(now));
+            }
+        }
+        // The existing unstamped getter fixture is not promoted to a
+        // transport stamp: retain its original whole-snapshot lifetime.
+        let mut legacy = stamped_motion(now, 1);
+        legacy.raw_gyro_report = None;
+        let mut tracking = Tracking::default();
+        tracking.ingest(&legacy, None, now, true);
+        let (sample, remaining) = tracking.sample(now + GYRO_REPORT_MAX_AGE).unwrap();
+        assert!(sample.raw_gyro.is_some() && sample.gyro_rad_s.is_some());
+        assert_eq!(remaining, MAX_SAMPLE_AGE - GYRO_REPORT_MAX_AGE);
+        assert!(tracking.sample(now + MAX_SAMPLE_AGE).is_none());
     }
 
     #[test]
