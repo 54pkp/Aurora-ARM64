@@ -10,7 +10,7 @@ use local::media_manager::{
     MediaFilter, MediaKind, ShareMediaAction, ShareMediaOutcome,
 };
 use model::AppId;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use ui::{icons, widgets as w};
@@ -146,9 +146,32 @@ fn remove_sibling_thumbnail(path: &Path) {
     let _ = std::fs::remove_file(&thumb);
 }
 
+const SHOT_THUMB_WORKERS: usize = 2;
+const SHOT_THUMB_CACHE: usize = 48;
+// A revoked receiver does not stop a decode already in spawn_blocking. Hold a
+// process-wide slot until the worker actually finishes, even across navigation.
+static SHOT_THUMB_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(SHOT_THUMB_WORKERS);
+static SHOT_FULL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShotSource {
+    path: PathBuf,
+    stamp: ShotStamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShotDecodeLease {
+    source: ShotSource,
+    generation: u64,
+    request: u64,
+}
+
+type ShotImage = Result<egui::ColorImage, String>;
+
 enum DecodeResult {
-    Thumb { key: PathBuf, image: Result<egui::ColorImage, String> },
-    Full { key: PathBuf, serial: u64, image: Result<egui::ColorImage, String> },
+    Thumb { lease: ShotDecodeLease, image: ShotImage },
+    Full { lease: ShotDecodeLease, image: ShotImage },
 }
 
 pub struct Screenshots {
@@ -160,15 +183,17 @@ pub struct Screenshots {
     scope: Option<Scope>,
     root: PathBuf,
     unavailable: bool,
-    serial: u64,
+    generation: u64,
+    next_request: u64,
     view_epoch: Option<u64>,
     layout_stamp: Option<(u32, u32, u32)>,
     filter_app: Option<AppId>,
     filter_kind: Option<MediaKind>,
     sort: ShotSort,
-    thumbs: HashMap<PathBuf, Option<TextureHandle>>,
-    in_flight: HashSet<PathBuf>,
+    thumbs: VecDeque<(ShotSource, Option<TextureHandle>)>,
+    in_flight: HashMap<PathBuf, ShotDecodeLease>,
     viewer: Option<PathBuf>,
+    viewer_pending: Option<ShotDecodeLease>,
     viewer_tex: Option<(PathBuf, TextureHandle)>,
     viewer_err: Option<String>,
     confirm_delete: Option<(PathBuf, String, u64)>,
@@ -186,15 +211,17 @@ impl Screenshots {
             scope: None,
             root: PathBuf::new(),
             unavailable: false,
-            serial: 0,
+            generation: 0,
+            next_request: 0,
             view_epoch: None,
             layout_stamp: None,
             filter_app: None,
             filter_kind: None,
             sort: ShotSort::Newest,
-            thumbs: HashMap::new(),
-            in_flight: HashSet::new(),
+            thumbs: VecDeque::new(),
+            in_flight: HashMap::new(),
             viewer: None,
+            viewer_pending: None,
             viewer_tex: None,
             viewer_err: None,
             confirm_delete: None,
@@ -202,7 +229,9 @@ impl Screenshots {
     }
 
     fn reset(&mut self) {
-        // Dropping the old receiver also rejects late A → B → A completions.
+        // A reset is the owner/album/visit boundary, not just a change of path.
+        // The receiver and generation both fence late A → B → A replies.
+        self.generation = self.generation.wrapping_add(1);
         (self.tx, self.rx) = mpsc::unbounded_channel();
         self.scope = None;
         self.view_epoch = None;
@@ -259,7 +288,7 @@ impl Screenshots {
         if local::media_manager::delete_media_item(std::slice::from_ref(&self.root), path).is_ok() {
             remove_sibling_thumbnail(path);
             self.shots.retain(|s| s.path != path);
-            self.thumbs.remove(path);
+            self.forget_thumb(path);
             self.in_flight.remove(path);
             if self.viewer.as_deref() == Some(path) {
                 self.close_viewer();
@@ -274,7 +303,7 @@ impl Screenshots {
         self.viewer = None;
         self.viewer_tex = None;
         self.viewer_err = None;
-        self.serial = self.serial.wrapping_add(1);
+        self.viewer_pending = None;
     }
 
     fn reload(&mut self, scope: Scope) {
@@ -311,11 +340,11 @@ impl Screenshots {
         if !same_shot(expected, file.metadata().ok().and_then(|meta| shot_stamp(&meta))) {
             return Err("screenshot identity changed".into());
         }
-        let image = Self::decode_file(file, Some(size))?;
+        let image = Self::decode_file(file, Some(size));
         if !same_shot(expected, Self::current_stamp(root, path)) {
             return Err("screenshot moved or changed".into());
         }
-        Ok(image)
+        image
     }
 
     pub(crate) fn decode_file(file: std::fs::File, max_thumb: Option<(u32, u32)>) -> Result<egui::ColorImage, String> {
@@ -344,78 +373,127 @@ impl Screenshots {
         Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
     }
 
-    fn request_thumb(&mut self, shot: &ShotEntry) {
-        let key = shot.path.as_path();
-        let expected = shot.stamp;
-        if self.thumbs.contains_key(key) || !self.in_flight.insert(key.to_path_buf()) {
+    fn next_lease(&mut self, source: ShotSource) -> ShotDecodeLease {
+        self.next_request = self.next_request.wrapping_add(1);
+        ShotDecodeLease { source, generation: self.generation, request: self.next_request }
+    }
+
+    fn forget_thumb(&mut self, path: &Path) {
+        self.thumbs.retain(|(key, _)| key.path != path);
+    }
+
+    fn use_thumb(&mut self, source: &ShotSource) -> Option<&Option<TextureHandle>> {
+        let i = self.thumbs.iter().position(|(key, _)| key.path == source.path)?;
+        let entry = self.thumbs.remove(i)?;
+        if &entry.0 != source { return None; }
+        self.thumbs.push_back(entry);
+        self.thumbs.back().map(|(_, texture)| texture)
+    }
+
+    fn put_thumb(&mut self, source: ShotSource, texture: Option<TextureHandle>) {
+        self.forget_thumb(&source.path);
+        if self.thumbs.len() >= SHOT_THUMB_CACHE { self.thumbs.pop_front(); }
+        self.thumbs.push_back((source, texture));
+    }
+
+    fn request_thumb(&mut self, source: &ShotSource) {
+        if self.thumbs.iter().any(|(key, _)| key == source)
+            || self.in_flight.contains_key(&source.path)
+            || self.in_flight.len() >= SHOT_THUMB_WORKERS
+        {
             return;
         }
-        let key_owned = key.to_path_buf();
+        let Ok(slot) = SHOT_THUMB_SLOTS.try_acquire() else {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        };
+        let lease = self.next_lease(source.clone());
+        self.in_flight.insert(source.path.clone(), lease.clone());
         let root = self.root.clone();
         let tx = self.tx.clone();
-        let egui_ctx = self.ctx.clone();
+        let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
-            if tx.is_closed() { return; }
-            // Legacy sidecars have no authenticated binding to the current
-            // original; use the original, not a coincidentally matching name.
-            let image = Self::decode_image_capped(&root, &key_owned, expected, (420, 260));
-            let _ = tx.send(DecodeResult::Thumb { key: key_owned, image });
-            egui_ctx.request_repaint();
+            if !tx.is_closed() {
+                // Legacy sidecars have no authenticated binding to the current original.
+                let image = Self::decode_image_capped(&root, &lease.source.path,
+                    Some(lease.source.stamp), (420, 260));
+                let _ = tx.send(DecodeResult::Thumb { lease, image });
+            }
+            drop(slot);
+            ctx.request_repaint();
         });
     }
 
-    fn request_full(&mut self, path: &Path) {
+    fn request_full(&mut self) {
+        if self.viewer_tex.is_some() || self.viewer_err.is_some() || self.viewer_pending.is_some() {
+            return;
+        }
+        let Some(path) = self.viewer.clone() else { return; };
+        let Some(stamp) = self.shots.iter().find(|s| s.path == path).and_then(|s| s.stamp) else {
+            self.close_viewer();
+            return;
+        };
+        let Ok(slot) = SHOT_FULL_SLOTS.try_acquire() else {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        };
+        let lease = self.next_lease(ShotSource { path, stamp });
+        self.viewer_pending = Some(lease.clone());
         let root = self.root.clone();
-        let serial = self.serial;
-        let expected = self.shots.iter().find(|shot| shot.path == path).and_then(|s| s.stamp);
-        let key_owned = path.to_path_buf();
-        self.viewer_tex = None;
-        self.viewer_err = None;
         let tx = self.tx.clone();
-        let egui_ctx = self.ctx.clone();
+        let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
-            if tx.is_closed() { return; }
-            let image = Self::decode_image_capped(&root, &key_owned, expected, (1920, 1200));
-            let _ = tx.send(DecodeResult::Full { key: key_owned, serial, image });
-            egui_ctx.request_repaint();
+            if !tx.is_closed() {
+                let image = Self::decode_image_capped(&root, &lease.source.path,
+                    Some(lease.source.stamp), (1920, 1200));
+                let _ = tx.send(DecodeResult::Full { lease, image });
+            }
+            drop(slot);
+            ctx.request_repaint();
         });
     }
 
-    fn drain_decoded(&mut self, egui_ctx: &egui::Context) {
+    fn drain_decoded(
+        &mut self,
+        ctx: &egui::Context,
+        wanted: &[ShotSource],
+        current: impl Fn(&ShotSource) -> bool,
+    ) {
+        // An offscreen request never becomes current again just because its
+        // pathname comes back. Its running worker still owns its physical slot.
+        self.in_flight.retain(|_, lease| wanted.contains(&lease.source));
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                DecodeResult::Thumb { key, image } => {
-                    self.in_flight.remove(&key);
-                    if !self.current_path(&key) {
-                        self.thumbs.remove(&key);
+                DecodeResult::Thumb { lease, image } => {
+                    if lease.generation != self.generation
+                        || self.in_flight.get(&lease.source.path) != Some(&lease)
+                    {
+                        continue;
+                    }
+                    self.in_flight.remove(&lease.source.path);
+                    if !current(&lease.source) { continue; }
+                    let texture = image.ok().map(|im| ctx.load_texture("shot-thumb", im, TextureOptions::LINEAR));
+                    self.put_thumb(lease.source, texture);
+                    ctx.request_repaint();
+                }
+                DecodeResult::Full { lease, image } => {
+                    if lease.generation != self.generation || self.viewer_pending.as_ref() != Some(&lease)
+                        || self.viewer.as_ref() != Some(&lease.source.path)
+                    {
+                        continue;
+                    }
+                    self.viewer_pending = None;
+                    if !current(&lease.source) {
+                        self.close_viewer();
                         continue;
                     }
                     match image {
-                        Ok(ci) => {
-                            let h = egui_ctx.load_texture(format!("shot-thumb:{}", key.display()), ci, TextureOptions::LINEAR);
-                            self.thumbs.insert(key, Some(h));
+                        Ok(im) => {
+                            let h = ctx.load_texture("shot-full", im, TextureOptions::LINEAR);
+                            self.viewer_tex = Some((lease.source.path, h));
+                            self.viewer_err = None;
                         }
-                        Err(_) => {
-                            self.thumbs.insert(key, None);
-                        }
-                    }
-                }
-                DecodeResult::Full { key, serial, image } => {
-                    if self.serial == serial && self.viewer.as_ref() == Some(&key) {
-                        if !self.current_path(&key) {
-                            self.close_viewer();
-                            continue;
-                        }
-                        match image {
-                            Ok(ci) => {
-                                let h = egui_ctx.load_texture(format!("shot-full:{}", key.display()), ci, TextureOptions::LINEAR);
-                                self.viewer_tex = Some((key, h));
-                                self.viewer_err = None;
-                            }
-                            Err(_) => {
-                                self.viewer_err = Some(t!("Preview unavailable").to_owned());
-                            }
-                        }
+                        Err(_) => self.viewer_err = Some(t!("Preview unavailable").to_owned()),
                     }
                 }
             }
@@ -578,8 +656,7 @@ impl Extension for Screenshots {
         if self.viewer.as_ref().is_some_and(|path| !self.current_path(path)) {
             self.close_viewer();
         }
-        self.drain_decoded(ui.ctx());
-
+        let mut thumb_wanted = Vec::new();
         let mut open_shot: Option<PathBuf> = None;
         let mut reload_now = false;
         let mut request_delete: Option<(PathBuf, String)> = None;
@@ -726,14 +803,16 @@ impl Extension for Screenshots {
                                             }
                                         }
                                     } else if ui.is_rect_visible(img_rect) {
-                                        let current = self.entry_current(shot);
-                                        if current {
-                                            self.request_thumb(shot);
+                                        let source = shot.stamp.filter(|_| self.entry_current(shot))
+                                            .map(|stamp| ShotSource { path: shot.path.clone(), stamp });
+                                        if let Some(source) = &source {
+                                            thumb_wanted.push(source.clone());
                                         } else {
-                                            self.thumbs.remove(&shot.path);
+                                            self.forget_thumb(&shot.path);
                                         }
-                                        match self.thumbs.get(&shot.path).and_then(|o| o.as_ref()) {
-                                            Some(tex) => {
+                                        let thumbnail = source.as_ref().and_then(|key| self.use_thumb(key));
+                                        match thumbnail {
+                                            Some(Some(tex)) => {
                                                 ui.painter().rect_filled(img_rect, CornerRadius::same(4), t.raised);
                                                 let ts = tex.size_vec2();
                                                 let scale = (img_rect.width() / ts.x.max(1.0)).min(img_rect.height() / ts.y.max(1.0)).min(1.0);
@@ -745,14 +824,17 @@ impl Extension for Screenshots {
                                                     Color32::WHITE,
                                                 );
                                             }
-                                            None if !current || self.thumbs.contains_key(&shot.path) => {
+                                            Some(None) => {
+                                                ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, t!("Preview unavailable"), w::font(13.0), t.text_dim);
+                                            }
+                                            None if source.is_none() => {
                                                 ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, t!("Preview unavailable"), w::font(13.0), t.text_dim);
                                             }
                                             None => {
                                                 w::skeleton(ui, &t, img_rect, CornerRadius::same(4));
                                             }
                                         }
-                                        if current && !layout_changed && img_resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
+                                        if source.is_some() && !layout_changed && img_resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
                                             open_shot = Some(shot.path.clone());
                                         }
                                     }
@@ -799,10 +881,19 @@ impl Extension for Screenshots {
         if reload_now {
             if let Some(scope) = self.scope.clone() { self.reload(scope); }
             ui.ctx().request_repaint();
-        } else if let Some(path) = open_shot.filter(|p| visible(&self.shots, self.filter_app, self.filter_kind, p) && self.current_path(p)) {
-            self.close_viewer();
-            self.viewer = Some(path.clone());
-            self.request_full(&path);
+        } else {
+            if let Some(path) = open_shot.filter(|p| visible(&self.shots, self.filter_app, self.filter_kind, p) && self.current_path(p)) {
+                self.close_viewer();
+                self.viewer = Some(path);
+            }
+            // At this point the actual scrolled viewport is known. Validate
+            // the launch stamp before allocating any finished texture.
+            let root = self.root.clone();
+            self.drain_decoded(ui.ctx(), &thumb_wanted, |source| {
+                Self::current_stamp(&root, &source.path) == Some(source.stamp)
+            });
+            self.request_full();
+            for source in &thumb_wanted { self.request_thumb(source); }
         }
 
         // Confirm-gated local delete modal (Cancel is first and default-focused).
@@ -1033,22 +1124,92 @@ mod screenshot_scope_tests {
     #[test]
     fn old_decodes_cannot_return_after_switch_refresh_or_navigation() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let mut gallery = Screenshots::new(rt.handle().clone(), egui::Context::default());
-        let path = base().join("old.png");
-        gallery.viewer = Some(path.clone());
-        gallery.in_flight.insert(path.clone());
-        gallery.thumbs.insert(path.clone(), None);
+        let ctx = egui::Context::default();
+        let mut gallery = Screenshots::new(rt.handle().clone(), ctx.clone());
+        let source = fixture_shot();
+        gallery.viewer = Some(source.path.clone());
+        let lease = gallery.next_lease(source.clone());
+        gallery.in_flight.insert(source.path.clone(), lease.clone());
+        gallery.put_thumb(source.clone(), None);
         let old = gallery.tx.clone();
         gallery.reset();
         gallery.reset();
-        assert!(old.send(DecodeResult::Thumb { key: path.clone(), image: Err(String::new()) }).is_err());
+        assert!(old.send(DecodeResult::Thumb { lease: lease.clone(), image: Err(String::new()) }).is_err());
         assert!(gallery.viewer.is_none() && gallery.thumbs.is_empty() && gallery.in_flight.is_empty());
-        let serial = gallery.serial;
-        gallery.close_viewer();
-        gallery.viewer = Some(path.clone());
-        assert!(gallery.tx.send(DecodeResult::Full { key: path, serial, image: Err(String::new()) }).is_ok());
-        gallery.drain_decoded(&egui::Context::default());
-        assert!(gallery.viewer_err.is_none());
+        gallery.viewer = Some(source.path.clone());
+        gallery.viewer_pending = Some(gallery.next_lease(source));
+        gallery.tx.send(DecodeResult::Full { lease, image: Err(String::new()) }).unwrap();
+        gallery.drain_decoded(&ctx, &[], |_| true);
+        assert!(gallery.viewer_err.is_none() && gallery.viewer_pending.is_some());
+    }
+
+    fn fixture_shot() -> ShotSource {
+        ShotSource {
+            path: base().join("synthetic.png"),
+            stamp: ShotStamp {
+                len: 8, modified: std::time::UNIX_EPOCH, created: None,
+                #[cfg(unix)]
+                inode: (1, 2, 3, 4),
+            },
+        }
+    }
+
+    #[test]
+    fn w52_desktop_late_thumb_replies_never_replace_the_current_texture() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut gallery = Screenshots::new(rt.handle().clone(), ctx.clone());
+        let old = fixture_shot();
+        let mut new = old.clone();
+        new.stamp.len += 1;
+        let stale = gallery.next_lease(old);
+        let fresh = gallery.next_lease(new.clone());
+        gallery.in_flight.insert(new.path.clone(), fresh.clone());
+        let blue = || Ok(egui::ColorImage::filled([2, 2], Color32::BLUE));
+        gallery.tx.send(DecodeResult::Thumb { lease: fresh, image: blue() }).unwrap();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            gallery.drain_decoded(ui.ctx(), std::slice::from_ref(&new), |key| key == &new);
+        });
+        let id = gallery.use_thumb(&new).unwrap().as_ref().unwrap().id();
+        assert!(out.textures_delta.set.iter().any(|(updated, _)| *updated == id));
+        out.textures_delta.clear();
+
+        for late in [Err("synthetic late failure".to_owned()),
+            Ok(egui::ColorImage::filled([2, 2], Color32::RED))]
+        {
+            gallery.tx.send(DecodeResult::Thumb { lease: stale.clone(), image: late }).unwrap();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                gallery.drain_decoded(ui.ctx(), std::slice::from_ref(&new), |_| panic!("stale source probed"));
+            });
+            assert_eq!(gallery.use_thumb(&new).unwrap().as_ref().unwrap().id(), id);
+            assert!(!out.textures_delta.set.iter().any(|(updated, _)| *updated == id));
+            assert!(!out.textures_delta.free.contains(&id));
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_desktop_scroll_revokes_pending_and_bounds_the_lru() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut gallery = Screenshots::new(rt.handle().clone(), ctx.clone());
+        let source = fixture_shot();
+        let lease = gallery.next_lease(source.clone());
+        gallery.in_flight.insert(source.path.clone(), lease.clone());
+        gallery.drain_decoded(&ctx, &[], |_| panic!("offscreen source probed"));
+        assert!(gallery.in_flight.is_empty());
+        gallery.tx.send(DecodeResult::Thumb {
+            lease, image: Ok(egui::ColorImage::filled([2, 2], Color32::RED)),
+        }).unwrap();
+        gallery.drain_decoded(&ctx, std::slice::from_ref(&source), |_| panic!("revoked source probed"));
+        assert!(gallery.thumbs.is_empty());
+        for n in 0..(SHOT_THUMB_CACHE + 5) {
+            let mut key = source.clone();
+            key.path = base().join(format!("fixture-{n}.png"));
+            gallery.put_thumb(key, None);
+        }
+        assert_eq!(gallery.thumbs.len(), SHOT_THUMB_CACHE);
+        assert_eq!(gallery.thumbs.front().unwrap().0.path, base().join("fixture-5.png"));
     }
 
     #[test]
