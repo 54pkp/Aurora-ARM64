@@ -3,7 +3,7 @@
 use super::{DrawerRows, Frame, qa_button, qa_caption, qa_id};
 use crate::odin_sway::color::{self, Report};
 use crate::bigpicture::color_pass::scoped_color_feedback_for_wake;
-use crate::odin_sway::feedback::{OutputSummary, Request, View};
+use crate::odin_sway::feedback::{DsiAppliedMode, OutputSummary, Request, View};
 use i18n::t;
 use tokio::{sync::oneshot, task::JoinHandle};
 use ui::icons;
@@ -238,8 +238,17 @@ impl Panel {
         qa_caption(rows, t!("Direct scanout and color"));
         let painted_scope = self.poll_check(frame.app.demo, crate::odin_resume::recovery::global_wake_epoch);
         if !frame.app.demo {
-            let sampled = scoped_color_feedback_for_wake(painted_scope.wake).and_then(|receipt| receipt.hdr);
-            rows.note(&current_hdr_label(sampled));
+            let sampled = scoped_color_feedback_for_wake(painted_scope.wake);
+            rows.note(&current_hdr_label(sampled.and_then(|r| r.hdr)));
+            // This is the applied LUT on the panel, not the requested profile
+            // or connector signaling. Read the same scoped broker snapshot once.
+            let mapping = match sampled.and_then(|r| r.dsi_applied) {
+                Some(DsiAppliedMode::NativePq) => format!("{} PQ", t!("Native")),
+                Some(DsiAppliedMode::StandardPq) => "HDR10 (PQ)".to_owned(),
+                Some(DsiAppliedMode::Auto) => format!("{} HDR", t!("Auto")),
+                None => t!("Unknown").to_owned(),
+            };
+            rows.note(&format!("DSI-1 LUT · {mapping}"));
         }
         if self.pending.is_some() {
             rows.note(t!("Reading display capabilities…"));
