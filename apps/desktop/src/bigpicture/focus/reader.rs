@@ -54,6 +54,7 @@ struct Pass {
     offers: Offers,
     final_label: Option<Utterance>,
     empty_selection: bool,
+    final_revoked: bool,
 }
 
 #[derive(Clone)]
@@ -77,7 +78,7 @@ impl Arbiter {
     fn begin(&mut self, stamp: Stamp, enabled: bool) {
         self.pass = Some(Pass {
             stamp, enabled, scope: None, offers: Offers::default(), final_label: None,
-            empty_selection: false,
+            empty_selection: false, final_revoked: false,
         });
     }
     fn layer(&mut self, stamp: Stamp, scope: Option<Scope>) {
@@ -86,6 +87,7 @@ impl Arbiter {
             pass.offers = Offers::default();
             pass.final_label = None;
             pass.empty_selection = false;
+            pass.final_revoked = false;
         }
     }
     fn offer(&mut self, stamp: Stamp, id: Id, focused: bool, label: &str) {
@@ -93,10 +95,15 @@ impl Arbiter {
             pass.offers.add(id, label);
         }
     }
-    fn select(&mut self, stamp: Stamp, actual: Option<(Scope, Id)>) {
+    fn select(&mut self, stamp: Stamp, final_scope: Option<Scope>, actual: Option<Id>) {
         if let Some(pass) = self.pass.as_mut().filter(|p| p.stamp == stamp) {
-            pass.empty_selection = actual.is_none();
-            pass.final_label = actual.filter(|(scope, _)| pass.enabled && pass.scope == Some(*scope))
+            // Missing visible focus is not missing authority. Only an actual
+            // final owner identical to the painted owner may carry a short
+            // dedupe pickup; a late cover/navigation/relogin must retire it.
+            let admitted = final_scope.filter(|scope| pass.enabled && pass.scope == Some(*scope));
+            pass.final_revoked = admitted.is_none();
+            pass.empty_selection = admitted.is_some() && actual.is_none();
+            pass.final_label = admitted.zip(actual)
                 .and_then(|(scope, id)| pass.offers.choose(scope, id));
         }
     }
@@ -104,7 +111,12 @@ impl Arbiter {
         // Focus loss is an actual window boundary, independent of discard.
         if !focused { return self.retire() }
         if !retained {
-            // Only a retained pass can replace or retire the utterance.
+            // A speculative layout cannot replace speech. An explicit final
+            // authority loss (e.g. sensitive cover) is different: revoke
+            // even before the next retained pass, and never keep a pickup.
+            if self.pass.as_ref().is_some_and(|p| p.stamp == stamp && p.final_revoked) {
+                return self.retire();
+            }
             self.pass = None;
             return Effect::None;
         }
@@ -197,10 +209,10 @@ pub(crate) fn offer_accessibility(ctx: &Context, id: Id, full_visible_focus: boo
     });
     if let Some(label) = label { offer_reader_label(ctx, id, true, &label); }
 }
-pub(crate) fn select(ctx: &Context, current: Option<(Scope, Id)>) {
+pub(crate) fn select_with_scope(ctx: &Context, final_scope: Option<Scope>, visible: Option<Id>) {
     if !root(ctx) { return }
     let stamp = Stamp::now(ctx);
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key()).select(stamp, current));
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key()).select(stamp, final_scope, visible));
 }
 pub(crate) fn end(ctx: &Context, focused: bool) -> Effect {
     if !root(ctx) { return Effect::None }
@@ -219,7 +231,7 @@ mod tests {
     fn stamp(frame: u64, pass: u64) -> Stamp { Stamp { frame, pass } }
     fn scope(layer: Layer) -> Scope { Scope { owner: 1, login: 2, visit: 3, layer } }
     fn paint(a: &mut Arbiter, t: Stamp, s: Scope, id: Id, text: &str, enabled: bool) {
-        a.begin(t, enabled); a.layer(t, Some(s)); a.offer(t, id, true, text); a.select(t, Some((s,id)));
+        a.begin(t, enabled); a.layer(t, Some(s)); a.offer(t, id, true, text); a.select(t, Some(s), Some(id));
     }
     fn ui_frame(
         ctx: &Context, owner: Option<Scope>, offered: Option<(Id, &str)>,
@@ -233,7 +245,7 @@ mod tests {
             if let Some((id, label)) = offered {
                 offer_reader_label(ctx, id, true, label);
             }
-            select(ctx, current);
+            select_with_scope(ctx, current.map(|(scope, _)| scope).or(owner), current.map(|(_, id)| id));
             effect = end(ctx, true);
         }).textures_delta.clear();
         effect
@@ -294,11 +306,12 @@ mod tests {
                 "covered" | "ambiguous" => {
                     a.offer(gap, id, true, label);
                     if fenced == "ambiguous" { a.offer(gap, id, true, "Different public label"); }
-                    a.select(gap, None);
+                    a.select(gap, Some(page), None);
                 }
-                "different" => a.select(gap, Some((page, Id::new("different target")))),
+                "different" => a.select(gap, Some(page), Some(Id::new("different target"))),
                 "unselected" => {}
-                _ => a.select(gap, None),
+                "no-scope" => a.select(gap, None, None),
+                _ => a.select(gap, Some(page), None),
             }
             assert_eq!(a.end(gap, true, true), Effect::Cancel, "{fenced}");
             assert!(a.pickup.is_none(), "{fenced}");
@@ -313,7 +326,7 @@ mod tests {
             let gap = stamp(2,2);
             a.begin(gap, true);
             a.layer(gap, Some(page));
-            a.select(gap, None);
+            a.select(gap, Some(page), None);
             assert_eq!(a.end(gap, true, true), Effect::Cancel);
             let mut next = stamp(3,3);
             let mut owner = page;
@@ -321,7 +334,7 @@ mod tests {
                 "second-gap" => {
                     a.begin(next, true);
                     a.layer(next, Some(page));
-                    a.select(next, None);
+                    a.select(next, Some(page), None);
                     assert_eq!(a.end(next, true, true), Effect::None);
                     next = stamp(4,4);
                 }
@@ -338,6 +351,50 @@ mod tests {
             paint(&mut a, next, owner, id, label, true);
             assert_eq!(a.end(next, true, true), Effect::Speak(label.into()), "{lost}");
         }
+    }
+
+    #[test]
+    fn w52_reader_late_final_authority_loss_cannot_keep_a_reflow_pickup() {
+        let page = scope(Layer::Page);
+        let id = Id::new("public scale");
+        let label = "UI Text Scale 125%";
+        for final_scope in [None, Some(Scope { login: page.login + 1, ..page }),
+            Some(Scope { owner: page.owner + 1, ..page }),
+            Some(Scope { visit: page.visit + 1, ..page }),
+            Some(Scope { layer: Layer::Menu, ..page })]
+        {
+            let mut a = Arbiter::default();
+            paint(&mut a, stamp(1,1), page, id, label, true);
+            assert_eq!(a.end(stamp(1,1), true, true), Effect::Speak(label.into()));
+            // The earlier painted owner survives until the final late
+            // boundary, but no fully visible row was offered.
+            let gap = stamp(2,2);
+            a.begin(gap, true);
+            a.layer(gap, Some(page));
+            a.select(gap, final_scope, None);
+            assert_eq!(a.end(gap, true, true), Effect::Cancel);
+            assert!(a.pickup.is_none());
+            paint(&mut a, stamp(3,3), page, id, label, true);
+            assert_eq!(a.end(stamp(3,3), true, true), Effect::Speak(label.into()));
+        }
+        // Even an earlier actual visible offer cannot survive a final cover.
+        let mut a = Arbiter::default();
+        paint(&mut a, stamp(1,1), page, id, label, true);
+        assert_eq!(a.end(stamp(1,1), true, true), Effect::Speak(label.into()));
+        paint(&mut a, stamp(2,2), page, id, label, true);
+        a.select(stamp(2,2), None, Some(id));
+        assert_eq!(a.end(stamp(2,2), true, true), Effect::Cancel);
+        assert!(a.pickup.is_none());
+
+        let mut a = Arbiter::default();
+        paint(&mut a, stamp(1,1), page, id, label, true);
+        assert_eq!(a.end(stamp(1,1), true, true), Effect::Speak(label.into()));
+        paint(&mut a, stamp(2,2), page, id, label, true);
+        a.select(stamp(2,2), None, None);
+        assert_eq!(a.end(stamp(2,2), false, true), Effect::Cancel);
+        assert!(a.pickup.is_none());
+        paint(&mut a, stamp(2,3), page, id, label, true);
+        assert_eq!(a.end(stamp(2,3), true, true), Effect::Speak(label.into()));
     }
 
     #[test]
@@ -361,10 +418,10 @@ mod tests {
         let page = scope(Layer::Page); let menu = scope(Layer::Menu);
         paint(&mut a, stamp(1,1), page, id, "page", true);
         a.layer(stamp(1,1), Some(menu)); a.offer(stamp(1,1), id, true, "menu");
-        a.select(stamp(1,1), Some((page,id)));
+        a.select(stamp(1,1), Some(page), Some(id));
         assert_eq!(a.end(stamp(1,1), true, true), Effect::None);
         paint(&mut a, stamp(2,2), menu, id, "menu", true);
-        a.select(stamp(2,2), Some((menu,other)));
+        a.select(stamp(2,2), Some(menu), Some(other));
         assert_eq!(a.end(stamp(2,2), true, true), Effect::None);
         paint(&mut a, stamp(3,3), menu, id, "menu", true);
         assert_eq!(a.end(stamp(3,3), true, true), Effect::Speak("menu".into()));
@@ -383,10 +440,10 @@ mod tests {
         let mut a = Arbiter::default(); let id = Id::new("row"); let s = scope(Layer::Qam);
         let t = stamp(1,1); a.begin(t,true); a.layer(t,Some(s));
         a.offer(t,id,false,"not focused"); a.offer(t,id,true,"\n");
-        a.select(t,Some((s,id)));
+        a.select(t,Some(s),Some(id));
         assert_eq!(a.end(t,true,true),Effect::None);
         let t = stamp(2,2); a.begin(t,true);a.layer(t,Some(s));
-        a.offer(t,id,true,"one");a.offer(t,id,true,"other");a.select(t,Some((s,id)));
+        a.offer(t,id,true,"one");a.offer(t,id,true,"other");a.select(t,Some(s),Some(id));
         assert_eq!(a.end(t,true,true),Effect::None);
         paint(&mut a,stamp(3,3),s,id,"actual",true);
         assert_eq!(a.end(stamp(3,3),true,true),Effect::Speak("actual".into()));

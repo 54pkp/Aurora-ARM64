@@ -261,12 +261,33 @@ fn label_for_key(key:&str,cfg:&AccessibilityConfig,reduced_motion:bool,shown_tex
 }
 fn public_row_label(
     row: &Row, cfg: &AccessibilityConfig, reduced_motion: bool, shown_text_pct: u8,
+    text_preview: Option<(u8, u8)>,
 ) -> Option<(Id, String)> {
     let key = match row {
         Row::Toggle { key, .. } | Row::Choice { key, .. } | Row::Button { key, .. } => key.as_str(),
         _ => return None,
     };
-    let label = if key == "disp-acc-mono-audio" {
+    // Accessibility uses the same typed text-scale preview contract as
+    // Display. A retained row from an old visit or retired preview must not
+    // announce an uncommitted number as the persisted preference.
+    let draft = text_preview.filter(|(expected, next)| {
+        *expected == cfg.ui_text_scale_pct && (100..=150).contains(next)
+    });
+    let label = if key == "disp-acc-text-scale" {
+        let Row::Choice { value, wide_slider: Some(slider), .. } = row else { return None };
+        let shown = draft.map_or(cfg.ui_text_scale_pct, |(_, next)| next);
+        if !slider.enabled || slider.kind != WideSliderKind::TextScale
+            || !(100..=150).contains(&shown) || shown != shown_text_pct
+            || *value != format!("{shown}%") {
+            return None;
+        }
+        let mut label = label_for_key(key, cfg, reduced_motion, shown)?;
+        if draft.is_some() { label.push_str(&format!(" · {}", t!("Not saved"))); }
+        label
+    } else if matches!(key, "disp-scale-save" | "disp-scale-cancel") {
+        if draft.is_none() || !matches!(row, Row::Button { .. }) { return None; }
+        label_for_key(key, cfg, reduced_motion, shown_text_pct)?
+    } else if key == "disp-acc-mono-audio" {
         // Mono Audio is owned by the live mixer. Its painted toggle carries
         // the routing readback. A locked row can be pending or unsupported,
         // so only name the control there. Never copy the provider's note.
@@ -285,8 +306,11 @@ pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row
     let cfg=&bp.settings.accessibility_cfg;
     let allowed=Scope::capture(bp,ctx).is_some_and(|scope|read_known(ctx,scope))
         &&cfg.reader_settings().enabled&&!reader::failed();
+    let text_preview = scale_preview(ctx, ACCESSIBILITY)
+        .filter(|p| p.visit == bp.page_focus_epoch)
+        .and_then(|p| p.text());
     let labels:Vec<(Id,String)>=if allowed{
-        rows.iter().filter_map(|row| public_row_label(row, cfg, reduced_motion, shown_text_pct)).collect()
+        rows.iter().filter_map(|row| public_row_label(row, cfg, reduced_motion, shown_text_pct, text_preview)).collect()
     }else{Vec::new()};
     publish_label_map(ctx,labels);
 }
@@ -514,9 +538,41 @@ mod tests{
             arb::begin_layer(&pass, Some(scope));
             publish_label_map(&pass, vec![(id, label.clone())]);
             arb::offer_accessibility(&pass, id, visible);
-            arb::select(&pass, Some((scope, id)));
+            arb::select_with_scope(&pass, Some(scope), Some(id));
             assert_eq!(arb::end(&pass, true), if visible { arb::Effect::Speak(label.clone()) } else { arb::Effect::None });
         }
+    }
+
+    #[test]
+    fn w52_accessibility_reader_text_preview_tracks_real_value_and_retired_controls() {
+        let mut cfg = AccessibilityConfig::default();
+        cfg.ui_text_scale_pct = 100;
+        let slider = |value:u8, kind| use_wide_slider(
+            choice("disp-acc-text-scale", "private fixture", "private note", format!("{value}%"), false, false,
+                step_act(|_,_,_,_| panic!("reading never changes text scale"))),
+            WideSlider { kind, steps: 6, enabled: true }, 0.0);
+        let save = action_row("disp-scale-save", icons::CHECK, "private fixture", act(|_,_,_|{}));
+        let cancel = action_row("disp-scale-cancel", icons::X, "private fixture", act(|_,_,_|{}));
+        let name = t!("UI Text Scale");
+        for value in [100_u8, 125, 150] {
+            let row = slider(value, WideSliderKind::TextScale);
+            let draft = (value != 100).then_some((100,value));
+            let (id,label) = public_row_label(&row,&cfg,false,value,draft).unwrap();
+            assert_eq!(id,Id::unique(("bp-set-row",ACCESSIBILITY,"disp-acc-text-scale")));
+            let expected = if draft.is_some() {
+                format!("{name} {value}% · {}",t!("Not saved"))
+            } else { format!("{name} {value}%") };
+            assert_eq!(label,expected);
+            assert_eq!(public_row_label(&save,&cfg,false,value,draft).is_some(),draft.is_some());
+            assert_eq!(public_row_label(&cancel,&cfg,false,value,draft).is_some(),draft.is_some());
+            if value != 100 {
+                assert!(public_row_label(&row,&cfg,false,value,None).is_none());
+                assert!(public_row_label(&row,&cfg,false,value,Some((115,value))).is_none());
+            }
+        }
+        assert!(public_row_label(&slider(125,WideSliderKind::ViewScale), &cfg,false,125,Some((100,125))).is_none());
+        assert!(public_row_label(&slider(100,WideSliderKind::TextScale), &cfg,false,125,Some((100,125))).is_none());
+        assert!(public_row_label(&save,&cfg,false,125,Some((115,125))).is_none());
     }
 
     #[test]
@@ -532,14 +588,14 @@ mod tests{
             let ctx = egui::Context::default();
             let row = toggle_enabled(key, "private fixture", "untrusted note", on, enabled,
                 act(|_, _, _| panic!("focus must never change audio routing")));
-            let entry = public_row_label(&row, &cfg, false, 125).unwrap();
+            let entry = public_row_label(&row, &cfg, false, 125, None).unwrap();
             assert_eq!(entry.0, id);
             // Exercise the retained-pass arbiter only. No backend or speech worker.
             focus_reader::begin(&ctx, true);
             focus_reader::begin_layer(&ctx, Some(scope));
             publish_label_map(&ctx, vec![entry]);
             focus_reader::offer_accessibility(&ctx, id, visible);
-            focus_reader::select(&ctx, Some((scope, id)));
+            focus_reader::select_with_scope(&ctx, Some(scope), Some(id));
             let expected = if !visible {
                 focus_reader::Effect::None
             } else if enabled {
@@ -550,9 +606,9 @@ mod tests{
             assert_eq!(focus_reader::end(&ctx, true), expected);
         }
         let wrong_kind = action_row(key, icons::REFRESH, "private fixture", act(|_, _, _| {}));
-        assert!(public_row_label(&wrong_kind, &cfg, false, 125).is_none());
+        assert!(public_row_label(&wrong_kind, &cfg, false, 125, None).is_none());
         let unknown = toggle("disp-acc-mono-audio-private", "private fixture", "", true, act(|_, _, _| {}));
-        assert!(public_row_label(&unknown, &cfg, false, 125).is_none());
+        assert!(public_row_label(&unknown, &cfg, false, 125, None).is_none());
     }
 
     #[test]
