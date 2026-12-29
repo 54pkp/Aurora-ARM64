@@ -622,6 +622,77 @@ mod tests {
     }
 
     #[test]
+    fn w52_quick_chat_real_enter_cannot_save_over_physical_delete() {
+        use crate::bigpicture::{input, steam_skin_switch};
+        use egui::{Event, Key, Modifiers};
+
+        let ctx = egui::Context::default();
+        steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let scale = 1.42 * 1.5;
+        let prefix = "synthetic \u{5408}\u{6210}\u{1f469}\u{200d}\u{1f4bb} e\u{301}";
+        let mut text = format!("{prefix}\u{5c3e}");
+        let mut keyboard = osk::OskState::local_draft();
+        keyboard.nav_sounds = false;
+        keyboard.sync_target(field_id(7), &text);
+        keyboard.caret = prefix.chars().count();
+        let key = |key: Key, pressed: bool| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE,
+        };
+
+        let mut draw = |now, events: Vec<Event>, expect_enter: bool| {
+            let mut save = None;
+            let mut first_pass = true;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
+                |ui| {
+                    if !std::mem::take(&mut first_pass) { return; }
+                    // Use the same typing map and OSK receipt as the ROOT host.
+                    let mut nav = osk::OskInput::default();
+                    for press in input::keyboard(ui.ctx(), true) {
+                        nav.handle_press(press, true);
+                    }
+                    assert_eq!(nav.rt, expect_enter);
+                    assert!(!nav.confirm, "physical Enter must not click a focused cap");
+                    edit_physical_draft(&mut keyboard, &mut text, ui.ctx(), false);
+                    let actions = osk::draw_overlay(
+                        &mut keyboard, ui, &Theme::default(), scale, screen, now, "Save", nav,
+                    );
+                    if now >= 1.36 {
+                        let top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, scale, &keyboard);
+                        let height = osk::overlay_height_for_ctx(ui.ctx(), screen, scale, &keyboard)
+                            .clamp(0.0, screen.height());
+                        let planned = Rect::from_min_size(
+                            pos2(screen.left(), if top { screen.top() } else { screen.bottom() - height }),
+                            vec2(screen.width(), height),
+                        );
+                        let occupied = planned.union(osk::painted_keyboard_rect(ui.ctx())
+                            .expect("the settled production keyboard reserves its visible panel"));
+                        let card = draft_card_rect(screen, occupied, top, scale)
+                            .expect("the 1.5x editor keeps a visible draft above or below its keyboard");
+                        assert!(screen.contains_rect(card) && !card.intersect(occupied).is_positive());
+                    }
+                    save = Some(apply_draft_actions(&mut keyboard, &mut text, ui.ctx(), actions));
+                },
+            );
+            output.textures_delta.clear();
+            (save.expect("a retained pass must draw the local OSK"), text.clone())
+        };
+
+        // Wait for real overlay registration and its opening animation.
+        assert!(!draw(1.0, vec![], false).0);
+        assert!(!draw(1.36, vec![], false).0);
+        assert!(!draw(1.38, vec![], false).0);
+        let (save, edited) = draw(1.4, vec![key(Key::Delete, true), key(Key::Enter, true)], true);
+        assert!(!save, "the edit owns the frame, not Save");
+        assert_eq!(edited, prefix);
+        assert!(!draw(1.43, vec![key(Key::Delete, false), key(Key::Enter, false)], false).0);
+        let (save, edited) = draw(1.48, vec![key(Key::Enter, true)], true);
+        assert!(save, "a later fresh Enter may Save");
+        assert_eq!(edited, prefix, "Save did not replay the deleted codepoint or a cap");
+    }
+
+    #[test]
     fn w52_quick_chat_clear_requires_fresh_save_after_edit() {
         use osk::OverlayAction::{ForwardDelete, SelectAll, Submit};
         let ctx = egui::Context::default();

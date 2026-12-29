@@ -421,6 +421,35 @@ mod tests {
     }
 
     #[test]
+    fn w52_quick_chat_duplicate_mixed_phrases_keep_independent_ordered_slots() {
+        let language = i18n::Lang::English;
+        let record = Record::blank(17);
+        let blank = record.snapshot(6, language);
+        assert_eq!(blank.slots, defaults(language));
+
+        // Equal text is not the identity of a row. Insert out of order.
+        let mixed = "synthetic \u{5408}\u{6210}\u{1f469}\u{200d}\u{1f4bb} e\u{301}";
+        let mut edit = blank.clone();
+        edit.slots[6] = mixed.into();
+        edit.slots[1] = mixed.into();
+        let edited = record.edited(&blank, &edit).unwrap().unwrap();
+        for i in 0..SLOT_COUNT {
+            assert_eq!(edited.raw[i], if i == 1 || i == 6 { mixed } else { "" });
+        }
+        let wire = edited.bytes().unwrap();
+        assert!(Record::decode(29, &wire).is_err(), "equal phrases grant no foreign-owner access");
+        let readback = Record::decode(17, &wire).unwrap();
+        let visible = readback.snapshot(6, language);
+        let mut clear = visible.clone();
+        clear.slots[1].clear();
+        let cleared = readback.edited(&visible, &clear).unwrap().unwrap();
+        let switched = cleared.snapshot(6, i18n::Lang::SimplifiedChinese);
+        assert_eq!(switched.slots[1], default_for(1, i18n::Lang::SimplifiedChinese));
+        assert_eq!(switched.slots[6], mixed);
+        assert!(cleared.edited(&visible, &clear).is_err(), "a stale draft cannot clear again");
+    }
+
+    #[test]
     fn w50_quick_chat_invalid_record_never_becomes_a_default_write() {
         for raw in [
             json!({"owner":17,"version":2,"revision":1,"slots":["","","","","","","",""]}),
