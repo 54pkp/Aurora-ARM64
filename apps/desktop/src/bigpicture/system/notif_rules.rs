@@ -32,11 +32,13 @@ pub enum NotificationCategory {
     ControllerLowBattery,
     /// A verified local replay/recording save; never a screenshot or a failed save.
     RecordingSaved,
+    /// A live message accepted into a current text chat room, not a DM or inbox item.
+    ChatRoomMessage,
 }
 
 impl NotificationCategory {
     /// All supported notification categories in deterministic display order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::FriendOnline,
         Self::FriendInGame,
         Self::ChatMessage,
@@ -50,13 +52,14 @@ impl NotificationCategory {
         Self::ControllerDisconnected,
         Self::ControllerLowBattery,
         Self::RecordingSaved,
+        Self::ChatRoomMessage,
     ];
 
     /// Default per-category toast, sound, and in-game visibility rule matching Steam Game Mode.
     #[must_use]
     pub const fn default_rule(self) -> CategoryNotifRule {
         match self {
-            Self::FriendOnline | Self::FriendInGame
+            Self::FriendOnline | Self::FriendInGame | Self::ChatRoomMessage
             | Self::ControllerConnected | Self::ControllerDisconnected => CategoryNotifRule {
                 show_toast: true,
                 play_sound: false,
@@ -150,7 +153,8 @@ impl PresentationChannel {
             // All three cells are backed by the app's actual local dispatch.
             // Other Steam inbox kinds are not aliases for a friend or chat event.
             Self::Popup | Self::Sound | Self::WhilePlaying => matches!(
-                category, FriendOnline | FriendInGame | ChatMessage | AchievementUnlocked
+                category, FriendOnline | FriendInGame | ChatMessage | ChatRoomMessage
+                    | AchievementUnlocked
                     | DownloadComplete | ScreenshotSaved | ControllerConnected
                     | ControllerDisconnected | ControllerLowBattery | RecordingSaved
             ),
@@ -657,10 +661,14 @@ impl NotificationPolicy {
     /// Look up the rule for `category`, falling back to `category.default_rule()` if absent.
     #[must_use]
     pub fn rule_for(&self, category: NotificationCategory) -> CategoryNotifRule {
-        self.rules
-            .get(&category)
-            .copied()
-            .unwrap_or_else(|| category.default_rule())
+        self.rules.get(&category).copied().unwrap_or_else(|| {
+            if category == NotificationCategory::ChatRoomMessage {
+                // Older policies used DM visual settings for rooms, but did not sound a cue.
+                let direct = self.rule_for(NotificationCategory::ChatMessage);
+                return CategoryNotifRule { play_sound: false, ..direct };
+            }
+            category.default_rule()
+        })
     }
 
     pub(crate) fn app_cell_value(
@@ -736,6 +744,13 @@ impl NotificationPolicy {
         channel: PresentationChannel,
     ) -> bool {
         let Some(value) = self.cell_value(category, channel) else { return false; };
+        if category == NotificationCategory::ChatMessage
+            && channel != PresentationChannel::Sound
+            && !self.rules.contains_key(&NotificationCategory::ChatRoomMessage)
+        {
+            let room = self.rule_for(NotificationCategory::ChatRoomMessage);
+            self.rules.insert(NotificationCategory::ChatRoomMessage, room);
+        }
         let mut rule = self.rule_for(category);
         channel.set(&mut rule, !value);
         self.rules.insert(category, rule);
@@ -979,6 +994,15 @@ fn project_known_policy(raw: &serde_json::Value) -> Result<NotificationPolicy, P
     let root = known.as_object_mut().ok_or(PolicyWriteError::Invalid)?;
     if let Some(rules) = root.get_mut("rules") {
         retain_known_categories(rules);
+        // Only an absent room sound field is a migration default. An explicit
+        // but invalid value still fails closed, and this projection never
+        // rewrites unrelated or unknown fields on disk.
+        if let Some(room) = rules.as_object_mut()
+            .and_then(|rules| rules.get_mut("ChatRoomMessage"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            room.entry("play_sound").or_insert(false.into());
+        }
     }
     if let Some(apps) = root.get_mut("app_rules").and_then(serde_json::Value::as_object_mut) {
         for (_, rules) in apps {
@@ -1105,6 +1129,15 @@ fn edit_latest(raw: &mut serde_json::Value, displayed: &NotificationPolicy,
             if latest.cell_value(category, channel) != Some(expected)
                 || (channel == PresentationChannel::Sound && (!displayed.play_popup_sounds || !latest.play_popup_sounds))
             { return Err(PolicyWriteError::Conflict); }
+            if category == NotificationCategory::ChatMessage && channel != PresentationChannel::Sound
+                && !latest.rules.contains_key(&NotificationCategory::ChatRoomMessage)
+            {
+                // Freeze legacy room visual values before the first DM visual
+                // edit, so editing one row does not silently change the other.
+                let room = NotificationCategory::ChatRoomMessage;
+                let inherited = channel.value(latest.rule_for(room));
+                write_cell_to_policy(root, latest, &mut next, room, channel, inherited)?;
+            }
             write_cell_to_policy(root, latest, &mut next, category, channel, value)?;
         }
         AppCell(key, category, channel, value) => {
@@ -1905,6 +1938,77 @@ mod tests {
                 }
             }
         }
+    }
+
+
+    #[test]
+    fn w52_room_policy_migrates_only_legacy_visual_values_and_missing_sound() {
+        use NotificationCategory::{ChatMessage, ChatRoomMessage};
+        use PresentationChannel::{Popup, Sound, WhilePlaying};
+        let mut raw = serde_json::json!({
+            "rules": {
+                "ChatMessage": {"show_toast": false, "play_sound": true, "show_in_game": false},
+                "FutureCategory": {"unknown": true}
+            }
+        });
+        let first = project_known_policy(&raw).unwrap();
+        assert!(!first.rules.contains_key(&ChatRoomMessage));
+        assert_eq!([Popup, Sound, WhilePlaying].map(|c| first.cell_value(ChatRoomMessage, c)),
+            [Some(false), Some(false), Some(false)]);
+        assert_eq!(first.cell_value(ChatMessage, Sound), Some(true));
+        let direct = edit_latest(&mut raw, &first, &first, PolicyEdit::Cell(ChatMessage, Popup, true)).unwrap();
+        assert_eq!(direct.cell_value(ChatMessage, Popup), Some(true));
+        assert_eq!(direct.cell_value(ChatRoomMessage, Popup), Some(false));
+        assert_eq!(raw["rules"]["ChatRoomMessage"]["show_in_game"], false);
+        assert_eq!(raw["rules"]["FutureCategory"]["unknown"], true);
+        let room = edit_latest(&mut raw, &direct, &direct, PolicyEdit::Cell(ChatRoomMessage, Sound, true)).unwrap();
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        assert_eq!(decode_policy_revision(&bytes).unwrap(), room);
+        assert_eq!(room.cell_value(ChatRoomMessage, Popup), Some(false));
+        assert_eq!(room.cell_value(ChatRoomMessage, Sound), Some(true));
+        assert_eq!(room.rule_for(ChatMessage), direct.rule_for(ChatMessage));
+        raw["rules"]["ChatRoomMessage"].as_object_mut().unwrap().remove("play_sound");
+        assert_eq!(project_known_policy(&raw).unwrap().cell_value(ChatRoomMessage, Sound), Some(false));
+        assert!(raw["rules"]["ChatRoomMessage"].get("play_sound").is_none());
+        raw["rules"]["ChatRoomMessage"]["play_sound"] = "not a boolean".into();
+        assert_eq!(project_known_policy(&raw), Err(PolicyWriteError::Invalid));
+    }
+
+    #[test]
+    fn w52_room_policy_transaction_keeps_cells_independent_and_rejects_conflicts() {
+        use NotificationCategory::{ChatMessage, ChatRoomMessage};
+        use PresentationChannel::{Popup, Sound};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rules.json");
+        std::fs::write(&path, br#"{"rules":{"ChatMessage":{"show_toast":true,"play_sound":false,"show_in_game":true}}}"#).unwrap();
+        let mut cache = LivePolicyCache::default();
+        cache.get(&path);
+        let rendered = cache.observation().2.unwrap();
+        let write = |p: &Path, json: &str| std::fs::write(p, json);
+        transact_policy_with_cache(&path, &rendered, PolicyEdit::Cell(ChatMessage, Popup, false),
+            write, Some(&mut cache)).unwrap();
+        // Same rendered room popup is still current when the DM choice is committed.
+        let rooms = transact_policy_with_cache(&path, &rendered, PolicyEdit::Cell(ChatRoomMessage, Popup, false),
+            write, Some(&mut cache)).unwrap();
+        assert_eq!(rooms.cell_value(ChatMessage, Popup), Some(false));
+        assert_eq!(rooms.cell_value(ChatRoomMessage, Popup), Some(false));
+        let stale = cache.observation().2.unwrap();
+        for on in [true, false] {
+            let shown = cache.observation().2.unwrap();
+            transact_policy_with_cache(&path, &shown, PolicyEdit::Cell(ChatRoomMessage, Popup, on),
+                write, Some(&mut cache)).unwrap();
+        }
+        assert_eq!(transact_policy_with_cache(&path, &stale, PolicyEdit::Cell(ChatRoomMessage, Popup, true),
+            |_, _| panic!("room popup ABA must not write"), Some(&mut cache)), Err(PolicyWriteError::Conflict));
+        let next = transact_policy_with_cache(&path, &stale, PolicyEdit::Cell(ChatRoomMessage, Sound, true),
+            write, Some(&mut cache)).unwrap();
+        assert_eq!(next.cell_value(ChatRoomMessage, Sound), Some(true));
+        assert_eq!(next.cell_value(ChatMessage, Sound), Some(false));
+        assert_eq!(next.cell_value(ChatRoomMessage, Popup), Some(false));
+        assert_eq!(decode_policy_revision(&std::fs::read(&path).unwrap()).unwrap(), next);
+        let other = temp.path().join("other-profile.json");
+        assert_eq!(transact_policy_with_cache(&other, &rendered, PolicyEdit::Cell(ChatRoomMessage, Sound, true),
+            |_, _| panic!("different profile must not write"), Some(&mut cache)), Err(PolicyWriteError::ScopeChanged));
     }
 
     #[test]

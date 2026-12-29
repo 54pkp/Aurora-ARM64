@@ -2281,6 +2281,7 @@ enum ToastKind {
     Voice(crate::bigpicture::steam_ui::VoiceNoticeKey),
     DownloadComplete,
     Chat,
+    GroupChat(GroupNotice),
     FriendPresence(FriendPresenceNotice),
     Controller(ControllerNotice),
     Steam(i32, u64), // notification type and stable inbox ID, or zero
@@ -2298,6 +2299,7 @@ pub(crate) struct PopupPolicy {
     download_complete: bool,
     download_sound: bool,
     chat_sound: bool,
+    room: EventPresentation,
     friend_online: EventPresentation,
     friend_ingame: EventPresentation,
     controller_connected: EventPresentation,
@@ -2321,6 +2323,7 @@ impl PopupPolicy {
             download_complete: steam && !quiet,
             download_sound: steam && !quiet,
             chat_sound: chat && steam && !quiet,
+            room: EventPresentation { popup: chat && !quiet, sound: false },
             friend_online: EventPresentation::default(),
             friend_ingame: EventPresentation::default(),
             controller_connected: EventPresentation::default(),
@@ -2384,6 +2387,12 @@ impl PopupPolicy {
             // own toast toggle is not an audio gate.
             chat_sound: chat && steam_allowed
                 && rules.allows_sound(NotificationCategory::ChatMessage, in_game),
+            room: EventPresentation {
+                popup: chat && !effective_quiet
+                    && rules.allows_category(NotificationCategory::ChatRoomMessage, in_game),
+                sound: chat && steam_allowed
+                    && rules.allows_sound(NotificationCategory::ChatRoomMessage, in_game),
+            },
             friend_online: local_event(NotificationCategory::FriendOnline),
             friend_ingame: local_event(NotificationCategory::FriendInGame),
             controller_connected: local_event(ControllerNoticeKind::Connected.category()),
@@ -2403,6 +2412,10 @@ impl PopupPolicy {
             hide_chat_previews: hide_chat_previews || rules.hide_chat_previews,
             corner: rules.corner,
         }
+    }
+
+    pub(crate) fn room_notification_channels(self) -> (bool, bool) {
+        (self.room.popup, self.room.sound)
     }
 
     fn friend_presentation(self, kind: FriendPresenceKind) -> EventPresentation {
@@ -2428,6 +2441,7 @@ impl PopupPolicy {
             ToastKind::Voice(_)=>self.chat,
             ToastKind::DownloadComplete => self.download_complete,
             ToastKind::Chat => self.chat,
+            ToastKind::GroupChat(_) => self.room.popup,
             ToastKind::FriendPresence(notice) => self.friend_presentation(notice.kind).popup,
             ToastKind::Controller(notice) => self.controller_presentation(notice.kind).popup,
             // The Steam inbox can also announce the sender of a new message.
@@ -2444,6 +2458,7 @@ impl PopupPolicy {
             ToastKind::Feedback | ToastKind::Voice(_) => false,
             ToastKind::DownloadComplete => self.download_sound,
             ToastKind::Chat => self.chat_sound,
+            ToastKind::GroupChat(_) => self.room.sound,
             ToastKind::FriendPresence(notice) => self.friend_presentation(notice.kind).sound,
             ToastKind::Controller(notice) => self.controller_presentation(notice.kind).sound,
             // Only the live direct-message event owns its cue; inbox copies
@@ -2568,42 +2583,100 @@ fn new_direct_message(
     }
 }
 
-// State.apply owns the only accepted insertion/deduplication. Keep just
-// this event's exact owner/room and length across that apply, no message text,
-// timestamp or parallel deduplication table.
+// State.apply owns the only accepted insertion/deduplication. Do not treat
+// history, a replay or a raw event without a current room as a new arrival.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GroupMessageCount {
+struct GroupRoomScope {
     owner: model::SteamId,
+    epoch: u64,
+    connection: Option<u64>,
+    joined: u32,
     group: model::GroupChatId,
     room: model::ChatRoomId,
+}
+
+fn group_room_receipt(
+    state: &client::State, group: model::GroupChatId, room: model::ChatRoomId,
+) -> Option<(GroupRoomScope, &model::ChatGroup, &model::ChatRoomChannel)> {
+    let owner = notification_owner(state)?;
+    if !state.online() || state.launch_epoch == 0 || room == 0
+        || !state.group_text_roster.get(&group).is_some_and(|rooms| rooms.contains(&room))
+    {
+        return None;
+    }
+    let current = state.chat_groups.get(&group)?;
+    let mut matching = current.rooms.iter().filter(|r| r.id == room);
+    let channel = matching.next()?;
+    if channel.voice_allowed || matching.next().is_some() {
+        return None;
+    }
+    Some((GroupRoomScope {
+        owner, epoch: state.launch_epoch, connection: state.connection_attempt,
+        joined: current.time_joined, group, room,
+    }, current, channel))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupMessageCount {
+    scope: GroupRoomScope,
     count: usize,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupNotice {
+    scope: GroupRoomScope,
+    from: model::SteamId,
+    time: u64,
+    ordinal: u32,
+}
+
+impl GroupNotice {
+    // The existing sorted room cache is the authority, including deletions.
+    // A card retains no message text in its receipt or new deduplication state.
+    fn current(self, state: &client::State) -> bool {
+        let Some((scope, group, room)) = group_room_receipt(state, self.scope.group, self.scope.room) else {
+            return false;
+        };
+        if self.scope != scope || group.unread_muted || room.unread_muted
+            || self.time < u64::from(scope.joined)
+        {
+            return false;
+        }
+        let Some(messages) = state.group_messages.get(&(scope.group, scope.room)) else {
+            return false;
+        };
+        let key = (self.time, self.ordinal);
+        let start = messages.partition_point(|m| (m.time, m.ordinal) < key);
+        messages[start..].iter().take_while(|m| (m.time, m.ordinal) == key).any(|m|
+            m.from == self.from && !m.deleted && m.server_msg.is_none()
+                && (m.mentioned_me || !group.is_saved() || group.desktop_notification_level == 4))
+    }
+}
+
 fn group_message_count(state: &client::State, event: &Event) -> Option<GroupMessageCount> {
     let Event::GroupMessage(m) = event else { return None; };
-    let owner = notification_owner(state)?;
+    let (scope, _, _) = group_room_receipt(state, m.group_id, m.chat_id)?;
     Some(GroupMessageCount {
-        owner, group: m.group_id, room: m.chat_id,
-        count: state.group_messages.get(&(m.group_id, m.chat_id)).map_or(0, |messages| messages.len()),
+        scope,
+        count: state.group_messages.get(&(scope.group, scope.room)).map_or(0, |messages| messages.len()),
     })
 }
+
 fn new_group_message(
     state: &client::State, event: &Event, before: Option<GroupMessageCount>,
-    open_main: bool, open_friends: bool, policy: PopupPolicy,
-) -> bool {
-    let Event::GroupMessage(m) = event else { return false; };
-    let Some(before) = before else { return false; };
-    let Some(after) = group_message_count(state, event) else { return false; };
-    if before.owner != after.owner || before.group != after.group || before.room != after.room
-        || after.count <= before.count || m.from == 0 || m.from == after.owner || m.deleted
-        || m.server_msg.is_some() || open_main || open_friends || !policy.allows(ToastKind::Chat) {
-        return false;
+    open_main: bool, open_friends: bool, covered: bool,
+) -> Option<GroupNotice> {
+    if open_main || open_friends || covered { return None; }
+    let Event::GroupMessage(m) = event else { return None; };
+    let before = before?;
+    let after = group_message_count(state, event)?;
+    if before.scope != after.scope || after.count <= before.count || m.from == 0
+        || m.from == after.scope.owner || m.deleted || m.server_msg.is_some()
+    {
+        return None;
     }
-    // The authenticated current group/room must exist. An unrecognized room
-    // cannot borrow another room's mute state or a prior account's membership.
-    let Some(group) = state.chat_groups.get(&m.group_id) else { return false; };
-    let Some(room) = group.channel(m.chat_id) else { return false; };
-    !group.unread_muted && !room.unread_muted
-        && (m.mentioned_me || !group.is_saved() || group.desktop_notification_level == 4)
+    let notice = GroupNotice { scope: after.scope, from: m.from, time: m.time, ordinal: m.ordinal };
+    notice.current(state).then_some(notice)
 }
 
 pub struct Toast {
@@ -2625,7 +2698,7 @@ impl Toast {
     }
 
     fn preview(kind: ToastKind, now: f64, private: bool, details: impl FnOnce() -> (String, String)) -> Self {
-        let (title, body) = if private && matches!(kind, ToastKind::Chat | ToastKind::Steam(13, _)) {
+        let (title, body) = if private && matches!(kind, ToastKind::Chat | ToastKind::GroupChat(_) | ToastKind::Steam(13, _)) {
             (i18n::tr_dyn("New chat messages"), String::new())
         } else {
             details()
@@ -2634,7 +2707,7 @@ impl Toast {
     }
 
     pub(crate) fn display_parts(&self, hide_chat_previews: bool) -> (String, String) {
-        if hide_chat_previews && matches!(self.kind, ToastKind::Chat | ToastKind::Steam(13, _)) {
+        if hide_chat_previews && matches!(self.kind, ToastKind::Chat | ToastKind::GroupChat(_) | ToastKind::Steam(13, _)) {
             (i18n::tr_dyn("New chat messages"), String::new())
         } else {
             (self.title.clone(), if hide_chat_previews && self.is_screenshot() { String::new() } else { self.body.clone() })
@@ -2696,7 +2769,7 @@ impl Toast {
 
     fn keep(&self, policy: PopupPolicy, privacy_enabled_now: bool) -> bool {
         policy.allows(self.kind)
-            && !(privacy_enabled_now && matches!(self.kind, ToastKind::Chat | ToastKind::Steam(13, _)))
+            && !(privacy_enabled_now && matches!(self.kind, ToastKind::Chat | ToastKind::GroupChat(_) | ToastKind::Steam(13, _)))
     }
 
     #[cfg(test)]
@@ -2753,7 +2826,7 @@ fn retire_login_notices(toasts: &mut Vec<Toast>, actions: &mut Vec<Action>, even
     } else if matches!(event, Event::Link(link) if *link != client::Link::Online) {
         // Preserve local feedback (e.g. a recording save receipt) during
         // transport loss. The next login/cancel still retires the old epoch.
-        toasts.retain(|toast| !matches!(toast.kind, ToastKind::Steam(..)));
+        toasts.retain(|toast| !matches!(toast.kind, ToastKind::Steam(..) | ToastKind::GroupChat(_)));
     }
 }
 
@@ -3070,6 +3143,9 @@ mod popup_policy_tests {
     fn w32_group_fixture(owner: model::SteamId) -> client::State {
         let mut state = client::State::default();
         state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+        state.launch_epoch = 1;
+        state.connection_attempt = Some(1);
+        state.link = client::Link::Online;
         state.apply(&client::Event::ChatGroups(vec![model::ChatGroup {
             id: 100, name: "Synthetic group".into(), default_chat_id: 10,
             desktop_notification_level: 4,
@@ -3094,7 +3170,106 @@ mod popup_policy_tests {
         open_main: bool, open_friends: bool) -> bool {
         let before = super::group_message_count(state, event);
         state.apply(event);
-        super::new_group_message(state, event, before, open_main, open_friends, policy)
+        super::new_group_message(state, event, before, open_main, open_friends, false)
+            .is_some_and(|notice| policy.allows(ToastKind::GroupChat(notice)))
+    }
+
+
+    #[test]
+    fn w52_room_and_direct_channels_dispatch_independently() {
+        use super::{group_message_count, new_group_message, NotificationEffect::{Popup, Sound}};
+        use crate::bigpicture::system::notif_rules::{
+            CategoryNotifRule, NotificationCategory::{ChatMessage, ChatRoomMessage}, NotificationPolicy,
+        };
+        let mut state = w32_group_fixture(7);
+        let event = w32_group_message(8, 10, 30, 1);
+        let before = group_message_count(&state, &event);
+        state.apply(&event);
+        let notice = new_group_message(&state, &event, before, false, false, false).unwrap();
+        for mask in 0..(1u16 << 12) {
+            let on = |n: u32| mask & (1u16 << n) != 0;
+            let mut rules = NotificationPolicy {
+                play_popup_sounds: on(7), auto_dnd_in_game: on(11), ..Default::default()
+            };
+            rules.rules.insert(ChatMessage, CategoryNotifRule {
+                show_toast: on(0), play_sound: on(1), show_in_game: on(9),
+            });
+            rules.rules.insert(ChatRoomMessage, CategoryNotifRule {
+                show_toast: on(2), play_sound: on(3), show_in_game: on(10),
+            });
+            let mut playback = audible_notification();
+            playback.system_muted = on(8);
+            for in_game in [false, true] {
+                let policy = PopupPolicy::from_flags_and_rules(on(6), on(4), on(5), false, in_game, &rules);
+                let chat = on(4) && !on(6) && !(on(11) && in_game);
+                for (kind, row, gameplay) in [
+                    (ToastKind::Chat, 0, 9), (ToastKind::GroupChat(notice), 2, 10),
+                ] {
+                    let eligible = chat && (!in_game || on(gameplay));
+                    let popup = eligible && on(row);
+                    let sound = eligible && on(row + 1) && on(5) && on(7);
+                    let want: Vec<_> = [popup.then_some(Popup), (sound && !on(8)).then_some(Sound)]
+                        .into_iter().flatten().collect();
+                    assert_eq!(notification_effects(policy, kind, playback), want);
+                }
+                assert!(!policy.allows_sound(ToastKind::Steam(13, 8)));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_room_notice_does_not_replay_and_retires_on_privacy_or_authority_loss() {
+        use super::{group_message_count, new_group_message, NotificationEffect::Sound};
+        use crate::bigpicture::system::notif_rules::{
+            CategoryNotifRule, NotificationCategory::ChatRoomMessage, NotificationPolicy,
+        };
+        let mut state = w32_group_fixture(7);
+        let mut rules = NotificationPolicy::default();
+        rules.rules.insert(ChatRoomMessage, CategoryNotifRule {
+            show_toast: false, play_sound: true, show_in_game: true,
+        });
+        let sound_only = PopupPolicy::from_flags_and_rules(false, true, true, true, false, &rules);
+        let event = w32_group_message(8, 10, 30, 1);
+        let apply = |state: &mut client::State, event: &client::Event, covered| {
+            let before = group_message_count(state, event);
+            state.apply(event);
+            new_group_message(state, event, before, false, false, covered)
+        };
+        let notice = apply(&mut state, &event, false).unwrap();
+        let kind = ToastKind::GroupChat(notice);
+        assert_eq!(notification_effects(sound_only, kind, audible_notification()), [Sound]);
+        assert!(apply(&mut state, &event, false).is_none());
+        let under_pin = w32_group_message(8, 10, 30, 2);
+        assert!(apply(&mut state, &under_pin, true).is_none());
+        assert!(apply(&mut state, &under_pin, false).is_none(), "uncovering cannot replay a cue");
+
+        let redacted = Toast::preview(kind, 0.0, true, || panic!("private room contents must not be constructed"));
+        assert_eq!(redacted.display_parts(false), (i18n::tr_dyn("New chat messages"), String::new()));
+        let visible = Toast::preview(kind, 0.0, false, || ("synthetic room".into(), "synthetic text".into()));
+        let audible_and_visible = PopupPolicy::new(false, true, true);
+        assert!(visible.keep(audible_and_visible, false));
+        assert!(!visible.keep(audible_and_visible, true));
+
+        let next = w32_group_message(8, 10, 31, 1);
+        let old = group_message_count(&state, &next);
+        state.connection_attempt = Some(2);
+        state.launch_epoch = 2;
+        state.apply(&next);
+        assert!(!notice.current(&state));
+        assert!(new_group_message(&state, &next, old, false, false, false).is_none());
+        let current = w32_group_message(8, 10, 31, 2);
+        let fresh = apply(&mut state, &current, false).unwrap();
+        assert!(fresh.current(&state));
+        state.apply(&client::Event::GroupMessageDeleted { group_id: 100, chat_id: 10, messages: vec![(31, 2)] });
+        assert!(!fresh.current(&state));
+
+        let another = w32_group_message(8, 10, 32, 1);
+        let fresh = apply(&mut state, &another, false).unwrap();
+        state.chat_groups.get_mut(&100).unwrap().channel_mut(10).unwrap().unread_muted = true;
+        assert!(!fresh.current(&state));
+        state.chat_groups.get_mut(&100).unwrap().channel_mut(10).unwrap().unread_muted = false;
+        state.group_text_roster.get_mut(&100).unwrap().remove(&10);
+        assert!(!fresh.current(&state));
     }
 
     #[test]
@@ -3117,7 +3292,7 @@ mod popup_policy_tests {
         let wrong_room_receipt = super::group_message_count(&state, &room_b);
         let next = w32_group_message(8, 10, 30, 3);
         state.apply(&next);
-        assert!(!super::new_group_message(&state, &next, wrong_room_receipt, false, false, policy));
+        assert!(super::new_group_message(&state, &next, wrong_room_receipt, false, false, false).is_none());
         // Echoes may have different zero/nonzero ordinals; neither self send
         // nor its later callback is a peer popup.
         assert!(!w32_consume_group(&mut state, &w32_group_message(7, 10, 32, 0), policy, false, false));
@@ -3173,7 +3348,7 @@ mod popup_policy_tests {
         let retired = super::group_message_count(&state, &next);
         let mut other = w32_group_fixture(9);
         other.apply(&next);
-        assert!(!super::new_group_message(&other, &next, retired, false, false, policy));
+        assert!(super::new_group_message(&other, &next, retired, false, false, false).is_none());
         assert!(w32_consume_group(&mut other, &w32_group_message(8, 10, 8, 1), policy, false, false));
         other.apply(&client::Event::LoggedOut { reason: "fixture".into() });
         assert!(super::notification_owner(&other).is_none());
@@ -6206,6 +6381,11 @@ impl SteamApp {
         self.toasts.push(Toast { kind, title: title.into(), body: body.into(), until: Toast::deadline(now) });
     }
 
+    fn group_notification_covered(&self) -> bool {
+        self.demo || self.exiting || self.login.cancelling || self.login.signing_in.is_some()
+            || self.bigpicture.is_lock_screen_active() || self.bigpicture.pin_modal_open()
+    }
+
     fn notification_playback_policy(&self) -> crate::bigpicture::nav_sound::PlaybackPolicy {
         crate::bigpicture::nav_sound::PlaybackPolicy {
             ui_nav_sounds: self.prefs.ui_nav_sounds,
@@ -6314,6 +6494,7 @@ impl SteamApp {
         // queued presence toast to either the launcher or game overlay.
         let presence = &self.friend_presence;
         let state = &self.state;
+        let room_covered = self.group_notification_covered();
         let (login, game_instance) = self.qam_identity_epochs();
         let scope = (state.steam_id, login, game_instance);
         let controller = self.header_controller_observer.as_ref()
@@ -6321,6 +6502,7 @@ impl SteamApp {
         let now = std::time::Instant::now();
         self.toasts.retain(|toast| match toast.kind {
             ToastKind::FriendPresence(notice) => presence.keeps_visible(state, notice),
+            ToastKind::GroupChat(notice) => !room_covered && notice.current(state),
             ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game, login),
             ToastKind::Controller(notice) => controller.is_some_and(|observer| observer.keeps_notice(notice, now)),
             _ => true,
@@ -6778,16 +6960,27 @@ impl SteamApp {
                         .is_some_and(|rest| rest.split(':').next().and_then(|g| g.parse::<u64>().ok()) == Some(m.group_id));
                 let open_fw = self.friends_window.open
                     && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Group(m.group_id));
-                if new_group_message(&self.state, &e, group_before, open_main, open_fw, post_popups)
-                    && let Some(g) = self.state.chat_groups.get(&m.group_id)
+                if let Some(notice) = new_group_message(
+                    &self.state, &e, group_before, open_main, open_fw, self.group_notification_covered(),
+                ) && let Some(g) = self.state.chat_groups.get(&m.group_id)
                 {
-                    let toast = Toast::preview(ToastKind::Chat, now, post_popups.hide_chat_previews, || {
-                        let group_name = self.state.group_display_name(g);
-                        let sender = self.state.persona(m.from).display_name();
-                        let preview = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
-                        (group_name, format!("{sender}: {preview}"))
+                    let kind = ToastKind::GroupChat(notice);
+                    let playback = self.notification_playback_policy();
+                    post_popups.dispatch_notification(kind, playback, |effect| match effect {
+                        NotificationEffect::Popup => {
+                            let toast = Toast::preview(kind, now, post_popups.hide_chat_previews, || {
+                                let group_name = self.state.group_display_name(g);
+                                let sender = self.state.persona(m.from).display_name();
+                                let preview = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
+                                (group_name, format!("{sender}: {preview}"))
+                            });
+                            self.toasts.push(toast);
+                        }
+                        NotificationEffect::Sound => {
+                            use crate::bigpicture::nav_sound::{self, Cue};
+                            nav_sound::play_with_policy(Cue::Confirm, playback);
+                        }
                     });
-                    self.toasts.push(toast);
                 }
             }
             if let Event::Message(m) = &e {
