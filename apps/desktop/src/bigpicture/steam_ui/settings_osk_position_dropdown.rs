@@ -472,29 +472,122 @@ pub(super) mod tests {
 
     #[test]
     fn w52_position_compact_scroll_clamps_to_both_edges_at_all_ui_scales() {
+        struct FrameSample {
+            outcome: Outcome,
+            response: Option<Rect>,
+            current_hit: bool,
+            painted: Vec<(Rect, Pos2)>,
+            trace: String,
+        }
+
+        fn collect_label_centers(
+            shape: &egui::Shape,
+            label: &str,
+            clip: Rect,
+            centers: &mut Vec<(Rect, Pos2)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    centers.push((clip, text.pos + text.galley.size() * 0.5));
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_label_centers(child, label, clip, centers);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let viewport = Rect::from_min_size(Pos2::new(65.0, 180.0), vec2(360.0, 178.0));
         let live = OskPositionMode::AutoAvoidFocus;
+        let bottom = OskPositionMode::DockTop;
         let id = |mode| Id::unique(("sp-dropdown-opt", title(), index(mode)));
+        let wheel_y = |events: &[Event]| {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::MouseWheel { delta, .. } => Some(delta.y),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
         for scale in [0.85, 1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
             ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
             super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
             let mut picker = PositionDropdown::default();
             open_virtual_picker(&ctx, &mut picker, live);
-            let drive = |picker: &mut PositionDropdown, events, confirm| {
-                run_picker(&ctx, events, |ui| {
-                    picker.draw(ui, viewport, scale, live, i18n::language(), None, confirm)
-                })
+            let drive = |picker: &mut PositionDropdown, events, confirm, target: OskPositionMode| {
+                let mut seen = None;
+                let lang = i18n::language();
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(screen()),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let frame = ctx.cumulative_frame_nr();
+                        let clip = ui.clip_rect().intersect(ui.painter().clip_rect());
+                        let (pointer, raw, before) = ui.input(|input| {
+                            (
+                                input.pointer.interact_pos(),
+                                wheel_y(&input.raw.events),
+                                wheel_y(&input.events),
+                            )
+                        });
+                        let outcome = picker.draw(ui, viewport, scale, live, lang, None, confirm);
+                        let after = ui.input(|input| wheel_y(&input.events));
+                        seen = Some((
+                            outcome,
+                            format!(
+                                "frame={frame} target={target:?} clip={clip:?} pointer={pointer:?} \
+                                 wheel raw={raw:?} before={before:?} after={after:?} A={confirm}"
+                            ),
+                        ));
+                    },
+                );
+                output.textures_delta.clear();
+
+                let (outcome, inputs) = seen.expect("real egui modal frame");
+                let response = ctx.read_response(id(target)).map(|r| r.interact_rect);
+                // Unlike read_response's fallback, this is the hit registry of
+                // the frame just painted. Independently inspect its draw output.
+                let hits = ctx.interactive_rects_last_pass();
+                let current_hit = response.is_some_and(|r| hits.contains(&r));
+                let mut painted = Vec::new();
+                let label = target.display_name(lang);
+                for shape in &output.shapes {
+                    collect_label_centers(&shape.shape, label, shape.clip_rect, &mut painted);
+                }
+                let trace = format!(
+                    "{inputs} outcome={outcome:?} response={response:?} \
+                     current_hit={current_hit} hits={hits:?} label={label:?} painted={painted:?}"
+                );
+                FrameSample { outcome, response, current_hit, painted, trace }
             };
-            assert_eq!(drive(&mut picker, vec![], false), Outcome::Open);
-            let first = ctx.read_response(id(live)).expect("first row is visible").interact_rect;
+            let initial = drive(&mut picker, vec![], false, live);
+            assert_eq!(initial.outcome, Outcome::Open, "scale={scale} {}", initial.trace);
+            let first = initial.response.unwrap_or_else(|| {
+                panic!("first row is visible: scale={scale} viewport={viewport:?} {}", initial.trace)
+            });
             let (surface, effective) = super::super::dropdowns::settings_compat_picker_surface(
                 viewport, screen(), scale,
-            ).expect("compact surface fits one complete tap target");
+            ).unwrap_or_else(|| {
+                panic!(
+                    "compact surface fits one complete tap target: scale={scale} viewport={viewport:?} {}",
+                    initial.trace
+                )
+            });
             let card_half = surface.height() * 0.85 * 0.5;
             let list_top = surface.center().y - card_half + 56.0 * effective;
             let list_bottom = surface.center().y + card_half - 8.0 * effective;
-            assert!((first.top() - list_top).abs() < 0.02);
+            let geometry = format!(
+                "scale={scale} effective={effective} viewport={viewport:?} surface={surface:?} \
+                 first={first:?} list_top={list_top} list_bottom={list_bottom}"
+            );
+            assert!((first.top() - list_top).abs() < 0.02, "{geometry} {}", initial.trace);
             let wheel = |dy| vec![
                 Event::PointerMoved(first.center()),
                 Event::MouseWheel {
@@ -503,15 +596,40 @@ pub(super) mod tests {
                     modifiers: Modifiers::NONE,
                 },
             ];
-            assert_eq!(drive(&mut picker, wheel(-1_000.0), true), Outcome::Open);
-            let last = ctx.read_response(id(OskPositionMode::DockTop))
-                .expect("last row revealed").interact_rect;
-            assert!(viewport.contains_rect(last) && last.height() >= super::super::super::paint::MIN_HIT_TARGET_PX - 0.01);
-            assert!((last.bottom() - list_bottom).abs() < 0.02);
-            assert_eq!(drive(&mut picker, wheel(1_000.0), true), Outcome::Open);
-            let first_again = ctx.read_response(id(live)).expect("first row revealed").interact_rect;
-            assert_eq!(first_again, first);
-            assert!(picker.cancel_from_host());
+            let down = drive(&mut picker, wheel(-1_000.0), true, bottom);
+            assert_eq!(down.outcome, Outcome::Open, "{geometry} down={}", down.trace);
+            let last = down.response.unwrap_or_else(|| {
+                panic!("last row revealed: {geometry} initial={} down={}", initial.trace, down.trace)
+            });
+            assert!(
+                viewport.contains_rect(last) && last.height() >= super::super::super::paint::MIN_HIT_TARGET_PX - 0.01,
+                "{geometry} last={last:?} contains={} hit_height={} initial={} down={}",
+                viewport.contains_rect(last), last.height(), initial.trace, down.trace
+            );
+            assert!((last.bottom() - list_bottom).abs() < 0.02, "{geometry} last={last:?} down={}", down.trace);
+            let up = drive(&mut picker, wheel(1_000.0), true, live);
+            assert_eq!(up.outcome, Outcome::Open, "{geometry} up={}", up.trace);
+            let first_again = up.response.unwrap_or_else(|| {
+                panic!("first row revealed: {geometry} down={} up={}", down.trace, up.trace)
+            });
+            assert_eq!(first_again, first, "{geometry} down={} up={}", down.trace, up.trace);
+            assert!(picker.cancel_from_host(), "{geometry} up={}", up.trace);
+
+            for (phase, sample, hit) in [
+                ("initial", &initial, first),
+                ("lower edge", &down, last),
+                ("upper edge", &up, first_again),
+            ] {
+                assert!(
+                    sample.current_hit
+                        && sample.painted.iter().any(|(clip, center)| {
+                            clip.contains(*center) && hit.contains(*center)
+                        }),
+                    "{phase}: expected this frame's painted option inside its registered touch row; \
+                     {geometry} hit={hit:?} {}",
+                    sample.trace
+                );
+            }
         }
     }
 
