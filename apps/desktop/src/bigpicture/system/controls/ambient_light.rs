@@ -154,6 +154,17 @@ impl Cache {
         self.issue.map_or(AmbientLightView::Pending, AmbientLightView::Unavailable)
     }
 
+    // A prior advisory value remains useful for presentation during debounce,
+    // but is not authority to write while a new candidate is unstable.
+    pub(in crate::bigpicture::system) fn adaptive_sample(&self, now: Instant) -> Option<(Source,AmbientSnapshot,bool)> {
+        let (source,sample)=self.last?;
+        (now.checked_duration_since(sample.sampled_at).is_some_and(|age|age<VALID))
+            .then_some((source,sample,self.suggestion.candidate.is_none()
+                && self.suggestion.current.is_some()))
+    }
+
+    pub(in crate::bigpicture::system) fn pending_matches(&self, ticket:u64)->bool {self.pending==Some(ticket)}
+
     pub fn wakeup(&self, now: Instant) -> Option<Duration> {
         let refresh = self.pending.is_none().then_some(self.next).flatten()
             .map(|time| time.saturating_duration_since(now));

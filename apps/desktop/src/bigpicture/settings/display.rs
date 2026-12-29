@@ -619,9 +619,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session() {
         live_output_rows(&mut out, f, ctx);
         if steam_skin {
-            // Having a writable backlight does not establish that Aurora can
-            // observe ambient light. Keep manual levels usable until an
-            // actual sensor source is integrated and verified.
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            out.push(ambient_brightness_row(bp,f,ctx));
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             out.push(toggle_enabled("disp-adaptive-brightness", t!("Enable Adaptive Brightness"),
                 t!("Ambient light sensor not verified"), false, false, act(|_, _, _| {})));
             out.push(automatic_image_row(&plan, f, ctx));
@@ -787,6 +787,107 @@ impl SettingsBacklightInput {
 }
 
 /// Same reported backlight and platform receiver as QAM; no implicit writes.
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+impl BigPicture {
+    pub(in crate::bigpicture) fn ambient_output_generation(&self,ctx:&egui::Context)->Option<u64>{
+        self.ambient_output_status(ctx).0
+    }
+    pub(in crate::bigpicture) fn ambient_output_status(&self,_ctx:&egui::Context)->(Option<u64>,bool){
+        let wake=current_wake_epoch();
+        if self.settings.independent_display_hdr_protection(){return (None,false);}
+        // Use only the existing managed guard publication, never change an
+        // HDR setting or LUT. A missing joint proof is not SDR.
+        crate::odin_sway::feedback::publish_live_display_protection(wake);
+        let (generation,refreshing)=crate::odin_sway::feedback::ambient_sdr_status(wake,None);
+        if color_pass::live_output_hdr_active(){(None,refreshing && generation.is_none())}
+        else{(generation,refreshing)}
+    }
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn ambient_brightness_note(sample:display_ergonomics::AmbientLightView,output_proven:bool,
+    pending:bool,unconfirmed:bool,panel_proven:bool,panel_observed:bool,on:bool)->String{
+    use display_ergonomics::{AmbientIssue,AmbientLightView};
+    let sensor=match sample{
+        AmbientLightView::Pending=>t!("Checking ambient light…").to_owned(),
+        AmbientLightView::Unavailable(AmbientIssue::NoSensor)=>t!("Ambient light sensor not found").to_owned(),
+        AmbientLightView::Unavailable(AmbientIssue::Ambiguous)=>t!("Multiple ambient light sensors").to_owned(),
+        AmbientLightView::Unavailable(AmbientIssue::ReadFailed)=>t!("Ambient light reading failed").to_owned(),
+        AmbientLightView::Unavailable(AmbientIssue::Stale)=>t!("Ambient light reading unavailable").to_owned(),
+        AmbientLightView::Observed(sample)=>format!("{:.1} lx",sample.lux),
+    };
+    let state=if !output_proven {t!("Verified internal SDR display required")}
+        else if pending {t!("Brightness change pending.")}
+        else if unconfirmed {t!("Brightness change not confirmed")}
+        else if !panel_proven && matches!(sample,AmbientLightView::Observed(_)){
+            if panel_observed {t!("Waiting for fresh backlight readback")}
+            else {t!("Direct backlight control unavailable")}
+        }else if on {t!("Current launcher session only")}else{""};
+    if state.is_empty(){sensor}else{format!("{sensor} · {state}")}
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn ambient_toggle(on:bool,enabled:bool,note:&str,action:Act)->Row{
+    toggle_enabled("disp-adaptive-brightness",t!("Enable Adaptive Brightness"),note,on,enabled,action)
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn ambient_brightness_row(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context)->Row {
+    let owner=bp.ambient_owner(f.app,ctx);
+    let output=owner.and_then(|_|bp.ambient_output_generation(ctx));
+    let view=owner.map(|owner|bp.system.ambient_view(owner,output));
+    let on=view.is_some_and(|v|v.on);
+    let enabled=view.is_some_and(|v|v.enabled);
+    let note=view.map_or_else(||t!("Not verified for this session").to_owned(),|view|
+        ambient_brightness_note(view.sample,view.output_proven,view.pending,view.unconfirmed,
+            view.panel_proven,view.panel_observed,on));
+    ambient_toggle(on,enabled,&note,
+        act(move |bp,f,ctx| {
+            if !enabled || ctx.will_discard() || ctx.current_pass_index()!=0
+                || !matches!(bp.page(),Page::Settings) || !bp.settings.is_section(DISPLAY)
+                || bp.ambient_owner(f.app,ctx)!=owner {return;}
+            let Some(owner)=owner else{return;};
+            let live_output=bp.ambient_output_generation(ctx);
+            if !on && (live_output.is_none() || live_output!=output){return;}
+            let _=bp.system.set_ambient_session(owner,live_output,on,ctx);
+        }))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_ambient_native_row_uses_real_lux_pending_and_disabled_cause() {
+    use display_ergonomics::{AmbientIssue,AmbientLightView,AmbientSnapshot};
+    let lux=AmbientLightView::Observed(AmbientSnapshot{lux:0.0,sampled_at:std::time::Instant::now(),
+        source_generation:1,suggested_percent:None});
+    for (sample,output,pending,failed,panel,observed,on,enabled,expected) in [
+        (AmbientLightView::Pending,true,false,false,false,false,false,false,t!("Checking ambient light…")),
+        (AmbientLightView::Unavailable(AmbientIssue::NoSensor),true,false,false,false,false,false,false,t!("Ambient light sensor not found")),
+        (AmbientLightView::Unavailable(AmbientIssue::Ambiguous),true,false,false,false,false,false,false,t!("Multiple ambient light sensors")),
+        (AmbientLightView::Unavailable(AmbientIssue::ReadFailed),true,false,false,false,false,false,false,t!("Ambient light reading failed")),
+        (AmbientLightView::Unavailable(AmbientIssue::Stale),false,false,false,false,false,false,false,t!("Verified internal SDR display required")),
+        (lux,true,false,false,false,false,false,false,t!("Direct backlight control unavailable")),
+        (lux,true,false,false,false,true,false,false,t!("Waiting for fresh backlight readback")),
+        (lux,true,false,false,true,true,false,true,"0.0 lx"),
+        (lux,true,true,false,true,true,true,true,t!("Brightness change pending.")),
+        (lux,true,false,true,true,true,true,true,t!("Brightness change not confirmed")),
+        (lux,true,false,false,true,true,true,true,t!("Current launcher session only")),
+    ] {
+        let note=ambient_brightness_note(sample,output,pending,failed,panel,observed,on);
+        assert!(note.contains(expected));
+        let Row::Toggle{key,note:actual,on:shown,enabled:editable,act,..}=
+            ambient_toggle(on,enabled,&note,act(|_,_,_|panic!("synthetic must never invoke a real effect")))
+        else{panic!("missing native ambient toggle")};
+        assert_eq!(key,"disp-adaptive-brightness");
+        assert_eq!(actual,note);
+        assert_eq!((shown,editable),(on,enabled));
+        let mut picked=None;let mut actions=Vec::new();
+        route_settings_action(&mut picked,&mut actions,true,(!editable).then_some(actual.as_str()),act);
+        assert_eq!(picked.is_some(),editable);
+        if !editable {assert!(matches!(&actions[..],[Action::Toast(text)] if text==&actual));}
+        else{assert!(actions.is_empty());}
+    }
+}
+
 pub(super) fn settings_brightness_row(bp: &BigPicture, ctx: &egui::Context, demo: bool) -> Row {
     let snapshot = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

@@ -8058,6 +8058,15 @@ impl SteamApp {
         }
     }
 
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(crate) fn ambient_root_foreground(&self,ctx:&egui::Context)->bool{
+        !self.hidden && !self.demo && !self.exiting && !self.confirm_exit
+            && ctx.viewport_id()==egui::ViewportId::ROOT
+            && !ctx.input(|i|i.viewport().minimized==Some(true))
+            && handoff::focused(ctx) && !self.login.cancelling && self.login.signing_in.is_none()
+            && !self.resume.as_ref().is_some_and(|m|m.has_pending())
+    }
+
     pub(crate) fn qam_identity_epochs(&self) -> (u64, u64) {
         (self.qam_login_generation, self.qam_game_instance)
     }
@@ -10814,6 +10823,12 @@ impl eframe::App for SteamApp {
             chrome::sync_footer_session(ctx,&mut self.bigpicture,(self.state.steam_id,login,game));
         }
         self.handle_tray(ctx, frame, &mut actions);
+        // Hidden/windowless ROOT may no longer paint. Revoke only the
+        // ambient session at this lifecycle boundary; never issue writes here.
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        if !frame.is_window_attached() || self.bigpicture.ambient_owner(self,ctx).is_none(){
+            self.bigpicture.system.retire_ambient_session();
+        }
         self.sync_header_controller_observer(ctx, frame);
         #[cfg(target_os = "linux")]
         self.reconcile_root_voice_ptt(ctx, frame.is_window_attached());
@@ -10869,6 +10884,10 @@ impl eframe::App for SteamApp {
         }
         self.apply_actions(ctx, actions);
         self.reconcile_launch_foreground(ctx, frame.is_window_attached());
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        if !frame.is_window_attached() || self.bigpicture.ambient_owner(self,ctx).is_none(){
+            self.bigpicture.system.retire_ambient_session();
+        }
         let visible = !self.hidden && frame.is_window_attached();
         let show = crate::bigpicture::poll(self, ctx, visible);
         // The poll above fills the controller queue. Give the visible countdown first
