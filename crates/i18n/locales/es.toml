@@ -7034,3 +7034,7 @@
 "Non-Steam storage" = "Espacio ajeno a Steam"
 "Files on this drive that Steam does not manage, such as the operating system, documents, or other apps." = "Archivos de esta unidad que Steam no gestiona, como el sistema operativo, documentos u otras aplicaciones."
 "Your copy is in use" = "Tu copia está en uso"
+"No Internet access" = "Sin acceso a Internet"
+"Captive portal" = "Portal cautivo"
+"Limited Internet access" = "Acceso limitado a Internet"
+"Recording directory changed" = "Ha cambiado la carpeta de grabaciones"

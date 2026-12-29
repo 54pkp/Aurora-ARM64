@@ -7028,3 +7028,7 @@
 "Non-Steam storage" = "非 Steam 占用空间"
 "Files on this drive that Steam does not manage, such as the operating system, documents, or other apps." = "此驱动器上不由 Steam 管理的文件，例如操作系统、文档或其他应用。"
 "Your copy is in use" = "您的副本正在使用中"
+"No Internet access" = "无法访问互联网"
+"Captive portal" = "需要登录网络"
+"Limited Internet access" = "互联网访问受限"
+"Recording directory changed" = "录制目录已更改"

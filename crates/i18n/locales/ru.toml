@@ -7151,3 +7151,7 @@
 "Non-Steam storage" = "Место, занятое вне Steam"
 "Files on this drive that Steam does not manage, such as the operating system, documents, or other apps." = "Файлы на этом диске, которыми не управляет Steam, например операционная система, документы и другие приложения."
 "Your copy is in use" = "Ваша копия занята"
+"No Internet access" = "Нет доступа к интернету"
+"Captive portal" = "Требуется вход в сеть"
+"Limited Internet access" = "Доступ к интернету ограничен"
+"Recording directory changed" = "Папка для записей изменилась"
