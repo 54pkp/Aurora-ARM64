@@ -371,6 +371,8 @@ impl Player {
                 state.frames.clear();
                 state.free_px.clear();
                 state.cache.clear();
+                state.local_index_tail = None;
+                state.local_seek_end = None;
                 state.ready = false;
                 state.running = false;
                 drop(state);
@@ -571,6 +573,15 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
     if !crate::local_playback::validate_access_units(track, &bytes, || !sh.stopped()) {
         return Err("Malformed or revoked H.264 access units".into());
     }
+    // Compute the existing presentation table exactly once, on this
+    // worker's already-verified bytes, before exposing ready/duration.
+    // Managed trim keeps the existing strict half-open coverage gate.
+    let (spans, indexed_tail) = crate::local_playback::presentation_timeline(track, || !sh.stopped())
+        .ok_or("Invalid local picture timeline")?;
+    if selection.is_some_and(|bounds| !crate::local_playback::covered_selection(&spans, bounds)) {
+        return Err("No complete picture coverage of authorized selection".into());
+    }
+    let indexed_tail = indexed_tail.filter(|_| selection.is_none());
     let duration = track.duration as f64 / track.timescale as f64;
     if !duration.is_finite() || duration <= 0.0 || sh.stopped() {
         return Err("Invalid or revoked local clip".into());
@@ -583,13 +594,21 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
             selection.available.store(usable_selection_audio, Ordering::Release);
             state.audio = crate::Audio::Off; // no clock/sink until explicit enable
         } else {
+            state.local_index_tail = indexed_tail;
+            // A caller can request a seek while the verified source is
+            // loading. No decoder has started; use the same fence before
+            // either worker takes this epoch and target.
+            if let Some(target) = state.ordinary_local_target(state.target) {
+                state.target = target;
+                state.clock = target;
+            }
             state.audio = if movie.audio().is_some() { crate::Audio::Pending } else { crate::Audio::Off };
         }
         state.ready = true;
     }
     sh.notify();
     sh.repaint();
-    crate::local_playback::play_verified(sh, &movie, &bytes)?;
+    crate::local_playback::play_verified(sh, &movie, &bytes, &spans, indexed_tail)?;
     Ok(())
 }
 
