@@ -3601,7 +3601,8 @@ impl LibraryCardActivation {
         let scope = Id::new((
             source, model.filter_scope, bp.page_since.to_bits(), bp.page_focus_epoch,
             (model.active_tab, input.shelf.is_some()), model.drilled_collection.as_ref().map(|(key, _)| key),
-            (&model.search_query, model.search_open), model.shortcut_revision,
+            (&model.search_query, model.search_open),
+            (model.shortcut_revision, (source == "non-steam").then_some(model.shortcut_view)),
             model.import_scope.map(|scope| (scope.parent, scope.login, scope.viewport)),
             input.family_state.map(|state| state.launch_epoch),
             input.hidden_root.map(|root| root.offer.paint_scope()),
@@ -5737,40 +5738,76 @@ fn shortcut_year_month(unix: u64) -> Option<(i32, u8)> {
     Some((i32::try_from(year).ok()?, u8::try_from(month).ok()?))
 }
 
+fn shortcut_cover_id(row: &LibraryShortcutItem) -> Id {
+    Id::unique(("bp-steam-lib-shortcut-cover", row.owner, row.focus_id))
+}
+
+fn shortcut_clear_cover_id(row: &LibraryShortcutItem) -> Id {
+    Id::unique(("bp-steam-lib-shortcut-clear", row.owner, row.focus_id))
+}
+
+fn shortcut_stop_id(row: &LibraryShortcutItem, owner: u64, launch_id: u64) -> Id {
+    Id::unique(("bp-steam-lib-shortcut-stop", row.focus_id, owner, launch_id))
+}
+
+fn shortcut_footer_ids(row: &LibraryShortcutItem) -> [Option<Id>; 2] {
+    if row.needs_import { return [None, None]; }
+    match row.stop {
+        Some(ShortcutStop::Ready { owner, launch_id }) => [
+            Some(shortcut_stop_id(row, owner, launch_id)), None,
+        ],
+        Some(ShortcutStop::Pending) => [None, None],
+        None => [Some(shortcut_cover_id(row)),
+            row.has_custom_cover.then(|| shortcut_clear_cover_id(row))],
+    }
+}
+
 struct ShortcutTile {
     source: usize,
+    row: usize,
     col: usize,
     top: f32,
-    fact: ShortcutHistoryFact,
+    // Only Recent uses history in the layout. Other orders read captions
+    // at the current clock for the handful of painted cards.
+    dated_fact: Option<ShortcutHistoryFact>,
 }
 
 struct ShortcutGridPlan {
     tiles: Vec<ShortcutTile>,
+    rows: Vec<(usize, f32)>,
     headings: Vec<(ShortcutHistoryGroup, f32)>,
     height: f32,
     index: std::collections::HashMap<Id, usize>,
+    footer_index: std::collections::HashMap<Id, usize>,
     future_at: Option<u64>,
 }
 
 impl ShortcutGridPlan {
-    // Register every visible/preload row, plus the first row and the
-    // controller's retained row and its neighbours. Binary search uses the
-    // current offset on every frame, including an immediate far rewind.
+    fn index_for_focus(&self, id: Id, compact: bool) -> Option<usize> {
+        self.index.get(&id).or_else(|| (!compact).then(|| self.footer_index.get(&id)).flatten()).copied()
+    }
+
+    fn row_range(&self, start: usize, end: usize) -> std::ops::Range<usize> {
+        let first = |row| self.rows.get(row).map_or(self.tiles.len(), |&(i, _)| i);
+        first(start)..first(end)
+    }
+
+    // The true rows straddling the current viewport, first-page destination
+    // and the real focused row with its adjacent rows. Use screen-space math
+    // identical to the paint test, even after a far rewind or a group break.
     fn registration_ranges(
-        &self, top: f32, clip: Rect, row_h: f32, header_h: f32, focus: Option<Id>,
+        &self, top: f32, clip: Rect, row_h: f32, focus: Option<Id>, compact: bool,
     ) -> [std::ops::Range<usize>; 4] {
-        let between = |low, high| self.tiles.partition_point(|tile| tile.top < low)
-            ..self.tiles.partition_point(|tile| tile.top <= high);
-        let visible = if clip.is_positive() && primitives::rect_is_finite(clip) {
-            between(clip.top() - top - row_h, clip.bottom() - top + row_h)
+        let visible = if clip.is_positive() && primitives::rect_is_finite(clip) && top.is_finite() {
+            let start = self.rows.partition_point(|&(_, y)| (top + y) + row_h <= clip.top());
+            let end = self.rows.partition_point(|&(_, y)| (top + y) - row_h < clip.bottom());
+            self.row_range(start.min(end), end)
         } else { 0..0 };
-        let first = self.tiles.first().map_or(0..0, |tile| between(tile.top, tile.top));
-        let focused = focus.and_then(|id| self.index.get(&id)).map_or(0..0, |&i| {
-            let tile = &self.tiles[i];
-            let reach = row_h + header_h;
-            between(tile.top - reach, tile.top + reach)
+        let focused = focus.and_then(|id| self.index_for_focus(id, compact)).map_or(0..0, |i| {
+            let row = self.tiles[i].row;
+            self.row_range(row.saturating_sub(1), row + 2)
         });
-        [visible, first, focused, 0..0]
+        [visible, self.row_range(0, 1), focused, 0..0]
     }
 }
 
@@ -5781,12 +5818,18 @@ struct ShortcutGridCache {
     plan: std::sync::Arc<ShortcutGridPlan>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct ShortcutGridStamp {
+    view: Rect,
+    scale: u32,
+    pixels: u32,
+    compact: bool,
     cols: usize,
     row_h: u32,
     header_h: u32,
-    owner: Option<u64>,
+    scope: Option<FilterScope>,
+    projection: ShortcutView,
+    revision: u64,
     month: Option<(i32, u8)>,
     tz: Option<std::ffi::OsString>,
     host_zone: Option<String>,
@@ -5794,9 +5837,10 @@ struct ShortcutGridStamp {
 
 fn shortcut_grid_plan(
     shortcuts: &[LibraryShortcutItem], sort: ShortcutSort, owner: Option<u64>, now: Option<u64>,
-    cols: usize, row_h: f32, header_h: f32,
+    cols: usize, row_h: f32, header_h: f32, compact: bool,
 ) -> ShortcutGridPlan {
     use crate::bigpicture::shortcuts::NonSteamLaunchHistory as History;
+    let recent = sort == ShortcutSort::Recent;
     let month = now.and_then(shortcut_year_month);
     let group = |fact| match fact {
         ShortcutHistoryFact::Last(unix) => ShortcutHistoryGroup::Played(gap15::dated_bucket(
@@ -5806,28 +5850,34 @@ fn shortcut_grid_plan(
         ShortcutHistoryFact::Unknown => ShortcutHistoryGroup::Unknown,
         ShortcutHistoryFact::Importable => ShortcutHistoryGroup::Importable,
     };
+    let mut ordered = Vec::new();
     let mut future_at = None;
-    let mut ordered: Vec<_> = shortcuts.iter().enumerate().map(|(i, row)| {
-        if sort == ShortcutSort::Recent && owner == Some(row.owner) && row.owner != 0 && !row.needs_import
-            && let (Some(History::LastLaunch(next)), Some(limit)) = (row.history, now)
-            && next > limit
-        {
-            future_at = Some(future_at.map_or(next, |old: u64| old.min(next)));
+    if recent {
+        ordered.reserve(shortcuts.len());
+        for (i, row) in shortcuts.iter().enumerate() {
+            if owner == Some(row.owner) && row.owner != 0 && !row.needs_import
+                && let (Some(History::LastLaunch(next)), Some(limit)) = (row.history, now)
+                && next > limit
+            {
+                future_at = Some(future_at.map_or(next, |old: u64| old.min(next)));
+            }
+            ordered.push((i, ShortcutHistoryFact::for_card(row, owner, now)));
         }
-        (i, ShortcutHistoryFact::for_card(row, owner, now))
-    }).collect();
-    // Stable ties retain library order. Other sort modes keep the host's order.
-    if sort == ShortcutSort::Recent {
+        // Stable ties retain library order. Other modes keep the host's order.
         ordered.sort_by_key(|(_, fact)| fact.sort_key());
     }
+    let order = ordered.into_iter().map(|(i, fact)| (i, Some(fact)))
+        .chain((0..if recent { 0 } else { shortcuts.len() }).map(|i| (i, None)));
     let mut previous = None;
     let mut col = 0;
     let mut top = 0.0;
     let mut headings = Vec::new();
-    let mut tiles = Vec::with_capacity(ordered.len());
-    let mut index = std::collections::HashMap::with_capacity(ordered.len());
-    for (source, fact) in ordered {
-        if sort == ShortcutSort::Recent {
+    let mut tiles = Vec::with_capacity(shortcuts.len());
+    let mut rows = Vec::new();
+    let mut index = std::collections::HashMap::with_capacity(shortcuts.len());
+    let mut footer_index = std::collections::HashMap::new();
+    for (source, dated_fact) in order {
+        if let Some(fact) = dated_fact {
             let next = group(fact);
             if previous != Some(next) {
                 if col != 0 { top += row_h; col = 0; }
@@ -5836,38 +5886,57 @@ fn shortcut_grid_plan(
                 previous = Some(next);
             }
         }
-        index.entry(shortcuts[source].focus_id).or_insert(tiles.len());
-        tiles.push(ShortcutTile { source, col, top, fact });
+        if col == 0 {
+            rows.push((tiles.len(), top));
+        }
+        let item = &shortcuts[source];
+        index.entry(item.focus_id).or_insert(tiles.len());
+        if !compact {
+            for id in shortcut_footer_ids(item).into_iter().flatten() {
+                footer_index.entry(id).or_insert(tiles.len());
+            }
+        }
+        tiles.push(ShortcutTile { source, row: rows.len() - 1, col, top, dated_fact });
         col += 1;
         if col == cols {
             col = 0;
             top += row_h;
         }
     }
-    ShortcutGridPlan { tiles, headings, height: if col == 0 { top } else { top + row_h }, index, future_at }
+    ShortcutGridPlan {
+        tiles, rows, headings, height: if col == 0 { top } else { top + row_h },
+        index, footer_index, future_at,
+    }
+}
+
+fn shortcut_grid_cache_key(ui: &Ui, in_game: bool) -> Id {
+    Id::unique(("bp-shortcut-grid-plan", ui.ctx().viewport_id(), in_game))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn live_shortcut_grid_plan(
-    ui: &Ui, input: &LibraryDrawInput<'_>, model: &LibraryModel, owner: Option<u64>,
-    cols: usize, row_h: f32, header_h: f32,
+    ui: &Ui, in_game: bool, input: &LibraryDrawInput<'_>, model: &LibraryModel, owner: Option<u64>,
+    cols: usize, row_h: f32, header_h: f32, scale: f32, compact: bool,
 ) -> std::sync::Arc<ShortcutGridPlan> {
-    let now = input.wall_unix;
+    let recent = model.shortcut_view.sort == ShortcutSort::Recent;
+    let now = input.wall_unix.filter(|_| recent);
     let build = || std::sync::Arc::new(shortcut_grid_plan(
-        &model.shortcuts, model.shortcut_view.sort, owner, now, cols, row_h, header_h,
+        &model.shortcuts, model.shortcut_view.sort, owner, now, cols, row_h, header_h, compact,
     ));
-    // Reuse only the same immutable paint projection. Same-count filter or
-    // account replacements must not reuse source indices.
+    let key = shortcut_grid_cache_key(ui, in_game);
+    // Retain one plan per surface and viewport; only the exact current
+    // immutable projection may lend its source indexes (never a length key).
     let Some(source) = input.model_source.filter(|source| std::ptr::eq(source.as_ref(), model))
-    else { return build(); };
-    // Recent is the sparse/cached path. Other sorts retain the original
-    // footer navigation and evaluate their captions at the live clock.
-    if model.shortcut_view.sort != ShortcutSort::Recent { return build(); }
-    let key = Id::unique(("bp-shortcut-grid-plan", ui.ctx().viewport_id()));
+    else {
+        ui.data_mut(|d| d.remove::<std::sync::Arc<ShortcutGridCache>>(key));
+        return build();
+    };
     let stamp = ShortcutGridStamp {
-        cols, row_h: row_h.to_bits(), header_h: header_h.to_bits(), owner,
-        month: now.and_then(shortcut_year_month), tz: std::env::var_os("TZ"),
-        host_zone: dated_shelf_host_zone(),
+        view: input.view, scale: scale.to_bits(), pixels: ui.pixels_per_point().to_bits(), compact,
+        cols, row_h: row_h.to_bits(), header_h: header_h.to_bits(),
+        scope: model.filter_scope, projection: model.shortcut_view, revision: model.shortcut_revision,
+        month: now.and_then(shortcut_year_month), tz: recent.then(|| std::env::var_os("TZ")).flatten(),
+        host_zone: recent.then(dated_shelf_host_zone).flatten(),
     };
     if let Some(cache) = ui.data(|d| d.get_temp::<std::sync::Arc<ShortcutGridCache>>(key))
         && cache.stamp == stamp
@@ -5890,6 +5959,7 @@ fn live_shortcut_grid_plan(
 #[derive(Clone, Copy)]
 struct ShortcutGridAnchor {
     scope: FilterScope,
+    projection: ShortcutView,
     revision: u64,
     id: Id,
     content_top: f32,
@@ -5970,6 +6040,8 @@ fn draw_non_steam_grid(
     if !in_heading { y = add_rect.bottom() + 16.0 * s; }
 
     if model.shortcuts.is_empty() {
+        let key = shortcut_grid_cache_key(ui, bp.in_game());
+        ui.data_mut(|d| d.remove::<std::sync::Arc<ShortcutGridCache>>(key));
         let (bottom, empty_action) = draw_empty_state(bp, ui, left, y, width, body_clip, model, s, &mut activation);
         activation.finish(ui);
         return (bottom, action.or(empty_action));
@@ -5979,14 +6051,15 @@ fn draw_non_steam_grid(
     let gap = metrics.gap;
     let card_w = metrics.card_w;
     let card_h = metrics.card_h;
-    let owner = model.filter_scope.map(|scope| scope.owner).filter(|&owner| owner != 0);
-    let show_history = owner.is_some();
+    let history_owner = model.filter_scope.map(|scope| scope.owner).filter(|&owner| owner != 0);
+    let show_history = history_owner.is_some();
     let meta_h = if show_history { 20.0 * s } else { 0.0 };
     let footer_h = (if compact { 29.0 } else { 74.0 }) * s + meta_h;
     let row_h = card_h + footer_h + gap;
     let header_h = if in_heading { (42.0 * s).max(control_h + 6.0 * s) } else { 42.0 * s };
     let today = input.wall_unix.and_then(local_recent_day);
-    let plan = live_shortcut_grid_plan(ui, input, model, owner, cols, row_h, header_h);
+    let plan = live_shortcut_grid_plan(ui, bp.in_game(), input, model, history_owner,
+        cols, row_h, header_h, s, compact);
 
     let first_heading = plan.headings.partition_point(|&(_, offset)| y + offset + header_h <= body_clip.top());
     let last_heading = plan.headings.partition_point(|&(_, offset)| y + offset < body_clip.bottom());
@@ -6002,40 +6075,8 @@ fn draw_non_steam_grid(
         bp.preferred = plan.tiles.first().map(|tile| model.shortcuts[tile.source].focus_id);
     }
 
-    // Retain the current stable focus key through group/row changes. Do not
-    // write a scroll anchor while covered, changing owner, or manually scrolling.
-    if ui.is_enabled() && ui.is_visible() && !model.search_open && !bp.focus.by_pointer
-        && body_clip.is_positive()
-        && let (Some(scope), Some(id)) = (model.filter_scope, bp.focus.current)
-        && let Some(&i) = plan.index.get(&id)
-    {
-        let tile = &plan.tiles[i];
-        let key = Id::unique(("bp-shortcut-grid-anchor", bp.in_game()));
-        let content_top = y + tile.top;
-        let sc = bp.scroller("page");
-        let old = ui.data_mut(|d| {
-            let old = d.get_temp::<ShortcutGridAnchor>(key);
-            d.insert_temp(key, ShortcutGridAnchor { scope, revision: model.shortcut_revision,
-                id, content_top: content_top + sc.pos - body_clip.top() });
-            old
-        });
-        let moved = old.is_some_and(|old| old.scope == scope && old.id == id
-            && (old.revision != model.shortcut_revision
-                || (old.content_top - (content_top + sc.pos - body_clip.top())).abs() > 0.5));
-        let manual = input.stick_scroll != 0.0 || (ui.rect_contains_pointer(input.view)
-            && ui.input(library_vertical_wheel_active));
-        if moved && !manual && (content_top < body_clip.top() || content_top + card_h > body_clip.bottom()) {
-            let start = content_top + sc.pos - body_clip.top();
-            sc.reveal(start, start + card_h, body_clip.height(), 0.0);
-            ui.ctx().request_repaint();
-        }
-    }
-
-    let ranges = if compact {
-        plan.registration_ranges(y, body_clip, row_h, header_h, bp.focus.current)
-    } else {
-        [0..plan.tiles.len(), 0..0, 0..0, 0..0]
-    };
+    let ranges = plan.registration_ranges(y, body_clip, row_h, bp.focus.current, compact);
+    let focus_window = ranges[2].clone();
     let mut visible_cards: Vec<(usize, Rect, Hit)> = Vec::new();
     for i in sparse_library_indices(ranges) {
         let tile = &plan.tiles[i];
@@ -6044,7 +6085,7 @@ fn draw_non_steam_grid(
         let cell_x = left + tile.col as f32 * (card_w + gap);
         let cell_y = y + tile.top;
         let cover_rect = Rect::from_min_size(pos2(cell_x, cell_y), vec2(card_w, card_h));
-        let hit = bp.focus.item(ui, sc.focus_id, cover_rect, clip, Place::Page);
+        let hit = bp.focus.item(ui, sc.focus_id, cover_rect, body_clip, Place::Page);
         let compact_status = if compact {
             match sc.stop {
                 Some(ShortcutStop::Ready { owner, .. }) if activation.accepts_owner(owner) => Some(t!("Options")),
@@ -6061,7 +6102,7 @@ fn draw_non_steam_grid(
                 }
             });
         }
-        let qa_rect = cover_rect.intersect(clip);
+        let qa_rect = cover_rect.intersect(body_clip);
         if qa_rect.is_positive() {
             super::super::qa_state::record_focus_label(sc.focus_id, qa_rect, &sc.name);
         }
@@ -6088,17 +6129,10 @@ fn draw_non_steam_grid(
 
         let near = body_clip.is_positive() && cell_y + row_h > body_clip.top()
             && cell_y - row_h < body_clip.bottom();
-        let cover_id = Id::unique(("bp-steam-lib-shortcut-cover", sc.owner, sc.focus_id));
-        let clear_id = Id::unique(("bp-steam-lib-shortcut-clear", sc.owner, sc.focus_id));
-        let footer_focused = match sc.stop {
-            Some(ShortcutStop::Ready { owner, launch_id }) => {
-                bp.focus.current == Some(Id::unique(("bp-steam-lib-shortcut-stop", sc.focus_id, owner, launch_id)))
-            }
-            Some(ShortcutStop::Pending) => false,
-            None => bp.focus.current == Some(cover_id)
-                || (sc.has_custom_cover && bp.focus.current == Some(clear_id)),
-        };
-        if near || (!compact && footer_focused) {
+        // Retained/adjacent rows register their actual footer controls,
+        // not placeholders. Actual clip and the existing activation gate
+        // distinguish navigation geometry from a hit or a permitted action.
+        if near || (!compact && focus_window.contains(&i)) {
             // Titles and history stay strictly below the 2:3 cover.
             let label_y = cover_rect.bottom() + 8.0 * s;
             if near {
@@ -6114,7 +6148,10 @@ fn draw_non_steam_grid(
                 );
                 let caption = if compact && matches!(sc.stop, Some(ShortcutStop::Pending)) {
                     Some(std::borrow::Cow::Borrowed(t!("Stopping…")))
-                } else { tile.fact.caption(today) };
+                } else {
+                    tile.dated_fact.unwrap_or_else(|| ShortcutHistoryFact::for_card(sc, history_owner, input.wall_unix))
+                        .caption(today)
+                };
                 if show_history && let Some(caption) = caption {
                     paint::line(ui.painter(), pos2(cover_rect.left(), label_y + 19.0 * s),
                         Align2::LEFT_TOP, caption.as_ref(), w::font(SpTypography::ACTIVITY_META * s),
@@ -6132,15 +6169,15 @@ fn draw_non_steam_grid(
                 match stop {
                     ShortcutStop::Ready { owner, launch_id } => {
                         let key = sc.focus_id;
-                        let id = Id::unique(("bp-steam-lib-shortcut-stop", key, owner, launch_id));
+                        let id = shortcut_stop_id(sc, owner, launch_id);
                         let label = t!("Stop");
-                        let button = primitives::sp_button(ui, &mut bp.focus, id, rect, clip,
+                        let button = primitives::sp_button(ui, &mut bp.focus, id, rect, body_clip,
                             Some(icons::STOP), label, SpButtonKind::Danger, None, s);
                         if let Some(response) = &button.response {
                             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
                         }
-                        if rect.intersect(clip).is_positive() {
-                            super::super::qa_state::record_focus_label(id, rect.intersect(clip), label);
+                        if rect.intersect(body_clip).is_positive() {
+                            super::super::qa_state::record_focus_label(id, rect.intersect(body_clip), label);
                         }
                         // Observe the real stop button even on the frame when the cover
                         // consumes A and redirects focus. The shared gate still consumes
@@ -6178,12 +6215,13 @@ fn draw_non_steam_grid(
                 card_w
             };
             let cover_btn_rect = Rect::from_min_size(pos2(cell_x, btn_y), vec2(cover_w, btn_h));
+            let cover_id = shortcut_cover_id(sc);
             let cover_hit = primitives::sp_button(
                 ui,
                 &mut bp.focus,
                 cover_id,
                 cover_btn_rect,
-                clip,
+                body_clip,
                 None,
                 cover_label,
                 SpButtonKind::Neutral,
@@ -6201,12 +6239,13 @@ fn draw_non_steam_grid(
                     pos2(cover_btn_rect.right() + 6.0 * s, btn_y),
                     vec2(clear_w, btn_h),
                 );
+                let clear_id = shortcut_clear_cover_id(sc);
                 let clear_hit = primitives::sp_button(
                     ui,
                     &mut bp.focus,
                     clear_id,
                     clear_rect,
-                    clip,
+                    body_clip,
                     None,
                     t!("Clear"),
                     SpButtonKind::Neutral,
@@ -6219,6 +6258,35 @@ fn draw_non_steam_grid(
                     action = Some(LibraryAction::ClearShortcutCover { owner: sc.owner, key: sc.focus_id });
                 }
             }
+        }
+    }
+
+    // Retain the current stable focus key through group/row changes. Do not
+    // write a scroll anchor while covered, changing owner, or manually scrolling.
+    if activation.active && !model.search_open && !bp.focus.by_pointer
+        && body_clip.is_positive()
+        && let (Some(scope), Some(id)) = (model.filter_scope, bp.focus.current)
+        && plan.index_for_focus(id, compact).is_some()
+        && let Some((target, Place::Page)) = bp.focus.focused()
+    {
+        let key = Id::unique(("bp-shortcut-grid-anchor", ui.ctx().viewport_id(), bp.in_game()));
+        let content_top = target.top();
+        let sc = bp.scroller("page");
+        let old = ui.data_mut(|d| {
+            let old = d.get_temp::<ShortcutGridAnchor>(key);
+            d.insert_temp(key, ShortcutGridAnchor { scope, projection: model.shortcut_view,
+                revision: model.shortcut_revision, id, content_top: content_top + sc.pos - body_clip.top() });
+            old
+        });
+        let moved = old.is_some_and(|old| old.scope == scope && old.projection == model.shortcut_view && old.id == id
+            && (old.revision != model.shortcut_revision
+                || (old.content_top - (content_top + sc.pos - body_clip.top())).abs() > 0.5));
+        let manual = input.stick_scroll != 0.0 || (ui.rect_contains_pointer(input.view)
+            && ui.input(library_vertical_wheel_active));
+        if moved && !manual && (content_top < body_clip.top() || target.bottom() > body_clip.bottom()) {
+            let start = content_top + sc.pos - body_clip.top();
+            sc.reveal(start, start + target.height(), body_clip.height(), 0.0);
+            ui.ctx().request_repaint();
         }
     }
 
@@ -10095,7 +10163,7 @@ mod tests {
             .into_iter().enumerate().map(|(index, history)| LibraryShortcutItem {
                 index, focus_id: Id::new(index), history, needs_import: index == 5, ..template.clone()
             }).collect();
-        let make = |sort| shortcut_grid_plan(&items, sort, Some(7), Some(now), 2, 100.0, 40.0);
+        let make = |sort| shortcut_grid_plan(&items, sort, Some(7), Some(now), 2, 100.0, 40.0, false);
         let recent = make(ShortcutSort::Recent);
         let order = |grid: &ShortcutGridPlan| grid.tiles.iter().map(|tile| items[tile.source].focus_id).collect::<Vec<_>>();
         assert_eq!(order(&recent), [3_usize, 4, 1, 2, 0, 5].map(Id::new));
@@ -11489,6 +11557,177 @@ mod tests {
                 scope: empty.import_scope.unwrap(), revision: empty.shortcut_revision,
                 source: ImportOrigin::Toolbar,
             })));
+    }
+
+    fn dense_shortcut_fixture(count: usize, sort: ShortcutSort) -> LibraryModel {
+        use crate::bigpicture::shortcuts::NonSteamLaunchHistory as H;
+        let mut model = sample_model(LibraryTab::NonSteam);
+        let prototype = model.shortcuts.remove(0);
+        model.shortcut_view.sort = sort;
+        model.shortcuts = (0..count).map(|index| LibraryShortcutItem {
+            index, focus_id: Id::new(("w52-nonsteam-dense", index)),
+            name: format!("Fixture {index:05}"), cover_path: None,
+            history: match index % 4 {
+                0 => Some(H::LastLaunch(1_790_000_000 - index as u64 * 60)),
+                1 => Some(H::LastLaunch(1_780_000_000 - index as u64 * 60)),
+                2 => Some(H::Unrecorded),
+                _ => None,
+            },
+            ..prototype.clone()
+        }).collect();
+        model
+    }
+
+    #[test]
+    fn w52_nonsteam_dense_ranges_cover_only_view_and_real_navigation_rows() {
+        for sort in [ShortcutSort::Library, ShortcutSort::Alphabetical, ShortcutSort::Recent] {
+            let model = dense_shortcut_fixture(1200, sort);
+            let footer = shortcut_clear_cover_id(&model.shortcuts[1199]);
+            for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
+                for width in [864.0, 1280.0, 1920.0] {
+                    let clip = Rect::from_min_size(pos2(0.0, 40.0), vec2(width, 800.0));
+                    let metrics = shortcut_grid_metrics(clip, scale);
+                    let row_h = metrics.card_h + 94.0 * scale + metrics.gap;
+                    let plan = shortcut_grid_plan(&model.shortcuts, sort, Some(7), Some(1_790_000_000),
+                        metrics.cols, row_h, 42.0 * scale, false);
+                    assert_eq!(plan.tiles.len(), 1200);
+                    let focus_row = plan.tiles[plan.index_for_focus(footer, false).unwrap()].row;
+                    assert_eq!(plan.index_for_focus(footer, true), None);
+                    for offset in [0.0, row_h, plan.height * 0.8, plan.height, row_h * 2.5, 0.0] {
+                        let top = clip.top() - offset;
+                        let actual = sparse_library_indices(plan.registration_ranges(
+                            top, clip, row_h, Some(footer), false,
+                        )).collect::<Vec<_>>();
+                        let expected = plan.tiles.iter().enumerate().filter_map(|(i, tile)| {
+                            let y = top + tile.top;
+                            (tile.row == 0 || tile.row.abs_diff(focus_row) <= 1
+                                || (y + row_h > clip.top() && y - row_h < clip.bottom()))
+                                .then_some(i)
+                        }).collect::<Vec<_>>();
+                        assert_eq!(actual, expected, "{sort:?} {scale} {width} {offset}");
+                        let budget = ((clip.height() / row_h).ceil() as usize + 7) * metrics.cols;
+                        assert!(actual.len() <= budget && actual.len() < 1200);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_nonsteam_dense_cache_requires_same_source_surface_and_view_geometry() {
+        use std::sync::Arc;
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let source = Arc::new(dense_shortcut_fixture(1200, ShortcutSort::Alphabetical));
+        let mut next = (*source).clone();
+        next.shortcut_view.scope = ShortcutScope::Added;
+        next.filter_scope.as_mut().unwrap().visit += 1;
+        next.shortcut_revision += 1;
+        next.shortcuts.swap(0, 1199);
+        let next = Arc::new(next);
+        let frame = |model: &Arc<LibraryModel>, backing: &Arc<LibraryModel>,
+                     view: Rect, scale, now, in_game| {
+            let mut observed = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                let metrics = shortcut_grid_metrics(view, scale);
+                let mut input = base_draw_input(view, &theme);
+                input.model_source = Some(backing);
+                input.wall_unix = Some(now);
+                observed = Some(live_shortcut_grid_plan(ui, in_game, &input, model, Some(7),
+                    metrics.cols, metrics.card_h + 100.0 * scale, 42.0 * scale, scale, false));
+            }).textures_delta.clear();
+            observed.unwrap()
+        };
+        let first = frame(&source, &source, view, 1.0, 1_790_000_000, false);
+        let hot = frame(&source, &source, view, 1.0, 1_790_000_051, false);
+        assert!(Arc::ptr_eq(&first, &hot), "non-Recent geometry is independent of the wall clock");
+        assert!(first.tiles.iter().all(|tile| tile.dated_fact.is_none()));
+        assert!(!Arc::ptr_eq(&first, &frame(&source, &source, view, 1.0, 1_790_000_051, true)));
+        let swapped = frame(&next, &next, view, 1.0, 1_790_000_051, false);
+        assert!(!Arc::ptr_eq(&first, &swapped));
+        assert_eq!(swapped.index_for_focus(source.shortcuts[1199].focus_id, false), Some(0));
+        assert!(!Arc::ptr_eq(&swapped, &frame(&next, &next, view, 1.25, 1_790_000_051, false)));
+        let narrower = view.shrink2(vec2(25.0, 5.0));
+        let wide = frame(&next, &next, view, 1.25, 1_790_000_051, false);
+        let narrow = frame(&next, &next, narrower, 1.25, 1_790_000_051, false);
+        assert!(!Arc::ptr_eq(&wide, &narrow));
+        let unborrowed = frame(&next, &source, narrower, 1.25, 1_790_000_051, false);
+        assert!(!Arc::ptr_eq(&narrow, &unborrowed));
+        let replay = frame(&next, &next, narrower, 1.25, 1_790_000_051, false);
+        assert!(!Arc::ptr_eq(&narrow, &replay), "a rejected model source retires that surface's entry");
+    }
+
+    #[test]
+    fn w52_nonsteam_dense_far_footer_keeps_navigation_and_needs_fresh_a() {
+        use std::sync::Arc;
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let view = screen.shrink2(vec2(0.0, 40.0));
+        let scale = 1.42;
+        let mut bp = BigPicture::default();
+        let mut model = dense_shortcut_fixture(1200, ShortcutSort::Alphabetical);
+        model.shortcuts[1199].stop = Some(ShortcutStop::Ready { owner: 7, launch_id: 42 });
+        let first = model.shortcuts[0].focus_id;
+        let far = model.shortcuts[1199].focus_id;
+        let unrelated = model.shortcuts[600].focus_id;
+        let stop = shortcut_stop_id(&model.shortcuts[1199], 7, 42);
+        let model = Arc::new(model);
+        let frame = |bp: &mut BigPicture, model: &Arc<LibraryModel>, offset, dir, press| {
+            let mut action = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.scroller("page").pos = offset;
+                bp.scroller("page").target = offset;
+                bp.focus.begin(ui, dir, press);
+                let metrics = shortcut_grid_metrics(view, scale);
+                let mut input = base_draw_input(view, &theme);
+                input.model_source = Some(model);
+                input.shortcut_recent_options = true;
+                input.scale = scale;
+                action = draw_non_steam_grid(bp, ui, metrics.gutter, view.top() - offset,
+                    view.width() - 2.0 * metrics.gutter, view, &input, &metrics, model, scale).1;
+            }).textures_delta.clear();
+            action
+        };
+
+        bp.focus.current = Some(far);
+        assert_eq!(frame(&mut bp, &model, 0.0, None, false), None);
+        assert!(bp.focus.exists(first) && bp.focus.exists(far) && bp.focus.exists(stop));
+        assert!(!bp.focus.exists(unrelated));
+        assert_eq!(frame(&mut bp, &model, 0.0, Some(Dir::Down), false), None);
+        assert_eq!(bp.focus.current, Some(stop));
+        assert_eq!(frame(&mut bp, &model, 0.0, None, true), None, "far footer A only reveals");
+        let revealed = bp.scroller("page").target;
+        assert!(revealed > 1000.0);
+        assert_eq!(frame(&mut bp, &model, revealed, None, false), None);
+        assert!(view.contains_rect(bp.focus.focused().unwrap().0));
+        assert_eq!(frame(&mut bp, &model, revealed, None, true),
+            Some(LibraryAction::StopShortcut { owner: 7, key: far, launch_id: 42 }));
+
+        let mut replacement = (*model).clone();
+        replacement.shortcut_revision += 1;
+        replacement.shortcuts[1199].stop = Some(ShortcutStop::Pending);
+        let replacement = Arc::new(replacement);
+        bp.focus.current = Some(stop);
+        assert_eq!(frame(&mut bp, &replacement, revealed, None, true), None);
+        assert!(!bp.focus.exists(stop), "a retired launch's footer is not a virtual target");
+        bp.focus.current = Some(first);
+        assert_eq!(frame(&mut bp, &replacement, 0.0, None, false), None);
+        assert!(bp.focus.exists(first) && !bp.focus.exists(far), "immediate rewind retires far geometry");
+        assert_eq!(frame(&mut bp, &replacement, 0.0, None, true),
+            Some(LibraryAction::OpenShortcut { owner: 7, key: first }));
+
+        let mut rescoped = (*replacement).clone();
+        rescoped.shortcut_view.scope = ShortcutScope::Added;
+        let rescoped = Arc::new(rescoped);
+        bp.focus.current = Some(first);
+        assert_eq!(frame(&mut bp, &rescoped, 0.0, None, true), None,
+            "same focus ID and geometry do not spend the previous range's receipt");
+        assert_eq!(frame(&mut bp, &rescoped, 0.0, None, false), None);
+        assert_eq!(frame(&mut bp, &rescoped, 0.0, None, true),
+            Some(LibraryAction::OpenShortcut { owner: 7, key: first }));
     }
 
     #[test]

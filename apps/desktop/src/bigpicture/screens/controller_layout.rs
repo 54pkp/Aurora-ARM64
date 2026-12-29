@@ -1607,10 +1607,132 @@ fn step_preview_slot(current: usize, delta: isize, len: usize) -> Option<usize> 
 }
 
 fn touch_preview_cols(slot_count: usize) -> usize {
-    match slot_count {
-        0..=4 => 2,
-        5..=9 => 3,
-        _ => 4,
+    // Native touch menu selection uses two rows, including seven/eight slots.
+    slot_count.clamp(4, 8).div_ceil(2)
+}
+
+impl VirtualMenuPreviewKind {
+    fn page(self) -> NativeMenuPage {
+        match self {
+            Self::Radial => NativeMenuPage::Radial,
+            Self::Touch => NativeMenuPage::Touch,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Radial => Self::Touch,
+            Self::Touch => Self::Radial,
+        }
+    }
+}
+
+/// Paint only the exact typed V2 menu. A known unbound trigger is fine for a
+/// saved-layout preview; a missing source witness or legacy string is not.
+fn verified_menu_preview<'a>(
+    cfg: &'a GameControllerConfig,
+    identity: Option<&serde_json::Value>,
+    kind: VirtualMenuPreviewKind,
+) -> Option<&'a NativeMenuBinding> {
+    let identity = identity?;
+    if identity.get("scope_version")?.as_u64()? != 2 || !identity.get("device")?.is_object() {
+        return None;
+    }
+    let page = kind.page();
+    let menu = native_menu(cfg, Some(identity), page)?;
+    ((4..=8).contains(&menu.targets.len())
+        && menu.source.is_none_or(|source| menu_sources(page, Some(identity)).contains(&source)))
+        .then_some(menu)
+}
+
+struct VirtualMenuPreviewPaint {
+    identity: serde_json::Value,
+    menu: NativeMenuBinding,
+    kind: VirtualMenuPreviewKind,
+    widget: Id,
+    rect: Rect,
+    clip: Rect,
+    changed_frame: u64,
+    last_frame: u64,
+}
+
+fn virtual_menu_preview_is_continuous(frame: u64, changed: u64, previous: u64) -> bool {
+    frame > changed && frame == previous.saturating_add(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_verified_menu_preview(
+    bp: &mut BigPicture, picker: &mut Picker, ui: &Ui, f: &Frame, painter: &egui::Painter,
+    rect: Rect, clip: Rect, key: Id, identity: &serde_json::Value,
+    kind: VirtualMenuPreviewKind, menu: &NativeMenuBinding, focused_slot: Option<usize>,
+    ready: bool, scale: f32,
+) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let same_menu = picker.virtual_menu_paint.as_ref().is_some_and(|paint|
+        &paint.identity == identity && &paint.menu == menu && paint.kind == kind);
+    let same_paint = same_menu && picker.virtual_menu_paint.as_ref().is_some_and(|paint|
+        paint.widget == key && paint.rect == rect && paint.clip == clip
+        && frame.saturating_sub(paint.last_frame) <= 1);
+    if !same_paint {
+        picker.virtual_menu_paint = Some(VirtualMenuPreviewPaint {
+            identity: identity.clone(), menu: menu.clone(), kind, widget: key, rect, clip,
+            changed_frame: frame, last_frame: frame,
+        });
+    }
+    if !same_menu {
+        picker.preview_slot = 0;
+    }
+    let paint = picker.virtual_menu_paint.as_mut().expect("preview just observed");
+    let current = virtual_menu_preview_is_continuous(frame, paint.changed_frame, paint.last_frame);
+    paint.last_frame = frame;
+    // Rekey both pointer response and focus on a replaced/relocated preview.
+    let press_key = key.with(paint.changed_frame);
+    let hit = bp.focus.item(ui, press_key, rect, clip, Place::Page);
+    picker.preview_kind = kind;
+    picker.preview_slot = focused_slot.unwrap_or(picker.preview_slot).min(menu.targets.len() - 1);
+    let stable = ready && current && !bp.focus.moved && ui.is_enabled()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && f.view.contains_rect(rect)
+        && hit.response.as_ref().is_some_and(|response| response.enabled()
+            && editor_control_fully_visible(rect, clip, response.rect));
+    let delta = if stable && hit.focused && (f.x || f.y) {
+        match (f.x, f.y, hit.activated) {
+            (true, false, false) => -1,
+            (false, true, false) => 1,
+            _ => 0,
+        }
+    } else if editor_hit_ready(ui, f, stable, &hit, rect, clip) {
+        1
+    } else {
+        0
+    };
+    if delta != 0 {
+        if let Some(next) = step_preview_slot(picker.preview_slot, delta, menu.targets.len()) {
+            picker.preview_slot = next;
+            ui.ctx().request_repaint();
+        }
+    }
+    let tags = match kind {
+        VirtualMenuPreviewKind::Radial => ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"],
+        VirtualMenuPreviewKind::Touch => ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8"],
+    };
+    let mut slots = [("", ""); 8];
+    for (i, target) in menu.targets.iter().enumerate() {
+        slots[i] = (tags[i], preset_action_label(target.label()));
+    }
+    let slots = &slots[..menu.targets.len()];
+    let selected = Some(picker.preview_slot);
+    match kind {
+        VirtualMenuPreviewKind::Radial => steam_skin_controller::paint_radial_menu_preview(
+            painter, rect, t!("Radial menu preview"), slots, selected, scale),
+        VirtualMenuPreviewKind::Touch => steam_skin_controller::paint_touch_menu_preview(
+            painter, rect, t!("Touch menu preview"), touch_preview_cols(slots.len()), slots, selected, scale),
+    }
+    if hit.focused {
+        bp.focus.hide_ring();
+        painter.rect_stroke(rect, paint::radius(8.0 * scale),
+            egui::Stroke::new((2.0 * scale).max(1.5), egui::Color32::WHITE),
+            egui::StrokeKind::Inside);
     }
 }
 
@@ -2643,7 +2765,40 @@ fn menu_sources(page:NativeMenuPage,scope:Option<&serde_json::Value>)->Vec<Nativ
         matches!(d.get("product").and_then(|n|n.as_u64()),Some(0x1205|0x12f0)));
     page.sources().iter().copied().filter(|s|paired || matches!(s,NativeSource::LeftStickClick|NativeSource::RightStickClick)).collect()
 }
-/// None = invalid choice; Some(None) = explicitly turn this page off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VirtualMenuLoss {
+    RemoveMenu,
+    Trim { first: usize, last: usize, bound: usize },
+}
+
+fn virtual_menu_loss(
+    old: Option<&NativeMenuBinding>, next: Option<&NativeMenuBinding>,
+) -> Option<VirtualMenuLoss> {
+    let old = old?;
+    let Some(next) = next else { return Some(VirtualMenuLoss::RemoveMenu); };
+    let removed = old.targets.get(next.targets.len()..)?;
+    let bound = removed.iter().filter(|&&target| target != NativeTarget::Unbound).count();
+    (bound > 0).then_some(VirtualMenuLoss::Trim {
+        first: next.targets.len() + 1, last: old.targets.len(), bound,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VirtualMenuConfirm {
+    choice: usize,
+    loss: VirtualMenuLoss,
+    opened_frame: u64,
+}
+
+fn confirm_virtual_menu_edit(
+    review: VirtualMenuConfirm, selected_row: usize, frame: u64, choice: usize,
+    proposal: Option<VirtualMenuLoss>,
+) -> bool {
+    selected_row == 1 && frame > review.opened_frame
+        && choice == review.choice && proposal == Some(review.loss)
+}
+
+/// None = invalid choice; Some(None) is a proposal to remove this typed menu.
 fn next_menu(kind:ReviewKind,old:Option<&NativeMenuBinding>,sources:&[NativeSource],index:usize)->Option<Option<NativeMenuBinding>>{
     match kind{
         ReviewKind::RadialCount|ReviewKind::TouchCount=>{
@@ -3046,8 +3201,10 @@ impl ConfigReview {
             }
             ReviewKind::RadialCount|ReviewKind::TouchCount=>{
                 let page=self.kind.menu().expect("menu page");
-                let vals=std::iter::once(t!("Off").to_owned()).chain((4..=8).map(|v|v.to_string())).collect();
-                let count=native_menu(c,self.native_scope.as_ref(),page).map_or(0,|m|m.targets.len().saturating_sub(3));
+                let stored = native_menu(c, self.native_scope.as_ref(), page);
+                let off = if stored.is_some() { t!("Remove") } else { t!("Off") };
+                let vals=std::iter::once(off.to_owned()).chain((4..=8).map(|v|v.to_string())).collect();
+                let count=stored.map_or(0,|m|m.targets.len().saturating_sub(3));
                 (if page==NativeMenuPage::Radial{t!("Radial menu")}else{t!("Touch menu")},vals,count)
             }
             ReviewKind::MenuSource(page)=>{
@@ -3101,7 +3258,16 @@ impl ConfigReview {
             _ => (0..ctx.sets.len()).filter(|&i| ctx.selectable(i)).collect(),
         }
     }
-    fn apply(&self,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>,index:usize)->bool {
+    fn menu_loss(&self, index: usize) -> Option<VirtualMenuLoss> {
+        let page = self.kind.menu()?;
+        let identity = self.native_scope.as_ref()?;
+        let old = native_menu(&self.expected, Some(identity), page);
+        let next = next_menu(self.kind, old, &menu_sources(page, Some(identity)), index)?;
+        virtual_menu_loss(old, next.as_ref())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply(&self,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>,index:usize,confirmed_loss:Option<VirtualMenuLoss>)->bool {
         if self.scope!=scope || visit(bp,f,scope.game)!=Some(scope) || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
             || client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=self.revision
             || device_roster().as_ref()!=Some(&self.devices)
@@ -3116,6 +3282,10 @@ impl ConfigReview {
                 native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,actual.as_ref()).as_ref()!=Some(identity){return false;}
             let old=native_menu(&self.expected,Some(identity),page);
             let Some(next)=next_menu(self.kind,old,&menu_sources(page,Some(identity)),index)else{return false;};
+            // The exact compare/write path does not accept a destructive proposal
+            // unless a second review of the same loss was confirmed.
+            if virtual_menu_loss(old, next.as_ref()) != confirmed_loss { return false; }
+            if old == next.as_ref() { return true; }
             return save_native_edit(scope.game,&self.expected,|groups|NativeBindingGroup::set_menu(scope.game,groups,identity,page,next));
         }
         if let ReviewKind::Native(source,_) = self.kind {
@@ -3639,6 +3809,7 @@ pub(in crate::bigpicture) struct Picker {
     help_return: bool,
     preview_kind: VirtualMenuPreviewKind,
     preview_slot: usize,
+    virtual_menu_paint: Option<VirtualMenuPreviewPaint>,
     r5_save_failed: bool,
     r5_editor_opener: Option<R5EditorAnchor>,
     r5_editor_return: Option<R5EditorAnchor>,
@@ -3664,6 +3835,7 @@ pub(in crate::bigpicture) struct Picker {
     calibration_restore: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     summary_set: usize,
     config_review:Option<ConfigReview>,
+    virtual_menu_confirm: Option<VirtualMenuConfirm>,
     overview_axis_proposal:Option<usize>,
     native_view_cache:Option<NativeViewCache>,
     native_endpoint:Option<NativeEndpoint>,
@@ -4244,6 +4416,8 @@ impl Picker {
 
     fn switch(&mut self, view: View) {
         if !matches!(view, View::Templates | View::CachedCommunity) { self.live_community = None; }
+        self.virtual_menu_confirm = None;
+        self.virtual_menu_paint = None;
         if view != View::OdinMotion { self.odin_motion = None; }
         self.action_set_focus_return = None;
         if matches!(view, View::R5(_)) {
@@ -6496,6 +6670,52 @@ fn draw_steam_configurator_editor(
                         ui.ctx().request_repaint();return view.height();
                     }
                 }
+            }
+            // The ordinary full Steam editor has its own early return, so it
+            // must paint the same typed menu, not depend on the compact branch.
+            let focus = bp.focus.current;
+            let (requested, focused_slot) = row_actions.iter()
+                .filter(|(section, _)| *section == ControllerBindingSection::ActionSets)
+                .enumerate()
+                .find_map(|(idx, (_, action))| {
+                    let (kind, slot, row) = match *action {
+                        SteamRowAction::CycleRadialMenuSlot(slot) =>
+                            (VirtualMenuPreviewKind::Radial, slot, idx + 4),
+                        SteamRowAction::CycleTouchMenuSlot(slot) =>
+                            (VirtualMenuPreviewKind::Touch, slot, idx + 20),
+                        _ => return None,
+                    };
+                    (focus == Some(row_key("prim", row)) || focus == Some(row_key("gear", row)))
+                        .then_some((kind, Some(slot)))
+                })
+                .unwrap_or_else(|| {
+                    let kind = if [0, 2].into_iter().any(|row| focus == Some(row_key("act", row))) {
+                        VirtualMenuPreviewKind::Radial
+                    } else if [1, 3].into_iter().any(|row| focus == Some(row_key("act", row))) {
+                        VirtualMenuPreviewKind::Touch
+                    } else {
+                        picker.preview_kind
+                    };
+                    (kind, None)
+                });
+            if let Some(identity) = native_identity.as_ref()
+                && let Some((kind, menu)) = [requested, requested.other()].into_iter()
+                    .find_map(|kind| verified_menu_preview(cfg, Some(identity), kind).map(|menu| (kind, menu)))
+                && body_clip.is_positive()
+            {
+                let height = match kind {
+                    VirtualMenuPreviewKind::Radial => 185.0_f32,
+                    VirtualMenuPreviewKind::Touch => 140.0_f32,
+                };
+                let rect = layout.card_rect(y, height.min(body_clip.height() / cs));
+                if rect.is_positive() {
+                    draw_verified_menu_preview(bp, picker, ui, f, &body_painter, rect, body_clip,
+                        row_key("virtual-preview", 0), identity, kind, menu,
+                        focused_slot.filter(|_| kind == requested), ready, cs);
+                    y += rect.height() + card_gap;
+                }
+            } else {
+                picker.virtual_menu_paint = None;
             }
             for (idx, (_, act)) in row_actions
                 .iter()
@@ -9345,23 +9565,69 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 bp.settings.layout=picker;
                 return Some(f.view.height());
             }
-            let cancel=labels.len();labels.push(t!("Cancel").into());
+            let confirmation = picker.virtual_menu_confirm;
+            if confirmation.is_some_and(|confirm| review.menu_loss(confirm.choice) != Some(confirm.loss)
+                || review.scope != scope || review.saved != saved || overview_busy(f, id)
+                || review.native_epochs != (f.app.state.launch_epoch, f.app.qam_identity_epochs().0, client::preferences_revision())
+                || client::ActionSetSummary::selection_revision(id) != review.revision
+                || controller_config(id) != review.expected)
+            {
+                picker.back();
+                bp.focus.take_press();
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
+                bp.settings.layout = picker;
+                return Some(f.view.height());
+            }
+            let mut owner=Id::unique(("bp-scoped-controller-choice",scope.owner,id,scope.opened,epoch));
+            let cancel = if let Some(confirm) = confirmation {
+                let remove = match confirm.loss {
+                    VirtualMenuLoss::RemoveMenu => format!("{}: {title}", t!("Remove")),
+                    VirtualMenuLoss::Trim { first, last, bound } => {
+                        let prefix = if review.kind == ReviewKind::RadialCount { 'R' } else { 'T' };
+                        format!("{}: {prefix}{first}-{prefix}{last} ({bound})", t!("Remove"))
+                    }
+                };
+                // Old touch releases/row focus cannot select this new owner.
+                // The first focus is Cancel, never the destructive row.
+                owner = owner.with(("virtual-menu-confirm", confirm.opened_frame, confirm.choice));
+                labels = vec![t!("Cancel").into(), remove];
+                selected = 0;
+                0
+            } else {
+                let cancel = labels.len();
+                labels.push(t!("Cancel").into());
+                cancel
+            };
             let refs:Vec<_>=labels.iter().map(String::as_str).collect();
-            let owner=Id::unique(("bp-scoped-controller-choice",scope.owner,id,scope.opened,epoch));
             match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,selected,s,owner,review.origin.id(scope,epoch),false) {
                 SpDropdownOutcome::Cancelled=>{picker.back();}
                 SpDropdownOutcome::Selected(i) if ready && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
                     && (!(is_axis || is_native_gyro) || axis_review_surface_ready(bp,ui))=>{
-                    if i!=cancel {
-                        let selected=if review.kind==ReviewKind::Gyro{picker.gyro_native_endpoint.as_ref()}else{picker.native_endpoint.as_ref()};
-                        let current = editor_input_roster(&client::poll_controllers());
-                        let apply = || picker.apply_roster_current(current.as_ref())
-                            && review.apply(bp,ui,f,scope,&saved,selected,proposed.unwrap_or(i));
-                        let ok=match (input.as_ref(),wake){(Some(src),Some(stamp))=>src.if_current(stamp,apply).unwrap_or(false),(None,None)=>apply(),_=>false};
-                        if !ok {f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));}
-                        picker.record_controller_save(ok);
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    let index = confirmation.map_or_else(|| proposed.unwrap_or(i), |confirm| confirm.choice);
+                    let loss = review.menu_loss(index);
+                    let requested = i != cancel;
+                    if requested && confirmation.is_none() && let Some(loss) = loss {
+                        // The count picker makes a proposal only; do not touch the writer.
+                        picker.virtual_menu_confirm = Some(VirtualMenuConfirm { choice: index, loss, opened_frame: frame });
+                        bp.focus.current = None;
+                        bp.focus.take_press();
+                        bp.focus.moved = true;
+                    } else {
+                        if requested && confirmation.is_none_or(|confirm|
+                            confirm_virtual_menu_edit(confirm, i, frame, index, loss))
+                        {
+                            let selected=if review.kind==ReviewKind::Gyro{picker.gyro_native_endpoint.as_ref()}else{picker.native_endpoint.as_ref()};
+                            let current = editor_input_roster(&client::poll_controllers());
+                            let apply = || picker.apply_roster_current(current.as_ref())
+                                && review.apply(bp,ui,f,scope,&saved,selected,index,confirmation.map(|confirm|confirm.loss));
+                            let ok=match (input.as_ref(),wake){(Some(src),Some(stamp))=>src.if_current(stamp,apply).unwrap_or(false),(None,None)=>apply(),_=>false};
+                            if !ok {f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));}
+                            picker.record_controller_save(ok);
+                        }
+                        picker.back();
                     }
-                    picker.back();
                 }
                 _=>{},
             }
@@ -10734,109 +11000,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         }
                     }
 
-                    if let Some(prev_rect) = preview_rect.filter(|r| r.is_positive()) {
-                        let (resolved_kind, mut active_slot) = resolve_preview_target(
-                            focused_row_action,
-                            picker.preview_kind,
-                            picker.preview_slot,
-                            &cfg,
-                        );
-                        picker.preview_kind = resolved_kind;
-                        if let Some(slot) = active_slot {
-                            picker.preview_slot = slot;
-                        }
-
-                        let preview_hit = bp.focus.item(
-                            ui,
-                            stage2_key("steam-virtual-preview"),
-                            prev_rect,
-                            ui.clip_rect(),
-                            Place::Page,
-                        );
-
-                        let slot_len = match resolved_kind {
-                            VirtualMenuPreviewKind::Radial => cfg.radial_menu.slots.len(),
-                            VirtualMenuPreviewKind::Touch => cfg.touch_menu.slots.len(),
+                    if let Some(prev_rect) = preview_rect.filter(|r| r.is_positive())
+                        && let Some(identity) = menu_identity.as_ref()
+                    {
+                        let (requested, _) = resolve_preview_target(
+                            focused_row_action, picker.preview_kind, picker.preview_slot, &cfg);
+                        let focused_slot = match focused_row_action {
+                            Some(SteamRowAction::CycleRadialMenuSlot(slot)
+                                | SteamRowAction::CycleTouchMenuSlot(slot)) => Some(slot),
+                            _ => None,
                         };
-                        let cycle_delta = if ready && (preview_hit.activated || f.y) {
-                            1
-                        } else if ready && f.x {
-                            -1
-                        } else {
-                            0
-                        };
-                        if cycle_delta != 0
-                            && let Some(next_slot) =
-                                step_preview_slot(picker.preview_slot, cycle_delta, slot_len)
+                        if let Some((kind, menu)) = [requested, requested.other()].into_iter()
+                            .find_map(|kind| verified_menu_preview(&cfg, Some(identity), kind).map(|menu| (kind, menu)))
                         {
-                            picker.preview_slot = next_slot;
-                            active_slot = Some(next_slot);
-                            ui.ctx().request_repaint();
-                        }
-
-                        match resolved_kind {
-                            VirtualMenuPreviewKind::Radial => {
-                                let owned: Vec<(String, &str)> = cfg
-                                    .radial_menu
-                                    .slots
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, label)| (format!("R{}", i + 1), preset_action_label(label)))
-                                    .collect();
-                                let slot_refs: Vec<(&str, &str)> = owned
-                                    .iter()
-                                    .map(|(g, l)| (g.as_str(), *l))
-                                    .collect();
-                                let title = format!(
-                                    "{} · {}",
-                                    t!("Radial menu preview"),
-                                    t!("Live overlay preview")
-                                );
-                                steam_skin_controller::paint_radial_menu_preview(
-                                    ui.painter(),
-                                    prev_rect,
-                                    &title,
-                                    &slot_refs,
-                                    active_slot,
-                                    s,
-                                );
-                            }
-                            VirtualMenuPreviewKind::Touch => {
-                                let owned: Vec<(String, &str)> = cfg
-                                    .touch_menu
-                                    .slots
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, label)| (format!("T{}", i + 1), preset_action_label(label)))
-                                    .collect();
-                                let slot_refs: Vec<(&str, &str)> = owned
-                                    .iter()
-                                    .map(|(g, l)| (g.as_str(), *l))
-                                    .collect();
-                                let title = format!(
-                                    "{} · {}",
-                                    t!("Touch menu preview"),
-                                    t!("Live overlay preview")
-                                );
-                                steam_skin_controller::paint_touch_menu_preview(
-                                    ui.painter(),
-                                    prev_rect,
-                                    &title,
-                                    touch_preview_cols(slot_refs.len()),
-                                    &slot_refs,
-                                    active_slot,
-                                    s,
-                                );
-                            }
-                        }
-                        if preview_hit.focused {
-                            bp.focus.hide_ring();
-                            ui.painter().rect_stroke(
-                                prev_rect,
-                                paint::radius(cfg_paint::EDITOR_CARD_RADIUS_CSS * s),
-                                egui::Stroke::new((2.0 * s).max(1.5), egui::Color32::WHITE),
-                                egui::StrokeKind::Inside,
-                            );
+                            let clip = ui.clip_rect().intersect(list_rect).intersect(f.view);
+                            let painter = ui.painter().with_clip_rect(clip);
+                            draw_verified_menu_preview(bp, &mut picker, ui, f, &painter, prev_rect, clip,
+                                stage2_key("steam-virtual-preview"), identity, kind, menu,
+                                focused_slot.filter(|_| kind == requested), ready, s);
+                        } else {
+                            picker.virtual_menu_paint = None;
                         }
                     }
 
@@ -13904,6 +14087,66 @@ mod tests {
     }
 
     #[test]
+    fn w52_virtual_menu_preview_requires_exact_typed_scope_and_valid_geometry() {
+        let scope = serde_json::json!({"scope_version":2,"owner":76561197960265729u64,"login_epoch":9,"account":1,"game":42,
+            "choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64),"copy_sha256":"b".repeat(64),
+            "device":{"backend":"SDL3","id":"fixture","vendor":0x28de,"product":0x1205,"generation":8,"epoch":"fixture"}});
+        let mut cfg = GameControllerConfig::default();
+        cfg.touch_menu.enabled = true;
+        cfg.touch_menu.slots[0] = "Legacy".into();
+        assert!(verified_menu_preview(&cfg, Some(&scope), VirtualMenuPreviewKind::Touch).is_none());
+        for count in 4_usize..=8 {
+            let mut menu = NativeMenuBinding {
+                source: Some(NativeSource::LeftPadTouch), targets: vec![NativeTarget::Unbound; count],
+            };
+            menu.targets[count - 1] = NativeTarget::B;
+            assert!(NativeBindingGroup::set_menu(42, &mut cfg.native_bindings, &scope, NativeMenuPage::Touch, Some(menu.clone())));
+            assert_eq!(verified_menu_preview(&cfg, Some(&scope), VirtualMenuPreviewKind::Touch), Some(&menu));
+            assert!(verified_menu_preview(&cfg, Some(&scope), VirtualMenuPreviewKind::Radial).is_none());
+            assert!(verified_menu_preview(&cfg, None, VirtualMenuPreviewKind::Touch).is_none());
+            let mut stale = scope.clone();
+            stale["device"]["generation"] = 9.into();
+            assert!(verified_menu_preview(&cfg, Some(&stale), VirtualMenuPreviewKind::Touch).is_none());
+            let cols = touch_preview_cols(count);
+            assert_eq!(cols, count.div_ceil(2));
+            for slot in 0..count {
+                assert_eq!((slot / cols, slot % cols), (slot / count.div_ceil(2), slot % count.div_ceil(2)));
+                assert!(slot / cols < 2);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_virtual_menu_removal_and_bound_tail_require_same_fresh_review() {
+        use NativeTarget as T;
+        let old = NativeMenuBinding {
+            source: Some(NativeSource::LeftStickClick),
+            targets: vec![T::A, T::Unbound, T::Unbound, T::Unbound, T::B, T::Unbound, T::X, T::Unbound],
+        };
+        let proposed = |index| next_menu(ReviewKind::RadialCount, Some(&old), &[], index).unwrap();
+        assert_eq!(virtual_menu_loss(Some(&old), proposed(0).as_ref()), Some(VirtualMenuLoss::RemoveMenu));
+        let trim = proposed(2).unwrap();
+        let loss = VirtualMenuLoss::Trim { first: 6, last: 8, bound: 1 };
+        assert_eq!(virtual_menu_loss(Some(&old), Some(&trim)), Some(loss));
+        assert_eq!(trim.source, old.source);
+        assert_eq!(trim.targets, old.targets[..5]);
+        assert_eq!(virtual_menu_loss(Some(&old), proposed(4).as_ref()), None);
+        assert_eq!(virtual_menu_loss(None, None), None);
+        let review = VirtualMenuConfirm { choice: 2, loss, opened_frame: 100 };
+        assert!(!confirm_virtual_menu_edit(review, 0, 101, 2, Some(loss)));
+        assert!(!confirm_virtual_menu_edit(review, 2, 101, 2, Some(loss)));
+        assert!(!confirm_virtual_menu_edit(review, 1, 100, 2, Some(loss)));
+        assert!(!confirm_virtual_menu_edit(review, 1, 101, 1, Some(loss)));
+        assert!(!confirm_virtual_menu_edit(review, 1, 101, 2, Some(VirtualMenuLoss::RemoveMenu)));
+        assert!(!confirm_virtual_menu_edit(review, 1, 101, 2, None));
+        assert!(confirm_virtual_menu_edit(review, 1, 101, 2, Some(loss)));
+        assert!(!virtual_menu_preview_is_continuous(100, 100, 100));
+        assert!(virtual_menu_preview_is_continuous(101, 100, 100));
+        assert!(!virtual_menu_preview_is_continuous(101, 100, 101));
+        assert!(!virtual_menu_preview_is_continuous(103, 100, 101));
+    }
+
+    #[test]
     fn radial_and_touch_menu_config_persists_per_game_in_tempdir() {
         let dir = std::env::temp_dir().join(format!(
             "aurora-w7-ctrl-cfg-{}",
@@ -13982,9 +14225,7 @@ mod tests {
         assert_eq!(step_preview_slot(3, 1, 4), Some(0));
         assert_eq!(step_preview_slot(10, 1, 6), Some(0));
 
-        assert_eq!(touch_preview_cols(4), 2);
-        assert_eq!(touch_preview_cols(6), 3);
-        assert_eq!(touch_preview_cols(12), 4);
+        assert_eq!((4..=8).map(touch_preview_cols).collect::<Vec<_>>(), [2, 3, 3, 4, 4]);
 
         let mut cfg = GameControllerConfig::default();
         cfg.radial_menu.cycle_slot_count(); // enabled, 4 slots

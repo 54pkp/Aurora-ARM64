@@ -1320,6 +1320,7 @@ pub struct BigPicture {
     // typed source row. Parent section return itself keeps its old contract.
     qam_bluetooth_return: Option<(Page, usize, u64, quick_access::BluetoothQamRecall)>,
     qam_voice_return: Option<QamVoiceReturn>,
+    qam_soundtrack_return: Option<quick_access::QamSoundtrackReturn>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     managed_game_hud_profile: quick_access::ManagedHudProfile,
     pub(crate) system: system::SystemMonitor,
@@ -1773,6 +1774,7 @@ impl BigPicture {
     }
 
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
+        self.qam_soundtrack_return = None;
         self.force_quit = None;
         self.qam_voice_return = None;
         self.close_m3_overlays();
@@ -1790,6 +1792,7 @@ impl BigPicture {
     }
 
     pub fn open_menu(&mut self, now: f64) {
+        self.qam_soundtrack_return = None;
         self.force_quit = None;
         self.qam_return_section = None;
         self.qam_bluetooth_return = None;
@@ -3622,6 +3625,8 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        // Only the exact direct Media detail visit can restore its QAM row.
+        self.qam_soundtrack_return = None;
         // Navigation has already installed the destination. Retire the
         // Settings Audio worker before any other paint or page transition
         // can leave a live old write ticket. In-page pickers never arrive.
@@ -10889,6 +10894,17 @@ impl BigPicture {
                             }
                         }
                         if !search_owns_back {
+                            if !reader_cover_at_start && !private_beta_owned && !private_beta_fenced
+                                && !typing && !top_input.pointer && !top_input.unsettled
+                                && !settings_dropdown_frame.blocks_background && !view_layout_frame
+                                && self.page_focus_frame_current(&page, input_page_epoch)
+                                && quick_access::return_from_qam_soundtrack_detail(self, app, &ctx, now)
+                            {
+                                dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));
+                                nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                                ctx.request_repaint();
+                                return;
+                            }
                             self.back(now);
                         }
                         if chat_back_frame {
@@ -11825,14 +11841,21 @@ impl BigPicture {
         if !modal_covers_drawers && let Some(mut drawer) = self.library_filter_drawer.take() {
             let gap16 = !f.app.demo && self.is_steam_skin() && !drawer.is_sort_menu()
                 && !self.settings.ensure_accessibility_loaded().high_contrast;
-            let lib_model = screens::build_library_model_impl(self, ui, &mut f, gap16);
+            let shared_model = cached_launcher_drawer_model(self, ui, &mut f, gap16);
+            let fresh_model;
+            let lib_model = if let Some(model) = shared_model.as_deref() {
+                model
+            } else {
+                fresh_model = screens::build_library_model_impl(self, ui, &mut f, gap16);
+                &fresh_model
+            };
             let (action, close, batch) = steam_ui::library::draw_library_overlay_with_filter_batch(
                 &mut drawer,
                 ui,
                 drawer_screen,
                 s,
                 now,
-                &lib_model,
+                lib_model,
                 gap16,
             );
             if close {
@@ -19812,6 +19835,21 @@ mod qa_state {
 }
 
 
+// Keep the drawer on the same immutable projection layer as the Library body.
+// The existing producer samples and checks owner/visit, catalog and filter
+// inputs before each hit, with separate buckets for language collection.
+fn cached_launcher_drawer_model(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &mut Frame<'_>,
+    collect_languages: bool,
+) -> Option<std::sync::Arc<steam_ui::library::LibraryModel>> {
+    if bp.in_game() || !bp.is_steam_skin() || bp.page() != Page::Tab(Tab::Library) {
+        return None;
+    }
+    Some(screens::cached_library_model(bp, ui, f, collect_languages))
+}
+
 /// Accept either an ordinary overlay action or a completed filter draft,
 /// never both. A malformed batch must not partially change the current view
 /// or trigger a shortcut/game action.
@@ -19834,6 +19872,146 @@ fn library_overlay_actions(
         return Vec::new();
     }
     batch
+}
+
+#[cfg(test)]
+#[test]
+fn w52_library_drawer_projection_reuses_and_retires_live_cache() {
+    use std::sync::Arc;
+    use steam_ui::library::{LibraryModel, LibraryTab};
+
+    // Same isolated demo-process harness as the other Big Picture frame tests.
+    // No real profile, installed games, media, or connections.
+    const CHILD: &str = "AURORA_W52_DRAWER_PROJECTION_CHILD";
+    const DONE: &str = "W52_DRAWER_PROJECTION_OK";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::w52_library_drawer_projection_reuses_and_retires_live_cache");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+            .env(CHILD, "1")
+            .env("AURORA_WAYLAND_PROBE", "1")
+            .env("RUST_MIN_STACK", "8388608");
+        for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+            child.env(key, home.path());
+        }
+        let out = child.output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+        return;
+    }
+
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+    assert!(app.demo && app.local.games.is_empty());
+    app.registry = extensions::Registry::default();
+    let mut bp = BigPicture { active: true, tab: Tab::Library, ..Default::default() };
+    bp.surface = PictureSurface::Launcher;
+    bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+    bp.steam_library_tab = LibraryTab::AllGames;
+    bp.page_since = 1.0;
+    bp.page_focus_epoch = 7;
+
+    fn read_projection(
+        ctx: &egui::Context,
+        bp: &mut BigPicture,
+        app: &mut SteamApp,
+        collect_languages: bool,
+    ) -> Option<Arc<LibraryModel>> {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 761.0));
+        let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 120.0;
+        let mut projection = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(view), time: Some(now), ..Default::default() },
+            |ui| {
+                let mut actions = Vec::new();
+                let mut f = Frame { app, actions: &mut actions, t: Theme::default(),
+                    s: 1.0, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                    lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                projection = cached_launcher_drawer_model(bp, ui, &mut f, collect_languages);
+                assert!(actions.is_empty());
+            },
+        );
+        out.textures_delta.clear();
+        projection
+    }
+
+    let owner = model::account_to_steam_id(91);
+    app.state = client::State::default();
+    app.state.account = "synthetic-drawer".into();
+    app.state.phase = client::state::Phase::LoggedIn;
+    app.state.link = client::Link::Online;
+    app.state.steam_id = owner;
+    app.state.launch_epoch = 1;
+
+    const FIRST: model::AppId = 1_800_000;
+    const LEN: u32 = 12_288;
+    let entry = |app_id| model::OwnedApp {
+        app_id, name: format!("Synthetic library title {app_id}"), kind: "game".into(),
+        supported_languages: vec!["english".into()], ..Default::default()
+    };
+    app.state.apps = Some((FIRST..FIRST + LEN).map(|id| (id, entry(id))).collect());
+    app.apps_rev = 1;
+    let filter = read_projection(&ctx, &mut bp, &mut app, true).unwrap();
+    let sort = read_projection(&ctx, &mut bp, &mut app, false).unwrap();
+    assert_eq!(filter.games.len(), LEN as usize);
+    assert_eq!(filter.filter_scope.as_ref().unwrap().owner, owner);
+    assert!(filter.gap16_languages.iter().any(|lang| lang == "english"));
+    assert!(sort.gap16_languages.is_empty());
+
+    // Hold real Arcs so cutting the allocation at this call site is tested,
+    // rather than detecting cache-hit timing or relying on reused addresses.
+    assert!(!Arc::ptr_eq(&filter, &sort));
+    for _ in 0..120 {
+        assert!(Arc::ptr_eq(&filter, &read_projection(&ctx, &mut bp, &mut app, true).unwrap()));
+        assert!(Arc::ptr_eq(&sort, &read_projection(&ctx, &mut bp, &mut app, false).unwrap()));
+    }
+
+    // The normal Apps event also bumps apps_rev on an equal-size replacement.
+    let apps = app.state.apps.as_mut().unwrap();
+    assert!(apps.remove(&FIRST).is_some());
+    assert!(apps.insert(FIRST + LEN, entry(FIRST + LEN)).is_none());
+    assert_eq!(apps.len(), LEN as usize);
+    app.apps_rev += 1;
+    let replaced = read_projection(&ctx, &mut bp, &mut app, true).unwrap();
+    let replaced_sort = read_projection(&ctx, &mut bp, &mut app, false).unwrap();
+    assert!(!Arc::ptr_eq(&filter, &replaced));
+    assert!(!Arc::ptr_eq(&sort, &replaced_sort));
+    assert!(!replaced.games.iter().any(|r| r.app_id == FIRST));
+    assert!(replaced.games.iter().any(|r| r.app_id == FIRST + LEN));
+
+    bp.page_since = 2.0;
+    bp.page_focus_epoch += 1;
+    let visit = read_projection(&ctx, &mut bp, &mut app, true).unwrap();
+    assert!(!Arc::ptr_eq(&replaced, &visit));
+    assert_eq!(visit.filter_scope.as_ref().unwrap().epoch, bp.page_focus_epoch);
+    app.state.launch_epoch += 1;
+    let login = read_projection(&ctx, &mut bp, &mut app, true).unwrap();
+    assert!(!Arc::ptr_eq(&visit, &login));
+    app.state.steam_id = model::account_to_steam_id(92);
+    let other_owner = read_projection(&ctx, &mut bp, &mut app, true).unwrap();
+    assert!(!Arc::ptr_eq(&login, &other_owner));
+    assert_eq!(other_owner.filter_scope.as_ref().unwrap().owner, app.state.steam_id);
+    app.exiting = true;
+    let retired = read_projection(&ctx, &mut bp, &mut app, true).unwrap();
+    assert!(!Arc::ptr_eq(&other_owner, &retired));
+    assert!(retired.filter_scope.is_none());
+
+    bp.surface = PictureSurface::Drawer;
+    assert!(read_projection(&ctx, &mut bp, &mut app, false).is_none());
+    bp.surface = PictureSurface::Launcher;
+    bp.tab = Tab::Home;
+    assert!(read_projection(&ctx, &mut bp, &mut app, false).is_none());
+    bp.tab = Tab::Library;
+    bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+    assert!(read_projection(&ctx, &mut bp, &mut app, false).is_none());
+    println!("{DONE}");
 }
 
 #[cfg(test)]

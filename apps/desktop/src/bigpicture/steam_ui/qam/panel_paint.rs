@@ -1802,11 +1802,12 @@ fn paint_qam_action_button_sep(
 #[derive(Clone, Copy)]
 pub struct SoundtrackCardLayout {
     pub title: Rect,
+    subtitle: Option<Rect>,
     pub controls: [Rect; 3],
 }
 
 impl SoundtrackCardLayout {
-    pub fn new(card: Rect, scale: f32) -> Option<Self> {
+    pub fn new(card: Rect, scale: f32, with_album: bool) -> Option<Self> {
         if !rect_is_finite(card) || !card.is_positive() {
             return None;
         }
@@ -1816,15 +1817,20 @@ impl SoundtrackCardLayout {
         let right = card.right() - inset;
         let gap = (6.0 * s).min((right - left) * 0.12);
         let width = (right - left - 2.0 * gap) / 3.0;
-        let top = card.top() + card.height() * 0.44;
+        let title_bottom = card.top() + card.height() * if with_album { 0.62 } else { 0.44 };
+        let top = title_bottom + if with_album { (4.0 * s).min(card.height() * 0.04) } else { 0.0 };
         let bottom = card.bottom() - (8.0 * s).min(card.height() * 0.12);
-        let title = Rect::from_min_max(pos2(left, card.top()), pos2(right, top));
+        let inset_top = if with_album { (4.0 * s).min(card.height() * 0.04) } else { 0.0 };
+        let title = Rect::from_min_max(pos2(left, card.top() + inset_top), pos2(right, title_bottom));
+        let subtitle = with_album.then(|| {
+            Rect::from_min_max(pos2(left, title.top() + title.height() * 0.55), title.max)
+        });
         let controls = std::array::from_fn(|i| {
             let x = left + i as f32 * (width + gap);
             let end = if i == 2 { right } else { x + width };
             Rect::from_min_max(pos2(x, top), pos2(end, bottom))
         });
-        Some(Self { title, controls })
+        Some(Self { title, subtitle, controls })
     }
 }
 
@@ -1835,6 +1841,26 @@ pub struct SoundtrackControlVisual {
     pub focused: bool,
 }
 
+fn paint_soundtrack_label(
+    p: &Painter, rect: Rect, label: &str, scale: f32, size: f32, lines: usize, ink: Color32,
+) {
+    let pad = if lines == 1 { 0.0 } else { (5.0 * scale).min(rect.width() * 0.12) };
+    let inner = rect.shrink2(vec2(pad, 0.0));
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = inner.width();
+    job.wrap.max_rows = lines;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    job.append(label, 0.0, egui::text::TextFormat {
+        font_id: font_regular(size * scale), color: ink, ..Default::default()
+    });
+    let text = p.layout_job(job);
+    let height = text.size().y;
+    p.with_clip_rect(p.clip_rect().intersect(inner)).galley(
+        pos2(inner.left(), inner.center().y - height * 0.5), text, ink,
+    );
+}
+
 /// No session, audio, input or app dependencies: the host supplies only the
 /// currently observed title and the affordances for that observation.
 pub fn paint_soundtrack_card(
@@ -1842,6 +1868,8 @@ pub fn paint_soundtrack_card(
     card: Rect,
     layout: SoundtrackCardLayout,
     title: &str,
+    album: Option<&str>,
+    summary_focused: bool,
     controls: [SoundtrackControlVisual; 3],
     scale: f32,
 ) {
@@ -1852,27 +1880,19 @@ pub fn paint_soundtrack_card(
     let p = painter.with_clip_rect(clip);
     let s = sanitize_scale(scale);
     p.rect_filled(card, corner_radius(2.0 * s), QamPalette::SURFACE_15);
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = layout.title.width();
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some('\u{2026}');
-    job.append(
-        title,
-        0.0,
-        egui::text::TextFormat {
-            font_id: font_regular(16.0 * s),
-            color: QamPalette::FIELD_LABEL_INK,
-            ..Default::default()
-        },
-    );
-    let text = p.layout_job(job);
-    let title_height = text.size().y;
-    p.with_clip_rect(clip.intersect(layout.title)).galley(
-        pos2(layout.title.left(), layout.title.center().y - title_height * 0.5),
-        text,
-        QamPalette::FIELD_LABEL_INK,
-    );
+    if let (Some(album), Some(subtitle)) = (album, layout.subtitle) {
+        let (bg, ink) = if summary_focused {
+            (QamPalette::WHITE, QamPalette::BUTTON_FOCUSED_INK)
+        } else {
+            (QamPalette::SURFACE_15, QamPalette::FIELD_LABEL_INK)
+        };
+        p.rect_filled(layout.title, corner_radius(2.0 * s), bg);
+        let title_rect = Rect::from_min_max(layout.title.min, pos2(layout.title.right(), subtitle.top()));
+        paint_soundtrack_label(&p, title_rect, title, s, 16.0, 2, ink);
+        paint_soundtrack_label(&p, subtitle, album, s, 14.0, 2, ink);
+    } else {
+        paint_soundtrack_label(&p, layout.title, title, s, 16.0, 1, QamPalette::FIELD_LABEL_INK);
+    }
     for (rect, control) in layout.controls.into_iter().zip(controls) {
         let (bg, fg) = match (control.available, control.focused) {
             (true, true) => (QamPalette::WHITE, QamPalette::BUTTON_FOCUSED_INK),

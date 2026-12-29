@@ -18210,6 +18210,113 @@ fn re5_download_wait_status(activity: Option<client::download::TransferActivity>
     }
 }
 
+/// A storage error is a current worker's observation, not an AppID cache.
+/// The typed frame, the actor's current worker, the exact rendered phase,
+/// and the same-pass held reason must all agree. Neither this result nor
+/// any of the geometry below conveys Resume, Cancel or storage authority.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn re5_current_storage_pause<E: Copy>(
+    native: &crate::builtin::downloads::NativeQueueFrame,
+    scope: Option<(model::SteamId, u64)>,
+    worker_now: Option<(AppId, u64)>,
+    shown: &model::DownloadStatus,
+    painted_activity: Option<client::download::TransferActivity>,
+    paused_reason: Option<(AppId, E)>,
+) -> Option<E> {
+    use client::download::{TransferActivity, TransferPause};
+    let (owner, login) = scope?;
+    let job = native.current.as_ref()?;
+    let (app, reason) = paused_reason?;
+    let worker = Some((job.app, job.job));
+    let storage = TransferActivity::Paused(TransferPause::Storage);
+    (owner != 0 && login != 0 && job.app != 0 && job.job != 0
+        && job.owner == owner && job.login_epoch == login
+        && native.worker == worker && worker_now == worker
+        && shown.app_id == job.app && app == job.app
+        && re5_paused_transfer(shown) && job.metrics.phase == storage
+        && painted_activity == Some(storage)).then_some(reason)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn re5_storage_pause_text(error: local::odin_storage::StorageError) -> String {
+    // Use the existing fixed localized typed error; never render the
+    // underlying filesystem path, mount identifier or raw worker string.
+    format!("{}: {}", t!("Storage"), crate::builtin::library::install_storage::message(error))
+}
+
+struct Re5StoragePauseNotice {
+    rect: Rect,
+    galley: std::sync::Arc<egui::Galley>,
+    progress_band: Option<Rect>,
+    extra_height: f32,
+}
+
+impl Re5StoragePauseNotice {
+    fn paint(&self, p: &egui::Painter) {
+        let visible = self.rect.intersect(p.clip_rect());
+        if visible.is_positive() {
+            p.with_clip_rect(visible).galley(self.rect.min, self.galley.clone(), Color32::WHITE);
+        }
+    }
+}
+
+/// Reserve actual measured text space without moving the official three
+/// legend cells, graph, or the single Resume glyph/hit rectangle. Usually
+/// the notice and original paused progress share the free middle band;
+/// at narrow widths use the free ETA band or a scrollable, passive full
+/// width notice immediately beneath the unchanged hero.
+fn re5_storage_pause_notice(
+    p: &egui::Painter,
+    layout: &super::steam_skin_views::ActiveTopSectionLayout,
+    reason: &str,
+    s: f32,
+    eta_free: bool,
+    first_section_y: f32,
+    page_x: f32,
+    page_w: f32,
+) -> Option<Re5StoragePauseNotice> {
+    if reason.is_empty() || !s.is_finite() || s <= 0.0
+        || layout.net_bar.is_some() || layout.disk_bar.is_some() { return None; }
+    let measure = |width: f32| {
+        if !width.is_finite() || width <= 0.0 { return None; }
+        let mut job = egui::text::LayoutJob::simple(reason.to_owned(), w::font(13.0 * s),
+            Color32::WHITE, width);
+        job.wrap.break_anywhere = true;
+        let galley = p.layout_job(job);
+        (galley.size().x <= width + 0.01 && galley.size().y.is_finite()
+            && galley.size().y > 0.0).then_some(galley)
+    };
+    let band = layout.fallback_status_rect;
+    let gap = 4.0 * s;
+    // The existing compact paused painter has a 12 CSS label, 4 CSS track,
+    // and centers them at +/-6 CSS. Reserve its complete 28 CSS band.
+    let progress_min = 28.0 * s;
+    if band.is_finite() && band.is_positive()
+        && let Some(galley) = measure(band.width())
+        && galley.size().y + gap + progress_min <= band.height()
+    {
+        let rect = Rect::from_min_size(band.min, vec2(band.width(), galley.size().y));
+        let progress_band = Rect::from_min_max(pos2(band.left(), rect.bottom() + gap), band.max);
+        return Some(Re5StoragePauseNotice { rect, galley, progress_band: Some(progress_band), extra_height: 0.0 });
+    }
+    let eta = layout.eta_rect;
+    if eta_free && eta.is_finite() && eta.is_positive()
+        && let Some(galley) = measure(eta.width()) && galley.size().y <= eta.height()
+    {
+        let rect = Rect::from_min_size(pos2(eta.left(), eta.center().y - galley.size().y * 0.5),
+            vec2(eta.width(), galley.size().y));
+        return Some(Re5StoragePauseNotice { rect, galley, progress_band: None, extra_height: 0.0 });
+    }
+
+    if !first_section_y.is_finite() || !page_x.is_finite() || !layout.top_rect.is_finite() { return None; }
+    let galley = measure(page_w)?;
+    let y = first_section_y.max(layout.top_rect.bottom());
+    let rect = Rect::from_min_size(pos2(page_x, y), vec2(page_w, galley.size().y));
+    let extra_height = rect.bottom() + 8.0 * s - first_section_y;
+    (rect.is_finite() && rect.is_positive() && extra_height.is_finite() && extra_height > 0.0)
+        .then_some(Re5StoragePauseNotice { rect, galley, progress_band: None, extra_height })
+}
+
 fn re5_download_observed_bars(
     d: &model::DownloadStatus,
     activity: Option<client::download::TransferActivity>,
@@ -19656,6 +19763,9 @@ fn steam_downloads(
     let mut hero_key_opt: Option<Id> = None;
     let mut hero_primary_label: Option<String> = None;
     let mut chosen: Option<Re5DownloadAction> = None;
+    // Only this pass's current Storage pause may reserve extra notice
+    // height below the hero. Never retain the label or its height.
+    let mut storage_notice_extra = 0.0;
 
     // Unified 240 CSS px TopSection; only app-backed tops grant a hero
     // focus/action row. Explicit Empty and neutral Transition paint separately.
@@ -19758,6 +19868,19 @@ fn steam_downloads(
         let bar_source = d;
         let (net_bar, disk_bar, fallback_status) = re5_download_observed_bars(bar_source, activity);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let storage_pause_reason = native.as_ref().and_then(|lease| {
+            let state = &f.app.state;
+            let raw = state.downloads.get(&id)?;
+            if raw.app_id != id || !re5_paused_transfer(raw) { return None; }
+            let scope = (state.phase == client::state::Phase::LoggedIn && !f.app.demo)
+                .then_some((state.steam_id, state.launch_epoch));
+            re5_current_storage_pause(lease, scope, state.held.worker(), bar_source,
+                current_metrics.map(|sample| sample.phase), state.held.paused)
+        }).map(re5_storage_pause_text);
+        // Raw/compatibility rows have no current typed storage-reason proof.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let storage_pause_reason: Option<String> = None;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let eta = net.filter(|&rate| rate > 0)
             .and_then(|_| current_metrics.and_then(|sample| sample.eta_seconds))
             .map(|seconds| seconds.saturating_add(59)/60);
@@ -19782,6 +19905,15 @@ fn steam_downloads(
             eta_text,
             paused: d.paused,
         };
+        let mut progress_layout = layout.clone();
+        let storage_notice = storage_pause_reason.as_deref().and_then(|reason| {
+            re5_storage_pause_notice(&p, &layout, reason, s, data.eta_text.is_none(),
+                re5_download_first_section_y(bounds.top(), s), page_x, page_w)
+        });
+        if let Some(notice) = &storage_notice {
+            if let Some(band) = notice.progress_band { progress_layout.fallback_status_rect = band; }
+            storage_notice_extra = notice.extra_height;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let hero_key = native_current
             .map(|j| detail_download_hero_key(owner, id, j.login_epoch, j.job))
@@ -19852,13 +19984,14 @@ fn steam_downloads(
                 bar.fraction, f.now, frame, motion && disk.is_some()
                     && (!waiting_or_offline || disk.is_some_and(|rate| rate > 0)));
         }
-        ssv::paint_downloads_top_progress(&p, &layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d));
+        ssv::paint_downloads_top_progress(&p, &progress_layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let (Some(probe), Some(start)) = (&mut extra, action_start) {
             probe.action(start, &p, layout.action_btn);
             drawn_rates = hist.rates;
         }
         ssv::paint_downloads_top_section_shadow(&p, top_rect, s);
+        if let Some(notice) = &storage_notice { notice.paint(&p); }
 
         // Sampling is event-driven. While the page is visible, redraw only
         // to reveal actual new data or age the historical time window (also
@@ -19890,7 +20023,7 @@ fn steam_downloads(
     }
 
 
-    let mut y = re5_download_first_section_y(bounds.top(), s);
+    let mut y = re5_download_first_section_y(bounds.top(), s) + storage_notice_extra;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (integrity_ids,integrity_command) = {
         let (end,ids,command)=draw_independent_integrity(bp,ui,f,page_x,page_w,y,s,None,browse && chosen.is_none());
@@ -20848,6 +20981,128 @@ mod re5_download_tests {
             let (_, real_prepare, _) = re5_download_observed_bars(&d, Some(TransferActivity::Preparing));
             assert!(real_prepare.unwrap().indeterminate);
         }
+    }
+
+    #[test]
+    fn w52_current_storage_pause_requires_exact_same_frame_worker_owner_and_visible_phase() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        use client::download::{TransferActivity, TransferAmount, TransferPause, TransferReadback};
+        let storage = TransferActivity::Paused(TransferPause::Storage);
+        let metrics = TransferReadback { phase: storage,
+            network: TransferAmount { done: 20, total: Some(100) },
+            disk: TransferAmount { done: 9, total: Some(30) },
+            network_bps: 0, disk_bps: 0, reused_bytes: 0, eta_seconds: None };
+        let job = NativeTransfer { owner: 3, login_epoch: 4, app: 17, job: 9, metrics,
+            cancellable: true, pausable: false, resumable: true };
+        let frame = NativeQueueFrame { worker: Some((17, 9)), current: Some(job),
+            upcoming: vec![], queue_published: true, catalog_ready: true, last_result: None };
+        let shown = project_native_transfer(17, metrics).unwrap();
+        let scope = Some((3, 4));
+        let worker = Some((17, 9));
+        let error = Some((17, "current typed storage reason"));
+        let reason = |frame: &NativeQueueFrame, scope, worker, shown: &model::DownloadStatus, phase, paused|
+            re5_current_storage_pause(frame, scope, worker, shown, phase, paused);
+        assert_eq!(reason(&frame, scope, worker, &shown, Some(storage), error), Some("current typed storage reason"));
+        for changed in [None, Some((10, 4)), Some((3, 5)), Some((0, 4)), Some((3, 0))] {
+            assert_eq!(reason(&frame, changed, worker, &shown, Some(storage), error), None);
+        }
+        for changed in [None, Some((18, 9)), Some((17, 10))] {
+            assert_eq!(reason(&frame, scope, changed, &shown, Some(storage), error), None);
+        }
+        let wrong = NativeQueueFrame { worker: Some((17, 10)), ..frame.clone() };
+        assert_eq!(reason(&wrong, scope, worker, &shown, Some(storage), error), None);
+        let absent = NativeQueueFrame { current: None, ..frame.clone() };
+        assert_eq!(reason(&absent, scope, worker, &shown, Some(storage), error), None);
+        assert_eq!(reason(&frame, scope, worker, &shown, Some(storage), Some((18, "other app"))), None);
+        assert_eq!(reason(&frame, scope, worker, &shown, Some(storage), None), None);
+        let other = model::DownloadStatus { app_id: 18, ..shown.clone() };
+        let resumed = model::DownloadStatus { paused: false, ..shown.clone() };
+        let failed = model::DownloadStatus { error: Some("synthetic".into()), ..shown.clone() };
+        for wrong in [&other, &resumed, &failed] {
+            assert_eq!(reason(&frame, scope, worker, wrong, Some(storage), error), None);
+        }
+        for phase in [None, Some(TransferActivity::Downloading), Some(TransferActivity::Offline),
+            Some(TransferActivity::Paused(TransferPause::Unspecified)),
+            Some(TransferActivity::Paused(TransferPause::Gameplay))] {
+            assert_eq!(reason(&frame, scope, worker, &shown, phase, error), None);
+            if let Some(phase) = phase {
+                let wrong = NativeQueueFrame { current: Some(NativeTransfer {
+                    metrics: TransferReadback { phase, ..metrics }, ..job
+                }), ..frame.clone() };
+                assert_eq!(reason(&wrong, scope, worker, &shown, Some(storage), error), None);
+            }
+        }
+        // Reusing the AppID never reuses the old frame's job or error. Only
+        // the new separately admitted Storage frame + new reason may label.
+        let new_worker = Some((17, 10));
+        let new = NativeQueueFrame { worker: new_worker,
+            current: Some(NativeTransfer { job: 10, ..job }), ..frame.clone() };
+        assert_eq!(reason(&frame, scope, new_worker, &shown, Some(storage), error), None);
+        assert_eq!(reason(&new, scope, new_worker, &shown, Some(storage), None), None);
+        assert_eq!(reason(&new, scope, new_worker, &shown, Some(storage), Some((17, "new typed reason"))), Some("new typed reason"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_storage_pause_text_uses_the_existing_typed_localization() {
+        use local::odin_storage::StorageError;
+        for error in [StorageError::Unavailable, StorageError::ConfirmationRequired,
+            StorageError::LibraryChanged, StorageError::Full, StorageError::PermissionDenied] {
+            let expected = crate::builtin::library::install_storage::message(error);
+            let rendered = re5_storage_pause_text(error);
+            assert_eq!(rendered, format!("{}: {expected}", t!("Storage")));
+            assert!(!expected.is_empty());
+        }
+    }
+
+    #[test]
+    fn w52_storage_pause_notice_measures_full_reason_without_covering_progress_or_controls() {
+        use super::super::steam_skin_views as ssv;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1200.0));
+        let reason = "Storage: The selected library changed. Choose the library again. ".repeat(3);
+        let mut fallback_seen = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                for width in [1920.0, 1280.0, 640.0, 260.0] {
+                    let top = Rect::from_min_size(Pos2::ZERO, vec2(width, ssv::DOWNLOADS_BANNER_HEIGHT_CSS * s));
+                    let layout = ssv::layout_downloads_active_top_section(top, false, false, true, true, s);
+                    let first_y = re5_download_first_section_y(top.top(), s);
+                    let notice = re5_storage_pause_notice(ui.painter(), &layout, &reason, s,
+                        true, first_y, 12.0, width - 24.0).expect("full reason has a measured safe slot");
+                    assert_eq!(notice.galley.text(), reason.as_str());
+                    assert!(notice.rect.height() + 0.01 >= notice.galley.size().y);
+                    assert!(notice.rect.width() + 0.01 >= notice.galley.size().x);
+                    assert!(!notice.rect.intersect(layout.graph_rect).is_positive());
+                    assert!(!notice.rect.intersect(layout.action_btn).is_positive());
+                    for cell in layout.stat_cells {
+                        assert!(!notice.rect.intersect(cell).is_positive());
+                    }
+                    if let Some(throttle) = layout.throttle_rect {
+                        assert!(!notice.rect.intersect(throttle).is_positive());
+                    }
+                    if let Some(progress) = notice.progress_band {
+                        assert!(layout.fallback_status_rect.contains_rect(notice.rect));
+                        assert!(layout.fallback_status_rect.contains_rect(progress));
+                        assert!(!notice.rect.intersect(progress).is_positive());
+                        assert!(progress.height() + 0.01 >= 28.0 * s);
+                        assert_eq!(notice.extra_height, 0.0);
+                    } else if notice.extra_height > 0.0 {
+                        fallback_seen = true;
+                        assert!(notice.rect.top() >= top.bottom());
+                        assert!(notice.rect.bottom() < first_y + notice.extra_height);
+                    } else {
+                        assert!(layout.eta_rect.contains_rect(notice.rect));
+                        assert!(!notice.rect.intersect(layout.fallback_status_rect).is_positive());
+                    }
+                    // This same plan is the one used to paint the passive
+                    // notice; it never creates an input control or a rate.
+                    notice.paint(ui.painter());
+                }
+            }
+        });
+        out.textures_delta.clear();
+        assert!(fallback_seen, "narrow or long content must reflow rather than hide behind the Resume icon");
     }
 
     #[test]

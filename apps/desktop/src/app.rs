@@ -2797,6 +2797,21 @@ fn unseen_notification_previews<'a>(
     }).take(3)
 }
 
+/// Feed the existing guard only a percentage with a known discharge direction.
+fn update_low_battery_guard(
+    guard: &mut crate::bigpicture::system::display_ergonomics::BatteryGuard,
+    now: std::time::Instant,
+    percent: Option<u8>,
+    discharging: Option<bool>,
+) -> crate::bigpicture::system::display_ergonomics::BatteryAlertAction {
+    match discharging {
+        Some(known) => guard.update(now, percent, known),
+        // Reuse evidence loss: retire an unconfirmed deadline without undoing
+        // dismissed/triggered or already-shown alerts for the same discharge.
+        None => guard.update(now, None, false),
+    }
+}
+
 /// Consume only the cancel controls, and only when the countdown banner owns input.
 fn consume_critical_cancel(
     guard: &mut crate::bigpicture::system::display_ergonomics::BatteryGuard,
@@ -3391,6 +3406,148 @@ mod popup_policy_tests {
         assert_eq!(queue, [Press::X]);
         assert_eq!(guard.update(deadline, Some(5), true), BatteryAlertAction::TriggerCriticalSleep);
         assert_eq!(guard.update(deadline, Some(5), true), BatteryAlertAction::None);
+    }
+
+    #[test]
+    fn w52_unknown_battery_direction_keeps_manual_cancel_and_fired_edges() {
+        use super::{consume_critical_cancel, update_low_battery_guard as update};
+        use crate::bigpicture::input::Press;
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction as A, BatteryAlertLevel, BatteryGuard,
+        };
+        use std::time::{Duration, Instant};
+
+        for cancel in [true, false] {
+            let t0 = Instant::now();
+            let start = t0 + Duration::from_secs(1);
+            let deadline = start + Duration::from_secs(15);
+            let mut guard = BatteryGuard::default();
+            assert_eq!(
+                update(&mut guard, t0, Some(5), Some(true)),
+                A::Toast(BatteryAlertLevel::Critical5)
+            );
+            assert_eq!(
+                update(&mut guard, start, Some(5), Some(true)),
+                A::StartCriticalCountdown { secs_remaining: 15 }
+            );
+            if cancel {
+                let mut banner = Some(15);
+                let mut queue = vec![Press::X, Press::B];
+                assert!(consume_critical_cancel(
+                    &mut guard,
+                    &mut banner,
+                    &mut queue,
+                    || false
+                ));
+                assert_eq!(banner, None);
+                assert_eq!(queue, [Press::X]);
+            } else {
+                // Inspect the pure action, never dispatch it.
+                assert_eq!(
+                    update(&mut guard, deadline, Some(5), Some(true)),
+                    A::TriggerCriticalSleep
+                );
+            }
+            for percent in [Some(5), Some(20), None] {
+                assert_eq!(update(&mut guard, deadline, percent, None), A::None);
+                assert_eq!(update(&mut guard, deadline, Some(5), Some(true)), A::None);
+                assert_eq!(guard.countdown_remaining_secs(deadline), None);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_unknown_battery_direction_revokes_old_deadline_and_restarts_full() {
+        use super::update_low_battery_guard as update;
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction as A, BatteryAlertLevel, BatteryGuard,
+        };
+        use std::time::{Duration, Instant};
+
+        for loss_s in [2, 16, 40] {
+            let t0 = Instant::now();
+            let lost = t0 + Duration::from_secs(loss_s);
+            let recovered = lost + Duration::from_secs(1);
+            let mut guard = BatteryGuard::default();
+            assert_eq!(
+                update(&mut guard, t0, Some(5), Some(true)),
+                A::Toast(BatteryAlertLevel::Critical5)
+            );
+            assert_eq!(
+                update(&mut guard, t0 + Duration::from_secs(1), Some(5), Some(true)),
+                A::StartCriticalCountdown { secs_remaining: 15 }
+            );
+            assert_eq!(
+                update(&mut guard, lost, Some(5), None),
+                A::CancelCriticalCountdown
+            );
+            assert_eq!(guard.countdown_remaining_secs(lost), None);
+            assert_eq!(
+                update(&mut guard, lost + Duration::from_millis(1), Some(5), None),
+                A::None
+            );
+            assert_eq!(
+                update(&mut guard, recovered, Some(5), Some(true)),
+                A::StartCriticalCountdown { secs_remaining: 15 }
+            );
+            let almost = recovered + Duration::from_millis(14_999);
+            assert_eq!(update(&mut guard, almost, Some(5), Some(true)), A::None);
+            assert_eq!(guard.countdown_remaining_secs(almost), Some(1));
+            assert_eq!(
+                update(
+                    &mut guard,
+                    recovered + Duration::from_secs(15),
+                    Some(5),
+                    Some(true)
+                ),
+                A::TriggerCriticalSleep
+            );
+        }
+    }
+
+    #[test]
+    fn w52_known_charge_and_original_hysteresis_still_rearm_low_battery() {
+        use super::update_low_battery_guard as update;
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction as A, BatteryAlertLevel as L, BatteryGuard,
+        };
+        use std::time::Instant;
+
+        for (low, rebound, level) in [
+            (15, 20, L::Low15),
+            (10, 15, L::VeryLow10),
+            (5, 10, L::Critical5),
+        ] {
+            let t0 = Instant::now();
+            let mut guard = BatteryGuard::default();
+            assert_eq!(
+                update(&mut guard, t0, Some(low), Some(true)),
+                A::Toast(level)
+            );
+            if low == 5 {
+                assert_eq!(
+                    update(&mut guard, t0, Some(low), Some(true)),
+                    A::StartCriticalCountdown { secs_remaining: 15 }
+                );
+                assert!(guard.cancel_countdown());
+            }
+            assert_eq!(update(&mut guard, t0, Some(rebound), None), A::None);
+            assert_eq!(
+                update(&mut guard, t0, Some(rebound - 1), Some(true)),
+                A::None
+            );
+            assert_eq!(update(&mut guard, t0, Some(low), Some(true)), A::None);
+            assert_eq!(update(&mut guard, t0, Some(rebound), Some(true)), A::None);
+            assert_eq!(
+                update(&mut guard, t0, Some(low), Some(true)),
+                A::Toast(level)
+            );
+            assert_eq!(update(&mut guard, t0, Some(low), Some(false)), A::None);
+            assert_eq!(
+                update(&mut guard, t0, Some(low), Some(true)),
+                A::Toast(level)
+            );
+        }
     }
 
     #[test]
@@ -5614,6 +5771,14 @@ impl SteamApp {
                 }
             }
         });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
+            let wayland = cc.display_handle().is_ok_and(|d| matches!(d.as_raw(), RawDisplayHandle::Wayland(_)));
+            // Seed the launch worker before it can consume a real request.
+            publish_overlay_launch_preference(wayland, demo, None, prefs.overlay_enabled,
+                client::set_overlay_enabled);
+        }
         let client = if demo {
             crate::demo::spawn(rt.handle(), &local, sink)
         } else {
@@ -7453,7 +7618,26 @@ impl SteamApp {
         let transfer_changed = std::mem::replace(&mut self.last_download_mode_request, live_transfer) != live_transfer;
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let transfer_changed = false;
+        let battery_percent = self.bigpicture.sys_status.battery_percent;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let discharging = self.bigpicture.sys_status.battery_discharge_direction();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let discharging =
+            Some(battery_percent.is_some() && !self.bigpicture.sys_status.battery_charging);
+
         if !periodic_due && !rev_changed && !sleep_release_started && !transfer_changed {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if discharging.is_none()
+                && update_low_battery_guard(
+                    &mut self.battery_guard,
+                    now,
+                    battery_percent,
+                    discharging,
+                ) == BatteryAlertAction::CancelCriticalCountdown
+            {
+                // Do not keep a stale deadline visible until the next policy tick.
+                self.critical_battery_banner_secs = None;
+            }
             return;
         }
         self.last_power_policy_tick = Some(now);
@@ -7467,12 +7651,6 @@ impl SteamApp {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let on_ac = self.bigpicture.sys_status.battery_charging
             || self.bigpicture.sys_status.battery_percent.is_none();
-
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let discharging = self.bigpicture.sys_status.battery_discharging();
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let discharging = self.bigpicture.sys_status.battery_percent.is_some()
-            && !self.bigpicture.sys_status.battery_charging;
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let shortcut_running = self.bigpicture.is_shortcut_running();
@@ -7536,11 +7714,7 @@ impl SteamApp {
 
         // Low-battery hysteresis alerts & cancellable 15s critical-battery auto-sleep.
         let now_f64 = ctx.input(|i| i.time);
-        match self.battery_guard.update(
-            now,
-            self.bigpicture.sys_status.battery_percent,
-            discharging,
-        ) {
+        match update_low_battery_guard(&mut self.battery_guard, now, battery_percent, discharging) {
             BatteryAlertAction::Toast(BatteryAlertLevel::Low15) => {
                 self.toast(now_f64, i18n::t!("Low battery"), i18n::t!("Battery at 15%"));
             }
@@ -7760,6 +7934,10 @@ impl SteamApp {
     }
 
     pub fn apply_actions(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
+        if !actions.is_empty() {
+            // A drawer can edit the flag and hand back actions in one pass.
+            self.sync_overlay_launch_preference();
+        }
         let now = ctx.input(|i| i.time);
         for a in actions {
             match a {
@@ -7978,6 +8156,21 @@ impl SteamApp {
         { return false; }
         self.sync_network_share(); // immediate narrow; a broader value is still pending
         true
+    }
+
+    fn apply_overlay_launch_preference(&mut self, enabled: bool) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        publish_overlay_launch_preference(self.tray.wayland(), self.demo,
+            Some(self.prefs.overlay_enabled), enabled, client::set_overlay_enabled);
+        self.prefs.overlay_enabled = enabled;
+    }
+
+    fn sync_overlay_launch_preference(&mut self) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.tray.wayland() && !self.demo {
+            let enabled = self.flags.lock().unwrap_or_else(|e| e.into_inner()).overlay_enabled;
+            self.apply_overlay_launch_preference(enabled);
+        }
     }
 
     fn sync_client_preferences(&mut self, force: bool) {
@@ -10004,11 +10197,28 @@ impl SteamApp {
     }
 }
 
+// Publish only the next-launch preference. Per-app opt-outs and a
+// running game's already-created overlay are not changed here.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn publish_overlay_launch_preference(
+    wayland: bool,
+    demo: bool,
+    previous: Option<bool>,
+    enabled: bool,
+    publish: impl FnOnce(bool),
+) {
+    if wayland && !demo && previous != Some(enabled) {
+        publish(enabled);
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
     /// in-game overlay and handles the window overlay's shortcut.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Hidden ROOT still routes queued launches and Steam links.
+        self.sync_overlay_launch_preference();
         if ctx.viewport_id() == egui::ViewportId::ROOT && !self.demo && !self.exiting {
             self.bigpicture.initialize_root_view_scale(&mut self.prefs);
         }
@@ -10143,6 +10353,8 @@ impl eframe::App for SteamApp {
             // A full Pages UI here belongs to the independent layer host,
             // not to ROOT. It determines whether that host may park.
             crate::bigpicture::frame_pacer::with_drawer_pass(|| crate::bigpicture::odin::logic(self, ctx));
+            // The independent QAM may edit settings without a ROOT UI frame.
+            self.sync_overlay_launch_preference();
             crate::odin_sway::feedback::schedule_close_sample(&self._rt);
             let quiet = self.quiet_game_root(ctx);
             if self.drm_root_quiet.swap(quiet, std::sync::atomic::Ordering::AcqRel)
@@ -10342,7 +10554,7 @@ impl eframe::App for SteamApp {
             self.prefs.smooth_scroll = f.smooth_scroll;
             self.prefs.cap_fps = f.cap_fps;
             self.prefs.drm_host_ack = f.drm_host_ack;
-            self.prefs.overlay_enabled = f.overlay_enabled;
+            self.apply_overlay_launch_preference(f.overlay_enabled);
             self.prefs.fps_counter = f.fps_counter;
             self.prefs.fps_high_contrast = f.fps_high_contrast;
             self.prefs.show_whats_new = f.show_whats_new;
@@ -10411,6 +10623,7 @@ impl eframe::App for SteamApp {
                 crate::launch_popup::show(self, &ctx);
             }
             crate::tray::show(self, &ctx);
+            self.sync_overlay_launch_preference();
             let env = Env {
                 state: &self.state,
                 local: &self.local,
@@ -10739,6 +10952,9 @@ impl eframe::App for SteamApp {
             crate::tray::show(self, &ctx);
         }
 
+        // Settings/QAM run during the draw above; background launch reviews
+        // below may dispatch immediately rather than enqueueing an Action.
+        self.sync_overlay_launch_preference();
         let env = Env {
             state: &self.state,
             local: &self.local,
@@ -10828,6 +11044,7 @@ impl eframe::App for SteamApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.sync_overlay_launch_preference();
         self.sync_client_preferences(true);
         self.refresh_popups();
         self.prefs.steam_profile_ui = self.flags.lock().unwrap().steam_profile_ui;
@@ -11081,6 +11298,53 @@ fn sync_texture(
 #[cfg(test)]
 mod tests {
     use super::{Prefs, ScreenshotUiScope, clamp_position_to_monitor, clamp_window_to_monitor, safe_work_area};
+
+    #[test]
+    fn launch_overlay_restores_saved_off_on_a_fresh_real_client() {
+        use crate::builtin::settings::AppFlags;
+        let mut prefs = Prefs::default();
+        assert!(prefs.overlay_enabled);
+        let flags = AppFlags { overlay_enabled: false, ..AppFlags::default() };
+        let bytes = prefs.with_save_snapshot(flags, false, |snapshot| serde_json::to_vec(snapshot).unwrap());
+        let restored: Prefs = serde_json::from_slice(&bytes).unwrap();
+        let mut launch_value = true; // worker default before publishing
+        super::publish_overlay_launch_preference(true, false, None, restored.overlay_enabled,
+            |value| launch_value = value);
+        assert!(!launch_value);
+        assert!(prefs.overlay_enabled); // serialization alone did not consume the transition
+    }
+
+    #[test]
+    fn launch_overlay_toggle_publishes_edges_without_changing_app_opt_outs() {
+        use std::cell::Cell;
+        let launch_value = Cell::new(true);
+        let opted_out = Cell::new(false);
+        let publish = |value| launch_value.set(value);
+        let read_launch = || launch_value.get() && !opted_out.get();
+        super::publish_overlay_launch_preference(true, false, Some(true), false, publish);
+        assert!(!read_launch());
+        opted_out.set(true); // independent app edit during global Off
+        super::publish_overlay_launch_preference(true, false, Some(false), true, publish);
+        assert!(!read_launch());
+        opted_out.set(false);
+        assert!(read_launch());
+        super::publish_overlay_launch_preference(true, false, Some(true), true,
+            |_| panic!("unchanged frame must not republish"));
+        super::publish_overlay_launch_preference(true, false, Some(true), false, publish);
+        assert!(!read_launch());
+    }
+
+    #[test]
+    fn launch_overlay_demo_and_non_wayland_never_publish() {
+        for (wayland, demo) in [(true, true), (false, false), (false, true)] {
+            for prior in [None, Some(false), Some(true)] {
+                for enabled in [false, true] {
+                    super::publish_overlay_launch_preference(wayland, demo, prior, enabled,
+                        |_| panic!("non-production startup or edit must not publish"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn steam_deck_1280x800_window_clamping_clears_kde_taskbar() {

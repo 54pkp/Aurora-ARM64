@@ -1839,7 +1839,9 @@ pub fn apply_profile_to_command_with(
     mangohud_libs: &[PathBuf],
     mangohud_layer_dir: Option<&Path>,
 ) {
-    apply_profile_to_command_recording_limit(cmd, profile, base_env, mangohud_libs, mangohud_layer_dir);
+    apply_profile_to_command_recording_limit(
+        cmd, profile, base_env, mangohud_libs, mangohud_layer_dir, |_| false,
+    );
 }
 
 pub(crate) fn apply_profile_to_command_recording_limit(
@@ -1848,6 +1850,7 @@ pub(crate) fn apply_profile_to_command_recording_limit(
     base_env: &BTreeMap<String, String>,
     mangohud_libs: &[PathBuf],
     mangohud_layer_dir: Option<&Path>,
+    wrapper_reserves: impl Fn(&str) -> bool,
 ) -> InjectedFrameLimit {
     // Each launcher path builds a new Command. Capture its original, user-owned
     // environment before overlaying this game's preferences; never modify the
@@ -1859,8 +1862,31 @@ pub(crate) fn apply_profile_to_command_recording_limit(
     // operands reserve the family. An unset is not permission to reinsert.
     let explicit_scaler = WINE_SCALING_KEYS.iter().any(|key|
         user_reserves_display_hint(cmd, base_env, key));
-    let overrides = build_runtime_env_with_framegen(profile, existing, framegen_active, explicit_scaler);
+    let mut overrides = build_runtime_env_with_framegen(profile, existing, framegen_active, explicit_scaler);
     let fps = profile.fps_limit.as_u32();
+    let mut wire_mangohud = overrides.get("MANGOHUD").map(String::as_str) == Some("1");
+    if fps.is_none() && profile.overlay_level != OverlayLevel::Off {
+        let reserves = |key| wrapper_reserves(key) || user_reserves_display_hint(cmd, base_env, key);
+        let explicit_hud_layer = ["LD_PRELOAD", "VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE"]
+            .iter()
+            .filter_map(|key| existing.get(*key))
+            .any(|value| value.to_ascii_lowercase().contains("mangohud"));
+        let external_activation = reserves("MANGOHUD") || explicit_hud_layer;
+        if external_activation
+            || ["MANGOHUD_CONFIG", "MANGOHUD_CONFIGFILE", "MANGOHUD_PRESETSFILE"]
+                .iter()
+                .any(|key| reserves(key))
+        {
+            // An empty or removed selection is still user-owned. Even a
+            // HUD-only inline config can shadow the selected external file.
+            overrides.remove("MANGOHUD_CONFIG");
+        }
+        if external_activation {
+            overrides.remove("MANGOHUD");
+            wire_mangohud &= !explicit_hud_layer && !wrapper_reserves("MANGOHUD")
+                && existing.get("MANGOHUD").is_some_and(|value| is_truthy(value.trim()));
+        }
+    }
     let injected = InjectedFrameLimit {
         allow_tearing: profile.allow_tearing,
         dxvk: fps.filter(|_| overrides.contains_key("DXVK_FRAME_RATE")),
@@ -1897,7 +1923,7 @@ pub(crate) fn apply_profile_to_command_recording_limit(
         }
     }
 
-    if overrides.get("MANGOHUD").map(String::as_str) == Some("1") {
+    if wire_mangohud {
         let existing_preload = existing.get("LD_PRELOAD").map(String::as_str);
         let already_preloaded = existing_preload.is_some_and(|p| p.contains("libMangoHud"));
         if !already_preloaded && !mangohud_libs.is_empty() {
@@ -1937,11 +1963,13 @@ pub(crate) fn apply_profile_to_command_recording_limit(
 /// Load the saved performance profile store (respecting `AURORA_ISOLATED_PROBE=1`)
 /// and apply the resolved profile for `app_id` onto `cmd`.
 pub fn apply_to_command(cmd: &mut Command, app_id: Option<AppId>) {
-    apply_to_command_recording_limit(cmd, app_id);
+    apply_to_command_recording_limit(cmd, app_id, |_| false);
 }
 
 pub(crate) fn apply_to_command_recording_limit(
-    cmd: &mut Command, app_id: Option<AppId>,
+    cmd: &mut Command,
+    app_id: Option<AppId>,
+    wrapper_reserves: impl Fn(&str) -> bool,
 ) -> InjectedFrameLimit {
     let isolated = std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() == Some(OsStr::new("1"));
     let profile = if isolated {
@@ -1960,7 +1988,9 @@ pub(crate) fn apply_to_command_recording_limit(
     let base_env: BTreeMap<String, String> = std::env::vars().collect();
     let mh_libs = system_mangohud_preload_libs();
     let mh_layer = system_mangohud_layer_dir();
-    apply_profile_to_command_recording_limit(cmd, &profile, &base_env, &mh_libs, mh_layer.as_deref())
+    apply_profile_to_command_recording_limit(
+        cmd, &profile, &base_env, &mh_libs, mh_layer.as_deref(), wrapper_reserves,
+    )
 }
 
 #[cfg(test)]
@@ -1973,10 +2003,60 @@ mod tests {
             let profile = PerformanceProfile { allow_tearing, ..Default::default() };
             assert!(profile.fps_limit.as_u32().is_none());
             let mut cmd = Command::new("synthetic-never-spawned");
-            let frozen = apply_profile_to_command_recording_limit(&mut cmd, &profile, &Default::default(), &[], None);
+            let frozen = apply_profile_to_command_recording_limit(
+                &mut cmd, &profile, &Default::default(), &[], None, |_| false,
+            );
             assert_eq!(frozen.allow_tearing, allow_tearing);
             assert_eq!((frozen.dxvk, frozen.mangohud), (None, None));
         }
+    }
+
+    #[test]
+    fn w52_hud_off_preserves_explicit_configuration_sources_and_unsets() {
+        let profile = PerformanceProfile { overlay_level: OverlayLevel::Fps, ..Default::default() };
+        assert_eq!(profile.fps_limit, FpsLimit::Off);
+        for key in ["MANGOHUD_CONFIG", "MANGOHUD_CONFIGFILE", "MANGOHUD_PRESETSFILE"] {
+            for value in ["", "fixture-value"] {
+                let inherited = BTreeMap::from([(key.to_owned(), value.to_owned())]);
+                let mut cmd = Command::new("synthetic-never-spawned");
+                apply_profile_to_command_recording_limit(
+                    &mut cmd, &profile, &inherited, &[], None, |_| false,
+                );
+                assert!(!cmd.get_envs().any(|(name, _)| name == key));
+                assert!(!cmd.get_envs().any(|(name, _)| name == "MANGOHUD_CONFIG"));
+                assert!(!cmd.get_envs().any(|(name, _)| name == "DXVK_FRAME_RATE"));
+            }
+            let mut cmd = Command::new("synthetic-never-spawned");
+            cmd.env_remove(key);
+            apply_profile_to_command_recording_limit(
+                &mut cmd, &profile, &BTreeMap::new(), &[], None, |_| false,
+            );
+            assert!(cmd.get_envs().any(|(name, value)| name == key && value.is_none()));
+            assert!(!cmd.get_envs().any(|(name, value)| name == "MANGOHUD_CONFIG" && value.is_some()));
+
+            let mut nested = Command::new("synthetic-outer-wrapper");
+            nested.args(["synthetic-inner-wrapper", "synthetic-never-spawned"]);
+            apply_profile_to_command_recording_limit(
+                &mut nested, &profile, &BTreeMap::new(), &[], None, |name| name == key,
+            );
+            assert!(!nested.get_envs().any(|(name, _)| name == "MANGOHUD_CONFIG"));
+            assert_eq!(nested.get_args().count(), 2);
+        }
+
+        let mut cmd = Command::new("synthetic-never-spawned");
+        cmd.env_remove("MANGOHUD");
+        apply_profile_to_command_recording_limit(
+            &mut cmd, &profile, &BTreeMap::new(), &[], None, |_| false,
+        );
+        assert!(cmd.get_envs().any(|(name, value)| name == "MANGOHUD" && value.is_none()));
+        assert!(!cmd.get_envs().any(|(name, _)| name == "MANGOHUD_CONFIG"));
+
+        let mut layer = Command::new("synthetic-never-spawned");
+        layer.env("VK_INSTANCE_LAYERS", "VK_LAYER_MANGOHUD_overlay");
+        apply_profile_to_command_recording_limit(
+            &mut layer, &profile, &BTreeMap::new(), &[], None, |_| false,
+        );
+        assert!(!layer.get_envs().any(|(name, _)| name == "MANGOHUD_CONFIG" || name == "MANGOHUD"));
     }
 
     #[test]

@@ -1154,12 +1154,11 @@ mod managed_render_launch {
         frame_limit: Option<LaunchFrameLimitSource>,
     }
 
-    fn known_process_limit(fps: Option<u32>, injected: Option<u32>, texture_clear: bool) -> ClassifiedPolicy {
-        let source = match (fps, injected) {
+    fn known_process_limit(fps: Option<u32>, injected: Option<u32>) -> LaunchFrameLimitSource {
+        match (fps, injected) {
             (Some(fps), Some(ours)) if fps == ours => LaunchFrameLimitSource::AuroraStaticRequest { fps },
             _ => LaunchFrameLimitSource::ExternalRequest,
-        };
-        ClassifiedPolicy { eligibility: (true, false), texture_clear, frame_limit: Some(source) }
+        }
     }
 
     // Only keep the structural boundary, not a copy of the game's arguments.
@@ -1358,22 +1357,34 @@ mod managed_render_launch {
             if hud_flag == Some(false) && hud_forced { return None; }
             let hud = hud_forced || hud_flag == Some(true);
             let dxvk = self.uses_proton && switch("PROTON_USE_WINED3D")? != Some(true);
-            if dxvk && !get("DXVK_FRAME_RATE").is_empty() {
-                let fps = get("DXVK_FRAME_RATE").parse::<u32>().ok()?;
-                if fps != 0 {
-                    return Some(known_process_limit(Some(fps), injected.dxvk, reserved.is_empty()));
+            let dxvk_limit = if dxvk {
+                // Do not read a private config or infer it has no override,
+                // even when another source gives a finite request.
+                if !get("DXVK_CONFIG_FILE").is_empty() || !get("DXVK_CONFIG").is_empty() {
+                    return None;
                 }
-            }
-            if dxvk && (!get("DXVK_CONFIG_FILE").is_empty() || !get("DXVK_CONFIG").is_empty()) {
-                // Do not read a private config or infer it has no override.
-                return None;
-            }
-            if hud {
+                match get("DXVK_FRAME_RATE") {
+                    "" => None,
+                    raw => {
+                        let fps = raw.parse::<u32>().ok()?;
+                        (fps != 0).then(|| known_process_limit(Some(fps), injected.dxvk))
+                    }
+                }
+            } else { None };
+            let hud_limit = if hud {
                 if !get("MANGOHUD_CONFIGFILE").is_empty() || !get("MANGOHUD_PRESETSFILE").is_empty() {
                     return None;
                 }
+                let inline = get("MANGOHUD_CONFIG");
+                // External presets/file inclusion and richer parser syntax
+                // are not proven by this advisory inline token reader.
+                if inline.contains([':', ';', '\\']) {
+                    return None;
+                }
                 let mut fps_limit = None;
-                for (key, value) in get("MANGOHUD_CONFIG").split(',').filter_map(|v| v.split_once('=')) {
+                for token in inline.split(',') {
+                    let (key, value) = token.split_once('=').unwrap_or((token, ""));
+                    if matches!(key.trim(), "read_cfg" | "preset") { return None; }
                     if key.trim() != "fps_limit" { continue; }
                     if fps_limit.is_some() { return None; }
                     let active = value.split('+').try_fold(false, |active, token| {
@@ -1381,12 +1392,27 @@ mod managed_render_launch {
                     })?;
                     fps_limit = Some((active, value.trim().parse::<u32>().ok()));
                 }
-                // No inline cap statement is not evidence about MangoHud's own config.
+                // An absent or disabled inline limit without a verified
+                // provider is not evidence that a live limiter can take over.
                 let (active, known_fps) = fps_limit?;
-                if active { return Some(known_process_limit(known_fps, injected.mangohud, reserved.is_empty())); }
-            }
-            Some(ClassifiedPolicy { eligibility: (true, true), texture_clear: reserved.is_empty(),
-                frame_limit: Some(LaunchFrameLimitSource::NoKnownProcessRequest) })
+                if !active { return None; }
+                Some(known_process_limit(known_fps, injected.mangohud))
+            } else { None };
+
+            // Both independent paths can affect even the same Proton launch.
+            // Matching numbers are not matching ownership.
+            use LaunchFrameLimitSource::{ExternalRequest, NoKnownProcessRequest};
+            let source = match (dxvk_limit, hud_limit) {
+                (None, None) => NoKnownProcessRequest,
+                (Some(source), None) | (None, Some(source)) => source,
+                (Some(dxvk), Some(hud)) if dxvk == hud => dxvk,
+                (Some(_), Some(_)) => ExternalRequest,
+            };
+            Some(ClassifiedPolicy {
+                eligibility: (true, source == NoKnownProcessRequest),
+                texture_clear: reserved.is_empty(),
+                frame_limit: Some(source),
+            })
         }
     }
 
@@ -1929,7 +1955,7 @@ mod managed_render_launch {
             let mut origin = CommandOrigin::of(&base, true);
             let mut profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
             let apply = |cmd: &mut Command, profile: &PerformanceProfile| {
-                apply_profile_to_command_recording_limit(cmd, profile, &Default::default(), &[], None)
+                apply_profile_to_command_recording_limit(cmd, profile, &Default::default(), &[], None, |_| false)
             };
             origin.freeze_frame_limit(apply(&mut steam, &profile));
             let source = |origin: &CommandOrigin, cmd: &Command| origin.classified(cmd, |_| None).and_then(|c| c.frame_limit);
@@ -1977,6 +2003,54 @@ mod managed_render_launch {
             hz_origin.freeze_frame_limit(apply(&mut just_hz, &profile));
             assert_eq!(source(&hz_origin, &just_hz), Some(LaunchFrameLimitSource::NoKnownProcessRequest));
             assert!(just_hz.get_envs().any(|(key, value)| key == "AURORA_PERF_REFRESH_HZ" && value == Some(OsStr::new("120"))));
+        }
+
+        #[test]
+        fn w52_process_limits_respect_the_independent_final_hud_route() {
+            use crate::perf_profile::{apply_profile_to_command_recording_limit, FpsLimit, PerformanceProfile};
+            let base = Command::new("/fixture/game");
+            let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
+            let mut origin = CommandOrigin::of(&base, true);
+            let init = |cmd: &mut Command| {
+                apply_profile_to_command_recording_limit(cmd, &profile, &Default::default(), &[], None, |_| false)
+            };
+            let mut ordinary = Command::new(base.get_program());
+            origin.freeze_frame_limit(init(&mut ordinary));
+            let source = |cmd: &Command| origin.classified(cmd, |_| None).and_then(|p| p.frame_limit);
+            // Two project-created matching requests are still launch-only.
+            assert_eq!(source(&ordinary), Some(LaunchFrameLimitSource::AuroraStaticRequest { fps: 60 }));
+
+            for wrapper_value in ["MANGOHUD_CONFIG=fps_limit=45", "MANGOHUD_CONFIG=fps_limit=60"] {
+                let mut wrapped = Command::new("/usr/bin/env");
+                init(&mut wrapped);
+                wrapped.args([wrapper_value, "/fixture/game"]);
+                assert_eq!(source(&wrapped), Some(LaunchFrameLimitSource::ExternalRequest));
+            }
+
+            ordinary.env("MANGOHUD_CONFIGFILE", "/fixture/unread-config");
+            assert_eq!(source(&ordinary), None);
+            ordinary.env_remove("MANGOHUD_CONFIGFILE").env("DXVK_CONFIG", "fixture-unparsed");
+            assert_eq!(source(&ordinary), None);
+        }
+
+        #[test]
+        fn w52_hud_only_off_unverified_provider_is_not_cap_free() {
+            use crate::perf_profile::{apply_profile_to_command_recording_limit, OverlayLevel, PerformanceProfile};
+            for uses_proton in [false, true] {
+                for level in OverlayLevel::ALL.into_iter().filter(|level| *level != OverlayLevel::Off) {
+                    let profile = PerformanceProfile { overlay_level: level, ..Default::default() };
+                    let mut cmd = Command::new("/fixture/game");
+                    let mut origin = CommandOrigin::of(&cmd, uses_proton);
+                    origin.freeze_frame_limit(apply_profile_to_command_recording_limit(
+                        &mut cmd, &profile, &Default::default(), &[], None, |_| false,
+                    ));
+                    assert!(origin.classified(&cmd, |_| None).is_none());
+                    for unproven in ["fps_limit=0", "read_cfg,fps_limit=60", "fps_limit=60;fps_limit=0"] {
+                        cmd.env("MANGOHUD_CONFIG", unproven);
+                        assert!(origin.classified(&cmd, |_| None).is_none());
+                    }
+                }
+            }
         }
 
         fn identity(pid: u32, parent: u32, birth: u64, uid: u32) -> Process {
@@ -4495,7 +4569,14 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_op
     // At this boundary Vulkan has not offered a same-launch chain yet. An
     // eligible-looking session or installed layer is not native pacing proof.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    origin.freeze_frame_limit(crate::perf_profile::apply_to_command_recording_limit(&mut cmd, Some(app.app_id)));
+    origin.freeze_frame_limit(crate::perf_profile::apply_to_command_recording_limit(
+        &mut cmd, Some(app.app_id), |key| {
+            wrapper_touches_env_key(&opts.wrapper, key)
+                || (key == "MANGOHUD" && opts.wrapper.iter().any(|word| {
+                    matches!(word.as_str(), "mangohud" | "/usr/bin/mangohud" | "/bin/mangohud")
+                }))
+        },
+    ));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     crate::perf_profile::apply_to_command(&mut cmd, Some(app.app_id));
     apply_device_emulation_and_face_layout(app.app_id, user_launch_options, &mut cmd);

@@ -231,15 +231,29 @@ impl SystemStatus {
             if details.fault || details.low || percent.is_some_and(|p| p <= 15))
     }
 
-    /// Returns `true` when the system battery is explicitly discharging.
-    pub(crate) fn battery_discharging(&self) -> bool {
-        matches!(
-            self.health.battery,
+    /// Discharge direction from the selected pack; not inferred from level or AC power.
+    pub(crate) fn battery_discharge_direction(&self) -> Option<bool> {
+        match self.health.battery {
             Battery::Present {
                 charge: Charge::Discharging,
                 ..
+            } => Some(true),
+            Battery::Present {
+                charge: Charge::Charging | Charge::Full | Charge::Stopped,
+                ..
+            } => Some(false),
+            Battery::Present {
+                charge: Charge::Unknown,
+                ..
             }
-        )
+            | Battery::Unknown
+            | Battery::Absent => None,
+        }
+    }
+
+    /// Returns `true` when the system battery is explicitly discharging.
+    pub(crate) fn battery_discharging(&self) -> bool {
+        self.battery_discharge_direction() == Some(true)
     }
 
     /// Best-effort AC vs battery power source classification from live battery telemetry.
@@ -2422,6 +2436,54 @@ mod pack_power_tests {
         assert_eq!(changed, row);
         let peripheral = row.replace("NAME=battery", "NAME=mouse");
         assert_eq!(supplement_pack_fields(&peripheral, |_| panic!("peripheral read")), peripheral);
+    }
+}
+
+#[cfg(test)]
+mod low_battery_direction_tests {
+    use super::{Battery, Charge, Details, Health, SystemStatus};
+
+    #[test]
+    fn w52_battery_direction_evidence_is_independent_of_real_level_and_ac() {
+        for (charge, expected) in [
+            (Charge::Unknown, None),
+            (Charge::Discharging, Some(true)),
+            (Charge::Charging, Some(false)),
+            (Charge::Stopped, Some(false)),
+            (Charge::Full, Some(false)),
+        ] {
+            let mut status = SystemStatus::default();
+            // Independent evidence of online power is not a read of pack direction.
+            let details = Details {
+                vpower_ac: Some(true),
+                ..Details::default()
+            };
+            Health {
+                battery: Battery::Present {
+                    percent: Some(5),
+                    charge,
+                    details,
+                },
+                ..Health::default()
+            }
+            .apply(&mut status);
+            assert_eq!(status.battery_percent, Some(5));
+            assert_eq!(status.on_ac_power(), Some(true));
+            assert_eq!(status.battery_discharge_direction(), expected);
+            assert_eq!(status.battery_discharging(), expected == Some(true));
+        }
+
+        for battery in [Battery::Unknown, Battery::Absent] {
+            let mut status = SystemStatus::default();
+            Health {
+                battery,
+                ..Health::default()
+            }
+            .apply(&mut status);
+            assert_eq!(status.battery_percent, None);
+            assert_eq!(status.battery_discharge_direction(), None);
+            assert!(!status.battery_discharging());
+        }
     }
 }
 
