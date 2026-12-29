@@ -79,6 +79,61 @@ mod tests {
     }
 
     #[test]
+    fn w52_first_tail_seek_uses_verified_pts_before_any_eos() {
+        use crate::mp4::{Track, Codec, Sample};
+        let mut track = Track::local_index(1, 1_000_000,
+            Codec::H264 { nal_len: 4, sps: vec![], pps: vec![] }, 16, 16).unwrap();
+        track.duration = 8_000_000;
+        track.samples = vec![Sample {
+            offset: 0, size: 1, dts: 0, cts: 7_240_000, duration: 10_000, key: true,
+        }];
+        let spans = presentation_spans(&track, || true).unwrap();
+        let session = || crate::Player::new_shared(&egui::Context::default(), Default::default(), None);
+        let sh = session();
+        let mut st = sh.lock();
+        st.duration = 8.0;
+        st.target = st.ordinary_local_target(8.0).unwrap(); // raced table validation
+        assert_eq!(clipped_picture_span(spans[0], (st.target * 1e6).round() as i64, None), None);
+        super::install_seek_end(&mut st, &spans);
+        assert_eq!(st.clock, st.target);
+        assert_eq!((st.target * 1e6).round() as i64, 7_249_999);
+        assert_eq!(st.ordinary_local_target(7.241), Some(7.241));
+        assert_eq!(st.ordinary_local_target(0.0), Some(0.0));
+        assert!(!st.video_eos && !st.has_frame && st.local_frame_end.is_none());
+        assert_eq!(st.duration, 8.0);
+        let target = (st.ordinary_local_target(7.9).unwrap() * 1e6).round() as i64;
+        let presentation = clipped_picture_span(spans[0], target, None).unwrap();
+        assert_eq!(presentation, (7_249_999, 7_250_000));
+        drop(st);
+        let frame = || crate::local_codec::VideoFrame {
+            pts_us: Some(7_240_000), width: 1, height: 1, rgba: vec![255; 4],
+        };
+        super::picture(&sh, 0, presentation, frame()).unwrap();
+        let mut st = sh.lock();
+        assert_eq!(st.frames.len(), 1);
+        assert_eq!(st.local_frame_end, Some(7.25));
+        st.restart(0.0);
+        assert!(st.local_frame_end.is_none() && st.frames.is_empty());
+        assert_eq!((st.ordinary_local_target(8.0).unwrap() * 1e6).round() as i64, target);
+        drop(st);
+        sh.stop.store(true, std::sync::atomic::Ordering::Release);
+        super::picture(&sh, 0, presentation, frame()).unwrap();
+        assert!(sh.lock().frames.is_empty());
+
+        // Same nominal duration, different verified image. An unknown
+        // terminal length cannot borrow a previous image's seek bound.
+        let replacement = session();
+        let mut st = replacement.lock();
+        st.duration = 8.0;
+        assert_eq!(st.local_seek_end, None);
+        super::install_seek_end(&mut st, &[(1_000, 2_000), (2_000, 2_000)]);
+        assert_eq!(st.ordinary_local_target(7.9), Some(7.9));
+        super::install_seek_end(&mut st, &[(42_000, 42_001)]);
+        let tick = (st.ordinary_local_target(8.0).unwrap() * 1e6).round() as i64;
+        assert_eq!(tick, 42_000);
+    }
+
+    #[test]
     fn w52_local_picture_overlap_is_exact_and_never_fills_source_gaps() {
         use crate::native_file::SelectionBounds;
         let b = SelectionBounds { start_us: 38_000, end_us: 111_000 };
@@ -301,13 +356,23 @@ fn picture(sh:&Shared,epoch:u64,presentation:(i64,i64),frame:codec::VideoFrame)-
     drop(st);sh.notify();sh.repaint();Ok(())
 }
 
-fn video(sh:&Shared,t:&Track,b:&[u8])->Result<(),String>{
-    let mut dec=codec::Decoder::h264().map_err(|e|e.to_string())?;
-    let spans = presentation_spans(t, || !sh.stopped()).ok_or("Invalid local picture timeline")?;
-    let selection = sh.local.as_ref().and_then(|c| c.selection_bounds());
-    if selection.is_some_and(|b| !covered_selection(&spans,b)) {
-        return Err("No complete picture coverage of authorized selection".into());
+// Called once per verified image before either worker consumes a target.
+// Only a positive terminal interval can constrain a first seek. The decoder
+// still has to produce the matching picture and the UI must submit it.
+fn install_seek_end(st: &mut crate::St, spans: &[(i64,i64)]) {
+    let Some(&(pts, end)) = spans.last() else { return; };
+    if pts < 0 || end <= pts { return; }
+    st.local_seek_end = Some(end as f64 / 1e6);
+    // A seek may have arrived while the reader was validating this table.
+    if let Some(target) = st.ordinary_local_target(st.target) {
+        st.target = target;
+        st.clock = target;
     }
+}
+
+fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)])->Result<(),String>{
+    let mut dec=codec::Decoder::h264().map_err(|e|e.to_string())?;
+    let selection = sh.local.as_ref().and_then(|c| c.selection_bounds());
     while !sh.stopped(){
         let (epoch,target)={let st=sh.lock();(st.epoch,(st.target*1e6).round() as i64)};
         dec.flush().map_err(|e|e.to_string())?;
@@ -351,8 +416,18 @@ fn video(sh:&Shared,t:&Track,b:&[u8])->Result<(),String>{
 /// before the reader's terminal receipt can become available.
 pub(crate) fn play_verified(sh:&Arc<Shared>,movie:&mp4::Movie,bytes:&[u8])->Result<(),String>{
     let t=movie.video().ok_or("Missing local video")?;
+    let spans = presentation_spans(t, || !sh.stopped()).ok_or("Invalid local picture timeline")?;
+    let selection = sh.local.as_ref().ok_or("Missing local playback authorization")?.selection_bounds();
+    if let Some(bounds) = selection {
+        if !covered_selection(&spans,bounds) {
+            return Err("No complete picture coverage of authorized selection".into());
+        }
+    } else {
+        let mut st = sh.lock();
+        if sh.stopped() { return Ok(()); }
+        install_seek_end(&mut st, &spans);
+    }
     std::thread::scope(|scope|{
-        let selection = sh.local.as_ref().and_then(|c| c.selection_bounds());
         let audio_track = movie.audio().filter(|_| selection.is_none()
             || sh.local.as_ref().is_some_and(|c| c.selection_audio_available()));
         let aud=if let Some(a)=audio_track{
@@ -376,7 +451,7 @@ pub(crate) fn play_verified(sh:&Arc<Shared>,movie:&mp4::Movie,bytes:&[u8])->Resu
                 Err(_) => return Err("Could not start local audio".into()),
             }
         }else{None};
-        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||video(sh,t,bytes)))
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||video(sh,t,bytes,&spans)))
             .unwrap_or_else(|_|Err("Local picture worker stopped unexpectedly".into()));
         if let Err(e)=&result {if !sh.stopped(){sh.fail(e.as_str());}}
         if let Some(h)=aud {h.join().map_err(|_|"Could not join local audio")??;}
