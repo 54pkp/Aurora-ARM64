@@ -11910,7 +11910,8 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo {
-        if runtime_choice::show(bp, ui, f, id, &installed.install_dir, &mut y) {
+        let install_dir = installed.install_dir.clone();
+        if runtime_choice::show(bp, ui, f, id, &install_dir, &mut y) {
             display_preference(bp, ui, f, id, &mut y);
         }
         return y - top + 24.0 * s;
@@ -16061,8 +16062,9 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut plan = {
         let mut next = plan;
+        let force_probe_refresh = f.y && super::manage::install::install_probe_force_allowed(bp, ui, f, id, &next.picker);
         if let Some(choice) = bp.install.as_mut() {
-            next.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, f.y);
+            next.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, force_probe_refresh);
         }
         next
     };
