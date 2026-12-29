@@ -446,11 +446,21 @@ impl SteamConnectionStatus {
         (self!=Self::Online).then(||self.label())
     }
 
+    fn settings_destination(self, authenticated: bool) -> Option<usize> {
+        use super::super::settings::{ACCOUNT, INTERNET};
+        if !authenticated { return None; }
+        match self {
+            // The exact refusal is the only status that indicates re-login.
+            // Navigate only; Account keeps its existing sign-out/PIN checks.
+            Self::OnlineSignInRequired => Some(ACCOUNT),
+            Self::OfflineMode | Self::CachedOffline | Self::Reconnecting
+                | Self::Pending | Self::GoOnlineFailed => Some(INTERNET),
+            _ => None,
+        }
+    }
+
     fn settings_link(self, authenticated:bool) -> bool {
-        // Navigate to the existing Internet view/review only. While a retry
-        // is pending, the existing original button remains gated by its actor.
-        authenticated && matches!(self, Self::OfflineMode | Self::CachedOffline | Self::Reconnecting
-            | Self::Pending | Self::OnlineSignInRequired | Self::GoOnlineFailed)
+        self.settings_destination(authenticated).is_some()
     }
 }
 
@@ -2444,7 +2454,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         quick_access::steam_offline_switch::observe_connection_receipt(f);
     }
     let steam_status=steam_connection_status(f);
-    // One passive frame snapshot for drawing and the existing Internet link;
+    // One passive frame snapshot for drawing and the guarded Settings link;
     // no Steam connectivity inference and no new hardware read.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let header_wifi = {
@@ -2553,9 +2563,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let contacts_id = Id::unique("bp-header-status-contacts").with(ui.ctx().viewport_id());
     let mut contacts = ui.ctx().data(|data| data.get_temp::<HeaderStatusGate>(contacts_id)).unwrap_or_default();
     let connection_id = Status::Connection.id();
+    let connection_transport = f.app.state.launch_epoch;
     let connection_key=targets[Status::Connection as usize].map(|_|(steam_status,f.app.qam_identity_epochs().0));
     let (connection_changed, voice_changed) = contacts.show_with_identity(
-        ui.ctx().cumulative_frame_nr(), (visit, owner, f.app.state.launch_epoch), targets, pressed_at,
+        ui.ctx().cumulative_frame_nr(), (visit, owner, connection_transport), targets, pressed_at,
         HeaderStatusIdentity {
             connection: connection_key, voice: voice_key,
             download: link.map(|(_, worker, _)| worker),
@@ -2607,14 +2618,17 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             gear_focused = hit.focused.then_some(rect);
         }
 
-        if register_right && let Some(rect)=contacts.visible(Status::Connection) {
+        if register_right && let Some(rect)=contacts.visible(Status::Connection)
+            && let Some(destination)=steam_status.settings_destination(signed_in)
+        {
             let hit=header_status_hit(&mut bp.focus, ui, Status::Connection, rect, clip, &contacts, pointer_at);
             if let Some(response)=&hit.response {
                 connection_link = Some(rect);
                 let label=steam_status.label();
                 response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,label));
                 if contacts.stable(Status::Connection) {
-                    let _=response.clone().on_hover_text(format!("{} · {}",label,t!("Internet")));
+                    let target=if destination==super::super::settings::ACCOUNT { t!("Account") } else { t!("Internet") };
+                    let _=response.clone().on_hover_text(format!("{} · {}",label,target));
                 }
                 super::super::qa_state::record_focus_label(connection_id,rect,label);
             }
@@ -2623,10 +2637,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
                 && steam_connection_status(f)==steam_status
                 && crate::offline_ui::session_owner(&f.app.state)==Some(owner)
                 && f.app.qam_identity_epochs().0==connection_key.map(|(_,login)|login).unwrap_or_default()
+                && f.app.state.launch_epoch==connection_transport && bp.page_focus_epoch==visit
+                && !ui.ctx().will_discard() && !ui.input(|i| i.key_pressed(egui::Key::Escape))
                 && super::super::handoff::focused(ui.ctx())
             {
                 register_right=false;
-                bp.open_settings_at(super::super::settings::INTERNET,f.now);
+                bp.open_settings_at(destination,f.now);
             }
         }
 
@@ -7096,6 +7112,39 @@ mod tests {
             assert!(!status.settings_link(false));
         }
         assert!(!S::ConnectionFailed.settings_link(false));
+    }
+
+    #[test]
+    fn w52_only_current_header_auth_refusal_routes_to_account_and_retires_old_touch() {
+        use super::super::super::settings::{ACCOUNT, INTERNET};
+        use HeaderStatusAction as A;
+        use SteamConnectionStatus as S;
+        use quick_access::steam_offline_switch::ConnectionActivity as C;
+        let denied = with_connection_activity(S::CachedOffline, Some(C::AuthenticationRequired));
+        assert_eq!(denied.settings_destination(true), Some(ACCOUNT));
+        assert_eq!(denied.settings_destination(false), None);
+        for status in [S::OfflineMode, S::CachedOffline, S::Reconnecting, S::Pending, S::GoOnlineFailed] {
+            assert_eq!(status.settings_destination(true), Some(INTERNET));
+        }
+        for status in [S::Connecting, S::NotSignedIn, S::Online, S::ConnectionFailed, S::NetworkUnreachable] {
+            assert_eq!(with_connection_activity(status, Some(C::AuthenticationRequired)).settings_destination(true), None);
+        }
+
+        let mut gate = HeaderStatusGate::default();
+        let r = Rect::from_min_size(pos2(20.0, 4.0), vec2(70.0, 35.0));
+        let mut cells = [None; A::ALL.len()];
+        cells[A::Connection as usize] = Some(r);
+        let scope = (1, 7, 30);
+        gate.show_with_connection(1, scope, cells, None, Some((S::CachedOffline, 4)));
+        gate.show_with_connection(2, scope, cells, Some(r.center()), Some((S::CachedOffline, 4)));
+        assert!(gate.accepts(A::Connection, true, Some(r.center())));
+        gate.show_with_connection(3, scope, cells, None, Some((denied, 4)));
+        assert!(!gate.accepts(A::Connection, true, Some(r.center())));
+        assert!(!gate.accepts(A::Connection, false, None));
+        gate.show_with_connection(4, scope, cells, Some(r.center()), Some((denied, 4)));
+        assert!(gate.accepts(A::Connection, true, Some(r.center())));
+        gate.show_with_connection(5, (1, 7, 31), cells, None, Some((denied, 4)));
+        assert!(!gate.accepts(A::Connection, true, Some(r.center())));
     }
 
     #[test]
