@@ -7,6 +7,9 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 const EXIT: f64 = 0.080;
 const ENTER: f64 = 0.320;
+// Official SteamGameMode ContentTransition enter/exit start geometry.
+const EXIT_TRAVEL: f32 = 0.10;
+const ENTER_TRAVEL: f32 = 0.40;
 #[cfg(test)]
 const TOTAL: f64 = EXIT + ENTER;
 const LIMIT: usize = 2048;
@@ -95,14 +98,14 @@ impl Timeline {
             exit_secs: EXIT,
             enter_secs: ENTER,
             exit_from: origin,
-            exit_to: -dir * 0.1,
-            enter_from: (dir * 0.1, 0.0),
+            exit_to: -dir * EXIT_TRAVEL,
+            enter_from: (dir * ENTER_TRAVEL, 0.0),
         }
     }
 
     // When policy forbids an outgoing snapshot (Home), exiting would only
-    // erase the actual incoming page. Keep the directional CSS entrance on
-    // live ink, fully readable from its first pass, without retaining a frame.
+    // erase the actual incoming page. Keep the existing short, opaque
+    // live entrance instead of revealing the full 40% from a retained frame.
     fn live_entry(start: f64, off: f32) -> Self {
         Self {
             start,
@@ -110,14 +113,14 @@ impl Timeline {
             enter_secs: ENTER,
             exit_from: (0.0, 1.0),
             exit_to: 0.0,
-            enter_from: (off, 1.0),
+            enter_from: (off.clamp(-EXIT_TRAVEL, EXIT_TRAVEL), 1.0),
         }
     }
 
     fn reverse(start: f64, off: f32, alpha: f32) -> Self {
         // Return only over the distance already travelled. Keep a t=0
         // sample even for an instantaneous A->B->A on the first frame.
-        let distance = (off.abs() / 0.1).max(1.0 - alpha).clamp(0.0, 1.0);
+        let distance = (off.abs() / EXIT_TRAVEL).max(1.0 - alpha).clamp(0.0, 1.0);
         Self {
             start,
             exit_secs: 0.0,
@@ -296,6 +299,7 @@ impl BodyPaint {
         let layer = ui.layer_id();
         let domain = scope.filter(|_| {
             !boundary_blocked && now.is_finite() && view.is_finite() && body.is_finite()
+                && has_visible_body(ui, body)
                 && view.is_positive() && body.is_positive() && ppp.is_finite() && ppp > 0.0
         }).map(|scope| PaintDomain {
             scope, hidden: hidden.cloned(), view, body, ppp,
@@ -346,7 +350,7 @@ impl BodyPaint {
                             // A->B->C: A is still exiting; retain its clock
                             // and paint. Only the destination's entry changes.
                             p.to = to;
-                            p.timeline.enter_from = (dir * 0.1, 0.0);
+                            p.timeline.enter_from = (dir * ENTER_TRAVEL, 0.0);
                             (p, false, false)
                         }
                         Phase::Enter(off, alpha) => {
@@ -407,12 +411,18 @@ impl BodyPaint {
         // the source before any old shapes or altered geometry can be used.
         let ctx = ui.ctx();
         if interrupted || boundary_blocked || boundary != self.pending.domain.boundary
+            || !has_visible_body(ui, self.body)
             || super::settings_paint::native_text_scale_pct(ctx) != self.pending.domain.text_pct
         {
             return;
         }
         let end = ctx.graphics(|g| g.get(self.layer).map_or(self.first, |l| l.next_idx()));
         if self.capture {
+            if end.0 == self.first.0 {
+                // A mounted body can emit no shapes (hidden/deferred draw).
+                // Do not create a synthetic entrance or a repaint lease.
+                return;
+            }
             let outgoing = self.pending.timeline.sample(self.now);
             // A redirect can land exactly on the clear boundary of the
             // previous entrance. There is then no visible ink to exit again.
@@ -539,6 +549,10 @@ impl BodyPaint {
     }
 }
 
+fn has_visible_body(ui: &Ui, body: Rect) -> bool {
+    ui.is_visible() && body.intersect(ui.clip_rect()).is_positive()
+}
+
 fn transformable(s: &Shape) -> bool {
     match s {
         Shape::Callback(_) => false,
@@ -584,8 +598,8 @@ mod tests {
     #[test]
     fn mt14_css_timeline() {
         assert_eq!(phase(0., 1.), Phase::Exit(0., 1.));
-        assert_eq!(phase(EXIT, 1.), Phase::Enter(0.1, 0.));
-        assert_eq!(phase(EXIT, -1.), Phase::Enter(-0.1, 0.));
+        assert_eq!(phase(EXIT, 1.), Phase::Enter(0.4, 0.));
+        assert_eq!(phase(EXIT, -1.), Phase::Enter(-0.4, 0.));
         assert_eq!(phase(TOTAL, 1.), Phase::Done);
         assert_eq!(phase(f64::NAN, 1.), Phase::Done);
         assert_eq!(phase(-0.01, 1.), Phase::Done);
@@ -775,6 +789,119 @@ mod tests {
     }
 
     #[test]
+    fn w52_tab_content_translation_uses_distinct_official_entry_and_exit_extents() {
+        // Raw geometry from the official right/left ContentTransition
+        // selectors: 10% outward, 40% inward, with separate timing curves.
+        // Invert each reported CSS cubic-bezier independently for these samples.
+        for direction in [-1.0, 1.0] {
+            let timeline = Timeline::new(0.0, direction, (0.0, 1.0));
+            let Phase::Exit(out, out_alpha) = timeline.sample(0.040) else { panic!() };
+            let Phase::Enter(in_start, start_alpha) = timeline.sample(0.080) else { panic!() };
+            let Phase::Enter(in_quarter, in_alpha) = timeline.sample(0.160) else { panic!() };
+            for width in [800.0, 1000.0, 1136.0, 1200.0] {
+                assert!((out * width - (-0.023_401_13 * direction * width)).abs() < 0.001);
+                assert_eq!(in_start * width, 0.4 * direction * width);
+                assert!((in_quarter * width - (0.145_620_42 * direction * width)).abs() < 0.001);
+            }
+            assert!((out_alpha - 0.765_988_7).abs() < 0.000_002);
+            assert_eq!(start_alpha, 0.0);
+            assert!((in_alpha - 0.635_948_96).abs() < 0.000_002);
+            assert_eq!(timeline.sample(0.400), Phase::Done);
+            assert_eq!(timeline.next_delay(0.400), None);
+            let unretained = Timeline::live_entry(0.0, 0.4 * direction);
+            assert_eq!(unretained.sample(0.0), Phase::Enter(0.1 * direction, 1.0));
+        }
+    }
+
+    #[test]
+    fn w52_tab_three_shoulder_reversals_use_the_visible_pose_each_time() {
+        let ctx = Context::default();
+        let scope = Some(Id::new("owner-visit"));
+        let key = Id::new("w52-tab-three-edges");
+        let previous = egui::Color32::RED;
+        let next = egui::Color32::GREEN;
+
+        // Independent samples of the CSS cubic-beziers at 40, 52, 68 and
+        // 88 ms. The first 40 ms traverse half of the 80 ms exit timeline,
+        // not half of the 80 pt horizontal translation.
+        let rb = direction(0, 1, 2, false, true);
+        let lb = direction(1, 0, 2, true, false);
+        let start = motion_frame(&ctx, key, scope, 0.0, 0, Some((1, rb)), previous, vec![]);
+        assert_sampled_ink(start.2, 0.0, 1.0, previous);
+        let first = motion_frame(&ctx, key, scope, 0.040, 1, Some((0, lb)), next, vec![]);
+        assert_sampled_ink(first.2, -0.023_401_13, 0.765_988_7, previous);
+        let second = motion_frame(&ctx, key, scope, 0.052, 0, Some((1, rb)), previous, vec![]);
+        assert_sampled_ink(second.2, -0.011_796_78, 0.882_032_16, previous);
+        let third = motion_frame(&ctx, key, scope, 0.068, 1, Some((0, lb)), next, vec![]);
+        assert_sampled_ink(third.2, -0.015_068_43, 0.849_315_64, previous);
+        let live = motion_frame(&ctx, key, scope, 0.088, 0, None, previous, vec![]);
+        assert_sampled_ink(live.2, -0.002_906_81, 0.970_931_95, previous);
+        for frame in [start, first, second, third, live] {
+            assert!(frame.0 && !frame.1);
+        }
+
+        // Both page exit and reduced motion revoke the existing render scope.
+        let cancelled = motion_frame(&ctx, key, None, 0.094, 0, None, previous, vec![]);
+        assert!(!cancelled.0 && !cancelled.1);
+        assert_sampled_ink(cancelled.2, 0.0, 1.0, previous);
+        let resumed = motion_frame(&ctx, key, scope, 0.100, 0, None, previous, vec![]);
+        assert!(!resumed.0 && !resumed.1);
+        assert_sampled_ink(resumed.2, 0.0, 1.0, previous);
+    }
+
+    #[test]
+    fn w52_tab_no_paint_or_no_visible_body_holds_no_repaint_lease() {
+        let ctx = Context::default();
+        let scope = Some(Id::new("owner-visit"));
+        let key = Id::new("w52-tab-hidden");
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let body = Rect::from_min_max(egui::pos2(0.0, 120.0), view.max);
+        let header_clip = Rect::from_min_max(view.min, egui::pos2(800.0, 100.0));
+        let run = |time, clip, invisible, current, switch, draw| {
+            let mut active = false;
+            let mut frame = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), time: Some(time), ..Default::default()
+            }, |ui| {
+                let builder = egui::UiBuilder::new().max_rect(view);
+                let builder = if invisible { builder.invisible() } else { builder };
+                let mut child = ui.new_child(builder);
+                child.set_clip_rect(clip);
+                let (motion, fence) = BodyPaint::begin(
+                    &child, key, scope, None, view, body, time, current, switch, false,
+                );
+                assert!(!fence);
+                active = motion.is_some();
+                if draw {
+                    child.painter().rect_filled(body.shrink(25.0), 0.0, egui::Color32::RED);
+                }
+                if let Some(motion) = motion { motion.finish(&child, false); }
+            });
+            let pending = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_some());
+            let repaint = frame.viewport_output.get(&egui::ViewportId::ROOT)
+                .expect("root repaint output").repaint_delay;
+            frame.textures_delta.clear();
+            (active, pending, repaint)
+        };
+
+        for time in [0.0, 0.01, 0.02] {
+            run(time, view, false, 0, None, true);
+        }
+        let idle = run(0.03, view, false, 0, None, true);
+        assert_eq!(idle, (false, false, Duration::MAX));
+
+        let started = run(0.04, view, false, 0, Some((1, 1.0)), true);
+        assert!(started.0 && started.1 && started.2 < idle.2);
+        let clipped = run(0.05, header_clip, false, 1, None, true);
+        assert_eq!(clipped, idle, "the mounted but fully clipped body owns no wake");
+        assert_eq!(run(0.06, view, false, 1, None, true), idle, "no stale slide on return");
+
+        let empty = run(0.07, view, false, 1, Some((0, -1.0)), false);
+        assert_eq!(empty, (true, false, Duration::MAX), "an empty capture has no live entry to repaint");
+        let invisible = run(0.08, view, true, 0, Some((1, 1.0)), true);
+        assert_eq!(invisible, idle, "positive body geometry does not make a hidden UI visible");
+    }
+
+    #[test]
     fn mt14_home_live_redirect_never_retains_viewer_ink() {
         let ctx = Context::default();
         let key = Id::new("mt14-home-private");
@@ -789,19 +916,19 @@ mod tests {
             frame
         };
         assert_sampled_ink(run(0.0, 0, Some((1, 1.0)), red).2, 0.0, 1.0, red);
-        let Phase::Enter(off, alpha) = Timeline::live_entry(0.0, 0.1).sample(0.04) else { panic!() };
+        let Phase::Enter(off, alpha) = Timeline::live_entry(0.0, 0.4).sample(0.04) else { panic!() };
         assert!(off > 0.0 && alpha == 1.0);
         assert_sampled_ink(run(0.04, 1, None, green).2, off, alpha, green);
 
         // Two reversals at controller speed, during the old exit window.
         // The switch pass reuses the visible offset on fresh outgoing ink,
         // never a replay of the other tab or an all-Noop frame.
-        let Phase::Enter(off, alpha) = Timeline::live_entry(0.0, 0.1).sample(0.05) else { panic!() };
+        let Phase::Enter(off, alpha) = Timeline::live_entry(0.0, 0.4).sample(0.05) else { panic!() };
         assert_sampled_ink(run(0.05, 1, Some((0, -1.0)), green).2, off, alpha, green);
-        let Phase::Enter(off, alpha) = Timeline::live_entry(0.05, -0.1).sample(0.06) else { panic!() };
+        let Phase::Enter(off, alpha) = Timeline::live_entry(0.05, -0.4).sample(0.06) else { panic!() };
         assert!(off < 0.0 && alpha == 1.0);
         assert_sampled_ink(run(0.06, 0, Some((1, 1.0)), red).2, off, alpha, red);
-        let Phase::Enter(off, alpha) = Timeline::live_entry(0.06, 0.1).sample(0.07) else { panic!() };
+        let Phase::Enter(off, alpha) = Timeline::live_entry(0.06, 0.4).sample(0.07) else { panic!() };
         assert!(off > 0.0 && alpha == 1.0);
         assert_sampled_ink(run(0.07, 1, None, green).2, off, alpha, green);
 
