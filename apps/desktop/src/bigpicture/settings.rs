@@ -378,6 +378,8 @@ pub struct SettingsState {
     network_transition_focus: Option<(Id, Option<usize>)>,
     // Transient view identity; never the preferred installation drive.
     storage_volume_view: Option<storage_details::VolumeKey>,
+    // Transient read-only explanation, never a storage setting or operation.
+    storage_other_info: Option<storage_details::RootOtherInfoVisit>,
     storage_volume_tab_ids: Vec<Id>,
     storage_copy_return: Option<(model::SteamId, storage_details::StorageCopyRow)>,
     storage_detail_parent: Option<StorageDetailParent>,

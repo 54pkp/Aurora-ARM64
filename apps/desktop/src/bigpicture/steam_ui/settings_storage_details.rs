@@ -1062,7 +1062,68 @@ fn root_legend_positions(sizes: &[egui::Vec2], width: f32, gap: f32, line_gap: f
     (positions, top + line_height)
 }
 
+const ROOT_OTHER_USAGE: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RootOtherInfoVisit {
+    pub(super) visit: u64,
+    pub(super) opened: u64,
+    pub(super) opener: Id,
+}
+
+impl RootOtherInfoVisit {
+    pub(super) fn can_restore(
+        self, visit: u64, opened: u64, volume: Option<&VolumeKey>, rendered_ids: &[Id],
+    ) -> bool {
+        self.visit == visit && self.opened == opened && rendered_ids.contains(&self.opener)
+            && volume.is_some_and(|volume| root_other_info_id(volume) == self.opener)
+    }
+}
+
+// Mouse-only interest is transient and keeps the reference's short delay.
+// It is never authority to open, focus or operate a settings row.
+pub(super) fn root_other_hover_ready(
+    ctx: &egui::Context, hovered: Option<(RootOtherInfoVisit, Rect, f32)>,
+) -> Option<(Rect, f32)> {
+    let key = Id::unique(("bp-storage-other-hover", ctx.viewport_id()));
+    let Some((owner, rect, scale)) = hovered else {
+        ctx.data_mut(|data| data.remove::<(RootOtherInfoVisit, Rect, u64, f64)>(key));
+        return None;
+    };
+    let now = ctx.input(|i| i.time);
+    let frame = ctx.cumulative_frame_nr();
+    let began = ctx.data_mut(|data| {
+        let began = data.get_temp::<(RootOtherInfoVisit, Rect, u64, f64)>(key)
+            .filter(|(old, old_rect, old_frame, was)|
+                *old == owner && *old_rect == rect && frame.saturating_sub(*old_frame) <= 1 && *was <= now)
+            .map_or(now, |(_, _, _, was)| was);
+        data.insert_temp(key, (owner, rect, frame, began));
+        began
+    });
+    let remaining = 0.3 - (now - began);
+    if remaining > 0.0 {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        None
+    } else { Some((rect, scale)) }
+}
+
+pub(super) fn root_other_info_id(volume: &VolumeKey) -> Id {
+    // Fresh observations of the same mount retain the opener; replacement
+    // at the same spelling is a different target.
+    Id::unique(("bp-storage-other-info", &volume.root, &volume.mount))
+}
+
+pub(super) fn root_other_info_heading() -> String {
+    i18n::steam_loc_or("#ContentManagement_OtherToolTip_Header", t!("Non-Steam storage"))
+}
+
+fn root_other_info_description() -> String {
+    i18n::steam_loc_or("#ContentManagement_OtherToolTip_Description",
+        t!("Files on this drive that Steam does not manage, such as the operating system, documents, or other apps."))
+}
+
 struct RootLegendItem {
+    info_mark: Option<(Pos2, f32)>,
     title: Arc<Galley>,
     amount: Arc<Galley>,
     amount_offset: egui::Vec2,
@@ -1112,24 +1173,38 @@ fn root_legend_items(
         let value = values[i].map(usage_bytes).unwrap_or_else(|| unknown.to_owned());
         let title = measure(&labels[i]);
         let amount = measure(&value);
+        // Always reserve the same icon slot for this category, even for an
+        // unknown/zero observation. Only an observed positive usage paints
+        // and registers the disclosure.
+        let badge = (11.0 * scale).min(text_width * 0.25);
+        let info_width = if i == ROOT_OTHER_USAGE { badge + inline_gap } else { 0.0 };
+        let min_target = if i == ROOT_OTHER_USAGE { 44.0 } else { 0.0 };
+        let marker = |title: &Galley| (i == ROOT_OTHER_USAGE).then(|| (
+            pos2(title.size().x.ceil() + inline_gap + badge / 2.0,
+                title.size().y.min(font.size * 1.2).max(badge) / 2.0),
+            badge / 2.0,
+        ));
         let reserved = amount_width.max(amount.size().x.ceil());
-        let natural = title.size().x.ceil() + inline_gap + reserved;
+        let natural = title.size().x.ceil() + info_width + inline_gap + reserved;
         if natural <= text_width {
             let height = title.size().y.max(amount.size().y).max(dot);
             RootLegendItem {
-                amount_offset: vec2(title.size().x.ceil() + inline_gap, 0.0),
-                size: vec2(prefix + natural, height),
+                info_mark: marker(&title),
+                amount_offset: vec2(title.size().x.ceil() + info_width + inline_gap, 0.0),
+                size: vec2((prefix + natural).max(min_target.min(inner)), height.max(min_target)),
                 title, amount,
             }
         } else {
-            let title = if title.size().x <= text_width { title }
-                else { storage_text_galley(p, &labels[i], font.clone(), text_width) };
+            let title_width = (text_width - info_width).max(1.0);
+            let title = if title.size().x.ceil() <= title_width { title }
+                else { storage_text_galley(p, &labels[i], font.clone(), title_width) };
             let amount = if amount.size().x <= text_width { amount }
                 else { storage_text_galley(p, &value, font.clone(), text_width) };
             let offset = title.size().y.max(dot) + stack_gap;
             RootLegendItem {
+                info_mark: marker(&title),
                 amount_offset: vec2(0.0, offset),
-                size: vec2(inner, offset + amount_height.max(amount.size().y)),
+                size: vec2(inner, (offset + amount_height.max(amount.size().y)).max(min_target)),
                 title, amount,
             }
         }
@@ -1138,8 +1213,8 @@ fn root_legend_items(
 
 pub(super) fn paint_root_capacity(
     p: &Painter, origin: Pos2, width: f32, scale: f32, text_scale: f32,
-    label: &str, model: &RootCapacity,
-) -> f32 {
+    label: &str, model: &RootCapacity, allow_info: bool,
+) -> (f32, Option<Rect>) {
     use egui::vec2;
     let s = primitives::sanitize_scale(scale);
     let inset = (8.0 * s).min(width * 0.12);
@@ -1194,6 +1269,7 @@ pub(super) fn paint_root_capacity(
     let legend = pos2(left, bar.bottom() + 8.0 * s);
     let clip = Rect::from_min_size(legend, vec2(inner, height)).intersect(p.clip_rect());
     let p = p.with_clip_rect(clip);
+    let mut other_info = None;
     for (i, (item, pos)) in items.into_iter().zip(positions).enumerate() {
         let top = legend + pos.to_vec2();
         let center = top + vec2(dot / 2.0, (item.title.size().y.min(font.size * 1.2)).max(dot) / 2.0);
@@ -1204,10 +1280,62 @@ pub(super) fn paint_root_capacity(
                 Stroke::new(1.0, SpPalette::GREYNEUTRAL_11));
         }
         let text = top + vec2(before_text, 0.0);
+        if allow_info && let Some((mark, radius)) = item.info_mark
+            && model.values[ROOT_OTHER_USAGE].is_some_and(|n| n > 0)
+        {
+            let center = text + mark.to_vec2();
+            p.circle_filled(center, radius, SpPalette::GREYNEUTRAL_11);
+            let ink = SpPalette::GREYNEUTRAL_6;
+            p.circle_filled(center - vec2(0.0, radius * 0.43), radius * 0.16, ink);
+            p.line_segment([center - vec2(0.0, radius * 0.02), center + vec2(0.0, radius * 0.58)],
+                Stroke::new(radius * 0.30, ink));
+            // Whole cell is the target, not the 11-point glyph. Geometry
+            // remains in the same row and never claims the neighbouring item.
+            other_info = Some(Rect::from_min_size(top, item.size));
+        }
         p.galley(text, item.title, SpPalette::GREYNEUTRAL_12);
         p.galley(text + item.amount_offset, item.amount, SpPalette::GREYNEUTRAL_11);
     }
-    legend.y + height + 14.0 * s
+    (legend.y + height + 14.0 * s, other_info)
+}
+
+// A pointer hover uses the reference-style card above its marker where it
+// fits. An explicit pad/touch disclosure is in-flow so short panes can
+// scroll to read all localized copy without covering actionable rows.
+pub(super) fn paint_root_other_info(
+    p: &Painter, pane: Rect, marker: Rect, inline_top: Option<f32>,
+    scale: f32, text_scale: f32,
+) -> Option<f32> {
+    use egui::vec2;
+    if !pane.is_positive() || !marker.is_positive() { return None; }
+    let s = primitives::sanitize_scale(scale);
+    let width = (400.0 * s).min(pane.width());
+    let pad = (12.0 * s).min(width * 0.10);
+    let room = (width - 2.0 * pad).max(1.0);
+    let title = storage_text_galley(p, &root_other_info_heading(),
+        settings_paint::with_text_scale(w::font_semibold(14.0 * s), text_scale), room);
+    let body = storage_text_galley(p, &root_other_info_description(),
+        settings_paint::with_text_scale(w::font(13.0 * s), text_scale), room);
+    let gap = 6.0 * s;
+    let height = 2.0 * pad + title.size().y + gap + body.size().y;
+    let left = (marker.center().x - width / 2.0)
+        .clamp(pane.left(), (pane.right() - width).max(pane.left()));
+    let top = if let Some(y) = inline_top { y } else {
+        let above = marker.top() - gap - height;
+        let below = marker.bottom() + gap;
+        if above >= pane.top() { above }
+        else if below + height <= pane.bottom() { below }
+        else { return None; }
+    };
+    let r = Rect::from_min_size(pos2(left, top), vec2(width, height));
+    let p = p.with_clip_rect(p.clip_rect().intersect(pane));
+    p.rect_filled(r, paint::radius(6.0 * s), SpPalette::GREYNEUTRAL_6);
+    p.rect_stroke(r, paint::radius(6.0 * s), Stroke::new(1.0, SpPalette::GREYNEUTRAL_11), StrokeKind::Inside);
+    let at = r.min + vec2(pad, pad);
+    let next = at + vec2(0.0, title.size().y + gap);
+    p.galley(at, title, SpPalette::GREYNEUTRAL_12);
+    p.galley(next, body, SpPalette::GREYNEUTRAL_11);
+    Some(r.bottom())
 }
 
 pub(super) const ROOT_SORT_PREFIX: &str = "storage-root-sort-";
@@ -2772,8 +2900,8 @@ mod tests {
                     let small_model = capacity("/fixture/small", 1, small, 16);
                     let huge_model = capacity("/fixture/large", 2, huge, 1 << 55);
                     assert_eq!(
-                        paint_root_capacity(p, origin, width, scale, text_scale, path, &small_model),
-                        paint_root_capacity(p, origin, width, scale, text_scale, path, &huge_model),
+                        paint_root_capacity(p, origin, width, scale, text_scale, path, &small_model, true).0,
+                        paint_root_capacity(p, origin, width, scale, text_scale, path, &huge_model, true).0,
                     );
                 });
                 out.textures_delta.clear();
@@ -2785,6 +2913,71 @@ mod tests {
                         egui::Shape::Text(text) if text.galley.job.text == amount)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w52_storage_other_info_uses_only_positive_measured_usage_and_a_stable_slot() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut volume = root_focus_volume("/fixture/storage-other", 1, Instant::now());
+        let marker_id = root_other_info_id(&volume);
+        volume.receipt += std::time::Duration::from_secs(1);
+        assert_eq!(root_other_info_id(&volume), marker_id);
+        let replacement = root_focus_volume("/fixture/storage-other", 2, volume.receipt);
+        assert_ne!(root_other_info_id(&replacement), marker_id);
+        let visit = RootOtherInfoVisit { visit: 7, opened: 9, opener: marker_id };
+        assert!(visit.can_restore(7, 9, Some(&volume), &[marker_id]));
+        assert!(!visit.can_restore(8, 9, Some(&volume), &[marker_id]));
+        assert!(!visit.can_restore(7, 9, Some(&replacement), &[marker_id]));
+        assert!(!visit.can_restore(7, 9, Some(&volume), &[]));
+        let origin = pos2(20.0, 30.0);
+        for (width, text_scale) in [(98.0, 1.5), (280.0, 1.42), (984.0, 1.0)] {
+            let mut seen = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter();
+                let draw = |other, allowed| {
+                    let capacity = RootCapacity {
+                        volume: volume.clone(), frame: 0, pass: 0,
+                        values: [Some(1), None, Some(1), Some(1), other, Some(3)], total: Some(20),
+                    };
+                    paint_root_capacity(p, origin, width, 1.0, text_scale, "/fixture/storage-other",
+                        &capacity, allowed)
+                };
+                let known = draw(Some(5), true);
+                let pane = Rect::from_min_max(origin, pos2(origin.x + width, origin.y + 180.0));
+                let bottom = known.1.and_then(|r| paint_root_other_info(p, pane, r, Some(known.0), 1.0, text_scale));
+                seen = Some((known, draw(Some(0), true), draw(None, true), draw(Some(5), false), bottom));
+            });
+            out.textures_delta.clear();
+            let (known, zero, unknown, elsewhere, bottom) = seen.unwrap();
+            let marker = known.1.expect("a positive same-volume measurement exposes real information");
+            assert!(marker.height() >= 44.0 && marker.right() <= origin.x + width);
+            assert_eq!(zero, (known.0, None));
+            assert_eq!(unknown, (known.0, None));
+            assert_eq!(elsewhere, (known.0, None));
+            assert!(bottom.is_some_and(|y| y > known.0), "wrapped copy contributes scroll extent");
+        }
+    }
+
+    #[test]
+    fn w52_storage_other_tooltip_hover_retires_on_pointer_and_geometry_changes() {
+        let ctx = egui::Context::default();
+        let volume = root_focus_volume("/fixture/other-hover", 1, Instant::now());
+        let owner = RootOtherInfoVisit { visit: 1, opened: 2, opener: root_other_info_id(&volume) };
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), egui::vec2(80.0, 44.0));
+        let moved = rect.translate(egui::vec2(1.0, 0.0));
+        for (time, interest, expected) in [
+            (1.0, Some(rect), None), (1.1, Some(rect), None),
+            (1.4, Some(rect), Some(rect)), (1.41, Some(moved), None),
+            (1.8, None, None), (1.81, Some(rect), None),
+        ] {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                result = root_other_hover_ready(ui.ctx(), interest.map(|r| (owner, r, 1.0)));
+            });
+            out.textures_delta.clear();
+            assert_eq!(result.map(|(r, _)| r), expected);
         }
     }
 

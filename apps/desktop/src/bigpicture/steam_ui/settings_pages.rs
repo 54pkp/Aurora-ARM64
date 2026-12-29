@@ -2767,6 +2767,8 @@ mod row_renderer {
             let mut picked: Option<Act> = None;
             let mut volume_pick = None;
             let mut storage_volume_in_pass = None;
+            let mut storage_other_info_scope = None;
+            let mut storage_other_hover = None;
             let mut picked_step: Option<(StepAct, ChoiceChange)> = None;
             let mut first_row = None;
             let mut reveal = None;
@@ -3767,8 +3769,56 @@ mod row_renderer {
                             && let Some(capacity) = storage_volume_in_pass.as_ref()
                                 .and_then(|volume| storage_details::root_capacity(child.ctx(), volume))
                         {
-                            y = storage_details::paint_root_capacity(
-                                &q, pos2(x, y), width, row_scale, text, &label, &capacity) + row_gap;
+                            let (after_legend, other) = storage_details::paint_root_capacity(
+                                &q, pos2(x, y), width, row_scale, text, &label, &capacity, steam_launcher);
+                            y = after_legend;
+                            if let Some(rect) = other
+                                && let Some(volume) = storage_volume_in_pass.as_ref()
+                            {
+                                let id = storage_details::root_other_info_id(volume);
+                                let scope = storage_details::RootOtherInfoVisit {
+                                    visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(), opener: id,
+                                };
+                                let heading = storage_details::root_other_info_heading();
+                                paint::qa_record_control(&q, rect.intersect(row_clip), &heading);
+                                let bounds = (id, rect.top() - row_top, rect.bottom() - row_top);
+                                let index = rendered_rows.len();
+                                rendered_rows.push(bounds);
+                                first_row.get_or_insert(bounds);
+                                let hit = body_input.focus_item(&mut bp.focus, &child, id, rect, row_clip);
+                                if body_input.active && child.is_enabled() {
+                                    storage_other_info_scope = Some(scope);
+                                }
+                                let mut open = storage_other_info_scope.is_some()
+                                    && bp.settings.storage_other_info == storage_other_info_scope;
+                                if let Some(response) = &hit.response {
+                                    response.widget_info(|| egui::WidgetInfo::selected(
+                                        egui::WidgetType::Button, body_input.active, open, heading.clone()));
+                                }
+                                if hit.focused {
+                                    bp.settings.last_row_index = Some(index);
+                                    reveal = Some(bounds);
+                                    q.rect_stroke(rect, paint::radius(4.0 * row_scale),
+                                        egui::Stroke::new(1.5 * row_scale, SpPalette::HIGH_EMPHASIS), egui::StrokeKind::Inside);
+                                }
+                                let activation = body_input.activate(&child, id, &hit, rect, Some(rect));
+                                if activation != Activation::None && storage_other_info_scope.is_some() {
+                                    open = !open;
+                                    bp.settings.storage_other_info = open.then_some(scope);
+                                    body_input.confirm(child.ctx(), activation);
+                                    child.ctx().request_repaint();
+                                }
+                                if open {
+                                    y = storage_details::paint_root_other_info(
+                                        &q, row_clip, rect, Some(y), row_scale, text).unwrap_or(y);
+                                } else if body_input.active && !body_input.scrolling
+                                    && row_clip.contains_rect(rect) && child.rect_contains_pointer(rect)
+                                    && !child.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+                                {
+                                    storage_other_hover = Some((scope, rect, row_scale));
+                                }
+                            }
+                            y += row_gap;
                         } else if steam_skin && calibrated {
                             let h = (82.0 * row_scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
                             let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
@@ -4868,6 +4918,18 @@ mod row_renderer {
                 let key = notification_matrix_receipt_id(receipt.2);
                 child.ctx().data_mut(|d| d.insert_temp(key,receipt));
                 bp.settings.notification_matrix_receipt = Some(receipt);
+            }
+            if bp.settings.storage_other_info != storage_other_info_scope {
+                // No verified positive receipt, changed owner, hidden page, or
+                // another input owner: never carry the disclosure to a new mount.
+                bp.settings.storage_other_info = None;
+            }
+            if let Some((rect, scale)) =
+                storage_details::root_other_hover_ready(child.ctx(), storage_other_hover)
+            {
+                // Paint after rows so a below-anchor fallback stays above the
+                // list; this hover-only card never registers a control.
+                storage_details::paint_root_other_info(&q, row_clip, rect, None, scale, text);
             }
             let height = y - row_top + if steam_skin { 60.0 * s } else { 0.0 };
             RenderedSettingsRows { height, first_row, reveal, rendered_rows, picked: volume_pick.or(picked), picked_step }
@@ -6742,6 +6804,7 @@ mod page_session {
             self.storage_detail_parent = None;
             self.storage_transition_focus = None;
             self.storage_return_expected = None;
+            self.storage_other_info = None;
             self.storage_volume_view = None;
             self.storage_volume_tab_ids.clear();
             self.storage_copy_return = None;
@@ -6787,6 +6850,18 @@ mod page_session {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if bp.settings.wifi_modal.is_some() {
                 return false;
+            }
+            if bp.settings.section == STORAGE && !bp.in_game()
+                && let Some(info) = bp.settings.storage_other_info.take()
+                && info.can_restore(bp.page_focus_epoch, bp.page_since.to_bits(),
+                    bp.settings.storage_volume_view.as_ref(), &bp.settings.root_row_ids)
+            {
+                // Close exactly one read-only disclosure, retaining the same
+                // real marker ID and asking the body scroller to reveal it.
+                bp.focus.redirect_direction(info.opener);
+                bp.settings.last_focus = Some(info.opener);
+                bp.settings.pending_step = None;
+                return true;
             }
             // The rail/top bar wins even if the cached body id vanished in the previous frame.
             // B on a choice returns to the rail; only Left adjusts a non-minimum choice.
