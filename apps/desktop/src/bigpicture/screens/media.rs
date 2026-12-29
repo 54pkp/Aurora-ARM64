@@ -7721,6 +7721,20 @@ fn media_d01_menu_body_budget(
     (available - 80.0 * scale).max(2.0 * (row_h + div_h)).min(available)
 }
 
+// Keep the actual modal's width and wrapped row measurement together for
+// narrow-view assertions; ordinary game picker pagination is unchanged.
+fn media_d01_menu_width(layout_width: f32, scale: f32) -> f32 {
+    (320.0 * scale).min((layout_width - 32.0 * scale).max(200.0))
+        .min(layout_width.max(0.0))
+}
+
+fn media_d01_wrapped_label(
+    painter: &egui::Painter, label: &str, scale: f32, text_width: f32, max_row: f32,
+) -> Option<Arc<egui::Galley>> {
+    let galley = painter.layout(label.to_owned(), w::font(16.0 * scale), Color32::PLACEHOLDER, text_width);
+    (galley.rows.len() > 1 && galley.size().y + 8.0 * scale <= max_row).then_some(galley)
+}
+
 fn media_d01_body_offsets(
     rows: &[MediaD01Row], heights: &[f32], divider: f32,
 ) -> (Vec<(f32, f32, bool)>, f32) {
@@ -7935,7 +7949,9 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
 }
 
 fn media_recording_duration(ms:u64)->String {
-    if ms<1000 {format!("{ms} ms")} else{recording::format_duration_secs((ms/1000).min(u64::from(u32::MAX)) as u32)}
+    // Subsecond clips retain their existing explicitly millisecond readout;
+    // all longer receipts use the gallery's lossless fractional formatter.
+    if ms < 1000 { format!("{ms} ms") } else { format_clip_ms(ms) }
 }
 
 fn media_background_replay_row(can_save:bool,ticket:Option<std::time::Instant>,duration:Option<u64>)
@@ -7943,11 +7959,14 @@ fn media_background_replay_row(can_save:bool,ticket:Option<std::time::Instant>,d
     // An ordinary overlay supplies no new permission. Display the real
     // in-game chord instead of a fictional disabled Save 30s clip (0:00).
     if let Some((ticket,ms))=can_save.then_some(ticket).flatten().zip(duration).filter(|(_,ms)|*ms>0){
-        let actual_ms=ms.min(u64::from(recording::DEFAULT_CLIP_DURATION_SECS)*1000);
-        // The visible rounded label alone is not a gesture identity. Retain the
-        // precise savable length on the action so a same-ticket shorter buffer
-        // invalidates the prior row/release before reaching the actual backend.
-        (format!("{} ({})",t!("Save 30s clip"),media_recording_duration(actual_ms)),
+        let full_ms = u64::from(recording::DEFAULT_CLIP_DURATION_SECS) * 1000;
+        let actual_ms = ms.min(full_ms);
+        // The advertised 30s entry is truthful only for a full sealed buffer.
+        // A short buffer uses the existing localized Save action and its exact
+        // available duration. Same-ticket changes still retire old releases by
+        // action identity, not merely by the painted label.
+        let save = if actual_ms == full_ms { t!("Save 30s clip") } else { t!("Save") };
+        (format!("{} ({})",save,media_recording_duration(actual_ms)),
             Some(MediaRecordingAction::SaveRecent(ticket,actual_ms)))
     }else{
         (t!("Return to the game and press Guide + Select to save a clip.").into(),None)
@@ -8845,18 +8864,16 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             }
         };
 
-        let menu_w = (320.0 * scale).min((layout.width() - 32.0 * scale).max(200.0))
-            .min(layout.width().max(0.0));
+        let menu_w = media_d01_menu_width(layout.width(), scale);
         let list_count = if is_game_picker { 0 } else { rows.len().saturating_sub(1) };
         let has_list = list_count > 0;
         let max_list_row = (max_body_h - row_h - 2.0 * div_h).max(0.0);
         let text_width = (menu_w - 2.0 * zoo::CONTEXT_MENU_PAD_CSS * scale).max(1.0);
         // Only the small fixed Filter/Options list needs wrapping. The game
         // picker remains its existing visual/pagination route.
-        let wrapped: Vec<Option<Arc<egui::Galley>>> = rows[..list_count].iter().map(|row| {
-            let g = ui.painter().layout(row.label.clone(), w::font(16.0 * scale), Color32::PLACEHOLDER, text_width);
-            (g.rows.len() > 1 && g.size().y + 8.0 * scale <= max_list_row).then_some(g)
-        }).collect();
+        let wrapped: Vec<Option<Arc<egui::Galley>>> = rows[..list_count].iter().map(|row|
+            media_d01_wrapped_label(ui.painter(), &row.label, scale, text_width, max_list_row)
+        ).collect();
         let list_heights: Vec<f32> = wrapped.iter().map(|g| {
             g.as_ref().map_or(row_h, |g| row_h.max(g.size().y + 8.0 * scale))
         }).collect();
@@ -9489,9 +9506,128 @@ mod tests {
         assert_eq!(action,Some(MediaRecordingAction::SaveRecent(ticket,500)));
         let (before,old)=media_background_replay_row(true,Some(ticket),Some(1900));
         let (after,live)=media_background_replay_row(true,Some(ticket),Some(1100));
-        assert_eq!(before,after,"whole-second display may be unchanged");
+        assert_ne!(before,after,"the same whole-second bucket must show distinct exact lengths");
         assert_ne!(old,live,"exact short-cache readback must invalidate stale release");
         assert_eq!(live,Some(MediaRecordingAction::SaveRecent(ticket,1100)));
+    }
+
+    #[test]
+    fn w52_media_short_replay_and_saved_receipt_show_exact_bounded_duration() {
+        use super::*;
+        let ticket = std::time::Instant::now();
+        for (reported, expected_ms, duration, full) in [
+            (500, 500, "500 ms", false),
+            (1100, 1100, "00:01.100", false),
+            (1900, 1900, "00:01.900", false),
+            (29999, 29999, "00:29.999", false),
+            (30000, 30000, "00:30", true),
+            (30001, 30000, "00:30", true),
+            (u64::MAX, 30000, "00:30", true),
+        ] {
+            let (label, action) = media_background_replay_row(true, Some(ticket), Some(reported));
+            let verb = if full { t!("Save 30s clip") } else { t!("Save") };
+            assert_eq!(label, format!("{verb} ({duration})"));
+            assert_eq!(action, Some(MediaRecordingAction::SaveRecent(ticket, expected_ms)));
+            if reported <= 30000 {
+                // Exact same formatting used by the actual Saved receipt row.
+                assert_eq!(media_recording_duration(reported), duration);
+            }
+        }
+        // A real completed duration is not a requested-cap estimate.
+        assert_eq!(media_recording_duration(30001), "00:30.001");
+        assert_eq!(media_recording_duration(1000), "00:01");
+    }
+
+    #[test]
+    fn w52_media_short_replay_equal_presentation_still_retires_old_release() {
+        use super::*;
+        let ticket = std::time::Instant::now();
+        let (_, old) = media_background_replay_row(true, Some(ticket), Some(1900));
+        let (_, current) = media_background_replay_row(true, Some(ticket), Some(1100));
+        let make = |action: Option<MediaRecordingAction>| MediaD01Row {
+            // Deliberately identical visible text: clipped/translated captions
+            // cannot substitute for the exact scoped SaveRecent length.
+            label: t!("Save").into(), divider_after: false, enabled: true,
+            action: MediaD01Action::Recording(action.unwrap()),
+        };
+        let before = make(old);
+        let after = make(current);
+        assert_eq!(before.label, after.label);
+        assert_ne!(before.action, after.action);
+        assert_ne!(media_d01_action_id(SteamMediaOverlay::Options, before.action),
+            media_d01_action_id(SteamMediaOverlay::Options, after.action));
+        let before = media_d01_rows_identity(&[before]);
+        let after = media_d01_rows_identity(&[after]);
+        assert_ne!(before, after);
+        let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let mut keys = MediaD01KeyFence::default();
+        let mut frame = |id, now, events| {
+            w112_media_d01_frame(&ctx, &mut focus, &mut keys, id, now, false, false, false, events)
+        };
+        let point = frame(before, 1.0, vec![]).2.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: point, button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(before, 1.016, vec![egui::Event::PointerMoved(point)]);
+        frame(before, 1.032, vec![]);
+        assert!(!frame(before, 1.048, vec![pointer(true)]).0);
+        assert!(!frame(after, 1.064, vec![]).0);
+        assert!(!frame(after, 1.080, vec![pointer(false)]).0, "old release must not spend a shorter buffer");
+        frame(after, 1.096, vec![]);
+        frame(after, 1.112, vec![]);
+        assert!(!frame(after, 1.128, vec![pointer(true)]).0);
+        assert!(frame(after, 1.144, vec![pointer(false)]).0, "fresh same-row reviewed tap still works");
+        assert!(!frame(after, 1.160, vec![]).0, "no replay");
+    }
+
+    #[test]
+    fn w52_media_short_replay_narrow_menu_keeps_duration_and_cancel_visible() {
+        use super::*;
+        let ctx = egui::Context::default();
+        let ticket = std::time::Instant::now();
+        for (width, scale) in [(180.0, 1.0f32), (200.0, 1.25), (220.0, 1.5)] {
+            let layout = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 420.0));
+            for duration in [500, 1100, 1900, 29999, 30000, 30001] {
+                let (label, action) = media_background_replay_row(true, Some(ticket), Some(duration));
+                let row = MediaD01Row {
+                    label, divider_after: false, enabled: true,
+                    action: MediaD01Action::Recording(action.unwrap()),
+                };
+                let row_h = (super::super::super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT * scale)
+                    .max(paint::MIN_HIT_TARGET_PX);
+                let header = 40.0 * scale;
+                let div = (2.0 * scale).max(1.0);
+                let budget = media_d01_menu_body_budget(layout.height(), scale, header, row_h, div);
+                let menu_w = media_d01_menu_width(layout.width(), scale);
+                let text_w = (menu_w - 2.0 * zoo::CONTEXT_MENU_PAD_CSS * scale).max(1.0);
+                let max_row = (budget - row_h - 2.0 * div).max(0.0);
+                let mut measured = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(layout), ..Default::default() }, |ui| {
+                    let wrapped = media_d01_wrapped_label(ui.painter(), &row.label, scale, text_w, max_row);
+                    let row_height = wrapped.as_ref().map_or(row_h, |g| row_h.max(g.size().y + 8.0 * scale));
+                    let g = wrapped.unwrap_or_else(|| ui.painter().layout_no_wrap(
+                        row.label.clone(), w::font(16.0 * scale), Color32::PLACEHOLDER));
+                    measured = Some((g.text().to_owned(), g.elided, g.size(), row_height));
+                });
+                out.textures_delta.clear();
+                let (visible_text, elided, glyphs, row_height) = measured.unwrap();
+                assert_eq!(visible_text, row.label);
+                assert!(!elided);
+                assert!(glyphs.x <= text_w + 0.5, "duration must fit narrow row: {width}px / {scale}x");
+                assert!(glyphs.y <= row_height, "wrapped duration must stay in its row");
+                let (spans, list_height) = media_d01_body_offsets(&[row], &[row_height], div);
+                let card = Rect::from_center_size(layout.center(),
+                    vec2(menu_w, header + (div + list_height + div + row_h).min(budget)));
+                let body = media_d01_body_rect(card, header, row_h, div, true);
+                let replay = media_d01_list_row_rect(body, spans[0], 0.0);
+                let cancel = Rect::from_min_max(pos2(card.left(), card.bottom() - row_h), card.max);
+                assert!(layout.contains_rect(card) && body.contains_rect(replay));
+                assert!(card.contains_rect(cancel) && replay.bottom() < cancel.top());
+            }
+        }
     }
 
     #[test]
