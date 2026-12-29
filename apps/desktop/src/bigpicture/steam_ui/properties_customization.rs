@@ -184,6 +184,112 @@ fn commit_name(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortNameEnter {
+    None,
+    Candidate,
+    Apply,
+}
+
+fn sort_name_enter(enter: bool, before: bool, after: bool, inhibited: bool) -> SortNameEnter {
+    match (enter && !inhibited, before, after) {
+        (true, true, true) => SortNameEnter::Candidate,
+        (true, false, false) => SortNameEnter::Apply,
+        _ => SortNameEnter::None,
+    }
+}
+
+fn has_physical_sort_edit(ctx: &egui::Context) -> bool {
+    use egui::{Event, Key};
+    ctx.input(|input| input.events.iter().any(|event| matches!(event,
+        Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut
+        | Event::Key { key: Key::Backspace | Key::Delete | Key::Home | Key::End
+            | Key::ArrowLeft | Key::ArrowRight, pressed: true, .. }
+    ) || matches!(event, Event::Key { key: Key::A, pressed: true, modifiers, .. } if modifiers.command)))
+}
+
+/// Another Properties visit cannot consume the final event of a composition
+/// that B, focus loss or reflow already retired. Only the viewport latch
+/// crosses those boundaries; no previous draft or spelling is retained.
+#[derive(Default)]
+struct SortNameNativeIme {
+    offered: Option<u64>,
+    owns_preedit: bool,
+    preview: String,
+}
+
+impl SortNameNativeIme {
+    fn take(&mut self, ctx: &egui::Context, armed: bool) -> (String, bool) {
+        use egui::{Event, ImeEvent};
+        let key = Id::new(("w52-sort-name-ime-owed", ctx.viewport_id()));
+        let mut owed = ctx.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+        let frame = ctx.cumulative_frame_nr();
+        let allowed = armed && self.offered.is_some_and(|f| f.checked_add(1) == Some(frame));
+        let mut claimed = !self.preview.is_empty();
+        if !allowed {
+            self.owns_preedit = false;
+            self.preview.clear();
+        }
+        let mut committed = String::new();
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let Event::Ime(ime) = event else { return true };
+                claimed = true;
+                match ime {
+                    ImeEvent::Preedit { text, .. } if !text.is_empty() => {
+                        if allowed && (!owed || self.owns_preedit) {
+                            self.owns_preedit = true;
+                            self.preview = text.chars()
+                                .filter(|ch| !ch.is_control() && !matches!(*ch, '\u{2028}' | '\u{2029}'))
+                                .take(MAX_CHARS)
+                                .collect();
+                        }
+                        owed = true;
+                    }
+                    ImeEvent::Preedit { .. } => self.preview.clear(),
+                    ImeEvent::Commit(text) => {
+                        // The same owner must have witnessed a live preedit.
+                        // A bare or delayed Commit never becomes a new edit.
+                        if allowed && self.owns_preedit {
+                            committed.push_str(text);
+                        }
+                        self.owns_preedit = false;
+                        self.preview.clear();
+                        owed = false;
+                    }
+                    ImeEvent::Enabled | ImeEvent::Disabled => {
+                        self.owns_preedit = false;
+                        self.preview.clear();
+                        owed = false;
+                    }
+                    // This field provides no surrounding text to the platform.
+                    ImeEvent::DeleteSurrounding { .. } => {}
+                }
+                false
+            });
+            if claimed {
+                input.events.retain(|event| !matches!(event, Event::Text(_) | Event::Paste(_)
+                    | Event::Copy | Event::Cut | Event::Key { .. }));
+            }
+        });
+        ctx.data_mut(|d| d.insert_temp(key, owed));
+        (committed, claimed)
+    }
+}
+
+fn sort_name_ime_cursor(painter: &egui::Painter, field: Rect, value: &str,
+    font: egui::FontId, ink: Color32, caret: usize,
+) -> Rect {
+    // Same origin and inline scroll as the existing OSK field painter.
+    let galley = painter.layout_no_wrap(value.to_owned(), font, ink);
+    let local_x = galley.pos_from_cursor(egui::text::CCursor::new(caret)).min.x.max(0.0);
+    let overflow = (galley.size().x - field.width() + 6.0).max(0.0);
+    let scroll = (local_x - field.width() * 0.7).clamp(0.0, overflow);
+    let x = (field.left() + local_x - scroll).clamp(field.left(), field.right());
+    let height = galley.size().y.max(1.0).min(field.height());
+    Rect::from_center_size(pos2(x, field.center().y), vec2(0.0, height))
+}
+
 struct Editor {
     scope: Binding,
     base: Baseline,
@@ -195,6 +301,7 @@ struct Editor {
     viewport: egui::ViewportId,
     invalid: bool,
     keyboard_shown: Option<PropertiesInputShown>,
+    native_ime: SortNameNativeIme,
 }
 
 impl Editor {
@@ -215,6 +322,7 @@ impl Editor {
             viewport,
             invalid: false,
             keyboard_shown: None,
+            native_ime: SortNameNativeIme::default(),
         }
     }
 
@@ -231,6 +339,36 @@ impl Editor {
             painter, inner, &self.draft, w::font(16.0 * s), ink, self.keyboard.caret, at,
         );
         self.keyboard.apply_launcher_caret(ui.ctx(), caret);
+    }
+
+    fn native_commit_draft(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let used = if self.keyboard.selected_all { 0 } else { self.draft.chars().count() };
+        // Accept the whole word, combining sequence or emoji, or none of it.
+        if text.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+            || text.chars().count() > MAX_CHARS.saturating_sub(used)
+        {
+            self.invalid = true;
+        } else if osk::insert_text_at_caret(&mut self.keyboard, &mut self.draft, text, Some(MAX_CHARS), false) {
+            self.invalid = false;
+        }
+    }
+
+    fn preview(&self) -> (std::borrow::Cow<'_, str>, usize, Option<std::ops::Range<usize>>) {
+        let count = self.draft.chars().count();
+        if self.native_ime.preview.is_empty() {
+            return (std::borrow::Cow::Borrowed(&self.draft), self.keyboard.caret.min(count),
+                self.keyboard.selected_all.then_some(0..count));
+        }
+        let start = if self.keyboard.selected_all { 0 } else { self.keyboard.caret.min(count) };
+        let end = if self.keyboard.selected_all { count } else { start };
+        let mut text = self.draft.clone();
+        text.replace_range(osk::char_to_byte(&self.draft, start)..osk::char_to_byte(&self.draft, end),
+            &self.native_ime.preview);
+        let end = start + self.native_ime.preview.chars().count();
+        (std::borrow::Cow::Owned(text), end, Some(start..end))
     }
 
     fn current(&self, scope: Binding, viewport: egui::ViewportId, frame: u64) -> bool {
@@ -581,36 +719,6 @@ pub(super) fn draw(
         (10.0 * s).min(l.field.width() * 0.10),
         (5.0 * s).min(l.field.height() * 0.15),
     ));
-    if let Some(ed) = slot.as_ref() {
-        osk::paint_single_line_field(
-            &painter,
-            inner,
-            &ed.draft,
-            "",
-            w::font(16.0 * s),
-            &f.t,
-            f.now,
-            true,
-            ed.keyboard.caret,
-            ed.keyboard.selected_all,
-        );
-    } else {
-        let value = if let Some(base) = base.as_ref() {
-            base.name.as_deref().unwrap_or("")
-        } else {
-            t!("Unavailable")
-        };
-        paint::line(
-            &painter,
-            inner.left_center(),
-            Align2::LEFT_CENTER,
-            value,
-            w::font(16.0 * s),
-            SpPalette::FIELD_LABEL,
-            inner.width().max(1.0),
-        );
-    }
-
     let mut close = false;
     let mut apply = false;
     if let Some(ed) = slot.as_mut() {
@@ -621,6 +729,7 @@ pub(super) fn draw(
         let geometry = Id::new((
             pads,
             s.to_bits(),
+            ctx.pixels_per_point().to_bits(),
             [bounds.min, bounds.max, l.field.min, l.field.max]
                 .map(|p| (p.x.to_bits(), p.y.to_bits())),
         ));
@@ -637,36 +746,51 @@ pub(super) fn draw(
         let (dir, confirm) = take_private_beta_edges(&ctx, Some(ed.scope));
         let enter = take_enter(&ctx);
         let mut caret_idle = false;
+        let native = if stable_pass {
+            let event = ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+            let (text, captured) = ed.native_ime.take(&ctx, armed);
+            if captured && event {
+                ed.keyboard.retire_for_physical_text();
+                ed.keyboard.reserve_physical_draft_frame(&ctx);
+                ed.native_commit_draft(&text);
+                ctx.request_repaint();
+            }
+            captured
+        } else {
+            // A discarded pass may replay the raw event list. Do not
+            // reopen the IME transaction or route its tail to another field.
+            discard_private_beta_events(&ctx);
+            false
+        };
         if armed {
+            let physical_batch = has_physical_sort_edit(&ctx);
             let before = ed.draft.clone();
             let was_composing = ed.keyboard.composing();
             let before_caret = (ed.keyboard.caret, ed.keyboard.selected_all);
-            osk::edit_template_search_physical(
-                &mut ed.keyboard,
-                &mut ed.draft,
-                &ctx,
-                i18n::language() == i18n::Lang::SimplifiedChinese,
-            );
-            if normalized(&ed.draft).is_none() {
-                ed.draft = before.clone();
-                ed.keyboard.sync_target(field_id(ed.scope), &ed.draft);
-                ed.keyboard.discard_presses();
-                ed.invalid = true;
-            } else if ed.draft != before {
-                ed.invalid = false;
+            if !native {
+                osk::edit_template_search_physical(
+                    &mut ed.keyboard,
+                    &mut ed.draft,
+                    &ctx,
+                    i18n::language() == i18n::Lang::SimplifiedChinese,
+                );
+                if normalized(&ed.draft).is_none() {
+                    ed.draft = before.clone();
+                    (ed.keyboard.caret, ed.keyboard.selected_all) = before_caret;
+                    ed.keyboard.discard_presses();
+                    ed.invalid = true;
+                } else if ed.draft != before {
+                    ed.invalid = false;
+                }
             }
-            // The actual Enter may submit only a committed, unchanged text
-            // frame, not the same event that selected a Pinyin candidate.
             let physical_changed =
                 ed.draft != before || (ed.keyboard.caret, ed.keyboard.selected_all) != before_caret;
-            apply = enter
-                && !was_composing
-                && !ed.keyboard.composing()
-                && !physical_changed
-                && !ed.invalid
-                && dir.is_none()
-                && !confirm
-                && !touching;
+            let composing = ed.keyboard.composing();
+            let had_popup = ed.keyboard.has_extended_popup();
+            let edit_frame = native || physical_batch || physical_changed;
+            let enter_action = sort_name_enter(enter, was_composing, composing,
+                edit_frame || had_popup || dir.is_some() || confirm || touching);
+            apply = enter_action == SortNameEnter::Apply && !ed.invalid;
             ed.keyboard.field_rect = Some(l.field);
             ed.keyboard.sync_target(field_id(ed.scope), &ed.draft);
             if !apply {
@@ -676,8 +800,7 @@ pub(super) fn draw(
                         .max_rect(bounds),
                 );
                 overlay.set_clip_rect(bounds);
-                let had_popup = ed.keyboard.has_extended_popup();
-                let actions = osk::draw_overlay(
+                let mut actions = osk::draw_overlay(
                     &mut ed.keyboard,
                     &overlay,
                     &f.t,
@@ -686,19 +809,39 @@ pub(super) fn draw(
                     f.now,
                     t!("Apply"),
                     osk::OskInput {
-                        dir,
-                        confirm: confirm && dir.is_none() && !enter,
+                        dir: if native { None } else { dir },
+                        confirm: confirm && dir.is_none() && !enter && !edit_frame,
+                        // The existing OSK composer turns a Submit in live
+                        // Pinyin into its first word, never a form submit.
+                        rt: enter_action == SortNameEnter::Candidate,
                         ..Default::default()
                     },
                 );
+                if native {
+                    // The live platform controls this composition. Still let
+                    // the owner's physical Back or on-screen Cancel close it.
+                    actions.retain(|op| matches!(op, osk::OverlayAction::Hide | osk::OverlayAction::Escape));
+                }
                 caret_idle = actions.is_empty()
-                    && !physical_changed && !was_composing && !ed.keyboard.composing()
+                    && !edit_frame && !was_composing && !ed.keyboard.composing()
                     && !had_popup && !ed.keyboard.has_extended_popup()
                     && !enter && !confirm && dir.is_none();
+                if composing && !actions.is_empty()
+                    && actions.iter().all(|op| matches!(op, osk::OverlayAction::Char(_)))
+                {
+                    // A picked word is a unit; do not put its first codepoint
+                    // into the local field if the remainder cannot fit.
+                    let used = if ed.keyboard.selected_all { 0 } else { ed.draft.chars().count() };
+                    if actions.len() > MAX_CHARS.saturating_sub(used) {
+                        ed.invalid = true;
+                        actions.clear();
+                    }
+                }
                 let explicit_single = actions.len() == 1;
                 let before_overlay = ed.draft.clone();
                 for action in actions {
                     let before = ed.draft.clone();
+                    let cursor = (ed.keyboard.caret, ed.keyboard.selected_all);
                     let out = osk::apply_overlay_action(
                         &mut ed.keyboard,
                         &mut ed.draft,
@@ -708,7 +851,7 @@ pub(super) fn draw(
                     );
                     if normalized(&ed.draft).is_none() {
                         ed.draft = before.clone();
-                        ed.keyboard.sync_target(field_id(ed.scope), &ed.draft);
+                        (ed.keyboard.caret, ed.keyboard.selected_all) = cursor;
                         ed.keyboard.discard_presses();
                         ed.invalid = true;
                     } else if ed.draft != before {
@@ -721,7 +864,11 @@ pub(super) fn draw(
                     if out.submitted
                         && !ed.invalid
                         && explicit_single
-                        && !physical_changed
+                        && !edit_frame
+                        && !was_composing
+                        && !composing
+                        && !ed.keyboard.composing()
+                        && !enter
                         && ed.draft == before_overlay
                     {
                         apply = true;
@@ -757,10 +904,12 @@ pub(super) fn draw(
         }
         let tap = field_id(ed.scope).with("sort-name-caret");
         let keyboard = osk::painted_keyboard_rect(&ctx);
-        let caret_scope = (armed && caret_idle && !close && !apply
-            && editor_caret_area(inner, painter.clip_rect(), keyboard))
+        let field_visible = editor_caret_area(inner, painter.clip_rect(), keyboard);
+        let caret_scope = (armed && caret_idle && !close && !apply && field_visible)
             .then(|| Id::new((ed.scope, ed.opened, viewport, geometry, &ed.draft,
-                ed.keyboard.caret, ed.keyboard.selected_all, ctx.pixels_per_point().to_bits())));
+                ed.keyboard.caret, ed.keyboard.selected_all, keyboard.map(|dock| {
+                    [dock.min.x, dock.min.y, dock.max.x, dock.max.y].map(f32::to_bits)
+                }))));
         // Keep a pointer-only text hit distinct from the editor opener. The
         // existing complete-row gate clears a press on resize/scroll/owner
         // changes and prevents a release from the opening frame being replayed.
@@ -775,6 +924,33 @@ pub(super) fn draw(
             && let Some(at) = at.filter(|at| inner.contains(*at))
         {
             ed.move_caret(ui, &painter, inner, s, f.t.text, at);
+        }
+        if !close && !apply && field_visible {
+            let (visible, caret, selection) = ed.preview();
+            let font = w::font(16.0 * s);
+            osk::paint_single_line_selection(
+                &painter, inner, &visible, "", font.clone(), &f.t, f.now, true, caret, selection,
+            );
+            if armed && !ed.keyboard.has_extended_popup() {
+                let cursor = sort_name_ime_cursor(&painter, inner, &visible, font, f.t.text, caret);
+                let to_global = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+                ctx.output_mut(|output| {
+                    output.ime = Some(egui::output::IMEOutput {
+                        purpose: egui::IMEPurpose::Normal,
+                        rect: to_global * inner,
+                        cursor_rect: to_global * cursor,
+                        should_interrupt_composition: false,
+                    });
+                });
+                ed.native_ime.offered = Some(frame);
+            }
+        } else if !close && !apply && !keyboard.is_some_and(|dock| dock.intersect(inner).is_positive()) {
+            // Opening animation or a transient clip may paint, but cannot
+            // publish an IME location or a new caret gesture.
+            osk::paint_single_line_field(
+                &painter, inner, &ed.draft, "", w::font(16.0 * s), &f.t, f.now, true,
+                ed.keyboard.caret, ed.keyboard.selected_all,
+            );
         }
         if ed.invalid && !close && !apply {
             // A rejected edit leaves the prior draft intact. No writer ran.
@@ -817,6 +993,18 @@ pub(super) fn draw(
             finish_private_beta_editor_back(bp, &ctx, field_id(ed.scope));
             bp.preferred = Some(field_id(ed.scope));
         }
+    }
+    if slot.is_none() {
+        let actual = scope.map(|scope| Baseline::read(&f.app.prefs, scope));
+        let value = if let Some(base) = actual.as_ref() {
+            base.name.as_deref().unwrap_or("")
+        } else {
+            t!("Unavailable")
+        };
+        paint::line(
+            &painter, inner.left_center(), Align2::LEFT_CENTER, value, w::font(16.0 * s),
+            SpPalette::FIELD_LABEL, inner.width().max(1.0),
+        );
     }
     let blocks_art = opened || was_editing || slot.is_some() || private_beta_input_fenced(&ctx);
     if let (Some(scope), Some(base)) = (scope, base.as_ref().filter(|base| base.name.is_some())) {
@@ -1019,6 +1207,139 @@ mod tests {
                 assert!(!ed.keyboard.selected_all);
                 assert_eq!(ed.draft, name);
             }
+        });
+        output.textures_delta.clear();
+    }
+
+    fn ime_editor(scope: Binding, text: &str) -> Editor {
+        Editor::new(scope, Baseline { name: Some(text.into()), revision: 2 }, 0,
+            egui::ViewportId::ROOT)
+    }
+
+    fn sort_ime_frame(ctx: &egui::Context, ed: &mut Editor, events: Vec<egui::Event>) -> SortNameEnter {
+        let mut action = SortNameEnter::None;
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            reserve_enter(ui.ctx());
+            let enter = take_enter(ui.ctx());
+            let (text, native) = ed.native_ime.take(ui.ctx(), true);
+            ed.native_commit_draft(&text);
+            action = sort_name_enter(enter, false, false, native);
+            ed.native_ime.offered = Some(ui.ctx().cumulative_frame_nr());
+        });
+        output.textures_delta.clear();
+        action
+    }
+
+    fn sort_enter(repeat: bool) -> egui::Event {
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true,
+            repeat, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn sort_preedit(text: &str) -> egui::Event {
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+    }
+
+    #[test]
+    fn w52_sort_name_candidate_and_platform_commit_are_not_apply() {
+        use SortNameEnter::{Apply, Candidate, None as Ignore};
+        assert_eq!(sort_name_enter(true, true, true, false), Candidate);
+        assert_eq!(sort_name_enter(true, true, false, false), Ignore);
+        assert_eq!(sort_name_enter(true, false, true, false), Ignore);
+        assert_eq!(sort_name_enter(true, false, false, true), Ignore);
+        assert_eq!(sort_name_enter(true, false, false, false), Apply);
+
+        let ctx = egui::Context::default();
+        let mut ed = ime_editor((7, 3, 42, 1, 0), "排序");
+        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![]), Ignore);
+        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("ni"), sort_enter(false)]), Ignore);
+        assert_eq!(ed.draft, "排序");
+        assert_eq!(ed.preview().0.as_ref(), "排序ni");
+        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_enter(false)]), Ignore);
+        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![
+            sort_preedit(""), egui::Event::Ime(egui::ImeEvent::Commit("你👩‍💻e\u{301}".into())),
+            sort_enter(false),
+        ]), Ignore);
+        assert_eq!(ed.draft, "排序你👩‍💻e\u{301}");
+        assert!(ed.native_ime.preview.is_empty());
+        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_enter(true)]), Ignore);
+        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_enter(false)]), Apply);
+    }
+
+    #[test]
+    fn w52_sort_name_back_retires_preedit_and_late_commit_cannot_edit_successor() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        bp.manage.property_tab = GamePropertiesTab::Customization;
+        let scope = binding(&bp, Some(7), 3).unwrap();
+        let mut ed = ime_editor(scope, "原名称");
+        sort_ime_frame(&ctx, &mut ed, vec![]);
+        sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("jiu")]);
+        assert_eq!(ed.native_ime.preview, "jiu");
+
+        let h: Handle = Arc::new(Mutex::new(Some(ed)));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let frame = ui.ctx().cumulative_frame_nr();
+            {
+                let mut slot = h.lock().unwrap();
+                let ed = slot.as_mut().unwrap();
+                ed.last_frame = frame;
+                publish(ui.ctx(), ed, &h, frame);
+            }
+            assert!(consume_private_beta_editor_back(&mut bp, ui.ctx(), Some(7), 3));
+            assert_eq!(bp.focus.current, Some(field_id(scope)));
+        });
+        output.textures_delta.clear();
+        assert!(h.lock().unwrap().is_none());
+
+        let mut next = ime_editor(scope, "原名称");
+        sort_ime_frame(&ctx, &mut next, vec![]);
+        assert_eq!(sort_ime_frame(&ctx, &mut next, vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("旧".into())), sort_enter(false),
+        ]), SortNameEnter::None);
+        assert_eq!(next.draft, "原名称");
+        sort_ime_frame(&ctx, &mut next, vec![sort_preedit("xin")]);
+        sort_ime_frame(&ctx, &mut next, vec![egui::Event::Ime(egui::ImeEvent::Commit("新".into()))]);
+        assert_eq!(next.draft, "原名称新");
+    }
+
+    #[test]
+    fn w52_sort_name_whole_grapheme_and_scrolled_caret_do_not_cross_clips() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let scope = (7, 3, 42, 1, 0);
+            let text = "Очень длинное название игры ".repeat(4) + "e\u{301} 👩‍💻";
+            assert!(text.chars().count() < MAX_CHARS);
+            for scale in [0.85, 1.0, 1.25, 1.5] {
+                let mut ed = ime_editor(scope, &text);
+                let inner = Rect::from_min_size(pos2(30.0, 48.0), vec2(150.0, 38.0 * scale));
+                let dock = inner.translate(vec2(0.0, 140.0));
+                for point in [inner.left_center(), inner.right_center()] {
+                    ed.move_caret(ui, ui.painter(), inner, scale, Color32::WHITE, point);
+                    let at = ed.keyboard.caret;
+                    assert!(at > 0 && at <= text.chars().count());
+                    let before = text.chars().nth(at - 1);
+                    let after = text.chars().nth(at);
+                    assert_ne!(after, Some('\u{301}'));
+                    assert_ne!(after, Some('\u{200d}'));
+                    assert_ne!(before, Some('\u{200d}'));
+                    let cursor = sort_name_ime_cursor(ui.painter(), inner, &text,
+                        w::font(16.0 * scale), Color32::WHITE, at);
+                    assert!(inner.contains_rect(cursor));
+                }
+                assert!(editor_caret_area(inner, inner, Some(dock)));
+                assert!(!editor_caret_area(inner, inner.shrink(1.0), Some(dock)));
+                assert!(!editor_caret_area(inner, inner, Some(inner)));
+                assert_eq!(ed.draft, text);
+            }
+            let full = "界".repeat(MAX_CHARS - 2);
+            let mut ed = ime_editor(scope, &full);
+            ed.native_commit_draft("👩‍💻");
+            assert!(ed.invalid);
+            assert_eq!(ed.draft, full);
+            ed.native_commit_draft("e\u{301}");
+            assert!(!ed.invalid);
+            assert_eq!(ed.draft, full + "e\u{301}");
         });
         output.textures_delta.clear();
     }
