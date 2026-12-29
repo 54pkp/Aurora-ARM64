@@ -8540,6 +8540,86 @@ fn finish_scoped_reconnect(pending: &mut Option<ScopedReconnect>, owner: SteamId
     }
 }
 
+/// Publish only metadata already fetched with the original live permit.
+fn properties_quota_readout_event(
+    ticket: crate::cloud::PropertiesQuotaTicket,
+    quota: Option<crate::cloud::PropertiesQuota>,
+    scope_current: bool,
+    policy: &cloud_policy::Policy,
+    permit: &cloud_policy::Permit,
+) -> Event {
+    // Catalog refreshes resend the same settings with a new revision. The
+    // current policy must be applied and enabled, and the original app,
+    // root and connection witnesses must all still be live. A revocation
+    // followed by re-enable cannot revive that permit.
+    let result = quota.filter(|_| scope_current && policy.enabled(ticket.app) && permit.valid());
+    Event::PropertiesQuotaResult { ticket, result }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_properties_quota_readout_keeps_an_accepted_refresh_but_not_a_revocation() {
+    use crate::cloud::{PropertiesQuota as Q, PropertiesQuotaStatus::*};
+
+    let owner = 7;
+    let app_id = 42;
+    let inbox = CloudInbox::default();
+    let mut policy = inbox.login(owner);
+    let prefs = |disabled| {
+        Queued::new(Command::CloudPreferences { account: owner, steam_root: None, enabled: true, disabled }, &inbox)
+    };
+    let accept = |policy: &mut cloud_policy::Policy, queued: Queued| {
+        let Command::CloudPreferences { enabled, disabled, .. } = queued.command else { unreachable!() };
+        assert!(policy.apply(queued.cloud_revision, enabled, disabled));
+    };
+    let first = prefs(Vec::new());
+    let issued = first.cloud_revision;
+    accept(&mut policy, first);
+    assert!(policy.current(issued, app_id));
+
+    let mut state = crate::State::default();
+    state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&Event::LaunchEpoch { owner, epoch: 9 });
+    state.apply(&Event::Apps(vec![model::OwnedApp { app_id, cloud: Some(model::CloudConfig {
+        quota: 999, ..Default::default()
+    }), ..Default::default() }]));
+    let visit = (1, 1);
+    let ticket = state.begin_properties_quota(app_id, visit, false).unwrap();
+    let permit = policy.preflight(app_id).unwrap();
+    let scope = ticket.current(owner, 9);
+    accept(&mut policy, prefs(Vec::new()));
+    assert!(!policy.current(issued, app_id));
+    assert!(permit.valid());
+    let used = Q { used: Some(17), limit: None };
+    state.apply(&properties_quota_readout_event(ticket, Some(used), scope, &policy, &permit));
+    assert_eq!(state.properties_quota_status(app_id, visit), Some(Ready(used)));
+
+    for reply in [Q { used: None, limit: Some(240) }, Q { used: None, limit: None }] {
+        let retry = state.begin_properties_quota(app_id, visit, true).unwrap();
+        let scope = retry.current(owner, 9);
+        let permit = policy.preflight(app_id).unwrap();
+        state.apply(&properties_quota_readout_event(retry, Some(reply), scope, &policy, &permit));
+        assert_eq!(state.properties_quota_status(app_id, visit), Some(Ready(reply)));
+        assert_eq!(reply.available(), None); // no data from a previous reply or config
+    }
+    let retry = state.begin_properties_quota(app_id, visit, true).unwrap();
+    let scope = retry.current(owner, 9);
+    let before_revoke = policy.preflight(app_id).unwrap();
+    accept(&mut policy, prefs(vec![app_id]));
+    accept(&mut policy, prefs(Vec::new()));
+    assert!(policy.enabled(app_id) && !before_revoke.valid());
+    let both = Q { used: Some(0), limit: Some(0) };
+    state.apply(&properties_quota_readout_event(retry, Some(both), scope, &policy, &before_revoke));
+    assert_eq!(state.properties_quota_status(app_id, visit), Some(Failed));
+    let retry = state.begin_properties_quota(app_id, visit, true).unwrap();
+    let scope = retry.current(owner, 9);
+    let current = policy.preflight(app_id).unwrap();
+    state.apply(&properties_quota_readout_event(retry, Some(both), scope, &policy, &current));
+    assert_eq!(state.properties_quota_status(app_id, visit), Some(Ready(both)));
+    assert_eq!(both.available(), Some(0));
+}
+
 /// The signed-in session, connected or not. `link` is `None` for offline
 /// mode: everything comes from the cache saved at the last sign-in. A lost
 /// connection doesn't end it: running games and the UI carry on while it
@@ -8597,7 +8677,7 @@ async fn online(
     let (region_probe_tx, mut region_probe_rx) = mpsc::unbounded_channel::<crate::RegionProbeReceipt>();
     let mut region_probes = RegionProbeGate::default();
     let (quota_tx, mut quota_rx) = mpsc::unbounded_channel::<(
-        crate::cloud::PropertiesQuotaTicket, cloud_policy::Permit, u64, Option<crate::cloud::PropertiesQuota>
+        crate::cloud::PropertiesQuotaTicket, cloud_policy::Permit, Option<crate::cloud::PropertiesQuota>
     )>();
     let mut last_quota: Option<crate::cloud::PropertiesQuotaTicket> = None;
     let (manual_app_tx,mut manual_app_rx)=mpsc::unbounded_channel::<ManualAppReceipt>();
@@ -9373,12 +9453,12 @@ async fn online(
                 st.notification_preferences.complete(result, scope, &st.conn);
             }
             result = st.inbox.next() => st.inbox.finish(result, st.me, st.launch_epoch, sink),
-            Some((ticket, permit, revision, result)) = quota_rx.recv() => {
+            Some((ticket, permit, result)) = quota_rx.recv() => {
                 if last_quota.as_ref().is_some_and(|latest| latest.same(&ticket))
                     && ticket.current(st.me, st.launch_epoch)
                 {
-                    let valid = permit.valid() && st.properties_quota_authorized(&ticket, revision);
-                    sink(Event::PropertiesQuotaResult { ticket, result: result.filter(|_| valid) });
+                    let scope_current = st.properties_quota_scope_current(&ticket);
+                    sink(properties_quota_readout_event(ticket, result, scope_current, &st.auto_cloud, &permit));
                 }
             }
             Some(receipt) = region_probe_rx.recv() => {
@@ -10334,7 +10414,7 @@ async fn online(
                         let result = if permit.valid() {
                             crate::cloud::properties_quota_rpc(&conn, &ticket).await
                         } else { None };
-                        let _ = tx.send((ticket, permit, cloud_revision, result));
+                        let _ = tx.send((ticket, permit, result));
                     });
                 }
                 Some(Command::CheckHeldCloudCopy { source, scope, review: old, request }) => {
@@ -14987,13 +15067,16 @@ impl Online {
         });
     }
 
-    /// Pure metadata admission: do not construct a file target/Proton prefix.
-    fn properties_quota_authorized(&self, ticket: &crate::cloud::PropertiesQuotaTicket, revision: u64) -> bool {
+    /// Pure metadata scope: do not construct a file target/Proton prefix.
+    fn properties_quota_scope_current(&self, ticket: &crate::cloud::PropertiesQuotaTicket) -> bool {
         ticket.current(self.me, self.launch_epoch) && self.account != "demo" && self.link == Link::Online
             && self.conn.is_logged_on() && !self.conn.is_closed() && self.conn.steam_id() == self.me
             && self.apps_fresh && !store::qa_transfers_active()
             && crate::cloud::ownership::supports_cloud(self.apps.get(&ticket.app).and_then(|a| a.cloud.as_ref()))
-            && self.auto_cloud.current(revision, ticket.app)
+    }
+
+    fn properties_quota_authorized(&self, ticket: &crate::cloud::PropertiesQuotaTicket, revision: u64) -> bool {
+        self.properties_quota_scope_current(ticket) && self.auto_cloud.current(revision, ticket.app)
     }
 
     /// What Steam Cloud needs for this game, if it uses the cloud and the
