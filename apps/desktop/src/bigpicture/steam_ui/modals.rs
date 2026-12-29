@@ -820,6 +820,23 @@ fn confirm_heading_job(title: &str, scale: f32) -> LayoutJob {
     job
 }
 
+// Handoff actions are part of the disclosure: a narrow viewport must not
+// abbreviate which operation the native consent owner is about to perform.
+// Preserve the zoo button font, padding and centered ink, measuring the
+// full text once for both the row height and its eventual paint.
+fn handoff_action_galley(p: &Painter, width: f32, label: &str) -> std::sync::Arc<egui::Galley> {
+    let pad_x = zoo::BUTTON_PAD_X_CSS.min(width * 0.25);
+    let mut job = LayoutJob::default();
+    job.halign = egui::Align::Center;
+    job.append(label, 0.0, egui::text::TextFormat {
+        font_id: w::font(16.0),
+        color: Color32::PLACEHOLDER,
+        line_height: Some(20.0),
+        ..Default::default()
+    });
+    review_galley(p, (width - 2.0 * pad_x).max(1.0), job)
+}
+
 /// The handoff consent owner still receives the native egui modal response
 /// and the same Cancel/Confirm response order. Only the Steam skin paints it.
 pub(crate) fn draw_handoff_modal(
@@ -851,8 +868,22 @@ pub(crate) fn draw_handoff_modal(
         .show(ctx, |ui| {
             ui.set_width(width);
             let gap = zoo::MODAL_BUTTON_ROW_GAP_CSS.min(width * 0.25);
-            let button_size = vec2(((width - gap) * 0.5).max(1.0), 48.0);
-            let body_h = inner_height - button_size.y - 20.0 - 3.0 * ui.spacing().item_spacing.y;
+            let button_w = ((width - gap) * 0.5).max(1.0);
+            let cancel_text = handoff_action_galley(ui.painter(), button_w, cancel);
+            let confirm_text = handoff_action_galley(ui.painter(), button_w, confirm);
+            let text_h = cancel_text.size().y.max(confirm_text.size().y);
+            let desired_row_h = (text_h + 2.0 * zoo::BUTTON_PAD_Y_CSS).max(48.0);
+            // Spend only spare body space on the wrapped action row. A truly
+            // impossible viewport leaves Back available, not an unseen approval.
+            let overhead = 20.0 + 3.0 * ui.spacing().item_spacing.y;
+            let row_budget = (inner_height - overhead - SpTypography::FIELD_LABEL).max(48.0);
+            let button_size = vec2(button_w, desired_row_h.min(row_budget));
+            let body_h = inner_height - button_size.y - overhead;
+            let label_w = (button_w - 2.0 * zoo::BUTTON_PAD_X_CSS.min(button_w * 0.25)).max(1.0);
+            let labels_fit = [cancel_text.as_ref(), confirm_text.as_ref()].into_iter().all(|g| {
+                !g.elided && g.size().x <= label_w + 0.5
+                    && g.size().y + 2.0 * zoo::BUTTON_PAD_Y_CSS <= button_size.y + 0.5
+            });
             crate::bigpicture::handoff::review_body(ui, body_h, input, |ui| {
                 // A long heading is part of the disclosure, not space stolen
                 // from the fixed action row on narrow/high-zoom views.
@@ -869,11 +900,12 @@ pub(crate) fn draw_handoff_modal(
                 }
             });
             ui.add_space(20.0);
-            let can_review = ui.is_visible() && ui.opacity() >= 0.99 && body_h >= SpTypography::FIELD_LABEL;
+            let can_review = ui.is_visible() && ui.opacity() >= 0.99
+                && body_h >= SpTypography::FIELD_LABEL && labels_fit;
             let strong = contrast_buttons(ui);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                let button = |ui: &mut Ui, label: &str| {
+                let button = |ui: &mut Ui, label: &std::sync::Arc<egui::Galley>| {
                     let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
                     let state = if response.has_focus() {
                         if strong {
@@ -884,11 +916,14 @@ pub(crate) fn draw_handoff_modal(
                     } else {
                         zoo::ZooButtonState::Idle
                     };
-                    zoo::paint_zoo_button(ui.painter(), rect, label, state, 1.0);
+                    let p = ui.painter();
+                    let ink = zoo::paint_zoo_button_face(p, rect, state, 1.0);
+                    let pos = pos2(rect.center().x, rect.center().y - label.size().y * 0.5);
+                    p.with_clip_rect(rect.intersect(p.clip_rect())).galley(pos, label.clone(), ink);
                     response.on_hover_cursor(egui::CursorIcon::PointingHand)
                 };
-                let back = button(ui, cancel);
-                let open = ui.add_enabled_ui(can_review, |ui| button(ui, confirm)).inner;
+                let back = button(ui, &cancel_text);
+                let open = ui.add_enabled_ui(can_review, |ui| button(ui, &confirm_text)).inner;
                 (back, open)
             }).inner
         })
@@ -5895,6 +5930,133 @@ mod tests {
                 assert!(scrolled, "a wheel over the review must move the long text only");
             }
         }
+    }
+
+    #[test]
+    fn w51_handoff_localized_actions_keep_all_ink_and_fixed_footer_at_narrow_scales() {
+        use super::super::super::handoff::{Consent, Input};
+        for (cancel, confirm) in [
+            ("Keep Steam open", "Checked, exit Steam"),
+            ("Не закрывать Steam", "Проверено, выйти из Steam"),
+            ("Garder Steam ouvert", "Vérifié, quitter Steam"),
+        ] {
+            for (native, zoom) in [(1.42, 1.0), (1.0, 1.0), (1.0, 1.25), (1.0, 1.5)] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.set_zoom_factor(zoom);
+                let effective = native * zoom;
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 360.0) / effective);
+                let message = "Synthetic pending sync review. ".repeat(30);
+                let mut consent = Consent::default();
+                let mut footer = None;
+                let mut body_point = None;
+                let mut initial_text_y = None;
+                let mut scrolled = false;
+                let mut wrapped = false;
+                for frame in 0..14 {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(screen), time: Some(frame as f64 * 0.033), ..Default::default()
+                    };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(native);
+                    if frame == 7 && let Some(point) = body_point {
+                        raw.events = vec![
+                            egui::Event::PointerMoved(point),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0),
+                                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ];
+                    }
+                    let mut rects = None;
+                    let mut out = ctx.run_ui(raw, |_| {
+                        let mut input = Input::default();
+                        let modal = draw_handoff_modal(
+                            &ctx, Id::unique("w51-handoff-localized-actions"),
+                            "Exit the official Steam client?", &message, None, cancel, confirm, &mut input,
+                        );
+                        assert!(consent.decide_for_request(21, input, &modal, SpPalette::FOCUS_BG).is_none());
+                        if frame >= 4 {
+                            assert!((ctx.pixels_per_point() - effective).abs() < 0.01);
+                            assert!(modal.inner.0.enabled() && modal.inner.1.enabled());
+                            let pair = (modal.inner.0.rect, modal.inner.1.rect);
+                            assert!(ctx.content_rect().contains_rect(pair.0) && ctx.content_rect().contains_rect(pair.1));
+                            assert!(modal.inner.0.interact_rect.contains_rect(pair.0));
+                            assert!(modal.inner.1.interact_rect.contains_rect(pair.1));
+                            assert!(pair.0.right() <= pair.1.left());
+                            assert_eq!(pair.0.height(), pair.1.height());
+                            assert!(modal.inner.0.has_focus() && !modal.inner.1.has_focus());
+                            assert_eq!(*footer.get_or_insert(pair), pair, "scroll cannot move the action row");
+                            rects = Some(pair);
+                        }
+                    });
+                    out.textures_delta.clear();
+                    if let Some((left, right)) = rects {
+                        for (label, rect) in [(cancel, left), (confirm, right)] {
+                            let (galley, clip, pos) = out.shapes.iter().find_map(|shape| {
+                                let egui::Shape::Text(text) = &shape.shape else { return None };
+                                (text.galley.job.text == label).then_some((&text.galley, shape.clip_rect, text.pos))
+                            }).expect("actual complete action label paint");
+                            assert!(!galley.elided, "action meaning must not be ellipsized: {label}");
+                            let ink_rect = galley.rect.translate(pos.to_vec2());
+                            assert!(rect.expand(0.5).contains_rect(ink_rect));
+                            assert!(clip.expand(0.5).contains_rect(ink_rect));
+                            wrapped |= galley.rows.len() > 1;
+                        }
+                        let (y, body_clip) = out.shapes.iter().find_map(|shape| {
+                            let egui::Shape::Text(text) = &shape.shape else { return None };
+                            (text.galley.job.text == message).then_some((text.pos.y, shape.clip_rect))
+                        }).expect("actual wrapped disclosure paint");
+                        assert!(body_clip.bottom() <= left.top());
+                        body_point.get_or_insert(body_clip.center());
+                        let initial = *initial_text_y.get_or_insert(y);
+                        scrolled |= y < initial - 4.0;
+                    }
+                }
+                assert!(scrolled);
+                if effective >= 1.4 {
+                    assert!(wrapped, "narrow scaled footer must allocate multiple real lines");
+                    assert!(footer.unwrap().0.height() > 48.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w51_handoff_unrenderable_action_never_arms_but_escape_remains_available() {
+        use super::super::super::handoff::{Consent, Input};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 250.0));
+        let impossible = "Synthetic action meaning. ".repeat(100);
+        let mut consent = Consent::default();
+        let mut back_seen = false;
+        for frame in 0..8 {
+            let events = if frame == 7 {
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: Some(egui::Key::Escape),
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                }]
+            } else { Vec::new() };
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |_| {
+                let mut input = Input::default();
+                let modal = draw_handoff_modal(
+                    &ctx, Id::unique("w51-handoff-impossible-text"), "Synthetic review",
+                    "Synthetic long review body", None, "Cancel", &impossible, &mut input,
+                );
+                if frame >= 4 {
+                    assert!(modal.inner.0.enabled());
+                    assert!(!modal.inner.1.enabled(), "unrenderable action must not be armed");
+                }
+                let decision = consent.decide_for_request(21, input, &modal, SpPalette::FOCUS_BG);
+                assert_ne!(decision, Some(true));
+                if frame < 7 { assert!(decision.is_none()); }
+                back_seen |= decision == Some(false);
+            }).textures_delta.clear();
+        }
+        assert!(back_seen, "true Escape remains a safe Back even with impossible copy bounds");
     }
 
     #[test]
