@@ -383,6 +383,7 @@ pub(crate) struct ControllerOverviewModel<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControllerOverviewAction {
     OpenControllerSettings,
+    OpenControllerDeviceGear(Option<Id>),
     OpenCalibrationReadback,
     OpenSteamInput,
     OpenDevicePreferences,
@@ -485,6 +486,8 @@ fn safe_device_label(pad: &DetectedController) -> String {
 pub(crate) fn settings_id(app_id: AppId) -> Id {
     Id::unique(("bp-game-controller-settings", app_id))
 }
+
+pub(crate) fn global_controller_settings_id(app_id:AppId)->Id { quick_id(app_id,"rumble") }
 
 fn quick_id(app_id: AppId, key: &'static str) -> Id {
     Id::unique(("bp-controller-quick", app_id, key))
@@ -904,6 +907,22 @@ fn overview_button(
     ui.is_enabled() && rect.intersect(clip).is_positive() && hit.activated
 }
 
+fn overview_device_gear(ui:&Ui,focus:&mut Focus,clip:Rect,app:AppId,rect:Rect,proof:Option<Id>,s:f32)->bool {
+    let id=settings_id(app);
+    // Keep the familiar target and geometry even while observation is
+    // unavailable; an unavailable edge only reports a short reason.
+    let hit=primitives::sp_button(ui,focus,id,rect,clip,None,"",SpButtonKind::IconSquare,None,s);
+    let p=ui.painter().with_clip_rect(clip);
+    let ink=if hit.focused {SpPalette::FOCUS_INK} else if proof.is_some(){overview_paint::QUICK_CARD_INK}
+        else {SpPalette::GREYNEUTRAL_11};
+    overview_paint::paint_overview_icon(&p,rect,s,overview_paint::OverviewIcon::Gear,ink,SpPalette::ICON_BTN_BG);
+    let clicked=hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+    if let Some(response)=hit.response {response.on_hover_text(if proof.is_some(){t!("Controller settings")}else{t!("Input unavailable")});}
+    let bound=proof.unwrap_or_else(||Id::unique(("unavailable-controller-gear",app)));
+    let stable=rear_sub_witness(ui,id,rect,clip,bound,true,clicked);
+    stable && hit.activated && !focus.moved && focus.last_dir.is_none()
+}
+
 fn overview_help_rect(layout: &overview_paint::OverviewLayout, top: f32, s: f32) -> Rect {
     let y = top + 10.0 * s;
     let h = (30.0 * s).max(paint::MIN_HIT_TARGET_PX)
@@ -1138,6 +1157,10 @@ fn quick_control_visual(
 
 #[derive(Clone,Copy)]
 struct RearSubWitness { proof:Id, rect:Rect, clip:Rect, frame:u64, contact:Option<AxisContact> }
+
+pub(in crate::bigpicture) fn device_menu_row_witness(ui:&Ui,id:Id,rect:Rect,clip:Rect,proof:Id,enabled:bool,clicked:bool)->bool {
+    rear_sub_witness(ui,id,rect,clip,proof,enabled,clicked)
+}
 
 fn rear_sub_witness(ui:&Ui,id:Id,rect:Rect,clip:Rect,proof:Id,enabled:bool,clicked:bool)->bool {
     let key=id.with(("rear-sub-press",ui.ctx().viewport_id()));
@@ -1750,6 +1773,13 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     model: &ControllerOverviewModel<'_>,
     preference: Option<ViewScalePreference>,
 ) -> (f32, Option<ControllerOverviewAction>, Rect) {
+    draw_controller_overview_mode_with_device_gear(ui,focus,view,top,scale,model,preference,None)
+}
+
+pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
+    ui:&Ui,focus:&mut Focus,view:Rect,top:f32,scale:f32,model:&ControllerOverviewModel<'_>,
+    preference:Option<ViewScalePreference>,device_gear:Option<Id>,
+)->(f32,Option<ControllerOverviewAction>,Rect) {
     if !primitives::rect_is_finite(view) || !view.is_positive() || !top.is_finite() {
         return (0.0, None, Rect::NOTHING);
     }
@@ -1861,12 +1891,15 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     for (action, id, rect, icon, label, kind, enabled) in [
         (Action::EditLayout, edit_layout_id(id), layout.edit, None, t!("Edit Layout"), SpButtonKind::Neutral, model.can_edit),
         (Action::ViewLayout, view_layout_id(id), layout.inspect, None, t!("View Layout"), SpButtonKind::Neutral, false),
-        (Action::OpenControllerSettings, settings_id(id), layout.settings, Some(icons::GEAR), "", SpButtonKind::IconSquare, true),
     ] {
         if action == Action::ViewLayout && model.can_view { continue; }
         if overview_button(ui, focus, clip, id, rect, icon, label, kind, enabled, s) && intent.is_none() {
             intent = Some(action);
         }
+    }
+
+    if overview_device_gear(ui,focus,clip,id,layout.settings,device_gear,s) && intent.is_none() {
+        intent=Some(Action::OpenControllerDeviceGear(device_gear));
     }
 
     let mut y = top + layout.top_h + 15.0 * s;
@@ -2395,7 +2428,7 @@ mod tests {
             (Some(overview_paint::community_hint_rect(&layout, 1.0).center()), Action::ChooseLayout),
             (Some(layout.edit.center()), Action::EditLayout),
             (Some(layout.inspect.center()), Action::ViewLayout),
-            (Some(layout.settings.center()), Action::OpenControllerSettings),
+            (Some(layout.settings.center()), Action::OpenControllerDeviceGear(None)),
             (Some(overview_help_rect(&layout, 0.0, 1.0).center()), Action::OpenOverviewHelp),
             (None, Action::SelectActionSet(Some(Id::new("Combat")))),
             (None, Action::SelectActionSet(Some(Id::new("Menu")))),
@@ -2807,7 +2840,7 @@ mod tests {
             (1.14, vec![], Some(Dir::Right), false, None),
             (1.19, vec![], None, true, Some(Action::EditLayout)),
             (1.24, vec![], Some(Dir::Right), false, None),
-            (1.29, vec![], None, true, Some(Action::OpenControllerSettings)),
+            (1.29, vec![], None, true, Some(Action::OpenControllerDeviceGear(None))),
         ] {
             let mut actual = None;
             let mut out = ctx.run_ui(egui::RawInput {
@@ -2974,7 +3007,7 @@ mod tests {
                         focus.current = Some(entry);
                         focus.begin(ui, None, press);
                         let (_, intent) = draw_controller_overview(ui, &mut focus, screen, 0.0, 1.0, &model);
-                        assert_eq!(intent, press.then_some(ControllerOverviewAction::OpenControllerSettings));
+                        assert_eq!(intent, press.then_some(ControllerOverviewAction::OpenControllerDeviceGear(None)));
                         assert!(ui.ctx().read_response(entry).is_some());
                         for id in [choose_layout_id(model.app_id), edit_layout_id(model.app_id),
                             view_layout_id(model.app_id), quick_id(model.app_id, "virtual-target"),
@@ -3733,4 +3766,33 @@ fn narrow_controller_overview_keeps_real_gear_height() {
     let (h, inline) = rear_card_height(120.0, 76.0, gap, 1.5);
     assert!(!inline);
     assert!(h >= 76.0 + gap + paint::MIN_HIT_TARGET_PX);
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_overview_device_gear_requires_same_painted_endpoint_through_touch_release() {
+    for scale in [1.0,1.42,1.5] {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(640.0,360.0));
+        let rect=Rect::from_min_size(pos2(100.0,80.0),vec2(40.0*scale,40.0*scale));
+        let point=rect.center();
+        let pointer=|pressed|egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        let mut focus=Focus::default();
+        let id=settings_id(42);
+        for (proof,events,expected) in [
+            (1,vec![],false),(1,vec![egui::Event::PointerMoved(point),pointer(true)],false),
+            (2,vec![pointer(false)],false),(2,vec![],false),
+            (2,vec![egui::Event::PointerMoved(point),pointer(true)],false),(2,vec![pointer(false)],true)
+        ]{
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,events,..Default::default()},|ui|{
+                focus.current=Some(id);
+                focus.begin(ui,None,false);
+                assert_eq!(overview_device_gear(ui,&mut focus,view,42,rect,Some(Id::new(proof)),scale),expected);
+                focus.end(&[id],id);
+            });
+            out.textures_delta.clear();
+        }
+    }
 }

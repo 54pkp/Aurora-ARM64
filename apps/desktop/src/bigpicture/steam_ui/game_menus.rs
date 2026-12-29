@@ -347,6 +347,21 @@ pub(crate) fn open_device_preferences(
     bp: &mut BigPicture, ui: &mut Ui, owner: model::SteamId, id: AppId,
     target: DeviceTarget, now: f64,
 ) {
+    open_device_preferences_with_opener(bp,ui,owner,id,target,now,None);
+}
+
+/// A native Controller Overview context menu keeps its real opener instead
+/// of restoring a different quick row. The ordinary callers are unchanged.
+pub(crate) fn open_device_preferences_from_controller(
+    bp:&mut BigPicture,ui:&mut Ui,owner:model::SteamId,id:AppId,target:DeviceTarget,now:f64,opener:Id,
+){
+    if bp.page()!=Page::Controller(id) || opener!=super::controller::settings_id(id) {return;}
+    open_device_preferences_with_opener(bp,ui,owner,id,target,now,Some(opener));
+}
+
+fn open_device_preferences_with_opener(
+    bp:&mut BigPicture,ui:&mut Ui,owner:model::SteamId,id:AppId,target:DeviceTarget,now:f64,opener:Option<Id>,
+){
     if !cfg!(any(test, all(target_os = "linux", target_arch = "aarch64")))
         || owner == 0 || id == 0 || !ui.is_enabled() || !bp.is_steam_skin()
         || bp.in_game() || !super::super::handoff::focused(ui.ctx())
@@ -357,7 +372,7 @@ pub(crate) fn open_device_preferences(
     let origin = match bp.page() {
         Page::Controller(app) if app == id => {
             let key = match target { DeviceTarget::Face => "face-layout", DeviceTarget::Preset => "device-preset" };
-            let row = Id::unique(("bp-controller-quick", id, key));
+            let row = opener.unwrap_or_else(||Id::unique(("bp-controller-quick", id, key)));
             // Remember the native opener even on an exact pointer activation.
             bp.focus.current = Some(row);
             bp.open(Page::GameManage(id), now);

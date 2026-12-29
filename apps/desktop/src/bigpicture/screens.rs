@@ -30,6 +30,8 @@ pub(super) mod controller_layout;
 pub(super) mod controller_view;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) mod controller_templates_preview;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) mod controller_device_menu;
 
 // Summary captions come from the already verified local document.
 // Explicit unassignment and absent/unparsed bindings remain distinct.
@@ -12815,6 +12817,16 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         stable.then(||(*seen).clone())
     };
     let observed=observed_snapshot.as_ref();
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    let gear_origin=controller_device_menu::origin(bp,ui,f,id,observed,can_edit);
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if let Some(height)=controller_device_menu::page(bp,ui,f,top,id,gear_origin.as_ref()){
+        return height;
+    }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    let gear_proof=controller_device_menu::present(bp,gear_origin.as_ref());
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    let gear_proof=None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let quick=can_edit.then(||controller_layout::overview_summary_scoped(bp,ui,f,id,observed));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -12835,9 +12847,17 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         can_open_calibration: calibration_owner.is_some(),
         rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
     };
-    let (height, action, view_layout_rect) = controller::draw_controller_overview_mode(ui, &mut bp.focus, f.view, top, f.s, &model, overview_mode);
+    let (height, action, view_layout_rect) = controller::draw_controller_overview_mode_with_device_gear(
+        ui,&mut bp.focus,f.view,top,f.s,&model,overview_mode,gear_proof);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
+        Some(Intent::OpenControllerDeviceGear(proof)) => {
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            if let (Some(proof),Some(origin))=(proof,gear_origin) {
+                if controller_device_menu::open(bp,ui,f,origin,proof) {return height;}
+            }
+            f.actions.push(extensions::Action::Toast(t!("Input unavailable").into()));
+        }
         Some(Intent::OpenCalibrationReadback)
             if !bp.focus.moved && controller_calibration_uncovered(bp, ui) =>
         {
@@ -13109,15 +13129,25 @@ fn m5_controller_host_only_navigates_to_the_original_controller_section_when_vis
         });
         out.textures_delta.clear();
         assert!(bp.focus.exists(settings_id(id)), "offscreen CTA must register for target reveal");
-        assert_eq!(action, expected.then_some(ControllerOverviewAction::OpenControllerSettings));
-        if expected {
-            controller_settings_navigation(&mut bp, 1.0);
-            assert_eq!(bp.page(), Page::Settings);
-            assert_eq!(bp.settings.opened_section_for_test(), super::settings::CONTROLLER);
-            bp.back(2.0);
-        }
+        assert_eq!(action, expected.then_some(ControllerOverviewAction::OpenControllerDeviceGear(None)));
+        // The old gear is no longer a global navigation intent, including
+        // when a configured virtual controller has no actual live source.
         assert_eq!(bp.page(), Page::Controller(id));
     }
+    let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1280.0,1440.0));
+    let mut intent=None;
+    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+        bp.focus.current=Some(super::steam_ui::controller::global_controller_settings_id(id));
+        bp.focus.begin(ui,None,true);
+        intent=controller_overview_from_snapshot(ui,&mut bp.focus,screen,0.0,1.0,id,"Synthetic game",0,None,None).1;
+    });
+    out.textures_delta.clear();
+    assert_eq!(intent,Some(ControllerOverviewAction::OpenControllerSettings));
+    controller_settings_navigation(&mut bp,1.0);
+    assert_eq!(bp.page(),Page::Settings);
+    assert_eq!(bp.settings.opened_section_for_test(),super::settings::CONTROLLER);
+    bp.back(2.0);
+    assert_eq!(bp.page(),Page::Controller(id));
 }
 
 

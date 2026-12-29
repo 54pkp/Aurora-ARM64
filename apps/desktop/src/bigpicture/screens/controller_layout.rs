@@ -3219,6 +3219,11 @@ fn exact_cal_device<T:PartialEq>(snap:&client::DetectionSnapshot, expected:&T,
     if pads.next().is_some(){return None;}
     CalDevice::from_pad(pad)
 }
+/// Same exact selected source as the native editor; no poll, implicit
+/// fallback to a different endpoint, configuration write or new capability.
+pub(super) fn overview_selected_endpoint(bp:&BigPicture, observed:&client::DetectionSnapshot)->Option<NativeEndpoint>{
+    selected_endpoint(observed,bp.settings.layout.native_endpoint.as_ref())
+}
 fn cal_device_for_endpoint(snap:&client::DetectionSnapshot, endpoint:Option<&NativeEndpoint>, allow_legacy:bool)->Option<CalDevice>{
     if let Some(e)=endpoint {
         exact_cal_device(snap,e,client::pads::native_edit_endpoint)
