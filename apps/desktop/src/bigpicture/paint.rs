@@ -222,7 +222,7 @@ const CONTROL: &[&str] = &[
     "Auto-mute on unplug", "Auto-sleep on AC", "Auto-sleep on battery", "Automatic",
     "Automatic updates", "Automatically Set Resolution", "Automatically Scale User Interface", "Back", "Battery", "Battery charge limit",
     "Battery health", "Betas", "Bluetooth", "Brightness", "Browse files", "Browse local files",
-    "Button hints", "Cancel", "Charge limit (last sensor reading)", "Charge limit request",
+    "Button hints", "Cancel", "Cancel preview", "Charge limit (last sensor reading)", "Charge limit request",
     "Clean up", "Cleanup", "Clear picture cache", "Close", "Close to tray", "Cold-Boot Clock Sync",
     "Collections", "Color", "Color Gamut Preset", "Color temperature", "Color vibrancy",
     "Colorblind Filter", "Compatibility", "Compile shaders before a game starts", "Confirm",
@@ -276,7 +276,7 @@ const CONTROL: &[&str] = &[
     "Switch to fallback audio output", "Sync System Clock Now", "System",
     "System diagnostics (read-only)", "Target volume", "Test Device Inputs",
     "Test a short vibration pulse", "Test vibration", "To", "Touchscreen", "Trigger threshold",
-    "UI navigation sounds", "Uninstall", "Unlock Family View", "Update", "Updates",
+    "UI navigation sounds", "UI Scale", "Uninstall", "Unlock Family View", "Update", "Updates",
     "Use Nintendo button layout", "Use schedule", "Verify integrity of game files",
     "Vibration (global)", "Volume", "Wi-Fi", "Wi-Fi status", "Workshop", "Yes",
 ];
@@ -1462,6 +1462,8 @@ mod w28_control_tests {
                 for (key, zh) in [
                     ("Automatically Scale User Interface", "自动缩放用户界面"),
                     ("Save scale", "保存缩放设置"),
+                    ("UI Scale", "UI \u{6bd4}\u{4f8b}"),
+                    ("Cancel preview", "\u{53d6}\u{6d88}\u{9884}\u{89c8}"),
                 ] {
                     assert_eq!(i18n::tr(key), zh);
                     for label in [key, zh] {
