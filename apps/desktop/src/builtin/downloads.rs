@@ -518,9 +518,10 @@ fn capsule_sample(
     Some(CapsuleTransfer { worker, phase, amount, network_rate: None })
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn native_queue_scope(state: &client::State) -> Option<(model::SteamId, u64)> {
-    (state.phase == client::state::Phase::LoggedIn && state.steam_id != 0 && state.account != "demo")
+    (state.phase == client::state::Phase::LoggedIn && state.steam_id != 0
+        && state.launch_epoch != 0 && state.account != "demo")
         .then_some((state.steam_id, state.launch_epoch))
 }
 
@@ -539,9 +540,7 @@ fn native_transfer_pause(state: &client::State, app: model::AppId) -> Option<cli
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn capsule_worker(state: &client::State) -> Option<CapsuleWorker> {
-    if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || state.account == "demo" {
-        return None;
-    }
+    native_queue_scope(state)?;
     let (app, job) = state.held.worker()?;
     (app != 0 && job != 0).then_some(CapsuleWorker { owner: state.steam_id, app, job })
 }
@@ -648,6 +647,25 @@ mod capsule_tests {
         assert!(e.network_rate(scope, &c, metrics, at(400), true).is_none());
         e.set_scope((scope.0, 4));
         assert!(e.network_rate(scope, &c, metrics, at(400), true).is_none());
+    }
+
+    #[test]
+    fn w52_native_queue_requires_actual_nonzero_login_epoch_even_for_offline_marker() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.account = "synthetic".into();
+        state.link = client::Link::Online;
+        assert!(native_queue_scope(&state).is_none());
+        state.link = client::Link::Offline;
+        assert!(native_queue_scope(&state).is_none());
+        state.launch_epoch = 4;
+        assert_eq!(native_queue_scope(&state), Some((7, 4)));
+        assert!(!state.online(), "real offline marker does not imply live throughput");
+        state.launch_epoch = 5;
+        assert_eq!(native_queue_scope(&state), Some((7, 5)));
+        state.phase = client::state::Phase::LoggedOut;
+        assert!(native_queue_scope(&state).is_none());
     }
 
     #[test]
@@ -1644,7 +1662,12 @@ impl Downloads {
             self.capsule = CapsuleEvidence::default();
             return;
         }
-        let Some(scope) = native_queue_scope(state) else { return };
+        let Some(scope) = native_queue_scope(state) else {
+            // A login without its actual nonzero generation owns no worker
+            // projection, even if an old Held row is still in the snapshot.
+            self.capsule = CapsuleEvidence::default();
+            return;
+        };
         let worker = capsule_worker(state);
         // Do not accept a retained per-App row or queue after even a
         // same-account re-login without a fresh actor publication.
