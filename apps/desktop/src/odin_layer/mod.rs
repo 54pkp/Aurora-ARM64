@@ -1187,6 +1187,10 @@ fn worker(
                             break 'active Ok(());
                         }
                         Work::CommitFallback(value) => {
+                            // The active visit owns its current seat in State. Clone only
+                            // this exact proxy before the fallback borrows State mutably
+                            // and dispatches its existing focus/removal checks.
+                            let seat = state.seat.clone_current_proxy();
                             let ok = text::commit_fallback(
                                 &conn,
                                 &mut queue,

@@ -51,6 +51,12 @@ impl Input {
         self.binding.as_ref().map(|binding| &binding.object)
     }
 
+    // Snapshot the current visit's actual Wayland object for a dispatch that
+    // also needs mutable State. This never creates or selects another seat.
+    pub(super) fn clone_current_proxy(&self) -> Option<wl_seat::WlSeat> {
+        self.proxy().cloned()
+    }
+
     fn owns_global(&self, global: u32) -> bool {
         self.binding.as_ref().is_some_and(|binding| binding.global == global)
     }
@@ -644,6 +650,17 @@ mod tests {
         ctx.run_ui(egui::RawInput { events: vec![down, up], ..Default::default() }, |ui| {
             ui.input(|i| assert!(i.pointer.button_clicked(PointerButton::Primary)));
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_fallback_commit_proxy_is_absent_without_a_binding_or_after_release() {
+        // No compositor or actual input: absence must stay absence, including
+        // the unbound passive visit and cleanup path.
+        let mut input = Input::default();
+        assert!(input.clone_current_proxy().is_none());
+        input.release_on_close();
+        assert!(input.clone_current_proxy().is_none());
+        assert!(input.proxy().is_none());
     }
 
     #[test]

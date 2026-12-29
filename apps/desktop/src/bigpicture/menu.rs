@@ -7058,7 +7058,7 @@ mod power_tests {
             menu.nav_sounds = false;
             menu.set_view(View::RunningGame(42));
             menu.running_origin = RunningCardScope::current(&state, 42);
-            let frame = |menu: &mut Menu, state: &client::State, scope, presses: &[(Press, bool)], focused| {
+            let frame = |menu: &mut Menu, state: &client::State, scope, presses: &[(Press, bool)], focused: bool| {
                 let model = w26_menu_model(state.playing);
                 menu.input_steam_launcher(presses, 2.0);
                 menu.retire_stale_running_card(state, true);
@@ -7263,12 +7263,22 @@ mod power_tests {
         assert_eq!(frame(&mut menu, scope, &[], vec![egui::Event::PointerMoved(pos), button(true)]), None);
         assert_eq!(frame(&mut menu, scope, &[], vec![egui::Event::PointerMoved(pos + vec2(18.0, 0.0))]), None);
         assert_eq!(frame(&mut menu, scope, &[(Press::A, false)], vec![button(false)]), None);
+        // No invented neutral frame is needed after the actual drag release.
+        assert_eq!(frame(&mut menu, scope, &[], vec![button(true)]), None);
+        assert_eq!(frame(&mut menu, scope, &[], vec![button(false)]), Some(MainMenuTarget::Tab(Tab::Home)));
         assert_eq!(frame(&mut menu, scope, &[], vec![]), None);
         assert_eq!(frame(&mut menu, scope, &[], vec![button(true)]), None);
         scope.login += 1;
         assert_eq!(frame(&mut menu, scope, &[], vec![button(false)]), None, "old contact cannot cross login");
         assert_eq!(frame(&mut menu, scope, &[], vec![button(true)]), None);
         assert_eq!(frame(&mut menu, scope, &[], vec![button(false)]), Some(MainMenuTarget::Tab(Tab::Home)));
+        assert_eq!(frame(&mut menu, scope, &[], vec![]), None, "fresh tap cannot replay");
+        assert_eq!(frame(&mut menu, scope, &[], vec![button(true)]), None);
+        scope.login += 1;
+        assert_eq!(frame(&mut menu, scope, &[], vec![button(false)]), None);
+        // The new row's passive geometry is not a previous clean A receipt.
+        assert_eq!(frame(&mut menu, scope, &[(Press::A, false)], vec![]), None);
+        assert_eq!(frame(&mut menu, scope, &[(Press::A, false)], vec![]), Some(MainMenuTarget::Tab(Tab::Home)));
     }
 
     #[test]

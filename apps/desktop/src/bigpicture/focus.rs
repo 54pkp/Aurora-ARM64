@@ -217,6 +217,11 @@ fn input_context_id(ctx: &egui::Context) -> u64 {
 
 // Pointer retirement classification is shared with the actual drawer drag
 // reader; no fabricated pointer release or input injection is needed.
+// A release-only raw batch can drain an old contact, but cannot arm a click.
+pub(super) fn isolated_primary_release(projection: super::input::PrimaryProjection) -> bool {
+    projection.up_edge && !projection.down_edge
+        && projection.last == Some(false) && !projection.held_after
+}
 
 impl Focus {
     /// Start a frame: apply a move using last frame's item positions.
@@ -422,6 +427,10 @@ impl Focus {
         ));
         let gamepad_input = dir.is_some() || press;
         let competing_contact = gamepad_input && (contact_down || contact_edge);
+        // The old up still belongs to the retired owner on this entire frame.
+        // Once delivered, however, it must not demand an extra empty frame
+        // before a distinct new primary down can start on the current row.
+        let drained_pointer = window_live && !contact_down && isolated_primary_release(projection);
         // Fence a covered or competing contact through its release, without
         // discarding a neutral restore pass's real hit geometry.
         let ordinary_quarantine = self.restoring || self.pointer_contact_quarantined || competing_contact
@@ -443,10 +452,16 @@ impl Focus {
         self.pointer_registration_only = !self.paused && ui.is_enabled() && ui.is_visible()
             && if replay {
                 prior_registration && !self.pointer_return_fence && !self.pointer_contact_quarantined
-                    && (!self.restoring || (!contact_down && !contact_edge))
+                    && (!self.restoring || (!contact_down && !contact_edge) || drained_pointer)
             } else {
-                !ordinary_quarantine && !self.restoring && cancel_blocks_pointer
+                (!ordinary_quarantine && !self.restoring && cancel_blocks_pointer)
+                    || (block_pointer && drained_pointer && !self.pointer_contact_quarantined)
             };
+        if !replay && drained_pointer {
+            // The frame stamp and blocked Response remain binding even if
+            // egui performs another paint pass for this release.
+            self.pointer_return_fence = false;
+        }
         if block_pointer && (contact_down || contact_edge || cancelled_contact.is_some() || primary_up_edge) {
             // PointerGone can erase egui's current down/edge cache on this
             // very frame; its retired contact still cannot lend a confirm.
@@ -1439,9 +1454,17 @@ impl Scroller {
                 // retirement through its still-held projected release.
                 focus.cancelled_pointer_release = true;
             }
-            if sample.cancelled_only || sample.ended {
+            let drained = focus.input_frame == Some((key.0, key.1, key.2))
+                && isolated_primary_release(focus.primary_projection)
+                && ui.input(|i| i.raw.focused && i.viewport().focused != Some(false)
+                    && i.viewport().minimized != Some(true) && !i.pointer.any_down()
+                    && !i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+            // Only an already-projected, isolated terminal up may newly register
+            // passive geometry; it never restores a retired press or a Response.
+            if sample.cancelled_only || sample.ended || (active && drained) {
                 focus.register_retired_drawer_geometry();
-            } else {
+            } else if !(drained && focus.pointer_registration_only) {
+                // An inactive consumer must not erase the active owner's passive row.
                 focus.suppress_drawer_pointer();
             }
         } else if sample.hold_visible {
@@ -1963,15 +1986,21 @@ mod tests {
             let ctx = egui::Context::default();
             let mut focus = Focus { current: Some(old), ..Default::default() };
             let mut run = |focus: &mut Focus, id, events: Vec<Event>, press, expected| {
+                let mut actual = Vec::new();
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), events, ..Default::default()
                 }, |ui| {
                     focus.begin(ui, None, press);
                     let hit = focus.item(ui, id, row, screen, Place::Page);
-                    assert_eq!(hit.activated, expected);
-                    if focus.drawer_pointer_blocked { assert!(hit.response.is_none()); }
+                    actual.push((hit.activated, focus.drawer_pointer_blocked,
+                        hit.response.is_some(), hit.response.as_ref().is_some_and(|r|
+                            r.is_pointer_button_down_on())));
                 });
                 out.textures_delta.clear();
+                assert!(!actual.is_empty());
+                assert_eq!(actual.iter().filter(|hit| hit.0).count(), usize::from(expected));
+                assert!(actual.iter().all(|hit| !hit.1 || !hit.2));
+                (actual[0].1, actual.iter().any(|hit| hit.3))
             };
             run(&mut focus, old, vec![], false, false);
             run(&mut focus, old, vec![Event::PointerMoved(point), edge(true)], false, false);
@@ -1982,9 +2011,13 @@ mod tests {
             focus.current = Some(new);
             run(&mut focus, new, vec![Event::WindowFocused(true)], false, false);
             run(&mut focus, new, vec![], false, false);
-            run(&mut focus, new, vec![edge(false)], true, false);
-            run(&mut focus, new, vec![Event::PointerMoved(point), edge(true)], false, false);
+            assert_eq!(run(&mut focus, new, vec![edge(false)], true, false), (true, false));
+            assert!(!focus.pointer_return_fence, "delivered old up drains the fence, not the frame guard");
+            assert!(focus.pointer_registration_only, "retired release has no Response but keeps real hit geometry");
+            assert_eq!(run(&mut focus, new, vec![Event::PointerMoved(point), edge(true)], false, false),
+                (false, true), "immediately following raw down must own the actual row");
             run(&mut focus, new, vec![edge(false)], false, true);
+            run(&mut focus, new, vec![], false, false);
         }
     }
 

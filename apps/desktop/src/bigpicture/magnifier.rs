@@ -431,7 +431,7 @@ mod tests {
         let ctx=Context::default();
         ctx.options_mut(|opts|opts.max_passes=1.try_into().unwrap());
         let screen=viewport();
-        let id=Id::new("magnifier-current-focus");
+        let id=egui::Id::new("magnifier-current-focus");
         let row=Rect::from_center_size(screen.max-vec2(65.0,22.0),vec2(80.0,20.0));
         let pointer=screen.min+vec2(120.0,100.0);
         let mut focus=Focus::default();

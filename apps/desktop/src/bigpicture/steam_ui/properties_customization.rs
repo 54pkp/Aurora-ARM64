@@ -1217,22 +1217,36 @@ mod tests {
     }
 
     fn sort_ime_frame(ctx: &egui::Context, ed: &mut Editor, events: Vec<egui::Event>) -> SortNameEnter {
-        let mut action = SortNameEnter::None;
+        sort_ime_frame_and_reservation(ctx, ed, events).0
+    }
+
+    fn sort_ime_frame_and_reservation(
+        ctx: &egui::Context,
+        ed: &mut Editor,
+        events: Vec<egui::Event>,
+    ) -> (SortNameEnter, bool) {
+        let mut result = (SortNameEnter::None, false);
         let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
             reserve_enter(ui.ctx());
             let enter = take_enter(ui.ctx());
             let (text, native) = ed.native_ime.take(ui.ctx(), true);
             ed.native_commit_draft(&text);
-            action = sort_name_enter(enter, false, false, native);
+            result = (sort_name_enter(enter, false, false, native), enter);
             ed.native_ime.offered = Some(ui.ctx().cumulative_frame_nr());
         });
         output.textures_delta.clear();
-        action
+        result
     }
 
-    fn sort_enter(repeat: bool) -> egui::Event {
-        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true,
-            repeat, modifiers: egui::Modifiers::NONE }
+    fn sort_enter(pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed,
+            // Like egui-winit, leave repeat classification to egui's key-down state.
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
     }
 
     fn sort_preedit(text: &str) -> egui::Event {
@@ -1251,18 +1265,56 @@ mod tests {
         let ctx = egui::Context::default();
         let mut ed = ime_editor((7, 3, 42, 1, 0), "排序");
         assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![]), Ignore);
-        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("ni"), sort_enter(false)]), Ignore);
+        assert_eq!(
+            sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_preedit("ni"), sort_enter(true)]),
+            (Ignore, true),
+        );
         assert_eq!(ed.draft, "排序");
         assert_eq!(ed.preview().0.as_ref(), "排序ni");
-        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_enter(false)]), Ignore);
-        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(false)]), (Ignore, false));
+        // An independent Enter while the existing candidate is still live is
+        // reserved but may not Apply, even without another Preedit event.
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Ignore, true));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(false)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![
             sort_preedit(""), egui::Event::Ime(egui::ImeEvent::Commit("你👩‍💻e\u{301}".into())),
-            sort_enter(false),
-        ]), Ignore);
+            sort_enter(true),
+        ]), (Ignore, true));
         assert_eq!(ed.draft, "排序你👩‍💻e\u{301}");
         assert!(ed.native_ime.preview.is_empty());
-        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_enter(true)]), Ignore);
-        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_enter(false)]), Apply);
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(false)]), (Ignore, false));
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Apply, true));
+    }
+
+    #[test]
+    fn m13k_sort_name_release_then_press_in_one_batch_confirms_once_after_native_commit() {
+        use SortNameEnter::{Apply, None as Ignore};
+
+        let ctx = egui::Context::default();
+        let mut ed = ime_editor((7, 3, 42, 1, 0), "Draft");
+        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![]), Ignore);
+        assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("ni")]), Ignore);
+        assert_eq!(ed.draft, "Draft");
+        // The key may precede the platform commit in the native event batch.
+        assert_eq!(
+            sort_ime_frame_and_reservation(&ctx, &mut ed, vec![
+                sort_enter(true),
+                sort_preedit(""),
+                egui::Event::Ime(egui::ImeEvent::Commit("\u{306b}".into())),
+            ]),
+            (Ignore, true),
+        );
+        assert_eq!(ed.draft, "Draft\u{306b}");
+        assert!(ed.native_ime.preview.is_empty());
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Ignore, false));
+        assert_eq!(
+            sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(false), sort_enter(true)]),
+            (Apply, true),
+        );
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut ed, vec![sort_enter(true)]), (Ignore, false));
+        assert_eq!(ed.draft, "Draft\u{306b}");
     }
 
     #[test]
@@ -1294,9 +1346,9 @@ mod tests {
 
         let mut next = ime_editor(scope, "原名称");
         sort_ime_frame(&ctx, &mut next, vec![]);
-        assert_eq!(sort_ime_frame(&ctx, &mut next, vec![
-            egui::Event::Ime(egui::ImeEvent::Commit("旧".into())), sort_enter(false),
-        ]), SortNameEnter::None);
+        assert_eq!(sort_ime_frame_and_reservation(&ctx, &mut next, vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("旧".into())), sort_enter(true),
+        ]), (SortNameEnter::None, true));
         assert_eq!(next.draft, "原名称");
         sort_ime_frame(&ctx, &mut next, vec![sort_preedit("xin")]);
         sort_ime_frame(&ctx, &mut next, vec![egui::Event::Ime(egui::ImeEvent::Commit("新".into()))]);

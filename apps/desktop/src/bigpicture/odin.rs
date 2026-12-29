@@ -3287,7 +3287,8 @@ impl NoticeClock {
     }
 }
 
-#[cfg(test)]
+// The native QAM gate and its clock regression share ROOT's deadline
+// calculation in the production ARM64 module, not a test-only adapter.
 fn notice_elapsed(until: f64, now: f64) -> Option<u32> {
     crate::shell::steam_notice_elapsed_deadline(until, now)
 }
@@ -6237,6 +6238,26 @@ mod tests {
     }
 
     #[test]
+    fn native_notice_elapsed_shares_root_deadline_and_rejects_invalid_clock() {
+        let until = 105.0;
+        for (now, expected) in [
+            (99.5, None),
+            (100.0, Some(0)),
+            (100.5, Some(500)),
+            (104.5, Some(4500)),
+            (105.0, None),
+            (105.5, None),
+            (f64::NAN, None),
+            (f64::INFINITY, None),
+        ] {
+            assert_eq!(notice_elapsed(until, now), expected);
+            assert_eq!(notice_elapsed(until, now),
+                crate::shell::steam_notice_elapsed_deadline(until, now));
+        }
+        assert_eq!(notice_elapsed(f64::NAN, 100.0), None);
+    }
+
+    #[test]
     fn parked_clock_preserves_original_fade_and_expires_each_notice() {
         use crate::app::Toast;
         let at = Instant::now();
@@ -6393,6 +6414,8 @@ mod tests {
             hud_timer: Default::default(),
             hud_wake: None,
             last_notice_state: None,
+            replay_notice_pending: None,
+            replay_notice_visible: None,
             events: Vec::new(),
             keys: Vec::new(),
             unbridged_presses: Vec::new(),
@@ -6421,6 +6444,13 @@ mod tests {
             last_label: None,
             damage: damage::Damage::default(),
         }
+    }
+
+    #[test]
+    fn m13k_test_drawer_starts_without_replay_notice() {
+        let drawer = test_drawer(None);
+        assert!(drawer.replay_notice_pending.is_none());
+        assert!(drawer.replay_notice_visible.is_none());
     }
 
     struct W42aGuard<'a>(&'a std::cell::Cell<u8>);
