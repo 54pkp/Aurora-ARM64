@@ -3116,11 +3116,14 @@ mod tests {
             // while its own origin moves. Do not base the band on clipped width.
             let view = Rect::from_min_max(screen.min + vec2(0.0, 58.0) / ppp,
                 screen.max - vec2(0.0, 58.0) / ppp).translate(vec2(36.0 / ppp, 0.0));
-            for (pref, root_pref, merged_pct, expected_physical) in [
-                (auto, Some(auto), 130_u8, 1.42),
-                (manual_100, Some(manual_100), 100, 1.38),
-                (manual_150, Some(manual_150), 150, 2.07),
-                (auto, None, 150, 1.38),
+            // At 2 px/point the gear needs an 88 px pointer target. Its left
+            // overhang plus one point of clearance can exceed the 10 CSS px gap.
+            // Both text buttons share that excess; the 800 CSS px band is unchanged.
+            for (pref, root_pref, merged_pct, expected_physical, view_px_at_2x) in [
+                (auto, Some(auto), 130_u8, 1.42, 523.7),
+                (manual_100, Some(manual_100), 100, 1.38, 508.3),
+                (manual_150, Some(manual_150), 150, 2.07, 765.9),
+                (auto, None, 150, 1.38, 508.3),
             ] {
                 let ctx = egui::Context::default();
                 let input = || {
@@ -3133,6 +3136,7 @@ mod tests {
                     d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), merged_pct);
                 });
                 let mut exact_hit = Rect::NOTHING;
+                let mut gear_hit = Rect::NOTHING;
                 let mut focus = Focus::default();
                 let frame = crate::bigpicture::picture_scale(
                     screen, ppp, 1.0, Some(215.0 * ppp), pref.effective_multiplier(), false,
@@ -3144,6 +3148,10 @@ mod tests {
                     exact_hit = draw_controller_overview_mode(
                         ui, &mut focus, view, view.top(), frame, &model, Some(pref),
                     ).2;
+                    assert_eq!(ui.ctx().read_response(view_layout_id(model.app_id))
+                        .expect("View pointer target in the painting pass").rect, exact_hit);
+                    gear_hit = ui.ctx().read_response(settings_id(model.app_id))
+                        .expect("gear pointer target in the painting pass").rect;
                 });
                 out.textures_delta.clear();
                 let card = out.shapes.iter().find_map(|shape| match &shape.shape {
@@ -3153,7 +3161,18 @@ mod tests {
                 }).expect("overview card painted through the production path");
                 assert!((card.width() * ppp - 800.0 * expected_physical).abs() < 0.2);
                 assert!((card.center().x - view.center().x).abs() < 0.1);
-                assert!((exact_hit.width() * ppp - 370.0 * expected_physical).abs() < 0.2);
+                let face = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(26, 159, 255) =>
+                        Some(rect.rect.intersect(shape.clip_rect)),
+                    _ => None,
+                }).expect("painted View face");
+                assert_eq!(face, exact_hit);
+                let expected_view_px = if ppp == 2.0 { view_px_at_2x } else { 370.0 * expected_physical };
+                assert!((exact_hit.width() * ppp - expected_view_px).abs() < 0.2,
+                    "ppp={ppp}, scale={expected_physical}, view={exact_hit:?}");
+                assert!((gear_hit.width() * ppp - (40.0 * expected_physical).max(44.0 * ppp)).abs() < 0.2);
+                let edit_right = exact_hit.right() + 10.0 * expected_physical / ppp + exact_hit.width();
+                assert!(gear_hit.left() - edit_right >= 1.0 - 0.1, "gear overlaps the edit target");
                 if expected_physical == 1.42 {
                     ctx.run_ui(input(), |ui| {
                         // The previous pass cannot authorize the Auto reference.
@@ -3196,16 +3215,25 @@ mod tests {
             };
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
+            let rumble = quick_id(42, "rumble");
             let mut height = 0.0;
+            let mut unscrolled = Rect::NOTHING;
+            let mut browse = Rect::NOTHING;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                 ui.set_clip_rect(full);
                 focus.begin(ui, None, false);
+                focus.current = Some(rumble);
                 let (h, intent, _) = draw_controller_overview_mode(ui, &mut focus, full, full.top(), scale, &model, None);
                 height = h;
                 assert_eq!(intent, None);
+                let (row, place) = focus.focused().expect("full logical rumble target, even offscreen");
+                assert_eq!(focus.current, Some(rumble));
+                assert_eq!(place, Place::Page);
+                unscrolled = row;
+                browse = ui.ctx().read_response(overview_action_set_id(42, None))
+                    .expect("actual Browse target in the painting pass").rect;
             });
             out.textures_delta.clear();
-            let browse = ctx.read_response(overview_action_set_id(42, None)).expect("actual Browse target").rect;
             let mut reason_rect = None;
             for shape in &out.shapes {
                 if let egui::Shape::Text(text) = &shape.shape {
@@ -3230,11 +3258,23 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(body), ..Default::default() }, |ui| {
                 ui.set_clip_rect(body);
                 focus.begin(ui, None, false);
-                scroll_h = draw_controller_overview_mode(ui, &mut focus, body, top, scale, &model, None).0;
+                focus.current = Some(rumble);
+                let (h, intent, _) = draw_controller_overview_mode(ui, &mut focus, body, top, scale, &model, None);
+                scroll_h = h;
+                assert_eq!(intent, None);
+                // read_response after end_pass may resolve the unscrolled widget.
+                // Check the full current focus rect first: a clipped pointer sliver is not enough.
+                let (last, place) = focus.focused().expect("bottom real row registered this pass");
+                assert_eq!(focus.current, Some(rumble));
+                assert_eq!(place, Place::Page);
+                assert!(body.expand(0.1).contains_rect(last), "bottom row {last:?} in {body:?}");
+                let expected = unscrolled.translate(vec2(0.0, top - full.top()));
+                assert!(last.min.distance(expected.min) < 0.1 && last.max.distance(expected.max) < 0.1,
+                    "expected scrolled row {expected:?}, got {last:?}");
+                let pointer = ui.ctx().read_response(rumble).expect("bottom real row is reachable").rect;
+                assert_eq!(pointer, last, "whole current row must accept pointer input");
             });
             out.textures_delta.clear();
-            let last = ctx.read_response(quick_id(42, "rumble")).expect("bottom real row is reachable").rect;
-            assert!(body.expand(0.1).contains_rect(last), "bottom row {last:?} in {body:?}");
             assert!((height - scroll_h).abs() < 0.1);
 
             model.quick.as_mut().unwrap().action_set_reason = None;
