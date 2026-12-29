@@ -212,8 +212,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         // pointer ownership may resurrect a suppressed confirmation.
         let moved_in_batch = raw_move || dir.is_some();
         let pointer = super::dropdowns::picker_pointer_active(ui);
-        let (reflow, retired_pointer) = self.geometry.observe(
-            ctx.cumulative_frame_nr(), screen, scale, None, pointer);
+        let (reflow, retired_pointer) = self.geometry.observe_surface(ctx, screen, scale, None, pointer);
         let dir = dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
         self.focus.begin_drawer(ui, dir, confirm && !pointer && !moved_in_batch
             && !reflow && !retired_pointer, |_| false, false);
@@ -234,6 +233,14 @@ impl<T: PickerValue> KeyboardDropdown<T> {
             scale,
         ) {
             SpDropdownOutcome::Open => PickerOutcome::Open,
+            SpDropdownOutcome::Cancelled if pointer && (reflow || retired_pointer) => {
+                // An outside release from the old display is not a fresh Back.
+                // Escape, lost focus and unavailable surfaces were handled above.
+                self.focus.current = prior_focus;
+                self.focus.by_pointer = false;
+                ctx.request_repaint();
+                PickerOutcome::Open
+            }
             SpDropdownOutcome::Cancelled => {
                 self.cancel(ctx);
                 PickerOutcome::Cancelled
@@ -341,6 +348,67 @@ pub(super) mod tests {
                 self.publish(ctx);
             }
         }
+    }
+
+    #[test]
+    fn w52_osk_same_bounds_density_change_retires_option_and_scrim_releases() {
+        for (scale, outside) in [(1.0, false), (1.42, true), (1.5, false)] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut picker = PositionDropdown::default();
+            let live = OskPositionMode::DockTop;
+            let target = OskPositionMode::DockBottom;
+            open_virtual_picker(&ctx, &mut picker, live);
+            let mut time = 1.0;
+            let mut drive = |picker: &mut PositionDropdown, density, events| {
+                time += 0.3;
+                let mut raw = egui::RawInput {
+                    focused: true, events, screen_rect: Some(screen()), time: Some(time), ..Default::default()
+                };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(density);
+                let mut result = Outcome::Closed;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    result = picker.draw(ui, screen(), scale, live, i18n::language(), None, false);
+                });
+                out.textures_delta.clear();
+                result
+            };
+            let id = |mode| Id::unique(("sp-dropdown-opt", title(), index(mode)));
+            assert_eq!(drive(&mut picker, 1.0, vec![]), Outcome::Open);
+            assert_eq!(drive(&mut picker, 1.0, vec![]), Outcome::Open);
+            let pos = if outside { Pos2::new(8.0, 8.0) }
+                else { ctx.read_response(id(target)).unwrap().interact_rect.center() };
+            let edge = |pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }];
+            assert_eq!(drive(&mut picker, 1.0, edge(true)), Outcome::Open);
+            assert_eq!(drive(&mut picker, 1.5, edge(false)), Outcome::Open);
+            assert_eq!(drive(&mut picker, 1.5, vec![]), Outcome::Open);
+            assert_eq!(picker.focus.current, Some(id(live)));
+            let shown = ctx.read_response(id(live)).unwrap().interact_rect;
+            assert!(shown.is_positive() && screen().contains_rect(shown));
+            assert!(picker.cancel_from_host());
+        }
+    }
+
+    #[test]
+    fn w52_osk_theme_text_reflow_keeps_pad_focus_until_fresh_confirm() {
+        let ctx = egui::Context::default();
+        let mut picker = ThemeDropdown::default();
+        let live = OskThemePreset::SteamDeckDefault;
+        open_theme(&ctx, &mut picker, live);
+        assert_eq!(theme_frame(&ctx, &mut picker, live, vec![], false), ThemeOutcome::Open);
+        assert_eq!(run_theme(&ctx, vec![], |ui| {
+            picker.draw(ui, screen(), 1.0, live, i18n::language(), Some(Dir::Down), false)
+        }), ThemeOutcome::Open);
+        let target = OskThemePreset::NightShift;
+        let id = Id::unique(("sp-dropdown-opt", theme_title(), index(target)));
+        assert_eq!(picker.focus.current, Some(id));
+        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+        assert_eq!(theme_frame(&ctx, &mut picker, live, vec![], true), ThemeOutcome::Open);
+        assert_eq!(picker.focus.current, Some(id));
+        assert_eq!(theme_frame(&ctx, &mut picker, live, vec![], true),
+            ThemeOutcome::Selected(Selection { from: live, to: target }));
     }
 
     #[test]
