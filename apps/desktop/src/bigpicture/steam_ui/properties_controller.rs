@@ -63,6 +63,18 @@
             (g.app_id, &g.library, &g.install_dir, g.state.label(), g.last_updated, g.last_update_bytes))))
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn exact_policy_copy<'a>(selected: Option<&'a model::InstalledGame>, rows: &[model::InstalledGame],
+        id: model::AppId) -> Option<&'a model::InstalledGame> {
+        selected.filter(|g| {
+            if id == 0 || g.app_id != id || g.library.as_os_str().is_empty() || g.install_dir.as_os_str().is_empty() { return false; }
+            let mut copies = rows.iter().filter(|row| row.app_id == id && row.library == g.library && row.install_dir == g.install_dir);
+            copies.next().is_some_and(|row| row.state == g.state && row.last_updated == g.last_updated
+                && row.last_update_bytes == g.last_update_bytes && row.size_on_disk == g.size_on_disk)
+                && copies.next().is_none()
+        })
+    }
+
     #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
     {
         let scope = Id::new("native copy witness");
@@ -73,6 +85,13 @@
             state: model::InstallState::Installed,
         };
         let shown = controller_copy_scope(scope, Some(&game));
+        assert!(exact_policy_copy(None, std::slice::from_ref(&game),42).is_none());
+        assert!(exact_policy_copy(Some(&game), std::slice::from_ref(&game),42).is_some());
+        assert!(exact_policy_copy(Some(&game), &[game.clone(),game.clone()],42).is_none());
+        let mut same_title = game.clone();
+        same_title.install_dir = "/fixture/other-copy".into();
+        assert!(exact_policy_copy(Some(&game), std::slice::from_ref(&same_title),42).is_none());
+        assert_ne!(shown, controller_copy_scope(scope,Some(&same_title)));
         assert_ne!(shown, controller_copy_scope(scope, None));
         game.last_updated = Some(2);
         assert_ne!(shown, controller_copy_scope(scope, Some(&game)));
@@ -506,27 +525,40 @@
                 g.state, model::InstallState::Installed | model::InstallState::UpdateRequired));
         let target_id = Id::unique(("properties-controller-target", id));
         let face_id = Id::unique(("properties-controller-face", id));
+        // The exact observed copy is part of this visit. Never authorize an
+        // owned-but-uninstalled title, a missing manual volume or a duplicate.
+        let rows = if f.app.local.installations.is_empty() { &f.app.local.games }
+            else { &f.app.local.installations };
+        let verified_copy = exact_policy_copy(installed.as_ref(), rows, id);
         let native_access = preference_key.is_some() && policy_access && !busy && !f.app.exiting
-            && installed.as_ref().is_none_or(|g| g.app_id == id);
-        let native_scope = controller_scope
-            .filter(|_| native_access && accepts_input(ui) && !restoring_outer)
-            .map(|key| controller_copy_scope(key, installed.as_ref()));
-        if !native_access && ui.is_enabled() && matches!(bp.focus.current, Some(key) if key == target_id || key == face_id) {
+            && crate::offline_ui::matches_session(&f.app.state, properties_owner) && verified_copy.is_some();
+        let policy_scope = controller_scope.filter(|_| native_access).map(|key| game_input::PolicyScope {
+            visit: controller_copy_scope(key, verified_copy).with((f.app.qam_identity_epochs(),
+                f.app.state.connection_attempt, verified_copy.map(|g| g.size_on_disk))),
+            app: id, revision: preferences_revision,
+        });
+        let can_confirm = native_access && accepts_input(ui) && !restoring_outer && ui.is_enabled();
+        let io = game_input::property_policy_view(ui.ctx(), policy_scope, can_confirm);
+        let editable = native_access && (io.read.is_some() || io.failed);
+        let native_scope = policy_scope.filter(|_| editable && can_confirm).map(|scope| scope.visit.with(scope.revision));
+        if !editable && ui.is_enabled() && matches!(bp.focus.current, Some(key) if key == target_id || key == face_id) {
             bp.focus.take_press();
-            bp.focus.current = Some(GamePropertiesTab::Controller.id());
-            bp.focus.by_pointer = false;
-            bp.focus.set_first_page_entry(false);
+            if !native_access {
+                bp.focus.current = Some(GamePropertiesTab::Controller.id());
+                bp.focus.by_pointer = false;
+                bp.focus.set_first_page_entry(false);
+            }
         }
-        let (target_value, target_detail) = game_input::virtual_target_property_readout(id);
-        let painted_target = (target_value, target_detail.clone());
-        let before_target = game_input::per_game_virtual_target_override(id);
-        // Keep app/visit/geometry from the parent gesture, and distinguish
-        // inherit from an explicit target even if their rendered labels match.
-        let target_scope = native_scope.map(|key|
-            key.with(("native-target", before_target, target_value, &target_detail)));
-        let native_reason = (!native_access).then(|| if busy { t!("Busy") } else { t!("Not verified") });
+        let waiting = if !native_access { t!("Not verified") } else if io.failed { t!("Retry") }
+            else if io.saving { t!("Saving…") } else { t!("Loading…") };
+        let (target_value, target_detail) = io.read.as_ref().map(|v| v.target_readout()).unwrap_or_else(||
+            (waiting, if io.save_failed { t!("Could not save controller settings.") }
+                        else if io.failed { t!("Not verified") } else { waiting }.to_owned()));
+        let target_scope = native_scope.map(|key| key.with(("native-target",
+            io.read.as_ref().and_then(|v| v.review.pref.target), target_value, &target_detail)));
+        let native_reason = (!editable).then(|| if busy { t!("Busy") } else { waiting });
         let (target_act, bottom) = selector(ui, &mut bp.focus, target_id, y,
-            if native_access { card_single_h } else { card_detail_h },
+            if editable { card_single_h } else { card_detail_h },
             t!("Virtual controller target"), None, target_value, native_reason, target_scope);
         y = bottom;
         // The target ID, capabilities and failure text are not an action or a
@@ -543,41 +575,31 @@
             ui.painter().with_clip_rect(detail_clip).galley(detail_rect.min, detail_galley, detail_ink);
         }
         y = detail_rect.bottom() + if odin_body { card_gap } else { 6.0 * s };
-        if target_act && native_scope.is_some() {
-            // The user's press must still describe the currently resolved
-            // target and original override, not a setting that changed in flight.
-            if game_input::virtual_target_property_readout(id) != painted_target
-                || game_input::per_game_virtual_target_override(id) != before_target
-                || game_input::cycle_virtual_target_with_global(id,1) == before_target {
-                f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
-            }
-            ui.ctx().request_repaint();
+        if target_act && let Some(scope) = policy_scope.filter(|_| target_scope.is_some()) {
+            let next = io.read.as_ref().map(|v| v.next_target());
+            let _accepted = game_input::decide_property_policy(ui.ctx(), scope, io.read.as_ref(), next);
         }
-        let face = game_input::virtual_face_layout(id);
-        let painted_device = client::device_emulation::effective_policy(id);
-        let before_face_override = painted_device.face_layout;
-        let override_face = before_face_override.is_some();
-        let face_label = game_input::effective_game_face_label(id);
-        let face_scope = native_scope.map(|key|
-            key.with(("native-face", face, painted_device.preset, before_face_override, face_label)));
+        let override_face = io.read.as_ref().is_some_and(|v| v.device_face_override());
+        let face = io.read.as_ref().map(|v| v.effective_face());
+        let face_label = face.map(game_input::face_layout_label).unwrap_or(waiting);
+        let face_scope = native_scope.map(|key| key.with(("native-face", face, override_face, face_label)));
         let (face_act, bottom) = selector(ui, &mut bp.focus, face_id, y, card_detail_h,
             t!("Controller button labels"), override_face.then(|| t!("Per-game override")),
             face_label, native_reason, face_scope);
         y = bottom + if odin_body { card_gap } else { 0.0 };
-        if face_act && face_scope.is_some() {
-            if game_input::virtual_face_layout(id) != face
-                || client::device_emulation::effective_policy(id) != painted_device
-                || game_input::effective_game_face_label(id) != face_label {
-                f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
-            } else if override_face {
-                open_device_preferences(bp, ui, f.app.state.steam_id, id, DeviceTarget::Face, f.now);
-            } else {
-                let next = match face { FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
-                    FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY };
-                if !game_input::set_virtual_face_layout(id,next) {
-                    f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
+        if face_act && !target_act && let Some(scope) = policy_scope.filter(|_| face_scope.is_some()) {
+            if override_face {
+                // An explicit device override has its own existing editor.
+                // Opening that editor is not confirmation for a JSON write.
+                if client::preferences_revision() == scope.revision {
+                    open_device_preferences(bp, ui, f.app.state.steam_id, id, DeviceTarget::Face, f.now);
                 }
-                ui.ctx().request_repaint();
+            } else {
+                let next = face.map(|face| game_input::VirtualReviewChoice::Face(match face {
+                    FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
+                    FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY,
+                }));
+                let _accepted = game_input::decide_property_policy(ui.ctx(), scope, io.read.as_ref(), next);
             }
         }
     }
