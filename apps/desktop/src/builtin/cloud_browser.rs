@@ -41,6 +41,11 @@ pub(crate) struct Browser {
     pub selection: Option<Selection>,
     selection_origin: Option<(egui::Id, egui::Id, u64)>,
     return_focus: Option<(egui::Id, egui::Id, u64)>,
+    visible_row: Option<ListedFile>,
+    refresh_view: Option<RefreshView>,
+    restore_row: Option<usize>,
+    reviewed_row: Option<ListedFile>,
+    readback: Option<(String, Readback)>,
     frame: Option<u64>,
     focused: bool,
 }
@@ -61,6 +66,48 @@ struct ListedFile {
     name: String,
     size: u64,
     time: u64,
+}
+
+impl ListedFile {
+    fn from_file(file: &model::CloudFile) -> Self {
+        Self { raw: file.raw.clone(), name: file.name.clone(), size: file.size, time: file.time }
+    }
+
+    fn matches(&self, file: &model::CloudFile) -> bool {
+        self.raw == file.raw && self.name == file.name && self.size == file.size && self.time == file.time
+    }
+
+    fn exact_index(&self, report: &model::CloudReport) -> Option<usize> {
+        report.files.iter().position(|file| self.matches(file))
+    }
+}
+
+/// Navigation only. It cannot carry a selection, focus or command across turns.
+struct RefreshView {
+    after_turn: u64,
+    anchor: Option<ListedFile>,
+    reviewed: Option<ListedFile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Readback {
+    Present,
+    Missing,
+    Unverified,
+}
+
+impl Readback {
+    fn from_report(row: &ListedFile, report: &model::CloudReport) -> Self {
+        if !report.conflicts.is_empty() || !report.errors.is_empty() {
+            return Self::Unverified;
+        }
+        match report.files.iter().find(|file| file.raw == row.raw) {
+            Some(file) if row.matches(file) && single_selectable(report, &row.raw) => Self::Present,
+            Some(_) => Self::Unverified, // same key, but a different or ambiguous version
+            None if report.files.iter().any(|file| file.name == row.name) => Self::Unverified,
+            None => Self::Missing,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -90,12 +137,7 @@ impl ListingSnapshot {
             files: report
                 .files
                 .iter()
-                .map(|f| ListedFile {
-                    raw: f.raw.clone(),
-                    name: f.name.clone(),
-                    size: f.size,
-                    time: f.time,
-                })
+                .map(ListedFile::from_file)
                 .collect(),
             ambiguous_display_names,
         }
@@ -115,7 +157,7 @@ impl ListingSnapshot {
                 .files
                 .iter()
                 .zip(&report.files)
-                .all(|(a, b)| a.raw == b.raw && a.name == b.name && a.size == b.size && a.time == b.time)
+                .all(|(a, b)| a.matches(b))
     }
 }
 
@@ -163,7 +205,11 @@ impl Browser {
         if !self.scope.as_ref().is_some_and(|(o, a, d)| (*o, *a, d.as_os_str()) == (owner, app, dir.as_os_str())) {
             *self = Self { scope: Some((owner, app, dir.into())), ..Default::default() };
         }
-        if !focused || !self.open || self.frame.is_none_or(|last| frame < last || frame - last > 1) {
+        let interrupted = !focused || self.frame.is_none_or(|last| frame < last || frame - last > 1);
+        if interrupted {
+            self.clear_view();
+        }
+        if interrupted || !self.open {
             self.selection = None;
             self.selection_origin = None;
             self.return_focus = None;
@@ -219,6 +265,7 @@ impl Browser {
                 self.return_focus = None;
                 self.checking_stamp = None;
                 self.listed_stamp = None;
+                self.clear_view();
                 self.open = false;
                 // A new explicit Check is still required. Never retry a
                 // delete or invent a completion on an unrelated readout.
@@ -227,7 +274,53 @@ impl Browser {
         }
     }
 
+    fn clear_view(&mut self) {
+        self.visible_row = None;
+        self.refresh_view = None;
+        self.restore_row = None;
+        self.reviewed_row = None;
+        self.readback = None;
+    }
+
+    pub(super) fn set_open(&mut self, open: bool) {
+        self.open = open;
+        self.selection = None;
+        self.selection_origin = None;
+        self.return_focus = None;
+        if !open {
+            self.clear_view();
+        }
+    }
+
+    pub(super) fn remember_visible_row(&mut self, file: &model::CloudFile) {
+        if self.open && self.focused && self.list_identity().is_some()
+            && !self.visible_row.as_ref().is_some_and(|row| row.matches(file))
+        {
+            self.visible_row = Some(ListedFile::from_file(file));
+        }
+    }
+
+    pub(super) fn refresh(&mut self, now: Instant) {
+        let restore = self.focused && self.open && (self.list_identity().is_some() || self.submitted);
+        let view = restore.then(|| RefreshView {
+            after_turn: self.last_turn,
+            anchor: self.visible_row.take(),
+            reviewed: self.reviewed_row.take(),
+        });
+        self.request(now);
+        self.refresh_view = view;
+    }
+
+    pub(super) fn take_refresh_row(&mut self) -> Option<usize> {
+        self.restore_row.take()
+    }
+
+    pub(super) fn readback(&self) -> Option<(&str, Readback)> {
+        self.readback.as_ref().map(|(name, result)| (name.as_str(), *result))
+    }
+
     pub fn request(&mut self, now: Instant) {
+        self.clear_view();
         self.checking_stamp=None;self.listed_stamp=None;
         self.selection = None;
         self.selection_origin = None;
@@ -247,6 +340,7 @@ impl Browser {
         if let Phase::Sent(deadline) = self.phase {
             if deadline > now { return Some(deadline - now); }
             self.phase = Phase::Failed;
+            self.clear_view();
         }
         None
     }
@@ -257,9 +351,11 @@ impl Browser {
         self.selection_origin = None;
         self.return_focus = None;
         self.checking_stamp=None;self.listed_stamp=None;
-        self.phase = if matches!(self.phase, Phase::Sent(deadline) if now < deadline) {
-            Phase::Checking
-        } else { Phase::Idle };
+        let requested = matches!(self.phase, Phase::Sent(deadline) if now < deadline);
+        if !requested && !self.submitted {
+            self.clear_view();
+        }
+        self.phase = if requested { Phase::Checking } else { Phase::Idle };
     }
 
     /// The Library event consumer must pass the current applied State, not
@@ -295,16 +391,29 @@ impl Browser {
         if matches!(self.phase,Phase::Listed(_)) {
             if stamp.issue.is_none() {
                 self.listed_stamp=Some(stamp);
+                if let Some(view) = self.refresh_view.take().filter(|view| stamp.turn > view.after_turn) {
+                    self.open = true;
+                    self.restore_row = view.reviewed.as_ref().and_then(|row| row.exact_index(report))
+                        .or_else(|| view.anchor.as_ref().and_then(|row| row.exact_index(report)));
+                    self.readback = view.reviewed.map(|row| {
+                        let result = Readback::from_report(&row, report);
+                        (row.name, result)
+                    });
+                }
             } else {
                 self.phase=Phase::Failed;
             }
         }
+        self.refresh_view = None;
     }
+
     pub fn finished(&mut self, report: &model::CloudReport) {
         if !self.scope.as_ref().is_some_and(|s| s.1 == report.app_id) { return; }
         self.selection = None;
         self.selection_origin = None;
         self.return_focus = None;
+        self.restore_row = None;
+        self.readback = None;
         self.checking_stamp=None;self.listed_stamp=None;
         // Delete is followed by a Check. Surface a failed, conflicting, or changed
         // result through the normal retry UI instead of masking it with the submission hint.
@@ -313,6 +422,7 @@ impl Browser {
         {
             self.submitted = false;
             self.phase = Phase::Failed;
+            self.clear_view();
             return;
         }
         let mut names = std::collections::HashSet::new();
@@ -435,6 +545,14 @@ impl Browser {
             report.files.iter().map(|f| &f.raw).eq(&pick.names)
         };
         if !matches { return None; }
+        // Keep only the reviewed row for a later explicit Check. The raw key
+        // returned to the existing command path remains entirely unchanged.
+        self.reviewed_row = if let [raw] = pick.names.as_slice() {
+            report.files.iter().find(|file| file.raw == *raw).map(ListedFile::from_file)
+        } else {
+            None
+        };
+        self.readback = None;
         self.phase = Phase::Idle;
         self.submitted = true;
         Some(pick.names)
@@ -782,6 +900,106 @@ mod tests {
         next.finish_with_stamp(stamp(2,1,true), &report);
         assert_ne!(next.scroll_identity(), Some(scroll), "same AppID re-login has separate scroll/id");
         assert_ne!(next.list_identity(), Some(scope));
+    }
+
+    #[test]
+    fn w52_refresh_returns_to_exact_visible_row_after_large_reorder() {
+        use client::{Event, Link, State, state::Phase as SessionPhase};
+        let mut state = State::default();
+        state.phase = SessionPhase::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 1;
+        state.account = "fixture".into();
+        state.launch_epoch = 2;
+        let now = Instant::now();
+        let dir = Path::new("/synthetic");
+        let mut browser = Browser::default();
+        let mut report = sample();
+        report.files = (0..800).map(|i| model::CloudFile {
+            raw: format!("prefix//存档/{i}/данные.sav"),
+            name: format!("prefix/存档/{i}/данные.sav"),
+            size: i,
+            ..Default::default()
+        }).collect();
+        report.cloud_files = report.files.len() as _;
+        browser.bind_current(&state, 10, dir, 1, true);
+        browser.request(now);
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        browser.started_scoped(&state, 10, now);
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        browser.finished_scoped(&state, &report);
+        assert!(browser.listed_current(&state, &report));
+        browser.set_open(true);
+        browser.remember_visible_row(&report.files[643]);
+        let origin = browser.list_identity().unwrap();
+        browser.refresh(now);
+        assert!(!browser.open && browser.selection.is_none() && browser.take_refresh_row().is_none());
+
+        // Cached prior completion cannot reopen this view. The fresh check
+        // moves the exact row, without carrying its old control identity.
+        browser.finished_scoped(&state, &report);
+        assert!(!browser.open && browser.readback().is_none());
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        browser.started_scoped(&state, 10, now);
+        report.files.rotate_left(500);
+        report.finished += 1;
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        browser.finished_scoped(&state, &report);
+        browser.bind_current(&state, 10, dir, 2, true);
+        assert!(browser.open && browser.listed_current(&state, &report));
+        assert_ne!(browser.list_identity(), Some(origin));
+        assert_eq!(browser.take_refresh_row(), Some(143));
+        assert_eq!(browser.take_refresh_row(), None);
+        assert!(browser.selection.is_none() && browser.readback().is_none());
+        assert!(browser.confirm(&report, 3).is_none());
+    }
+
+    #[test]
+    fn w52_post_delete_check_reads_back_the_exact_reviewed_path_without_rearming() {
+        use Readback::*;
+        let now = Instant::now();
+        for (change, expected, restore) in [
+            (0, Present, Some(1)), // reordered, identical exact file and version
+            (1, Missing, Some(0)), // exact row gone, survivor is a navigation anchor only
+            (2, Unverified, Some(0)), // exact raw gone, same display name now on another key
+            (3, Unverified, Some(0)), // original raw kept, metadata changed
+            (4, Unverified, Some(1)), // check reports an unresolved conflict
+        ] {
+            let mut browser = selected();
+            let report = sample();
+            browser.remember_visible_row(&report.files[1]);
+            assert_eq!(browser.confirm(&report, 5).unwrap(), ["prefix//one"]);
+            assert!(browser.submitted && browser.readback().is_none());
+            browser.refresh(now);
+            let mut fresh = report.clone();
+            fresh.finished += 1;
+            fresh.files.swap(0, 1);
+            match change {
+                1 => { fresh.files.pop(); fresh.cloud_files -= 1; }
+                2 => fresh.files[1].raw = fresh.files[1].name.clone(),
+                3 => fresh.files[1].time += 1,
+                4 => fresh.conflicts.push(Default::default()),
+                _ => {}
+            }
+            browser.start_with_stamp(stamp(1, 2, false), now);
+            browser.finish_with_stamp(stamp(1, 1, true), &report);
+            assert!(browser.readback().is_none());
+            browser.finish_with_stamp(stamp(1, 2, true), &fresh);
+            assert!(browser.open && browser.listed(&fresh));
+            assert_eq!(browser.readback(), Some(("prefix/one", expected)));
+            assert_eq!(browser.take_refresh_row(), restore);
+            assert!(browser.selection.is_none() && !browser.submitted);
+            assert!(browser.confirm(&fresh, 5).is_none(), "readback is not a command ticket");
+        }
+
+        let mut browser = selected();
+        let report = sample();
+        browser.remember_visible_row(&report.files[0]);
+        browser.refresh(now);
+        browser.bind(1, 10, Path::new("/a"), 5, false);
+        browser.start_with_stamp(stamp(1, 2, false), now);
+        browser.finish_with_stamp(stamp(1, 2, true), &report);
+        assert!(!browser.open && browser.take_refresh_row().is_none());
     }
 
     #[test]
