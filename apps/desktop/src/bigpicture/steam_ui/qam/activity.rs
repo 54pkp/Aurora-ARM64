@@ -489,12 +489,18 @@ pub(crate) fn soundtrack_card(
         let mut focused = false;
         if available {
             let live = armed && complete && rows.active;
+            let id = identity.with(action);
             let hit = rows.focus.item(
                 rows.ui,
-                identity.with(action),
+                id,
                 rect,
                 if live { rect } else { Rect::NOTHING },
                 rows.place,
+            );
+            // Prior-pass egui pointer bounds are insufficient after a relayout
+            // or stale playback: require the start and release under this ID.
+            let pointer_ok = activity_pointer_allows(
+                rows.ui, ActivityPressDomain::Soundtrack, id, rect, live, hit.response.as_ref(),
             );
             if let Some(response) = hit.response {
                 let label = action.caption();
@@ -506,7 +512,7 @@ pub(crate) fn soundtrack_card(
                 rows.focus.hide_ring();
             }
             pressed |= hit.activated;
-            if live && hit.activated && intent.is_none() {
+            if live && hit.activated && pointer_ok && intent.is_none() {
                 intent = Some(action);
             }
         }
@@ -541,6 +547,7 @@ enum PreviewKind {
 enum ActivityPressDomain {
     Notice,
     Friend,
+    Soundtrack,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     AudioOutput,
 }

@@ -487,15 +487,11 @@ impl Playing {
                 .as_mut()
                 .filter(|a| a.token == this.token)
                 .ok_or_else(denied)?;
-            if !a
-                .view
-                .as_ref()
-                .is_some_and(|(v, t)| t.elapsed() <= FRESH && admitted(v, generation, action))
-            {
+            if !a.begin_pending(generation, action, Instant::now()) {
                 return Ok(this);
             }
-            // A pending pause is not success. Retain the last confirmed pause state until readback;
-            // retiring a track, however, must immediately retire its presentation/controls.
+            // Keep the worker's raw pause state until readback. The public
+            // snapshot is already hidden; switching tracks also retires the raw proof.
             if matches!(action, Transport::Next | Transport::Previous) {
                 a.view = None;
             }
