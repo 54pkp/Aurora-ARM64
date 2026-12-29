@@ -2209,7 +2209,7 @@ pub(crate) struct PopupPolicy {
     pub(crate) achievements: bool,
     pub(crate) screenshots: bool,
     screenshot_sound: bool,
-    replay_sound: bool,
+    replay: EventPresentation,
     pub(crate) hide_chat_previews: bool,
     pub(crate) corner: crate::bigpicture::system::notif_rules::ToastCorner,
 }
@@ -2232,7 +2232,7 @@ impl PopupPolicy {
             achievements: steam && !quiet,
             screenshots: true,
             screenshot_sound: !quiet,
-            replay_sound: steam && !quiet,
+            replay: EventPresentation { popup: true, sound: steam && !quiet },
             hide_chat_previews: false,
             corner: crate::bigpicture::system::notif_rules::ToastCorner::BottomRight,
         }
@@ -2284,9 +2284,12 @@ impl PopupPolicy {
             achievements,
             screenshots,
             screenshot_sound: !quiet && rules.allows_sound(NotificationCategory::ScreenshotSaved, in_game),
-            // No recording category exists. A verified save keeps its explicit
-            // result but its single cue obeys the shared notification gates.
-            replay_sound: steam_allowed && rules.play_popup_sounds,
+            // An explicit save keeps its existing quiet-mode visual exception.
+            // Its cue still observes the shared sound gates independently.
+            replay: EventPresentation {
+                popup: rules.allows_category(NotificationCategory::RecordingSaved, in_game),
+                sound: steam_allowed && rules.allows_sound(NotificationCategory::RecordingSaved, in_game),
+            },
             hide_chat_previews: hide_chat_previews || rules.hide_chat_previews,
             corner: rules.corner,
         }
@@ -2310,7 +2313,8 @@ impl PopupPolicy {
     fn allows(self, kind: ToastKind) -> bool {
         match kind {
             ToastKind::Screenshot { saved: true } => self.screenshots,
-            ToastKind::Screenshot { saved: false } | ToastKind::Feedback | ToastKind::ReplayFeedback(_) => true,
+            ToastKind::ReplayFeedback(_) => self.replay.popup,
+            ToastKind::Screenshot { saved: false } | ToastKind::Feedback => true,
             ToastKind::Voice(_)=>self.chat,
             ToastKind::DownloadComplete => self.download_complete,
             ToastKind::Chat => self.chat,
@@ -2325,7 +2329,7 @@ impl PopupPolicy {
     fn allows_sound(self, kind: ToastKind) -> bool {
         match kind {
             ToastKind::Screenshot { saved } => saved && self.screenshot_sound,
-            ToastKind::ReplayFeedback(_) => self.replay_sound,
+            ToastKind::ReplayFeedback(_) => self.replay.sound,
             ToastKind::Feedback | ToastKind::Voice(_) => false,
             ToastKind::DownloadComplete => self.download_sound,
             ToastKind::Chat => self.chat_sound,
@@ -3199,6 +3203,54 @@ mod popup_policy_tests {
         assert!(key.already_delivered(None, &queued));
         assert!(key.already_delivered(Some(key), &[]));
         assert!(!ReplayFeedbackKey::new(11, 22, 33, 44, 56).already_delivered(Some(key), &queued));
+    }
+
+    #[test]
+    fn w52_recording_saved_dispatch_respects_independent_channels() {
+        use super::NotificationEffect::{Popup, Sound};
+        use crate::bigpicture::system::notif_rules::{
+            NotificationCategory::RecordingSaved, NotificationPolicy, PresentationChannel,
+        };
+
+        let mut rules = NotificationPolicy::default();
+        rules.play_popup_sounds = true;
+        rules.do_not_disturb = false;
+        rules.auto_dnd_in_game = false;
+        let key = ReplayFeedbackKey::new(11, 22, 33, 44, 55);
+        let saved = ToastKind::ReplayFeedback(key);
+        let shot = ToastKind::Screenshot { saved: true };
+        let failure = ToastKind::Feedback;
+        let policy = |rules: &NotificationPolicy, in_game, quiet, steam| {
+            PopupPolicy::from_flags_and_rules(quiet, true, steam, false, in_game, rules)
+        };
+        let audible = audible_notification();
+        let queued = Toast::replay_feedback_for_test(key, "Saved", "3000 ms", 5.0);
+        let current = policy(&rules, true, false, true);
+        assert!(queued.keep(current, true));
+        assert_eq!(notification_effects(current, saved, audible), [Popup, Sound]);
+
+        assert!(rules.toggle_cell(RecordingSaved, PresentationChannel::Popup));
+        let popup_off = policy(&rules, true, false, true);
+        assert!(!queued.keep(popup_off, true));
+        assert_eq!(notification_effects(popup_off, saved, audible), [Sound]);
+        assert_eq!(notification_effects(popup_off, shot, audible), [Popup, Sound]);
+        assert_eq!(notification_effects(popup_off, failure, audible), [Popup]);
+        assert!(notification_effects(policy(&rules, true, true, true), saved, audible).is_empty());
+
+        assert!(rules.toggle_cell(RecordingSaved, PresentationChannel::Popup));
+        assert!(rules.toggle_cell(RecordingSaved, PresentationChannel::Sound));
+        let sound_off = policy(&rules, true, false, true);
+        assert_eq!(notification_effects(sound_off, saved, audible), [Popup]);
+        assert_eq!(notification_effects(sound_off, shot, audible), [Popup, Sound]);
+        assert!(rules.toggle_cell(RecordingSaved, PresentationChannel::Sound));
+        assert!(rules.toggle_cell(RecordingSaved, PresentationChannel::WhilePlaying));
+        let in_game = policy(&rules, true, false, true);
+        assert!(notification_effects(in_game, saved, audible).is_empty());
+        assert_eq!(notification_effects(in_game, failure, audible), [Popup]);
+        assert_eq!(notification_effects(in_game, shot, audible), [Popup, Sound]);
+        assert_eq!(notification_effects(policy(&rules, false, false, true), saved, audible), [Popup, Sound]);
+        assert_eq!(notification_effects(policy(&rules, false, true, true), saved, audible), [Popup]);
+        assert_eq!(notification_effects(policy(&rules, false, false, false), saved, audible), [Popup]);
     }
 
     #[test]
