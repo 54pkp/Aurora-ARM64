@@ -1868,13 +1868,48 @@ fn append_default_install_drive(
         })));
 }
 
+fn order_steam_volume_keys(
+    keys: &mut [(usize, storage_details::VolumeKey)], entries: &[StorageEntry],
+) {
+    use hardware_info::StorageKind::{ExternalUsb, InternalStorage, MicroSd};
+    let rank = |index: usize| match entries[index].mount_summary.kind {
+        InternalStorage => 0,
+        MicroSd => 1,
+        ExternalUsb => 2,
+    };
+    // UI order is independent of the scanner's library-path/arrival order.
+    keys.sort_by(|(a, left), (b, right)| rank(*a).cmp(&rank(*b)).then_with(|| left.root.cmp(&right.root)));
+}
+
+fn exact_storage_preference(entries: &[StorageEntry], saved: Option<&str>) -> Option<usize> {
+    // A visible or first drive is not evidence of a configured install target.
+    let saved = std::path::Path::new(saved?);
+    let mut matches = entries.iter().enumerate().filter(|(_, entry)| entry.path == saved);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
 fn first_volume_keys(preview: &RetainedVolume) -> Vec<(usize, storage_details::VolumeKey)> {
     let mut counts = std::collections::BTreeMap::new();
     for entry in preview.entries.iter() {
         *counts.entry(entry.path.as_path()).or_insert(0usize) += 1;
     }
-    volume_keys_from_identities(preview.receipt, &preview.entries, &preview.identities)
-        .into_iter().filter(|(_, key)| counts.get(key.root.as_path()) == Some(&1)).collect()
+    // First-screen tabs need a verified mount, not a completed measurement.
+    // Do not feed this projection into the live key/operation gates.
+    let mut keys: Vec<_> = preview.entries.iter().enumerate().filter_map(|(index, entry)| {
+        let path = entry.path.as_path();
+        if path.as_os_str().is_empty() || path.components().any(|c| c == std::path::Component::ParentDir)
+            || counts.get(path) != Some(&1) || entry.breakdown.library != path
+        {
+            return None;
+        }
+        let mount = preview.identities.get(path)?;
+        Some((index, storage_details::VolumeKey {
+            root: entry.path.clone(), mount: mount.clone(), receipt: preview.receipt,
+        }))
+    }).collect();
+    order_steam_volume_keys(&mut keys, &preview.entries);
+    keys
 }
 
 fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context,
@@ -1886,8 +1921,7 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
         &entry.path, entry.verified_removable_mount.as_deref(), entry.mount_summary.kind, locale,
     )).collect();
     disambiguate_drive_labels(&mut options);
-    let default = options.iter().position(|(path, _)|
-        Some(path.as_str()) == bp.settings.storage_prefs.default_library_path.as_deref());
+    let default = exact_storage_preference(entries, bp.settings.storage_prefs.default_library_path.as_deref());
     let keys = first_volume_keys(preview);
     let Some((index, selected)) = presented_storage_volume(bp, f, ctx, &keys, default)
         else {
@@ -1906,6 +1940,12 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
         out.push(Row::Info { label: t!("Storage volume").into(),
             value: storage_details::volume_caption(&options[*index].1, &entries[*index]) });
     }
+    if !storage_details::entry_is_observed(&entries[*index]) {
+        if bp.is_steam_skin() {
+            out.push(Row::Info { label: t!("Storage volume").into(), value: t!("Scanning…").into() });
+        }
+        return;
+    }
     let titles = storage_top_apps::VolumeTitles::current(&f.app.state, bp.is_steam_skin() && !f.app.demo);
     let cards = storage_details::append_first_observed_rows(out, ctx, selected, &entries[*index], bp.is_steam_skin(), titles);
     publish_storage_first_cards(bp, f, ctx, &entries[*index], cards);
@@ -1923,7 +1963,7 @@ fn append_storage_volume(
     let paths: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
     let view_key = Id::unique(STORAGE_VIEW);
     let def = bp.settings.storage_prefs.default_library_path.as_deref();
-    let default = options.iter().position(|(path, _)| Some(path.as_str()) == def);
+    let default = exact_storage_preference(entries, def);
     let (index, key) = if bp.is_steam_skin() {
         let indexed = retained.map_or_else(|| volume_keys(ctx, receipt, entries),
             |identities| volume_keys_from_identities(receipt, entries, identities));
@@ -2377,12 +2417,14 @@ fn volume_keys(ctx: &egui::Context, receipt: Instant, entries: &[StorageEntry])
 fn volume_keys_from_identities(receipt: Instant, entries: &[StorageEntry], identities: &VolumeIdentities)
     -> Vec<(usize, storage_details::VolumeKey)>
 {
-    entries.iter().enumerate().filter_map(|(index, entry)| {
+    let mut keys: Vec<_> = entries.iter().enumerate().filter_map(|(index, entry)| {
         let mount = identities.get(&entry.path).filter(|_| storage_details::entry_is_observed(entry))?;
         Some((index, storage_details::VolumeKey {
             root: entry.path.clone(), mount: mount.clone(), receipt,
         }))
-    }).collect()
+    }).collect();
+    order_steam_volume_keys(&mut keys, entries);
+    keys
 }
 
 fn choose_volume<'a>(
@@ -2635,8 +2677,7 @@ fn storage_root_selection_current(
     let Some((receipt, entries)) = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
         else { return false; };
     let keys = volume_keys(ctx, receipt, entries);
-    let preferred = bp.settings.storage_prefs.default_library_path.as_deref()
-        .and_then(|pref| entries.iter().position(|entry| entry.path.display().to_string() == pref));
+    let preferred = exact_storage_preference(entries, bp.settings.storage_prefs.default_library_path.as_deref());
     selected_volume_matches(&keys, bp.settings.storage_volume_view.as_ref(), preferred, volume)
 }
 
@@ -2664,8 +2705,7 @@ fn retained_storage_view_matches(
     }
     let Some(retained) = scan.retained.as_ref() else { return false };
     let keys = volume_keys_from_identities(retained.receipt, &retained.entries, &retained.identities);
-    let preferred = preferred_root.and_then(|path| retained.entries.iter()
-        .position(|entry| entry.path.display().to_string() == path));
+    let preferred = exact_storage_preference(&retained.entries, preferred_root);
     selected_volume_matches(&keys, current, preferred, before)
         && after.is_none_or(|after| keys.iter().filter(|(_, key)| key == after).count() == 1
             && after.receipt == before.receipt)
@@ -2721,8 +2761,7 @@ pub(super) fn choose_storage_tab(
         else { return };
     if receipt != before.receipt { return; }
     let keys = volume_keys(ctx, receipt, entries);
-    let default = bp.settings.storage_prefs.default_library_path.as_deref()
-        .and_then(|pref| entries.iter().position(|entry| entry.path.display().to_string() == pref));
+    let default = exact_storage_preference(entries, bp.settings.storage_prefs.default_library_path.as_deref());
     if !selected_volume_matches(&keys, bp.settings.storage_volume_view.as_ref(), default, &before)
         || keys.iter().filter(|(_, key)| key == &after).count() != 1
     {
@@ -2746,8 +2785,7 @@ fn first_storage_view_matches(scan: &StorageProbe, scope: &ScanScope, now: Insta
     { return false; }
     let Some(preview) = scan.first.visible(now) else { return false };
     let keys = first_volume_keys(preview);
-    let preferred = preferred_root.and_then(|pref|
-        preview.entries.iter().position(|entry| entry.path.display().to_string() == pref));
+    let preferred = exact_storage_preference(&preview.entries, preferred_root);
     if !selected_volume_matches(&keys, current, preferred, before) { return false; }
     if let Some(after) = after {
         return after.receipt == before.receipt && keys.iter().filter(|(_, key)| key == after).count() == 1;
@@ -2755,7 +2793,8 @@ fn first_storage_view_matches(scan: &StorageProbe, scope: &ScanScope, now: Insta
     // Pure sort only exists for real recorded base items, and only when
     // this scope's inventory is allowed to be shown.
     first_inventory_visible(scope) && keys.iter().find(|(_, key)| key == before)
-        .is_some_and(|(index, _)| !storage_top_apps::first_volume_games(&preview.entries[*index]).is_empty())
+        .is_some_and(|(index, _)| storage_details::entry_is_observed(&preview.entries[*index])
+            && !storage_top_apps::first_volume_games(&preview.entries[*index]).is_empty())
 }
 
 fn first_storage_view_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
@@ -3075,27 +3114,48 @@ fn first_root_identity(path: &std::path::Path, mounts: &str) -> Option<(PathBuf,
     storage_root_identity(path, mounts)
 }
 
-fn observe_first_volume(path: &std::path::Path, mounts: &str) -> Option<(u64, u64, storage_details::MountInstance)> {
+fn first_volume_capacity(free: Option<u64>, total: Option<u64>) -> (Option<u64>, u64) {
+    match (free, total) {
+        (_, Some(0)) => (None, 0),
+        (Some(free), Some(total)) if free > total => (None, 0),
+        (free, total) => (free, total.unwrap_or(0)),
+    }
+}
+
+fn observe_first_volume(
+    path: &std::path::Path, mounts: &str,
+) -> Option<(Option<u64>, u64, storage_details::MountInstance)> {
     let apps = path.join("steamapps");
     let root = first_root_identity(path, mounts)?;
     let apps_id = first_root_identity(&apps, mounts)?;
     let mount = covering_mount(Some(mounts), &root.0).unique()?;
-    if covering_mount(Some(mounts), &apps_id.0).unique()? != mount || root.1 != apps_id.1 {
+    if covering_mount(Some(mounts), &apps_id.0).unique()? != mount {
         return None;
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let removable = if local::odin_storage::is_removable_path(path) {
-        Some(local::odin_storage::LibraryId::for_launch(path).ok()?)
-    } else { None };
-    let free = fs4::available_space(&apps).ok()?;
-    let total = fs4::total_space(&apps).ok()?;
-    if total == 0 || free > total
-        || first_root_identity(path, mounts).as_ref() != Some(&root)
+    let attested = {
+        // The pinned read-only identity handles valid Btrfs subvolumes with a
+        // different st_dev, but still rejects foreign mounts and stale removable paths.
+        let id = local::odin_storage::LibraryId::for_launch(path).ok()?;
+        let (_, _, mount_point) = mountinfo_record(mount)?;
+        if id.canonical_root() != root.0.as_path() || id.mount_point() != mount_point.as_path() {
+            return None;
+        }
+        id
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    if root.1 != apps_id.1 {
+        return None;
+    }
+    let (free, total) = first_volume_capacity(
+        fs4::available_space(&apps).ok(), fs4::total_space(&apps).ok(),
+    );
+    if first_root_identity(path, mounts).as_ref() != Some(&root)
         || first_root_identity(&apps, mounts).as_ref() != Some(&apps_id)
         || read_storage_mounts().as_deref() != Some(mounts)
     { return None; }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if removable.as_ref().is_some_and(|id| local::odin_storage::LibraryId::for_launch(path).ok().as_ref() != Some(id)) {
+    if local::odin_storage::LibraryId::for_launch(path).ok().as_ref() != Some(&attested) {
         return None;
     }
     Some((free, total, storage_details::MountInstance {
@@ -3136,22 +3196,27 @@ fn start_first_volume_probe(f: &Frame, ctx: egui::Context, scope: &ScanScope)
             let mut identities = VolumeIdentities::new();
             for (path, summary) in scope.libraries {
                 if started.elapsed() >= SCAN_TIMEOUT { return Err(()); }
-                if incomplete.contains(&path) { continue; }
                 let Some((free, total, identity)) = observe_first_volume(&path, mounts) else { continue };
                 let kind = hardware_info::classify_storage_kind(&path);
-                let cached_copies = copies.remove(&path).unwrap_or_default();
+                let cached = copies.remove(&path).unwrap_or_default();
+                // An incomplete app-manifest scan says nothing about an already
+                // attested disk. It does prevent using any recorded inventory here.
+                let (summary, cached_copies) = if incomplete.contains(&path) {
+                    (Default::default(), Vec::new())
+                } else {
+                    (summary, cached)
+                };
                 identities.insert(path.clone(), identity);
                 let breakdown = local::storage_breakdown::LibraryStorageBreakdown {
-                    library: path.clone(), free_space_bytes: Some(free), ..Default::default()
+                    library: path.clone(), free_space_bytes: free, ..Default::default()
                 };
                 let mount_summary = hardware_info::StorageMountSummary {
                     label: path.display().to_string(), mount_point: path.display().to_string(),
-                    kind, total_bytes: total, available_bytes: free, filesystem: String::new(),
+                    kind, total_bytes: total, available_bytes: free.unwrap_or(0), filesystem: String::new(),
                 };
-                // These zero-initialized categories are never painted or used
-                // as measurements; only the independently observed free space
-                // and existing inventory's recorded base list are shown.
-                entries.push(StorageEntry { path, free_bytes: Some(free), summary, breakdown,
+                // The caption reads optional free_space_bytes, never the summary
+                // sentinel; auxiliary measurements are not part of this receipt.
+                entries.push(StorageEntry { path, free_bytes: free, summary, breakdown,
                     per_game: Default::default(), cached_copies, orphaned: Default::default(),
                     mount_summary, verified_removable_mount: None });
             }
@@ -4998,6 +5063,60 @@ mod volume_snapshot_tests {
         let ctx = egui::Context::default();
         ctx.data_mut(|data| data.insert_temp(Id::unique(STORAGE_SCAN), Arc::new(Mutex::new(scan))));
         assert!(!volume_key_observed(&ctx, &a) && !volume_key_observed(&ctx, &b));
+    }
+
+    #[test]
+    fn w52_library_drives_first_identity_keeps_unknown_capacity_without_authority() {
+        use hardware_info::StorageKind::{InternalStorage, MicroSd};
+        let now = Instant::now();
+        let card = test_volume_key("/fixture/a-card", 11, now);
+        let internal = test_volume_key("/fixture/z-internal", 12, now);
+        let absent = test_volume_key("/fixture/absent", 13, now);
+        let mut card_entry = entry(&card.root);
+        card_entry.breakdown.library = card.root.clone();
+        card_entry.breakdown.free_space_bytes = Some(6);
+        card_entry.mount_summary.kind = MicroSd;
+        let mut internal_entry = entry(&internal.root);
+        internal_entry.breakdown.library = internal.root.clone();
+        internal_entry.mount_summary.kind = InternalStorage;
+        let mut absent_entry = entry(&absent.root);
+        absent_entry.breakdown.library = absent.root.clone();
+        let previews = RetainedVolume {
+            receipt: now,
+            entries: Arc::new(vec![card_entry.clone(), internal_entry.clone(), absent_entry]),
+            identities: VolumeIdentities::from([
+                (card.root.clone(), card.mount.clone()), (internal.root.clone(), internal.mount.clone()),
+            ]),
+        };
+        let first = first_volume_keys(&previews);
+        assert_eq!(first, vec![(1, internal.clone()), (0, card.clone())]);
+        assert!(storage_details::volume_capacity_caption(&internal_entry).is_none());
+        assert_eq!(volume_keys_from_identities(now, &previews.entries, &previews.identities),
+            vec![(0, card.clone())]);
+        assert_eq!(choose_presented_storage_volume(&first, Some(&card), Some(1), None), first.get(1));
+
+        internal_entry.breakdown.free_space_bytes = Some(40);
+        let later = now + Duration::from_millis(1);
+        let ready = volume_keys_from_identities(later, &[card_entry, internal_entry], &previews.identities);
+        assert!(ready[0].1.same_instance(&internal));
+        assert_ne!(ready[0].1, internal);
+        assert_eq!(choose_presented_storage_volume(&ready, Some(&card), Some(1), None), ready.get(1));
+    }
+
+    #[test]
+    fn w52_library_drives_capacity_and_default_require_evidence() {
+        assert_eq!(first_volume_capacity(None, Some(100)), (None, 100));
+        assert_eq!(first_volume_capacity(Some(0), Some(100)), (Some(0), 100));
+        assert_eq!(first_volume_capacity(Some(8), None), (Some(8), 0));
+        assert_eq!(first_volume_capacity(Some(8), Some(0)), (None, 0));
+        assert_eq!(first_volume_capacity(Some(9), Some(8)), (None, 0));
+        let internal = entry(std::path::Path::new("internal"));
+        let card = entry(std::path::Path::new("card"));
+        let entries = [internal.clone(), card];
+        assert_eq!(exact_storage_preference(&entries, None), None);
+        assert_eq!(exact_storage_preference(&entries, Some("removed")), None);
+        assert_eq!(exact_storage_preference(&entries, Some("card")), Some(1));
+        assert_eq!(exact_storage_preference(&[internal.clone(), internal], Some("internal")), None);
     }
 
     #[test]
