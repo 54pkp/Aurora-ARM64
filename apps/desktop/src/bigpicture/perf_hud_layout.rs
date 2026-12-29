@@ -1089,6 +1089,111 @@ fn visible_hud_observation(ctx: &egui::Context, active_app: model::AppId) -> Opt
         .then_some(value)
 }
 
+// The passive native layer paints system notices later on its actual root
+// UI painter. Scope the HUD to that same paint list so those later notices
+// are above it, while the existing Foreground critical banner remains above
+// both. Launcher and hook consumers retain their existing foreground layer.
+#[derive(Clone, Copy)]
+struct NativePassiveHudPaint {
+    stamp: (egui::ViewportId, u64, u64),
+    layer: LayerId,
+    clip: Rect,
+    reserved: [Option<Rect>; 2],
+}
+
+pub(super) fn with_native_passive_hud_paint<R>(
+    ui: &egui::Ui, critical: Option<Rect>, level_hud: Option<Rect>, paint: impl FnOnce() -> R,
+) -> R {
+    let ctx = ui.ctx();
+    let key = Id::unique("w52-native-passive-hud-paint");
+    let scope = NativePassiveHudPaint {
+        stamp: hud_paint_stamp(ctx),
+        layer: ui.painter().layer_id(),
+        clip: ui.clip_rect(),
+        reserved: [critical, level_hud],
+    };
+    let previous = ctx.data_mut(|d| {
+        let previous = d.get_temp::<NativePassiveHudPaint>(key);
+        d.insert_temp(key, scope);
+        previous
+    });
+    struct Restore<'a> {
+        ctx: &'a egui::Context,
+        key: Id,
+        previous: Option<NativePassiveHudPaint>,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.ctx.data_mut(|d| {
+                if let Some(previous) = self.previous {
+                    d.insert_temp(self.key, previous);
+                } else {
+                    d.remove::<NativePassiveHudPaint>(self.key);
+                }
+            });
+        }
+    }
+    let _restore = Restore { ctx, key, previous };
+    paint()
+}
+
+fn native_passive_hud_paint(ctx: &egui::Context) -> Option<NativePassiveHudPaint> {
+    let stamp = hud_paint_stamp(ctx);
+    ctx.data(|d| d.get_temp::<NativePassiveHudPaint>(Id::unique("w52-native-passive-hud-paint")))
+        .filter(|scope| scope.stamp == stamp)
+}
+
+// Move the entire measured panel, its text and graph together, if a
+// same-pass critical or hardware-level notice already occupies that space.
+// Do not change scaling, readings, or anchor on ordinary frames. If no
+// placement fits, preserve the real HUD paint below the notice layers;
+// never withhold a system warning to make space for telemetry.
+fn avoid_native_notice_bounds(layout: &mut PerfHudLayout, viewport: Rect, occupied: [Option<Rect>; 2]) {
+    let gap = (8.0 * layout.scale).round();
+    let blocked = occupied.map(|rect| rect
+        .filter(|r| r.is_finite() && r.is_positive())
+        .map(|r| r.intersect(viewport))
+        .filter(|r| r.is_positive())
+        .map(|r| r.expand(gap)));
+    let clear = |panel: Rect| blocked.iter().flatten()
+        .all(|r| !panel.intersect(*r).is_positive());
+    let panel = layout.panel_rect;
+    if clear(panel) { return; }
+    let size = panel.size();
+    let mut xs = [panel.left(); 5];
+    let mut ys = [panel.top(); 5];
+    for (i, rect) in blocked.iter().enumerate() {
+        if let Some(rect) = rect {
+            xs[2 * i + 1] = rect.left() - size.x;
+            xs[2 * i + 2] = rect.right();
+            ys[2 * i + 1] = rect.top() - size.y;
+            ys[2 * i + 2] = rect.bottom();
+        }
+    }
+    let mut best: Option<(f32, egui::Vec2)> = None;
+    for x in xs {
+        for y in ys {
+            let min = pos2(
+                x.clamp(viewport.left(), (viewport.right() - size.x).max(viewport.left())),
+                y.clamp(viewport.top(), (viewport.bottom() - size.y).max(viewport.top())),
+            );
+            let delta = min - panel.min;
+            let candidate = panel.translate(delta);
+            let distance = delta.length_sq();
+            if viewport.contains_rect(candidate) && clear(candidate)
+                && best.is_none_or(|(old, _)| distance < old)
+            {
+                best = Some((distance, delta));
+            }
+        }
+    }
+    if let Some((_, delta)) = best {
+        layout.panel_rect = panel.translate(delta);
+        layout.content_rect = layout.content_rect.translate(delta);
+        layout.sparkline_rect = layout.sparkline_rect.map(|r| r.translate(delta));
+    }
+}
+
 /// Paints the Performance Overlay HUD without registering an egui input surface.
 pub(crate) fn paint_perf_hud(
     ctx: &egui::Context,
@@ -1179,16 +1284,23 @@ fn paint_perf_hud_with_observation(
     // successful-present data, if available, wins over this scalar estimate.
     let estimate = (estimate_interval && level != PerfOverlayLevel::FpsOnly)
         .then(|| window_interval_ms(rates.native_fps)).flatten();
-    let viewport = ctx.content_rect();
+    let native = native_passive_hud_paint(ctx);
+    let viewport = native.map_or_else(|| ctx.content_rect(), |scope| ctx.content_rect().intersect(scope.clip));
     let mut layout = layout_with_pack(
         level, snapshot, live.unwrap_or(snapshot.pack), viewport, corner, locale, rates, estimate,
     )?;
     reflow_hud_rows(ctx, &mut layout, viewport, corner);
+    if let Some(scope) = native {
+        avoid_native_notice_bounds(&mut layout, viewport, scope.reserved);
+    }
     // Draw absolute geometry in the current pass. An Area retains sizing
     // across level switches and can hide the first pass of a new HUD behind
     // egui's sizing pass. The paint-only layer neither sizes nor owns input.
-    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("bp-perf-hud-overlay")))
-        .with_clip_rect(viewport.intersect(layout.panel_rect));
+    let layer = native.map_or_else(
+        || LayerId::new(Order::Foreground, Id::unique("bp-perf-hud-overlay")),
+        |scope| scope.layer,
+    );
+    let painter = ctx.layer_painter(layer).with_clip_rect(viewport.intersect(layout.panel_rect));
     paint_layout_contents(&painter, &layout, snapshot);
     Some(layout)
 }
@@ -2493,6 +2605,62 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w52_native_passive_hud_keeps_actual_notice_geometry_and_paint_priority() {
+        let ctx = egui::Context::default();
+        let snap = sample_snapshot();
+        let hud_fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        let critical_fill = Color32::from_rgb(199, 31, 17);
+        let notice_fill = Color32::from_rgb(22, 77, 188);
+        for tight in [false, true] {
+            let size = if tight { vec2(240.0, 180.0) } else { vec2(640.0, 420.0) };
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), size);
+            let mut placed = None;
+            let mut critical = None;
+            let mut notice = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let viewport = ui.ctx().content_rect().intersect(ui.clip_rect());
+                let blocked = if tight { viewport.shrink(2.0) }
+                    else { Rect::from_min_size(viewport.min, vec2(245.0, 120.0)) };
+                let hardware = (!tight).then(|| Rect::from_min_size(blocked.left_bottom(), vec2(240.0, 60.0)));
+                let notice_rect = Rect::from_min_size(viewport.min + vec2(20.0, 20.0), vec2(64.0, 30.0));
+                critical = Some(blocked);
+                notice = Some(notice_rect);
+                // Same order as the native passive entry: critical foreground
+                // first, HUD on root layer, then real system notice on that layer.
+                ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::unique("synthetic-critical")))
+                    .rect_filled(blocked, 0, critical_fill);
+                let layout = with_native_passive_hud_paint(ui, Some(blocked), hardware, || {
+                    paint_perf_hud_with_observation(ui.ctx(), PerfOverlayLevel::FullVertical, &snap,
+                        HudCorner::TopLeft, HudLocale::En, None, true).unwrap()
+                });
+                assert!(native_passive_hud_paint(ui.ctx()).is_none());
+                assert!(viewport.contains_rect(layout.panel_rect));
+                assert!(layout.panel_rect.contains_rect(layout.content_rect));
+                if let Some(plot) = layout.sparkline_rect {
+                    assert!(layout.content_rect.contains_rect(plot));
+                }
+                if tight {
+                    assert!(layout.panel_rect.intersect(blocked).is_positive());
+                } else {
+                    assert!(!layout.panel_rect.intersect(blocked).is_positive());
+                    assert!(!layout.panel_rect.intersect(hardware.unwrap()).is_positive());
+                }
+                placed = Some(layout.panel_rect);
+                ui.painter().rect_filled(notice_rect, 0, notice_fill);
+            });
+            let find = |color, rect| out.shapes.iter().position(|s| {
+                matches!(&s.shape, Shape::Rect(r) if r.fill == color && r.rect == rect)
+            }).expect("actual painted mesh");
+            let hud_z = find(hud_fill, placed.unwrap());
+            let notice_z = find(notice_fill, notice.unwrap());
+            let critical_z = find(critical_fill, critical.unwrap());
+            assert!(hud_z < notice_z && notice_z < critical_z,
+                "system and critical notices must be above the passive HUD even without spare geometry");
+            out.textures_delta.clear();
         }
     }
 

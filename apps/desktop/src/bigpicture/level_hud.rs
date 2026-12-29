@@ -18,13 +18,28 @@ pub(super) enum Kind {
     Brightness { percent: Option<u8>, available: bool },
 }
 
+// A native cached endpoint may still carry its old numeric readout while
+// its output is being switched or the controller has become unavailable.
+// These predicates retire presentation only; they do not grant a write.
+fn level_routes(s: &SystemStatus) -> (bool, bool) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { (!s.controls.unavailable && !s.controls.switching, !s.controls.unavailable) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = s; (true, true) }
+}
+
 impl Kind {
     pub(super) fn volume(s: &SystemStatus) -> Self {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let pending = s.controls.pending_audio && s.controls.current.is_some() && s.volume_percent.is_some();
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let pending = false;
-        Self::Volume { percent: s.volume_percent, muted: s.volume_muted, available: s.can_set_volume || pending }
+        let (route, _) = level_routes(s);
+        Self::Volume {
+            percent: route.then_some(s.volume_percent).flatten(),
+            muted: route && s.volume_muted,
+            available: route && (s.can_set_volume || pending),
+        }
     }
 
     pub(super) fn brightness(s: &SystemStatus) -> Self {
@@ -32,8 +47,9 @@ impl Kind {
         let pending = s.controls.pending_light && s.controls.light.is_some();
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let pending = false;
-        Self::Brightness { percent: s.brightness_percent,
-            available: s.can_set_brightness || (pending && s.brightness_percent.is_some()) }
+        let (_, route) = level_routes(s);
+        Self::Brightness { percent: route.then_some(s.brightness_percent).flatten(),
+            available: route && (s.can_set_brightness || (pending && s.brightness_percent.is_some())) }
     }
 
     fn display(self) -> (&'static str, String, Option<u8>) {
@@ -48,7 +64,9 @@ impl Kind {
             };
             return (label, why.into(), None);
         }
-        if muted { return (label, t!("Muted").into(), Some(0)); }
+        // volume_muted is a nonoptional cached bool. It is only a
+        // current audible-zero witness together with a known volume readout.
+        if muted && percent.is_some() { return (label, t!("Muted").into(), Some(0)); }
         match percent {
             Some(p) => (label, format!("{}%", p.min(100)), Some(p.min(100))),
             None => (label, t!("Unavailable").into(), None),
@@ -362,10 +380,36 @@ impl LevelHud {
         }
         self.volume_target = next_volume;
         self.light_target = next_light;
+
+        // A missing observation is not a change from a known level to
+        // another level. Retire the numeric card and its exclusion at once,
+        // without extending its lifetime or creating a spontaneous error
+        // card. The next genuine sample seeds a new baseline. A fresh key
+        // can still show the appropriate unavailable feedback.
+        let (audio_route, light_route) = level_routes(s);
+        let audio_readable = audio_route && s.volume_percent.is_some();
+        let light_readable = light_route && s.brightness_percent.is_some();
+        if !audio_readable {
+            self.volume = None;
+            if self.entry.is_some_and(|e| matches!(e.kind,
+                Kind::Volume { percent: Some(_), available: true, .. }))
+            {
+                self.clear();
+            }
+        }
+        if !light_readable {
+            self.light = None;
+            self.shown_light = None;
+            if self.entry.is_some_and(|e| matches!(e.kind,
+                Kind::Brightness { percent: Some(_), available: true }))
+            {
+                self.clear();
+            }
+        }
         let mut change = None;
         let mut correction = false;
         if !light_pending {
-            let observed = s.brightness_percent;
+            let observed = light_route.then_some(s.brightness_percent).flatten();
             let announced = self.shown_light.take();
             correction = announced.zip(observed).is_some_and(|(shown, actual)| shown != actual);
             if correction || (announced.is_none()
@@ -379,7 +423,8 @@ impl LevelHud {
             self.light = observed;
         }
         if !audio_pending {
-            let value = s.volume_percent.map(|p| (p, s.volume_muted));
+            let value = audio_route.then_some(s.volume_percent).flatten()
+                .map(|p| (p, s.volume_muted));
             if !correction && self.volume.zip(value).is_some_and(|(a, b)| a != b) {
                 change = Some(Kind::volume(s));
             }
@@ -791,6 +836,79 @@ mod tests {
         s.brightness_percent = Some(50);
         h.observe(&s, 1.0, false);
         assert_eq!(h.entry.unwrap().kind, Kind::brightness(&s));
+    }
+
+    #[test]
+    fn w52_missing_level_receipt_retires_numeric_card_without_fake_zero_or_new_popup() {
+        let missing = Kind::Volume { percent: None, muted: true, available: true };
+        assert_eq!(missing.display().1, t!("Unavailable"));
+        assert_eq!(missing.display().2, None);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 400.0));
+        for is_volume in [true, false] {
+            let mut h = LevelHud::default();
+            let mut timer = LayerHudTimer::default();
+            let mut s = SystemStatus { volume_percent: Some(35), brightness_percent: Some(40),
+                can_set_volume: true, can_set_brightness: true, ..Default::default() };
+            h.observe(&s, 0.0, false);
+            let kind = |s: &SystemStatus| if is_volume { Kind::volume(s) } else { Kind::brightness(s) };
+            h.show_for(&s, kind(&s), 0.1);
+            assert!(timer.poll(&h, 0.1, true, true, true).0);
+            assert!(h.occupied_rect(screen, Align2::LEFT_TOP, 0.2).is_some());
+            if is_volume {
+                s.volume_percent = None;
+                s.volume_muted = true; // retained nonoptional bool is not current evidence
+            } else {
+                s.brightness_percent = None;
+            }
+            h.observe(&s, 0.2, false);
+            assert_eq!(timer.poll(&h, 0.2, true, true, true), (true, None));
+            assert!(h.occupied_rect(screen, Align2::LEFT_TOP, 0.2).is_none());
+            assert!(h.entry.is_none());
+
+            // Readback recovery is a new baseline, never a stale value or a
+            // spontaneous new popup. A following real change may notify.
+            if is_volume { s.volume_percent = Some(62); s.volume_muted = false; }
+            else { s.brightness_percent = Some(63); }
+            h.observe(&s, 0.3, false);
+            assert!(h.entry.is_none());
+            assert_eq!(timer.poll(&h, 0.3, true, true, true), (false, None));
+            if is_volume { s.volume_percent = Some(64); }
+            else { s.brightness_percent = Some(65); }
+            h.observe(&s, 0.4, false);
+            assert_eq!(h.entry.unwrap().kind, kind(&s));
+            assert!(timer.poll(&h, 0.4, true, true, true).0);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_same_cached_level_route_does_not_survive_native_switch_or_backend_loss() {
+        let mut h = LevelHud::default();
+        let mut s = SystemStatus { volume_percent: Some(20), brightness_percent: Some(45),
+            can_set_volume: true, can_set_brightness: true, ..Default::default() };
+        h.observe(&s, 0.0, false);
+        h.show_for(&s, Kind::volume(&s), 0.1);
+        // Producer intentionally leaves the old report while the route is
+        // switching. Pending action alone is not a fresh receipt.
+        s.controls.switching = true;
+        s.controls.pending_audio = true;
+        assert_eq!(Kind::volume(&s).display().2, None);
+        h.observe(&s, 0.2, false);
+        assert!(h.entry.is_none());
+        s.controls.switching = false;
+        s.controls.pending_audio = false;
+        h.observe(&s, 0.3, false);
+        assert!(h.entry.is_none());
+        h.show_for(&s, Kind::brightness(&s), 0.4);
+        s.controls.unavailable = true;
+        s.controls.pending_light = true;
+        assert_eq!(Kind::brightness(&s).display().2, None);
+        h.observe(&s, 0.5, false);
+        assert!(h.entry.is_none());
+        s.controls.unavailable = false;
+        s.controls.pending_light = false;
+        h.observe(&s, 0.6, false);
+        assert!(h.entry.is_none());
     }
 
     #[test]
