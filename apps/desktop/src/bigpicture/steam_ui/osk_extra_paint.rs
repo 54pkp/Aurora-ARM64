@@ -1360,15 +1360,23 @@ pub(crate) fn paint_label(
     ink: Color32,
     fallback_family: FontFamily,
 ) {
-    if !rect.is_finite() {
-        return;
-    }
+    paint_label_with_compact(p, rect, glyph, fallback, None, scale, ink, fallback_family);
+}
+
+// When an explicitly named, locally authored emoji variant cannot fit its
+// full name, a distinct short text label is still honest ink, not an invented
+// pictograph. Use only its real measured galley and the same exact cap clip.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_label_with_compact(
+    p: &Painter, rect: Rect, glyph: &str, fallback: Option<&str>, compact: Option<&str>,
+    scale: f32, ink: Color32, fallback_family: FontFamily,
+) {
+    if !rect.is_finite() { return; }
     let clip = rect.intersect(p.clip_rect());
-    if !clip.is_positive() {
-        return;
-    }
-    if let Some((at, galley)) = label_layout(p, rect, glyph, fallback, scale, ink, fallback_family)
-    {
+    if !clip.is_positive() { return; }
+    let fitted = label_layout(p, rect, glyph, fallback, scale, ink, fallback_family.clone())
+        .or_else(|| compact.and_then(|name| label_layout(p, rect, "", Some(name), scale, ink, fallback_family)));
+    if let Some((at, galley)) = fitted {
         p.with_clip_rect(clip).galley(at, galley, ink);
     }
 }
@@ -1394,6 +1402,28 @@ mod tests {
             .push("text".into());
         ctx.set_fonts(defs);
         ctx
+    }
+
+    #[test]
+    fn w52_distinct_wave_fallback_ink_fits_the_same_narrow_cap() {
+        let ctx = text_only();
+        let mut expected = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (i, name) in ["W1", "W2", "W3", "W4", "W5"].into_iter().enumerate() {
+                let rect = Rect::from_min_size(pos2(10.0 + i as f32 * 30.0,10.0),vec2(25.0,28.0));
+                paint_label_with_compact(ui.painter(),rect,"",Some("Long skin tone name"),Some(name),
+                    1.5,Color32::WHITE,FontFamily::Proportional);
+                expected.push((name,rect));
+            }
+        });
+        out.textures_delta.clear();
+        for (name,rect) in expected {
+            assert!(out.shapes.iter().any(|shape| {
+                let egui::Shape::Text(text)=&shape.shape else { return false };
+                text.galley.job.text==name && shape.clip_rect==rect
+                    && rect.contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2()))
+            }),"distinct real text fallback must stay inside its own cap");
+        }
     }
 
     #[test]
