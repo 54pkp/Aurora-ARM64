@@ -2071,12 +2071,13 @@ impl PresetDropdown {
             // Normal performance rows are not drawn behind the modal.
             ui.ctx().request_repaint_after(deadline - now);
         }
-        // A too-small screen must not clip away the cancel action.
-        let scale = scale.min(screen.height() * 0.85 / 224.0);
-        if !scale.is_finite() || scale < 0.35 {
+        // Use the same complete-row viewport contract as the read-only
+        // browser. The shared picker scrolls; shrinking every option to
+        // fit the entire list silently defeats the user's larger text scale.
+        let Some(scale) = super::super::steam_ui::qam::performance::preset_dropdown_scale(screen, scale) else {
             self.dismiss();
             return true;
-        }
+        };
         let [eco, balanced, performance] = presets;
         let options = [eco, balanced, performance, t!("Cancel")];
         self.focus.begin(ui, self.dir.take(), std::mem::take(&mut self.confirm));
@@ -7233,6 +7234,62 @@ mod tests {
         assert!(!menu.is_open());
         assert_eq!(menu.take_selection(owner), Some(ArmadaPowerProfile::Performance));
         assert_eq!(menu.take_selection(owner), None);
+    }
+
+    #[test]
+    fn w51_owned_performance_dropdown_keeps_text_scale_and_all_choices_reachable() {
+        use super::super::super::steam_ui::qam::performance::preset_dropdown_scale;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 180.0));
+        let owner = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
+            revision: 4, scope: ProfileScope::PerGame(70) };
+        let zoom = 1.5;
+        // Fit at least one complete row and scroll. The former four-row
+        // cap would shrink this 150% control below its nominal text size.
+        let fitted = preset_dropdown_scale(screen, zoom).unwrap();
+        assert!(fitted > 1.0 && fitted <= zoom);
+        assert!(fitted > screen.height() * 0.85 / 224.0);
+        let frame = |menu: &mut PresetDropdown, screen, press| {
+            if let Some(press) = press { menu.input(press); }
+            let mut closed = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                closed = menu.draw(ui, screen, zoom, [
+                    "Power saving mode", "Balanced performance", "Performance mode",
+                ]);
+            });
+            out.textures_delta.clear();
+            closed
+        };
+        for (movement, expected) in [
+            (Some(Dir::Up), ArmadaPowerProfile::Eco),
+            (None, ArmadaPowerProfile::Balanced),
+            (Some(Dir::Down), ArmadaPowerProfile::Performance),
+        ] {
+            let mut menu = PresetDropdown::default();
+            menu.open_for(owner, 1);
+            assert!(!frame(&mut menu, screen, None));
+            if let Some(movement) = movement {
+                assert!(!frame(&mut menu, screen, Some(Press::Move(movement))));
+                assert!(!frame(&mut menu, screen, None));
+            }
+            assert!(frame(&mut menu, screen, Some(Press::A)));
+            assert_eq!(menu.take_selection(owner), Some(expected));
+        }
+        let mut menu = PresetDropdown::default();
+        menu.open_for(owner, 1);
+        assert!(!frame(&mut menu, screen, None));
+        assert!(!frame(&mut menu, screen, Some(Press::Move(Dir::Down))));
+        assert!(!frame(&mut menu, screen, Some(Press::Move(Dir::Down))));
+        assert!(!frame(&mut menu, screen, None));
+        assert!(frame(&mut menu, screen, Some(Press::A)));
+        assert!(menu.take_selection(owner).is_none());
+
+        // If even one row cannot fit, dismiss without selecting any value.
+        let too_narrow = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(20.0, 180.0));
+        menu.open_for(owner, 1);
+        assert!(frame(&mut menu, too_narrow, Some(Press::A)));
+        assert!(menu.take_selection(owner).is_none());
     }
 
     #[test]
