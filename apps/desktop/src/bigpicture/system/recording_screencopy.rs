@@ -729,16 +729,25 @@ fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,plan:VideoPlan,target:&Target,audi
             args.extend(MANUAL_MUX_ARGS.into_iter().map(std::ffi::OsString::from));
             out
         }
-        Target::Ring(out,_) => { args.extend(ring_segment_args()); out }
+        Target::Ring(out,_) => { args.extend(ring_segment_args(audio)); out }
     };
     args.push(out.as_os_str().to_owned());Ok(args)
 }
 
-fn ring_segment_args() -> Vec<std::ffi::OsString> {
+fn ring_segment_args(software_aac: bool) -> Vec<std::ffi::OsString> {
     let seconds = LIVE_SEGMENT_SECS.to_string();
+    // A direct AAC encode can start one priming packet before the first
+    // video at zero. Shifting both tracks inside the child TS mux avoids
+    // 33-bit wrap without moving the parent segmenter's source-clock CSV.
+    // Do not shift video-only or the Iris copy mux (including header DTS).
+    let format_options = if software_aac {
+        "mpegts_copyts=1:avoid_negative_ts=make_non_negative"
+    } else {
+        "mpegts_copyts=1:avoid_negative_ts=disabled"
+    };
     ["-flush_packets", "1", "-abort_on", "empty_output+empty_output_stream",
         "-avoid_negative_ts", "disabled", "-segment_format_options",
-        "mpegts_copyts=1:avoid_negative_ts=disabled",
+        format_options,
         "-f", "segment", "-segment_time", seconds.as_str(),
         "-segment_start_number", "0", "-segment_list", "pipe:1",
         "-segment_list_type", "csv", "-segment_list_size", "0",
@@ -807,9 +816,9 @@ fn iris_ring_command(path: &Path, output: &Path, audio: bool) -> std::process::C
     let mut cmd = iris_demux_command(path, audio);
     // The TS demuxer reads real H.264 pictures. Never cut on non-keyframes
     // or synthesize K flags. Keep both consented tracks in one copy mux.
-    // Both direct software and the second Iris mux keep the source timeline;
-    // enabling audio is not permission to shift its origin.
-    cmd.args(["-c", "copy"]).args(ring_segment_args()).arg(output);
+    // The bridge preserves its existing TS packet timeline. There is no
+    // fresh AAC encode here, so do not apply the software priming mux rule.
+    cmd.args(["-c", "copy"]).args(ring_segment_args(false)).arg(output);
     cmd
 }
 
@@ -2420,7 +2429,10 @@ mod tests{
                         assert_eq!(count(&args, ["-segment_list", "pipe:1"]), (!iris) as usize);
                         assert_eq!(count(&args, ["-segment_list_type", "csv"]), (!iris) as usize);
                         assert_eq!(count(&args, ["-segment_format_options",
-                            "mpegts_copyts=1:avoid_negative_ts=disabled"]), (!iris) as usize);
+                            "mpegts_copyts=1:avoid_negative_ts=disabled"]), (!iris && !audio) as usize);
+                        assert_eq!(count(&args, ["-segment_format_options",
+                            "mpegts_copyts=1:avoid_negative_ts=make_non_negative"]),
+                            (!iris && audio) as usize);
                         if iris {
                             let copy=iris_ring_command(Path::new("ffmpeg"), Path::new("ring_%06d.ts"), audio);
                             let copy:Vec<_>=copy.get_args().map(|s|s.to_str().unwrap()).collect();
@@ -2803,6 +2815,126 @@ mod tests{
                 // MPEG-TS 90 kHz ticks: AAC priming remains ~21 ms before
                 // first input PCM at +37 ms, not an independently reset clock.
                 assert!((14 * 90..=18 * 90).contains(&first), "{report}");
+            }
+        }
+        Ok(())
+    }
+
+    // Exercise the direct Ring route with the real video and PCM packet
+    // headers. Only substitute offline files for the two capture pipes.
+    #[test]
+    #[ignore = "requires local FFmpeg/FFprobe and libx264; synthetic only"]
+    fn w52_software_ring_keeps_first_aac_priming_and_source_receipts() -> Result<()> {
+        let ffmpeg = super::super::find_executable_in_path("ffmpeg")
+            .ok_or_else(|| io::Error::other("fixture FFmpeg required"))?;
+        let probe = super::super::find_executable_in_path("ffprobe")
+            .ok_or_else(|| io::Error::other("fixture FFprobe required"))?;
+        let dir = tempfile::tempdir()?;
+        let video = dir.path().join("fixture-video.mkv");
+        let layout = Spec { format: XR24, width: 64, height: 48, stride: 64 * 4 };
+        {
+            let mut file = File::create(&video)?;
+            file.write_all(&packet_header(Some(layout))?)?;
+            let mut pixels = vec![128u8; layout.size()?];
+            for index in 0u64..165 {
+                pixels[0] = (index % 251) as u8;
+                file.write_all(&packet_prefix(index * 1000 / u64::from(FPS), pixels.len()))?;
+                file.write_all(&pixels)?;
+            }
+        }
+        for (label, pcm_start) in [("zero", Some(0)), ("early", Some(7)), ("late", Some(37)), ("silent", None)] {
+            let pcm = dir.path().join(format!("{label}.mka"));
+            if let Some(start) = pcm_start {
+                let mut audio = File::create(&pcm)?;
+                audio.write_all(&packet_header(None)?)?;
+                let silence = [0u8; 960 * 4]; // 20 ms, stereo s16 at 48 kHz
+                for index in 0..270 {
+                    audio.write_all(&packet_prefix(start + index * 20, silence.len()))?;
+                    audio.write_all(&silence)?;
+                }
+            }
+            let output = dir.path().join(format!("{label}_%06d.ts"));
+            let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), format!("{label}_")));
+            let target = Target::Ring(output, ledger);
+            let mut args = ffmpeg_args(layout, VideoEncoder::X264, native(RecordingQuality::Medium), &target, pcm_start.is_some())?;
+            for arg in &mut args {
+                match arg.to_str() {
+                    Some("pipe") => *arg = "file".into(),
+                    Some("pipe:0") => *arg = video.as_os_str().to_owned(),
+                    Some("pipe:3") => *arg = pcm.as_os_str().to_owned(),
+                    _ => {}
+                }
+            }
+            let stop = AtomicBool::new(false);
+            let gate = ProbeGate { stop: &stop, allowed: &|| true, until: Instant::now() + STARTUP };
+            let csv = probe_report(media_command(&ffmpeg).args(args), &gate)?
+                .ok_or_else(|| io::Error::other("missing fixture close receipts"))?;
+            let rows: Vec<_> = csv.lines().collect();
+            assert_eq!(rows.len(), 3, "{csv}");
+            for (index, row) in rows.iter().enumerate() {
+                let mut fields = row.rsplitn(3, ',');
+                let end = fields.next().unwrap().parse::<f64>().unwrap();
+                let start = fields.next().unwrap().parse::<f64>().unwrap();
+                let expected = [0.0, 2.0, 4.0][index];
+                assert!((start - expected).abs() < 0.000001 && end > start, "{csv}");
+
+                let segment = dir.path().join(format!("{label}_{index:06}.ts"));
+                let inspect = |selector: &str| -> Result<Option<String>> {
+                    let mut command = media_command(&probe);
+                    command.args(["-v", "error", "-protocol_whitelist", "file",
+                        "-f", "mpegts", "-select_streams", selector, "-show_entries",
+                        "packet=pts,flags:format=duration", "-of", "compact=p=1:nk=0"]).arg(&segment);
+                    probe_report(&mut command, &gate)
+                };
+                let packets = |report: &str| -> Vec<i64> {
+                    report.lines().filter(|line| line.starts_with("packet|")).map(|line|
+                        line.split('|').find_map(|field| field.strip_prefix("pts="))
+                            .unwrap().parse::<i64>().unwrap()).collect()
+                };
+                let v = inspect("v:0")?.ok_or_else(|| io::Error::other("missing fixture video"))?;
+                let video_pts = packets(&v);
+                assert_eq!(video_pts.len(), [60, 60, 45][index], "{v}");
+                assert!(v.lines().find(|line| line.starts_with("packet|")).unwrap()
+                    .split('|').filter_map(|field| field.strip_prefix("flags="))
+                    .any(|flags| flags.starts_with('K') && !flags.contains('C')), "{v}");
+                assert!(video_pts.windows(2).all(|p| p[0] < p[1]), "{v}");
+                let duration = v.lines().find_map(|line| line.strip_prefix("format|duration="))
+                    .unwrap().parse::<f64>().unwrap();
+                assert!((duration - (end - start)).abs() <= 0.25, "{v}");
+                let a = inspect("a:0")?.ok_or_else(|| io::Error::other("missing fixture format"))?;
+                let audio_pts = packets(&a);
+                if let Some(pcm_start) = pcm_start {
+                    assert!(!audio_pts.is_empty(), "{a}");
+                    // 1024 samples / 48 kHz at the TS clock, with one ms
+                    // allowed for the production Matroska input time base.
+                    assert!(audio_pts.windows(2).all(|p| (p[1] - p[0] - 1920).abs() <= 90), "{a}");
+                    assert!(audio_pts.iter().all(|pts| (0..=207_000).contains(pts)), "{a}");
+                    if index == 0 {
+                        // 1024 AAC priming samples are one 1920-tick packet.
+                        // Relative phase is unchanged, allowing 1 ms rounding
+                        // from the video encoder time base.
+                        assert!((audio_pts[0] - video_pts[0] - (pcm_start as i64 * 90 - 1920)).abs() <= 90, "{v}\n{a}");
+                        if pcm_start * 90 < 1920 {
+                            assert_eq!(audio_pts[0], 0, "{a}");
+                            assert!((1..=1980).contains(&video_pts[0]), "{v}");
+                        }
+                    }
+                } else {
+                    assert!(audio_pts.is_empty(), "{a}");
+                }
+                if index > 0 || !pcm_start.is_some_and(|ms| ms * 90 < 1920) {
+                    assert_eq!(video_pts[0], 0, "{v}");
+                }
+
+                let mut decode = media_command(&ffmpeg);
+                decode.args(["-v", "error", "-xerror", "-nostdin", "-protocol_whitelist", "file",
+                    "-f", "mpegts", "-i"]).arg(&segment).args(["-map", "0:v:0"]);
+                if pcm_start.is_some() { decode.args(["-map", "0:a:0"]); }
+                decode.args(["-abort_on", "empty_output+empty_output_stream",
+                    "-progress", "pipe:1", "-f", "null", "-"]);
+                let decoded = probe_report(&mut decode, &gate)?
+                    .ok_or_else(|| io::Error::other("fixture strict decode failed"))?;
+                assert!(decoded.lines().any(|line| line == "progress=end"), "{decoded}");
             }
         }
         Ok(())
