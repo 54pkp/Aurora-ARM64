@@ -43,6 +43,8 @@ static CHARGE_PREFERENCE_SAVED: std::sync::atomic::AtomicBool=std::sync::atomic:
 static CHARGE_REQUEST:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 static CHARGE_PREF_SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
 const CHARGE_CAP_TTL:Duration=Duration::from_secs(15);
+#[cfg(any(test, target_os = "linux"))]
+const CHARGE_UNAVAILABLE_RETRY: Duration = Duration::from_secs(3);
 const PREFERENCE_READBACK_PERIOD: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
@@ -312,6 +314,13 @@ impl ChargeView {
     fn writable(&self)->Option<&armada_power::ChargeCapability>{
         match self{Self::Probe(armada_power::ChargeProbe::Writable(c))=>Some(c),_=>None}
     }
+    fn observed_threshold_pct(&self) -> Option<u8> {
+        match self {
+            Self::Probe(armada_power::ChargeProbe::Writable(cap)) => Some(cap.threshold_pct),
+            Self::Probe(armada_power::ChargeProbe::ReadOnly(pct)) => Some(*pct),
+            _ => None,
+        }
+    }
     fn message(&self)->&'static str{
         use armada_power::ChargeProbe::*;
         match self{
@@ -326,6 +335,20 @@ impl ChargeView {
     }
 }
 impl ChargeProbeMemo {
+    #[cfg(any(test, target_os = "linux"))]
+    fn due(&self, now: Instant) -> bool {
+        if self.running {
+            return now.saturating_duration_since(self.request) >= Duration::from_secs(30);
+        }
+        self.observed.as_ref().is_none_or(|(at, probe)| {
+            // A temporary provider failure must not occupy the entire healthy
+            // probe window. Recheck without treating a read-only sample as writable.
+            !charge_probe_fresh(self.request, *at, now)
+                || matches!(probe, armada_power::ChargeProbe::Unknown | armada_power::ChargeProbe::ReadOnly(_))
+                    && now.saturating_duration_since(*at) >= CHARGE_UNAVAILABLE_RETRY
+        })
+    }
+
     #[cfg(any(test, target_os = "linux"))]
     fn view_for(self, scope: ChargeScope, now: Instant) -> ChargeView {
         if self.scope != scope {
@@ -373,11 +396,7 @@ fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> Ch
         let now = Instant::now();
         let launch = ctx.data_mut(|d| {
             let old = d.get_temp::<ChargeProbeMemo>(cap_key()).filter(|m| m.scope == scope);
-            let due = old.as_ref().is_none_or(|m| if m.running {
-                now.saturating_duration_since(m.request) >= Duration::from_secs(30)
-            } else {
-                m.observed.as_ref().is_none_or(|(at, _)| !charge_probe_fresh(m.request, *at, now))
-            });
+            let due = old.as_ref().is_none_or(|m| m.due(now));
             if due {
                 d.insert_temp(cap_key(), ChargeProbeMemo {
                     scope, request: now, running: true, observed: old.and_then(|m| m.observed),
@@ -467,6 +486,24 @@ impl ChargeReceiptEvidence {
         }
         view
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChargeEditMode {
+    Change { apply: bool },
+    Retry(u64),
+    ApplyConfigured,
+}
+
+fn charge_recovery_mode(
+    configured: Option<armada_power::ChargeLimitPolicy>,
+    writable_pct: Option<u8>,
+    retry_ticket: Option<u64>,
+) -> Option<ChargeEditMode> {
+    let policy = configured?;
+    let actual = writable_pct?;
+    retry_ticket.map(ChargeEditMode::Retry).or_else(||
+        (policy.expected_readback_pct() != actual).then_some(ChargeEditMode::ApplyConfigured))
 }
 
 fn charge_threshold_row(saved: Option<armada_power::ChargeLimitPolicy>, enabled: bool, note: &str, step: StepAct) -> Row {
@@ -727,40 +764,44 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let known = saved.is_some();
     let enabled=cap.is_some()&&!pending&&known&&!f.app.demo&&charge_gate.live(ctx);
     let pol=saved.unwrap_or(bp.settings.charge_limit_policy).sanitized();
+    // The configured switch/slider is not proof of effect. Never expose a
+    // pre-write sample as current hardware while its request is pending.
+    let actual = if !pending && charge_gate.live(ctx) {
+        charge.observed_threshold_pct()
+    } else {
+        None
+    };
     let note=if !known { t!("Charge limit preference could not be read") }
         else if pending_here { t!("Charge limit request pending") }
         else if matches!(&charge, ChargeView::NoSource) { charge.message() }
         else if pending { ChargeView::Waiting.message() }
+        else if enabled && actual.is_some_and(|pct| pct != pol.expected_readback_pct()) {
+            t!("Configured charge limit differs from the hardware reading")
+        }
         else { charge.message() };
     let toggle_cap=cap.clone();
     out.push(toggle_enabled("power-charge-limit-enable",t!("Battery charge limit"),note,pol.enabled,enabled,
         act(move|bp,f,ctx|{
             let mut next=pol;next.enabled=!pol.enabled;
-            charge_edit(bp,f,ctx,charge_scope,prefs,toggle_cap,pol,next,true,None);
+            charge_edit(bp,f,ctx,charge_scope,prefs,toggle_cap,pol,next,ChargeEditMode::Change { apply: true });
         })));
     if charge_threshold_visible(saved) {
         let step_cap = cap.clone();
         out.push(charge_threshold_row(saved, enabled, note,
             step_act(move|bp,f,ctx,delta|{
                 let mut next=pol;next.set_threshold_pct(super::step_charge_limit_pct(pol.threshold_pct,delta));
-                charge_edit(bp,f,ctx,charge_scope,prefs,step_cap,pol,next,next.enabled,None);
+                charge_edit(bp,f,ctx,charge_scope,prefs,step_cap,pol,next,ChargeEditMode::Change { apply: next.enabled });
             })));
     }
     out.push(Row::Info{label:t!("Battery charge limit").into(),value:note.into()});
-    // While a write awaits its terminal receipt, the pre-write measurement
-    // must not be presented as a fresh post-write hardware reading.
-    if !pending && charge_gate.live(ctx) && let ChargeView::Probe(sample)=&charge{
-        let value=match sample{
-            armada_power::ChargeProbe::Writable(cap)=>Some(cap.threshold_pct),
-            armada_power::ChargeProbe::ReadOnly(pct)=>Some(*pct),
-            _=>None,
-        };
-        if let Some(value)=value{out.push(Row::Info{label:t!("Charge limit (current hardware reading)").into(),value:format!("{value}%")});}
+    if let Some(value) = actual {
+        out.push(Row::Info{label:t!("Charge limit (current hardware reading)").into(),value:format!("{value}%")});
     }
+    let mut retry_ticket = None;
     if let Some(mut j) = journal {
         use armada_power::ChargeResult::*;
         use ChargeReceiptView::*;
-        let current = cap.as_ref().map(|c| (c.generation == j.request.before.generation, c.threshold_pct));
+        let current = cap.as_ref().zip(actual).map(|(c, pct)| (c.generation == j.request.before.generation, pct));
         let fresh_probe_pending = matches!(&charge, ChargeView::Waiting | ChargeView::Stale);
         let old_evidence = j.evidence;
         let same_policy = prefs.same_charge(j.saved) && saved == Some(j.request.policy);
@@ -785,11 +826,21 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             Outcome(Unconfirmed(None)) => t!("Charge limit not confirmed").into(),
         };
         out.push(Row::Info{label:t!("Charge limit request").into(),value:message});
-        if let Some(retry_cap) = cap.filter(|c| enabled && retryable_charge(&j, prefs, j.request.ticket, c)) {
-            let retry_ticket=j.request.ticket;
-            out.push(Row::Button{key:"power-charge-limit-retry".into(),icon:icons::POWER,label:t!("Retry").into(),danger:false,checked:false,
-                act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,charge_scope,prefs,Some(retry_cap),pol,pol,true,Some(retry_ticket)))});
+        if cap.as_ref().is_some_and(|c| retryable_charge(&j, prefs, j.request.ticket, c)) {
+            retry_ticket = Some(j.request.ticket);
         }
+    }
+    if let Some(cap) = cap.filter(|_| enabled)
+        && let Some(mode) = charge_recovery_mode(saved, actual, retry_ticket)
+    {
+        // Leaving the page or changing AC retires the old receipt. Offer a
+        // new explicit request based on the current observation, never replay it.
+        let label = match mode {
+            ChargeEditMode::Retry(_) => t!("Retry"),
+            _ => t!("Apply configured charge limit"),
+        };
+        out.push(Row::Button{key:"power-charge-limit-retry".into(),icon:icons::POWER,label:label.into(),danger:false,checked:false,
+            act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,charge_scope,prefs,Some(cap),pol,pol,mode))});
     }
     if !CHARGE_PREFERENCE_SAVED.load(std::sync::atomic::Ordering::Acquire){
         out.push(Row::Info{label:t!("Battery charge limit").into(),value:t!("Charge limit preference write not confirmed").into()});
@@ -1330,7 +1381,7 @@ fn retryable_charge_receipt(request_ticket: u64, policy: armada_power::ChargeLim
 }
 
 fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,prefs:PowerPreferenceReadback,captured:Option<armada_power::ChargeCapability>,
-    before:armada_power::ChargeLimitPolicy,next:armada_power::ChargeLimitPolicy,apply:bool,retry_ticket:Option<u64>){
+    before:armada_power::ChargeLimitPolicy,next:armada_power::ChargeLimitPolicy,mode:ChargeEditMode){
     let Some(cap)=captured else{return;};
     if !power_edit_origin_current(bp, f, ctx, scope.visit, scope.wake) { return; }
     // Revalidate the exact row's current observation before even saving a new
@@ -1341,9 +1392,13 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,
     if !observed.same_charge(prefs)||observed.charge != Some(before)||charge_pending(ctx)||bp.settings.charge_limit_policy.sanitized()!=before
         ||current_charge_view(ctx,&gate).writable()!=Some(&cap)||f.app.demo{return;}
     let next=next.sanitized();
-    if let Some(ticket) = retry_ticket {
-        if !charge_journal(ctx).is_some_and(|j| j.scope == scope && retryable_charge(&j, observed, ticket, &cap)) { return; }
-    } else if before == next { return; }
+    let apply = match mode {
+        ChargeEditMode::Change { apply } if before != next => apply,
+        ChargeEditMode::Retry(ticket) if before == next && charge_journal(ctx)
+            .is_some_and(|j| j.scope == scope && retryable_charge(&j, observed, ticket, &cap)) => true,
+        ChargeEditMode::ApplyConfigured if before == next && next.expected_readback_pct() != cap.threshold_pct => true,
+        _ => return,
+    };
     if !claim_power_edit_frame(ctx) || !gate.live(ctx) { return; }
     if save_charge_limit_policy_to_disk(before,next).is_err(){
         // A removed file means known defaults; unreadable data is unknown.
@@ -1761,6 +1816,44 @@ mod w16_charge_pref_tests{
         assert_ne!(delayed.stamp, ac.stamp);
         assert_eq!(ac.view(ChargeScope { visit: 8, ..scope }, at), ChargePowerStamp::default());
         assert_eq!(ac.view(ChargeScope { wake: scope.wake.wrapping_add(1), ..scope }, at), ChargePowerStamp::default());
+    }
+
+    #[test]
+    fn w52_battery_read_recovery_uses_current_writable_readback_not_retired_receipt() {
+        use ChargeEditMode::{ApplyConfigured, Retry};
+        let configured = armada_power::ChargeLimitPolicy { enabled: true, threshold_pct: 85 };
+        // A failed write left 70%. Reentry or an AC change removed the old
+        // receipt; a new proven mismatch is sufficient to offer a new request.
+        assert_eq!(charge_recovery_mode(Some(configured), Some(70), None), Some(ApplyConfigured));
+        assert_eq!(charge_recovery_mode(Some(configured), Some(85), None), None);
+        assert_eq!(charge_recovery_mode(Some(configured), Some(70), Some(7)), Some(Retry(7)));
+        assert_eq!(charge_recovery_mode(Some(configured), None, Some(7)), None);
+        assert_eq!(charge_recovery_mode(None, Some(70), None), None);
+
+        let off = armada_power::ChargeLimitPolicy { enabled: false, ..configured };
+        let full = armada_power::ChargeLimitPolicy { threshold_pct: 100, ..configured };
+        for no_limit in [off, full] {
+            assert_eq!(charge_recovery_mode(Some(no_limit), Some(100), None), None);
+            assert_eq!(charge_recovery_mode(Some(no_limit), Some(85), None), Some(ApplyConfigured));
+        }
+        assert_eq!(off.threshold_pct, 85);
+    }
+
+    #[test]
+    fn w52_battery_read_reprobes_transient_unavailability_without_granting_write() {
+        use armada_power::ChargeProbe::{ReadOnly, Unknown, Unsupported};
+        let request = Instant::now();
+        let sampled = request + Duration::from_secs(1);
+        let retry = sampled + CHARGE_UNAVAILABLE_RETRY;
+        let scope = ChargeGate::capture(&egui::Context::default(), 7).scope;
+        for probe in [Unknown, ReadOnly(70), Unsupported] {
+            let transient = !matches!(probe, Unsupported);
+            let memo = ChargeProbeMemo { scope, request, running: false, observed: Some((sampled, probe)) };
+            assert!(!memo.due(retry - Duration::from_millis(1)));
+            assert_eq!(memo.due(retry), transient);
+            assert!(memo.clone().view_for(scope, retry).writable().is_none());
+            assert!(memo.due(request + CHARGE_CAP_TTL));
+        }
     }
 
     #[test]

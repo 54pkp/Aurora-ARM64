@@ -3117,6 +3117,12 @@ impl ChargeLimitPolicy {
             clamped as i32
         }
     }
+
+    /// The kernel reports the full-charge percentage for the disabled sentinel.
+    pub(crate) const fn expected_readback_pct(self) -> u8 {
+        let level = self.effective_dbus_level();
+        if level == CHARGE_LIMIT_DISABLED { CHARGE_LIMIT_MAX_PCT } else { level as u8 }
+    }
 }
 
 /// Read-only hardware capability snapshot for kernel `charge_control_end_threshold`.
@@ -3433,7 +3439,7 @@ fn run_charge_transaction(request:&ChargeRequest,mut probe:impl FnMut()->ChargeP
     if request.ticket==0||!current(){return ChargeResult::Stale;}
     if probe()!=ChargeProbe::Writable(request.before.clone())||!current(){return ChargeResult::Stale;}
     let level=request.policy.effective_dbus_level();
-    let expected=if level==0{100}else{level as u8};
+    let expected=request.policy.expected_readback_pct();
     let already=request.before.threshold_pct==expected;
     let accepted=if already{true}else{write(&request.before.generation,level)};
     let observed=match probe(){ChargeProbe::Writable(c)if c.generation==request.before.generation=>Some(c.threshold_pct),_=>None};
