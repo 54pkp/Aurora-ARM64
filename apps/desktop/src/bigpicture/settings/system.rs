@@ -6277,6 +6277,172 @@ mod w19_audio_freshness_tests {
     }
 }
 
+/// Rank a single pack by explicit system scope, then by verified presence.
+/// Exact conventional names are a fallback only for drivers without scope.
+#[cfg(any(test, target_os = "linux"))]
+fn system_battery_rank(name: &str, uevent: &str) -> Option<(bool, bool)> {
+    let (mut kind, mut scope, mut present, mut reported_name) = (None, None, None, None);
+    for line in uevent.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let field = match key {
+            "POWER_SUPPLY_TYPE" => &mut kind,
+            "POWER_SUPPLY_SCOPE" => &mut scope,
+            "POWER_SUPPLY_PRESENT" => &mut present,
+            "POWER_SUPPLY_NAME" => &mut reported_name,
+            _ => continue,
+        };
+        let value = value.trim();
+        if field.is_some_and(|previous| previous != value) {
+            return None;
+        }
+        *field = Some(value);
+    }
+    if !kind.is_some_and(|v| v.eq_ignore_ascii_case("Battery"))
+        || name.is_empty()
+        || reported_name.is_some_and(|v| v != name)
+    {
+        return None;
+    }
+    let system = match scope {
+        Some(v) if v.eq_ignore_ascii_case("System") => true,
+        Some(v) if v.eq_ignore_ascii_case("Unknown") => false,
+        None => false,
+        // Device-scoped, malformed or conflicting ownership is not a system pack.
+        _ => return None,
+    };
+    let present = match present {
+        Some("1") => true,
+        None => false,
+        _ => return None,
+    };
+    if !system {
+        let name = name.to_ascii_lowercase();
+        let conventional = matches!(
+            name.as_str(),
+            "battery" | "bms" | "main-battery" | "qcom-battery" | "qcom-battmgr-bat"
+        ) || name
+            .strip_prefix("bat")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+        if !conventional {
+            return None;
+        }
+    }
+    Some((system, present))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn select_system_battery<N: AsRef<str>, U: AsRef<str>>(
+    rows: impl IntoIterator<Item = (N, U)>,
+) -> Option<hardware_info::BatteryHealthTelemetry> {
+    type Rank = (bool, bool);
+    let mut best: Option<(Rank, N, hardware_info::BatteryHealthTelemetry)> = None;
+    let mut ambiguous = false;
+    for (name, raw) in rows {
+        let Some(rank) = system_battery_rank(name.as_ref(), raw.as_ref()) else {
+            continue;
+        };
+        if best.as_ref().is_some_and(|(old, _, _)| *old > rank) {
+            continue;
+        }
+        let battery = hardware_info::parse_power_supply_uevent(raw.as_ref());
+        if let Some((old, previous_name, previous_battery)) = &best
+            && *old == rank
+        {
+            // Equal-priority distinct packs are ambiguous even when their
+            // currently displayed values happen to be identical.
+            ambiguous |= name.as_ref() != previous_name.as_ref() || battery != *previous_battery;
+        } else {
+            best = Some((rank, name, battery));
+            ambiguous = false;
+        }
+    }
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, _, battery)| battery)
+    }
+}
+
+#[cfg(test)]
+mod system_battery_source_tests {
+    use super::*;
+
+    fn uevent(name: &str, metadata: &str, cycles: u32) -> String {
+        format!("POWER_SUPPLY_NAME={name}\nPOWER_SUPPLY_TYPE=Battery\n{metadata}\nPOWER_SUPPLY_CYCLE_COUNT={cycles}\n")
+    }
+
+    #[test]
+    fn w52_power_system_source_prefers_a_real_system_pack_in_both_orders() {
+        let controller = uevent("battery", "POWER_SUPPLY_SCOPE=Device\nPOWER_SUPPLY_PRESENT=1", 99);
+        let unplugged = uevent("BAT0", "POWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_PRESENT=0", 84);
+        let fallback = uevent("BAT1", "POWER_SUPPLY_PRESENT=1", 31);
+        let system = uevent("internal-pack", "POWER_SUPPLY_SCOPE=System", 12);
+        let rows = [
+            ("battery", controller.as_str()),
+            ("BAT0", unplugged.as_str()),
+            ("BAT1", fallback.as_str()),
+            ("internal-pack", system.as_str()),
+        ];
+        for selected in [select_system_battery(rows), select_system_battery(rows.into_iter().rev())] {
+            assert_eq!(selected.unwrap().cycle_count, Some(12));
+        }
+    }
+
+    #[test]
+    fn w52_power_system_source_rejects_absent_peripheral_and_partial_metadata() {
+        let rows = [
+            ("AC", "POWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=1\n"),
+            ("BAT0", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=Device\n"),
+            ("BAT1", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_PRESENT=0\n"),
+            ("BAT2", "POWER_SUPPLY_TYPE=BatteryFault\nPOWER_SUPPLY_SCOPE=System\n"),
+            ("BAT3", "OTHER_POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=System\n"),
+            ("BAT4", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=SystemFault\n"),
+            ("BAT5", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_PRESENT=10\n"),
+            ("BAT6", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_NAME=BAT6-extra\n"),
+            ("BAT7", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_PRESENT=0\nPOWER_SUPPLY_PRESENT=1\n"),
+            ("BAT8", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_SCOPE=Device\n"),
+            ("BAT0-extra", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=Unknown\n"),
+            ("wireless-headset", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_PRESENT=1\n"),
+        ];
+        assert!(select_system_battery(std::iter::empty::<(&str, &str)>()).is_none());
+        for row in rows {
+            assert!(select_system_battery([row]).is_none(), "{}", row.0);
+        }
+        assert!(select_system_battery(rows).is_none());
+    }
+
+    #[test]
+    fn w52_power_system_source_equal_priority_pack_conflict_is_unknown() {
+        let a = uevent("BAT0", "POWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_PRESENT=1", 20);
+        let b = uevent("BAT1", "POWER_SUPPLY_PRESENT=1\nPOWER_SUPPLY_SCOPE=System", 20);
+        let conflicting = uevent("BAT0", "POWER_SUPPLY_PRESENT=1\nPOWER_SUPPLY_SCOPE=System", 21);
+        for other in [("BAT1", b.as_str()), ("BAT0", conflicting.as_str())] {
+            let rows = [("BAT0", a.as_str()), other];
+            assert!(select_system_battery(rows).is_none());
+            assert!(select_system_battery(rows.into_iter().rev()).is_none());
+        }
+        assert_eq!(
+            select_system_battery([("BAT0", a.as_str()); 2]).unwrap().cycle_count,
+            Some(20),
+        );
+    }
+
+    #[test]
+    fn w52_power_system_source_explicit_presence_breaks_fallback_conflicts() {
+        let a = uevent("BAT0", "POWER_SUPPLY_SCOPE=Unknown", 20);
+        let b = uevent("bms", "", 18);
+        // Some drivers omit NAME or SCOPE. The exact enumerated basename
+        // still has to be conventional; PRESENT=1 must match the whole value.
+        let c = "POWER_SUPPLY_PRESENT=1\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CYCLE_COUNT=0\n";
+        let rows = [("BAT0", a.as_str()), ("bms", b.as_str()), ("battery", c)];
+        for selected in [select_system_battery(rows), select_system_battery(rows.into_iter().rev())] {
+            assert_eq!(selected.unwrap().cycle_count, Some(0));
+        }
+    }
+}
+
 /// Strictly read-only hardware/battery/NPU telemetry probe (NEVER writes to `/run/vela-npu/power/`).
 pub(super) fn start_hardware_probe(
     f: &Frame,
@@ -6327,15 +6493,13 @@ pub(super) fn start_hardware_probe(
             // Keep the snapshot language-neutral; format the default when the row is rendered.
             snap.system.proton_default = client::proton_override().unwrap_or_default();
             if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
-                for entry in entries.flatten() {
-                    let uevent_path = entry.path().join("uevent");
-                    if let Ok(raw) = std::fs::read_to_string(&uevent_path)
-                        && raw.contains("POWER_SUPPLY_TYPE=Battery")
-                    {
-                        snap.battery = hardware_info::parse_power_supply_uevent(&raw);
-                        break;
-                    }
-                }
+                let samples = entries.filter_map(|entry| {
+                    let entry = entry.ok()?;
+                    let name = entry.file_name().into_string().ok()?;
+                    let raw = std::fs::read_to_string(entry.path().join("uevent")).ok()?;
+                    Some((name, raw))
+                });
+                snap.battery = select_system_battery(samples).unwrap_or_default();
             }
             // Strictly read-only NPU telemetry inspection.
             let svc_state = std::process::Command::new("systemctl")
