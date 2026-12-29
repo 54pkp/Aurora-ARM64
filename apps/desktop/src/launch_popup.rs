@@ -1161,6 +1161,12 @@ struct ProgressOwner {
     app: AppId,
     instance: u64,
     turn: Option<u64>,
+    // Same actor turn can still change the actual B/Close/Abort affordance.
+    // A gesture belongs to that presentation, not just the actor identity.
+    preparation: Preparation,
+    abort: Option<SteamLaunchAbort>,
+    cancel_available: bool,
+    viewport: [u32; 5],
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1203,7 +1209,13 @@ impl ProgressInput {
             self.pointer_down = false;
             return ProgressEdges::default(); // opening/reopening pass eats old input
         }
-        if pressed {
+        if pressed && released {
+            // An old release and new down can share one egui frame. This is
+            // not proof of one uninterrupted press on the current footer.
+            self.pointer_down = false;
+            return ProgressEdges { fresh: true, pointer_release: false };
+        }
+        if pressed && down {
             self.pointer_down = true;
         }
         let pointer_release = released && self.pointer_down;
@@ -1265,8 +1277,18 @@ fn native_progress_owner(app: &SteamApp, ctx: &egui::Context, pad_present: bool)
     }
     let turn = app.state.launch_scope.filter(|s| s.owner == app.state.steam_id
         && s.login_epoch == app.state.launch_epoch && s.app_id == p.app_id).map(|s| s.turn);
+    let screen = ctx.content_rect();
+    if !screen.is_finite() || !screen.is_positive() { return None; }
+    let steam = crate::bigpicture::is_steam_skin_ctx(ctx);
+    let preparation = app.launch_progress.for_app(p.app_id);
+    let preparation = if steam { steam_launch_preparation(preparation, p.app_id, app.state.playing) }
+        else { preparation };
+    let cancel_available = p.native_cancel_scope(&app.launch_progress, &app.state).is_some();
+    let abort = steam.then(|| steam_launch_abort_presented(p, preparation, ctx.input(|i| i.time), cancel_available));
     Some(ProgressOwner { account: app.state.steam_id, login_epoch: app.state.launch_epoch,
-        app: p.app_id, instance: p.instance, turn })
+        app: p.app_id, instance: p.instance, turn, preparation, abort, cancel_available,
+        viewport: [screen.min.x.to_bits(), screen.min.y.to_bits(), screen.max.x.to_bits(),
+            screen.max.y.to_bits(), ctx.pixels_per_point().to_bits()] })
 }
 
 impl LaunchPopup {
@@ -1797,6 +1819,7 @@ struct FailureFocus {
     pointer_release_frame: Option<u64>,
     geometry: Option<FailureGeometry>,
     reading: Option<(egui::Id, egui::Id)>,
+    reading_owner_frame: Option<u64>,
 }
 
 impl FailureFocus {
@@ -1807,8 +1830,22 @@ impl FailureFocus {
             self.reading = Some((detail, detail.with(frame)));
             self.selected = FailureAction::Close;
             self.geometry = None;
+            self.reading_owner_frame = None;
         }
         self.reading.expect("failure reading visit assigned").1
+    }
+
+    fn steam_read_input_continuous(&mut self, frame: u64, owned: bool) -> bool {
+        if !owned {
+            self.reading_owner_frame = None;
+            return false;
+        }
+        // The first real owner frame of a replacement reason/waiting card
+        // consumes the preceding stage's B/direction. Subsequent B remains
+        // immediate during animation; no need for positive-action readiness.
+        let continuous = self.reading_owner_frame.is_some_and(|last| last.checked_add(1) == Some(frame));
+        self.reading_owner_frame = Some(frame);
+        continuous
     }
 
     // Close is the safe initial action. The opener's Enter/A must be eaten
@@ -1887,10 +1924,11 @@ struct FailureKeys {
     fresh: bool,
     down: bool,
     released: bool,
+    reading_gesture: bool,
     scroll: Option<(i8, bool)>,
 }
 
-fn failure_keys(ctx: &egui::Context, owned: bool, steam: bool, pad: (i8, bool), dismiss: bool) -> FailureKeys {
+fn failure_keys(ctx: &egui::Context, owned: bool, steam: bool, pad: (i8, bool, i8), dismiss: bool) -> FailureKeys {
     ctx.input_mut(|i| {
         let mut out = FailureKeys {
             down: i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space),
@@ -1922,10 +1960,15 @@ fn failure_keys(ctx: &egui::Context, owned: bool, steam: bool, pad: (i8, bool), 
                 (false, true) => 1,
                 _ => 0,
             };
-            out.scroll = (delta != 0).then_some((delta, page_up || page_down));
-            if page_up || page_down || up || down {
-                // Reading and a queued confirmation may arrive in one batch.
+            let keyboard_read = page_up || page_down || up || down;
+            out.scroll = if keyboard_read { (delta != 0).then_some((delta, page_up || page_down)) }
+                else { (pad.2 != 0).then_some((pad.2, false)) };
+            out.reading_gesture = keyboard_read || pad.2 != 0;
+            if out.reading_gesture {
+                // Reading and a queued confirmation/direction may arrive in
+                // one batch. Keep the selected footer action unchanged.
                 out.accept = false;
+                out.direction = 0;
             }
         }
         out
@@ -2531,7 +2574,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                     // the hidden sizing pass, or a later pass of this frame.
                     let keys = failure_keys(ctx, owner, true, pad, dismiss);
                     let previous = failure.selected;
-                    let back = if owner {
+                    let continuous = if client::STANDALONE_ARM { failure.steam_read_input_continuous(frame, owner) } else { owner };
+                    let back = if continuous {
                         failure.step_secondary(frame, offered_retry, offered_secondary, keys.direction, false, keys.back)
                     } else { None };
                     let selected = failure.selected;
@@ -2618,6 +2662,9 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                     (buttons, keys, back, selected != previous, owner)
                 },
             );
+            if !owner || !topmost {
+                failure.reading_owner_frame = None;
+            }
             let stable = failure.steam_geometry_stable(
                 frame, identity, buttons.rects, offered_retry, offered_verify,
                 focused && topmost && !ctx.will_discard(),
@@ -2626,7 +2673,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
             let armed = failure.steam_confirm_allowed(
-                frame, ready && stable && owner && topmost, keys.down, keys.released, pointer_down, pointer_released,
+                // Reading also retires a competing held/touch confirmation,
+                // not just the pad/keyboard A edge. Back still wins below.
+                frame, ready && stable && owner && topmost && !keys.reading_gesture,
+                keys.down, keys.released, pointer_down, pointer_released,
             );
             if moved && owner && topmost { nav_sound::play_with_policy(Cue::FocusMove, policy); }
             if !owner || !topmost {
@@ -2641,6 +2691,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             }
         } else {
             failure.geometry = None;
+            failure.reading_owner_frame = None;
             let keys = failure_keys(ctx, false, true, pad, dismiss);
             let _ = failure.steam_confirm_allowed(
                 frame, false, keys.down, keys.released, pointer_down, pointer_released,
@@ -3043,14 +3094,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     // Only a platform with the scoped preparation-cancel actor may offer Cancel.
     // The other platforms can close the message; StopGame is never a substitute.
     let cancel_allowed = cancel_scope.is_some();
-    let steam_abort = steam_skin.then(|| {
-        let probe = steam_launch_abort(p, preparation, now);
-        if matches!(p.cancel_request, CancelRequest::Sent(_)) {
-            SteamLaunchAbort::Waiting
-        } else if probe == SteamLaunchAbort::Enabled && !cancel_allowed {
-            SteamLaunchAbort::Unavailable
-        } else { probe }
-    });
+    let steam_abort = steam_skin.then(|| steam_launch_abort_presented(p, preparation, now, cancel_allowed));
     if steam_abort == Some(SteamLaunchAbort::Delayed) {
         let remaining = p.since + STEAM_ABORT_DELAY - now;
         if remaining.is_finite() && remaining > 0.0 {
@@ -3077,6 +3121,11 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         let edge_ready = true;
         let (moved, key_action) = if !edge_ready {
             let _ = p.focus.sync(can_cancel, frame);
+            if client::STANDALONE_ARM && let Some(abort) = steam_abort {
+                // The new presentation owns and consumes the old keyboard
+                // batch even though no action is admitted from this frame.
+                let _ = handle_steam_launch_input(ctx, abort, focused, pad);
+            }
             (false, None)
         } else if let Some(abort) = steam_abort {
             let _ = p.focus.sync(can_cancel, frame);
@@ -3416,7 +3465,13 @@ fn steam_failure_layout_secondary(
 ) -> SteamFailureLayout {
     let pad = (24.0 * css_s).clamp(16.0, 36.0);
     let width = (inner_width + 2.0 * pad).min((screen.width() - 16.0 * css_s).max(1.0));
-    let pad = pad.min(width * 0.2).min((screen.height() * 0.15).max(0.0));
+    let max_h = (screen.height() - 16.0 * css_s).max(1.0);
+    // Give up decorative padding before starving the reading viewport of a
+    // complete text line next to the minimum usable Close button.
+    let reading_min = (22.0 * s).max(20.0);
+    let close_min = (48.0 * s).max(48.0);
+    let pad = pad.min(width * 0.2).min((screen.height() * 0.15).max(0.0))
+        .min(((max_h - close_min - reading_min) * 0.5).max(0.0));
     let inner = (width - 2.0 * pad).max(1.0);
     // Layout only; this painter is not used to submit any shapes.
     let p = ctx.layer_painter(egui::LayerId::background());
@@ -3437,7 +3492,6 @@ fn steam_failure_layout_secondary(
     if retryable { labels.push((FailureAction::Retry, t!("Retry"), retry_enabled)); }
     if let Some(action) = secondary { labels.push((action, action.label(), true)); }
     labels.push((FailureAction::Close, close_label, true));
-    let max_h = (screen.height() - 16.0 * css_s).max(1.0);
     let inner_max_h = (max_h - 2.0 * pad).max(0.0);
     let mut gap = 14.0 * s;
     let (mut buttons, mut footer_h) = steam_failure_footer_layout(&p, inner, s, spacing, &labels);
@@ -3450,7 +3504,8 @@ fn steam_failure_layout_secondary(
         buttons.clear();
         footer_h = 0.0; // Back still dismisses this actual topmost card.
     }
-    gap = gap.min((inner_max_h - footer_h).max(0.0));
+    let remaining = (inner_max_h - footer_h).max(0.0);
+    gap = gap.min((remaining - reading_min.min(remaining)).max(0.0));
     let height = (2.0 * pad + body + gap + footer_h).min(max_h);
     SteamFailureLayout { card: egui::Rect::from_center_size(screen.center(), vec2(width, height)), pad, footer_h, gap, buttons }
 }
@@ -3498,6 +3553,18 @@ fn steam_launch_abort(popup: &LaunchPopup, preparation: Preparation, now: f64) -
     } else {
         SteamLaunchAbort::CloseOnly
     }
+}
+
+// Resolve the exact same displayed affordance for the input identity and
+// renderer. No change to cancellation admission or actor outcomes.
+fn steam_launch_abort_presented(popup: &LaunchPopup, preparation: Preparation, now: f64, cancel_available: bool)
+    -> SteamLaunchAbort {
+    let probe = steam_launch_abort(popup, preparation, now);
+    if matches!(popup.cancel_request, CancelRequest::Sent(_)) {
+        SteamLaunchAbort::Waiting
+    } else if probe == SteamLaunchAbort::Enabled && !cancel_available {
+        SteamLaunchAbort::Unavailable
+    } else { probe }
 }
 
 /// B/Escape is consumed in all three states; directional/confirm keys never
@@ -4312,7 +4379,8 @@ mod tests {
         }
         let mut p = LaunchPopup::new(42, "Synthetic".into(), 0.0);
         let owner = ProgressOwner { account: 7, login_epoch: 11, app: p.app_id,
-            instance: p.instance, turn: Some(8) };
+            instance: p.instance, turn: Some(8), preparation: Preparation::Local,
+            abort: Some(SteamLaunchAbort::Enabled), cancel_available: true, viewport: [0; 5] };
         assert_eq!(p.progress_input.sync(Some(owner), 10, false, false, false), ProgressEdges::default());
         assert!(p.progress_input.sync(Some(owner), 11, true, false, true).fresh);
         let generation = p.progress_input.generation;
@@ -4338,6 +4406,37 @@ mod tests {
         assert_eq!(p.progress_input.sync(Some(owner), 16, false, true, false), ProgressEdges::default());
         assert_eq!(p.progress_input.sync(Some(ProgressOwner { turn: Some(9), ..owner }), 17, false, true, false),
             ProgressEdges::default());
+    }
+
+    #[test]
+    fn w51_progress_same_turn_new_affordance_retires_old_edges() {
+        let card = LaunchPopup::new(42, "Synthetic".into(), 0.0);
+        let mut input = ProgressInput::default();
+        let local = ProgressOwner { account: 7, login_epoch: 11, app: 42, instance: card.instance,
+            turn: Some(8), preparation: Preparation::Local, abort: Some(SteamLaunchAbort::Enabled),
+            cancel_available: true, viewport: [0; 5] };
+        let steam = ProgressOwner { preparation: Preparation::Steam,
+            abort: Some(SteamLaunchAbort::CloseOnly), cancel_available: false, ..local };
+        assert_eq!(input.sync(Some(local), 10, false, false, false), ProgressEdges::default());
+        assert!(input.sync(Some(local), 11, true, false, true).fresh);
+        let generation = input.generation;
+        let first = input.sync(Some(steam), 12, false, true, false);
+        assert_ne!(input.generation, generation);
+        assert_eq!(owned_progress_action(first, true, Some(ProgressAction::Close), Some(ProgressAction::Close)), None);
+        // Real new B is usable on the second continuous frame.
+        let next = input.sync(Some(steam), 13, false, false, false);
+        assert_eq!(owned_progress_action(next, true, Some(ProgressAction::Close), None), Some(ProgressAction::Close));
+        assert!(input.sync(Some(steam), 14, true, false, true).fresh);
+        let mixed = input.sync(Some(steam), 15, true, true, true);
+        assert!(!mixed.pointer_release);
+        assert!(!input.sync(Some(steam), 16, false, true, false).pointer_release);
+        assert!(input.sync(Some(steam), 17, true, false, true).fresh);
+        let reflow = ProgressOwner { viewport: [1; 5], ..steam };
+        assert_eq!(input.sync(Some(reflow), 18, false, true, false), ProgressEdges::default());
+        assert!(input.sync(Some(reflow), 19, true, false, true).fresh);
+        assert!(input.sync(Some(reflow), 20, false, true, false).pointer_release);
+        assert_eq!(steam_launch_abort_presented(&card, Preparation::Local, 6.0, false), SteamLaunchAbort::Unavailable);
+        assert_eq!(steam_launch_abort_presented(&card, Preparation::Local, 6.0, true), SteamLaunchAbort::Enabled);
     }
 
     #[test]
@@ -5377,6 +5476,26 @@ mod tests {
     }
 
     #[test]
+    fn w51_failure_new_read_visit_consumes_first_back_but_next_back_is_immediate() {
+        let mut focus = FailureFocus::default();
+        let first = egui::Id::new("synthetic-failure");
+        focus.steam_read_visit(first, 10);
+        assert!(!focus.steam_read_input_continuous(10, false)); // sizing/covered
+        assert!(!focus.steam_read_input_continuous(11, true));
+        assert!(focus.steam_read_input_continuous(12, true));
+        assert_eq!(focus.step_secondary(12, true, None, 0, false, true), Some(FailureAction::Close));
+        focus.steam_read_visit(first.with("waiting"), 13);
+        assert!(!focus.steam_read_input_continuous(13, true));
+        assert!(focus.steam_read_input_continuous(14, true));
+        assert!(!focus.steam_read_input_continuous(14, true)); // same-frame replay
+        focus.steam_read_visit(first, 15);
+        assert!(!focus.steam_read_input_continuous(15, true));
+        assert!(!focus.steam_read_input_continuous(16, false));
+        assert!(!focus.steam_read_input_continuous(17, true));
+        assert!(focus.steam_read_input_continuous(18, true));
+    }
+
+    #[test]
     fn w45_failure_reader_does_not_take_covered_input_or_confirm_while_scrolling() {
         let ctx = egui::Context::default();
         let press = |key| egui::Event::Key {
@@ -5385,13 +5504,38 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput {
             events: vec![press(egui::Key::PageDown), press(egui::Key::Enter)], ..Default::default()
         }, |_| {
-            let covered = failure_keys(&ctx, false, true, (1, true), true);
+            let covered = failure_keys(&ctx, false, true, (1, true, 1), true);
             assert!(!covered.accept && !covered.back && covered.scroll.is_none());
-            let owned = failure_keys(&ctx, true, true, (0, true), false);
+            let owned = failure_keys(&ctx, true, true, (0, true, 0), false);
             assert_eq!(owned.scroll, Some((1, true)));
             assert!(!owned.accept && !owned.back);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w51_failure_vertical_pad_reads_without_confirm_and_short_view_keeps_reason() {
+        let ctx = egui::Context::default();
+        let pal = SteamModalPalette::steam_deck();
+        for (viewport, scale) in [(vec2(240.0, 180.0), 1.5_f32), (vec2(200.0, 160.0), 1.5)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, viewport);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                let keys = failure_keys(&ctx, true, true, (1, true, -1), false);
+                assert_eq!(keys.scroll, Some((-1, false)));
+                assert!(keys.reading_gesture && !keys.accept && keys.direction == 0);
+                let mut focus = FailureFocus::default();
+                assert!(!focus.steam_confirm_allowed(1, !keys.reading_gesture, false, false, true, false));
+                assert!(!focus.steam_confirm_allowed(2, true, false, false, false, true));
+                assert!(focus.steam_confirm_allowed(3, true, false, false, false, false));
+                let long = "Synthetic long reason for offline permission or missing dependency ".repeat(20);
+                let layout = steam_failure_layout(&ctx, screen, (540.0 * scale).min(viewport.x - 64.0 * scale),
+                    scale, scale, true, true, "Close", "Fixture", &long, None, &pal, true);
+                let reading = layout.card.height() - 2.0 * layout.pad - layout.footer_h - layout.gap;
+                assert!(layout.offers(FailureAction::Close));
+                assert!(reading + 0.01 >= (22.0 * scale).max(20.0), "reason viewport {reading}");
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
