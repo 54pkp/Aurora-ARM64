@@ -319,12 +319,16 @@ impl LauncherOutput {
 fn suppress_held(old: &mut LauncherPadSample, current: &mut LauncherPadSample) -> bool {
     const GUIDE: u16 = 0x0400;
     const QUICK: u16 = 0x3000; // Physical A or swapped confirm.
-    const PARTNERS: u16 = QUICK | 0x4000;
+    // Match the launcher's real Guide partners: A/B/X, LB (magnifier),
+    // RB (screenshot), Back (save clip). Y/Start/D-pad are not partners.
+    const PARTNERS: u16 = QUICK | 0x4000 | 0x0100 | 0x0200 | 0x0020;
     let down = current.buttons & PARTNERS;
-    // A chord split over the inspection boundary may report its face
-    // first. Do not turn the trailing Guide release into an open menu.
-    let old_face = down != 0 && down & !old.buttons == 0;
-    if current.buttons & GUIDE != 0 && (old_face || old.misc) {
+    // A split report may add both Guide and a fresh partner while another
+    // partner is still held from inspection. Any overlap on this device
+    // joins the existing release guard; requiring every partner to be old
+    // would leak Guide or a new shortcut from that very same report.
+    let held_partner = down & old.buttons != 0;
+    if current.buttons & GUIDE != 0 && (held_partner || old.misc) {
         old.buttons |= GUIDE;
     }
     if old.buttons & GUIDE != 0 {
@@ -450,6 +454,88 @@ mod tests {
             }
             assert_eq!(run(&mut out, &[pad(1, 0x0400)], false), [pad(1, 0x0400)]);
         }
+    }
+
+    #[test]
+    fn w52_guide_exit_masks_each_native_partner_in_both_orders_and_releases() {
+        const GUIDE: u16 = 0x0400;
+        // Exact input.rs XInput bits for A/B/X, LB/RB/Back.
+        for partner in [0x1000, 0x2000, 0x4000, 0x0100, 0x0200, 0x0020] {
+            let chord = GUIDE | partner;
+            for initial in [GUIDE, partner] {
+                for trailing in [GUIDE, partner, 0] {
+                    let mut out = LauncherOutput::default();
+                    assert!(run(&mut out, &[pad(1, initial), pad(2, 0)], true).is_empty());
+                    // Another controller is independent even when it
+                    // presses that exact same chord during the exit.
+                    for bits in [initial, chord, trailing, 0] {
+                        assert_eq!(
+                            run(&mut out, &[pad(1, bits), pad(2, chord)], false),
+                            [pad(1, 0), pad(2, chord)]
+                        );
+                    }
+                    assert!(out.held.is_empty());
+                    assert_eq!(
+                        run(&mut out, &[pad(1, chord), pad(2, 0)], false),
+                        [pad(1, chord), pad(2, 0)]
+                    );
+                }
+            }
+            // The final inspection Guide and the first post-exit partner
+            // can occupy successive reports with no sampled overlap.
+            let mut out = LauncherOutput::default();
+            run(&mut out, &[pad(1, GUIDE)], true);
+            assert_eq!(run(&mut out, &[pad(1, partner)], false), [pad(1, 0)]);
+            assert_eq!(run(&mut out, &[pad(1, partner)], false), [pad(1, 0)]);
+            assert_eq!(run(&mut out, &[pad(1, 0)], false), [pad(1, 0)]);
+            assert_eq!(run(&mut out, &[pad(1, partner)], false), [pad(1, partner)]);
+        }
+    }
+
+    #[test]
+    fn w52_guide_exit_absorbs_mixed_new_and_old_partners_not_unrelated_buttons() {
+        const GUIDE: u16 = 0x0400;
+        const LB: u16 = 0x0100;
+        const RB: u16 = 0x0200;
+        const BACK: u16 = 0x0020;
+        const A: u16 = 0x1000;
+        const B: u16 = 0x2000;
+        const X: u16 = 0x4000;
+        const Y: u16 = 0x8000;
+        for (held, newly_pressed) in [
+            (LB, RB | BACK | X),
+            (RB, A | B | X),
+            (BACK, LB | RB),
+            (A, LB | B | BACK),
+            (X | BACK, LB | RB | A),
+        ] {
+            let mut out = LauncherOutput::default();
+            assert!(run(&mut out, &[pad(1, held)], true).is_empty());
+            let everyone = held | newly_pressed;
+            assert_eq!(
+                run(&mut out, &[pad(1, everyone | GUIDE | Y), pad(2, GUIDE | LB)], false),
+                [pad(1, Y), pad(2, GUIDE | LB)]
+            );
+            // Releasing the Guide and the original held partners cannot
+            // reveal one of the absorbed newly pressed partners.
+            assert_eq!(
+                run(&mut out, &[pad(1, newly_pressed), pad(2, Y)], false),
+                [pad(1, 0), pad(2, Y)]
+            );
+            assert_eq!(run(&mut out, &[pad(1, 0)], false), [pad(1, 0)]);
+            assert!(out.held.is_empty());
+            assert_eq!(
+                run(&mut out, &[pad(1, GUIDE | everyone)], false),
+                [pad(1, GUIDE | everyone)]
+            );
+        }
+        // Without Guide involvement, a different fresh shoulder is still
+        // ordinary input; the prior shoulder alone is masked.
+        let mut out = LauncherOutput::default();
+        run(&mut out, &[pad(1, LB)], true);
+        assert_eq!(run(&mut out, &[pad(1, LB | RB)], false), [pad(1, RB)]);
+        assert_eq!(run(&mut out, &[pad(1, 0)], false), [pad(1, 0)]);
+        assert_eq!(run(&mut out, &[pad(1, LB)], false), [pad(1, LB)]);
     }
 
     #[test]
