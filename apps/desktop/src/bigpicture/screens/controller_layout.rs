@@ -22,7 +22,7 @@ use crate::bigpicture::{
     },
 };
 use client::pads::action_layers::{
-    ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5Button, R5Press, R5Program, RearPrograms,
+    ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5BankOverride, R5Button, R5Press, R5Program, RearPrograms,
 };
 use client::pads::emulation::FaceButtonLayout;
 use client::pads::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,ScopedGyroMode};
@@ -317,7 +317,27 @@ impl GameControllerConfig {
         cfg.rear_programs = scope
             .and_then(|scope| client::pads::RearProgramGroup::desired(app, &self.rear_program_groups, scope))
             .unwrap_or_default();
+        // Match the signed foreground runtime projection without changing
+        // the persisted legacy entry or the old bank data. Explicit Unbound
+        // owns R5 (including its old fallback), rather than exposing legacy.
+        match self.scoped_r5(app, scope) {
+            Some(R5BankOverride::Program(program)) => {
+                cfg.r5_program = None;
+                cfg.rear_programs.r5 = Some(program);
+            }
+            Some(R5BankOverride::Unbound) => {
+                cfg.r5_program = None;
+                cfg.rear_programs.r5 = Some(R5Program {
+                    main: R5Button::Unbound, sub: R5Button::Unbound, ..Default::default()
+                });
+            }
+            _ => {}
+        }
         cfg
+    }
+
+    fn scoped_r5(&self, app: AppId, scope: Option<&serde_json::Value>) -> Option<R5BankOverride> {
+        client::pads::RearProgramGroup::desired_r5(app, &self.rear_program_groups, scope?)
     }
 
     fn cycle_deadzone(&mut self) {
@@ -2332,7 +2352,43 @@ fn gap11_edit_to(
 }
 
 #[derive(Clone,Copy)]
-enum RearSave { Program(Option<R5Program>), Simple(&'static str) }
+enum RearSave { Program(Option<R5Program>), R5Unbound, Simple(&'static str) }
+
+// An explicit Unbound selection in a scoped bank is not mere navigation,
+// even when the inherited effective command already happens to be empty.
+// Keep other same-value picks and original editor return behavior intact.
+fn apply_rear_edit(
+    picker: &mut Picker, page: R5Page, program: R5Program, edit: R5Edit,
+    scoped_r5: Option<R5BankOverride>, write: impl FnOnce(RearSave) -> bool,
+) {
+    if let Some(choice) = scoped_r5
+        && matches!(edit, R5Edit::Main(R5Button::Unbound) | R5Edit::Sub(R5Button::Unbound))
+    {
+        let mut next = program;
+        edit.apply(&mut next);
+        let next = next.bounded();
+        if next.main == R5Button::Unbound && next.sub == R5Button::Unbound {
+            if choice != R5BankOverride::Unbound && !write(RearSave::R5Unbound) {
+                picker.r5_save_failed = true;
+                return;
+            }
+            // The explicit write is confirmed (or already present); let the
+            // original same-value route perform exactly its normal return.
+            gap9::apply(picker, page, next, edit, |_| false);
+            return;
+        }
+    }
+    gap9::apply(picker, page, program, edit, |value| write(RearSave::Program(value)));
+}
+
+fn rear_restore_available(key: RearKey, cfg: &GameControllerConfig, app: AppId,
+    scope: Option<&serde_json::Value>, displayed: &GameControllerConfig) -> bool {
+    if key == RearKey::R5 && scope.is_some() {
+        cfg.scoped_r5(app, scope).is_some_and(|choice| choice != R5BankOverride::Inherit)
+    } else {
+        key.program(displayed).is_some()
+    }
+}
 
 // The old non-R5 simple picker also offered two shell choices. Keep them available
 // only while the key has no program; a simple choice must never discard a subcommand.
@@ -2356,6 +2412,10 @@ fn save_scoped_rear_to(
     identity: &serde_json::Value, write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>,
 ) -> bool {
     use client::pads::RearProgramGroup;
+    if key == RearKey::R5 {
+        return save_scoped_r5_to(store, app, identity,
+            program.map_or(R5BankOverride::Inherit, |p| R5BankOverride::Program(p.bounded())), write);
+    }
     let mut cfg = store.get(app);
     if app == 0 || !cfg.extended_buttons_enabled { return false; }
     let Some(old) = RearProgramGroup::desired(app, &cfg.rear_program_groups, identity) else { return false; };
@@ -2367,15 +2427,32 @@ fn save_scoped_rear_to(
         RearKey::L4 => bank.l4 = program,
         RearKey::R4 => bank.r4 = program,
         RearKey::L5 => bank.l5 = program,
-        RearKey::R5 => {
-            // The existing R5 field keeps priority; an explicit restore also
-            // clears only this bank's fallback, not another action set's bank.
-            cfg.r5_program = program;
-            cfg.rear_programs.r5 = None;
-            if program.is_none() { bank.r5 = None; }
-        }
+        RearKey::R5 => return false, // handled independently above
     }
     if !RearProgramGroup::set(app, &mut cfg.rear_program_groups, identity, old, bank) { return false; }
+    cfg.action_set_only = false;
+    let mut next = store.clone();
+    if !next.set(app, cfg) || write(&next).is_err() { return false; }
+    *store = next;
+    true
+}
+
+fn save_scoped_r5_to(
+    store: &mut GameControllerConfigStore, app: AppId, identity: &serde_json::Value,
+    choice: R5BankOverride, write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>,
+) -> bool {
+    use client::pads::RearProgramGroup;
+    let mut cfg = store.get(app);
+    if app == 0 || !cfg.extended_buttons_enabled { return false; }
+    let Some(old) = RearProgramGroup::desired_r5(app, &cfg.rear_program_groups, identity) else { return false; };
+    if old == choice { return true; }
+    if matches!(choice, R5BankOverride::Program(p) if p.main == R5Button::Unbound)
+        && !RearKey::R5.program_supported(&cfg.rear_display(app, Some(identity))) {
+        return false;
+    }
+    if !RearProgramGroup::set_r5(app, &mut cfg.rear_program_groups, identity, old, choice) {
+        return false;
+    }
     cfg.action_set_only = false;
     let mut next = store.clone();
     if !next.set(app, cfg) || write(&next).is_err() { return false; }
@@ -2400,6 +2477,8 @@ fn save_rear_expected(app_id: AppId, key: RearKey, update: RearSave,
     };
     match (update, identity) {
         (RearSave::Program(p), Some(scope)) => save_scoped_rear_to(&mut guard, app_id, key, p, scope, write),
+        (RearSave::R5Unbound, Some(scope)) if key == RearKey::R5 =>
+            save_scoped_r5_to(&mut guard, app_id, scope, R5BankOverride::Unbound, write),
         (RearSave::Program(p), None) if key == RearKey::R5
             && (p.is_some() || !reviewed.rear_program_groups.iter().any(|group| group.programs.r5.is_some())) =>
             save_rear_to(&mut guard, app_id, key, p, write),
@@ -3229,9 +3308,18 @@ impl R5EditorScope {
         // A newly observed bank is not the bank the user opened. No proof is
         // legal only for the truly unscoped legacy editor, not a lost receipt.
         self.rear_bank.as_ref() == visible && (visible.is_some()
-            || (self.choice == BindingChoice::Auto && cfg.active_action_set == 0 && cfg.action_set_scope.is_none()
-                && cfg.action_set_history.is_empty() && cfg.rear_program_groups.is_empty()
-                && !cfg.action_set_only))
+            || rear_bank_reviewable(self.visit.game, &self.choice, cfg, None))
+    }
+}
+
+fn rear_bank_reviewable(app: AppId, choice: &BindingChoice, cfg: &GameControllerConfig,
+    visible: Option<&serde_json::Value>) -> bool {
+    if visible.is_some() {
+        cfg.scoped_r5(app, visible).is_some()
+    } else {
+        *choice == BindingChoice::Auto && cfg.active_action_set == 0 && cfg.action_set_scope.is_none()
+            && cfg.action_set_history.is_empty() && cfg.rear_program_groups.is_empty()
+            && !cfg.action_set_only
     }
 }
 
@@ -5859,10 +5947,11 @@ fn draw_steam_configurator_editor(
             y += section_gap;
             y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Back Grip Buttons"));
             let (rear_cards, next_y) = rear_editor_cards(&layout, y, cs);
+            let bank_reviewable = rear_bank_reviewable(id, saved, cfg, rear_bank);
             for (key, card) in RearKey::UI.into_iter().zip(rear_cards) {
                 let lbl = key.label();
                 let val = key.mapping(rear_cfg);
-                if !cfg.extended_buttons_enabled {
+                if !cfg.extended_buttons_enabled || !bank_reviewable {
                     cfg_paint::paint_binding_row_card_icon(&body_painter, card, cs, false, Some(Icon::BackPaddle(lbl)), family,
                         lbl, t!("Unavailable"), false, State::Disabled, State::Disabled);
                     continue;
@@ -5876,7 +5965,7 @@ fn draw_steam_configurator_editor(
                     preset_action_label(val),
                     false,
                 );
-                if !bp.focus.moved && let Some(control) = R5EditorControl::from_activation(prim_act, gear_act)
+                if ready && !bp.focus.moved && let Some(control) = R5EditorControl::from_activation(prim_act, gear_act)
                         && let Some(opener_scope) = R5EditorScope::capture(
                             scope, catalog_login(f), picker.wake, &snapshot, picker.native_endpoint.as_ref(),
                         ).map(|editor| editor.with_bank(rear_bank))
@@ -7266,12 +7355,18 @@ pub(super) fn overview_summary_scoped(
             }else{ControllerQuickAxes::blocked(t!("Read only"))});
         }
         let local_r5 = local_r5_source(&display, &saved, &cfg);
-        if local_r5 || display.ready().is_some() {
-            let rear_identity = display.ready().and_then(|ctx| ctx.rear_identity(id, &cfg));
+        let rear_identity = display.ready().and_then(|ctx| ctx.rear_identity(id, &cfg));
+        // A legacy shell-only mapping may be honestly displayed without
+        // opening an unsupported advanced R5 editor.
+        let known_legacy = rear_bank_reviewable(id, &saved, &cfg, None)
+            && (matches!(display, DisplayState::Missing)
+                || display.ready().is_some_and(|ctx| ctx.browse_default));
+        let bank_reviewable = rear_identity.is_some() || known_legacy;
+        if bank_reviewable {
             let rear_cfg = cfg.rear_display(id, rear_identity.as_ref());
             out.rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&rear_cfg)).to_owned());
             if (local_r5 || display.ready().is_some_and(|ctx| !ctx.browse_default))
-                && overview_interactive(bp,ui,f,id) && (rear_identity.is_some() || cfg.rear_program_groups.is_empty())
+                && overview_interactive(bp,ui,f,id)
                 && RearKey::R5.program_supported(&rear_cfg) {
                 let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
                 if let Some(editor) = R5EditorScope::capture(scope, catalog_login(f), wake,
@@ -7287,6 +7382,10 @@ pub(super) fn overview_summary_scoped(
                     }
                 }
             }
+        } else {
+            // Missing/retired scoped identity is not evidence of the old
+            // per-game binding. Keep the overview consistent with the cards.
+            out.rear_bindings = RearKey::UI.map(|_| t!("Unavailable").to_owned());
         }
         if let Some(ctx) = display.ready() {
             if let Some((true,Some(anchor)))=returning {
@@ -8926,14 +9025,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         // This surface already remembers its own menu row; do not let a
         // subsequent unrelated resize replay the accessible list's anchor.
         picker.rear_menu_return = None;
+        let scoped_r5 = (rear == RearKey::R5).then(|| cfg.scoped_r5(id, rear_identity.as_ref())).flatten();
         let outcome = gap9::show(ui, &mut bp.focus, f.view, sheet, unit, key(0), rear, program,
-            preset_action_label(rear.mapping(&rear_cfg)), rear.program(&rear_cfg).is_some(), picker.gap9_menu_row, ready, failed);
+            preset_action_label(rear.mapping(&rear_cfg)),
+            rear_restore_available(rear, &cfg, id, rear_identity.as_ref(), &rear_cfg), picker.gap9_menu_row, ready, failed);
         match outcome {
             gap9::Outcome::Edit(slot, edit) if picker.claim_r5_editor_edit(input_frame) => {
                 picker.gap9_menu_row = slot;
                 let editor = picker.rear_scope().cloned();
-                gap9::apply(&mut picker, R5Page::Menu, program, edit, |v| {
-                    save_rear_selection(id, rear, RearSave::Program(v), &cfg, editor.as_ref(), input.as_ref(), wake,
+                apply_rear_edit(&mut picker, R5Page::Menu, program, edit, scoped_r5, |update| {
+                    save_rear_selection(id, rear, update, &cfg, editor.as_ref(), input.as_ref(), wake,
                         rear_identity.as_ref().map(|scope| (&*bp, &*f, scope)))
                 });
             }
@@ -9454,7 +9555,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         if first_view_frame { bp.focus.current=bp.preferred; }
                     }
                 }
-                let rows = rear_rows(rear, page, program);
+                let scoped_r5 = (rear == RearKey::R5).then(|| cfg.scoped_r5(id, rear_identity.as_ref())).flatten();
+                let mut rows = rear_rows(rear, page, program);
+                if page == R5Page::Menu && scoped_r5.is_some() {
+                    if !rear_restore_available(rear, &cfg, id, rear_identity.as_ref(), &rear_cfg) {
+                        rows.retain(|(_, _, edit)| !matches!(edit, R5Edit::Restore));
+                    } else if let Some(row) = rows.iter_mut().find(|(_, _, edit)| matches!(edit, R5Edit::Restore)) {
+                        row.1 = t!("Inherit").into();
+                    }
+                }
                 if page == R5Page::Menu
                     && let Some(row) = picker.rear_menu_return.take().and_then(|child| rear_menu_return_row(&rows, child))
                 {
@@ -9490,8 +9599,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         let editor = picker.rear_scope().cloned();
                         let direct_sub = picker.overview_r5 && picker.overview_rear_root() == R5Page::Sub
                             && page == R5Page::Sub && matches!(edit, R5Edit::Sub(_));
-                        gap9::apply(&mut picker, page, program, edit, |v| {
-                            save_rear_selection(id, rear, RearSave::Program(v), &cfg, editor.as_ref(), input.as_ref(), wake,
+                        apply_rear_edit(&mut picker, page, program, edit, scoped_r5, |update| {
+                            save_rear_selection(id, rear, update, &cfg, editor.as_ref(), input.as_ref(), wake,
                                 rear_identity.as_ref().map(|scope| (&*bp, &*f, scope)))
                         });
                         if direct_sub && !picker.r5_save_failed && picker.view == View::R5(R5Page::Menu) {
@@ -10276,6 +10385,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
 
                     // Rear paddles L4 / R4 / L5 / R5
+                    let bank_reviewable = rear_bank_reviewable(id, &saved, &cfg, rear_identity.as_ref());
                     for (idx, (tag, label, val)) in [
                         ("paddle-l4", "L4", RearKey::L4.mapping(&rear_cfg)),
                         ("paddle-r4", "R4", RearKey::R4.mapping(&rear_cfg)),
@@ -10293,18 +10403,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             rect(y),
                             icons::CONTROLLER,
                             label,
-                            preset_action_label(val),
+                            if bank_reviewable && cfg.extended_buttons_enabled { preset_action_label(val) } else { t!("Unavailable") },
                         );
                         y += step;
-                        if ready && p_hit.activated && cfg.extended_buttons_enabled {
+                        if ready && p_hit.activated && cfg.extended_buttons_enabled && bank_reviewable {
                             picker.open_rear_fallback(idx,false,ReviewOrigin::Stage(tag),scope,f,rear_identity.as_ref());
                             ui.ctx().request_repaint();
                         }
                     }
 
-                    let r5_gear=layout_action_row(bp,ui,f,stage2_key("paddle-r5-gear"),rect(y),icons::GEAR,t!("Edit R5 commands"),"");
+                    let r5_gear=layout_action_row(bp,ui,f,stage2_key("paddle-r5-gear"),rect(y),icons::GEAR,t!("Edit R5 commands"),
+                        if bank_reviewable && cfg.extended_buttons_enabled { "" } else { t!("Unavailable") });
                     y+=step;
-                    if ready && r5_gear.activated && picker.view==View::Browse && cfg.extended_buttons_enabled {
+                    if ready && r5_gear.activated && picker.view==View::Browse && cfg.extended_buttons_enabled && bank_reviewable {
                         picker.open_rear_fallback(3,true,ReviewOrigin::Stage("paddle-r5-gear"),scope,f,rear_identity.as_ref());
                     }
 
@@ -11489,6 +11600,93 @@ mod tests {
         assert!(!save_scoped_rear_to(&mut store, 42, RearKey::L4, None, &identity,
             |_| Err(std::io::Error::other("fixture write failure"))));
         assert_eq!(store, prev);
+    }
+
+    #[test]
+    fn w52_r5_scoped_editor_preserves_legacy_and_distinguishes_inherit_unbound() {
+        use client::pads::RearProgramGroup;
+        let a = serde_json::json!({"scope_version": 2, "owner": 76561197960265735u64,
+            "login_epoch": 9, "account": 7, "game": 42, "choice": BindingChoice::Auto,
+            "layout_sha256": "a".repeat(64), "copy_sha256": "b".repeat(64),
+            "device": {"backend":"SDL3", "id":"fixture", "vendor":1, "product":2, "generation":8, "epoch":"fixture"},
+            "set": "Combat", "index": 1});
+        let mut b = a.clone();
+        b["index"] = serde_json::json!(2); // same name, distinct action-set occurrence
+        let mut c = a.clone();
+        c["index"] = serde_json::json!(3);
+        let legacy = R5Program { main: R5Button::B, sub: R5Button::Unbound, ..Default::default() };
+        let child = R5Program { main: R5Button::A, sub: R5Button::X, ..Default::default() };
+        let old_bank = RearPrograms { r5: Some(child), l4: Some(child), ..Default::default() };
+        let mut store = GameControllerConfigStore::default();
+        let mut cfg = store.get(42);
+        cfg.r5_program = Some(legacy);
+        cfg.rear_programs.r4 = Some(child); // persisted old editor mirror
+        assert!(RearProgramGroup::set(42,&mut cfg.rear_program_groups,&a,RearPrograms::default(),old_bank));
+        assert!(store.set(42,cfg.clone()));
+        let desired = |store:&GameControllerConfigStore,scope:&serde_json::Value|
+            store.get(42).scoped_r5(42,Some(scope)).unwrap();
+        let display = |store:&GameControllerConfigStore,scope:&serde_json::Value| store.get(42).rear_display(42,Some(scope));
+        assert_eq!(desired(&store,&a), R5BankOverride::Inherit);
+        assert!(rear_bank_reviewable(42,&BindingChoice::Auto,&cfg,Some(&a)));
+        assert!(!rear_bank_reviewable(42,&BindingChoice::Auto,&cfg,None));
+        assert!(!rear_bank_reviewable(43,&BindingChoice::Auto,&cfg,Some(&a)));
+        assert!(rear_bank_reviewable(42,&BindingChoice::Auto,&GameControllerConfig::default(),None));
+        assert_eq!(RearKey::R5.program(&display(&store,&a)),Some(legacy));
+        assert!(!rear_restore_available(RearKey::R5,&cfg,42,Some(&a),&display(&store,&a)));
+        assert!(save_scoped_rear_to(&mut store,42,RearKey::R5,Some(child),&a,|candidate|{
+            assert_eq!(candidate.get(42).r5_program,Some(legacy));
+            assert_eq!(desired(candidate,&a),R5BankOverride::Program(child));
+            Ok(())
+        }));
+        assert_eq!(RearKey::R5.program(&display(&store,&a)),Some(child));
+        assert_eq!(RearKey::R5.mapping(&display(&store,&a)),child.main.label());
+        assert_eq!(RearKey::R5.effective(&display(&store,&a)).sub,child.sub);
+        assert_eq!(RearKey::R5.program(&display(&store,&b)),Some(legacy));
+        assert!(rear_restore_available(RearKey::R5,&store.get(42),42,Some(&a),&display(&store,&a)));
+        let before = store.clone();
+        assert!(!save_scoped_r5_to(&mut store,42,&a,R5BankOverride::Unbound,|_| Err(std::io::Error::other("synthetic"))));
+        assert!(!save_scoped_r5_to(&mut store,43,&a,R5BankOverride::Unbound,|_|panic!("wrong app")));
+        assert_eq!(store,before);
+        assert!(save_scoped_r5_to(&mut store,42,&a,R5BankOverride::Unbound,|_|Ok(())));
+        let projected = display(&store,&a);
+        assert_eq!(desired(&store,&a),R5BankOverride::Unbound);
+        assert_eq!(RearKey::R5.mapping(&projected),"Unbound");
+        assert_eq!(RearKey::R5.effective(&projected).sub,R5Button::Unbound);
+        assert!(RearKey::R5.program(&projected).is_some()); // explicit ownership, zero output
+        assert_eq!(RearKey::L4.program(&projected),Some(child));
+        assert_eq!(RearKey::R5.program(&display(&store,&b)),Some(legacy));
+        assert_eq!(desired(&store,&c),R5BankOverride::Inherit);
+        assert!(save_scoped_rear_to(&mut store,42,RearKey::R5,None,&a,|_| Ok(())));
+        assert_eq!(desired(&store,&a),R5BankOverride::Inherit);
+        assert_eq!(RearKey::R5.program(&display(&store,&a)),Some(legacy));
+        assert_eq!(RearProgramGroup::desired(42,&store.get(42).rear_program_groups,&a),Some(old_bank));
+        assert_eq!(store.get(42).r5_program,Some(legacy));
+        assert_eq!(store.get(42).rear_programs.r4,Some(child));
+        assert_eq!(desired(&store,&b),R5BankOverride::Inherit);
+
+        // An inherited already-empty effective value is not proof that this
+        // action-set owns its physical R5. Explicit confirmation is a write.
+        let empty = R5Program { main:R5Button::Unbound, sub:R5Button::Unbound, ..Default::default() };
+        let mut picker = Picker::default();
+        picker.open_r5_editor(w42_r5_buttons_opener(R5EditorControl::Binding));
+        let mut writes = 0;
+        apply_rear_edit(&mut picker,R5Page::Main,empty,R5Edit::Main(R5Button::Unbound),
+            Some(R5BankOverride::Inherit),|update| {
+                writes += 1;
+                assert!(matches!(update,RearSave::R5Unbound));
+                false
+            });
+        assert_eq!(writes,1);
+        assert!(picker.r5_save_failed && picker.view == View::R5(R5Page::Main));
+        apply_rear_edit(&mut picker,R5Page::Main,empty,R5Edit::Main(R5Button::Unbound),
+            Some(R5BankOverride::Inherit),|update| {
+                assert!(matches!(update,RearSave::R5Unbound));
+                save_scoped_r5_to(&mut store,42,&b,R5BankOverride::Unbound,|_|Ok(()))
+            });
+        assert_eq!(desired(&store,&b),R5BankOverride::Unbound);
+        assert!(picker.view == View::Browse && !picker.r5_save_failed);
+        assert_eq!(picker.r5_editor_return.unwrap().control,R5EditorControl::Binding);
+        assert_eq!(RearKey::R5.program(&display(&store,&c)),Some(legacy));
     }
 
     fn w42_r5_buttons_opener(control: R5EditorControl) -> R5EditorAnchor {
