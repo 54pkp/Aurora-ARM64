@@ -2778,8 +2778,16 @@ fn home_friends_activity(
             (when, 0) => when.to_owned(),
             (_, time) => ui::date(news_local_wall_time(time).unwrap_or(time)),
         };
-        let text = [&post.action, &post.title, &post.text]
-            .into_iter().map(|s| s.trim()).find(|s| !s.is_empty())?;
+        let action = post.action.trim();
+        let title = post.title.trim();
+        let body = post.text.trim();
+        if action.is_empty() && title.is_empty() && body.is_empty() {
+            return None;
+        }
+        // A headline/caption or body can repeat the action verbatim; don't
+        // repeat it in another lane. Keep each independently sourced value.
+        let title = if title == action { "" } else { title };
+        let body = if body == action || body == title { "" } else { body };
         let name = state.personas.get(&post.author).map(|p| p.name.trim())
             .filter(|s| !s.is_empty()).unwrap_or_else(|| post.author_name.trim());
         // A shared file or game URL identifies a source, not an occurrence.
@@ -2794,7 +2802,11 @@ fn home_friends_activity(
         ));
         if !seen.insert(focus_id) { return None; }
         Some(HomeFriendActivityRow {
-            focus_id, author: post.author, date, name: name.to_owned(), text: text.to_owned(),
+            focus_id, author: post.author, date, name: name.to_owned(),
+            action: action.to_owned(), title: title.to_owned(), body: body.to_owned(),
+            // The feed parser uses zero for "not supplied" as well as zero.
+            // Don't turn absent/localization-missed metadata into a count.
+            comments: std::num::NonZeroU32::new(post.comments),
             objects: home_activity_objects(focus_id, post),
         })
     }).collect();
@@ -2853,14 +2865,15 @@ fn steam_home_friends_activity_uses_real_dates_and_exact_owner_locale() {
     state.apply(&client::Event::LoggedIn { steam_id: 41, account: "fixture".into() });
     state.apply(&client::Event::Link(client::Link::Online));
     state.friends.insert(100, model::Relationship::Friend);
-    let post = |author, when: &str, time| client::feed::Post {
+    let post = |author, when: &str, time, comments| client::feed::Post {
         author, when: when.to_owned(), time, action: "Fixture action".into(),
+        title: "Fixture headline".into(), text: "First line\nSecond line".into(), comments,
         app_id: 42, file_id: 123, url: "https://example.invalid/shared/123".into(), ..Default::default()
     };
     state.hub.apply(&client::hub::Response::HomeActivity {
         owner: 41, language: "english".into(), result: Ok(client::feed::Feed {
-            posts: vec![post(100, "18 Nov", 0), post(100, "", 1_700_000_000), post(100, "", 0),
-                post(101, "18 Nov", 0), post(41, "18 Nov", 0)], next: 0,
+            posts: vec![post(100, "18 Nov", 0, 0), post(100, "", 1_700_000_000, 1), post(100, "", 0, 9),
+                post(101, "18 Nov", 0, 9), post(41, "18 Nov", 0, 9)], next: 0,
         }),
     });
     let HomeFriendActivity::Ready(rows) = home_friends_activity(&state, Some(41), "english")
@@ -2871,16 +2884,24 @@ fn steam_home_friends_activity_uses_real_dates_and_exact_owner_locale() {
     assert_eq!(rows[1].objects.len(), 2);
     assert_ne!(rows[1].objects[0].focus_id, rows[1].objects[1].focus_id);
     assert_ne!(rows[0].focus_id, rows[1].focus_id);
+    assert_eq!(rows[0].comments, None);
+    assert_eq!(rows[1].comments.map(std::num::NonZeroU32::get), Some(1));
+    assert_eq!(rows[1].action, "Fixture action");
+    assert_eq!(rows[1].title, "Fixture headline");
+    assert_eq!(rows[1].body.lines().collect::<Vec<_>>(), ["First line", "Second line"]);
     let retained = rows[1].focus_id;
+    let retained_object = rows[1].objects[0].focus_id;
     state.hub.apply(&client::hub::Response::HomeActivity {
         owner: 41, language: "english".into(), result: Ok(client::feed::Feed {
-            posts: vec![post(100, "", 1_700_000_000), post(100, "", 1_700_000_000)], next: 0,
+            posts: vec![post(100, "", 1_700_000_000, 2), post(100, "", 1_700_000_000, 2)], next: 0,
         }),
     });
     let HomeFriendActivity::Ready(rows) = home_friends_activity(&state, Some(41), "english")
     else { panic!("retained friend event") };
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].focus_id, retained);
+    assert_eq!(rows[0].objects[0].focus_id, retained_object);
+    assert_eq!(rows[0].comments.map(std::num::NonZeroU32::get), Some(2));
     assert!(matches!(home_friends_activity(&state, Some(41), "schinese"), HomeFriendActivity::Loading));
     assert!(matches!(home_friends_activity(&state, Some(42), "english"), HomeFriendActivity::Offline));
     state.apply(&client::Event::Link(client::Link::Offline));

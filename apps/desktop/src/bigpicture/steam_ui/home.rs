@@ -256,7 +256,10 @@ pub(crate) struct HomeFriendActivityRow {
     pub author: SteamId,
     pub date: String,
     pub name: String,
-    pub text: String,
+    pub action: String,
+    pub title: String,
+    pub body: String,
+    pub comments: Option<std::num::NonZeroU32>,
     pub objects: Vec<HomeActivityObject>,
 }
 
@@ -4613,6 +4616,52 @@ fn draw_home_friend_favorites(
     (32.0*s + card_h + 24.0*s, action)
 }
 
+struct HomeActivityLine {
+    offset: egui::Vec2,
+    galley: std::sync::Arc<egui::Galley>,
+    ink: Color32,
+}
+
+fn home_activity_card_text(
+    p: &Painter, row: &HomeFriendActivityRow, meta: &str, width: f32, s: f32,
+) -> (f32, Vec<HomeActivityLine>) {
+    let inset = (14.0 * s).min(((width - 1.0) / 2.0).max(0.0));
+    let text_w = (width - inset * 2.0).max(1.0);
+    let comments = row.comments.map(|count| format!("{}: {count}", t!("Comments")));
+    let mut lines = Vec::with_capacity(5);
+    let mut y = 9.0 * s;
+    for (text, font, ink, max_rows) in [
+        (meta, w::font(12.0 * s), SpPalette::FIELD_LABEL, 1),
+        (&row.action, w::font(16.0 * s), Color32::WHITE, 1),
+        (&row.title, w::font_medium(16.0 * s), Color32::WHITE, 2),
+        (&row.body, w::font(15.0 * s), Color32::WHITE, 3),
+        (comments.as_deref().unwrap_or_default(), w::font(12.0 * s), SpPalette::FIELD_LABEL, 1),
+    ] {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !lines.is_empty() {
+            y += 5.0 * s;
+        }
+        // Bound preprocessing even if a friend's entire post is very long.
+        // The shaper retains line breaks and adds an ellipsis if the card fills.
+        let summary = match text.char_indices().nth(768) {
+            Some((cut, _)) => format!("{}…", text[..cut].trim_end()),
+            None => text.to_owned(),
+        };
+        let mut job = egui::text::LayoutJob::simple(summary, font, ink, text_w);
+        job.wrap.max_rows = max_rows;
+        job.wrap.break_anywhere = max_rows == 1;
+        job.wrap.overflow_character = Some('…');
+        let galley = p.layout_job(job);
+        let offset = vec2(inset, y);
+        y += galley.size().y;
+        lines.push(HomeActivityLine { offset, galley, ink });
+    }
+    ((y + 10.0 * s).max(62.0 * s), lines)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_home_friend_activity(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
@@ -4673,9 +4722,13 @@ fn draw_home_friend_activity(
         return (y-top + paint_lower_empty_notice(&p, left, y, width, note, s), action);
     }
     let HomeFriendActivity::Ready(rows) = activity else { return (0.0, None) };
-    let height = 62.0 * s;
     let mut previous_date: Option<&str> = None;
     for row in rows {
+        let first_day = previous_date != Some(row.date.as_str());
+        let meta = if row.name.is_empty() { row.date.clone() } else if first_day {
+            format!("{} · {}", row.date, row.name)
+        } else { row.name.clone() };
+        let (height, lines) = home_activity_card_text(&p, row, &meta, width, s);
         let rect = Rect::from_min_size(pos2(left,y), vec2(width,height));
         let checked = home_open_item(bp, ui, row.focus_id, HomeOpenTarget::Activity(owner, row.author),
             rect, hit_clip, false, false, false, false);
@@ -4687,16 +4740,13 @@ fn draw_home_friend_activity(
         if rect.intersects(clip) {
             let bg = if hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 };
             p.rect_filled(rect, CornerRadius::ZERO, bg);
-            let x = rect.left() + 14.0*s;
-            let text_w = (rect.width()-28.0*s).max(1.0);
-            let first_day = previous_date != Some(row.date.as_str());
-            let meta = if row.name.is_empty() { row.date.clone() } else if first_day {
-                format!("{} · {}", row.date, row.name)
-            } else { row.name.clone() };
-            paint::line(&p, pos2(x,rect.top()+9.0*s), Align2::LEFT_TOP, &meta,
-                w::font(12.0*s), SpPalette::FIELD_LABEL, text_w);
-            paint::line(&p, pos2(x,rect.top()+29.0*s), Align2::LEFT_TOP, &row.text,
-                w::font(16.0*s), Color32::WHITE, text_w);
+            let card_p = p.with_clip_rect(clip.intersect(rect));
+            for HomeActivityLine { offset, galley, ink } in lines {
+                // Feed content is not a semantic QA label. Paint only inside
+                // this card; leave its group/author and object targets intact.
+                let origin = rect.min + offset - galley.rect.min.to_vec2();
+                card_p.galley(origin, galley, ink);
+            }
             if hit.focused {
                 bp.focus.hide_ring();
                 paint_news_entry_border(&p, rect, clip, s, true);
@@ -5521,6 +5571,82 @@ mod tests {
     }
 
     #[test]
+    fn w52_home_activity_body_and_comment_refresh_keep_one_stable_focus_rect() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let owner = 7;
+        let author = 17;
+        let event = Id::unique("w52-friend-activity-test");
+        let object = Id::unique((event, "game", 41));
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            for width in [280.0, 740.0] {
+                let ctx = egui::Context::default();
+                let mut bp = BigPicture::default();
+                bp.steam_home_tab = HomeTab::Friends;
+                bp.focus.current = Some(event);
+                let mut previous = None;
+                for (i, count) in [0, 1, 2].into_iter().enumerate() {
+                    let row = HomeFriendActivityRow {
+                        focus_id: event,
+                        author,
+                        date: "12 Sep".into(),
+                        name: "Fixture".into(),
+                        action: "Fixture action".into(),
+                        title: "A considerably longer translated heading ".repeat(4),
+                        body: "First line\nSecond line\nThird line\nThe tail must not overlap".into(),
+                        comments: std::num::NonZeroU32::new(count),
+                        objects: vec![HomeActivityObject {
+                            focus_id: object,
+                            label: "Fixture game".into(),
+                            target: HomeActivityTarget::Game(41),
+                        }],
+                    };
+                    let activity = HomeFriendActivity::Ready(vec![row.clone()]);
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(view),
+                        time: Some(i as f64 + 1.0),
+                        ..Default::default()
+                    }, |ui| {
+                        ui.set_clip_rect(view);
+                        let (height, lines) = home_activity_card_text(ui.painter(), &row, "12 Sep · Fixture", width, s);
+                        assert_eq!(lines.len(), if count == 0 { 4 } else { 5 });
+                        assert!(lines[2].galley.rows.len() <= 2);
+                        assert_eq!(lines[3].galley.rows.len(), 3);
+                        assert!(lines[3].galley.text().starts_with("First line\nSecond line"));
+                        if count > 0 {
+                            assert_eq!(lines[4].galley.text(), format!("{}: {count}", t!("Comments")));
+                        }
+                        for pair in lines.windows(2) {
+                            assert!(pair[0].offset.y + pair[0].galley.size().y < pair[1].offset.y);
+                        }
+                        for line in &lines {
+                            assert!(line.offset.x + line.galley.size().x <= width + 1.0);
+                            assert!(line.offset.y + line.galley.size().y < height);
+                        }
+
+                        bp.focus.begin(ui, None, false);
+                        begin_home_open_frame(&bp, ui, view, HomeTab::Friends, None, s, false, true);
+                        let (_, action) = draw_home_friend_activity(
+                            &mut bp, ui, 10.0, 10.0, width, view, &activity, Some(owner), s, view,
+                        );
+                        assert_eq!(action, None);
+                        bp.focus.end(&[], HomeTab::Friends.id());
+                        assert_eq!(bp.focus.current, Some(event));
+                    });
+                    out.textures_delta.clear();
+                    let card = ctx.read_response(event).expect("real activity hit").rect;
+                    let tile = ctx.read_response(object).expect("real associated game hit").rect;
+                    assert!(card.bottom() < tile.top());
+                    if count == 1 {
+                        previous = Some((card, tile));
+                    } else if count == 2 {
+                        assert_eq!(previous, Some((card, tile)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w26_home_vertical_offscreen_confirm_reveals_all_three_real_routes() {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 200.0));
         let owner = 7;
@@ -5530,7 +5656,8 @@ mod tests {
         let activity_id = Id::unique("w26-friend-activity");
         let activity = HomeFriendActivity::Ready(vec![HomeFriendActivityRow {
             focus_id: activity_id, author, date: "12 Sep".into(), name: "Fixture".into(),
-            text: "Fixture activity".into(), objects: Vec::new(),
+            action: "Fixture activity".into(), title: String::new(), body: String::new(),
+            comments: None, objects: Vec::new(),
         }]);
         let model = sample_home_model(HomeTab::Recommended);
         for (id, expected) in [
@@ -10869,7 +10996,8 @@ mod tests {
                 let favorites = [HomeFriendFavorite { card, online: false }];
                 let row = HomeFriendActivityRow {
                     focus_id: Id::unique("fixture-dated-feed-row"), author, date: "12 Sep".into(),
-                    name: "Fixture".into(), text: "Fixture activity".into(), objects: Vec::new(),
+                    name: "Fixture".into(), action: "Fixture activity".into(), title: String::new(),
+                    body: String::new(), comments: None, objects: Vec::new(),
                 };
                 let id = if favorite { favorites[0].id() } else { row.focus_id };
                 let activity = HomeFriendActivity::Ready(vec![row]);
