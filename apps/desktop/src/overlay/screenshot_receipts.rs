@@ -225,9 +225,20 @@ type ShotLaunch = (AppId, u32, std::time::Instant);
 #[derive(Default)]
 pub(super) struct PostGameShots {
     saved: Option<ShotLaunch>,
-    /// Keep matching successful receipts for this ended launch; only the gallery request is consumed.
-    ended: Option<(ShotLaunch, std::time::Instant)>,
+    ended: Option<EndedShot>,
+}
+
+struct EndedShot {
+    launch: ShotLaunch,
+    stopped_at: std::time::Instant,
+    notification_pending: bool,
     gallery_pending: bool,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct LateSavedShot {
+    pub(super) notify: bool,
+    pub(super) open_gallery: bool,
 }
 
 impl PostGameShots {
@@ -235,7 +246,7 @@ impl PostGameShots {
         if client::ingame::parent_screenshot_allowed() && game != 0 && account != 0 { self.saved = Some((game, account, launch)); }
     }
 
-    pub(super) fn forget_ended(&mut self) { self.ended = None; self.gallery_pending = false; }
+    pub(super) fn forget_ended(&mut self) { self.ended = None; }
 
     /// Returns an immediate, one-shot gallery request, or arms only a real
     /// in-flight worker tagged with this launch at the instant it stopped.
@@ -246,8 +257,15 @@ impl PostGameShots {
         let key = (game, account, start);
         let saved = self.saved.take() == Some(key);
         let eligible = permitted && game != 0 && account != 0;
-        self.ended = (game != 0 && account != 0 && pending).then_some((key, now));
-        self.gallery_pending = eligible && pending && !saved;
+        self.ended = (game != 0 && account != 0 && pending).then_some(EndedShot {
+            launch: key,
+            stopped_at: now,
+            // The worker is single-flight for this launch. Its terminal
+            // success can announce a new save even if we already opened Media
+            // for a previous save, or the user turned off auto-open.
+            notification_pending: true,
+            gallery_pending: eligible && !saved,
+        });
         eligible && saved
     }
 
@@ -255,19 +273,35 @@ impl PostGameShots {
     pub(super) fn accepts_ended(&mut self, game: AppId, owner: u32, launch: Option<std::time::Instant>,
                                 current_account: u32, idle: bool, now: std::time::Instant) -> bool {
         if !client::ingame::parent_screenshot_allowed() { *self=Self::default(); return false; }
-        let Some((key, ended)) = self.ended else { return false; };
-        if !idle || current_account != key.1 ||
-            !now.checked_duration_since(ended).is_some_and(|age| age <= POST_GAME_SHOT_GRACE) {
+        let Some(ended) = &self.ended else { return false; };
+        if !idle || current_account != ended.launch.1 ||
+            !now.checked_duration_since(ended.stopped_at).is_some_and(|age| age <= POST_GAME_SHOT_GRACE) {
             self.forget_ended();
             return false;
         }
-        Some(key) == launch.map(|start| (game, owner, start))
+        Some(ended.launch) == launch.map(|start| (game, owner, start))
     }
 
-    pub(super) fn late_saved(&mut self, game: AppId, owner: u32, launch: Option<std::time::Instant>,
+    #[cfg(test)]
+    fn late_saved(&mut self, game: AppId, owner: u32, launch: Option<std::time::Instant>,
                              current_account: u32, idle: bool, now: std::time::Instant) -> bool {
-        self.accepts_ended(game, owner, launch, current_account, idle, now)
-            && std::mem::take(&mut self.gallery_pending)
+        self.late_saved_effects(game, owner, launch, current_account, idle, now).open_gallery
+    }
+
+    /// Call only after the named local worker has returned a successful save.
+    /// A cancelled/failed worker or a new launch cannot announce or open Media.
+    pub(super) fn late_saved_effects(
+        &mut self, game: AppId, owner: u32, launch: Option<std::time::Instant>,
+        current_account: u32, idle: bool, now: std::time::Instant,
+    ) -> LateSavedShot {
+        if !self.accepts_ended(game, owner, launch, current_account, idle, now) {
+            return LateSavedShot::default();
+        }
+        let Some(ended) = self.ended.as_mut() else { return LateSavedShot::default(); };
+        LateSavedShot {
+            notify: std::mem::take(&mut ended.notification_pending),
+            open_gallery: std::mem::take(&mut ended.gallery_pending),
+        }
     }
 }
 
@@ -379,6 +413,56 @@ mod w185_post_game_screenshot_timing {
             assert!(!s.late_saved(7, 10, Some(t), 10, true, t));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_post_game_save_announces_once_without_reopening_media() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let stopped = start + Duration::from_millis(200);
+    let done = stopped + Duration::from_millis(5);
+    let key = CaptureKey::for_game(7, 10, Some((7, start))).unwrap();
+    for (permitted, prior_save) in [(false, false), (true, false), (true, true)] {
+        let mut shots = PostGameShots::default();
+        if prior_save { shots.record(key.game, key.owner, start); }
+        assert_eq!(shots.stopped(key.game, key.owner, key.launch, true, permitted, stopped),
+            permitted && prior_save);
+
+        let (mut worker, tx) = CaptureWorker::new(key, start);
+        assert!(worker.poll_allowed(true, stopped).is_none());
+        tx.send(Ok(PathBuf::from("synthetic-saved.png"))).unwrap();
+        assert!(worker.poll_allowed(true, done).unwrap().is_ok());
+
+        // An unrelated same-AppID generation cannot consume the old completion.
+        assert_eq!(shots.late_saved_effects(key.game, key.owner, Some(done), key.owner, true, done),
+            LateSavedShot::default());
+        assert_eq!(shots.late_saved_effects(key.game, key.owner, key.launch, key.owner, true, done),
+            LateSavedShot { notify: true, open_gallery: permitted && !prior_save });
+        assert!(worker.poll_allowed(true, done).is_none());
+        assert_eq!(shots.late_saved_effects(key.game, key.owner, key.launch, key.owner, true, done),
+            LateSavedShot::default());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_post_game_same_app_relaunch_retires_an_unreported_save() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let next = start + Duration::from_millis(200);
+    let key = CaptureKey::for_game(7, 10, Some((7, start))).unwrap();
+    let next_key = CaptureKey::for_game(7, 10, Some((7, next))).unwrap();
+    let mut shots = PostGameShots::default();
+    assert!(!shots.stopped(key.game, key.owner, key.launch, true, true, start));
+    let (mut worker, tx) = CaptureWorker::new(key, start);
+    tx.send(Ok(PathBuf::from("synthetic-old.png"))).unwrap();
+    assert!(worker.poll_allowed(true, next).unwrap().is_ok());
+    assert!(!key.is_current(next_key.owner, Some((next_key.game, next))));
+    assert_eq!(shots.late_saved_effects(key.game, key.owner, key.launch, next_key.owner, false, next),
+        LateSavedShot::default());
+    assert_eq!(shots.late_saved_effects(key.game, key.owner, key.launch, next_key.owner, true, next),
+        LateSavedShot::default());
 }
 
 /// Capture receipts stay strictly local unless the user explicitly initiates an
