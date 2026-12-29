@@ -800,6 +800,7 @@ struct NativePadHold {
     app: u32,
     launch: u64,
     target: Id,
+    stop_presentation: Option<(StopScope, u64)>,
 }
 
 /// Native Stop uses the same root login and game-instance epochs as QAM W13-17.
@@ -1443,8 +1444,18 @@ impl Menu {
         &mut self, down: bool, producer_start: Option<std::time::Instant>, received_at: std::time::Instant,
         drawer_instance: u64, owner: u64, app_id: u32, playing_revision: u64,
     ) -> bool {
+        // The native drawer receives physical edges outside the paint pass.
+        // A down before disclosure, or across a lost and repainted disclosure,
+        // must never become a fresh confirmation on release.
+        let stop_presentation = self.stop_review.and_then(|review| {
+            let scope = review.scope;
+            (self.view == View::ConfirmStop(scope.app)
+                && (scope.owner, scope.app, scope.playing_revision) == (owner, app_id, playing_revision))
+                .then_some((scope, review.presented?))
+        });
         let identity = |start, target| NativePadHold {
             start, drawer: drawer_instance, owner, app: app_id, launch: playing_revision, target,
+            stop_presentation,
         };
         if down {
             if self.native_pad_hold.take().is_some() || self.native_pad_poisoned {
@@ -1452,6 +1463,10 @@ impl Menu {
                 return false;
             }
             if let Some(target) = self.native_confirm_target() {
+                if matches!(self.view, View::ConfirmStop(_)) && stop_presentation.is_none() {
+                    self.native_pad_poisoned = true;
+                    return false;
+                }
                 let Some(start) = producer_start.filter(|&s| s <= received_at) else {
                     self.native_pad_poisoned = true; return false;
                 };
@@ -6995,9 +7010,24 @@ mod power_tests {
             m.set_view(View::ConfirmStop(42));
             let (review, _) = review_snapshot(m.view, &state, &PowerStatus::default());
             m.review(&review, true);
+            seed_stop_route(&mut m, &state);
             m.focus.current = m.view.confirm_id();
             m
         };
+        for presented in [None, Some(1)] {
+            let mut m = open();
+            let review = m.stop_review.as_mut().unwrap();
+            review.presented = presented;
+            assert!(!m.native_pad_edge(true, Some(start), start, 5, 17, 42, 9));
+            let review = m.stop_review.as_mut().unwrap();
+            review.observe(Some(review.scope), 2, 0.55, false, true);
+            review.observe(Some(review.scope), 3, 0.60, true, true);
+            assert_eq!(review.presented, Some(3));
+            let release = start + Duration::from_millis(150);
+            assert!(!m.native_pad_edge(false, Some(start), release, 5, 17, 42, 9));
+            assert!(!m.native_pad_edge(true, Some(release), release, 5, 17, 42, 9));
+            assert!(m.native_pad_edge(false, Some(release), release + Duration::from_millis(50), 5, 17, 42, 9));
+        }
         for (ms, allow) in [(500, true), (650, true), (651, false), (800, false)] {
             let mut m = open();
             assert!(m.native_pad_blocks_press());
