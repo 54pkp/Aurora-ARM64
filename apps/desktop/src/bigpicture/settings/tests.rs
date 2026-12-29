@@ -260,13 +260,30 @@ fn w50_reader_compact_geometry_and_same_travel_survive_zoom_and_clips() {
         assert!(narrow_field.left() - (narrow.left() + inset) > 12.0 * scale);
         assert!(primitives::compute_sp_slider_geometry(narrow_field, 0.5, scale).track.is_positive());
         assert_eq!(settings_wide_slider_pick(slider, Some(0.5), narrow_field, scale, narrow_field.right()), Some(100));
-        // Independent Reader kind does not alter the other existing ranges.
+        // Keep all five existing ranges' travel and the four legacy edit gates.
+        // NightWarmth, like Reader, now requires a finite painted readback.
         for kind in [WideSliderKind::Brightness, WideSliderKind::TextScale,
             WideSliderKind::ColorVibrance, WideSliderKind::ColorTemperature, WideSliderKind::NightWarmth]
         {
             let legacy = WideSlider { kind, steps: 101, enabled: true };
-            assert!(settings_wide_slider_can_edit(legacy, false, None));
+            if kind == WideSliderKind::NightWarmth {
+                for fraction in [0.0, 0.5, 1.0] {
+                    assert!(settings_wide_slider_can_edit(legacy, false, Some(fraction)));
+                    assert!(!settings_wide_slider_can_edit(legacy, true, Some(fraction)));
+                    assert!(!settings_wide_slider_can_edit(WideSlider { enabled: false, ..legacy }, false, Some(fraction)));
+                }
+                for missing in [None, Some(f32::NAN), Some(f32::INFINITY), Some(f32::NEG_INFINITY)] {
+                    assert!(!settings_wide_slider_can_edit(legacy, false, missing));
+                }
+            } else {
+                assert!(settings_wide_slider_can_edit(legacy, false, None));
+            }
             let (old_field, _) = settings_wide_slider_track(row, kind, scale);
+            if kind == WideSliderKind::NightWarmth {
+                for missing in [None, Some(f32::NAN), Some(f32::INFINITY), Some(f32::NEG_INFINITY)] {
+                    assert_eq!(settings_wide_slider_pick(legacy, missing, old_field, scale, old_field.right()), None);
+                }
+            }
             let line = primitives::compute_sp_slider_geometry(old_field, 0.5, scale).track;
             assert_eq!(settings_wide_slider_pick(legacy, Some(0.5), old_field, scale, line.right()),
                 settings_wide_slider_index(line.right(), 0.5, line, legacy.steps));
