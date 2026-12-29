@@ -3603,6 +3603,15 @@ fn initial_host_focus_candidates(
     initial_focus_candidates(section, help_active, playing)
 }
 
+fn steam_rail_entry_candidates(section: Section, help_active: bool, playing: Option<AppId>) -> Vec<Id> {
+    if matches!(section, Section::Performance) && !help_active && playing.is_none() {
+        // Steam omits the scope heading. Its next legacy candidate, overlay-enabled,
+        // is far below the view switch. Fall back to the first Page row if no hero.
+        return vec![qa_id("perf-battery")];
+    }
+    initial_focus_candidates(section, help_active, playing)
+}
+
 fn initial_focus_candidates(section: Section, help_active: bool, playing: Option<AppId>) -> Vec<Id> {
     let mut ids = Vec::with_capacity(7);
     if playing.is_some() && !help_active && matches!(section, Section::Performance) {
@@ -4793,7 +4802,7 @@ fn show_with_geometry(
         && section.focus.current.is_some_and(|id| active_rail_ids.contains(&id))
     {
         help_focus.map_or_else(
-            || initial_focus_candidates(active_section, help_active, playing),
+            || steam_rail_entry_candidates(active_section, help_active, playing),
             |id| vec![id],
         )
     } else {
@@ -14397,11 +14406,64 @@ fn steam_qam_banner_top_gives_12s_clearance_below_header() {
 
 #[cfg(test)]
 #[test]
+fn w52_steam_performance_right_enters_at_battery_then_down_reaches_view_without_activation() {
+    let tab = SteamRailTab::Performance.tab_id();
+    let preferred = steam_rail_entry_candidates(Section::Performance, false, None);
+    for warm in [false, true] {
+        for preset in [false, true] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut rows = vec![qa_id("perf-battery"), qa_id("perf-profile-overlay")];
+            if preset {
+                rows.push(qa_id("perf-armada-profile"));
+            }
+            rows.push(qa_id("perf-advanced-view"));
+            focus.current = Some(tab);
+            for frame in 0..=rows.len() {
+                let dir = match frame {
+                    0 => None,
+                    1 => Some(Dir::Right),
+                    _ => Some(Dir::Down),
+                };
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let (_, step, empty) = begin_quick_access_focus(ui, &mut focus, true, rail::RailInput {
+                        visible_tabs: &[tab], preferred_entry: &preferred, active_tab: tab,
+                        decky_subpage: false, dir, pressed: dir.is_some(), active: true,
+                    });
+                    assert_eq!(step.delta, 0);
+                    assert_eq!(empty, frame == 1 && !warm);
+                    let clip = Rect::from_min_size(pos2(80.0, 20.0), vec2(320.0, 240.0));
+                    let rail = Rect::from_min_size(pos2(10.0, 20.0), vec2(48.0, 48.0));
+                    assert!(!focus.item(ui, tab, rail, rail, Place::Bar).activated);
+                    if warm || frame > 0 {
+                        for (i, &id) in rows.iter().enumerate() {
+                            let rect = Rect::from_min_size(pos2(80.0, 20.0 + i as f32 * 56.0), vec2(320.0, 48.0));
+                            assert!(!focus.item(ui, id, rect, clip, Place::Page).activated);
+                        }
+                        // Advanced mode still registers this control below the viewport.
+                        let late = Rect::from_min_size(pos2(80.0, 960.0), vec2(320.0, 48.0));
+                        assert!(!focus.item(ui, qa_id("overlay-enabled"), late, clip, Place::Page).activated);
+                    }
+                    if empty && !preferred.is_empty() {
+                        focus.end_drawer_entry(&preferred, tab);
+                    } else {
+                        focus.end(&[tab], tab);
+                    }
+                });
+                out.textures_delta.clear();
+                assert_eq!(focus.current, Some(if frame == 0 { tab } else { rows[frame - 1] }));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w41a_performance_right_on_empty_prior_frame_uses_new_page_registration() {
     let ctx = egui::Context::default();
     let tab = SteamRailTab::Performance.tab_id();
     let game = Some(553420);
-    let preferred = initial_focus_candidates(Section::Performance, false, game);
+    let preferred = steam_rail_entry_candidates(Section::Performance, false, game);
     let view = Id::unique(("bp-qa-view", 553420_u32));
     let toggle = qa_id("perf-profile-per-game");
     for got_rows in [false, true] {
