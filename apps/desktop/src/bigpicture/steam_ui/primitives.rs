@@ -4917,6 +4917,7 @@ mod tests {
     fn w52_portrait_capsule_fallback_waits_for_primary_and_keeps_resident_banner_through_fade() {
         use std::sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}};
         use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use egui::emath::GuiRounding as _;
         const PRIMARY: &str = "https://cdn.example/w52/portrait.jpg";
         const BANNER: &str = "https://cdn.example/w52/header.jpg";
         const PORTRAIT_ID: egui::TextureId = egui::TextureId::User(528);
@@ -4980,6 +4981,12 @@ mod tests {
                 }
                 _ => None,
             }).filter(|(id,_,_,_)| *id==BANNER_ID || *id==PORTRAIT_ID).collect::<Vec<_>>();
+            // Independent fixed fixture aspect and centered contain geometry.
+            // Image::paint_at rounds each edge using this frame's actual ppp
+            // before the source Shape is emitted, not its continuous height.
+            let expected = Rect::from_center_size(
+                slot.center(), vec2(slot.width(), slot.width() * 215.0 / 460.0),
+            ).round_to_pixels(out.pixels_per_point);
             let paints = ctx.tessellate(out.shapes, out.pixels_per_point);
             let layer = |id| {
                 let mut a = 0;
@@ -5012,10 +5019,7 @@ mod tests {
                     if id==BANNER_ID {
                         assert_eq!(uv,Rect::from_min_max(Pos2::ZERO,pos2(1.0,1.0)),
                             "horizontal fallback requests both full texture ends, no crop");
-                        assert_eq!(rect.left(),slot.left());
-                        assert_eq!(rect.right(),slot.right());
-                        assert!((rect.height()-slot.width()*215.0/460.0).abs()<0.001);
-                        assert!((rect.center().y-slot.center().y).abs()<0.001);
+                        assert_eq!(rect,expected,"exact centered full-width banner raster rectangle");
                     }
                 }
                 (a, bounds, u0, u1)
