@@ -23344,11 +23344,18 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
 }
 
 fn open_chat_reviewed(bp:&mut BigPicture,f:&mut Frame,target:ChatTarget) {
-    if super::identity::viewer(&f.app.state).is_none(){return;}
-    if bp.drafts.try_select(Some(target)){
-        bp.open(Page::Chat(target),f.now);
-    }else{
-        f.actions.push(Action::Toast(t!("Could not save draft").into()));
+    open_chat_reviewed_parts(bp, &f.app.state, f.now, &mut *f.actions, target);
+}
+
+fn open_chat_reviewed_parts(
+    bp: &mut BigPicture, state: &client::State, now: f64, actions: &mut Vec<Action>,
+    target: ChatTarget,
+) {
+    if super::identity::viewer(state).is_none() { return; }
+    if bp.drafts.try_select(Some(target)) {
+        bp.open(Page::Chat(target), now);
+    } else {
+        actions.push(Action::Toast(t!("Could not save draft").into()));
     }
 }
 
@@ -24773,28 +24780,30 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             ChatTarget::Group(group, room) => f.app.state.chat_groups.get(&group)
                 .is_some_and(|g| g.id == group && g.channel(room).is_some_and(|c| !c.voice_allowed)),
         };
-    let project_message = |index, from, time, ordinal, raw: &str, game: Option<&model::GameInvite>,
+    let state = &f.app.state;
+    let project_message = |index, from, time, ordinal, raw, game: Option<&model::GameInvite>,
         group: Option<&model::GroupInviteRef>, valid_origin: bool, record: ChatTarget, media: &[model::ChatMedia]| {
         let ticket = if valid_origin { group_invite_ui.ticket(target, from, time, ordinal, index, raw, group) } else { None };
-        let mut text = chat_invites::group_body(&f.app.state, raw, game, group, private_invite);
+        let mut text = chat_invites::group_body_cow(state, raw, game, group, private_invite);
         let phase = if !private_invite && let Some(ticket) = &ticket {
-            let (phase, label) = group_invite_ui.presentation(&f.app.state, ticket, invite_active);
+            let (phase, label) = group_invite_ui.presentation(state, ticket, invite_active);
+            let text = text.to_mut();
             text.push('\n');
             text.push_str(&label);
             phase
         } else { 0 };
         let sticker = ChatStickerRow::scoped(target, record, me, from, sticker_previews && valid_origin
-            && game.is_none() && group.is_none() && !matches!(f.app.state.friends.get(&from),
+            && game.is_none() && group.is_none() && !matches!(state.friends.get(&from),
                 Some(model::Relationship::Blocked | model::Relationship::Ignored)), media);
         (from, time, text, game.is_some() || group.is_some(), ticket, phase, index, group.is_some(), sticker)
     };
     let messages: Vec<_> = match target {
-        ChatTarget::Friend(id) => f.app.state.chats.get(&id).into_iter().flatten().enumerate()
-            .map(|(index, m)| project_message(index, m.from, m.time, 0, &m.text, m.invite.as_ref(),
+        ChatTarget::Friend(id) => state.chats.get(&id).into_iter().flatten().enumerate()
+            .map(|(index, m)| project_message(index, m.from, m.time, 0, m.text.as_str(), m.invite.as_ref(),
                 m.group_invite.as_ref(), m.friend == id, ChatTarget::Friend(m.friend), &m.media)).collect(),
-        ChatTarget::Group(group, room) => f.app.state.group_messages.get(&(group, room)).into_iter().flatten()
+        ChatTarget::Group(group, room) => state.group_messages.get(&(group, room)).into_iter().flatten()
             .enumerate().filter(|(_, m)| chat_invites::visible(m))
-            .map(|(index, m)| project_message(index, m.from, m.time, m.ordinal, &m.text, m.invite.as_ref(),
+            .map(|(index, m)| project_message(index, m.from, m.time, m.ordinal, m.text.as_str(), m.invite.as_ref(),
                 m.group_invite.as_ref(), m.group_id == group && m.chat_id == room && m.server_msg.is_none(),
                 ChatTarget::Group(m.group_id, m.chat_id), &m.media))
             .collect(),
@@ -25086,8 +25095,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                     if steam_skin { bp.focus.hide_ring(); steam_bubble_focused = true; }
                     else { bp.focus.ring_around(bubble, 16.0 * s); }
                 }
-                group_invite_ui.activate(bp, ui, f, ticket, *phase, widget, hit.focused, hit.activated,
-                    fully_visible && invite_active);
+                group_invite_ui.activate_in_transcript(bp, ui, &*f.app, f.view, f.now, &mut *f.actions,
+                    ticket, *phase, widget, hit.focused, hit.activated, fully_visible && invite_active);
                 // The invitation never follows generic links or copies the
                 // underlying invite code through the bubble context menu.
                 None
@@ -25134,7 +25143,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             if let Some(response) = response {
                 response.context_menu(|ui| {
                     if ui.button(t!("Copy")).clicked() {
-                        ui.ctx().copy_text(text.clone());
+                        ui.ctx().copy_text(text.as_ref().to_owned());
                         ui.close();
                     }
                 });

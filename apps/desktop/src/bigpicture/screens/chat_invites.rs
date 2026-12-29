@@ -6,6 +6,7 @@ use crate::bigpicture::steam_ui::modals::zoo;
 use egui::{Rect, pos2, vec2};
 use i18n::t;
 use model::{GameInvite, InstallState, PersonaState, Relationship, SteamId};
+use std::borrow::Cow;
 
 /// Game lobby/session invitations older than 30 minutes are treated as expired.
 const INVITE_MAX_AGE_SECS: u64 = 30 * 60;
@@ -31,8 +32,8 @@ const RUN_LINK: &str = "steam://run/";
 
 // Only structured invites use this path. Normalize ASCII scheme markers
 // before calling the shared, case-sensitive argument redactor.
-fn normalize_run_links(text: &str) -> std::borrow::Cow<'_, str> {
-    let mut out = std::borrow::Cow::Borrowed(text);
+fn normalize_run_links(text: &str) -> Cow<'_, str> {
+    let mut out = Cow::Borrowed(text);
     for (at, word) in text.as_bytes().windows(RUN_LINK.len()).enumerate() {
         if word != RUN_LINK.as_bytes() && word.eq_ignore_ascii_case(RUN_LINK.as_bytes()) {
             out.to_mut()[at..at + word.len()].make_ascii_lowercase();
@@ -59,18 +60,26 @@ fn bare_link(text: &str, app: AppId) -> Option<(&str, &str)> {
 }
 
 pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite>) -> String {
-    let display = super::chat_history::sanitize_display_text;
+    body_cow(state, text, invite).into_owned()
+}
+
+fn body_cow<'text>(
+    state: &client::State, text: &'text str, invite: Option<&GameInvite>,
+) -> Cow<'text, str> {
+    let display = super::chat_history::sanitize_display_cow;
     let Some(invite) = invite else {
-        return display(text);
+        return display(Cow::Borrowed(text));
     };
     let normalized = normalize_run_links(text);
     let text = normalized.as_ref();
     // A parsed zero AppID is not actionable. Do not fall back to displaying
     // its raw launch arguments in either a direct or a group conversation.
     if invite.app_id == 0 {
-        let out = crate::builtin::chat_render::replace_game_links(text, t!("Unavailable"))
-            .unwrap_or_else(|| text.to_owned());
-        return display(&out);
+        let replacement = crate::builtin::chat_render::replace_game_links(text, t!("Unavailable"));
+        return display(match replacement {
+            Some(out) => Cow::Owned(out),
+            None => normalized,
+        });
     }
     let label = caption(state, invite.app_id);
     // The model parses decimal AppID digits, then an optional "//" payload.
@@ -87,7 +96,7 @@ pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite
     } else {
         format!("{text}\n{label}")
     };
-    display(&out)
+    display(Cow::Owned(out))
 }
 
 /// Previews are not the transcript. Fail closed before looking up the game or
@@ -100,7 +109,7 @@ pub(super) fn redacted_preview(
             else { super::chat_history::preview_text(text, true) };
     }
     if invite.is_none() { return super::chat_history::preview_text(text, false); }
-    super::chat_history::preview_text(&body(state, text, invite), false)
+    super::chat_history::preview_text(body_cow(state, text, invite).as_ref(), false)
 }
 
 pub(super) fn visible(m: &model::GroupMessage) -> bool {
@@ -109,15 +118,24 @@ pub(super) fn visible(m: &model::GroupMessage) -> bool {
         || m.group_invite.is_some())
 }
 
+#[allow(dead_code)] // Preserve the existing owned projection interface.
 pub(super) fn group_body(state: &client::State, text: &str, game: Option<&GameInvite>,
     group: Option<&model::GroupInviteRef>, private: bool) -> String
 {
-    let Some(group) = group else { return body(state, text, game); };
-    if private { return t!("Message preview hidden").to_owned(); }
+    if group.is_none() { return body(state, text, game); }
+    group_body_cow(state, text, game, group, private).into_owned()
+}
+
+pub(super) fn group_body_cow<'text>(
+    state: &client::State, text: &'text str, game: Option<&GameInvite>,
+    group: Option<&model::GroupInviteRef>, private: bool,
+) -> Cow<'text, str> {
+    let Some(group) = group else { return body_cow(state, text, game); };
+    if private { return Cow::Borrowed(t!("Message preview hidden")); }
     // The reference is never a generic clickable URL, clipboard code or raw
     // invite markup. Preserve non-invite prose while removing invite links
     // and the exact opaque code, including a code repeated outside the URL.
-    let mut clean = body(state, text, game);
+    let clean = body_cow(state, text, game);
     let mut prose = String::new();
     for word in clean.split_inclusive(char::is_whitespace) {
         let lower = word.to_ascii_lowercase();
@@ -126,13 +144,12 @@ pub(super) fn group_body(state: &client::State, text: &str, game: Option<&GameIn
             || lower.contains("chatgroupid=") { continue; }
         prose.push_str(word);
     }
-    clean = prose;
     if let model::GroupInviteRef::Link { code } = group {
-        if !code.is_empty() { clean = clean.replace(code, ""); }
+        if !code.is_empty() { prose = prose.replace(code, ""); }
     }
-    let clean = super::chat_history::sanitize_display_text(&clean);
+    let clean = super::chat_history::sanitize_display_cow(Cow::Owned(prose));
     let label = t!("GROUP CHAT INVITE");
-    if clean.trim().is_empty() { label.to_owned() } else { format!("{clean}\n{label}") }
+    if clean.trim().is_empty() { Cow::Borrowed(label) } else { Cow::Owned(format!("{clean}\n{label}")) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -147,14 +164,23 @@ impl std::fmt::Debug for GroupInviteLogin {
 
 impl GroupInviteLogin {
     fn identity(f: &Frame<'_>) -> Option<Self> {
-        let owner = f.app.state.steam_id;
-        let login = f.app.qam_identity_epochs().0;
-        let epoch = f.app.state.launch_epoch;
-        (!f.app.demo && !f.app.exiting && owner != 0 && login != 0 && epoch != 0)
+        Self::identity_from_app(&*f.app)
+    }
+
+    fn identity_from_app(app: &crate::app::SteamApp) -> Option<Self> {
+        let owner = app.state.steam_id;
+        let login = app.qam_identity_epochs().0;
+        let epoch = app.state.launch_epoch;
+        (!app.demo && !app.exiting && owner != 0 && login != 0 && epoch != 0)
             .then_some(Self {owner,login,epoch})
     }
+
     fn from_frame(f: &Frame<'_>) -> Option<Self> {
-        Self::identity(f).filter(|_|f.app.state.online() && f.app.state.phase == client::state::Phase::LoggedIn)
+        Self::from_app(&*f.app)
+    }
+
+    fn from_app(app: &crate::app::SteamApp) -> Option<Self> {
+        Self::identity_from_app(app).filter(|_| app.state.online() && app.state.phase == client::state::Phase::LoggedIn)
     }
 }
 
@@ -557,14 +583,26 @@ impl GroupInviteUi {
         }
     }
 
+    #[allow(dead_code)] // Preserve the prior Frame-based entrypoint.
     pub(super) fn activate(&mut self, bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
         ticket: &GroupInviteTicket, phase: u8, id: Id, focused: bool, hit: bool, active: bool)
     {
+        self.activate_in_transcript(bp, ui, &*f.app, f.view, f.now, &mut *f.actions,
+            ticket, phase, id, focused, hit, active);
+    }
+
+    // The transcript borrows message text from app.state for this draw pass.
+    // Keep it shared while writing the same separate frame action queue.
+    pub(super) fn activate_in_transcript(
+        &mut self, bp: &mut BigPicture, ui: &Ui, app: &crate::app::SteamApp,
+        view: Rect, now: f64, actions: &mut Vec<super::Action>,
+        ticket: &GroupInviteTicket, phase: u8, id: Id, focused: bool, hit: bool, active: bool,
+    ) {
         let frame = ui.ctx().cumulative_frame_nr();
         if !active || !focused || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
             || !bp.chat_visible(ticket.target, ui.ctx())
-            || !ticket.live(&f.app.state, GroupInviteLogin::from_frame(f))
-            || self.presentation(&f.app.state, ticket, active).0 != phase
+            || !ticket.live(&app.state, GroupInviteLogin::from_app(app))
+            || self.presentation(&app.state, ticket, active).0 != phase
             || bp.focus.moved || bp.osk.composing() || bp.drafts.reader_edge_retired() {
             self.retire_operation(id);
             return;
@@ -574,7 +612,7 @@ impl GroupInviteUi {
         let response = ui.ctx().read_response(id);
         let Some(r) = response.as_ref().filter(|r| r.enabled()
             && r.layer_id == ui.layer_id() && r.rect == r.interact_rect
-            && super::chat_emoticons::popup_fully_visible(r.interact_rect, ui.clip_rect().intersect(f.view)))
+            && super::chat_emoticons::popup_fully_visible(r.interact_rect, ui.clip_rect().intersect(view)))
         else {
             self.retire_operation(id);
             return;
@@ -596,7 +634,7 @@ impl GroupInviteUi {
                 // A fresh explicit Resolve, including after an unknown write,
                 // is read-only. An old command's cache/Event cannot satisfy it.
                 self.retire_review();
-                let pending = f.app.client.try_resolve_group_invite(ticket.login.owner, ticket.login.epoch,
+                let pending = app.client.try_resolve_group_invite(ticket.login.owner, ticket.login.epoch,
                     ticket.reference.clone(), group_wake(ui.ctx()))
                     .and_then(|p| ScopedGroupPending::new(p, ticket.login, client::GroupOp::Resolve));
                 self.review = Some(GroupReview { ticket: ticket.clone(), at: std::time::Instant::now(),
@@ -609,7 +647,7 @@ impl GroupInviteUi {
                     GroupReviewPhase::Confirmed(info) => (info.clone(), None),
                     _ => return,
                 };
-                let member = Self::open_member(&f.app.state, &info);
+                let member = Self::open_member(&app.state, &info);
                 if phase == 4 && member {
                     self.review = None;
                     let destination = ChatTarget::Group(info.group_id, info.chat_id);
@@ -628,19 +666,19 @@ impl GroupInviteUi {
                             focus: ticket.widget_id(1),
                             follow, position: sc.pos, target_position: sc.target,
                         };
-                        super::open_chat_reviewed(bp, f, destination);
+                        super::open_chat_reviewed_parts(bp, &app.state, now, actions, destination);
                         if matches!(bp.page(), Page::Chat(t) if t == destination) {
                             ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), bookmark));
                         }
                     } else {
-                        super::open_chat_reviewed(bp, f, destination);
+                        super::open_chat_reviewed_parts(bp, &app.state, now, actions, destination);
                     }
                 } else if phase == 3 && !member && !info.already_member
-                    && !f.app.state.chat_groups.contains_key(&info.group_id)
-                    && Self::info_is_current(&f.app.state, ticket, &info, super::now_unix())
+                    && !app.state.chat_groups.contains_key(&info.group_id)
+                    && Self::info_is_current(&app.state, ticket, &info, super::now_unix())
                     && let Some(nonce) = resolve_nonce
                 {
-                    let pending = f.app.client.try_join_group_invite(ticket.login.owner, ticket.login.epoch, nonce,
+                    let pending = app.client.try_join_group_invite(ticket.login.owner, ticket.login.epoch, nonce,
                         ticket.reference.clone(), info.group_id, info.chat_id, group_wake(ui.ctx()))
                         .and_then(|p| ScopedGroupPending::new(p, ticket.login, client::GroupOp::Join));
                     review.at = std::time::Instant::now();
@@ -2675,6 +2713,47 @@ mod tests {
         form.retire();
         assert!(matches!(form.phase,ManagePhase::Review(_))); // no pending/write ever constructed
         assert!(!place_on_page(GroupManagePlace::Group(3),&Page::Group(4)));
+    }
+
+    #[test]
+    fn plain_transcript_projection_borrows_without_changing_prose_or_links() {
+        let state = client::State::default();
+        for raw in ["A plain line", "说明 e\u{0301} 👩\u{200D}💻", "details https://example.invalid/read"] {
+            let Cow::Borrowed(shown) = body_cow(&state, raw, None) else {
+                panic!("plain direct projection must borrow");
+            };
+            assert_eq!(shown.as_ptr(), raw.as_ptr());
+            for private in [false, true] {
+                let Cow::Borrowed(group) = group_body_cow(&state, raw, None, None, private) else {
+                    panic!("plain group projection must borrow");
+                };
+                assert_eq!(group, raw);
+                assert_eq!(group.as_ptr(), raw.as_ptr());
+                assert_eq!(group_body(&state, raw, None, None, private), raw);
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_projection_still_redacts_the_same_structured_and_dirty_inputs() {
+        let state = client::State::default();
+        let dirty = group_body_cow(&state, "a\x1b\u{200F}\r\nb", None, None, false);
+        assert!(matches!(&dirty, Cow::Owned(_)));
+        assert_eq!(dirty.as_ref(), "a\nb");
+
+        let game = GameInvite { app_id: 42, connect: "+fixture".into() };
+        let raw = "a\r\nSTEAM://RUN/42//+fixture";
+        let game_body = body_cow(&state, raw, Some(&game));
+        assert_eq!(game_body.as_ref(), format!("a\n{}", caption(&state, 42)));
+        assert!(!game_body.contains("+fixture"));
+
+        let group = model::GroupInviteRef::Link { code: "fixtureCode".into() };
+        let raw = "hello https://s.team/chat/fixtureCode\nfixtureCode world";
+        let visible = group_body_cow(&state, raw, None, Some(&group), false);
+        assert!(!visible.contains("fixtureCode") && !visible.contains("s.team/chat/"));
+        assert!(visible.contains("hello") && visible.contains("world"));
+        assert_eq!(group_body_cow(&state, raw, None, Some(&group), true).as_ref(),
+            t!("Message preview hidden"));
     }
 
     #[test]
