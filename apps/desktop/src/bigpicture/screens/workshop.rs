@@ -8,7 +8,11 @@ use client::{
     Command, Event, WorkshopMutationTicket,
     hub::{self, Response, WorkshopItemFailure, WorkshopItemTicket},
     read_cache::ReadCache,
-    workshop::{FavoriteFailure, FavoriteOp, FavoriteRequest, FavoriteResult, FavoriteScope},
+    workshop::{
+        FavoriteFailure, FavoriteOp, FavoriteRequest, FavoriteResult, FavoriteScope,
+        UserVote, VoteDirection, VoteFailure, VoteOp, VoteRequest, VoteResult, VoteScope,
+        WORKSHOP_VOTE_TIMEOUT,
+    },
 };
 use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
@@ -113,7 +117,7 @@ struct Record {
     description: String,
     size: u64,
     creator: SteamId,
-    rating: Option<u8>,
+    public_votes: Option<CommunityVotes>,
     related: Vec<(u64, String)>,
     dependencies: DependencyCoverage,
     // A missing time_subscribed is not proof of an unsubscribe.
@@ -410,6 +414,124 @@ impl FavoriteVisit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VoteVisitKey { visit: DetailVisit, detail_attempt: u64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VoteReview { expected: UserVote, direction: VoteDirection }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum VoteStatus {
+    #[default]
+    Unknown,
+    Pending(VoteOp),
+    Ready(UserVote),
+    Failed(VoteOp),
+}
+
+#[derive(Default)]
+struct PersonalVoteVisit {
+    key: Option<VoteVisitKey>,
+    status: VoteStatus,
+    pending: Option<(Instant, tokio::sync::oneshot::Receiver<VoteResult>)>,
+    review: Option<VoteReview>,
+    activation: [WorkshopActivation<VoteGesture>; 2],
+    public_may_have_changed: bool,
+}
+
+impl PersonalVoteVisit {
+    fn align(&mut self, key: Option<VoteVisitKey>) {
+        if self.key != key { *self = Self { key, ..Default::default() }; }
+    }
+
+    fn read(&mut self, key: VoteVisitKey, now: Instant) -> Option<Command> {
+        if !matches!(self.status, VoteStatus::Unknown | VoteStatus::Failed(_)) {
+            return None;
+        }
+        self.start(key, VoteOp::Read, now)
+    }
+
+    fn review(&mut self, key: VoteVisitKey, direction: VoteDirection) -> bool {
+        if self.key != Some(key) || self.review.is_some() { return false; }
+        let VoteStatus::Ready(expected) = self.status else { return false; };
+        if expected == UserVote::Voted(direction) { return false; }
+        self.review = Some(VoteReview { expected, direction });
+        self.activation = Default::default();
+        true
+    }
+
+    fn confirm(&mut self, key: VoteVisitKey, review: VoteReview, now: Instant) -> Option<Command> {
+        if self.key != Some(key) || self.review != Some(review)
+            || self.status != VoteStatus::Ready(review.expected)
+        {
+            return None;
+        }
+        self.review = None;
+        let command = self.start(key, VoteOp::Confirm {
+            expected: review.expected, direction: review.direction,
+        }, now)?;
+        // The vote might have left the client even if its reply times out.
+        // Mark the public readout as previously observed until detail refresh.
+        self.public_may_have_changed = true;
+        Some(command)
+    }
+
+    fn start(&mut self, key: VoteVisitKey, op: VoteOp, now: Instant) -> Option<Command> {
+        if self.key != Some(key) || self.pending.is_some() { return None; }
+        let visit = key.visit;
+        let (request, rx) = VoteRequest::new(VoteScope {
+            owner: visit.owner, launch_epoch: visit.launch_epoch, app: visit.app, item: visit.item,
+            detail_attempt: key.detail_attempt,
+        }, op)?;
+        self.activation = Default::default();
+        self.pending = Some((now + WORKSHOP_VOTE_TIMEOUT + Duration::from_secs(2), rx));
+        self.status = VoteStatus::Pending(op);
+        Some(Command::WorkshopVote(request))
+    }
+
+    fn poll(&mut self, key: VoteVisitKey, now: Instant) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if self.key != Some(key) { return false; }
+        let (VoteStatus::Pending(op), Some((deadline, rx))) = (self.status, self.pending.as_mut()) else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) if now < *deadline => return true,
+            _ => Err(VoteFailure::Unconfirmed),
+        };
+        self.pending = None;
+        self.activation = Default::default();
+        self.status = match (op, result) {
+            (VoteOp::Read, Ok(vote)) => VoteStatus::Ready(vote),
+            (VoteOp::Confirm { direction, .. }, Ok(vote)) if vote == UserVote::Voted(direction) =>
+                VoteStatus::Ready(vote),
+            _ => VoteStatus::Failed(op),
+        };
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VoteAction {
+    Choose(VoteDirection),
+    Retry,
+    Cancel(VoteReview),
+    Confirm(VoteReview),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct VoteGesture {
+    key: VoteVisitKey,
+    action: VoteAction,
+    bounds: Rect,
+    clip: Rect,
+}
+
+impl WorkshopPressScope for VoteGesture {
+    fn bounds(self) -> Rect { self.bounds }
+}
+
 enum DetailReadState {
     Pending,
     Received(Box<Result<hub::Item, WorkshopItemFailure>>),
@@ -486,6 +608,7 @@ pub(crate) struct History {
     sub_receipt: CatalogReceipt,
     detail_read: Option<DetailRead>,
     favorite: FavoriteVisit,
+    personal_vote: PersonalVoteVisit,
     description_page: Option<(Id, usize)>,
     detail_launch_epoch: u64,
     confirm_unsubscribe: Option<UnsubscribeTarget>,
@@ -501,6 +624,7 @@ enum QaAction {
     Back, Sync, Refresh, Browse, Subscribed, History, Search, ClearSearch, Sort,
     LocalInventory, Item, PreviousPage, NextPage, Subscribe, Unsubscribe, Dependency,
     CancelUnsubscribe, ConfirmUnsubscribe, Favorite, RetryFavorite,
+    VoteUp, VoteDown, VoteRetry, VoteCancel, VoteConfirm,
 }
 
 impl QaAction {
@@ -526,6 +650,11 @@ impl QaAction {
             Self::ConfirmUnsubscribe => ("workshop.confirm.keep", "Unsubscribe and keep local files"),
             Self::Favorite => ("workshop.favorite", "Favorite"),
             Self::RetryFavorite => ("workshop.favorite.retry", "Retry"),
+            Self::VoteUp => ("workshop.vote.up", "Upvote"),
+            Self::VoteDown => ("workshop.vote.down", "Downvote"),
+            Self::VoteRetry => ("workshop.vote.retry", "Check my vote"),
+            Self::VoteCancel => ("workshop.vote.cancel", "Cancel vote"),
+            Self::VoteConfirm => ("workshop.vote.confirm", "Confirm vote"),
         }
     }
 }
@@ -897,10 +1026,26 @@ fn description_pages(mut text: &str) -> Vec<&str> {
     pages
 }
 
-fn observed_rating(up: u32, down: u32) -> Option<u8> {
-    let up = u64::from(up);
-    let total = up + u64::from(down);
-    (total >= 3).then(|| ((up * 5 + total / 2) / total).clamp(1, 5) as u8)
+/// Facts from the public PublishedFile vote counts, not a personal vote or
+/// an inferred Steam star value. The provider collapses absent counts and
+/// zero votes to the same pair, so neither may be reported as a known rating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommunityVotes { up: u32, down: u32 }
+
+impl CommunityVotes {
+    fn reported(up: u32, down: u32) -> Option<Self> {
+        (up != 0 || down != 0).then_some(Self { up, down })
+    }
+}
+
+fn community_vote_summary(votes: Option<CommunityVotes>, last_known: bool) -> std::borrow::Cow<'static, str> {
+    match votes {
+        Some(CommunityVotes { up, down }) if last_known =>
+            t!("Last known community votes: {up} up, {down} down", up = up, down = down).into(),
+        Some(CommunityVotes { up, down }) =>
+            t!("Community votes: {up} up, {down} down", up = up, down = down).into(),
+        None => t!("Community rating unavailable").into(),
+    }
 }
 
 fn catalog_page_count(total: u64) -> u32 {
@@ -982,6 +1127,7 @@ impl History {
         self.clear_catalog_pages();
         self.detail_read = None;
         self.favorite.align(None);
+        self.personal_vote.align(None);
     }
 
     fn reset_catalog_for_app(&mut self, app: AppId) {
@@ -1003,6 +1149,7 @@ impl History {
         self.clear_catalog_pages();
         self.detail_read = None;
         self.favorite.align(None);
+        self.personal_vote.align(None);
         self.confirm_unsubscribe = None;
         self.dependency = None;
         self.dependency_path.clear();
@@ -1170,6 +1317,17 @@ impl History {
             .or_else(|| self.browse_items.iter().find(|e| e.id == id))
     }
 
+    fn public_votes(&self, app: AppId, id: u64) -> Option<CommunityVotes> {
+        if self.blocked.contains_key(&(app, id)) {
+            return None;
+        }
+        if let Some(record) = self.detail(app, id).filter(|r| r.detail_cached) {
+            return record.public_votes;
+        }
+        self.catalog_entry(app, id)
+            .and_then(|entry| CommunityVotes::reported(entry.votes_up, entry.votes_down))
+    }
+
     fn is_subscribed_in_view(&self, app: AppId, id: u64) -> Option<bool> {
         if let Some(sub) = self.detail(app, id).and_then(Record::subscription) {
             return Some(sub);
@@ -1259,6 +1417,9 @@ impl History {
 
     fn align_detail_visit(&mut self, visit: Option<DetailVisit>) {
         self.favorite.align(visit);
+        if self.personal_vote.key.is_some_and(|key| Some(key.visit) != visit) {
+            self.personal_vote.align(None);
+        }
         if self.detail_read.as_ref().is_some_and(|read| Some(read.visit) != visit) {
             self.detail_read = None;
         }
@@ -1375,6 +1536,7 @@ impl History {
         }
         self.detail_read = None;
         self.favorite.align(None);
+        self.personal_vote.align(None);
         true
     }
 
@@ -1474,7 +1636,7 @@ impl History {
             row.size = e.size;
         }
         row.creator = e.creator;
-        row.rating = observed_rating(e.votes_up, e.votes_down);
+        row.public_votes = CommunityVotes::reported(e.votes_up, e.votes_down);
         row.detail_cached = true;
         row.detail_subscribed = item.subscribed;
         row.related = related;
@@ -1511,6 +1673,7 @@ impl History {
                     self.disconnected = true;
                     self.detail_read = None;
                     self.favorite.align(None);
+                    self.personal_vote.align(None);
                     self.browse_receipt.retire_pending();
                     self.sub_receipt.retire_pending();
                     self.confirm_unsubscribe = None;
@@ -2079,18 +2242,31 @@ struct SubscriptionScope {
     clip: Rect,
 }
 
-#[derive(Default)]
-struct SubscriptionActivation {
-    last: Option<(u64, SubscriptionScope, Option<super::super::RecordingContactDown>)>,
+trait WorkshopPressScope: Copy + PartialEq {
+    fn bounds(self) -> Rect;
 }
 
-impl SubscriptionActivation {
-    fn observe(&mut self, frame: u64, scope: Option<SubscriptionScope>, activated: bool,
+impl WorkshopPressScope for SubscriptionScope {
+    fn bounds(self) -> Rect { self.bounds }
+}
+
+struct WorkshopActivation<S> {
+    last: Option<(u64, S, Option<super::super::RecordingContactDown>)>,
+}
+
+impl<S> Default for WorkshopActivation<S> {
+    fn default() -> Self { Self { last: None } }
+}
+
+type SubscriptionActivation = WorkshopActivation<SubscriptionScope>;
+
+impl<S: WorkshopPressScope> WorkshopActivation<S> {
+    fn observe(&mut self, frame: u64, scope: Option<S>, activated: bool,
         fresh_a: bool, primary_click: bool, events: &[egui::Event]) -> bool {
         let previous = self.last.take();
         let Some(scope) = scope else { return false };
         let stable = previous.is_some_and(|(old, target, _)| old.checked_add(1) == Some(frame) && target == scope);
-        let (contact, release) = super::super::recording_contact_edges(events, scope.bounds,
+        let (contact, release) = super::super::recording_contact_edges(events, scope.bounds(),
             previous.and_then(|(_, _, contact)| contact), stable);
         self.last = Some((frame, scope, contact));
         activated && stable && ((primary_click && release) || (fresh_a && !primary_click))
@@ -2672,6 +2848,117 @@ fn trigger_catalog_query(bp: &mut BigPicture, f: &mut Frame, app: AppId, tab: Wo
     }
 }
 
+fn vote_button_id(visit: DetailVisit, slot: usize) -> Id {
+    Id::unique(("ws-personal-vote", visit.owner, visit.app, visit.item, slot))
+}
+
+fn vote_direction_slot(direction: VoteDirection) -> usize {
+    match direction { VoteDirection::Up => 0, VoteDirection::Down => 1 }
+}
+
+fn vote_focus(bp: &mut BigPicture, visit: DetailVisit, slot: usize) {
+    let id = vote_button_id(visit, slot);
+    bp.focus.current = Some(id);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+}
+
+fn draw_personal_vote(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
+    key: VoteVisitKey, active: bool,
+) -> Option<Command> {
+    let now = Instant::now();
+    let mut read = None;
+    if active && bp.workshop.personal_vote.status == VoteStatus::Unknown {
+        read = bp.workshop.personal_vote.read(key, now);
+    }
+    if bp.workshop.personal_vote.poll(key, now) {
+        ui.ctx().request_repaint_after(Duration::from_millis(75));
+    }
+    let vote = &bp.workshop.personal_vote;
+    let (label, buttons) = if let Some(review) = vote.review {
+        let label = match review.direction {
+            VoteDirection::Up => t!("Send this upvote?"),
+            VoteDirection::Down => t!("Send this downvote?"),
+        };
+        (label, [
+            Some((t!("Cancel"), QaAction::VoteCancel, Some(VoteAction::Cancel(review)))),
+            Some((t!("Confirm vote"), QaAction::VoteConfirm, Some(VoteAction::Confirm(review)))),
+        ])
+    } else if let VoteStatus::Failed(op) = vote.status {
+        (match op {
+            VoteOp::Read => t!("Your vote could not be checked."),
+            VoteOp::Confirm { .. } => t!("Vote not confirmed. Check your vote before trying again."),
+        }, [Some((t!("Check my vote"), QaAction::VoteRetry, Some(VoteAction::Retry))), None])
+    } else {
+        let observed = match vote.status { VoteStatus::Ready(actual) => Some(actual), _ => None };
+        let label = match vote.status {
+            VoteStatus::Ready(UserVote::Voted(VoteDirection::Up)) => t!("You upvoted this item."),
+            VoteStatus::Ready(UserVote::Voted(VoteDirection::Down)) => t!("You downvoted this item."),
+            VoteStatus::Ready(UserVote::VoteLater) => t!("You chose to vote later."),
+            VoteStatus::Ready(UserVote::NotVoted) => t!("You haven't voted on this item."),
+            VoteStatus::Pending(VoteOp::Confirm { .. }) => t!("Confirming your vote…"),
+            _ => t!("Checking your vote…"),
+        };
+        (label, [
+            Some((t!("Upvote"), QaAction::VoteUp, observed.filter(|&v| v != UserVote::Voted(VoteDirection::Up))
+                .map(|_| VoteAction::Choose(VoteDirection::Up)))),
+            Some((t!("Downvote"), QaAction::VoteDown, observed.filter(|&v| v != UserVote::Voted(VoteDirection::Down))
+                .map(|_| VoteAction::Choose(VoteDirection::Down)))),
+        ])
+    };
+    caption(ui, f, y, label);
+    let mut acted = None;
+    for (slot, button) in buttons.into_iter().enumerate() {
+        let Some((label, qa, action)) = button else {
+            bp.workshop.personal_vote.activation[slot] = Default::default();
+            continue;
+        };
+        let id = vote_button_id(key.visit, slot);
+        let controller = bp.recording_fresh_a && bp.focus.controller_press_on(id) && !bp.focus.moved;
+        let kind = if action.is_some() { paint::Kind::Secondary } else { paint::Kind::Muted };
+        let (rect, hit) = workshop_pill(bp, ui, &f.t, f.s, id,
+            pos2(f.view.left() + f.pad, *y), f.view.width() - 2.0 * f.pad, None, label, kind, qa);
+        *y += rect.height() + (14.0 * f.s).max(8.0);
+        let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+        let scope = hit.response.as_ref().filter(|r| active && acted.is_none() && r.enabled()
+            && r.rect.is_finite() && r.rect.is_positive() && r.rect == r.interact_rect && clip.contains_rect(r.rect))
+            .and_then(|r| action.map(|action| VoteGesture { key, action, bounds: r.rect, clip }));
+        let click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let frame = ui.ctx().cumulative_frame_nr();
+        if ui.input(|i| bp.workshop.personal_vote.activation[slot].observe(frame, scope,
+            hit.activated, controller && hit.focused, click, &i.events))
+        {
+            acted = action;
+        }
+    }
+    if let Some(action) = acted {
+        let vote = &mut bp.workshop.personal_vote;
+        let reply = match action {
+            VoteAction::Choose(direction) => {
+                if vote.review(key, direction) { vote_focus(bp, key.visit, 0); }
+                None
+            }
+            VoteAction::Cancel(review) => {
+                vote.review = None;
+                vote.activation = Default::default();
+                vote_focus(bp, key.visit, vote_direction_slot(review.direction));
+                None
+            }
+            VoteAction::Confirm(review) => {
+                let result = vote.confirm(key, review, now);
+                if result.is_some() { vote_focus(bp, key.visit, vote_direction_slot(review.direction)); }
+                result
+            }
+            VoteAction::Retry => vote.read(key, now),
+        };
+        ui.ctx().request_repaint();
+        return reply.or(read);
+    }
+    if read.is_some() { ui.ctx().request_repaint(); }
+    read
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                    owner: SteamId, app: AppId, selected: Option<u64>) -> f32 {
     let viewer = super::super::identity::viewer(&f.app.state);
@@ -2877,6 +3164,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 
         if let Some(&reason) = bp.workshop.blocked.get(&(app, id)) {
             bp.workshop.favorite.align(None);
+            bp.workshop.personal_vote.align(None);
             bp.workshop.description_page = None;
             if read_failure != Some(reason) {
                 caption(ui, f, &mut y, detail_failure_label(reason));
@@ -2918,10 +3206,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             .or_else(|| catalog.as_ref().map(|c| clean_description(&c.description)))
             .unwrap_or_default();
         let creator = detail.filter(|d| d.detail_cached).map_or(0, |d| d.creator);
-        let rating = match detail.filter(|d| d.detail_cached) {
-            Some(row) => row.rating,
-            None => catalog.as_ref().and_then(|row| observed_rating(row.votes_up, row.votes_down)),
-        };
 
         let local_install = bp.workshop.detail_local_install(app, id);
         let has_item_details = detail.is_some() || catalog.is_some() || dependency.is_some();
@@ -2953,9 +3237,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     caption(ui, f, &mut y, &t!("By {name}", name = name));
                 }
             }
-            if let Some(stars) = rating {
-                caption(ui, f, &mut y, &t!("Workshop rating: {stars}/5", stars = stars));
-            }
             if let Some(parent) = bp.workshop.uncached_dependency_parent(app, id) {
                 caption(ui, f, &mut y, &t!("Required by item #{parent}. No other details are cached.", parent = parent));
             }
@@ -2965,6 +3246,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         // Do not offer account mutations on a local-only observation.
         if !has_item_details {
             bp.workshop.favorite.align(None);
+            bp.workshop.personal_vote.align(None);
             bp.workshop.description_page = None;
             return y - top + 24.0 * s;
         }
@@ -3056,6 +3338,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 f.app.client.send(command);
                 ui.ctx().request_repaint();
             }
+        }
+
+        // Keep an async rating readout after the primary controls. Its
+        // arrival must not reflow their hit rectangles or add a focus item.
+        let fresh_detail = detail_visit.and_then(|visit| bp.workshop.detail_read.as_ref().filter(|read|
+            read.visit == visit && matches!(read.state, DetailReadState::Ready))
+            .map(|read| VoteVisitKey { visit, detail_attempt: read.ticket.attempt }));
+        let vote_key = fresh_detail.filter(|_| mutation_ready && bp.workshop.actionable_item(app, id));
+        bp.workshop.personal_vote.align(vote_key);
+        if catalog.is_some() || bp.workshop.detail(app, id).is_some_and(|row| row.detail_cached) {
+            let cached = fresh_detail.is_none() || bp.workshop.personal_vote.public_may_have_changed;
+            let summary = community_vote_summary(bp.workshop.public_votes(app, id), cached);
+            caption(ui, f, &mut y, &summary);
+        }
+        if let Some(key) = vote_key {
+            if let Some(command) = draw_personal_vote(bp, ui, f, &mut y, key, mutation_active) {
+                f.app.client.send(command);
+            }
+        } else if !online {
+            caption(ui, f, &mut y, t!("Your vote is unavailable offline."));
         }
 
         let mut chosen_dependency = None;
@@ -4518,6 +4820,74 @@ mod tests {
         assert_eq!(state.status, FavoriteStatus::Unknown);
     }
 
+    #[test]
+    fn w52_workshop_vote_ui_waits_for_distinct_confirmation_and_allows_only_read_retry() {
+        let key = VoteVisitKey { visit: detail_visit(8), detail_attempt: 31 };
+        let now = Instant::now();
+        let mut bp = BigPicture::default();
+        let focused = vote_button_id(key.visit, 0);
+        bp.focus.current = Some(focused);
+        let state = &mut bp.workshop.personal_vote;
+        state.align(Some(key));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.pending = Some((now + Duration::from_secs(1), rx));
+        state.status = VoteStatus::Pending(VoteOp::Read);
+        assert!(state.poll(key, now));
+        assert!(!state.review(key, VoteDirection::Up));
+        tx.send(Ok(UserVote::NotVoted)).unwrap();
+        assert!(!state.poll(key, now));
+        assert_eq!(bp.focus.current, Some(focused));
+        let review = VoteReview { expected: UserVote::NotVoted, direction: VoteDirection::Up };
+        assert!(state.confirm(key, review, now).is_none(), "intent alone must not send");
+        assert!(state.review(key, VoteDirection::Up));
+        assert!(state.pending.is_none(), "review is still read-only");
+        assert!(state.confirm(VoteVisitKey { detail_attempt: 32, ..key }, review, now).is_none());
+        assert!(matches!(state.confirm(key, review, now), Some(Command::WorkshopVote(_))));
+        assert!(state.confirm(key, review, now).is_none());
+        assert!(state.public_may_have_changed);
+        assert_eq!(state.status, VoteStatus::Pending(VoteOp::Confirm {
+            expected: review.expected, direction: review.direction,
+        }));
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.pending = Some((now + Duration::from_secs(1), rx));
+        tx.send(Err(VoteFailure::Unconfirmed)).unwrap();
+        assert!(!state.poll(key, now));
+        assert!(!state.review(key, VoteDirection::Up));
+        assert!(matches!(state.read(key, now), Some(Command::WorkshopVote(_))));
+        assert_eq!(state.status, VoteStatus::Pending(VoteOp::Read));
+    }
+
+    #[test]
+    fn w52_workshop_vote_ui_retires_receipt_and_gesture_on_exact_visit_change() {
+        let key = VoteVisitKey { visit: detail_visit(8), detail_attempt: 31 };
+        let now = Instant::now();
+        let mut state = PersonalVoteVisit::default();
+        let bounds = Rect::from_min_size(pos2(20.0, 20.0), vec2(150.0, 50.0));
+        let review = VoteReview { expected: UserVote::NotVoted, direction: VoteDirection::Down };
+        let gesture = VoteGesture { key, action: VoteAction::Confirm(review), bounds, clip: bounds };
+        for next in [
+            None, // offline or exited
+            Some(VoteVisitKey { detail_attempt: 32, ..key }),
+            Some(VoteVisitKey { visit: DetailVisit { app: 12, ..key.visit }, ..key }),
+            Some(VoteVisitKey { visit: DetailVisit { item: 9, ..key.visit }, ..key }),
+            Some(VoteVisitKey { visit: DetailVisit { page_epoch: 11, ..key.visit }, ..key }),
+            Some(VoteVisitKey { visit: DetailVisit { launch_epoch: 4, ..key.visit }, ..key }),
+        ] {
+            state.align(Some(key));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.pending = Some((now + Duration::from_secs(1), rx));
+            state.status = VoteStatus::Pending(VoteOp::Read);
+            assert!(!state.activation[1].observe(1, Some(gesture), false, false, false, &[]));
+            state.align(next);
+            assert!(tx.send(Ok(UserVote::Voted(VoteDirection::Down))).is_err());
+            assert!(!state.poll(key, now));
+            assert_eq!(state.status, VoteStatus::Unknown);
+            assert!(!state.activation[1].observe(2, next.map(|key| VoteGesture { key, ..gesture }),
+                true, true, false, &[]), "an old press cannot confirm on the new visit");
+        }
+    }
+
     fn detail_history(visit: DetailVisit) -> History {
         let mut h = History::default();
         h.bind(visit.owner);
@@ -4699,7 +5069,7 @@ mod tests {
             h.queue_detail_reply(&first, &ok, now);
             assert!(h.poll_detail_read(visit, now).is_none());
             assert!(h.actionable_item(11, 8));
-            assert_eq!(h.detail(11, 8).unwrap().rating, Some(5));
+            assert_eq!(h.public_votes(11, 8), Some(CommunityVotes { up: 4, down: 0 }));
             assert_eq!(h.detail(11, 8).unwrap().creator, 99);
             assert!(h.rearm_detail_read(visit));
             let retry = h.start_detail_read(visit, now).unwrap();
@@ -4729,6 +5099,49 @@ mod tests {
     }
 
     #[test]
+    fn w52_workshop_community_votes_show_small_counts_and_follow_exact_detail() {
+        let visit = detail_visit(8);
+        let now = Instant::now();
+        let mut h = detail_history(visit);
+        h.reset_catalog_for_app(visit.app);
+        h.browse_items.push(WorkshopEntry { id: visit.item, votes_up: 1, ..Default::default() });
+        let cached = CommunityVotes { up: 1, down: 0 };
+        assert_eq!(h.public_votes(visit.app, visit.item), Some(cached));
+        assert!(community_vote_summary(Some(cached), true).contains('1'));
+        assert_ne!(community_vote_summary(Some(cached), true), community_vote_summary(Some(cached), false));
+        assert_eq!(h.public_votes(visit.app, visit.item + 1), None);
+        assert_eq!(h.public_votes(visit.app + 1, visit.item), None);
+
+        let first = h.start_detail_read(visit, now).unwrap();
+        // Zero/omitted public votes never borrow a previous positive count
+        // and cannot be populated from the user's vote.
+        let item = Item { entry: file(visit.item, visit.app), my_vote: Some(true), ..Default::default() };
+        h.queue_detail_reply(&first, &Ok(item), now);
+        assert!(h.poll_detail_read(visit, now).is_none());
+        assert_eq!(h.public_votes(visit.app, visit.item), None);
+        assert_eq!(h.is_subscribed_in_view(visit.app, visit.item), None);
+        assert_eq!(h.favorite.status, FavoriteStatus::Unknown);
+        assert_eq!(CommunityVotes::reported(0, 0), None);
+
+        assert!(h.rearm_detail_read(visit));
+        let refresh = h.start_detail_read(visit, now).unwrap();
+        let entry = FileEntry { votes_up: u32::MAX, votes_down: u32::MAX, ..file(visit.item, visit.app) };
+        h.queue_detail_reply(&refresh, &Ok(Item { entry, ..Default::default() }), now);
+        assert!(h.poll_detail_read(visit, now).is_none());
+        let fresh = CommunityVotes { up: u32::MAX, down: u32::MAX };
+        assert_eq!(h.public_votes(visit.app, visit.item), Some(fresh));
+        h.disconnected = true;
+        assert_eq!(h.public_votes(visit.app, visit.item), Some(fresh));
+
+        h.disconnected = false;
+        assert!(h.rearm_detail_read(visit));
+        let denied = h.start_detail_read(visit, now).unwrap();
+        h.queue_detail_reply(&denied, &Err(WorkshopItemFailure::Private), now);
+        assert!(h.poll_detail_read(visit, now).is_none());
+        assert_eq!(h.public_votes(visit.app, visit.item), None);
+    }
+
+    #[test]
     fn w47_workshop_description_pages_keep_bounded_unicode_and_do_not_follow_markup() {
         let description = format!("[b]Visible[/b] [spoiler]private_fixture[/spoiler] {} trailing", "界".repeat(600));
         let item = Item { description, ..Default::default() };
@@ -4741,8 +5154,6 @@ mod tests {
             text.split_whitespace().collect::<String>());
         let bounded = clean_description(&"界".repeat(DESCRIPTION_LIMIT + 5));
         assert!(bounded.ends_with('…') && bounded.chars().count() == DESCRIPTION_LIMIT + 1);
-        assert_eq!(observed_rating(2, 0), None);
-        assert_eq!(observed_rating(u32::MAX, u32::MAX), Some(3));
     }
 
     #[test]
