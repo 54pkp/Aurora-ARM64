@@ -764,3 +764,48 @@ fn w50_bluetooth_live_only_reads_existing_rf_and_bluez_sources() {
     assert_eq!(bt.power, BluetoothPower::Unknown);
     assert_eq!(bt.connected_count(), 0);
 }
+
+#[test]
+fn w52_host_telemetry_wake_retires_still_fresh_observations_and_cpu_baseline() {
+    let now = Instant::now();
+    let before = HostReadStamp { started: now, wake_epoch: 7 };
+    let after = HostReadStamp { started: now + Duration::from_millis(1), wake_epoch: 8 };
+    let next = HostReadStamp { started: now + Duration::from_millis(2), wake_epoch: 8 };
+    let mut load = HostLoad::default();
+    load.update(before, Some([0; 8]), Some(64.0));
+    let temperatures = HostTemperatureSample { stamp: before, celsius: (Some(61.5), Some(73.0)) };
+
+    assert_eq!(load.at(now, 7), (None, Some(64.0)));
+    assert_eq!(temperatures.for_hud(now, 7, true), (Some(61.5), Some(73.0)));
+    // Less than a frame of monotonic time may have passed across real suspend.
+    assert_eq!(load.at(after.started, 8), (None, None));
+    assert_eq!(temperatures.for_hud(after.started, 8, true), (None, None));
+    load.update(after, Some([0, 0, 2, 2, 0, 0, 0, 0]), Some(0.0));
+    assert_eq!(load.at(after.started, 8), (None, Some(0.0)));
+    load.update(next, Some([0, 0, 3, 3, 0, 0, 0, 0]), None);
+    assert_eq!(load.at(next.started, 8), (Some(50.0), None));
+
+    let post_wake = HostTemperatureSample { stamp: after, celsius: (None, Some(67.0)) };
+    assert_eq!(post_wake.for_hud(after.started, 8, true), (None, Some(67.0)));
+    assert_eq!(post_wake.for_hud(after.started, 8, false), (None, None));
+    assert_eq!(post_wake.for_hud(after.started + HOST_TEMPERATURE_MAX_AGE
+        + Duration::from_nanos(1), 8, true), (None, None));
+}
+
+#[test]
+fn w52_host_telemetry_publish_rejects_pre_wake_late_and_expired_reads() {
+    let now = Instant::now();
+    let old = HostReadStamp { started: now, wake_epoch: 7 };
+    let new = HostReadStamp { started: now + Duration::from_millis(1), wake_epoch: 8 };
+    let later = HostReadStamp { started: now + Duration::from_millis(2), wake_epoch: 8 };
+    for max_age in [HOST_LOAD_MAX_AGE, HOST_TEMPERATURE_MAX_AGE] {
+        assert!(!old.can_publish(None, new.started, 8, max_age));
+        assert!(!old.can_publish(Some(new), new.started, 8, max_age));
+        assert!(new.can_publish(Some(old), new.started, 8, max_age));
+        assert!(!new.can_publish(Some(later), later.started, 8, max_age));
+        assert!(!new.can_publish(Some(new), new.started, 8, max_age));
+        assert!(!new.can_publish(None, now, 8, max_age));
+        assert!(new.can_publish(None, new.started + max_age, 8, max_age));
+        assert!(!new.can_publish(None, new.started + max_age + Duration::from_nanos(1), 8, max_age));
+    }
+}
