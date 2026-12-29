@@ -392,8 +392,8 @@ pub(crate) struct HomeModel {
     pub store_unconfirmed: bool,
 }
 
-// Keep the current library owner/country/language observation bound to
-// the new model GID. A stale/reordered ordinal is not article authority.
+// Keep the current login and library owner/country/language observation
+// bound to the new model GID. A stale/reordered ordinal is not article authority.
 #[derive(Clone)]
 struct HomeNewsLive {
     scope_valid: bool,
@@ -402,13 +402,19 @@ struct HomeNewsLive {
     failed: bool,
     exhausted: bool,
     owner: SteamId,
+    login_epoch: u64,
     country: String,
     language: &'static str,
     articles: Vec<(AppId, usize, String)>,
 }
 
 fn home_news_live_id() -> Id { Id::unique("bp-home-live-news-observation") }
-fn home_news_retry_id() -> Id { Id::unique("bp-home-news-retry") }
+fn home_news_retry_id(live: &HomeNewsLive) -> Id {
+    Id::unique(("bp-home-news-retry", live.owner, live.login_epoch, &live.country, live.language))
+}
+fn home_news_retry_available(live: &HomeNewsLive) -> bool {
+    live.scope_valid && live.online && live.failed && live.exhausted
+}
 fn home_news_retry_request_id() -> Id { Id::unique("bp-home-news-retry-request") }
 fn home_news_live(ctx: &egui::Context) -> Option<HomeNewsLive> {
     ctx.data(|d| d.get_temp(home_news_live_id()))
@@ -425,7 +431,7 @@ fn verified_news_gid<'a>(live: &'a HomeNewsLive, card: &HomeNewsCard) -> Option<
 fn news_card_id(live: Option<&HomeNewsLive>, card: &HomeNewsCard) -> Id {
     if let Some(live) = live {
         if let Some(gid) = verified_news_gid(live, card) {
-            return Id::unique(("bp-news-gid", live.owner, &live.country, live.language, card.app_id, gid));
+            return Id::unique(("bp-news-gid", live.owner, live.login_epoch, &live.country, live.language, card.app_id, gid));
         }
     } else if !card.gid.trim().is_empty() {
         // Local/synthetic presentation identity is stable, not authority to
@@ -448,7 +454,9 @@ fn home_news_focus_uses_gid_not_reordered_index() {
 
 fn observed_news_focus(ctx: &egui::Context, model: &HomeModel, id: Id) -> bool {
     let live = home_news_live(ctx);
-    id == home_news_retry_id() || model.news.iter().any(|card| news_card_id(live.as_ref(), card) == id)
+    model.show_whats_new && (model.news.is_empty()
+        && live.as_ref().is_some_and(|v| home_news_retry_available(v) && id == home_news_retry_id(v))
+        || model.news.iter().any(|card| news_card_id(live.as_ref(), card) == id))
 }
 
 fn sync_news_focus(bp: &mut BigPicture, ctx: &egui::Context, model: &HomeModel, live: Option<&HomeNewsLive>) {
@@ -456,13 +464,20 @@ fn sync_news_focus(bp: &mut BigPicture, ctx: &egui::Context, model: &HomeModel, 
     let mut ids = if model.show_whats_new {
         model.news.iter().map(|card| news_card_id(live, card)).collect::<Vec<_>>()
     } else { Vec::new() };
-    if live.is_some_and(|v| v.scope_valid && v.online && v.exhausted) { ids.push(home_news_retry_id()); }
+    if model.show_whats_new && model.news.is_empty()
+        && let Some(v) = live.filter(|v| home_news_retry_available(v))
+    {
+        ids.push(home_news_retry_id(v));
+    }
     let old = ctx.data_mut(|d| {
         let old = d.get_temp::<Vec<Id>>(key).unwrap_or_default();
         d.insert_temp(key, ids.clone());
         old
     });
     if model.active_tab == HomeTab::WhatsNew && bp.focus.current.is_some_and(|id| old.contains(&id) && !ids.contains(&id)) {
+        // A press owned by a retired card/retry is not a press on the tab or
+        // on a replacement from the new authenticated news observation.
+        bp.focus.take_press();
         bp.focus.current = Some(HomeTab::WhatsNew.id());
         bp.focus.by_pointer = false;
         bp.focus.moved = true;
@@ -1071,10 +1086,10 @@ fn paint_news_status(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f
     let p = ui.painter().with_clip_rect(clip);
     paint::line(&p, pos2(left, top + 24.0 * s), Align2::LEFT_CENTER, label,
         w::font(16.0 * s), SpPalette::LABEL_SUBTEXT, width * 0.6);
-    if live.scope_valid && live.online && live.exhausted {
+    if home_news_retry_available(live) {
         let button = Rect::from_min_size(pos2(left + width * 0.65, top), vec2((width * 0.35).min(150.0 * s), rect.height()));
         let (dragged, _) = news_gesture(ui, "retry", button.intersect(clip), s);
-        let hit = bp.focus.item(ui, home_news_retry_id(), button, if dragged { Rect::NOTHING } else { clip }, Place::Page);
+        let hit = bp.focus.item(ui, home_news_retry_id(live), button, if dragged { Rect::NOTHING } else { clip }, Place::Page);
         p.rect_filled(button, primitives::corner_radius(SpMetrics::RADIUS_SM * s),
             if hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
         paint::line(&p, button.center(), Align2::CENTER_CENTER, t!("Retry"),
@@ -1506,6 +1521,7 @@ pub(crate) fn draw(
     let live = if model.show_whats_new && !f.app.demo {
         let online = f.app.state.online();
         let owner = f.app.state.steam_id;
+        let login_epoch = f.app.qam_identity_epochs().0;
         let allowed = crate::offline_ui::session_owner(&f.app.state).is_some();
         let country = match f.app.state.country.trim() {
             "" => "us".to_owned(),
@@ -1518,7 +1534,7 @@ pub(crate) fn draw(
         let (scope_valid, pending, failed, exhausted, articles) =
             observation.unwrap_or((false, false, false, false, Vec::new()));
         Some(HomeNewsLive { scope_valid, online, pending: pending || (!scope_valid && online && allowed && available),
-            failed, exhausted, owner, country, language, articles })
+            failed, exhausted, owner, login_epoch, country, language, articles })
     } else { None };
     // The old upstream model can contain the previous slot until the end-of-
     // frame flush. No old-owner or unbound cards may be painted or activated.
@@ -5834,7 +5850,7 @@ mod tests {
         }).collect();
         HomeNewsLive {
             scope_valid: true, online: true, pending: false, failed: false, exhausted: false,
-            owner: 1, country: "us".into(), language: "english", articles,
+            owner: 1, login_epoch: 1, country: "us".into(), language: "english", articles,
         }
     }
 
@@ -6006,7 +6022,7 @@ mod tests {
         let card = HomeNewsCard { app_id: 42, post_index: 3, gid: "gid-a".into(), title: "Fixture".into(), summary: String::new(),
             source_meta: "Real source".into(), image_urls: Vec::new() };
         let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
-            exhausted: false, owner: 1, country: "us".into(), language: "english",
+            exhausted: false, owner: 1, login_epoch: 1, country: "us".into(), language: "english",
             articles: vec![(42, 3, "gid-a".into())] };
         let first = news_card_id(Some(&live), &card);
         let mut reordered = card.clone();
@@ -6019,10 +6035,62 @@ mod tests {
         live.articles.push((42, 0, "gid-a".into()));
         assert_eq!(verified_news_gid(&live, &reordered), None);
         live.articles.pop();
+        let old_retry = home_news_retry_id(&live);
+        live.online = false;
+        assert_eq!(first, news_card_id(Some(&live), &reordered), "offline retains authenticated GID");
+        live.online = true;
+        live.login_epoch += 1;
+        assert_ne!(first, news_card_id(Some(&live), &reordered), "same owner, new login");
+        assert_ne!(old_retry, home_news_retry_id(&live));
+        live.login_epoch -= 1;
         live.owner = 2;
         assert_ne!(first, news_card_id(Some(&live), &reordered));
         live.scope_valid = false;
         assert_eq!(news_card_id(Some(&live), &reordered), Id::unique(("bp-news", 42_u32, 0_usize)));
+    }
+
+    #[test]
+    fn w51_news_retired_login_card_and_retry_cannot_retarget_pending_confirm() {
+        let ctx = egui::Context::default();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let mut live = w25_news_fixture(&mut model);
+        let mut bp = BigPicture::default();
+        let card = news_card_id(Some(&live), &model.news[0]);
+        bp.focus.current = Some(card);
+        sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+        live.login_epoch += 1;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            bp.focus.begin(ui, None, true);
+            assert!(bp.focus.controller_press_on(card));
+            sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+            assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+            assert!(!bp.focus.take_press(), "retired card's confirm must not retarget");
+        }).textures_delta.clear();
+
+        model.news.clear();
+        live.failed = true;
+        live.exhausted = true;
+        let retry = home_news_retry_id(&live);
+        bp.focus.current = Some(retry);
+        sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+        ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
+        assert!(observed_news_focus(&ctx, &model, retry));
+        live.login_epoch += 1;
+        ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
+        assert!(!observed_news_focus(&ctx, &model, retry));
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            bp.focus.begin(ui, None, true);
+            assert!(bp.focus.controller_press_on(retry));
+            sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+            assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+            assert!(!bp.focus.take_press(), "retired retry's confirm must not retarget");
+        }).textures_delta.clear();
+
+        let current_retry = home_news_retry_id(&live);
+        assert!(observed_news_focus(&ctx, &model, current_retry));
+        live.failed = false;
+        ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live));
+        assert!(!observed_news_focus(&ctx, &model, current_retry));
     }
 
     #[test]
