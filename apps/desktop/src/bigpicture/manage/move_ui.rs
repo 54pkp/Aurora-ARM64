@@ -286,7 +286,7 @@ fn library_content_note(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ReviewedSpace {
     bytes: u64,
     valid_until: std::time::Instant,
@@ -294,6 +294,38 @@ struct ReviewedSpace {
 
 impl ReviewedSpace {
     fn current(self, now: std::time::Instant) -> bool { now < self.valid_until }
+}
+
+// The same row can change from a harmless Recheck to consenting to a
+// different capacity. Never reuse its interaction identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SpaceAction {
+    Checking,
+    Recheck,
+    ExpiredRecheck,
+    Confirm(ReviewedSpace),
+}
+
+#[derive(Clone, Copy)]
+struct PresentedSpaceAction {
+    action: SpaceAction,
+    frame: u64,
+    rect: Rect,
+}
+
+fn observe_presented_space_action(
+    previous: &mut Option<PresentedSpaceAction>,
+    action: SpaceAction,
+    frame: u64,
+    rect: Rect,
+    visible: bool,
+) -> bool {
+    let displayed = visible && action != SpaceAction::Checking;
+    let continuous = displayed && previous.is_some_and(|old| {
+        old.action == action && old.rect == rect && old.frame.checked_add(1) == Some(frame)
+    });
+    *previous = displayed.then_some(PresentedSpaceAction { action, frame, rect });
+    continuous
 }
 
 enum SpaceProbe {
@@ -309,8 +341,15 @@ impl SpaceProbe {
 
     fn expired(&self) -> bool { matches!(self, Self::Expired) }
 
-    fn confirmation_action(&self) -> &'static str {
-        if self.expired() { "expired-recheck" } else { "confirm" }
+    fn confirmation_action(&self, confirming: Option<ReviewedSpace>) -> SpaceAction {
+        match self {
+            // The independent second read is not a new user choice. Preserve
+            // focus/identity while resolving the already reviewed capacity.
+            Self::Checking { .. } => confirming.map_or(SpaceAction::Checking, SpaceAction::Confirm),
+            Self::Ready(Ok(capacity)) => SpaceAction::Confirm(confirming.unwrap_or(*capacity)),
+            Self::Ready(Err(_)) => SpaceAction::Recheck,
+            Self::Expired => SpaceAction::ExpiredRecheck,
+        }
     }
 
     // Preserve the old checking deadline. Success is then leased from the
@@ -570,6 +609,7 @@ pub(super) struct StartMoveReview {
     space: SpaceProbe,
     shader_cache: ShaderSlot,
     confirming: Option<ReviewedSpace>,
+    presented_space_action: Option<PresentedSpaceAction>,
 }
 
 impl StartMoveReview {
@@ -581,9 +621,8 @@ impl StartMoveReview {
         self.origin().with((self.opened_frame, action))
     }
 
-    fn confirm_button(&self) -> Id {
-        // Expiry changes the actual action identity, not only its label.
-        self.button(self.space.confirmation_action())
+    fn confirm_button(&self, action: SpaceAction) -> Id {
+        self.button("space-action").with(action)
     }
 
     fn observe_space(&mut self, now: std::time::Instant, wake: impl FnOnce(std::time::Duration)) -> Option<SpaceResult> {
@@ -1899,7 +1938,8 @@ fn render_d01_move_modal(
     let probe = probe.as_ref();
     let expired = r.space.expired();
     let cancel_id = r.button("cancel");
-    let confirm_id = r.confirm_button();
+    let confirm_action = r.space.confirmation_action(r.confirming);
+    let confirm_id = r.confirm_button(confirm_action);
     let fresh = next == Some(cancel_id);
     let escaped = !matches!(bp.focus.current, Some(row) if row == cancel_id || row == confirm_id);
     if fresh || escaped {
@@ -2003,6 +2043,13 @@ fn render_d01_move_modal(
         bp.manage.review = Some(Review::Start(r));
         return;
     }
+    let actionable_footer = !fresh && !scrolling && probe.is_some()
+        && confirm_hit.as_ref().and_then(|hit| hit.response.as_ref()).is_some_and(|resp| resp.enabled());
+    // A release or A arriving with the first ready paint has not reviewed
+    // these bytes. Require a previous real paint of this action.
+    let action_presented = observe_presented_space_action(
+        &mut r.presented_space_action, confirm_action, visit.frame, confirm_rect, actionable_footer,
+    );
     if scrolling || !confirm_hit.as_ref().is_some_and(|hit| hit.focused && hit.response.is_some()) {
         r.confirming = None;
     }
@@ -2025,6 +2072,7 @@ fn render_d01_move_modal(
         if !fresh
             && !escaped
             && !scrolling
+            && action_presented
             && confirm_hit.is_some_and(|hit| hit.response.is_some()
                 && fresh_confirmation(hit.activated, bp.focus.moved, visit.frame, r.visit.frame))
             && probe.is_some()
@@ -2304,8 +2352,11 @@ pub(super) fn show(
         let probe = probe.as_ref();
         let expired = r.space.expired();
         let cancel_id = r.button("cancel");
-        let confirm_id = r.confirm_button();
-        if next == Some(cancel_id) || (expired && bp.focus.current == Some(r.button("confirm"))) {
+        let confirm_action = r.space.confirmation_action(r.confirming);
+        let confirm_id = r.confirm_button(confirm_action);
+        if next == Some(cancel_id)
+            || !matches!(bp.focus.current, Some(row) if row == cancel_id || row == confirm_id)
+        {
             super::enter_move_cancel(bp, cancel_id);
         }
         // One adjacent row below Cancel (or above Confirm) plus breathing room.
@@ -2328,12 +2379,13 @@ pub(super) fn show(
         .activated;
         *y += row_step;
         let status = move_space_status(probe, expired);
+        let confirm_rect = row(*y);
         let confirm_hit = super::steam_or_aurora_row(
             bp,
             ui,
             f,
             confirm_id,
-            row(*y),
+            confirm_rect,
             icons::DRIVES,
             if matches!(probe, Some(Err(_))) { t!("Recheck storage") } else { t!("Confirm move") },
             &status,
@@ -2347,6 +2399,12 @@ pub(super) fn show(
             bp.manage.review = Some(Review::Start(r));
             return;
         }
+        let action_presented = observe_presented_space_action(
+            &mut r.presented_space_action, confirm_action, visit.frame, confirm_rect,
+            probe.is_some()
+                && ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect()).contains_rect(confirm_rect)
+                && confirm_hit.response.as_ref().is_some_and(|resp| resp.enabled()),
+        );
         if !confirm_hit.focused || confirm_hit.response.is_none() {
             r.confirming = None;
         }
@@ -2370,7 +2428,7 @@ pub(super) fn show(
             }
             // Recheck the live mounts and the exact space the user reviewed.
             // Only a later, still-current UI visit can dispatch the command.
-            if confirm_hit.response.is_some() && ui.ctx().current_pass_index() == 0
+            if action_presented && confirm_hit.response.is_some() && ui.ctx().current_pass_index() == 0
                 && fresh_confirmation(confirm_hit.activated, bp.focus.moved, visit.frame, r.visit.frame)
                 && probe.is_some()
             {
@@ -2568,6 +2626,7 @@ pub(super) fn show(
                 space,
                 shader_cache,
                 confirming: None,
+                presented_space_action: None,
                 visit,
                 opened_frame: visit.frame,
                 copy: copy.clone(),
@@ -3164,21 +3223,54 @@ fn w51_reviewed_capacity_expires_even_during_second_check_or_late_paint() {
     let old = ready.ready_capacity().unwrap();
     assert_eq!(old.valid_until, start + SPACE_REVIEW_TTL);
     let origin = Id::unique("synthetic-review");
-    let confirm_id = origin.with(ready.confirmation_action());
-    assert_eq!(ready.confirmation_action(), "confirm");
+    let confirm_id = origin.with(ready.confirmation_action(None));
+    assert_eq!(ready.confirmation_action(None), SpaceAction::Confirm(old));
     let second = SpaceSlot::default();
     let mut in_flight = SpaceProbe::Checking { slot: second.clone(),
         deadline: old.valid_until + PROBE_TIMEOUT };
     let mut consent = Some(old);
     expire_reviewed_space(&mut consent, &mut in_flight, old.valid_until);
     assert!(consent.is_none() && in_flight.expired());
-    assert_eq!(in_flight.confirmation_action(), "expired-recheck");
-    assert_ne!(confirm_id, origin.with(in_flight.confirmation_action()));
+    assert_eq!(in_flight.confirmation_action(consent), SpaceAction::ExpiredRecheck);
+    assert_ne!(confirm_id, origin.with(in_flight.confirmation_action(consent)));
     second.set(SpaceSample { result: Ok(8192), checked_at: old.valid_until }).unwrap();
     let observed = in_flight.observe(old.valid_until, |_| panic!());
     assert_eq!(observed, Some(Err(StorageError::SpaceUnknown)));
     assert_eq!(review_step(false, consent.map(|c| c.bytes), observed.as_ref()), ReviewStep::Wait);
     assert_eq!(review_step(true, consent.map(|c| c.bytes), observed.as_ref()), ReviewStep::Cancel);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_review_recheck_and_new_sample_cannot_reuse_confirmation() {
+    let clock = std::time::Instant::now();
+    let old = ReviewedSpace { bytes: 8192, valid_until: clock + SPACE_REVIEW_TTL };
+    let refreshed = ReviewedSpace { valid_until: old.valid_until + PROBE_TIMEOUT, ..old };
+    let checking = SpaceProbe::Checking { slot: SpaceSlot::default(), deadline: clock + PROBE_TIMEOUT };
+    let retry = SpaceProbe::Ready(Err(StorageError::SpaceUnknown));
+    let ready = SpaceProbe::Ready(Ok(refreshed));
+    let recheck = retry.confirmation_action(None);
+    let confirm = ready.confirmation_action(None);
+    assert_ne!(checking.confirmation_action(None), recheck);
+    assert_ne!(confirm, recheck);
+    assert_ne!(confirm, SpaceAction::Confirm(old), "the same byte count is a different sample");
+    assert_eq!(checking.confirmation_action(Some(old)), SpaceAction::Confirm(old));
+    assert_eq!(ready.confirmation_action(Some(old)), SpaceAction::Confirm(old));
+
+    let rect = Rect::from_min_size(pos2(32.0, 40.0), vec2(130.0, 44.0));
+    let mut seen = None;
+    assert!(!observe_presented_space_action(&mut seen, recheck, 7, rect, true));
+    assert!(observe_presented_space_action(&mut seen, recheck, 8, rect, true));
+    // Even if the background probe finishes before a Checking paint, a
+    // release from Recheck cannot consent here.
+    assert!(!observe_presented_space_action(&mut seen, confirm, 9, rect, true));
+    assert!(observe_presented_space_action(&mut seen, confirm, 10, rect, true));
+    assert!(!observe_presented_space_action(&mut seen, confirm, 11, rect, false));
+    assert!(!observe_presented_space_action(&mut seen, confirm, 12, rect, true));
+    let moved = rect.translate(vec2(0.0, 1.0));
+    assert!(!observe_presented_space_action(&mut seen, confirm, 13, moved, true));
+    assert!(!observe_presented_space_action(&mut seen, confirm, 15, moved, true));
+    assert!(observe_presented_space_action(&mut seen, confirm, 16, moved, true));
 }
 
 #[cfg(test)]
