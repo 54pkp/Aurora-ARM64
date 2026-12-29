@@ -1597,6 +1597,14 @@ fn take_steam_sticky_header(ctx: &egui::Context) -> Option<StickyDeckyHeader> {
 }
 
 impl SectionState {
+    fn finish_performance_view(&mut self, was_basic: bool, basic: bool) {
+        // The per-game switch above this button is added/removed on the next
+        // paint. A manual offset for the old face must not suppress its reveal.
+        if was_basic != basic && self.focus.current == Some(qa_id("perf-advanced-view")) {
+            self.steam_manual_row = None;
+        }
+    }
+
     fn reveal_pending_steam_row(&mut self, viewport: Rect, height: f32, scale: f32, row: Rect) -> bool {
         let view = viewport.height();
         if !viewport.is_finite() || !viewport.is_positive() || !height.is_finite()
@@ -4485,6 +4493,57 @@ fn w21_qam_reveal_uses_content_coords_and_stays_clamped() {
     assert_eq!(section.scroll.target, 200.0);
 }
 
+#[cfg(test)]
+#[test]
+fn w52_performance_view_reflows_after_manual_scroll_without_losing_the_button() {
+    use super::steam_ui::qam::performance::{VIEW_MODE_ROW_HEIGHT, view_mode_button_face};
+    let id = qa_id("perf-advanced-view");
+    for s in [1.0, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let view = Rect::from_min_size(pos2(40.0, 80.0), vec2(280.0 * s, 160.0 * s));
+        let mut state = SectionState::default();
+        state.focus.current = Some(id);
+        state.scroll.pos = 140.0 * s;
+        state.scroll.target = state.scroll.pos;
+        for frame in 0..5 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let manual = frame == 0;
+                let basic = frame < 3;
+                let switched = frame == 2;
+                let page = clipped_child(ui, view, view);
+                state.focus.begin_drawer(&page, None, switched, |_| false, false);
+                let top = view.top() - state.scroll.pos;
+                // The per-game switch occupies 48 CSS px above the same face
+                // only after the accepted Basic -> Advanced action repaints.
+                let y = top + if basic { 246.0 } else { 294.0 } * s;
+                let row = Rect::from_min_size(pos2(view.left(), y), vec2(view.width(), VIEW_MODE_ROW_HEIGHT * s));
+                let face = view_mode_button_face(row, s).unwrap();
+                let hit = state.focus.item(&page, id, face, view, Place::Page);
+                assert!(hit.focused);
+                assert_eq!(hit.activated, switched);
+                state.focus.end(&[id], id);
+                let height = if basic { 360.0 } else { 720.0 } * s;
+                state.reveal_steam_row(view, height, s, manual, None);
+                state.scroll.follow_drawer(&state.focus, view, manual);
+                state.scroll.clamp(height, view.height());
+                state.scroll.step(&page);
+                state.finish_performance_view(basic, basic && !switched);
+                if basic {
+                    assert!(view.contains_rect(face));
+                    assert_eq!(state.scroll.pos, 140.0 * s, "keep the user's offset on the old layout");
+                } else if frame == 3 {
+                    assert!(face.bottom() > view.bottom());
+                } else {
+                    assert!(view.contains_rect(face));
+                    assert!(face.bottom() <= view.bottom() - STEAM_QAM_FADE * s);
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+}
+
 pub(super) fn show(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, launcher: LauncherQamFrame,
 ) {
@@ -4739,6 +4798,7 @@ fn show_with_geometry(
     let active_rail_tabs = drawer.steam_rail_tabs();
     let active_rail_ids = visible_rail_ids(active_rail_tabs.len());
     let active_steam_tab = drawer.active_steam_tab();
+    let was_basic = drawer.perf_profile.steam_basic_view();
     let help_active = drawer.help_active;
     let active_section = drawer.section;
     let body_input_blocked = steam_skin && drawer.body_input_gate.blocked();
@@ -5527,6 +5587,9 @@ fn show_with_geometry(
         body_active && !close,
         !did_reveal && !(steam_skin && sticky_header.is_some()),
     );
+    if steam_skin && active_steam_tab == SteamRailTab::Performance {
+        section.finish_performance_view(was_basic, drawer.perf_profile.steam_basic_view());
+    }
     // In Steam Game Mode, rows render white-fill/dark-ink focus directly; suppress Aurora's accent ring.
     if !steam_skin {
         section.focus.paint_ring(ui, &theme, s, 12.0 * s, body_clip);
