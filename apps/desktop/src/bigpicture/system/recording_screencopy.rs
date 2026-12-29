@@ -1148,6 +1148,26 @@ fn pcm_proof<T>(result: Result<T>, fault: &mut bool) -> Result<T> {
     result.inspect_err(|_| *fault = true)
 }
 
+fn check_pcm_age(pts: u64, now: u64) -> Result<()> {
+    if now.checked_sub(pts).is_some_and(|age| age <= FRESH_NS) {
+        Ok(())
+    } else {
+        Err(io::Error::other("stale game PCM source"))
+    }
+}
+
+fn write_live_pcm(
+    pts: u64,
+    now: impl FnOnce() -> Result<u64>,
+    proof_fault: &mut bool,
+    write: impl FnOnce() -> Result<usize>,
+) -> Result<usize> {
+    // A nonblocking retry gets no new capture freshness budget. Recheck
+    // inside the live lease, even if the pipe has not accepted a first byte.
+    pcm_proof(now().and_then(|now| check_pcm_age(pts, now)), proof_fault)?;
+    write()
+}
+
 fn pcm_write_wake_current(current: bool) -> Result<()> {
     if current { Ok(()) } else {
         Err(io::Error::new(io::ErrorKind::PermissionDenied,
@@ -1186,20 +1206,14 @@ impl PcmFeed {
                     if !current(&source){return Err(cancelled());}
                     pcm_proof(wake.ensure_current(),&mut proof_fault)?;
                     pcm_proof(check_pcm_packet(&packet,epoch,previous),&mut proof_fault)?;
-                    if !pcm_proof(now_monotonic_ns(),&mut proof_fault)?
-                        .checked_sub(packet.pts_ns).is_some_and(|age|age<=FRESH_NS){
-                        return pcm_proof(Err(io::Error::other("stale game PCM source")),&mut proof_fault);
-                    }
+                    pcm_proof(now_monotonic_ns().and_then(|now|check_pcm_age(packet.pts_ns,now)),&mut proof_fault)?;
                     previous=packet.pts_ns;
                     let end=pcm_proof(packet.end_ns().ok_or_else(||io::Error::other("invalid PCM end timestamp")),&mut proof_fault)?;
                     let placement=loop {
                         if !current(&source){ return Err(cancelled()); }
                         // Never wait on a stale or revoked audio packet, and
                         // never compress a short video gap into repeated audio.
-                        if !pcm_proof(now_monotonic_ns(),&mut proof_fault)?
-                            .checked_sub(packet.pts_ns).is_some_and(|age|age<=FRESH_NS){
-                            return pcm_proof(Err(io::Error::other("stale game PCM while awaiting video")),&mut proof_fault);
-                        }
+                        pcm_proof(now_monotonic_ns().and_then(|now|check_pcm_age(packet.pts_ns,now)),&mut proof_fault)?;
                         match pcm_proof(clock.pcm_placement(packet.pts_ns,end,previous_ms,!sent_header),&mut proof_fault)? {
                             PcmPlacement::WaitForVideo=>thread::sleep(Duration::from_millis(2)),
                             position=>break position,
@@ -1224,7 +1238,7 @@ impl PcmFeed {
                             let result=if drain {pipe.write(bytes)} else {
                                 grant.submit_if_current(||{
                                     if flag.load(Ordering::Acquire)||!game.is_live()||!source.is_current(epoch){return Err(cancelled());}
-                                    pipe.write(bytes)
+                                    write_live_pcm(packet.pts_ns,now_monotonic_ns,&mut proof_fault,||pipe.write(bytes))
                                 })
                             };
                             match result {
@@ -1694,6 +1708,26 @@ mod tests{
         assert!(!pcm_feed_failed(false,false,false)); // clean ordinary stop
         assert!(pcm_feed_failed(true,false,false)); // incomplete packet
         assert!(pcm_feed_failed(false,false,true)); // unexpected live source exit
+    }
+
+    #[test]
+    fn w52_pcm_write_retry_does_not_renew_source_freshness() {
+        let pts = 9_000_000_000;
+        let mut fault = false;
+        let blocked = write_live_pcm(pts, || Ok(pts + FRESH_NS), &mut fault, || {
+            Err(io::ErrorKind::WouldBlock.into())
+        });
+        assert_eq!(blocked.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(!fault); // backpressure, not a failed proof
+        let retry = write_live_pcm(pts, || Ok(pts + FRESH_NS + 1), &mut fault, || {
+            panic!("expired PCM must not reach the encoder, even on its first write")
+        });
+        assert!(retry.is_err());
+        assert!(pcm_feed_failed(false, fault, false)); // a later stop cannot clear it
+
+        let mut valid_fault = false;
+        assert_eq!(write_live_pcm(pts, || Ok(pts + FRESH_NS), &mut valid_fault, || Ok(1)).unwrap(), 1);
+        assert!(!valid_fault);
     }
 
     #[test]
