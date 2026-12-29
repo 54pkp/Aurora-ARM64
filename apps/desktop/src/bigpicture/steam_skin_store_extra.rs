@@ -161,9 +161,9 @@ impl DiscoveryAction {
 /// Render specification for a single Discovery Queue card.
 #[derive(Clone, Debug)]
 pub(crate) struct DiscoveryQueueCardSpec<'a> {
-    /// 1-based current index in the queue (clamped to `1..=queue_total.max(1)`).
+    /// Actual one-based current index; unknown/out-of-range is not a new item.
     pub queue_index: usize,
-    /// Total items in the queue (clamped to `>= 1` for display).
+    /// Actual total items, including an empty queue.
     pub queue_total: usize,
     pub title: &'a str,
     pub tags: &'a [&'a str],
@@ -177,9 +177,17 @@ pub(crate) struct DiscoveryQueueCardSpec<'a> {
 
 impl<'a> DiscoveryQueueCardSpec<'a> {
     pub(crate) fn progress_label(&self) -> String {
-        let total = self.queue_total.max(1);
-        let index = self.queue_index.clamp(1, total);
-        format!("{} · {index} / {total}", i18n::t!("Discovery queue"))
+        let total = self.queue_total;
+        let label = i18n::t!("Discovery queue");
+        if total == 0 {
+            return format!("{label} · 0 / 0");
+        }
+        if (1..=total).contains(&self.queue_index) {
+            format!("{label} · {} / {total}", self.queue_index)
+        } else {
+            // A stale or missing cursor should not invent the first/last game.
+            format!("{label} · – / {total}")
+        }
     }
 }
 
@@ -341,6 +349,42 @@ pub(crate) fn compute_discovery_layout(viewport: Rect, scale: f32) -> DiscoveryQ
     }
 }
 
+// Width-only truncation cannot confine vertical glyphs in a narrow high-scale
+// card. The actual field, not a neighboring tag/price/action, owns this paint.
+fn discovery_font(mut font: egui::FontId, field: Rect) -> egui::FontId {
+    font.size = font.size.min(field.height() * 0.84);
+    font
+}
+
+fn discovery_line(p: &Painter, field: Rect, anchor: Pos2, align: Align2, label: &str,
+    font: egui::FontId, color: Color32, width: f32) {
+    let clip = field.intersect(p.clip_rect());
+    if !rect_is_valid(clip) || !rect_is_valid(field) { return; }
+    let font = discovery_font(font, field);
+    let width = width.min(field.width());
+    if width <= 0.0 || font.size <= 0.0 { return; }
+    paint::line(&p.with_clip_rect(clip), anchor, align, label, font, color, width);
+}
+
+fn discovery_discount(percent: Option<u8>) -> Option<u8> {
+    percent.filter(|v| (1..=100).contains(v))
+}
+
+// Keep the provider's current localized amount (including currency) first.
+// An optional longer comparison price must never displace that amount.
+fn discovery_price_text(p: &Painter, spec: &DiscoveryQueueCardSpec<'_>, font: egui::FontId,
+    width: f32) -> String {
+    let current = spec.price_label;
+    if current.trim().is_empty() { return String::new(); }
+    if let Some(orig) = spec.original_price_label.filter(|v| !v.trim().is_empty())
+        && discovery_discount(spec.discount_percent).is_some()
+    {
+        let both = format!("{current}  ({orig})");
+        if paint::text_width(p, &both, font) <= width { return both; }
+    }
+    current.to_owned()
+}
+
 /// Paints the SteamOS Game Mode Discovery Queue card using the `sp.css` palette.
 pub(crate) fn paint_discovery_card(
     p: &Painter,
@@ -351,6 +395,10 @@ pub(crate) fn paint_discovery_card(
     if !rect_is_valid(layout.card) {
         return;
     }
+    let card_clip = layout.card.intersect(p.clip_rect());
+    if !rect_is_valid(card_clip) { return; }
+    let card_painter = p.with_clip_rect(card_clip);
+    let p = &card_painter;
     let s = sanitize_scale(scale);
     let pal = &STEAM_STORE_PALETTE;
 
@@ -370,8 +418,9 @@ pub(crate) fn paint_discovery_card(
             StrokeKind::Inside,
         );
         let progress = spec.progress_label();
-        paint::line(
+        discovery_line(
             p,
+            layout.progress_pill,
             layout.progress_pill.center(),
             Align2::CENTER_CENTER,
             &progress,
@@ -386,8 +435,9 @@ pub(crate) fn paint_discovery_card(
         let hero_r = paint::radius(6.0 * s);
         p.rect_filled(layout.hero_art, hero_r, pal.canvas_bg);
         p.rect_stroke(layout.hero_art, hero_r, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
-        paint::line(
+        discovery_line(
             p,
+            layout.hero_art,
             layout.hero_art.center(),
             Align2::CENTER_CENTER,
             spec.title,
@@ -399,8 +449,9 @@ pub(crate) fn paint_discovery_card(
 
     // Title
     if rect_is_valid(layout.title_rect) {
-        paint::line(
+        discovery_line(
             p,
+            layout.title_rect,
             pos2(layout.title_rect.left(), layout.title_rect.center().y),
             Align2::LEFT_CENTER,
             spec.title,
@@ -415,7 +466,7 @@ pub(crate) fn paint_discovery_card(
         let tag_p = p.with_clip_rect(layout.tags_rect.intersect(p.clip_rect()));
         let chip_h = (24.0 * s).min(layout.tags_rect.height());
         let chip_y = layout.tags_rect.top() + ((layout.tags_rect.height() - chip_h) * 0.5).max(0.0);
-        let tag_font = w::font(13.0 * s);
+        let tag_font = w::font((13.0 * s).min(chip_h * 0.84));
         let mut cursor_x = layout.tags_rect.left();
         for tag in spec.tags {
             let tw = paint::text_width(&tag_p, tag, tag_font.clone());
@@ -431,8 +482,9 @@ pub(crate) fn paint_discovery_card(
                 let cr = paint::radius(4.0 * s);
                 tag_p.rect_filled(chip_r, cr, pal.surface_raised);
                 tag_p.rect_stroke(chip_r, cr, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
-                paint::line(
+                discovery_line(
                     &tag_p,
+                    chip_r,
                     chip_r.center(),
                     Align2::CENTER_CENTER,
                     tag,
@@ -451,16 +503,19 @@ pub(crate) fn paint_discovery_card(
         p.rect_filled(layout.price_badge, pr, pal.panel_bg);
         p.rect_stroke(layout.price_badge, pr, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
 
-        let mut price_left = layout.price_badge.left() + 8.0 * s;
-        if let Some(pct) = spec.discount_percent.filter(|&v| v > 0) {
+        let left_pad = (8.0 * s).min(layout.price_badge.width() * 0.10);
+        let right_pad = (6.0 * s).min(layout.price_badge.width() * 0.08);
+        let mut price_left = layout.price_badge.left() + left_pad;
+        if let Some(pct) = discovery_discount(spec.discount_percent) {
             let disc_w = (46.0 * s).min(layout.price_badge.width() * 0.42);
             let disc_rect = Rect::from_min_size(
                 layout.price_badge.min,
                 vec2(disc_w, layout.price_badge.height()),
             );
             p.rect_filled(disc_rect, pr, pal.discount_bg);
-            paint::line(
+            discovery_line(
                 p,
+                disc_rect,
                 disc_rect.center(),
                 Align2::CENTER_CENTER,
                 &format!("-{pct}%"),
@@ -468,25 +523,21 @@ pub(crate) fn paint_discovery_card(
                 DISCOUNT_BADGE_TEXT,
                 (disc_rect.width() - 4.0 * s).max(1.0),
             );
-            price_left = disc_rect.right() + 8.0 * s;
+            price_left = disc_rect.right() + left_pad;
         }
 
-        let price_text = match spec.original_price_label {
-            Some(orig) if !orig.is_empty() && spec.discount_percent.unwrap_or(0) > 0 => {
-                format!("{}  ({})", spec.price_label, orig)
-            }
-            _ => spec.price_label.to_string(),
-        };
-        let avail_w = (layout.price_badge.right() - price_left - 6.0 * s).max(1.0);
-        paint::line(
-            p,
-            pos2(price_left, layout.price_badge.center().y),
-            Align2::LEFT_CENTER,
-            &price_text,
-            w::font_semibold(14.5 * s),
-            pal.price_green,
-            avail_w,
-        );
+        let amount = Rect::from_min_max(
+            pos2(price_left, layout.price_badge.top()),
+            pos2(layout.price_badge.right() - right_pad, layout.price_badge.bottom()),
+        ).intersect(layout.price_badge);
+        if rect_is_valid(amount) {
+            let font = discovery_font(w::font_semibold(14.5 * s), amount);
+            let price_text = discovery_price_text(p, spec, font.clone(), amount.width());
+            discovery_line(
+                p, amount, amount.left_center(), Align2::LEFT_CENTER, &price_text,
+                font, pal.price_green, amount.width(),
+            );
+        }
     }
 
     // Official Deck rating only. Runtime compatibility on this device is a separate signal.
@@ -499,8 +550,9 @@ pub(crate) fn paint_discovery_card(
             Stroke::new(1.0 * s, spec.compat.badge_accent().gamma_multiply(0.75)),
             StrokeKind::Inside,
         );
-        paint::line(
+        discovery_line(
             p,
+            layout.compat_pill,
             layout.compat_pill.center(),
             Align2::CENTER_CENTER,
             &spec.compat.label(),
@@ -548,10 +600,14 @@ pub(crate) fn paint_discovery_card(
         } else {
             action.label()
         };
-        super::steam_skin_views::fit_label(
-            p, rect.shrink2(vec2(6.0 * s, 0.0)), Align2::CENTER_CENTER,
-            label, w::font_semibold(15.0 * s), ink,
-        );
+        let action_clip = rect.intersect(p.clip_rect());
+        if rect_is_valid(action_clip) {
+            let label_rect = rect.shrink2(vec2((6.0 * s).min(rect.width() * 0.20), 0.0));
+            super::steam_skin_views::fit_label(
+                &p.with_clip_rect(action_clip), label_rect, Align2::CENTER_CENTER,
+                label, discovery_font(w::font_semibold(15.0 * s), label_rect), ink,
+            );
+        }
     }
 }
 
@@ -1463,6 +1519,63 @@ mod tests {
         assert_eq!(MarketTab::BuyOrders.label(), i18n::t!("Buy orders"));
         assert_eq!(MarketTab::History.label(), i18n::t!("History"));
         assert_eq!(MarketTab::Listings.label(), i18n::t!("My listings"));
+    }
+
+    #[test]
+    fn w51_discovery_queue_does_not_invent_progress_or_discount() {
+        let mut spec = DiscoveryQueueCardSpec {
+            queue_index:0,queue_total:0,title:"Fixture",tags:&[],price_label:"",
+            original_price_label:None,discount_percent:None,compat:CompatTier::Unknown,
+            focused_action:None,wishlisted:false,
+        };
+        let label=i18n::t!("Discovery queue");
+        assert_eq!(spec.progress_label(),format!("{label} · 0 / 0"));
+        spec.queue_total=12;
+        assert_eq!(spec.progress_label(),format!("{label} · – / 12"));
+        spec.queue_index=13;
+        assert_eq!(spec.progress_label(),format!("{label} · – / 12"));
+        spec.queue_index=1;
+        assert_eq!(spec.progress_label(),format!("{label} · 1 / 12"));
+        assert_eq!(discovery_discount(Some(101)),None);
+        assert_eq!(discovery_discount(Some(0)),None);
+        assert_eq!(discovery_discount(Some(100)),Some(100));
+    }
+
+    #[test]
+    fn w51_discovery_card_clips_own_fields_and_keeps_current_localized_price_first() {
+        let spec = DiscoveryQueueCardSpec {
+            queue_index:1,queue_total:6,title:"Synthetic title 超长",tags:&["合成标签","Some tag"],
+            price_label:"¥108.00", original_price_label:Some("¥200.00 long comparison"),
+            discount_percent:Some(46),compat:CompatTier::Playable,
+            focused_action:Some(DiscoveryAction::Next),wishlisted:false,
+        };
+        for (size,scale) in [(vec2(320.0,240.0),1.5),(vec2(1280.0,720.0),1.42)] {
+            let screen=Rect::from_min_size(pos2(0.0,0.0),size);
+            let layout=compute_discovery_layout(screen,scale);
+            let ctx=egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                let font=w::font_semibold(14.5*scale);
+                assert_eq!(discovery_price_text(ui.painter(),&spec,font.clone(),1.0),"¥108.00");
+                assert_eq!(discovery_price_text(ui.painter(),&spec,font,2000.0),"¥108.00  (¥200.00 long comparison)");
+                paint_discovery_card(ui.painter(),&layout,&spec,scale);
+            });
+            out.textures_delta.clear();
+            let mut price=false;
+            for item in &out.shapes {
+                if let egui::Shape::Text(text)=&item.shape {
+                    assert!(layout.card.contains_rect(item.clip_rect),"text uses its field clip");
+                    if text.fallback_color==STEAM_STORE_PALETTE.price_green {
+                        price=true;
+                        assert!(layout.price_badge.contains_rect(item.clip_rect));
+                    }
+                    if text.fallback_color==SpPalette::AMBER {
+                        assert!(layout.compat_pill.contains_rect(item.clip_rect));
+                    }
+                }
+            }
+            assert!(price,"real current amount is painted");
+        }
     }
 
     #[test]
