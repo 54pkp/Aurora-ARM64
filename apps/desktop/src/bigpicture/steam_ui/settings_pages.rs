@@ -2577,12 +2577,40 @@ mod row_renderer {
         )
     }
 
+    // A tall-card slot belongs to the actual visible field, regardless of
+    // whether its presentation is a status, a button or a checking face.
+    fn take_tall_system_card(remaining: &mut u8) -> bool {
+        let tall = *remaining > 0;
+        *remaining = remaining.saturating_sub(1);
+        tall
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn system_tall_card_budget(gap2_system: bool, group: SystemGroup) -> u8 {
+        if !gap2_system { return 0; }
+        match group {
+            SystemGroup::Updates => 1,
+            SystemGroup::ClientPackage | SystemGroup::BetaParticipation => 2,
+            SystemGroup::Clock | SystemGroup::Maintenance | SystemGroup::Device => 0,
+        }
+    }
+
     // SYSTEM primary OS update face, not a new action or provider.
     struct OsUpdateFace {
         left: std::sync::Arc<egui::Galley>, right: std::sync::Arc<egui::Galley>,
         pad: f32, gap: f32, bw: f32, bh: f32, height: f32, stacked: bool,
     }
     impl OsUpdateFace {
+        fn measure_in_group(q: &Painter, caption: &str, width: f32, s: f32,
+            font: egui::FontId, remaining: &mut u8) -> Self
+        {
+            // The native face already enforces 64 CSS px (or its adaptive
+            // measured content height). Spend this slot, do not raise the
+            // following compact status card in its place.
+            let _ = take_tall_system_card(remaining);
+            Self::measure(q, caption, width, s, font)
+        }
+
         fn measure(q: &Painter, caption: &str, width: f32, s: f32, font: egui::FontId) -> Self {
             let s=primitives::sanitize_scale(s);
             let pad=steam_skin_settings::settings_field_inset(width,s);
@@ -2631,6 +2659,144 @@ mod row_renderer {
             }}
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_system_update_face_spends_only_its_own_tall_card() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(2000.0, 1600.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for s in [1.0_f32, 1.25, 1.42, 1.5] {
+                let width = 1000.0 * s;
+                let gap = settings_paint::CARD_GAP * s;
+                let column = RowColumn { x: 40.0, width };
+                for caption in [t!("Check for updates"), t!("Checking"), "Apply"] {
+                    let mut budget = system_tall_card_budget(true, SystemGroup::Updates);
+                    let face = OsUpdateFace::measure_in_group(ui.painter(), caption, width, s,
+                        w::font(16.0 * s), &mut budget);
+                    assert_eq!(budget, 0, "the first actual primary face spends the Updates slot");
+                    assert!((face.height - 64.0 * s).abs() < 0.01);
+                    let status = SettingsPageLayout::layout_steam_system_status(
+                        ui.painter(), "Software update status", "Unavailable", width, s);
+                    let status_height = if take_tall_system_card(&mut budget) {
+                        gap2_system_card_height(status.height, s, false)
+                    } else { status.height };
+                    assert!((status_height - 47.0 * s).abs() < 0.01);
+                    assert_eq!(budget, 0);
+                    let mut y = 90.0;
+                    let primary = column.next(&mut y, face.height, gap);
+                    let btn = face.paint(ui.painter(), primary, false, caption != t!("Checking"), s);
+                    let compact = column.next(&mut y, status_height, gap);
+                    SettingsPageLayout::paint_steam_system_status(ui.painter(), compact, status);
+                    assert!(primary.contains_rect(btn) && !btn.intersects(compact));
+                    assert!((compact.top() - primary.bottom() - gap).abs() < 0.01);
+                    assert!((y - compact.bottom() - gap).abs() < 0.01);
+                }
+                for group in [SystemGroup::ClientPackage, SystemGroup::BetaParticipation] {
+                    let mut budget = system_tall_card_budget(true, group);
+                    for expected in [true, true, false] {
+                        let measured = 47.0 * s;
+                        assert_eq!(take_tall_system_card(&mut budget), expected);
+                        if expected { assert_eq!(gap2_system_card_height(measured, s, false), 64.0 * s); }
+                    }
+                }
+                for group in [SystemGroup::Clock, SystemGroup::Maintenance, SystemGroup::Device] {
+                    assert_eq!(system_tall_card_budget(true, group), 0);
+                }
+                assert_eq!(system_tall_card_budget(false, SystemGroup::Updates), 0);
+
+                // The first primary face can wrap well beyond its minimum,
+                // without transferring the tall slot to the following row.
+                let mut budget = system_tall_card_budget(true, SystemGroup::Updates);
+                let narrow = OsUpdateFace::measure_in_group(ui.painter(),
+                    "A deliberately long translated update action caption which must wrap",
+                    320.0 * s, s, w::font(24.0 * s), &mut budget);
+                assert!(narrow.height > 64.0 * s && !narrow.left.elided && !narrow.right.elided);
+                assert_eq!(budget, 0);
+                let long = SettingsPageLayout::layout_steam_system_status(ui.painter(),
+                    "Software update status", "first line\nsecond line\nthird line", 320.0 * s, s);
+                let height = if take_tall_system_card(&mut budget) {
+                    gap2_system_card_height(long.height, s, false)
+                } else { long.height };
+                assert_eq!(height, long.height);
+                assert!(height >= 47.0 * s);
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_system_update_compact_neighbor_does_not_change_primary_focus_or_touch() {
+        use dropdowns::{W21BodyActivation as A, W21BodyInput};
+        use egui::{Event, Modifiers, PointerButton, Sense};
+        for s in [1.0_f32, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 700.0));
+            let id = Id::unique(("bp-set-row", SYSTEM, "sys-os-update-read-retry"));
+            let mut geometry = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut budget = system_tall_card_budget(true, SystemGroup::Updates);
+                let column = RowColumn { x: 40.0, width: 700.0 * s };
+                let face = OsUpdateFace::measure_in_group(ui.painter(), t!("Check for updates"),
+                    column.width, s, w::font(16.0 * s), &mut budget);
+                let mut y = 90.0;
+                let row = column.next(&mut y, face.height, settings_paint::CARD_GAP * s);
+                let btn = face.paint(ui.painter(), row, true, true, s);
+                let status = SettingsPageLayout::layout_steam_system_status(
+                    ui.painter(), "Software update status", "Unavailable", column.width, s);
+                let height = if take_tall_system_card(&mut budget) {
+                    gap2_system_card_height(status.height, s, false)
+                } else { status.height };
+                let compact = column.next(&mut y, height, settings_paint::CARD_GAP * s);
+                SettingsPageLayout::paint_steam_system_status(ui.painter(), compact, status);
+                geometry = Some((row, btn, compact));
+            });
+            out.textures_delta.clear();
+            let (row, button, compact) = geometry.unwrap();
+            let focus = Hit { focused: true, activated: true, glow: 1.0, response: None };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let cropped = Rect::from_min_max(pos2(screen.left(), row.top() + 1.0), screen.max);
+                let input = W21BodyInput { native:true, active:true, scrolling:false, direction:None,
+                    clip:cropped, reveal:std::cell::Cell::new(None) };
+                assert!(input.activate(ui, id, &focus, row, Some(button)) == A::None);
+                assert_eq!(input.reveal.get(), Some((id, row)));
+            });
+            out.textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let input = W21BodyInput { native:true, active:true, scrolling:false, direction:None,
+                    clip:screen, reveal:std::cell::Cell::new(None) };
+                assert!(input.activate(ui, id, &focus, row, Some(button)) == A::Confirm);
+                assert!(input.activate(ui, id, &focus, row, Some(button)) == A::None);
+            });
+            out.textures_delta.clear();
+            let click = |pos, pressed| Event::PointerButton {
+                pos, button:PointerButton::Primary, pressed, modifiers:Modifiers::NONE
+            };
+            let paint = |events: Vec<Event>| {
+                let mut accepted = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), events, ..Default::default() }, |ui| {
+                    let response = ui.interact(row, id, Sense::click());
+                    let input = W21BodyInput { native:true, active:true, scrolling:false, direction:None,
+                        clip:screen, reveal:std::cell::Cell::new(None) };
+                    accepted = input.pointer(ui, id, row, Some(&response), response.clicked());
+                });
+                out.textures_delta.clear();
+                accepted
+            };
+            // Neither a touch on the separate compact readout nor a held
+            // gesture transferred from that readout can spend the update row.
+            let other = compact.center();
+            let at = button.center();
+            assert!(!paint(vec![Event::PointerMoved(other)]));
+            assert!(!paint(vec![click(other, true)]));
+            assert!(!paint(vec![Event::PointerMoved(at), click(at, false)]));
+            assert!(!paint(vec![Event::PointerMoved(at)]));
+            assert!(!paint(vec![click(at, true)]));
+            assert!(paint(vec![click(at, false)]));
+            assert!(!paint(vec![]));
+        }
     }
 
     // The page renderer lives under bigpicture::settings, not steam_ui.
@@ -3147,7 +3313,8 @@ mod row_renderer {
                 }
             };
 
-            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            // Non-native platforms keep a zero budget; the specialised
+            // primary faces are compiled on those platforms as well.
             let mut update_card_remaining: u8 = 0;
             let mut display_subheader = None;
             let display_output_scope = if steam_skin && steam_launcher && section == DISPLAY {
@@ -3555,15 +3722,7 @@ mod row_renderer {
                         // In SteamOS settings.system.default, Updates has one 64 CSS px card
                         // followed by a compact 46.5 CSS px status card, while the channel/package
                         // group uses two 64 CSS px cards.
-                        update_card_remaining = if !gap2_system {
-                            0
-                        } else {
-                            match group {
-                                SystemGroup::Updates => 1,
-                                SystemGroup::ClientPackage | SystemGroup::BetaParticipation => 2,
-                                SystemGroup::Clock | SystemGroup::Maintenance | SystemGroup::Device => 0,
-                            }
-                        };
+                        update_card_remaining = system_tall_card_budget(gap2_system, group);
                         let title = group.title();
                         let r = steam_system_group_rect(pos2(x, y), width, control_scale);
                         settings_paint::paint_section_subheader(
@@ -3673,7 +3832,8 @@ mod row_renderer {
                         if steam_skin && steam_launcher && section==SYSTEM && label==t!("Software Updates")
                             && (value==t!("Checking")||value==t!("Check for updates"))
                         {
-                            let face=OsUpdateFace::measure(&q,&value,width,control_scale,field_label_font.clone());
+                            let face=OsUpdateFace::measure_in_group(&q,&value,width,control_scale,
+                                field_label_font.clone(),&mut update_card_remaining);
                             let r=column.next(&mut y,face.height,row_gap);
                             let id=Id::unique(("bp-status",section,label.as_str()));
                             let bounds=(id,r.top()-row_top,r.bottom()-row_top);
@@ -3795,10 +3955,7 @@ mod row_renderer {
                             };
                             let system_status = (section == SYSTEM && steam_skin && !bp.in_game() && text == 1.0)
                                 .then(|| layout_steam_system_status(&q, &label, &value, width, control_scale));
-                            let use_tall_update_card = update_card_remaining > 0;
-                            if update_card_remaining > 0 {
-                                update_card_remaining -= 1;
-                            }
+                            let use_tall_update_card = take_tall_system_card(&mut update_card_remaining);
                             let (h, status_galley) = if let Some(status) = system_status.as_ref() {
                                 (if use_tall_update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
                             } else if storage_info && text == 1.0 {
@@ -4556,7 +4713,8 @@ mod row_renderer {
                         if steam_skin && steam_launcher && section==SYSTEM
                             && matches!(key.as_str(),"sys-os-update-read-retry"|"sys-os-review-release")
                         {
-                            let face=OsUpdateFace::measure(&q,&label,width,control_scale,field_label_font.clone());
+                            let face=OsUpdateFace::measure_in_group(&q,&label,width,control_scale,
+                                field_label_font.clone(),&mut update_card_remaining);
                             let r=column.next(&mut y,face.height,row_gap);
                             let title=t!("Software Updates");
                             let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,title);
