@@ -647,7 +647,16 @@ impl LaunchProgress {
                 return None; // a new launch turn cannot borrow an old popup instance
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            { p.prefix_cleanup_scope = None; }
+            {
+                p.prefix_cleanup_scope = None;
+                if let Some((copy, begun)) = p.offline_shader_copy.as_mut()
+                    && begun.is_none() && copy.admits_begun(state, scope)
+                {
+                    // This field belongs to this specific popup instance.
+                    // Later Begun events cannot rebind it to a different turn.
+                    *begun = Some(*scope);
+                }
+            }
             self.scoped_popup = Some(ScopedPopup {
                 owner: scope.owner, epoch: scope.login_epoch, app: scope.app_id, turn: scope.turn, instance: p.instance,
             });
@@ -660,18 +669,21 @@ impl LaunchProgress {
         }
         match outcome {
             client::LaunchOutcome::Failed(_) | client::LaunchOutcome::CloudFailed(_) => {
-                let text = scoped_failure_copy(outcome)?;
+                let text = scoped_popup_failure_copy(
+                    scope, outcome, cfg!(all(target_os = "linux", target_arch = "aarch64")),
+                    i18n::language() == i18n::Lang::SimplifiedChinese,
+                )?;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let text = if client::session::prefix_cleanup_unverified(scope) {
                     p.prefix_cleanup_scope = Some(*scope);
-                    i18n::tr(client::session::prefix_cleanup_block_reason())
+                    i18n::tr(client::session::prefix_cleanup_block_reason()).to_owned()
                 } else { text };
                 p.cancel_request = CancelRequest::Idle;
                 let message = if matches!(outcome, client::LaunchOutcome::CloudFailed(_)) {
                     p.retry_allowed = false;
                     format!("{text}\n{}", t!("Review Steam Cloud before choosing whether to play locally."))
                 } else {
-                    text.to_owned()
+                    text
                 };
                 let missing_executable = native_missing_executable(outcome, true);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1001,6 +1013,29 @@ fn scoped_failure_copy_for_target(
     }
 }
 
+/// Only the visible popup reducer calls this after exact applied outcome and
+/// same-instance scope checks. The absent-card/toast path retains its original
+/// whitelist; neither diagnostic text nor a signal/exit number authorizes retry.
+fn scoped_popup_failure_copy(
+    scope: &client::LaunchScope, outcome: &client::LaunchOutcome, native: bool, zh_cn: bool,
+) -> Option<String> {
+    use client::NativeLauncherReason::{Code, Signal};
+    if native && scope.phase == client::LaunchPhase::Spawn {
+        if matches!(outcome, client::LaunchOutcome::Failed(reason) if reason == "The shader worker has not exited.") {
+            return Some(t!("Could not stop the shader worker.").to_owned());
+        }
+        match outcome.native_preparation_exit_detail() {
+            // The existing three specific recovery hints remain unchanged.
+            Some(Code(126 | 127 | 255)) | None => {}
+            Some(Code(code)) => return Some(
+                t!("Launcher exit code {code} before the game window was ready.", code = code).to_string()),
+            Some(Signal(signal)) => return Some(
+                t!("A system signal ({signal}) terminated the launcher before the game window was ready.", signal = signal).to_string()),
+        }
+    }
+    scoped_failure_copy_for_target(outcome, native, zh_cn).map(str::to_owned)
+}
+
 pub(crate) fn observe_scoped_outcome(
     app: &mut SteamApp, scope: client::LaunchScope, outcome: &client::LaunchOutcome, now: f64,
 ) {
@@ -1043,6 +1078,75 @@ fn scoped_launch_failure_does_not_relabel_another_turn_or_leak_raw_detail() {
     assert!(scoped_failure_copy(&O::Started).is_none());
 }
 
+#[test]
+fn w52_shader_spawn_failure_uses_only_bounded_native_current_copy() {
+    use client::{LaunchOutcome as O, LaunchPhase, LaunchScope};
+    let scope = LaunchScope { owner: 7, login_epoch: 4, app_id: 9, turn: 5, phase: LaunchPhase::Spawn };
+    let draw = |outcome| scoped_popup_failure_copy(&scope, &outcome, true, false).unwrap();
+    let reap = O::Failed("The shader worker has not exited.".into());
+    assert_eq!(draw(reap.clone()), t!("Could not stop the shader worker."));
+    let ordinary = t!("Launch failed. The game was not started.");
+    let code = |n| O::Failed(format!("Launcher exit code {n} before the game window was ready."));
+    let sig = |n| O::Failed(format!("A system signal ({n}) terminated the launcher before the game window was ready."));
+    assert_eq!(draw(code(42)), t!("Launcher exit code {code} before the game window was ready.", code = 42));
+    let exit137 = draw(code(137));
+    let signal9 = draw(sig(9));
+    assert_ne!(exit137, signal9);
+    assert!(exit137.contains("137"));
+    assert!(signal9.contains("9"));
+    for outcome in [
+        O::Failed("The shader worker has not exited. /private/fixture".into()),
+        O::Failed("Launcher exit code 0137 before the game window was ready.".into()),
+        O::Failed("A system signal (9) terminated the launcher before the game window was ready. private".into()),
+        code(0), code(256), sig(0), sig(65), O::Failed("private error".into()),
+    ] { assert_eq!(draw(outcome), ordinary); }
+    let prepare = LaunchScope { phase: LaunchPhase::Prepare, ..scope };
+    assert_eq!(scoped_popup_failure_copy(&prepare, &reap, true, false).as_deref(), Some(ordinary));
+    assert_eq!(scoped_popup_failure_copy(&scope, &code(137), false, false).as_deref(), Some(ordinary));
+    assert_eq!(scoped_popup_failure_copy(&prepare, &sig(9), true, false).as_deref(), Some(ordinary));
+    assert_eq!(scoped_popup_failure_copy(&scope, &O::Cancelled, true, false), None);
+    // The old detailed 126/127/255 and cloud/non-native fallback remain on
+    // their existing paths; generic notices do not gain numeric diagnostics.
+    let old_hint = O::Failed("Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed.".into());
+    assert_eq!(draw(old_hint.clone()), scoped_failure_copy_for_target(&old_hint, true, false).unwrap());
+    assert_eq!(scoped_failure_copy_for_target(&code(137), true, false), Some(ordinary));
+    assert_eq!(shader_stage_detail(client::LaunchPreparationStage::ShaderCompiling { done: 0, total: 0 }),
+        Some(t!("Processing Vulkan shaders…").to_owned()));
+    assert_eq!(shader_stage_detail(client::LaunchPreparationStage::ShaderCompiling { done: 2, total: 6 }),
+        Some(t!("Processing Vulkan shaders: {done} / {total}", done = 2, total = 6).to_string()));
+}
+
+#[test]
+fn w52_shader_terminal_cannot_claim_replaced_popup_or_unapplied_outcome() {
+    use client::{Event, LaunchOutcome as O, LaunchPhase, LaunchScope};
+    let mut state = client::State::default();
+    state.steam_id = 7;
+    state.launch_epoch = 4;
+    state.phase = client::state::Phase::LoggedIn;
+    state.account = "fixture".into();
+    let begun = LaunchScope { owner: 7, login_epoch: 4, app_id: 9, turn: 5, phase: LaunchPhase::Prepare };
+    let scope = LaunchScope { phase: LaunchPhase::Spawn, ..begun };
+    let failure = O::Failed("The shader worker has not exited.".into());
+    let mut progress = LaunchProgress::default();
+    let mut popup = Some(LaunchPopup::new(9, "Same name".into(), 0.0));
+    assert_eq!(progress.observe_scoped(&mut popup, &state, &begun, &O::Begun, 0.0), None);
+    assert!(progress.scoped_popup.is_none());
+    state.apply(&Event::LaunchScoped { scope: begun, outcome: O::Begun });
+    progress.observe_scoped(&mut popup, &state, &begun, &O::Begun, 0.0);
+    assert!(progress.scoped_popup.is_some());
+    assert_eq!(progress.observe_scoped(&mut popup, &state, &scope, &failure, 1.0), None);
+    state.apply(&Event::LaunchScoped { scope, outcome: failure.clone() });
+    let mut replacement = Some(LaunchPopup::new(9, "Same name".into(), 1.0));
+    assert_eq!(progress.observe_scoped(&mut replacement, &state, &scope, &failure, 1.0), None);
+    assert!(matches!(replacement.as_ref().unwrap().stage, Stage::Launching));
+    for wrong in [
+        LaunchScope { owner: 8, ..scope }, LaunchScope { login_epoch: 3, ..scope },
+        LaunchScope { turn: 4, ..scope },
+    ] { assert_eq!(progress.observe_scoped(&mut popup, &state, &wrong, &failure, 1.0), None); }
+    assert_eq!(progress.observe_scoped(&mut popup, &state, &scope, &failure, 1.0), Some(false));
+    assert!(matches!(popup.as_ref().unwrap().stage, Stage::Failed { preformatted: true, .. }));
+    assert_eq!(progress.observe_scoped(&mut popup, &state, &scope, &failure, 2.0), None);
+}
 #[test]
 fn w33_scoped_launch_dependency_copy_uses_only_exact_backend_faults() {
     use client::LaunchOutcome as O;
@@ -1254,6 +1358,10 @@ pub struct LaunchPopup {
     copy_origin: Option<(client::LaunchCopyTicket, Option<client::LaunchScope>)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     copy_pending: Option<(client::LaunchCopyTicket, Option<PlaybackPolicy>)>,
+    // No admission/retry/skip authority. The exact applied Begun is retained
+    // only for this original offline popup, never a same-AppID replacement.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    offline_shader_copy: Option<(client::shaders::OfflineShaderDisplayCopy, Option<client::LaunchScope>)>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1426,7 +1534,7 @@ fn native_progress_owner(app: &SteamApp, ctx: &egui::Context, pad_present: bool)
     ));
     let steam_phase = if steam { launch.map(|s| s.phase) } else { None };
     // Numeric ticks may repaint the status, but must not continually rearm B.
-    let shader_kind = if steam { popup_shader_stage(&app.state, &app.launch_progress, p)
+    let shader_kind = if steam { popup_shader_stage(&app.state, &app.launch_progress, p, &app.local)
         .map(|stage| std::mem::discriminant(&stage)) } else { None };
     Some(ProgressOwner { account: app.state.steam_id, login_epoch: app.state.launch_epoch,
         app: p.app_id, instance: p.instance, turn: launch.map(|s| s.turn),
@@ -1512,6 +1620,21 @@ impl LaunchPopup {
     pub(crate) fn expect_initial_copy(&mut self, ticket: client::LaunchCopyTicket) {
         self.copy_origin = Some((ticket.clone(), None));
         self.copy_pending = Some((ticket, None));
+        self.offline_shader_copy = None;
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn expect_offline_shader_copy(
+        &mut self, state: &client::State, game: &model::InstalledGame,
+        volume: local::odin_storage::LibraryId,
+    ) {
+        if self.app_id != game.app_id || self.copy_origin.is_some() || self.copy_pending.is_some()
+            || self.offline_shader_copy.is_some() || !matches!(self.stage, Stage::Launching)
+        {
+            return;
+        }
+        self.offline_shader_copy = client::shaders::OfflineShaderDisplayCopy::capture(state, game, volume)
+            .map(|copy| (copy, None));
     }
 
     pub fn new(app_id: AppId, name: String, now: f64) -> Self {
@@ -1555,6 +1678,8 @@ impl LaunchPopup {
             copy_origin: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             copy_pending: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            offline_shader_copy: None,
         }
     }
 }
@@ -2310,6 +2435,7 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
     if let Some(scope) = accepted {
         let policy = *policy;
         popup.copy_origin = Some((ticket.clone(), Some(scope)));
+        popup.offline_shader_copy = None;
         popup.prefix_cleanup_scope = None;
         popup.copy_pending = None;
         popup.stage = Stage::Launching;
@@ -3085,29 +3211,36 @@ fn shader_stage_detail(stage: client::LaunchPreparationStage) -> Option<String> 
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn popup_shader_stage(
-    state: &client::State, progress: &LaunchProgress, popup: &LaunchPopup,
+    state: &client::State, progress: &LaunchProgress, popup: &LaunchPopup, local: &local::LocalState,
 ) -> Option<client::LaunchPreparationStage> {
-    // No guessing from the AppID or the unscoped legacy table. An
-    // unadmitted/replaced card has only its ordinary preparing state.
+    // No guessing from the AppID or unscoped legacy table. An unadmitted
+    // or replaced card has only its ordinary preparing state.
     if !matches!(popup.stage, Stage::Launching) || popup.copy_pending.is_some() {
         return None;
     }
     let scope = state.launch_scope?;
-    let (copy, admitted) = popup.copy_origin.as_ref()?;
-    if !copy_owner_valid(state, copy) || !admitted.is_some_and(|s| s.same_turn(&scope))
-        || !progress.scoped_popup.is_some_and(|bound|
-            bound.matches(scope.owner, scope.login_epoch, popup.app_id, scope.turn, popup.instance))
+    if !progress.scoped_popup.is_some_and(|bound|
+        bound.matches(scope.owner, scope.login_epoch, popup.app_id, scope.turn, popup.instance))
     {
         return None;
     }
-    copy.read_shader_preparation(state, &scope)
+    if let Some((copy, admitted)) = popup.copy_origin.as_ref() {
+        if !copy_owner_valid(state, copy) || !admitted.is_some_and(|s| s.same_turn(&scope)) {
+            return None;
+        }
+        return copy.read_shader_preparation(state, &scope);
+    }
+    let (copy, begun) = popup.offline_shader_copy.as_ref()?;
+    if !begun.is_some_and(|s| s.same_turn(&scope)) { return None; }
+    copy.read_current(state, &scope, local)
 }
 
-fn popup_shader_detail(state: &client::State, progress: &LaunchProgress, popup: &LaunchPopup) -> Option<String> {
+fn popup_shader_detail(state: &client::State, progress: &LaunchProgress, popup: &LaunchPopup,
+    local: &local::LocalState) -> Option<String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    { popup_shader_stage(state, progress, popup).and_then(shader_stage_detail) }
+    { popup_shader_stage(state, progress, popup, local).and_then(shader_stage_detail) }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    { let _ = (state, progress, popup); None }
+    { let _ = (state, progress, popup, local); None }
 }
 
 fn preparation_detail(state: &client::State, app: AppId) -> Option<String> {
@@ -3205,7 +3338,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !matches!(p.stage, Stage::Failed { .. }) { p.recheck_offer = None; p.family_recheck = None; }
         p.cancel_request.expire(now);
-        p.shader_detail = popup_shader_detail(&app.state, &app.launch_progress, p);
+        p.shader_detail = popup_shader_detail(&app.state, &app.launch_progress, p, &app.local);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let steam = crate::bigpicture::is_steam_skin_ctx(ctx);
@@ -4336,7 +4469,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                                     let detail = app.launch_popup.as_ref().and_then(|p|
                                         p.cancel_request.feedback(p.cancel_unavailable)).map(str::to_owned)
                                         .or_else(|| app.launch_popup.as_ref().and_then(|p|
-                                            popup_shader_detail(&app.state, &app.launch_progress, p)))
+                                            popup_shader_detail(&app.state, &app.launch_progress, p, &app.local)))
                                         .or_else(|| preparation_detail(&app.state, app_id));
                                     ui.label(w::text(detail.as_deref().unwrap_or(t!("Preparing to launch…")), 13.5, t.text_dim));
                                 });

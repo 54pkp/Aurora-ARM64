@@ -78,7 +78,9 @@ impl SteamApp {
                 } else {
                     // Preserve the existing authorized offline Play. Without a
                     // real online actor receipt it cannot acquire a retry ticket.
-                    self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, game.name.clone(), ctx.input(|i| i.time)));
+                    let mut popup = crate::launch_popup::LaunchPopup::new(id, game.name.clone(), ctx.input(|i| i.time));
+                    popup.expect_offline_shader_copy(&self.state, game, volume.clone());
+                    self.launch_popup = Some(popup);
                     self.client.send(Command::Launch {
                         app_id: id, install_dir: game.install_dir.clone(), args: args.with_selected_copy(game, volume),
                     });
