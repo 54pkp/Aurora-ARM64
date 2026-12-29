@@ -2402,15 +2402,25 @@ fn bt_grouped_devices(devices: &[bluez_manager::BluetoothDeviceInfo], show_all: 
     [saved, available]
 }
 
-fn bt_group_heading(group: BtDeviceListGroup) -> Row {
-    let label = match group {
+fn bt_group_label(group: BtDeviceListGroup) -> String {
+    match group {
         BtDeviceListGroup::PairedOrConnected => format!("{} / {}", t!("Paired"), t!("Connected")),
         BtDeviceListGroup::Available => steam_system_text("Available to pair",
             "Disponibles pour l’association", "Disponibles para emparejar", "Доступны для сопряжения",
             "可配对的设备").to_owned(),
-    };
+    }
+}
+
+fn bt_group_heading(group: BtDeviceListGroup) -> Row {
     // An ordinary Info row, not a focus stop or an action.
-    Row::Info { label, value: String::new() }
+    Row::Info { label: bt_group_label(group), value: String::new() }
+}
+
+/// Only the two generated group headings carry an empty value in Bluetooth
+/// rows. A device without an action witness carries a nonempty error value.
+pub(super) fn bluetooth_group_heading(label: &str, value: &str) -> bool {
+    value.is_empty() && [BtDeviceListGroup::PairedOrConnected, BtDeviceListGroup::Available]
+        .into_iter().any(|group| bt_group_label(group) == label)
 }
 
 fn bt_device_icon(kind: bluez_manager::BluetoothDeviceKind) -> &'static str {
@@ -2640,6 +2650,63 @@ mod w28_bluetooth_list_tests {
     }
 
     #[test]
+    fn w50_bluetooth_heading_and_quiet_off_are_exact_non_action_projections() {
+        for group in [BtDeviceListGroup::PairedOrConnected, BtDeviceListGroup::Available] {
+            let Row::Info { label, value } = bt_group_heading(group) else { panic!("heading") };
+            assert!(bluetooth_group_heading(&label, &value));
+            // Even a device named identically keeps its actual status row.
+            assert!(!bluetooth_group_heading(&label, "Synthetic device status"));
+        }
+        assert!(!bluetooth_group_heading("Synthetic unrelated title", ""));
+        let mut off = snapshot(vec![]);
+        off.adapter.powered = false;
+        assert!(!bluetooth_quiet_off(None, false));
+        assert!(!bluetooth_quiet_off(Some(&off), false)); // no controller witness
+        off.rfkill.push(bluez_manager::RfkillEntry {
+            index: 0, name: "hci0".into(), raw_type: "bluetooth".into(),
+            kind: bluez_manager::RfkillKind::Bluetooth, soft_blocked: false, hard_blocked: false,
+        });
+        assert!(bluetooth_quiet_off(Some(&off), false));
+        assert!(!bluetooth_quiet_off(Some(&off), true));
+        let mut rows = probe_controls();
+        if let Row::Toggle { enabled, .. } = &mut rows[0] { *enabled = true; }
+        assert!(project_bluetooth_recovery_rows(&mut rows, Off, None, true));
+        assert!(bluetooth_quiet_off_rows(&rows));
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(rows.last(), Some(Row::Button { key, .. }) if key == BT_REFRESH_KEY));
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        let rendered = settings_rows_for_skin(&bp, rows, true);
+        assert_eq!(rendered.len(), 3);
+        assert!(!rendered.iter().any(|row| matches!(row, Row::Button { key, .. }
+            if key == bluetooth_overview::ENTRY_KEY)));
+        let overview = bluetooth_overview::entry_id();
+        bp.focus.current = Some(overview);
+        bp.settings.last_focus = Some(overview);
+        bp.settings.last_row_index = Some(0);
+        retire_hidden_bluetooth_overview_focus(&mut bp);
+        let refresh = bt_forget_refresh_origin();
+        assert_eq!(bp.focus.current, Some(refresh));
+        assert_eq!(bp.settings.last_focus, Some(refresh));
+        assert!(bp.settings.last_row_index.is_none());
+        let mut abnormal = probe_controls();
+        if let Row::Toggle { enabled, .. } = &mut abnormal[0] { *enabled = true; }
+        assert!(project_bluetooth_recovery_rows(&mut abnormal, Blocked, None, true));
+        assert!(!bluetooth_quiet_off_rows(&abnormal));
+        let rendered = settings_rows_for_skin(&bp, abnormal, true);
+        assert!(rendered.iter().any(|row| matches!(row, Row::Button { key, .. }
+            if key == bluetooth_overview::ENTRY_KEY)));
+        off.rfkill[0].hard_blocked = true;
+        assert!(!bluetooth_quiet_off(Some(&off), false));
+        off.rfkill[0].hard_blocked = false;
+        off.rfkill[0].soft_blocked = true;
+        assert!(!bluetooth_quiet_off(Some(&off), false));
+        off.rfkill[0].soft_blocked = false;
+        off.available = false;
+        assert!(!bluetooth_quiet_off(Some(&off), false));
+    }
+
+    #[test]
     fn w38_bluetooth_recovery_preserves_refresh_and_only_live_scan_control() {
         let mut unavailable = snapshot(vec![]);
         unavailable.available = false;
@@ -2662,7 +2729,7 @@ mod w28_bluetooth_list_tests {
                 let state = bluetooth_list_state(publication, true, scan);
                 assert_eq!(state, expected);
                 let mut rows = probe_controls();
-                assert!(project_bluetooth_recovery_rows(&mut rows, state, scan));
+                assert!(project_bluetooth_recovery_rows(&mut rows, state, scan, false));
                 assert!(matches!(rows.last(), Some(Row::Info { value, .. })
                     if Some(value.as_str()) == bluetooth_empty_text(expected)));
                 assert!(matches!(&rows[rows.len() - 2], Row::Button { key, icon, act: Act::Effect(_), .. }
@@ -2678,7 +2745,7 @@ mod w28_bluetooth_list_tests {
         let state = bluetooth_list_state(Some(&recovered), true, None);
         assert_eq!(state, Visible);
         let mut rows = probe_controls();
-        assert!(!project_bluetooth_recovery_rows(&mut rows, state, None));
+        assert!(!project_bluetooth_recovery_rows(&mut rows, state, None, false));
         assert!(matches!(&rows[2], Row::Button { key, .. } if key == BT_SCAN_KEY));
         assert!(matches!(&rows[3], Row::Button { key, .. } if key == BT_REFRESH_KEY));
     }
@@ -2690,7 +2757,7 @@ mod w28_bluetooth_list_tests {
         bp.open_settings_at(BLUETOOTH, 0.0);
         let ids = |state, scan| {
             let mut controls = probe_controls();
-            project_bluetooth_recovery_rows(&mut controls, state, scan);
+            project_bluetooth_recovery_rows(&mut controls, state, scan, false);
             settings_rows_for_skin(&bp, controls, true).iter().filter_map(|row| match row {
                 Row::Button { key, .. } | Row::Toggle { key, .. } =>
                     Some(Id::unique(("bp-set-row", BLUETOOTH, key.as_str()))),
@@ -3509,10 +3576,49 @@ mod w25_bt_forget_tests {
     }
 }
 
+fn bluetooth_quiet_off(snapshot: Option<&BluetoothProbeSnapshot>, operation_active: bool) -> bool {
+    !operation_active && snapshot.is_some_and(|snap| {
+        snap.available && !snap.adapter.powered && !bt_radio_blocked(snap)
+            && bluez_manager::find_bluetooth_rfkill(&snap.rfkill)
+                .is_some_and(|radio| !radio.hard_blocked && !radio.soft_blocked)
+    })
+}
+
+/// The renderer receives the resulting actual rows, not a cache guess.
+/// This narrow shape is intentionally fail-open for the overview whenever
+/// an exceptional/unknown row, additional control, or unavailable power exists.
+pub(super) fn bluetooth_quiet_off_rows(rows: &[Row]) -> bool {
+    matches!(rows, [
+        Row::Toggle { key: power, note, on: false, enabled: true, .. },
+        Row::Toggle { key: show, enabled: false, .. },
+        Row::Button { key: refresh, .. },
+    ] if power == "bt-power" && note.is_empty() && show == "bt-show-all" && refresh == BT_REFRESH_KEY)
+}
+
+fn retire_hidden_bluetooth_overview_focus(bp: &mut BigPicture) {
+    // The overview is omitted on normal off. Focus may have been on it
+    // before the fresh receipt or after Back. Consume only its stale press
+    // and move to the already existing Refresh recovery row.
+    let previous = bluetooth_overview::entry_id();
+    let refresh = bt_forget_refresh_origin();
+    if bp.settings.last_focus == Some(previous) {
+        bp.settings.last_focus = Some(refresh);
+        bp.settings.last_row_index = None;
+    }
+    if bp.focus.current == Some(previous) {
+        bp.focus.take_press();
+        bp.settings.last_row_index = None;
+        bp.settings.rows_paused = None;
+        bp.settings.pending_step = None;
+        restore_modal_origin(bp, refresh);
+    }
+}
+
 fn project_bluetooth_recovery_rows(
     rows: &mut Vec<Row>,
     state: BluetoothListState,
     scan: Option<bluez_manager::DiscoveryStatus>,
+    quiet_off: bool,
 ) -> bool {
     if !state.recovery_only() {
         return false;
@@ -3526,7 +3632,11 @@ fn project_bluetooth_recovery_rows(
     }
     // Keep the ordinary read-only Refresh and its stable focus ID. An
     // existing discovery handle may still be cancelled while unavailable.
-    push_bluetooth_empty(rows, state);
+    // Only a known, uncontested and controllable Off repeats the power switch;
+    // preserve all other reasons as well as any active scan cancellation.
+    if !(state == BluetoothListState::Off && quiet_off && scan.is_none()) {
+        push_bluetooth_empty(rows, state);
+    }
     true
 }
 
@@ -3618,6 +3728,9 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let scope = RadioSettingsVisit::current(bp, f, ctx);
     let scan_handle = bp.settings.bt_scan.as_ref().map(|session| session.worker());
     let scan_key = if scan_handle.is_some() { BT_SCAN_STOP_KEY } else { BT_SCAN_KEY };
+    let quiet_off = steam_launcher && bluetooth_quiet_off(known_snapshot.then_some(&snap),
+        scan_handle.is_some() || bp.settings.bt_pair_session.as_ref().is_some_and(|session| session.active())
+            || bp.settings.bt_forget_confirm.is_some());
     let can_scan = known_snapshot && snap.available && adapter.powered && !bt_radio_blocked(&snap);
     let mut visit = BtPresentedVisit { scope, rows: Vec::new() };
     let mut out = vec![
@@ -3632,6 +3745,8 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 t!("Bluetooth is soft-blocked; turn it on to unblock this controller.")
             } else if !snap.available {
                 t!("BlueZ adapter status unavailable on this host (hci* only; Wi-Fi is never touched).")
+            } else if quiet_off {
+                ""
             } else {
                 t!("SSH-safe Bluetooth radio control (hci* only; Wi-Fi is never touched).")
             },
@@ -3694,7 +3809,10 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                     ctx.request_repaint();
                 }
             })));
-        if project_bluetooth_recovery_rows(&mut out, list_state, scan) {
+        if project_bluetooth_recovery_rows(&mut out, list_state, scan, quiet_off) {
+            if bluetooth_quiet_off_rows(&out) {
+                retire_hidden_bluetooth_overview_focus(bp);
+            }
             if scan_handle_is_rendered(&out, scan_key) {
                 visit.rows.push(BtPresentedRow::Scan(scan_key));
             }

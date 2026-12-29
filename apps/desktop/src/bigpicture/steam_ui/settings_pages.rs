@@ -3181,6 +3181,14 @@ mod row_renderer {
                         y = r.bottom() + row_gap;
                     }
                     Row::Info { label, value } => {
+                        if steam_skin && steam_launcher && section == BLUETOOTH
+                            && system::bluetooth_group_heading(&label, &value)
+                        {
+                            // A presentation-only group header is not registered
+                            // as a body row and cannot gain focus or dispatch.
+                            paint_calibrated_subheader(&mut y, &label, false);
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section==SYSTEM && label==t!("Software Updates")
                             && (value==t!("Checking")||value==t!("Check for updates"))
                         {
@@ -5060,6 +5068,11 @@ mod categories {
                 return rows;
             }
             if bp.settings.section == BLUETOOTH {
+                // A confirmed normal off already explains itself via the
+                // controls. Retain Refresh and every exceptional entry.
+                if !bp.in_game() && system::bluetooth_quiet_off_rows(&rows) {
+                    return rows;
+                }
                 rows.insert(0, Row::Button {
                     key: bluetooth_overview::ENTRY_KEY.into(),
                     icon: icons::INFO,
