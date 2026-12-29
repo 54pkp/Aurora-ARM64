@@ -2128,6 +2128,10 @@ impl ReplayFeedbackKey {
         state.online() && state.playing.is_none() && self.still_visible(state, covered)
     }
 
+    pub(crate) fn native_target(self, state: &client::State, covered: bool) -> bool {
+        state.online() && state.playing == Some(self.app_id) && self.still_visible(state, covered)
+    }
+
     fn already_delivered(self, latest: Option<Self>, queued: &[Toast]) -> bool {
         latest == Some(self) || queued.iter().any(|toast| toast.replay_feedback_key() == Some(self))
     }
@@ -2173,6 +2177,67 @@ impl ReplayFeedbackKey {
 pub(crate) struct ReplayNavigationProof {
     pub(crate) key: ReplayFeedbackKey,
     pub(crate) asset: crate::bigpicture::system::recording::RecordingAssetReceipt,
+    pub(crate) login: u64,
+    pub(crate) until: f64,
+    lease: ReplayNavigationLease,
+}
+
+#[derive(Clone)]
+struct ReplayNavigationLease {
+    born: std::time::Instant,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ReplayNavigationLease {
+    fn new(born: std::time::Instant) -> Self {
+        Self { born, revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)) }
+    }
+
+    fn live_at(&self, now: std::time::Instant) -> bool {
+        !self.revoked.load(std::sync::atomic::Ordering::Acquire)
+            && now.checked_duration_since(self.born).is_some_and(|age|
+                age < std::time::Duration::from_millis(u64::from(Toast::DURATION_MS)))
+    }
+
+    fn revoke(&self) { self.revoked.store(true, std::sync::atomic::Ordering::Release); }
+}
+
+impl ReplayNavigationProof {
+    pub(crate) fn live(&self) -> bool {
+        self.lease.live_at(std::time::Instant::now())
+    }
+
+    pub(crate) fn current(&self, state: &client::State, login: u64, covered: bool, native: bool) -> bool {
+        self.live() && login != 0 && self.login == login && self.key.agrees_with(&self.asset)
+            && if native { self.key.native_target(state, covered) }
+            else { self.key.launcher_target(state, covered) }
+    }
+
+    pub(crate) fn revoke(&self) { self.lease.revoke(); }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NativeReplayView {
+    pub(crate) instance: u64,
+    pub(crate) input_epoch: u64,
+    pub(crate) owner: u64,
+    pub(crate) login: u64,
+    pub(crate) launch_epoch: u64,
+    pub(crate) app: u32,
+    pub(crate) session: u64,
+}
+
+impl NativeReplayView {
+    pub(crate) fn matches(&self, app: &SteamApp) -> bool {
+        self.instance != 0 && self.input_epoch != 0 && self.owner != 0 && self.login != 0
+            && self.launch_epoch != 0 && self.app != 0 && self.session != 0
+            && !app.replay_feedback_covered() && app.overlay.ingame.is_none()
+            && app.state.online() && app.state.steam_id == self.owner
+            && app.qam_identity_epochs().0 == self.login
+            && app.state.launch_epoch == self.launch_epoch
+            && app.state.playing == Some(self.app) && app.state.playing_revision == self.session
+            && app.state.launching.is_none()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3449,6 +3514,45 @@ mod popup_policy_tests {
         state.apply(&client::Event::GameStarted { app_id: 22 });
         state.apply(&client::Event::GameStopped { app_id: 22 });
         assert!(!key.launcher_target(&state, false));
+    }
+
+    #[test]
+    fn w52_native_replay_target_and_worker_lease_expire_or_revoke_without_rebinding() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 11;
+        state.launch_epoch = 44;
+        state.playing = Some(22);
+        state.playing_revision = 33;
+        let key = ReplayFeedbackKey::new(11, 22, 33, 44, 55);
+        assert!(key.native_target(&state, false));
+        assert!(!key.native_target(&state, true));
+        assert!(!key.launcher_target(&state, false));
+        state.link = client::Link::Offline;
+        assert!(!key.native_target(&state, false));
+        state.link = client::Link::Online;
+        state.launch_epoch = 45;
+        assert!(!key.native_target(&state, false));
+        state.launch_epoch = 44;
+        state.apply(&client::Event::GameStopped { app_id: 22 });
+        assert!(!key.native_target(&state, false));
+        assert!(key.launcher_target(&state, false), "ordinary exact exit retains its existing route");
+        state.apply(&client::Event::GameStarted { app_id: 22 });
+        assert!(!key.native_target(&state, false), "same AppID new generation is not old receipt");
+
+        let at = std::time::Instant::now();
+        let lease = super::ReplayNavigationLease::new(at);
+        let worker = lease.clone();
+        let ttl = std::time::Duration::from_millis(u64::from(Toast::DURATION_MS));
+        assert!(worker.live_at(at));
+        assert!(worker.live_at(at + ttl - std::time::Duration::from_millis(1)));
+        assert!(!worker.live_at(at + ttl));
+        assert!(!worker.live_at(at - std::time::Duration::from_millis(1)));
+        lease.revoke();
+        assert!(!worker.live_at(at + std::time::Duration::from_millis(1)),
+            "claimed worker cancellation is shared, no future re-arm");
+        assert!(super::ReplayNavigationLease::new(at).live_at(at));
     }
 
     #[test]
@@ -4797,6 +4901,9 @@ pub struct SteamApp {
     pub toasts: Vec<Toast>,
     pub(crate) replay_exit_notice: Option<crate::bigpicture::ReplayExitNotice>,
     replay_navigation: Option<ReplayNavigationProof>,
+    // Keep the one consumed proof solely to revoke a worker on a later
+    // privacy/account/expiry boundary. It can never arm a second action.
+    replay_navigation_claim: Option<bool>, // true = native, false = launcher
     friend_presence: FriendPresenceFeed,
     pub friend_filter: String,
     /// An open friend dialog (nickname, server info, remove, block) and the
@@ -5503,6 +5610,7 @@ impl SteamApp {
             toasts: Vec::new(),
             replay_exit_notice: None,
             replay_navigation: None,
+            replay_navigation_claim: None,
             friend_presence: FriendPresenceFeed::default(),
             friend_filter: String::new(),
             friend_dialog: None,
@@ -5661,7 +5769,7 @@ impl SteamApp {
     pub(crate) fn toast_verified_replay(&mut self, now: f64, key: ReplayFeedbackKey,
         asset: crate::bigpicture::system::recording::RecordingAssetReceipt,
         title: impl AsRef<str>, body: impl AsRef<str>) {
-        if !key.agrees_with(&asset) || !self.state.online()
+        if !now.is_finite() || !key.agrees_with(&asset) || !self.state.online()
             || !key.still_visible(&self.state, self.replay_feedback_covered()) { return; }
         // The terminal cursor owns delivery. Also reject an already queued
         // key here, before any sound or deadline can be repeated.
@@ -5670,7 +5778,10 @@ impl SteamApp {
         let policy = self.live_event_popup_policy(Some(key.app_id), global);
         // The passive toast keeps its independent original TTL. Only the
         // latest proven save can supply a dedicated local Media navigation row.
-        self.replay_navigation = Some(ReplayNavigationProof { key, asset });
+        self.clear_replay_navigation();
+        self.replay_navigation = Some(ReplayNavigationProof { key, asset,
+            login: self.qam_identity_epochs().0, until: Toast::deadline(now),
+            lease: ReplayNavigationLease::new(std::time::Instant::now()) });
         self.deliver_media_feedback(policy, ToastKind::ReplayFeedback(key), now, title.as_ref(), body.as_ref());
     }
 
@@ -5679,14 +5790,49 @@ impl SteamApp {
     pub(crate) fn replay_navigation(&self) -> Option<&ReplayNavigationProof> {
         let covered = self.demo || self.exiting || self.hidden || self.login.cancelling
             || self.login.signing_in.is_some() || self.recording_private_surface();
-        self.replay_navigation.as_ref().filter(|proof|
-            proof.key.launcher_target(&self.state, covered) && proof.key.agrees_with(&proof.asset))
+        self.replay_navigation.as_ref().filter(|proof| self.replay_navigation_claim.is_none()
+            && proof.current(&self.state, self.qam_identity_epochs().0, covered || self.replay_feedback_covered(), false))
+    }
+
+    fn replay_popup_allowed(&self, proof: &ReplayNavigationProof) -> bool {
+        let Some(key) = self.notification_app_owner().and_then(|o| AppNotificationKey::new(o, proof.key.app_id))
+            else { return false; };
+        let flags = *self.flags.lock().unwrap();
+        let rules = crate::bigpicture::system::notif_rules::live_policy();
+        PopupPolicy::from_flags_and_app_rules(flags.do_not_disturb, flags.toast_messages,
+            flags.toast_notifications, flags.hide_chat_previews, true, &rules, Some(key))
+            .allows(ToastKind::ReplayFeedback(proof.key))
+    }
+
+    /// No action on the passive toast host. Only a separately owned native
+    /// QAM can use this candidate, while its original popup is still live.
+    pub(crate) fn native_replay_navigation(&self, notice_now: f64) -> Option<&ReplayNavigationProof> {
+        self.replay_navigation.as_ref().filter(|proof| self.replay_navigation_claim.is_none()
+            && proof.current(&self.state, self.qam_identity_epochs().0, self.replay_feedback_covered(), true)
+            && self.overlay.ingame.is_none() && self.replay_popup_allowed(proof)
+            && notice_now.is_finite() && notice_now >= proof.until - f64::from(Toast::DURATION_MS) / 1000.0
+            && notice_now < proof.until
+            && self.toasts.iter().any(|toast| toast.replay_feedback_key() == Some(proof.key)
+                && toast.until.to_bits() == proof.until.to_bits()))
     }
 
     pub(crate) fn consume_replay_navigation(&mut self, key: ReplayFeedbackKey) {
-        if self.replay_navigation.as_ref().is_some_and(|proof| proof.key == key) {
-            self.replay_navigation = None;
+        if self.replay_navigation_claim.is_none()
+            && self.replay_navigation.as_ref().is_some_and(|proof| proof.key == key && proof.live()) {
+            self.replay_navigation_claim = Some(false);
         }
+    }
+
+    pub(crate) fn consume_native_replay_navigation(&mut self, key: ReplayFeedbackKey, notice_now: f64) -> bool {
+        if self.native_replay_navigation(notice_now).is_some_and(|proof| proof.key == key) {
+            self.replay_navigation_claim = Some(true);
+            true
+        } else { false }
+    }
+
+    fn clear_replay_navigation(&mut self) {
+        if let Some(proof) = self.replay_navigation.take() { proof.revoke(); }
+        self.replay_navigation_claim = None;
     }
 
     fn push_toast(&mut self, kind: ToastKind, now: f64, title: impl Into<String>, body: impl Into<String>) {
@@ -5722,8 +5868,11 @@ impl SteamApp {
         // Do not allow old proof to revive after a private cover, reconnect,
         // re-login or different launch, even when no toast remains visible.
         if self.replay_navigation.as_ref().is_some_and(|proof|
-            !state.online() || !proof.key.still_visible(state, covered)) {
-            self.replay_navigation = None;
+            !proof.live() || proof.login != self.qam_identity_epochs().0
+            || !state.online() || !proof.key.still_visible(state, covered)
+            || self.replay_navigation_claim == Some(true)
+                && (!proof.key.native_target(state, covered) || !self.replay_popup_allowed(proof))) {
+            self.clear_replay_navigation();
         }
     }
 
@@ -6142,7 +6291,7 @@ impl SteamApp {
             if matches!(&e, Event::LoggedIn { .. } | Event::LoginCancelled | Event::LoggedOut { .. }
                 | Event::LoginFailed(_) | Event::ConnectionError { .. })
                 || matches!(&e, Event::Link(link) if *link != client::Link::Online) {
-                self.replay_navigation = None;
+                self.clear_replay_navigation();
                 self.replay_exit_notice = None;
                 self.recording_ui.retire_pending_notice();
             }
@@ -6218,6 +6367,15 @@ impl SteamApp {
                 _ => None,
             };
             self.state.apply(admitted);
+            // Revoke a claimed pending worker in this very account/game event,
+            // before the subsequent native layer or Gallery paint.
+            if self.replay_navigation.as_ref().is_some_and(|proof|
+                !proof.key.still_visible(&self.state, self.replay_feedback_covered())
+                || !self.state.online()
+                || self.replay_navigation_claim == Some(true)
+                    && !proof.key.native_target(&self.state, self.replay_feedback_covered())) {
+                self.clear_replay_navigation();
+            }
             if matches!(&e, Event::Connecting | Event::ConnectionError { .. } | Event::LoggedIn { .. }
                 | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_)
                 | Event::LaunchEpoch { .. } | Event::Link(_))

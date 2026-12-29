@@ -11279,6 +11279,7 @@ fn draw_qam_covered_replay_row(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReplayNavRowKey {
     receipt: crate::app::ReplayFeedbackKey,
+    native: Option<crate::app::NativeReplayView>,
     drawer: u64,
     visit: u64,
     page: u64,
@@ -11374,7 +11375,7 @@ fn draw_replay_navigation_row(rows: &mut DrawerRows<'_>, gesture: &mut ReplayNav
 fn w52_replay_media_gesture_never_rebinds_new_job_or_visit() {
     let mut key = ReplayNavRowKey {
         receipt: crate::app::ReplayFeedbackKey::new(11, 22, 33, 44, 55),
-        drawer: 4, visit: 5, page: 6, viewport: egui::ViewportId::ROOT, rect: [1,2,3,4],
+        native: None, drawer: 4, visit: 5, page: 6, viewport: egui::ViewportId::ROOT, rect: [1,2,3,4],
     };
     let mut gesture = ReplayNavGesture::default();
     assert!(!gesture.observe(Some(key), 10));
@@ -11399,6 +11400,23 @@ fn w52_replay_media_gesture_never_rebinds_new_job_or_visit() {
     assert!(!gesture.observe(Some(key), 18)); // hidden frames break the press lease
     assert!(gesture.pointer.is_none());
     assert!(!gesture.observe(None, 19));
+    let native = crate::app::NativeReplayView { instance: 8, input_epoch: 9,
+        owner: 11, login: 12, launch_epoch: 44, app: 22, session: 33 };
+    key.native = Some(native);
+    assert!(!gesture.observe(Some(key), 20));
+    assert!(gesture.gate.presented(20, true, true));
+    assert!(gesture.observe(Some(key), 21));
+    gesture.pointer = Some(key);
+    gesture.focused = Some((key, 21));
+    key.native = Some(crate::app::NativeReplayView { input_epoch: 10, ..native });
+    assert!(!gesture.observe(Some(key), 22));
+    assert!(gesture.pointer.is_none() && gesture.focused.is_none());
+    assert!(gesture.gate.presented(22, true, true));
+    assert!(gesture.observe(Some(key), 23));
+    gesture.pointer = Some(key);
+    key.native = None; // an ordinary launcher after exit is a new action scope
+    assert!(!gesture.observe(Some(key), 24));
+    assert!(gesture.pointer.is_none() && gesture.focused.is_none());
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -11571,23 +11589,33 @@ impl SteamQamRecording {
         // A real result is separate from the request admission. Never label
         // the accepted SaveManual call as a saved clip.
         draw_qam_recording_receipt(rows, info);
-        // HUD is passive. Only this dedicated native row can navigate, after
-        // the same original game has actually exited and this drawer owns input.
-        let nav = bp.replay_navigation_launcher(f.app, &ctx).then(||
-            f.app.replay_navigation().map(|proof| (proof.key, proof.asset.duration_ms))).flatten();
-        if let Some((receipt, duration_ms)) = nav {
+        // The HUD remains passive. A live native QAM may offer its own row only
+        // after its actual original completion card was fully painted and the
+        // owning native layer received Ready. The existing ordinary launcher
+        // same-exit route remains independent of a native view.
+        let native = super::odin::native_replay_offer(&ctx, bp, f.app)
+            .and_then(|(view, key, at)| f.app.native_replay_navigation(at)
+                .filter(|proof| proof.key == key)
+                .map(|proof| (proof.key, proof.asset.duration_ms, Some(view))));
+        let nav = native.or_else(|| bp.replay_navigation_launcher(f.app, &ctx).then(||
+            f.app.replay_navigation().map(|proof| (proof.key, proof.asset.duration_ms, None))).flatten());
+        if let Some((receipt, duration_ms, native)) = nav {
             let seconds = qam_clip_seconds(duration_ms);
             draw_qam_recording_note(rows, &t!("Clip saved locally ({seconds}s)", seconds = seconds));
-            let key = ReplayNavRowKey { receipt, drawer, visit, page: page_epoch,
+            let key = ReplayNavRowKey { receipt, native, drawer, visit, page: page_epoch,
                 viewport: ctx.viewport_id(), rect: [0;4] };
             let nav_eligible = owns_input && action_free && !control.reviewing
                 && !control.awaiting_return && !control.review_elsewhere
                 && bp.focus_arbitrator.active_layer() == super::focus_arbitrator::ForegroundLayer::RightQam;
             if draw_replay_navigation_row(rows, &mut self.replay_nav, key, nav_eligible) {
-                // Revalidate the exact original receipt, owner and public
-                // launcher scope at the committing edge, not the label.
-                if nav_eligible && page_epoch == bp.page_focus_epoch
-                    && super::screens::media::open_replay_media(bp, f, &ctx, receipt) {
+                // Revalidate current receipt and exact owning destination at
+                // the commit edge, never use a stale label or passive popup.
+                let opened = nav_eligible && page_epoch == bp.page_focus_epoch
+                    && match native {
+                        Some(view) => super::screens::media::open_native_replay_media(bp, f, &ctx, receipt, view),
+                        None => super::screens::media::open_replay_media(bp, f, &ctx, receipt),
+                    };
+                if opened {
                     rows.focus.take_press();
                     play_sound(&ctx, bp, f, Cue::Confirm);
                     return true;

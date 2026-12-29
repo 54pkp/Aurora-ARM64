@@ -3846,6 +3846,12 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
 
 type Reply = std::io::Result<Option<(Album, Option<Result<Option<egui::ColorImage>, ShotError>>, bool)>>;
 
+// Unlike ordinary browsing, a pending native replay launch cannot display
+// another item when the exact selected publication is gone or revoked.
+fn explicit_replay_delivery_admitted(explicit: bool, exact_publication: bool, proof_live: bool) -> bool {
+    !explicit || exact_publication && proof_live
+}
+
 // Match the full path in the filtered, rebuilt album. Basenames can collide
 // between the screenshot and recordings directories. A miss is one-shot too.
 fn take_clip_focus_index(
@@ -4235,6 +4241,8 @@ pub(in crate::bigpicture) struct Gallery {
     recording_history_revision: Option<u64>,
     recording_arrival: Option<RecordingArrival>,
     explicit_replay: Option<crate::app::ReplayNavigationProof>,
+    explicit_replay_native: Option<crate::app::NativeReplayView>,
+    replay_destination_failed: bool,
     filter_dropdown_open: bool,
     pending_focus_clip: Option<PathBuf>,
     focus_after_delete: bool,
@@ -5320,9 +5328,22 @@ impl Gallery {
             && (self.pending.is_none() || self.pending_passive_scan)
     }
 
+    fn revoke_explicit_replay(&mut self) {
+        if let Some(proof) = self.explicit_replay.take() { proof.revoke(); }
+        if self.explicit_replay_native.take().is_some() {
+            self.replay_destination_failed = true;
+        }
+    }
+
+    pub(in crate::bigpicture) fn retire_native_replay(&mut self) {
+        if self.explicit_replay_native.is_some() {
+            self.cancel_recording_focus();
+        }
+    }
+
     fn cancel_recording_focus(&mut self) {
         self.recording_arrival = None;
-        self.explicit_replay = None;
+        self.revoke_explicit_replay();
         if self.pending_recording_focus {
             self.pending = None;
             self.pending_recording_focus = false;
@@ -5335,7 +5356,7 @@ impl Gallery {
         if self.recording_revision == revision { return false; }
         self.recording_revision = revision;
         self.recording_arrival = None;
-        self.explicit_replay = None;
+        self.revoke_explicit_replay();
         if self.tab != MediaTab::Screenshots {
             self.refresh = true;
             // A passive pre-publication snapshot must not become current. Keep
@@ -5492,7 +5513,7 @@ impl Gallery {
         self.recording_revision = 0;
         self.recording_history_revision = None;
         self.recording_arrival = None;
-        self.explicit_replay = None;
+        self.revoke_explicit_replay();
         self.pending = None;
         self.pending_passive_scan = false;
         self.pending_recording_focus = false;
@@ -5546,7 +5567,8 @@ impl Gallery {
         let owner = app.state.steam_id;
         let root = &app.local.steam_root;
         if app.demo || app.state.phase != client::state::Phase::LoggedIn || owner as u32 == 0 {
-            *self = Self { failed: true, ..Default::default() };
+            self.revoke_explicit_replay();
+            *self = Self { failed: true, replay_destination_failed: self.replay_destination_failed, ..Default::default() };
             return;
         }
         let fresh = !self.same_scope(app, id);
@@ -5555,10 +5577,19 @@ impl Gallery {
         let steam = is_steam_skin(ctx);
         let selected_origin = self.select_index.and_then(|index|
             self.album.as_ref().and_then(|album| MediaD01Origin::capture(album, index)));
+        if self.explicit_replay.as_ref().is_some_and(|proof| !proof.live()) {
+            self.replay_destination_failed = true;
+        }
         if fresh || toggle || cycle_sort || set_tab.is_some_and(|tab| tab != self.tab)
-            || !self.can_follow_recording_arrival()
+            || self.replay_destination_failed || !self.can_follow_recording_arrival()
         {
             self.cancel_recording_focus();
+        }
+        if self.replay_destination_failed {
+            // Do not replace a revoked explicit native receipt with an
+            // ordinary album scan or other item's image.
+            self.pending = None;
+            return;
         }
         // Retire before a pending scan's early return: picking A, then B,
         // then A again cannot reuse the old job or its output-focus scan.
@@ -5647,6 +5678,17 @@ impl Gallery {
                         focus_new_clip = false;
                         self.refresh = true;
                     }
+                    if !explicit_replay_delivery_admitted(self.explicit_replay.is_some(), focus_new_clip,
+                        self.explicit_replay.as_ref().is_some_and(|proof| proof.live()))
+                    {
+                        self.replay_destination_failed = true;
+                        self.revoke_explicit_replay();
+                        self.pending = None;
+                        self.pending_recording_focus = false;
+                        self.pending_passive_scan = false;
+                        ctx.request_repaint();
+                        return;
+                    }
                     let returned=if self.asset_return_pending{
                         self.asset_return_pending=false;self.asset_return.take()
                     }else{None};
@@ -5734,7 +5776,17 @@ impl Gallery {
             self.pending_passive_scan = false;
             self.pending_recording_focus = false;
             self.pending_trim_focus = false;
-            self.explicit_replay = None;
+            // A native explicit arrival is one-shot. Only an already
+            // installed, exact publication may turn into ordinary Gallery.
+            if let Some(proof) = self.explicit_replay.as_ref() {
+                if self.shot_error.is_none() && self.album.as_ref().is_some_and(Album::publication_clip_current)
+                    && proof.live() {
+                    self.explicit_replay_native = None;
+                } else {
+                    self.replay_destination_failed = true;
+                }
+            }
+            self.revoke_explicit_replay();
             self.pending_d01_refresh = None;
             ctx.request_repaint();
         }
@@ -5813,6 +5865,11 @@ impl Gallery {
         let passive = !prepare && option_target.is_none() && returning.is_none()
             && focus_clip.is_none() && !refocus && step == 0 && page_step == 0 && select_index.is_none();
         let explicit = self.explicit_replay.clone().filter(|_| passive && self.can_follow_recording_arrival());
+        if self.explicit_replay_native.is_some() && explicit.is_none() {
+            self.revoke_explicit_replay();
+            ctx.request_repaint();
+            return;
+        }
         let arrival = self.recording_arrival.take().filter(|_| passive && self.can_follow_recording_arrival());
         let (tx, rx) = oneshot::channel::<Reply>();
         self.pending = Some(rx);
@@ -5822,7 +5879,7 @@ impl Gallery {
         self.pending_d01_refresh = option_target.as_ref().map(|_| refresh);
         let ctx = ctx.clone();
         app._rt.spawn_blocking(move || {
-            if tx.is_closed() {
+            if tx.is_closed() || explicit.as_ref().is_some_and(|p| !p.live()) {
                 return;
             }
             let updated = snapshot.and_then(|mut a| {
@@ -5885,7 +5942,7 @@ impl Gallery {
                         // Exact original signed publication, not merely a
                         // matching filename or a newly replaced same-job file.
                         if let Some(image) = arrival.load_into_verified(&mut a, Some(asset),
-                            || !tx.is_closed(), extract_or_load_clip_thumbnail) {
+                            || !tx.is_closed() && proof.live(), extract_or_load_clip_thumbnail) {
                             return (a, Some(Ok(image)), true);
                         }
                         a.inspected = None;
@@ -5967,8 +6024,82 @@ pub(in crate::bigpicture) fn open_replay_media(bp: &mut BigPicture, f: &mut Fram
     true
 }
 
+/// Only the already input-owned Odin QAM can make this explicit jump. It
+/// navigates on that very layer, not the hidden ROOT or a new game overlay.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) fn open_native_replay_media(bp: &mut BigPicture, f: &mut Frame,
+    ctx: &egui::Context, key: crate::app::ReplayFeedbackKey,
+    expected: crate::app::NativeReplayView) -> bool {
+    let Some((view, current, notice_now)) = super::super::odin::native_replay_offer(ctx, bp, f.app) else {
+        return false;
+    };
+    if view != expected || current != key || !is_steam_skin(ctx) { return false; }
+    let Some(proof) = f.app.native_replay_navigation(notice_now).filter(|p| p.key == key).cloned() else {
+        return false;
+    };
+    let owner = proof.asset.scope.account;
+    let id = proof.asset.scope.app_id;
+    if owner as u32 == 0 || id == 0 || proof.asset.duration_ms == 0 || id != view.app || owner != view.owner {
+        return false;
+    }
+    let depth = bp.stack.len();
+    let previous = bp.page_focus_epoch;
+    bp.open(Page::Media(id), f.now);
+    if bp.page() != Page::Media(id) || bp.stack.len() != depth + 1 || bp.page_focus_epoch == previous {
+        return false;
+    }
+    if !f.app.consume_native_replay_navigation(key, notice_now) {
+        bp.back(f.now);
+        return false;
+    }
+    bp.media = Gallery {
+        scope: Some((owner, id, f.app.local.steam_root.clone())),
+        scope_login_epoch: f.app.state.launch_epoch,
+        tab: MediaTab::Clips,
+        recording_revision: f.app.recording_ui.media_revision(owner, id),
+        refresh: true,
+        explicit_replay: Some(proof),
+        explicit_replay_native: Some(view),
+        ..Default::default()
+    };
+    bp.focus.take_press();
+    ctx.request_repaint();
+    true
+}
+
+fn native_replay_page_valid(bp: &BigPicture, f: &Frame, ctx: &egui::Context, id: AppId) -> bool {
+    let Some(scope) = bp.media.explicit_replay_native else { return true; };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        bp.media.explicit_replay.as_ref().is_some_and(|proof|
+            proof.asset.scope.app_id == id && proof.current(&f.app.state,
+                f.app.qam_identity_epochs().0, f.app.recording_private_surface(), true))
+            && super::super::odin::native_replay_page_current(ctx, bp, f.app, scope)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (scope, f, ctx, id); false }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
     if bp.media.storage_visit.is_some() { return storage_media_page(bp,ui,f,id); }
+    if !native_replay_page_valid(bp, f, ui.ctx(), id) {
+        bp.media.retire_native_replay();
+    }
+    if bp.media.explicit_replay_native.is_none()
+        && bp.media.explicit_replay.as_ref().is_some_and(|proof|
+            proof.asset.scope.app_id != id || !proof.current(&f.app.state, f.app.qam_identity_epochs().0,
+                f.app.recording_private_surface(), false)
+            || !bp.replay_navigation_launcher(f.app, ui.ctx())) {
+        bp.media.replay_destination_failed = true;
+        bp.media.cancel_recording_focus();
+    }
+    if bp.media.replay_destination_failed {
+        bp.media = Gallery::default();
+        bp.focus.take_press();
+        bp.back(f.now);
+        ui.ctx().request_repaint();
+        return f.view.height();
+    }
     let area = f.view.shrink2(vec2(f.pad, 12.0 * f.s));
     let steam_skin = is_steam_skin(ui.ctx());
     let same = bp.media.same_scope(f.app, id);
@@ -6005,13 +6136,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         bp.media.retire_trim_navigation();
     }
 
-    // A page/account/launch/private-boundary change invalidates an explicit
-    // navigation even while its original Gallery worker is in flight.
-    if bp.media.explicit_replay.as_ref().is_some_and(|proof|
-        proof.asset.scope.app_id != id || !proof.key.launcher_target(&f.app.state, false)
-        || !bp.replay_navigation_launcher(f.app, ui.ctx())) {
-        bp.media.cancel_recording_focus();
-    }
+    // A real later user movement may cancel arrival focus. Any expired or
+    // invalid publication was already retired before painting this page.
 
     // Root alone consumes terminal delivery and marks an actual publication.
     // The owner scan is still authoritative even if app/worker locks are busy.
@@ -8902,6 +9028,16 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_native_replay_delivery_never_substitutes_another_index_or_expired_proof() {
+        use super::explicit_replay_delivery_admitted;
+        assert!(explicit_replay_delivery_admitted(true, true, true));
+        assert!(!explicit_replay_delivery_admitted(true, false, true), "missing/replaced publication");
+        assert!(!explicit_replay_delivery_admitted(true, true, false), "expired/revoked after worker");
+        assert!(!explicit_replay_delivery_admitted(true, false, false));
+        assert!(explicit_replay_delivery_admitted(false, false, false), "ordinary Gallery unchanged");
+    }
+
     #[test]
     fn w52_local_fullscreen_long_title_reserves_badge_space() {
         use super::*;
