@@ -480,9 +480,18 @@ struct PresentedRow {
     rect: Rect,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RunningRootOwner {
+    owner: model::SteamId,
+    login: u64,
+    playing_revision: u64,
+    app: AppId,
+}
+
 /// Local to one opened Menu, never shared with the power/quit confirmation path.
 #[derive(Default)]
 pub(crate) struct MainMenuSelection {
+    running_root_owner: Option<RunningRootOwner>,
     stamp: Option<MenuPresentation>,
     previous: Vec<PresentedRow>,
     next: Vec<PresentedRow>,
@@ -490,9 +499,31 @@ pub(crate) struct MainMenuSelection {
 
 impl MainMenuSelection {
     pub(crate) fn clear(&mut self) {
+        self.running_root_owner = None;
+        self.clear_presentation();
+    }
+
+    fn clear_presentation(&mut self) {
         self.stamp = None;
         self.previous.clear();
         self.next.clear();
+    }
+
+    fn observe_running_root(&mut self, owner: Option<RunningRootOwner>, focus: &mut Focus) {
+        let old = std::mem::replace(&mut self.running_root_owner, owner);
+        if old.is_none() || old == owner {
+            return;
+        }
+
+        focus.retire_drawer_pointer_for_repaint();
+        if focus.current == Some(running_game_item_id()) {
+            // Keep the host's fixed opener ID for Right/Back without letting
+            // a new launch inherit the previous card's focus.
+            focus.take_press();
+            focus.current = Some(main_menu_item_id("home"));
+            focus.by_pointer = false;
+            focus.moved = true;
+        }
     }
 
     fn observe(&mut self, now: MenuPresentation, quiet: bool) -> RowAdmission<'_> {
@@ -515,7 +546,8 @@ impl MainMenuSelection {
             self.stamp = Some(now);
             std::mem::swap(&mut self.previous, &mut self.next);
         } else {
-            self.clear();
+            // Scrolling/animation invalidates selection, not focus ownership.
+            self.clear_presentation();
         }
     }
 }
@@ -593,8 +625,8 @@ fn paint_menu_row(
 ) -> bool {
     let clip = if active { body_clip } else { Rect::NOTHING };
     let (focused, glow, picked) = if let Some(focus) = focus {
+        let previous_focus = (focus.current, focus.by_pointer);
         let hit = focus.item(ui, row.id, rect, clip, Place::Page);
-        if active && hit.focused { focus.hide_ring(); }
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
         let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
@@ -630,6 +662,20 @@ fn paint_menu_row(
         // The generic focus still registers invisible rows for D-pad navigation.
         // A rejected press is consumed here; it cannot replay once the row lands.
         let picked = hit.activated && selectable && (!clicked || pointer_ok) && switch_ready;
+        // egui's click can move logical focus before the owner-scoped press
+        // ticket is checked. A stale release cannot refocus the replacement.
+        let rejected_root_click = clicked && !pointer_ok
+            && matches!(row.target, MainMenuTarget::OpenRunningGame(_))
+            && previous_focus.0 != Some(row.id);
+        if rejected_root_click {
+            focus.current = previous_focus.0;
+            focus.by_pointer = previous_focus.1;
+            ui.ctx().request_repaint();
+        }
+        let focused = active && hit.focused && !rejected_root_click;
+        if focused {
+            focus.hide_ring();
+        }
         if let Some(stamp)=plan.filter(|_|fully_visible&&!ui.ctx().will_discard()){
             ui.ctx().data_mut(|d|{
                 d.insert_temp(Id::unique("w16-window-seen"),stamp);
@@ -646,7 +692,7 @@ fn paint_menu_row(
             ui.ctx().request_repaint();
         }
         if let Some(response) = hit.response { response.on_hover_cursor(egui::CursorIcon::PointingHand); }
-        (active && hit.focused, if active { hit.glow } else { 0.0 }, picked)
+        (focused, if active && !rejected_root_click { hit.glow } else { 0.0 }, picked)
     } else {
         (false, 0.0, false)
     };
@@ -768,11 +814,22 @@ pub(crate) fn draw_with_shortcut(
         layout.bounds = grid.bounds;
     }
     if !primitives::rect_is_finite(layout.bounds) {
-        selection.clear();
+        selection.clear_presentation();
         return (None, false);
     }
 
     let running_panel = running_panel && (model.running_game.is_some() || !local_rows.is_empty());
+    if active && !running_panel {
+        selection.observe_running_root(
+            model.running_game.as_ref().map(|game| RunningRootOwner {
+                owner: scope.owner,
+                login: scope.login,
+                playing_revision: scope.playing_revision,
+                app: game.app_id,
+            }),
+            focus,
+        );
+    }
     let right_width = if running_panel {
         running_controls_width(layout.bounds, s)
     } else {
@@ -1139,6 +1196,145 @@ mod tests {
         assert_eq!(frame(&model,&mut focus,&mut scroll,&mut selection,compact,1.5,true),None);
         assert_eq!(focus.current,Some(recording));
         assert!(!focus.exists(replay));
+    }
+
+    #[test]
+    fn w50_running_root_focus_belongs_to_the_painted_game_launch() {
+        use crate::bigpicture::focus::Dir;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let game = |app_id| MainMenuRunningGame {
+            app_id,
+            name: "Synthetic".into(),
+            icon_uri: None,
+            in_game: true,
+            notes_available: false,
+            recording_available: false,
+            recording: None,
+            can_switch_windows: false,
+        };
+        let root_id = running_game_item_id();
+        let home_id = main_menu_item_id("home");
+        let stay = Some(root_id);
+        let home = Some(home_id);
+        let scope = MainMenuScope {
+            owner: 101,
+            login: 7,
+            playing_revision: 12,
+            page: 8,
+        };
+        let mut focus = Focus::default();
+        focus.current = stay;
+        let mut scroll = Scroller::default();
+        let mut selection = MainMenuSelection::default();
+        let mut frame = |playing: Option<AppId>, scope, dir, stick_input, press| {
+            let model = MainMenuModel {
+                running_game: playing.map(game),
+                ..sample_idle_model(MainMenuRoute::Home)
+            };
+            let mut target = None;
+            ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    focus.begin_drawer(ui, dir, press, |_| false, true);
+                    target = draw(
+                        &mut focus, &mut scroll, &mut selection, scope, ui,
+                        screen, 1.0, 1.0, 0.0, stick_input, true, true, false, &model, None,
+                    ).0;
+                },
+            ).textures_delta.clear();
+            (target, focus.current)
+        };
+
+        assert_eq!(frame(Some(42), scope, None, false, false), (None, stay));
+        // Clear the ordinary quiet-frame gate without changing the focused row.
+        assert_eq!(frame(Some(42), scope, None, true, false), (None, stay));
+        let replacement = MainMenuScope { playing_revision: 13, ..scope };
+        assert_eq!(frame(Some(43), replacement, None, false, true), (None, home));
+        assert_eq!(frame(Some(43), replacement, None, false, false), (None, home));
+        assert_eq!(
+            frame(Some(43), replacement, None, false, true),
+            (Some(MainMenuTarget::Tab(Tab::Home)), home),
+        );
+        assert_eq!(
+            frame(Some(43), replacement, Some(Dir::Up), false, false),
+            (None, stay),
+        );
+        assert_eq!(
+            frame(Some(43), replacement, None, false, true),
+            (Some(MainMenuTarget::OpenRunningGame(43)), stay),
+        );
+
+        let restart = MainMenuScope { playing_revision: 14, ..replacement };
+        assert_eq!(frame(Some(43), restart, None, false, true), (None, home));
+        assert_eq!(frame(Some(43), restart, Some(Dir::Up), false, false), (None, stay));
+        let exited = MainMenuScope { playing_revision: 15, ..restart };
+        assert_eq!(frame(None, exited, None, false, true), (None, home));
+    }
+
+    #[test]
+    fn w50_running_exit_reveals_and_activates_above_the_footer_at_100_to_150_percent() {
+        use crate::bigpicture::focus::Dir;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let running = MainMenuRunningGame {
+            app_id: 42,
+            name: "Synthetic".into(),
+            icon_uri: None,
+            in_game: true,
+            notes_available: true,
+            recording_available: true,
+            recording: None,
+            can_switch_windows: false,
+        };
+        let rows = build_running_game_rows(&running);
+        let model = MainMenuModel {
+            running_game: Some(running),
+            ..sample_idle_model(MainMenuRoute::Home)
+        };
+        for s in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut selection = MainMenuSelection::default();
+            let mut time = 0.0;
+            let bounds = compute_main_menu_bounds(screen, s, true);
+            let mut frame = |dir, press| {
+                time += 1.0 / 30.0;
+                let mut target = None;
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        focus.begin_drawer(ui, dir, press, |_| false, true);
+                        target = draw(
+                            &mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
+                            ui, screen, s, 1.0, 0.0, false, true, true, true, &model, None,
+                        ).0;
+                    },
+                ).textures_delta.clear();
+                (target, focus.current, focus.focused().map(|(r, _)| r), scroll.pos)
+            };
+            assert_eq!(frame(None, false).1, Some(rows[0].id));
+            for row in &rows[1..] {
+                let (act, current, _, _) = frame(Some(Dir::Down), false);
+                assert_eq!(act, None, "navigation cannot dispatch at scale {s}");
+                assert_eq!(current, Some(row.id), "row unreachable at scale {s}");
+            }
+            // Let the production scroller settle through regular egui frames.
+            for _ in 0..90 {
+                frame(None, false);
+            }
+            let (act, current, rect, pos) = frame(None, true);
+            assert!(pos > 0.0, "case did not exercise scrolling at scale {s}");
+            assert!(bounds.contains_rect(rect.unwrap()), "Exit clipped at scale {s}");
+            assert_eq!(current, Some(main_menu_item_id("stop")));
+            assert_eq!(act, Some(MainMenuTarget::ExitGame(42)));
+        }
     }
 
     #[test]
