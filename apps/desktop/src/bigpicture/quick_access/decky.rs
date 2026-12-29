@@ -180,6 +180,7 @@ pub(super) struct Panel {
     #[cfg(target_arch = "aarch64")]
     revoked: bool,
     bound: Option<(crate::bigpicture::Playback, Option<u32>, model::SteamId, bool)>,
+    bound_login_epoch: Option<(u64, u64)>,
 }
 
 struct Snapshot {
@@ -285,6 +286,13 @@ fn ready_for(p: &Plugin, mode: grants::ConsentMode) -> bool {
 
 type BoundScope = (crate::bigpicture::Playback, Option<u32>, model::SteamId, bool);
 
+fn modal_owner_current(bound: Option<BoundScope>, bound_epoch: Option<(u64, u64)>,
+    current: BoundScope, login_epoch: (u64, u64)) -> bool
+{
+    bound.is_none_or(|scope| scope.2 == current.2 && scope.3 == current.3)
+        && bound_epoch.is_none_or(|epoch| epoch == login_epoch)
+}
+
 /// Reconcile `bound` against `current = (target, detail_game, steam_id, logged_in)`.
 /// Returns `true` when the signed-in account or login phase changed (forcing Host teardown).
 /// When the same account remains signed in (`scope.2 == current.2 && scope.3 == current.3`),
@@ -356,6 +364,7 @@ fn collection_start(
 impl Drop for Panel {
     fn drop(&mut self) {
         self.cancel();
+        self.native_modals.retire();
     }
 }
 
@@ -436,7 +445,7 @@ impl Panel {
     pub(super) fn cancel(&mut self) {
         self.picker_changed();
         self.management.close();
-        self.native_modals.cancel_all();
+        self.native_modals.retire();
         self.status_toast = None;
         self.wine_versions.reset();
         self.detail = None;
@@ -448,6 +457,7 @@ impl Panel {
         self.tech_review = None;
         self.host = None;
         self.bound = None;
+        self.bound_login_epoch = None;
         self.fixture = false;
         if let Some((_, handle)) = self.pending.take() {
             handle.abort();
@@ -457,6 +467,7 @@ impl Panel {
     pub(super) fn set_lock_screen_active(&mut self, active: bool) {
         self.lock_screen_active = active;
         if active {
+            self.native_modals.suspend();
             self.wine_versions.reset();
             self.tech_review = None;
         }
@@ -469,6 +480,7 @@ impl Panel {
     }
 
     pub(super) fn pause_or_cancel(&mut self) {
+        self.native_modals.suspend();
         self.wine_versions.reset();
         if self.has_always_render_host() {
             self.reset_collection_entry();
@@ -495,7 +507,9 @@ impl Panel {
     ) -> bool {
         let current = (target, detail, state.steam_id, state.phase == client::state::Phase::LoggedIn);
         let revoked = std::mem::take(&mut self.revoked);
-        if focused && self.bound.is_none_or(|previous| previous == current) {
+        if focused && self.bound.is_none_or(|previous| previous == current)
+            && self.bound_login_epoch.is_none_or(|(epoch, _)| epoch == state.launch_epoch)
+        {
             return revoked;
         }
         if self.detail.is_none() && self.host.is_none() && !self.management.is_open() {
@@ -630,6 +644,17 @@ impl Panel {
             f.app.state.steam_id,
             f.app.state.phase == client::state::Phase::LoggedIn,
         );
+        // A same-ID relogin is also a new receipt scope. Retire before any
+        // pending popup, status toast or picker path can paint for the next user.
+        let login_epoch = (f.app.state.launch_epoch, f.app.qam_identity_epochs().0);
+        if !modal_owner_current(self.bound, self.bound_login_epoch, current, login_epoch) {
+            self.cancel();
+            rows.ui.ctx().request_repaint();
+            return Some(Navigation::Focus("decky-refresh"));
+        }
+        if self.host.is_none() || !context_ready || self.lock_screen_active {
+            self.native_modals.suspend();
+        }
         // Same merged interface policy as the current launcher frame,
         // never the unrelated FPS counter high-contrast setting.
         let (reduced_motion, high_contrast, scale_pct) = accessibility;
@@ -648,7 +673,6 @@ impl Panel {
             .data(|d| d.get_temp::<bool>(Id::unique(native_modal::LOCK_SCREEN_CTX_KEY)))
             .unwrap_or(self.lock_screen_active);
         rows.ui.ctx().data_mut(|d| {
-            d.insert_temp(Id::unique(native_modal::HUB_CTX_KEY), self.native_modals.clone());
             let key = Id::unique(theme_bridge::VISUAL_PREF_CACHE_KEY);
             let css_key = Id::unique(native_modal::LIVE_THEME_CTX_KEY);
             if d.get_temp::<theme_bridge::DeckyVisualPrefs>(key) != Some(visual_prefs)
@@ -659,15 +683,7 @@ impl Panel {
             }
             d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
         });
-        if let Some(msg) = self.native_modals.take_status_toast()
-            && should_surface_status_toast(msg)
-        {
-            if steam_picker {
-                f.actions.push(extensions::Action::Toast(msg.into()));
-            } else {
-                self.status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
-            }
-        }
+        if live_lock_screen { self.native_modals.suspend(); }
         if self.status_toast.is_some_and(|(_, until)| Instant::now() >= until) {
             self.status_toast = None;
         }
@@ -678,6 +694,7 @@ impl Panel {
                 return Some(Navigation::Focus("decky-refresh"));
             }
             self.bound = Some(current);
+            self.bound_login_epoch = Some(login_epoch);
             return self.management.show(rows, f);
         }
         let prior_plugin_focus = rows.focus.current.filter(|&id| {
@@ -719,6 +736,7 @@ impl Panel {
             self.start(f, rows.ui.ctx().clone());
         }
         if !context_ready && self.detail.is_some() {
+            self.native_modals.suspend();
             self.wine_versions.reset();
             return Some(Navigation::Back);
         }
@@ -733,6 +751,8 @@ impl Panel {
             };
             if self.fixture || (snapshot.runtime.is_ok() && ready(plugin)) {
                 if self.bound != Some(current) {
+                    self.native_modals.cancel_all();
+                    self.status_toast = None;
                     self.wine_versions.reset();
                     if let Some(t) = self.tech_review.as_mut() { t.entry = P08Entry::default(); }
                 }
@@ -740,7 +760,10 @@ impl Panel {
                     return Some(Navigation::Back);
                 }
                 if !self.fixture && !management::plugin_can_load(&plugin.name) {
-                    if self.host.take().is_some() {
+                    if self.host.is_some() {
+                        self.native_modals.retire();
+                        self.status_toast = None;
+                        self.host = None;
                         self.wine_versions.reset();
                         self.tech_review = None;
                         return Some(Navigation::Focus("decky-back"));
@@ -762,6 +785,7 @@ impl Panel {
                     let isolated = self.fixture || f.app.demo;
                     let owner = f.app.state.steam_id;
                     self.bound = Some(current);
+                    self.bound_login_epoch = Some(login_epoch);
                     let approved = match collection_start(
                         plugin, owner, logged_in, isolated, grants::ConsentMode::native(), &mut self.collection_disclosure,
                     ) {
@@ -793,13 +817,30 @@ impl Panel {
                         let token = info.get("auroraNativeReview")?.as_str()?.parse().ok()?;
                         Some(TechPanel::new(source, token))
                     });
-                    self.host = Some(host::Host::start(f, rows, plugin, info, self.fixture, disclosure));
+                    // Synchronous native ownership: every concrete Host gets
+                    // a new hub, not whatever a late runtime finds in Context.
+                    self.native_modals.retire();
+                    self.status_toast = None;
+                    self.native_modals = Default::default();
+                    if live_lock_screen || self.lock_screen_active { self.native_modals.suspend(); }
+                    self.host = Some(host::Host::start(f, rows, plugin, info, self.fixture,
+                        disclosure, self.native_modals.clone()));
                 }
                 if let Some(h) = self.host.as_mut() {
                     if rows.active {
+                        if !live_lock_screen && !self.lock_screen_active { self.native_modals.resume(); }
                         h.resume();
                     }
                     h.drain_ui_actions(f);
+                    if let Some(msg) = self.native_modals.take_status_toast()
+                        && should_surface_status_toast(msg)
+                    {
+                        if steam_picker {
+                            f.actions.push(extensions::Action::Toast(msg.into()));
+                        } else {
+                            self.status_toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+                        }
+                    }
                     if self.tech_review.as_ref().is_some_and(|t| {
                         live_lock_screen || !context::p08_local_surface()
                             || !needs_collection_disclosure(plugin, current.2, current.3, self.fixture || f.app.demo)
@@ -862,7 +903,8 @@ impl Panel {
                     let nav = with_vela_review_scope(vela_0251_review_identity(plugin), || h.show_prepared(rows, plugin));
                     if matches!(nav, Some(Navigation::Reconnect)) {
                         self.wine_versions.reset();
-                        self.native_modals.cancel_all();
+                        self.native_modals.retire();
+                        self.status_toast = None;
                         self.tech_review = None;
                         self.host = None;
                         self.manual_reconnect(f, rows.ui.ctx().clone());
@@ -872,7 +914,10 @@ impl Panel {
                 }
                 return None;
             }
-            if self.host.take().is_some() {
+            if self.host.is_some() {
+                self.native_modals.retire();
+                self.status_toast = None;
+                self.host = None;
                 self.wine_versions.reset();
                 self.tech_review = None;
                 let detail_error = self.pending.is_none().then(|| snapshot.runtime.err()).flatten();
@@ -1048,14 +1093,17 @@ impl Panel {
             }
             PickerAction::Manage => {
                 self.bound = Some(current);
+                self.bound_login_epoch = Some(login_epoch);
                 Some(Navigation::Manage)
             }
             PickerAction::Store => {
                 self.bound = Some(current);
+                self.bound_login_epoch = Some(login_epoch);
                 Some(Navigation::Store)
             }
             PickerAction::Open(identity) => {
                 self.bound = Some(current);
+                self.bound_login_epoch = Some(login_epoch);
                 Some(Navigation::OpenPlugin(identity))
             }
         }
@@ -1151,12 +1199,14 @@ impl Panel {
 
     fn input_with_collection_surface(&mut self, p: Press, focused: Option<Id>, local_surface: impl FnOnce() -> bool) -> bool {
         let wine_press = self.wine_versions.owns_input(focused) && matches!(p, Press::A | Press::Move(_));
-        if self.native_modals.has_active() {
+        if let Some(receipt) = self.native_modals.active_receipt() {
             self.wine_versions.reset();
             self.reset_collection_entry();
             if wine_press { return true; }
             if p == Press::B {
-                self.native_modals.cancel_active();
+                // A closed receiver/new request between input admission and
+                // cancel must not redirect this B to the replacement modal.
+                self.native_modals.cancel_receipt(receipt);
                 return true;
             }
             return false;
@@ -1303,7 +1353,9 @@ impl Panel {
                         *section = list;
                         self.collection_disclosure = None;
                         self.tech_review = None;
+                        self.native_modals.suspend();
                         self.bound = None;
+                        self.bound_login_epoch = None;
                     }
                     if matches!(action, Navigation::Store) {
                         self.management.open_store(section);
@@ -1343,16 +1395,19 @@ impl Panel {
         if self.management.back(section) {
             if !self.management.is_open() {
                 self.bound = None;
+                self.bound_login_epoch = None;
             }
             return true;
         }
         if let Some((expected, list)) = self.detail.take() {
             self.wine_versions.reset();
-            self.native_modals.cancel_all();
+            self.native_modals.retire();
+            self.status_toast = None;
             self.collection_disclosure = None;
             self.tech_review = None;
             self.host = None;
             self.bound = None;
+            self.bound_login_epoch = None;
             self.fixture = false;
             *section = list;
             self.picker_input_fence = true;
@@ -3218,6 +3273,7 @@ pub(super) mod native_modal {
     use tokio::sync::oneshot;
     use ui::icons;
 
+    #[cfg(test)]
     pub(super) const HUB_CTX_KEY: &str = "aurora_decky_modal_hub";
     pub(super) const LIVE_THEME_CTX_KEY: &str = "aurora_decky_live_theme_css";
     pub(super) const LIVE_LOCK_CTX_KEY: &str = "aurora_decky_live_lock_screen";
@@ -3775,7 +3831,7 @@ pub(super) mod native_modal {
     }
 
     struct PendingModal {
-        view_token: u64,
+        receipt: decky_picker_contract::ModalReceipt,
         kind: NativeModalKind,
         reply: oneshot::Sender<NativeModalOutcome>,
     }
@@ -3783,11 +3839,42 @@ pub(super) mod native_modal {
     #[derive(Default)]
     struct HubState {
         pending: Option<PendingModal>,
-        focused_view: Option<u64>,
+        receipts: decky_picker_contract::ModalReceiptScope,
+        focused_receipt: Option<decky_picker_contract::ModalReceipt>,
+        first_frame: Option<u64>,
         status_toast: Option<&'static str>,
         picker_page: usize,
-        picker_visit: u64,
+        receipt_pointer: decky_picker_contract::PickerPointer,
         picker_pointer: decky_picker_contract::PickerPointer,
+    }
+    impl HubState {
+        fn reset_presentation(&mut self) {
+            self.focused_receipt = None;
+            self.first_frame = None;
+            self.picker_page = 0;
+            self.receipt_pointer = Default::default();
+            self.picker_pointer = Default::default();
+        }
+        fn cancel_pending(&mut self) {
+            self.receipts.cancel();
+            if let Some(p) = self.pending.take() {
+                let _ = p.reply.send(NativeModalOutcome::Cancelled);
+            }
+            self.reset_presentation();
+        }
+        fn discard_closed(&mut self) {
+            if self.pending.as_ref().is_some_and(|p| p.reply.is_closed()) {
+                self.cancel_pending();
+            }
+        }
+        fn settle(&mut self, receipt: decky_picker_contract::ModalReceipt, outcome: NativeModalOutcome) -> bool {
+            if !self.pending.as_ref().is_some_and(|p| p.receipt == receipt)
+                || !self.receipts.finish(receipt) { return false; }
+            let finished = self.pending.take().expect("same modal receipt");
+            let _ = finished.reply.send(outcome);
+            self.reset_presentation();
+            true
+        }
     }
 
     #[derive(Clone, Default)]
@@ -3802,59 +3889,90 @@ pub(super) mod native_modal {
             kind: NativeModalKind,
         ) -> Option<oneshot::Receiver<NativeModalOutcome>> {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if state.pending.is_some() {
-                return None;
-            }
-            if matches!(&kind, NativeModalKind::FilePicker { .. }) {
-                state.picker_visit = state.picker_visit.checked_add(1)?;
-                state.picker_pointer = Default::default();
-            }
+            state.discard_closed();
+            if state.pending.is_some() { return None; }
+            let receipt = state.receipts.begin(view_token)?;
             let (tx, rx) = oneshot::channel();
-            state.pending = Some(PendingModal {
-                view_token,
-                kind,
-                reply: tx,
-            });
-            state.focused_view = None;
-            state.picker_page = 0;
+            state.pending = Some(PendingModal { receipt, kind, reply: tx });
+            state.reset_presentation();
             Some(rx)
+        }
+
+        pub(in crate::bigpicture::quick_access::decky) fn bind_view(&self, view_token: u64) -> bool {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).receipts.bind(view_token)
+        }
+        /// Only the caller's already-authorized default local allow path uses
+        /// this. Claim and settle the same active native view under one lock.
+        pub(in crate::bigpicture::quick_access::decky) fn confirm_current_view(
+            &self, view_token: u64,
+        ) -> Option<oneshot::Receiver<NativeModalOutcome>> {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.receipts.permits_view(view_token) { return None; }
+            let (tx, rx) = oneshot::channel();
+            tx.send(NativeModalOutcome::Confirmed).ok()?;
+            Some(rx)
+        }
+        pub(in crate::bigpicture::quick_access::decky) fn retire_for_view(&self, view_token: u64) {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if state.receipts.retire_view(view_token) {
+                state.cancel_pending();
+                state.status_toast = None;
+            }
         }
 
         pub(super) fn cancel_for_view(&self, view_token: u64) {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if state.pending.as_ref().is_some_and(|p| p.view_token == view_token)
-                && let Some(pending) = state.pending.take()
-            {
-                let _ = pending.reply.send(NativeModalOutcome::Cancelled);
-                state.focused_view = None;
+            if state.pending.as_ref().is_some_and(|p| p.receipt.view == view_token) {
+                state.cancel_pending();
             }
         }
 
         pub(super) fn cancel_all(&self) {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pending) = state.pending.take() {
-                let _ = pending.reply.send(NativeModalOutcome::Cancelled);
-            }
-            state.focused_view = None;
+            state.cancel_pending();
         }
 
-        pub(super) fn cancel_active(&self) {
-            self.cancel_all();
+        pub(super) fn cancel_active(&self) { self.cancel_all(); }
+
+        pub(super) fn suspend(&self) {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.receipts.suspend();
+            state.cancel_pending();
+            state.status_toast = None;
+        }
+        pub(super) fn resume(&self) {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.receipts.resume();
+        }
+        pub(super) fn retire(&self) {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.receipts.retire();
+            state.cancel_pending();
+            state.status_toast = None;
         }
 
+        pub(super) fn active_receipt(&self) -> Option<decky_picker_contract::ModalReceipt> {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.discard_closed();
+            state.pending.as_ref().map(|p| p.receipt).filter(|receipt| state.receipts.accepts(*receipt))
+        }
+        pub(super) fn cancel_receipt(&self, receipt: decky_picker_contract::ModalReceipt) -> bool {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.discard_closed();
+            state.settle(receipt, NativeModalOutcome::Cancelled)
+        }
         pub(super) fn has_active(&self) -> bool {
-            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            state.pending.is_some()
+            self.active_receipt().is_some()
         }
 
         pub(super) fn set_status_toast(&self, msg: &'static str) {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            state.status_toast = Some(msg);
+            if state.receipts.is_live() { state.status_toast = Some(msg); }
         }
 
         pub(super) fn take_status_toast(&self) -> Option<&'static str> {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            state.status_toast.take()
+            if state.receipts.is_live() { state.status_toast.take() } else { None }
         }
 
         #[cfg(test)]
@@ -3869,26 +3987,49 @@ pub(super) mod native_modal {
         ) -> Option<Navigation> {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let state = &mut *guard;
-            if state.pending.as_ref().is_some_and(|p| p.reply.is_closed()) {
-                state.pending = None;
-                state.focused_view = None;
+            state.discard_closed();
+            let receipt = state.pending.as_ref()?.receipt;
+            if !state.receipts.accepts(receipt) {
+                state.cancel_pending();
+                return None;
+            }
+            let is_picker = state.pending.as_ref().is_some_and(|p| matches!(&p.kind, NativeModalKind::FilePicker { .. }));
+            if is_picker {
+                // Retire WebKit contact before native picker takes over.
+                cancel_picker_host_touch();
+            }
+            let frame = rows.ui.ctx().cumulative_frame_nr();
+            let first = state.focused_receipt != Some(receipt);
+            let clip = rows.clip.intersect(rows.ui.clip_rect());
+            let geometry = [clip.left(), clip.top(), clip.right(), clip.bottom(),
+                rows.span.min, rows.span.max, rows.y, rows.s];
+            let pointer_ok = rows.ui.input(|i| {
+                let primary_event = i.events.iter().any(|event| matches!(event,
+                    egui::Event::PointerButton { button: egui::PointerButton::Primary, .. }));
+                state.receipt_pointer.allows(frame, geometry, first || !rows.active || i.is_scrolling(),
+                    i.pointer.primary_down(), primary_event)
+            });
+            if !pointer_ok { rows.focus.suppress_drawer_pointer(); }
+            if first {
+                state.focused_receipt = Some(receipt);
+                state.first_frame = Some(frame);
+                rows.focus.take_press();
+                rows.focus.suppress_drawer_pointer();
+                rows.ui.ctx().request_repaint();
+                return Some(Navigation::Focus(CANCEL_BUTTON_KEY));
+            }
+            if state.first_frame == Some(frame) {
+                // Same-frame multipass cannot deliver the previous modal's A.
+                rows.focus.take_press();
+                rows.focus.suppress_drawer_pointer();
+                rows.ui.ctx().request_repaint();
                 return None;
             }
             let pending = state.pending.as_mut()?;
-            if matches!(&pending.kind, NativeModalKind::FilePicker { .. }) {
-                // The WebKit contact must not receive an up after the native
-                // picker (including its first, focus-only pass) takes over.
-                cancel_picker_host_touch();
-            }
-            if state.focused_view != Some(pending.view_token) {
-                state.focused_view = Some(pending.view_token);
-                return Some(Navigation::Focus(CANCEL_BUTTON_KEY));
-            }
-
             let mut resolved: Option<NativeModalOutcome> = None;
             let mut navigate_dir: Option<PickerDirectory> = None;
             let picker_page = &mut state.picker_page;
-            let picker_visit = (pending.view_token, state.picker_visit);
+            let picker_visit = (receipt.view, receipt.serial);
             let picker_pointer = &mut state.picker_pointer;
 
             match &mut pending.kind {
@@ -4083,7 +4224,7 @@ pub(super) mod native_modal {
                         }
                         if modal_row_button(
                             rows,
-                            qa_id("decky-modal-confirm-sync"),
+                            qa_id("decky-modal-confirm-sync").with(receipt),
                             icons::CHECK,
                             t!("Allow local sync"),
                             "",
@@ -4118,7 +4259,7 @@ pub(super) mod native_modal {
                         }
                         if modal_row_button(
                             rows,
-                            qa_id("decky-modal-confirm-collection-remove"),
+                            qa_id("decky-modal-confirm-collection-remove").with(receipt),
                             icons::CHECK,
                             if *delete_collection {
                                 t!("Delete local collection")
@@ -4153,7 +4294,7 @@ pub(super) mod native_modal {
                         }
                         if modal_row_button(
                             rows,
-                            qa_id("decky-modal-confirm-artwork"),
+                            qa_id("decky-modal-confirm-artwork").with(receipt),
                             icons::CHECK,
                             if *clear {
                                 t!("Clear custom artwork")
@@ -4183,7 +4324,7 @@ pub(super) mod native_modal {
                         }
                         if modal_row_button(
                             rows,
-                            qa_id("decky-modal-confirm-backend"),
+                            qa_id("decky-modal-confirm-backend").with(receipt),
                             icons::CHECK,
                             t!("Allow once"),
                             "",
@@ -4229,7 +4370,7 @@ pub(super) mod native_modal {
                             }
                             if modal_row_button(
                                 rows,
-                                qa_id("decky-modal-confirm-install"),
+                                qa_id("decky-modal-confirm-install").with(receipt),
                                 icons::CHECK,
                                 confirm_label,
                                 "",
@@ -4243,14 +4384,44 @@ pub(super) mod native_modal {
             }
 
             if let Some(outcome) = resolved
-                && let Some(finished) = state.pending.take()
+                && (rows.active || outcome == NativeModalOutcome::Cancelled)
+                && state.settle(receipt, outcome)
             {
-                let _ = finished.reply.send(outcome);
-                state.focused_view = None;
                 rows.ui.ctx().request_repaint();
             }
             None
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w52_cancelled_picker_receipt_cannot_deliver_into_a_new_request() {
+        let hub = NativeModalHub::default();
+        let kind = || NativeModalKind::DeckyBackendCall {
+            plugin_name: "fixture".into(), route: "fixture".into(), args_preview: String::new(),
+        };
+        assert!(hub.bind_view(17));
+        let mut old = hub.request(17, kind()).unwrap();
+        let old_receipt = hub.active_receipt().unwrap();
+        assert!(hub.cancel_receipt(old_receipt));
+        assert_eq!(old.try_recv().ok(), Some(NativeModalOutcome::Cancelled));
+        let mut fresh = hub.request(17, kind()).unwrap();
+        assert!(!hub.cancel_receipt(old_receipt)); // stale B between admission and cancel
+        assert!(fresh.try_recv().is_err());
+        let mut state = hub.inner.lock().unwrap();
+        let current = state.pending.as_ref().unwrap().receipt;
+        assert_ne!(old_receipt, current);
+        let stale = NativeModalOutcome::FilePicked { path: "synthetic".into(), realpath: "synthetic".into() };
+        assert!(!state.settle(old_receipt, stale));
+        assert!(fresh.try_recv().is_err());
+        assert!(state.settle(current, NativeModalOutcome::Confirmed));
+        assert!(!state.settle(current, NativeModalOutcome::Confirmed));
+        assert_eq!(fresh.try_recv().ok(), Some(NativeModalOutcome::Confirmed));
+        drop(state);
+        let mut local = hub.confirm_current_view(17).unwrap();
+        assert_eq!(local.try_recv().ok(), Some(NativeModalOutcome::Confirmed));
+        hub.retire_for_view(17);
+        assert!(hub.confirm_current_view(17).is_none());
     }
 
     fn modal_row_button(
@@ -6050,6 +6221,54 @@ mod tests {
         hub.cancel_for_view(7);
         assert!(!hub.has_active());
         assert_eq!(rx.try_recv().ok(), Some(native_modal::NativeModalOutcome::Cancelled));
+    }
+
+    #[test]
+    fn w52_modal_owner_rejects_same_account_relogin_before_paint() {
+        use crate::bigpicture::Playback;
+        let owner = (Playback::Steam(31), None, 42, true);
+        let same_account_other_game = (Playback::Steam(32), Some(32), 42, true);
+        assert!(modal_owner_current(Some(owner), Some((7, 9)), owner, (7, 9)));
+        assert!(modal_owner_current(Some(owner), Some((7, 9)), same_account_other_game, (7, 9)));
+        assert!(!modal_owner_current(Some(owner), Some((7, 9)), owner, (7, 10)));
+        assert!(!modal_owner_current(Some(owner), Some((7, 9)), owner, (8, 9)));
+        assert!(!modal_owner_current(Some(owner), Some((7, 9)), (Playback::Steam(31), None, 43, true), (7, 9)));
+        assert!(!modal_owner_current(Some(owner), Some((7, 9)), (Playback::Steam(31), None, 42, false), (7, 9)));
+    }
+
+    #[test]
+    fn w52_native_hub_cancelled_receipt_cannot_settle_replacement() {
+        use native_modal::{NativeModalKind, NativeModalOutcome};
+        let kind = || NativeModalKind::DeckyBackendCall {
+            plugin_name: "synthetic".into(), route: "fixture".into(), args_preview: String::new(),
+        };
+        let mut panel = Panel::default();
+        let old_hub = panel.native_modals.clone();
+        let mut first = old_hub.request(11, kind()).unwrap();
+        let mut section = SectionState::default();
+        panel.enter_plugin(None, &mut section);
+        assert!(panel.back(&mut section));
+        assert_eq!(first.try_recv().ok(), Some(NativeModalOutcome::Cancelled));
+        assert!(old_hub.request(11, kind()).is_none()); // hidden/list view
+        assert!(!old_hub.has_active());
+        old_hub.resume();
+        assert!(old_hub.request(11, kind()).is_none()); // closed native host is irreversible
+        panel.native_modals = Default::default(); // synthetic replacement host
+        let new_hub = panel.native_modals.clone();
+        assert!(new_hub.bind_view(12));
+        let mut second = new_hub.request(12, kind()).unwrap();
+        old_hub.cancel_for_view(11);
+        assert!(new_hub.has_active() && second.try_recv().is_err());
+        assert!(panel.input_with_collection_surface(Press::B, None, || false));
+        assert_eq!(second.try_recv().ok(), Some(NativeModalOutcome::Cancelled));
+        assert!(!new_hub.has_active());
+        let mut third = new_hub.request(12, kind()).unwrap();
+        panel.cancel();
+        assert_eq!(third.try_recv().ok(), Some(NativeModalOutcome::Cancelled));
+        assert!(new_hub.request(12, kind()).is_none());
+        drop(panel);
+        new_hub.resume();
+        assert!(new_hub.request(12, kind()).is_none()); // dropped hub cannot revive
     }
 
     // Test-only cancel peer. No Loader socket, install/confirm API, files,
