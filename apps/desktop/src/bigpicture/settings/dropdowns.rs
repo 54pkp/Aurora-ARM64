@@ -578,7 +578,8 @@ fn paint_settings_wide_slider_with_focus(
         paint_settings_sun(&p, pos2(left + 9.5 * s, track.center().y), s, label_color);
     }
     if track.is_positive() {
-        if !slider.enabled && slider.kind == WideSliderKind::Brightness {
+        if !slider.enabled && (slider.kind == WideSliderKind::Brightness
+            || (slider.kind == WideSliderKind::TextScale && fraction.is_none())) {
             let geometry = primitives::compute_sp_slider_geometry(track, fraction.unwrap_or(0.0), s);
             if geometry.track.is_positive() {
                 track_p.rect_filled(geometry.track, paint::radius(geometry.track_radius),
@@ -3901,7 +3902,9 @@ pub(super) fn draw_choice(
     let audio_full = (audio_route && note.is_empty()).then(||
         step.menu.as_ref().and_then(|menu| menu.selected
             .and_then(|index|menu.entries.get(index))).map(|(_,label)|label.clone())).flatten();
-    let dropdown = position_row || theme_row || listed_row || unavailable_mode;
+    let unavailable_appearance_filter = section == ACCESSIBILITY && key == "disp-acc-colorblind"
+        && at_start && at_end && step.menu.is_none();
+    let dropdown = position_row || theme_row || listed_row || unavailable_mode || unavailable_appearance_filter;
     let launcher_theme_row = theme_row && steam_launcher;
     let compact_refresh = settings_compact_display_refresh(
         steam_launcher && section == DISPLAY, listed_row || unavailable_mode, &key,
@@ -4004,7 +4007,7 @@ pub(super) fn draw_choice(
         } else {
             settings_dropdown_box(shown, layout.paint_scale, cols)
         };
-        if unavailable_mode {
+        if unavailable_mode || unavailable_appearance_filter {
             let mut faded = q.clone();
             faded.multiply_opacity(0.45);
             paint_settings_dropdown_box(&faded, selector, &value, false, layout.paint_scale);
@@ -4057,7 +4060,8 @@ pub(super) fn draw_choice(
         let activation = body_input.activate(child, id, &hit, r, Some(selector));
         let activated = activation != Activation::None;
         let was_open = settings_dropdown_open(bp);
-        if unavailable_mode && (key == "disp-refresh-rate" || key.starts_with("disp-rotation-")) {
+        if unavailable_appearance_filter
+            || (unavailable_mode && (key == "disp-refresh-rate" || key.starts_with("disp-rotation-"))) {
             // Pending/readback-invalid can arrive on a second pass of this same
             // frame. Retire the exact old source before it can consume A/touch.
             bp.settings.listed_dropdown.retire_row(section, id);

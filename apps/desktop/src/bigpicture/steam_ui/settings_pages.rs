@@ -4835,6 +4835,11 @@ mod row_renderer {
                                 settings_paint::paint_account_notification_checkbox(&q,geom.track,on,enabled,control_scale);
                             } else if enabled {
                                 primitives::sp_toggle(&q, geom.track, on, hit.focused, anim_t, control_scale);
+                            } else if section == ACCESSIBILITY
+                                && matches!(key.as_str(), "disp-acc-high-contrast" | "disp-acc-reduced-motion") {
+                                // The appearance file has no confirmed value. Keep the
+                                // native switch slot without inventing an Off/On thumb.
+                                settings_paint::paint_switch_track(&q, geom.track, SpPalette::GREYNEUTRAL_10);
                             } else {
                                 steam_skin_settings::paint_locked_settings_toggle(&q, geom.track, on);
                             }
