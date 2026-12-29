@@ -3478,8 +3478,9 @@ impl Client {
     }
 
     pub fn try_join_voice_room(&self, ticket: model::voice::VoiceRoomTicket) -> bool {
-        matches!(&self.tx, ClientTx::Engine(..)) && self.voice_rooms.matches(ticket)
-            && self.send_with_review(Command::VoiceRoomJoinScoped(ticket), None)
+        // Compatibility callers only need queue admission; their click must still
+        // travel with its own identity rather than borrowing another request.
+        self.try_join_voice_room_tracked(ticket).is_some()
     }
 
     /// The lease authorizes this room; the private channel identifies this particular submission.
