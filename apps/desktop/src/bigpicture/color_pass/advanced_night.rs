@@ -1,6 +1,7 @@
 //! SDR root only. The legacy mesh remains the fallback between two ordered
 //! Glow callbacks. Successful grading replaces it from the *untinted* source.
 use super::{ColorPassPlan, DisplayColorParams, MAX_TIER2_TINT_ALPHA};
+use super::ColorOutputIdentity;
 use crate::bigpicture::system::display_ergonomics::NightTint;
 use egui::{Context, Id, Rect, ViewportId};
 
@@ -76,14 +77,17 @@ pub(crate) fn advanced_night_sample(rgb: [u8; 3], tint: NightTint, strength: f32
     })
 }
 
-fn safe_wake() -> Option<u64> {
+type ObservedOutput = (u64, Option<ColorOutputIdentity>);
+
+fn safe_output() -> Option<ObservedOutput> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let wake = crate::odin_resume::recovery::global_wake_epoch();
         let output = super::scoped_color_feedback_for_wake(wake)?;
         return (output.managed && output.hdr == Some(false) && output.direct_scanout == Some(false)
             && !super::live_output_hdr_active() && !super::live_direct_scanout_active()
-            && !super::live_compositor_supports_ctm()).then_some(wake);
+            && !super::live_compositor_supports_ctm())
+            .then(|| (wake, super::color_output_identity(&output)));
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     None
@@ -94,7 +98,7 @@ struct Scope {
     frame: u64,
     screen: Rect,
     ppp: f32,
-    wake: u64,
+    output: ObservedOutput,
 }
 
 impl Scope {
@@ -106,12 +110,32 @@ impl Scope {
         }
         let screen = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
-        let wake = safe_wake()?;
+        let output = safe_output()?;
         (screen.is_finite() && screen.is_positive() && ppp.is_finite() && ppp > 0.0)
-            .then_some(Self { frame: ctx.cumulative_frame_nr(), screen, ppp, wake })
+            .then_some(Self { frame: ctx.cumulative_frame_nr(), screen, ppp, output })
     }
     fn follows(self, previous: Self) -> bool {
         previous.frame.checked_add(1) == Some(self.frame) && Self { frame: self.frame, ..previous } == self
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn offer(self, ctx: &Context) {
+        ctx.data_mut(|d| d.insert_temp(offer_key(), self));
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn is_offered(self, ctx: &Context) -> bool {
+        ctx.data(|d| d.get_temp::<Self>(offer_key())) == Some(self)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn admits_output(self, ctx: &Context, current: Option<Self>, ppp: f32) -> bool {
+        self.is_offered(ctx) && current == Some(self) && self.ppp == ppp
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn admits_draw(self, ctx: &Context, current: Option<Self>) -> bool {
+        self.is_offered(ctx) && current.is_some_and(|now| now.follows(self))
     }
 }
 
@@ -123,6 +147,7 @@ struct Receipt {
 
 fn receipt_key() -> Id { Id::unique("night-sdr-executed") }
 fn request_key() -> Id { Id::unique("night-sdr-settings-visible") }
+fn offer_key() -> Id { Id::unique("night-sdr-root-frame-offer") }
 
 fn receipt(ctx: &Context, scope: Scope) -> Option<Receipt> {
     ctx.data(|d| d.get_temp::<Receipt>(receipt_key())).filter(|r| scope.follows(r.scope))
@@ -144,6 +169,7 @@ pub(crate) fn retire_root_night(ctx: &Context) {
         ctx.data_mut(|d| {
             d.remove::<Receipt>(receipt_key());
             d.remove::<Scope>(request_key());
+            d.remove::<Scope>(offer_key());
         });
     }
 }
@@ -156,17 +182,22 @@ pub(crate) fn paint_root_color_pass(ctx: &Context, plan: &ColorPassPlan, eligibl
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     if let Some(scope) = Scope::current(ctx) {
         let request = match *plan {
-            ColorPassPlan::Tier2ViewportOverlay { night, tint_rgba, .. } => (night, tint_rgba),
-            ColorPassPlan::Identity => (None, [0; 4]),
-            _ => return super::paint_tier2_color_pass(ctx, plan),
+            ColorPassPlan::Tier2ViewportOverlay { night, tint_rgba, .. } => Some((night, tint_rgba)),
+            ColorPassPlan::Identity => Some((None, [0; 4])),
+            _ => None,
         };
         let probe = ctx.data(|d| d.get_temp::<Scope>(request_key()) == Some(scope));
-        if request.0.is_some() || probe {
+        if let Some((night, fallback)) = request && (night.is_some() || probe) {
+            scope.offer(ctx);
             let plugin = ctx.plugin_or_default::<gl::FinalPass>();
-            plugin.lock().queue(scope, request.0, request.1);
-            if request.0.is_some() { return; }
+            plugin.lock().queue(scope, night, fallback);
+            if night.is_none() {
+                super::paint_tier2_color_pass(ctx, plan);
+            }
+            return;
         }
     }
+    retire_root_night(ctx);
     super::paint_tier2_color_pass(ctx, plan);
 }
 
@@ -230,10 +261,14 @@ mod tests {
 
     #[test]
     fn w52_night_receipts_are_single_frame_and_wake_bound() {
-        let scope = Scope { frame: 1, screen: Rect::ZERO, ppp: 1.0, wake: 3 };
+        let first_output = ColorOutputIdentity { node: 5, activation: 39 };
+        let scope = Scope { frame: 1, screen: Rect::ZERO, ppp: 1.0, output: (3, Some(first_output)) };
         let next = Scope { frame: 2, ..scope };
         assert!(next.follows(scope));
-        for stale in [scope, Scope { frame: 3, ..next }, Scope { wake: 4, ..next },
+        for stale in [scope, Scope { frame: 3, ..next }, Scope { output: (4, Some(first_output)), ..next },
+            Scope { output: (3, Some(ColorOutputIdentity { node: 6, activation: 40 })), ..next },
+            Scope { output: (3, Some(ColorOutputIdentity { activation: 40, ..first_output })), ..next },
+            Scope { output: (3, None), ..next },
             Scope { ppp: 1.5, ..next }, Scope { screen: Rect::NOTHING, ..next }] {
             assert!(!stale.follows(scope));
         }
@@ -247,5 +282,36 @@ mod tests {
         paint_root_color_pass(&ctx, &ColorPassPlan::Identity, false);
         assert!(receipt(&ctx, next).is_none());
         assert!(ctx.data(|d| d.get_temp::<Scope>(request_key())).is_none());
+    }
+
+    #[test]
+    fn w52_night_output_and_gpu_draw_reject_retired_or_replaced_scope() {
+        let ctx = Context::default();
+        let output = ColorOutputIdentity { node: 7, activation: 9 };
+        let queued = Scope {
+            frame: 10,
+            screen: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(80.0, 60.0)),
+            ppp: 1.0,
+            output: (2, Some(output)),
+        };
+        let next = Scope { frame: 11, ..queued };
+        queued.offer(&ctx);
+        assert!(queued.admits_output(&ctx, Some(queued), 1.0));
+        assert!(queued.admits_draw(&ctx, Some(next)));
+        assert!(!queued.admits_output(&ctx, Some(queued), 1.25));
+        let switched = Scope { output: (2, Some(ColorOutputIdentity { activation: 10, ..output })), ..queued };
+        assert!(!queued.admits_output(&ctx, Some(switched), 1.0));
+        assert!(!queued.admits_draw(&ctx, Some(Scope { frame: next.frame, ..switched })));
+        assert!(!queued.admits_output(&ctx, None, 1.0));
+        assert!(!queued.admits_draw(&ctx, None));
+
+        // A game host takeover in the same UI pass must not leave an old
+        // CPU fallback or GPU replacement to race the current legacy route.
+        retire_root_night(&ctx);
+        assert!(!queued.admits_output(&ctx, Some(queued), 1.0));
+        assert!(!queued.admits_draw(&ctx, Some(next)));
+        next.offer(&ctx);
+        assert!(next.admits_output(&ctx, Some(next), 1.0));
+        assert!(!queued.admits_draw(&ctx, Some(next)));
     }
 }
