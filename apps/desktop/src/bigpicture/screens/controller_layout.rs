@@ -685,6 +685,24 @@ impl ActionSetContext {
         )))
     }
 
+    // Focus-only return key: preserve exact source/copy/device/login and
+    // unique set identity, but not the write proof's mutable preference and
+    // selection revisions. It is never accepted by apply/review admission.
+    fn action_set_focus_key(&self, visit: Visit, index: usize) -> Option<Id> {
+        let identity = self.identity(index)?;
+        let install = self.install.as_ref()?;
+        let endpoint = self.endpoint.as_ref()?;
+        action_set_return_key(visit, self.actor_login, self.ui_login, &self.root,
+            &format!("{install:?}"), &format!("{endpoint:?}"), identity)
+    }
+
+    fn action_set_focus_proof(&self, visit: Visit, anchor: Id) -> Option<Id> {
+        let mut matches = (0..self.sets.len()).filter(|&i| self.action_set_focus_key(visit, i) == Some(anchor));
+        let index = matches.next()?;
+        if matches.next().is_some() { return None; }
+        self.overview_set_proof(visit, index)
+    }
+
     fn overview_set_label(&self, index: usize) -> Option<String> {
         let set = self.sets.get(index)?;
         let name = summary_caption(&set.name);
@@ -1209,6 +1227,19 @@ fn w33_display_scope_changes_never_share_warm_result(){
     assert_eq!(DisplayState::Missing.retry_after(),Some(std::time::Duration::from_secs(10)));
     assert_eq!(DisplayState::Failed.retry_after(),DisplayState::Missing.retry_after());
     assert!(DisplayState::Checking.retry_after().is_none());
+}
+
+fn action_set_return_key(visit: Visit, actor_login: u64, ui_login: u64, root: &Path,
+    install: &str, endpoint: &str, mut identity: serde_json::Value) -> Option<Id> {
+    if visit.owner == 0 || visit.game == 0 || actor_login == 0 || ui_login == 0
+        || install.is_empty() || endpoint.is_empty() || identity.get("device").is_none()
+        || identity.get("set").and_then(|v| v.as_str()).is_none_or(str::is_empty)
+        || identity.get("layout_sha256").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
+        return None;
+    }
+    identity.as_object_mut()?.remove("index");
+    Some(Id::unique(("bp-action-set-focus-return", (visit.owner, visit.game, visit.opened),
+        actor_login, ui_login, root, install, endpoint, identity.to_string())))
 }
 
 fn action_index_for_overview(ctx: &ActionSetContext, visit: Visit, proof: Id) -> Option<usize> {
@@ -3318,6 +3349,9 @@ pub(in crate::bigpicture) struct Picker {
     gyro_editor_paint:Option<GyroEditorPaint>,
     gyro_native_endpoint:Option<NativeEndpoint>,
     config_return:Option<ReviewOrigin>,
+    // (overview origin, optional exact non-authorizing source anchor).
+    // None anchor deliberately resolves to the safe rail/chooser.
+    action_set_focus_return: Option<(bool, Option<Id>)>,
     private_set_edit: Option<PrivateSetEdit>,
     private_set_return: Option<PrivateSetOperation>,
     private_set_status: Option<&'static str>,
@@ -3864,6 +3898,7 @@ impl Picker {
     }
 
     fn switch(&mut self, view: View) {
+        self.action_set_focus_return = None;
         if matches!(view, View::R5(_)) {
             if self.rear_scope().is_some() {
                 self.r5_editor_transition = true;
@@ -3980,6 +4015,7 @@ impl Picker {
             self.epoch = self.epoch.wrapping_add(1);
         }
         self.config_return = None;
+        self.action_set_focus_return = None;
         self.key_return = None;
     }
 
@@ -4017,6 +4053,7 @@ impl Picker {
 
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
         if self.r5_editor_transition || self.r5_editor_return.is_some() || self.return_template_opener.is_some()
+            || (self.action_set_focus_return.is_some() && (self.return_to_entry || self.displayed != Some(self.epoch)))
             || (self.private_set_return == Some(PrivateSetOperation::LegacyStartup)
                 && self.displayed != Some(self.epoch)) {
             // A retired view has not painted its return yet. Consume duplicate Back.
@@ -4041,7 +4078,18 @@ impl Picker {
             return true;
         }
         if self.view==View::ConfigChoice {
-            let origin=self.config_review.take().map(|r|r.origin);
+            let review=self.config_review.take();
+            let origin=review.as_ref().map(|r|r.origin);
+            let action_return=review.as_ref().and_then(|r| {
+                let (overview, proof)=match r.origin {
+                    ReviewOrigin::OverviewActionSet(proof)=>(true,proof),
+                    ReviewOrigin::EditorActionSetGear(proof)=>(false,proof),
+                    _=>return None,
+                };
+                let anchor=r.sets.as_ref().and_then(|ctx| action_index_for_overview(ctx,r.scope,proof)
+                    .and_then(|index| ctx.action_set_focus_key(r.scope,index)));
+                Some((overview,anchor))
+            });
             if matches!(origin, Some(ReviewOrigin::OverviewAxis(_) | ReviewOrigin::OverviewActionSet(_))) {
                 self.return_to_entry=true;
                 self.switch(View::Closed);
@@ -4049,6 +4097,7 @@ impl Picker {
                 self.config_return=origin;
                 self.switch(View::Browse);
             }
+            self.action_set_focus_return=action_return;
             return true;
         }
         if let View::KeyBinding(key, gear) = self.view {
@@ -5965,6 +6014,14 @@ fn draw_steam_configurator_editor(
             y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Action Sets"));
             let display=display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref());
             let action_sets=display.ready();
+            if let Some((false,anchor))=picker.action_set_focus_return.take() {
+                let proof=anchor.and_then(|anchor| action_sets.and_then(|ctx| ctx.action_set_focus_proof(scope,anchor)));
+                let target=proof.map(|proof| ReviewOrigin::EditorActionSetGear(proof).id(scope,epoch))
+                    .unwrap_or_else(|| Id::unique(("bp-steam-cfg-rail",scope.owner,id,scope.opened,epoch,tab_idx)));
+                picker.config_return=None;
+                bp.focus.take_press();
+                restore_template_focus(bp,target);
+            }
             let action_reason=display.action_set_reason(cfg);
             if f.app.state.playing == Some(scope.game) && action_sets.as_ref()
                 .is_some_and(|ctx| ctx.endpoint.is_some() && ctx.selected(cfg).is_some()) {
@@ -5978,7 +6035,11 @@ fn draw_steam_configurator_editor(
                 let name = ctx.editor_set_label(cfg, idx);
                 let gear = ctx.overview_set_proof(scope, idx).map(ReviewOrigin::EditorActionSetGear);
                 let base=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
-                let row_h=cfg_paint::actionset_card_height(&body_painter,base,cs,&name);
+                let plain=ctx.overview_set_label(idx).unwrap_or_else(|| t!("Unknown").into());
+                let active=format!("{}: {plain}",t!("Active"));
+                let saved_label=format!("{}: {plain}",t!("Saved"));
+                let row_h=cfg_paint::actionset_card_height_variants(
+                    &body_painter,base,cs,&[&name,&plain,&active,&saved_label]);
                 let card=Rect::from_min_size(base.min,vec2(base.width(),row_h));
                 let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
                 let hit = gear.map(|origin| bp.focus.item(
@@ -7032,8 +7093,17 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
 /// truthfully renders Browse Action Sets without fabricated names. The page
 /// owner should call this overload where its authenticated Frame is available.
 pub(super) fn overview_summary_scoped(
-    bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId, observed:Option<&client::DetectionSnapshot>,
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, observed:Option<&client::DetectionSnapshot>,
 ) -> super::super::steam_ui::controller::ControllerQuickSummary {
+    let returning=if !bp.settings.layout.return_to_entry
+        && bp.settings.layout.view==View::Closed
+        && matches!(bp.settings.layout.action_set_focus_return,Some((true,_))) {
+        let pending=bp.settings.layout.action_set_focus_return.take();
+        // Another actual return owner wins; never resurrect this anchor on
+        // a later, unrelated visit.
+        if bp.preferred==Some(super::super::steam_ui::controller::choose_layout_id(id)) {pending}
+        else {None}
+    } else { None };
     let mut out = overview_summary(id);
     if let Some(scope) = visit(bp, f, id) {
         let saved = client::app_binding(id);
@@ -7047,6 +7117,12 @@ pub(super) fn overview_summary_scoped(
             }else{ControllerQuickAxes::blocked(t!("Read only"))});
         }
         if let Some(ctx) = display.ready() {
+            if let Some((true,Some(anchor)))=returning {
+                if let Some(proof)=ctx.action_set_focus_proof(scope,anchor) {
+                    restore_template_focus(bp,
+                        super::super::steam_ui::controller::overview_action_set_id(id,Some(proof)));
+                }
+            }
             let selected = ctx.selected(&cfg);
             let rear_identity = ctx.rear_identity(id, &cfg);
             let rear_cfg = cfg.rear_display(id, rear_identity.as_ref());
@@ -7560,6 +7636,11 @@ pub(super) fn prepare_overview_return(bp: &mut BigPicture, ui: &Ui, id: AppId) {
     use super::super::steam_ui::controller::choose_layout_id;
     if interactive(bp, ui) && std::mem::take(&mut bp.settings.layout.return_to_entry) {
         let mut opener = bp.settings.layout.overview_opener.take().unwrap_or_else(|| choose_layout_id(id));
+        if matches!(bp.settings.layout.action_set_focus_return,Some((true,_))) {
+            // The current overview summary can replace this safe choice with
+            // a freshly proven same-source pill, never the captured write ID.
+            opener=choose_layout_id(id);
+        }
         if let Some(anchor) = bp.settings.layout.rear_anchor.take() {
             let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
             let roster = device_roster();
@@ -7839,7 +7920,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         chooser_evidence(bp, ui, f, &mut picker, scope, &saved)
     } else { ChooserEvidence::default() };
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
-    let config_return = picker.config_return.take().map(|origin| origin.id(scope, epoch));
+    // The Action Sets renderer will resolve its return against the already
+    // admitted current display snapshot; do not spend the obsolete write ID.
+    let action_tab=picker.steam_nav_tab.unwrap_or_else(|| nav_tab_for_section(picker.steam_section))
+        == cfg_paint::ConfiguratorNavTab::ActionSets;
+    let pending_action_return=matches!(picker.action_set_focus_return,Some((false,_)));
+    let config_return = if pending_action_return && action_tab { None }
+        else if pending_action_return {
+            picker.action_set_focus_return=None;
+            picker.config_return=None;
+            None
+        } else { picker.config_return.take().map(|origin| origin.id(scope, epoch)) };
     if let Some(target) = config_return { restore_template_focus(bp, target); }
     if picker.view == View::PrivateActionSetEdit {
         use crate::bigpicture::osk;
@@ -11576,6 +11667,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_action_set_return_key_is_focus_only_and_rejects_changed_source() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let root = Path::new("synthetic-root");
+        let identity = serde_json::json!({"device":{"id":"synthetic","generation":9},"layout_sha256":"synthetic-digest",
+            "set":"ExactKey","index":2});
+        let key = |visit,login,install,endpoint,id| action_set_return_key(visit,login,11,root,install,endpoint,id);
+        let anchor=key(visit,10,"copy-one","device-generation-nine",identity.clone()).unwrap();
+        let mut reordered=identity.clone();
+        reordered["index"]=serde_json::json!(0);
+        assert_eq!(key(visit,10,"copy-one","device-generation-nine",reordered),Some(anchor));
+        assert_ne!(key(visit,10,"copy-two","device-generation-nine",identity.clone()),Some(anchor));
+        assert_ne!(key(visit,10,"copy-one","device-generation-ten",identity.clone()),Some(anchor));
+        assert_ne!(key(visit,12,"copy-one","device-generation-nine",identity.clone()),Some(anchor));
+        assert_ne!(key(Visit{owner:8,..visit},10,"copy-one","device-generation-nine",identity.clone()),Some(anchor));
+        let mut changed=identity.clone();
+        changed["set"]=serde_json::json!("other");
+        assert_ne!(key(visit,10,"copy-one","device-generation-nine",changed),Some(anchor));
+        let mut changed=identity.clone();
+        changed["layout_sha256"]=serde_json::json!("other-digest");
+        assert_ne!(key(visit,10,"copy-one","device-generation-nine",changed),Some(anchor));
+        let mut missing=identity;
+        missing.as_object_mut().unwrap().remove("device");
+        assert_eq!(key(visit,10,"copy-one","device-generation-nine",missing),None);
     }
 
     #[test]
