@@ -166,6 +166,182 @@ mod epi;
 // Re-export everything in `epi` so `eframe` users don't have to care about what `epi` is:
 pub use epi::*;
 
+/// A foreground, explicitly requested text paste delivered only to its caller.
+/// Native Glow resolves the ticket at its existing paste dispatch point. It
+/// never creates an anonymous input event; other renderers do not resolve it.
+pub mod scoped_text_paste {
+    use std::sync::{Arc, Mutex, Weak};
+
+    pub(crate) type Reply = Mutex<Option<String>>;
+
+    /// An owned, single-use response ticket. Dropping it revokes delivery.
+    pub struct Ticket {
+        viewport: egui::ViewportId,
+        frame: u64,
+        reply: Arc<Reply>,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct Request {
+        viewport: egui::ViewportId,
+        frame: u64,
+        pass: u64,
+        reply: Weak<Reply>,
+    }
+
+    fn key(viewport: egui::ViewportId) -> egui::Id {
+        egui::Id::new(("eframe-scoped-foreground-text-paste", viewport))
+    }
+
+    /// Request only from an explicit text-paste gesture in the first UI pass.
+    /// The caller must retain this ticket only while the originating field
+    /// visit is current. No clipboard text is kept in egui's context data.
+    pub fn request(ctx: &egui::Context) -> Option<Ticket> {
+        if ctx.current_pass_index() != 0 || ctx.will_discard() {
+            return None;
+        }
+        let viewport = ctx.viewport_id();
+        let frame = ctx.cumulative_frame_nr();
+        let pass = ctx.cumulative_pass_nr();
+        let reply = Arc::new(Mutex::new(None));
+        let pending = Request { viewport, frame, pass, reply: Arc::downgrade(&reply) };
+        ctx.data_mut(|data| data.insert_temp(key(viewport), Some(pending)));
+        Some(Ticket { viewport, frame, reply })
+    }
+
+    impl Ticket {
+        /// Consume exactly once in the immediate next input frame of the
+        /// originating viewport. Absence/empty/failure never claims a later
+        /// physical Paste event.
+        pub fn take(self, ctx: &egui::Context) -> Option<String> {
+            if self.viewport != ctx.viewport_id()
+                || self.frame.checked_add(1) != Some(ctx.cumulative_frame_nr())
+                || ctx.current_pass_index() != 0 || ctx.will_discard()
+            {
+                return None;
+            }
+            let result = self.reply.lock().ok()?.take();
+            result
+        }
+    }
+
+    // Called after the actual final run, not from a polling or background
+    // path. Reject a discarded/multi-pass origin before any provider access.
+    pub(crate) fn completed_request(
+        ctx: &egui::Context, viewport: egui::ViewportId, completed_passes: usize,
+        discarded: bool,
+    ) -> Option<Arc<Reply>> {
+        let pending = ctx.data_mut(|data| data.remove_temp::<Option<Request>>(key(viewport)))??;
+        if discarded || completed_passes != 1 || pending.viewport != viewport
+            || pending.frame.checked_add(1) != Some(ctx.cumulative_frame_nr_for(viewport))
+            || pending.pass.checked_add(1) != Some(ctx.cumulative_pass_nr_for(viewport))
+        {
+            return None;
+        }
+        pending.reply.upgrade()
+    }
+
+    pub(crate) fn deliver(reply: Arc<Reply>, read: impl FnOnce() -> Option<String>) {
+        // Same normalization as the existing native text action. Keep no
+        // image, no generic event, no fallback or future retry on failure.
+        let text = read().map(|t| t.replace("\r\n", "\n")).filter(|t| !t.is_empty());
+        if let Ok(mut out) = reply.lock() {
+            *out = text;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn frame(ctx: &egui::Context, body: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+            let mut out = ctx.run_ui(egui::RawInput::default(), body);
+            out.textures_delta.clear();
+            out
+        }
+
+        fn resolve(ctx: &egui::Context, out: &egui::FullOutput, value: Option<&str>) {
+            let reply = completed_request(ctx, egui::ViewportId::ROOT,
+                out.platform_output.num_completed_passes, out.platform_output.requested_discard()).unwrap();
+            deliver(reply, || value.map(str::to_owned));
+        }
+
+        #[test]
+        fn w52_scoped_text_paste_exact_ticket_and_empty_failure() {
+            let ctx = egui::Context::default();
+            for value in [Some("a\r\nb"), None, Some("")] {
+                let mut ticket = None;
+                let out = frame(&ctx, |ui| ticket = request(ui.ctx()));
+                resolve(&ctx, &out, value);
+                assert!(completed_request(&ctx, egui::ViewportId::ROOT, 1, false).is_none());
+                frame(&ctx, |ui| {
+                    let actual = ticket.take().unwrap().take(ui.ctx());
+                    assert_eq!(actual.as_deref(), value.filter(|s| !s.is_empty()).map(|_| "a\nb"));
+                });
+            }
+        }
+
+        #[test]
+        fn w52_scoped_text_paste_out_of_order_providers_never_retarget() {
+            let ctx = egui::Context::default();
+            let (mut old, mut new) = (None, None);
+            let first = frame(&ctx, |ui| old = request(ui.ctx()));
+            let old_reply = completed_request(&ctx, egui::ViewportId::ROOT,
+                first.platform_output.num_completed_passes, false).unwrap();
+            let second = frame(&ctx, |ui| {
+                // The old visit retires on its only admissible next frame,
+                // while a new user action initiates an independent ticket.
+                assert!(old.take().unwrap().take(ui.ctx()).is_none());
+                new = request(ui.ctx());
+            });
+            let new_reply = completed_request(&ctx, egui::ViewportId::ROOT,
+                second.platform_output.num_completed_passes, false).unwrap();
+            deliver(new_reply, || Some("new".into()));
+            deliver(old_reply, || Some("stale".into()));
+            frame(&ctx, |ui| {
+                assert_eq!(new.take().unwrap().take(ui.ctx()).as_deref(), Some("new"));
+            });
+        }
+
+        #[test]
+        fn w52_scoped_text_paste_replaced_dropped_late_and_discarded_requests() {
+            let ctx = egui::Context::default();
+            let (mut old, mut new) = (None, None);
+            let out = frame(&ctx, |ui| {
+                old = request(ui.ctx());
+                new = request(ui.ctx());
+            });
+            resolve(&ctx, &out, Some("new"));
+            frame(&ctx, |ui| {
+                assert!(old.take().unwrap().take(ui.ctx()).is_none());
+                assert_eq!(new.take().unwrap().take(ui.ctx()).as_deref(), Some("new"));
+            });
+            let out = frame(&ctx, |ui| { drop(request(ui.ctx())); });
+            assert!(completed_request(&ctx, egui::ViewportId::ROOT,
+                out.platform_output.num_completed_passes, false).is_none());
+            let mut late = None;
+            let out = frame(&ctx, |ui| late = request(ui.ctx()));
+            resolve(&ctx, &out, Some("late"));
+            frame(&ctx, |_| {});
+            frame(&ctx, |ui| assert!(late.take().unwrap().take(ui.ctx()).is_none()));
+            let mut discarded = None;
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+            let out = frame(&ctx, |ui| {
+                if ui.ctx().current_pass_index() == 0 {
+                    discarded = request(ui.ctx());
+                    ui.ctx().request_discard("synthetic request relayout");
+                } else {
+                    assert!(request(ui.ctx()).is_none());
+                }
+            });
+            assert_eq!(out.platform_output.num_completed_passes, 2);
+            assert!(completed_request(&ctx, egui::ViewportId::ROOT,
+                out.platform_output.num_completed_passes, out.platform_output.requested_discard()).is_none());
+            frame(&ctx, |ui| assert!(discarded.take().unwrap().take(ui.ctx()).is_none()));
+        }
+    }
+}
+
 pub(crate) mod stopwatch;
 
 // ----------------------------------------------------------------------------

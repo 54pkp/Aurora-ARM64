@@ -1116,6 +1116,25 @@ struct AliasOverlayEdit {
     chunks: Vec<std::ops::Range<usize>>,
 }
 
+/// Actual launcher field identity; the ticket itself is owned only by this
+/// keyboard visit and removed on reset, target change, blur or next input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LauncherPasteScope {
+    pub owner: u64,
+    pub login: u64,
+    pub connection: (Option<u64>, u64),
+    pub logged_in: bool,
+    pub online: bool,
+    pub visit: u64,
+    pub target: Id,
+    pub viewport: egui::ViewportId,
+}
+
+struct LauncherPaste {
+    scope: LauncherPasteScope,
+    ticket: eframe::scoped_text_paste::Ticket,
+}
+
 /// Keyboard mode, caret, focus, and touchpad state shared across Big Picture screens.
 pub struct OskState {
     pub cyrillic: bool,
@@ -1178,6 +1197,7 @@ pub struct OskState {
     chat_selection: Option<ChatSelection>,
     chat_selection_surface: Option<ChatSelectionSurface>,
     active_target: Option<Id>,
+    launcher_paste: Option<LauncherPaste>,
     retired_steam_layer: RetiredSteamLayer,
     launcher_caret: LauncherCaretTap,
     pub focus: Focus,
@@ -1290,6 +1310,7 @@ impl Default for OskState {
             chat_selection: None,
             chat_selection_surface: None,
             active_target: None,
+            launcher_paste: None,
             retired_steam_layer: RetiredSteamLayer::default(),
             launcher_caret: LauncherCaretTap::default(),
             focus: Focus::default(),
@@ -1701,6 +1722,7 @@ impl OskState {
     }
 
     fn reset_edit_state(&mut self) {
+        self.launcher_paste = None;
         if self.steam_extra_page != SteamExtraPage::Keyboard {
             self.set_steam_extra_page(SteamExtraPage::Keyboard);
             self.focus.current = None;
@@ -2042,6 +2064,37 @@ impl OskState {
                 false
             }
         }
+    }
+
+    /// Only the root launcher action router can arm a foreground ticket.
+    pub(super) fn request_launcher_paste(&mut self, ctx: &egui::Context, scope: LauncherPasteScope) {
+        self.launcher_paste = None;
+        if self.active_target != Some(scope.target) || scope.viewport != ctx.viewport_id()
+            || !super::handoff::focused(ctx)
+        {
+            return;
+        }
+        self.launcher_paste = eframe::scoped_text_paste::request(ctx)
+            .map(|ticket| LauncherPaste { scope, ticket });
+    }
+
+    pub(super) fn retire_launcher_paste_unless(&mut self, scope: Option<LauncherPasteScope>) {
+        if self.launcher_paste.as_ref().is_some_and(|pending|
+            Some(pending.scope) != scope || self.active_target != Some(pending.scope.target))
+        {
+            self.launcher_paste = None;
+        }
+    }
+
+    pub(super) fn take_launcher_paste(
+        &mut self, ctx: &egui::Context, scope: Option<LauncherPasteScope>,
+    ) -> Option<String> {
+        self.retire_launcher_paste_unless(scope);
+        let pending = self.launcher_paste.take()?;
+        if !super::handoff::focused(ctx) {
+            return None;
+        }
+        pending.ticket.take(ctx)
     }
 
     /// Bind the OSK cursor cleanly whenever the edited text field changes.
@@ -2585,6 +2638,19 @@ pub(super) fn edit_physical_segment(
     })
 }
 
+/// Same existing launcher physical policy, with an already validated literal
+/// from this field's own foreground request, never an anonymous egui Event.
+pub(super) fn edit_launcher_physical_segment(
+    state: &mut OskState, text: &mut String, ctx: &egui::Context,
+    arrows_navigate: bool, copy_allowed: bool, split_tabs: bool, managed: Option<String>,
+) -> (bool, i8) {
+    edit_physical_with_managed_paste(state, text, ctx, arrows_navigate, split_tabs,
+        PhysicalFieldPolicy {
+            guard_code: false, copy_allowed, composition_allowed: copy_allowed,
+            chat_paste: false, alias_max_chars: None,
+        }, managed)
+}
+
 /// Apply the alias limit per edit, before text or selection is changed.
 /// Keep the real key/Text pairing, repeat ownership and event ordering.
 pub(super) fn edit_alias_physical(
@@ -2608,13 +2674,21 @@ pub(super) fn edit_chat_physical(
     state: &mut OskState, text: &mut String, ctx: &egui::Context,
     arrows_navigate: bool, target: super::ChatTarget,
 ) -> (bool, i8) {
+    edit_launcher_chat_physical(state, text, ctx, arrows_navigate, target, None)
+}
+
+pub(super) fn edit_launcher_chat_physical(
+    state: &mut OskState, text: &mut String, ctx: &egui::Context,
+    arrows_navigate: bool, target: super::ChatTarget, managed: Option<String>,
+) -> (bool, i8) {
     if state.active_target != Some(Id::unique(("bp-osk-chat", target))) {
         return (false, 0);
     }
     if !state.accepts_input(ctx) {
         return (false, 0);
     }
-    let has_paste = ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+    let has_paste = managed.is_some()
+        || ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
     if has_paste {
         // Pad/pointer Send and the later chat confirmation are separate from
         // egui's physical keys. None can authorize the same paste frame.
@@ -2640,13 +2714,13 @@ pub(super) fn edit_chat_physical(
             return (false, 0);
         }
     }
-    let result = edit_physical_with_policy(state, text, ctx, arrows_navigate, false, PhysicalFieldPolicy {
+    let result = edit_physical_with_managed_paste(state, text, ctx, arrows_navigate, false, PhysicalFieldPolicy {
         guard_code: false,
         copy_allowed: true,
         composition_allowed: true,
         chat_paste: true,
         alias_max_chars: None,
-    });
+    }, managed);
     if composing && !state.composing() && state.preedit_edit_frame == Some(ctx.cumulative_frame_nr()) {
         state.chat_preedit_retired_on = Some((ctx.viewport_id(), ctx.cumulative_frame_nr()));
     }
@@ -2685,7 +2759,19 @@ fn edit_physical_with_policy(
     ctx: &egui::Context,
     arrows_navigate: bool,
     split_tabs: bool,
+    policy: PhysicalFieldPolicy,
+) -> (bool, i8) {
+    edit_physical_with_managed_paste(state, text, ctx, arrows_navigate, split_tabs, policy, None)
+}
+
+fn edit_physical_with_managed_paste(
+    state: &mut OskState,
+    text: &mut String,
+    ctx: &egui::Context,
+    arrows_navigate: bool,
+    split_tabs: bool,
     PhysicalFieldPolicy { guard_code, copy_allowed, composition_allowed, chat_paste, alias_max_chars }: PhysicalFieldPolicy,
+    managed: Option<String>,
 ) -> (bool, i8) {
     use egui::{Event, Key};
     // Retire the previous field's candidate page and held touch/controller actions
@@ -2697,6 +2783,16 @@ fn edit_physical_with_policy(
         return (false, 0);
     }
     let mut edits = Vec::new();
+    // The completed prior-frame launcher request belongs to this first
+    // field, before a physical Tab changes target. It is never requeued as
+    // a raw event, so unrelated or later physical Ctrl+V stays independent.
+    if let Some(literal) = managed {
+        edits.push(if chat_paste {
+            PhysicalEdit::ChatPaste(super::chat_drafts::chat_paste_literal(&literal))
+        } else {
+            PhysicalEdit::Paste(literal)
+        });
+    }
     let mut tab = 0;
     let mut navigating = false;
     let mut pairs = Vec::new();
@@ -9056,6 +9152,110 @@ mod tests {
         assert!(edit_physical(&mut state, &mut text, &ctx, true, false, true));
         assert_eq!(text, "原文已选");
         assert_no_pending_input(&state);
+    }
+
+    #[test]
+    fn w52_launcher_paste_scope_retires_on_target_visit_and_reopen() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|input| input.raw.focused = true);
+        let mut state = OskState::default();
+        let target = Id::new("synthetic launcher target");
+        let scope = LauncherPasteScope {
+            owner: 42, login: 7, connection: (None, 9), logged_in: true,
+            online: true, visit: 5, target, viewport: ctx.viewport_id(),
+        };
+        state.sync_target(target, "");
+        state.request_launcher_paste(&ctx, scope);
+        assert!(state.launcher_paste.is_some());
+        // Exact same owner retains pending acknowledgement, but a threshold
+        // or timestamp does not confer authority to a different field.
+        state.retire_launcher_paste_unless(Some(scope));
+        assert!(state.launcher_paste.is_some());
+        state.retire_launcher_paste_unless(Some(LauncherPasteScope { visit: 6, ..scope }));
+        assert!(state.launcher_paste.is_none());
+        for changed in [
+            LauncherPasteScope { owner: 43, ..scope },
+            LauncherPasteScope { login: 8, ..scope },
+            LauncherPasteScope { connection: (Some(10), 10), ..scope },
+            LauncherPasteScope { online: false, ..scope },
+            LauncherPasteScope { viewport: egui::ViewportId::from_hash_of("other"), ..scope },
+        ] {
+            state.request_launcher_paste(&ctx, scope);
+            assert!(state.launcher_paste.is_some());
+            state.retire_launcher_paste_unless(Some(changed));
+            assert!(state.launcher_paste.is_none());
+        }
+        state.request_launcher_paste(&ctx, scope);
+        state.sync_target(Id::new("another field"), "");
+        assert!(state.launcher_paste.is_none());
+        state.sync_target(target, "");
+        state.request_launcher_paste(&ctx, scope);
+        state.reset_focus(); // same numeric target after closing and reopening
+        state.sync_target(target, "");
+        assert!(state.take_launcher_paste(&ctx, Some(scope)).is_none());
+        state.request_launcher_paste(&ctx, scope);
+        // No provider delivery: physical Paste is independent even if a
+        // managed request expires on this frame.
+        assert!(state.take_launcher_paste(&ctx, Some(scope)).is_none());
+        let mut text = String::new();
+        ctx.input_mut(|i| i.events.push(egui::Event::Paste("physical".into())));
+        assert!(edit_launcher_physical_segment(&mut state, &mut text, &ctx,
+            true, true, false, None).0);
+        assert_eq!(text, "physical");
+    }
+
+    #[test]
+    fn w52_launcher_managed_literal_uses_existing_preedit_and_chat_paste_policy() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|input| input.raw.focused = true);
+        let mut state = OskState::local_draft();
+        let mut text = "old".to_owned();
+        state.sync_target(Id::new("synthetic first field"), &text);
+        apply_overlay_action(&mut state, &mut text, OverlayAction::SelectAll, None, false);
+        preedit(&mut state, "shi");
+        let before = state.pinyin.revision();
+        assert!(!edit_launcher_physical_segment(&mut state, &mut text, &ctx,
+            true, true, false, Some("\u{0000}".into())).0);
+        assert_eq!(text, "old");
+        assert_eq!(state.pinyin.revision(), before);
+        assert!(state.selected_all);
+        ctx.input_mut(|i| i.events.push(egui::Event::Paste("+physical".into())));
+        assert!(edit_launcher_physical_segment(&mut state, &mut text, &ctx,
+            true, true, false, Some("managed".into())).0);
+        assert_eq!(text, "managed+physical");
+        assert!(!state.composing());
+        assert!(ctx.input(|i| i.events.is_empty()));
+        assert!(!edit_launcher_physical_segment(&mut state, &mut text, &ctx,
+            true, true, false, None).0);
+        assert_eq!(text, "managed+physical");
+
+        // A physical Tab splits the real edit stream. The accepted old
+        // reply cannot be passed again to the field selected by that Tab.
+        ctx.input_mut(|i| i.events.extend([
+            egui::Event::Key { key: egui::Key::Tab, physical_key: None,
+                pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Paste("new-field-physical".into()),
+        ]));
+        assert_eq!(edit_launcher_physical_segment(&mut state, &mut text, &ctx,
+            true, true, true, Some("-old-field".into())), (true, 1));
+        assert_eq!(text, "managed+physical-old-field");
+        let mut next = String::new();
+        state.sync_target(Id::new("synthetic second field"), &next);
+        assert!(edit_launcher_physical_segment(&mut state, &mut next, &ctx,
+            true, true, true, None).0);
+        assert_eq!(next, "new-field-physical");
+
+        let target = super::super::ChatTarget::Friend(42);
+        state.sync_target(Id::unique(("bp-osk-chat", target)), "");
+        text.clear();
+        assert!(edit_launcher_chat_physical(&mut state, &mut text, &ctx, true, target,
+            Some("a\r\nb".into())).0);
+        assert_eq!(text, "a\nb");
+        assert!(state.physical_draft_frame(&ctx));
+        let old = text.clone();
+        assert!(!edit_launcher_chat_physical(&mut state, &mut text, &ctx, true,
+            super::super::ChatTarget::Friend(43), Some("wrong".into())).0);
+        assert_eq!(text, old);
     }
 
     #[test]
