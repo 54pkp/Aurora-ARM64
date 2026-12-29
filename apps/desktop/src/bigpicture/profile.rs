@@ -8,7 +8,9 @@ use super::screens::{button, empty, heading};
 use super::steam_skin::{SpPalette, SpTypography};
 use super::steam_ui::modals::zoo;
 use super::{BigPicture, ChatTarget, Frame, Page, Tab};
-use crate::builtin::profile::{card_set_of, edit::community_badge_id, themes};
+use crate::builtin::profile::{
+    card_set_of, edit::community_badge_id, profile_can_open_chat, profile_persona, project_profile_presence, themes,
+};
 use crate::builtin::profile::edit::{SaveBatch, cancel_general, refresh_draft, restrict_children};
 use client::{Command, Event};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, Ui, pos2, vec2};
@@ -1059,7 +1061,7 @@ fn profile_display_name(state: &client::State, id: SteamId) -> String {
     if id == 0 {
         return t!("Unknown").to_string();
     }
-    let display = state.persona(id).display_name();
+    let display = profile_persona(state, id).display_name();
     let trimmed = display.trim();
     if !trimmed.is_empty() && trimmed != "0" && trimmed != id.to_string() {
         trimmed.to_string()
@@ -1164,7 +1166,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     let width = (f.view.width() - 2.0 * f.pad).min(1380.0 * s);
     let mut y = top + 24.0 * s;
 
-    let persona = f.app.state.persona(id);
+    let persona = profile_persona(&f.app.state, id);
     let info = f.app.state.profiles.get(&id).cloned();
     let name = profile_display_name(&f.app.state, id);
     let level = if mine {
@@ -1240,7 +1242,11 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
                 ty += 26.0 * s;
             }
         }
-        let status_str = crate::shell::status_text(&f.app.state, &persona);
+        let status_str = if online {
+            crate::shell::status_text(&f.app.state, &persona)
+        } else {
+            offline_status_label(&f.app.state).to_string()
+        };
         paint::line(p, pos2(tx, ty), Align2::LEFT_TOP, &status_str, w::font_semibold(18.5 * s), status_col, tw);
         ty += 30.0 * s;
 
@@ -1279,7 +1285,20 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     // ---- Action buttons row ----
     let mut bx = left;
     let mut row_bottom = y;
-    let first_id = if mine { Id::unique(("bp-prof-edit", id)) } else { Id::unique(("bp-prof-msg", id)) };
+    let can_message = profile_can_open_chat(&f.app.state, id);
+    let first_id = if mine {
+        Id::unique(("bp-prof-edit", id))
+    } else if can_message {
+        Id::unique(("bp-prof-msg", id))
+    } else {
+        Id::unique(("bp-prof-web", id))
+    };
+    if !mine && !can_message && bp.focus.current == Some(Id::unique(("bp-prof-msg", id))) {
+        // A relationship disappearing under focus must not apply the old A
+        // press to the action that now occupies this position.
+        let _ = bp.focus.take_press();
+        bp.focus.redirect_direction(first_id);
+    }
     bp.preferred.get_or_insert(first_id);
     if mine {
         let (r, hit) = profile_button(bp, ui, f, first_id, pos2(bx, y), 0.0, Some(icons::NOTE), t!("Edit profile"), Kind::Primary);
@@ -1291,12 +1310,14 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         bx = r.right() + 14.0 * s;
         row_bottom = row_bottom.max(r.bottom());
     } else {
-        let (r, hit) = profile_button(bp, ui, f, first_id, pos2(bx, y), 0.0, Some(icons::CHAT), t!("Send a message"), Kind::Primary);
-        if hit.activated {
-            bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+        if can_message {
+            let (r, hit) = profile_button(bp, ui, f, first_id, pos2(bx, y), 0.0, Some(icons::CHAT), t!("Send a message"), Kind::Primary);
+            if hit.activated {
+                bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+            }
+            bx = r.right() + 14.0 * s;
+            row_bottom = row_bottom.max(r.bottom());
         }
-        bx = r.right() + 14.0 * s;
-        row_bottom = row_bottom.max(r.bottom());
         let web_w = profile_button_width(ui, Some(icons::EXTERNAL), t!("View on Steam"), s, steam_skin);
         if bx + web_w > left + width {
             bx = left;
@@ -1952,7 +1973,8 @@ fn profile_friend_columns(width: f32, scale: f32) -> usize {
 }
 
 fn profile_friends_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32) -> f32 {
-    let friends = f.app.state.friend_list();
+    let friends: Vec<_> = f.app.state.friend_list().into_iter()
+        .map(|p| project_profile_presence(&f.app.state, p)).collect();
     if friends.is_empty() {
         return y;
     }
