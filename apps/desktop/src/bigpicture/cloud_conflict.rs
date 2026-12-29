@@ -555,15 +555,27 @@ impl HeldRefresh {
         }
         false
     }
-    fn note(&self) -> &'static str {
+    fn note_at(&self, now: std::time::Instant) -> &'static str {
         if self.rejected {
-            t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.")
-        } else if self.began.elapsed() >= std::time::Duration::from_secs(15) {
-            t!("Still waiting for confirmation. Do not submit the same choice again.")
+            recheck_unconfirmed_note()
         } else {
-            t!("Waiting for Steam Cloud to accept your choice…")
+            recheck_wait_note(now.saturating_duration_since(self.began))
         }
     }
+}
+
+// A scoped recheck reads both versions. Neither a queued request nor Steam's
+// slow reply is evidence that an earlier choice is being applied.
+fn recheck_wait_note(elapsed: std::time::Duration) -> &'static str {
+    if elapsed >= std::time::Duration::from_secs(15) {
+        t!("Waiting for Steam to report the result. Do not submit again.")
+    } else {
+        t!("Checking pending cloud saves…")
+    }
+}
+
+fn recheck_unconfirmed_note() -> &'static str {
+    t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.")
 }
 
 /// Ticket admission, cancellation admission and completion are separate.
@@ -656,7 +668,7 @@ impl ChoiceWatch {
     }
     pub(crate) fn note(&self) -> &'static str {
         use client::CloudChoiceStatus::*;
-        if let Some(retry) = &self.held_retry { return retry.note(); }
+        if let Some(retry) = &self.held_retry { return retry.note_at(std::time::Instant::now()); }
         if self.cancel_not_sent { t!("Cancellation could not be sent. The previous operation has not been confirmed cancelled.") }
         else if let Some(at) = self.cancelling {
             if at.elapsed() >= std::time::Duration::from_secs(15) {
@@ -909,6 +921,31 @@ impl ReviewSession {
             self.manual_retry_unsent = true;
             self.reset_controls(frame);
         }
+    }
+
+    fn recheck_notice(&self, now: std::time::Instant) -> Option<(&'static str, bool)> {
+        if self.manual_retry_unsent {
+            Some((t!("The request could not be sent. Recheck the saves before submitting again."), true))
+        } else if let Some(retry) = self.active_held_retry() {
+            Some((retry.note_at(now), retry.rejected))
+        } else {
+            self.manual_retry.map(|(_, began)|
+                (recheck_wait_note(now.saturating_duration_since(began)), false))
+        }
+    }
+
+    fn finish_manual_recheck_unconfirmed(&mut self, frame: u64, rejected: bool) {
+        self.manual_retry = None;
+        self.manual_retry_unsent = false;
+        if let Some(resolving) = self.resolving.as_mut() {
+            let reason = if rejected {
+                recheck_unconfirmed_note()
+            } else {
+                issue_reason(client::cloud::CloudIssue::Timeout)
+            };
+            resolving.error = Some(reason.into());
+        }
+        self.reset_controls(frame);
     }
 
     fn active_held_retry(&self) -> Option<&HeldRefresh> {
@@ -1752,15 +1789,13 @@ pub(crate) fn sync_state(
                     if let Some(res) = s.resolving.as_mut() { res.error = Some(issue.into()); }
                     s.reset_controls(frame);
                 }
-            } else if app.state.cloud_check_rejected(source, request)
-                || (began.elapsed() >= std::time::Duration::from_secs(10)
-                    && !app.state.cloud_syncing.contains(&s.app_id))
-            {
-                s.manual_retry = None;
-                if let Some(res) = s.resolving.as_mut() {
-                    res.error = Some(t!("The request could not be sent. Recheck the saves before submitting again.").into());
+            } else {
+                let rejected = app.state.cloud_check_rejected(source, request);
+                let expired = began.elapsed() >= std::time::Duration::from_secs(10)
+                    && !app.state.cloud_syncing.contains(&s.app_id);
+                if rejected || expired {
+                    s.finish_manual_recheck_unconfirmed(frame, rejected);
                 }
-                s.reset_controls(frame);
             }
         }
         if close_manual { bp.cloud_conflict.close(); }
@@ -2098,13 +2133,9 @@ pub(crate) fn show(
                 t!("Cancellation has not been confirmed. The launch may still be pending.")
             } else { t!("Waiting for cancellation confirmation…") };
             (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.away)
-        } else if session.manual_retry_unsent {
-            (icons::WARNING, std::borrow::Cow::Borrowed(t!(
-                "The request could not be sent. Recheck the saves before submitting again."
-            )), t.away)
-        } else if let Some(retry) = session.active_held_retry() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-            (icons::REFRESH, std::borrow::Cow::Borrowed(retry.note()), if retry.rejected { t.away } else { t.accent })
+        } else if let Some((message, problem)) = session.recheck_notice(std::time::Instant::now()) {
+            (if problem { icons::WARNING } else { icons::REFRESH },
+                std::borrow::Cow::Borrowed(message), if problem { t.away } else { t.accent })
         } else if let Some(watch)=&session.watch{
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             (icons::REFRESH,std::borrow::Cow::Borrowed(watch.note()),if watch.failed(){t.away}else{t.accent})
@@ -2805,6 +2836,45 @@ mod tests {
         assert_eq!(session.manual_retry, Some((102, now)));
         assert_eq!(session.resolving.as_ref().unwrap().action, CheckAgain);
         assert_eq!(session.actions(), [Cancel], "one read pending, no implicit choice");
+    }
+
+    #[test]
+    fn w52_cloud_scoped_read_wait_and_timeout_do_not_claim_a_new_choice() {
+        use ConflictAction::{Cancel, CheckAgain, KeepLocalUpload};
+        let now = std::time::Instant::now();
+        let mut session = ReviewSession::open(
+            7, 440, PathBuf::from("fixture/copy"), sample_report(true),
+            None, DriveLocation::Internal, 10,
+        );
+        session.begin_resolving(KeepLocalUpload);
+
+        session.record_manual_retry_enqueue(None, now, 11);
+        let unsent = t!("The request could not be sent. Recheck the saves before submitting again.");
+        assert_eq!(session.recheck_notice(now), Some((unsent, true)));
+
+        session.record_manual_retry_enqueue(Some(101), now, 12);
+        let checking = t!("Checking pending cloud saves…");
+        assert_eq!(session.recheck_notice(now), Some((checking, false)));
+        assert_eq!(session.actions(), [Cancel]);
+        assert_eq!(
+            session.recheck_notice(now + std::time::Duration::from_secs(15)),
+            Some((t!("Waiting for Steam to report the result. Do not submit again."), false)),
+        );
+
+        session.finish_manual_recheck_unconfirmed(13, false);
+        assert_eq!(session.recheck_notice(now), None);
+        assert_eq!(session.resolving.as_ref().and_then(|res| res.error.as_deref()),
+            Some(issue_reason(client::cloud::CloudIssue::Timeout)));
+        assert_eq!(session.actions(), [Cancel, CheckAgain]);
+        assert_eq!(session.click_control(ReviewControl::Action(CheckAgain), 13), None);
+        assert_eq!(session.handle_press(Press::B, 14), Some(Cancel));
+        assert!(session.selected_source().is_none());
+
+        session.record_manual_retry_enqueue(Some(102), now, 15);
+        session.finish_manual_recheck_unconfirmed(16, true);
+        assert_eq!(session.resolving.as_ref().and_then(|res| res.error.as_deref()),
+            Some(recheck_unconfirmed_note()));
+        assert_ne!(session.resolving.as_ref().and_then(|res| res.error.as_deref()), Some(unsent));
     }
 
     // ARM64 copy capture requires discovery of a real registered volume.
