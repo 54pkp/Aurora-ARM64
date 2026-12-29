@@ -487,7 +487,6 @@ fn append_movie_cards(
     out: &mut Vec<Row>, scope: Scope, stamp: Id, observed: Selection, current: Selection,
     catalog: &Catalog,
 ) {
-    let mode = observed.launch_mode(current, catalog.available);
     // Card focus has a per-row witness; callbacks still recheck the complete
     // catalog stamp and the existing selection before accepting a stale action.
     for row in &catalog.rows {
@@ -496,7 +495,10 @@ fn append_movie_cards(
                 row.key(scope, "select"),
                 icons::PLAY,
                 row.name.clone(),
-                mode == LaunchMode::Fixed(row.id),
+                // The verified remembered choice stays checked while the
+                // separate Shuffle toggle controls playback. A missing item
+                // or a different login never receives a check.
+                current.id == row.id,
                 change_act(scope, stamp, observed, Change::Choose(Some(item.clone()))),
             ));
             // Each real owned playable card has its own explicit preview.
@@ -931,25 +933,27 @@ mod tests {
     }
 
     #[test]
-    fn w52_shuffle_keeps_only_the_valid_remembered_preview_without_a_fixed_check() {
+    fn w52_shuffle_keeps_the_verified_remembered_check_but_not_a_fixed_launch() {
         let scope = Scope { owner: 11, epoch: 1, visit: 5, since: 0 };
         let saved = Selection { owner: 11, id: 9, shuffle: true, resume: true };
         let catalog = synthetic_catalog();
         let stamp = catalog.stamp();
+        let current = saved.effective(scope.owner, &catalog);
+        assert_eq!(saved.launch_mode(current, catalog.available), LaunchMode::Shuffle);
         let mut out = Vec::new();
-        append_movie_cards(&mut out, scope, stamp, saved, saved.effective(11, &catalog), &catalog);
+        append_movie_cards(&mut out, scope, stamp, saved, current, &catalog);
         let keys = out.into_iter().map(|row| match row {
             Row::Button { key, checked, .. } => (key, checked),
             _ => panic!("unexpected movie row"),
         }).collect::<Vec<_>>();
         assert_eq!(keys, [
-            (catalog.rows[0].key(scope, "select"), false),
+            (catalog.rows[0].key(scope, "select"), true),
             (catalog.rows[0].key(scope, "preview"), false),
         ]);
     }
 
     #[test]
-    fn w52_each_owned_playable_card_previews_without_changing_default_or_shuffle_checks() {
+    fn w52_owned_previews_never_inherit_the_remembered_check() {
         let scope=Scope{owner:11,epoch:2,visit:8,since:0};
         let mut catalog=synthetic_catalog();
         let mut second=catalog.rows[0].clone();
@@ -957,10 +961,12 @@ mod tests {
         second.playable.as_mut().unwrap().id=18;
         second.name="Distinct synthetic movie".into();
         catalog.rows.push(second);
-        for saved in [
-            Selection{owner:11,..Selection::default()},
-            Selection{owner:11,id:9,shuffle:true,resume:true},
-            Selection{owner:99,id:9,shuffle:true,resume:true},
+        for (saved, remembered_checked) in [
+            (Selection{owner:11,..Selection::default()}, false),
+            (Selection{owner:11,id:9,shuffle:true,resume:true}, true),
+            (Selection{owner:11,id:18,shuffle:true,resume:false}, true),
+            (Selection{owner:11,id:77,shuffle:true,resume:true}, false),
+            (Selection{owner:99,id:9,shuffle:true,resume:true}, false),
         ] {
             let mut rows=Vec::new();
             append_movie_cards(&mut rows,scope,catalog.stamp(),saved,saved.effective(scope.owner,&catalog),&catalog);
@@ -969,7 +975,14 @@ mod tests {
                 _=>panic!("expected real card/control"),
             }).collect::<Vec<_>>();
             assert_eq!(entries.len(),4);
-            assert!(entries.iter().all(|(_,_,checked)| !checked));
+            let checked = entries.iter().filter(|(_, _, checked)| *checked)
+                .map(|(key, _, _)| key.clone()).collect::<Vec<_>>();
+            let expected = if remembered_checked {
+                vec![catalog.rows.iter().find(|row| row.id == saved.id).unwrap().key(scope, "select")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(checked, expected);
             assert_eq!(entries[1].0,catalog.rows[0].key(scope,"preview"));
             assert_eq!(entries[3].0,catalog.rows[1].key(scope,"preview"));
             assert!(entries[3].1.contains(catalog.rows[1].name.as_str()));
