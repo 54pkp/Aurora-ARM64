@@ -1908,22 +1908,47 @@ pub(crate) fn paint_editor_page_title(
     help_focused: bool,
 ) {
     let s = layout.scale;
-    let max_w = if show_help_button {
-        (layout.help_btn_rect.left() - layout.title_rect.left() - 12.0 * s).max(1.0)
+    let max_x = if show_help_button {
+        layout.help_btn_rect.left() - 12.0 * s
     } else {
-        layout.title_rect.width()
+        layout.title_rect.right()
     };
-    let bounds=Rect::from_min_size(layout.title_rect.min,vec2(max_w,layout.title_rect.height()));
-    let title_p=p.with_clip_rect(p.clip_rect().intersect(bounds));
-    paint::line(
-        &title_p,
-        layout.title_rect.left_center() - vec2(0.0, 2.0 * s),
-        Align2::LEFT_CENTER,
-        title,
-        w::font_bold(22.0 * s),
-        SpPalette::HIGH_EMPHASIS,
-        max_w,
-    );
+    let bounds = Rect::from_min_max(layout.title_rect.min, pos2(max_x, layout.title_rect.bottom()));
+    if bounds.is_positive() && !title.is_empty() {
+        // A wrapped title can use the existing gap before the first row,
+        // with a small clear margin. No control moves to make room.
+        let compact_bounds = Rect::from_min_max(
+            bounds.min, pos2(bounds.right(), layout.first_content_y() - 2.0 * s),
+        );
+        let ink = SpPalette::HIGH_EMPHASIS;
+        let regular = paint::layout_line(p, title, w::font_bold(22.0 * s), ink, bounds.width());
+        let mut compact = None;
+        if regular.elided {
+            // Reuse the existing title lane and preserve the help hit target
+            // and first row's position. Prefer a full two-line title to a
+            // single-line ellipsis when a longer translation fits.
+            for font_css in [18.0, 16.0, 14.0, 12.0] {
+                let mut job = LayoutJob::simple(title.to_owned(), w::font_bold(font_css * s), ink, bounds.width());
+                job.wrap.break_anywhere = true;
+                job.wrap.max_rows = 2;
+                job.wrap.overflow_character = Some('…');
+                let galley = p.layout_job(job);
+                if galley.size().y <= compact_bounds.height() && galley.size().x <= bounds.width() + 0.5 {
+                    if !galley.elided {
+                        compact = Some(galley);
+                        break;
+                    }
+                    if compact.is_none() { compact = Some(galley); }
+                }
+            }
+        }
+        let (text_bounds, anchor, galley) = match compact {
+            Some(galley) => (compact_bounds, compact_bounds.left_center(), galley),
+            None => (bounds, bounds.left_center() - vec2(0.0, 2.0 * s), regular),
+        };
+        let title_p = p.with_clip_rect(p.clip_rect().intersect(text_bounds));
+        paint::line_galley(&title_p, anchor, Align2::LEFT_CENTER, title, galley, ink);
+    }
     if show_help_button {
         let state = if help_focused {
             ControlVisualState::Focused
@@ -2727,6 +2752,34 @@ pub(crate) fn paint_choose_config_page_in_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_editor_title_uses_a_measured_second_line_before_the_help_hit_target() {
+        let ctx = egui::Context::default();
+        let title = "Erweitert: Aktionssatzverwaltung";
+        for s in [0.85, 1.0, 1.5] {
+            // Keep the same compact CSS title lane at each paint scale, and
+            // offset the content origin as the scrolled host does.
+            let view = Rect::from_min_size(pos2(21.0, -13.0), vec2(400.0, 480.0) * s);
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), view.max + vec2(10.0, 10.0));
+            let layout = EditorShellLayout::compute(view, s);
+            let width = layout.help_btn_rect.left() - 12.0 * s - layout.title_rect.left();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert!(paint::layout_line(ui.painter(), title, w::font_bold(22.0*s),
+                    SpPalette::HIGH_EMPHASIS, width).elided);
+                paint_editor_page_title(ui.painter(), &layout, title, true, true);
+            });
+            let (text, clip) = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == title => Some((t, s.clip_rect)),
+                _ => None,
+            }).expect("compact action set title");
+            assert_eq!(text.galley.rows.len(), 2);
+            assert!(!text.galley.elided);
+            assert!(clip.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+            assert!(clip.right() < layout.help_btn_rect.left());
+            assert!(clip.bottom() < layout.first_content_y());
+        }
+    }
 
     #[test]
     fn w51_compact_editor_reserves_caption_lane_and_uses_exact_control_hit_rects() {
