@@ -736,12 +736,34 @@ pub(super) async fn hold_sdr_tear_owner(path: &str, sway: u32, app: u32) {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) async fn register_hdr_owner(path: &str, sway: u32, app: u32, selected: Option<u32>) -> Result<UnixStream> {
+fn hdr_owner_request(pid: u32, lab: super::NativeHdrLab) -> Result<String> {
+    Ok(match (lab.selected_sdr_app, lab.g22_policy) {
+        (Some(id), Some(super::G22Policy::Native709)) if id != 0 => format!("OWNER {pid} {id} G22_709_1"),
+        (_, Some(super::G22Policy::Native709)) => return Err("missing native G22 app".into()),
+        (Some(id), _) => format!("OWNER {pid} {id}"),
+        (None, _) => format!("OWNER {pid}"),
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn w52_g22_owner_extension_is_nominated_only_and_old_wire_unchanged() {
+    use super::{G22Policy, NativeHdrLab};
+    let lab = NativeHdrLab { selected_sdr_app: Some(42), g22_policy: Some(G22Policy::Native709) };
+    assert_eq!(hdr_owner_request(88, lab).unwrap(), "OWNER 88 42 G22_709_1");
+    for selected_sdr_app in [None, Some(0)] {
+        assert!(hdr_owner_request(88, NativeHdrLab { selected_sdr_app, ..lab }).is_err());
+    }
+    for g22_policy in [None, Some(G22Policy::Native), Some(G22Policy::NativePreview)] {
+        assert_eq!(hdr_owner_request(88, NativeHdrLab { g22_policy, ..lab }).unwrap(), "OWNER 88 42");
+    }
+    assert_eq!(hdr_owner_request(88, NativeHdrLab { selected_sdr_app: None, g22_policy: None }).unwrap(), "OWNER 88");
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn register_hdr_owner(path: &str, sway: u32, app: u32, lab: super::NativeHdrLab) -> Result<UnixStream> {
+    let owner = hdr_owner_request(app, lab)?;
     let mut socket = connect_verified_socket(path, sway, "native HDR owner").await?;
-    let owner = match selected {
-        Some(id) => format!("OWNER {app} {id}"),
-        None => format!("OWNER {app}"),
-    };
     let reply = request(&mut socket, ODIN_OWNER, &owner).await?;
     if reply != serde_json::json!([{"success": true}]) {
         return Err("native HDR owner refused".into());

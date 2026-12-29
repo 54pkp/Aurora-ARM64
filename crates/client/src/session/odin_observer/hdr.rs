@@ -55,6 +55,39 @@ fn tear_request(app: AppId, pid: u32, birth: u64, scope: (u64, u64), view: u64, 
     Some(format!("TEAR1 {app} {pid} {birth} {} {} {view} {ticket}", scope.0, scope.1))
 }
 
+// Only the matched compositor can offer this reviewed source fit. An
+// admission is not evidence of a flip; receipt scope stays on the BIND fd.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct G22Selection {
+    app: AppId,
+    view: u64,
+    birth: u64,
+    revision: u64,
+}
+
+impl G22Selection {
+    fn offer(bytes: &[u8], auto_sdr: bool, app: AppId, view: u64, birth: u64) -> Option<Self> {
+        if !auto_sdr || app == 0 || view == 0 || birth == 0 || bytes.len() > 128 { return None; }
+        let prefix = format!("G22_OFFER1 {app} {view} {birth} ");
+        let text = std::str::from_utf8(bytes).ok()?.strip_prefix(&prefix)?.strip_suffix(" 2")?;
+        let revision = text.parse::<u64>().ok()?;
+        (revision != 0 && revision.to_string() == text).then_some(Self { app, view, birth, revision })
+    }
+
+    fn fields(self) -> String {
+        format!("{} {} {} {} 2", self.app, self.view, self.birth, self.revision)
+    }
+
+    fn applied(self, bytes: &[u8]) -> Option<u32> {
+        if bytes.len() > 128 { return None; }
+        let prefix = format!("G22_APPLIED1 {} ", self.fields());
+        let text = std::str::from_utf8(bytes).ok()?.strip_prefix(&prefix)?;
+        let sequence = text.parse::<u32>().ok()?;
+        // The compositor compares the exact wrapping wlr_output.commit_seq.
+        (sequence.to_string() == text).then_some(sequence)
+    }
+}
+
 pub(in crate::session) struct Lease(tokio::task::JoinHandle<()>);
 
 impl Drop for Lease {
@@ -143,11 +176,19 @@ impl Candidate {
 
     async fn hdr_lifetime(&self) {
         if !self.native_hdr { return; }
-        let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_secs(15), self.bind()).await else {
+        let Ok(Ok((mut stream, selection))) = tokio::time::timeout(Duration::from_secs(15), self.bind()).await else {
             tracing::warn!(app_id = self.app, "native HDR display binding unavailable");
             return;
         };
         tracing::info!(app_id = self.app, view = self.view, "native HDR display binding accepted");
+        if let Some(selected) = selection {
+            // A game may never submit an eligible frame. Do not synthesize a
+            // deadline success or make the binding dependent on a timer.
+            let Ok(bytes) = read_payload(&mut stream, REQUEST, 128).await else { return };
+            let Some(seq) = selected.applied(&bytes).filter(|_| self.current()) else { return };
+            tracing::info!(app_id = selected.app, view = selected.view, revision = selected.revision,
+                commit_seq = seq, "G22 709-to-native table verified on presented frame");
+        }
         let mut byte = [0u8; 1];
         let _ = stream.read(&mut byte).await;
     }
@@ -246,7 +287,7 @@ impl Candidate {
         }
     }
 
-    async fn bind(&self) -> io::Result<UnixStream> {
+    async fn bind(&self) -> io::Result<(UnixStream, Option<G22Selection>)> {
         let events = WindowWake::new(self.socket.clone(), self.sway, self.uid);
         let mut stream = sway_socket(&self.socket, self.sway, self.uid).await?;
         loop {
@@ -272,10 +313,21 @@ impl Candidate {
             self.app, self.peer.pid, self.peer.birth, self.view
         );
         send_frame(&mut stream, REQUEST, payload.as_bytes()).await?;
-        if read_frame(&mut stream, REQUEST, 64).await? != serde_json::json!([{"success": true}]) || !self.current() {
+        let reply = read_payload(&mut stream, REQUEST, 128).await?;
+        if !self.current() { return Err(io::ErrorKind::NotFound.into()); }
+        if let Some(selected) = G22Selection::offer(&reply, mode == " AUTO_SDR", self.app, self.view, self.peer.birth) {
+            let fields = selected.fields();
+            send_frame(&mut stream, REQUEST, format!("G22_SET1 {fields}").as_bytes()).await?;
+            if read_payload(&mut stream, REQUEST, 128).await? != format!("G22_ACCEPTED1 {fields}").as_bytes()
+                || !self.current() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            return Ok((stream, Some(selected)));
+        }
+        if reply.len() > 64 || serde_json::from_slice::<Value>(&reply).ok() != Some(serde_json::json!([{"success": true}])) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(stream)
+        Ok((stream, None))
     }
 }
 
@@ -341,6 +393,25 @@ fn focused_game_for(tree: &Value, view: u64, pid: u32, xdg_only: bool) -> Option
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn w52_g22_offer_and_verified_frame_are_bound_to_one_game_and_revision() {
+        let offer = b"G22_OFFER1 42 81 1200 7 2";
+        let selected = G22Selection::offer(offer, true, 42, 81, 1200).unwrap();
+        assert_eq!(selected.fields(), "42 81 1200 7 2");
+        assert_eq!(selected.applied(b"G22_APPLIED1 42 81 1200 7 2 13"), Some(13));
+        assert!(G22Selection::offer(offer, false, 42, 81, 1200).is_none());
+        for wire in ["G22_OFFER1 42 81 1200 7 1", "G22_OFFER1 42 81 1200 0 2",
+            "G22_OFFER1 42 81 1200 07 2", "G22_OFFER1 42 81 1200 7 2 extra"] {
+            assert!(G22Selection::offer(wire.as_bytes(), true, 42, 81, 1200).is_none());
+        }
+        for wire in ["G22_ACCEPTED1 42 81 1200 7 2", "G22_APPLIED1 41 81 1200 7 2 13",
+            "G22_APPLIED1 42 82 1200 7 2 13", "G22_APPLIED1 42 81 1201 7 2 13",
+            "G22_APPLIED1 42 81 1200 8 2 13", "G22_APPLIED1 42 81 1200 7 1 13",
+            "G22_APPLIED1 42 81 1200 7 2 4294967296", "G22_APPLIED1 42 81 1200 7 2 13 extra"] {
+            assert_eq!(selected.applied(wire.as_bytes()), None);
+        }
+    }
 
     #[test]
     fn tearing_v1_accepts_only_its_own_exact_ack_and_never_wraps() {

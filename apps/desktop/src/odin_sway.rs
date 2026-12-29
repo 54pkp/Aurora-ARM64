@@ -177,12 +177,14 @@ fn positive_decimal(raw: Option<&OsStr>) -> Option<u32> {
 enum G22Policy {
     Native,
     NativePreview,
+    // Explicit supervisor option. Never accepted from the policy environment.
+    Native709,
 }
 
 impl G22Policy {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Native => "native",
+            Self::Native | Self::Native709 => "native",
             Self::NativePreview => "native-preview",
         }
     }
@@ -309,7 +311,11 @@ pub(super) fn entrypoint() -> Option<Result<()>> {
                 env::remove_var(HEADROOM_TARGET);
                 env::remove_var(HEADROOM_GATE);
             }
-            let mut settings = Settings::read(&args[1..])?;
+            let (options, request_709) = split_g22_option(&args[1..]);
+            let mut settings = Settings::read(options)?;
+            if request_709 {
+                select_g22_709(&mut settings, raw.as_deref())?;
+            }
             settings.headroom_target = authorized_headroom(settings.native_hdr, raw.as_deref());
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -350,6 +356,27 @@ struct Settings {
     headroom_target: Option<u32>,
     transform: u16,
     hz: u16,
+}
+
+// The extra preset requires the complete pre-existing native lab and one
+// nominated app. No environment variable alone may opt in or change policy.
+fn split_g22_option<T: AsRef<OsStr>>(args: &[T]) -> (&[T], bool) {
+    match args.split_last() {
+        Some((last, rest)) if last.as_ref() == OsStr::new("--g22-709-to-native") => (rest, true),
+        _ => (args, false),
+    }
+}
+
+fn select_g22_709(settings: &mut Settings, headroom: Option<&OsStr>) -> Result<()> {
+    if headroom.is_none() && settings.headroom_target.is_none()
+        && let Some(lab) = settings.native_hdr.as_mut()
+        && lab.selected_sdr_app.is_some_and(|app| app != 0)
+        && lab.g22_policy == Some(G22Policy::Native)
+    {
+        lab.g22_policy = Some(G22Policy::Native709);
+        return Ok(());
+    }
+    Err("G22 709 requires one nominated native lab app without headroom or preview".into())
 }
 
 impl Settings {
@@ -1312,7 +1339,7 @@ async fn run_drm_attempt(
             // This stream belongs to exactly this pair of unreaped children.
             // A missing lab extension must not tear down a healthy SDR session.
             let mut hdr_owner = if let Some(lab) = settings.native_hdr {
-                match ipc::register_hdr_owner(&displays.ipc, pid, app_pid, lab.selected_sdr_app).await {
+                match ipc::register_hdr_owner(&displays.ipc, pid, app_pid, lab).await {
                     Ok(socket) => Some(socket),
                     Err(err) => {
                         eprintln!("aurora-sway: native HDR ownership unavailable: {err}");
@@ -1705,6 +1732,29 @@ mod tests {
                     None);
             }
         }
+    }
+
+    #[test]
+    fn w52_g22_709_requires_explicit_native_owner_and_no_brightness_target() {
+        let flags = ["--drm", "--lab-on", "--single-attempt", "--g22-709-to-native"];
+        let (ordinary, requested) = split_g22_option(&flags);
+        assert!(requested && !split_g22_option(ordinary).1);
+        let mut settings = Settings::parse(ordinary).unwrap();
+        assert!(select_g22_709(&mut settings, None).is_err());
+        let lab = NativeHdrLab { selected_sdr_app: Some(42), g22_policy: Some(G22Policy::Native) };
+        for invalid in [NativeHdrLab { selected_sdr_app: None, ..lab },
+            NativeHdrLab { g22_policy: Some(G22Policy::NativePreview), ..lab },
+            NativeHdrLab { g22_policy: None, ..lab }] {
+            settings.native_hdr = Some(invalid);
+            assert!(select_g22_709(&mut settings, None).is_err());
+            assert_eq!(settings.native_hdr, Some(invalid));
+        }
+        settings.native_hdr = Some(lab);
+        assert!(select_g22_709(&mut settings, Some(OsStr::new("3123"))).is_err());
+        assert_eq!(settings.native_hdr, Some(lab));
+        select_g22_709(&mut settings, None).unwrap();
+        assert_eq!(settings.native_hdr.unwrap().g22_policy, Some(G22Policy::Native709));
+        assert!(select_g22_709(&mut settings, None).is_err());
     }
 
     #[test]
