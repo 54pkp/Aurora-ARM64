@@ -159,7 +159,7 @@ impl Attempt {
     }
 
     fn remaining(&self, elapsed: Duration) -> Duration {
-        let limit = if self.player.as_ref().is_some_and(playback::Movie::has_frame) {
+        let limit = if self.player.as_ref().is_some_and(playback::Movie::has_presented_frame) {
             PLAY_LIMIT
         } else {
             LOAD_LIMIT
@@ -307,7 +307,7 @@ impl Runtime {
         let Some(attempt)=self.active.take() else {return FrameResult::Pass;};
         if fallback && attempt.cause.preview() {return FrameResult::PreviewFailed;}
         // Never restart the logo after a visible movie has already run.
-        if fallback && !attempt.player.as_ref().is_some_and(|p|p.has_frame()) {
+        if fallback && !attempt.player.as_ref().is_some_and(playback::Movie::has_presented_frame) {
             self.suppress_legacy=false;
             FrameResult::RestartIntro
         } else {
@@ -323,7 +323,7 @@ impl Runtime {
         let cover = playback::Cover::layout(ui, screen, scale);
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
             if let Some(cover) = cover {
-                cover.paint(scale, attempt.player.as_ref());
+                cover.paint(scale, attempt.player.as_ref().and_then(playback::Movie::texture));
             }
             return FrameResult::Covered;
         }
@@ -371,13 +371,18 @@ impl Runtime {
                 _=>{}
             }
         }
-        if let Some(cover) = cover {
-            cover.paint(scale, a.player.as_ref());
+        let now = Instant::now();
+        if let Some(cover) = cover
+            && cover.paint(scale, a.player.as_ref().and_then(playback::Movie::texture))
+            && let Some(player) = a.player.as_mut()
+        {
+            player.record_painted_frame(now);
         }
-        // Catalog receipts and capability probes wake ROOT on arrival.
-        // Player::poll already owns playback cadence; only the hard deadline
-        // needs an extra wake if none of those producers can make progress.
-        ctx.request_repaint_after_for(a.remaining(a.at.elapsed()), egui::ViewportId::ROOT);
+        // A retained frame is not liveness. If the player stops requesting
+        // paint (e.g. paused), wake once at the earlier watchdog deadline.
+        let hard = a.remaining(now.saturating_duration_since(a.at));
+        let wake = a.player.as_ref().and_then(|p| p.stall_remaining(now)).map_or(hard, |stall| hard.min(stall));
+        ctx.request_repaint_after_for(wake, egui::ViewportId::ROOT);
         FrameResult::Covered
     }
 }
