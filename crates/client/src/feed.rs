@@ -72,7 +72,10 @@ pub struct Post {
     pub recommended: Option<bool>,
     /// Hours on record, for reviews.
     pub hours: String,
+    /// Legacy positive-vote count; default zero alone is not a count receipt.
     pub votes_up: u32,
+    /// True when this source reported an exact count, including zero.
+    pub votes_up_reported: bool,
     pub funny: u32,
     /// Legacy count. Zero also represents unavailable or unparseable data.
     pub comments: u32,
@@ -92,6 +95,18 @@ impl Post {
     /// count remain readable; their default zero is not proof of no comments.
     pub fn comment_count(&self) -> Option<u32> {
         (self.comments_reported || self.comments != 0).then_some(self.comments)
+    }
+
+    /// Current exact positive-vote count. For reviews this is the helpful
+    /// count, not a separate social reaction. Legacy positive values remain
+    /// readable, while an omitted/default zero is not evidence of no votes.
+    pub fn like_count(&self) -> Option<u32> {
+        (self.votes_up_reported || self.votes_up != 0).then_some(self.votes_up)
+    }
+
+    fn set_like_count(&mut self, count: Option<u32>) {
+        self.votes_up = count.unwrap_or_default();
+        self.votes_up_reported = count.is_some();
     }
 
     fn set_comment_count(&mut self, count: Option<u32>) {
