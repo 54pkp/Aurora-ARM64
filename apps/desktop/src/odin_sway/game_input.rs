@@ -518,7 +518,10 @@ fn poll_gyro(
     receipt: &FocusReceipt, key: Key,
 ) -> PollReadback {
     let app_id = key.app;
-    let Some(device)=client::pads::gyro_live_endpoint().filter(|d|d.app==app_id && d.device_generation!=0 && !d.id.is_empty()) else{
+    let launch=(key.owner,key.login,key.app,key.launch);
+    let managed=client::pads::odin_gyro_game_endpoint(launch);
+    let selected=managed.is_some();
+    let Some(device)=managed.or_else(client::pads::gyro_live_endpoint).filter(|d|d.app==app_id && d.device_generation!=0 && !d.id.is_empty()) else{
         state.active=None;return Availability::WaitingDevice.into();
     };
     if state.active.as_ref().is_some_and(|a|a.target!=receipt.target || a.device!=device || !a.gate.load(Acquire)){
@@ -552,8 +555,17 @@ fn poll_gyro(
     let sink=relative_sink(Arc::clone(shared),commands,receipt.target.clone(),gate.clone());
     // Session revision comes from actual root launch scope; pad engine also
     // allocates a fresh grant epoch and discards retained motion on changes.
-    let Some(lease)=client::pads::authorize_gyro_foreground(app_id,key.launch,
-        device.device_generation,&device.id,Some(sink)) else{
+    let lease=if selected {
+        // The same exact target gate guards both sampling and queue delivery.
+        let owner=shared.clone();
+        let target=receipt.target.clone();
+        let current=gate.clone();
+        client::pads::authorize_odin_gyro_game(launch,&device,(&receipt.target.instance,receipt.target.surface,receipt.target.seat),sink,
+            Arc::new(move || current.load(Acquire) && owner.same(&target,Instant::now())))
+    } else {
+        client::pads::authorize_gyro_foreground(app_id,key.launch,device.device_generation,&device.id,Some(sink))
+    };
+    let Some(lease)=lease else{
         gate.store(false,Release);return Availability::WaitingDevice.into();
     };
     if !shared.same(&receipt.target,Instant::now()){
