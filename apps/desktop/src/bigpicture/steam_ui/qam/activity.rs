@@ -141,6 +141,10 @@ fn notice_id(id: u64, index: usize) -> Id {
     Id::unique(("bp-qa-notification", id, index))
 }
 
+fn friend_id(id: SteamId) -> Id {
+    Id::unique(("bp-qa-friend", id))
+}
+
 
 // Date groups use the actual timestamp and the OS's rule *for that event*
 // (including DST), not the current offset or a translated relative-age label.
@@ -241,7 +245,28 @@ impl NoticeRoster {
         }
     }
 
+    fn mark_all_present(&self) -> bool {
+        self.service_available && self.can_mark_all && self.unread > 0
+    }
+
     fn resolve_focus(&self, previous: &Self, current: Id) -> Option<Id> {
+        // Count/readback may retire a real toolbar action without replacing
+        // the roster. Prefer the still-existing preferences entry, never an
+        // arbitrary first message or an invisible Mark-all target.
+        if current == qa_id("mark-all") && previous.mark_all_present() && !self.mark_all_present() {
+            return Some(qa_id("notification-preferences"));
+        }
+        for (key, old, new) in [
+            ("friends", previous.summary_counts.0, self.summary_counts.0),
+            ("gifts", previous.summary_counts.1, self.summary_counts.1),
+            ("confirmations", previous.summary_counts.2, self.summary_counts.2),
+        ] {
+            if current == qa_id(key) && previous.service_available && old > 0
+                && (!self.service_available || new == 0)
+            {
+                return Some(qa_id("notification-preferences"));
+            }
+        }
         let old = previous.items.iter().find(|row| notice_id(row.id, row.index) == current)?;
         // Do not preserve a logical identity across owners or a replaced
         // notification with the same service ID (e.g. a new conversation event).
@@ -284,7 +309,9 @@ fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &Notif
         let layout_key = |n: &NoticeRowStamp| (n.id, n.index, n.time, n.day);
         let reflow = previous.as_ref().is_some_and(|p|
             p.roster.items.iter().map(layout_key).ne(roster.items.iter().map(layout_key))
-                || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts);
+                || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts
+                || p.roster.service_available != roster.service_available
+                || p.roster.mark_all_present() != roster.mark_all_present());
         let destination = if reflow {
             previous.as_ref().and_then(|p| current.and_then(|current| roster.resolve_focus(&p.roster, current)))
         } else { None };
@@ -300,6 +327,62 @@ fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &Notif
         if let Some(destination) = destination {
             focus.redirect_direction(destination);
         }
+    }
+}
+
+// Friend cards expose stable opaque IDs. Retire the visual gesture on a
+// reorder, removal or density change without retaining any names or text.
+#[derive(Clone, PartialEq, Eq)]
+struct FriendRoster {
+    compact: bool,
+    ids: Vec<SteamId>,
+}
+
+impl FriendRoster {
+    fn from_model(model: &FriendsModel) -> Self {
+        Self { compact: model.compact, ids: model.friends.iter().map(|f| f.steam_id).collect() }
+    }
+
+    fn resolve_focus(&self, previous: &Self, current: Id) -> Option<Id> {
+        let id = *previous.ids.iter().find(|&&id| friend_id(id) == current)?;
+        let unique = |ids: &[SteamId]| ids.iter().filter(|&&i| i == id).take(2).count() == 1;
+        Some(if id != 0 && unique(&previous.ids) && unique(&self.ids) {
+            friend_id(id)
+        } else {
+            qa_id("friends-page")
+        })
+    }
+}
+
+#[derive(Clone)]
+struct VisibleFriendRoster {
+    roster: FriendRoster,
+    retired_frame: Option<u64>,
+}
+
+fn observe_friend_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &FriendsModel) {
+    if !active || !ui.is_visible() || !ui.is_enabled() { return; }
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let key = ui.id().with(("w51-qam-friend-roster", ctx.viewport_id()));
+    let press_key = activity_press_key(ui, ActivityPressDomain::Friend);
+    let roster = FriendRoster::from_model(model);
+    let current = focus.current;
+    let (retired, destination) = ctx.data_mut(|data| {
+        let previous = data.get_temp::<VisibleFriendRoster>(key);
+        let changed = previous.as_ref().is_some_and(|p| p.roster != roster);
+        let retired = changed || previous.as_ref().is_some_and(|p| p.retired_frame == Some(frame));
+        let destination = if changed {
+            previous.as_ref().and_then(|p| current.and_then(|id| roster.resolve_focus(&p.roster, id)))
+        } else { None };
+        if retired { data.remove::<NoticePress>(press_key); }
+        data.insert_temp(key, VisibleFriendRoster { roster, retired_frame: retired.then_some(frame) });
+        (retired, destination)
+    });
+    if retired {
+        focus.take_press();
+        focus.retire_drawer_pointer_for_repaint();
+        if let Some(id) = destination { focus.redirect_direction(id); }
     }
 }
 
@@ -577,11 +660,21 @@ struct Rows<'a> {
     active: bool,
     place: Place,
     gap12: Option<super::Gap12>,
-    notice_controls: bool,
+    press_domain: ActivityPressDomain,
 }
 
 fn wide_notice_timeline(span: Rangef, scale: f32) -> bool {
     span.span() >= (320.0 * scale).max(320.0)
+}
+
+// A zero-leading timeline image begins at the exact stored row edge, not
+// a reconstituted center minus half-width. The latter can be one ULP *outside*
+// the row at a fractional scale and accidentally suppress the entire image.
+// Do not loosen the complete-card or image containment guards.
+fn activity_thumbnail(row: Rect, size: f32, leading: f32) -> Rect {
+    let left = row.left() + leading;
+    let top = row.top() + (row.height() - size) * 0.5;
+    Rect::from_min_max(pos2(left, top), pos2(left + size, top + size))
 }
 
 impl Rows<'_> {
@@ -613,9 +706,7 @@ impl Rows<'_> {
     fn button_at(&mut self, key: &str, title: &str, subtitle: Option<&str>, value: Option<&str>, rect: Rect) -> bool {
         let id = qa_id(key);
         let Some(visible) = super::rail::complete_activity_row(rect, self.viewport) else {
-            if self.notice_controls {
-                activity_pointer_allows(self.ui, ActivityPressDomain::Notice, id, Rect::NOTHING, false, None);
-            }
+            activity_pointer_allows(self.ui, self.press_domain, id, Rect::NOTHING, false, None);
             self.register_for_reveal(id, rect);
             return false;
         };
@@ -623,12 +714,11 @@ impl Rows<'_> {
         let hit = primitives::sp_row_action(
             self.ui, self.focus, id, rect, hit_rect, title, subtitle, value, false, self.scale,
         );
-        // Every notice-domain action shares the same stale-contact risk.
-        // In particular the Settings row may move below the toolbar as
-        // accessibility scaling narrows the column. A previous down may
-        // not follow the moved Settings, mark-all, or summary control.
-        let pointer_ok = !self.notice_controls
-            || activity_pointer_allows(self.ui, ActivityPressDomain::Notice, id, hit_rect, self.active, hit.response.as_ref());
+        // Toolbar actions share the same stale-contact protection as their
+        // actual cards, including the Friends page entry during transitions.
+        let pointer_ok = activity_pointer_allows(
+            self.ui, self.press_domain, id, hit_rect, self.active, hit.response.as_ref(),
+        );
         self.active && hit.activated && pointer_ok
     }
 
@@ -636,9 +726,7 @@ impl Rows<'_> {
         let rect = self.next(SpMetrics::FIELD_ROW_HEIGHT);
         let id = qa_id(key);
         let Some(visible) = super::rail::complete_activity_row(rect, self.viewport) else {
-            if self.notice_controls {
-                activity_pointer_allows(self.ui, ActivityPressDomain::Notice, id, Rect::NOTHING, false, None);
-            }
+            activity_pointer_allows(self.ui, self.press_domain, id, Rect::NOTHING, false, None);
             self.register_for_reveal(id, rect);
             return false;
         };
@@ -646,8 +734,7 @@ impl Rows<'_> {
         let hit=primitives::sp_row_toggle(
             self.ui,self.focus,id,rect,hit_rect,title,None,value,self.scale,
         );
-        let pointer_ok=!self.notice_controls
-            || activity_pointer_allows(self.ui,ActivityPressDomain::Notice,id,hit_rect,self.active,hit.response.as_ref());
+        let pointer_ok=activity_pointer_allows(self.ui,self.press_domain,id,hit_rect,self.active,hit.response.as_ref());
         hit.activated && self.active && pointer_ok
     }
 
@@ -756,10 +843,7 @@ impl Rows<'_> {
                     ((46.0 * s).min(rect.height() - 10.0 * s).min(rect.width() * 0.28).max(0.0),
                      (11.0 * s).min(rect.width() * 0.10))
                 };
-                let thumb = Rect::from_center_size(
-                    rect.left_center() + vec2(leading + size * 0.5, 0.0),
-                    vec2(size, size),
-                );
+                let thumb = activity_thumbnail(rect, size, leading);
                 if thumb.is_positive() && visible.contains_rect(thumb) {
                     paint_image(self.ui, thumb);
                 }
@@ -904,7 +988,7 @@ pub(crate) fn draw_notifications(
         active,
         place,
         gap12: None,
-        notice_controls: true,
+        press_domain: ActivityPressDomain::Notice,
     };
     let unread = if model.service_available { t!("{n} unread", n = model.unread) }
         else { t!("Notifications").to_owned() };
@@ -1037,6 +1121,7 @@ pub(crate) fn draw_friends(
     gap12: Option<super::Gap12>,
     mut paint_avatar: impl FnMut(&Ui, SteamId, Rect),
 ) -> (f32, Option<ActivityAction>) {
+    observe_friend_roster(ui, focus, active, model);
     let mut rows = Rows {
         ui,
         focus,
@@ -1052,7 +1137,7 @@ pub(crate) fn draw_friends(
         active,
         place,
         gap12,
-        notice_controls: false,
+        press_domain: ActivityPressDomain::Friend,
     };
     let mut action = rows
         .page_button_sized("friends-page", t!("Friends"), 36.0)
@@ -1061,9 +1146,16 @@ pub(crate) fn draw_friends(
         // An empty projection may also mean presence has not been received.
         rows.note(t!("No friends to show"));
     }
+    // Reject ambiguous fixture/cache IDs without scanning the entire roster
+    // again per row. This remains the host's real, unmodified list.
+    let mut seen = std::collections::HashSet::new();
+    let mut duplicate = std::collections::HashSet::new();
+    for f in &model.friends {
+        if !seen.insert(f.steam_id) { duplicate.insert(f.steam_id); }
+    }
     for friend in &model.friends {
         let hit = rows.preview(
-            Id::unique(("bp-qa-friend", friend.steam_id)),
+            friend_id(friend.steam_id),
             PreviewKind::Friend { compact: model.compact },
             Some(Preview {
                 title: &friend.display_name,
@@ -1074,7 +1166,8 @@ pub(crate) fn draw_friends(
             }),
             |ui, rect| paint_avatar(ui, friend.steam_id, rect),
         );
-        record(&mut action, hit, ActivityAction::OpenChat(friend.steam_id));
+        record(&mut action, hit && friend.steam_id != 0 && !duplicate.contains(&friend.steam_id),
+            ActivityAction::OpenChat(friend.steam_id));
     }
     (rows.y, action)
 }
@@ -1083,6 +1176,143 @@ pub(crate) fn draw_friends(
 mod tests {
     use super::*;
     use egui::{Pos2, Shape};
+
+    #[test]
+    fn w51_compact_timeline_keeps_the_whole_image_at_fractional_left_edge() {
+        // Reproduce the old center-roundtrip error from the real compact
+        // height/thumbnail formula at 1.42x. The input is entirely synthetic.
+        let s = 1.42_f32;
+        let viewport = Rect::from_min_max(
+            pos2(1340.7725830078125, 142.21627807617188),
+            pos2(1899.7943115234375, 228.16029357910156),
+        );
+        let height = super::super::rail::adaptive_activity_height(paint::row_height(89.0, s), viewport.height());
+        let row = Rect::from_min_max(viewport.min, pos2(viewport.right(), viewport.top() + height));
+        let size = (55.5 * s).min(row.height() - 10.0*s).min(row.width()*0.24).max(1.0);
+        let old = Rect::from_center_size(row.left_center() + vec2(size*0.5, 0.0), vec2(size, size));
+        assert!(old.left() < row.left());
+        assert!(!row.contains_rect(old));
+        let anchored = activity_thumbnail(row, size, 0.0);
+        assert_eq!(anchored.left(), row.left());
+        assert!(row.contains_rect(anchored));
+        let sliced = Rect::from_min_max(viewport.min + vec2(0.25,0.0), viewport.max);
+        assert!(super::super::rail::complete_activity_row(row,sliced).is_none());
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
+        let mut focus = Focus::default();
+        for (clip, want) in [(viewport, true), (sliced, false)] {
+            let mut avatars = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
+                avatars.clear();
+                focus.begin(ui,None,false);
+                let mut rows = Rows {
+                    ui, focus:&mut focus, clip, viewport:clip, span:Rangef::new(viewport.left(),viewport.right()),
+                    y:viewport.top(), scale:s, active:true, place:Place::Page, gap12:None,
+                    press_domain:ActivityPressDomain::Notice,
+                };
+                assert!(!rows.preview(notice_id(91,0),PreviewKind::Notice,Some(Preview {
+                    title:"Synthetic", meta:"Fixture", status_color:SpPalette::LABEL_SUBTEXT,
+                    unread_dot:false, unread_count:0,
+                }),|_,r| avatars.push(r)));
+            });
+            out.textures_delta.clear();
+            assert_eq!(avatars.len(),usize::from(want));
+            if want { assert_eq!(avatars[0], anchored); }
+        }
+    }
+
+    #[test]
+    fn w51_friend_roster_keeps_exact_identity_and_retires_old_controller_press() {
+        let ids = [MOCK_FRIEND, MOCK_FRIEND+1, MOCK_FRIEND+2];
+        let mut model = FriendsModel { compact:false, friends:ids.into_iter().map(|steam_id| FriendRowItem {
+            steam_id, display_name:"Synthetic".into(), status_text:"Online".into(),
+            status_color:SpPalette::BLUE_8, unread:0,
+        }).collect() };
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO,vec2(1200.0,800.0));
+        let pane = Rect::from_min_max(pos2(650.0,80.0),pos2(1180.0,740.0));
+        let span = Rangef::new(670.0,1160.0);
+        let target=friend_id(ids[1]);
+        let mut focus=Focus::default();
+        focus.current=Some(target);
+        let frame = |focus:&mut Focus, model:&FriendsModel, pressed| {
+            let mut actions=Vec::new();
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui|{
+                focus.begin(ui,None,pressed);
+                actions.extend(draw_friends(ui,focus,pane,span,80.0,1.42,true,Place::Page,
+                    model,None,|_,_,_|{}).1);
+            });
+            out.textures_delta.clear();
+            assert!(actions.len()<=1);
+            actions.first().copied()
+        };
+        assert_eq!(frame(&mut focus,&model,false),None);
+        model.friends.swap(0,1);
+        model.compact=true;
+        assert_eq!(frame(&mut focus,&model,true),None);
+        assert_eq!(focus.current,Some(target));
+        assert_eq!(frame(&mut focus,&model,true),Some(ActivityAction::OpenChat(ids[1])));
+        model.friends.retain(|f|f.steam_id!=ids[1]);
+        assert_eq!(frame(&mut focus,&model,true),None);
+        assert_eq!(focus.current,Some(qa_id("friends-page")));
+    }
+
+    #[test]
+    fn w51_notice_readback_retires_disappearing_mark_all_summary_and_service_row() {
+        let mut model=w27_live_notice_fixture();
+        model.unread=1;model.can_mark_all=true;model.pending_friends=1;
+        let old=NoticeRoster::from_model(&model,&order_notice_rows(&model.items,|_|None));
+        let notice=notice_id(model.items[0].id,model.items[0].index);
+        model.unread=0;model.can_mark_all=false;model.pending_friends=0;
+        let read=NoticeRoster::from_model(&model,&order_notice_rows(&model.items,|_|None));
+        let preferences=Some(qa_id("notification-preferences"));
+        assert_eq!(read.resolve_focus(&old,qa_id("mark-all")),preferences);
+        assert_eq!(read.resolve_focus(&old,qa_id("friends")),preferences);
+        assert_eq!(read.resolve_focus(&old,notice),Some(notice));
+        model.service_available=false;
+        let unavailable=NoticeRoster::from_model(&model,&order_notice_rows(&model.items,|_|None));
+        assert_eq!(unavailable.resolve_focus(&read,notice),preferences);
+    }
+
+    #[test]
+    fn w51_friends_toolbar_requires_a_fresh_pointer_after_layout_moves() {
+        use egui::{Event, Modifiers, PointerButton};
+        let model=FriendsModel{compact:false,friends:Vec::new()};
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1000.0,700.0));
+        let pane=Rect::from_min_max(pos2(500.0,50.0),pos2(980.0,650.0));
+        let span=Rangef::new(520.0,960.0);
+        let mut focus=Focus::default();
+        let toolbar=qa_id("friends-page");
+        let mut frame=|start,events| {
+            let mut actions=Vec::new();
+            let mut rect=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                actions.extend(draw_friends(ui,&mut focus,pane,span,start,1.42,true,Place::Page,
+                    &model,None,|_,_,_|{}).1);
+                rect=ui.ctx().read_response(toolbar).map(|r|r.interact_rect);
+            });
+            out.textures_delta.clear();
+            assert!(actions.len()<=1);
+            (actions.first().copied(),rect.expect("Friends toolbar"))
+        };
+        let old=frame(80.0,Vec::new()).1;
+        let pos=old.center();
+        let tap=|pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        assert_eq!(frame(80.0,vec![Event::PointerMoved(pos)]).0,None);
+        assert_eq!(frame(80.0,vec![tap(true)]).0,None);
+        let moved=frame(92.0,vec![]);
+        assert_ne!(moved.1,old);
+        assert!(moved.1.contains(pos));
+        assert_eq!(frame(92.0,vec![tap(false)]).0,None);
+        assert_eq!(frame(92.0,vec![tap(true)]).0,None);
+        assert_eq!(frame(92.0,vec![tap(false)]).0,Some(ActivityAction::OpenFriendsPage));
+    }
 
     #[test]
     fn wave29_caption_and_metadata_never_cross_thumbnail_or_badge_at_150_percent() {
