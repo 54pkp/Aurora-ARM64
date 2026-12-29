@@ -553,6 +553,21 @@ impl PipelineIntent {
         self.lsfg && self.vela
     }
 
+    pub(super) fn configured(self) -> ConfiguredPipeline {
+        if self.lsfg { ConfiguredPipeline::FrameGeneration(self.multiplier) }
+        else if self.sgsr || self.vela { ConfiguredPipeline::Upscale }
+        else { ConfiguredPipeline::None }
+    }
+
+    pub(super) fn saved_label(self) -> String {
+        let label = self.label();
+        if self.invalid || self.rejected_conflict { return label; }
+        let label = if self.lsfg && let Some(multiplier) = self.multiplier {
+            format!("{label} (LSFG {multiplier}x)")
+        } else { label };
+        format!("{label}\n{}", t!("Saved for the next launch"))
+    }
+
     pub(super) fn label(self) -> String {
         if self.rejected_conflict { return t!("Conflicting flags").to_owned(); }
         if self.invalid { return t!("Not confirmed").to_owned(); }
@@ -640,21 +655,53 @@ fn game_pipeline_intent_with_strict(raw: &str, strict: bool) -> PipelineIntent {
 }
 
 pub(super) fn configured_pipeline(raw: &str) -> ConfiguredPipeline {
-    let intent = game_pipeline_intent(raw);
-    if intent.lsfg {
-        ConfiguredPipeline::FrameGeneration(intent.multiplier)
-    } else if intent.sgsr || intent.vela {
-        // Do not attribute an unrelated LSFG multiplier to SGSR or Vela.
-        ConfiguredPipeline::Upscale
-    } else {
-        ConfiguredPipeline::None
+    game_pipeline_intent(raw).configured()
+}
+
+/// A Decky preference summary is not a mounted pipeline receipt. It contains
+/// only validated booleans/multiplier, never the original launch option text.
+const PIPELINE_PREFERENCE_KEY: &str = "aurora_scoped_pipeline_preference";
+const PIPELINE_PREFERENCE_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PipelinePreferenceScope {
+    owner: u64, login_epoch: u64, app: model::AppId, launch_revision: u64,
+    viewport: egui::ViewportId, configure: u64,
+}
+impl PipelinePreferenceScope {
+    pub(super) fn new(owner: u64, login_epoch: u64, app: model::AppId, launch_revision: u64,
+        viewport: egui::ViewportId, configure: u64) -> Option<Self> {
+        (owner != 0 && login_epoch != 0 && app != 0 && launch_revision != 0 && configure != 0)
+            .then_some(Self { owner, login_epoch, app, launch_revision, viewport, configure })
     }
+}
+#[derive(Clone, Copy)]
+pub(super) struct PipelinePreference {
+    scope: PipelinePreferenceScope,
+    pub(super) intent: Option<PipelineIntent>,
+    sampled_at: std::time::Instant,
+}
+pub(super) fn publish_pipeline_preference(ctx: &egui::Context, scope: Option<PipelinePreferenceScope>,
+    intent: Option<PipelineIntent>, now: std::time::Instant) {
+    let key = egui::Id::unique(PIPELINE_PREFERENCE_KEY);
+    ctx.data_mut(|d| {
+        if let Some(scope) = scope {
+            d.insert_temp(key, PipelinePreference { scope, intent, sampled_at: now });
+        } else {
+            d.remove::<PipelinePreference>(key);
+        }
+    });
+}
+pub(super) fn current_pipeline_preference(ctx: &egui::Context, scope: PipelinePreferenceScope,
+    now: std::time::Instant) -> Option<PipelinePreference> {
+    ctx.data(|d| d.get_temp::<PipelinePreference>(egui::Id::unique(PIPELINE_PREFERENCE_KEY)))
+        .filter(|r| r.scope == scope && scope.viewport == ctx.viewport_id()
+            && now.checked_duration_since(r.sampled_at).is_some_and(|age| age < PIPELINE_PREFERENCE_AGE))
 }
 
 /// Shared only between the two QAM panels; never persisted or used to write
 /// a game profile. The revision separates two launches of the same AppId.
 pub(super) const TIMING_SAMPLE_KEY: &str = "aurora_w21_scanout_sample";
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TimingSample {
     pub app: Option<model::AppId>,
     pub revision: u64,
@@ -703,6 +750,17 @@ impl Observed {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayerRates {
+    native: Option<u32>, output: Option<u32>, sgsr: Option<bool>,
+    render: Option<(u32,u32)>, display: Option<(u32,u32)>,
+}
+impl From<LayerReport> for LayerRates {
+    fn from(report: LayerReport) -> Self {
+        Self { native: report.native_mfps, output: report.output_mfps,
+            sgsr: report.sgsr_active, render: report.render_size, display: report.output_size }
+    }
+}
 #[derive(Default)]
 pub(super) struct ReportLifetime {
     // Keep a tombstone for the last rejected/expired mtime. A repaint or an
@@ -710,6 +768,7 @@ pub(super) struct ReportLifetime {
     // SystemTime correction. Files with a new mtime still go through the
     // producer, launch, scope-start and ownership checks in read_layer_report.
     last: Option<(Launch, std::time::SystemTime, Option<std::time::Instant>)>,
+    rates: Option<(Launch,std::time::SystemTime,LayerRates)>,
 }
 
 impl ReportLifetime {
@@ -742,6 +801,16 @@ impl ReportLifetime {
             self.retire();
             return None;
         };
+        // Same-mtime replacement cannot change measured FPS/upscale evidence.
+        // The generation counter has its own distinct-increment gate; no new
+        // rates are admitted when an otherwise identical receipt contradicts.
+        let rates = LayerRates::from(report);
+        if self.rates.is_some_and(|(owner,previous,old)|
+            owner == launch && (timestamp < previous || (timestamp == previous && old != rates))) {
+            self.retire();
+            return None;
+        }
+        self.rates = Some((launch,timestamp,rates));
         let observed_expiry = observed_until.and_then(|until| {
             // Keep both the producer's monotonic seal and the same-mtime
             // tombstone. A wall correction before the first paint must not
@@ -1199,6 +1268,49 @@ pub(super) fn format_scanout_hint(snapshot: &FrameGenSnapshot, direct: bool, vir
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_same_stamp_changed_rate_is_not_a_new_current_receipt() {
+        use std::time::{Duration,Instant,UNIX_EPOCH};
+        let launch=(42,5);
+        let stamp=UNIX_EPOCH+Duration::from_secs(100);
+        let wall=stamp+Duration::from_secs(1);
+        let now=Instant::now();
+        let mut life=ReportLifetime::default();
+        let first=parse_layer_report(br#"{"app_id":"42","launch_revision":5,"fg_active":true,"native_fps":41.3,"output_fps":81.7}"#,launch).unwrap();
+        let changed=parse_layer_report(br#"{"app_id":"42","launch_revision":5,"fg_active":true,"native_fps":54.5,"output_fps":110.1}"#,launch).unwrap();
+        assert!(life.read_qam(Some((stamp,first)),launch,now,wall).is_some());
+        assert!(life.read_qam(Some((stamp,changed)),launch,now,wall).is_none());
+        assert!(life.read_qam(Some((stamp,first)),launch,now,wall).is_none());
+        let next=stamp+Duration::from_secs(1);
+        assert_eq!(life.read_qam(Some((next,changed)),launch,now,wall).unwrap().1.output_mfps,Some(110100));
+    }
+
+    #[test]
+    fn w52_pipeline_preference_is_scoped_saved_summary_not_live_evidence() {
+        let ctx = egui::Context::default();
+        let now = std::time::Instant::now();
+        let scope = PipelinePreferenceScope::new(7,8,42,9,ctx.viewport_id(),10).unwrap();
+        let intent = game_pipeline_intent_with_strict("ENABLE_LSFG_VK=1 LSFG_MULTIPLIER=3 %command%", true);
+        publish_pipeline_preference(&ctx,Some(scope),Some(intent),now);
+        assert_eq!(current_pipeline_preference(&ctx,scope,now).unwrap().intent,Some(intent));
+        assert!(intent.saved_label().contains("3x"));
+        assert!(intent.saved_label().contains(t!("Saved for the next launch")));
+        assert!(!observed_framegen(None));
+        for replaced in [
+            PipelinePreferenceScope { owner: 10, ..scope },
+            PipelinePreferenceScope { login_epoch: 9, ..scope },
+            PipelinePreferenceScope { launch_revision: 10, ..scope },
+            PipelinePreferenceScope { app: 43, ..scope },
+            PipelinePreferenceScope { configure: 11, ..scope },
+            PipelinePreferenceScope { viewport: egui::ViewportId::from_hash_of("different"), ..scope },
+        ] { assert!(current_pipeline_preference(&ctx,replaced,now).is_none()); }
+        assert!(current_pipeline_preference(&ctx,scope,now+PIPELINE_PREFERENCE_AGE).is_none());
+        publish_pipeline_preference(&ctx,Some(scope),None,now);
+        assert!(current_pipeline_preference(&ctx,scope,now).unwrap().intent.is_none());
+        publish_pipeline_preference(&ctx,None,None,now);
+        assert!(current_pipeline_preference(&ctx,scope,now).is_none());
+    }
 
     #[test]
     fn configuration_and_installation_do_not_create_frame_or_scanout_evidence() {
