@@ -11328,8 +11328,10 @@ async fn online(
                     st.load_achievements(app_id, language, None, &reply);
                 }
                 Some(Command::CheckAchievementUnlocks { app_id, language, since, seen }) => {
-                    if st.link == Link::Online && st.running.contains_key(&app_id) {
-                        let reply = achievement_reads.begin(app_id, &language, true, sink);
+                    if st.live_social() && st.running.contains_key(&app_id) {
+                        // A reconnect can keep both the same AppId and its poll's
+                        // since value. The issuing transport must still own the callback.
+                        let reply = achievement_reads.begin(app_id, &language, true, chat_sink);
                         st.load_achievements(app_id, language, Some((since, seen)), &reply);
                     }
                 }
@@ -13264,12 +13266,12 @@ impl Online {
                     let scope = self.notification_preferences_scope();
                     self.notification_preferences.preferences_updated(&p, scope, &self.conn);
                 } else if name.starts_with("SteamNotificationClient.NotificationsReceived") {
-                    let n: proto::webui::CSteamNotificationNotificationsReceivedNotification = p.body()?;
-                    let items: Vec<model::Notification> = n.notifications.iter().map(crate::notify::convert).collect();
-                    if !items.is_empty() {
-                        sink(Event::NotificationsArrived(items));
+                    let scope = self.notification_preferences_scope();
+                    if self.notification_preferences.receive_push(&p, scope, &self.conn, sink)? {
+                        // Even a repeated preview may signal an updated unread
+                        // count. Only the readback, not preview dedupe, owns it.
+                        self.load_notifications();
                     }
-                    self.load_notifications();
                 } else if name.starts_with("FriendMessagesClient.IncomingMessage") {
                     let n: CFriendMessagesIncomingMessageNotification = p.body()?;
                     match n.chat_entry_type() {
