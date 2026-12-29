@@ -7,34 +7,59 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 pub(super) struct Reads {
     next: u64,
-    games: HashMap<AppId, (String, Arc<Mutex<u64>>)>,
+    games: HashMap<AppId, Arc<Mutex<GameRead>>>,
+}
+
+#[derive(Default)]
+struct GameRead {
+    language: String,
+    has_explicit_read: bool,
+    list_floor: u64,
+    unlock_floor: u64,
 }
 
 impl Reads {
     pub(super) fn language(&self, app: AppId) -> Option<String> {
-        self.games.get(&app).map(|(language, _)| language.clone())
+        self.games.get(&app).map(|game| {
+            game.lock().unwrap_or_else(|e| e.into_inner()).language.clone()
+        })
     }
 
     pub(super) fn begin(&mut self, app: AppId, language: &str, watch: bool, output: &Sink) -> Sink {
         self.next += 1;
         let ticket = self.next;
-        let (last, floor) = self.games.entry(app).or_default();
-        *last = language.to_owned();
-        // A poll without new unlocks produces no list. Don't cancel an open page for it.
-        if !watch {
-            *floor.lock().unwrap_or_else(|e| e.into_inner()) = ticket;
+        let game = self.games.entry(app).or_default().clone();
+        {
+            let mut state = game.lock().unwrap_or_else(|e| e.into_inner());
+            if !watch || !state.has_explicit_read {
+                state.language = language.to_owned();
+            }
+            // An explicit refresh (including on exit) fences older reads.
+            // A poll can be silent or finish with just a notification first.
+            if !watch {
+                state.has_explicit_read = true;
+                state.list_floor = ticket;
+                state.unlock_floor = ticket;
+            }
         }
-        let floor = floor.clone();
         let output = output.clone();
         Arc::new(move |event| {
-            match &event {
-                Event::Achievements { app_id, .. } | Event::AchievementUnlocks { app_id, .. } if *app_id == app => {}
-                _ => return,
-            }
             // Serialize the decision with enqueue. No lock is held across a network call.
-            let mut latest = floor.lock().unwrap_or_else(|e| e.into_inner());
-            if ticket >= *latest {
-                *latest = ticket;
+            let mut state = game.lock().unwrap_or_else(|e| e.into_inner());
+            let floor = match &event {
+                Event::Achievements { app_id, language, .. } if *app_id == app => {
+                    if watch && state.has_explicit_read && language.as_str() != state.language.as_str() {
+                        return;
+                    }
+                    &mut state.list_floor
+                }
+                Event::AchievementUnlocks { app_id, .. } if *app_id == app && watch => {
+                    &mut state.unlock_floor
+                }
+                _ => return,
+            };
+            if ticket >= *floor {
+                *floor = ticket;
                 output(event);
             }
         })
@@ -65,6 +90,41 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(reads.language(7).as_deref(), Some("schinese"));
         assert!(reads.language(9).is_none());
+    }
+
+    #[test]
+    fn watch_notifications_do_not_replace_the_active_page_locale_or_list() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut reads = Reads::default();
+        let old_watch = reads.begin(7, "english", true, &output);
+        assert_eq!(reads.language(7).as_deref(), Some("english"));
+        let page = reads.begin(7, "german", false, &output);
+        let watch = reads.begin(7, "english", true, &output);
+        let list = |language: &str| Event::Achievements {
+            app_id: 7, language: language.into(), result: Ok(Vec::new()),
+        };
+        let unlocks = || Event::AchievementUnlocks {
+            app_id: 7, since: 42, achievements: Vec::new(),
+        };
+
+        old_watch(unlocks());
+        assert!(rx.try_recv().is_err());
+        watch(unlocks());
+        watch(list("english"));
+        page(list("german"));
+        assert!(matches!(rx.try_recv(), Ok(Event::AchievementUnlocks { since: 42, .. })));
+        assert!(matches!(rx.try_recv(), Ok(Event::Achievements { language, .. }) if language == "german"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(reads.language(7).as_deref(), Some("german"));
+
+        // A newer full snapshot in the current locale still wins.
+        let page = reads.begin(7, "german", false, &output);
+        let watch = reads.begin(7, "german", true, &output);
+        watch(list("german"));
+        page(list("german"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Achievements { language, .. }) if language == "german"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
