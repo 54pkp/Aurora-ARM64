@@ -34,6 +34,16 @@ pub struct CloudReadoutStamp {
     pub quota_limit: Option<u64>,
 }
 
+/// Read-only Steam Cloud presentation for a currently authenticated app read.
+/// This does not authorize a transfer, resolve a conflict or continue a launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CurrentCloudPresentation {
+    Syncing,
+    Conflict,
+    Failed,
+    Synchronized,
+}
+
 #[derive(Debug, Clone)]
 struct PropertiesQuotaObservation {
     visit: (u64, u64),
@@ -2369,6 +2379,85 @@ impl State {
     /// Exact current display readout. No cache or a disconnected generation is not zero.
     pub fn cloud_readout_stamp(&self, app: AppId) -> Option<CloudReadoutStamp> {
         self.cloud_readouts.get(&app).filter(|s| self.cloud_stamp_current(s) && s.finished).copied()
+    }
+
+    /// The existing authenticated epoch latch is set by accepted LaunchEpoch,
+    /// not by a cache/report or Link::Online. It retires on reauthentication
+    /// and link loss; no quota value or independent quota read is required.
+    fn cloud_presentation_epoch_current(&self) -> bool {
+        self.online() && self.phase == Phase::LoggedIn && self.steam_id != 0
+            && self.launch_epoch != 0
+            && self.properties_quota_epoch == Some((self.steam_id, self.launch_epoch))
+    }
+
+    fn cloud_presentation_for_stamp(
+        &self, app: AppId, stamp: &CloudReadoutStamp,
+    ) -> Option<CurrentCloudPresentation> {
+        use crate::cloud::CloudIssue;
+        use CurrentCloudPresentation::*;
+
+        if app == 0 || stamp.app_id != app || stamp.turn == 0 || !self.cloud_stamp_current(stamp) {
+            return None;
+        }
+        // A fresh begin replaces the previous outcome for this app, even if
+        // an unrelated consumer still has an older cached report.
+        if !stamp.finished {
+            return self.cloud_syncing.contains(&app).then_some(Syncing);
+        }
+        if self.cloud_syncing.contains(&app) {
+            return None; // inconsistent, not a paired terminal observation
+        }
+        let report = self.cloud.get(&app).filter(|report| report.app_id == app)?;
+        // Cancellation/retired authority is not an actionable conflict.
+        // Other currently observed issues are failures, even if a subset
+        // of files synced or a conflict was also present in that report.
+        match stamp.issue {
+            Some(CloudIssue::Cancelled | CloudIssue::PermissionChanged | CloudIssue::SessionChanged) => return None,
+            Some(_) => return Some(Failed),
+            None => {}
+        }
+        if !report.errors.is_empty() || report.review_changed {
+            return Some(Failed);
+        }
+        if report.finished == 0 {
+            return None;
+        }
+        if !report.conflicts.is_empty() {
+            Some(Conflict)
+        } else if report.up_to_date > 0 || report.downloaded > 0 || report.uploaded > 0 {
+            Some(Synchronized)
+        } else {
+            None // a completed but empty/unknown read is not proof of sync
+        }
+    }
+
+    /// Same-app current paired presentation, never a bare cached report.
+    pub fn current_cloud_presentation(&self, app: AppId) -> Option<CurrentCloudPresentation> {
+        if !self.cloud_presentation_epoch_current() {
+            return None;
+        }
+        self.cloud_presentation_for_stamp(app, self.cloud_readouts.get(&app)?)
+    }
+
+    /// Header alerts use the same current paired evidence, without scanning
+    /// the library, allocating, taking locks or touching disk. A Conflict is
+    /// the highest-priority actionable outcome; Failed supersedes Syncing.
+    /// Successful and unknown observations do not occupy the header.
+    pub fn header_cloud_presentation(&self) -> Option<CurrentCloudPresentation> {
+        use CurrentCloudPresentation::*;
+        if !self.cloud_presentation_epoch_current() {
+            return None;
+        }
+        let mut best = None;
+        for (&app, stamp) in &self.cloud_readouts {
+            match self.cloud_presentation_for_stamp(app, stamp) {
+                Some(Conflict) => return Some(Conflict),
+                Some(Failed) => best = Some(Failed),
+                Some(Syncing) if best.is_none() => best = Some(Syncing),
+                _ => {}
+            }
+        }
+        best
     }
 
     /// The exact actor read for the requesting view, independent of account
@@ -5645,5 +5734,154 @@ mod w44_properties_quota_tests {
         let next = s.begin_properties_quota(11, (1, 3), false).unwrap(); assert!(!retry.same(&next));
         s.steam_id = 8; s.finish_properties_quota(&next, None);
         assert!(s.properties_quota_status(11, (1, 3)).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod w50_current_cloud_presentation_tests {
+    use super::*;
+    use CurrentCloudPresentation::*;
+
+    fn login(state: &mut State, owner: SteamId, epoch: u64) {
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch });
+        state.apply(&Event::Link(crate::Link::Online));
+    }
+    fn begin(state: &mut State, app_id: AppId) {
+        state.apply(&Event::CloudSyncing { app_id });
+    }
+    fn finish(state: &mut State, report: model::CloudReport) {
+        state.apply(&Event::CloudReport { report, held_launch: None });
+    }
+    fn success(app_id: AppId) -> model::CloudReport {
+        model::CloudReport { app_id, finished: 10, up_to_date: 1, ..Default::default() }
+    }
+    fn conflict(app_id: AppId) -> model::CloudReport {
+        model::CloudReport { app_id, finished: 11,
+            conflicts: vec![model::CloudConflict { name: "fixture".into(), local_size: 4,
+                local_time: 1, cloud_time: 2, cloud_size: 8 }], ..Default::default() }
+    }
+
+    #[test]
+    fn w50_cloud_presentation_requires_actual_current_begin_and_terminal() {
+        let mut s = State::default();
+        login(&mut s, 7, 9);
+        s.cloud.insert(42, success(42)); // legacy display cache, no stamp
+        s.cloud_syncing.insert(43); // no paired begin
+        finish(&mut s, conflict(44)); // unpaired report, rejected by apply
+        assert_eq!(s.current_cloud_presentation(42), None);
+        assert_eq!(s.current_cloud_presentation(43), None);
+        assert_eq!(s.current_cloud_presentation(44), None);
+        assert_eq!(s.header_cloud_presentation(), None);
+
+        begin(&mut s, 42);
+        assert_eq!(s.current_cloud_presentation(42), Some(Syncing));
+        assert_eq!(s.header_cloud_presentation(), Some(Syncing));
+        finish(&mut s, success(42));
+        assert_eq!(s.current_cloud_presentation(42), Some(Synchronized));
+        assert_eq!(s.header_cloud_presentation(), None);
+        finish(&mut s, conflict(42)); // duplicate terminal does not replace
+        assert_eq!(s.current_cloud_presentation(42), Some(Synchronized));
+
+        begin(&mut s, 42);
+        s.cloud.insert(42, success(42)); // even a retained old result cannot win
+        assert_eq!(s.current_cloud_presentation(42), Some(Syncing));
+        finish(&mut s, model::CloudReport { app_id: 42, finished: 12, ..Default::default() });
+        assert_eq!(s.current_cloud_presentation(42), None);
+        begin(&mut s, 42);
+        finish(&mut s, model::CloudReport { finished: 0, ..success(42) });
+        assert_eq!(s.current_cloud_presentation(42), None);
+        begin(&mut s, 42);
+        finish(&mut s, success(42));
+        s.cloud.insert(42, success(43)); // exact app match, not a foreign cached row
+        assert_eq!(s.current_cloud_presentation(42), None);
+    }
+
+    #[test]
+    fn w50_cloud_presentation_errors_and_cancel_never_look_synchronized_or_conflicted() {
+        let mut s = State::default();
+        login(&mut s, 7, 9);
+        begin(&mut s, 42);
+        finish(&mut s, conflict(42));
+        assert_eq!(s.current_cloud_presentation(42), Some(Conflict));
+        assert_eq!(s.header_cloud_presentation(), Some(Conflict));
+        for (reason, expected) in [
+            ("Cloud read failed.", Some(Failed)),
+            ("Cloud read timed out.", Some(Failed)),
+            ("Steam Cloud sync was interrupted.", Some(Failed)),
+            ("Cloud operation was cancelled before I/O", None),
+            ("Cloud permission or target changed; operation interrupted.", None),
+            ("Connection changed; cloud operation interrupted.", None),
+        ] {
+            begin(&mut s, 42);
+            let mut report = conflict(42);
+            report.up_to_date = 1; // partial counters do not prove success
+            report.errors.push((String::new(), reason.into()));
+            finish(&mut s, report);
+            assert_eq!(s.current_cloud_presentation(42), expected, "{reason}");
+            assert_eq!(s.header_cloud_presentation(), expected, "{reason}");
+        }
+        begin(&mut s, 42);
+        finish(&mut s, model::CloudReport { review_changed: true, ..success(42) });
+        assert_eq!(s.current_cloud_presentation(42), Some(Failed));
+        begin(&mut s, 42);
+        finish(&mut s, success(42));
+        assert_eq!(s.current_cloud_presentation(42), Some(Synchronized));
+        assert_eq!(s.header_cloud_presentation(), None);
+    }
+
+    #[test]
+    fn w50_cloud_presentation_header_priority_and_login_epoch_are_exact() {
+        let mut s = State::default();
+        login(&mut s, 7, 9);
+        begin(&mut s, 42);
+        begin(&mut s, 43);
+        let mut failed = success(43);
+        failed.errors.push((String::new(), "Cloud read failed.".into()));
+        finish(&mut s, failed);
+        assert_eq!(s.header_cloud_presentation(), Some(Failed));
+        begin(&mut s, 44);
+        finish(&mut s, conflict(44));
+        assert_eq!(s.header_cloud_presentation(), Some(Conflict));
+        begin(&mut s, 44);
+        assert_eq!(s.current_cloud_presentation(44), Some(Syncing));
+        assert_eq!(s.header_cloud_presentation(), Some(Failed));
+        begin(&mut s, 43);
+        assert_eq!(s.header_cloud_presentation(), Some(Syncing));
+        finish(&mut s, success(42));
+        finish(&mut s, success(43));
+        finish(&mut s, success(44));
+        assert_eq!(s.current_cloud_presentation(42), Some(Synchronized));
+        assert_eq!(s.header_cloud_presentation(), None);
+
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert_eq!(s.current_cloud_presentation(42), None);
+        s.apply(&Event::Link(crate::Link::Online));
+        begin(&mut s, 42); // Online alone is not a new authenticated epoch
+        finish(&mut s, conflict(42));
+        assert_eq!(s.current_cloud_presentation(42), None);
+        assert_eq!(s.header_cloud_presentation(), None);
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+        finish(&mut s, conflict(42)); // old terminal after generation change
+        assert_eq!(s.header_cloud_presentation(), None);
+        begin(&mut s, 42);
+        finish(&mut s, conflict(42));
+        assert_eq!(s.current_cloud_presentation(42), Some(Conflict));
+
+        login(&mut s, 8, 11);
+        begin(&mut s, 43);
+        finish(&mut s, success(43));
+        assert_eq!(s.current_cloud_presentation(42), None);
+        assert_eq!(s.current_cloud_presentation(43), Some(Synchronized));
+        login(&mut s, 7, 12); // A -> B -> A, neither prior owner's app receipt revives
+        finish(&mut s, conflict(42));
+        assert_eq!(s.current_cloud_presentation(42), None);
+        assert_eq!(s.current_cloud_presentation(43), None);
+        assert_eq!(s.header_cloud_presentation(), None);
+        begin(&mut s, 42);
+        assert_eq!(s.header_cloud_presentation(), Some(Syncing));
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        assert_eq!(s.header_cloud_presentation(), None);
     }
 }
