@@ -12,7 +12,7 @@ const SET: &str = "Store.SetCompatibilityFeedback#1";
 const LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::session) enum Opinion {
+pub enum Opinion {
     Unset,
     Agree,
     Disagree,
@@ -20,19 +20,19 @@ pub(in crate::session) enum Opinion {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::session) struct State {
+pub struct State {
     /// This app's prompt decision, not permission or the account's global opt-in.
     /// Those global preferences have their own Store.UserPreferences field 12
     /// (provide_deck_feedback); neither feedback RPC reads or changes it.
-    pub(in crate::session) prompt: Option<bool>,
-    pub(in crate::session) eligible: Option<bool>,
+    pub prompt: Option<bool>,
+    pub eligible: Option<bool>,
     /// Absent is unknown, not an affirmative answer. No read RPC returns reason bits.
-    pub(in crate::session) existing: Option<Opinion>,
+    pub existing: Option<Opinion>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(in crate::session) enum Reason {
+pub enum Reason {
     Performance = 1,
     Stability = 2,
     Legibility = 4,
@@ -41,15 +41,19 @@ pub(in crate::session) enum Reason {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(in crate::session) struct Reasons(u32);
+pub struct Reasons(u32);
 impl Reasons {
-    pub(in crate::session) fn selected(items: impl IntoIterator<Item = Reason>) -> Self {
+    pub fn selected(items: impl IntoIterator<Item = Reason>) -> Self {
         Self(items.into_iter().fold(0, |bits, item| bits | item as u32))
+    }
+    /// Only the explicitly selected local reasons, never a server readback.
+    pub fn contains(self, reason: Reason) -> bool {
+        self.0 & reason as u32 != 0
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::session) enum Choice {
+pub enum Choice {
     Agree,
     Disagree(Reasons),
     Ignore,
@@ -78,7 +82,7 @@ pub(in crate::session) enum Outcome {
     ConfirmedOpinion(State),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::session) enum Error {
+pub enum Error {
     InvalidApp,
     AlreadyHandled,
     Expired,
@@ -226,6 +230,39 @@ impl Wire for Service {
     }
 }
 
+// Production constructs only the authenticated Steam transport. The synthetic
+// tape is compiled exclusively into offline tests and cannot be selected by UI.
+enum Transport {
+    Steam(Service),
+    #[cfg(test)]
+    Fixture(std::sync::Arc<tests::Tape>),
+}
+impl Transport {
+    fn live(&self) -> bool {
+        match self {
+            Self::Steam(s) => s.auth.is_live(),
+            #[cfg(test)]
+            Self::Fixture(_) => true,
+        }
+    }
+}
+impl Wire for Transport {
+    async fn read(&self, app: NonZeroU32) -> Result<State, Error> {
+        match self {
+            Self::Steam(s) => s.read(app).await,
+            #[cfg(test)]
+            Self::Fixture(t) => t.read(app).await,
+        }
+    }
+    async fn set(&self, app: NonZeroU32, choice: Choice) -> Result<(), Error> {
+        match self {
+            Self::Steam(s) => s.set(app, choice).await,
+            #[cfg(test)]
+            Self::Fixture(t) => t.set(app, choice).await,
+        }
+    }
+}
+
 fn live(current: &impl Fn() -> bool) -> Result<(), Error> {
     if current() {
         Ok(())
@@ -345,7 +382,8 @@ async fn finish_once(
 /// delivered dispatch commands, must use this same request. Its gate is not
 /// reset by a new read, an ambiguous ACK, or another copy of the handle.
 pub(in crate::session) struct Request {
-    service: Service,
+    service: Transport,
+    deadline: std::time::Instant,
     lane: QueueReadLane,
     presentation: Weak<()>,
     app: NonZeroU32,
@@ -358,6 +396,7 @@ impl Request {
         owner: SteamId,
         app: AppId,
         presentation: Weak<()>,
+        deadline: std::time::Instant,
     ) -> Result<std::sync::Arc<Self>, Error> {
         let app = NonZeroU32::new(app).ok_or(Error::InvalidApp)?;
         let service = Service {
@@ -366,7 +405,8 @@ impl Request {
             owner,
         };
         let request = Self {
-            service,
+            service: Transport::Steam(service),
+            deadline,
             lane,
             presentation,
             app,
@@ -379,7 +419,10 @@ impl Request {
         self.app.get()
     }
     fn current(&self) -> bool {
-        self.lane.is_live() && self.presentation.strong_count() > 0 && self.service.auth.is_live()
+        self.lane.is_live()
+            && self.presentation.strong_count() > 0
+            && self.service.live()
+            && std::time::Instant::now() < self.deadline
     }
     pub(in crate::session) async fn read(self: &std::sync::Arc<Self>) -> Result<Visit, Error> {
         live(&|| self.current())?;
@@ -423,6 +466,403 @@ impl Visit {
             .await
             .map_err(|_| Error::Busy)?;
         finish_once(&r.service, r.app, self.seen, decision, &r.attempt, &current).await
+    }
+}
+
+// Presentation-only state. This never enters the global event broadcast,
+// a disk cache, tracing, or an extension's cross-account event stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Loading,
+    Ready(State),
+    /// A local draft. This state never invokes either service.
+    Reviewing {
+        observed: State,
+        choice: Choice,
+    },
+    Submitting,
+    Cancelled,
+    /// No SET was sent; Steam reported the same opinion before submission.
+    AlreadyRecordedOpinion(State),
+    /// A separate, current read matched the accepted SET. Reasons are not echoed.
+    ConfirmedOpinion(State),
+    /// Unverified means a write may have taken effect. Do not retry.
+    Failed(Error),
+}
+
+// Diagnostics must not expose a person's answer, draft, reason bits or flags.
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Loading => "Loading",
+            Self::Ready(_) => "Ready",
+            Self::Reviewing { .. } => "Reviewing",
+            Self::Submitting => "Submitting",
+            Self::Cancelled => "Cancelled",
+            Self::AlreadyRecordedOpinion(_) => "AlreadyRecordedOpinion",
+            Self::ConfirmedOpinion(_) => "ConfirmedOpinion",
+            Self::Failed(_) => "Failed",
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Scope {
+    owner: SteamId,
+    epoch: u64,
+    app: AppId,
+}
+impl Scope {
+    fn allows(self, owner: SteamId, epoch: u64, online: bool) -> bool {
+        online
+            && self.owner != 0
+            && self.epoch != 0
+            && self.app != 0
+            && self.owner == owner
+            && self.epoch == epoch
+    }
+    fn on(self, state: &crate::State, app: AppId) -> bool {
+        self.app == app
+            && state.phase == crate::state::Phase::LoggedIn
+            && self.allows(
+                state.steam_id,
+                state.launch_epoch,
+                state.link == crate::Link::Online,
+            )
+    }
+}
+
+const VISIT_LIFETIME: Duration = Duration::from_secs(120);
+type Inbox = tokio::sync::mpsc::UnboundedReceiver<Reply>;
+type Outbox = tokio::sync::mpsc::UnboundedSender<Reply>;
+
+/// Proof of the precise option shown at this visit's confirmation step.
+/// Replaced by every new review (even the same choice); not serializable
+/// or constructible by a consumer and cannot be used on a different page.
+pub struct Review {
+    id: std::sync::Arc<()>,
+    choice: Choice,
+}
+impl Review {
+    pub fn choice(&self) -> Choice {
+        self.choice
+    }
+}
+
+/// Non-cloneable page lifetime. Open once on entry to game Properties or
+/// Detail; keep it across frames, and drop on exit. Two pages get independent
+/// inboxes, cancellation gates and visit authority, even for the same app.
+pub struct View {
+    scope: Scope,
+    life: Option<std::sync::Arc<()>>,
+    deadline: std::time::Instant,
+    inbox: Inbox,
+    outbox: Outbox,
+    event: Event,
+    review_id: Option<Weak<()>>,
+    observed: Option<Visit>,
+    bound: Option<std::sync::Arc<Request>>,
+}
+impl View {
+    pub(crate) fn open(state: &crate::State, app: AppId) -> Option<(Self, crate::Command)> {
+        let scope = Scope {
+            owner: state.steam_id,
+            epoch: state.launch_epoch,
+            app,
+        };
+        if !scope.on(state, app) {
+            return None;
+        }
+        let (outbox, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let view = Self {
+            scope,
+            life: Some(std::sync::Arc::new(())),
+            deadline: std::time::Instant::now() + VISIT_LIFETIME,
+            inbox,
+            outbox,
+            event: Event::Loading,
+            review_id: None,
+            observed: None,
+            bound: None,
+        };
+        let command = view.command(Action::Open)?;
+        Some((view, command))
+    }
+    fn command(&self, action: Action) -> Option<crate::Command> {
+        let work = Work {
+            scope: self.scope,
+            life: std::sync::Arc::downgrade(self.life.as_ref()?),
+            deadline: self.deadline,
+            outbox: self.outbox.clone(),
+            action,
+        };
+        Some(crate::Command::CompatibilityFeedback(Dispatch(
+            std::sync::Arc::new(std::sync::Mutex::new(Some(work))),
+        )))
+    }
+    /// Poll a private typed event for this page only. All projections, even
+    /// cached readbacks, require the currently displayed game and login.
+    pub fn poll(&mut self, state: &crate::State, app: AppId) -> Event {
+        if !self.scope.on(state, app) {
+            self.close(Event::Failed(Error::Expired));
+            return Event::Failed(Error::Expired);
+        }
+        if let Some(r) = &self.bound {
+            if !r.lane.is_live() || !r.service.live() {
+                return self.close(Event::Failed(Error::Expired));
+            }
+        }
+        if self.life.is_none() {
+            return self.event;
+        }
+        if std::time::Instant::now() >= self.deadline
+            && matches!(
+                self.event,
+                Event::Loading | Event::Ready(_) | Event::Reviewing { .. } | Event::Submitting
+            )
+        {
+            return self.close(Event::Failed(Error::Expired));
+        }
+        while let Ok(reply) = self.inbox.try_recv() {
+            match (self.event, reply) {
+                (Event::Loading, Reply::Read(Ok(visit))) => match visit.state() {
+                    Ok(seen) => {
+                        self.bound = Some(visit.request.clone());
+                        self.observed = Some(visit);
+                        self.event = Event::Ready(seen);
+                    }
+                    Err(e) => self.event = Event::Failed(e),
+                },
+                (Event::Loading, Reply::Read(Err(e))) => self.event = Event::Failed(e),
+                (Event::Submitting, Reply::Finished(result)) => {
+                    self.event = match result {
+                        Ok(Outcome::ConfirmedOpinion(s)) => Event::ConfirmedOpinion(s),
+                        Ok(Outcome::AlreadyRecordedOpinion(s)) => Event::AlreadyRecordedOpinion(s),
+                        Ok(Outcome::Cancelled) => Event::Cancelled,
+                        Err(e) => Event::Failed(e),
+                    }
+                }
+                _ => {} // A closed page/consumed operation never accepts another receipt.
+            }
+        }
+        self.event
+    }
+    /// Select or revise a draft, without sending a command. Eligibility,
+    /// whether Steam recommends asking, and any recorded opinion stay distinct.
+    pub fn review(&mut self, state: &crate::State, app: AppId, choice: Choice) -> Option<Review> {
+        let seen = match self.poll(state, app) {
+            Event::Ready(s) | Event::Reviewing { observed: s, .. } => s,
+            _ => return None,
+        };
+        if seen.eligible != Some(true) {
+            return None;
+        }
+        let proof = Review {
+            id: std::sync::Arc::new(()),
+            choice,
+        };
+        self.review_id = Some(std::sync::Arc::downgrade(&proof.id));
+        self.event = Event::Reviewing {
+            observed: seen,
+            choice,
+        };
+        Some(proof)
+    }
+    /// Invoke only for an explicit affirmative UI action on the reviewed
+    /// option. The same slot, login, app, visit and exact reason set must match.
+    pub fn confirm(
+        &mut self,
+        state: &crate::State,
+        app: AppId,
+        review: Review,
+    ) -> Option<crate::Command> {
+        let expected = review.choice;
+        if !matches!(self.poll(state, app), Event::Reviewing { choice, .. } if choice == expected)
+            || !self
+                .review_id
+                .as_ref()
+                .is_some_and(|id| Weak::ptr_eq(id, &std::sync::Arc::downgrade(&review.id)))
+        {
+            return None;
+        }
+        let visit = self.observed.take()?;
+        let command = self.command(Action::Confirm(visit, expected))?;
+        self.review_id.take();
+        self.event = Event::Submitting;
+        Some(command)
+    }
+    fn close(&mut self, reason: Event) -> Event {
+        let sent_or_uncertain = self
+            .bound
+            .as_ref()
+            .is_some_and(|r| matches!(r.cancel(), Err(Error::AlreadyHandled)));
+        let old = self.event;
+        self.life.take();
+        self.inbox.close();
+        while self.inbox.try_recv().is_ok() {} // drop buffered private receipts and their leases
+        self.review_id.take();
+        self.observed.take();
+        self.bound.take();
+        self.event = if old == Event::Submitting && sent_or_uncertain {
+            Event::Failed(Error::Unverified)
+        } else {
+            reason
+        };
+        self.event
+    }
+    /// Dismiss/withdraw. A SET already on the wire cannot be retracted.
+    pub fn withdraw(&mut self) -> Event {
+        if self.life.is_none() {
+            return self.event;
+        }
+        let reason = match self.event {
+            Event::Loading | Event::Ready(_) | Event::Reviewing { .. } | Event::Submitting => {
+                Event::Cancelled
+            }
+            terminal => terminal, // Closing a known success/rejection is not a retroactive cancellation.
+        };
+        self.close(reason)
+    }
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
+enum Reply {
+    Read(Result<Visit, Error>),
+    Finished(Result<Outcome, Error>),
+}
+enum Action {
+    Open,
+    Confirm(Visit, Choice),
+}
+struct Work {
+    scope: Scope,
+    life: Weak<()>,
+    deadline: std::time::Instant,
+    outbox: Outbox,
+    action: Action,
+}
+impl Work {
+    fn reject(self) {
+        let _ = self.outbox.send(match self.action {
+            Action::Open => Reply::Read(Err(Error::Expired)),
+            Action::Confirm(v, _) => {
+                // Never reinterpret a previously granted/sent attempt as a retry.
+                let _ = v.request.cancel();
+                Reply::Finished(Err(Error::Expired))
+            }
+        });
+    }
+    async fn perform(
+        self,
+        bind: impl FnOnce(Scope, Weak<()>, std::time::Instant) -> Result<std::sync::Arc<Request>, Error>,
+    ) {
+        let Self {
+            scope,
+            life,
+            deadline,
+            outbox,
+            action,
+        } = self;
+        let current = || {
+            life.strong_count() != 0 && !outbox.is_closed() && std::time::Instant::now() < deadline
+        };
+        let result = match action {
+            Action::Open => {
+                let read = async {
+                    if !current() {
+                        return Err(Error::Expired);
+                    }
+                    let r = bind(scope, life.clone(), deadline)?;
+                    let v = r.read().await?;
+                    if !current() || !r.current() {
+                        return Err(Error::Expired);
+                    }
+                    Ok(v)
+                };
+                Reply::Read(
+                    tokio::time::timeout_at(deadline.into(), read)
+                        .await
+                        .unwrap_or(Err(Error::Expired)),
+                )
+            }
+            Action::Confirm(v, choice) => {
+                let r = v.request.clone();
+                // This visit holds its original authenticated Connection and
+                // transport lease. Never re-bind a confirm to today's connection.
+                if !current()
+                    || r.app_id() != scope.app
+                    || !Weak::ptr_eq(&life, &r.presentation)
+                    || !r.current()
+                {
+                    let _ = r.cancel();
+                    Reply::Finished(Err(Error::Expired))
+                } else {
+                    let finish = v.finish(Decision::Confirm(choice));
+                    let result = match tokio::time::timeout_at(deadline.into(), finish).await {
+                        Ok(Ok(Outcome::ConfirmedOpinion(_))) if !current() || !r.current() => {
+                            Err(Error::Unverified)
+                        }
+                        Ok(Ok(_)) if !current() || !r.current() => Err(Error::Expired),
+                        Ok(result) => result,
+                        Err(_) => {
+                            if matches!(r.cancel(), Err(Error::AlreadyHandled)) {
+                                Err(Error::Unverified)
+                            } else {
+                                Err(Error::Expired)
+                            }
+                        }
+                    };
+                    Reply::Finished(result)
+                }
+            }
+        };
+        let _ = outbox.send(result);
+    }
+}
+
+/// A clone of a public Command shares this same single claim. No public
+/// constructor exists: only a View can open or explicitly confirm its visit.
+#[derive(Clone)]
+pub struct Dispatch(std::sync::Arc<std::sync::Mutex<Option<Work>>>);
+impl Dispatch {
+    fn take(&self) -> Option<Work> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    pub(in crate::session) fn reject(self) {
+        if let Some(work) = self.take() {
+            work.reject();
+        }
+    }
+    fn admit(self, owner: SteamId, epoch: u64, online: bool) -> Option<Work> {
+        let work = self.take()?;
+        if !work.scope.allows(owner, epoch, online)
+            || work.life.strong_count() == 0
+            || work.outbox.is_closed()
+            || std::time::Instant::now() >= work.deadline
+        {
+            work.reject();
+            return None;
+        }
+        Some(work)
+    }
+    pub(in crate::session) fn dispatch(
+        self,
+        conn: Connection,
+        lane: QueueReadLane,
+        owner: SteamId,
+        epoch: u64,
+        online: bool,
+    ) {
+        let Some(work) = self.admit(owner, epoch, online) else {
+            return;
+        };
+        tokio::spawn(work.perform(move |scope, life, deadline| {
+            Request::bind(conn, lane, scope.owner, scope.app, life, deadline)
+        }));
     }
 }
 
@@ -562,7 +1002,7 @@ mod tests {
     }
     // Scripted CM result/body only; neither a Connection nor any credentials
     // are constructed. Read fixtures run the production decoder.
-    struct Tape {
+    pub(super) struct Tape {
         bodies: Mutex<VecDeque<&'static [u8]>>,
         calls: Mutex<Vec<Call>>,
         write: Result<(), Error>,
@@ -598,6 +1038,230 @@ mod tests {
             .await
         }
     }
+
+    fn page_state(owner: SteamId, epoch: u64) -> crate::State {
+        let mut state = crate::State::default();
+        state.phase = crate::state::Phase::LoggedIn;
+        state.steam_id = owner;
+        state.launch_epoch = epoch;
+        state.link = crate::Link::Online;
+        state
+    }
+    fn dispatch_of(cmd: crate::Command) -> Dispatch {
+        match cmd {
+            crate::Command::CompatibilityFeedback(work) => work,
+            _ => panic!("wrong route"),
+        }
+    }
+    async fn drive(
+        cmd: crate::Command,
+        owner: SteamId,
+        epoch: u64,
+        online: bool,
+        tape: &Arc<Tape>,
+    ) {
+        let Some(work) = dispatch_of(cmd).admit(owner, epoch, online) else {
+            return;
+        };
+        work.perform(|scope, life, deadline| {
+            assert_eq!(scope.owner, OWNER);
+            assert_eq!(scope.app, APP);
+            Ok(Arc::new(Request {
+                service: Transport::Fixture(tape.clone()),
+                deadline,
+                lane: tape.lane.lock().unwrap().clone(),
+                presentation: life,
+                app: NonZeroU32::new(scope.app).unwrap(),
+                attempt: Default::default(),
+            }))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn w52_store_feedback_session_open_review_confirm_verified_exact_once() {
+        let s = page_state(OWNER, 11);
+        let (mut view, open) = s.open_compatibility_feedback(APP).unwrap();
+        let tape = Arc::new(Tape::new(&[FRESH, FRESH, DISAGREE]));
+        assert_eq!(view.poll(&s, APP), Event::Loading);
+        assert!(view.review(&s, APP, Choice::Agree).is_none());
+        drive(open.clone(), OWNER, 11, true, &tape).await;
+        drive(open, OWNER, 11, true, &tape).await;
+        let observed = decode_state(FRESH).unwrap();
+        assert_eq!(view.poll(&s, APP), Event::Ready(observed));
+        assert_eq!(
+            (observed.prompt, observed.eligible, observed.existing),
+            (Some(false), Some(true), Some(Opinion::Unset))
+        );
+        let old = view
+            .review(
+                &s,
+                APP,
+                Choice::Disagree(Reasons::selected([Reason::Other])),
+            )
+            .unwrap();
+        let choice = Choice::Disagree(Reasons::selected([Reason::Input, Reason::Legibility]));
+        let review = view.review(&s, APP, choice).unwrap();
+        assert_eq!(review.choice(), choice);
+        assert_eq!(format!("{:?}", view.poll(&s, APP)), "Reviewing");
+        assert!(view.confirm(&s, APP, old).is_none()); // same opinion, different reasons
+        tape.check(&[Call::Read]); // viewing, selecting and revising never write
+        let confirmed = view.confirm(&s, APP, review).unwrap();
+        assert!(view.review(&s, APP, choice).is_none());
+        assert_eq!(view.poll(&s, APP), Event::Submitting);
+        assert_eq!(format!("{confirmed:?}"), "CompatibilityFeedback"); // no private detail in debug
+        drive(confirmed.clone(), OWNER, 11, true, &tape).await;
+        drive(confirmed, OWNER, 11, true, &tape).await;
+        let expected = Event::ConfirmedOpinion(decode_state(DISAGREE).unwrap());
+        assert_eq!(view.poll(&s, APP), expected);
+        assert_eq!(view.withdraw(), expected);
+        tape.check(&[Call::Read, Call::Read, Call::Set(choice), Call::Read]);
+    }
+
+    #[tokio::test]
+    async fn w52_store_feedback_session_independent_visits_nontransferable_and_revocable() {
+        let s = page_state(OWNER, 11);
+        let (mut properties, first) = s.open_compatibility_feedback(APP).unwrap();
+        let (mut detail, second) = s.open_compatibility_feedback(APP).unwrap();
+        let tape = Arc::new(Tape::new(&[FRESH, FRESH]));
+        drive(first, OWNER, 11, true, &tape).await;
+        drive(second, OWNER, 11, true, &tape).await;
+        let a = properties.review(&s, APP, Choice::Ignore).unwrap();
+        let b = detail.review(&s, APP, Choice::Ignore).unwrap();
+        assert!(detail.confirm(&s, APP, a).is_none()); // same login/app/choice, other private visit
+        let queued = detail.confirm(&s, APP, b).unwrap();
+        assert_eq!(detail.withdraw(), Event::Cancelled);
+        drive(queued, OWNER, 11, true, &tape).await;
+        assert_eq!(detail.poll(&s, APP), Event::Cancelled);
+        assert_eq!(properties.poll(&s, APP + 1), Event::Failed(Error::Expired));
+        assert!(properties.review(&s, APP, Choice::Ignore).is_none());
+        tape.check(&[Call::Read, Call::Read]);
+    }
+
+    #[tokio::test]
+    async fn w52_store_feedback_session_relogin_offline_expiry_and_late_read_drop() {
+        let s = page_state(OWNER, 11);
+        let tape = Arc::new(Tape::new(&[FRESH, FRESH]));
+        assert!(s.open_compatibility_feedback(0).is_none());
+        for (owner, epoch, online) in [(OWNER + 1, 11, true), (OWNER, 12, true), (OWNER, 11, false)]
+        {
+            let (mut v, c) = s.open_compatibility_feedback(APP).unwrap();
+            drive(c.clone(), owner, epoch, online, &tape).await;
+            drive(c, OWNER, 11, true, &tape).await; // rejected command cannot be revived
+            assert_eq!(v.poll(&s, APP), Event::Failed(Error::Expired));
+        }
+        let (mut closed, c) = s.open_compatibility_feedback(APP).unwrap();
+        dispatch_of(c).reject(); // signed out / authenticating path
+        assert_eq!(closed.poll(&s, APP), Event::Failed(Error::Expired));
+        tape.check(&[]);
+        let (mut old, c) = s.open_compatibility_feedback(APP).unwrap();
+        drive(c, OWNER, 11, true, &tape).await;
+        // Same account's new login before the old receipt reaches the page.
+        assert_eq!(
+            old.poll(&page_state(OWNER, 12), APP),
+            Event::Failed(Error::Expired)
+        );
+        let (mut timed, c) = s.open_compatibility_feedback(APP).unwrap();
+        drive(c, OWNER, 11, true, &tape).await;
+        timed.deadline = std::time::Instant::now();
+        assert_eq!(timed.poll(&s, APP), Event::Failed(Error::Expired));
+        assert!(timed.review(&s, APP, Choice::Ignore).is_none());
+        tape.check(&[Call::Read, Call::Read]);
+    }
+
+    #[tokio::test]
+    async fn w52_store_feedback_session_denial_ack_and_readback_not_interchangeable() {
+        let s = page_state(OWNER, 11);
+        for (reads, write, expected, calls) in [
+            (
+                vec![FRESH, FRESH, FRESH],
+                Ok(()),
+                Event::Failed(Error::Unverified),
+                vec![Call::Read, Call::Read, Call::Set(Choice::Agree), Call::Read],
+            ),
+            (
+                vec![FRESH, FRESH],
+                Err(Error::Rejected(15)),
+                Event::Failed(Error::Rejected(15)),
+                vec![Call::Read, Call::Read, Call::Set(Choice::Agree)],
+            ),
+            (
+                vec![FRESH, FRESH],
+                Err(Error::Unavailable),
+                Event::Failed(Error::Unverified),
+                vec![Call::Read, Call::Read, Call::Set(Choice::Agree)],
+            ),
+            (
+                vec![AGREE, AGREE],
+                Ok(()),
+                Event::AlreadyRecordedOpinion(decode_state(AGREE).unwrap()),
+                vec![Call::Read, Call::Read],
+            ),
+        ] {
+            let mut t = Tape::new(&reads);
+            t.write = write;
+            let t = Arc::new(t);
+            let (mut v, c) = s.open_compatibility_feedback(APP).unwrap();
+            drive(c, OWNER, 11, true, &t).await;
+            let review = v.review(&s, APP, Choice::Agree).unwrap();
+            let one = v.confirm(&s, APP, review).unwrap();
+            drive(one.clone(), OWNER, 11, true, &t).await;
+            assert_eq!(v.poll(&s, APP), expected);
+            assert_eq!(v.withdraw(), expected);
+            drive(one, OWNER, 11, true, &t).await;
+            assert!(v.review(&s, APP, Choice::Agree).is_none());
+            t.check(&calls);
+        }
+        // The prompt bit is not write permission. Unknown and No both preserve
+        // the exact source state; no confirmable draft is made.
+        for frame in [&[8, 1][..], &[8, 1, 16, 0, 24, 3][..]] {
+            let t = Arc::new(Tape::new(&[frame]));
+            let (mut v, c) = s.open_compatibility_feedback(APP).unwrap();
+            drive(c, OWNER, 11, true, &t).await;
+            let seen = decode_state(frame).unwrap();
+            assert_eq!(v.poll(&s, APP), Event::Ready(seen));
+            assert_eq!(seen.prompt, Some(true));
+            assert!(v.review(&s, APP, Choice::Ignore).is_none());
+            t.check(&[Call::Read]);
+        }
+    }
+
+    #[tokio::test]
+    async fn w52_store_feedback_session_retired_transport_and_queued_confirmation_never_rebind() {
+        let s = page_state(OWNER, 11);
+        for (owner, epoch, online, retire_lane) in [
+            (OWNER + 1, 11, true, false),
+            (OWNER, 12, true, false),
+            (OWNER, 11, false, false),
+            (OWNER, 11, true, true),
+        ] {
+            let t = Arc::new(Tape::new(&[FRESH]));
+            let (mut v, c) = s.open_compatibility_feedback(APP).unwrap();
+            drive(c, OWNER, 11, true, &t).await;
+            let r = v.review(&s, APP, Choice::Ignore).unwrap();
+            let cmd = v.confirm(&s, APP, r).unwrap();
+            if retire_lane {
+                t.lane.lock().unwrap().retire();
+            }
+            drive(cmd.clone(), owner, epoch, online, &t).await;
+            drive(cmd, OWNER, 11, true, &t).await;
+            assert_eq!(v.poll(&s, APP), Event::Failed(Error::Expired));
+            t.check(&[Call::Read]);
+        }
+        let t = Arc::new(Tape::new(&[FRESH, FRESH, AGREE]));
+        let (mut v, c) = s.open_compatibility_feedback(APP).unwrap();
+        drive(c, OWNER, 11, true, &t).await;
+        let review = v.review(&s, APP, Choice::Agree).unwrap();
+        let c = v.confirm(&s, APP, review).unwrap();
+        drive(c.clone(), OWNER, 11, true, &t).await;
+        // Even a successful receipt arriving after withdrawal cannot be shown,
+        // and an already-issued SET cannot be described as retracted.
+        assert_eq!(v.withdraw(), Event::Failed(Error::Unverified));
+        assert_eq!(v.poll(&s, APP), Event::Failed(Error::Unverified));
+        drive(c, OWNER, 11, true, &t).await;
+        t.check(&[Call::Read, Call::Read, Call::Set(Choice::Agree), Call::Read]);
+    }
+
     impl Wire for Tape {
         async fn read(&self, app: NonZeroU32) -> Result<State, Error> {
             self.log(app, Call::Read);

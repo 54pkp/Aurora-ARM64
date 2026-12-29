@@ -1033,6 +1033,7 @@ mod login_events;
 pub(super) mod notifications;
 mod discovery_preferences;
 mod store_preferences;
+pub use store_preferences::compat_feedback as compatibility_feedback;
 mod cart_scope;
 pub use cart_scope::{Decision, TransactionKind};
 
@@ -2858,6 +2859,7 @@ impl Cmds {
                             reply.reject(discovery_preferences::EXPIRED);
                             continue;
                         }
+                        Command::CompatibilityFeedback(work) => { work.reject(); continue; }
                         Command::StoreAccountPreferences { reply, .. } => {
                             reply.reject(discovery_preferences::EXPIRED);
                             continue;
@@ -4158,6 +4160,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 reply.reject(discovery_preferences::EXPIRED);
                 continue;
             }
+            Command::CompatibilityFeedback(work) => { work.reject(); continue; }
             Command::StoreAccountPreferences { reply, .. } => {
                 reply.reject(discovery_preferences::EXPIRED);
                 continue;
@@ -5341,6 +5344,7 @@ async fn guard_flow(
                 Some(Command::DiscoveryPreferences { reply, .. }) => {
                     reply.reject(discovery_preferences::EXPIRED);
                 }
+                Some(Command::CompatibilityFeedback(work)) => { work.reject(); }
                 Some(Command::StoreAccountPreferences { reply, .. }) => {
                     reply.reject(discovery_preferences::EXPIRED);
                 }
@@ -12014,6 +12018,10 @@ async fn online(
                     }
                     discovery_preferences::submit(st.conn.clone(), st.discovery_reads.clone(), owner,
                         kind, change, request, reply);
+                }
+                Some(Command::CompatibilityFeedback(work)) => {
+                    work.dispatch(st.conn.clone(), st.discovery_reads.clone(), st.me,
+                        st.launch_epoch, st.link == Link::Online);
                 }
                 Some(Command::StoreAccountPreferences { owner, launch_epoch, request, reply }) => {
                     let Some(reply) = reply.take() else { continue; };
