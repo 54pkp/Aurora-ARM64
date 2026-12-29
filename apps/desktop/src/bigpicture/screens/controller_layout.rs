@@ -701,6 +701,16 @@ impl ActionSetContext {
         (!label.is_empty()).then_some(label)
     }
 
+    fn editor_set_label(&self, cfg: &GameControllerConfig, index: usize) -> String {
+        // Keep the same source-backed disambiguation as the overview pills.
+        let label = self.overview_set_label(index).unwrap_or_else(|| t!("Unknown").into());
+        if self.selected(cfg) == Some(index) {
+            format!("{}: {label}", t!("Saved"))
+        } else {
+            label
+        }
+    }
+
     fn selected(&self, cfg: &GameControllerConfig) -> Option<usize> {
         cfg.action_set_history.iter().rev().chain(cfg.action_set_scope.iter()).find_map(|saved| {
             let index = usize::try_from(saved.get("index")?.as_u64()?).ok()?;
@@ -5142,9 +5152,13 @@ fn editor_shell_and_body(
     (shell, body, content_clip)
 }
 
+fn editor_control_fully_visible(rect: Rect, clip: Rect, response: Rect) -> bool {
+    rect.is_positive() && clip.contains_rect(rect) && clip.contains_rect(response)
+}
+
 fn editor_hit_ready(ui: &Ui, f: &Frame, ready: bool, hit: &Hit, rect: Rect, clip: Rect) -> bool {
-    clip.contains_rect(rect)
-        && hit.response.as_ref().is_some_and(|response| clip.contains_rect(response.rect))
+    hit.response.as_ref().is_some_and(|response|
+        editor_control_fully_visible(rect, clip, response.rect))
         && personal_action_ready(ui, f, ready, hit, rect)
 }
 
@@ -5851,9 +5865,9 @@ fn draw_steam_configurator_editor(
             if let Some(reason)=action_reason {
                 y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,reason);
             }
-            for (idx, set) in action_sets.as_ref().into_iter().flat_map(|ctx|ctx.sets.iter().enumerate()) {
+            for (idx, _) in action_sets.as_ref().into_iter().flat_map(|ctx|ctx.sets.iter().enumerate()) {
                 let ctx = action_sets.as_ref().expect("iterating real action sets");
-                let name = if ctx.selected(cfg) == Some(idx) {format!("{}: {}", t!("Saved"), summary_caption(&set.title))} else {summary_caption(&set.title)};
+                let name = ctx.editor_set_label(cfg, idx);
                 let gear = ctx.overview_set_proof(scope, idx).map(ReviewOrigin::EditorActionSetGear);
                 let base=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
                 let row_h=cfg_paint::actionset_card_height(&body_painter,base,cs,&name);
@@ -5871,7 +5885,7 @@ fn draw_steam_configurator_editor(
                 // Target and captured review both name the exact visible source.
                 y += row_h + card_gap;
                 if let Some((origin, hit)) = gear.zip(hit)
-                    && !bp.focus.moved && personal_action_ready(ui, f, ready, &hit, controls.gear_btn)
+                    && !bp.focus.moved && editor_hit_ready(ui, f, ready, &hit, controls.gear_btn, body_clip)
                     && picker.open_painted_action_set_review(origin, ctx, bp, f, scope, saved)
                 {
                     ui.ctx().request_repaint();
@@ -5914,7 +5928,8 @@ fn draw_steam_configurator_editor(
                 cfg_paint::paint_inline_action_row(&body_painter, card, cs, focused, &label, caption, state);
                 y += card_h + card_gap;
                 if let Some(hit) = hit
-                    && personal_action_ready(ui, f, ready, &hit, controls.inline_action_btn)
+                    && !bp.focus.moved
+                    && editor_hit_ready(ui, f, ready, &hit, controls.inline_action_btn, body_clip)
                     && let Some(ctx) = action_sets
                 {
                     picker.open_private_set(bp, ui, f, scope, saved, ctx, op);
@@ -5946,7 +5961,7 @@ fn draw_steam_configurator_editor(
             y += cfg_paint::CONTROL_H_CSS * cs + card_gap * 2.0;
             if let Some(shown) = display.ready()
                 && let Some(hit) = l_hit
-                && !bp.focus.moved && personal_action_ready(ui, f, ready, &hit, left_btn)
+                && !bp.focus.moved && editor_hit_ready(ui, f, ready, &hit, left_btn, body_clip)
                 && picker.open_painted_action_set_review(
                     ReviewOrigin::Card(tab_idx, "dual", 0), shown, bp, f, scope, saved,
                 )
@@ -5954,7 +5969,7 @@ fn draw_steam_configurator_editor(
                 ui.ctx().request_repaint();
                 return (y - top).max(view.height());
             }
-            if !bp.focus.moved && personal_action_ready(ui, f, ready, &r_hit, right_btn) {
+            if !bp.focus.moved && editor_hit_ready(ui, f, ready, &r_hit, right_btn, body_clip) {
                 picker.open_editor_catalog(scope, catalog_login(f), tab_idx, EditorCatalogButton::ActionSets);
                 ui.ctx().request_repaint();
                 return (y - top).max(view.height());
@@ -10374,6 +10389,13 @@ mod tests {
         let pilot = menu.overview_set_proof(visit, 1).unwrap();
         assert_ne!(walk, pilot);
         assert_ne!(menu.overview_set_label(0), menu.overview_set_label(1));
+        let mut saved = GameControllerConfig::default();
+        saved.action_set_scope = menu.identity(0);
+        assert_eq!(menu.editor_set_label(&saved, 0), format!("{}: Shared title · Walk", t!("Saved")));
+        assert_eq!(menu.editor_set_label(&saved, 1), "Shared title · Pilot");
+        let mut untitled = menu.clone();
+        untitled.sets[1].title.clear();
+        assert_eq!(untitled.editor_set_label(&saved, 1), "Pilot");
         assert_eq!(action_index_for_overview(&menu, visit, walk), Some(0));
         assert_eq!(action_index_for_overview(&menu, visit, pilot), Some(1));
         assert_eq!(menu.overview_set_proof(visit, 2), None); // Layer has no pill.
@@ -11209,6 +11231,30 @@ mod tests {
         assert!(matches!(DisplayState::absent(&explicit, false),DisplayState::Failed));
         assert_eq!(DisplayState::absent(&explicit,false).caption(),t!("Source layout unavailable"));
         assert_eq!(DisplayState::absent(&BindingChoice::Auto,false).caption(),t!("No source layout"));
+    }
+
+    #[test]
+    fn w52_action_set_controls_only_activate_inside_the_scrolling_body() {
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for width in [480.0, 960.0] {
+                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 600.0));
+                let (_, body, clip) = editor_shell_and_body(view, view.top(), scale, view);
+                let card = body.card_rect(0.0, cfg_paint::EDITOR_CARD_H_CSS);
+                let controls = cfg_paint::BindingRowControlLayout::compute(card, scale);
+                let (left, right) = body.actionset_dual_button_rects(0.0);
+                for control in [controls.gear_btn, controls.inline_action_btn, left, right] {
+                    assert!(control.is_positive());
+                    let half = control.translate(vec2(0.0, clip.bottom() - control.center().y));
+                    let visible_response = half.intersect(clip);
+                    // The page-wide gate used to accept the clipped response.
+                    assert!(view.contains_rect(half) && view.contains_rect(visible_response));
+                    assert!(visible_response.is_positive() && !clip.contains_rect(half));
+                    assert!(!editor_control_fully_visible(half, clip, visible_response));
+                    let full = half.translate(vec2(0.0, clip.bottom() - half.bottom() - 1.0));
+                    assert!(editor_control_fully_visible(full, clip, full));
+                }
+            }
+        }
     }
 
     #[test]
