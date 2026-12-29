@@ -512,6 +512,9 @@ pub(crate) struct MainMenuSelection {
     // unsettled scroll, but only until the next active draw of this same pane.
     recording_focus: Option<(MenuPresentation, Id)>,
     previous: Vec<PresentedRow>,
+    // A terminal retired release may paint stable rows for the next real
+    // pointer down. This witness is never a controller/selection receipt.
+    previous_registration_only: bool,
     next: Vec<PresentedRow>,
 }
 
@@ -527,6 +530,7 @@ impl MainMenuSelection {
     fn clear_presentation(&mut self) {
         self.stamp = None;
         self.previous.clear();
+        self.previous_registration_only = false;
         self.next.clear();
     }
 
@@ -569,7 +573,7 @@ impl MainMenuSelection {
         })
     }
 
-    fn observe(&mut self, now: MenuPresentation, quiet: bool) -> RowAdmission<'_> {
+    fn observe(&mut self, now: MenuPresentation, quiet: bool, register: bool) -> RowAdmission<'_> {
         self.next.clear();
         let consecutive = quiet && self.stamp.is_some_and(|before| {
             now.frame.checked_sub(before.frame) == Some(1)
@@ -578,15 +582,17 @@ impl MainMenuSelection {
         RowAdmission {
             scope: now.scope,
             right_pane: now.right_pane,
-            quiet,
+            register,
             previous: if consecutive { &self.previous } else { &[] },
+            previous_registration_only: self.previous_registration_only,
             next: &mut self.next,
         }
     }
 
-    fn publish(&mut self, now: MenuPresentation, settled: bool) {
+    fn publish(&mut self, now: MenuPresentation, settled: bool, registration_only: bool) {
         if settled {
             self.stamp = Some(now);
+            self.previous_registration_only = registration_only;
             std::mem::swap(&mut self.previous, &mut self.next);
         } else {
             // Scrolling/animation invalidates selection, not focus ownership.
@@ -598,19 +604,22 @@ impl MainMenuSelection {
 struct RowAdmission<'a> {
     scope: MainMenuScope,
     right_pane: bool,
-    quiet: bool,
+    register: bool,
     previous: &'a [PresentedRow],
+    previous_registration_only: bool,
     next: &'a mut Vec<PresentedRow>,
 }
 
 impl RowAdmission<'_> {
-    fn presented(&mut self, row: &MainMenuRow, rect: Rect, fully_visible: bool) -> bool {
-        if !self.quiet || !fully_visible {
-            return false;
+    // (normally selectable, passive prior geometry for a new pointer down).
+    fn presented(&mut self, row: &MainMenuRow, rect: Rect, fully_visible: bool) -> (bool, bool) {
+        if !self.register || !fully_visible {
+            return (false, false);
         }
         let candidate = PresentedRow { id: row.id, target: row.target, rect };
         self.next.push(candidate);
-        self.previous.contains(&candidate)
+        let same = self.previous.contains(&candidate);
+        (same && !self.previous_registration_only, same && self.previous_registration_only)
     }
 }
 
@@ -676,7 +685,8 @@ fn paint_menu_row(
         let hit_clip = clip.intersect(ui.clip_rect());
         let fully_visible = active && primitives::selection_row_visible(rect, hit_clip)
             && hit_clip.contains_rect(rect);
-        let presented = admission.as_mut().is_some_and(|lane| lane.presented(row, rect, fully_visible));
+        let (presented, prior_geometry) = admission.as_mut()
+            .map_or((false, false), |lane| lane.presented(row, rect, fully_visible));
         if fully_visible && hit.focused && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
             && let Some(label) = reader_main_menu_label(row.target)
         {
@@ -698,9 +708,19 @@ fn paint_menu_row(
             _ => ui.id().with((row.id, owner_game)),
         };
         let pointer_id = pointer_id.with(admission.as_ref().map(|lane| (lane.scope, lane.right_pane)));
-        let selectable = presented && focus.last_dir.is_none() && !ui.ctx().will_discard();
+        let input_eligible = focus.last_dir.is_none() && !ui.ctx().will_discard();
+        let selectable = presented && input_eligible;
+        // Geometry alone cannot select. It can arm the existing row ticket
+        // only on a separate raw down which egui actually assigned this row.
+        // Subsequent release still requires normally selectable presentation.
+        let pointer_arm = prior_geometry && input_eligible && down && !clicked && ui.input(|i| {
+            let edge = super::super::input::primary_projection(&i.raw.events, false);
+            edge.down_edge && !edge.up_edge && edge.held_after && edge.retired.is_none()
+                && i.raw.focused && i.viewport().focused != Some(false)
+                && i.viewport().minimized != Some(true)
+        });
         let (pointer_ok, _) = primitives::visible_selection_pointer(
-            ui, pointer_id, rect, hit_clip, selectable, primary, down,
+            ui, pointer_id, rect, hit_clip, selectable || pointer_arm, primary, down,
         );
         // The generic focus still registers invisible rows for D-pad navigation.
         // A rejected press is consumed here; it cannot replay once the row lands.
@@ -1030,10 +1050,24 @@ pub(crate) fn draw_with_shortcut(
                     egui::Event::MouseWheel { delta, phase: egui::TouchPhase::Move, .. }
                     if delta.y != 0.0))
         });
-    let quiet = active && ui.is_visible() && ui.is_enabled()
-        && extent == 1.0 && !drag_blocked && !stick_input && stick_delta == 0.0
+    let geometry_settled = active && ui.is_visible() && ui.is_enabled()
+        && extent == 1.0 && !stick_input && stick_delta == 0.0
         && !wheel_input && scroll_pos == before_clamp && scroll_pos == scroll.target
         && !ui.ctx().will_discard();
+    // A blocked terminal up is not a quiet input frame. If the new owner
+    // actually paints stable visible rows, preserve only their geometry for
+    // a later fresh down. No old click, A, or held/mixed contact inherits it.
+    let retired_up = (pointer_blocked || drag_blocked) && ui.input(|i| {
+        let edge = super::super::input::primary_projection(&i.raw.events, false);
+        super::super::focus::isolated_primary_release(edge)
+            && i.raw.focused && i.viewport().focused != Some(false)
+            && i.viewport().minimized != Some(true) && !i.pointer.any_down()
+            && !i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
+    });
+    // Preserve the existing neutral stage-change presentation: there is
+    // no pointer to retire and the same-scope stamp still rejects its A.
+    let quiet = geometry_settled && !drag_blocked && !retired_up;
+    let register = geometry_settled && (quiet || retired_up);
     let now = MenuPresentation {
         frame: ui.ctx().cumulative_frame_nr(),
         scope,
@@ -1050,7 +1084,7 @@ pub(crate) fn draw_with_shortcut(
     let focus_pass = active && ui.is_visible() && ui.is_enabled() && !ui.ctx().will_discard();
     let restore_recording_parent = focus_pass && selection.recording_focus_matches(now, focus.current);
     let mut recording_focus = None;
-    let mut admission = selection.observe(now, quiet);
+    let mut admission = selection.observe(now, quiet, register);
     let mut y = viewport.top() + top_offset + pad_y
         - if running_panel { 0.0 } else { scroll_pos };
     let header_y = y;
@@ -1175,15 +1209,15 @@ pub(crate) fn draw_with_shortcut(
         && !ui.ctx().will_discard();
     // The row pass precedes focus-follow / wheel stepping. Recheck the
     // scroller here too, including an instantaneous reduced-motion snap.
-    let settled = quiet && scroll.pos == scroll_pos && scroll.target == scroll_pos
+    let settled = register && scroll.pos == scroll_pos && scroll.target == scroll_pos
         && !dismissed && !ui.ctx().will_discard();
     selection.recording_focus = if dismissed || ui.ctx().will_discard() {
         None
     } else {
         recording_focus
     };
-    selection.publish(now, settled);
-    (if settled && !ambiguous { activated } else { None }, dismissed)
+    selection.publish(now, settled, !quiet);
+    (if quiet && settled && !ambiguous { activated } else { None }, dismissed)
 }
 
 #[cfg(test)]
@@ -1830,6 +1864,34 @@ mod tests {
             matches!(shape, egui::Shape::Rect(bg) if bg.rect == r)));
     }
 
+
+    #[test]
+    fn w52_retired_menu_geometry_is_not_a_selection_receipt() {
+        let row = &build_idle_menu_rows(&sample_idle_model(MainMenuRoute::Home))[0];
+        let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(100.0, 40.0));
+        let before = MenuPresentation {
+            frame: 10, scope: MainMenuScope { owner: 1, login: 2, page: 3, playing_revision: 0 },
+            viewport: egui::ViewportId::ROOT, running: None, shortcut: None,
+            right_pane: false, in_game_drawer: false,
+        };
+        for now in [
+            MenuPresentation { frame: 11, ..before },
+            MenuPresentation { frame: 12, ..before },
+            MenuPresentation { frame: 11, scope: MainMenuScope { login: 4, ..before.scope }, ..before },
+        ] {
+            let mut selected = MainMenuSelection::default();
+            assert_eq!(selected.observe(before, false, true).presented(row, rect, true), (false, false));
+            selected.publish(before, true, true);
+            {
+                let mut admission = selected.observe(now, true, true);
+                assert_eq!(admission.presented(row, rect, true), (false, now.frame == 11 && now.scope == before.scope));
+                assert_eq!(admission.presented(row, rect.translate(vec2(1.0, 0.0)), true), (false, false));
+                assert_eq!(admission.presented(row, rect, false), (false, false));
+            }
+            // A blocked/inactive next pass cannot consume the witness either.
+            assert_eq!(selected.observe(now, false, false).presented(row, rect, true), (false, false));
+        }
+    }
 
     #[test]
     fn m8_root_drawer_requires_a_clean_previous_frame_in_the_same_scope() {
