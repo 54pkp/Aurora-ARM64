@@ -262,10 +262,23 @@ impl VoiceProjection {
     }
 }
 
+// The reducer's bare peer list is compatibility display data. Recheck the
+// actionable ticket scope and the current relationship, because the roster
+// may have changed after the most recent voice update was published.
+fn current_incoming_voice_tickets(
+    state: &client::State,
+    session: VoiceSessionScope,
+) -> impl Iterator<Item = model::voice::VoiceInviteTicket> + '_ {
+    state.voice.incoming_tickets.iter().copied().filter(move |ticket| {
+        ticket.identifies(session)
+            && state.friends.get(&ticket.peer) == Some(&model::Relationship::Friend)
+    })
+}
+
 pub(crate) fn voice_projection(state: &client::State) -> VoiceProjection {
     let Some(session) = voice_session(state) else { return VoiceProjection::default(); };
-    let incoming = state.voice.incoming.iter().any(|&id| id != 0 && id != state.steam_id)
-        .then_some(VoiceNoticeKey::Incoming(session));
+    let incoming = current_incoming_voice_tickets(state, session).next()
+        .map(|_| VoiceNoticeKey::Incoming(session));
     let call = scoped_voice_call(state).map(|(call, scope)| {
         VoiceNoticeKey::Call(scope, call.phase, call.muted || call.mic_problem.is_some())
     });
@@ -300,6 +313,20 @@ mod w08_voice_route_tests {
         s
     }
 
+    fn incoming_ticket(
+        s: &mut client::State,
+        peer: SteamId,
+        generation: u64,
+    ) -> model::voice::VoiceInviteTicket {
+        s.friends.insert(peer, model::Relationship::Friend);
+        model::voice::VoiceInviteTicket {
+            session: s.voice_session_scope.unwrap(),
+            peer,
+            voice_chat: 100 + generation,
+            generation,
+        }
+    }
+
     #[test]
     fn w08_voice_header_uses_actual_call_and_scope_not_roster() {
         let mut s = state();
@@ -312,12 +339,17 @@ mod w08_voice_route_tests {
             generation: 3, target });
         assert_eq!(voice_header_link(&s), Some(VoiceHeaderLink {
             route: VoiceRoute::Friends(Some(model::account_to_steam_id(2))), incoming: false }));
-        s.voice.incoming = vec![model::account_to_steam_id(3)];
+        let peer = model::account_to_steam_id(3);
+        s.voice.incoming = vec![peer];
+        assert!(!voice_header_link(&s).unwrap().incoming, "a display peer is not a ticket");
+        let ticket = incoming_ticket(&mut s, peer, 1);
+        s.voice.incoming_tickets = vec![ticket];
         let active = VoiceRoute::Friends(Some(model::account_to_steam_id(2)));
         assert_eq!(voice_header_link(&s), Some(VoiceHeaderLink { route: active, incoming: true }));
         assert_eq!(voice_companion_route(&s, active).map(|v| v.0), Some(VoiceRoute::Friends(None)));
         assert_eq!(voice_companion_route(&s, VoiceRoute::Friends(None)).map(|v| v.0), Some(active));
         s.voice.incoming.clear();
+        // Leave the old ticket in the snapshot to check epoch retirement.
         s.voice_session_scope.as_mut().unwrap().epoch += 1;
         assert!(voice_header_link(&s).is_none());
         assert!(!voice_route_available(&s, VoiceRoute::Friends(Some(model::account_to_steam_id(2)))));
@@ -326,13 +358,71 @@ mod w08_voice_route_tests {
     #[test]
     fn w08_voice_incoming_and_group_route_require_current_owner() {
         let mut s = state();
-        s.voice.incoming = vec![0, s.steam_id, model::account_to_steam_id(4)];
+        let peer = model::account_to_steam_id(4);
+        s.voice.incoming = vec![0, s.steam_id, peer];
+        assert!(voice_projection(&s).label().is_none());
+        let ticket = incoming_ticket(&mut s, peer, 1);
+        s.voice.incoming_tickets = vec![ticket];
         assert_eq!(voice_header_link(&s), Some(VoiceHeaderLink {
             route: VoiceRoute::Friends(None), incoming: true }));
         assert!(!voice_route_available(&s, VoiceRoute::Group(20)));
         s.voice_session_scope.as_mut().unwrap().account = model::account_to_steam_id(9);
         assert!(voice_header_link(&s).is_none());
         assert!(!voice_route_available(&s, VoiceRoute::Friends(None)));
+    }
+
+    #[test]
+    fn w52_voice_badge_requires_live_authenticated_friend_tickets() {
+        let mut s = state();
+        let a = incoming_ticket(&mut s, model::account_to_steam_id(3), 1);
+        let b = incoming_ticket(&mut s, model::account_to_steam_id(4), 2);
+        let invalid = [
+            model::voice::VoiceInviteTicket { session: VoiceSessionScope { epoch: 6, ..a.session }, ..a },
+            model::voice::VoiceInviteTicket { session: VoiceSessionScope { account: b.peer, ..a.session }, ..a },
+            model::voice::VoiceInviteTicket { voice_chat: 0, ..a },
+            model::voice::VoiceInviteTicket { generation: 0, ..a },
+            model::voice::VoiceInviteTicket { peer: 0, ..a },
+            model::voice::VoiceInviteTicket { peer: a.session.account, ..a },
+            model::voice::VoiceInviteTicket { peer: model::account_to_steam_id(5), ..a },
+        ];
+        s.voice.incoming = vec![a.peer, b.peer];
+        s.voice.incoming_tickets = invalid.to_vec();
+        assert!(voice_projection(&s).label().is_none());
+        assert!(voice_header_link(&s).is_none());
+
+        // Genuine tickets alone are enough; compatibility lists may lag them.
+        s.voice.incoming.clear();
+        s.voice.incoming_tickets.extend([a, b, a]);
+        let key = VoiceNoticeKey::Incoming(a.session);
+        let before = voice_projection(&s);
+        assert!(before.contains(key));
+        assert_eq!(before.label(), Some(i18n::tr_dyn("Incoming voice call")));
+        assert_eq!(before.header_link(), Some(VoiceHeaderLink {
+            route: VoiceRoute::Friends(None), incoming: true }));
+        s.voice.incoming_tickets.reverse();
+        s.voice.incoming_tickets.retain(|ticket| *ticket != a);
+        assert!(voice_projection(&s).contains(key), "B stays visible without replaying the session key");
+
+        s.friends.remove(&b.peer);
+        s.voice.incoming = vec![a.peer, b.peer];
+        assert!(!voice_projection(&s).contains(key), "removing a friend retires the toast before voice republishes");
+        s.friends.insert(b.peer, model::Relationship::Friend);
+        s.voice.incoming_tickets.retain(|ticket| *ticket != b);
+        assert!(voice_header_link(&s).is_none(), "removing the final ticket retires the badge");
+
+        s.voice.incoming_tickets.push(b);
+        assert!(voice_projection(&s).contains(key));
+        s.link = client::Link::Reconnecting { attempt: 1, retry_in: 1 };
+        assert!(voice_projection(&s).label().is_none());
+        assert!(voice_header_link(&s).is_none());
+        s.link = client::Link::Online;
+        s.voice_session_scope.as_mut().unwrap().epoch += 1;
+        assert!(!voice_projection(&s).contains(key), "the old ticket cannot survive a relogin");
+
+        s.steam_id = model::account_to_steam_id(9);
+        s.voice_session_scope.as_mut().unwrap().account = s.steam_id;
+        assert!(voice_projection(&s).label().is_none());
+        assert!(voice_header_link(&s).is_none());
     }
 
     #[test]
@@ -404,7 +494,11 @@ mod w08_voice_route_tests {
 
         scope.target = target;
         s.voice_call_scope = Some(scope);
-        s.voice.incoming.push(model::account_to_steam_id(5));
+        let peer = model::account_to_steam_id(5);
+        s.voice.incoming.push(peer);
+        assert!(voice_projection(&s).incoming.is_none());
+        let ticket = incoming_ticket(&mut s, peer, 1);
+        s.voice.incoming_tickets = vec![ticket];
         let projection = voice_projection(&s);
         assert!(projection.contains(VoiceNoticeKey::Call(scope, CallPhase::InCall, false)));
         assert!(projection.contains(VoiceNoticeKey::Incoming(session)));
