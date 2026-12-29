@@ -679,7 +679,7 @@ impl LaunchProgress {
                 // The cloud/offline card owns the exact actor terminal,
                 // not whatever turn of this AppID happens to be current later.
                 // This is display ownership only, never a retry entitlement.
-                p.review_failure = ReviewFailureOrigin::from_outcome(*scope,p.instance,outcome);
+                p.review_failure = ReviewFailureOrigin::from_outcome(*scope, p.instance, outcome, state);
                 p.native_failure = (cfg!(all(target_os = "linux", target_arch = "aarch64"))
                     && matches!(outcome, client::LaunchOutcome::Failed(_))).then_some(NativeFailureOrigin {
                     scope: *scope, instance: p.instance, playing_revision: state.playing_revision,
@@ -831,11 +831,17 @@ struct ReviewFailureOrigin {
     scope: client::LaunchScope,
     instance: u64,
     kind: ReviewFailureKind,
+    playing: (Option<AppId>, u64),
 }
 
 impl ReviewFailureOrigin {
-    fn from_outcome(scope: client::LaunchScope, instance: u64, outcome: &client::LaunchOutcome) -> Option<Self> {
-        Some(Self { scope, instance, kind: ReviewFailureKind::from_outcome(outcome)? })
+    fn from_outcome(
+        scope: client::LaunchScope, instance: u64, outcome: &client::LaunchOutcome, state: &client::State,
+    ) -> Option<Self> {
+        Some(Self {
+            scope, instance, kind: ReviewFailureKind::from_outcome(outcome)?,
+            playing: (state.playing, state.playing_revision),
+        })
     }
 
     fn belongs_to(self, popup: &LaunchPopup) -> bool {
@@ -852,7 +858,20 @@ impl ReviewFailureOrigin {
             && self.scope.login_epoch != 0 && self.scope.login_epoch == state.launch_epoch
             && self.scope.turn != 0 && state.launch_scope == Some(self.scope)
             && state.launch_outcome.as_ref().and_then(ReviewFailureKind::from_outcome) == Some(self.kind)
+            // GameStarted/Stopped can change the playing owner while the
+            // last launch receipt remains CloudFailed. A later return to
+            // idle must not resurrect that old review or its gestures.
+            && (self.kind != ReviewFailureKind::Cloud
+                || self.playing == (state.playing, state.playing_revision))
     }
+}
+
+fn failure_action_owner(
+    popup: &LaunchPopup, state: &client::State, app_id: AppId, instance: u64,
+    origin: Option<ReviewFailureOrigin>,
+) -> bool {
+    popup.instance == instance && popup.app_id == app_id && matches!(popup.stage, Stage::Failed { .. })
+        && popup.review_failure == origin && origin.is_none_or(|review| review.current(popup, state))
 }
 
 fn retire_stale_review_failure(slot: &mut Option<LaunchPopup>, state: &client::State) -> bool {
@@ -1169,6 +1188,8 @@ pub struct LaunchPopup {
     shader_detail: Option<String>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     cancel_arm: CancelArm,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    steam_abort_clock: SteamAbortClock,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     progress_input: ProgressInput,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1217,8 +1238,10 @@ struct ProgressOwner {
     app: AppId,
     instance: u64,
     turn: Option<u64>,
-    // Same actor turn can still change the actual B/Close/Abort affordance.
-    // A gesture belongs to that presentation, not just the actor identity.
+    // The actor's cancellation identity deliberately spans phases. UI
+    // gestures are narrower: a completed old phase cannot spend one.
+    steam_phase: Option<client::LaunchPhase>,
+    shader_kind: Option<std::mem::Discriminant<client::LaunchPreparationStage>>,
     preparation: Preparation,
     abort: Option<SteamLaunchAbort>,
     cancel_available: bool,
@@ -1331,18 +1354,25 @@ fn native_progress_owner(app: &SteamApp, ctx: &egui::Context, pad_present: bool)
         higher, valid, crate::bigpicture::handoff::focused(ctx)) {
         return None;
     }
-    let turn = app.state.launch_scope.filter(|s| s.owner == app.state.steam_id
-        && s.login_epoch == app.state.launch_epoch && s.app_id == p.app_id).map(|s| s.turn);
+    let launch = app.state.launch_scope.filter(|s| s.owner == app.state.steam_id
+        && s.login_epoch == app.state.launch_epoch && s.app_id == p.app_id);
     let screen = ctx.content_rect();
     if !screen.is_finite() || !screen.is_positive() { return None; }
     let steam = crate::bigpicture::is_steam_skin_ctx(ctx);
     let preparation = app.launch_progress.for_app(p.app_id);
     let preparation = if steam { steam_launch_preparation(preparation, p.app_id, app.state.playing) }
         else { preparation };
-    let cancel_available = p.native_cancel_scope(&app.launch_progress, &app.state).is_some();
-    let abort = steam.then(|| steam_launch_abort_presented(p, preparation, ctx.input(|i| i.time), cancel_available));
+    let cancel_scope = p.native_cancel_scope(&app.launch_progress, &app.state);
+    let abort = steam.then(|| p.steam_abort_clock.presented(
+        true, preparation, p.cancel_request, cancel_scope, ctx.input(|i| i.time),
+    ));
+    let steam_phase = if steam { launch.map(|s| s.phase) } else { None };
+    // Numeric ticks may repaint the status, but must not continually rearm B.
+    let shader_kind = if steam { popup_shader_stage(&app.state, &app.launch_progress, p)
+        .map(|stage| std::mem::discriminant(&stage)) } else { None };
     Some(ProgressOwner { account: app.state.steam_id, login_epoch: app.state.launch_epoch,
-        app: p.app_id, instance: p.instance, turn, preparation, abort, cancel_available,
+        app: p.app_id, instance: p.instance, turn: launch.map(|s| s.turn),
+        steam_phase, shader_kind, preparation, abort, cancel_available: cancel_scope.is_some(),
         viewport: [screen.min.x.to_bits(), screen.min.y.to_bits(), screen.max.x.to_bits(),
             screen.max.y.to_bits(), ctx.pixels_per_point().to_bits()] })
 }
@@ -1459,6 +1489,8 @@ impl LaunchPopup {
             shader_detail: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             cancel_arm: CancelArm::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            steam_abort_clock: SteamAbortClock::default(),
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             progress_input: ProgressInput::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2477,9 +2509,17 @@ fn exact_family_recheck_offer(app: &SteamApp, app_id: AppId) -> Option<client::f
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     settle_copy_admission(app, ctx.input(|i| i.time), None);
-    if retire_stale_review_failure(&mut app.launch_popup,&app.state) {
+    if retire_stale_review_failure(&mut app.launch_popup, &app.state) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if crate::bigpicture::is_steam_skin_ctx(ctx) && native_launch_surface_owned(app, ctx) {
+            // The root routed this frame to the retiring modal, not to a
+            // fresh game. Consume its cached pad and keyboard edges without
+            // dispatching Close/Details or sending any launch action.
+            let pad = app.bigpicture.take_launch_failure_pad();
+            let _ = failure_keys(ctx, true, true, pad, dismiss);
+        }
         ctx.request_repaint();
-        return; // no old close/confirm/details edge reaches the replacement
+        return;
     }
     let Some(LaunchPopup {
         app_id,
@@ -2811,17 +2851,12 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         if focused && modal.should_close() { Some(FailureAction::Close) }
         else { merge_failure_actions(action, modal.inner) }
     };
-    app.launch_popup.as_mut().expect("checked failure popup").failure_focus = failure;
+    let Some(popup) = app.launch_popup.as_mut().filter(|p|
+        failure_action_owner(p, &app.state, app_id, instance, review_origin)) else { return };
+    popup.failure_focus = failure;
     let Some(action) = action else { return };
-    if !app.launch_popup.as_ref().is_some_and(|p|
-        p.instance == instance && p.app_id == app_id && p.review_failure == review_origin
-            && review_origin.is_none_or(|origin| origin.current(p,&app.state))) {
-        return;
-    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if !native_launch_surface_owned(app, ctx) || !app.launch_popup.as_ref()
-        .is_some_and(|p| p.instance == instance && p.app_id == app_id
-            && matches!(p.stage, Stage::Failed { .. })) {
+    if !native_launch_surface_owned(app, ctx) {
         return;
     }
     // The awaiting card owns only Back/Close, never another Retry.
@@ -2948,24 +2983,29 @@ fn shader_stage_detail(stage: client::LaunchPreparationStage) -> Option<String> 
     }.to_owned())
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn popup_shader_stage(
+    state: &client::State, progress: &LaunchProgress, popup: &LaunchPopup,
+) -> Option<client::LaunchPreparationStage> {
+    // No guessing from the AppID or the unscoped legacy table. An
+    // unadmitted/replaced card has only its ordinary preparing state.
+    if !matches!(popup.stage, Stage::Launching) || popup.copy_pending.is_some() {
+        return None;
+    }
+    let scope = state.launch_scope?;
+    let (copy, admitted) = popup.copy_origin.as_ref()?;
+    if !copy_owner_valid(state, copy) || !admitted.is_some_and(|s| s.same_turn(&scope))
+        || !progress.scoped_popup.is_some_and(|bound|
+            bound.matches(scope.owner, scope.login_epoch, popup.app_id, scope.turn, popup.instance))
+    {
+        return None;
+    }
+    copy.read_shader_preparation(state, &scope)
+}
+
 fn popup_shader_detail(state: &client::State, progress: &LaunchProgress, popup: &LaunchPopup) -> Option<String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        // No guessing from the AppID or the unscoped legacy table. An
-        // unadmitted/replaced card has only its ordinary preparing state.
-        if !matches!(popup.stage, Stage::Launching) || popup.copy_pending.is_some() {
-            return None;
-        }
-        let scope = state.launch_scope?;
-        let (copy, admitted) = popup.copy_origin.as_ref()?;
-        if !copy_owner_valid(state, copy) || !admitted.is_some_and(|s| s.same_turn(&scope))
-            || !progress.scoped_popup.is_some_and(|bound|
-                bound.matches(scope.owner, scope.login_epoch, popup.app_id, scope.turn, popup.instance))
-        {
-            return None;
-        }
-        shader_stage_detail(copy.read_shader_preparation(state, &scope)?)
-    }
+    { popup_shader_stage(state, progress, popup).and_then(shader_stage_detail) }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { let _ = (state, progress, popup); None }
 }
@@ -3059,15 +3099,24 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
 ) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     settle_copy_admission(app, ctx.input(|i| i.time), None);
-    sync_cancel_presentation(app, ctx.input(|i| i.time));
+    let now = ctx.input(|i| i.time);
+    sync_cancel_presentation(app, now);
     if let Some(p) = app.launch_popup.as_mut() {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !matches!(p.stage, Stage::Failed { .. }) { p.recheck_offer = None; p.family_recheck = None; }
-        p.cancel_request.expire(ctx.input(|i| i.time));
+        p.cancel_request.expire(now);
         p.shader_detail = popup_shader_detail(&app.state, &app.launch_progress, p);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            p.preparation_detail = if crate::bigpicture::is_steam_skin_ctx(ctx) {
+            let steam = crate::bigpicture::is_steam_skin_ctx(ctx);
+            let local = steam_launch_preparation(
+                app.launch_progress.for_app(p.app_id), p.app_id, app.state.playing,
+            ) == Preparation::Local;
+            let cancel_scope = if steam && local {
+                p.native_cancel_scope(&app.launch_progress, &app.state)
+            } else { None };
+            p.steam_abort_clock.sync(cancel_scope, now);
+            p.preparation_detail = if steam {
                 scoped_launch_preparation_detail(&app.state, &app.launch_progress, p, &app.local.installations)
             } else {
                 preparation_detail(&app.state, p.app_id)
@@ -3092,7 +3141,6 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         }
         return; // show_failure owns dismissal.
     }
-    let now = ctx.input(|i| i.time);
     if let CancelRequest::Sent(at)=p.cancel_request {
         let remaining=30.0-(now-at);
         if remaining.is_finite() && remaining>0.0 {
@@ -3169,10 +3217,18 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     // Only a platform with the scoped preparation-cancel actor may offer Cancel.
     // The other platforms can close the message; StopGame is never a substitute.
     let cancel_allowed = cancel_scope.is_some();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let steam_abort = steam_skin.then(|| p.steam_abort_clock.presented(
+        matches!(p.stage, Stage::Launching), preparation, p.cancel_request, cancel_scope, now,
+    ));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let steam_abort = steam_skin.then(|| steam_launch_abort_presented(p, preparation, now, cancel_allowed));
     if steam_abort == Some(SteamLaunchAbort::Delayed) {
-        let remaining = p.since + STEAM_ABORT_DELAY - now;
-        if remaining.is_finite() && remaining > 0.0 {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let remaining = cancel_scope.and_then(|scope| p.steam_abort_clock.remaining(scope, now));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let remaining = Some(p.since + STEAM_ABORT_DELAY - now);
+        if let Some(remaining) = remaining.filter(|r| r.is_finite() && *r > 0.0) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining.min(STEAM_ABORT_DELAY)));
         }
     }
@@ -3630,8 +3686,52 @@ fn steam_launch_abort(popup: &LaunchPopup, preparation: Preparation, now: f64) -
     }
 }
 
-// Resolve the exact same displayed affordance for the input identity and
-// renderer. No change to cancellation admission or actor outcomes.
+// Native Steam mode starts the presentation delay only while the exact
+// actor phase is cancellable. A popup's creation time is not launch evidence.
+// This does not extend or reset a cancellation request's actor timeout.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct SteamAbortClock(Option<(client::LaunchScope, f64)>);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl SteamAbortClock {
+    fn sync(&mut self, scope: Option<client::LaunchScope>, now: f64) {
+        let Some(scope) = scope.filter(|_| now.is_finite()) else {
+            self.0 = None;
+            return;
+        };
+        if !self.0.is_some_and(|(previous, start)| previous == scope && now >= start) {
+            self.0 = Some((scope, now));
+        }
+    }
+
+    fn remaining(&self, scope: client::LaunchScope, now: f64) -> Option<f64> {
+        let (current, start) = self.0?;
+        let age = now - start;
+        (current == scope && age.is_finite() && age >= 0.0).then_some(STEAM_ABORT_DELAY - age)
+    }
+
+    fn presented(
+        &self, launching: bool, preparation: Preparation, request: CancelRequest,
+        scope: Option<client::LaunchScope>, now: f64,
+    ) -> SteamLaunchAbort {
+        if matches!(request, CancelRequest::Sent(_)) {
+            SteamLaunchAbort::Waiting
+        } else if !launching || preparation != Preparation::Local {
+            SteamLaunchAbort::CloseOnly
+        } else if let Some(scope) = scope {
+            if self.remaining(scope, now).is_some_and(|remaining| remaining <= 0.0) {
+                SteamLaunchAbort::Enabled
+            } else {
+                SteamLaunchAbort::Delayed
+            }
+        } else {
+            SteamLaunchAbort::Unavailable
+        }
+    }
+}
+
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
 fn steam_launch_abort_presented(popup: &LaunchPopup, preparation: Preparation, now: f64, cancel_available: bool)
     -> SteamLaunchAbort {
     let probe = steam_launch_abort(popup, preparation, now);
@@ -4293,6 +4393,46 @@ mod tests {
     }
 
     #[test]
+    fn w52_cloud_failure_review_expires_after_a_real_playing_change_with_same_receipt() {
+        use client::{Event, LaunchOutcome, LaunchPhase, LaunchScope};
+        for started in [42, 99] {
+            let mut progress = LaunchProgress::default();
+            let mut state = client::State::default();
+            let mut popup = Some(LaunchPopup::new(42, "Fixture".into(), 1.0));
+            for event in [odin_login(), Event::LaunchEpoch { owner: 7, epoch: 2 }] {
+                odin_step(&mut progress, &mut state, popup.as_ref(), event);
+            }
+            let scope = LaunchScope {
+                owner: 7, login_epoch: 2, app_id: 42, turn: 3, phase: LaunchPhase::Cloud,
+            };
+            let outcome = LaunchOutcome::CloudFailed("fixture cloud error".into());
+            assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, scope, LaunchOutcome::Begun), None);
+            assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, scope, outcome.clone()), Some(false));
+            let shown = popup.as_ref().unwrap();
+            let (instance, origin) = (shown.instance, shown.review_failure);
+            assert!(failure_action_owner(shown, &state, 42, instance, origin));
+            assert!(!popup_allows_retry(popup.as_ref(), 42));
+
+            // A real state reducer receipt can advance playing without
+            // replacing the CloudFailed terminal or its turn.
+            state.apply(&Event::GameStarted { app_id: started });
+            assert_eq!(state.launch_scope, Some(scope));
+            assert_eq!(state.launch_outcome, Some(outcome));
+            assert!(!failure_action_owner(popup.as_ref().unwrap(), &state, 42, instance, origin));
+            state.apply(&Event::GameStopped { app_id: started });
+            assert!(state.playing.is_none());
+            assert!(!failure_action_owner(popup.as_ref().unwrap(), &state, 42, instance, origin));
+            assert!(retire_stale_review_failure(&mut popup, &state));
+            assert!(popup.is_none());
+
+            // A replacement instance cannot inherit Close/Details or A
+            // from the old card, even when it refers to the same AppID.
+            let replacement = LaunchPopup::new(42, "Fixture".into(), 2.0);
+            assert!(!failure_action_owner(&replacement, &state, 42, instance, origin));
+        }
+    }
+
+    #[test]
     fn w52_offline_review_failure_current_does_not_require_network_or_grant_retry() {
         let mut state=client::State::default();
         state.steam_id=7;
@@ -4306,7 +4446,7 @@ mod tests {
         let mut p=LaunchPopup::new(42,"Fixture".into(),1.0);
         p.stage=Stage::Failed{message:"fixture read-only reason".into(),preformatted:true};
         p.retry_allowed=false;
-        p.review_failure=ReviewFailureOrigin::from_outcome(scope,p.instance,&outcome);
+        p.review_failure=ReviewFailureOrigin::from_outcome(scope,p.instance,&outcome,&state);
         let mut popup=Some(p);
         assert!(popup.as_ref().unwrap().review_failure.unwrap().current(popup.as_ref().unwrap(),&state));
         assert!(!retire_stale_review_failure(&mut popup,&state));
@@ -4515,7 +4655,8 @@ mod tests {
         }
         let mut p = LaunchPopup::new(42, "Synthetic".into(), 0.0);
         let owner = ProgressOwner { account: 7, login_epoch: 11, app: p.app_id,
-            instance: p.instance, turn: Some(8), preparation: Preparation::Local,
+            instance: p.instance, turn: Some(8), steam_phase: Some(client::LaunchPhase::Prepare),
+            shader_kind: None, preparation: Preparation::Local,
             abort: Some(SteamLaunchAbort::Enabled), cancel_available: true, viewport: [0; 5] };
         assert_eq!(p.progress_input.sync(Some(owner), 10, false, false, false), ProgressEdges::default());
         assert!(p.progress_input.sync(Some(owner), 11, true, false, true).fresh);
@@ -4545,11 +4686,84 @@ mod tests {
     }
 
     #[test]
+    fn w52_steam_abort_clock_does_not_inherit_unscoped_or_previous_phase_time() {
+        use SteamLaunchAbort::*;
+        let prepare = client::LaunchScope {
+            owner: 7, login_epoch: 11, app_id: 42, turn: 8, phase: client::LaunchPhase::Prepare,
+        };
+        let cloud = client::LaunchScope { phase: client::LaunchPhase::Cloud, ..prepare };
+        let spawn = client::LaunchScope { phase: client::LaunchPhase::Spawn, ..prepare };
+        let mut clock = SteamAbortClock::default();
+        let local = Preparation::Local;
+        let idle = CancelRequest::Idle;
+
+        clock.sync(None, 0.0);
+        assert_eq!(clock.presented(true, local, idle, None, 100.0), Unavailable);
+        clock.sync(Some(prepare), 100.0);
+        clock.sync(Some(prepare), 104.999); // repeated paint/tick does not restart the delay
+        assert_eq!(clock.presented(true, local, idle, Some(prepare), 104.999), Delayed);
+        assert_eq!(clock.presented(true, local, idle, Some(prepare), 105.0), Enabled);
+        assert_eq!(clock.presented(true, local, idle, Some(cloud), 105.0), Delayed);
+        clock.sync(Some(cloud), 105.0);
+        assert_eq!(clock.remaining(cloud, 105.0), Some(STEAM_ABORT_DELAY));
+        assert_eq!(clock.presented(true, local, idle, Some(cloud), 110.0), Enabled);
+        assert_eq!(clock.remaining(prepare, 110.0), None);
+
+        let mut request = CancelRequest::submitted(true, 110.0);
+        clock.sync(None, 111.0);
+        assert_eq!(clock.presented(true, local, request, Some(spawn), 111.0), Waiting);
+        request.expire(141.0);
+        assert_eq!(request, CancelRequest::TimedOut);
+        assert_eq!(clock.presented(true, local, request, None, 141.0), Unavailable);
+        let retry = client::LaunchScope { turn: 9, ..prepare };
+        clock.sync(Some(retry), 141.0);
+        assert_eq!(clock.presented(true, local, idle, Some(retry), f64::NAN), Delayed);
+        assert_eq!(clock.presented(true, local, idle, Some(retry), 141.0), Delayed);
+        assert_eq!(clock.presented(false, local, idle, Some(retry), 146.0), CloseOnly);
+    }
+
+    #[test]
+    fn w52_steam_progress_retires_phase_and_shader_edges_but_not_counter_ticks() {
+        use client::{LaunchPhase, LaunchPreparationStage};
+        let mut input = ProgressInput::default();
+        let compiling = |done| Some(std::mem::discriminant(
+            &LaunchPreparationStage::ShaderCompiling { done, total: 6 },
+        ));
+        let old = ProgressOwner {
+            account: 7, login_epoch: 11, app: 42, instance: 17, turn: Some(8),
+            steam_phase: Some(LaunchPhase::Prepare), shader_kind: compiling(1),
+            preparation: Preparation::Local, abort: Some(SteamLaunchAbort::Enabled),
+            cancel_available: true, viewport: [0; 5],
+        };
+        assert_eq!(input.sync(Some(old), 10, false, false, false), ProgressEdges::default());
+        let ticked = ProgressOwner { shader_kind: compiling(2), ..old };
+        assert_eq!(old, ticked);
+        assert!(input.sync(Some(ticked), 11, true, false, true).fresh);
+
+        let reaping = ProgressOwner { shader_kind: Some(std::mem::discriminant(
+            &LaunchPreparationStage::ShaderReaping)), ..old };
+        let same_button = Some(ProgressAction::Cancel);
+        let old_input = input.sync(Some(reaping), 12, false, true, false);
+        assert_eq!(old_input, ProgressEdges::default());
+        assert_eq!(owned_progress_action(old_input, true, same_button, same_button), None);
+        assert!(input.sync(Some(reaping), 13, true, false, true).fresh);
+
+        let cloud = ProgressOwner { steam_phase: Some(LaunchPhase::Cloud), shader_kind: None, ..old };
+        let old_input = input.sync(Some(cloud), 14, false, true, false);
+        assert_eq!(owned_progress_action(old_input, true, same_button, same_button), None);
+        let fresh = input.sync(Some(cloud), 15, false, false, false);
+        assert!(fresh.fresh);
+        assert_eq!(owned_progress_action(fresh, true, same_button, None), same_button);
+        assert!(!fresh.pointer_release);
+    }
+
+    #[test]
     fn w51_progress_same_turn_new_affordance_retires_old_edges() {
         let card = LaunchPopup::new(42, "Synthetic".into(), 0.0);
         let mut input = ProgressInput::default();
         let local = ProgressOwner { account: 7, login_epoch: 11, app: 42, instance: card.instance,
-            turn: Some(8), preparation: Preparation::Local, abort: Some(SteamLaunchAbort::Enabled),
+            turn: Some(8), steam_phase: Some(client::LaunchPhase::Prepare), shader_kind: None,
+            preparation: Preparation::Local, abort: Some(SteamLaunchAbort::Enabled),
             cancel_available: true, viewport: [0; 5] };
         let steam = ProgressOwner { preparation: Preparation::Steam,
             abort: Some(SteamLaunchAbort::CloseOnly), cancel_available: false, ..local };
