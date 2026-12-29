@@ -89,6 +89,147 @@ impl ScreenshotAssembler {
     }
 }
 
+
+const PUBLIC_SHOT_TTL: Duration = Duration::from_secs(5);
+const PUBLIC_SHOT_MAX_PACKETS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PublicShotBinding {
+    scope: Scope,
+    foreground_lease: (u64, u32),
+    connection: u64,
+    chain: u64,
+    size: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PublicShotTicket {
+    binding: PublicShotBinding,
+    request: u64,
+}
+
+struct PublicShotStream {
+    expected: usize,
+    rgb: Vec<u8>,
+}
+
+struct PendingPublicShot {
+    ticket: PublicShotTicket,
+    expires: Instant,
+    stream: Option<PublicShotStream>,
+    packets: usize,
+    result: Option<Result<(u32, u32, Vec<u8>), ()>>,
+}
+
+impl PendingPublicShot {
+    fn receive_packet(&mut self, m: FromGame) -> Result<(),()> {
+        self.packets += 1;
+        if self.packets > PUBLIC_SHOT_MAX_PACKETS { return Err(()); }
+        match m {
+            FromGame::PublicShotStart { width, height, .. } => {
+                if self.stream.is_some() || (width,height) != self.ticket.binding.size { return Err(()); }
+                let expected = public_rgb_len(width,height).ok_or(())?;
+                let mut rgb = Vec::new();
+                rgb.try_reserve_exact(expected).map_err(|_| ())?;
+                self.stream = Some(PublicShotStream { expected, rgb });
+            }
+            FromGame::PublicShotChunk { offset, bytes, .. } => {
+                let stream = self.stream.as_mut().ok_or(())?;
+                if bytes.is_empty() || bytes.len() > wire::PUBLIC_SHOT_MAX_CHUNK_BYTES
+                    || offset as usize != stream.rgb.len()
+                    || stream.rgb.len().checked_add(bytes.len()).is_none_or(|n| n > stream.expected)
+                { return Err(()); }
+                stream.rgb.extend_from_slice(&bytes);
+            }
+            FromGame::PublicShotEnd { ok, .. } => {
+                let stream = self.stream.take().ok_or(())?;
+                if !ok || stream.rgb.len() != stream.expected { return Err(()); }
+                let (width,height) = self.ticket.binding.size;
+                self.result = Some(Ok((width,height,stream.rgb)));
+            }
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PublicShotState {
+    // Only the dedicated transport's explicit Ready can populate this.
+    ready: Option<(u64, u64)>,
+    last_request: u64,
+    active: Option<PendingPublicShot>,
+}
+
+fn public_rgb_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > 3840 || height > 2160 { return None; }
+    (width as usize).checked_mul(height as usize)?.checked_mul(3)
+        .filter(|n| *n <= wire::PUBLIC_SHOT_MAX_RGB)
+}
+
+impl PublicShotState {
+    fn claim_request(&mut self, request: u64) -> bool {
+        // A rejected explicit operation may not be retried every repaint.
+        if request == 0 || request <= self.last_request { return false; }
+        self.last_request = request;
+        if self.active.as_ref().is_some_and(|p| p.result.as_ref().is_some_and(|r| r.is_err())) {
+            self.active = None;
+        }
+        self.active.is_none()
+    }
+
+    fn submit(&mut self, binding: PublicShotBinding, request: u64, now: Instant) {
+        self.active = Some(PendingPublicShot {
+            ticket: PublicShotTicket { binding, request },
+            expires: now + PUBLIC_SHOT_TTL,
+            stream: None,
+            packets: 0,
+            result: None,
+        });
+    }
+
+    /// An invalidated ticket can surface exactly one explicit failure but
+    /// cannot retain any RGB, even if a successful result was already queued.
+    fn fail(&mut self) -> Option<PublicShotTicket> {
+        let p = self.active.as_mut()?;
+        if p.result.as_ref().is_some_and(|r| r.is_err()) { return None; }
+        p.stream = None;
+        p.result = Some(Err(()));
+        Some(p.ticket)
+    }
+
+    fn revalidate(&mut self, binding: Option<PublicShotBinding>, now: Instant) -> Option<PublicShotTicket> {
+        if self.active.as_ref().is_some_and(|p| Some(p.ticket.binding) != binding || now >= p.expires) {
+            return self.fail();
+        }
+        None
+    }
+
+    fn receive(&mut self, m: FromGame, binding: Option<PublicShotBinding>, now: Instant) -> Option<PublicShotTicket> {
+        if let Some(t) = self.revalidate(binding, now) { return Some(t); }
+        let Some(p) = self.active.as_mut() else { return None };
+        let (connection, chain, request) = match &m {
+            FromGame::PublicShotStart { connection, chain, request, .. }
+            | FromGame::PublicShotChunk { connection, chain, request, .. }
+            | FromGame::PublicShotEnd { connection, chain, request, .. } => (*connection, *chain, *request),
+            _ => return None,
+        };
+        if (connection, chain, request) != (p.ticket.binding.connection, p.ticket.binding.chain, p.ticket.request) {
+            return None; // unsolicited/stale packets cannot poison a newer ticket
+        }
+        if p.result.is_some() { return None; }
+        if p.receive_packet(m).is_err() { return self.fail(); }
+        None
+    }
+
+    fn take(&mut self, request: u64) -> Option<Result<(u32,u32,Vec<u8>),()>> {
+        if self.active.as_ref().is_none_or(|p| p.ticket.request != request || p.result.is_none()) {
+            return None;
+        }
+        self.active.take()?.result
+    }
+}
+
 #[derive(Clone)]
 struct WakeGate {
     alive: Arc<AtomicBool>,
@@ -659,6 +800,11 @@ pub struct Session {
     theme: Option<ui::Theme>,
     fps: Option<u32>,
     shot_buf: ScreenshotAssembler,
+    public_shot: PublicShotState,
+    // poll -> current foreground sync -> explicit request/take. No cached
+    // preceding poll's scope may authorize this cycle's public screenshot.
+    public_scope_synced: bool,
+    public_poll_drained: bool,
     disconnected: bool,
 }
 
@@ -696,6 +842,9 @@ impl Session {
             theme: Some(theme.clone()),
             fps: None,
             shot_buf: ScreenshotAssembler::default(),
+            public_shot: PublicShotState::default(),
+            public_scope_synced: false,
+            public_poll_drained: false,
             disconnected: false,
         }
     }
@@ -716,6 +865,8 @@ impl Session {
         });
         self.present.drive(scope, now, self.present_interest.swap(false, Ordering::Relaxed),
             |m| conn.send(&m));
+        self.public_scope_synced = self.public_poll_drained && result.is_some();
+        self.revalidate_public_shot(Instant::now());
         result
     }
 
@@ -745,6 +896,10 @@ impl Session {
     }
 
     fn mark_disconnected(&mut self) {
+        self.public_scope_synced = false;
+        self.public_poll_drained = false;
+        self.public_shot.ready = None;
+        self.fail_public_shot();
         self.present = PresentTracker::default();
         self.present_interest.store(false, Ordering::Relaxed);
         self.render = RenderHost::default();
@@ -774,8 +929,107 @@ impl Session {
         self.is_alive() && self.conn.send(&ToGame::TakeScreenshot)
     }
 
+    fn current_public_offer(&self, now: Instant) -> Option<(u64,u64)> {
+        if !self.is_alive() || !client::ingame::parent_screenshot_allowed() { return None; }
+        let connection = self.conn.managed_layer_generation(self.conn.pid)?;
+        let o = self.render.offer?;
+        if o.connection != connection || connection == 0 || o.chain == 0
+            || now.checked_duration_since(o.at)? >= PROBE_TTL
+            || !self.conn.public_shot_ready(connection,o.chain)
+        { return None; }
+        Some((connection,o.chain))
+    }
+
+    fn public_shot_binding(&self, now: Instant) -> Option<PublicShotBinding> {
+        // Old non-Odin paths keep the exact existing F12 behaviour.
+        if !cfg!(all(target_os = "linux", target_arch = "aarch64")) || self.input.open { return None; }
+        let scope = self.render.scope?;
+        let lease = self.render.foreground_lease?;
+        if scope.owner == 0 || scope.app_id == 0 || scope.app_id != self.conn.app_id
+            || scope.playing_revision == 0 || scope.output_generation == 0
+            || scope.peer_pid == 0 || scope.peer_start_ticks == 0 || lease.0 == 0 || lease.1 == 0
+        { return None; }
+        let (connection,chain) = self.current_public_offer(now)?;
+        if self.public_shot.ready != Some((connection,chain))
+            || self.conn.managed_game_peer(scope.peer_pid,scope.peer_start_ticks) != Some(connection)
+        { return None; }
+        public_rgb_len(self.size.0,self.size.1)?;
+        Some(PublicShotBinding { scope, foreground_lease: lease, connection, chain, size: self.size })
+    }
+
+    fn cancel_public_transport(&self, ticket: PublicShotTicket) {
+        let b = ticket.binding;
+        self.conn.cancel_public_shot(b.connection,b.chain,ticket.request);
+    }
+
+    fn fail_public_shot(&mut self) {
+        if let Some(ticket) = self.public_shot.fail() { self.cancel_public_transport(ticket); }
+    }
+
+    fn revalidate_public_shot(&mut self, now: Instant) {
+        if self.public_shot.ready != self.current_public_offer(now) {
+            self.public_shot.ready = None; // only an explicit Ready can set it again
+        }
+        let binding = self.public_shot_binding(now);
+        if let Some(ticket) = self.public_shot.revalidate(binding,now) { self.cancel_public_transport(ticket); }
+    }
+
+    fn poll_public_shot(&mut self) {
+        for m in self.conn.take_public_shot_packets() {
+            let now = Instant::now();
+            if let FromGame::PublicShotReady { connection, chain } = &m {
+                if self.current_public_offer(now) == Some((*connection,*chain)) {
+                    self.public_shot.ready = Some((*connection,*chain));
+                }
+                continue;
+            }
+            let binding = self.public_shot_binding(now);
+            if let Some(ticket) = self.public_shot.receive(m,binding,now) { self.cancel_public_transport(ticket); }
+        }
+        self.revalidate_public_shot(Instant::now());
+    }
+
+    /// Only call after this poll's validated current foreground sync and the
+    /// explicit one-shot user authorization. The closure MUST draw solely
+    /// this app's public live performance HUD, never ordinary overlay content.
+    pub(crate) fn run_public_shot(&mut self, main: &egui::Context, request: u64, ui: impl FnMut(&mut egui::Ui)) -> bool {
+        self.revalidate_public_shot(Instant::now());
+        if !self.public_shot.claim_request(request) || !self.public_scope_synced { return false; }
+        let Some(binding) = self.public_shot_binding(Instant::now()) else { return false };
+        let Some(theme) = self.theme.as_ref() else { return false };
+        let ticket = PublicShotTicket { binding, request };
+        let Some(frame) = draw_public_shot_frame(ticket,Some(theme),ui) else { return false };
+        // The isolated draw may have taken time. No re-targeting its result
+        // onto a newer foreground/swapchain/capability.
+        if self.public_shot_binding(Instant::now()) != Some(binding) || !self.conn.send(&frame) {
+            return false;
+        }
+        self.public_shot.submit(binding,request,Instant::now());
+        self.wake_now();
+        wake(main,Duration::from_millis(15));
+        wake(main,PUBLIC_SHOT_TTL);
+        true // submitted, never a capture-success receipt
+    }
+
+    /// Only consume after the same poll's current foreground sync. A stale
+    /// result can surface failure but never RGB for a later game/account.
+    pub(crate) fn take_public_shot(&mut self, request: u64) -> Option<Result<(u32,u32,Vec<u8>),()>> {
+        self.revalidate_public_shot(Instant::now());
+        if !self.public_scope_synced
+            && !self.public_shot.active.as_ref().is_some_and(|p| p.ticket.request == request
+                && p.result.as_ref().is_some_and(|r| r.is_err()))
+        { return None; }
+        self.public_shot.take(request)
+    }
+
+    pub(crate) fn cancel_public_shot(&mut self) {
+        if let Some(p) = self.public_shot.active.take() { self.cancel_public_transport(p.ticket); }
+    }
+
     /// Read what the game sent. Returns events and whether the game is still alive.
     pub fn poll(&mut self) -> PollResult {
+        self.public_scope_synced = false;
+        self.public_poll_drained = false;
         let mut res = PollResult { alive: true, opened: None, fps: None, screenshot_saved: None, screenshot_rgb: None };
         if self.disconnected || self.conn.is_closed() {
             self.mark_disconnected();
@@ -793,11 +1047,14 @@ impl Session {
         loop {
             match self.conn.from_game.try_recv() {
                 Ok(FromGame::Opened(open)) => {
+                    if open { self.fail_public_shot(); }
                     self.input.set_open(&self.ctx, open);
                     res.opened = Some(open);
                     self.wake_now();
                 }
                 Ok(FromGame::Resize { width, height }) => {
+                    self.public_shot.ready = None;
+                    self.fail_public_shot();
                     if width > 0 && height > 0 {
                         self.size = (width, height);
                         self.wake_now();
@@ -843,8 +1100,18 @@ impl Session {
                     }
                 }
                 Ok(FromGame::RenderOffer { .. } | FromGame::RenderReply(..)) => {} // accepted only from timed, bound inbox
+                // A public receipt on the ordinary queue is not authority.
+                Ok(FromGame::PublicShotReady { .. } | FromGame::PublicShotStart { .. }
+                    | FromGame::PublicShotChunk { .. } | FromGame::PublicShotEnd { .. }) => {}
                 Ok(FromGame::Hello { .. } | FromGame::LayerHello { .. }) => {}
-                Err(std::sync::mpsc::TryRecvError::Empty) => return res,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    // Apply ordinary Resize/Open edges first. The separate
+                    // public queue may already hold the new chain's Ready;
+                    // draining it before Resize would erase the fresh receipt.
+                    self.public_poll_drained = true;
+                    self.poll_public_shot();
+                    return res;
+                },
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.mark_disconnected();
                     res.alive = false;
@@ -878,6 +1145,7 @@ impl Session {
     /// Tell the game to open or close (the overlay's close button, Esc, a
     /// game asking for a dialog).
     pub fn set_open(&mut self, open: bool) {
+        if open { self.fail_public_shot(); }
         if !self.is_alive() {
             self.mark_disconnected();
             return;
@@ -894,6 +1162,10 @@ impl Session {
     /// Only allow opening when this renderer belongs to `active_app`.
     /// A mismatched or disconnected session always releases game input.
     pub fn set_open_for(&mut self, active_app: Option<AppId>, open: bool) {
+        if !self.is_active_for(active_app) {
+            self.public_scope_synced = false;
+            self.fail_public_shot();
+        }
         self.set_open(open && self.is_active_for(active_app));
     }
 }
@@ -1016,6 +1288,7 @@ impl CapturedInput {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.cancel_public_shot();
         let conn = &self.conn;
         self.render.withdraw(|m| conn.send(&m));
         self.wake_gate.deactivate();
@@ -1150,6 +1423,140 @@ impl Session {
             self.mark_disconnected();
         }
     }
+}
+
+
+// No ordinary Session context, input events, shared atlas, image cache, or
+// platform callback may be used to create this one public-only frame.
+fn public_frame_texture(id: egui::TextureId, deltas: &[egui::epaint::ImageDelta], budget: &mut usize) -> Option<wire::TexSet> {
+    let egui::TextureId::Managed(n) = id else { return None };
+    if n > u64::MAX >> 1 { return None; }
+    let (full, patches) = deltas.split_first()?;
+    if full.pos.is_some() { return None; } // never consult an older atlas
+    let egui::ImageData::Color(img) = &full.image;
+    let [w, h] = img.size;
+    let bytes = w.checked_mul(h)?.checked_mul(4)?;
+    if w == 0 || h == 0 || img.as_raw().len() != bytes { return None; }
+    let width = u32::try_from(w).ok()?;
+    let height = u32::try_from(h).ok()?;
+    *budget = budget.checked_sub(bytes.checked_add(32)?)?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(bytes).ok()?;
+    rgba.extend_from_slice(img.as_raw());
+    // A further patch is admissible only onto the complete, freshly produced
+    // texture from THIS render. Fold it in memory; no offset TexSet leaves.
+    for patch in patches {
+        let [x, y] = patch.pos?;
+        if patch.options != full.options { return None; }
+        let egui::ImageData::Color(img) = &patch.image;
+        let [pw, ph] = img.size;
+        let row = pw.checked_mul(4)?;
+        if pw == 0 || ph == 0 || img.as_raw().len() != row.checked_mul(ph)?
+            || x.checked_add(pw)? > w || y.checked_add(ph)? > h
+        { return None; }
+        for j in 0..ph {
+            let at = (y + j).checked_mul(w)?.checked_add(x)?.checked_mul(4)?;
+            let src = j.checked_mul(row)?;
+            rgba.get_mut(at..at.checked_add(row)?)?.copy_from_slice(img.as_raw().get(src..src.checked_add(row)?)?);
+        }
+    }
+    Some(wire::TexSet {
+        id: tex_id(id), pos: None, size: [width,height],
+        linear: full.options.magnification == egui::TextureFilter::Linear, rgba,
+    })
+}
+
+fn public_frame_from_output(ctx: &egui::Context, ticket: PublicShotTicket, screen: Rect, mut out: egui::FullOutput) -> Option<ToGame> {
+    let mut textures = std::mem::take(&mut out.textures_delta);
+    let result = (|| {
+        // Never execute clipboard, URL, IME/window, or other platform effects
+        // from the public-only callback. No secondary viewport may be painted.
+        if !out.platform_output.commands.is_empty() || out.viewport_output.keys().any(|id| *id != egui::ViewportId::ROOT)
+            || !out.pixels_per_point.is_finite() || out.pixels_per_point <= 0.0
+        { return None; }
+        let mut budget = wire::PUBLIC_SHOT_MAX_FRAME.checked_sub(64)?;
+        let mut meshes = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        for primitive in ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point) {
+            let egui::epaint::Primitive::Mesh(m) = primitive.primitive else { return None };
+            if m.indices.is_empty() { continue; }
+            let c = primitive.clip_rect.intersect(screen);
+            if ![c.min.x,c.min.y,c.max.x,c.max.y].iter().all(|n| n.is_finite()) { return None; }
+            if c.min.x >= c.max.x || c.min.y >= c.max.y { continue; }
+            let egui::TextureId::Managed(n) = m.texture_id else { return None };
+            if n > u64::MAX >> 1 || m.vertices.is_empty() || m.indices.len()%3 != 0
+                || m.indices.iter().any(|i| *i as usize >= m.vertices.len())
+                || m.vertices.iter().any(|v| ![v.pos.x,v.pos.y,v.uv.x,v.uv.y].iter().all(|f| f.is_finite()))
+            { return None; }
+            // Non-drawing tessellated geometry is not a public HUD. Omit only
+            // triangles whose entire mesh cannot paint; never send a blank frame.
+            if !m.indices.chunks_exact(3).any(|tri| {
+                let [a,b,c]=[tri[0],tri[1],tri[2]].map(|i| m.vertices[i as usize]);
+                let area = (b.pos.x as f64-a.pos.x as f64)*(c.pos.y as f64-a.pos.y as f64)
+                    -(b.pos.y as f64-a.pos.y as f64)*(c.pos.x as f64-a.pos.x as f64);
+                area != 0.0 && (a.color.a()!=0 || b.color.a()!=0 || c.color.a()!=0)
+            }) { continue; }
+            let vertex_bytes = m.vertices.len().checked_mul(wire::VERTEX_SIZE)?;
+            budget = budget.checked_sub(vertex_bytes.checked_add(m.indices.len().checked_mul(4)?)?.checked_add(32)?)?;
+            let mut vertices = Vec::new();
+            vertices.try_reserve_exact(vertex_bytes).ok()?;
+            for v in &m.vertices {
+                for value in [v.pos.x, v.pos.y, v.uv.x, v.uv.y] {
+                    if !value.is_finite() { return None; }
+                    vertices.extend_from_slice(&value.to_le_bytes());
+                }
+                vertices.extend_from_slice(&v.color.to_array());
+            }
+            used.insert(m.texture_id);
+            if used.len() > 1024 || meshes.len() >= 16_384 { return None; }
+            meshes.push(wire::Mesh { clip: [c.min.x,c.min.y,c.max.x,c.max.y],
+                texture: tex_id(m.texture_id), vertices, indices: m.indices });
+        }
+        if meshes.is_empty() { return None; }
+        let mut set = Vec::new();
+        for id in used {
+            if textures.free.contains(&id) { return None; }
+            let delta = textures.set.get(&id)?;
+            set.push(public_frame_texture(id, delta, &mut budget)?);
+        }
+        set.sort_unstable_by_key(|t| t.id);
+        if set.is_empty() { return None; }
+        // The native renderer owns these fresh scratch textures until its
+        // image fence. Never forward ordinary/shared texture frees.
+        Some(ToGame::PublicShotFrame {
+            connection: ticket.binding.connection, chain: ticket.binding.chain, request: ticket.request,
+            pixels_per_point: out.pixels_per_point, cursor: wire::cursor::ARROW, set, free: vec![], meshes,
+        })
+    })();
+    // Fresh textures are intentionally either serialized or discarded, on
+    // EVERY exit. A rejected frame must not leave egui's texture-drop guard.
+    textures.clear();
+    result
+}
+
+fn draw_public_shot_frame(ticket: PublicShotTicket, theme: Option<&ui::Theme>, ui: impl FnMut(&mut egui::Ui)) -> Option<ToGame> {
+    let (width,height) = ticket.binding.size;
+    public_rgb_len(width,height)?;
+    let ctx = egui::Context::default();
+    if let Some(theme) = theme {
+        // Built-in public font definitions, no private/custom main atlas.
+        ui::install_fonts_for_theme(&ctx, false, theme.weight_preset, None);
+        theme.apply(&ctx);
+    }
+    no_animations(&ctx);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let native = (height as f32 / 1080.0).clamp(0.75, 3.0);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width as f32,height as f32) / native);
+    let mut raw = egui::RawInput {
+        screen_rect: Some(screen), time: Some(0.0), predicted_dt: 1.0/60.0,
+        focused: false, max_texture_side: Some(4096), ..Default::default()
+    };
+    let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+    viewport.native_pixels_per_point = Some(native);
+    viewport.monitor_size = Some(screen.size());
+    viewport.focused = Some(false);
+    let out = ctx.run_ui(raw, ui);
+    public_frame_from_output(&ctx,ticket,screen,out)
 }
 
 fn tex_id(id: egui::TextureId) -> u64 {
@@ -1307,6 +1714,178 @@ mod tests {
             input.take_events().as_slice(),
             [Event::PointerMoved(p)] if *p == Pos2::new(24.0, 12.0)
         ));
+    }
+
+
+    fn public_binding(size: (u32,u32)) -> PublicShotBinding {
+        PublicShotBinding {
+            scope: Scope { owner: 7, app_id: 9, playing_revision: 11, output_generation: 12,
+                peer_pid: 73, peer_start_ticks: 4317 },
+            foreground_lease: (14,15), connection: 19, chain: 3, size,
+        }
+    }
+    fn public_ticket(size: (u32,u32), request: u64) -> PublicShotTicket {
+        PublicShotTicket { binding: public_binding(size), request }
+    }
+    fn public_start(t: PublicShotTicket, width: u32, height: u32) -> FromGame {
+        FromGame::PublicShotStart { connection: t.binding.connection, chain: t.binding.chain,
+            request: t.request, width, height }
+    }
+    fn public_chunk(t: PublicShotTicket, offset: u32, bytes: Vec<u8>) -> FromGame {
+        FromGame::PublicShotChunk { connection: t.binding.connection, chain: t.binding.chain,
+            request: t.request, offset, bytes }
+    }
+    fn public_end(t: PublicShotTicket, ok: bool) -> FromGame {
+        FromGame::PublicShotEnd { connection: t.binding.connection, chain: t.binding.chain,
+            request: t.request, ok }
+    }
+
+    #[test]
+    fn w50_public_shot_desk_exact_ticket_once_complete_rgb_not_ordinary_assembler() {
+        let now = Instant::now();
+        let t = public_ticket((2,1),1);
+        let mut public = PublicShotState::default();
+        let mut legacy = ScreenshotAssembler::default();
+        legacy.start(1,1);
+        legacy.push_chunk(&[9,8,7]);
+        assert!(!public.claim_request(0));
+        assert!(public.claim_request(1));
+        public.submit(t.binding,1,now);
+        assert!(!public.claim_request(1));
+        assert!(!public.claim_request(2)); // rejected explicit request also cannot replay
+        let wrong = PublicShotTicket { request: 2, ..t };
+        assert_eq!(public.receive(public_start(wrong,2,1),Some(t.binding),now),None);
+        assert_eq!(public.receive(FromGame::ScreenshotStart { width:2,height:1 },Some(t.binding),now),None);
+        assert_eq!(public.receive(public_start(t,2,1),Some(t.binding),now),None);
+        assert_eq!(public.receive(public_chunk(t,0,vec![1,2,3]),Some(t.binding),now),None);
+        assert!(public.take(1).is_none());
+        assert_eq!(public.receive(public_chunk(t,3,vec![4,5,6]),Some(t.binding),now),None);
+        assert!(public.take(1).is_none());
+        assert_eq!(public.receive(public_end(t,true),Some(t.binding),now),None);
+        assert!(public.take(2).is_none());
+        assert_eq!(public.take(1),Some(Ok((2,1,vec![1,2,3,4,5,6]))));
+        assert!(public.take(1).is_none());
+        assert_eq!(legacy.finish(),Some(Ok((1,1,vec![9,8,7]))));
+        assert!(!public.claim_request(2));
+        assert!(public.claim_request(3));
+    }
+
+    #[test]
+    fn w50_public_shot_desk_scope_loss_and_deadline_destroy_even_completed_rgb() {
+        let now=Instant::now();
+        let t=public_ticket((1,1),1);
+        let changed = [
+            PublicShotBinding { scope: Scope { owner: 8, ..t.binding.scope }, ..t.binding },
+            PublicShotBinding { scope: Scope { playing_revision: 99, ..t.binding.scope }, ..t.binding },
+            PublicShotBinding { scope: Scope { output_generation: 99, ..t.binding.scope }, ..t.binding },
+            PublicShotBinding { scope: Scope { peer_start_ticks: 99, ..t.binding.scope }, ..t.binding },
+            PublicShotBinding { foreground_lease: (14,99), ..t.binding },
+            PublicShotBinding { connection: 20, ..t.binding },
+            PublicShotBinding { chain: 4, ..t.binding },
+            PublicShotBinding { size: (2,1), ..t.binding },
+        ];
+        for binding in changed.into_iter().map(Some).chain(std::iter::once(None)) {
+            let mut s=PublicShotState::default();
+            assert!(s.claim_request(1));s.submit(t.binding,1,now);
+            s.receive(public_start(t,1,1),Some(t.binding),now);
+            s.receive(public_chunk(t,0,vec![1,2,3]),Some(t.binding),now);
+            s.receive(public_end(t,true),Some(t.binding),now);
+            assert_eq!(s.revalidate(binding,now),Some(t));
+            assert_eq!(s.take(1),Some(Err(())));
+            assert!(s.take(1).is_none());
+        }
+        let mut s=PublicShotState::default();
+        assert!(s.claim_request(1));s.submit(t.binding,1,now);
+        assert_eq!(s.revalidate(Some(t.binding),now+PUBLIC_SHOT_TTL),Some(t));
+        assert_eq!(s.take(1),Some(Err(())));
+        assert!(!s.claim_request(1));
+        assert!(s.claim_request(2));
+        s.submit(t.binding,2,now+PUBLIC_SHOT_TTL);
+        assert_eq!(s.receive(public_start(t,1,1),Some(t.binding),now+PUBLIC_SHOT_TTL),None);
+        assert!(s.take(2).is_none());
+    }
+
+    #[test]
+    fn w50_public_shot_desk_invalid_rgb_bounds_contiguous_offsets_and_packet_cap() {
+        assert_eq!(public_rgb_len(3840,2160),Some(24_883_200));
+        assert!(public_rgb_len(3841,2160).is_none() && public_rgb_len(3840,2161).is_none());
+        let now=Instant::now();
+        let t=public_ticket((2,1),1);
+        let mut s=PublicShotState::default();
+        assert!(s.claim_request(1));s.submit(t.binding,1,now);
+        assert_eq!(s.receive(public_start(t,1,1),Some(t.binding),now),Some(t)); // wrong frame extent
+        assert_eq!(s.take(1),Some(Err(())));
+        let t=PublicShotTicket { request:2,..t };
+        assert!(s.claim_request(2));s.submit(t.binding,2,now);
+        s.receive(public_start(t,2,1),Some(t.binding),now);
+        assert_eq!(s.receive(public_chunk(t,1,vec![1,2,3]),Some(t.binding),now),Some(t));
+        assert_eq!(s.take(2),Some(Err(())));
+        let t=PublicShotTicket { request:3,..t };
+        assert!(s.claim_request(3));s.submit(t.binding,3,now);
+        s.receive(public_start(t,2,1),Some(t.binding),now);
+        s.receive(public_chunk(t,0,vec![1,2,3]),Some(t.binding),now);
+        assert_eq!(s.receive(public_end(t,true),Some(t.binding),now),Some(t));
+        assert_eq!(s.take(3),Some(Err(())));
+        let t=public_ticket((1024,1),4);
+        assert!(s.claim_request(4));s.submit(t.binding,4,now);
+        s.receive(public_start(t,1024,1),Some(t.binding),now);
+        for i in 0..PUBLIC_SHOT_MAX_PACKETS-1 {
+            assert_eq!(s.receive(public_chunk(t,i as u32,vec![1]),Some(t.binding),now),None);
+        }
+        assert_eq!(s.receive(public_chunk(t,(PUBLIC_SHOT_MAX_PACKETS-1) as u32,vec![1]),Some(t.binding),now),Some(t));
+        assert_eq!(s.take(4),Some(Err(())));
+    }
+
+    #[test]
+    fn w50_public_shot_desk_texture_patches_only_on_fresh_complete_atlas() {
+        use egui::{Color32, ColorImage, TextureId, TextureOptions};
+        use egui::epaint::ImageDelta;
+        let full = ImageDelta::full(ColorImage::filled([2,2],Color32::BLACK),TextureOptions::NEAREST);
+        let patch = ImageDelta::partial([1,1],ColorImage::filled([1,1],Color32::WHITE),TextureOptions::NEAREST);
+        let mut budget=1024;
+        let packed=public_frame_texture(TextureId::Managed(7),&[full.clone(),patch.clone()],&mut budget).unwrap();
+        assert_eq!(packed.id,14);
+        assert!(packed.pos.is_none());
+        assert_eq!(packed.size,[2,2]);
+        assert_eq!(&packed.rgba[12..16],&[255;4]);
+        assert_eq!(&packed.rgba[..4],&[0,0,0,255]);
+        assert!(public_frame_texture(TextureId::Managed(7),&[patch.clone()],&mut 1024).is_none());
+        assert!(public_frame_texture(TextureId::User(7),&[full.clone()],&mut 1024).is_none());
+        assert!(public_frame_texture(TextureId::Managed(7),&[full.clone(),full.clone()],&mut 1024).is_none());
+        let outside = ImageDelta::partial([2,2],ColorImage::filled([1,1],Color32::WHITE),TextureOptions::NEAREST);
+        assert!(public_frame_texture(TextureId::Managed(7),&[full.clone(),outside],&mut 1024).is_none());
+        assert!(public_frame_texture(TextureId::Managed(7),&[full],&mut 1).is_none());
+    }
+
+    #[test]
+    fn w50_public_shot_desk_isolated_single_pass_public_draw_no_platform_or_blank_frame() {
+        let ticket=public_ticket((128,64),1);
+        let normal=egui::Context::default();
+        let key=egui::Id::new("fixture-ordinary-context");
+        normal.data_mut(|d| d.insert_temp(key, true));
+        let mut calls=0;
+        let frame=draw_public_shot_frame(ticket,None,|ui| {
+            calls+=1;
+            assert!(ui.ctx().data(|d| d.get_temp::<bool>(key)).is_none());
+            assert!(ui.ctx().input(|i| i.events.is_empty()));
+            assert!(!ui.ctx().input(|i| i.raw.focused));
+            ui.label("60 FPS");
+            let rect=Rect::from_min_size(Pos2::new(2.0,2.0),Vec2::new(12.0,12.0));
+            ui.painter().rect_filled(rect,0.0,egui::Color32::WHITE);
+        }).expect("fresh public frame must be self-contained");
+        assert_eq!(calls,1);
+        assert!(normal.data(|d| d.get_temp::<bool>(key)).unwrap());
+        let ToGame::PublicShotFrame{connection,chain,request,set,free,meshes,..} = &frame else { panic!("not public") };
+        assert_eq!((*connection,*chain,*request),(19,3,1));
+        assert!(free.is_empty() && !set.is_empty() && !meshes.is_empty());
+        assert!(set.iter().all(|t| t.pos.is_none()));
+        for mesh in meshes { assert_eq!(set.iter().filter(|t| t.id==mesh.texture).count(),1); }
+        assert!(!frame.encode().is_empty()); // actual signed CODEC accepts full public frame
+        assert!(draw_public_shot_frame(ticket,None,|_| {}).is_none());
+        assert!(draw_public_shot_frame(ticket,None,|ui| {
+            ui.label("60 FPS");
+            ui.ctx().copy_text("synthetic command must not be forwarded".to_string());
+        }).is_none());
     }
 
     #[test]
