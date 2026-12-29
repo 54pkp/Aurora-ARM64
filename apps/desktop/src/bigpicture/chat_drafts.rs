@@ -30,7 +30,7 @@ fn needs_sanitize(text: &str) -> bool {
 }
 
 /// Strip unsafe control / bidi-override characters, normalize line endings,
-/// and clamp to `MAX_DRAFT_CHARS` Unicode scalar values without splitting UTF-8.
+/// and cap at `MAX_DRAFT_CHARS` scalars without splitting a shared OSK cluster.
 fn sanitize_draft(text: &str) -> std::borrow::Cow<'_, str> {
     if !needs_sanitize(text) {
         return std::borrow::Cow::Borrowed(text);
@@ -42,8 +42,19 @@ fn sanitize_draft(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// Emit each retained scalar with the raw caret offset just after it. CRLF
 /// contributes once at CR, so a caret on either side of LF maps to one break.
-fn normalized_draft_chars(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
-    draft_scalars(text).take(MAX_DRAFT_CHARS)
+/// A normalized lookahead proves whether the cap falls inside a cluster.
+fn normalized_draft_chars(text: &str) -> impl Iterator<Item = (usize, char)> {
+    use super::steam_ui::chrome::launcher_caret::osk_cluster;
+    let mut retained: Vec<_> = draft_scalars(text).take(MAX_DRAFT_CHARS + 1).collect();
+    if retained.len() > MAX_DRAFT_CHARS {
+        // Only segment the bounded prefix, using the same boundaries as the
+        // composer. If the lookahead starts a new cluster, keep the full cap.
+        let prefix: String = retained.iter().map(|&(_, ch)| ch).collect();
+        let cutoff = osk_cluster(&prefix, MAX_DRAFT_CHARS, false)
+            .map_or(MAX_DRAFT_CHARS, |(start, _)| start);
+        retained.truncate(cutoff);
+    }
+    retained.into_iter()
 }
 
 // Retain one lookahead scalar so the OSK sees a continuation at the
@@ -958,7 +969,7 @@ impl Drafts {
         if self.draft_limit_reached { return Some(DraftProblem::Capacity); }
         if self.target != Some(visible_target) { return None; }
         let current = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
-        if self.saved.len() >= PARKED && has_visible_content(current) {
+        if self.saved.len() >= PARKED && has_visible_content(&sanitize_draft(current)) {
             return Some(DraftProblem::Capacity);
         }
         if self.send_limit_reached { return Some(DraftProblem::TooManyUnconfirmed); }
@@ -1320,8 +1331,10 @@ impl Drafts {
         self.cancel_confirmation();
         let current = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
         let will_unpark = next.is_some_and(|dest| self.saved.iter().any(|(key, ..)| *key == self.key(dest)));
-        if self.target.is_some() && has_visible_content(current)
+        // Only text that could actually be parked may claim a slot.
+        if self.target.is_some()
             && self.saved.len().saturating_sub(if will_unpark { 1 } else { 0 }) >= PARKED
+            && has_visible_content(&sanitize_draft(current))
         {
             self.draft_limit_reached = true;
             return false;
@@ -1427,6 +1440,9 @@ impl Drafts {
                     revision: DraftCaret::revision(&clean),
                     raw_ends: normalized_draft_chars(&self.text).map(|(end, _)| end).collect(),
                 });
+            // An intervening edit can normalize back to the confirmed text;
+            // equality after truncation cannot authorize that old press.
+            self.pending = None;
             self.text = clean;
         }
         if self.quick_undo.as_ref().is_some_and(|undo| undo.after != self.text) {
@@ -3168,6 +3184,99 @@ mod tests {
         assert_eq!(to, 2);
         assert_eq!(text.chars().count(), MAX_DRAFT_CHARS);
         assert_eq!(original.chars().count(), MAX_DRAFT_CHARS);
+    }
+
+    #[test]
+    fn w52_chat_budget_retains_only_complete_composer_clusters() {
+        for cluster in ["e\u{301}", "か\u{3099}", "甲\u{302a}", "🇨🇳", "💪🏽", "👩🏽‍💻"] {
+            let width = cluster.chars().count();
+            for kept in 1..width {
+                let prefix = "甲".repeat(MAX_DRAFT_CHARS - kept);
+                let raw = format!("{prefix}\0{cluster}余");
+                assert_eq!(sanitize_draft(&raw).as_ref(), prefix.as_str(), "{cluster:?}, {kept}");
+                assert_eq!(normalized_draft_caret(&raw, raw.chars().count()), MAX_DRAFT_CHARS - kept);
+            }
+            let exact = format!("{}{cluster}", "甲".repeat(MAX_DRAFT_CHARS - width));
+            assert_eq!(sanitize_draft(&exact).as_ref(), exact.as_str());
+            assert_eq!(sanitize_draft(&format!("{exact}\0余")).as_ref(), exact.as_str());
+        }
+    }
+
+    #[test]
+    fn w52_over_budget_edit_cannot_revive_a_same_text_confirmation() {
+        let target = Group(2, 2);
+        let mut d = Drafts { owner: 1, ..Default::default() };
+        d.select(Some(target));
+        let exact = "甲".repeat(MAX_DRAFT_CHARS);
+        d.text = exact.clone();
+        d.render_connected(target, true);
+        d.request(target);
+        assert!(d.pending.is_some());
+        d.text.push('乙');
+        d.render_connected(target, true);
+        assert_eq!(d.text, exact);
+        assert!(d.take_send(1, target, true, false).is_none());
+
+        // Only a new press after the edit could arm this text.
+        d.request(target);
+        assert!(d.pending.is_some());
+    }
+
+    #[test]
+    fn w52_discarded_overflow_cannot_take_a_draft_parking_slot() {
+        let mut d = Drafts { owner: 1, ..Default::default() };
+        d.select(Some(Friend(2)));
+        for dest in 3..=2 + PARKED as u64 {
+            d.text = format!("保留{dest}");
+            assert!(d.try_select(Some(Friend(dest))));
+        }
+        let full_cache_room = Friend(2 + PARKED as u64);
+        assert_eq!(d.saved.len(), PARKED);
+        d.text = format!("{}中", " ".repeat(MAX_DRAFT_CHARS));
+        assert_eq!(d.draft_problem(full_cache_room), None);
+        assert!(d.try_select(Some(Group(2, 2))));
+        assert!(d.text.is_empty() && !d.has(full_cache_room));
+        assert_eq!(d.saved.len(), PARKED);
+
+        assert!(d.try_select(Some(Friend(2))));
+        assert_eq!(d.text, "保留3");
+    }
+
+    #[test]
+    fn w52_overflow_caret_clear_and_recovery_stay_in_the_exact_draft_scope() {
+        let friend = Friend(2);
+        let channel = Group(2, 2);
+        let mut d = Drafts::default();
+        d.bind(1); // Unit test only: the opt-in store is disabled in tests.
+        d.select(Some(friend));
+        let prefix = "甲".repeat(MAX_DRAFT_CHARS - 1);
+        let raw = format!("{prefix}e\u{301}余");
+        d.text = raw.clone();
+        d.suspend(raw.chars().count());
+        assert_eq!(d.resume(), Some(MAX_DRAFT_CHARS - 1));
+        assert_eq!(d.text, prefix);
+        d.text = raw.clone();
+        d.remember_caret(friend, raw.chars().count());
+
+        assert!(d.try_select(Some(channel)));
+        assert!(d.text.is_empty());
+        d.text = "频道草稿".into();
+        assert!(d.try_select(Some(friend)));
+        assert_eq!(d.text, prefix);
+        assert_eq!(d.composer_caret(friend), MAX_DRAFT_CHARS - 1);
+        d.text.clear();
+        d.render_connected(friend, true);
+        assert!(d.try_select(Some(channel)));
+        assert_eq!(d.text, "频道草稿");
+        assert!(d.try_select(Some(friend)));
+        assert!(d.text.is_empty() && !d.has(friend));
+
+        assert!(d.bind(9));
+        assert!(d.try_select(Some(channel)));
+        assert!(d.text.is_empty());
+        assert!(d.bind(1));
+        assert!(d.try_select(Some(channel)));
+        assert!(d.text.is_empty());
     }
 
     #[test]
