@@ -134,6 +134,22 @@ fn scoped_call_target(state: &client::State) -> Option<CallTarget> {
     scoped_voice_call(state).map(|(call, _)| call.target)
 }
 
+/// Iterate the same room identities exposed on the group voice page. A voice
+/// row and a text row with the same ID are also ambiguous. Never turn an
+/// ambiguous cached row into a link or an occupancy readout.
+pub(in crate::bigpicture) fn unique_group_voice_channels(
+    group: &model::ChatGroup,
+) -> impl Iterator<Item = &model::ChatRoomChannel> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for room in &group.rooms {
+        if !seen.insert(room.id) {
+            ambiguous.insert(room.id);
+        }
+    }
+    group.voice_channels().filter(move |room| room.id != 0 && !ambiguous.contains(&room.id))
+}
+
 pub(in crate::bigpicture) fn voice_route_available(state: &client::State, route: VoiceRoute) -> bool {
     if voice_session(state).is_none() {
         return false;
@@ -149,7 +165,7 @@ pub(in crate::bigpicture) fn voice_route_available(state: &client::State, route:
             && (state.friends.get(&id) == Some(&model::Relationship::Friend)
                 || state.voice.incoming.contains(&id)),
         VoiceRoute::Group(id) => id != 0 && state.chat_groups.get(&id)
-            .is_some_and(|g| g.id == id && g.voice_channels().any(|r| r.id != 0)),
+            .is_some_and(|group| group.id == id && unique_group_voice_channels(group).next().is_some()),
     }
 }
 
@@ -191,7 +207,7 @@ pub(in crate::bigpicture) fn voice_companion_route(state: &client::State, curren
 /// The count is display-only; never synthesize a 64-bit participant ID or
 /// interpret the 32-bit wire value as an SSRC. Deduplicate repeated memberships.
 pub(in crate::bigpicture) fn voice_room_member_count(group: &model::ChatGroup) -> usize {
-    group.voice_channels().flat_map(|room| room.members_in_voice.iter().copied())
+    unique_group_voice_channels(group).flat_map(|room| room.members_in_voice.iter().copied())
         .filter(|id| *id != 0).collect::<std::collections::HashSet<u32>>().len()
 }
 
@@ -329,6 +345,42 @@ mod w08_voice_route_tests {
         let mut s = state();
         s.chat_groups.insert(g.id, g);
         assert!(voice_route_available(&s, VoiceRoute::Group(20)));
+    }
+
+    #[test]
+    fn w52_voice_group_route_requires_unique_allowed_room_or_exact_live_call() {
+        let mut s = state();
+        let room = |id, voice_allowed, members_in_voice| model::ChatRoomChannel {
+            id, voice_allowed, members_in_voice, ..Default::default()
+        };
+        let group = model::ChatGroup { id: 20, rooms: vec![
+            room(0, true, vec![21]), room(1, true, vec![22]), room(1, false, vec![]),
+            room(2, true, vec![23]), room(2, true, vec![24]), room(3, false, vec![25]),
+        ], ..Default::default() };
+        assert_eq!(voice_room_member_count(&group), 0);
+        s.chat_groups.insert(group.id, group);
+        let route = VoiceRoute::Group(20);
+        assert!(!voice_route_available(&s, route));
+
+        let group = s.chat_groups.get_mut(&20).unwrap();
+        group.rooms.push(room(4, true, vec![8, 8, 9]));
+        assert_eq!(voice_room_member_count(group), 2);
+        assert!(voice_route_available(&s, route));
+        let group = s.chat_groups.get_mut(&20).unwrap();
+        group.id = 21;
+        assert!(!voice_route_available(&s, route));
+
+        s.chat_groups.remove(&20);
+        let target = CallTarget::Room { group: 20, room: 1 };
+        let session = s.voice_session_scope.unwrap();
+        s.voice.call = Some(Call { target, phase: CallPhase::InCall, people: vec![],
+            muted: true, deaf: false, mic_problem: None, speaker_problem: None });
+        assert!(!voice_route_available(&s, route), "an unscoped call cannot reopen a removed roster");
+        s.voice_call_scope = Some(VoiceCallScope { session, target, generation: 9 });
+        assert!(voice_route_available(&s, route), "the exact active call keeps its safety controls");
+        assert!(!voice_route_available(&s, VoiceRoute::Group(21)));
+        s.voice_session_scope.as_mut().unwrap().epoch += 1;
+        assert!(!voice_route_available(&s, route), "a stale call cannot reopen the route");
     }
 
     #[test]

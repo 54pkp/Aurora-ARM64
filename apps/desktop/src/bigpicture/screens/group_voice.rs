@@ -86,10 +86,7 @@ pub(super) fn room_display_name(room: &model::ChatRoomChannel) -> String {
 }
 
 fn visible_rooms(group: &model::ChatGroup) -> Vec<Room> {
-    let mut seen = std::collections::HashSet::new();
-    let mut ambiguous = std::collections::HashSet::new();
-    for ch in &group.rooms { if !seen.insert(ch.id) { ambiguous.insert(ch.id); } }
-    group.voice_channels().filter(|r| r.id != 0 && !ambiguous.contains(&r.id)).map(|room| Room {
+    crate::bigpicture::steam_ui::unique_group_voice_channels(group).map(|room| Room {
         id: room.id, name: room_display_name(room),
         members: member_count(&room.members_in_voice),
     }).collect()
