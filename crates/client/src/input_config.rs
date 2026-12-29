@@ -17,6 +17,7 @@ use vdf::controller::MAX_BYTES;
 
 mod storage;
 pub(crate) mod community;
+pub(crate) mod current;
 pub use community::{CommunityCursor, CommunityDownload, CommunityLayout, CommunityPage, LayoutRequest};
 
 /// Pads we read through XInput, best match first.
