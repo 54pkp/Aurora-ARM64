@@ -87,6 +87,19 @@ fn info(label: impl Into<String>, value: impl Into<String>) -> Row {
     Row::Info { label: label.into(), value: value.into() }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn app_readout(state: &client::State, app: AppId, value: impl Into<String>) -> Row {
+    Row::DownloadReadout {
+        identity: super::super::DownloadReadoutKey {
+            owner: state.steam_id,
+            login_epoch: state.launch_epoch,
+            app,
+        },
+        label: title(state, app),
+        value: value.into(),
+    }
+}
+
 fn summary(value: &str) -> Vec<Row> {
     vec![info(t!("Downloads"), value)]
 }
@@ -479,7 +492,7 @@ fn project_with_receipt(
                 |d| sampled.map_or_else(|| active_observation(d, state.online(), pause, mode, &rate),
                     |sample| format_observation(without_residual_wire(d, sample), mode, &rate)))
         };
-        out.push(info(title(state, id), value));
+        out.push(app_readout(state, id, value));
     }
     // Reserve every id before truncating the display, so a ninth verifying
     // item cannot reappear as a lower-priority queued/held/history item.
@@ -507,17 +520,17 @@ fn project_with_receipt(
         if let Some(transfer) = transfer {
             value.push_str(&format!("\n{} · {transfer}", t!("Downloads")));
         }
-        out.push(info(title(state, d.app_id), value));
+        out.push(app_readout(state, d.app_id, value));
     }
     let queued: Vec<_> = queue_order.iter().copied().filter(|id| !held.contains_key(id))
         .filter(|&id| visible.insert(id)).collect();
     for id in queued.into_iter().take(LIMIT) {
-        out.push(info(title(state, id), t!("Queued")));
+        out.push(app_readout(state, id, t!("Queued")));
     }
     let suspended: Vec<_> = held.iter().map(|(&id, &tag)| (id, tag))
         .filter(|&(id, _)| visible.insert(id)).collect();
     for (id, tag) in suspended.into_iter().take(LIMIT) {
-        out.push(info(title(state, id), tag.label()));
+        out.push(app_readout(state, id, tag.label()));
     }
     let mut results: Vec<_> = state.downloads.iter()
         .filter_map(|(&id, d)| (id != 0 && id == d.app_id
@@ -530,7 +543,7 @@ fn project_with_receipt(
     if mode == SnapshotMode::Ready {
         for d in results.into_iter().take(LIMIT) {
             // Never echo a provider's raw error, URL, install path, or notes.
-            out.push(info(title(state, d.app_id), terminal_label(d)));
+            out.push(app_readout(state, d.app_id, terminal_label(d)));
         }
     }
     let unresolved = snapshot_conflict || state.downloads.iter().any(|(&id, d)| {
@@ -613,9 +626,41 @@ mod tests {
 
     fn read(rows: &[Row]) -> Vec<(&str, &str)> {
         rows.iter().map(|row| match row {
-            Row::Info { label, value } => (label.as_str(), value.as_str()),
+            Row::Info { label, value } | Row::DownloadReadout { label, value, .. } =>
+                (label.as_str(), value.as_str()),
             _ => panic!("queue snapshot emitted an action"),
         }).collect()
+    }
+
+    #[test]
+    fn w50_app_readout_focus_is_bound_to_actual_owner_login_and_app() {
+        let mut state = session();
+        let mut downloads = Downloads::new(Default::default());
+        fixture_login(&mut downloads, &mut state, 5, 17);
+        let id = |row: Row| match row {
+            Row::DownloadReadout { identity, .. } => identity.focus_id(),
+            _ => panic!("admitted app row must carry its typed identity"),
+        };
+        let first = id(app_readout(&state, 41, t!("Queued")));
+        assert_eq!(first, id(app_readout(&state, 41, t!("Unknown"))));
+        assert_ne!(first, id(app_readout(&state, 42, t!("Queued"))));
+        let projected = |state: &client::State| project(state, &BTreeSet::new(), None, |_| unreachable!())
+            .into_iter().filter_map(|row| match row {
+                Row::DownloadReadout { identity, .. } => Some(identity.focus_id()),
+                Row::Info { .. } => None,
+                _ => panic!("read-only projection manufactured an action"),
+            }).collect::<Vec<_>>();
+        state.download_queue = vec![41, 42];
+        let second = id(app_readout(&state, 42, t!("Queued")));
+        assert_eq!(projected(&state), vec![first, second]);
+        state.download_queue = vec![42, 41];
+        assert_eq!(projected(&state), vec![second, first]);
+        state.download_queue = vec![42];
+        assert_eq!(projected(&state), vec![second]);
+        fixture_login(&mut downloads, &mut state, 5, 18);
+        assert_ne!(first, id(app_readout(&state, 41, t!("Queued"))));
+        fixture_login(&mut downloads, &mut state, 6, 17);
+        assert_ne!(first, id(app_readout(&state, 41, t!("Queued"))));
     }
 
     #[test]
