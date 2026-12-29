@@ -7958,8 +7958,12 @@ impl SteamApp {
         if !self.demo && client::store::preview_root().is_none()
             && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
         {
+            let login = if self.state.phase == client::state::Phase::LoggedIn
+                && !self.login.cancelling && self.login.signing_in.is_none() {
+                self.state.launch_epoch
+            } else { 0 };
             crate::bigpicture::system::armada_power::observe_tuning_context(
-                self.state.steam_id, self.state.playing, self.state.playing_revision,
+                self.state.steam_id, login, self.state.playing, self.state.playing_revision,
             );
         }
     }
