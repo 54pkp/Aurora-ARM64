@@ -1982,6 +1982,50 @@ mod tests {
     }
 
     #[test]
+    fn w52_recording_manage_clips_real_w21_body_gate_preserves_pad_and_touch_leases() {
+        use host::dropdowns::{W21BodyActivation as A,W21BodyInput};
+        use egui::{pos2,vec2,Rect,Id,Event,PointerButton,Modifiers,Sense};
+        let ctx=egui::Context::default();
+        let rect=|x,y,w,h|Rect::from_min_size(pos2(x,y),vec2(w,h));
+        let clip=rect(0.,0.,320.,200.);
+        let row=rect(30.,30.,240.,50.);
+        let core=rect(180.,40.,70.,30.);
+        let old_key=RecordingSettingsButton::Manage.scoped_key(10);
+        let new_key=RecordingSettingsButton::Manage.scoped_key(11);
+        let old=Id::unique(("bp-set-row",host::GAME_RECORDING,old_key.as_str()));
+        let new=Id::unique(("bp-set-row",host::GAME_RECORDING,new_key.as_str()));
+        assert_ne!(old,new);
+        assert_eq!(recording_button_for_key(&old_key),Some(RecordingSettingsButton::Manage));
+        assert_eq!(recording_button_for_key(&new_key),Some(RecordingSettingsButton::Manage));
+        let hit=host::Hit{focused:true,activated:true,glow:1.,response:None};
+        let body=|scrolling|W21BodyInput{native:true,active:true,scrolling,direction:None,
+            clip,reveal:std::cell::Cell::new(None)};
+        let hidden=rect(30.,-10.,240.,40.);
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            let input=body(false);
+            assert!(input.activate(ui,old,&hit,hidden,Some(core))==A::None);
+            assert!(input.activate(ui,old,&hit,row,Some(core))==A::None);
+        }); out.textures_delta.clear();
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            let input=body(false);
+            assert!(input.activate(ui,old,&hit,row,Some(core))==A::Confirm);
+            assert!(input.activate(ui,old,&hit,row,Some(core))==A::None);
+        }); out.textures_delta.clear();
+        let ctx=egui::Context::default(); let at=core.center();
+        let click=|pressed|Event::PointerButton{pos:at,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        let paint=|id,events,clicked|{
+            let mut accepted=false;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),events,..Default::default()},|ui|{
+                let response=ui.interact(core,id,Sense::click());
+                accepted=body(false).pointer(ui,id,core,Some(&response),clicked);
+            }); out.textures_delta.clear(); accepted
+        };
+        assert!(!paint(old,vec![Event::PointerMoved(at)],false));
+        assert!(!paint(old,vec![click(true)],false));
+        assert!(!paint(new,vec![click(false)],true),"old contact cannot activate returned row's new lease");
+    }
+
+    #[test]
     fn w52_recording_manage_back_restores_the_actual_properties_button() {
         use crate::bigpicture::{BigPicture, Page, steam_ui::game_menus::GamePropertiesTab};
         let ctx = egui::Context::default();
@@ -6388,6 +6432,16 @@ mod row_renderer {
                             let rect = Rect::from_min_size(pos2(x,y),vec2(width,h));
                             let button = Rect::from_center_size(pos2(rect.right()-inset-button_w/2.0,rect.center().y),
                                 vec2(button_w,(40.0*u).max(paint::MIN_HIT_TARGET_PX).min(h)));
+                            // Only the direct authenticated Manage return may
+                            // rebind the old logical opener to this new lease.
+                            #[cfg(target_os="linux")]
+                            if kind==super::RecordingSettingsButton::Manage {
+                                if crate::bigpicture::screens::media::take_recording_manage_return(bp,f.app,child.ctx()) && !disabled {
+                                    bp.focus.take_press(); bp.recording_fresh_a=false;
+                                    bp.focus.current=Some(Id::unique(("bp-set-row",section,key.as_str())));
+                                    bp.focus.by_pointer=false; bp.focus.moved=true;
+                                }
+                            }
                             let focused = if disabled {
                                 q.rect_filled(rect,paint::radius(2.0*u),Color32::from_rgb(35,38,46));
                                 false
@@ -7018,10 +7072,14 @@ mod categories {
             // which already owns per-file review/confirmation. Never bulk-delete here.
             #[cfg(target_os = "linux")]
             {
-                let reason = (f.app.demo || f.app.state.steam_id==0 || bp.in_game()).then_some(t!("Available in the launcher"));
+                use crate::bigpicture::screens::media;
+                let owner=media::recording_manage_owner(f.app);
+                let origin=bp.page_focus_epoch;
+                let opener=Id::unique(("bp-set-row",GAME_RECORDING,super::RecordingSettingsButton::Manage.scoped_key(lease).as_str()));
+                let reason = (owner.is_none() || bp.in_game()).then_some(t!("Available in the launcher"));
                 out.push(button(super::RecordingSettingsButton::Manage,t!("Manage recordings"),reason,act(move |bp,f,ctx|{
-                    if Self::recording_navigation_current(bp, ctx, lease) && !f.app.demo && f.app.state.steam_id!=0 && !bp.in_game() {
-                        bp.open(Page::Media(f.app.state.playing.unwrap_or(0)),f.now);
+                    if Self::recording_navigation_current(bp, ctx, lease) && let Some(owner)=owner {
+                        media::open_recording_manage_clips(bp,f,ctx,owner,origin,opener);
                     }
                 })));
             }
