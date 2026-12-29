@@ -126,6 +126,46 @@ impl Capture {
 impl Drop for Capture {fn drop(&mut self){self.finish();}}
 
 fn cancelled() -> io::Error { io::Error::new(io::ErrorKind::Interrupted, "recording stopped") }
+
+// Only the actual nonblocking pipe write can convert raw EINTR to a
+// no-byte retry. An Interrupted error from a grant, source, clock or
+// cancelled() remains an error, even when a private packet is half written.
+enum PipeWriteAttempt {
+    Written(usize),
+    Retry,
+}
+fn pipe_write_once(write: impl FnOnce() -> Result<usize>) -> Result<PipeWriteAttempt> {
+    match write() {
+        Err(e) if e.raw_os_error() == Some(libc::EINTR) => Ok(PipeWriteAttempt::Retry),
+        result => result.map(PipeWriteAttempt::Written),
+    }
+}
+
+// One packet, one cursor. Every retry returns to the caller's same
+// deadline/freshness/wake/source gate with only the untransferred bytes.
+// No packet accounting or new admission occurs here.
+fn write_packet_chunks<'a>(
+    chunks: impl IntoIterator<Item = &'a [u8]>,
+    partial: &mut bool,
+    mut attempt: impl FnMut(&[u8], bool) -> Result<PipeWriteAttempt>,
+) -> Result<bool> {
+    let mut accepted = false;
+    for mut bytes in chunks {
+        while !bytes.is_empty() {
+            match attempt(bytes, accepted)? {
+                PipeWriteAttempt::Retry => continue,
+                PipeWriteAttempt::Written(0) => return Err(io::ErrorKind::WriteZero.into()),
+                PipeWriteAttempt::Written(n) => {
+                    accepted = true;
+                    *partial = true;
+                    bytes = &bytes[n..];
+                }
+            }
+        }
+    }
+    Ok(accepted)
+}
+
 fn check(stop: &AtomicBool, deadline: Instant) -> Result<()> {
     if stop.load(Ordering::Acquire) { Err(cancelled()) }
     else if Instant::now() >= deadline { Err(io::ErrorKind::TimedOut.into()) } else { Ok(()) }
@@ -1224,12 +1264,12 @@ fn check_pcm_age(pts: u64, now: u64) -> Result<()> {
     }
 }
 
-fn write_live_pcm(
+fn write_live_pcm<T>(
     pts: u64,
     now: impl FnOnce() -> Result<u64>,
     proof_fault: &mut bool,
-    write: impl FnOnce() -> Result<usize>,
-) -> Result<usize> {
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     // A nonblocking retry gets no new capture freshness budget. Recheck
     // inside the live lease, even if the pipe has not accepted a first byte.
     pcm_proof(now().and_then(|now| check_pcm_age(pts, now)), proof_fault)?;
@@ -1328,43 +1368,41 @@ impl PcmFeed {
                     let prefix=packet_prefix(ms,packet.pcm.len());
                     let header=if sent_header{Vec::new()}else{pcm_proof(packet_header(None),&mut proof_fault)?};
                     let until=Instant::now()+Duration::from_nanos(FRESH_NS);
-                    let mut accepted=false;
                     // All packet bytes are private already. Only finish this
                     // SAME admitted packet on a trusted ordinary menu cover.
-                    for mut bytes in [header.as_slice(),prefix.as_slice(),packet.pcm.as_slice()] {
-                        while !bytes.is_empty(){
-                            if Instant::now()>=until{return pcm_proof(Err(io::ErrorKind::TimedOut.into()),&mut proof_fault);}
-                            // Exactly like video, the bounded ordinary cover
-                            // drain is not a wake exception, even for bytes
-                            // already admitted to this private packet.
-                            pcm_proof(pcm_write_wake_current(wake.epoch_current()),&mut proof_fault)?;
-                            let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
-                            let result=if drain {
-                                pcm_proof(pcm_video_source_unbroken(game.status()), &mut proof_fault)?;
-                                source.submit_if_source_unbroken(true, ||
-                                    write_live_pcm(packet.pts_ns, now_monotonic_ns, &mut proof_fault, || pipe.write(bytes)))
-                            } else {
-                                grant.submit_if_current(||{
-                                    if flag.load(Ordering::Acquire)||!game.is_live()||!source.is_current(epoch){return Err(cancelled());}
-                                    source.submit_if_source_unbroken(false, ||
-                                        write_live_pcm(packet.pts_ns, now_monotonic_ns, &mut proof_fault, || pipe.write(bytes)))
-                                })
-                            };
-                            match result {
-                                Ok(0)=>return pcm_proof(Err(io::ErrorKind::WriteZero.into()),&mut proof_fault),
-                                Ok(n)=>{accepted=true;partial=true;bytes=&bytes[n..];},
-                                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
-                                    poll(pipe.as_raw_fd(),libc::POLLOUT).inspect_err(|_| { proof_fault |= expected(); })?;
-                                },
-                                Err(e) if e.kind()==io::ErrorKind::Interrupted && accepted &&
-                                    grant.ordinary_cover.load(Ordering::Acquire)=>continue,
-                                Err(e)=>{
-                                    proof_fault |= expected();
-                                    return Err(e);
-                                },
-                            }
+                    write_packet_chunks([header.as_slice(),prefix.as_slice(),packet.pcm.as_slice()], &mut partial, |bytes, accepted| {
+                        if Instant::now()>=until{return pcm_proof(Err(io::ErrorKind::TimedOut.into()),&mut proof_fault);}
+                        // Exactly like video, the bounded ordinary cover
+                        // drain is not a wake exception, even for bytes
+                        // already admitted to this private packet.
+                        pcm_proof(pcm_write_wake_current(wake.epoch_current()),&mut proof_fault)?;
+                        let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
+                        let result=if drain {
+                            pcm_proof(pcm_video_source_unbroken(game.status()), &mut proof_fault)?;
+                            source.submit_if_source_unbroken(true, ||
+                                write_live_pcm(packet.pts_ns, now_monotonic_ns, &mut proof_fault,
+                                    || pipe_write_once(|| pipe.write(bytes))))
+                        } else {
+                            grant.submit_if_current(||{
+                                if flag.load(Ordering::Acquire)||!game.is_live()||!source.is_current(epoch){return Err(cancelled());}
+                                source.submit_if_source_unbroken(false, ||
+                                    write_live_pcm(packet.pts_ns, now_monotonic_ns, &mut proof_fault,
+                                        || pipe_write_once(|| pipe.write(bytes))))
+                            })
+                        };
+                        match result {
+                            Ok(PipeWriteAttempt::Written(0))=>pcm_proof(Err(io::ErrorKind::WriteZero.into()),&mut proof_fault),
+                            Ok(attempt)=>Ok(attempt),
+                            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+                                poll(pipe.as_raw_fd(),libc::POLLOUT).inspect_err(|_| { proof_fault |= expected(); })?;
+                                Ok(PipeWriteAttempt::Retry)
+                            },
+                            Err(e)=>{
+                                proof_fault |= expected();
+                                Err(e)
+                            },
                         }
-                    }
+                    })?;
                     // Do not credit a successfully transferred packet if the
                     // wake/timebase proof failed just after the last write.
                     pcm_proof(wake.ensure_current(),&mut proof_fault)?;
@@ -1580,36 +1618,33 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             // The bounded cover drain is private; no subsequent GameFrame or
             // read of its fd can be obtained after the grant fence.
             let until=captured_at+Duration::from_nanos(FRESH_NS);
-            let mut accepted=false;
-            for mut bytes in [header.as_slice(),prefix.as_slice()].into_iter().chain(payload) {
-                while !bytes.is_empty(){
-                    if Instant::now()>=until{return Err(io::ErrorKind::TimedOut.into());}
-                    if !wake.epoch_current() {
-                        return Err(io::Error::new(io::ErrorKind::PermissionDenied,
-                            "recording source crossed wake during video write"));
-                    }
-                    let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
-                    let wrote=if drain {
-                        if game.status() == StreamStatus::Lost { return Err(StreamStatus::Lost.frame_error()); }
-                        out.write(bytes)
-                    } else {
-                        input_current(&game,grant,&stop,frame.pts_ns).and_then(|()|
-                            grant.submit_if_current(||{
-                                if !game.is_live(){return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
-                                    "game capture disconnected during write"));}
-                                out.write(bytes)
-                            }))
-                    };
-                    match wrote{
-                        Ok(0)=>return Err(io::ErrorKind::WriteZero.into()),
-                        Ok(n)=>{partial=true;accepted=true;bytes=&bytes[n..];},
-                        Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{poll(fd,libc::POLLOUT)?;},
-                        Err(e) if e.kind()==io::ErrorKind::Interrupted && accepted &&
-                            grant.ordinary_cover.load(Ordering::Acquire)=>continue,
-                        Err(e)=>return Err(e),
-                    }
+            let accepted=write_packet_chunks([header.as_slice(),prefix.as_slice()].into_iter().chain(payload), &mut partial, |bytes, accepted| {
+                if Instant::now()>=until{return Err(io::ErrorKind::TimedOut.into());}
+                if !wake.epoch_current() {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                        "recording source crossed wake during video write"));
                 }
-            }
+                let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
+                let wrote=if drain {
+                    if game.status() == StreamStatus::Lost { return Err(StreamStatus::Lost.frame_error()); }
+                    pipe_write_once(|| out.write(bytes))
+                } else {
+                    input_current(&game,grant,&stop,frame.pts_ns).and_then(|()|
+                        grant.submit_if_current(||{
+                            if !game.is_live(){return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+                                "game capture disconnected during write"));}
+                            pipe_write_once(|| out.write(bytes))
+                        }))
+                };
+                match wrote{
+                    Ok(attempt)=>Ok(attempt),
+                    Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+                        poll(fd,libc::POLLOUT)?;
+                        Ok(PipeWriteAttempt::Retry)
+                    },
+                    Err(e)=>Err(e),
+                }
+            })?;
             // No ready bit, PCM watermark or replay sample is credited across
             // suspend, including an already-admitted ordinary cover packet.
             wake.ensure_current()?;
@@ -1898,22 +1933,201 @@ mod tests{
     }
 
     #[test]
+    fn w52_pipe_write_eintr_retries_only_the_remaining_packet_and_credits_once() -> Result<()> {
+        for pcm in [false, true] {
+            let pts = 9_000_000_000;
+            let clock = PcmVideoClock::default();
+            clock.publish(pts, pts, || {});
+            let mut proof_fault = false;
+            let mut partial = false;
+            let mut script = [None, Some(1), None, Some(1), Some(2), None, Some(2)].into_iter();
+            let mut observed = Vec::new();
+            let mut sink = Vec::new();
+            let mut gate_passes = 0;
+            let accepted = write_packet_chunks([&b"ab"[..], &b"cdef"[..]], &mut partial, |bytes, accepted| {
+                gate_passes += 1; // every write attempt, even after raw EINTR
+                observed.push((bytes.to_vec(), accepted));
+                assert_eq!(clock.completed(), 0);
+                assert_eq!(clock.pcm_end.load(Ordering::Acquire), 0);
+                let write = || {
+                    match script.next().expect("only scripted writes") {
+                        None => Err(io::Error::from_raw_os_error(libc::EINTR)),
+                        Some(count) => {
+                            sink.extend_from_slice(&bytes[..count]);
+                            Ok(count)
+                        }
+                    }
+                };
+                if pcm {
+                    write_live_pcm(pts, || Ok(pts + FRESH_NS), &mut proof_fault, || pipe_write_once(write))
+                } else {
+                    pipe_write_once(write)
+                }
+            })?;
+            assert!(accepted && partial && !proof_fault);
+            assert_eq!(observed, [
+                (b"ab".to_vec(), false), (b"ab".to_vec(), false),
+                (b"b".to_vec(), true), (b"b".to_vec(), true),
+                (b"cdef".to_vec(), true), (b"ef".to_vec(), true), (b"ef".to_vec(), true),
+            ]);
+            assert_eq!(gate_passes, 7);
+            assert!(script.next().is_none());
+            assert_eq!(sink.as_slice(), b"abcdef");
+            // As in the workers, accounting is once, outside the complete
+            // packet transfer, never per retry, header, prefix or short write.
+            if pcm {
+                clock.note_pcm(pts, pts + PCM_PRIME_NS)?;
+                assert_eq!(clock.pcm_start.load(Ordering::Relaxed), pts);
+                assert_eq!(clock.pcm_end.load(Ordering::Acquire), pts + PCM_PRIME_NS);
+                assert!(clock.note_pcm(pts, pts + PCM_PRIME_NS).is_err());
+                assert_eq!(clock.completed(), 0);
+            } else {
+                clock.complete(pts);
+                assert_eq!(clock.completed(), pts);
+                assert_eq!(clock.pcm_end.load(Ordering::Acquire), 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn w52_pipe_write_eintr_respects_deadline_cancel_broken_pipe_and_gate_errors() {
+        let mut partial = false;
+        let deadline = 3;
+        let mut now = 0;
+        let mut actual_writes = 0;
+        let error = write_packet_chunks([&b"x"[..]], &mut partial, |_, accepted| {
+            assert!(!accepted);
+            if now >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
+            now += 1; // deterministic clock, deadline is never replaced
+            pipe_write_once(|| {
+                actual_writes += 1;
+                Err(io::Error::from_raw_os_error(libc::EINTR))
+            })
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(actual_writes, 3);
+        assert!(!partial);
+
+        for gate_errno in [None, Some(libc::EINTR)] {
+            let mut attempts = 0;
+            let mut written = Vec::new();
+            let mut partial = false;
+            let error = write_packet_chunks([&b"xy"[..]], &mut partial, |bytes, accepted| {
+                attempts += 1;
+                if accepted {
+                    // A gate may return Interrupted, even a raw errno. It
+                    // has not entered the pipe write and must never be retried.
+                    assert_eq!(bytes, b"y");
+                    return Err(gate_errno.map_or_else(cancelled, io::Error::from_raw_os_error));
+                }
+                pipe_write_once(|| { written.push(bytes[0]); Ok(1) })
+            }).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(error.raw_os_error(), gate_errno);
+            assert_eq!(attempts, 2);
+            assert_eq!(written.as_slice(), b"x");
+            assert!(partial); // incomplete packet must remain a fault
+        }
+
+        for errno in [None, Some(libc::EPIPE)] {
+            let mut writes = 0;
+            let mut partial = false;
+            let error = write_packet_chunks([&b"x"[..]], &mut partial, |_, _| {
+                pipe_write_once(|| {
+                    writes += 1;
+                    Err(errno.map_or_else(cancelled, io::Error::from_raw_os_error))
+                })
+            }).unwrap_err();
+            assert_eq!(error.kind(), if errno.is_none() { io::ErrorKind::Interrupted } else { io::ErrorKind::BrokenPipe });
+            assert_eq!(writes, 1);
+            assert!(!partial);
+        }
+        let mut partial = false;
+        let result = write_packet_chunks([&b"xy"[..]], &mut partial, |_, accepted| {
+            pipe_write_once(|| if accepted { Err(io::Error::from_raw_os_error(libc::EPIPE)) } else { Ok(1) })
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(partial);
+        let mut partial = false;
+        assert_eq!(write_packet_chunks([&b"x"[..]], &mut partial, |_, _|
+            pipe_write_once(|| Ok(0))).unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert!(!partial);
+    }
+
+    #[test]
+    fn w52_pipe_write_eintr_rechecks_pcm_freshness_and_wake_before_another_byte() {
+        let pts = 9_000_000_000;
+        let clock = PcmVideoClock::default();
+        clock.publish(pts, pts, || {});
+        let mut attempts = 0;
+        let mut writes = 0;
+        let mut fault = false;
+        let mut partial = false;
+        let result = write_packet_chunks([&b"x"[..]], &mut partial, |_, accepted| {
+            assert!(!accepted);
+            let now = pts + FRESH_NS + u64::from(attempts != 0);
+            attempts += 1;
+            write_live_pcm(pts, || Ok(now), &mut fault, || pipe_write_once(|| {
+                writes += 1;
+                Err(io::Error::from_raw_os_error(libc::EINTR))
+            }))
+        });
+        assert!(result.is_err() && fault && !partial);
+        assert_eq!((attempts, writes), (2, 1));
+        assert_eq!(clock.pcm_end.load(Ordering::Acquire), 0);
+
+        let mut attempts = 0;
+        let mut fault = false;
+        let mut partial = false;
+        let result = write_packet_chunks([&b"x"[..]], &mut partial, |_, _| {
+            attempts += 1;
+            write_live_pcm::<PipeWriteAttempt>(pts, || Err(io::Error::from_raw_os_error(libc::EINTR)), &mut fault,
+                || panic!("clock error must not enter the actual PCM pipe write"))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EINTR));
+        assert_eq!(attempts, 1);
+        assert!(fault && !partial);
+
+        let mut attempts = 0;
+        let mut writes = 0;
+        let mut partial = false;
+        let result = write_packet_chunks([&b"xy"[..]], &mut partial, |bytes, accepted| {
+            attempts += 1;
+            pcm_write_wake_current(attempts < 3)?;
+            pipe_write_once(|| {
+                writes += 1;
+                if accepted {
+                    assert_eq!(bytes, b"y");
+                    Err(io::Error::from_raw_os_error(libc::EINTR))
+                } else {
+                    Ok(1)
+                }
+            })
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((attempts, writes), (3, 2));
+        assert!(partial);
+        assert_eq!(clock.completed(), 0);
+    }
+
+    #[test]
     fn w52_pcm_write_retry_does_not_renew_source_freshness() {
         let pts = 9_000_000_000;
         let mut fault = false;
-        let blocked = write_live_pcm(pts, || Ok(pts + FRESH_NS), &mut fault, || {
+        let blocked = write_live_pcm::<usize>(pts, || Ok(pts + FRESH_NS), &mut fault, || {
             Err(io::ErrorKind::WouldBlock.into())
         });
         assert_eq!(blocked.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert!(!fault); // backpressure, not a failed proof
-        let retry = write_live_pcm(pts, || Ok(pts + FRESH_NS + 1), &mut fault, || {
+        let retry = write_live_pcm::<usize>(pts, || Ok(pts + FRESH_NS + 1), &mut fault, || {
             panic!("expired PCM must not reach the encoder, even on its first write")
         });
         assert!(retry.is_err());
         assert!(pcm_feed_failed(false, fault, false)); // a later stop cannot clear it
 
         let mut valid_fault = false;
-        assert_eq!(write_live_pcm(pts, || Ok(pts + FRESH_NS), &mut valid_fault, || Ok(1)).unwrap(), 1);
+        assert_eq!(write_live_pcm::<usize>(pts, || Ok(pts + FRESH_NS), &mut valid_fault, || Ok(1)).unwrap(), 1);
         assert!(!valid_fault);
     }
 
@@ -2641,11 +2855,15 @@ mod tests{
     fn w52_surface_rotation_fake_ffmpeg_ring_preserves_only_the_bound_30s() -> Result<()> {
         // Same shell-backed child/receipt boundary as the Iris abort fixture.
         // Opaque synthetic blocks, not decodable media. No device or codec.
+        // Match RecordingManager's ring_<numeric session>_<six-digit index>.ts
+        // contract exactly. A named fixture session is rejected by the real
+        // concat/receipt basename guard before checking any source timestamps.
+        const PREFIX: &str = "ring_1700000000_";
         let fake = r#"
 set -eu
 i=0
 while [ "$i" -lt 15 ]; do
-  name=$(printf 'ring_syn_%06d.ts' "$i")
+  name=$(printf '%s%06d.ts' "$2" "$i")
   dd bs=1 count=320 of="$1/$name" 2>/dev/null
   i=$((i + 1))
 done
@@ -2654,21 +2872,23 @@ IFS= read -r ready
 [ "$ready" = "close" ]
 i=0
 while [ "$i" -lt 15 ]; do
-  printf 'ring_syn_%06d.ts,%d,%d\n' "$i" "$((i * 2))" "$(((i + 1) * 2))"
+  printf '%s%06d.ts,%d.000000,%d.000000\n' "$2" "$i" "$((i * 2))" "$(((i + 1) * 2))"
   i=$((i + 1))
 done
 cat >/dev/null
 "#;
         for lost in [false, true] {
             let dir = tempfile::tempdir()?;
-            let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), "ring_syn_".into()));
+            let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), PREFIX.into()));
             let mut cmd = media_command(Path::new("/bin/sh"));
-            cmd.args(["-c", fake, "--"]).arg(dir.path()).stdin(Stdio::piped()).stderr(Stdio::null());
+            cmd.args(["-c", fake, "--"]).arg(dir.path()).arg(PREFIX)
+                .stdin(Stdio::piped()).stderr(Stdio::null());
             let mut children = EncodeChildren::spawn_managed(cmd, None, OutputEvidence::SegmentReceipts)?;
             let pipe = children.take_receipt_pipe()?;
             let read = ledger.clone();
             let reader = thread::spawn(move || read_segment_receipts(pipe, &read));
             let mut encoder = Encoder { children, finalized: None, receipts: Some(reader), replay: Some(ledger.clone()) };
+            assert!(!replay_ring_ready(&ledger)?); // source/process alone is not a close receipt
             let out = encoder.children.video.stdin.as_mut().unwrap();
             let baseline = Spec { format: XR24, width: 2, height: 2, stride: 8 };
             let pts0 = 1_000_000_000;
@@ -2703,6 +2923,7 @@ cat >/dev/null
                 |s| s.next_seq < 15 && !s.ended && s.error.is_none()).unwrap();
             assert_eq!((state.error, state.next_seq), (None, 15));
             drop(state);
+            assert!(replay_ring_ready(&ledger)?);
             // Freeze before EOF; the last sample is the excluded half-open edge.
             let read = ledger.admit_at(30, at).map_err(io::Error::other)?;
             assert_eq!((read.begin, read.end), (0, 30_000));
@@ -2717,13 +2938,47 @@ cat >/dev/null
                 let segments = read.wait_closed().map_err(io::Error::other)?;
                 assert_eq!(segments.len(), 15);
                 let mut saved = Vec::new();
-                for segment in segments { saved.extend_from_slice(&std::fs::read(segment.path)?); }
+                for (index, segment) in segments.into_iter().enumerate() {
+                    let index = index as u64;
+                    assert_eq!(segment.seq, index);
+                    assert_eq!((segment.start_ms, segment.end_ms), (index * 2000, (index + 1) * 2000));
+                    assert_eq!(segment.path, dir.path().join(format!("{PREFIX}{index:06}.ts")));
+                    saved.extend_from_slice(&std::fs::read(segment.path)?);
+                }
                 assert_eq!(saved, expected); // first frame, row order, padding, and excluded tail
                 let stop = capture_stream_result(Err(cancelled()), true, true, StreamStatus::Occluded);
                 capture_end(stop, true, true, encoder.finish(|| Ok(())))?;
             }
             assert!(encoder.children.video.try_wait()?.is_some());
             assert!(encoder.receipts.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn w52_ring_close_reader_rejects_non_numeric_and_foreign_session() -> Result<()> {
+        // Equal CSV shape/timing cannot authorize a nonnumeric or foreign
+        // session basename. Neither case is accepted/readied or published.
+        let dir = tempfile::tempdir()?;
+        for (prefix, name, error) in [
+            ("ring_syn_", "ring_syn_000000.ts", "Invalid replay segment receipt"),
+            ("ring_1700000000_", "ring_1700000001_000000.ts", "Foreign replay segment"),
+        ] {
+            // A real, non-empty synthetic file does not confer ownership.
+            std::fs::write(dir.path().join(name), [0u8; 320])?;
+            let ledger = ReplayLedger::new(dir.path().to_owned(), prefix.into());
+            let now = Instant::now();
+            for i in 0..=20u64 {
+                ledger.note_source_frame(now, 1_000_000_000 + i * 100_000_000).map_err(io::Error::other)?;
+            }
+            let csv = format!("{name},0.000000,2.000000\n");
+            read_segment_receipts(csv.as_bytes(), &ledger);
+            {
+                let state = ledger.state.lock().unwrap();
+                assert_eq!((state.error, state.next_seq), (Some(error), 0));
+                assert!(state.closed.is_empty());
+            }
+            assert!(replay_ring_ready(&ledger).is_err());
         }
         Ok(())
     }
