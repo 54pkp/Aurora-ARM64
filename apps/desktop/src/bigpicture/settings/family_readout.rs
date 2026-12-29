@@ -28,11 +28,12 @@ impl FamilyReceiptStamp {
 #[derive(Default)]
 pub(super) struct FamilyReadout {
     receipt: Option<Receipt>,
-    last_refresh: Option<(SteamId, FamilyReceiptStamp)>,
+    last_refresh: Option<(SteamId, u64, FamilyReceiptStamp)>,
 }
 
 struct Receipt {
     owner: SteamId,
+    epoch: u64,
     received: FamilyReceiptStamp,
     snapshot: Snapshot,
     // A roster receipt alone is not permission to display live copy use.
@@ -121,7 +122,7 @@ impl FamilyReadout {
     }
 
     pub(super) fn manual_wait(&self, owner: SteamId, now: FamilyReceiptStamp) -> Option<Duration> {
-        let (who, at) = self.last_refresh?;
+        let (who, _, at) = self.last_refresh?;
         if who != owner { return None; }
         wait_left(at, now, MANUAL_RETRY)
     }
@@ -132,10 +133,11 @@ impl FamilyReadout {
         let Some(owner) = active_account(state) else { return false };
         if !manual && self.current(state, now).is_some() { return false; }
         let interval = if manual { MANUAL_RETRY } else { MAX_AGE };
-        if self.last_refresh.is_some_and(|(who, at)| who == owner && wait_left(at, now, interval).is_some()) {
+        if self.last_refresh.is_some_and(|(who, epoch, at)| who == owner && epoch == state.launch_epoch
+            && wait_left(at, now, interval).is_some()) {
             return false;
         }
-        self.last_refresh = Some((owner, now));
+        self.last_refresh = Some((owner, state.launch_epoch, now));
         true
     }
 
@@ -146,6 +148,14 @@ impl FamilyReadout {
         &mut self, state: &State, event: &Event, received: Option<FamilyReceiptStamp>, now: FamilyReceiptStamp,
     ) {
         let me = active_account(state);
+        // LaunchEpoch retires State.family even when the account and link
+        // stay the same. A prior request must not throttle its replacement.
+        if self.last_refresh.is_some_and(|(owner, epoch, _)| Some(owner) != me || epoch != state.launch_epoch) {
+            self.last_refresh = None;
+        }
+        if self.receipt.as_ref().is_some_and(|r| r.epoch != state.launch_epoch) {
+            self.receipt = None;
+        }
         if me.is_none()
             || self.receipt.as_ref().is_some_and(|r| Some(r.owner) != me)
             || matches!(event, Event::Link(_) | Event::LoggedIn { .. } | Event::LoggedOut { .. }
@@ -179,7 +189,7 @@ impl FamilyReadout {
                     let occupancy_scope = family_guard_scope(state)
                         .filter(FamilyGuardScope::has_connection_identity);
                     let authority=client::family::ScopedValue::new(state, ());
-                    Some(Receipt { owner: *steam_id, received, snapshot, occupancy_scope, authority })
+                    Some(Receipt { owner: *steam_id, epoch: state.launch_epoch, received, snapshot, occupancy_scope, authority })
                 });
         }
     }
@@ -192,8 +202,8 @@ impl FamilyReadout {
             ctx.request_repaint_after(until_stale);
             return snapshot.rows_at(now, occupancy_state);
         }
-        if let Some((who, at)) = self.last_refresh
-            && Some(who) == active_account(state)
+        if let Some((who, epoch, at)) = self.last_refresh
+            && Some(who) == active_account(state) && state.launch_epoch == epoch
             && let Some(left) = wait_left(at, now, MAX_AGE) {
             ctx.request_repaint_after(left);
         }
@@ -211,6 +221,7 @@ impl FamilyReadout {
         let fresh = self.receipt.as_ref().and_then(|r| {
             let live = state.family.as_ref()?.as_ref().ok()?;
             (active_account(state) == Some(r.owner)
+                && r.epoch == state.launch_epoch
                 && status_matches_viewer(r.owner, live)
                 && r.snapshot.matches_roster(r.owner, live)
                 && match r.authority.as_ref(){
@@ -250,9 +261,13 @@ fn info(label: impl Into<String>, value: impl Into<String>) -> Row {
 }
 
 fn caption(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-        .take(72).collect::<String>().trim().to_owned()
+    let mut chars = text.trim().chars().filter(|c| !c.is_control()
+        && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+    let mut value = chars.by_ref().take(72).collect::<String>().trim().to_owned();
+    if !value.is_empty() && chars.next().is_some() {
+        value.push('…');
+    }
+    value
 }
 
 impl Snapshot {
@@ -433,7 +448,10 @@ impl Catalog {
             // display ordinal, never raw account IDs or a guessed title match.
             let mut label=if self.titles.iter().filter(|other|other.title==title.title).count()>1{
                 let ordinal=self.titles.iter().filter(|other|other.title==title.title && other.app_id<=title.app_id).count();
-                format!("{} ({ordinal})",title.title)
+                // The three-line label can elide a trailing ordinal. Keep it
+                // first when sanitization already had to shorten the title.
+                if title.title.ends_with('…') { format!("({ordinal}) {}", title.title) }
+                else { format!("{} ({ordinal})",title.title) }
             }else{title.title.clone()};
             // Also disambiguate an actual title that itself contains the
             // ordinal spelling; deterministic AppID ordering, no raw IDs.
@@ -590,6 +608,65 @@ mod tests {
         assert!(rows.contains(&("Shared fixture (1)".into(),"2 copies · 1 in use by other family members".into())));
         assert!(rows.contains(&second) && !rows.contains(&first));
         assert!(!rows.iter().any(|(label,_)|label.contains('#')));
+    }
+
+    #[test]
+    fn w51_family_epoch_retires_refresh_wait_and_uncredentialed_roster() {
+        let ctx = egui::Context::default();
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let epoch = |epoch| Event::LaunchEpoch { owner: 7, epoch };
+        let roster = || Event::Family { steam_id: 7, result: Ok(fixture("Old title", 7)) };
+        apply(&mut page, &mut state, login(7), None, now);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, now);
+        apply(&mut page, &mut state, epoch(1), None, now);
+        assert!(page.begin_refresh(&state, now, false));
+        apply(&mut page, &mut state, roster(), Some(now), now);
+        apply(&mut page, &mut state, epoch(1), None, now);
+        assert!(page.current(&state, now).is_some() && page.manual_wait(7, now).is_some());
+        apply(&mut page, &mut state, epoch(2), None, now);
+        state.apply(&roster()); // Identical cold cache without a stamped new receipt.
+        assert!(page.manual_wait(7, now).is_none());
+        assert!(!english(|| page.rows(&ctx, &state, now)).iter().any(|(l, _)| l == "Old title"));
+        assert!(page.begin_refresh(&state, now, false));
+        assert!(!page.begin_refresh(&state, now, false));
+    }
+
+    #[test]
+    fn w51_family_long_shared_titles_keep_occupancy_distinct_and_revoke_on_denial() {
+        let ctx = egui::Context::default();
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        apply(&mut page, &mut state, login(7), None, now);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, now);
+        apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, now);
+        let prefix = "共".repeat(72);
+        let mut status = fixture(&format!("{prefix}A"), 7);
+        status.role = FamilyRole::Child;
+        let group = status.family.as_mut().unwrap();
+        group.members[0].role = FamilyRole::Child;
+        group.members[1].role = FamilyRole::Adult;
+        group.invites.push((42, FamilyRole::Adult));
+        group.shared.push(SharedApp {
+            app_id: 72, name: format!("\u{2066}{prefix}\u{2028}B"), owners: vec![9], excluded: false,
+        });
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status.clone()) }, Some(now), now);
+        apply(&mut page, &mut state, Event::FamilyRunningApps {
+            steam_id: 7, family_id: 41, apps: vec![model::FamilyRunningApp {
+                app_id: 72, playing_members: vec![model::FamilyPlayingMember { member: 9, owner: 9 }],
+            }],
+        }, None, now);
+        let rows = english(|| page.rows(&ctx, &state, now));
+        assert!(rows.contains(&("Outgoing invitations".into(), "Unavailable".into())));
+        assert!(rows.contains(&(format!("(1) {prefix}…"), "2 copies · Copy use not verified".into())));
+        assert!(rows.contains(&(format!("(2) {prefix}…"), "1 copy · 1 in use by other family members".into())));
+        status.family.as_mut().unwrap().shared_available = false;
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status) }, Some(now), now);
+        let rows = english(|| page.rows(&ctx, &state, now));
+        assert!(rows.contains(&("Shared library".into(), "Unavailable".into())));
+        assert!(!rows.iter().any(|(l, v)| l.contains(&prefix) || v.contains("in use")));
     }
 
     #[test]
