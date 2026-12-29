@@ -2746,7 +2746,7 @@ impl BigPicture {
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
         steam_ui::compat_feedback::retire(self);
-        dispatch_accessibility_reader(focus::reader::retire(ctx));
+        dispatch_accessibility_reader(focus::reader::revoke_frame(ctx));
         self.startup_movie.leave(ctx);
         input::reset_voice_ptt();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7389,7 +7389,7 @@ pub(crate) fn side_pad(screen: Rect, s: f32, deck_mode: bool, zoom: f32) -> f32 
 }
 
 pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
-    dispatch_accessibility_reader(focus::reader::retire(ui.ctx()));
+    dispatch_accessibility_reader(focus::reader::revoke_frame(ui.ctx()));
     app.bigpicture.startup_movie.retire(ui.ctx());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     app.bigpicture.guard_decky(false, &app.state);
@@ -7408,6 +7408,14 @@ fn dispatch_accessibility_reader(effect: focus::reader::Effect) {
     }
     #[cfg(test)]
     let _ = effect;
+}
+
+fn observe_accessibility_reader_privacy(ctx: &egui::Context, covered: bool) -> focus::reader::Effect {
+    if covered || !handoff::focused(ctx) {
+        focus::reader::revoke_frame(ctx)
+    } else {
+        focus::reader::Effect::None
+    }
 }
 
 fn set_accessibility_reader(ctx: &egui::Context, settings: system::accessibility::ReaderSettings) {
@@ -7558,6 +7566,161 @@ mod reader_boundary_tests {
         effects
     }
 
+    #[derive(Clone, Copy)]
+    enum PrivacyPaint {
+        Public,
+        CoverAtStartThenDismiss,
+        LateCoverThenDismiss,
+        Covered,
+        NoLogicalFocus,
+        DifferentUnpaintedFocus,
+        VisibleUnoffered,
+        ClippedSameFocus,
+        Unfocused,
+        Disabled,
+    }
+
+    #[derive(Default)]
+    struct FakeReaderSink {
+        active: Option<String>,
+        pending: Option<String>,
+        admitted: Vec<String>,
+        cancellations: usize,
+    }
+
+    impl FakeReaderSink {
+        fn consume(&mut self, effect: Effect) {
+            match effect {
+                Effect::None => {}
+                Effect::Speak(label) => {
+                    self.admitted.push(label.clone());
+                    self.pending = Some(label);
+                }
+                Effect::Cancel => {
+                    self.active = None;
+                    self.pending = None;
+                    self.cancellations += 1;
+                }
+            }
+        }
+    }
+
+    fn privacy_paint(
+        ctx: &egui::Context,
+        sink: &mut FakeReaderSink,
+        label: &str,
+        paint: PrivacyPaint,
+    ) -> usize {
+        use PrivacyPaint::*;
+        let row = Id::new("w52-reader-public-fixture");
+        let moved = Id::new("w52-reader-unoffered-fixture");
+        let scope = Scope { owner: 1, login: 2, visit: 3, layer: Layer::Page };
+        let mut passes = 0;
+        let input = egui::RawInput { focused: !matches!(paint, Unfocused), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx();
+            let first = passes == 0;
+            passes += 1;
+            let early_cover = matches!(paint, Covered) || (first && matches!(paint, CoverAtStartThenDismiss));
+            sink.consume(observe_accessibility_reader_privacy(ctx, early_cover));
+            if matches!(paint, Disabled) {
+                // Same setting-off path as set_accessibility_reader, but no worker.
+                sink.consume(reader::retire(ctx));
+            }
+            reader::begin(ctx, !matches!(paint, Disabled));
+            reader::begin_layer(ctx, Some(scope));
+            if !matches!(paint, DifferentUnpaintedFocus | VisibleUnoffered | ClippedSameFocus) {
+                reader::offer_reader_label(ctx, row, true, label);
+            }
+            if first && matches!(paint, CoverAtStartThenDismiss | LateCoverThenDismiss) {
+                if matches!(paint, LateCoverThenDismiss) {
+                    sink.consume(observe_accessibility_reader_privacy(ctx, true));
+                }
+                // A dismissed privacy owner must not be forgotten by the
+                // final select nor by the subsequent retained pass.
+                sink.consume(observe_accessibility_reader_privacy(ctx, false));
+                ctx.request_discard("synthetic privacy owner");
+            }
+            let (logical, visible) = match paint {
+                NoLogicalFocus => (None, None),
+                DifferentUnpaintedFocus => (Some(moved), None),
+                VisibleUnoffered => (Some(moved), Some(moved)),
+                ClippedSameFocus => (Some(row), None),
+                _ => (Some(row), Some(row)),
+            };
+            sink.consume(reader::select_public(ctx, Some(scope), logical, visible));
+            sink.consume(end_accessibility_reader_pass(ctx, i18n::Lang::English));
+        });
+        out.textures_delta.clear();
+        passes
+    }
+
+    #[test]
+    fn w52_reader_private_owner_cancels_on_discard_and_blocks_same_frame_reveal() {
+        use PrivacyPaint::*;
+        for edge in [CoverAtStartThenDismiss, LateCoverThenDismiss] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+            let mut sink = FakeReaderSink::default();
+            privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+            sink.active = sink.pending.take();
+            privacy_paint(&ctx, &mut sink, "Public beta", Public);
+            assert_eq!(sink.active.as_deref(), Some("Public alpha"));
+            assert_eq!(sink.pending.as_deref(), Some("Public beta"));
+
+            assert_eq!(privacy_paint(&ctx, &mut sink, "Public beta", edge), 2);
+            assert_eq!(sink.cancellations, 1);
+            assert!(sink.active.is_none() && sink.pending.is_none());
+            assert_eq!(sink.admitted.len(), 2);
+
+            for _ in 0..3 {
+                privacy_paint(&ctx, &mut sink, "Public beta", Covered);
+            }
+            assert_eq!(sink.cancellations, 1);
+            privacy_paint(&ctx, &mut sink, "Public beta", Public);
+            privacy_paint(&ctx, &mut sink, "Public beta", Public);
+            assert_eq!(sink.admitted.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["Public alpha", "Public beta", "Public beta"]);
+        }
+    }
+
+    #[test]
+    fn w52_reader_private_owner_real_focus_loss_releases_without_reflow_dedupe() {
+        use PrivacyPaint::*;
+        for loss in [NoLogicalFocus, DifferentUnpaintedFocus, VisibleUnoffered, Unfocused, Disabled] {
+            let ctx = egui::Context::default();
+            let mut sink = FakeReaderSink::default();
+            privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+            privacy_paint(&ctx, &mut sink, "Public alpha", loss);
+            assert_eq!(sink.cancellations, 1);
+            assert!(sink.active.is_none() && sink.pending.is_none());
+            privacy_paint(&ctx, &mut sink, "Public alpha", loss);
+            privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+            privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+            assert_eq!(sink.cancellations, 1);
+            assert_eq!(sink.admitted.len(), 2);
+        }
+    }
+
+    #[test]
+    fn w52_reader_private_owner_keeps_only_the_proven_reflow_pickup() {
+        use PrivacyPaint::*;
+        let ctx = egui::Context::default();
+        let mut sink = FakeReaderSink::default();
+        privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+        privacy_paint(&ctx, &mut sink, "Public alpha", ClippedSameFocus);
+        privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+        assert_eq!(sink.cancellations, 1);
+        assert_eq!(sink.admitted.len(), 1);
+
+        privacy_paint(&ctx, &mut sink, "Public alpha", ClippedSameFocus);
+        privacy_paint(&ctx, &mut sink, "Public alpha", Covered);
+        privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+        privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+        assert_eq!(sink.cancellations, 2);
+        assert_eq!(sink.admitted.len(), 2);
+    }
+
     #[test]
     fn w52_voice_friend_readout_root_candidate_retires_replaced_voice_session() {
         use model::voice::VoiceSessionScope;
@@ -7631,6 +7794,9 @@ mod reader_boundary_tests {
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     install_accessibility_reader_retained_pass(ui.ctx());
     publish_accessibility_reader_boundary(ui.ctx(), app.state.link);
+    // Sample the real view before PIN/account reconciliation or input can
+    // dismiss a privacy owner during the first (possibly discarded) pass.
+    app.bigpicture.observe_reader_privacy(ui.ctx(), app);
     // App UI can drain newer actor events after App logic's ROOT poll; do not
     // authorize menu input against the earlier state in that same frame.
     if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
@@ -7644,7 +7810,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         // Do not let an already-open decoder keep playing under another
         // successful full-frame owner. The saver does not own real power.
         app.bigpicture.startup_movie.leave(ui.ctx());
-        dispatch_accessibility_reader(focus::reader::retire(ui.ctx()));
+        dispatch_accessibility_reader(focus::reader::revoke_frame(ui.ctx()));
         return;
     }
     let mut bp = std::mem::take(&mut app.bigpicture);
@@ -7693,6 +7859,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         color_pass::retire_root_night(ui.ctx());
     }
     bp.frame(app, ui, actions);
+    bp.observe_reader_privacy(ui.ctx(), app);
     // If a boundary changed while this pass was being built, discard its
     // labels and wait for a fresh retained paint, never relabel old text.
     publish_accessibility_reader_boundary(ui.ctx(), app.state.link);
@@ -8669,6 +8836,20 @@ impl BigPicture {
             || steam_ui::game_menus::private_beta_input_fenced(ctx)
     }
 
+    fn reader_private_owner(&self, ctx: &egui::Context, app: &SteamApp) -> bool {
+        self.reader_sensitive_cover(ctx) || app.launch_popup.is_some()
+            || settings::quick_chat_host::private_surface(self, ctx)
+            || input::menu_chords::modal_fenced(ctx)
+    }
+
+    fn observe_reader_privacy(&self, ctx: &egui::Context, app: &SteamApp) {
+        if ctx.viewport_id() == egui::ViewportId::ROOT {
+            dispatch_accessibility_reader(observe_accessibility_reader_privacy(
+                ctx, self.reader_private_owner(ctx, app),
+            ));
+        }
+    }
+
     fn authenticated_voice_reader_page(page: Page, state: &client::State) -> bool {
         matches!(page, Page::Voice(session, _) if steam_ui::voice_session(state) == Some(session))
     }
@@ -8680,7 +8861,7 @@ impl BigPicture {
         if ctx.viewport_id() != egui::ViewportId::ROOT || !handoff::focused(ctx)
             || !self.active || !self.is_steam_skin() || app.demo || app.exiting
             || !focus::reader::preference_read_known(ctx)
-            || app.launch_popup.is_some() || self.reader_sensitive_cover(ctx)
+            || self.reader_private_owner(ctx, app)
         {
             return None;
         }
@@ -8752,6 +8933,7 @@ impl BigPicture {
         // A sensitive owner present at the start of this paint may close on
         // this very input edge; never speak its underlying pre-reveal frame.
         let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some();
+        self.observe_reader_privacy(&ctx, app);
         // A sensitive owner can close midway through a pass. Require the
         // same public launcher page on both sides of all input handling.
         let lens_start = if self.magnifier_active { magnifier::public_page(self, app, &ctx) } else { None };
@@ -8811,6 +8993,7 @@ impl BigPicture {
         let preview_visit=(self.page()==Page::Settings && self.settings.is_section(settings::APPEARANCE))
             .then_some(self.page_focus_epoch);
         if self.startup_movie.prepare(app,&ctx,movie_safe,preview_visit) {
+            dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));
             settings::quick_chat_host::retire_for_cover(self,&ctx);
             let mut cancel=false;
             if ctx.current_pass_index()==0 && !ctx.will_discard() {
@@ -9301,6 +9484,7 @@ impl BigPicture {
             presses.push(edge);
         }
         if settings::input_test(self, ui, &t, s, &presses, app.prefs.bigpicture_swap_ab) {
+            dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));
             return;
         }
         // A simultaneous B always belongs to the current top surface. It
@@ -9717,6 +9901,7 @@ impl BigPicture {
                             break;
                         }
                         if !app.exiting && !app.demo && self.return_to_qam_from_voice(&app.state, &ctx, now) {
+                            dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));
                             nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                             ctx.request_repaint();
                             // The exact old drawer becomes interactive only in a later pass.
@@ -10287,6 +10472,7 @@ impl BigPicture {
         // Capture the actual painted visit after any input-time navigation.
         let painted_page = self.page();
         let painted_focus_epoch = self.page_focus_epoch;
+        self.observe_reader_privacy(&ctx, f.app);
         let speech_page_scope = (!speech_sensitive_at_start && !overlay_blocks_bg && !view_layout_frame)
             .then(|| self.public_reader_scope(&ctx, f.app, focus::reader::Layer::Page)).flatten();
         focus::reader::begin_layer(&ctx, speech_page_scope);
@@ -10588,6 +10774,9 @@ impl BigPicture {
             self.focus.paint_ring(ui, &t, s, 12.0 * s, ring_clip);
         }
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
+        // Chrome/body input may have opened a covering owner after the
+        // page offer. Observe it before any drawer or modal can close it.
+        self.observe_reader_privacy(&ctx, f.app);
         let modal_covers_drawers = self.pin_modal_open() || self.cloud_conflict.is_open() || self.launch_dialog || self.activate_product.is_open();
         let root_drawer_fenced = root_drawer_changed || root_drawer_reopening || root_return_replay
             || (steam_launcher && (top_input.pointer || top_input.confirm_keys));
@@ -10727,6 +10916,7 @@ impl BigPicture {
                 screens::apply_library_action(self, ui, &mut f, act);
             }
         }
+        self.observe_reader_privacy(&ctx, f.app);
         if self.cloud_conflict.is_open() && !self.pin_modal_open() {
             cloud_conflict::show(self, ui, &mut f, drawer_screen, &conflict_presses);
             self.sync_modal_focus_arbitration();
@@ -11130,22 +11320,24 @@ impl BigPicture {
         // Only the last painted owner can supply the final focused, fully
         // visible row. A later owner or sensitive modal retires old offers.
         use focus::reader::Layer as SpeechLayer;
-        let (speech_scope, speech_focus) = if speech_sensitive_at_start || modal_covers_drawers || osk_active || view_layout_transition
-            || private_beta_fenced || self.reader_sensitive_cover(&ctx)
+        let (speech_scope, public_focus) = if speech_sensitive_at_start || modal_covers_drawers || osk_active || view_layout_transition
+            || private_beta_fenced || self.reader_private_owner(&ctx, f.app)
             || !self.page_focus_frame_current(&painted_page, painted_focus_epoch)
         {
             (None, None)
         } else if let Some(qam) = self.quick_access.as_ref() {
-            (self.public_reader_scope(&ctx, f.app, SpeechLayer::Qam),
-                qam.active_focus().reader_visible_focus(&ctx))
+            (self.public_reader_scope(&ctx, f.app, SpeechLayer::Qam), Some(qam.active_focus()))
         } else if let Some(menu) = self.menu.as_ref() {
-            (self.public_reader_scope(&ctx, f.app, SpeechLayer::Menu),
-                menu.focus().reader_visible_focus(&ctx))
+            (self.public_reader_scope(&ctx, f.app, SpeechLayer::Menu), Some(menu.focus()))
         } else {
-            (self.public_reader_scope(&ctx, f.app, SpeechLayer::Page),
-                self.focus.reader_visible_focus(&ctx))
+            (self.public_reader_scope(&ctx, f.app, SpeechLayer::Page), Some(&self.focus))
         };
-        focus::reader::select_with_scope(&ctx, speech_scope, speech_focus);
+        dispatch_accessibility_reader(focus::reader::select_public(
+            &ctx,
+            speech_scope,
+            public_focus.and_then(|focus| focus.current),
+            public_focus.and_then(|focus| focus.reader_visible_focus(&ctx)),
+        ));
         if self.magnifier_active && let Some(scope)=lens_start
             && !speech_sensitive_at_start && !modal_covers_drawers && !osk_active
             && !view_layout_transition && !private_beta_fenced

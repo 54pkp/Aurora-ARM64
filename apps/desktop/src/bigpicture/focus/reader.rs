@@ -70,15 +70,19 @@ struct Arbiter {
     // Dedupe only: this witness can never supply the next utterance.
     pickup: Option<Pickup>,
     completed: Option<Stamp>,
+    // A real private owner/focus loss belongs to the whole ROOT frame,
+    // even if egui discards its first pass and repaints an exposed row.
+    revoked_frame: Option<u64>,
 }
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) enum Effect { None, Cancel, Speak(String) }
 
 impl Arbiter {
     fn begin(&mut self, stamp: Stamp, enabled: bool) {
+        if self.revoked_frame == Some(stamp.frame) { return; }
         self.pass = Some(Pass {
             stamp, enabled, scope: None, offers: Offers::default(), final_label: None,
-            empty_selection: false, final_revoked: false,
+            empty_selection: false, final_revoked: true,
         });
     }
     fn layer(&mut self, stamp: Stamp, scope: Option<Scope>) {
@@ -87,7 +91,7 @@ impl Arbiter {
             pass.offers = Offers::default();
             pass.final_label = None;
             pass.empty_selection = false;
-            pass.final_revoked = false;
+            pass.final_revoked = true;
         }
     }
     fn offer(&mut self, stamp: Stamp, id: Id, focused: bool, label: &str) {
@@ -107,15 +111,45 @@ impl Arbiter {
                 .and_then(|(scope, id)| pass.offers.choose(scope, id));
         }
     }
+    fn select_public(
+        &mut self,
+        stamp: Stamp,
+        scope: Option<Scope>,
+        logical: Option<Id>,
+        visible: Option<Id>,
+    ) -> Effect {
+        if self.revoked_frame == Some(stamp.frame) { return Effect::None; }
+        let Some((scope, row)) = scope.zip(logical) else {
+            return self.revoke_frame(stamp);
+        };
+        self.select(stamp, Some(scope), visible.filter(|id| *id == row));
+        let Some(pass) = self.pass.as_ref().filter(|p| p.stamp == stamp && !p.final_revoked) else {
+            return self.revoke_frame(stamp);
+        };
+
+        // The existing clipped-layout pickup is not permission to keep an
+        // announcement for a disappeared/replaced selection or a visible,
+        // unoffered target. It requires the same public logical row; its
+        // text can only come from a new, fully visible retained offer.
+        if pass.final_label.is_none()
+            && !(visible.is_none() && pass.offers.rows.is_empty() && !pass.offers.ambiguous
+                && self.last.as_ref().is_some_and(|last| last.scope == scope && last.id == row))
+        {
+            return self.revoke_frame(stamp);
+        }
+        Effect::None
+    }
     fn end(&mut self, stamp: Stamp, retained: bool, focused: bool) -> Effect {
         // Focus loss is an actual window boundary, independent of discard.
-        if !focused { return self.retire() }
+        if !focused { return self.revoke_frame(stamp); }
+        if self.revoked_frame == Some(stamp.frame) { return Effect::None; }
         if !retained {
             // A speculative layout cannot replace speech. An explicit final
             // authority loss (e.g. sensitive cover) is different: revoke
             // even before the next retained pass, and never keep a pickup.
-            if self.pass.as_ref().is_some_and(|p| p.stamp == stamp && p.final_revoked) {
-                return self.retire();
+            if self.pass.as_ref().is_none_or(|p| p.stamp != stamp || p.final_revoked) {
+                // An unsealed/early-return pass did not prove public authority.
+                return self.revoke_frame(stamp);
             }
             self.pass = None;
             return Effect::None;
@@ -149,6 +183,10 @@ impl Arbiter {
             self.pickup = Some(Pickup { gap_frame: stamp.frame, previous: last });
         }
         Effect::Cancel
+    }
+    fn revoke_frame(&mut self, stamp: Stamp) -> Effect {
+        self.revoked_frame = Some(stamp.frame);
+        self.retire()
     }
     fn retire(&mut self) -> Effect {
         self.pass = None;
@@ -209,6 +247,26 @@ pub(crate) fn offer_accessibility(ctx: &Context, id: Id, full_visible_focus: boo
     });
     if let Some(label) = label { offer_reader_label(ctx, id, true, &label); }
 }
+pub(crate) fn select_public(
+    ctx: &Context,
+    scope: Option<Scope>,
+    logical: Option<Id>,
+    visible: Option<Id>,
+) -> Effect {
+    if !root(ctx) { return Effect::None; }
+    let stamp = Stamp::now(ctx);
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key()).select_public(stamp, scope, logical, visible))
+}
+
+/// Privacy or real owner loss must outlive any later pass of this frame.
+/// retire coalesces Cancel and clears both the offer and pickup witness.
+pub(crate) fn revoke_frame(ctx: &Context) -> Effect {
+    if !root(ctx) { return Effect::None; }
+    let stamp = Stamp::now(ctx);
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key()).revoke_frame(stamp))
+}
+
+#[cfg(test)]
 pub(crate) fn select_with_scope(ctx: &Context, final_scope: Option<Scope>, visible: Option<Id>) {
     if !root(ctx) { return }
     let stamp = Stamp::now(ctx);
@@ -342,7 +400,9 @@ mod tests {
                 "retire" => assert_eq!(a.retire(), Effect::None),
                 "lost-window" => {
                     assert_eq!(a.end(next, false, false), Effect::None);
-                    next = stamp(3,4);
+                    paint(&mut a, stamp(3,4), page, id, label, true);
+                    assert_eq!(a.end(stamp(3,4), true, true), Effect::None);
+                    next = stamp(4,5);
                 }
                 "changed-login" => owner.login += 1,
                 "changed-owner" => owner.owner += 1,
@@ -394,7 +454,9 @@ mod tests {
         assert_eq!(a.end(stamp(2,2), false, true), Effect::Cancel);
         assert!(a.pickup.is_none());
         paint(&mut a, stamp(2,3), page, id, label, true);
-        assert_eq!(a.end(stamp(2,3), true, true), Effect::Speak(label.into()));
+        assert_eq!(a.end(stamp(2,3), true, true), Effect::None);
+        paint(&mut a, stamp(3,4), page, id, label, true);
+        assert_eq!(a.end(stamp(3,4), true, true), Effect::Speak(label.into()));
     }
 
     #[test]
