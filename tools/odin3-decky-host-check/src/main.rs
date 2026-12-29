@@ -153,6 +153,20 @@ mod native_modal {
             None
         }
 
+        // This offline fixture never owns a native modal or a live view.
+        pub(crate) fn bind_view(&self, _view_token: u64) -> bool {
+            false
+        }
+
+        pub(crate) fn retire_for_view(&self, _view_token: u64) {}
+
+        pub(crate) fn confirm_current_view(
+            &self,
+            _view_token: u64,
+        ) -> Option<oneshot::Receiver<NativeModalOutcome>> {
+            None
+        }
+
         pub(crate) fn cancel_for_view(&self, _view_token: u64) {}
 
         pub(crate) fn set_status_toast(&self, _msg: &'static str) {}
@@ -172,6 +186,13 @@ mod native_modal {
             return Err("offline file picker service accepted");
         }
         let hub = NativeModalHub::default();
+        if hub.bind_view(1) || hub.confirm_current_view(1).is_some() {
+            return Err("offline file picker acquired native view");
+        }
+        hub.retire_for_view(1);
+        if hub.confirm_current_view(1).is_some() {
+            return Err("offline file picker retained retired view");
+        }
         let kind = NativeModalKind::FilePicker {
             plugin_name: super::NAME.to_owned(),
             req: FilePickerRequest { start_path: path.to_owned() },

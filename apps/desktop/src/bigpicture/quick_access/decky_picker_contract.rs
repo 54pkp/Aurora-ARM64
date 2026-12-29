@@ -18,6 +18,69 @@ impl PickerEpoch {
     }
 }
 
+/// One native host lifetime, with one outstanding modal request. A receipt is
+/// never the identity of its row, and a cancelled receipt is not reusable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ModalReceipt {
+    pub(super) view: u64,
+    pub(super) serial: u64,
+}
+
+#[derive(Default)]
+pub(super) struct ModalReceiptScope {
+    view: Option<u64>,
+    serial: PickerEpoch,
+    active: Option<ModalReceipt>,
+    retired: bool,
+    suspended: bool,
+}
+impl ModalReceiptScope {
+    // Bind at actual native runtime creation, even if temporarily suspended.
+    // No plugin-provided identifier can switch this one host's token.
+    pub(super) fn bind(&mut self, view: u64) -> bool {
+        if self.retired || view == 0 || self.view.is_some_and(|bound| bound != view) { return false; }
+        self.view = Some(view);
+        true
+    }
+    pub(super) fn permits_view(&self, view: u64) -> bool {
+        self.is_live() && self.view == Some(view)
+    }
+    pub(super) fn retire_view(&mut self, view: u64) -> bool {
+        if self.view != Some(view) { return false; }
+        self.retire();
+        true
+    }
+    pub(super) fn begin(&mut self, view: u64) -> Option<ModalReceipt> {
+        if !self.is_live() || self.active.is_some() || !self.bind(view) { return None; }
+        let receipt = ModalReceipt { view, serial: self.serial.next()? };
+        self.active = Some(receipt);
+        Some(receipt)
+    }
+    pub(super) fn accepts(&self, receipt: ModalReceipt) -> bool {
+        self.is_live() && self.active == Some(receipt)
+    }
+    pub(super) fn finish(&mut self, receipt: ModalReceipt) -> bool {
+        if !self.accepts(receipt) { return false; }
+        self.active = None;
+        true
+    }
+    pub(super) fn cancel(&mut self) {
+        self.active = None;
+    }
+    pub(super) fn suspend(&mut self) {
+        self.cancel();
+        self.suspended = true;
+    }
+    pub(super) fn resume(&mut self) {
+        if !self.retired { self.suspended = false; }
+    }
+    pub(super) fn retire(&mut self) {
+        self.cancel();
+        self.retired = true;
+    }
+    pub(super) fn is_live(&self) -> bool { !self.retired && !self.suspended }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ObjectProof {
     pub(super) mount: u64,
@@ -176,6 +239,36 @@ mod tests {
     }
 
     #[test]
+    fn w52_native_modal_receipt_is_bound_to_one_request_and_view() {
+        let mut old = ModalReceiptScope::default();
+        assert!(old.begin(0).is_none());
+        let first = old.begin(7).unwrap();
+        assert!(old.accepts(first));
+        assert!(old.begin(7).is_none() && old.begin(8).is_none());
+        old.cancel(); // B, or a lost response channel
+        assert!(!old.finish(first));
+        assert!(old.begin(8).is_none()); // a different host must get its own hub
+        let second = old.begin(7).unwrap();
+        assert_ne!(first, second);
+        assert!(!old.finish(first));
+        assert!(old.finish(second) && !old.finish(second));
+        let hidden = old.begin(7).unwrap();
+        old.suspend();
+        assert!(!old.accepts(hidden) && old.begin(7).is_none());
+        old.resume();
+        let fresh = old.begin(7).unwrap();
+        assert!(!old.finish(hidden) && old.accepts(fresh));
+        assert!(!old.retire_view(8));
+        assert!(old.retire_view(7));
+        old.resume();
+        assert!(!old.accepts(fresh) && old.begin(7).is_none());
+
+        let mut replacement = ModalReceiptScope::default();
+        let new = replacement.begin(8).unwrap();
+        assert!(replacement.accepts(new) && !replacement.accepts(fresh));
+    }
+
+    #[test]
     fn w52_picker_mount_proof_distinguishes_unmount_replacement_and_escaped_name() {
         let old = r"1 0 8:1 / / rw - ext4 /dev/fake rw
 20 1 8:2 / /mnt/My\040Drive rw - ext4 /dev/fake rw";
@@ -192,6 +285,17 @@ mod tests {
         let first=visit.next().unwrap();
         let second=visit.next().unwrap();
         assert!(!visit.accepts(first) && visit.accepts(second));
+    }
+
+    #[test]
+    fn w52_new_modal_receipt_waits_for_old_contact_release() {
+        let geometry = [0., 0., 100., 100., 0., 100., 0., 1.];
+        let mut witness = PickerPointer::default(); // fresh receipt
+        assert!(!witness.allows(10, geometry, true, true, false));
+        assert!(!witness.allows(11, geometry, false, true, false));
+        assert!(!witness.allows(12, geometry, false, false, true));
+        assert!(!witness.allows(12, geometry, false, false, true));
+        assert!(witness.allows(13, geometry, false, true, true));
     }
 
     #[test]

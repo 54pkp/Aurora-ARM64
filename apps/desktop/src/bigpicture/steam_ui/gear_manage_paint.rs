@@ -316,3 +316,39 @@ fn w52_gear_local_scope_uses_legible_ink_in_actual_idle_hover_and_focus_faces() 
         assert_eq!(count,1);
     }
 }
+
+
+#[cfg(test)]
+#[test]
+fn w52_manage_low_anchor_keeps_first_and_last_core_rows_inside_the_drawer() {
+    // Same CSS units used by FlatContextList; the drawer ends before the
+    // footer. At either supported scale the bottom clamp must not sacrifice
+    // the last row or move the child horizontally away from its parent.
+    for s in [1.42_f32, 1.42 * 1.5] {
+        let bounds = Rect::from_min_max(pos2(0.0, 40.0 * s), pos2(1920.0, 1080.0 - 42.0 * s));
+        let m = SideMetrics {
+            width: 280.0 * s,
+            row_h: 48.0 * s,
+            margin: 16.0 * s,
+            center_bias: 3.0 * s,
+        };
+        let gap = 2.0 * s;
+        let parent_h = 7.0 * m.row_h + 2.0 * gap;
+        let centered = Rect::from_min_size(
+            pos2(bounds.center().x - m.width * 0.5, bounds.bottom() - m.margin - parent_h),
+            vec2(m.width, parent_h),
+        );
+        let core_h = 3.0 * m.row_h + gap;
+        let last_anchor = 6.0 * m.row_h + 2.0 * gap;
+        let (parent, child) = side_panels(bounds, centered, m, last_anchor, core_h).unwrap();
+        assert!(bounds.expand(0.01).contains_rect(parent));
+        assert!(bounds.expand(0.01).contains_rect(child));
+        assert!((parent.right() - child.left()).abs() < 0.01);
+        assert!((child.bottom() - (bounds.bottom() - m.margin)).abs() < 0.01);
+        let first = Rect::from_min_size(child.min, vec2(child.width(), m.row_h));
+        let last = Rect::from_min_size(pos2(child.left(), child.bottom() - m.row_h), vec2(child.width(), m.row_h));
+        assert!(child.expand(0.01).contains_rect(first));
+        assert!(child.expand(0.01).contains_rect(last));
+        assert!(!first.intersect(last).is_positive());
+    }
+}

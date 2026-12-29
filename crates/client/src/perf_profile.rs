@@ -709,6 +709,31 @@ impl ProfilePersistenceTracker {
         } else { ProfilePersistenceStatus::Pending }
     }
 
+    /// Unsettled edits from the current editor, independent of the viewed
+    /// profile. In particular, Home can have a verified global preference and
+    /// still owe a save for a per-game override no longer on screen.
+    pub fn session_status(&self, current: &ProfileStore) -> Option<ProfilePersistenceStatus> {
+        use ProfilePersistenceStatus::*;
+        let mut pending = false;
+        for &scope in self.required.keys() {
+            match self.scope_status(current, scope) {
+                Failed => return Some(Failed),
+                Pending => pending = true,
+                _ => {}
+            }
+        }
+        pending.then_some(Pending)
+    }
+
+    /// A retry is an explicit new full-store save, not a replay of the failed
+    /// payload. No retry while a newer full-store write could settle the edit.
+    pub fn retry_revision(&self, current: &ProfileStore) -> Option<u64> {
+        let settled = self.verified_revision().max(self.failed_revision());
+        (self.newest == settled && self.selected.as_ref() == Some(current)
+            && self.session_status(current) == Some(ProfilePersistenceStatus::Failed))
+            .then_some(settled)
+    }
+
     pub fn status(&self, current: &ProfileStore, app_id: Option<AppId>) -> ProfilePersistenceStatus {
         use ProfilePersistenceStatus::*;
         let scope = current.active_scope(app_id);
@@ -1970,16 +1995,25 @@ mod tests {
         assert!(tracker.accept_failure(2, std::io::ErrorKind::StorageFull));
         assert_eq!(tracker.status(&store, Some(42)), Failed);
         assert_eq!(tracker.status(&store, Some(43)), Verified);
+        assert_eq!(tracker.status(&store, None), Verified);
+        assert_eq!(tracker.session_status(&store), Some(Failed));
+        assert_eq!(tracker.retry_revision(&store), Some(2));
         store.update_active(Some(42), |p| p.fps_limit = original);
+        assert_eq!(tracker.retry_revision(&store), None, "not the tracked selection");
         tracker.record_selection(3, &store, false);
         assert_eq!(tracker.status(&store, Some(42)), Pending);
+        assert_eq!(tracker.session_status(&store), Some(Pending));
+        assert_eq!(tracker.retry_revision(&store), None);
         assert!(!tracker.accept_verified(2, failed_store));
         assert!(tracker.accept_failure(3, std::io::ErrorKind::PermissionDenied));
         assert_eq!(tracker.status(&store, Some(42)), Failed);
+        assert_eq!(tracker.retry_revision(&store), Some(3));
         tracker.record_selection(4, &store, true);
         assert_eq!(tracker.status(&store, Some(42)), Pending);
+        assert_eq!(tracker.retry_revision(&store), None);
         assert!(tracker.accept_verified(4, store.clone()));
         assert_eq!(tracker.status(&store, Some(42)), Verified);
+        assert_eq!(tracker.session_status(&store), None);
     }
 
     #[test]
@@ -1993,9 +2027,22 @@ mod tests {
         tracker.record_selection(8, &store, false);
         assert_eq!(tracker.status(&store, None), Verified);
         assert_eq!(tracker.status(&store, Some(42)), Pending);
-        assert!(tracker.accept_verified(8, store.clone()));
+        assert_eq!(tracker.session_status(&store), Some(Pending));
+        assert!(tracker.accept_failure(8, std::io::ErrorKind::StorageFull));
+        assert_eq!(tracker.status(&store, None), Verified);
+        assert_eq!(tracker.session_status(&store), Some(Failed));
+        assert_eq!(tracker.retry_revision(&store), Some(8));
+        assert!(!tracker.accept_verified(8, store.clone()));
+        // A later ordinary complete-store edit can settle both scopes. Do
+        // not publish a second Retry while that write is still outstanding.
+        store.global.fps_limit = FpsLimit::Fps90;
+        tracker.record_selection(9, &store, false);
+        assert_eq!(tracker.session_status(&store), Some(Failed));
+        assert_eq!(tracker.retry_revision(&store), None);
+        assert!(tracker.accept_verified(9, store.clone()));
         assert_eq!(tracker.status(&store, Some(42)), Verified);
-        tracker.load(&store, LoadStatus::Missing, 8);
+        assert_eq!(tracker.session_status(&store), None);
+        tracker.load(&store, LoadStatus::Missing, 9);
         assert!(!tracker.accept_verified(8, store.clone()));
         assert_eq!(tracker.status(&store, Some(42)), Selected);
     }

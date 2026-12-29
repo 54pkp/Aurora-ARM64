@@ -189,8 +189,9 @@ impl Flow {
         if !valid { self.cancel_editor(); }
         if !self.owns_input() { return; }
         let frame = ctx.cumulative_frame_nr();
-        let allowed = self.editor.as_ref().is_some_and(|e| e.accepts_edit(frame));
-        let captured = ctx.input_mut(|i| take_report_text(&mut i.events, allowed));
+        let edit = self.editor.as_ref().is_some_and(|e| e.accepts_edit(frame));
+        let cancel = self.editor.as_ref().is_some_and(|e| e.accepts_cancel(frame));
+        let captured = ctx.input_mut(|i| take_report_text(&mut i.events, edit, cancel));
         if let Some(editor) = &mut self.editor {
             editor.capture(frame, captured);
         }
@@ -210,19 +211,23 @@ impl Flow {
     }
 }
 
-// This sink still owns physical input on the opening/retiring pass. Drop it
-// there instead of banking it for a keyboard which has not painted yet.
-fn take_report_text(events: &mut Vec<Event>, allowed: bool) -> Vec<Event> {
+// The editor owns physical input even while its edit surface is unarmed.
+// A fresh Escape for the established editor is Cancel, not an edit. Other
+// disallowed input is dropped rather than banked across paint or retirement.
+fn take_report_text(events: &mut Vec<Event>, edit: bool, cancel: bool) -> Vec<Event> {
     let mut captured = Vec::new();
     events.retain(|event| {
         match event {
             Event::Key { key: Key::F1 | Key::F2 | Key::Home, pressed, repeat, modifiers, .. }
                 if modifiers.is_none() => return !*pressed || !*repeat,
+            event if cancel && osk::draft_escape_edge(event) => {
+                captured.push(event.clone());
+            }
             Event::Ime(ImeEvent::Commit(text)) => {
-                if allowed { captured.push(Event::Text(text.clone())); }
+                if edit { captured.push(Event::Text(text.clone())); }
             }
             Event::Key { .. } | Event::Text(_) | Event::Paste(_) => {
-                if allowed { captured.push(event.clone()); }
+                if edit { captured.push(event.clone()); }
             }
             Event::Ime(_) | Event::Copy | Event::Cut => {}
             _ => return true,
@@ -285,12 +290,24 @@ impl Editor {
         !self.cancel && self.first_paint.is_some_and(|painted| frame > painted)
     }
 
+    fn accepts_cancel(&self, frame: u64) -> bool {
+        !self.cancel && frame > self.opened
+    }
+
     fn capture(&mut self, frame: u64, events: Vec<Event>) {
+        if self.accepts_cancel(frame) && events.iter().any(osk::draft_escape_edge) {
+            // Match controller B: retire only this editor and let the existing
+            // Report visit keep its committed draft and edit-row focus.
+            self.cancel = true;
+            self.input = Default::default();
+            self.event_frame = None;
+            self.events.clear();
+            return;
+        }
         if !self.accepts_edit(frame) || events.is_empty() { return; }
         if self.event_frame.replace(frame) != Some(frame) {
             self.events.clear();
         }
-        self.cancel |= events.iter().any(osk::draft_escape_edge);
         self.events.extend(events);
     }
 
@@ -479,7 +496,7 @@ mod tests {
             key(Key::Home, false),
             key(Key::F1, false),
         ];
-        assert!(take_report_text(&mut raw, false).is_empty());
+        assert!(take_report_text(&mut raw, false, false).is_empty());
         assert_eq!(raw, [key(Key::F2, false), key(Key::Home, false), key(Key::F1, false)]);
         let mut f = Flow::default();
         f.observe(Some(scope()), true);
@@ -500,7 +517,7 @@ mod tests {
         editor.capture(12, vec![Event::Text("missed pass".into())]);
         assert!(editor.take_events(13).is_empty());
         let mut raw = vec![key(Key::Enter, true), Event::Ime(ImeEvent::Commit("local".into()))];
-        editor.capture(14, take_report_text(&mut raw, true));
+        editor.capture(14, take_report_text(&mut raw, true, true));
         let pending = editor.take_events(14);
         assert_eq!(pending, [key(Key::Enter, true), Event::Text("local".into())]);
         assert!(!pending.iter().any(fresh_report_enter));
@@ -509,6 +526,89 @@ mod tests {
         editor.capture(15, vec![key(Key::Escape, false), key(Key::Enter, false)]);
         assert!(editor.cancel);
         assert!(editor.take_events(15).is_empty(), "Back wins over a same-frame confirmation");
+    }
+
+    #[test]
+    fn w52_report_accepts_fresh_back_before_edit_arming_without_committing() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 630.0));
+        let theme = ui::Theme::daylight();
+        for controller in [false, true] {
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            let mut flow = Flow::default();
+            flow.observe(Some(scope()), true);
+            assert!(flow.open());
+            flow.restore_draft("retained synthetic draft".into());
+
+            let paint = |flow: &mut Flow, now: f64, events: Vec<Event>, opening: bool, pad_back: bool| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    events,
+                    ..Default::default()
+                }, |ui| {
+                    if opening {
+                        flow.edit(ui.ctx().cumulative_frame_nr());
+                    }
+                    // Same routing as the QAM host: keyboard-derived B is
+                    // never authoritative here; the physical edge is captured.
+                    flow.editor_press(Press::B, !pad_back);
+                    flow.capture_text(ui.ctx(), true);
+                    flow.draw_editor(ui, screen, 1.5, &theme, now, true);
+                });
+                out.textures_delta.clear();
+            };
+
+            paint(&mut flow, 1.0, vec![key(Key::Escape, false), key(Key::Enter, false)], true, false);
+            let editor = flow.editor.as_ref().expect("same-frame Escape belongs to the opener");
+            assert!(editor.first_paint.is_none());
+            assert!(!editor.cancel);
+            paint(&mut flow, 1.05, vec![
+                release(Key::Escape), release(Key::Enter), key(Key::Escape, false),
+                Event::Paste("must not replace the draft".into()), key(Key::Enter, false),
+            ].into_iter().filter(|event| !controller || !osk::draft_escape_edge(event)).collect(),
+                false, controller);
+
+            assert!(!flow.editor_open(), "both Back routes dismiss before edit arming");
+            assert!(flow.owns_input(), "retirement still shields the underlying help row");
+            assert_eq!(flow.stage, Stage::Editing, "do not close the underlying Report visit");
+            assert_eq!(flow.draft(), "retained synthetic draft");
+            assert!(flow.receipt().is_none());
+            paint(&mut flow, 1.18, vec![key(Key::Escape, true)], false, false);
+            assert!(!flow.owns_input());
+            assert_eq!(flow.stage, Stage::Editing, "repeat does not back out a second time");
+        }
+    }
+
+    #[test]
+    fn w52_offline_retry_needs_fresh_review_and_back_retains_local_draft() {
+        let mut flow = Flow::default();
+        flow.observe(Some(scope()), true);
+        assert!(flow.open());
+        flow.restore_draft("synthetic offline reproduction".into());
+        confirm(&mut flow, 1);
+        flow.submit(4);
+        assert_eq!(flow.stage, Stage::Failed);
+        assert!(flow.request.is_none() && flow.receipt().is_none());
+        flow.retry();
+        assert_eq!(flow.stage, Stage::Review);
+        flow.presented(4, true, true, false);
+        assert!(!flow.confirm(4), "the failed attempt cannot arm a retry");
+        flow.presented(5, false, true, false);
+        assert!(!flow.confirm(5), "a clipped action does not arm or confirm");
+        flow.presented(6, true, false, true);
+        flow.presented(7, true, true, false);
+        assert!(flow.confirm(7));
+        assert!(flow.back());
+        assert_eq!(flow.stage, Stage::Review);
+        assert!(flow.back());
+        assert_eq!(flow.stage, Stage::Editing);
+        assert!(flow.back());
+        assert_eq!(flow.stage, Stage::Home);
+        assert!(!flow.back(), "next Back is available to the owner");
+        assert_eq!(flow.draft(), "synthetic offline reproduction");
+        assert!(flow.request.is_none() && flow.receipt().is_none());
     }
 
     #[test]
