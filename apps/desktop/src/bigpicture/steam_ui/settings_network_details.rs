@@ -207,15 +207,13 @@ fn usable_ipv6(ip:Ipv6Addr)->bool{
     !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() && ip.to_ipv4_mapped().is_none()
 }
 
-fn ipv6_cidr(address:Option<(Ipv6Addr,u8)>)->Option<String>{
-    address.filter(|&(ip,bits)|bits<=128&&usable_ipv6(ip)).map(|(ip,bits)|format!("{ip}/{bits}"))
+fn ipv6_cidr(address: Option<(Ipv6Addr, u8)>, device: Option<&str>) -> Option<String> {
+    let (ip, bits) = address.filter(|&(_, bits)| bits <= 128)?;
+    let scoped = ipv6_text(ip, device)?;
+    Some(format!("{scoped}/{bits}"))
 }
 
-fn ipv6_gateway(gateway:Option<Ipv6Addr>)->Option<String>{
-    gateway.filter(|&ip|usable_ipv6(ip)).map(|ip|ip.to_string())
-}
-
-fn wifi_ipv6_text(ip: Ipv6Addr, device: Option<&str>) -> Option<String> {
+fn ipv6_text(ip: Ipv6Addr, device: Option<&str>) -> Option<String> {
     if !usable_ipv6(ip) { return None; }
     if ip.is_unicast_link_local() {
         let device = device.filter(|name| super::super::system::net_diag::is_valid_net_device(name))?;
@@ -228,20 +226,24 @@ fn wifi_dns_text(values: &[String], device: Option<&str>) -> Option<String> {
         let value = known_text(value)?;
         match value.parse::<IpAddr>().ok()? {
             IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip.to_string()),
-            IpAddr::V6(ip) => wifi_ipv6_text(ip, device),
+            IpAddr::V6(ip) => ipv6_text(ip, device),
             _ => None,
         }
     }).take(8).collect();
     (!values.is_empty()).then(|| values.join(", "))
 }
 
-fn dns_text(values:&[String])->Option<String>{
-    let values:Vec<_>=values.iter().filter_map(|address|{
-        let value=known_text(address)?;
-        let parsed=value.parse::<IpAddr>().ok()?;
-        (!parsed.is_unspecified()).then_some(value)
+fn ethernet_dns_text(values: &[String], device: Option<&str>) -> Option<String> {
+    let values: Vec<_> = values.iter().filter_map(|address| {
+        let value = known_text(address)?;
+        match value.parse::<IpAddr>().ok()? {
+            IpAddr::V6(ip) if ip.is_unicast_link_local() => ipv6_text(ip, device).map(Cow::Owned),
+            // IPv4 and non-link-local IPv6 keep their existing presentation.
+            ip if !ip.is_unspecified() => Some(Cow::Borrowed(value)),
+            _ => None,
+        }
     }).take(8).collect();
-    (!values.is_empty()).then(||values.join(", "))
+    (!values.is_empty()).then(|| values.join(", "))
 }
 
 // A host status is presentation, not an identity receipt. Accept only its
@@ -281,11 +283,8 @@ fn current_connected_status(label:&str,ssid:Option<&str>,receipt:bool)->bool{
 
 fn project_ipv6(input: &CachedNetwork<'_>, sample: CachedIpv6<'_>) -> [Readout; 2] {
     let admitted = current_routes(input).is_some();
-    let address = admitted.then(|| sample.address.and_then(|(ip, prefix)| {
-        (prefix <= 128).then(|| wifi_ipv6_text(ip, sample.device)).flatten()
-            .map(|address| format!("{address}/{prefix}"))
-    })).flatten();
-    let gateway = admitted.then(|| sample.gateway.and_then(|ip| wifi_ipv6_text(ip, sample.device))).flatten();
+    let address = admitted.then(|| ipv6_cidr(sample.address, sample.device)).flatten();
+    let gateway = admitted.then(|| sample.gateway.and_then(|ip| ipv6_text(ip, sample.device))).flatten();
     [
         route_readout(t!("Wi-Fi"), "ipv6", "IPv6", address.as_deref()),
         route_readout(t!("Wi-Fi"), "gw6", "IPv6 GW", gateway.as_deref()),
@@ -423,10 +422,11 @@ fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
         // Keep its own fields explicitly Unknown rather than borrowing Wi-Fi
         // or hiding an ambiguous/missing readback. Validate both families
         // and bound DNS exactly as in the independent wireless projection.
-        let routes=sample.routes.as_ref();
-        let v6=routes.and_then(|r|ipv6_cidr(r.ipv6));
-        let gateway6=routes.and_then(|r|ipv6_gateway(r.gateway6));
-        let dns=routes.and_then(|r|dns_text(&r.dns));
+        let routes = sample.routes.as_ref();
+        let device = routes.and_then(|r| r.device.as_deref());
+        let v6 = routes.and_then(|r| ipv6_cidr(r.ipv6, device));
+        let gateway6 = routes.and_then(|r| r.gateway6).and_then(|ip| ipv6_text(ip, device));
+        let dns = routes.and_then(|r| ethernet_dns_text(&r.dns, device));
         let interface = t!("Ethernet");
         rows.extend([
             route_readout(interface, "wired-ipv4", "IPv4", routes.and_then(|r| ipv4(&r.ipv4, true))),
@@ -1203,6 +1203,7 @@ mod tests {
     fn w51_wired_routes_validate_both_families_and_rebind_only_retired_focus(){
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         let invalid=EthernetReadback{status:EthernetStatus::Connected,routes:Some(EthernetRoutes{
+            device: None,
             ipv4:"0.0.0.0/24".into(),gateway4:"not-an-ip".into(),
             ipv6:Some(("2001:db8::1".parse().unwrap(),129)),
             gateway6:Some("::".parse().unwrap()),
@@ -1291,6 +1292,53 @@ mod tests {
     }
 
     #[test]
+    fn w52_ethernet_link_local_rows_do_not_borrow_the_wifi_or_other_wired_zone() {
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+
+        let dns = vec!["fe80::53".to_owned(), "2001:db8::53".to_owned()];
+        let wifi = fixture(&dns);
+        let wireless = CachedIpv6 {
+            device: Some("wlan-fixture"),
+            address: Some(("fe80::17".parse().unwrap(), 64)),
+            gateway: Some("fe80::1".parse().unwrap()),
+        };
+        assert_eq!(project_ipv6(&wifi, wireless)[0].value, "fe80::17%wlan-fixture/64");
+        assert_eq!(project_ipv6(&wifi, wireless)[1].value, "fe80::1%wlan-fixture");
+        assert_eq!(project_with_device(&wifi, wireless.device)[4].value,
+            "fe80::53%wlan-fixture, 2001:db8::53");
+
+        let mut wired = EthernetReadback {
+            status: EthernetStatus::Connected,
+            routes: Some(EthernetRoutes {
+                ipv4: "192.0.2.10/24".into(),
+                ipv6: wireless.address,
+                gateway6: wireless.gateway,
+                dns: vec!["192.0.2.53".into(), "fe80::53".into(), "2001:db8::53".into(),
+                    "fe80::99%wlan-fixture".into()],
+                ..Default::default()
+            }),
+        };
+        for device in ["eth-fixture", "usb-fixture"] {
+            wired.routes.as_mut().unwrap().device = Some(device.into());
+            let rows = ethernet_readouts(&wired);
+            assert_eq!(rows[1].value, "192.0.2.10/24");
+            assert_eq!(rows[3].key, "wired-ipv6");
+            assert_eq!(rows[3].value, format!("fe80::17%{device}/64"));
+            assert_eq!(rows[4].value, format!("fe80::1%{device}"));
+            assert_eq!(rows[5].value, format!("192.0.2.53, fe80::53%{device}, 2001:db8::53"));
+        }
+        for device in [None, Some("invalid%wlan-fixture".into())] {
+            wired.routes.as_mut().unwrap().device = device;
+            let rows = ethernet_readouts(&wired);
+            assert_eq!(rows[3].value, t!("Unknown"));
+            assert_eq!(rows[4].value, t!("Unknown"));
+            assert_eq!(rows[5].value, "192.0.2.53, 2001:db8::53");
+        }
+        wired.routes = None;
+        assert!(ethernet_readouts(&wired)[1..].iter().all(|row| row.value == t!("Unknown")));
+    }
+
+    #[test]
     fn w52_network_route_names_stay_distinct_across_cached_link_transitions() {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
 
@@ -1304,7 +1352,10 @@ mod tests {
         let mut wired = EthernetReadback {
             status: EthernetStatus::Connected,
             routes: Some(EthernetRoutes {
+                device: Some("usb-fixture".into()),
                 ipv6: Some(("2001:db8:ffff:eeee:dddd:cccc:bbbb:aaaa".parse().unwrap(), 128)),
+                gateway6: Some("2001:db8::1".parse().unwrap()),
+                dns: dns.clone(),
                 ..Default::default()
             }),
         };
@@ -1315,8 +1366,11 @@ mod tests {
         };
         assert_route(&project_ipv6(&wifi, wireless)[0], "ipv6", &wifi_label,
                      "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff/64");
-        assert_route(&ethernet_readouts(&wired)[3], "wired-ipv6", &wire_label,
+        let wired_rows = ethernet_readouts(&wired);
+        assert_route(&wired_rows[3], "wired-ipv6", &wire_label,
                      "2001:db8:ffff:eeee:dddd:cccc:bbbb:aaaa/128");
+        assert_eq!(wired_rows[4].value, "2001:db8::1");
+        assert_eq!(wired_rows[5].value, "2001:db8::53");
 
         // Retired Wi-Fi lease and two ambiguous wired ports cannot retain
         // yesterday's route, even when the row and its focus ID stay present.

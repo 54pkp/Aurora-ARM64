@@ -1462,6 +1462,65 @@ pub(crate) fn cloud_notice(live: bool, syncing: bool, pending: bool, report: Opt
     pending.then(|| t!("Saves pending. Refresh cloud files to check the latest versions.").to_string())
 }
 
+// A restore affordance needs any eligible remote copy, but a claim that
+// the cloud timestamps are newer describes *every* reviewed conflict.
+// Keep those predicates independent; especially never infer a complete list
+// from can_restore_cloud() or a default/legacy zero-size row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloudReviewEvidence {
+    AllNewer,
+    LocalOnly,
+    Review,
+}
+
+fn cloud_review_evidence(report: &model::CloudReport) -> CloudReviewEvidence {
+    use CloudReviewEvidence::*;
+    use std::collections::{HashMap, HashSet};
+
+    if report.review.is_none() || report.review_changed || !report.errors.is_empty()
+        || report.conflicts.is_empty() || report.files.len() != report.cloud_files as usize
+    {
+        return Review;
+    }
+
+    // These are the exact cleaned names shared by CloudConflict and
+    // CloudFile. Do not fold case, trim a valid name, pick the first of
+    // duplicated versions, or use an incomplete listing as negative proof.
+    let mut listed = HashMap::with_capacity(report.files.len());
+    for file in &report.files {
+        if file.name.trim().is_empty() || listed.insert(file.name.as_str(), file).is_some() {
+            return Review;
+        }
+    }
+    let mut seen = HashSet::with_capacity(report.conflicts.len());
+    let (mut all_newer, mut all_local_only) = (true, true);
+    for conflict in &report.conflicts {
+        if conflict.name.trim().is_empty() || !seen.insert(conflict.name.as_str()) {
+            return Review;
+        }
+        if let Some(file) = listed.get(conflict.name.as_str()) {
+            all_local_only = false;
+            all_newer &= conflict.local_time > 0
+                && conflict.cloud_time > conflict.local_time
+                && file.time == conflict.cloud_time
+                && file.reported_size() == Some(conflict.cloud_size);
+        } else {
+            all_newer = false;
+            // The live producer uses zero cloud time/size for a local-only
+            // conflict. A missing listing row for a claimed cloud version
+            // is instead incomplete evidence, not proof of local-only.
+            all_local_only &= conflict.cloud_time == 0 && conflict.cloud_size == 0;
+        }
+    }
+    if all_newer {
+        AllNewer
+    } else if all_local_only {
+        LocalOnly
+    } else {
+        Review
+    }
+}
+
 pub(crate) fn cloud_review_summary(report: &model::CloudReport) -> Option<String> {
     if !report.errors.is_empty() {
         if !report.review_changed { return None; }
@@ -1469,16 +1528,13 @@ pub(crate) fn cloud_review_summary(report: &model::CloudReport) -> Option<String
             .map(|(_, reason)| i18n::tr_dyn(reason));
     }
     if report.conflicts.is_empty() { return None; }
-    let complete = can_restore_cloud(report);
-    if complete && report.review.is_some() && !report.review_changed
-        && report.conflicts.iter().all(|c| c.local_time > 0 && c.cloud_time > c.local_time)
-    {
-        return Some(t!("Cloud timestamps are newer. Review {n} saves before syncing.", n = report.conflicts.len()));
-    }
-    Some(if complete {
-        t!("Review {n} saves before syncing.", n = report.conflicts.len())
-    } else {
-        t!("Some saves exist only on this device. Verify the account before uploading.").to_string()
+    Some(match cloud_review_evidence(report) {
+        CloudReviewEvidence::AllNewer =>
+            t!("Cloud timestamps are newer. Review {n} saves before syncing.", n = report.conflicts.len()),
+        CloudReviewEvidence::LocalOnly =>
+            t!("Some saves exist only on this device. Verify the account before uploading.").to_string(),
+        CloudReviewEvidence::Review =>
+            t!("Review {n} saves before syncing.", n = report.conflicts.len()),
     })
 }
 
@@ -1508,6 +1564,7 @@ fn pending_cloud_notices_do_not_claim_ownership_or_success() {
     let local = notice(&r);
     assert_ne!(local, failed);
     r.files.push(CloudFile { name: "slot".into(), ..Default::default() });
+    r.cloud_files = 1;
     assert_ne!(notice(&r), local);
 }
 
@@ -1515,8 +1572,10 @@ fn pending_cloud_notices_do_not_claim_ownership_or_success() {
 fn newer_cloud_notice_requires_complete_comparable_conflicts() {
     let mut r = model::CloudReport::default();
     r.review = Some(std::sync::Arc::new(()));
-    r.conflicts.push(model::CloudConflict { name: "slot".into(), local_time: 10, cloud_time: 20, ..Default::default() });
-    r.files.push(model::CloudFile { name: "slot".into(), time: 20, ..Default::default() });
+    r.conflicts.push(model::CloudConflict { name: "slot".into(), local_time: 10, cloud_time: 20,
+        local_size: 4, cloud_size: 8 });
+    r.files.push(model::CloudFile { name: "slot".into(), time: 20, size: 8, size_reported: true, ..Default::default() });
+    r.cloud_files = 1;
     let newer = t!("Cloud timestamps are newer. Review {n} saves before syncing.", n = 1);
     let notice = |r: &model::CloudReport| cloud_notice(true, false, true, Some(r)).unwrap();
     assert_eq!(notice(&r), newer);
@@ -1530,12 +1589,111 @@ fn newer_cloud_notice_requires_complete_comparable_conflicts() {
         assert_eq!(notice(&r), generic);
     }
     r.conflicts[0].local_time = 10;
+    let exact = r.clone();
     r.files.clear();
-    assert_ne!(notice(&r), newer);
-    r.files.push(model::CloudFile { name: "slot".into(), time: 20, ..Default::default() });
-    r.files.push(model::CloudFile { name: "other".into(), time: 10, ..Default::default() });
-    r.conflicts.push(model::CloudConflict { name: "other".into(), local_time: 20, cloud_time: 10, ..Default::default() });
-    assert_eq!(notice(&r), t!("Review {n} saves before syncing.", n = 2));
+    assert_eq!(notice(&r), generic, "missing page cannot claim newer or local-only");
+    assert!(!can_restore_cloud(&r));
+
+    // A same-name listed object must be the version being described. Merely
+    // having a copy (restore eligible) is not version/size evidence.
+    for time in [0, 19, 21] {
+        let mut wrong = exact.clone();
+        wrong.files[0].time = time;
+        assert!(can_restore_cloud(&wrong));
+        assert_eq!(notice(&wrong), generic);
+    }
+    for size in [0, 7, 9] {
+        let mut wrong = exact.clone();
+        wrong.files[0].size = size;
+        assert!(can_restore_cloud(&wrong));
+        assert_eq!(notice(&wrong), generic);
+    }
+    let mut unknown = exact.clone();
+    unknown.files[0].size_reported = false;
+    assert_eq!(notice(&unknown), generic, "legacy positive size is not raw size evidence");
+    let mut zero = exact.clone();
+    zero.conflicts[0].cloud_size = 0;
+    zero.files[0].size = 0;
+    assert_eq!(notice(&zero), newer, "reported zero is a real size");
+    zero.files[0].size_reported = false;
+    assert_eq!(notice(&zero), generic, "unreported defaults must not match");
+
+    let mut incomplete = exact.clone();
+    incomplete.cloud_files = 2;
+    assert_eq!(notice(&incomplete), generic, "missing page despite exact listed conflict");
+    let mut duplicate_file = exact.clone();
+    duplicate_file.files.push(exact.files[0].clone());
+    duplicate_file.cloud_files = 2;
+    assert_eq!(notice(&duplicate_file), generic, "two equal same-name copies are ambiguous");
+    duplicate_file.files[1].time += 1;
+    assert_eq!(notice(&duplicate_file), generic, "two distinct same-name versions also ambiguous");
+    assert!(can_restore_cloud(&duplicate_file));
+
+    let mut duplicate_conflict = exact.clone();
+    duplicate_conflict.conflicts.push(exact.conflicts[0].clone());
+    assert_eq!(notice(&duplicate_conflict), t!("Review {n} saves before syncing.", n = 2));
+    for name in ["", "   ", "Slot", "slot "] {
+        let mut unbound = exact.clone();
+        unbound.files[0].name = name.into();
+        assert_eq!(notice(&unbound), generic, "names must be exact and nonempty");
+    }
+    let mut blank_conflict = exact.clone();
+    blank_conflict.conflicts[0].name.clear();
+    assert_eq!(notice(&blank_conflict), generic);
+
+    let mut many = exact.clone();
+    many.files.push(model::CloudFile { name: "other".into(), time: 30, size: 5, size_reported: true, ..Default::default() });
+    many.cloud_files = 2;
+    many.conflicts.push(model::CloudConflict { name: "other".into(), local_time: 20, cloud_time: 30,
+        local_size: 3, cloud_size: 5 });
+    let newer_two = t!("Cloud timestamps are newer. Review {n} saves before syncing.", n = 2);
+    let generic_two = t!("Review {n} saves before syncing.", n = 2);
+    assert_eq!(notice(&many), newer_two);
+    many.files.reverse();
+    many.conflicts.reverse();
+    assert_eq!(notice(&many), newer_two, "independent list order");
+    many.files.retain(|f| f.name != "other");
+    many.cloud_files = 1;
+    assert!(can_restore_cloud(&many), "partial restore remains eligible");
+    assert_eq!(notice(&many), generic_two, "a conflict missing from a complete list is still ambiguous");
+    assert_eq!(partition_conflicts(&many), (vec!["slot".into()], vec!["other".into()]));
+
+    let mut older = exact.clone();
+    older.conflicts.push(model::CloudConflict { name: "other".into(), local_time: 20, cloud_time: 10,
+        local_size: 3, cloud_size: 5 });
+    older.files.push(model::CloudFile { name: "other".into(), time: 10, size: 5, size_reported: true, ..Default::default() });
+    older.cloud_files = 2;
+    assert_eq!(notice(&older), generic_two, "not every conflict is newer");
+}
+
+#[test]
+fn w52_cloud_newer_evidence_distinguishes_local_only_from_missing_listing() {
+    use model::{CloudConflict, CloudFile, CloudReport};
+    let mut report = CloudReport::default();
+    assert_eq!(cloud_review_summary(&report), None);
+    report.review = Some(std::sync::Arc::new(()));
+    report.conflicts.push(CloudConflict { name: "local-only.sav".into(), local_time: 9,
+        local_size: 4, ..Default::default() });
+    let local_only = t!("Some saves exist only on this device. Verify the account before uploading.");
+    let generic = t!("Review {n} saves before syncing.", n = 1);
+    assert_eq!(cloud_review_summary(&report).as_deref(), Some(local_only));
+    assert!(!can_restore_cloud(&report));
+    report.cloud_files = 1;
+    assert_eq!(cloud_review_summary(&report), Some(generic.clone()), "missing page is not negative proof");
+    report.cloud_files = 0;
+    report.conflicts[0].cloud_time = 20;
+    assert_eq!(cloud_review_summary(&report), Some(generic.clone()), "claimed version has no listed row");
+    report.conflicts[0].cloud_time = 0;
+    report.review_changed = true;
+    assert_eq!(cloud_review_summary(&report), Some(generic.clone()));
+    report.review_changed = false;
+    report.review = None;
+    assert_eq!(cloud_review_summary(&report), Some(generic));
+    report.review = Some(std::sync::Arc::new(()));
+    // An unrelated cloud row is not a copy of this local-only conflict.
+    report.files.push(CloudFile { name: "unrelated".into(), ..Default::default() });
+    report.cloud_files = 1;
+    assert_eq!(cloud_review_summary(&report).as_deref(), Some(local_only));
 }
 
 #[test]

@@ -7449,10 +7449,11 @@ impl From<client::Link> for ReaderLink {
 struct ReaderBoundary {
     link: ReaderLink,
     language: i18n::Lang,
+    output_generation: u64,
 }
 
 fn accessibility_reader_boundary_key() -> Id {
-    Id::new("w52-reader-root-link-and-locale")
+    Id::new("w52-reader-root-link-locale-and-output")
 }
 
 fn observe_accessibility_reader_boundary(
@@ -7472,21 +7473,26 @@ fn observe_accessibility_reader_boundary(
         }
         previous
     });
-    if !previous.is_some_and(|value| value != boundary) {
+    let Some(previous) = previous.filter(|value| *value != boundary) else {
         return Effect::None;
-    }
+    };
 
-    // Do not merely invalidate the worker: the arbiter's retained/dedupe
-    // witness could otherwise silence the same label in the new scope.
-    let _ = focus::reader::retire(ctx);
+    if previous.output_generation != boundary.output_generation {
+        // The existing host snapshot saw a route change. Retire old output
+        // and require a new frame even if egui repeats this frame's paint.
+        let _ = focus::reader::revoke_frame(ctx);
+    } else {
+        // Link/locale keep their existing retained-pass semantics.
+        let _ = focus::reader::retire(ctx);
+    }
     ctx.request_repaint();
     Effect::Cancel
 }
 
-fn publish_accessibility_reader_boundary(ctx: &egui::Context, link: client::Link) {
+fn publish_accessibility_reader_boundary(ctx: &egui::Context, link: client::Link, output_generation: u64) {
     dispatch_accessibility_reader(observe_accessibility_reader_boundary(
         ctx,
-        ReaderBoundary { link: link.into(), language: i18n::language() },
+        ReaderBoundary { link: link.into(), language: i18n::language(), output_generation },
     ));
 }
 
@@ -7549,7 +7555,7 @@ mod reader_boundary_tests {
     ) -> (Effect, Effect, Effect) {
         let mut effects = (Effect::None, Effect::None, Effect::None);
         let boundary = |(link, language): (client::Link, i18n::Lang)| {
-            ReaderBoundary { link: link.into(), language }
+            ReaderBoundary { link: link.into(), language, output_generation: 0 }
         };
         ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             let ctx = ui.ctx();
@@ -7564,6 +7570,45 @@ mod reader_boundary_tests {
             effects.2 = end_accessibility_reader_pass(ctx, locale_at_end);
         }).textures_delta.clear();
         effects
+    }
+
+    #[test]
+    fn w52_reader_announce_output_generation_retires_the_entire_root_frame() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let lang = i18n::Lang::English;
+        let boundary = |output_generation| ReaderBoundary { link: ReaderLink::Online, language: lang, output_generation };
+        let frame = |before, after, discard| {
+            let mut effects = Vec::new();
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                let first = ctx.current_pass_index() == 0;
+                let at_start = observe_accessibility_reader_boundary(ctx, boundary(if first { before } else { after }));
+                reader::begin(ctx, true);
+                let scope = Scope { owner: 1, login: 2, visit: 3, layer: Layer::Page };
+                let row = Id::new("w52-public-output-fixture");
+                reader::begin_layer(ctx, Some(scope));
+                reader::offer_reader_label(ctx, row, true, "Public control");
+                reader::select_with_scope(ctx, Some(scope), Some(row));
+                let at_end = observe_accessibility_reader_boundary(ctx, boundary(after));
+                if discard && first {
+                    ctx.request_discard("synthetic observed audio output change");
+                }
+                effects.push((at_start, at_end, end_accessibility_reader_pass(ctx, lang)));
+            }).textures_delta.clear();
+            effects
+        };
+        let fresh = || Effect::Speak("Public control".to_owned());
+        assert_eq!(frame(7, 7, false), [(Effect::None, Effect::None, fresh())]);
+        assert_eq!(frame(7, 8, true), [
+            (Effect::None, Effect::Cancel, Effect::None),
+            (Effect::None, Effect::None, Effect::None),
+        ]);
+        assert_eq!(frame(8, 8, false), [(Effect::None, Effect::None, fresh())]);
+        assert_eq!(frame(8, 8, false), [(Effect::None, Effect::None, Effect::None)]);
+        // Observation before first paint must also prevent same-frame replay.
+        assert_eq!(frame(9, 9, false), [(Effect::Cancel, Effect::None, Effect::None)]);
+        assert_eq!(frame(9, 9, false), [(Effect::None, Effect::None, fresh())]);
     }
 
     #[derive(Clone, Copy)]
@@ -7793,7 +7838,9 @@ mod reader_boundary_tests {
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     install_accessibility_reader_retained_pass(ui.ctx());
-    publish_accessibility_reader_boundary(ui.ctx(), app.state.link);
+    publish_accessibility_reader_boundary(
+        ui.ctx(), app.state.link, app.bigpicture.sys_status.controls.qam_output_generation(),
+    );
     // Sample the real view before PIN/account reconciliation or input can
     // dismiss a privacy owner during the first (possibly discarded) pass.
     app.bigpicture.observe_reader_privacy(ui.ctx(), app);
@@ -7862,7 +7909,9 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     bp.observe_reader_privacy(ui.ctx(), app);
     // If a boundary changed while this pass was being built, discard its
     // labels and wait for a fresh retained paint, never relabel old text.
-    publish_accessibility_reader_boundary(ui.ctx(), app.state.link);
+    publish_accessibility_reader_boundary(
+        ui.ctx(), app.state.link, bp.sys_status.controls.qam_output_generation(),
+    );
     // Same-pass setting edits must retire an old queued utterance immediately.
     let mut speech_settings = bp.settings.ensure_accessibility_loaded().reader_settings();
     speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting

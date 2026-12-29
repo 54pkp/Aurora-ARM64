@@ -364,11 +364,14 @@ fn wifi_distinguishes_connected_ssid_signal_disconnected_rfkill_airplane_and_una
     assert_eq!(parse_active_wifi("yes:Cafe\u{202e}Net:150\n"), (Some("CafeNet".into()), None));
     assert_eq!(parse_active_wifi("yes:Cafe:--\n"), (Some("Cafe".into()), None));
 
-    // Disconnected with unblocked radio.
+    // Disconnection does not reuse previously cached active AP rows.
     let rf_unblocked = "wlan unblocked unblocked\nbluetooth unblocked unblocked\n";
-    let (state, details) = resolve_wifi(Some("wifi:disconnected"), Some(rf_unblocked), None);
+    let (state, details) = resolve_wifi(Some("wifi:disconnected"), Some(rf_unblocked), Some(active));
     assert_eq!(state, Wifi::Disconnected);
-    assert!(!details.airplane_mode && !details.rfkill_blocked);
+    assert_eq!(details, WifiDetails::default());
+    Health { wifi: state, wifi_details: details, ..Default::default() }.apply(&mut sys);
+    assert!(!sys.wifi_detail().contains("Home:5GHz"));
+    assert_eq!(sys.header_wifi_readback(), (None, true));
 
     // Wi-Fi soft-blocked only (Bluetooth still unblocked -> NOT airplane mode).
     let rf_wifi_only = "wlan blocked unblocked\nbluetooth unblocked unblocked\n";
@@ -724,21 +727,59 @@ fn full_charge_sets_green_charging_state_unless_vpower_ac_is_offline() {
 
 
 #[test]
+fn wifi_ssid_preserves_association_spacing_and_escape_without_a_blank_label() {
+    let connected = Some("wifi:connected");
+    let (_, old) = resolve_wifi(connected, None, Some("yes:Home:73\n"));
+    let (link, next) = resolve_wifi(connected, None, Some("yes:Home :73\n"));
+    // controls.rs compares these same readback values before retiring the old association.
+    assert_eq!(old.ssid.as_deref(), Some("Home"));
+    assert_eq!(next.ssid.as_deref(), Some("Home "));
+    assert_ne!(old.ssid, next.ssid);
+    let mut sys = SystemStatus::default();
+    Health { wifi: link, wifi_details: next, ..Default::default() }.apply(&mut sys);
+    assert_eq!(sys.wifi_detail(), format!("{} · Home  (73%)", t!("Connected")));
+
+    assert_eq!(
+        parse_active_wifi("no:Neighbor:100\r\nyes: Lab\\:5G\\\\Room :73\r\n"),
+        (Some(" Lab:5G\\Room ".into()), Some(73)),
+    );
+    assert_eq!(
+        parse_active_wifi("yes: \u{061c}\r\u{200e}\u{200f}Home\u{202e}\u{2069}\t :73\n"),
+        (Some(" Home ".into()), Some(73)),
+    );
+    assert_eq!(parse_active_wifi("yes:\t\u{200f}:73\n"), (None, Some(73)));
+    let (link, blank) = resolve_wifi(connected, None, Some("yes:   :73\n"));
+    assert_eq!(blank.ssid.as_deref(), Some("   "));
+    assert_ne!(blank.ssid, parse_active_wifi("yes:  :73\n").0);
+    Health { wifi: link, wifi_details: blank, ..Default::default() }.apply(&mut sys);
+    assert_eq!(sys.wifi_detail(), format!("{} (73%)", t!("Connected")));
+    assert_eq!(sanitize_label("  Odin Pad  ", 64).as_deref(), Some("Odin Pad"));
+}
+
+#[test]
 fn w50_wifi_live_uses_only_existing_read_only_status_and_cached_signal() {
     let mut calls = Vec::new();
     let (link, details) = read_live_wifi(|tool, args| {
         calls.push((tool.to_owned(), args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>()));
         match args.last().copied() {
             Some("status") => Some("wifi:connected".to_owned()),
-            Some("no") => Some("yes:synthetic-ap:73".to_owned()),
+            Some("no") => Some("yes: synthetic\\:ap\\\\5G :73".to_owned()),
             _ => panic!("unexpected read"),
         }
     });
     assert_eq!(link, Wifi::Connected);
+    assert_eq!(details.ssid.as_deref(), Some(" synthetic:ap\\5G "));
     assert_eq!(details.signal, Some(73));
     assert_eq!(calls.len(), 2);
     assert!(calls.iter().all(|(tool, _)| tool == "/usr/bin/nmcli"));
     assert_eq!(&calls[1].1[7..], ["dev", "wifi", "list", "--rescan", "no"]);
+    let (lost, details) = read_live_wifi(|tool, args| match (tool, args.last().copied()) {
+        ("/usr/bin/nmcli", Some("status")) => Some("wifi:disconnected".into()),
+        ("rfkill", _) => Some("wlan unblocked unblocked".into()),
+        _ => panic!("a lost link must not read an active SSID"),
+    });
+    assert_eq!(lost, Wifi::Disconnected);
+    assert_eq!(details, WifiDetails::default());
     let (unknown, details) = read_live_wifi(|_, _| None);
     assert_eq!(unknown, Wifi::Unknown);
     assert_eq!(details, WifiDetails::default());
