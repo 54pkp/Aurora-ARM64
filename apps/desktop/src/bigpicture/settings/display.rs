@@ -683,6 +683,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             let mut rows = steam_launcher_display_rows(overview, scale, bp.settings.display_color_expanded,
                 !bp.settings.display_hdr_protected(), color_paint, night_wake, vib_idx, temp_idx, night_temp_idx,
                 launcher_scope, dock_visible);
+            insert_night_advanced(&mut rows, bp.page_focus_epoch, ctx, color_paint, night_wake,
+                !bp.settings.display_hdr_protected() && !f.app.demo && !f.app.exiting);
+            if let Some(index) = rows.iter().position(|row| matches!(row, Row::Button {key, ..} if key == ADVANCED_VIEW)) {
+                rows.insert(index + 1, magnifier_scale_row(&bp.settings.accessibility_cfg,
+                    bp.page_focus_epoch, !f.app.demo && !f.app.exiting));
+            }
             if let Some(index) = rows.iter().position(|row| matches!(row, Row::Choice {key, ..} if key == "disp-acc-text-scale")) {
                 rows.insert(index + 1, super::account::view_scale_row(bp, f, Some(ctx)));
                 rows.splice(index + 2..index + 2, scale_preview_actions(bp, ctx));
@@ -1339,6 +1345,151 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
     brightness
 }
 
+const MAGNIFIER_SCALE: &str = "disp-magnifier-scale";
+
+fn magnifier_pct(cfg: &accessibility::AccessibilityConfig) -> u16 {
+    (accessibility::effective_magnifier_zoom(cfg) * 100.0).round() as u16
+}
+
+fn save_magnifier_scale(
+    live: &mut accessibility::AccessibilityConfig, shown: u16, next: u16,
+    persist: impl FnOnce(&accessibility::AccessibilityConfig, &accessibility::AccessibilityConfig)
+        -> std::io::Result<accessibility::AccessibilityConfig>,
+) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind};
+    if magnifier_pct(live) != shown {
+        return Err(Error::new(ErrorKind::WouldBlock, "magnifier scale changed"));
+    }
+    if shown == next { return Ok(false); }
+    let expected = live.clone().sanitized();
+    let mut desired = expected.clone();
+    if !desired.set_magnifier_zoom_pct(next) {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid magnifier scale"));
+    }
+    let observed = persist(&expected, &desired)?;
+    if magnifier_pct(&observed) != next {
+        return Err(Error::new(ErrorKind::WouldBlock, "magnifier scale not confirmed"));
+    }
+    *live = observed;
+    Ok(true)
+}
+
+fn magnifier_scale_row(cfg: &accessibility::AccessibilityConfig, visit: u64, enabled: bool) -> Row {
+    let levels = accessibility::MAGNIFIER_ZOOM_STEPS;
+    let shown = magnifier_pct(cfg);
+    let selected = levels.iter().position(|&level| level == shown);
+    let enabled = enabled && selected.is_some();
+    let index = selected.unwrap_or_default();
+    let title = i18n::steam_loc_or("#Settings_Display_Mangifier_Scale", t!("Magnifier Scale"));
+    let step = StepAct { menu: None, run: Box::new(move |bp, f, ctx, change| {
+        if !enabled || bp.page_focus_epoch != visit || bp.settings.section != DISPLAY || bp.in_game()
+            || !listed_dropdown_root(bp) || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+            || !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx))
+        { return; }
+        let next = levels[change.index(levels.len(), index)];
+        if let Err(error) = save_magnifier_scale(&mut bp.settings.accessibility_cfg, shown, next,
+            display_ergonomics::commit_accessibility_appearance) {
+            display_save_error(f.actions, t!("Could not save accessibility settings."), error);
+        }
+        ctx.request_repaint();
+    }) };
+    use_wide_slider(choice(MAGNIFIER_SCALE, &title, "", format!("{shown}%"),
+        !enabled || index == 0, !enabled || index + 1 == levels.len(), step),
+        WideSlider { kind: WideSliderKind::Magnifier, steps: levels.len(), enabled },
+        index as f32 / (levels.len() - 1) as f32)
+}
+
+const ADVANCED_VIEW: &str = "disp-night-advanced-view";
+pub(super) const NIGHT_KELVIN: &str = "disp-night-kelvin";
+const NIGHT_RESET: &str = "disp-night-reset-tint";
+
+fn advanced_view_key(ctx: &egui::Context) -> Id {
+    Id::unique(("launcher-display-advanced", ctx.viewport_id()))
+}
+
+fn advanced_open(ctx: &egui::Context, visit: u64) -> bool {
+    let key = advanced_view_key(ctx);
+    ctx.data(|data| data.get_temp::<u64>(key)) == Some(visit)
+}
+
+fn advanced_action_current(bp: &BigPicture, ctx: &egui::Context, visit: u64, shown: bool) -> bool {
+    bp.page_focus_epoch == visit && bp.settings.section == DISPLAY && !bp.in_game()
+        && listed_dropdown_root(bp) && !settings_dropdown_open(bp)
+        && !settings_dropdown_closed_this_frame(bp, ctx) && !ctx.will_discard()
+        && crate::bigpicture::handoff::focused(ctx) && advanced_open(ctx, visit) == shown
+}
+
+fn set_advanced_open(ctx: &egui::Context, visit: u64, open: bool) {
+    let key = advanced_view_key(ctx);
+    ctx.data_mut(|data| {
+        if open { data.insert_temp(key, visit); } else { data.remove::<u64>(key); }
+    });
+}
+
+fn focus_night_action(bp: &mut BigPicture, key: &str) {
+    let id = Id::unique(("bp-set-row", DISPLAY, key));
+    bp.focus.redirect_direction(id);
+    bp.settings.last_focus = Some(id);
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+    bp.settings.pending_step = None;
+}
+
+// Only the night tint is independently adjustable on this backend. Do
+// not map hue/saturation to the global SDR profile or reset the schedule.
+fn insert_night_advanced(rows: &mut Vec<Row>, visit: u64, ctx: &egui::Context,
+    painted: ColorEditWitness, wake: u64, editable: bool) {
+    let Some(index) = rows.iter().rposition(|row| matches!(row,
+        Row::Toggle { key, .. } | Row::Choice { key, .. } if key.starts_with("disp-night-"))) else { return };
+    let open = advanced_open(ctx, visit);
+    let caption = if open { t!("Basic View") } else { t!("Advanced View") };
+    rows.insert(index + 1, action_row(ADVANCED_VIEW, "", caption, act(move |bp, _, ctx| {
+        if !advanced_action_current(bp, ctx, visit, open) { return; }
+        set_advanced_open(ctx, visit, !open);
+        focus_night_action(bp, if !open && editable { NIGHT_KELVIN } else { ADVANCED_VIEW });
+        ctx.request_repaint();
+    })));
+    if !open { return; }
+    let current = painted.night_mode.clamped_kelvin();
+    if !editable {
+        rows.insert(index + 1, Row::Info { label: t!("Night Mode Warmth").into(),
+            value: format!("{current}K · {}", t!("Unavailable")) });
+        return;
+    }
+    let mut levels: Vec<_> = (display_ergonomics::MIN_COLOR_TEMP_KELVIN
+        ..=display_ergonomics::MAX_COLOR_TEMP_KELVIN).step_by(100).collect();
+    // Keep a valid off-grid saved value as the exact current choice.
+    let selected = levels.binary_search(&current).unwrap_or_else(|at| {
+        levels.insert(at, current);
+        at
+    });
+    let options = levels.iter().map(|k| (format!("night:{wake}:{}:{k}", painted.revision()),
+        format!("{k}K"))).collect::<Vec<_>>();
+    rows.insert(index + 1, choice(NIGHT_KELVIN, t!("Night Mode Warmth"),
+        t!("Target Night Mode color temperature (2700K–6500K)."), format!("{current}K"),
+        selected == 0, selected + 1 == levels.len(), keyed_menu_step(options, Some(selected),
+            move |bp, f, ctx, change| {
+                if bp.page_focus_epoch != visit || !advanced_open(ctx, visit)
+                    || bp.settings.section != DISPLAY || !listed_dropdown_root(bp) { return; }
+                let next = levels[change.index(levels.len(), selected)];
+                if next != current {
+                    edit_display_from_settings(bp, f, ctx, painted, Some(wake),
+                        |_, night| night.color_temp_kelvin = next);
+                }
+            })));
+    if current != display_ergonomics::DEFAULT_COLOR_TEMP_KELVIN {
+        rows.insert(index + 2, action_row(NIGHT_RESET, "", t!("Reset to default"), act(move |bp, f, ctx| {
+            if !advanced_action_current(bp, ctx, visit, true) { return; }
+            if edit_display_from_settings(bp, f, ctx, painted, Some(wake),
+                |_, night| night.color_temp_kelvin = display_ergonomics::DEFAULT_COLOR_TEMP_KELVIN)
+            {
+                focus_night_action(bp, NIGHT_KELVIN);
+                ctx.request_repaint();
+            }
+        })));
+    }
+}
+
 pub(super) const DISPLAY_COLOR_DISCLOSURE: &str = "disp-open-color-controls";
 
 pub(super) fn display_color_group_member(row: &Row) -> bool {
@@ -1391,6 +1542,77 @@ mod w06_display_controls_tests {
 
     fn fixture_choice(key: &str) -> Row {
         choice(key, key, "", "value".into(), false, false, step_act(|_,_,_,_| {}))
+    }
+
+    #[test]
+    fn w52_magnifier_rail_uses_confirmed_lens_levels_without_changing_view_scale() {
+        let mut cfg = accessibility::AccessibilityConfig::default();
+        cfg.set_ui_text_scale_pct(125);
+        let original = cfg.clone();
+        let mut raw = serde_json::to_value(&cfg).unwrap();
+        raw["future"] = serde_json::json!(19);
+        for (before, next, position) in [(150, 200, 0.5), (200, 300, 1.0), (300, 150, 0.0)] {
+            assert!(save_magnifier_scale(&mut cfg, before, next, |from, to| {
+                display_ergonomics::merge_preference_fields(from, to, from, &mut raw)
+            }).unwrap());
+            assert_eq!(raw["future"], 19);
+            assert_eq!(cfg.ui_text_scale_pct, 125);
+            assert_eq!(cfg.ui_view_scale, original.ui_view_scale);
+            assert_eq!(cfg.magnifier_zoom, original.magnifier_zoom);
+            assert_eq!(magnifier_pct(&cfg), next);
+            let Row::Choice { key, value, wide_slider: Some(slider), slider_fraction, .. }
+                = magnifier_scale_row(&cfg, 3, true) else { panic!() };
+            assert_eq!(key, MAGNIFIER_SCALE);
+            assert_eq!(value, format!("{next}%"));
+            assert_eq!(slider.kind, WideSliderKind::Magnifier);
+            assert_eq!(slider.steps, 3);
+            assert_eq!(slider_fraction, Some(position));
+        }
+        let prior = cfg.clone();
+        assert!(save_magnifier_scale(&mut cfg, 200, 300, |_, _| panic!("stale paint")).is_err());
+        assert!(save_magnifier_scale(&mut cfg, 150, 175, |_, _| panic!("unsupported zoom")).is_err());
+        assert!(save_magnifier_scale(&mut cfg, 150, 200, |from, _| Ok(from.clone())).is_err());
+        assert!(save_magnifier_scale(&mut cfg, 150, 200, |_, _| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        assert_eq!(cfg, prior);
+    }
+
+    #[test]
+    fn w52_night_detail_is_visit_local_and_keeps_the_ordinary_display_rows() {
+        let ctx = egui::Context::default();
+        let mut painted = SettingsState::default().color_edit_witness();
+        painted.night_mode.color_temp_kelvin = 3625;
+        let rows = |visit, editable| {
+            let mut rows = vec![fixture_choice("disp-night-temp"), fixture_choice("disp-refresh-rate")];
+            insert_night_advanced(&mut rows, visit, &ctx, painted, 9, editable);
+            rows
+        };
+        assert!(matches!(&rows(7, true)[1], Row::Button { key, label, .. }
+            if key == ADVANCED_VIEW && label == t!("Advanced View")));
+        set_advanced_open(&ctx, 7, true);
+        let expanded = rows(7, true);
+        let Row::Choice { key, step, value, .. } = &expanded[1] else { panic!() };
+        assert_eq!(key, NIGHT_KELVIN);
+        assert_eq!(value, "3625K");
+        let options = step.menu.as_ref().unwrap();
+        assert_eq!(options.entries[options.selected.unwrap()].1, "3625K");
+        assert_eq!(options.entries.first().unwrap().1, "2700K");
+        assert_eq!(options.entries.last().unwrap().1, "6500K");
+        assert!(matches!(&expanded[2], Row::Button { key, .. } if key == NIGHT_RESET));
+        assert!(matches!(&expanded[3], Row::Button { key, label, .. }
+            if key == ADVANCED_VIEW && label == t!("Basic View")));
+        assert!(matches!(&expanded[4], Row::Choice { key, .. } if key == "disp-refresh-rate"));
+        assert!(matches!(rows(7, false).as_slice(), [Row::Choice { .. }, Row::Info { .. },
+            Row::Button { key, .. }, Row::Choice { .. }] if key == ADVANCED_VIEW));
+        assert_eq!(rows(8, true).len(), 3);
+        set_advanced_open(&ctx, 7, false);
+        assert_eq!(rows(7, true).len(), 3);
+        let mut bp = BigPicture::default();
+        let opener = Id::unique(("bp-set-row", DISPLAY, ADVANCED_VIEW));
+        bp.settings.pending_step = Some((opener, 1));
+        focus_night_action(&mut bp, ADVANCED_VIEW);
+        assert_eq!(bp.focus.current, Some(opener));
+        assert_eq!(bp.settings.last_focus, Some(opener));
+        assert!(bp.settings.pending_step.is_none());
     }
 
     #[test]
@@ -4070,6 +4292,8 @@ const NIGHT_MODE_TEMP_STEPS_K: [u16; 9] = [2700, 3000, 3400, 3800, 4200, 4800, 5
 
 
 pub(super) fn display_color_labels<'a>(key: &str, label: &'a str) -> Option<(&'static str, &'a str)> {
+    if key == ADVANCED_VIEW { return Some(("", label)); }
+    if key == NIGHT_RESET { return Some((t!("Night Mode Tint"), label)); }
     display_color_action_field(key, label).map(|button| (t!("Display colors"), button))
 }
 
@@ -4117,7 +4341,7 @@ impl SettingsState {
             || dock_hdr
     }
 
-    fn display_hdr_protected(&self) -> bool {
+    pub(super) fn display_hdr_protected(&self) -> bool {
         hdr_feedback_protected(scoped_output_feedback(), self.independent_display_hdr_protection(),
             color_pass::live_output_hdr_active())
     }
