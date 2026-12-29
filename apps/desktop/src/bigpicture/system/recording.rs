@@ -11,6 +11,13 @@
 #[path = "recording_screencopy.rs"]
 mod screencopy;
 
+#[cfg(any(target_os = "linux", test))]
+mod recovery;
+#[cfg(target_os = "linux")]
+pub(crate) use recovery::RecordingRecoveryPreview;
+#[cfg(target_os = "linux")]
+pub(crate) type RecordingRecoveryRead = Arc<Mutex<Option<io::Result<RecordingRecoveryPreview>>>>;
+
 #[cfg(target_os = "linux")]
 use crate::bigpicture::system::recording_audio::{RecordingAudioReceipt, RecordingAudioScope};
 use serde::{Deserialize, Serialize};
@@ -533,7 +540,12 @@ pub(crate) const RECORDING_MAX_HEIGHTS: [u16; 7] = [0, 1440, 1200, 1080, 800, 72
 struct RecordingVideo {
     quality: RecordingQuality,
     max_height: u16,
+    allow_hardware_encoding: bool,
 }
+
+/// Actual encoder of the same live, acknowledged native capture, not a preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordingEncoderReadback { Hardware, Software }
 
 #[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
 impl RecordingVideo {
@@ -564,6 +576,8 @@ pub(crate) struct RecordingConfig {
     pub max_height: u16,
     /// Maximum local clip storage in GiB, clamped to `1..=64`.
     pub max_storage_gb: u16,
+    /// Try the advertised native hardware encoder first. Otherwise use software only.
+    pub allow_hardware_encoding: bool,
 }
 
 impl Default for RecordingConfig {
@@ -574,6 +588,7 @@ impl Default for RecordingConfig {
             quality: RecordingQuality::Medium,
             max_height: 0,
             max_storage_gb: DEFAULT_STORAGE_GB,
+            allow_hardware_encoding: true,
         }
     }
 }
@@ -587,12 +602,14 @@ impl RecordingConfig {
             quality: self.quality,
             max_height: if RECORDING_MAX_HEIGHTS.contains(&self.max_height) { self.max_height } else { 0 },
             max_storage_gb: clamp_u16(self.max_storage_gb, MIN_STORAGE_GB, MAX_STORAGE_GB),
+            allow_hardware_encoding: self.allow_hardware_encoding,
         }
     }
 
     #[cfg(any(target_os = "linux", test))]
     fn video(&self) -> RecordingVideo {
-        RecordingVideo { quality: self.quality, max_height: self.max_height }
+        RecordingVideo { quality: self.quality, max_height: self.max_height,
+            allow_hardware_encoding: self.allow_hardware_encoding }
     }
 
     /// Maximum allowed recording storage quota in bytes.
@@ -737,6 +754,9 @@ impl VideoEncoder {
         match self { Self::X264 => "libx264", Self::V4l2 => "h264_v4l2m2m",
             Self::OpenH264 => "libopenh264", Self::Mpeg4 => "mpeg4" }
     }
+    fn capture_candidates(list: &str, allow_hardware: bool) -> impl Iterator<Item = Self> + '_ {
+        Self::candidates(list).filter(move |&candidate| allow_hardware || candidate != Self::V4l2)
+    }
     fn candidates(list: &str) -> impl Iterator<Item = Self> + '_ {
         [Self::V4l2, Self::X264, Self::OpenH264, Self::Mpeg4].into_iter().filter(move |e| {
             list.lines().any(|l| {
@@ -746,6 +766,18 @@ impl VideoEncoder {
             })
         })
     }
+}
+
+fn recording_volume_error(error: &io::Error) -> Option<&'static str> {
+    match error.kind() {
+        io::ErrorKind::StorageFull => Some("Recording destination volume is full"),
+        io::ErrorKind::QuotaExceeded => Some("Recording destination filesystem quota exceeded"),
+        _ => None,
+    }
+}
+
+fn recording_io_reason(error: io::Error, fallback: &'static str) -> &'static str {
+    recording_volume_error(&error).unwrap_or(fallback)
 }
 
 /// Specific reason why local screen recording is unavailable.
@@ -773,6 +805,15 @@ struct BackendCaps {
 }
 
 impl BackendCaps {
+    fn advertises_native_recording_hardware(&self) -> bool {
+        #[cfg(any(target_os = "linux", test))]
+        { matches!(self.recorder.as_ref(), Some(RecorderBackend::NativeGameCaptureFfmpeg {
+            encoder: VideoEncoder::V4l2, ..
+        })) }
+        #[cfg(not(any(target_os = "linux", test)))]
+        { false }
+    }
+
     fn game_capture_readiness(
         &self,
         unavailable: fn(&Self) -> &'static str,
@@ -4010,8 +4051,11 @@ impl RecordingManager {
             #[cfg(target_os = "linux")]
             if self.pending_ring.is_some() { lines.push(i18n::t!("Starting replay buffer").to_string()); }
             #[cfg(target_os = "linux")]
-            if let Some(ring) = &self.ring && ring.video != self.config.video() {
-                lines.push(i18n::t!("Restart background recording to apply recording quality").to_string());
+            if let Some(ring) = &self.ring {
+                let next = self.config.video();
+                if (ring.video.quality, ring.video.max_height) != (next.quality, next.max_height) {
+                    lines.push(i18n::t!("Restart background recording to apply recording quality").to_string());
+                }
             }
             if let Some(reason) = info.ring_issue { lines.push(reason.to_string()); }
             #[cfg(target_os = "linux")]
@@ -4027,6 +4071,83 @@ impl RecordingManager {
             }
         }
         lines.join(" · ")
+    }
+
+    /// Capability inventory is advisory; the actual approved capture still
+    /// proves encoder/decoder identity on its own first frame geometry.
+    pub(crate) fn hardware_encoding_available(&self) -> Option<bool> {
+        match &self.backend_override {
+            Some(caps) => Some(caps.advertises_native_recording_hardware()),
+            None => cached_backend_discovery()
+                .map(|result| result.is_ok_and(|found| found.caps.advertises_native_recording_hardware())),
+        }
+    }
+
+    pub(crate) fn recording_encoder_readback(&self, viewer: u64) -> Option<RecordingEncoderReadback> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let scope = self.running_scope().filter(|scope| scope.account == viewer && viewer != 0)?;
+            let grant = self.consent.as_ref().filter(|g| g.scope == scope)?;
+            if self.capture_scope.as_ref() != Some(&scope)
+                || !grant.seen.try_lock().ok()?.is_some_and(|t| t.elapsed().as_millis() <= u128::from(CAPTURE_LEASE_MS))
+            { return None; }
+            if let Some(ring) = &self.ring {
+                let children = ring.children.try_lock().ok()?;
+                let [Capture::Native(capture)] = children.as_slice() else { return None; };
+                capture.encoder_readback()
+            } else {
+                let child = self.child.try_lock().ok()?;
+                let Some(Capture::Native(capture)) = child.as_ref() else { return None; };
+                capture.encoder_readback()
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = viewer; None }
+    }
+
+    /// This changes only the disk preference for the next admitted capture.
+    /// Never invoke the mode/quota/worker lifecycle on a preference-only edit.
+    pub(crate) fn update_hardware_encoding(&mut self, enabled: bool) -> io::Result<()> {
+        if self.config.allow_hardware_encoding == enabled { return Ok(()); }
+        let path = self.config_path.as_ref().ok_or_else(|| io::Error::other("Recording configuration path unavailable"))?;
+        let next = RecordingConfig { allow_hardware_encoding: enabled, ..self.config.clone() };
+        save_config_to(path, &next)?;
+        let persisted: RecordingConfig = serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)?;
+        if persisted.clamped() != next { return Err(io::Error::other("Recording configuration readback did not match")); }
+        self.config = next;
+        Ok(())
+    }
+
+    /// Run one bounded cold metadata review without holding the manager.
+    /// No auth or capture context is recreated by this read.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn begin_cold_recovery_preview(&self, owner: u64, current: Arc<AtomicBool>)
+        -> io::Result<RecordingRecoveryRead> {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let Some(root) = self.recordings_dir.clone() else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        if owner == 0 || !current.load(Ordering::Acquire)
+            || BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let output = Arc::new(Mutex::new(None));
+        let writer = output.clone();
+        if let Err(error) = std::thread::Builder::new().name("aurora-rec-cold-preview".into()).spawn(move || {
+            struct Release;
+            impl Drop for Release {
+                fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
+            }
+            let _slot = Release;
+            let now = Instant::now();
+            let preview = recovery::preview(&root, owner, || current.load(Ordering::Acquire)
+                && now.elapsed() < Duration::from_secs(2));
+            if let Ok(mut result) = writer.lock() { *result = Some(preview); }
+        }) {
+            BUSY.store(false, Ordering::Release);
+            return Err(error);
+        }
+        Ok(output)
     }
 
     /// Return the active recording configuration.
@@ -4414,9 +4535,7 @@ impl RecordingManager {
                 self.state = RecordingState::Unavailable { reason };
                 return Err(reason);
             };
-            if ensure_safe_directory(dir).is_err() {
-                return Err("Unable to access local recordings directory");
-            }
+            ensure_safe_directory(dir).map_err(|e| recording_io_reason(e, "Unable to access local recordings directory"))?;
             // Never silently delete permanent local recordings to make space.
             let used=recording_usage(dir).map_err(|_|"Unable to read recording usage")?.saved_bytes;
             let remaining=self.config.max_storage_bytes().saturating_sub(used);
@@ -4425,7 +4544,7 @@ impl RecordingManager {
 
             let app_tag = app_id.unwrap_or(0);
             let work = Arc::new(tempfile::Builder::new().prefix(".capture-").tempdir_in(dir)
-                .map_err(|_| "Cannot create a private recording directory")?);
+                .map_err(|e| recording_io_reason(e, "Cannot create a private recording directory"))?);
             let mut out_path = unique_clip_path(dir, "aurora_clip", app_tag, now_unix_secs);
             if caps.ffmpeg.is_none() { out_path.set_extension("mkv"); }
             let staging = work.path().join("capture.mkv");
@@ -6794,8 +6913,13 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         Ok(save) => save,
         Err(reason) => return (Err(reason), None),
     };
-    if ensure_safe_directory(root).is_err(){return (Err("Invalid replay directory"),None);}
-    let work=match tempfile::Builder::new().prefix(".replay-").tempdir_in(root){Ok(d)=>d,Err(_)=>return (Err("Cannot create a private export directory"),None)};
+    if let Err(error) = ensure_safe_directory(root) {
+        return (Err(recording_io_reason(error, "Invalid replay directory")), None);
+    }
+    let work = match tempfile::Builder::new().prefix(".replay-").tempdir_in(root) {
+        Ok(dir) => dir,
+        Err(error) => return (Err(recording_io_reason(error, "Cannot create a private export directory")), None),
+    };
     let mut copied=false;
     let result=(||{
         if !current(){return Err("Recording publication authorization revoked");}
@@ -6816,7 +6940,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         // Freeze all source bytes before releasing pins, then do slow probes
         // and encode on the private copies. No ring access after this point.
         drop(read);drop(directory);
-        let list=work.path().join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|_|"Failed to prepare replay")?;
+        let list=work.path().join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|e| recording_io_reason(e, "Failed to prepare replay"))?;
         let mut prerolls=Vec::with_capacity(selected.len());
         for (seg,snap) in selected.iter().zip(&snapshots){
             if !current(){return Err("Recording publication authorization revoked");}
@@ -6847,9 +6971,9 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
             let here=*prerolls.get(index).ok_or("Replay timing unavailable")?;
             let next=prerolls.get(index+1).copied().unwrap_or(0);
             let us=replay_concat_duration_us(span,here,next).ok_or("Invalid replay concat duration")?;
-            writeln!(file,"file '{}'\nduration {}",name,replay_microseconds_text(us)).map_err(|_|"Failed to prepare replay")?;
+            writeln!(file,"file '{}'\nduration {}",name,replay_microseconds_text(us)).map_err(|e| recording_io_reason(e, "Failed to prepare replay"))?;
         }
-        file.sync_all().map_err(|_|"Failed to prepare replay")?;
+        file.sync_all().map_err(|e| recording_io_reason(e, "Failed to prepare replay"))?;
         if !current(){return Err("Recording publication authorization revoked");}
         // Every required byte is now frozen in a private independent directory.
         // Capture and quota pruning continue while we encode and verify.
@@ -6919,7 +7043,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
             && (!expected_audio||probe_replay_audio_coverage(probe,&stage,video,&current).is_some());
         if !current(){return Err("Recording publication authorization revoked");}
         if !audio_ok{return Err("Replay audio did not survive export");}
-        fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
+        fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|e| recording_io_reason(e, "Replay writeback failed"))?;
         if TrimSourceStamp::read(&stage)?!=stamp{return Err("Replay staging file changed during verification");}
         if encoder_key.as_ref().is_some_and(|key| !key.still_current(ffmpeg)) {
             return Err("FFmpeg changed during replay verification");
@@ -6948,7 +7072,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
 
 #[cfg(target_os="linux")]
 #[derive(Debug)]
-struct PublishedClip { path:PathBuf, duration_ms:u64, indexed:bool }
+struct PublishedClip { path:PathBuf, duration_ms:u64, indexed:bool, index_space_error:Option<&'static str> }
 
 #[cfg(target_os="linux")]
 fn publish_finished_clip(root:&Path,stage:&Path,stamp:TrimSourceStamp,target:&Path,ms:u64,scope:&RecordingScope,job:u64,permit:&PublicationPermit)
@@ -6958,12 +7082,25 @@ fn publish_finished_clip(root:&Path,stage:&Path,stamp:TrimSourceStamp,target:&Pa
     }
     // Never delete a final destination. Once link succeeds the file exists
     // and occupies the shared quota, irrespective of manifest or cleanup.
-    fs::hard_link(stage,target).map_err(|_|"Could not publish clip without overwriting media")?;
+    let root_witness = publication_root(root)?;
+    // Only this original one-shot authorized save may record a cold preview
+    // witness. Failure to write the advisory note cannot counterfeit a save.
+    let _ = recovery::persist_note(root, stage, stamp, target, scope, job, ms);
+    if !permit.not_expired() || TrimSourceStamp::read(stage)? != stamp {
+        return Err("Recording publication authorization or staged file changed");
+    }
+    validate_publication_stage(root, &root_witness, stage, stamp, target)?;
+    fs::hard_link(stage,target).map_err(|e| recording_io_reason(e, "Could not publish clip without overwriting media"))?;
     let unlinked=fs::remove_file(stage).is_ok(); // existing private staging-link cleanup only
     let same=TrimSourceStamp::read(target).is_ok_and(|final_stamp|
         final_stamp.same_file(stamp)&&final_stamp.len==stamp.len&&final_stamp.modified==stamp.modified);
-    let indexed=unlinked && same && persist_published_asset(root,scope,job,target,ms).is_ok();
-    Ok(PublishedClip {path:target.to_owned(),duration_ms:ms,indexed})
+    let (indexed,index_space_error) = if unlinked && same {
+        match persist_published_asset(root,scope,job,target,ms) {
+            Ok(_) => (true, None),
+            Err(error) => (false, recording_volume_error(&error)),
+        }
+    } else { (false, None) };
+    Ok(PublishedClip {path:target.to_owned(),duration_ms:ms,indexed,index_space_error})
 }
 
 #[cfg(target_os="linux")]
@@ -6974,7 +7111,7 @@ fn checked_saved_result(clip:PublishedClip,scope:Option<&RecordingScope>,job:u64
             .is_some_and(|asset|&asset.scope==scope&&asset.job_id==job&&asset.path==clip.path
                 &&asset.duration_ms==clip.duration_ms));
     if indexed {(Ok(Some(clip.path)),Some(clip.duration_ms),None)}
-    else {(Err("Recording asset index could not be committed; decoded file retained"),None,Some(clip.path))}
+    else {(Err(clip.index_space_error.unwrap_or("Recording asset index could not be committed; decoded file retained")),None,Some(clip.path))}
 }
 #[cfg(all(test,target_os="linux"))]
 fn finalize_manual_recording_worker(
@@ -7024,7 +7161,8 @@ fn publish_closed_manual(receipt:ManualCaptureReceipt,staging:Option<PathBuf>,ou
         .ok_or("Recording source could not be decoded completely")?;
     let source_audio=encoded_game_audio(&probe,&part,&current).ok_or("Recording audio layout could not be verified")?;
     if receipt.audio!=source_audio{return Err("Recording did not contain the approved audio layout");}
-    let work=tempfile::tempdir_in(&root).map_err(|_|"Cannot create a private export directory")?;
+    let work=tempfile::Builder::new().prefix(".capture-export-").tempdir_in(&root)
+        .map_err(|e| recording_io_reason(e, "Cannot create a private export directory"))?;
     let tmp=work.path().join("remux.mp4");
     let remux=bounded_media_output_while(media_command(&ffmpeg)
         .args(["-nostdin","-n","-v","error","-protocol_whitelist","file","-f","matroska","-i"]).arg(&part)
@@ -7043,7 +7181,7 @@ fn publish_closed_manual(receipt:ManualCaptureReceipt,staging:Option<PathBuf>,ou
     // either existing destination. On dual failure caller pins private source.
     let fallback=out.with_extension("mkv");
     if TrimSourceStamp::read(&part)?!=stamp{return Err("Recording source changed during export");}
-    fs::File::open(&part).and_then(|f|f.sync_all()).map_err(|_|"Recording writeback failed")?;
+    fs::File::open(&part).and_then(|f|f.sync_all()).map_err(|e| recording_io_reason(e, "Recording writeback failed"))?;
     quota.publish(&root,&part,stamp,&fallback,permit,source_current,
         ||publish_finished_clip(&root,&part,stamp,&fallback,raw_ms,scope,job_id,permit))
 }
@@ -7101,13 +7239,13 @@ fn snapshot_ring_segment(seg: &Path, ring_dir: &Path, work: &Path) -> Result<Pat
     // must never extend an export or mix two turns of a wrapping segment name.
     use std::io::Read;
     let path = work.join(seg.file_name().ok_or("Invalid replay segment")?);
-    let mut dest = fs::File::create_new(&path).map_err(|_| "Failed to prepare replay")?;
+    let mut dest = fs::File::create_new(&path).map_err(|e| recording_io_reason(e, "Failed to prepare replay"))?;
     let copied = io::copy(&mut (&mut source).take(before.len), &mut dest)
-        .map_err(|_| "Replay segment expired during export")?;
+        .map_err(|e| recording_io_reason(e, "Replay segment expired during export"))?;
     if copied != before.len || !source.metadata().is_ok_and(|m|matches_stamp(m)) || TrimSourceStamp::read(seg)? != before {
         return Err("Replay segment expired during export");
     }
-    dest.sync_all().map_err(|_|"Could not freeze replay segment")?;
+    dest.sync_all().map_err(|e| recording_io_reason(e, "Could not freeze replay segment"))?;
     Ok(path)
 }
 
@@ -7619,6 +7757,59 @@ mod tests {
     }
 
     #[test]
+    fn w52_recording_writeback_preserves_only_proven_os_space_causes() {
+        use io::ErrorKind;
+        for (kind, expected) in [
+            (ErrorKind::StorageFull, "Recording destination volume is full"),
+            (ErrorKind::QuotaExceeded, "Recording destination filesystem quota exceeded"),
+            (ErrorKind::PermissionDenied, "Replay writeback failed"),
+            (ErrorKind::Other, "Replay writeback failed"),
+        ] {
+            assert_eq!(recording_io_reason(io::Error::from(kind), "Replay writeback failed"), expected);
+        }
+        #[cfg(target_os = "linux")]
+        for (errno, expected) in [
+            (libc::ENOSPC, "Recording destination volume is full"),
+            (libc::EDQUOT, "Recording destination filesystem quota exceeded"),
+            (libc::EACCES, "Replay writeback failed"),
+            (libc::EIO, "Replay writeback failed"),
+        ] {
+            assert_eq!(recording_io_reason(io::Error::from_raw_os_error(errno), "Replay writeback failed"), expected);
+        }
+        assert_eq!(check_publication_budget(10, 1, 10, 10, 10), Err("Recording storage limit reached"));
+    }
+
+    #[test]
+    fn w52_recording_hardware_preference_defaults_and_freezes_capture_candidates() {
+        let old: RecordingConfig = serde_json::from_str(
+            r#"{"mode":"Manual","quality":"High","buffer_minutes":30,"max_storage_gb":8}"#,
+        ).unwrap();
+        assert!(old.allow_hardware_encoding);
+        let current = old.video();
+        let next = RecordingConfig { allow_hardware_encoding: false, ..old.clone() };
+        let reopened: RecordingConfig = serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
+        assert_eq!(reopened, next);
+        assert!(!reopened.clamped().video().allow_hardware_encoding);
+        assert!(current.allow_hardware_encoding);
+        let listing = " V..... h264_v4l2m2m\n V..... libx264\n V..... libopenh264";
+        assert_eq!(VideoEncoder::capture_candidates(listing, true).collect::<Vec<_>>(),
+            [VideoEncoder::V4l2, VideoEncoder::X264, VideoEncoder::OpenH264]);
+        assert_eq!(VideoEncoder::capture_candidates(listing, false).collect::<Vec<_>>(),
+            [VideoEncoder::X264, VideoEncoder::OpenH264]);
+        assert!(VideoEncoder::capture_candidates(" V..... h264_v4l2m2m", false).next().is_none());
+    }
+
+    #[test]
+    fn w52_recording_hardware_save_failure_keeps_current_preferences() {
+        let initial = RecordingConfig { mode: RecordingMode::Manual, ..Default::default() };
+        let mut manager = RecordingManager::in_memory_for_test(initial.clone(), BackendCaps::default());
+        assert!(manager.update_hardware_encoding(false).is_err()); // no storage in this fixture
+        assert_eq!(manager.config(), &initial);
+        assert!(!manager.is_recording());
+        assert!(manager.running_scope().is_none());
+    }
+
+    #[test]
     fn config_clamps_buffer_minutes_and_storage_quota() {
         let too_low = RecordingConfig {
             mode: RecordingMode::Background,
@@ -7626,6 +7817,7 @@ mod tests {
             quality: RecordingQuality::Low,
             max_height: 0,
             max_storage_gb: 0,
+            ..Default::default()
         }
         .clamped();
         assert_eq!(too_low.buffer_minutes, MIN_BUFFER_MINUTES);
@@ -7637,6 +7829,7 @@ mod tests {
             quality: RecordingQuality::High,
             max_height: 0,
             max_storage_gb: 500,
+            ..Default::default()
         }
         .clamped();
         assert_eq!(too_high.buffer_minutes, MAX_BUFFER_MINUTES);
@@ -7648,6 +7841,7 @@ mod tests {
             quality: RecordingQuality::Medium,
             max_height: 0,
             max_storage_gb: 16,
+            ..Default::default()
         }
         .clamped();
         assert_eq!(in_range.buffer_minutes, 45);
@@ -7905,7 +8099,7 @@ mod tests {
         let owner=RecordingScope{account:9,app_id:11,session:13,output:"fixture".into()};
         for name in ["fixture.mp4","fixture.mkv"]{
             let path=PathBuf::from(name); // memory only: index flag false short-circuits filesystem
-            let (result,duration,recovery)=checked_saved_result(PublishedClip{path:path.clone(),duration_ms:500,indexed:false},Some(&owner),77);
+            let (result,duration,recovery)=checked_saved_result(PublishedClip{path:path.clone(),duration_ms:500,indexed:false,index_space_error:None},Some(&owner),77);
             assert!(result.is_err());
             assert_eq!(duration,None);
             assert_eq!(recovery,Some(path));
@@ -7943,6 +8137,7 @@ mod tests {
             quality: RecordingQuality::High,
             max_height: 720,
             max_storage_gb: 0,
+            ..Default::default()
         };
         save_config_to(&cfg_path, &raw_cfg).unwrap();
         let loaded = load_config_from(&cfg_path);

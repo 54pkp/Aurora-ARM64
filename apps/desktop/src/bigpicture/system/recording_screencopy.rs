@@ -1,7 +1,7 @@
 //! Local recording of an explicitly approved managed game surface.
 //! The transport is the private v1 compositor game stream; there is no
 //! output, desktop, window-title, portal, microphone, or default-sink fallback.
-use super::{CaptureGrant, HeldSurfaceFrame, LIVE_SEGMENT_SECS, RecordingQuality, RecordingVideo, ReplayLedger, VideoEncoder, media_command};
+use super::{CaptureGrant, HeldSurfaceFrame, LIVE_SEGMENT_SECS, RecordingEncoderReadback, RecordingQuality, RecordingVideo, ReplayLedger, VideoEncoder, media_command};
 use crate::bigpicture::system::recording_audio::{self, GameAudio, WakeFence};
 use crate::odin_sway::game_capture::{AR24, GameFrame, GameFrames, StreamStatus, XR24, open_game_frames};
 use std::{
@@ -79,6 +79,7 @@ fn join_capture_frames(worker: JoinHandle<Result<u64>>) -> Option<u64> {
 pub(super) struct Capture {
     stop:Arc<AtomicBool>,ready:Arc<AtomicBool>,worker:Option<JoinHandle<Result<u64>>>,
     finalized_frames:Option<u64>,expects_audio:bool,wake:WakeFence,
+    actual_encoder:Arc<AtomicU8>,
 }
 impl Capture {
     pub(super) fn start_pending(path:&Path, _encoder:VideoEncoder,video:RecordingVideo,target:Target,grant:CaptureGrant)->Result<Self>{
@@ -89,11 +90,12 @@ impl Capture {
         }
         let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
         let ready=Arc::new(AtomicBool::new(false));let ack=ready.clone();
+        let actual_encoder=Arc::new(AtomicU8::new(0));let report_encoder=actual_encoder.clone();
         let bin=path.to_owned();
         let expects_audio=grant.audio.is_some()||grant.audio_intent.is_some();
         let worker=thread::Builder::new().name("aurora-rec-game".into())
-            .spawn(move||record(flag,&bin,video,target,&ack,&grant,wake))?;
-        Ok(Self{stop,ready,worker:Some(worker),finalized_frames:None,expects_audio,wake})
+            .spawn(move||record(flag,&bin,video,target,&ack,&report_encoder,&grant,wake))?;
+        Ok(Self{stop,ready,worker:Some(worker),finalized_frames:None,expects_audio,wake,actual_encoder})
     }
     pub(super) fn start(path:&Path,encoder:VideoEncoder,video:RecordingVideo,target:Target,grant:CaptureGrant)->Result<Self>{
         let mut worker=Self::start_pending(path,encoder,video,target,grant)?;
@@ -107,6 +109,14 @@ impl Capture {
     pub(super) fn audio_expected(&self)->bool{self.expects_audio}
     pub(super) fn ready(&self)->bool{
         self.ready.load(Ordering::Acquire) && self.wake.ensure_current().is_ok()
+    }
+    pub(super) fn encoder_readback(&self) -> Option<RecordingEncoderReadback> {
+        if !self.ready() || !self.running() { return None; }
+        match self.actual_encoder.load(Ordering::Acquire) {
+            1 => Some(RecordingEncoderReadback::Hardware),
+            2 => Some(RecordingEncoderReadback::Software),
+            _ => None,
+        }
     }
     pub(super) fn running(&self)->bool{
         self.worker.as_ref().is_some_and(|h|!h.is_finished()) && self.wake.ensure_current().is_ok()
@@ -606,7 +616,8 @@ fn select_probe_codec(available: impl IntoIterator<Item = VideoEncoder>, gate: &
 }
 
 fn target_roundtrip(path: &Path, spec: Spec, plan: VideoPlan, dir: &Path,
-    grant: &CaptureGrant, stop: &AtomicBool, until: Instant, game: &GameStream, wake: WakeFence) -> Result<VerifiedCodec> {
+    grant: &CaptureGrant, stop: &AtomicBool, until: Instant, game: &GameStream, wake: WakeFence,
+    allow_hardware_encoding: bool) -> Result<VerifiedCodec> {
     // The synthetic probe owns no game pixels, but its candidate and deadline
     // still belong to the same live source. Do not spin through fallback
     // codecs after that source (or its wake generation) is already gone.
@@ -621,7 +632,7 @@ fn target_roundtrip(path: &Path, spec: Spec, plan: VideoPlan, dir: &Path,
         .ok_or_else(||io::Error::other("FFprobe unavailable"))?;
     spec.size()?;
     let (width, height) = plan.output_size(spec);
-    select_probe_codec(VideoEncoder::candidates(&listing), &gate, |encoder| {
+    select_probe_codec(VideoEncoder::capture_candidates(&listing, allow_hardware_encoding), &gate, |encoder| {
         let temp = tempfile::Builder::new().prefix(".codec-").tempdir_in(dir)?;
         let output = temp.path().join("roundtrip.mkv");
         if !encode_probe(path, spec, plan, encoder, &output, grant, &gate)? {
@@ -1483,7 +1494,7 @@ fn latch_capture_fault(ledger: Option<&ReplayLedger>, ready: &AtomicBool, fault:
 }
 
 fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
-    ready:&AtomicBool,grant:&CaptureGrant,wake:WakeFence)->Result<u64>{
+    ready:&AtomicBool,actual_encoder:&AtomicU8,grant:&CaptureGrant,wake:WakeFence)->Result<u64>{
     if !grant.valid(){return Err(cancelled());}
     wake.ensure_current()?;
     let frames = grant.claim_game_source(open_game_frames)?;
@@ -1558,7 +1569,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 admitted=Some(spec);
                 let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
                 let plan = VideoPlan::new(video, spec)?;
-                let verified = target_roundtrip(path,spec,plan,dir,grant,&stop,startup,&game,wake)?;
+                let verified = target_roundtrip(path,spec,plan,dir,grant,&stop,startup,&game,wake,video.allow_hardware_encoding)?;
                 codec = Some((verified, plan));
                 continue;
             }
@@ -1578,6 +1589,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 // Register the child for the common finalize/reap path before
                 // rechecking permission, and never feed a stale first packet.
                 encoder=Some(enc);
+                actual_encoder.store(if checked.encode == VideoEncoder::V4l2 { 1 } else { 2 }, Ordering::Release);
                 if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
                 if let Some(source)=audio_src {
                     let fd=pcm.ok_or_else(||io::Error::other("PCM transport unavailable"))?;
@@ -2323,7 +2335,7 @@ mod tests{
     #[test]
     fn w52_recording_height_probe_and_both_live_paths_require_matching_output() {
         let source = Spec { format: XR24, width: 1920, height: 1080, stride: 1920 * 4 + 8 };
-        let video = RecordingVideo { quality: RecordingQuality::High, max_height: 720 };
+        let video = RecordingVideo { quality: RecordingQuality::High, max_height: 720, allow_hardware_encoding: true };
         let plan = VideoPlan::new(video, source).unwrap();
         assert_eq!(plan.output_size(source), (1280, 720));
         assert_eq!(source.row().unwrap(), 1920 * 4);
