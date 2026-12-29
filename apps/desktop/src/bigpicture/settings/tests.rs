@@ -4479,10 +4479,65 @@ mod w183_controller_hub_tests {
 
     #[test]
     fn w183_layout_previews_all_builtin_bindings_without_an_app_id() {
-        for t in Template::ALL {
+        let locale = i18n::language().code();
+        let expected_menu: Vec<_> = Template::ALL.iter().enumerate()
+            .map(|(i, t)| (i.to_string(), t.name(locale).to_owned())).collect();
+        for (index, t) in Template::ALL.into_iter().enumerate() {
             let rows = hub_rows(HubProfile::SteamOs, HubPane::Layout, t, &Default::default());
-            assert_eq!(rows.len(), 4 + t.template().bindings.len());
-            assert!(matches!(&rows[1],Row::Choice {step,..} if step.menu.as_ref().unwrap().entries.len()==Template::ALL.len()));
+            let template = t.template();
+            // The fifth non-binding row is the honest read-only cloud status,
+            // not another template option or a fake per-game Apply button.
+            assert_eq!(rows.len(), 5 + template.bindings.len());
+            assert!(matches!(&rows[0], Row::Button { key, .. } if key == HUB_BACK));
+            let Row::Choice { key, value, at_start, at_end, step, .. } = &rows[1] else {
+                panic!("read-only preview selector missing");
+            };
+            assert_eq!(key, "ctrl-hub-template");
+            assert_eq!(value, t.name(locale));
+            assert_eq!(*at_start, index == 0);
+            assert_eq!(*at_end, index + 1 == Template::ALL.len());
+            let options = step.menu.as_ref().expect("all built-in preview choices");
+            assert_eq!(options.entries, expected_menu);
+            assert_eq!(options.selected, Some(index));
+            assert!(matches!(&rows[2], Row::Info { label, value }
+                if label == t!("Layout description") && value == template.description(locale)));
+            for (row, binding) in rows[3..3 + template.bindings.len()].iter().zip(&template.bindings) {
+                let expected_value = match &binding.click_action {
+                    Some(action) => format!("{:?} · {}", binding.mode, action),
+                    None => format!("{:?}", binding.mode),
+                };
+                assert!(matches!(row, Row::Info { label, value }
+                    if label == binding.source.label(locale) && value == &expected_value));
+            }
+            let tail = &rows[3 + template.bindings.len()..];
+            assert!(matches!(&tail[0], Row::Info { label, value }
+                if label == t!("Controller layout cloud sync")
+                    && value == t!("Local layouts only; upload and restore are not supported.")));
+            assert!(matches!(&tail[1], Row::Toggle { key, enabled: true, .. }
+                if key == "ctrl-hub-face-layout"));
+        }
+    }
+
+    #[test]
+    fn w51_layout_preview_cloud_status_is_read_only_and_global_toggle_uses_real_cfg() {
+        for profile in [HubProfile::SteamOs, HubProfile::Xbox] {
+            for nintendo_layout in [false, true] {
+                let mut cfg = client::ControllerSettings::default();
+                cfg.calibration.nintendo_layout = nintendo_layout;
+                let rows = hub_rows(profile, HubPane::Layout, Template::default(), &cfg);
+                let info_count = rows.iter().filter(|row| matches!(row, Row::Info { label, value }
+                    if label == t!("Controller layout cloud sync")
+                        && value == t!("Local layouts only; upload and restore are not supported."))).count();
+                assert_eq!(info_count, 1);
+                let actions: Vec<_> = rows.iter().filter_map(|r| match r {
+                    Row::Button { key, .. } | Row::Choice { key, .. } | Row::Toggle { key, .. } => Some(key.as_str()),
+                    _ => None,
+                }).collect();
+                assert_eq!(actions, [HUB_BACK, "ctrl-hub-template", "ctrl-hub-face-layout"]);
+                assert!(matches!(rows.last(), Some(Row::Toggle { key, label, on, enabled: true, .. })
+                    if key == "ctrl-hub-face-layout"
+                        && label == t!("Nintendo face-button layout (global)") && *on == nintendo_layout));
+            }
         }
     }
 }
