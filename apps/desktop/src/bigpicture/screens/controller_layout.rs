@@ -34,7 +34,7 @@ use client::{BindingChoice, LayoutDocument};
 use egui::{CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
-use super::controller_view::{ResolvedGyroViewDocument,SavedGyroView};
+use super::controller_view::{EffectiveRearView,ResolvedGyroViewDocument,SavedGyroView};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
@@ -2986,6 +2986,121 @@ pub(super) fn gyro_saved_view_scope(bp:&BigPicture,f:&Frame,id:AppId,
         || selected_gyro_endpoint(&client::poll_controllers(),selected).as_ref()!=Some(&endpoint)
         || client::pads::scoped_gyro_editor_scope(visit.owner,stamp.0,id,&saved,&source.digest,&install.path,&endpoint).as_ref()!=Some(&base){
         return None;
+    }
+    Some(result)
+}
+
+// This is the same effective saved bank used by the overview, not a
+// template's suggested bindings or a claim that the pad emitted input.
+fn saved_rear_view_projection(id: AppId, saved: &BindingChoice, cfg: &GameControllerConfig,
+    identity: Option<&serde_json::Value>, digest: Option<&str>, device_key: String) -> Option<EffectiveRearView> {
+    if id == 0 || device_key.is_empty() || !rear_bank_reviewable(id, saved, cfg, identity) { return None; }
+    let preset = match (identity, digest) {
+        (Some(identity), Some(digest)) if !digest.is_empty()
+            && identity.get("game").and_then(|v|v.as_u64()) == Some(u64::from(id))
+            && identity.get("layout_sha256").and_then(|v|v.as_str()) == Some(digest)
+            && identity.get("choice").and_then(|v|serde_json::from_value::<BindingChoice>(v.clone()).ok()).as_ref() == Some(saved) => {
+            let index = usize::try_from(identity.get("index")?.as_u64()?).ok()?;
+            let name = identity.get("set")?.as_str()?;
+            if name.is_empty() { return None; }
+            Some((index, name.to_owned()))
+        }
+        (None, None) if *saved == BindingChoice::Auto => None,
+        _ => return None,
+    };
+    let rear = cfg.rear_display(id, identity);
+    let labels = RearKey::UI.map(|key| {
+        if !rear.extended_buttons_enabled { return Some(t!("Off").to_owned()); }
+        if !key.program_supported(&rear) { return None; }
+        let main = preset_action_label(key.mapping(&rear)).to_owned();
+        Some(if let Some(program) = key.program(&rear) {
+            let mut label = format!("{} · {}", main, key.localized(r5_press_label(program.press)));
+            if program.sub != R5Button::Unbound {
+                label.push_str(&format!(" · {}: {}", t!("Add/edit subcommand"), preset_action_label(program.sub.label())));
+            }
+            label
+        } else { main })
+    });
+    labels.iter().any(Option::is_some).then(|| EffectiveRearView {
+        digest: digest.map(str::to_owned), preset, labels, device_key,
+    })
+}
+
+#[test]
+fn w52_view_effective_rear_uses_known_auto_bank_and_never_guesses_invalid_or_scoped() {
+    let mut cfg = GameControllerConfig::default();
+    cfg.back_paddles.l4 = "X".into();
+    cfg.back_paddles.r4 = "Y".into();
+    cfg.back_paddles.l5 = "Unbound".into();
+    cfg.back_paddles.r5 = "A".into();
+    let read = |cfg: &GameControllerConfig| saved_rear_view_projection(42, &BindingChoice::Auto,
+        cfg, None, None, "fixture-device".into());
+    let before = cfg.clone();
+    let view = read(&cfg).unwrap();
+    assert_eq!(view.labels, [Some("X".into()), Some("Y".into()), Some(t!("Unbound").into()), Some("A".into())]);
+    assert!(view.digest.is_none() && view.preset.is_none());
+    assert_eq!(cfg, before);
+    cfg.back_paddles.r4 = "unrecognized-fixture-command".into();
+    assert!(read(&cfg).unwrap().labels[1].is_none());
+    cfg.extended_buttons_enabled = false;
+    assert!(read(&cfg).unwrap().labels.iter().all(|label| label.as_deref()==Some(t!("Off"))));
+    cfg.extended_buttons_enabled = true;
+    cfg.action_set_scope = Some(serde_json::json!({"index":0}));
+    assert!(read(&cfg).is_none(), "no inherited legacy map over missing scoped bank");
+    cfg.action_set_scope = None;
+    cfg.action_set_only = true;
+    assert!(read(&cfg).is_none());
+    assert!(saved_rear_view_projection(0, &BindingChoice::Auto, &before, None, None, "fixture".into()).is_none());
+    assert!(saved_rear_view_projection(42, &BindingChoice::Workshop(123), &before, None, None, "fixture".into()).is_none());
+}
+
+/// Exact current saved per-game rear projection for the already-authenticated
+/// read-only view. The absent-source case is admitted by the host only after
+/// an actual Missing result for Auto. No config initialization or extra reader.
+pub(super) fn rear_saved_view_scope(bp: &BigPicture, f: &Frame, id: AppId,
+    source: Option<&ResolvedGyroViewDocument>, config: &SavedGyroViewConfig) -> Option<EffectiveRearView> {
+    if !client::STANDALONE_ARM || !f.app.state.online() { return None; }
+    let visit = visit(bp, f, id)?;
+    let saved = client::app_binding(id);
+    let install = super::controller_view::selected_installation(bp, f, id)?;
+    let stamp = (catalog_login(f), client::preferences_revision(),
+        client::ActionSetSummary::selection_revision(id));
+    if stamp.0.0 == 0 || stamp.0.1 == 0 { return None; }
+    let selected = bp.settings.layout.native_endpoint.as_ref();
+    let endpoint = selected_endpoint(&client::poll_controllers(), selected)?;
+    let cfg = &config.0;
+    let base = if let Some(source) = source {
+        Some(client::pads::scoped_native_editor_scope(visit.owner, stamp.0.0, id,
+            &saved, &source.digest, &install.path, &endpoint)?)
+    } else { None };
+    let identity = if let (Some(source), Some(base)) = (source, base.as_ref()) {
+        // Same real unique selected base as ActionSetContext::selected, not an
+        // ordinal guessed from whichever diagram is currently visible.
+        let exact = cfg.action_set_history.iter().rev().chain(cfg.action_set_scope.iter()).find_map(|old| {
+            let index = usize::try_from(old.get("index")?.as_u64()?).ok()?;
+            let set = source.sets.get(index)?;
+            if set.is_layer || set.name.is_empty()
+                || source.sets.iter().filter(|s| s.name == set.name).count() != 1 { return None; }
+            let mut current = base.clone();
+            current["set"] = serde_json::Value::String(set.name.clone());
+            current["index"] = serde_json::json!(index);
+            (current == *old).then_some(current)
+        })?;
+        client::pads::RearProgramGroup::desired(id, &cfg.rear_program_groups, &exact)?;
+        Some(exact)
+    } else { None };
+    let result = saved_rear_view_projection(id, &saved, cfg, identity.as_ref(),
+        source.map(|source| source.digest.as_str()), format!("{endpoint:?}"))?;
+    if !config.still_current(id) || visit != self::visit(bp, f, id)?
+        || stamp != (catalog_login(f), client::preferences_revision(), client::ActionSetSummary::selection_revision(id))
+        || !f.app.state.online() || client::app_binding(id) != saved
+        || super::controller_view::selected_installation(bp, f, id).as_ref() != Some(&install)
+        || selected_endpoint(&client::poll_controllers(), selected).as_ref() != Some(&endpoint) {
+        return None;
+    }
+    if let (Some(source), Some(base)) = (source, base.as_ref()) {
+        if client::pads::scoped_native_editor_scope(visit.owner, stamp.0.0, id,
+            &saved, &source.digest, &install.path, &endpoint).as_ref() != Some(base) { return None; }
     }
     Some(result)
 }

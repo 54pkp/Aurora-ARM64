@@ -66,6 +66,18 @@ impl SavedGyroView {
 
 
 
+/// Typed current effective saved rear bank. A digest + unique preset is a
+/// scoped saved overlay; neither is present only for a proven Missing Auto
+/// source. Labels follow UI L4/R4/L5/R5 order, never raw SDL ordinals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EffectiveRearView {
+    pub(super) digest: Option<String>,
+    pub(super) preset: Option<(usize, String)>,
+    pub(super) labels: [Option<String>; 4],
+    // Internal exact NativeEndpoint representation; never painted/serialized.
+    pub(super) device_key: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewVisit {
     owner: SteamId,
@@ -673,7 +685,10 @@ fn spawn_read(key: ReadKey, wake: Context) -> Option<ReadFlight> {
             }
             // Capture saved controller data on this existing one-flight
             // reader, never perform a cold file read during paint.
-            let gyro_cfg = if document.as_ref().is_ok_and(|doc|doc.is_some()) {
+            // The exact existing saved config may also prove an unscoped
+            // local rear bank for an authenticated absent Auto document.
+            // A failed/offline/preview read never enters that path.
+            let gyro_cfg = if document.is_ok() {
                 super::controller_layout::saved_gyro_view_config(origin.visit.game)
             } else { None };
             if cancel.load(Ordering::Acquire) || !read_revision_current(origin, &task.choice) { return None; }
@@ -718,7 +733,7 @@ fn publish_read(state: &mut ViewState, key: &ReadKey, payload: ReadPayload, ctx:
     let same_group = view.snapshot.same_selected_group(&snapshot,view.selection);
     view.snapshot = snapshot;
     view.gyro_document = (status==ReadState::Ready).then(||document.as_ref().map(ResolvedGyroViewDocument::new)).flatten();
-    view.gyro_cfg = if status==ReadState::Ready { payload.gyro_cfg } else { None };
+    view.gyro_cfg = if matches!(status, ReadState::Ready | ReadState::Missing) { payload.gyro_cfg } else { None };
     view.read = Some(status);
     if !same_group || view.selection.group >= view.snapshot.group_count(view.selection) {
         view.selection.group = 0;
@@ -834,6 +849,10 @@ fn draw_active(
             return Some(0.0);
         }
     }
+    // update_read may replace the snapshot in this very pass. Always paint
+    // keyboard/pad hints from the actual host mode after that replacement.
+    let pad_input = bp.device == super::super::input::Device::Pad;
+    bp.settings.layout_view.active.as_mut()?.snapshot.set_pad_input(pad_input);
     let view = bp.settings.layout_view.active.as_ref()?;
     let scope = view.scope;
     let id = scope.back_id();
@@ -890,6 +909,18 @@ fn draw_active(
     Some(notice_height + read_height + height + 24.0 * scale)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn rear_read_current(view: &ActiveView, origin: Option<&ViewOrigin>, choice: &BindingChoice) -> bool {
+    origin.is_some_and(|origin| origin == &view.origin && origin.online
+        && origin.actor_login != 0 && origin.ui_login != 0)
+        && &view.choice == choice
+        && match view.read {
+            Some(ReadState::Ready) => true,
+            Some(ReadState::Missing) => *choice == BindingChoice::Auto,
+            _ => false,
+        }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppId) -> Option<f32> {
     if !is_open(bp) && bp.settings.layout_view.closed_in_frame != Some(ui.ctx().cumulative_frame_nr()) {
         return None;
@@ -906,13 +937,29 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
             view.gyro_document.as_ref()?,view.gyro_cfg.as_ref()?));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let gyro=None;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let rear = bp.settings.layout_view.active.as_ref().filter(|view|
+        rear_read_current(view, origin.as_ref(), &saved)
+            && owner_is_foreground(bp) && handoff::focused(ui.ctx())
+            && ui.is_enabled() && read_revision_current(&view.origin, &view.choice))
+        .and_then(|view| {
+            let source = match view.read {
+                Some(ReadState::Ready) => Some(view.gyro_document.as_ref()?),
+                Some(ReadState::Missing) if view.choice == BindingChoice::Auto => None,
+                _ => return None,
+            };
+            super::controller_layout::rear_saved_view_scope(bp, f, game, source, view.gyro_cfg.as_ref()?)
+        });
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let rear = None;
     if let Some(view)=bp.settings.layout_view.active.as_mut(){
-        if view.read==Some(ReadState::Ready) && view.gyro_document.is_some() && view.gyro_cfg.is_some() {
+        if matches!(view.read,Some(ReadState::Ready | ReadState::Missing)) && view.gyro_cfg.is_some() {
             // Fresh producer witnesses expire within 250 ms, even when
             // nothing else animates on the read-only page.
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         view.snapshot.set_gyro_readback(gyro);
+        view.snapshot.set_rear_readback(rear);
     }
     draw_active(bp, ui, origin.as_ref(), &saved, f.view.left() + f.pad, top, f.view.width() - 2.0 * f.pad, f.s)
 }
@@ -937,6 +984,44 @@ mod tests {
         (bp, ViewOrigin { visit: ViewVisit { owner: 5, game: 42, opened },
             wake: None, preference_revision: 11, binding_revision: 2, actor_login: 9, ui_login: 3,
             online: true, root: PathBuf::from("synthetic-no-files"), install: None })
+    }
+
+    #[test]
+    fn w52_rear_read_only_host_never_admits_preview_or_replaced_origin() {
+        let ctx = Context::default();
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let choice = BindingChoice::Auto;
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+            assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", None));
+        });
+        output.textures_delta.clear();
+        let view = bp.settings.layout_view.active.as_mut().unwrap();
+        for state in [None, Some(ReadState::Checking), Some(ReadState::Failed), Some(ReadState::Preview)] {
+            view.read = state;
+            assert!(!rear_read_current(view, Some(&origin), &choice));
+        }
+        view.read = Some(ReadState::Missing);
+        assert!(rear_read_current(view, Some(&origin), &choice));
+        assert!(!rear_read_current(view, Some(&origin), &BindingChoice::Workshop(1)));
+        view.read = Some(ReadState::Ready);
+        assert!(rear_read_current(view, Some(&origin), &choice));
+        let mut changed = origin.clone();
+        changed.actor_login += 1;
+        assert!(!rear_read_current(view, Some(&changed), &choice));
+        changed = origin.clone(); changed.ui_login += 1;
+        assert!(!rear_read_current(view, Some(&changed), &choice));
+        changed = origin.clone(); changed.visit.opened += 1;
+        assert!(!rear_read_current(view, Some(&changed), &choice));
+        changed = origin.clone(); changed.visit.owner += 1;
+        assert!(!rear_read_current(view, Some(&changed), &choice));
+        changed = origin.clone();
+        changed.install = Some(SelectedInstallation {path:"fixture-copy".into(), version:"fixture".into()});
+        assert!(!rear_read_current(view, Some(&changed), &choice));
+        changed = origin.clone(); changed.preference_revision += 1;
+        assert!(!rear_read_current(view, Some(&changed), &choice));
+        changed = origin.clone(); changed.online = false;
+        assert!(!rear_read_current(view, Some(&changed), &choice));
+        assert!(!rear_read_current(view, None, &choice));
     }
 
     fn screen() -> Rect { Rect::from_min_size(Pos2::ZERO, vec2(900.0, 640.0)) }

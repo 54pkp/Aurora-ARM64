@@ -5,7 +5,7 @@
 mod view_device;
 
 use super::{ViewConfig, ViewMenu, ViewVisit, paint, w};
-use super::SavedGyroView;
+use super::{EffectiveRearView,SavedGyroView};
 use client::pads::ScopedGyroMode;
 use super::gyro_scope::activation_label;
 use crate::bigpicture::{
@@ -72,6 +72,10 @@ pub(super) struct ViewLayoutSnapshot {
     // Only authenticated document digest; never a cache/preview digest.
     resolved_digest: Option<String>,
     saved_gyro: Option<SavedGyroView>,
+    saved_rear: Option<EffectiveRearView>,
+    rear_device: Option<String>,
+    rear_retired: bool,
+    pad_input: bool,
     // Actual parsed saved explicit source only. Never a resolved/runtime
     // receipt, and never a Desktop or Auto/Workshop substitution.
     preview_document: Option<DocumentView>,
@@ -385,7 +389,8 @@ impl ViewLayoutSnapshot {
         });
         let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
             details: Vec::new(), document: resolved_document.map(DocumentView::from_document), resolved_identity,
-            resolved_digest, saved_gyro:None, preview_document: preview_projection, preview_identity };
+            resolved_digest, saved_gyro:None, saved_rear:None, rear_device:None, rear_retired:false, pad_input:false,
+            preview_document: preview_projection, preview_identity };
         out.section(format!("{} · {}", t!("Local layouts"), t!("Read-only")));
         out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
 
@@ -547,6 +552,58 @@ impl ViewLayoutSnapshot {
 
     pub(super) fn set_gyro_readback(&mut self, readback:Option<SavedGyroView>){
         self.saved_gyro=readback.filter(|_|self.resolved_digest.is_some());
+    }
+
+    pub(super) fn set_rear_readback(&mut self, readback: Option<EffectiveRearView>) {
+        self.saved_rear = None;
+        let Some(view) = readback.filter(|view| !view.device_key.is_empty()
+            && match (view.digest.as_ref(), view.preset.as_ref()) {
+                (Some(digest), Some(_)) => self.resolved_digest.as_ref() == Some(digest),
+                (None, None) => self.choice == BindingChoice::Auto && self.resolved_digest.is_none()
+                    && self.preview_identity.is_none(),
+                _ => false,
+            }) else { return; };
+        if self.rear_device.as_ref().is_some_and(|before| before != &view.device_key) {
+            // A real device replacement requires a new same-source visit/read,
+            // not a carry-over of the old bank even in an A→B→A sequence.
+            self.rear_retired = true;
+        }
+        if self.rear_retired { return; }
+        self.rear_device = Some(view.device_key.clone());
+        self.saved_rear = Some(view);
+    }
+
+    pub(super) fn set_pad_input(&mut self, pad: bool) { self.pad_input = pad; }
+
+    // Never overwrite an actual parsed VDF command with Aurora's stored
+    // mapping. A saved bank is independently identified and labeled.
+    fn rear_group(&self, selection: ViewSelection, group: Option<&DocumentGroup>) -> Option<DocumentGroup> {
+        if selection.surface != ViewSurface::Gamepad { return None; }
+        let view = self.saved_rear.as_ref()?;
+        let exact = match (&view.digest, &view.preset) {
+            (Some(digest), Some(preset)) => self.resolved_digest.as_ref() == Some(digest)
+                && self.document.as_ref().and_then(|doc| doc.preset_key(selection)) == Some(preset)
+                && group.is_some(),
+            (None, None) => self.choice == BindingChoice::Auto && self.resolved_digest.is_none()
+                && self.preview_identity.is_none() && group.is_none() && selection.group == 0,
+            _ => false,
+        };
+        if !exact { return None; }
+        let mut merged = group.cloned().unwrap_or_else(|| DocumentGroup {
+            title: t!("Saved").into(), is_layer: None, mapping_uncertain: true, bindings: Vec::new(),
+        });
+        // A partially witnessed overlay must not turn an unobserved key into
+        // an apparent effective Unassigned binding. Preserve explicit VDF rows.
+        merged.mapping_uncertain |= view.labels.iter().any(|label| label.as_ref().is_none_or(|v| v.trim().is_empty()));
+        for (control, label) in [Control::L4, Control::R4, Control::L5, Control::R5].into_iter().zip(&view.labels) {
+            if let Some(label) = label.as_ref().filter(|label| !label.trim().is_empty()) {
+                merged.bindings.push(DocumentBinding {
+                    source: control.name().into(), input: String::new(),
+                    label: format!("{}: {label}", t!("Saved")), control: Some(control),
+                });
+            }
+        }
+        Some(merged)
     }
 
     /// Keep the actual source binding and Aurora's saved overlay distinct:
@@ -1089,6 +1146,12 @@ fn pill(
 
 /// Existing isolated fixture entry keeps the default surface.
 #[cfg(test)]
+fn surface_hint(pad: bool, groups: usize, next: bool) -> Option<&'static str> {
+    if !pad { Some(if next { "F7" } else { "F6" }) }
+    else if groups <= 1 { Some(if next { "RB" } else { "LB" }) }
+    else { None }
+}
+
 pub(super) fn draw(
     ui: &Ui, focus: &mut Focus, left: f32, top: f32, width: f32, scale: f32,
     scope: ReadOnlyVisit, snapshot: &ViewLayoutSnapshot, current_choice: &BindingChoice,
@@ -1161,13 +1224,22 @@ pub(super) fn draw_selected(
     let pill_h = [t!("Desktop"),t!("Gamepad")].iter().map(|label|
         cfg_paint::summary_text(p,label,(pill_w-8.0*s).max(1.0),15.0*s,SpPalette::HIGH_EMPHASIS).size().y+8.0*s
     ).fold((42.0*s).max(44.0),f32::max);
-    // Official order F6 / Desktop / Gamepad / F7. The host owns actual
-    // keyboard navigation, and the two existing generation-bound pills own
-    // touch/controller activation. Keycaps here are explanatory only.
+    // Follow real input mode. With multiple groups the host's shoulders
+    // navigate groups instead of surfaces; don't advertise a false shortcut
+    // on the surface pills in that mode. The pills retain normal A/touch.
     let center_left = left+(width-2.0*pill_w-gap)*0.5;
-    for (key,x) in [("F6",left),("F7",left+width-cap_w)] {
-        let cap_h = (28.0*s).min(pill_h).max(1.0);
-        deck_key(p,Rect::from_min_size(pos2(x,y+(pill_h-cap_h)*0.5),vec2(cap_w,cap_h)),DeckKey::Cap(key),s);
+    let group_count = snapshot.group_count(selection);
+    for (next,x) in [(false,left),(true,left+width-cap_w)] {
+        let cap = surface_hint(snapshot.pad_input, group_count, next).map(|key|
+            match key {
+                "LB" => DeckKey::Glyph(SteamGlyph::Lb),
+                "RB" => DeckKey::Glyph(SteamGlyph::Rb),
+                _ => DeckKey::Cap(key),
+            });
+        if let Some(cap) = cap {
+            let cap_h = (28.0*s).min(pill_h).max(1.0);
+            deck_key(p,Rect::from_min_size(pos2(x,y+(pill_h-cap_h)*0.5),vec2(cap_w,cap_h)),cap,s);
+        }
     }
     let armed = armed && !drag_owned;
     for (i,(surface,label)) in [(ViewSurface::Desktop,t!("Desktop")),(ViewSurface::Gamepad,t!("Gamepad"))].into_iter().enumerate() {
@@ -1179,15 +1251,20 @@ pub(super) fn draw_selected(
     }
     y += pill_h+gap;
     let doc = snapshot.displayed_document(selection);
-    let group = doc.and_then(|doc| doc.group(selection));
+    let source_group = doc.and_then(|doc| doc.group(selection));
+    let rear = snapshot.rear_group(selection, source_group);
+    let group = rear.as_ref().or(source_group);
     let preview_identity = snapshot.preview_identity.as_ref().filter(|_| selection.surface == ViewSurface::Gamepad);
     let status = if let Some(identity) = preview_identity {
         format!("{}\n{identity}", t!("Preview only. No settings will be written."))
-    } else if group.is_some() {
+    } else if source_group.is_some() {
         let status = format!("{} · {}",t!("Read-only"),t!("Saved layout. Runtime bindings not verified."));
         if let Some(identity)=snapshot.resolved_identity.as_ref() {
             format!("{status}\n{identity}")
         } else { status }
+    } else if rear.is_some() {
+        format!("{} · {}\n{}",t!("Read-only"),super::layout_unresolved(),
+            t!("Saved layout. Runtime bindings not verified."))
     } else {
         format!("{} · {}",t!("Read-only"),super::layout_unresolved())
     };
@@ -1206,14 +1283,15 @@ pub(super) fn draw_selected(
     paint::line_galley(p,pos2(left+back_w+gap+status_w*0.5,y+row_h*0.5),
         egui::Align2::CENTER_CENTER,&status,info,SpPalette::GREYNEUTRAL_12);
     y += row_h+gap;
-    let group_count = snapshot.group_count(selection);
     if let Some(group) = group.filter(|_| group_count>1) {
         let progress=format!("{} / {} · {}",selection.group+1,group_count,group.caption());
         let side=(76.0*s).min(width*0.20).max(1.0);
         let title_w=(width-2.0*side-2.0*gap).max(1.0);
         let title=cfg_paint::summary_text(p,&progress,title_w,15.0*s,SpPalette::HIGH_EMPHASIS);
         let h=(38.0*s).max(44.0).max(title.size().y+4.0*s);
-        for (next,label,x) in [(false,"LB",left),(true,"RB",left+width-side)] {
+        for (next,x) in [(false,left),(true,left+width-side)] {
+            let label = if snapshot.pad_input { if next { "RB" } else { "LB" } }
+                else if next { "›" } else { "‹" };
             let r=Rect::from_min_size(pos2(x,y),vec2(side,h));
             let target=snapshot.shoulder_target(selection,if next {1}else{-1});
             if pill(ui,focus,scope.group_button(next),r,label,false,armed,s) && selection!=target {
@@ -1238,14 +1316,15 @@ pub(super) fn draw_selected(
         // Valid bindings but no recognized device family: show the actual
         // ordered command rows below, not an invented hardware silhouette
         // whose Unknown callouts would contradict those real commands.
-        None if group.is_some() => {
+        None if source_group.is_some() => {
             let text = format!("{} · {}", t!("Controller"), t!("Unknown"));
             paint::wrapped(p,pos2(left,y),&text,w::font(16.0*s),
                 SpPalette::GREYNEUTRAL_12,width,usize::MAX).bottom()
         }
         // No verified mapping/device: retain the reference handheld Unknown
         // outline, never borrow Gamepad bindings for Desktop.
-        _ => paint_handheld_diagram(ui,diagram,s,None),
+        _ => paint_handheld_diagram_focused(ui,diagram,s,group,
+            group.map(|_| DiagramFocus { focus, scope, selection })),
     } + gap;
     let mut selected_rows: Vec<Row> = Vec::new();
     if let Some(group) = group {
@@ -2380,6 +2459,83 @@ mod tests {
 
     fn visit() -> ReadOnlyVisit {
         ReadOnlyVisit { visit: ViewVisit { owner: 5, game: 42, opened: 19 }, wake: None, generation: 9 }
+    }
+
+    #[test]
+    fn w52_effective_rear_only_overlays_current_gamepad_scope_and_retires_device_change() {
+        let scope = visit();
+        let choice = BindingChoice::Auto;
+        let mut snapshot = ViewLayoutSnapshot::from_snapshot(scope, "Fixture", &choice, None, None, None, "en").unwrap();
+        let proof = EffectiveRearView { digest: None, preset: None, labels: [
+            Some("A".into()), Some("B".into()), None, Some("Y".into()),
+        ], device_key: "fixture-device-1".into() };
+        let gamepad = ViewSelection::default();
+        let desktop = ViewSelection {surface: ViewSurface::Desktop, group: 0};
+        assert!(snapshot.rear_group(gamepad, None).is_none());
+        snapshot.set_rear_readback(Some(proof.clone()));
+        let merged = snapshot.rear_group(gamepad, None).unwrap();
+        assert!(merged.mapping_uncertain && merged.is_layer.is_none());
+        assert_eq!(merged.bindings.iter().map(|b| b.control).collect::<Vec<_>>(),
+            vec![Some(Control::L4), Some(Control::R4), Some(Control::R5)]);
+        assert_eq!(merged.bindings[0].label, format!("{}: A", t!("Saved")));
+        let rows = deck_control_rows(Some(&merged), &[(Control::L5, DeckKey::Cap("L5")),(Control::A,DeckKey::Cap("A"))]);
+        assert!(rows.iter().all(|r| r.text == t!("Unknown")));
+        assert!(snapshot.rear_group(desktop, None).is_none());
+        assert!(snapshot.rear_group(ViewSelection {group: 1, ..gamepad}, None).is_none());
+        snapshot.set_rear_readback(None);
+        assert!(snapshot.rear_group(gamepad, None).is_none());
+        snapshot.set_rear_readback(Some(proof.clone()));
+        assert!(snapshot.rear_group(gamepad, None).is_some());
+        snapshot.set_rear_readback(Some(EffectiveRearView {device_key:"fixture-device-2".into(), ..proof.clone()}));
+        assert!(snapshot.rear_group(gamepad, None).is_none());
+        snapshot.set_rear_readback(Some(proof));
+        assert!(snapshot.rear_group(gamepad, None).is_none(), "device ABA is not a new verified view");
+    }
+
+    #[test]
+    fn w52_effective_rear_preserves_raw_document_and_exact_selected_set() {
+        let scope = visit();
+        let choice = BindingChoice::Auto;
+        let doc = LayoutDocument::parse(W26_LAYOUT).unwrap();
+        let mut snapshot = ViewLayoutSnapshot::from_resolved_snapshot(scope, "Fixture", &choice,
+            Some(&doc), None, None, None, "en").unwrap();
+        let gamepad = ViewSelection::default();
+        let actual = snapshot.document.as_ref().unwrap();
+        let first = actual.group(gamepad).unwrap().clone();
+        let preset = actual.preset_key(gamepad).unwrap().clone();
+        let proof = EffectiveRearView { digest: snapshot.resolved_digest.clone(), preset: Some(preset),
+            labels: [Some("A".into()), None, Some("B".into()), None], device_key:"fixture-device".into() };
+        snapshot.set_rear_readback(Some(proof.clone()));
+        let merged = snapshot.rear_group(gamepad, Some(&first)).unwrap();
+        assert_eq!(&merged.bindings[..first.bindings.len()], &first.bindings[..]);
+        assert_eq!(merged.bindings.len(), first.bindings.len()+2);
+        assert_eq!(snapshot.document.as_ref().unwrap().group(gamepad), Some(&first));
+        let other = snapshot.shoulder_target(gamepad, 1);
+        assert_ne!(other, gamepad);
+        let raw_other = snapshot.document.as_ref().unwrap().group(other).unwrap();
+        assert!(snapshot.rear_group(other, Some(raw_other)).is_none());
+        snapshot.set_rear_readback(Some(EffectiveRearView { digest: Some("wrong-digest".into()), ..proof.clone() }));
+        assert!(snapshot.rear_group(gamepad, Some(&first)).is_none());
+        let mut preview = ViewLayoutSnapshot::from_snapshot(scope, "Fixture", &choice, Some(&doc), None, None, "en").unwrap();
+        preview.set_rear_readback(Some(proof));
+        assert!(preview.rear_group(gamepad, None).is_none(), "parsed preview is not an effective bank");
+    }
+
+    #[test]
+    fn w52_view_shortcut_hints_follow_active_input_and_actual_shoulder_route() {
+        assert_eq!(surface_hint(false, 0, false), Some("F6"));
+        assert_eq!(surface_hint(false, 2, true), Some("F7"));
+        assert_eq!(surface_hint(true, 0, false), Some("LB"));
+        assert_eq!(surface_hint(true, 1, true), Some("RB"));
+        assert_eq!(surface_hint(true, 2, false), None);
+        assert_eq!(surface_hint(true, 2, true), None);
+        let mut snapshot = ViewLayoutSnapshot::from_snapshot(visit(), "Fixture", &BindingChoice::Auto,
+            None, None, None, "en").unwrap();
+        assert!(!snapshot.pad_input);
+        snapshot.set_pad_input(true);
+        assert_eq!(surface_hint(snapshot.pad_input, 0, true), Some("RB"));
+        snapshot.set_pad_input(false);
+        assert_eq!(surface_hint(snapshot.pad_input, 0, true), Some("F7"));
     }
 
     #[test]
