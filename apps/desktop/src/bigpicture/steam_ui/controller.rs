@@ -618,6 +618,29 @@ pub(in crate::bigpicture) fn controller_scale_for_preference(
     )
 }
 
+fn controller_overview_frame_scale(
+    ui: &Ui,
+    view: Rect,
+    scale: f32,
+    preference: Option<ViewScalePreference>,
+) -> f32 {
+    let ctx = ui.ctx();
+    let ppp = ctx.pixels_per_point();
+    // ROOT already publishes the standard-text, high-contrast-off scale for
+    // this very pass, independently of Decky's merged view/text percentage.
+    // At the measured 1080p reference, an upper cap on the old 1.38
+    // page scale cannot produce the calibrated 1.42 overview band.
+    if preference.is_some_and(ViewScalePreference::is_auto)
+        && controller_standard_scale_eligible(ui)
+        && overview_paint::is_reference_overview_viewport(ctx.content_rect(), view, ppp)
+        && let Some(root) = super::chrome::root_launcher_geometry_scale(ctx)
+        && (root * ppp - overview_paint::STEAMOS_CONTROLLER_DPR).abs() <= 0.002
+    {
+        return root;
+    }
+    controller_frame_scale(ui, view, scale, preference)
+}
+
 fn controller_frame_scale(
     ui: &Ui,
     view: Rect,
@@ -1017,10 +1040,40 @@ fn action_set_labels(quick:&ControllerQuickSummary)->Vec<&str>{
     if action_set_browse_needed(quick){labels.push(t!("Browse Action Sets"));}
     labels
 }
-fn action_set_reason_galley(p:&egui::Painter,quick:&ControllerQuickSummary,width:f32,s:f32)
-    ->Option<std::sync::Arc<egui::Galley>> {
-    quick.action_set_reason.map(|reason| overview_paint::controller_label_galley(p,reason,w::font(14.0*s),
-        SpPalette::GREYNEUTRAL_11,width.max(1.0),Align2::LEFT_TOP))
+struct ActionSetReasonLayout {
+    galley: std::sync::Arc<egui::Galley>,
+    top: f32,
+    extra_height: f32,
+}
+
+fn action_set_reason_layout(
+    p: &egui::Painter,
+    quick: &ControllerQuickSummary,
+    sets: &overview_paint::ActionSetLayout,
+    left: f32,
+    width: f32,
+    s: f32,
+) -> Option<ActionSetReasonLayout> {
+    let reason = quick.action_set_reason?;
+    let galley = overview_paint::controller_label_galley(
+        p, reason, w::font(14.0 * s), SpPalette::GREYNEUTRAL_11,
+        width.max(1.0), Align2::LEFT_TOP,
+    );
+    let size = galley.size();
+    // No-source state still has an honest reason and one real Browse action.
+    // At wide sizes fit the passive reason beside, not inside, its centered
+    // hit target. Keep the full stacked text when narrow or multiline.
+    if quick.action_sets.is_empty()
+        && let [browse] = sets.cells.as_slice()
+        && galley.rows.len() == 1
+        && size.x + 8.0 * s <= browse.left() - left
+        && size.y <= browse.height()
+    {
+        return Some(ActionSetReasonLayout {
+            galley, top: browse.center().y - size.y / 2.0, extra_height: 0.0,
+        });
+    }
+    Some(ActionSetReasonLayout { galley, top: sets.height + 4.0 * s, extra_height: size.y + 8.0 * s })
 }
 
 // Use the same card boundaries for the touch and directional-focus graph. Disabled
@@ -1466,6 +1519,7 @@ fn overview_axis_note(p:&egui::Painter,width:f32,s:f32)->std::sync::Arc<egui::Ga
 fn draw_overview_quick(
     ui: &Ui, focus: &mut Focus, clip: Rect, model: &ControllerOverviewModel<'_>,
     quick: &ControllerQuickSummary, sets: &overview_paint::ActionSetLayout,
+    reason: Option<&ActionSetReasonLayout>,
     left: f32, width: f32, mut y: f32, s: f32, intent: &mut Option<ControllerOverviewAction>,
 ) -> f32 {
     use ControllerOverviewAction as Action;
@@ -1493,12 +1547,10 @@ fn draw_overview_quick(
             intent.get_or_insert(Action::SelectActionSet(None));
         }
     }
-    y += sets.height;
-    if let Some(reason)=action_set_reason_galley(&p,quick,width,s) {
-        p.galley(pos2(left,y+4.0*s),reason.clone(),SpPalette::GREYNEUTRAL_11);
-        y+=reason.size().y+8.0*s;
+    if let Some(reason) = reason {
+        p.galley(pos2(left, y + reason.top), reason.galley.clone(), SpPalette::GREYNEUTRAL_11);
     }
-    y += 12.0 * s;
+    y += sets.height + reason.map_or(0.0, |reason| reason.extra_height) + 12.0 * s;
 
     // The switch is the persisted per-game preference, not a hardware status.
     let label=t!("Enable Extended Buttons");
@@ -1702,7 +1754,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
         return (0.0, None, Rect::NOTHING);
     }
     use ControllerOverviewAction as Action;
-    let s = controller_frame_scale(ui, view, scale, preference);
+    let s = controller_overview_frame_scale(ui, view, scale, preference);
     let clip = view.intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clip);
     let (caption, name) = current_layout_labels(model);
@@ -1743,11 +1795,15 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     let quick_inset = (10.0 * s).min(section_w * 0.08);
     let quick_left = left + quick_inset;
     let quick_width = section_w - 2.0 * quick_inset;
-    let sets = model.quick.as_ref().map(|quick| {
+    let quick_flow = model.quick.as_ref().map(|quick| {
         let labels = action_set_labels(quick);
-        overview_paint::action_set_layout(&p, &labels, quick_left, quick_width, s, quick_geometry(quick_width, s).2)
+        let sets = overview_paint::action_set_layout(
+            &p, &labels, quick_left, quick_width, s, quick_geometry(quick_width, s).2,
+        );
+        let reason = action_set_reason_layout(&p, quick, &sets, quick_left, quick_width, s);
+        (quick, sets, reason)
     });
-    let actual_quick_h = if let Some((quick, sets)) = model.quick.as_ref().zip(sets.as_ref()) {
+    let actual_quick_h = if let Some((quick, sets, reason)) = &quick_flow {
         let (cols, gap, _, _, card_h) = quick_geometry(quick_width, s);
         let toggle_h=overview_paint::extended_card_layout(&p,quick_left,0.0,quick_width,s,
             t!("Enable Extended Buttons")).card.height();
@@ -1757,7 +1813,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
             (4 / cols) as f32 * (rear_card_h + gap)
                 + r5_sub_geometry(&p,quick_left,0.0,card_w,card_h,gap,s,r5_sub_label(quick)).height + gap
         } else { 0.0 };
-        sets.height + action_set_reason_galley(&p,quick,quick_width,s).map_or(0.0,|g|g.size().y+8.0*s)
+        sets.height + reason.as_ref().map_or(0.0, |reason| reason.extra_height)
             + 12.0 * s + toggle_h + gap + rear_h + card_h + 16.0 * s
             + if quick.odin_test.is_some() { card_h + gap } else { 0.0 }
             + quick.axes.map_or(0.0,|_|overview_paint::overview_axes_height(s)
@@ -1816,8 +1872,10 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     let mut y = top + layout.top_h + 15.0 * s;
     p.galley(pos2(quick_left,y),heading_galley,SpPalette::HIGH_EMPHASIS);
     y += quick_heading_h;
-    if let Some((quick, sets)) = model.quick.as_ref().zip(sets.as_ref()) {
-        y = draw_overview_quick(ui, focus, clip, model, quick, sets, quick_left, quick_width, y, s, &mut intent);
+    if let Some((quick, sets, reason)) = &quick_flow {
+        y = draw_overview_quick(
+            ui, focus, clip, model, quick, sets, reason.as_ref(), quick_left, quick_width, y, s, &mut intent,
+        );
     }
     let input = match model.steam_input_preference {
         ControllerInputPreference::FollowDefault => t!("Use the default settings"),
@@ -3036,6 +3094,162 @@ mod tests {
             let rows = scoped_saved_layout_rows(Some(&saved));
             assert_eq!(rows.len(), 1);
             assert!(!rows.iter().any(|(_, value)| value.contains("Fixture")));
+        }
+    }
+
+    #[test]
+    fn w52_overview_uses_same_pass_auto_1080p_root_without_shrinking_manual_or_large_text() {
+        let auto = ViewScalePreference::Auto { restore: 1.30 };
+        let manual_100 = ViewScalePreference::Manual(1.00);
+        let manual_150 = ViewScalePreference::Manual(1.50);
+        let model = ControllerOverviewModel {
+            app_id: 42, game_title: "Synthetic game",
+            steam_input_preference: ControllerInputPreference::Enabled,
+            virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+            device_preset_label: None, observed: None, layout_name: "Fixture layout",
+            can_edit: false, can_view: true, can_open_input: false, can_open_calibration: false,
+            rumble_enabled: true, quick: None,
+        };
+        for ppp in [1.0, 1.25, 2.0] {
+            let screen = Rect::from_min_size(pos2(37.0, 19.0), vec2(1920.0, 1080.0) / ppp);
+            // A chrome-bounded body retains the full horizontal extent even
+            // while its own origin moves. Do not base the band on clipped width.
+            let view = Rect::from_min_max(screen.min + vec2(0.0, 58.0) / ppp,
+                screen.max - vec2(0.0, 58.0) / ppp).translate(vec2(36.0 / ppp, 0.0));
+            for (pref, root_pref, merged_pct, expected_physical) in [
+                (auto, Some(auto), 130_u8, 1.42),
+                (manual_100, Some(manual_100), 100, 1.38),
+                (manual_150, Some(manual_150), 150, 2.07),
+                (auto, None, 150, 1.38),
+            ] {
+                let ctx = egui::Context::default();
+                let input = || {
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                    raw
+                };
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                    d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), merged_pct);
+                });
+                let mut exact_hit = Rect::NOTHING;
+                let mut focus = Focus::default();
+                let frame = crate::bigpicture::picture_scale(
+                    screen, ppp, 1.0, Some(215.0 * ppp), pref.effective_multiplier(), false,
+                );
+                assert!((frame * ppp - 1.38 * pref.effective_multiplier()).abs() < 0.001);
+                let mut out = ctx.run_ui(input(), |ui| {
+                    super::super::chrome::publish_root_launcher_geometry(ui.ctx(), screen, root_pref, frame);
+                    focus.begin(ui, None, false);
+                    exact_hit = draw_controller_overview_mode(
+                        ui, &mut focus, view, view.top(), frame, &model, Some(pref),
+                    ).2;
+                });
+                out.textures_delta.clear();
+                let card = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.fill == SpPalette::GREYNEUTRAL_5
+                        && rect.rect.width() * ppp > 800.0 => Some(rect.rect),
+                    _ => None,
+                }).expect("overview card painted through the production path");
+                assert!((card.width() * ppp - 800.0 * expected_physical).abs() < 0.2);
+                assert!((card.center().x - view.center().x).abs() < 0.1);
+                assert!((exact_hit.width() * ppp - 370.0 * expected_physical).abs() < 0.2);
+                if expected_physical == 1.42 {
+                    ctx.run_ui(input(), |ui| {
+                        // The previous pass cannot authorize the Auto reference.
+                        let stale = controller_overview_frame_scale(ui, view, frame, Some(pref));
+                        assert!((stale - frame).abs() < 0.001);
+                        super::super::chrome::publish_root_launcher_geometry(ui.ctx(), screen, root_pref, frame);
+                        let panel = view.shrink2(vec2(120.0 / ppp, 0.0));
+                        assert!((controller_overview_frame_scale(ui, panel, frame, Some(pref)) - frame).abs() < 0.001);
+                    }).textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_overview_keeps_honest_browse_row_and_scroll_extent_when_the_reason_wraps() {
+        let short = "No source layout";
+        let long = "The source layout is not available for this synthetic controller and title.";
+        for (width, scale, reason, inline) in [
+            (1920.0, 1.0, short, true),
+            (1920.0, 1.42, short, true),
+            (1920.0, 1.5, short, true),
+            (285.0, 1.5, long, false),
+        ] {
+            let full = Rect::from_min_size(pos2(13.0, 11.0), vec2(width, 1400.0));
+            let body = Rect::from_min_size(full.min, vec2(width, 520.0));
+            let mut model = ControllerOverviewModel {
+                app_id: 42, game_title: "Synthetic game",
+                steam_input_preference: ControllerInputPreference::FollowDefault,
+                virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+                device_preset_label: None, observed: None, layout_name: "Fixture layout",
+                can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false,
+                rumble_enabled: true, quick: Some(ControllerQuickSummary {
+                    extended_buttons_enabled: true,
+                    rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
+                    r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(reason),
+                    gyro_mode: "Unavailable", gyro_proof: None, odin_test: None,
+                    action_sets: vec![], active_action_set: None, saved_layout: None, axes: None,
+                }),
+            };
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut height = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                ui.set_clip_rect(full);
+                focus.begin(ui, None, false);
+                let (h, intent, _) = draw_controller_overview_mode(ui, &mut focus, full, full.top(), scale, &model, None);
+                height = h;
+                assert_eq!(intent, None);
+            });
+            out.textures_delta.clear();
+            let browse = ctx.read_response(overview_action_set_id(42, None)).expect("actual Browse target").rect;
+            let mut reason_rect = None;
+            for shape in &out.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    assert!(!matches!(text.galley.text(), "DESKTOP" | "GAMEPAD"));
+                    if text.galley.text() == reason {
+                        assert_eq!(text.galley.rows.len() == 1, inline);
+                        reason_rect = Some(Rect::from_min_size(text.pos, text.galley.size()));
+                    }
+                }
+            }
+            let note = reason_rect.expect("honest missing-source reason stays visible");
+            assert!((browse.center().x - full.center().x).abs() < 0.1);
+            if inline {
+                assert!(note.right() < browse.left());
+                assert!((note.center().y - browse.center().y).abs() < 0.1);
+            } else {
+                assert!(note.top() > browse.bottom());
+            }
+            assert!(height > body.height());
+            let top = body.top() - (height - body.height());
+            let mut scroll_h = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(body), ..Default::default() }, |ui| {
+                ui.set_clip_rect(body);
+                focus.begin(ui, None, false);
+                scroll_h = draw_controller_overview_mode(ui, &mut focus, body, top, scale, &model, None).0;
+            });
+            out.textures_delta.clear();
+            let last = ctx.read_response(quick_id(42, "rumble")).expect("bottom real row is reachable").rect;
+            assert!(body.expand(0.1).contains_rect(last), "bottom row {last:?} in {body:?}");
+            assert!((height - scroll_h).abs() < 0.1);
+
+            model.quick.as_mut().unwrap().action_set_reason = None;
+            let mut no_reason_height = 0.0;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                ui.set_clip_rect(full);
+                focus.begin(ui, None, false);
+                no_reason_height =
+                    draw_controller_overview_mode(ui, &mut focus, full, full.top(), scale, &model, None).0;
+            }).textures_delta.clear();
+            if inline {
+                assert!((height - no_reason_height).abs() < 0.1);
+            } else {
+                assert!(height - no_reason_height >= note.height());
+            }
         }
     }
 

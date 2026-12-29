@@ -65,6 +65,20 @@ pub(crate) fn launcher_controller_scale(
     primitives::sanitize_scale(s.min(css_cap))
 }
 
+/// The measured 800 CSS-px band comes from the full-width 1080p ROOT
+/// overview. Do not enlarge a compact panel or classify it by a clipped
+/// portion of a sliding page. Logical coordinates already encode system DPI.
+pub(super) fn is_reference_overview_viewport(screen: Rect, view: Rect, ppp: f32) -> bool {
+    primitives::rect_is_finite(screen)
+        && primitives::rect_is_finite(view)
+        && screen.intersect(view).is_positive()
+        && ppp.is_finite()
+        && ppp > 0.0
+        && (screen.width() * ppp - 1920.0).abs() <= 1.0
+        && (screen.height() * ppp - 1080.0).abs() <= 1.0
+        && ((view.width() - screen.width()) * ppp).abs() <= 1.0
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct OverviewLayout {
     pub(crate) left: f32,
