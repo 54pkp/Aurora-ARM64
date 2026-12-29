@@ -271,11 +271,18 @@ pub(crate) fn draw_action(
     );
     rows.y = rect.bottom() + style.gap;
 
+    // A fully laid out rectangle is not a report presentation receipt if
+    // this pass is disabled, invisible, sizing-only or about to be discarded.
     let full = enabled
+        && rows.ui.is_enabled()
+        && rows.ui.is_visible()
+        && !rows.ui.is_sizing_pass()
+        && !rows.ui.ctx().will_discard()
         && rect.is_finite()
         && clip.is_positive()
         && clip.contains_rect(rect);
-    let can_activate = rows.active && full && !rows.ui.ctx().will_discard();
+    let can_activate = rows.active && full;
+    let previous_focus = (rows.focus.current, rows.focus.by_pointer);
     let hit = enabled.then(|| {
         rows.focus.item(
             rows.ui,
@@ -285,7 +292,27 @@ pub(crate) fn draw_action(
             rows.place,
         )
     });
-    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    let response = hit.as_ref().and_then(|hit| hit.response.as_ref());
+    let clicked = response.is_some_and(|r| r.clicked());
+    let primary = response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let down = response.is_some_and(|r| r.is_pointer_button_down_on());
+    // The same help row ID is used through accessibility/viewport reflow.
+    // Egui's click alone can be a release on the old overlapping rectangle.
+    // Share the existing visible press-path-release witness, and explicitly
+    // retire it on inactive/hidden/disabled passes. D-pad reveal stays local.
+    let pointer_id = rows.ui.id().with(("qam-help-action", id));
+    let (pointer_ok, _) = primitives::visible_selection_pointer(
+        rows.ui, pointer_id, rect, clip, can_activate, primary, down,
+    );
+    let accepted = can_activate && hit.as_ref().is_some_and(|hit| hit.activated)
+        && (!clicked || pointer_ok);
+    let rejected_refocus = clicked && !accepted && previous_focus.0 != Some(id);
+    if rejected_refocus {
+        rows.focus.current = previous_focus.0;
+        rows.focus.by_pointer = previous_focus.1;
+        rows.ui.ctx().request_repaint();
+    }
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused) && !rejected_refocus;
     if focused {
         rows.focus.hide_ring();
     }
@@ -305,7 +332,7 @@ pub(crate) fn draw_action(
         let text_top_left = rect.center() - text.size() * 0.5;
         painter.galley(text_top_left - text.rect.min.to_vec2(), text, ink);
     }
-    (can_activate && hit.is_some_and(|hit| hit.activated), full)
+    (accepted, full)
 }
 
 /// Content-only renderer. Returns the end of its viewport content, never an
@@ -598,6 +625,65 @@ mod tests {
         let (inert, row) = frame(below_floor, below_floor.top(), true, Vec::new());
         assert_eq!(inert, (false, false));
         assert!(row.height() >= paint::MIN_HIT_TARGET_PX);
+    }
+
+    #[test]
+    fn w52_help_pointer_release_requires_same_full_actual_row_and_visible_pass() {
+        let theme = ui::Theme::daylight();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 520.0));
+        let clip = Rect::from_min_size(pos2(300.0, 40.0), vec2(300.0, 420.0));
+        let id = Id::unique("help-reflow");
+        let back = Id::unique("help-other");
+        for s in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            let style = ActionStyle { min_height: 48.0 * s, gap: 12.0 * s, font: 18.0 * s,
+                pad_x: 12.0 * s, pad_y: 6.0 * s, radius: 2.0, emphasize_focus: true };
+            let frame = |focus: &mut Focus, top: f32, enabled: bool, preferred: Option<Id>,
+                         press: bool, events: Vec<egui::Event>| {
+                if preferred.is_some() { focus.current = preferred; focus.by_pointer = false; }
+                let mut result = (false, false);
+                let mut rect = Rect::NOTHING;
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events,
+                    ..Default::default() }, |ui| {
+                    let mut body = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+                    body.set_clip_rect(clip);
+                    if !enabled { body.disable(); }
+                    focus.begin(&body, None, press);
+                    let mut rows = super::super::DrawerRows {
+                        ui: &body, theme: &theme, focus: &mut *focus, clip, span: clip.x_range(),
+                        y: clip.top(), s, active: true, place: Place::Page, open_style: true,
+                    };
+                    let _ = draw_action(&mut rows, back, "Back", true, style);
+                    rows.y = top;
+                    result = draw_action(&mut rows, id, "Review the report before submitting", true, style);
+                    rect = Rect::from_min_max(pos2(clip.left(), top),
+                        pos2(clip.right(), rows.y - style.gap));
+                }).textures_delta.clear();
+                (result, rect)
+            };
+            let y = clip.top() + 100.0;
+            let (initial, first) = frame(&mut focus, y, true, None, false, vec![]);
+            assert_eq!(initial, (false, true));
+            let p = first.center();
+            let edge = |pressed| egui::Event::PointerButton {
+                pos: p, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(frame(&mut focus, y, true, None, false,
+                vec![egui::Event::PointerMoved(p), edge(true)]).0, (false, true));
+            let (retired, shifted) = frame(&mut focus, y + 12.0, true, Some(back), false, vec![edge(false)]);
+            assert!(first.contains(p) && shifted.contains(p), "overlapping but relocated button");
+            assert_ne!(first, shifted);
+            assert_eq!(retired, (false, true), "old release cannot advance the report");
+            assert_eq!(focus.current, Some(back), "old release cannot steal focus");
+            assert_eq!(frame(&mut focus, y + 12.0, true, None, false, vec![edge(true)]).0, (false, true));
+            assert_eq!(frame(&mut focus, y + 12.0, true, None, false, vec![edge(false)]).0, (true, true));
+            let (inactive, _) = frame(&mut focus, y + 12.0, false, Some(id), true, vec![]);
+            assert_eq!(inactive, (false, false), "disabled paint is not report review evidence");
+            assert_eq!(frame(&mut focus, y + 12.0, true, Some(id), true, vec![]).0, (true, true));
+        }
     }
 
     #[test]
