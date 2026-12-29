@@ -642,6 +642,9 @@ impl RecordingUiLifecycle {
         if Some(identity(scope)) == self.launch {
             if self.target.as_ref() != Some(scope) {
                 self.last_recent = None;
+                if self.sealed.as_ref().is_some_and(|tail| &tail.scope != scope) {
+                    self.clear_seal();
+                }
                 if self.pending_recent.as_ref().is_some_and(|(admitted, _)| admitted != scope) {
                     self.pending_visible = false;
                 }
@@ -731,6 +734,9 @@ impl RecordingUiLifecycle {
             now.checked_duration_since(*at).is_some_and(|age| age >= RECENT_FEEDBACK_WINDOW)) {
             self.last_recent = None;
         }
+        if mode != RecordingMode::Background {
+            self.retire_replay_offer();
+        }
         if self.sealed.as_ref().is_some_and(|tail| tail.expires <= now) {
             self.sealed = None;
         }
@@ -763,11 +769,13 @@ impl RecordingUiLifecycle {
         // only prevents offering a stale button and never extends eligibility.
         // A same-scope live export already in progress owns this tail at the
         // cover edge; opening another drawer never creates a second ticket.
-        if self.sealed(Some(identity(&scope)), now) == Some(&scope) {
+        let launch = Some(identity(&scope));
+        if self.target(launch) != Some(&scope) || self.launch != launch || self.has_review()
+            || self.sealed(launch, now).is_some() || self.pending_recent.is_some()
+        {
             return;
         }
-        let spent = self.pending_recent.as_ref().is_some_and(|(admitted, _)| *admitted == scope);
-        self.sealed = Some(SealedTail { scope, expires: now + RETURN_WINDOW, spent, manual_ticket: None });
+        self.sealed = Some(SealedTail { scope, expires: now + RETURN_WINDOW, spent: false, manual_ticket: None });
     }
 
     pub(crate) fn remember_manual_seal(&mut self, scope: RecordingScope, ticket: u64, now: Instant) {
@@ -800,11 +808,30 @@ impl RecordingUiLifecycle {
     }
 
     pub(crate) fn sealed_for_save(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<&RecordingScope> {
-        self.sealed(launch, now).filter(|_| self.sealed.as_ref().is_some_and(|tail| !tail.spent && tail.manual_ticket.is_none()))
+        self.sealed(launch, now).filter(|scope| self.target(launch) == Some(*scope)
+            && !self.has_review() && self.pending_recent.is_none()
+            && self.sealed.as_ref().is_some_and(|tail| !tail.spent && tail.manual_ticket.is_none()))
     }
 
     pub(crate) fn sealed_ticket(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<Instant> {
         self.sealed_for_save(launch, now).and_then(|_| self.sealed.as_ref().map(|tail| tail.expires))
+    }
+
+    /// Revalidate the exact presented expiry, not only the same game identity.
+    pub(crate) fn replay_scope_for_ticket(&self, launch: Option<RecordingIdentity>, ticket: Instant,
+        now: Instant) -> Option<&RecordingScope>
+    {
+        (self.sealed_ticket(launch, now) == Some(ticket))
+            .then(|| self.sealed_for_save(launch, now)).flatten()
+    }
+
+    /// Cancel only an unspent replay offer. Never revoke an already admitted
+    /// worker or the independently owned manual recording ticket.
+    pub(crate) fn retire_replay_offer(&mut self) -> bool {
+        if self.sealed.as_ref().is_some_and(|tail| !tail.spent && tail.manual_ticket.is_none()) {
+            self.clear_seal();
+            true
+        } else { false }
     }
 
     pub(crate) fn recent_busy(&self, launch: Option<RecordingIdentity>) -> bool {
@@ -965,6 +992,68 @@ mod tests {
         ui.bind(Some(1), new_launch);
         assert_eq!(ui.recent_state(new_launch), None);
         assert_eq!(ui.sealed_for_save(new_launch, now), None);
+    }
+
+    #[test]
+    fn w50_covered_replay_ui_is_one_exact_ticket_and_receipt() {
+        let now = Instant::now();
+        let game = scope(1, 2, "fixture-output");
+        let launch = Some(identity(&game));
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind_session(Some(1), 17, launch);
+        ui.remember_seal(game.clone(), now); // no attested target
+        assert!(ui.sealed_for_save(launch, now).is_none());
+        ui.observe(&game);
+        ui.remember_seal(game.clone(), now);
+        let ticket = ui.sealed_ticket(launch, now).expect("fresh exact UI ticket");
+        assert_eq!(ui.replay_scope_for_ticket(launch, ticket, now), Some(&game));
+        assert!(ui.replay_scope_for_ticket(launch, ticket + Duration::from_millis(1), now).is_none());
+        assert!(ui.replay_scope_for_ticket(launch, ticket, ticket).is_none());
+        ui.remember_seal(game.clone(), now + Duration::from_millis(1));
+        assert_eq!(ui.sealed_ticket(launch, now), Some(ticket)); // no renewal
+        ui.record_recent_admission(game.clone(), 7, true);
+        assert!(!ui.retire_replay_offer()); // cancel cannot revoke the old admitted worker
+        assert!(ui.replay_scope_for_ticket(launch, ticket, now).is_none());
+        assert_eq!(ui.recent_state_at(launch, now), Some(RecentRecordingState::Saving));
+        assert!(!ui.record_recent_terminal(&game, 8, Ok(30000), now));
+        assert_eq!(ui.recent_state_at(launch, now), Some(RecentRecordingState::Saving));
+        assert!(ui.record_recent_terminal(&game, 7, Ok(12345), now));
+        assert_eq!(ui.recent_state_at(launch, now), Some(RecentRecordingState::Saved { duration_ms: 12345 }));
+        assert!(ui.sealed_for_save(launch, now).is_none());
+    }
+
+    #[test]
+    fn w50_covered_replay_ui_retires_on_output_login_launch_private_mode_or_cancel() {
+        let now = Instant::now();
+        let game = scope(1, 2, "fixture-output");
+        let launch = Some(identity(&game));
+        let current = || {
+            let mut ui = RecordingUiLifecycle::default();
+            ui.bind_session(Some(1), 17, launch);
+            ui.observe(&game);
+            ui.remember_seal(game.clone(), now);
+            ui
+        };
+        for reason in 0..7 {
+            let mut ui = current();
+            let ticket = ui.sealed_ticket(launch, now).unwrap();
+            match reason {
+                0 => { ui.observe(&scope(1, 2, "other-output")); }
+                1 => { ui.bind_session(Some(1), 18, launch); }
+                2 => { ui.bind_session(Some(1), 17, Some(identity(&scope(1, 3, "fixture-output")))); }
+                3 => { ui.revoke(); } // ROOT private/focus loss
+                4 => { ui.expire(now, RecordingMode::Manual); }
+                5 => { assert!(ui.retire_replay_offer()); }
+                _ => { ui.expire(ticket, RecordingMode::Background); }
+            }
+            assert!(ui.replay_scope_for_ticket(launch, ticket, now).is_none(), "reason {reason}");
+        }
+        let mut busy = current();
+        assert!(busy.retire_replay_offer());
+        busy.record_recent_admission(game.clone(), 10, false); // existing hotkey job
+        busy.remember_seal(game.clone(), now);
+        assert!(busy.sealed_for_save(launch, now).is_none());
+        assert_eq!(busy.recent_state_at(launch, now), Some(RecentRecordingState::Saving));
     }
 
     #[test]
