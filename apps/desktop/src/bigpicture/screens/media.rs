@@ -8952,7 +8952,7 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
                     add(t!("Stop recording").into(),Some(MediaRecordingAction::Stop)),
                 Some(RecordingState::Saving) => add(t!("Saving").into(),None),
                 Some(RecordingState::Unavailable { reason }) => {
-                    add(reason.into(),None);
+                    add(recording::capture_unavailable_label(reason).into(),None);
                     if control.can_review { add(start().into(),Some(MediaRecordingAction::Review)); }
                 }
                 _ if control.can_review => add(start().into(),Some(MediaRecordingAction::Review)),
@@ -8974,7 +8974,7 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
                 add(t!("Stop recording").into(),Some(MediaRecordingAction::Stop)),
             Some(RecordingState::Saving) => add(t!("Saving").into(),None),
             Some(RecordingState::Unavailable { reason }) => {
-                add(reason.into(),None);
+                add(recording::capture_unavailable_label(reason).into(),None);
                 if control.can_review { add(start().into(),Some(MediaRecordingAction::Review)); }
             }
             _ if control.can_review => add(start().into(),Some(MediaRecordingAction::Review)),
