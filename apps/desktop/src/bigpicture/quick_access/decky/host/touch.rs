@@ -216,6 +216,9 @@ pub(super) fn collect(
         out.tap = Some(false);
         return out;
     };
+    // A repaint can retire the hit target without retiring the old physical
+    // down. Keep that witness while processing this batch, even after cancel.
+    let mut primary_held = contact.is_some_and(|c| c.source == ContactSource::Pointer);
     // Do not carry an old down through an unpainted frame or a changed
     // hit map, even when both recorded points still happen to be visible.
     if contact.as_mut().is_some_and(|c| !c.continues(hit, surface, frame)) {
@@ -273,6 +276,17 @@ pub(super) fn collect(
         let Some(edge) = contact_edge(event, &mut events) else { continue };
         match edge {
             Edge::Down(source, pos) => {
+                if source == ContactSource::Pointer && std::mem::replace(&mut primary_held, true) {
+                    // Odin's Wayland seat can project wl_touch down while the
+                    // mouse primary is down. Neither the second down nor a
+                    // later anonymous up proves which source owns this press.
+                    // Do not let them replace an owned capture or arm WebInput.
+                    if contact.is_none_or(|c| c.source == ContactSource::Pointer) {
+                        out.cancel(contact);
+                        out.tap = Some(false);
+                    }
+                    continue;
+                }
                 if let Some(c) = *contact
                     && matches!(c.source, ContactSource::Touch(..))
                 {
@@ -295,6 +309,16 @@ pub(super) fn collect(
                 out.events.push(("down", p));
             }
             Edge::Move(source, pos) => {
+                // wl_touch Down is preceded by PointerMoved in the native
+                // stream. Its position must not drag the old page/control
+                // before the duplicate down below can cancel the capture.
+                if source == ContactSource::Pointer && primary_held
+                    && matches!(events.first(), Some(Event::PointerButton {
+                        button: PointerButton::Primary, pressed: true, pos: down, ..
+                    }) if *down == pos)
+                {
+                    continue;
+                }
                 let Some(c) = contact.as_mut().filter(|c| c.source == source) else { continue };
                 let Some(p) = pixel(pos) else {
                     out.cancel(contact);
@@ -319,6 +343,9 @@ pub(super) fn collect(
                 }
             }
             Edge::Up(source, pos) => {
+                if source == ContactSource::Pointer {
+                    primary_held = false;
+                }
                 let Some(c) = (*contact).filter(|c| c.source == source) else { continue };
                 if let Some(p) = pixel(pos) {
                     *contact = None;
@@ -523,6 +550,50 @@ mod tests {
         let next = pass_surface(&ctx, &mut contact, events, changed);
         assert_eq!(next.events, [("down", [40, 40]), ("up", [40, 40])]);
         assert_eq!(next.tap, Some(true));
+    }
+
+    #[test]
+    fn w52_decky_chord_overlap_cancels_the_press_even_if_the_page_repaints() {
+        for clip_top in [20.0, 30.0] {
+            let ctx = Context::default();
+            let mut contact = None;
+            let original = pass(&ctx, &mut contact, vec![button(70.0, 70.0, true)]);
+            assert_eq!(original.events, vec![("down", [60, 60])]);
+            // Odin's native stream: the touch adds a second anonymous down
+            // before the mouse's up. Its projected move already exceeds
+            // slop, but must not drag the first control before cancellation.
+            let overlap = pass_at(
+                &ctx,
+                &mut contact,
+                vec![
+                    Event::PointerMoved(pos2(120.0, 70.0)),
+                    button(120.0, 70.0, true),
+                    button(120.0, 70.0, false),
+                    Event::PointerGone,
+                ],
+                Rect::from_min_size(pos2(10.0, 10.0), vec2(400.0, 320.0)),
+                Rect::from_min_max(pos2(20.0, clip_top), pos2(400.0, 320.0)),
+                [401, 321],
+                1.0,
+            );
+            assert_eq!(overlap.events, vec![("cancel", [60, 60])]);
+            assert_eq!(overlap.tap, Some(false));
+            assert!(contact.is_none());
+
+            // The old plugin's host may have gone away; no isolated up can
+            // create a click or keyboard gesture in the replacement Host.
+            let mut replacement = None;
+            let stale = pass(&ctx, &mut replacement, vec![button(75.0, 75.0, false)]);
+            assert!(stale.events.is_empty());
+            assert_eq!(stale.tap, None);
+            let fresh = pass(
+                &ctx,
+                &mut replacement,
+                vec![button(90.0, 90.0, true), button(90.0, 90.0, false)],
+            );
+            assert_eq!(fresh.events, vec![("down", [80, 80]), ("up", [80, 80])]);
+            assert_eq!(fresh.tap, Some(true));
+        }
     }
 
     #[test]
