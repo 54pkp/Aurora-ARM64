@@ -552,6 +552,66 @@ fn append_movie_cards(
     }
 }
 
+fn saver_note(status: crate::bigpicture::screen_saver::PreviewStatus) -> &'static str {
+    use crate::bigpicture::screen_saver::PreviewStatus::*;
+    match status {
+        Queued => t!("Preview requested"),
+        Loading => t!("Loading…"),
+        Started => t!("Preview started"),
+        NoArt => t!("No cached game artwork is available."),
+        SourceUnavailable => t!("Game artwork is currently unavailable."),
+        NotAllowed => t!("Screensaver preview is unavailable in this session."),
+        Revoked => t!("Screensaver preview is no longer available."),
+        Finished => t!("Preview finished"),
+        Cancelled => t!("Cancelled"),
+    }
+}
+
+fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool) {
+    use crate::bigpicture::screen_saver as saver;
+    out.push(info(loc("#Settings_Customization_Screensaver", "Screensaver"), ""));
+    // A read-only projection of the real native source policy, not a
+    // fabricated mode selector or a claim that art exists in the cache.
+    out.push(info(loc("#Settings_Customization_CurrentScreensaver", "Current Screensaver"),
+        if native { loc("#Settings_Customization_ScreensaverGameSlideshow", "Game Slideshow") }
+        else { t!("Unavailable").to_owned() }));
+    out.push(info(t!("Game artwork"), t!("Cached artwork from owned games only.")));
+    out.push(info(loc("#Settings_Customization_Screensaver_Screenshots", "Include my recent screenshots"),
+        loc("#Settings_Customization_Screensaver_Screenshots_None", "None")));
+    let origin = scope.map(|s| saver::PreviewVisit::new(s.owner, s.epoch, s.visit, s.since));
+    let key = scope.map_or_else(|| "screensaver-preview-unavailable".to_owned(),
+        |s| s.key(Id::new("screen-saver"), "saver-preview"));
+    out.push(row_button(key, icons::EYE,
+        loc("#Settings_Customization_Preview", "Test your screensaver selection"), false,
+        act(move |bp, f, ctx| {
+            if let (Some(scope), Some(origin)) = (scope, origin)
+                && scope.current(bp, f, ctx) && saver_customization_root(bp)
+            {
+                saver::request_preview(ctx, origin);
+            } else if !ctx.will_discard() {
+                f.actions.push(Action::Toast(saver_note(saver::PreviewStatus::NotAllowed).into()));
+            }
+        })));
+    let status = origin.and_then(saver::preview_status)
+        .or_else(|| (!native || scope.is_none()).then_some(saver::PreviewStatus::NotAllowed));
+    if let Some(status) = status {
+        out.push(info(t!("Screensaver preview"), saver_note(status)));
+    }
+    out.push(info(loc("#Settings_Customization_Screensaver_WhileInGame", "Show screensaver while playing"),
+        t!("Off")));
+    if let Some(scope) = scope {
+        let key = scope.key(Id::new("screen-saver"), "power");
+        let opener = Id::unique(("bp-set-row", APPEARANCE, key.as_str()));
+        out.push(row_button(key, icons::GEAR,
+            loc("#Settings_Customization_Screensaver_ViewPowerSettings", "View power settings"), false,
+            act(move |bp, f, ctx| {
+                if scope.current(bp, f, ctx) && saver_customization_root(bp) {
+                    open_saver_power(bp, f, ctx, opener);
+                }
+            })));
+    }
+}
+
 pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
     if bp.settings.steam_theme_nav.is_open() {
         return Vec::new();
@@ -566,6 +626,7 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
             t!("Default"),
             t!("This page needs a connection to Steam."),
         ));
+        append_saver_rows(&mut out, None, crate::bigpicture::screen_saver::native_source_available());
         return out;
     };
     let catalog = Catalog::current(&f.app.state);
@@ -684,31 +745,33 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
         shop_act(scope),
     ));
 
-    out.push(info(
-        loc("#Settings_Customization_Screensaver", "Screensaver"),
-        "",
-    ));
-    out.push(row_button(
-        scope.key(Id::new("screen-saver"), "saver-preview"),
-        icons::EYE,
-        loc(
-            "#Settings_Customization_Preview",
-            "Test your screensaver selection",
-        ),
-        false,
-        act(move |bp, f, ctx| {
-            if scope.current(bp, f, ctx) {
-                crate::bigpicture::screen_saver::request_preview(ctx);
-                ctx.request_repaint();
-            }
-        }),
-    ));
+    append_saver_rows(&mut out, Some(scope), crate::bigpicture::screen_saver::native_source_available());
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_saver_source_projection_does_not_invent_writers_or_screenshot_access() {
+        let scope = Scope { owner: 11, epoch: 2, visit: 3, since: 4 };
+        let mut rows = Vec::new();
+        append_saver_rows(&mut rows, Some(scope), true);
+        assert!(!rows.iter().any(|r| matches!(r, Row::Toggle { .. } | Row::Choice { .. })));
+        assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value } if
+            label == &loc("#Settings_Customization_CurrentScreensaver", "Current Screensaver") &&
+            value == &loc("#Settings_Customization_ScreensaverGameSlideshow", "Game Slideshow"))));
+        assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value } if
+            label == &loc("#Settings_Customization_Screensaver_Screenshots", "Include my recent screenshots") &&
+            value == &loc("#Settings_Customization_Screensaver_Screenshots_None", "None"))));
+        let keys = rows.iter().filter_map(|r| match r { Row::Button { key, .. } => Some(key.clone()), _ => None }).collect::<Vec<_>>();
+        assert_eq!(keys, vec![scope.key(Id::new("screen-saver"), "saver-preview"), scope.key(Id::new("screen-saver"), "power")]);
+        rows.clear();
+        append_saver_rows(&mut rows, None, false);
+        assert!(rows.iter().any(|r| matches!(r, Row::Info { value, .. } if value == saver_note(crate::bigpicture::screen_saver::PreviewStatus::NotAllowed))));
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Button { .. })).count(), 1);
+    }
 
     fn entry(id: u64, app: u32, url: &str) -> ProfileItemChoice {
         ProfileItemChoice {
