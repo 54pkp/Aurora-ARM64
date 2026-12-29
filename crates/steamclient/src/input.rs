@@ -13,15 +13,15 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::ifaces::{This, text};
-use crate::pads::{Pad, SteamInputPad};
+use crate::pads::{LegacySeat, Pad, SteamInputPad};
 use crate::pads_shm::{self, PadCalibration};
 use crate::protocol::{InputActionApi, InputActionObservation, Reply, Request};
-use vdf::controller::{Control, LayoutDocument, Output};
+use vdf::controller::{Control, LayoutDocument, LegacyMap, Output};
 #[cfg(windows)]
 use crate::state::Bytes;
 use crate::state::lock;
 use crate::vt::Fp;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_char;
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -397,6 +397,10 @@ struct Input {
     action_outbox: HashMap<u32, (Instant, InputActionObservation)>,
     early_action_observations: HashMap<u32, Instant>,
     legacy_map_generation: Option<u64>,
+    legacy_document: Option<LayoutDocument>,
+    // Unlike the native SDK's broadcast default, a Legacy override is
+    // witnessed only on the connections present when that operation ran.
+    legacy_active: BTreeMap<LegacySeat, (u64, Vec<u64>)>,
 }
 
 static I: LazyLock<Mutex<Input>> = LazyLock::new(|| Mutex::new(Input::default()));
@@ -738,11 +742,8 @@ fn replace(text: &str, source: &str) -> bool {
     let doc = LayoutDocument::parse(text).ok();
     let bindings = doc.as_ref().and_then(Bindings::compile);
     let has = bindings.as_ref().is_some_and(|b| !b.presets.is_empty());
-    let legacy = doc.as_ref().map(LayoutDocument::legacy_map).unwrap_or_default();
-    let mapped = !legacy.0.is_empty();
-    let legacy_generation = crate::pads::set_legacy_map(legacy);
     let mut state = st();
-    state.legacy_map_generation = mapped.then_some(legacy_generation);
+    state.legacy_document = doc;
     state.polled = None;
     state.action_document = None;
     state.action_outbox.clear();
@@ -750,6 +751,8 @@ fn replace(text: &str, source: &str) -> bool {
     // Interned handles and game-selected active set/layers survive reloads.
     state.bindings = bindings;
     state.reconcile_layers();
+    state.reconcile_legacy_layers();
+    state.publish_legacy(true);
     if !source.is_empty() {
         crate::log!("input: loaded controller layout from {source}");
     }
@@ -837,6 +840,8 @@ impl Input {
         self.pads = [None; 4];
         self.polled = None;
         self.cal = None;
+        self.legacy_active.clear();
+        self.publish_legacy(false);
     }
 
     fn replace_pads(&mut self, next: [Option<SteamInputPad>; 4]) {
@@ -853,6 +858,12 @@ impl Input {
             }
         }
         self.pads = next;
+        let old_count = self.legacy_active.len();
+        self.legacy_active.retain(|seat, _|
+            next.iter().flatten().any(|pad| pad.legacy_seat == Some(*seat)));
+        if old_count != self.legacy_active.len() {
+            self.publish_legacy(false);
+        }
     }
 
     fn action_state(&self, handle: u64) -> Option<&(u64, Vec<u64>)> {
@@ -879,7 +890,7 @@ impl Input {
             if activating {
                 self.active.entry(ALL).or_insert((IMPLICIT_SET, Vec::new()));
             }
-            self.active.values_mut().for_each(apply);
+            self.active.values_mut().for_each(&apply);
         } else if let Some(state) = self.active.get_mut(&handle) {
             apply(state);
         } else if let Some(mut state) = self.active.get(&ALL).cloned().or_else(|| activating.then(|| (IMPLICIT_SET, Vec::new()))) {
@@ -887,6 +898,60 @@ impl Input {
             apply(&mut state);
             self.active.insert(handle, state);
         }
+        let mut changed = false;
+        for (slot, pad) in self.pads.iter().copied().enumerate() {
+            let Some(pad) = pad else { continue };
+            if handle != ALL && pad_handle(slot, pad) != handle { continue; }
+            let Some(seat) = pad.legacy_seat else { continue };
+            if let Some(selection) = self.legacy_active.get_mut(&seat) {
+                let previous = selection.clone();
+                apply(selection);
+                changed |= *selection != previous;
+            } else if activating {
+                let mut selection = (IMPLICIT_SET, Vec::new());
+                apply(&mut selection);
+                self.legacy_active.insert(seat, selection);
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish_legacy(false);
+        }
+    }
+
+    fn reconcile_legacy_layers(&mut self) {
+        let Some(bindings) = self.bindings.as_ref() else {
+            self.legacy_active.clear();
+            return;
+        };
+        let names = &self.sets;
+        for (_, layers) in self.legacy_active.values_mut() {
+            // Discard deleted definitions, not just their current output.
+            // Reintroducing the same key later must not reactivate them.
+            layers.retain(|handle| named(names, *handle).is_some_and(|name|
+                bindings.layers.contains(name) && bindings.presets.contains_key(name)));
+        }
+    }
+
+    fn legacy_mapping(&self, doc: &LayoutDocument, base: u64, layers: &[u64]) -> LegacyMap {
+        let base = if base == IMPLICIT_SET { None } else {
+            let Some(name) = named(&self.sets, base) else { return LegacyMap::default() };
+            Some(name.as_str())
+        };
+        let layers: Vec<_> = layers.iter().filter_map(|handle| named(&self.sets, *handle))
+            .map(String::as_str).collect();
+        doc.legacy_map_for_set(base, &layers).unwrap_or_default()
+    }
+
+    fn publish_legacy(&mut self, layout_changed: bool) {
+        if !layout_changed && self.legacy_document.is_none() && self.legacy_map_generation.is_none() {
+            return;
+        }
+        let document = self.legacy_document.as_ref().filter(|_| !self.stopped && crate::pads::steam_input_enabled());
+        let default = document.map(LayoutDocument::legacy_map).unwrap_or_default();
+        let maps = document.map(|doc| self.legacy_active.iter().map(|(&seat, (base, layers))|
+            (seat, self.legacy_mapping(doc, *base, layers))).collect()).unwrap_or_default();
+        self.legacy_map_generation = crate::pads::publish_legacy_maps(default, maps, layout_changed);
     }
 
     /// Reconstruct the effective state from the post-operation mixer, not the
@@ -993,7 +1058,11 @@ extern "C" fn shutdown(_t: This) -> bool {
 }
 
 extern "C" fn init(_t: This) -> bool {
-    st().stopped = false;
+    {
+        let mut s = st();
+        s.stopped = false;
+        s.publish_legacy(false);
+    }
     load();
     true
 }
@@ -1413,6 +1482,55 @@ extern "C" fn translate_origin(_t: This, kind: i32, o: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_legacy_active_layers_are_pinned_to_live_connections_and_not_resurrected() {
+        use Control::*;
+        let source = r#""controller_mappings" {
+            "action_layers" { "Aux" {} }
+            "preset" { "id" "0" "name" "Default" "group_source_bindings" { "1" "button_diamond active" } }
+            "preset" { "id" "1" "name" "Aux" "group_source_bindings" { "2" "button_diamond active" } }
+            "preset" { "id" "2" "name" "Drive" }
+            "group" { "id" "1" "inputs" { "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button B" } } } } } }
+            "group" { "id" "2" "inputs" { "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button Y" } } } } } }
+        }"#;
+        let doc = LayoutDocument::parse(source).unwrap();
+        let pad = |slot, device_id, connection| SteamInputPad { device_id,
+            legacy_seat: Some(LegacySeat::Shared { slot, device_id, connection }), ..Default::default() };
+        let first = pad(0, 42, 5);
+        let other = pad(1, 55, 3);
+        let first_seat = first.legacy_seat.unwrap();
+        let other_seat = other.legacy_seat.unwrap();
+        // The test feeds the production action-state mixer but has no live
+        // document publication, so no global routes, devices or I/O are used.
+        let mut s = Input { bindings: Bindings::compile(&doc),
+            sets: vec!["Default".into(), "Aux".into(), "Drive".into()],
+            pads: [Some(first), Some(other), None, None], ..Input::default() };
+        let maps_a = |s: &Input, seat| {
+            let (base, layers) = s.legacy_active.get(&seat)?;
+            s.legacy_mapping(&doc, *base, layers).0.remove(&A)
+        };
+        s.update_actions(ALL, ActionUpdate::Activate(2));
+        assert_eq!(maps_a(&s, first_seat), Some(vec![Output::Pad(Y)]));
+        assert_eq!(maps_a(&s, other_seat), Some(vec![Output::Pad(Y)]));
+        s.update_actions(pad_handle(0, first), ActionUpdate::Deactivate(2));
+        assert_eq!(maps_a(&s, first_seat), Some(vec![Output::Pad(B)]));
+        assert_eq!(maps_a(&s, other_seat), Some(vec![Output::Pad(Y)]));
+        s.update_actions(ALL, ActionUpdate::Activate(2));
+        s.update_actions(pad_handle(0, first), ActionUpdate::Set(3));
+        assert_eq!(maps_a(&s, first_seat), None); // explicit set switch clears its layers
+        let replacement = pad(0, 42, 6);
+        s.replace_pads([Some(replacement), Some(other), None, None]);
+        assert!(!s.legacy_active.contains_key(&first_seat));
+        assert!(!s.legacy_active.contains_key(&replacement.legacy_seat.unwrap()));
+        assert_eq!(maps_a(&s, other_seat), Some(vec![Output::Pad(Y)]));
+        let without_layer = source.replace(
+            r#""preset" { "id" "1" "name" "Aux" "group_source_bindings" { "2" "button_diamond active" } }"#, "");
+        s.bindings = Bindings::compile(&LayoutDocument::parse(&without_layer).unwrap());
+        s.reconcile_legacy_layers();
+        s.bindings = Bindings::compile(&doc);
+        assert_eq!(maps_a(&s, other_seat), Some(vec![Output::Pad(B)]));
+    }
 
     #[test]
     fn action_set_changes_clear_layers_but_repeats_preserve_order() {

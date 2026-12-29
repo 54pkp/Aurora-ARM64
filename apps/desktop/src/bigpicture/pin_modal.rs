@@ -834,6 +834,7 @@ impl PinLockModal {
     /// Cancel clears both setup stages; X/Backspace still edits one symbol.
     pub(crate) fn handle_back(&mut self) -> PinModalOutcome {
         self.wipe_draft();
+        self.clear_entry_error();
         self.pending_presses.clear();
         if self.mandatory.is_some() { PinModalOutcome::Pending } else { PinModalOutcome::Cancelled }
     }
@@ -872,12 +873,17 @@ impl PinLockModal {
         };
     }
 
+    fn quick_pad_back(&self, press: Press) -> bool {
+        self.input_mode == PinInputMode::QuickPin
+            && (matches!(press, Press::R3 | Press::Guide)
+                || (matches!(press, Press::L3) && self.digits.is_empty()))
+    }
+
     fn back_batch(&mut self, frame: u64, primary_down: bool) -> PinModalOutcome {
         let outcome = self.handle_back();
         if outcome == PinModalOutcome::Pending {
             // Mandatory Back clears only. Retire the prior attempt and the
             // already-started gesture, but leave protective policy intact.
-            self.clear_entry_error();
             self.fence_entry_after_action(frame, primary_down);
         }
         outcome
@@ -1506,10 +1512,17 @@ impl PinLockModal {
             PinKeyboardFrame::from_events(&i.events),
             i.keys_down.is_empty() && !i.pointer.any_down(),
         ));
-        let neutral = self.entry_neutral(frame_nr, controls_up && !keyboard.foreign_text);
+        let neutral = self.entry_neutral(frame_nr, keyboard.is_neutral(controls_up));
         let (current_armed, released) = self.mandatory_frame_armed(frame_nr, armed, neutral);
         armed = current_armed;
-        if released || frame_nr == opened_frame { ctx.request_repaint(); }
+        // A release, completed tap or discarded pad batch may leave every
+        // control up without being neutral. Paint once more to observe quiet
+        // rather than making the user spend a new gesture on rearming.
+        if released || frame_nr == opened_frame
+            || (visible && controls_up && !neutral && self.mandatory_input_fenced)
+        {
+            ctx.request_repaint();
+        }
 
         // The controller remains the only authority for the countdown. Repaint
         // it independently from the UI-only fresh-input boundary on expiry.
@@ -1552,9 +1565,7 @@ impl PinLockModal {
 
         // Cancel wins even if Confirm/input was queued earlier in this frame.
         let mut presses = std::mem::take(&mut self.pending_presses);
-        let mandatory_quick_cancel = self.mandatory.is_some() && self.input_mode == PinInputMode::QuickPin
-            && presses.iter().any(|(p, _)| matches!(p, Press::R3 | Press::Guide));
-        if armed && (mandatory_quick_cancel || pin_cancel_pressed(&presses, keyboard.fresh_escape)) {
+        if armed && pin_cancel_pressed(self.input_mode, &presses, keyboard.fresh_escape) {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
             let outcome = self.back_batch(frame_nr, ctx.input(|i| i.pointer.primary_down()));
@@ -1648,7 +1659,13 @@ impl PinLockModal {
                 opened_frame, active: !bp.chat_input_blocked, allow_motion: !reduced_motion, feedback_scroll,
             }))
         } else { None };
-        if steam_view.is_some_and(|(e, _)| e.dismissed_outside || e.clicked_cell == Some(KeypadCell::Cancel)) {
+        let painted_pad_cancel = armed && steam_view.as_ref().is_some_and(|(_, ready)| {
+            pin_pad_cancel_on_paint(painted_layout.0, painted_focus, *ready, &presses)
+        });
+        let pointer_cancel = steam_view.is_some_and(|(e, _)| {
+            e.dismissed_outside || e.clicked_cell == Some(KeypadCell::Cancel)
+        });
+        if pointer_cancel || painted_pad_cancel {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
             let outcome = self.back_batch(frame_nr, primary_down);
@@ -1686,15 +1703,16 @@ impl PinLockModal {
             // different one reached earlier in this drained input batch.
             let focus_reviewed = steam_pin_focus_reviewed(steam, press, self.input_mode, painted_focus, self.focus);
             let reviewed = entry_ready && layout_reviewed(self) && focus_reviewed;
-            if reviewed && matches!((press, self.input_mode, self.focus),
-                (Press::A, PinInputMode::Numeric, KeypadCell::Cancel))
+            if self.quick_pad_back(press) || (!steam && reviewed
+                && matches!((press, self.input_mode, self.focus),
+                    (Press::A, PinInputMode::Numeric, KeypadCell::Cancel)))
             {
                 let outcome = self.back_batch(frame_nr, primary_down);
                 nav_sound::play_with_policy(Cue::Back, nav_policy);
                 ctx.request_repaint();
                 if outcome == PinModalOutcome::Cancelled { return outcome; }
-                // The displayed Cancel is Clear for a mandatory challenge;
-                // do not run the rest of the queue or raw keyboard/pointer.
+                // Empty Quick-PIN L3 is Back, not a one-symbol edit. A
+                // mandatory Back must also discard the rest of this batch.
                 bp.retire_pin_input();
                 ctx.stop_dragging();
                 armed = false;
@@ -2249,14 +2267,30 @@ fn steam_pin_focus_reviewed(steam: bool, press: Press, mode: PinInputMode, paint
     !steam || !matches!((press, mode), (Press::A, PinInputMode::Numeric)) || painted == current
 }
 
-fn pin_cancel_pressed(presses: &[(Press, bool)], escape_pressed: bool) -> bool {
-    escape_pressed || presses.iter().any(|(press, _)| matches!(press, Press::B))
+fn pin_cancel_pressed(mode: PinInputMode, presses: &[(Press, bool)], escape_pressed: bool) -> bool {
+    escape_pressed || presses.iter().any(|(press, _)| {
+        matches!(press, Press::B)
+            || (mode == PinInputMode::QuickPin && matches!(press, Press::R3 | Press::Guide))
+    })
+}
+
+// Confirm on the visibly focused Cancel is a negative action. Do not let
+// another input from the same batch relocate the focus before interpreting A.
+fn pin_pad_cancel_on_paint(
+    mode: PinInputMode,
+    painted: KeypadCell,
+    reviewed: bool,
+    presses: &[(Press, bool)],
+) -> bool {
+    reviewed && mode == PinInputMode::Numeric && painted == KeypadCell::Cancel
+        && presses.iter().any(|(press, _)| matches!(press, Press::A))
 }
 
 #[derive(Default)]
 struct PinKeyboardFrame {
     fresh_escape: bool,
     foreign_text: bool,
+    entry_edge: bool,
 }
 
 impl PinKeyboardFrame {
@@ -2267,8 +2301,18 @@ impl PinKeyboardFrame {
             // Never inspect or retain the payload. Plain Text may accompany a
             // normal direct number key; it is not itself a PIN input source.
             frame.foreign_text |= matches!(event, egui::Event::Ime(_) | egui::Event::Paste(_));
+            // Release and same-frame taps are events even when the final
+            // keys_down and pointer state are empty. Only a quiet frame can
+            // separate a retired draft from its successor.
+            frame.entry_edge |= matches!(event,
+                egui::Event::Key { .. } | egui::Event::PointerButton { .. }
+                    | egui::Event::Touch { .. } | egui::Event::Text(_));
         }
         frame
+    }
+
+    fn is_neutral(&self, controls_up: bool) -> bool {
+        controls_up && !self.entry_edge && !self.foreign_text
     }
 }
 
@@ -3044,7 +3088,7 @@ mod tests {
             modal.stage = ConfigureStage::ConfirmSecond { first_digits: vec![PinInputKey::A; MIN_PIN_LEN] };
             modal.digits = vec![PinInputKey::A; MIN_PIN_LEN];
             assert!(pin_clear_requested(true, true, &events));
-            assert!(pin_cancel_pressed(&presses, escape));
+            assert!(pin_cancel_pressed(modal.input_mode, &presses, escape));
             assert_eq!(modal.handle_back(), PinModalOutcome::Cancelled);
             assert!(!modal.clear_batch.claimed(2));
             assert!(matches!(&modal.stage, ConfigureStage::EnterFirst));
@@ -3718,7 +3762,7 @@ mod tests {
             assert!(!permit.claim(true));
         }
         let presses = [(Press::Y, false), (Press::B, false), (Press::A, false)];
-        assert!(pin_cancel_pressed(&presses, false));
+        assert!(pin_cancel_pressed(PinInputMode::Numeric, &presses, false));
         let mut permit = PinConfirmOnPaint::new(
             true, PinInputMode::Numeric, KeypadCell::Confirm, &presses, false,
         );
@@ -3897,6 +3941,196 @@ mod tests {
         assert_eq!(removal.focus, KeypadCell::Cancel);
         assert!(removal.mandatory_input_fenced);
         assert_eq!(ctrl.mandatory_challenge(), Some(challenge));
+    }
+
+    #[test]
+    fn w52_pin_wake_and_owner_change_keep_release_edges_out_of_the_new_draft() {
+        use super::super::BigPicture;
+
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.pin_session_scope = PinSessionScope::new(Some(17), 3);
+        bp.pin_controller = Some(PinLockController::unconfigured());
+        bp.open_pin_modal(PinModalPurpose::ConfigureNew, 100);
+        {
+            let modal = bp.pin_modal.as_mut().unwrap();
+            modal.remember_settings_row(17, 2, Id::new("test-pin-old-row"), Id::new("test-pin-next-row"));
+            modal.stage = ConfigureStage::ConfirmSecond {
+                first_digits: vec![PinInputKey::Digit(4); MIN_PIN_LEN],
+            };
+            modal.digits.push(PinInputKey::Digit(5));
+            modal.focus = KeypadCell::Confirm;
+            modal.feed_presses(&[], 10);
+            assert_eq!(modal.mandatory_frame_armed(11, true, true), (false, true));
+            modal.feed_presses(&[(Press::Y, false)], 12);
+            assert!(!modal.pending_presses.is_empty());
+        }
+
+        assert!(!bp.on_wake_from_sleep(101));
+        let modal = bp.pin_modal.as_mut().unwrap();
+        assert!(matches!(modal.stage, ConfigureStage::EnterFirst));
+        assert!(modal.digits.is_empty() && modal.pending_presses.is_empty());
+        assert!(modal.opener.is_none());
+        assert_eq!(modal.focus, KeypadCell::Digit(1));
+
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: pos2(80.0, 90.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        modal.feed_presses(&[], 13);
+        for (offset, events) in [
+            vec![w21_pin_key_event(egui::Key::Enter, false)],
+            vec![pointer(false)],
+            vec![pointer(true), pointer(false)],
+        ].iter().enumerate() {
+            let frame = 14 + offset as u64;
+            let input = PinKeyboardFrame::from_events(events);
+            let neutral = modal.entry_neutral(frame, input.is_neutral(true));
+            assert!(!neutral, "all controls up is not proof of a quiet frame");
+            assert_eq!(modal.mandatory_frame_armed(frame, true, neutral), (false, false));
+        }
+        let quiet = PinKeyboardFrame::from_events(&[egui::Event::PointerMoved(pos2(80.0, 90.0))]);
+        assert!(quiet.is_neutral(true));
+        assert_eq!(modal.mandatory_frame_armed(17, true, modal.entry_neutral(17, quiet.is_neutral(true))),
+            (false, true));
+        assert_eq!(modal.mandatory_frame_armed(18, true, false), (true, false));
+        modal.digits.push(PinInputKey::Digit(7));
+        modal.feed_presses(&[(Press::A, false)], 18);
+        bp.queued.push(Press::A);
+
+        bp.sync_pin_session_scope(PinSessionScope::new(Some(19), 4), 102);
+        assert!(bp.pin_modal.is_none() && bp.queued.is_empty());
+        bp.open_pin_modal(PinModalPurpose::ConfigureNew, 102);
+        let replacement = bp.pin_modal.as_mut().unwrap();
+        replacement.feed_presses(&[(Press::Y, false)], 19);
+        assert!(replacement.digits.is_empty() && replacement.pending_presses.is_empty());
+        assert!(replacement.opener.is_none() && replacement.mandatory_input_fenced);
+        assert!(matches!(replacement.stage, ConfigureStage::EnterFirst));
+        assert!(!bp.pin_controller.as_ref().unwrap().is_configured());
+    }
+
+    #[test]
+    fn w52_pin_quick_back_and_painted_cancel_preempt_mixed_batches() {
+        use super::super::system::family_pin::{MandatoryPinTrigger, PinLockState};
+
+        let pressed = [(Press::Move(Dir::Up), false), (Press::Y, false), (Press::A, false)];
+        for (mode, focus, reviewed, expected) in [
+            (PinInputMode::Numeric, KeypadCell::Cancel, true, true),
+            (PinInputMode::Numeric, KeypadCell::Cancel, false, false),
+            (PinInputMode::Numeric, KeypadCell::Digit(1), true, false),
+            (PinInputMode::QuickPin, KeypadCell::Cancel, true, false),
+        ] {
+            assert_eq!(pin_pad_cancel_on_paint(mode, focus, reviewed, &pressed), expected);
+        }
+
+        let mut ctrl = configured_controller("4852"); // Anonymous local fixture only.
+        let scope = PinSessionScope::new(Some(17), 4).unwrap();
+        assert!(ctrl.engage_mandatory(MandatoryPinTrigger::Wake, Some(scope)));
+        let challenge = ctrl.mandatory_challenge().unwrap();
+        for back in [Press::B, Press::R3, Press::Guide] {
+            for presses in [
+                [(Press::Start, false), (back, false)],
+                [(back, false), (Press::Start, false)],
+            ] {
+                let mut ordinary = PinLockModal::open(PinModalPurpose::ConfigureNew, 100);
+                ordinary.set_input_mode(PinInputMode::QuickPin);
+                ordinary.stage = ConfigureStage::ConfirmSecond {
+                    first_digits: vec![PinInputKey::A; MIN_PIN_LEN],
+                };
+                ordinary.digits = vec![PinInputKey::B; MIN_PIN_LEN];
+                assert!(pin_cancel_pressed(ordinary.input_mode, &presses, false));
+                assert_eq!(ordinary.back_batch(12, true), PinModalOutcome::Cancelled);
+                assert!(ordinary.digits.is_empty() && matches!(ordinary.stage, ConfigureStage::EnterFirst));
+
+                let mut modal = PinLockModal::open_mandatory(challenge, 100);
+                modal.set_input_mode(PinInputMode::QuickPin);
+                assert!(modal.push_key(PinInputKey::A, &ctrl, 100));
+                assert!(!modal.quick_pad_back(Press::L3), "L3 edits a nonempty entry");
+                assert!(modal.backspace());
+                modal.record_entry_error(PinFeedback::WrongAttempts { remaining: 2 });
+                assert!(modal.quick_pad_back(Press::L3));
+                assert_eq!(modal.back_batch(12, true), PinModalOutcome::Pending);
+                assert!(modal.digits.is_empty() && modal.feedback.is_none());
+                assert_eq!(modal.focus, KeypadCell::SwitchMode);
+                modal.feed_presses(&presses, 13);
+                assert!(modal.pending_presses.is_empty());
+                assert!(!modal.entry_neutral(13, true));
+                assert!(modal.clear_batch.blocks_pointer(13, false));
+                assert_eq!(ctrl.mandatory_challenge(), Some(challenge));
+                assert_eq!(ctrl.state(), PinLockState::Locked);
+                assert_eq!(ctrl.failed_attempts(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_pin_steam_feedback_and_cancel_focus_have_distinct_clips_at_large_scale() {
+        use super::super::steam_skin::SpPalette;
+        use super::super::steam_ui::modals::{PinHostEntrance, PinModalViewSpec, draw_pin_modal};
+
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let feedback = "Synthetic long error copy stays in the status region. ".repeat(20);
+        for scale in [1.42, 2.07] {
+            for mode in [PinInputMode::Numeric, PinInputMode::QuickPin] {
+                let ctx = egui::Context::default();
+                let spec = PinModalViewSpec {
+                    purpose: PinModalPurpose::VerifyToDisable,
+                    confirm_second_stage: false,
+                    input_mode: mode,
+                    entered_len: 0,
+                    focused_cell: KeypadCell::Cancel,
+                    locked_out: true,
+                    feedback: Some((feedback.as_str(), Color32::RED)),
+                    error_shake_elapsed_secs: None,
+                    family: paint::GlyphFamily::SteamDeck,
+                };
+
+                let mut stable_cancel = None;
+                for frame in 0..3 {
+                    let mut ready = false;
+                    let mut body = Rect::NOTHING;
+                    let mut footer = Rect::NOTHING;
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(full),
+                        time: Some(f64::from(frame) * 0.02),
+                        focused: true,
+                        ..Default::default()
+                    }, |ui| {
+                        (body, footer) = pin_host_layout(ui.max_rect(), ctx.content_rect(), ui.clip_rect(), scale);
+                        let (events, reviewed) = draw_pin_modal(ui, body, scale, true, &spec, PinHostEntrance {
+                            opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 14.0,
+                        });
+                        assert_eq!(events, Default::default());
+                        ready = reviewed;
+                    });
+                    output.textures_delta.clear(); // The offline fixture does not render textures.
+                    if !ready { continue; }
+
+                    let find_text = |label: &str| output.shapes.iter().find_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else { return None };
+                        (text.galley.job.text == label).then_some((text, shape.clip_rect))
+                    }).expect("painted label must be present");
+                    let (_, feedback_clip) = find_text(&feedback);
+                    let (cancel_text, cancel_clip) = find_text(t!("Cancel"));
+                    let (footer_clear, footer_back) = pin_footer_targets(footer, scale).unwrap();
+                    assert!(body.contains_rect(feedback_clip) && body.contains_rect(cancel_clip));
+                    assert!(feedback_clip.is_positive() && feedback_clip.bottom() < cancel_clip.top());
+                    assert!(cancel_clip.bottom() < footer_clear.top() && cancel_clip.bottom() < footer_back.top());
+                    assert!(!cancel_text.galley.elided);
+                    assert!(cancel_clip.expand(0.5)
+                        .contains_rect(cancel_text.galley.rect.translate(cancel_text.pos.to_vec2())));
+                    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Rect(rect) if rect.fill == SpPalette::FOCUS_BG
+                            && rect.rect.min.distance(cancel_clip.min) < 0.5
+                            && rect.rect.max.distance(cancel_clip.max) < 0.5)));
+                    assert_eq!(*stable_cancel.get_or_insert(cancel_clip), cancel_clip,
+                        "scrolling feedback must not move the focused Cancel");
+                }
+                assert!(stable_cancel.is_some(), "Steam Cancel must paint on the settled layout");
+            }
+        }
     }
 
     #[test]

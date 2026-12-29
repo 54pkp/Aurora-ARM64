@@ -3,9 +3,27 @@
 use super::{BigPicture, Page, SteamApp, Tab, focus::Focus, handoff, input, settings};
 use egui::{Color32, Context, Pos2, Rect, Shape, ViewportId, emath::TSTransform, epaint::ClippedShape, pos2, vec2};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicRoute {
+    Home(super::steam_ui::home::HomeTab),
+    Library(super::steam_ui::library::LibraryTab),
+    Downloads,
+    Game(model::AppId),
+    Settings(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PublicPage {
+    owner: u64,
+    login: u64,
+    visit: u64,
+    route: PublicRoute,
+    menu: bool,
+}
+
 /// A page change, opening/closing an editor or a new account cancels the
 /// entire offer. Never carry a frame, texture or input event into the next pass.
-pub(super) fn public_page(bp: &BigPicture, app: &SteamApp, ctx: &Context) -> Option<(u64, usize, bool)> {
+pub(super) fn public_page(bp: &BigPicture, app: &SteamApp, ctx: &Context) -> Option<PublicPage> {
     if !bp.active || bp.in_game() || app.exiting || app.demo || app.overlay.is_visible()
         || app.recording_private_surface() || app.launch_popup.is_some()
         || ctx.viewport_id() != ViewportId::ROOT || !handoff::focused(ctx)
@@ -17,17 +35,21 @@ pub(super) fn public_page(bp: &BigPicture, app: &SteamApp, ctx: &Context) -> Opt
     {
         return None;
     }
-    let section = match bp.page() {
-        Page::Tab(Tab::Home) if bp.steam_home_tab != super::steam_ui::home::HomeTab::Friends => usize::MAX,
-        Page::Tab(Tab::Library) if !bp.library_search_open => usize::MAX,
-        Page::Tab(Tab::Downloads) | Page::Game(_) => usize::MAX,
-        Page::Settings => [
+    let route = match bp.page() {
+        Page::Tab(Tab::Home) if bp.steam_home_tab != super::steam_ui::home::HomeTab::Friends =>
+            PublicRoute::Home(bp.steam_home_tab),
+        Page::Tab(Tab::Library) if !bp.library_search_open =>
+            PublicRoute::Library(bp.steam_library_tab),
+        Page::Tab(Tab::Downloads) => PublicRoute::Downloads,
+        Page::Game(id) => PublicRoute::Game(id),
+        Page::Settings => PublicRoute::Settings([
             settings::ACCESSIBILITY, settings::DISPLAY, settings::POWER,
             settings::AUDIO, settings::INTERFACE, settings::GAME_RECORDING,
-        ].into_iter().find(|&section| bp.settings.is_section(section))?,
+        ].into_iter().find(|&section| bp.settings.is_section(section))?),
         _ => return None,
     };
-    Some((app.state.launch_epoch, section, bp.menu.is_some()))
+    Some(PublicPage {owner:app.state.steam_id,login:app.state.launch_epoch,
+        visit:bp.page_focus_epoch,route,menu:bp.menu.is_some()})
 }
 
 #[derive(Clone, Copy)]
@@ -39,8 +61,8 @@ struct Lens {
 
 impl Lens {
     fn new(screen: Rect, anchor: Pos2, zoom: f32) -> Option<Self> {
-        if !screen.is_finite() || !screen.is_positive() || !screen.contains(anchor)
-            || !anchor.is_finite() || !(1.5..=3.0).contains(&zoom)
+        if !screen.is_finite() || !screen.is_positive() || !screen.size().is_finite()
+            || !screen.contains(anchor) || !anchor.is_finite() || !(1.5..=3.0).contains(&zoom)
         {
             return None;
         }
@@ -55,8 +77,14 @@ impl Lens {
         };
         let center = pos2(screen.center().x, y);
         let target = Rect::from_center_size(center, size);
-        let source = screen.shrink2(size / (2.0 * zoom)).clamp(anchor);
+        // Clamp the complete source rectangle, not just the focus point,
+        // into the live logical viewport (including its nonzero origin).
+        let source_centers = screen.shrink2(size / (2.0 * zoom));
+        if !target.is_finite() || !target.is_positive() || !screen.contains_rect(target)
+            || !source_centers.is_finite() || !source_centers.is_positive() { return None; }
+        let source = source_centers.clamp(anchor);
         let transform = TSTransform::new(center.to_vec2() - source.to_vec2() * zoom, zoom);
+        if !transform.is_valid() || !transform.translation.is_finite() { return None; }
         Some(Self { screen, target, transform })
     }
 
@@ -69,6 +97,7 @@ impl Lens {
             }
         }
         if !ppp.is_finite() || ppp <= 0.0 || shapes.is_empty()
+            || !(self.screen.min.to_vec2()*ppp).is_finite() || !(self.screen.max.to_vec2()*ppp).is_finite()
             || shapes.iter().any(|s| {
                 let transform = s.transform_after_tessellation;
                 s.clip_rect.any_nan() || !transform.is_valid() || !transform.translation.is_finite()
@@ -81,7 +110,10 @@ impl Lens {
         // the same transform to the scissor and the already snapped geometry.
         // Never select a foreground item in isolation: keep all occluders.
         let original = shapes.len();
-        let edge = (self.screen.height() * 0.003).max(1.0 / ppp);
+        let inset = (self.target.left()-self.screen.left()).min(self.screen.right()-self.target.right())
+            .min(self.target.top()-self.screen.top()).min(self.screen.bottom()-self.target.bottom());
+        let edge = (self.screen.height() * 0.003).max(1.0 / ppp).min(inset*0.5);
+        if !edge.is_finite() || edge <= 0.0 {return;}
         for (pad, color) in [(2.0 * edge, Color32::BLACK), (edge, Color32::WHITE), (0.0, Color32::BLACK)] {
             shapes.push(ClippedShape::new(self.screen, Shape::rect_filled(self.target.expand(pad), 0.0, color)));
         }
@@ -90,7 +122,10 @@ impl Lens {
             let clip = item.clip_rect.intersect(self.screen);
             if !clip.is_positive() { continue; }
             let snap = |v: Pos2| pos2((v.x * ppp).round() / ppp, (v.y * ppp).round() / ppp);
-            let snapped = Rect::from_min_max(snap(clip.min), snap(clip.max));
+            // Physical snapping may round half a pixel outside the live
+            // root viewport after rotation or fractional UI scale.
+            let snapped = Rect::from_min_max(snap(clip.min), snap(clip.max)).intersect(self.screen);
+            if !snapped.is_positive() { continue; }
             let clip_rect = (self.transform * snapped).intersect(self.target);
             if !clip_rect.is_positive() { continue; }
             shapes.push(ClippedShape {
@@ -102,48 +137,105 @@ impl Lens {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Surface {
+    page: PublicPage,
+    screen: Rect,
+    ppp: f32,
+    zoom: f32,
+    frame: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Offer {
+    lens: Lens,
+    frame: u64,
+    pass: u64,
+    ppp: f32,
+}
+
 #[derive(Default)]
 struct LauncherLens {
-    pending: Option<Lens>,
+    pending: Option<Offer>,
+    last_surface: Option<Surface>,
+    retired_pointer_frame: Option<u64>,
     using_pointer: bool,
+}
+
+impl LauncherLens {
+    fn anchor(&mut self, surface: Surface, focused: Option<Pos2>, pointer: Option<Pos2>,
+        pointer_edge: bool, directional: bool) -> Option<Pos2>
+    {
+        if self.last_surface.is_some_and(|old|
+            old.page != surface.page || old.screen != surface.screen
+            || old.ppp != surface.ppp || old.zoom != surface.zoom
+            || (old.frame != surface.frame && old.frame.checked_add(1) != Some(surface.frame)))
+        {
+            self.using_pointer = false;
+            self.retired_pointer_frame = Some(surface.frame);
+        }
+        self.last_surface = Some(surface);
+        let retired = self.retired_pointer_frame == Some(surface.frame);
+        if directional || pointer.is_none() || retired {
+            self.using_pointer = false;
+        } else if pointer_edge {
+            self.using_pointer = true;
+        }
+        // Never fall back to an unarmed, cached hover position. The same
+        // continuous surface may retain its modality; a fresh direction,
+        // contact retirement, geometry or public visit change requires
+        // a current focus or a distinct new pointer edge.
+        if self.using_pointer { pointer.or(focused) } else { focused }
+    }
 }
 
 impl egui::plugin::Plugin for LauncherLens {
     fn debug_name(&self) -> &'static str { "launcher-magnifier" }
 
-    fn input_hook(&mut self, _: &Context, _: &mut egui::RawInput) {
+    fn input_hook(&mut self, _: &Context, input: &mut egui::RawInput) {
         self.pending = None;
+        if input.viewport_id != ViewportId::ROOT || !input.focused {
+            self.using_pointer = false;
+        }
+        // Do not change, consume, remap or synthesize any input.
     }
 
     fn output_hook(&mut self, ctx: &Context, output: &mut egui::FullOutput) {
-        let Some(lens) = self.pending.take() else { return };
-        if ctx.viewport_id() != ViewportId::ROOT || output.platform_output.ime.is_some()
-            || output.platform_output.mutable_text_under_cursor || ctx.text_edit_focused()
-            || !handoff::focused(ctx)
+        let Some(offer) = self.pending.take() else {
+            self.using_pointer = false;
+            return;
+        };
+        // egui 0.37 increments completed pass in end_pass before output_hook;
+        // the frame counter is incremented after all passes are finished.
+        if ctx.viewport_id() != ViewportId::ROOT || offer.frame != ctx.cumulative_frame_nr()
+            || offer.pass.checked_add(1) != Some(ctx.cumulative_pass_nr())
+            || offer.ppp != output.pixels_per_point || output.platform_output.requested_discard()
+            || output.platform_output.ime.is_some() || output.platform_output.mutable_text_under_cursor
+            || ctx.text_edit_focused() || !handoff::focused(ctx)
         {
+            self.using_pointer = false;
             return;
         }
-        lens.append(&mut output.shapes, output.pixels_per_point);
+        offer.lens.append(&mut output.shapes, output.pixels_per_point);
     }
 }
 
-pub(super) fn present(ctx: &Context, screen: Rect, focus: &Focus, zoom: f32) {
+pub(super) fn present(ctx: &Context, screen: Rect, focus: &Focus, zoom: f32, page: PublicPage) {
     let focused = focus.reader_visible_focus(ctx).and_then(|_| focus.focused())
-        .map(|(rect, _)| rect.center()).filter(|&pos| screen.contains(pos));
-    let (pointer, motion) = ctx.input(|i| (i.pointer.hover_pos(),
-        i.pointer.primary_down() || i.pointer.delta() != egui::Vec2::ZERO));
-    let pointer = pointer.filter(|&pos| screen.contains(pos));
+        .map(|(rect, _)| rect.center()).filter(|&pos| pos.is_finite() && screen.contains(pos));
+    // Existing edges only. A held button or old Focus::by_pointer cannot
+    // grant the lens a pointer anchor after a different public surface.
+    let (pointer, pointer_edge) = ctx.input(|i| (i.pointer.hover_pos(),
+        i.pointer.primary_pressed() || i.pointer.delta() != egui::Vec2::ZERO
+            || i.events.iter().any(|event| matches!(event,egui::Event::PointerMoved(_)))));
+    let pointer = pointer.filter(|&pos| pos.is_finite() && screen.contains(pos));
+    let surface = Surface {page,screen,ppp:ctx.pixels_per_point(),zoom,frame:ctx.cumulative_frame_nr()};
+    let pass=ctx.cumulative_pass_nr();
     let plugin = ctx.plugin_or_default::<LauncherLens>();
     let mut plugin = plugin.lock();
-    // A stationary pointer must not take the lens back after a pad move.
-    // Remember only the modality, never coordinates from another pass.
-    if focus.last_dir.is_some() || pointer.is_none() {
-        plugin.using_pointer = false;
-    } else if motion || focus.by_pointer {
-        plugin.using_pointer = true;
-    }
-    let anchor = if plugin.using_pointer { pointer.or(focused) } else { focused.or(pointer) };
-    plugin.pending = anchor.and_then(|pos| Lens::new(screen, pos, zoom));
+    let anchor=plugin.anchor(surface,focused,pointer,pointer_edge,focus.last_dir.is_some());
+    plugin.pending = anchor.and_then(|pos| Lens::new(screen, pos, zoom))
+        .map(|lens|Offer{lens,frame:surface.frame,pass,ppp:surface.ppp});
 }
 
 #[cfg(test)]
@@ -152,6 +244,10 @@ mod tests {
 
     fn viewport() -> Rect {
         Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))
+    }
+
+    fn fixture_page() -> PublicPage {
+        PublicPage{owner:11,login:2,visit:3,route:PublicRoute::Settings(settings::ACCESSIBILITY),menu:false}
     }
 
     #[test]
@@ -168,6 +264,78 @@ mod tests {
         }
         assert!(Lens::new(screen, screen.center(), f32::NAN).is_none());
         assert!(Lens::new(screen, pos2(-1.0, 10.0), 2.0).is_none());
+    }
+
+    #[test]
+    fn w52_lens_fractional_scale_rotated_view_clamps_source_border_and_lower_right_focus() {
+        for ppp in [1.25,1.42,1.5] {
+            for size in [vec2(1353.5,761.5),vec2(761.5,1353.5)] {
+                let screen=Rect::from_min_size(pos2(23.37,31.63),size);
+                for anchor in [screen.min+vec2(0.01,0.01),screen.max-vec2(0.01,0.01),
+                    pos2(screen.right()-0.01,screen.top()+1.0),
+                    pos2(screen.left()+1.0,screen.bottom()-0.01)] {
+                    let lens=Lens::new(screen,anchor,2.0).unwrap();
+                    assert!(screen.contains_rect(lens.target));
+                    assert!(!lens.target.contains(anchor));
+                    assert!(lens.target.expand(0.02).contains(lens.transform*anchor));
+                    assert!(screen.expand(0.02).contains_rect(lens.transform.inverse()*lens.target));
+                    let base=ClippedShape::new(screen,Shape::rect_filled(screen,0.0,Color32::RED));
+                    let mut shapes=vec![base.clone()];
+                    lens.append(&mut shapes,ppp);
+                    assert_eq!(shapes.len(),5);
+                    assert_eq!(shapes[0].clip_rect,base.clip_rect);
+                    assert_eq!(shapes[0].transform_after_tessellation,base.transform_after_tessellation);
+                    for border in &shapes[1..4] {
+                        let Shape::Rect(rect)=&border.shape else {panic!("border shape");};
+                        assert!(screen.expand(0.02).contains_rect(rect.rect));
+                    }
+                    let replay=&shapes[4];
+                    assert!(lens.target.contains_rect(replay.clip_rect));
+                    assert!(screen.expand(0.02).contains_rect(lens.transform.inverse()*replay.clip_rect));
+                }
+            }
+        }
+        assert!(Lens::new(Rect::from_min_max(pos2(-f32::MAX,0.0),pos2(f32::MAX,1.0)),
+            pos2(0.0,0.5),2.0).is_none());
+    }
+
+    #[test]
+    fn w52_lens_modality_requires_fresh_edge_after_scope_geometry_or_offer_gap() {
+        let screen=viewport();
+        let page=fixture_page();
+        let focus=Some(screen.max-vec2(4.0,4.0));
+        let pointer=Some(screen.min+vec2(10.0,10.0));
+        let first=Surface{page,screen,ppp:1.25,zoom:2.0,frame:0};
+        let mut lens=LauncherLens::default();
+        assert_eq!(lens.anchor(first,focus,pointer,true,false),pointer);
+        assert_eq!(lens.anchor(Surface{frame:1,..first},focus,pointer,false,false),pointer);
+        // Same-geometry new public page can never inherit the old pointer.
+        let other=Surface{page:PublicPage{route:PublicRoute::Downloads,visit:4,..page},frame:2,..first};
+        assert_eq!(lens.anchor(other,focus,pointer,true,false),focus);
+        assert_eq!(lens.anchor(other,focus,pointer,true,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:3,..other},focus,pointer,false,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:4,..other},focus,pointer,true,false),pointer);
+        let next_owner=Surface{page:PublicPage{owner:12,..other.page},frame:5,..other};
+        assert_eq!(lens.anchor(next_owner,focus,pointer,true,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:6,..next_owner},focus,pointer,true,false),pointer);
+        let rotated=Surface{screen:Rect::from_min_size(pos2(13.0,19.0),vec2(500.0,800.0)),
+            ppp:1.42,frame:7,..next_owner};
+        let focus=Some(rotated.screen.max-vec2(4.0,4.0));
+        let pointer=Some(rotated.screen.min+vec2(10.0,10.0));
+        assert_eq!(lens.anchor(rotated,focus,pointer,true,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:8,..rotated},focus,pointer,true,false),pointer);
+        let new_scale=Surface{ppp:1.5,frame:9,..rotated};
+        assert_eq!(lens.anchor(new_scale,focus,pointer,true,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:10,..new_scale},focus,pointer,true,false),pointer);
+        let zoomed=Surface{zoom:3.0,frame:11,..new_scale};
+        assert_eq!(lens.anchor(zoomed,focus,pointer,true,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:12,..zoomed},focus,pointer,true,false),pointer);
+        // OSK/private/no-offer frames retire modality. A stationary old
+        // hover alone after that gap cannot render even without a focus.
+        assert_eq!(lens.anchor(Surface{frame:15,..zoomed},None,pointer,false,false),None);
+        assert_eq!(lens.anchor(Surface{frame:16,..zoomed},focus,pointer,false,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:17,..zoomed},focus,pointer,true,false),pointer);
+        assert_eq!(lens.anchor(Surface{frame:18,..zoomed},focus,pointer,true,true),focus);
     }
 
     #[test]
@@ -203,18 +371,25 @@ mod tests {
         let screen = viewport();
         let ctx = Context::default();
         let mut plugin = LauncherLens {
-            pending: Lens::new(screen, screen.center(), 1.5),
+            pending: Lens::new(screen, screen.center(), 1.5)
+                .map(|lens|Offer{lens,frame:0,pass:0,ppp:1.0}),
+            using_pointer:true,
             ..Default::default()
         };
-        let mut out = egui::FullOutput::default();
-        out.pixels_per_point = 1.0;
-        out.shapes.push(ClippedShape::new(screen, Shape::rect_filled(screen, 0.0, Color32::BLACK)));
+        let mut out = ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()}, |ui| {
+            ui.painter().rect_filled(screen,0.0,Color32::BLACK);
+        });
+        out.textures_delta.clear();
+        let count=out.shapes.len();
+        // Preserve the valid frame/pass stamp, isolating the privacy gate.
+        plugin.pending=Lens::new(screen,screen.center(),1.5).map(|lens|Offer{
+            lens,frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr()-1,ppp:out.pixels_per_point});
         out.platform_output.mutable_text_under_cursor = true;
         plugin.output_hook(&ctx, &mut out);
-        assert!(plugin.pending.is_none());
+        assert!(plugin.pending.is_none() && !plugin.using_pointer);
         out.platform_output.mutable_text_under_cursor = false;
         plugin.output_hook(&ctx, &mut out);
-        assert_eq!(out.shapes.len(), 1);
+        assert_eq!(out.shapes.len(), count);
     }
 
     #[test]
@@ -239,7 +414,7 @@ mod tests {
                 focus.last_dir = (!use_pointer).then_some(Dir::Down);
                 assert!(!focus.item(ui, id, row, screen, Place::Page).activated);
                 ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
-                present(&ctx, screen, &focus, 1.5);
+                present(&ctx, screen, &focus, 1.5, fixture_page());
             });
             // The headless fixture checks shapes without a texture backend.
             out.textures_delta.clear();
@@ -248,6 +423,49 @@ mod tests {
             assert!(out.shapes.iter().any(|s| s.transform_after_tessellation == lens.transform));
             assert_eq!(focus.current, Some(id));
         }
+    }
+
+    #[test]
+    fn w52_lens_actual_public_reentry_uses_fresh_focus_not_old_hover() {
+        use super::super::focus::Place;
+        let ctx=Context::default();
+        ctx.options_mut(|opts|opts.max_passes=1.try_into().unwrap());
+        let screen=viewport();
+        let id=Id::new("magnifier-current-focus");
+        let row=Rect::from_center_size(screen.max-vec2(65.0,22.0),vec2(80.0,20.0));
+        let pointer=screen.min+vec2(120.0,100.0);
+        let mut focus=Focus::default();
+        let run=|focus:&mut Focus,page:Option<PublicPage>,events:Vec<egui::Event>| {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                focus.current=Some(id);
+                assert!(!focus.item(ui,id,row,screen,Place::Page).activated);
+                ui.painter().rect_filled(screen,0.0,Color32::BLACK);
+                if let Some(page)=page {present(&ctx,screen,focus,1.5,page);}
+            });
+            out.textures_delta.clear();
+            assert_eq!(focus.current,Some(id));
+            out.shapes
+        };
+        let has=|shapes:&[ClippedShape],at| {
+            let lens=Lens::new(screen,at,1.5).unwrap();
+            shapes.iter().any(|shape|shape.transform_after_tessellation==lens.transform)
+        };
+        let page=fixture_page();
+        let first=run(&mut focus,Some(page),vec![egui::Event::PointerMoved(pointer)]);
+        assert!(has(&first,pointer));
+        let continuous=run(&mut focus,Some(page),vec![]);
+        assert!(has(&continuous,pointer));
+        let hidden=run(&mut focus,None,vec![]);
+        assert!(!has(&hidden,pointer) && !has(&hidden,row.center()));
+        let returned=run(&mut focus,Some(page),vec![]);
+        assert!(has(&returned,row.center()) && !has(&returned,pointer));
+        let fresh=run(&mut focus,Some(page),vec![egui::Event::PointerMoved(pointer)]);
+        assert!(has(&fresh,pointer));
+        let next_page=PublicPage{route:PublicRoute::Game(17),visit:4,..page};
+        let changed=run(&mut focus,Some(next_page),vec![egui::Event::PointerMoved(pointer)]);
+        assert!(has(&changed,row.center()) && !has(&changed,pointer));
+        assert_eq!(focus.current,Some(id));
     }
 
     #[test]
@@ -265,7 +483,7 @@ mod tests {
                 let hit = focus.item(ui, id, row, screen, Place::Page);
                 assert!(hit.focused && !hit.activated);
                 ui.painter().rect_filled(row, 0.0, Color32::RED);
-                if enabled { present(&ctx, screen, focus, 2.0); }
+                if enabled { present(&ctx, screen, focus, 2.0, fixture_page()); }
                 ui.painter().rect_filled(row, 0.0, Color32::BLUE);
             });
             // Discard texture updates, but keep the final shapes for tessellation.

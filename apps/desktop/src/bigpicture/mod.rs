@@ -10838,16 +10838,16 @@ impl BigPicture {
                 self.focus.reader_visible_focus(&ctx))
         };
         focus::reader::select_with_scope(&ctx, speech_scope, speech_focus);
-        if self.magnifier_active && lens_start.is_some()
+        if self.magnifier_active && let Some(scope)=lens_start
             && !speech_sensitive_at_start && !modal_covers_drawers && !osk_active
             && !view_layout_transition && !private_beta_fenced
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
-            && magnifier::public_page(self, f.app, &ctx) == lens_start
+            && magnifier::public_page(self, f.app, &ctx) == Some(scope)
         {
             let prefs = self.settings.ensure_accessibility_loaded();
             let zoom = system::accessibility::effective_magnifier_zoom(prefs);
             let focus = self.menu.as_ref().map_or(&self.focus, |menu| menu.focus());
-            magnifier::present(&ctx, screen, focus, zoom);
+            magnifier::present(&ctx, screen, focus, zoom, scope);
         }
     }
 

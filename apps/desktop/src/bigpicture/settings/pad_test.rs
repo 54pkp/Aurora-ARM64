@@ -472,7 +472,11 @@ const DEADZONE: [(f32, &str); 11] = [
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) mod odin_game {
     use super::*;
-    use super::super::{Frame, act, toggle_enabled, Action};
+    use super::super::{Action, Frame, act, controller, toggle_enabled};
+    use client::pads::{
+        OdinGyroCalibration as BiasState, OdinGyroCalibrationAction as BiasAction,
+        odin_gyro_game_calibration,
+    };
     type Game = (u64, u64, u32, u64);
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -520,21 +524,166 @@ pub(super) mod odin_game {
         route: GameMotionRoute,
         editor_rows: impl FnOnce(u64) -> Vec<Row>,
     ) -> Option<Vec<Row>> {
-        let mut rows = match route {
-            GameMotionRoute::Unrelated => return None,
-            GameMotionRoute::Withdrawn => vec![Row::Info {
-                label: t!("Odin gyro as mouse").into(),
-                value: t!("Input unavailable").into(),
-            }],
-            GameMotionRoute::Native(generation) => editor_rows(generation),
-        };
-        // Activity-test bias is not a receipt from the game-output lane. In
-        // particular, its successful readback must not arm or label this game.
-        rows.insert(1.min(rows.len()), Row::Info {
-            label: t!("Gyro calibration").into(),
-            value: t!("Game mouse calibration unavailable. Input test only.").into(),
-        });
-        Some(rows)
+        match route {
+            GameMotionRoute::Unrelated => None,
+            GameMotionRoute::Withdrawn => Some(vec![
+                Row::Info {
+                    label: t!("Odin gyro as mouse").into(),
+                    value: t!("Input unavailable").into(),
+                },
+                BiasCard::Unavailable.status_row(),
+            ]),
+            GameMotionRoute::Native(generation) => Some(editor_rows(generation)),
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum BiasCard {
+        Disarmed,
+        Unavailable,
+        Current(BiasState),
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum BiasButton {
+        Start,
+        Cancel,
+        Clear,
+    }
+
+    impl BiasCard {
+        fn read(armed: bool, inspect: impl FnOnce() -> Option<BiasState>) -> Self {
+            if !armed {
+                return Self::Disarmed;
+            }
+            match inspect() {
+                Some(BiasState::Applied { offset_deg_s })
+                    if offset_deg_s.iter().any(|v| !v.is_finite()) => Self::Unavailable,
+                Some(BiasState::Sampling { collected, target })
+                    if target == 0 || collected > target => Self::Unavailable,
+                Some(state) => Self::Current(state),
+                None => Self::Unavailable,
+            }
+        }
+
+        fn button(self) -> Option<BiasButton> {
+            match self {
+                Self::Disarmed | Self::Unavailable => None,
+                Self::Current(BiasState::Idle) => Some(BiasButton::Start),
+                Self::Current(BiasState::Waiting | BiasState::Moving | BiasState::Sampling { .. }) =>
+                    Some(BiasButton::Cancel),
+                Self::Current(BiasState::Applied { .. }) => Some(BiasButton::Clear),
+            }
+        }
+
+        fn status_row(self) -> Row {
+            let value = match self {
+                Self::Disarmed => t!("Enable Odin gyro as mouse for this game first.").into(),
+                Self::Unavailable => t!("Gyro calibration is unavailable.").into(),
+                Self::Current(BiasState::Idle) => t!("No gyro bias is applied to this game.").into(),
+                Self::Current(BiasState::Waiting) =>
+                    t!("Return to the game and keep the controller still. Calibration has 15 seconds from Start.").into(),
+                Self::Current(BiasState::Moving) =>
+                    t!("Controller moved. Keep it still to continue.").into(),
+                Self::Current(BiasState::Sampling { collected, target }) =>
+                    t!("Keep the controller still · {collected}/{target}", collected=collected, target=target),
+                Self::Current(BiasState::Applied { offset_deg_s: [x, y, z] }) =>
+                    format!("{} · {x:+.2}, {y:+.2}, {z:+.2} °/s", t!("Applied to the foreground game")),
+            };
+            Row::Info { label: t!("Gyro calibration").into(), value }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    struct BiasVisit {
+        scope: Scope,
+        page_epoch: u64,
+    }
+
+    impl BiasVisit {
+        fn key(self, button: BiasButton) -> String {
+            let verb = match button {
+                BiasButton::Start => "start",
+                BiasButton::Cancel => "cancel",
+                BiasButton::Clear => "clear",
+            };
+            format!("ctrl-odin-game-calibration-{verb}-{:x}", Id::new(self).value())
+        }
+
+        fn focus_id(self, button: BiasButton) -> Id {
+            controller::controller_calibration_row_id(&self.key(button))
+        }
+
+        fn focus_successor(self, previous: Option<Id>, button: BiasButton) -> Option<String> {
+            // Preserve only focus on this visit's action, never on a retired
+            // connection or page. The settings roster drains the old input edge.
+            let previous = previous?;
+            (previous != self.focus_id(button)
+                && [BiasButton::Start, BiasButton::Cancel, BiasButton::Clear]
+                    .into_iter().any(|b| self.focus_id(b) == previous))
+                .then(|| self.key(button))
+        }
+
+        fn row(self, button: BiasButton) -> Row {
+            let label = match button {
+                BiasButton::Start => t!("Calibrate"),
+                BiasButton::Cancel => t!("Cancel calibration"),
+                BiasButton::Clear => t!("Clear game gyro calibration"),
+            };
+            controller::panel_button(&self.key(button), icons::CONTROLLER, label,
+                act(move |bp, f, ctx| {
+                    let current = action_scope(bp, f, ctx).map(|scope| Self {
+                        scope,
+                        page_epoch: bp.page_focus_epoch,
+                    });
+                    if current != Some(self) {
+                        return;
+                    }
+                    let accepted = self.invoke(current, button, game_bias);
+                    if !accepted {
+                        f.actions.push(Action::Toast(t!("Gyro calibration is unavailable.").into()));
+                    }
+                    ctx.request_repaint();
+                }))
+        }
+
+        fn insert_controls(self, rows: &mut Vec<Row>, card: BiasCard) -> Option<BiasButton> {
+            let button = card.button();
+            if let Some(button) = button {
+                // Do not move the hit rectangle when the status below wraps.
+                rows.insert(1, self.row(button));
+            }
+            rows.insert(if button.is_some() { 2 } else { 1 }, card.status_row());
+            button
+        }
+
+        fn invoke(self, current: Option<Self>, button: BiasButton,
+            mut call: impl FnMut(Scope, BiasAction) -> Option<BiasState>) -> bool
+        {
+            if current != Some(self) {
+                return false;
+            }
+            // A stale Start/Cancel/Clear cannot turn into another action just
+            // because the producer changed phase between paint and activation.
+            if BiasCard::read(true, || call(self.scope, BiasAction::Inspect)).button() != Some(button) {
+                return false;
+            }
+            let action = match button {
+                BiasButton::Start => BiasAction::Start,
+                BiasButton::Cancel => BiasAction::Cancel,
+                BiasButton::Clear => BiasAction::Clear,
+            };
+            matches!((button, call(self.scope, action)),
+                (BiasButton::Start, Some(BiasState::Waiting))
+                | (BiasButton::Cancel | BiasButton::Clear, Some(BiasState::Idle)))
+        }
+    }
+
+    fn game_bias(scope: Scope, action: BiasAction) -> Option<BiasState> {
+        // The native game owner adds the compositor foreground epoch and
+        // original stationary sample deadline. Inspect never requests a test
+        // reader, starts sampling, or renews the one 15-second game request.
+        odin_gyro_game_calibration(scope.generation, scope.game, action)
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -670,13 +819,7 @@ pub(super) mod odin_game {
             use client::pads::{gyro_config, odin_gyro_game_available, odin_gyro_game_disable,
                 odin_gyro_game_enable, odin_gyro_game_enabled};
             ctx.request_repaint();
-            if !crate::bigpicture::handoff::focused(ctx) || ctx.will_discard()
-                || bp.menu.is_some() || bp.quick_access.is_some() || bp.osk_open()
-                || bp.pin_modal_open() || bp.is_lock_screen_active()
-                || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
-                || bp.launch_dialog || bp.guide_chord_sheet
-                || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
-                || scope(bp, f, ctx) != Some(self.scope) { return; }
+            if action_scope(bp, f, ctx) != Some(self.scope) { return; }
             let Scope { generation, game, .. } = self.scope;
             let now = odin_gyro_game_enabled(generation, game);
             if Self::read(ctx, self.scope, now, gyro_config) != self { return; }
@@ -707,9 +850,16 @@ pub(super) mod odin_game {
     fn surface_visit(bp: &BigPicture, f: &Frame) -> Option<Visit> {
         if !client::STANDALONE_ARM || !bp.active || bp.page() != Page::Settings
             || bp.settings.section != CONTROLLER || !bp.is_steam_skin()
+            || bp.settings.controller_hub.is_some() || bp.settings.controller_calibration_parent.is_some()
+            || bp.settings.input_test.is_some() || bp.settings.gap18_advanced_parent.is_some()
             || f.app.state.launching.is_some() { return None; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        crate::bigpicture::quick_access::ManagedHudSession::current(f.app, bp.playback)?;
+        {
+            if f.app.resume.as_ref().is_some_and(|monitor| monitor.has_pending()) {
+                return None;
+            }
+            crate::bigpicture::quick_access::ManagedHudSession::current(f.app, bp.playback)?;
+        }
         let cfg = client::controller_settings();
         if !cfg.families.generic || !cfg.calibration.gyro_enabled { return None; }
         let state = &f.app.state;
@@ -720,17 +870,29 @@ pub(super) mod odin_game {
 
     fn observed_reader(ctx: &Context) -> (bool, Option<u64>) {
         ctx.request_repaint_after(Duration::from_millis(150));
+        // Existing managed-source discovery only. The activity test's
+        // explicit sample and calibration paths own TEST_REQUEST separately.
         let identified = client::pads::odin_gyro_status().is_some();
         (identified, client::pads::odin_gyro_generation().filter(|g| *g != 0))
     }
 
-    fn scope(bp: &BigPicture, f: &Frame, ctx: &Context) -> Option<Scope> {
+    fn action_scope(bp: &BigPicture, f: &Frame, ctx: &Context) -> Option<Scope> {
+        if !crate::bigpicture::handoff::focused(ctx) || ctx.will_discard()
+            || bp.menu.is_some() || bp.quick_access.is_some() || bp.osk_open()
+            || bp.pin_modal_open() || bp.is_lock_screen_active()
+            || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
+            || bp.launch_dialog || bp.guide_chord_sheet
+            || bp.settings.eject_confirm.is_some() || bp.settings.signout_guard.is_some()
+            || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+        {
+            return None;
+        }
         let visit = surface_visit(bp, f)?;
-        Some(visit.scope(observed_reader(ctx).1?))
+        Some(visit.scope(client::pads::odin_gyro_generation().filter(|g| *g != 0)?))
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(in crate::bigpicture::settings) fn insert(bp: &BigPicture, f: &Frame, ctx: &Context, rows: &mut Vec<Row>) {
+    pub(in crate::bigpicture::settings) fn insert(bp: &mut BigPicture, f: &Frame, ctx: &Context, rows: &mut Vec<Row>) {
         let visit_key = Id::new("odin-game-gyro-observed-visit");
         let Some(visit) = surface_visit(bp, f) else {
             ctx.data_mut(|data| data.remove::<Visit>(visit_key));
@@ -745,7 +907,17 @@ pub(super) mod odin_game {
             let scope = visit.scope(generation);
             let live = client::pads::odin_gyro_game_enabled(scope.generation, scope.game);
             let available = client::pads::odin_gyro_game_available(scope.generation, scope.game);
-            Editor::read(ctx, scope, live, client::pads::gyro_config).rows(available)
+            let mut scoped = Editor::read(ctx, scope, live, client::pads::gyro_config).rows(available);
+            // Read each render from the exact running game. Never retain an
+            // Applied result when reopening settings revokes foreground.
+            let card = BiasCard::read(live.is_some(), || game_bias(scope, BiasAction::Inspect));
+            let visit = BiasVisit { scope, page_epoch: bp.page_focus_epoch };
+            if let Some(button) = visit.insert_controls(&mut scoped, card)
+                && let Some(key) = visit.focus_successor(bp.focus.current, button)
+            {
+                controller::focus_device_detail(bp, &key, None);
+            }
+            scoped
         }) else {
             ctx.data_mut(|data| data.remove::<Visit>(visit_key));
             return;
@@ -769,13 +941,16 @@ pub(super) mod odin_game {
         assert_eq!(native, GameMotionRoute::Native(5));
         let rows = game_motion_rows(native, |generation| {
             assert_eq!(generation, 5);
-            Editor::read(&Context::default(), visit.scope(generation), None, GyroConfig::default)
-                .rows(true)
+            let scope = visit.scope(generation);
+            let mut rows = Editor::read(&Context::default(), scope, None, GyroConfig::default).rows(true);
+            let view = BiasVisit { scope, page_epoch: 9 };
+            assert_eq!(view.insert_controls(&mut rows, BiasCard::Disarmed), None);
+            rows
         }).unwrap();
         assert!(matches!(&rows[0], Row::Toggle { on: false, .. }));
         assert!(matches!(&rows[1], Row::Info { label, value }
             if label == t!("Gyro calibration")
-                && value == t!("Game mouse calibration unavailable. Input test only.")));
+                && value == t!("Enable Odin gyro as mouse for this game first.")));
         assert!(rows.iter().any(|row| matches!(row, Row::Choice { key, .. }
             if key.starts_with("ctrl-odin-gyro-gain-"))));
         assert!(rows.iter().any(|row| matches!(row, Row::Choice { key, .. }
@@ -787,14 +962,137 @@ pub(super) mod odin_game {
             let route = game_motion_route(visit, previous, identified, generation);
             assert_eq!(route, GameMotionRoute::Withdrawn);
             let rows = game_motion_rows(route, |_| panic!("withdrawn motion has no editor")).unwrap();
-            assert!(matches!(rows.as_slice(), [Row::Info { value, .. }, Row::Info { .. }]
-                if value == t!("Input unavailable")));
+            assert!(matches!(rows.as_slice(), [Row::Info { value, .. }, Row::Info { value: reason, .. }]
+                if value == t!("Input unavailable") && reason == t!("Gyro calibration is unavailable.")));
         }
         for other in other_visits {
             let route = game_motion_route(other, Some(visit), false, None);
             assert_eq!(route, GameMotionRoute::Unrelated);
             assert!(game_motion_rows(route, |_| panic!("unrelated settings are untouched")).is_none());
         }
+    }
+
+    #[cfg(test)]
+    fn bias_visit() -> BiasVisit {
+        BiasVisit {
+            scope: Scope { game: (1, 2, 3, 4), generation: 5, epochs: (6, 7), wake: 8 },
+            page_epoch: 9,
+        }
+    }
+
+    #[test]
+    fn w52_odin_game_bias_inspect_projects_only_current_provider_state() {
+        let applied = BiasState::Applied { offset_deg_s: [0.25, -0.5, 0.75] };
+        assert_eq!(BiasCard::read(false, || panic!("unarmed route must not query game bias")), BiasCard::Disarmed);
+        for (receipt, button) in [
+            (None, None),
+            (Some(BiasState::Idle), Some(BiasButton::Start)),
+            (Some(BiasState::Waiting), Some(BiasButton::Cancel)),
+            (Some(BiasState::Moving), Some(BiasButton::Cancel)),
+            (Some(BiasState::Sampling { collected: 24, target: 120 }), Some(BiasButton::Cancel)),
+            (Some(applied), Some(BiasButton::Clear)),
+            (Some(BiasState::Applied { offset_deg_s: [f32::NAN, 0.0, 0.0] }), None),
+            (Some(BiasState::Sampling { collected: 24, target: 0 }), None),
+        ] {
+            assert_eq!(BiasCard::read(true, || receipt).button(), button);
+        }
+        assert!(matches!(BiasCard::read(true, || Some(applied)).status_row(), Row::Info { value, .. }
+            if value.contains(t!("Applied to the foreground game")) && value.contains("+0.25, -0.50, +0.75")));
+        // New paint on the original page after focus revocation is provider
+        // Idle, never the recorded Applied value or a local estimator.
+        assert!(matches!(BiasCard::read(true, || Some(BiasState::Idle)).status_row(), Row::Info { value, .. }
+            if value == t!("No gyro bias is applied to this game.")));
+    }
+
+    #[test]
+    fn w52_odin_game_bias_explicit_action_rechecks_scope_and_live_phase() {
+        let visit = bias_visit();
+        let scope = visit.scope;
+        for replacement in [
+            None,
+            Some(BiasVisit { page_epoch: 12, ..visit }),
+            Some(BiasVisit { scope: Scope { game: (9, 2, 3, 4), ..scope }, ..visit }),
+            Some(BiasVisit { scope: Scope { game: (1, 2, 9, 4), ..scope }, ..visit }),
+            Some(BiasVisit { scope: Scope { game: (1, 9, 3, 4), ..scope }, ..visit }),
+            Some(BiasVisit { scope: Scope { game: (1, 2, 3, 9), ..scope }, ..visit }),
+            Some(BiasVisit { scope: Scope { generation: 9, ..scope }, ..visit }),
+            Some(BiasVisit { scope: Scope { epochs: (9, 7), ..scope }, ..visit }),
+            Some(BiasVisit { scope: Scope { epochs: (6, 9), ..scope }, ..visit }),
+            Some(BiasVisit { scope: Scope { wake: 9, ..scope }, ..visit }),
+        ] {
+            for button in [BiasButton::Start, BiasButton::Cancel, BiasButton::Clear] {
+                assert!(!visit.invoke(replacement, button, |_, _| panic!("retired scope touched provider")));
+            }
+        }
+
+        let mut state = Some(BiasState::Idle);
+        let mut calls = Vec::new();
+        let mut call = |actual, action| {
+            assert_eq!(actual, scope);
+            calls.push(action);
+            match action {
+                BiasAction::Inspect => {}
+                BiasAction::Start => state = Some(BiasState::Waiting),
+                BiasAction::Cancel | BiasAction::Clear => state = Some(BiasState::Idle),
+            }
+            state
+        };
+        assert!(visit.invoke(Some(visit), BiasButton::Start, &mut call));
+        assert!(!visit.invoke(Some(visit), BiasButton::Start, &mut call)); // no renewal
+        assert!(!visit.invoke(Some(visit), BiasButton::Clear, &mut call)); // still waiting
+        assert!(visit.invoke(Some(visit), BiasButton::Cancel, &mut call));
+        assert_eq!(calls, [BiasAction::Inspect, BiasAction::Start, BiasAction::Inspect,
+            BiasAction::Inspect, BiasAction::Inspect, BiasAction::Cancel]);
+
+        let mut applied = Some(BiasState::Applied { offset_deg_s: [0.1, 0.2, 0.3] });
+        assert!(visit.invoke(Some(visit), BiasButton::Clear, |actual, action| {
+            assert_eq!(actual, scope);
+            if action == BiasAction::Clear { applied = Some(BiasState::Idle); }
+            applied
+        }));
+        let mut seen = Vec::new();
+        assert!(!visit.invoke(Some(visit), BiasButton::Cancel, |_, action| {
+            seen.push(action);
+            None
+        }));
+        assert_eq!(seen, [BiasAction::Inspect]); // foreground / source was withdrawn
+    }
+
+    #[test]
+    fn w52_odin_game_bias_focus_follows_verified_action_only_within_same_visit() {
+        let visit = bias_visit();
+        let editor = Editor::read(&Context::default(), visit.scope, Some(GyroConfig::default()), || panic!("live tuning used"));
+        for (state, control) in [
+            (BiasState::Idle, BiasButton::Start),
+            (BiasState::Waiting, BiasButton::Cancel),
+            (BiasState::Applied { offset_deg_s: [0.1, 0.2, 0.3] }, BiasButton::Clear),
+        ] {
+            let mut rows = editor.rows(true);
+            assert_eq!(visit.insert_controls(&mut rows, BiasCard::Current(state)), Some(control));
+            assert!(matches!(&rows[1], Row::Button { key, .. } if *key == visit.key(control)));
+            assert!(matches!(&rows[2], Row::Info { label, .. } if label == t!("Gyro calibration")));
+        }
+        let mut rows = editor.rows(true);
+        assert_eq!(visit.insert_controls(&mut rows, BiasCard::Unavailable), None);
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == t!("Gyro calibration is unavailable.")));
+        for (old, next) in [
+            (BiasButton::Start, BiasButton::Cancel),
+            (BiasButton::Cancel, BiasButton::Start),
+            (BiasButton::Cancel, BiasButton::Clear),
+            (BiasButton::Clear, BiasButton::Start),
+        ] {
+            assert_ne!(visit.focus_id(old), visit.focus_id(next));
+            assert_eq!(visit.focus_successor(Some(visit.focus_id(old)), next), Some(visit.key(next)));
+            assert_eq!(visit.focus_successor(Some(visit.focus_id(next)), next), None);
+        }
+        for other in [
+            BiasVisit { page_epoch: 10, ..visit },
+            BiasVisit { scope: Scope { generation: 10, ..visit.scope }, ..visit },
+            BiasVisit { scope: Scope { epochs: (10, 7), ..visit.scope }, ..visit },
+        ] {
+            assert_eq!(other.focus_successor(Some(visit.focus_id(BiasButton::Cancel)), BiasButton::Start), None);
+        }
+        assert_eq!(visit.focus_successor(Some(Id::new("unrelated-row")), BiasButton::Clear), None);
     }
 
     #[test]
