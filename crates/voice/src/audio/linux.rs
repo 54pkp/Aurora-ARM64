@@ -2002,6 +2002,64 @@ mod tests {
     }
 
     #[test]
+    fn w52_voice_capture_continuous_odd_chunks_keep_exact_frame_boundaries() {
+        // PipeWire's raw stream is already 48 kHz mono S16. Exercise the
+        // actual read/assembly path with odd seven-byte chunks, not a new
+        // resampler or a real microphone. Distinct pulses at every frame's
+        // first/last sample expose a dropped, repeated or shifted sample.
+        let mut expected = Vec::new();
+        let mut source = Vec::new();
+        for f in 0..3 {
+            let mut pcm = [0i16; FRAME];
+            pcm[0] = (f as i16 + 1) * 1024;
+            pcm[FRAME - 1] = -(f as i16 + 1) * 2048;
+            for sample in pcm {
+                source.extend_from_slice(&sample.to_ne_bytes());
+            }
+            expected.push(pcm.map(|v| f32::from(v) / 32768.0).to_vec());
+        }
+        source.extend_from_slice(&[0x33; 9]); // odd incomplete fourth frame
+        let mut input = Short(Cursor::new(source));
+        let old = Signal::default();
+        assert!(old.verify());
+        let received = Arc::new(Mutex::new(Vec::<Vec<f32>>::new()));
+        let delivered = received.clone();
+        let mut callback: OnFrame = Box::new(move |frame| delivered.lock().unwrap().push(frame.to_vec()));
+        let mut bytes = [0; FRAME_BYTES];
+        let mut pcm = [0.0; FRAME];
+        for i in 0..3 {
+            assert!(capture_one_frame(&mut input, &mut callback, &old, &mut bytes, &mut pcm, || false).unwrap());
+            assert_eq!(input.0.position(), ((i + 1) * FRAME_BYTES) as u64);
+            assert_eq!(*received.lock().unwrap(), expected[..=i]);
+        }
+        let err = capture_one_frame(&mut input, &mut callback, &old, &mut bytes, &mut pcm, || false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(*received.lock().unwrap(), expected);
+        assert_eq!(old.pulse.load(Ordering::Relaxed), 3);
+        finish_io(&old, Direction::Input, Err(err));
+        assert!(old.stopping() && old.admit_callback().is_none());
+
+        let mut next_pcm = [0i16; FRAME];
+        next_pcm[0] = i16::MIN;
+        next_pcm[FRAME - 1] = i16::MAX;
+        let mut next_bytes = Vec::new();
+        for sample in next_pcm {
+            next_bytes.extend_from_slice(&sample.to_ne_bytes());
+        }
+        let mut next_input = Short(Cursor::new(next_bytes));
+        assert!(!capture_one_frame(&mut next_input, &mut callback, &old, &mut bytes, &mut pcm, || false).unwrap());
+        assert_eq!(next_input.0.position(), 0);
+        let fresh = Signal::default();
+        assert!(fresh.verify());
+        // Deliberately reuse the scratch storage: neither partial old bytes
+        // nor old callback authority can splice into this fresh frame.
+        assert!(capture_one_frame(&mut next_input, &mut callback, &fresh, &mut bytes, &mut pcm, || false).unwrap());
+        expected.push(next_pcm.map(|v| f32::from(v) / 32768.0).to_vec());
+        assert_eq!(*received.lock().unwrap(), expected);
+        assert_eq!(fresh.pulse.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn w36_capture_discards_frame_started_before_route_proof() {
         // Synthetic ring only. Flip verification after the first half-frame.
         struct Ring<'a> { signal: &'a Signal, halves: u8 }
