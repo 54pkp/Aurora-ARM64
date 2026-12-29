@@ -1504,6 +1504,19 @@ struct NativeFrameLimitSample {
     receipt_at: Option<Instant>,
 }
 
+/// Readiness and actual shading coverage have different meanings, but both
+/// require a current producer observation. A proof receipt may never be
+/// refreshed by redelivery; a current Ready poll may renew its own readiness.
+#[derive(Clone, Copy, Debug)]
+struct HalfRateReadback {
+    feedback: NativePerfFeedback<bool>,
+    at: Instant,
+}
+
+fn half_rate_readback_fresh(at: Instant, now: Instant) -> bool {
+    now.checked_duration_since(at).is_some_and(|age| age < NATIVE_RENDER_FRESH)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct NativePerfUi {
     context: Option<NativePerfContext>,
@@ -1511,6 +1524,11 @@ struct NativePerfUi {
     drawer_visit: Option<u64>,
     selected: Option<PerformanceProfile>,
     half_rate: NativePerfLane<bool>,
+    half_rate_readback: Option<HalfRateReadback>,
+    half_rate_epoch: u64,
+    half_rate_wake_epoch: Option<u64>,
+    half_rate_wake_floor: Option<Instant>,
+    half_rate_wake_ticket_floor: Option<NativePerfTicket>,
     scaling: NativePerfLane<ScalingMode>,
     scaling_view: NativeScalingView,
     scaling_retry_requested: Option<NativeScaleRetry>,
@@ -1521,10 +1539,18 @@ struct NativePerfUi {
 impl NativePerfUi {
     fn select(&mut self, context: Option<NativePerfContext>, login: Option<u64>, selected: Option<PerformanceProfile>) {
         if self.context != context || self.login != login || selected.is_none() {
-            *self = Self { context, login, selected, drawer_visit: self.drawer_visit, ..Default::default() };
+            *self = Self { context, login, selected, drawer_visit: self.drawer_visit,
+                half_rate_wake_epoch: self.half_rate_wake_epoch,
+                half_rate_wake_floor: self.half_rate_wake_floor,
+                half_rate_wake_ticket_floor: self.half_rate_wake_ticket_floor
+                    .filter(|ticket| Some(ticket.context) == context && self.login == login),
+                ..Default::default() };
         } else if let (Some(old), Some(new)) = (self.selected, selected) {
             if old.half_rate_shading != new.half_rate_shading {
                 self.half_rate.retire(true);
+                // Preserve the original observation only for the pending
+                // Selection caption, never as a new edit ticket.
+                self.half_rate_epoch = self.half_rate_epoch.wrapping_add(1);
             }
             if old.scaling_mode != new.scaling_mode {
                 self.scaling.retire(true);
@@ -1541,6 +1567,91 @@ impl NativePerfUi {
         }
         self.selected = selected;
     }
+
+    fn observe_half_rate_wake(&mut self, wake: u64, now: Instant) -> bool {
+        let previous = self.half_rate_wake_epoch.replace(wake);
+        // A new independent view has no prior wake witness. Preserve the
+        // producer's original fresh receipt on first subscription, instead
+        // of pretending that opening QAM was itself a system wake.
+        if previous.is_none_or(|epoch| epoch == wake) { return false; }
+        self.half_rate_wake_floor = Some(now);
+        self.half_rate_epoch = self.half_rate_epoch.wrapping_add(1);
+        self.half_rate_readback = None;
+        if let Some(feedback) = self.half_rate.feedback {
+            self.half_rate_wake_ticket_floor = Some(feedback.ticket);
+        }
+        // A suspend observation gap cannot itself deny a still-authorized
+        // lease. Preserve prior retired tickets and require a genuine
+        // post-wake producer timestamp before this same lease can reappear.
+        self.half_rate.feedback = None;
+        self.half_rate.proof_observed_at = None;
+        self.half_rate.ready_after_edit = false;
+        true
+    }
+
+    fn publish_half_rate(
+        &mut self, context: NativePerfContext, selected: bool,
+        incoming: Option<(NativePerfFeedback<bool>, Instant)>, now: Instant,
+    ) -> Option<bool> {
+        let old = self.half_rate_readback;
+        if incoming.is_some_and(|(feedback, at)| !half_rate_readback_fresh(at, now)
+            || self.half_rate_wake_floor.is_some_and(|floor| at < floor)
+            || self.half_rate_wake_ticket_floor.is_some_and(|floor|
+                floor.context == context && ticket_order(feedback.ticket) < ticket_order(floor))) {
+            return None;
+        }
+        let changed = self.half_rate.publish_with_receipt_clock(context, selected,
+            incoming.map(|v| v.0), incoming.map(|v| v.1), true)?;
+        // Receipt sequence/restore expiry uses the original timestamp, not
+        // the time of redelivery. Do not wake every frame after expiration.
+        if !changed && incoming.is_some_and(|(f, _)| native_phase_uses_receipt_clock(f.phase, true)) {
+            return Some(false);
+        }
+        let next = incoming.map(|(feedback, at)| {
+            let at = if !changed {
+                old.map_or(at, |old| old.at.max(at))
+            } else { at };
+            HalfRateReadback { feedback, at }
+        });
+        let continuous = old.zip(next).is_some_and(|(old, next)| {
+            old.feedback.ticket == next.feedback.ticket
+                && std::mem::discriminant(&old.feedback.phase) == std::mem::discriminant(&next.feedback.phase)
+                && half_rate_readback_fresh(old.at, now)
+        });
+        let epoch_changed = !continuous && (old.is_some() || next.is_some());
+        if epoch_changed {
+            self.half_rate_epoch = self.half_rate_epoch.wrapping_add(1);
+        }
+        let updated = old.zip(next).is_some_and(|(a, b)| a.at != b.at);
+        self.half_rate_readback = next;
+        Some(changed || epoch_changed || updated)
+    }
+
+    /// Separate a valid current preference edit from the observed effect.
+    /// A retired receipt can explain a just-selected value but cannot arm
+    /// another gesture before the actual producer admits the new choice.
+    fn half_rate_view_at(self, desired: bool, now: Instant) -> (Option<egui::Id>, NativePerfPhase) {
+        let Some(readback) = self.half_rate_readback.filter(|r| half_rate_readback_fresh(r.at, now)) else {
+            return (None, NativePerfPhase::Unavailable);
+        };
+        if self.selected.is_none_or(|p| p.half_rate_shading != desired) {
+            return (None, NativePerfPhase::Unavailable);
+        }
+        let (editable, phase) = self.half_rate.view_at(desired, now);
+        let Some(feedback) = self.half_rate.feedback else {
+            return (None, phase);
+        };
+        if feedback.ticket != readback.feedback.ticket || feedback.phase != readback.feedback.phase {
+            return (None, NativePerfPhase::Unavailable);
+        }
+        let ticket = feedback.ticket;
+        let proof = editable.then(|| egui::Id::new((
+            "half-rate-live", (ticket.context.owner, ticket.context.app, ticket.context.playing_revision),
+            (ticket.connection_generation, ticket.output_generation, ticket.resource_generation, ticket.request_id),
+            self.login, self.drawer_visit, self.half_rate_epoch, desired,
+        )));
+        (proof, phase)
+    }
 }
 
 fn native_perf_state(ctx: &egui::Context) -> NativePerfUi {
@@ -1553,9 +1664,12 @@ fn select_native_perf_scoped(
     login: Option<u64>,
     selected: Option<PerformanceProfile>,
 ) {
+    let wake = super::current_wake_epoch();
+    let now = Instant::now();
     ctx.data_mut(|d| {
         let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
         let mut state = d.get_temp::<NativePerfUi>(id).unwrap_or_default();
+        state.observe_half_rate_wake(wake, now);
         state.select(context, login, selected);
         d.insert_temp(id, state);
     });
@@ -1574,10 +1688,17 @@ fn native_perf_selection(ctx: &egui::Context, context: NativePerfContext) -> Opt
 /// A warm egui Context may be reused, but not its retired visit's UI data.
 /// A valid late subscriber instead gets new delivery of the original live ticket.
 pub(crate) fn begin_native_perf_drawer(ctx: &egui::Context, visit: u64) {
+    let wake = super::current_wake_epoch();
+    let now = Instant::now();
     ctx.data_mut(|d| {
-        d.insert_temp(egui::Id::unique(NATIVE_PERF_UI_KEY), NativePerfUi {
-            drawer_visit: Some(visit), ..Default::default()
-        });
+        let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+        let old = d.get_temp::<NativePerfUi>(id).unwrap_or_default();
+        let mut state = NativePerfUi { drawer_visit: Some(visit),
+            half_rate_wake_epoch: old.half_rate_wake_epoch,
+            half_rate_wake_floor: old.half_rate_wake_floor,
+            half_rate_wake_ticket_floor: old.half_rate_wake_ticket_floor, ..Default::default() };
+        state.observe_half_rate_wake(wake, now);
+        d.insert_temp(id, state);
     });
 }
 
@@ -1640,8 +1761,27 @@ pub(crate) fn publish_native_half_rate_at(
     context: NativePerfContext,
     incoming: Option<(NativePerfFeedback<bool>, Instant)>,
 ) -> bool {
-    publish_native_perf(ctx, context, incoming.map(|v| v.0), incoming.map(|v| v.1),
-        |p| p.half_rate_shading, |s| &mut s.half_rate, true)
+    let now = Instant::now();
+    let wake = super::current_wake_epoch();
+    let Some((accepted, changed, readback)) = ctx.data_mut(|d| {
+        let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+        let mut state = d.get_temp::<NativePerfUi>(id)?;
+        let woke = state.observe_half_rate_wake(wake, now);
+        let accepted = if state.context == Some(context) {
+            state.selected.and_then(|p| state.publish_half_rate(context, p.half_rate_shading, incoming, now))
+        } else { None };
+        let changed = woke || accepted == Some(true);
+        let readback = state.half_rate_readback;
+        if changed { d.insert_temp(id, state); }
+        Some((accepted.is_some(), changed, readback))
+    }) else { return false };
+    if changed {
+        ctx.request_repaint();
+        if let Some(readback) = readback {
+            ctx.request_repaint_after(NATIVE_RENDER_FRESH.saturating_sub(now.saturating_duration_since(readback.at)));
+        }
+    }
+    accepted
 }
 
 #[cfg(test)]
@@ -3986,14 +4126,32 @@ impl Panel {
 
             let extra = self.active_extra(active_app);
             let owns_native = native_context.is_some_and(|context| Some(context.app) == active_app);
-            let (half_edit, half_phase) = if rate_context.is_some() {
-                native.half_rate.view(extra.half_rate_shading)
-            } else { (false, NativePerfPhase::Unavailable) };
-            let half_rate_capable = if steam_skin { half_edit || prepare_rate }
+            let half_wake = super::current_wake_epoch();
+            let (half_live_proof, half_phase) = if rate_context.is_some() && native.half_rate_wake_epoch == Some(half_wake) {
+                native.half_rate_view_at(extra.half_rate_shading, Instant::now())
+            } else { (None, NativePerfPhase::Unavailable) };
+            // Future-only profile preparation is not a renderer receipt.
+            // Bind it separately, including the selected game even if its
+            // profile is Global, and keep the original permission predicate.
+            let half_preference_proof = prepare_rate.then(|| egui::Id::new((
+                "half-rate-preference", f.app.state.steam_id, login, active_app,
+                running, f.app.state.playing_revision, half_wake, extra.half_rate_shading,
+            )));
+            let half_proof = half_live_proof.or(half_preference_proof);
+            if steam_skin {
+                super::qam_perf_half_rate_proof(rows.ui.ctx(), half_proof);
+            }
+            let half_rate_capable = if steam_skin { half_proof.is_some() }
                 else { !client::odin_sway_direct_resolution() && is_gamescope_session() };
             if half_rate_capable {
                 let edited = qa_toggle(rows, step, qa_id("perf-profile-half-rate-shading"),
                     HALF_RATE_ICON, t!("Half-rate shading"), extra.half_rate_shading)
+                    .filter(|_| !steam_skin || (half_wake == super::current_wake_epoch() && half_proof.is_some()
+                        && half_proof == rate_context.and_then(|_| {
+                            let current = native_perf_state(rows.ui.ctx());
+                            (current.half_rate_wake_epoch == Some(half_wake)).then(||
+                                current.half_rate_view_at(extra.half_rate_shading, Instant::now()).0).flatten()
+                        }).or(half_preference_proof)))
                     .is_some_and(|next| self.update_active_extra(active_app, |e| e.half_rate_shading = next));
                 changed |= edited;
                 if steam_skin {
@@ -8553,6 +8711,112 @@ mod tests {
         assert_eq!(lane.proof_observed_at, Some(at));
         assert_eq!(lane.view_at(false, at + NATIVE_RENDER_FRESH), (false, NativePerfPhase::Unavailable));
         assert!(!native_phase_uses_receipt_clock(NativePerfPhase::Restored, false));
+    }
+
+    #[test]
+    fn w52_half_rate_active_return_requires_fresh_current_admission_and_never_rearms_old_ticket() {
+        use NativePerfPhase::*;
+        let scope = NativePerfContext { owner: 17, app: 41, playing_revision: 3 };
+        let old = PerformanceProfile { half_rate_shading: false, ..Default::default() };
+        let next = PerformanceProfile { half_rate_shading: true, ..old };
+        let mut view = NativePerfUi::default();
+        view.select(Some(scope), Some(9), Some(old));
+        let at = Instant::now();
+        assert!(!view.observe_half_rate_wake(0, at));
+        let ready = NativePerfFeedback { ticket: w18_ticket(scope, 1, 5), desired: false, phase: Ready };
+        assert_eq!(view.publish_half_rate(scope, false, Some((ready, at)), at), Some(true));
+        let (proof, phase) = view.half_rate_view_at(false, at);
+        assert!(proof.is_some());
+        assert_eq!(phase, Ready);
+        let later = at + Duration::from_millis(200);
+        assert_eq!(view.publish_half_rate(scope, false, Some((ready, later)), later), Some(true));
+        assert_eq!(view.half_rate_view_at(false, later), (proof, Ready));
+        let expired = later + NATIVE_RENDER_FRESH;
+        assert_eq!(view.half_rate_view_at(false, expired), (None, Unavailable));
+        // A fresh poll of the actual Ready lease after a gap is editable but
+        // never certifies a pointer/confirm begun before the gap.
+        assert_eq!(view.publish_half_rate(scope, false, Some((ready, expired)), expired), Some(true));
+        let fresh = view.half_rate_view_at(false, expired).0.expect("fresh Ready");
+        assert_ne!(Some(fresh), proof);
+        assert!(view.publish_half_rate(scope, false, Some((ready, expired + Duration::from_millis(1))), expired).is_none());
+        // User change retires the old lease; even retained readiness cannot
+        // arm another gesture until the new choice's actual receipt.
+        view.select(Some(scope), Some(9), Some(next));
+        assert!(view.half_rate_view_at(true, expired).0.is_none());
+        assert!(view.publish_half_rate(scope, true, Some((ready, expired)), expired).is_none());
+        let mut incoming = NativePerfFeedback { ticket: w18_ticket(scope, 1, 6), desired: true, phase: Pending };
+        assert_eq!(view.publish_half_rate(scope, true, Some((incoming, expired)), expired), Some(true));
+        assert_eq!(view.half_rate_view_at(true, expired), (None, Pending));
+        incoming.phase = Partial { sequence: 7 };
+        assert_eq!(view.publish_half_rate(scope, true, Some((incoming, expired)), expired), Some(true));
+        let admitted = view.half_rate_view_at(true, expired).0.expect("same current covered draw");
+        let received_again = expired + Duration::from_millis(200);
+        assert_eq!(view.publish_half_rate(scope, true, Some((incoming, received_again)), received_again), Some(false));
+        assert_eq!(view.half_rate_view_at(true, received_again), (Some(admitted), incoming.phase));
+        assert_eq!(view.half_rate_readback.unwrap().at, expired);
+        assert_eq!(view.half_rate_view_at(true, expired + NATIVE_RENDER_FRESH), (None, Unavailable));
+        // A genuinely newer sequence in the same chain can become live, but
+        // after expiry it has a distinct edit identity.
+        incoming.phase = Partial { sequence: 8 };
+        let wake = expired + NATIVE_RENDER_FRESH;
+        assert_eq!(view.publish_half_rate(scope, true, Some((incoming, wake)), wake), Some(true));
+        assert_ne!(view.half_rate_view_at(true, wake).0, Some(admitted));
+        incoming.phase = Unavailable;
+        assert_eq!(view.publish_half_rate(scope, true, Some((incoming, wake)), wake), Some(true));
+        assert_eq!(view.half_rate_view_at(true, wake), (None, Unavailable));
+        incoming.phase = Partial { sequence: 9 };
+        assert!(view.publish_half_rate(scope, true, Some((incoming, wake)), wake).is_none());
+        assert_eq!(view.publish_half_rate(scope, true, None, wake), Some(true));
+        assert_eq!(view.half_rate_view_at(true, wake), (None, Unavailable));
+        assert!(view.publish_half_rate(scope, true, Some((incoming, wake)), wake).is_none());
+        let new_scope = NativePerfContext { playing_revision: 4, ..scope };
+        view.select(Some(new_scope), Some(9), Some(next));
+        assert_eq!(view.half_rate_view_at(true, wake), (None, Unavailable));
+        assert!(view.publish_half_rate(new_scope, true, Some((incoming, wake)), wake).is_none());
+
+        let awake_ready = NativePerfFeedback { ticket: w18_ticket(new_scope, 3, 1), desired: true, phase: Ready };
+        assert_eq!(view.publish_half_rate(new_scope, true, Some((awake_ready, wake)), wake), Some(true));
+        let before_sleep = view.half_rate_view_at(true, wake).0.expect("before suspend");
+        let resumed = wake + Duration::from_millis(1);
+        assert!(view.observe_half_rate_wake(1, resumed));
+        assert_eq!(view.half_rate_view_at(true, resumed), (None, Unavailable));
+        assert!(view.publish_half_rate(new_scope, true, Some((awake_ready, wake)), resumed).is_none(),
+            "pre-wake receipt cannot return even if Instant still regards it fresh");
+        let prior_ticket = NativePerfFeedback { ticket: w18_ticket(new_scope, 2, 9), ..awake_ready };
+        assert!(view.publish_half_rate(new_scope, true, Some((prior_ticket, resumed)), resumed).is_none());
+        assert_eq!(view.publish_half_rate(new_scope, true, Some((awake_ready, resumed)), resumed), Some(true));
+        assert_ne!(view.half_rate_view_at(true, resumed).0, Some(before_sleep));
+        assert!(view.half_rate_view_at(true, resumed).0.is_some(), "actual post-wake Ready remains operable");
+    }
+
+    #[test]
+    fn w52_half_rate_disabled_long_reason_keeps_no_focus_or_edit_target_at_150_percent() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 800.0));
+        let reason = "The current game cannot confirm its shading capability; return to the game before choosing a new setting.";
+        let theme = ui::Theme::daylight();
+        let id = qa_id("perf-profile-half-rate-shading");
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            focus.begin(ui, None, true);
+            let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: egui::Rangef::new(40.0, 260.0), y: 20.0, s: 1.5,
+                active: true, place: Place::Page, open_style: true };
+            disabled_native_toggle(&mut rows, HALF_RATE_ICON, "Half-rate shading", Some(true), reason);
+            assert!(!rows.focus.exists(id));
+            assert!(rows.y > 20.0 + 48.0 * 1.5);
+        });
+        out.textures_delta.clear();
+        let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == reason => Some((text, shape.clip_rect)),
+            _ => None,
+        }).expect("real disabled reason painted");
+        assert!(!text.galley.elided && text.galley.rows.len() > 1);
+        assert!(clip.expand(0.01).contains_rect(egui::Rect::from_min_size(text.pos, text.galley.size())));
     }
 
     #[test]
