@@ -1190,6 +1190,95 @@ fn rail_label_rect(rail: Rect) -> Rect {
     Rect::from_min_max(rail.min, pos2(rail.right(), rail.top() + rail.height() * 0.44))
 }
 
+fn rail_label_font(rect: Rect, scale: f32) -> egui::FontId {
+    w::font((14.0 * scale).min(rect.height()))
+}
+
+fn rail_label_fits(p: &egui::Painter, rail: Rect, scale: f32, text: &str) -> bool {
+    let rect = rail_label_rect(rail);
+    let visible = rect.intersect(p.clip_rect());
+    visible.is_positive() && visible.left() == rect.left()
+        && paint::text_width(p, text, rail_label_font(rect, scale)) <= visible.width()
+}
+
+// A disabled audio reason may occupy spare text space without moving
+// either slider, its focus rectangle, or a pending seek draft's label.
+fn unavailable_rail_labels(p: &egui::Painter, seek: Rect, volume: Rect, scale: f32,
+    reason: &str, timeline: Option<RailRange>, seek_editing: bool) -> (Rect, Rect)
+{
+    if seek_editing || rail_label_fits(p, volume, scale, reason) {
+        return (seek, volume);
+    }
+    let right = volume.right().min(p.clip_rect().right());
+    let needed = paint::text_width(p, reason, rail_label_font(rail_label_rect(volume), scale));
+    let left = right - needed - 1.0; // keep the final glyph inside the clip
+    let end = seek.right().min(left - 8.0 * scale);
+    let seek_label = Rect::from_min_max(seek.min, pos2(end, seek.bottom()));
+    let volume_label = Rect::from_min_max(pos2(left, volume.top()), pos2(right, volume.bottom()));
+    if seek_label.is_positive()
+        && rail_label_fits(p, volume_label, scale, reason)
+        && match timeline {
+            Some(timeline) => !ordinary_time_label(timeline, None,
+                |text| rail_label_fits(p, seek_label, scale, text)).is_empty(),
+            None => rail_label_fits(p, seek_label, scale, "–:– / –:–"),
+        }
+    {
+        (seek_label, volume_label)
+    } else {
+        (seek, volume)
+    }
+}
+
+fn rail_value_label(label: &str, separator: &str, value: &str, fits: impl Fn(&str) -> bool) -> String {
+    let full = format!("{label}{separator}{value}");
+    if fits(&full) { full }
+    else if fits(value) { value.into() }
+    // Never present a clipped percentage or a partial unavailable reason.
+    else { String::new() }
+}
+
+fn ordinary_volume_label(label: &str, position: f64, draft: Option<RailDraft>,
+    fits: impl Fn(&str) -> bool) -> String
+{
+    let value = format!("{}%", (position * 100.0).round() as u32);
+    if let Some(draft) = draft {
+        let shown = format!("{label} {value}");
+        let target = format!("{}%", (draft.target * 100.0).round() as u32);
+        rail_draft_label(&shown, target, draft.input, fits)
+    } else {
+        rail_value_label(label, " ", &value, fits)
+    }
+}
+
+fn ordinary_time_label(timeline: RailRange, draft: Option<RailDraft>,
+    fits: impl Fn(&str) -> bool) -> String
+{
+    let current = playback_readback_ms(timeline.position, timeline.duration);
+    let end = playback_readback_ms(timeline.duration, timeline.duration);
+    let shown = format!("{current} / {end}");
+    if let Some(draft) = draft {
+        return rail_draft_label(&shown,
+            playback_readback_ms(draft.target, timeline.duration), draft.input, fits);
+    }
+    if fits(&shown) { return shown; }
+
+    // These strings already use the same corrected milliseconds as the
+    // actual PTS readback. Drop display precision only, never seek precision.
+    // A subsecond clip must not become a misleading 00:00 / 00:00.
+    let compact_current = if timeline.duration >= 1.0 {
+        let current_whole = current.split('.').next().unwrap_or(&current);
+        let end_whole = end.split('.').next().unwrap_or(&end);
+        let compact = format!("{current_whole} / {end_whole}");
+        if fits(&compact) { return compact; }
+        current_whole
+    } else {
+        &current
+    };
+    if fits(&current) { current }
+    else if fits(compact_current) { compact_current.into() }
+    else { String::new() }
+}
+
 fn rail_draft_label(shown: &str, target: String, input: RailInput, fits: impl Fn(&str) -> bool) -> String {
     let keys = if input == RailInput::Keys { "  ← → · A" } else { "" };
     let full = format!("{shown}  →  {target}{keys}");
@@ -1205,6 +1294,7 @@ fn rail_draft_label(shown: &str, target: String, input: RailInput, fits: impl Fn
 fn draw_rail(
     p: &egui::Painter,
     rail: Rect,
+    label_rail: Rect,
     scale: f32,
     label: &str,
     range: Option<RailRange>,
@@ -1213,10 +1303,12 @@ fn draw_rail(
     color: Color32,
 ) {
     if !rail.is_positive() { return; }
-    let label_rect = rail_label_rect(rail);
-    let label_p=p.with_clip_rect(label_rect.intersect(p.clip_rect()));
-    paint::line(&label_p,pos2(rail.left(),label_rect.center().y),Align2::LEFT_CENTER,label,
-        w::font((14.0*scale).min(label_rect.height())),color,label_rect.width());
+    let label_rect = rail_label_rect(label_rail);
+    if !label.is_empty() {
+        let label_p = p.with_clip_rect(label_rect.intersect(p.clip_rect()));
+        paint::line(&label_p, pos2(label_rect.left(), label_rect.center().y), Align2::LEFT_CENTER,
+            label, rail_label_font(label_rect, scale), color, label_rect.width());
+    }
     let art = rail_art(rail);
     if let Some(range) = range {
         let target = draft.map_or(range.position, |d| d.target);
@@ -1605,37 +1697,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         &mut s.volume_draft, &mut s.volume_pointer, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, scale, proof, volume,
     );
     if volume_pointer { s.seek_draft = None; }
-    let label_fits = |rail, text: &str| {
-        let rect = rail_label_rect(rail);
-        paint::text_width(&painter, text, w::font((14.0 * scale).min(rect.height()))) <= rect.width()
-    };
-    let clock = playback_readback_ms;
+    // has_audio() also goes false without an output device. Do not claim
+    // that the stream has no audio track or that an unproved picture is live.
+    let unavailable = (proof.is_some() && volume.is_none()).then(|| t!("Unavailable"));
+    let (seek_label, volume_label) = unavailable.map_or((seek_rail, volume_rail), |reason|
+        unavailable_rail_labels(&painter, seek_rail, volume_rail, scale,
+            reason, timeline, s.seek_draft.is_some()));
+    let seek_fits = |text: &str| rail_label_fits(&painter, seek_label, scale, text);
+    let volume_fits = |text: &str| rail_label_fits(&painter, volume_label, scale, text);
     let timestamp = if let Some(timeline) = timeline {
-        let shown = format!("{} / {}", clock(timeline.position,timeline.duration), clock(timeline.duration,timeline.duration));
-        if let Some(draft) = s.seek_draft {
-            rail_draft_label(&shown, clock(draft.target, timeline.duration), draft.input,
-                |text| label_fits(seek_rail, text))
-        } else {
-            shown
-        }
+        ordinary_time_label(timeline, s.seek_draft, seek_fits)
     } else {
         "–:– / –:–".into()
     };
     let audio_text = if let Some(volume) = volume {
-        let shown = format!("{} {}%", t!("Volume"), (volume.position * 100.0).round() as u32);
-        if let Some(draft) = s.volume_draft {
-            rail_draft_label(&shown, format!("{}%", (draft.target * 100.0).round() as u32), draft.input,
-                |text| label_fits(volume_rail, text))
-        } else {
-            shown
-        }
-    } else if proof.is_some() {
-        format!("{} · {}", t!("Volume"), t!("Unavailable"))
+        ordinary_volume_label(t!("Volume"), volume.position, s.volume_draft, volume_fits)
+    } else if let Some(reason) = unavailable {
+        rail_value_label(t!("Volume"), " · ", reason, volume_fits)
     } else {
         t!("Volume").into()
     };
-    draw_rail(&painter, seek_rail, scale, &timestamp, timeline, s.seek_draft, seek_focus, f.t.text);
-    draw_rail(&painter, volume_rail, scale, &audio_text, volume, s.volume_draft, volume_focus, f.t.text);
+    draw_rail(&painter, seek_rail, seek_label, scale, &timestamp, timeline, s.seek_draft, seek_focus, f.t.text);
+    draw_rail(&painter, volume_rail, volume_label, scale, &audio_text, volume, s.volume_draft, volume_focus, f.t.text);
 
     let transport = ButtonIntent::transport(s.player.is_paused(), s.player.status() == video::Status::Ended);
     let mute = s.player.muted();
@@ -1767,8 +1850,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         // The same submitted-pass retirement also retires its visible time
         // and slider readback, not just the old texture above them.
         painter.rect_filled(rails,0.0,Color32::BLACK);
-        draw_rail(&painter,seek_rail,scale,"–:– / –:–",None,None,false,f.t.text);
-        draw_rail(&painter,volume_rail,scale,t!("Volume"),None,None,false,f.t.text);
+        draw_rail(&painter,seek_rail,seek_rail,scale,"–:– / –:–",None,None,false,f.t.text);
+        draw_rail(&painter,volume_rail,volume_rail,scale,t!("Volume"),None,None,false,f.t.text);
     }
     // Renew even while paused, with no unbounded queue or hidden audio.
     bp.media.local_player = Some(s);
@@ -1947,6 +2030,95 @@ mod tests{
         assert_eq!(label(12, RailInput::Pointer), target);
         assert_eq!(rail_draft_label("Volume 80%", "15%".into(), RailInput::Pointer,
             |s| s.chars().count() <= 5), "→ 15%");
+    }
+
+    #[test]
+    fn w52_ordinary_volume_uses_measured_width_at_150_percent() {
+        let ctx = egui::Context::default();
+        let scale = 1.50;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 240.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let layout = PlayerLayout::new(screen, screen, scale, false).unwrap();
+            let rails = Rect::from_min_max(pos2(screen.left(), layout.stage.bottom()),
+                pos2(screen.right(), layout.ordinary_buttons_top())).shrink2(vec2(10.0 * scale, 2.0 * scale));
+            let split = rails.left() + rails.width() * 0.72;
+            let gutter = (12.0 * scale).min(rails.width() * 0.05);
+            let volume_rail = Rect::from_min_max(pos2(split + gutter, rails.top()), rails.max);
+            let p = ui.painter().with_clip_rect(screen);
+            let fits = |text: &str| rail_label_fits(&p, volume_rail, scale, text);
+            let label = "Громкость";
+            assert!(fits("100%"));
+            assert!(!fits("Громкость 100%"));
+            assert_eq!(ordinary_volume_label(label, 1.0, None, fits), "100%");
+            assert!(!fits("Громкость 0%"));
+            assert_eq!(ordinary_volume_label(label, 0.0, None, fits), "0%");
+
+            let probe = Rect::from_min_size(screen.min, vec2(360.0, volume_rail.height()));
+            let font = rail_label_font(rail_label_rect(probe), scale);
+            let width = |s: &str| paint::text_width(&p, s, font.clone());
+            let with_width = |w| Rect::from_min_size(probe.min, vec2(w, probe.height()));
+            let fits_at = |w, s: &str| rail_label_fits(&p, with_width(w), scale, s);
+
+            let wide = width("Громкость 100%") + 1.0;
+            assert_eq!(ordinary_volume_label(label, 1.0, None, |s| fits_at(wide, s)), "Громкость 100%");
+            assert_eq!(ordinary_volume_label(label, 1.0, None, |s| fits_at(width("100%") - 1.0, s)), "");
+            let reason = "Indisponible";
+            let reason_only = width(reason) + 1.0;
+            assert!(!fits_at(reason_only, "Volume · Indisponible"));
+            assert_eq!(rail_value_label("Volume", " · ", reason, |s| fits_at(reason_only, s)), reason);
+            let both = width("Volume · Indisponible") + 1.0;
+            assert_eq!(rail_value_label("Volume", " · ", reason, |s| fits_at(both, s)),
+                "Volume · Indisponible");
+
+            // The localized reason was wider than the real 28% rail. It now
+            // fits on a wider text-only span alongside a whole PTS label.
+            let seek_rail = Rect::from_min_max(rails.min, pos2(split - gutter, rails.bottom()));
+            let time = RailRange::from_presented(7201.125, 10799.999, None);
+            let (seek_label, status_label) =
+                unavailable_rail_labels(&p, seek_rail, volume_rail, scale, reason, time, false);
+            assert!(!fits(reason));
+            assert!(status_label.left() < volume_rail.left());
+            assert!(seek_label.right() < status_label.left());
+            assert_eq!(rail_value_label("Volume", " · ", reason,
+                |s| rail_label_fits(&p, status_label, scale, s)), reason);
+            let time = time.unwrap();
+            assert!(!ordinary_time_label(time, None, |s| rail_label_fits(&p, seek_label, scale, s)).is_empty());
+            assert_eq!(unavailable_rail_labels(&p, seek_rail, volume_rail, scale,
+                reason, Some(time), true), (seek_rail, volume_rail));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_ordinary_long_time_keeps_both_ends_before_falling_back_to_current_pts() {
+        let ctx = egui::Context::default();
+        let scale = 1.50;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 220.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(screen);
+            let timeline = RailRange::from_presented(7201.125, 10799.999, None).unwrap();
+            let rail = |w| Rect::from_min_size(screen.min, vec2(w, 48.0));
+            let font = rail_label_font(rail_label_rect(rail(screen.width())), scale);
+            let width = |s: &str| paint::text_width(&p, s, font.clone());
+            let fits_at = |w, s: &str| rail_label_fits(&p, rail(w), scale, s);
+            let full = "02:00:01.125 / 02:59:59.999";
+            let compact = "02:00:01 / 02:59:59";
+            let current = "02:00:01.125";
+            let whole = "02:00:01";
+            let measured = [full, compact, current, whole].map(|s| width(s) + 1.0);
+            assert!(measured.windows(2).all(|pair| pair[0] > pair[1] + 1.0));
+            for (expected, limit) in [full, compact, current, whole].into_iter().zip(measured) {
+                assert_eq!(ordinary_time_label(timeline, None, |s| fits_at(limit, s)), expected);
+            }
+            assert_eq!(ordinary_time_label(timeline, None, |s| fits_at(width(whole) - 1.0, s)), "");
+
+            let tiny = RailRange::from_presented(0.125, 0.500, None).unwrap();
+            let cap = width("00:00.125") + 1.0;
+            assert_eq!(ordinary_time_label(tiny, None, |s| fits_at(cap, s)), "00:00.125");
+            assert_eq!(timeline.position, 7201.125);
+            assert_eq!(timeline.duration, 10799.999);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

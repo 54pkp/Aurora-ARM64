@@ -825,6 +825,13 @@ pub(super) struct BtPairModal {
     prompt: bluez_manager::BtPasskeyPrompt,
     fresh: bool,
     pointer_armed: bool,
+    review: BtPairReviewInput,
+}
+
+impl BtPairModal {
+    fn new(prompt: bluez_manager::BtPasskeyPrompt) -> Self {
+        Self { prompt, fresh: true, pointer_armed: false, review: BtPairReviewInput::default() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6836,7 +6843,40 @@ pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
         bound.owns_session(session) && bound.current_parent(bp)
             && bp.focus.current.is_some_and(|id| id == bound.ticket.id()
                 || (origin != bt_forget_refresh_origin() && id == origin)));
-    if let Some(prompt) = session.visible_prompt() {
+    let prompt = session.visible_prompt();
+    if bp.settings.bt_pair_modal.as_ref().is_some_and(|modal|
+        modal.review.editor_back_pending && prompt.as_ref().is_some_and(|p| p.id == modal.prompt.id))
+    {
+        return true; // The same Back edge cannot also dismiss the parent before the next draw.
+    }
+    if let Some(visible) = prompt.as_ref().filter(|p| p.kind.input())
+        && bp.settings.bt_pair_modal.as_ref().is_some_and(|modal| modal.prompt.id == visible.id)
+        && bp.settings.bt_pair_origin.as_ref().is_some_and(|bound| {
+            bound.owns_session(session) && bound.current_parent(bp)
+                && visible.mac.eq_ignore_ascii_case(&bound.ticket.target.mac)
+        })
+        && let Some(mut draft) = session.take_entry(visible.id)
+    {
+        let editing = std::mem::replace(&mut draft.editing, false);
+        let returned = session.return_entry(visible.id, draft);
+        if editing {
+            if let Some(modal) = bp.settings.bt_pair_modal.as_mut() {
+                modal.review.editor_back_pending = true;
+                modal.review.geometry = None;
+                modal.pointer_armed = false;
+            }
+            bp.osk.reset_focus();
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            if returned {
+                bp.focus.redirect_direction(Id::unique(("bt-input-edit", visible.id)));
+            }
+            // On expiry/replacement, the render path resolves the new request.
+            // This editor-owned edge is never replayed into the parent layer.
+            return true;
+        }
+    }
+    if let Some(prompt) = prompt {
         session.answer(prompt.id, bluez_manager::BtPairDecision::Reject);
     }
     bp.settings.cancel_bt_pair();
@@ -6916,6 +6956,222 @@ fn restore_closed_bt_pair(
     true
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct BtPairReviewGeometry {
+    card: Rect,
+    body: Rect,
+    address: Rect,
+    challenge: Option<Rect>,
+    field: Option<Rect>,
+    buttons: [Option<Rect>; 2],
+    scale: (f32, f32),
+}
+
+#[derive(Default)]
+struct BtPairReviewInput {
+    geometry: Option<BtPairReviewGeometry>,
+    transition_frame: Option<u64>,
+    scroll_frame: Option<u64>,
+    scroll: f32,
+    editor_back_pending: bool,
+    editor_back_frame: Option<u64>,
+}
+
+struct BtPairReviewLayout {
+    geometry: BtPairReviewGeometry,
+    body: Vec<std::sync::Arc<egui::Galley>>,
+    address: std::sync::Arc<egui::Galley>,
+    challenge: Option<std::sync::Arc<egui::Galley>>,
+    labels: [Option<std::sync::Arc<egui::Galley>>; 2],
+    gap: f32,
+    height: f32,
+}
+
+fn bt_pair_wrap(p: &egui::Painter, text: &str, font: egui::FontId, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, Color32::PLACEHOLDER, width.max(1.0));
+    job.halign = egui::Align::Center;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = None;
+    p.layout_job(job)
+}
+
+// Keep the full address, code and action labels; fit the hinted glyphs to the
+// real reserved band, not to an estimated average character width.
+fn bt_pair_fit(p: &egui::Painter, text: &str, mut font: egui::FontId, limit: egui::Vec2,
+    wrap: bool) -> std::sync::Arc<egui::Galley>
+{
+    let limit = limit.max(vec2(1.0, 1.0));
+    let measure = |font: egui::FontId| if wrap {
+        bt_pair_wrap(p, text, font, limit.x)
+    } else {
+        p.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+    };
+    let mut galley = measure(font.clone());
+    for _ in 0..8 {
+        let size = galley.size();
+        if size.x <= limit.x && size.y <= limit.y { return galley; }
+        let ratio = (limit.x / size.x.max(1.0)).min(limit.y / size.y.max(1.0));
+        let next = (font.size * ratio * 0.94).min(font.size - 0.25).max(1.0);
+        if next >= font.size { return galley; }
+        font.size = next;
+        galley = measure(font.clone());
+    }
+    if (galley.size().x > limit.x || galley.size().y > limit.y) && font.size > 1.0 {
+        font.size = 1.0;
+        galley = measure(font);
+    }
+    galley
+}
+
+fn bt_pair_uncovered_review(bounds: Rect, keyboard: Option<Rect>) -> Rect {
+    let Some(covered) = keyboard.map(|rect| rect.intersect(bounds)).filter(|rect| rect.is_positive()) else {
+        return bounds;
+    };
+    let above = Rect::from_min_max(bounds.min, pos2(bounds.right(), covered.top()));
+    let below = Rect::from_min_max(pos2(bounds.left(), covered.bottom()), bounds.max);
+    if above.height() >= below.height() { above } else { below }
+}
+
+fn bt_pair_review_layout(p: &egui::Painter, bounds: Rect, s: f32, text_scale: f32, rows: &[(&str, f32)],
+    address: &str, challenge: Option<&str>, entry: bool, labels: [Option<&str>; 2]) -> Option<BtPairReviewLayout>
+{
+    if !bounds.is_positive() || !bounds.is_finite() { return None; }
+    let width = (580.0 * s).min(bounds.width());
+    let h = bounds.height();
+    let edge_x = (18.0 * s).min(width * 0.1);
+    let edge_y = (15.0 * s).min(h * 0.04);
+    let gap = (8.0 * s).min(width * 0.04).min(h * 0.022);
+    let left = bounds.center().x - width * 0.5 + edge_x;
+    let right = bounds.center().x + width * 0.5 - edge_x;
+    let inner = right - left;
+    let subtitle = w::font_semibold(18.0 * s * text_scale);
+    let body: Vec<_> = rows.iter().filter(|(text, _)| !text.is_empty()).map(|(text, size)|
+        bt_pair_wrap(p, text, w::font_semibold(size * s * text_scale), inner - 2.0 * gap))
+        .collect();
+    let height = body.iter().map(|g| g.size().y).sum::<f32>() + gap * body.len().saturating_sub(1) as f32;
+    let button_count = labels.iter().flatten().count();
+    let button_width = if button_count == 2 { (inner - gap) * 0.5 } else { inner };
+    let label_height = labels.iter().flatten().map(|label|
+        bt_pair_wrap(p, label, subtitle.clone(), button_width - 2.0 * gap).size().y)
+        .fold(0.0_f32, f32::max);
+    let button_h = if button_count == 0 { 0.0 } else {
+        (46.0 * s).max(label_height + 2.0 * gap).min(h * 0.31)
+    };
+    let field_h = if entry { (45.0 * s).max(26.0 * s * text_scale).min(h * 0.22) } else { 0.0 };
+    let code_h = if challenge.is_some() { (39.0 * s * text_scale).min(h * 0.22) } else { 0.0 };
+    let address_h = (25.0 * s * text_scale).min(h * 0.16);
+    let reserved = |band| if band > 0.0 { band + gap } else { 0.0 };
+    let card_h = (310.0 * s).max(height + 2.0 * edge_y + reserved(button_h)
+        + reserved(field_h) + reserved(code_h) + reserved(address_h)).min(h);
+    let card = Rect::from_center_size(bounds.center(), vec2(width, card_h));
+    let mut bottom = card.bottom() - edge_y;
+    let mut band = |height: f32| {
+        (height > 0.0).then(|| {
+            let rect = Rect::from_min_max(pos2(left, bottom - height), pos2(right, bottom));
+            bottom = rect.top() - gap;
+            rect
+        })
+    };
+    let footer = band(button_h);
+    let field = band(field_h);
+    let code = band(code_h);
+    let address_box = band(address_h)?;
+    let body_box = Rect::from_min_max(pos2(left, card.top() + edge_y), pos2(right, bottom));
+    if !body_box.is_positive() { return None; }
+    let buttons = std::array::from_fn(|i| labels[i].and(footer).map(|rect| {
+        if button_count == 1 { rect } else {
+            let x = rect.left() + i as f32 * (button_width + gap);
+            Rect::from_min_max(pos2(x, rect.top()), pos2(x + button_width, rect.bottom()))
+        }
+    }));
+    let address = bt_pair_fit(p, address, w::font(16.0 * s * text_scale), address_box.size(), false);
+    let challenge = challenge.zip(code).map(|(text, rect)|
+        bt_pair_fit(p, text, w::font_semibold(34.0 * s * text_scale), rect.size(), false));
+    let labels = std::array::from_fn(|i| labels[i].zip(buttons[i]).map(|(text, rect)|
+        bt_pair_fit(p, text, subtitle.clone(), rect.size() - vec2(2.0 * gap, gap), true)));
+    Some(BtPairReviewLayout {
+        geometry: BtPairReviewGeometry { card, body: body_box, address: address_box, challenge: code, field,
+            buttons, scale: (s, text_scale) },
+        body, address, challenge, labels, gap, height,
+    })
+}
+
+fn bt_pair_centered(p: &egui::Painter, rect: Rect, galley: std::sync::Arc<egui::Galley>, fg: Color32) {
+    // Do not add device names, addresses or comparison codes to QA label logs.
+    let origin = rect.center() - galley.size() * 0.5 - galley.rect.min.to_vec2();
+    p.with_clip_rect(rect).galley(origin, galley, fg);
+}
+
+fn bt_pair_review_frame(bp: &mut BigPicture, ctx: &egui::Context, modal: &mut BtPairModal,
+    geometry: Option<BtPairReviewGeometry>) -> bool
+{
+    let frame = ctx.cumulative_frame_nr();
+    if modal.fresh || modal.review.geometry != geometry {
+        modal.review.geometry = geometry;
+        modal.review.transition_frame = Some(frame);
+        modal.pointer_armed = false;
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    modal.review.transition_frame == Some(frame)
+}
+
+fn bt_pair_paint_review(ui: &Ui, f: &Frame, modal: &mut BtPairModal, layout: &BtPairReviewLayout,
+    p: &egui::Painter, bg: Color32, fg: Color32)
+{
+    let g = layout.geometry;
+    p.rect_filled(g.card, paint::radius(10.0 * f.s), bg);
+    let viewport = p.with_clip_rect(g.body);
+    let max = (layout.height - g.body.height()).max(0.0);
+    let drag = ui.interact(g.body, Id::unique(("bt-pair-review-scroll", modal.prompt.id)), egui::Sense::drag());
+    let wheel = if ui.rect_contains_pointer(g.body) {
+        ui.input(|i| i.smooth_scroll_delta.y)
+    } else { 0.0 };
+    let frame = ui.ctx().cumulative_frame_nr();
+    let delta = if modal.review.scroll_frame == Some(frame) { 0.0 }
+        else { f.stick_scroll - wheel - drag.drag_delta().y };
+    modal.review.scroll_frame = Some(frame);
+    let position = modal.review.scroll + if delta.is_finite() { delta } else { 0.0 };
+    modal.review.scroll = position.clamp(0.0, max);
+    let mut y = g.body.top() - modal.review.scroll;
+    for text in &layout.body {
+        let line = Rect::from_min_size(pos2(g.body.left() + layout.gap, y),
+            vec2(g.body.width() - 2.0 * layout.gap, text.size().y));
+        if line.intersects(g.body) {
+            bt_pair_centered(&viewport, line, text.clone(), fg);
+        }
+        y = line.bottom() + layout.gap;
+    }
+    if max > 0.0 {
+        let height = (g.body.height().powi(2) / layout.height).max(layout.gap).min(g.body.height());
+        let top = g.body.top() + (g.body.height() - height) * modal.review.scroll / max;
+        let track = Rect::from_min_size(pos2(g.body.right() - (2.0 * f.s).min(layout.gap), top),
+            vec2((2.0 * f.s).min(layout.gap), height));
+        viewport.rect_filled(track, CornerRadius::ZERO, fg.gamma_multiply(0.45));
+    }
+    bt_pair_centered(p, g.address, layout.address.clone(), fg);
+    if let Some((rect, galley)) = g.challenge.zip(layout.challenge.as_ref()) {
+        bt_pair_centered(p, rect, galley.clone(), fg);
+    }
+}
+
+fn bt_pair_paint_button(p: &egui::Painter, f: &Frame, rect: Rect, galley: std::sync::Arc<egui::Galley>,
+    focused: bool, fg: Color32)
+{
+    p.rect_filled(rect, paint::radius(6.0 * f.s), if focused { f.t.accent } else { f.t.surface_hover });
+    bt_pair_centered(p, rect, galley, if focused { f.t.on_accent } else { fg });
+}
+
+fn bt_pair_text_scale(bp: &BigPicture, ctx: &egui::Context) -> f32 {
+    use crate::bigpicture::steam_ui::settings_paint::{settings_text_scale_pct, text_scale_factor};
+    if bp.is_steam_skin() { text_scale_factor(settings_text_scale_pct(ctx)) } else { 1.0 }
+}
+
+fn bt_pair_escape(ui: &Ui) -> bool {
+    ui.input(|i| i.events.iter().any(|event| matches!(event,
+        egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })))
+}
+
 pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool {
     if show_bt_forget_modal(bp, ui, f) { return true; }
     let Some(session) = bp.settings.bt_pair_session.clone() else { return false };
@@ -6949,15 +7205,15 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
         }
         return false; // No current Agent1 prompt for this session.
     };
-    let cancel = Id::unique("bt-pair-cancel");
-    let confirm = Id::unique("bt-pair-confirm");
+    let cancel = Id::unique(("bt-pair-cancel", prompt.id));
+    let confirm = Id::unique(("bt-pair-confirm", prompt.id));
     let mut modal = match bp.settings.bt_pair_modal.take() {
         Some(mut m) if m.prompt.id == prompt.id => {
             // DisplayPasskey updates the entered count without creating a new dialog.
             m.prompt = prompt;
             m
         }
-        _ => BtPairModal { prompt, fresh: true, pointer_armed: false },
+        _ => BtPairModal::new(prompt),
     };
     use bluez_manager::BtPairPromptKind::*;
     if modal.prompt.kind.input() {
@@ -6965,56 +7221,46 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
         return true;
     }
     let can_confirm = !matches!(modal.prompt.kind, DisplayPasskey { .. });
-    bp.focus.current = Some(pair_focus(modal.fresh, bp.focus.current, cancel, can_confirm.then_some(confirm)));
-    if modal.fresh { bp.focus.take_press(); }
-    bp.preferred = Some(cancel);
     let screen = ui.ctx().content_rect();
-    let s = f.s;
+    let p = ui.painter().clone();
     let steam = bp.is_steam_skin();
     let bg = if steam { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
     let fg = if steam { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
-    let card = Rect::from_center_size(screen.center(), vec2((580. * s).min(screen.width()),
-        (310. * s).min(screen.height())));
-    let p = ui.painter().clone();
     p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(185));
-    p.rect_filled(card, paint::radius(10. * s), bg);
-    let row = |frac: f32| pos2(card.center().x, card.top() + frac * card.height());
-    let name: String = modal.prompt.device_name.chars().filter(|c| !c.is_control()).take(80).collect();
-    let (title, value, size, instructions) = match modal.prompt.kind {
+    let name: String = modal.prompt.device_name.chars().filter(|c| !c.is_control()).collect();
+    let (title, value, challenge, instructions) = match modal.prompt.kind {
         RequestPasskey | RequestPinCode => unreachable!("handled by input modal"),
-        ConfirmPasskey(key) => (t!("Confirm Bluetooth pairing"), bluez_manager::format_passkey_six_digits(key),
-            34.0, t!("Check that both devices show the same code.").to_owned()),
-        AuthorizeJustWorks => (t!("Confirm Bluetooth pairing"), t!("Pair this device?").to_owned(),
-            25.0, t!("This device has no comparison code.").to_owned()),
-        DisplayPasskey { passkey, entered } => (t!("Type this code on the keyboard"),
-            bluez_manager::format_passkey_six_digits(passkey), 34.0,
+        ConfirmPasskey(key) => (t!("Confirm Bluetooth pairing"), "", Some(bluez_manager::format_passkey_six_digits(key)),
+            t!("Check that both devices show the same code.").to_owned()),
+        AuthorizeJustWorks => (t!("Confirm Bluetooth pairing"), t!("Pair this device?"), None,
+            t!("This device has no comparison code.").to_owned()),
+        DisplayPasskey { passkey, entered } => (t!("Type this code on the keyboard"), "",
+            Some(bluez_manager::format_passkey_six_digits(passkey)),
             t!("Digits entered: {entered}/6. Press Enter when done.", entered = entered)),
     };
-    for (frac, label, size) in [(0.11, title.to_owned(), 23.0),
-        (0.25, name, 19.0), (0.36, modal.prompt.mac.clone(), 16.0),
-        (0.51, value, size), (0.68, instructions, 17.0)] {
-        paint::line(&p, row(frac), Align2::CENTER_CENTER, &label, w::font_semibold(size * s), fg, card.width() * 0.92);
-    }
+    let layout = bt_pair_review_layout(&p, screen.intersect(p.clip_rect()), f.s, bt_pair_text_scale(bp, ui.ctx()),
+        &[(title, 23.0), (&name, 19.0), (value, 23.0), (&instructions, 17.0)],
+        &modal.prompt.mac, challenge.as_deref(), false, [Some(t!("Cancel")), can_confirm.then(|| t!("Pair"))]);
+    let fresh = bt_pair_review_frame(bp, ui.ctx(), &mut modal, layout.as_ref().map(|view| view.geometry));
+    bp.focus.current = Some(pair_focus(fresh, bp.focus.current, cancel, can_confirm.then_some(confirm)));
+    bp.preferred = Some(cancel);
     let mut choices = [false; 2];
-    for (i, (id, label)) in [(cancel, t!("Cancel")), (confirm, t!("Pair"))].into_iter()
-        .take(if can_confirm { 2 } else { 1 }).enumerate() {
-        let x = if can_confirm { 0.26 + 0.48 * i as f32 } else { 0.5 };
-        let rect = Rect::from_center_size(pos2(card.left() + card.width() * x, row(0.86).y),
-            vec2(card.width() * 0.43, card.height() * 0.15));
-        let pointer_ok = modal.pointer_armed;
-        let controller = bp.focus.controller_press_on(id);
-        let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
-        choices[i] = hit.activated && (controller || pointer_ok);
-        p.rect_filled(rect, paint::radius(6.0 * s), if hit.focused { f.t.accent } else { f.t.surface_hover });
-        p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(19.0 * s), if hit.focused { f.t.on_accent } else { fg });
+    if let Some(view) = layout {
+        bt_pair_paint_review(ui, f, &mut modal, &view, &p, bg, fg);
+        for (i, (id, rect)) in [cancel, confirm].into_iter().zip(view.geometry.buttons).enumerate() {
+            let Some((rect, label)) = rect.zip(view.labels[i].clone()) else { continue };
+            let controller = bp.focus.controller_press_on(id);
+            let hit = bp.focus.item(ui, id, rect, view.geometry.card, Place::Bar);
+            choices[i] = !fresh && hit.activated && (controller || modal.pointer_armed);
+            bt_pair_paint_button(&p, f, rect, label, hit.focused, fg);
+        }
     }
-    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    if let Some(choice) = if esc { Some(bluez_manager::BtPairDecision::Reject) }
-        else { pair_choice(modal.fresh, choices[0], choices[1], can_confirm) } {
+    if let Some(choice) = if bt_pair_escape(ui) { Some(bluez_manager::BtPairDecision::Reject) }
+        else { pair_choice(fresh, choices[0], choices[1], can_confirm) } {
         session.answer(modal.prompt.id, choice);
         restore_closed_bt_pair(bp, ui.ctx(), &session, current_scope, true, Instant::now());
     } else {
-        if modal.fresh { bp.focus.current = Some(cancel); }
+        if fresh { bp.focus.current = Some(cancel); }
         if !ui.input(|i| i.pointer.any_down()) { modal.pointer_armed = true; }
         modal.fresh = false;
         bp.settings.bt_pair_modal = Some(modal);
@@ -7038,31 +7284,29 @@ fn show_bt_pair_entry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
         Id::unique(("bt-input-edit", id)), Id::unique(("bt-input-submit", id)));
     let valid = kind.accepts_text(&entry.text);
     let screen = ui.ctx().content_rect();
-    let s = f.s;
     let p = ui.painter().clone();
+    let steam = bp.is_steam_skin();
+    let bg = if steam { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
+    let fg = if steam { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    let text_scale = bt_pair_text_scale(bp, ui.ctx());
     p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(185));
-    let height = if entry.editing { (screen.height() - osk::overlay_height(screen, s, &bp.osk)).max(0.) }
-        else { screen.height() };
-    let card = Rect::from_center_size(pos2(screen.center().x, screen.top() + height * 0.5),
-        vec2((570. * s).min(screen.width()), (290. * s).min(height)));
-    p.rect_filled(card, paint::radius(10. * s), f.t.surface);
-    let pos = |x: f32, y: f32| pos2(card.left() + x * card.width(), card.top() + y * card.height());
-    let title = if kind == BtPairPromptKind::RequestPasskey { t!("Enter the 6-digit Bluetooth passkey") }
-        else { t!("Enter the Bluetooth PIN (1–16 printable ASCII characters)") };
-    let name: String = modal.prompt.device_name.chars().filter(|c| !c.is_control()).take(80).collect();
-    for (y, line, size) in [(0.12, title.to_owned(), 21.), (0.28, name, 18.),
-        (0.41, modal.prompt.mac.clone(), 16.)] {
-        paint::line(&p, pos(0.5, y), Align2::CENTER_CENTER, &line,
-            w::font_semibold(size * s), f.t.text, card.width() * 0.93);
+    let frame = ui.ctx().cumulative_frame_nr();
+    if std::mem::take(&mut modal.review.editor_back_pending) {
+        modal.review.editor_back_frame = Some(frame);
     }
-    let field = Rect::from_center_size(pos(0.5, 0.58), vec2(card.width() * 0.86, card.height() * 0.20));
-    p.rect_filled(field, paint::radius(5. * s), f.t.surface_hover);
+    let esc = modal.review.editor_back_frame != Some(frame) && bt_pair_escape(ui);
+    let editing = entry.editing;
     let mut decision = None;
-    if modal.fresh { bp.focus.take_press(); bp.focus.redirect_direction(cancel); }
-    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut keyboard = None;
+    let mut close = false;
     if esc {
-        decision = Some(BtPairDecision::Reject);
-    } else if entry.editing {
+        if editing {
+            close = true; // Escape, like B, closes only the editing layer.
+            modal.review.editor_back_frame = Some(frame);
+        } else {
+            decision = Some(BtPairDecision::Reject);
+        }
+    } else if editing {
         bp.osk.sync_target(edit, &entry.text);
         bp.osk.allow_pinyin(false);
         // Do not normalize partial/oversized pasted credentials into valid ones.
@@ -7077,8 +7321,8 @@ fn show_bt_pair_entry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
         let press = bp.focus.take_press();
         let input = osk::OskInput { confirm: !enter && press, dir: bp.focus.last_dir,
             x: f.x, y: f.y, lt: f.lt, rt: f.rt, lb: f.lb, rb: f.rb, ..Default::default() };
-        let mut close = enter;
-        for action in osk::draw_overlay(&mut bp.osk, ui, &f.t, s, screen, f.now, t!("Done"), input) {
+        close = enter;
+        for action in osk::draw_overlay(&mut bp.osk, ui, &f.t, f.s, screen, f.now, t!("Done"), input) {
             if let osk::OverlayAction::Char(c) = &action {
                 let mut buf = [0; 4];
                 if !kind.permits_draft(c.encode_utf8(&mut buf)) { continue; }
@@ -7088,35 +7332,71 @@ fn show_bt_pair_entry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
             // Never perform clipboard, function-key, or other external side effects.
             if out.hide || out.submitted { close = true; break; }
         }
-        if close {
-            bp.osk.reset_focus(); entry.editing = false; modal.pointer_armed = false; bp.focus.redirect_direction(edit);
-        }
-    } else {
+        // Use this pass's real painted keyboard viewport; both dock positions
+        // and a partially visible opening keyboard have distinct geometry.
+        keyboard = osk::painted_keyboard_rect(ui.ctx());
+    }
+    let bounds = bt_pair_uncovered_review(screen.intersect(p.clip_rect()), keyboard);
+    let title = if kind == BtPairPromptKind::RequestPasskey { t!("Enter the 6-digit Bluetooth passkey") }
+        else { t!("Enter the Bluetooth PIN (1–16 printable ASCII characters)") };
+    let name: String = modal.prompt.device_name.chars().filter(|c| !c.is_control()).collect();
+    let labels = if editing { [None, None] } else { [Some(t!("Cancel")), Some(t!("Pair"))] };
+    let layout = bt_pair_review_layout(&p, bounds, f.s, text_scale, &[(title, 22.0), (&name, 19.0)],
+        &modal.prompt.mac, None, true, labels);
+    let fresh = bt_pair_review_frame(bp, ui.ctx(), &mut modal, layout.as_ref().map(|view| view.geometry));
+    if modal.fresh { bp.focus.redirect_direction(cancel); }
+    if !editing {
         if ![Some(cancel), Some(edit), valid.then_some(confirm)].contains(&bp.focus.current)
             || bp.focus.current.is_none() { bp.focus.redirect_direction(cancel); }
         bp.preferred = Some(cancel);
-        for (key, rect, label) in [
-            (cancel, Rect::from_center_size(pos(0.27, 0.85), vec2(card.width()*0.40, card.height()*0.17)), t!("Cancel")),
-            (edit, field, ""),
-            (confirm, Rect::from_center_size(pos(0.73, 0.85), vec2(card.width()*0.40, card.height()*0.17)), t!("Pair")),
-        ] {
-            let enabled = key != confirm || valid;
-            let controller = bp.focus.controller_press_on(key);
-            let hit = enabled.then(|| bp.focus.item(ui, key, rect, screen, Place::Bar));
-            let focused = hit.as_ref().is_some_and(|h| h.focused);
-            p.rect_filled(rect, paint::radius(5. * s), if focused { f.t.accent } else { f.t.surface_hover });
-            if key != edit { p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(18.*s),
-                if focused { f.t.on_accent } else if enabled { f.t.text } else { f.t.text_dim }); }
-            if !modal.fresh && (controller || modal.pointer_armed) && hit.is_some_and(|h| h.activated) {
-                if key == cancel { decision = Some(BtPairDecision::Reject); break; }
-                if key == edit { entry.editing = true; bp.osk.reset_focus(); }
-                if key == confirm { decision = kind.submit(std::mem::take(&mut entry.text)); break; }
+    }
+    if let Some(view) = layout {
+        bt_pair_paint_review(ui, f, &mut modal, &view, &p, bg, fg);
+        let g = view.geometry;
+        let field = g.field.expect("input review reserves its own field");
+        let mut field_focused = editing;
+        if !editing && decision.is_none() {
+            // Keep the input and actions on the same visible fixed geometry.
+            // Invalid input may still be edited but has no Pair hit target.
+            for (key, rect, button) in [(cancel, g.buttons[0], Some(0)), (edit, Some(field), None),
+                (confirm, g.buttons[1], Some(1))] {
+                let Some(rect) = rect else { continue };
+                let enabled = key != confirm || valid;
+                let controller = bp.focus.controller_press_on(key);
+                let hit = enabled.then(|| bp.focus.item(ui, key, rect, g.card, Place::Bar));
+                let focused = hit.as_ref().is_some_and(|h| h.focused);
+                if let Some(label) = button.and_then(|i| view.labels[i].clone()) {
+                    bt_pair_paint_button(&p, f, rect, label, focused, if enabled { fg } else { f.t.text_dim });
+                } else if key == edit {
+                    field_focused = focused;
+                }
+                if decision.is_none() && !fresh && (controller || modal.pointer_armed)
+                    && hit.is_some_and(|h| h.activated)
+                {
+                    if key == cancel { decision = Some(BtPairDecision::Reject); }
+                    if key == edit { entry.editing = true; bp.osk.reset_focus(); }
+                    if key == confirm { decision = kind.submit(std::mem::take(&mut entry.text)); }
+                }
             }
         }
+        p.rect_filled(field, paint::radius(5.0 * f.s),
+            if field_focused && !editing { f.t.accent } else { f.t.surface_hover });
+        let mask = "•".repeat(entry.text.len());
+        let body = if mask.is_empty() { t!("Enter code") } else { mask.as_str() };
+        let text = bt_pair_fit(&p, body, w::font_semibold(20.0 * f.s * text_scale),
+            field.size() - vec2(2.0 * view.gap, view.gap), mask.is_empty());
+        bt_pair_centered(&p, field, text, if field_focused && !editing { f.t.on_accent } else { fg });
     }
-    let mask = "•".repeat(entry.text.len());
-    p.text(field.center(), Align2::CENTER_CENTER,
-        if mask.is_empty() { t!("Enter code") } else { mask.as_str() }, w::font_semibold(20.*s), f.t.text);
+    if close {
+        bp.osk.reset_focus();
+        entry.editing = false;
+        modal.pointer_armed = false;
+        modal.review.geometry = None;
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.redirect_direction(edit);
+        ui.ctx().request_repaint();
+    }
     if let Some(decision) = decision {
         session.answer(id, decision);
         restore_closed_bt_pair(bp, ui.ctx(), session, scope, true, Instant::now());
@@ -8838,6 +9118,148 @@ mod wave8_settings_tests {
     }
 
     #[test]
+    fn w52_bt_pair_review_preserves_code_and_footer_at_compact_scale() {
+        let ctx = egui::Context::default();
+        for (width, height) in [(180.0, 156.0), (320.0, 300.0), (640.0, 360.0)] {
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                for text_scale in [1.0, 1.5] {
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let name = "Синтетическое устройство · périphérique d’essai · 虚构配对设备 ".repeat(12);
+                        let note = "Сравните код · Vérifiez l’intégralité du code │ 验证完整挑战码 ".repeat(4);
+                        for (entry, display_only, dock) in [
+                            (false, false, None), (false, true, None), (true, false, None),
+                            (true, false, Some(true)), (true, false, Some(false)),
+                        ] {
+                            let keyboard = dock.map(|top| if top {
+                                Rect::from_min_max(screen.min, pos2(screen.right(), height * 0.45))
+                            } else {
+                                Rect::from_min_max(pos2(0.0, height * 0.55), screen.max)
+                            });
+                            let bounds = bt_pair_uncovered_review(screen, keyboard);
+                            let challenge = (!entry).then_some("000042");
+                            let labels = if dock.is_some() { [None, None] } else {
+                                [Some("Annuler"), (!display_only).then_some("Подтвердить соединение")]
+                            };
+                            let view = bt_pair_review_layout(ui.painter(), bounds, s, text_scale,
+                                &[("Bluetooth review", 23.0), (&name, 19.0), (&note, 17.0)],
+                                "02:00:00:00:00:02", challenge, entry, labels).expect("positive review area");
+                            let g = view.geometry;
+                            assert!(bounds.contains_rect(g.card));
+                            if let Some(keyboard) = keyboard {
+                                assert!(!g.card.intersect(keyboard).is_positive());
+                            }
+                            assert_eq!(view.body[1].job.text, name);
+                            assert_eq!(view.body[2].job.text, note);
+                            assert!(view.body.iter().all(|line| !line.elided && line.size().x <= g.body.width()));
+                            assert!(view.height > g.body.height());
+                            assert_eq!(view.address.job.text, "02:00:00:00:00:02");
+                            let full = |rect: Rect, galley: &egui::Galley| {
+                                assert!(g.card.contains_rect(rect));
+                                assert!(!galley.elided && galley.size().x <= rect.width()
+                                    && galley.size().y <= rect.height());
+                            };
+                            full(g.address, &view.address);
+                            if let Some((rect, code)) = g.challenge.zip(view.challenge.as_ref()) {
+                                assert_eq!(code.job.text, "000042");
+                                full(rect, code);
+                            } else { assert!(entry); }
+                            for i in 0..2 {
+                                assert_eq!(g.buttons[i].is_some(), labels[i].is_some());
+                                if let Some((rect, text)) = g.buttons[i].zip(view.labels[i].as_ref()) {
+                                    assert_eq!(Some(text.job.text.as_str()), labels[i]);
+                                    full(rect, text);
+                                }
+                            }
+                            let bands: Vec<_> = [Some(g.body), Some(g.address), g.challenge, g.field,
+                                g.buttons[0], g.buttons[1]].into_iter().flatten().collect();
+                            for (i, band) in bands.iter().enumerate() {
+                                assert!(band.is_positive() && g.card.contains_rect(*band));
+                                assert!(bands[i + 1..].iter().all(|other| !band.intersect(*other).is_positive()));
+                            }
+                        }
+                    });
+                    output.textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_bt_pair_review_fences_old_layout_input_through_the_whole_frame() {
+        let ctx = egui::Context::default();
+        let session = bluez_manager::BtPairSession::new("02:00:00:00:00:02".into(), "fixture".into());
+        let _reply = session.request(bluez_manager::BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let mut bp = BigPicture::default();
+        let mut modal = BtPairModal::new(session.visible_prompt().unwrap());
+        for (width, expected) in [(480.0, true), (480.0, false), (265.0, true), (265.0, false)] {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 260.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                let geometry = bt_pair_review_layout(ui.painter(), rect, 1.5, 1.5, &[("Review", 23.0)],
+                    "02:00:00:00:00:02", None, false, [Some("Cancel"), Some("Pair")]).unwrap().geometry;
+                assert_eq!(bt_pair_review_frame(&mut bp, &ctx, &mut modal, Some(geometry)), expected);
+                modal.fresh = false;
+                assert_eq!(bt_pair_review_frame(&mut bp, &ctx, &mut modal, Some(geometry)), expected);
+                assert_eq!(pair_choice(expected, false, true, true), (!expected).then_some(bluez_manager::BtPairDecision::Confirm));
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_bt_pair_editor_back_keeps_only_the_same_pending_request() {
+        use bluez_manager::{BtPairDecision, BtPairPromptKind, BtPairSession};
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        let at = Instant::now();
+        let mac = "02:00:00:00:00:02";
+        let snap = BluetoothProbeSnapshot {
+            available: true, sampled_at: Some(at),
+            adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
+            devices: vec![bluez_manager::BluetoothDeviceInfo { mac: mac.into(), name: "fixture".into(),
+                kind: bluez_manager::BluetoothDeviceKind::Generic, paired: false, connected: false,
+                rssi: None, battery_pct: None }],
+            witnesses: vec![bluez_manager::BtDeviceWitness { owner: ":1.2".into(), adapter: "hci0".into(),
+                adapter_address: "02:00:00:00:00:01".into(), path: "/org/bluez/hci0/dev_02_00_00_00_00_02".into(),
+                mac: mac.into(), address_type: "public".into(), paired: false, connected: false }],
+            ..Default::default()
+        };
+        let ticket = BtRowTicket::capture(&snap, mac, at).unwrap();
+        let origin = ticket.id();
+        let session = BtPairSession::new(mac.into(), "fixture".into());
+        let mut reply = session.request(BtPairPromptKind::RequestPinCode).unwrap();
+        let prompt = session.visible_prompt().unwrap();
+        let id = prompt.id;
+        let mut draft = session.take_entry(id).unwrap();
+        draft.text = "fixture".into();
+        draft.editing = true;
+        assert!(session.return_entry(id, draft));
+        let scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        bp.settings.bt_pair_origin = Some(BtPairOrigin::new(ticket, scope, &session));
+        bp.settings.bt_cache = Some((at, snap));
+        bp.settings.bt_pair_session = Some(session.clone());
+        bp.settings.bt_pair_modal = Some(BtPairModal::new(prompt));
+
+        assert!(cancel_pair_back(&mut bp));
+        assert_eq!(bp.focus.current, Some(Id::unique(("bt-input-edit", id))));
+        assert!(session.active());
+        assert_eq!(session.visible_prompt().unwrap().id, id);
+        assert!(matches!(reply.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        let draft = session.take_entry(id).unwrap();
+        assert!(!draft.editing);
+        assert!(draft.text == "fixture");
+        assert!(session.return_entry(id, draft));
+        assert!(cancel_pair_back(&mut bp)); // duplicate while the parent has not rendered
+        assert!(session.active());
+        bp.settings.bt_pair_modal.as_mut().unwrap().review.editor_back_pending = false; // next frame
+        assert!(cancel_pair_back(&mut bp));
+        assert_eq!(reply.try_recv(), Ok(BtPairDecision::Reject));
+        assert!(!session.active());
+        assert_eq!(bp.focus.current, Some(origin));
+    }
+
+    #[test]
     fn keyboard_has_no_confirm_action_even_if_old_confirm_focus_or_input_remains() {
         use bluez_manager::BtPairDecision;
         let cancel = Id::unique("keyboard-cancel");
@@ -8880,8 +9302,8 @@ mod wave8_settings_tests {
             owner: Some(7), login_epoch: 2, online: true };
         bp.settings.bt_pair_origin = Some(BtPairOrigin::new(ticket, scope, &session));
         bp.settings.bt_cache = Some((at, snap));
-        bp.settings.bt_pair_modal = Some(BtPairModal { prompt: session.visible_prompt().unwrap(),
-            fresh: false, pointer_armed: true });
+        bp.settings.bt_pair_modal = Some(BtPairModal { fresh: false, pointer_armed: true,
+            ..BtPairModal::new(session.visible_prompt().unwrap()) });
         assert!(cancel_pair_back(&mut bp));
         assert_eq!(answer.try_recv(), Ok(BtPairDecision::Reject));
         assert!(bp.settings.bt_pair_modal.is_none());

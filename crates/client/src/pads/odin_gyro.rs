@@ -280,6 +280,18 @@ mod evidence {
         }
     }
 
+    /// A game poll may reread status without a new sample. Only a genuine
+    /// observation supplies Reporting's timestamp; no game receipt outlives
+    /// the original owner lease.
+    pub(super) fn game_status_receipt(
+        status: Option<(OdinGyroStatus, Instant)>,
+        now: Instant,
+        lease_expires: Instant,
+    ) -> (OdinGyroStatus, Instant) {
+        let (value, at) = status.unwrap_or((OdinGyroStatus::Waiting, now));
+        (value, (at + GYRO_REPORT_MAX_AGE).min(lease_expires))
+    }
+
     // InputPlumber v0.83.0 drivers/steam_deck/mod.rs and
     // input/target/steam_deck.rs encode x, -z, y as pitch, yaw, roll.
     // Widen before negation so i16::MIN maps to +2000 without overflow.
@@ -581,7 +593,7 @@ mod evidence {
 pub(super) mod managed {
     use super::{
         OdinGyroSample, OdinGyroStatus,
-        evidence::{HostEvents, Reports, matched_sources},
+        evidence::{HostEvents, Reports, game_status_receipt, matched_sources},
     };
     use crate::pads::{
         GYRO_REPORT_MAX_AGE,
@@ -982,9 +994,7 @@ pub(super) mod managed {
                 if status.is_some() || !ui {
                     // Never carry a passive sequence baseline across a game drain.
                     self.reports = Reports::default();
-                    let now = Instant::now();
-                    let value = status.map_or(OdinGyroStatus::Waiting, |(v, _)| v);
-                    return Some((value, expires.min(now + GYRO_REPORT_MAX_AGE)));
+                    return Some(game_status_receipt(status, Instant::now(), expires));
                 }
             } else {
                 self.lane = Default::default();
@@ -1141,7 +1151,7 @@ pub(super) mod managed {
 mod tests {
     use super::{
         OdinGyroStatus::*,
-        evidence::{Reports, matched_sources},
+        evidence::{Reports, game_status_receipt, matched_sources},
     };
     use crate::pads::GYRO_REPORT_MAX_AGE;
     use std::time::{Duration, Instant};
@@ -1599,10 +1609,86 @@ mod tests {
         assert_eq!(r.status(now).0, Reporting);
         let later = now + GYRO_REPORT_MAX_AGE - Duration::from_millis(1);
         assert!(r.accept(&frame(12, [1, 0, -1]), later));
-        assert_eq!(r.status(later), (Reporting, now));
-        assert_eq!(r.status(now + GYRO_REPORT_MAX_AGE).0, Waiting);
+        let unchanged = r.status(later);
+        assert_eq!(unchanged, (Reporting, now));
+        let expires = now + GYRO_REPORT_MAX_AGE;
+        assert_eq!(
+            game_status_receipt(Some(unchanged), later, expires + GYRO_REPORT_MAX_AGE),
+            (Reporting, expires)
+        );
+        assert_eq!(r.status(expires).0, Waiting);
         assert!(r.accept(&frame(13, [0; 3]), later));
         assert_eq!(r.status(now + GYRO_REPORT_MAX_AGE).0, Waiting);
+    }
+
+    #[test]
+    fn w52_odin_game_receipt_expires_at_sample_age_or_earlier_owner_lease() {
+        use crate::pads::gyro::{GyroActivation, GyroBehavior, GyroConfig};
+
+        let mut reports = Reports::default();
+        let config = GyroConfig {
+            behavior: GyroBehavior::AsMouse,
+            activation: GyroActivation::AlwaysOn,
+            ..Default::default()
+        };
+        let drain = |reports: &mut Reports, sequence, axes, now| {
+            reports
+                .drain_game(&mut Feed::one(frame(sequence, axes)), now, config)
+                .unwrap()
+        };
+        let start = Instant::now();
+        let step = Duration::from_millis(1);
+        let at = start + step;
+        assert_eq!(drain(&mut reports, 1, [1; 3], start), (Waiting, start));
+        assert_eq!(drain(&mut reports, 2, [1; 3], at), (Waiting, at));
+        let report = drain(&mut reports, 3, [2; 3], at + step);
+        assert_eq!(report, (Reporting, at));
+
+        let expires = at + GYRO_REPORT_MAX_AGE;
+        let renewed_age = expires + GYRO_REPORT_MAX_AGE;
+        let lease = renewed_age + GYRO_REPORT_MAX_AGE;
+        let early_lease = at + Duration::from_millis(80);
+        assert_eq!(
+            game_status_receipt(Some(report), at + step, early_lease),
+            (Reporting, early_lease)
+        );
+        // A cached observation returned to Reader at the lease boundary
+        // cannot pass the published receipt's strict now < expires check.
+        assert_eq!(
+            game_status_receipt(Some(report), early_lease, early_lease),
+            (Reporting, early_lease)
+        );
+
+        let just_before = expires - step;
+        let stationary = drain(&mut reports, 4, [2; 3], just_before);
+        assert_eq!(stationary, report); // t=149 ms: no newer observation.
+        assert_eq!(
+            game_status_receipt(Some(stationary), just_before, lease),
+            (Reporting, expires)
+        );
+        assert_eq!(
+            game_status_receipt(Some(stationary), expires, lease),
+            (Reporting, expires)
+        ); // A poll completing late cannot move the deadline.
+        reports.quiet(expires);
+        let quiet = reports.status(expires);
+        assert_eq!(quiet, (Waiting, expires)); // t=150 ms: no live Reporting.
+        assert_eq!(
+            game_status_receipt(Some(quiet), expires, lease),
+            (Waiting, renewed_age)
+        );
+        assert_eq!(
+            game_status_receipt(None, expires, early_lease),
+            (Waiting, early_lease)
+        );
+
+        // A distinct, consecutive packet legitimately recovers Reporting.
+        let motion = drain(&mut reports, 5, [3; 3], expires + step);
+        assert_eq!(motion, (Reporting, expires));
+        assert_eq!(
+            game_status_receipt(Some(motion), expires + step, lease),
+            (Reporting, renewed_age)
+        );
     }
 
     #[test]

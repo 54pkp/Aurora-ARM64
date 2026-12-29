@@ -753,7 +753,21 @@ fn record_play_at(path: &Path, s: PlaySession) {
         return;
     }
     let _guard = PLAYTIME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let raw: Vec<PlaySession> = read(path).unwrap_or_default();
+    // Only an absent ledger is a fresh one. Do not replace bytes we could not read or decode.
+    let raw: Vec<PlaySession> = match std::fs::read_to_string(path) {
+        Ok(json) => match serde_json::from_str(&json) {
+            Ok(sessions) => sessions,
+            Err(err) => {
+                tracing::warn!("offline playtime not recorded: invalid ledger ({:?})", err.classify());
+                return;
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            tracing::warn!("offline playtime not recorded: unreadable ledger ({:?})", err.kind());
+            return;
+        }
+    };
     let merged = merge_play_sessions(&raw, &[s]);
     if merged != raw {
         write(path, &merged);
@@ -1412,6 +1426,82 @@ mod tests {
         assert!(!is_ephemeral(bob));
         clear_ephemeral(alice);
         assert!(!is_ephemeral(alice));
+    }
+
+    fn offline_playtime_append_fixture() -> PlaySession {
+        PlaySession {
+            app_id: 440,
+            start: 1000,
+            seconds: 120,
+            offline: true,
+            reported: false,
+        }
+    }
+
+    #[test]
+    fn recording_offline_playtime_preserves_malformed_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("playtime.json");
+        for original in [
+            b"".as_slice(),
+            br#"[{"app_id":440,"start":1000,"seconds":120,"offline":true},"#.as_slice(),
+            br#"{"pending":[]}"#.as_slice(),
+        ] {
+            std::fs::write(&path, original).unwrap();
+            record_play_at(&path, offline_playtime_append_fixture());
+            assert_eq!(std::fs::read(&path).unwrap().as_slice(), original);
+        }
+    }
+
+    #[test]
+    fn recording_offline_playtime_preserves_non_utf8_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("playtime.json");
+        let original = b"[{\xff}]";
+        std::fs::write(&path, original).unwrap();
+        record_play_at(&path, offline_playtime_append_fixture());
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), original);
+    }
+
+    #[test]
+    fn recording_offline_playtime_creates_a_missing_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("playtime.json");
+        let pending = offline_playtime_append_fixture();
+        assert_eq!(
+            std::fs::read(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        record_play_at(&path, pending.clone());
+        let saved: Vec<PlaySession> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, vec![pending]);
+    }
+
+    #[test]
+    fn recording_offline_playtime_after_partial_ack_retains_receipt_and_delta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("playtime.json");
+        let initial = offline_playtime_append_fixture();
+        record_play_at(&path, initial.clone());
+        let ack = PlaySession { start: 1030, seconds: 30, ..initial.clone() };
+        mark_reported_at(&path, std::slice::from_ref(&ack));
+
+        let extended = PlaySession { seconds: 180, ..initial.clone() };
+        record_play_at(&path, extended.clone());
+        let committed_bytes = std::fs::read(&path).unwrap();
+        record_play_at(&path, extended);
+        assert_eq!(std::fs::read(&path).unwrap(), committed_bytes);
+        let raw: Vec<PlaySession> = serde_json::from_slice(&committed_bytes).unwrap();
+        assert_eq!(
+            raw,
+            vec![
+                PlaySession { seconds: 30, ..initial.clone() },
+                PlaySession { reported: true, ..ack },
+                PlaySession { start: 1060, seconds: 120, ..initial },
+            ]
+        );
+        assert_eq!(playtime_totals(&raw), vec![(440, 180, 150)]);
     }
 
     #[test]
