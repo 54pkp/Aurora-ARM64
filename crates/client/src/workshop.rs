@@ -102,6 +102,202 @@ pub async fn subscribed(conn: &Connection, me: SteamId, app: AppId) -> Result<Ve
     Ok(ids)
 }
 
+/// Native Workshop favorites use the existing PublishedFile list, never
+/// subscription state, download, or a global favorite-count statistic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FavoriteScope {
+    pub owner: SteamId,
+    pub launch_epoch: u64,
+    pub app: AppId,
+    pub item: u64,
+}
+impl FavoriteScope {
+    fn valid(self) -> bool {
+        self.owner != 0 && self.launch_epoch != 0 && self.app != 0
+            && self.app <= i32::MAX as u32 && self.item != 0
+    }
+    pub(crate) fn current(self, owner: SteamId, epoch: u64, online: bool) -> bool {
+        self.valid() && online && self.owner == owner && self.launch_epoch == epoch
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FavoriteOp {
+    Read,
+    Set { expected: bool, desired: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FavoriteFailure { Unavailable, Unconfirmed }
+pub type FavoriteResult = Result<bool, FavoriteFailure>;
+pub(crate) type FavoriteSender = tokio::sync::oneshot::Sender<FavoriteResult>;
+
+/// Cloneable commands still have a single consumer. Dropping the UI's
+/// visit-bound receiver cancels any operation not yet dispatched.
+#[derive(Clone)]
+pub struct FavoriteRequest {
+    scope: FavoriteScope,
+    op: FavoriteOp,
+    reply: Arc<std::sync::Mutex<Option<FavoriteSender>>>,
+}
+
+impl FavoriteRequest {
+    pub fn new(scope: FavoriteScope, op: FavoriteOp)
+        -> Option<(Self, tokio::sync::oneshot::Receiver<FavoriteResult>)>
+    {
+        if !scope.valid() || matches!(op, FavoriteOp::Set { expected, desired } if expected == desired) {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        Some((Self { scope, op, reply: Arc::new(std::sync::Mutex::new(Some(tx))) }, rx))
+    }
+    pub(crate) fn take(&self) -> Option<(FavoriteScope, FavoriteOp, FavoriteSender)> {
+        self.reply.lock().ok()?.take().map(|reply| (self.scope, self.op, reply))
+    }
+    pub(crate) fn reject(&self) {
+        if let Some((_, _, reply)) = self.take() {
+            let _ = reply.send(Err(FavoriteFailure::Unavailable));
+        }
+    }
+}
+
+// A truncated/duplicated/failed favorites list is never authoritative
+// absence. Positive membership requires the exact item on a valid page.
+const FAVORITE_PAGE_SIZE: usize = 100;
+const FAVORITE_MAX_PAGES: u32 = 20;
+
+#[derive(Default)]
+struct FavoriteScan {
+    total: Option<u32>,
+    offset_base: Option<u32>,
+    seen: BTreeSet<u64>,
+}
+impl FavoriteScan {
+    fn page(&mut self, target: u64, total: Option<u32>, start: Option<u32>, ids: &[u64])
+        -> Result<Option<bool>, FavoriteFailure>
+    {
+        let total = total.ok_or(FavoriteFailure::Unavailable)?;
+        // The proto only declares an optional startindex. Accept a
+        // consistent zero- or one-based index when reported; never accept
+        // skipped/overlapping reported positions.
+        if let Some(start) = start {
+            let Some(base) = start.checked_sub(self.seen.len() as u32) else {
+                return Err(FavoriteFailure::Unavailable);
+            };
+            if base > 1 || self.offset_base.is_some_and(|prior| prior != base) {
+                return Err(FavoriteFailure::Unavailable);
+            }
+            self.offset_base = Some(base);
+        }
+        if self.total.is_some_and(|prior| prior != total)
+            || ids.len() > FAVORITE_PAGE_SIZE || self.seen.len().saturating_add(ids.len()) > total as usize
+            || ids.iter().any(|id| *id == 0 || self.seen.contains(id))
+            || ids.iter().copied().collect::<BTreeSet<_>>().len() != ids.len()
+        {
+            return Err(FavoriteFailure::Unavailable);
+        }
+        self.total = Some(total);
+        self.seen.extend(ids.iter().copied());
+        if self.seen.contains(&target) { return Ok(Some(true)); }
+        if self.seen.len() == total as usize { return Ok(Some(false)); }
+        if ids.len() != FAVORITE_PAGE_SIZE { return Err(FavoriteFailure::Unavailable); }
+        Ok(None)
+    }
+}
+
+async fn favorite_read(conn: &Connection, scope: FavoriteScope, live: &impl Fn() -> bool)
+    -> FavoriteResult
+{
+    let mut scan = FavoriteScan::default();
+    for page in 1..=FAVORITE_MAX_PAGES {
+        if !live() { return Err(FavoriteFailure::Unavailable); }
+        let req = CPublishedFileGetUserFilesRequest {
+            steamid: Some(scope.owner), appid: Some(scope.app), page: Some(page),
+            numperpage: Some(FAVORITE_PAGE_SIZE as u32), r#type: Some("myfavorites".into()),
+            ids_only: Some(true), return_vote_data: Some(false), cache_max_age_seconds: Some(0),
+            ..Default::default()
+        };
+        let r: CPublishedFileGetUserFilesResponse = conn.call("PublishedFile.GetUserFiles#1", &req)
+            .await.map_err(|_| FavoriteFailure::Unavailable)?;
+        if !live() { return Err(FavoriteFailure::Unavailable); }
+        let ids: Vec<_> = r.publishedfiledetails.iter().map(|d| d.publishedfileid()).collect();
+        if let Some(found) = scan.page(scope.item, r.total, r.startindex, &ids)? { return Ok(found); }
+    }
+    Err(FavoriteFailure::Unavailable)
+}
+
+// Called only by the authenticated actor after exact owner/login/online
+// admission. No account credentials, local configuration or downloads.
+pub(crate) async fn perform_favorite(
+    conn: Connection, scope: FavoriteScope, op: FavoriteOp, reply: FavoriteSender,
+    current: impl Fn() -> bool,
+) {
+    let result = {
+        let live = || current() && !reply.is_closed() && !conn.is_closed();
+        let work = async {
+            if !live() { return Err(FavoriteFailure::Unavailable); }
+            let details: CPublishedFileGetDetailsResponse = conn.call("PublishedFile.GetDetails#1",
+                &CPublishedFileGetDetailsRequest { publishedfileids: vec![scope.item], ..Default::default() })
+                .await.map_err(|_| FavoriteFailure::Unavailable)?;
+            if !live() || details.publishedfiledetails.len() != 1
+                || !details.publishedfiledetails.iter().all(|d| d.publishedfileid() == scope.item
+                    && d.consumer_appid() == scope.app && d.result() == 1 && !d.banned()) {
+                return Err(FavoriteFailure::Unavailable);
+            }
+            let actual = favorite_read(&conn, scope, &live).await?;
+            let FavoriteOp::Set { expected, desired } = op else { return Ok(actual); };
+            // A late selection or changed server value must not be treated as
+            // permission to toggle. list=2 is the existing Steam favorite
+            // mutation (game_ugc.rs); list 1/subscriptions is not involved.
+            if actual != expected || !live() { return Err(FavoriteFailure::Unconfirmed); }
+            let rc = crate::game_ugc::subscribe(&conn, scope.app, scope.item, 2, desired).await;
+            if rc != net::eresult::OK || !live() { return Err(FavoriteFailure::Unconfirmed); }
+            match favorite_read(&conn, scope, &live).await {
+                Ok(confirmed) if confirmed == desired => Ok(confirmed),
+                _ => Err(FavoriteFailure::Unconfirmed),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), work).await
+            .unwrap_or(Err(FavoriteFailure::Unconfirmed))
+    };
+    if current() && !conn.is_closed() {
+        let _ = reply.send(result);
+    }
+}
+
+#[test]
+fn w52_favorite_scan_requires_complete_exact_membership_and_single_use_scope() {
+    let scope = FavoriteScope { owner: 7, launch_epoch: 9, app: 42, item: 77 };
+    assert!(scope.current(7, 9, true));
+    assert!(!scope.current(8, 9, true) && !scope.current(7, 10, true) && !scope.current(7, 9, false));
+    let (request, mut rx) = FavoriteRequest::new(scope, FavoriteOp::Set { expected: false, desired: true }).unwrap();
+    let duplicate = request.clone();
+    let (_, _, reply) = request.take().unwrap();
+    duplicate.reject();
+    assert!(duplicate.take().is_none());
+    reply.send(Ok(true)).unwrap();
+    assert_eq!(rx.try_recv().unwrap(), Ok(true));
+    assert!(FavoriteRequest::new(scope, FavoriteOp::Set { expected: true, desired: true }).is_none());
+    assert_eq!(FavoriteScan::default().page(77, Some(0), Some(0), &[]), Ok(Some(false)));
+    assert_eq!(FavoriteScan::default().page(77, Some(1), Some(0), &[77]), Ok(Some(true)));
+    assert!(FavoriteScan::default().page(77, None, None, &[]).is_err());
+    assert!(FavoriteScan::default().page(77, Some(2), None, &[1]).is_err());
+    assert!(FavoriteScan::default().page(77, Some(2), None, &[77,77]).is_err());
+    let first: Vec<_> = (1000..1100).collect();
+    let mut scan = FavoriteScan::default();
+    assert_eq!(scan.page(77, Some(101), Some(0), &first), Ok(None));
+    assert_eq!(scan.page(77, Some(101), Some(100), &[77]), Ok(Some(true)));
+    let mut scan = FavoriteScan::default();
+    assert_eq!(scan.page(77, Some(101), Some(1), &first), Ok(None));
+    assert_eq!(scan.page(77, Some(101), Some(101), &[88]), Ok(Some(false)));
+    let mut scan = FavoriteScan::default();
+    assert_eq!(scan.page(77, Some(101), Some(0), &first), Ok(None));
+    assert!(scan.page(77, Some(101), Some(99), &[88]).is_err());
+    let mut scan = FavoriteScan::default();
+    assert_eq!(scan.page(77, Some(101), Some(0), &first), Ok(None));
+    assert!(scan.page(77, Some(100), Some(100), &[]).is_err());
+}
+
 // Consume each requested id once. Never let an unrelated detail choose a path.
 fn take_detail(
     pending: &mut std::collections::BTreeSet<u64>,
