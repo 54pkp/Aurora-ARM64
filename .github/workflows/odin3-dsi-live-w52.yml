@@ -20,8 +20,8 @@ jobs:
       WLR_SHA: 972c7ac44b17828f4702bfae7cd8347346a3fb5b2c1076cfa2c3fcedac5ec343
       # The integrator must replace BOTH literals with the signed raw Git-blob SHA-256.
       # No workflow input, repository variable, download or discovered hash supplies either pin.
-      WLR_DSI_LIVE_HDR_SHA256: 'UNLOCKED'
-      SWAY_DSI_LIVE_COLOR_SHA256: 'UNLOCKED'
+      WLR_DSI_LIVE_HDR_SHA256: 'd1198bbe5f75325226381fffc0375ad72d3cf40bb321876c3f2468eec273fee5'
+      SWAY_DSI_LIVE_COLOR_SHA256: 'bb8c0a51d28378fc2505e8dda55859babda33ade4e2c1ef3712136d957af9683'
     defaults:
       run:
         shell: bash
@@ -105,10 +105,12 @@ jobs:
           a87d767363e3942052b45852e0e95bab09bb5aa00301a9613174ad9153c70dfc  tools/test_odin3_game_input.py
           2e310d776d61309fe966bb4852e427d146e141ce0dc6d3157674f39746802aac  tools/test_odin3_game_scaling.py
           5e5d79a58ade7038d17d25af3447484975c7eb7e0d7a96e150d10f52dd4bf253  tools/test_odin3_present_history.py
+          372897676db425877fa8a82818c79b0e7ed9c6bd19f2097ffad099aae804c373  tools/test_odin3_dsi_live_pair.py
+          1d87fab7675ff5caaf7331e73acde23149d649700f827092fdc96f9e52750f40  tools/test_odin3_wlroots_patch.py
           PINS
           printf '%s  packaging/odin3/experiments/%s\n' \
             "$WLR_SHA" vendor/wlroots-0.20.2.tar.gz \
-            "$WLR_DSI_LIVE_HDR_SHA256" wlroots-0.20.2-dsi-live-hdr.patch \
+            "$WLR_DSI_LIVE_HDR_SHA256" wlroots-0.20.2-dsi-hdr.patch \
             "$SWAY_DSI_LIVE_COLOR_SHA256" sway-1.12-dsi-live-color.patch >> inputs.sha256
           while read -r digest rel; do
             [[ "$digest" =~ ^[0-9a-f]{64}$ && -f "$repo/$rel" && ! -L "$repo/$rel" ]]
@@ -172,7 +174,7 @@ jobs:
             find . -type l -printf 'L %p -> %l\n' | sort
             find . -printf 'M %m %y %p\n' | sort
           )
-          wlr_ops=(wlroots-0.20.2-rotation.patch wlroots-0.20.2-game-capture.patch wlroots-0.20.2-dsi-live-hdr.patch)
+          wlr_ops=(wlroots-0.20.2-rotation.patch wlroots-0.20.2-game-capture.patch wlroots-0.20.2-dsi-hdr.patch)
           sway_ops=(sway-1.12-text-input.patch +include/sway/odin-present.h sway-1.12-presentation.patch
             sway-1.12-titleless-stack.patch sway-1.12-odin-menu.patch +protocols/aurora-odin-menu-v1.xml
             sway-1.12-game-capture.patch +protocols/aurora-game-capture-v1.xml
@@ -235,8 +237,35 @@ jobs:
               tree_manifest "$tree" | cmp "manifests/$name.$((i+1))" -
             done
           }
+          # The signed exact three-layer in-memory replay checks the original
+          # vendor/archive identity before the on-disk stack is changed.
+          python3 -I -B "$repo/tools/test_odin3_dsi_live_pair.py" --wlroots-root "$wlr"
           audit_stack "$wlr" wlroots "${wlr_ops[@]}"
           audit_stack "$sway" sway "${sway_ops[@]}"
+          # The pinned native protocol assertions inspect the real final
+          # reapplied Sway source, never a standalone old patch excerpt. The
+          # preceding audit_stack is the strict combined forward/reverse
+          # replay; do not substitute the separate old-stack replay fixture.
+          python3 -I -B - "$repo/tools/test_odin3_wlroots_patch.py" "$sway" <<'SWAY_NATIVE_TESTS'
+          import runpy, sys, unittest
+          from pathlib import Path
+          native = runpy.run_path(sys.argv[1])["NativeTearLeaseTests"]
+          root = Path(sys.argv[2])
+          class FinalSway(native):
+              @classmethod
+              def setUpClass(cls):
+                  paths = ("sway/ipc-server.c", "sway/desktop/output.c", "sway/ipc-json.c")
+                  cls.native = {p: (root / p).read_text(encoding="utf-8") for p in paths}
+                  cls.ipc, cls.output, cls.presentation = (cls.native[p] for p in paths)
+          old_replay = "test_pinned_sway_both_patch_chains_without_writing"
+          names = unittest.defaultTestLoader.getTestCaseNames(native)
+          if names.count(old_replay) != 1 or len(names) != 11:
+              sys.exit("unexpected pinned native assertion inventory")
+          suite = unittest.TestSuite(FinalSway(n) for n in names if n != old_replay)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun != 10 or result.skipped or not result.wasSuccessful():
+              sys.exit("combined Sway native source assertions failed")
+          SWAY_NATIVE_TESTS
           for item in odin-menu game-capture game-input game-scaling; do
             xml="aurora-$item-v1.xml"
             cmp "$pack/$xml" "$sway/protocols/$xml"
@@ -420,7 +449,7 @@ jobs:
               "source_sha256": inputs, "product_sha256": {n: sha(stage / n) for n in ("sway","swaymsg","libwlroots-0.20.so")},
               "lut_sha256": json.loads((stage / "proof/four-luts.json").read_text()),
               "private_same_root_ldd": "proof/sway.ldd.txt", "private_prefix_ldd": "proof/private-prefix.ldd.txt",
-              "boundaries": "proof/stack-boundaries.sha256", "native_tests": ["present-history","present-series","policy-positive","policy-negative"],
+              "boundaries": "proof/stack-boundaries.sha256", "native_tests": ["wlroots-live-stack-replay","sway-native-postimage-10","present-history","present-series","policy-positive","policy-negative"],
               "hardware_scanout_panel": "NOT_RUN", "production_install": "NOT_RUN",
           }
           (stage / "BUILD-PROVENANCE.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
