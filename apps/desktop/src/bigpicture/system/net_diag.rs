@@ -2137,7 +2137,9 @@ IP4.DNS[2]:8.8.8.8
             "GENERAL.DEVICE:fixture0\nGENERAL.STATE:100\n",
             "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/4\n",
             "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+            // Link-wide NoInternet needs an explicit negative result from both families.
             "GENERAL.IP4-CONNECTIVITY:1\n",
+            "GENERAL.IP6-CONNECTIVITY:1\n",
         );
         let local = "169.254.20.8/16";
         let preferred = "192.0.2.42/24";
@@ -2160,6 +2162,32 @@ IP4.DNS[2]:8.8.8.8
             assert_eq!(sample.routes.ipv4, preferred);
             assert_eq!(sample.routes.gateway4, "192.0.2.1");
             assert_eq!(sample.routes.dns, ["192.0.2.53"]);
+        }
+    }
+
+    #[test]
+    fn w52_ipv4_display_keeps_unknown_ipv6_distinct_from_no_internet() {
+        let link = concat!(
+            "GENERAL.DEVICE:wlan-fixture\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+            "GENERAL.IP4-CONNECTIVITY:1 (none)\n",
+            "IP4.DNS[1]:192.0.2.53\n",
+        );
+        for ipv6 in ["", "GENERAL.IP6-CONNECTIVITY:0 (unknown)\n"] {
+            for (addresses, expected) in [
+                ("", ""),
+                ("IP4.ADDRESS[1]:169.254.20.8/16\n", "169.254.20.8/16"),
+                (
+                    "IP4.ADDRESS[1]:169.254.20.8/16\nIP4.ADDRESS[2]:192.0.2.42/24\n",
+                    "192.0.2.42/24",
+                ),
+            ] {
+                let input = format!("{link}{ipv6}{addresses}");
+                let WifiLinkReadback::Associated(detail) = parse_nmcli_wifi_readback(&input) else {
+                    panic!("IPv4 address and DNS data cannot decide an unknown IPv6 result");
+                };
+                assert_eq!(detail.ip4_address, expected);
+                assert_eq!(detail.dns, ["192.0.2.53"]);
+            }
         }
     }
 
