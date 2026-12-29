@@ -3571,6 +3571,7 @@ fn build_home_model(
     // Counts use the whole roster; layout groups valid live AppIDs without dropping people.
     let mut friends = Vec::new();
     let mut friend_favorites = Vec::new();
+    let seen_at = friend_wall_seconds();
     for (p, online, favorite) in roster {
         let game_app_id = p.game_app_id.filter(|&id| online && id != 0);
         let owns_game = game_app_id.is_some_and(|gid| {
@@ -3580,7 +3581,7 @@ fn build_home_model(
         let status_text = if !f.app.state.online() {
             t!("Unknown").to_string()
         } else if !online {
-            t!("Offline").to_string()
+            friend_offline_status(p, seen_at)
         } else if let Some(gid) = game_app_id {
             p.game_name.as_ref().filter(|n| !n.trim().is_empty()).cloned()
                 .or_else(|| f.app.state.app_name(gid).map(String::from))
@@ -24171,44 +24172,42 @@ impl FriendInviteScope {
 }
 
 #[derive(Clone, PartialEq)]
-struct FriendInvitePresentation {
+struct FriendInvitePresentation<A = crate::shell::Invite> {
     scope: FriendInviteScope,
-    action: crate::shell::Invite,
+    action: A,
     rect: Rect,
     clip: Rect,
 }
 
 #[derive(Clone)]
-struct FriendInviteWitness {
-    shown: FriendInvitePresentation,
+struct FriendInviteWitness<A = crate::shell::Invite> {
+    shown: FriendInvitePresentation<A>,
     frame: u64,
     focused: bool,
     down: Option<super::RecordingContactDown>,
 }
 
-impl FriendInviteWitness {
-    fn continues(&self, shown: &FriendInvitePresentation, frame: u64) -> bool {
+impl<A: PartialEq> FriendInviteWitness<A> {
+    fn continues(&self, shown: &FriendInvitePresentation<A>, frame: u64) -> bool {
         self.frame.checked_add(1) == Some(frame) && self.shown == *shown
     }
 }
 
-fn friend_invite_accepts(
-    bp: &mut BigPicture, ui: &Ui, f: &Frame, shown: FriendInvitePresentation,
+fn friend_invite_accepts<A: Clone + PartialEq + Send + Sync + 'static>(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, shown: FriendInvitePresentation<A>,
     lane: u8, hit: &Hit, controller_before: bool,
 ) -> bool {
     if ui.ctx().current_pass_index() != 0 {
         return false;
     }
-    let state = &f.app.state;
     let cache = Id::unique(("bp-friend-invite-witness", ui.ctx().viewport_id(), lane));
     let frame = ui.ctx().cumulative_frame_nr();
-    let prior = ui.ctx().data(|d| d.get_temp::<FriendInviteWitness>(cache));
+    let prior = ui.ctx().data(|d| d.get_temp::<FriendInviteWitness<A>>(cache));
     let full = super::recording_full_rect(shown.rect, shown.clip);
     let visible = full && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
         && super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()
-        && !f.app.demo && !f.app.exiting && state.online()
-        && state.phase == client::state::Phase::LoggedIn
-        && bp.page() == Page::Friend(shown.scope.recipient) && !bp.focus.moved
+        && friend_page_scope(bp, f.app, shown.scope.recipient) == Some(shown.scope)
+        && !bp.focus.moved
         && hit.response.as_ref().is_some_and(|r| r.enabled() && r.interact_rect == shown.rect);
     let prior = prior.filter(|w| visible && w.continues(&shown, frame));
     let pointer_allowed = prior.is_some() && !controller_before && !bp.recording_fresh_a;
@@ -24229,7 +24228,7 @@ fn friend_invite_accepts(
         if visible {
             d.insert_temp(cache, FriendInviteWitness { shown, frame, focused: hit.focused, down });
         } else {
-            d.remove::<FriendInviteWitness>(cache);
+            d.remove::<FriendInviteWitness<A>>(cache);
         }
     });
     if !full && hit.focused && hit.activated {
@@ -24321,6 +24320,199 @@ fn w40_friend_invite_ids_and_input_do_not_follow_ordinals() {
     assert!(!super::recording_contact_edges(&[click(false)], moved.rect, down, false).1);
 }
 
+fn friend_wall_seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn friend_reported_logoff(persona: &model::Persona, now: u64) -> Option<u64> {
+    (persona.state == PersonaState::Offline).then_some(persona.last_logoff).flatten()
+        .filter(|&reported| reported != 0 && reported <= now)
+}
+
+fn friend_offline_status(persona: &model::Persona, now: u64) -> String {
+    if let Some(reported) = friend_reported_logoff(persona, now) {
+        t!("Last online {when}", when = ui::ago(reported))
+    } else {
+        t!("Offline").to_owned()
+    }
+}
+
+fn live_friend_owner(state: &client::State, recipient: model::SteamId) -> Option<model::SteamId> {
+    let owner = crate::offline_ui::session_owner(state)?;
+    (state.online() && recipient != 0 && recipient != owner
+        && state.friends.get(&recipient) == Some(&model::Relationship::Friend)
+        && state.personas.get(&recipient).is_some_and(|p| p.steam_id == recipient))
+        .then_some(owner)
+}
+
+fn friend_page_scope(bp: &BigPicture, app: &SteamApp, recipient: model::SteamId) -> Option<FriendInviteScope> {
+    if app.demo || app.exiting || bp.page() != Page::Friend(recipient) {
+        return None;
+    }
+    Some(FriendInviteScope {
+        owner: live_friend_owner(&app.state, recipient)?,
+        login: app.qam_identity_epochs().0,
+        launch: app.state.launch_epoch,
+        visit: bp.page_focus_epoch,
+        recipient,
+    })
+}
+
+fn friend_public_status(state: &client::State, persona: &model::Persona, current: bool) -> String {
+    if !current {
+        t!("Unknown").to_owned()
+    } else if chat_history::presence_hidden(persona) {
+        friend_offline_status(persona, friend_wall_seconds())
+    } else {
+        crate::shell::status_text(state, persona)
+    }
+}
+
+fn friend_public_game(persona: &model::Persona, current: bool) -> Option<model::AppId> {
+    persona.game_app_id.filter(|app| *app != 0 && current && !chat_history::presence_hidden(persona))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FriendJoinReview {
+    app: model::AppId,
+    args: String,
+    // Retain the source as well as normalized args: a new provider must not
+    // inherit a press, even if it happens to produce the same connect text.
+    rich_connect: Option<String>,
+    server: Option<String>,
+    lobby: Option<u64>,
+}
+
+fn friend_join_review(persona: &model::Persona, current: bool) -> Option<FriendJoinReview> {
+    Some(FriendJoinReview {
+        app: friend_public_game(persona, current)?,
+        args: persona.join_args()?,
+        rich_connect: persona.connect.clone(),
+        server: persona.server.clone(),
+        lobby: persona.lobby,
+    })
+}
+
+fn friend_account_pin(prefs: &crate::app::Prefs, owner: model::SteamId, recipient: model::SteamId) -> bool {
+    prefs.favorite_friends_by_account.get(&owner).is_some_and(|ids| ids.contains(&recipient))
+}
+
+fn friend_write_account_pin(
+    prefs: &mut crate::app::Prefs, owner: model::SteamId, recipient: model::SteamId, expected: bool,
+) -> Option<bool> {
+    if owner == 0 || recipient == 0 || owner == recipient || friend_account_pin(prefs, owner, recipient) != expected {
+        return None;
+    }
+    // Use the same per-account store Home reads. Never migrate an unscoped
+    // legacy list on this gesture; normal authenticated login owns migration.
+    let ids = prefs.favorite_friends_by_account.entry(owner).or_default();
+    if expected {
+        ids.retain(|&id| id != recipient);
+    } else {
+        ids.push(recipient);
+    }
+    let readback = friend_account_pin(prefs, owner, recipient);
+    (readback != expected).then_some(readback)
+}
+
+#[test]
+fn w52_friend_public_presence_retires_game_and_last_seen_without_evidence() {
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 41, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    let mut friend = model::Persona {
+        steam_id: 100, state: PersonaState::Online, name: "fixture".into(),
+        game_app_id: Some(7), game_name: Some("synthetic stale game".into()),
+        last_logoff: Some(500), lobby: Some(55), ..Default::default()
+    };
+    state.friends.insert(100, model::Relationship::Friend);
+    state.personas.insert(100, friend.clone());
+    assert_eq!(live_friend_owner(&state, 100), Some(41));
+    assert_eq!(friend_public_game(&friend, true), Some(7));
+    assert_eq!(friend_join_review(&friend, true).map(|r| r.app), Some(7));
+    assert_eq!(friend_reported_logoff(&friend, 600), None);
+    for hidden in [PersonaState::Offline, PersonaState::Invisible] {
+        friend.state = hidden;
+        assert!(friend.in_game()); // Raw stale fields still exist.
+        assert_eq!(friend_public_game(&friend, true), None);
+        assert!(friend_join_review(&friend, true).is_none());
+        assert_eq!(chat_history::presence_accent_color(&friend, &ui::Theme::default(), true),
+            chat_history::STEAM_FRIEND_OFFLINE);
+        assert!(!friend_public_status(&state, &friend, true).contains("synthetic stale game"));
+    }
+    friend.state = PersonaState::Offline;
+    assert_eq!(friend_reported_logoff(&friend, 600), Some(500));
+    assert_eq!(friend_reported_logoff(&friend, 499), None);
+    friend.last_logoff = Some(0);
+    assert_eq!(friend_reported_logoff(&friend, 600), None);
+    state.friends.insert(100, model::Relationship::Blocked);
+    assert_eq!(live_friend_owner(&state, 100), None);
+    state.friends.insert(100, model::Relationship::Friend);
+    state.personas.get_mut(&100).unwrap().steam_id = 101;
+    assert_eq!(live_friend_owner(&state, 100), None);
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert_eq!(live_friend_owner(&state, 100), None);
+    assert_eq!(friend_public_status(&state, &friend, false), t!("Unknown"));
+}
+
+#[test]
+fn w52_friend_join_witness_rejects_changed_source_and_favorite_uses_exact_account() {
+    let scope = FriendInviteScope { owner: 41, login: 2, launch: 3, visit: 4, recipient: 100 };
+    let action = FriendJoinReview {
+        app: 7, args: "+connect synthetic.test:27015".into(),
+        rich_connect: None, server: Some("synthetic.test:27015".into()), lobby: None,
+    };
+    let rect = Rect::from_min_size(pos2(20.0, 18.0), vec2(110.0, 45.0));
+    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(130.0, 90.0));
+    let shown = FriendInvitePresentation { scope, action, rect, clip };
+    let prior = FriendInviteWitness { shown: shown.clone(), frame: 30, focused: true, down: None };
+    assert!(prior.continues(&shown, 31));
+    assert!(!prior.continues(&shown, 32)); // Broken relationship/visibility, then same numerical ID.
+    let mut changed = shown.clone();
+    changed.action.rich_connect = Some(changed.action.args.clone());
+    assert!(!prior.continues(&changed, 31)); // Same normalized args, different source.
+    changed = shown.clone();
+    changed.scope.login += 1;
+    assert!(!prior.continues(&changed, 31));
+    changed.scope.login = scope.login;
+    changed.scope.visit += 1;
+    assert!(!prior.continues(&changed, 31));
+    assert!(!super::recording_full_rect(rect.translate(vec2(1.0, 0.0)), clip));
+
+    let mut prefs = crate::app::Prefs::default();
+    prefs.favorite_friends.push(100); // Legacy unscoped list is not proof for either user.
+    assert!(!friend_account_pin(&prefs, 41, 100));
+    assert_eq!(friend_write_account_pin(&mut prefs, 0, 100, false), None);
+    assert_eq!(friend_write_account_pin(&mut prefs, 41, 41, false), None);
+    assert_eq!(friend_write_account_pin(&mut prefs, 41, 100, false), Some(true));
+    assert_eq!(friend_write_account_pin(&mut prefs, 41, 100, false), None); // stale gesture
+    assert!(!friend_account_pin(&prefs, 42, 100));
+    assert_eq!(friend_write_account_pin(&mut prefs, 42, 100, false), Some(true));
+    assert_eq!(friend_write_account_pin(&mut prefs, 41, 100, true), Some(false));
+    assert!(friend_account_pin(&prefs, 42, 100));
+    assert_eq!(prefs.favorite_friends, vec![100]);
+}
+
+#[test]
+fn w52_friend_back_restores_the_exact_roster_row() {
+    let mut bp = BigPicture::game_drawer();
+    bp.switch_tab(Tab::Friends, 0.1, true);
+    let source = friend_row_id(100);
+    assert_ne!(source, friend_row_id(101));
+    bp.focus.current = Some(source);
+    bp.open(Page::Friend(100), 0.2);
+    assert_eq!(bp.page(), Page::Friend(100));
+    bp.focus.current = Some(Id::unique(("bp-friend-act", "favorite")));
+    bp.back(0.3);
+    assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+    assert_eq!(bp.focus.current, Some(source));
+}
+
+fn friend_action_clip(ui: &Ui, f: &Frame) -> Rect {
+    ui.clip_rect().intersect(ui.ctx().content_rect()).intersect(f.view)
+}
+
 /// A friend: who they are, what they play, and what you can do together.
 fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: model::SteamId) -> f32 {
     let s = f.s;
@@ -24333,7 +24525,11 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
         ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, bg);
     }
     let fr = f.app.state.persona(id);
-    let color = chat_history::presence_accent_color(&fr, &f.t, steam_skin);
+    let scope = friend_page_scope(bp, f.app, id);
+    let game = friend_public_game(&fr, scope.is_some());
+    let color = if scope.is_some() {
+        chat_history::presence_accent_color(&fr, &f.t, steam_skin)
+    } else if steam_skin { chat_history::STEAM_FRIEND_OFFLINE } else { f.t.text_faint };
     let p = ui.painter().clone();
     if steam_skin {
         let card = Rect::from_min_size(pos2(left - 12.0 * s, y - 12.0 * s), vec2(f.view.width() - 2.0 * f.pad + 24.0 * s, 208.0 * s));
@@ -24357,8 +24553,8 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
     let tx = av.right() + 44.0 * s;
     let tw = f.view.right() - f.pad - tx;
     paint::line(&p, pos2(tx, av.center().y - 10.0 * s), Align2::LEFT_BOTTOM, &fr.display_name(), w::font_bold(52.0 * s), f.t.text, tw);
-    paint::line(&p, pos2(tx, av.center().y + 6.0 * s), Align2::LEFT_TOP, &crate::shell::status_text(&f.app.state, &fr), w::font_medium(26.0 * s), color, tw);
-    if let Some(g) = fr.game_app_id.filter(|_| fr.in_game()) {
+    paint::line(&p, pos2(tx, av.center().y + 6.0 * s), Align2::LEFT_TOP, &friend_public_status(&f.app.state, &fr, scope.is_some()), w::font_medium(26.0 * s), color, tw);
+    if let Some(g) = game {
         bp.bg_want = Some(g);
     }
     y = av.bottom() + 56.0 * s;
@@ -24394,22 +24590,25 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
         }
     };
     let static_action = |key: &'static str| Id::unique(("bp-friend-act", key));
-    let game = fr.game_app_id.filter(|_| fr.in_game());
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let game_name = game.map(|g| f.app.state.app_name(g).map(String::from).unwrap_or_else(|| t!("the game").to_string()));
-    if let (Some(g), Some(args)) = (game, fr.join_args()) {
-        if next(bp, ui, f, static_action("join"), icons::PLAY, t!("Join game"), Kind::Play).1.activated {
+    if let (Some(scope), Some(review)) = (scope, friend_join_review(&fr, scope.is_some())) {
+        let action = static_action("join");
+        let controller_before = bp.focus.controller_press_on(action);
+        let (rect, hit) = next(bp, ui, f, action, icons::PLAY, t!("Join game"), Kind::Play);
+        let shown = FriendInvitePresentation { scope, action: review.clone(), rect, clip: friend_action_clip(ui, f) };
+        if friend_invite_accepts(bp, ui, f, shown, 3, &hit, controller_before) {
+            let FriendJoinReview { app: g, args, .. } = review;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             crate::shell::join_friend(f.app, &fr, g, args, f.actions);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let name = game_name.clone().unwrap_or_default();
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            match f.app.local.games.iter().find(|x| x.app_id == g) {
-                Some(installed) => {
-                    f.actions.push(Action::JoinGame { app_id: installed.app_id, connect: args });
-                    f.actions.push(Action::Toast(t!("Joining {name} in {game}…", name = fr.display_name(), game = name)));
+            {
+                let name = f.app.state.app_name(g).map(String::from).unwrap_or_else(|| t!("the game").to_owned());
+                match f.app.local.games.iter().find(|x| x.app_id == g) {
+                    Some(installed) => {
+                        f.actions.push(Action::JoinGame { app_id: installed.app_id, connect: args });
+                        f.actions.push(Action::Toast(t!("Joining {name} in {game}…", name = fr.display_name(), game = name)));
+                    }
+                    None => f.actions.push(Action::Toast(t!("Install {game} to join {name}.", game = name, name = fr.display_name()))),
                 }
-                None => f.actions.push(Action::Toast(t!("Install {game} to join {name}.", game = name, name = fr.display_name()))),
             }
         }
     }
@@ -24417,31 +24616,42 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
         open_chat_reviewed(bp,f,ChatTarget::Friend(id));
         return y + 112.0 * s - top;
     }
-    let scope = FriendInviteScope {
-        owner: f.app.state.steam_id,
-        login: f.app.qam_identity_epochs().0,
-        launch: f.app.state.launch_epoch,
-        visit: bp.page_focus_epoch,
-        recipient: id,
-    };
-    let mut sent = false;
-    for (invite, label) in crate::shell::invite_options(&f.app.state) {
-        let (lane, action) = scope.action(&invite);
+    if let Some(scope) = scope {
+        let expected = friend_account_pin(&f.app.prefs, scope.owner, id);
+        let label = if expected { t!("Remove from Favorites") } else { t!("Add to Favorites") };
+        let action = static_action("favorite");
         let controller_before = bp.focus.controller_press_on(action);
-        let (rect, hit) = next(bp, ui, f, action, icons::USER_PLUS, &label, Kind::Secondary);
-        let clip = ui.clip_rect().intersect(ui.ctx().content_rect()).intersect(f.view);
-        let shown = FriendInvitePresentation { scope, action: invite, rect, clip };
-        let invite = shown.action.clone();
-        if friend_invite_accepts(bp, ui, f, shown, lane, &hit, controller_before) && !sent {
-            // Leave final relationship, live options and transport checks with
-            // the existing sender. A revealed row alone never sends anything.
-            crate::shell::send_invite(f.app, &fr, invite, f.actions);
-            sent = true;
+        let (rect, hit) = next(bp, ui, f, action, icons::STAR, label, Kind::Secondary);
+        let shown = FriendInvitePresentation { scope, action: expected, rect, clip: friend_action_clip(ui, f) };
+        if friend_invite_accepts(bp, ui, f, shown, 4, &hit, controller_before)
+            && friend_write_account_pin(&mut f.app.prefs, scope.owner, id, expected).is_some()
+        {
+            // Read the actual changed preference again on the next frame. B
+            // still owns the original page/focus snapshot; never reopen Home.
+            ui.ctx().request_repaint();
         }
-    }
-    if let Some(g) = game {
-        if next(bp, ui, f, static_action("game"), icons::CONTROLLER, t!("Game details"), Kind::Secondary).1.activated {
-            open_game(bp, f, g);
+
+        let mut sent = false;
+        for (invite, label) in crate::shell::invite_options(&f.app.state) {
+            let (lane, action) = scope.action(&invite);
+            let controller_before = bp.focus.controller_press_on(action);
+            let (rect, hit) = next(bp, ui, f, action, icons::USER_PLUS, &label, Kind::Secondary);
+            let shown = FriendInvitePresentation { scope, action: invite.clone(), rect, clip: friend_action_clip(ui, f) };
+            if friend_invite_accepts(bp, ui, f, shown, lane, &hit, controller_before) && !sent {
+                // Leave final relationship, live options and transport checks
+                // with the existing sender. Revealing a row never sends.
+                crate::shell::send_invite(f.app, &fr, invite, f.actions);
+                sent = true;
+            }
+        }
+        if let Some(g) = game {
+            let action = static_action("game");
+            let controller_before = bp.focus.controller_press_on(action);
+            let (rect, hit) = next(bp, ui, f, action, icons::CONTROLLER, t!("Game details"), Kind::Secondary);
+            let shown = FriendInvitePresentation { scope, action: g, rect, clip: friend_action_clip(ui, f) };
+            if friend_invite_accepts(bp, ui, f, shown, 5, &hit, controller_before) {
+                open_game(bp, f, g);
+            }
         }
     }
     if next(bp, ui, f, static_action("profile"), icons::USER_CIRCLE, t!("View profile"), Kind::Secondary).1.activated {
@@ -24644,6 +24854,124 @@ fn narrow_chat_composer_keeps_send_inside_viewport() {
         assert!(emo + gap + send + if stack { 0.0 } else { field + gap } <= width + 0.01);
         assert_eq!(stack, width < 388.0);
     }
+}
+
+#[derive(Clone, Copy)]
+struct ChatComposerBudget {
+    bottom: f32,
+    field_bottom: f32,
+    field_room: f32,
+    actions: bool,
+}
+
+fn chat_composer_budget(
+    top: f32, limit: f32, line: f32, footer: f32, button: f32, gap: f32, stacked: bool,
+) -> Option<ChatComposerBudget> {
+    let height = limit - top;
+    if !height.is_finite() || height <= 0.0 {
+        return None;
+    }
+    // In a cramped viewport spend the space on the editor, not decorative
+    // padding or the optional second button row. Never put a hit under OSK.
+    let bottom = limit - footer.min((height - line).max(0.0) * 0.5);
+    let room = bottom - top;
+    let actions = room >= if stacked { button + gap + line } else { button.max(line) };
+    let field_bottom = bottom - if stacked && actions { button + gap } else { 0.0 };
+    Some(ChatComposerBudget { bottom, field_bottom, field_room: field_bottom - top, actions })
+}
+
+fn chat_editor_hpad(width: f32, preferred: f32) -> f32 {
+    preferred.min(width * 0.25)
+}
+
+fn chat_editor_clip(field: Rect, view: Rect, hpad: f32, vpad: f32, line: f32) -> Rect {
+    let vpad = vpad.min((field.height() - line).max(0.0) * 0.5);
+    field.shrink2(vec2(hpad, vpad)).intersect(view)
+}
+
+fn chat_editor_origin(clip: Rect, local_caret: Rect, caret_width: f32) -> egui::Pos2 {
+    let x = (local_caret.right() + caret_width - clip.width()).max(0.0);
+    let y = if local_caret.height() <= clip.height() {
+        (local_caret.bottom() - clip.height()).max(0.0)
+    } else {
+        (local_caret.center().y - 0.5 * clip.height()).max(0.0)
+    };
+    clip.min - vec2(x, y)
+}
+
+fn chat_editor_caret(clip: Rect, caret: Rect, stroke: f32) -> (f32, std::ops::RangeInclusive<f32>) {
+    let half = 0.5 * stroke;
+    let x = (caret.right() + half).clamp(clip.left() + half, (clip.right() - half).max(clip.left() + half));
+    let y1 = caret.top().clamp(clip.top(), clip.bottom());
+    let y2 = caret.bottom().clamp(y1, clip.bottom());
+    (x, y1..=y2)
+}
+
+#[test]
+fn w52_chat_editor_budget_preserves_editing_and_pads_only_available_space() {
+    for s in [1.0_f32, 1.15, 1.42, 1.5, 2.07] {
+        let line = 21.0 * s;
+        for width in [0.75_f32, 28.0, 120.0, 180.0, 600.0] {
+            for height in [1.0_f32, 16.0, 35.0, 70.0, 130.0, 350.0] {
+                for stacked in [false, true] {
+                    let top = 63.0;
+                    let view = Rect::from_min_size(pos2(13.0, top), vec2(width, height));
+                    let budget = chat_composer_budget(top, view.bottom(), line, 12.0 * s, 48.0 * s, 10.0 * s, stacked).unwrap();
+                    let field = Rect::from_min_max(view.min, pos2(view.right(), budget.field_bottom));
+                    let inner = chat_editor_clip(field, view, chat_editor_hpad(width, 16.0 * s), 9.0 * s, line);
+                    assert!(inner.is_positive());
+                    assert_eq!(inner.intersect(view), inner);
+                    assert!(inner.bottom() <= budget.bottom && budget.bottom <= view.bottom());
+                    if height < line { assert!(!budget.actions); }
+                    if stacked && budget.actions { assert!(budget.bottom - budget.field_bottom >= 58.0 * s - 0.001); }
+                }
+            }
+        }
+    }
+    assert!(chat_composer_budget(200.0, 200.0, 21.0, 12.0, 48.0, 10.0, true).is_none());
+    let open = chat_composer_budget(110.0, 130.0, 21.0, 12.0, 48.0, 10.0, true).unwrap();
+    let closed = chat_composer_budget(110.0, 420.0, 21.0, 12.0, 48.0, 10.0, true).unwrap();
+    assert!(!open.actions && closed.actions && closed.field_room > open.field_room);
+}
+
+#[test]
+fn w52_chat_editor_selected_unicode_and_caret_share_one_visible_clip() {
+    let ctx = egui::Context::default();
+    let original = "中中中中中中中中e\u{301}\n👩\u{200d}💻第一行很长\n最后一行".repeat(8);
+    let mut receipts = 0;
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 310.0));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        for width in [24.0, 43.0, 100.0] {
+            for height in [8.0, 21.0, 58.0] {
+                let clip = Rect::from_min_size(pos2(15.0, 40.0), vec2(width, height));
+                let mut galley = ui.fonts_mut(|fonts| fonts.layout_job(egui::text::LayoutJob::simple(
+                    original.clone(), egui::FontId::proportional(18.0), Color32::WHITE, clip.width(),
+                )));
+                assert!(galley.rows.len() > 4);
+                let indices = [0, 9, original.chars().count()];
+                for index in indices {
+                    let local = galley.pos_from_cursor(egui::text::CCursor::new(index));
+                    let at = chat_editor_origin(clip, local, 3.0);
+                    let caret = local.translate(at.to_vec2());
+                    let (x, visible) = chat_editor_caret(clip, caret, 3.0);
+                    assert!(x >= clip.left() && x <= clip.right());
+                    assert!(*visible.start() >= clip.top() && *visible.end() <= clip.bottom());
+                    assert!(*visible.end() > *visible.start());
+                    if index == indices[2] {
+                        paint_chat_partial_selection(&mut galley, ui.visuals(), 8..20, Color32::DARK_BLUE, Color32::WHITE);
+                        let ink = ui.painter().with_clip_rect(clip);
+                        assert_eq!(ink.clip_rect(), clip);
+                        ink.galley(at, galley.clone(), Color32::WHITE);
+                        ink.vline(x, visible, egui::Stroke::new(3.0, Color32::WHITE));
+                    }
+                    receipts += 1;
+                }
+                assert_eq!(galley.job.text, original);
+            }
+        }
+    });
+    out.textures_delta.clear();
+    assert!(receipts >= 27); // Egui may replay a safe sizing pass.
 }
 
 // Paint the keyboard-owned Unicode range in the existing clipped galley,
@@ -24987,8 +25315,11 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let (name, status, avatar, color, peer_status_kind) = match target {
         ChatTarget::Friend(id) => {
             let friend = f.app.state.persona(id);
-            let status = if f.app.state.is_typing(id) { t!("typing…").into() } else { crate::shell::status_text(&f.app.state, &friend) };
-            let kind = match FriendGroup::classify(&friend) {
+            let live = live_friend_owner(&f.app.state, id).is_some();
+            let visible = live && !chat_history::presence_hidden(&friend);
+            let status = if visible && f.app.state.is_typing(id) { t!("typing…").into() }
+                else { friend_public_status(&f.app.state, &friend, live) };
+            let kind = match if visible { FriendGroup::classify(&friend) } else { FriendGroup::Offline } {
                 FriendGroup::InGame => super::steam_skin_views::FriendStatus::InGame,
                 FriendGroup::Online => super::steam_skin_views::FriendStatus::Online,
                 FriendGroup::Offline => super::steam_skin_views::FriendStatus::Offline,
@@ -24997,7 +25328,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 friend.display_name(),
                 status,
                 art::avatar_full(friend.avatar_hash.as_deref()),
-                chat_history::presence_accent_color(&friend, &f.t, steam_skin),
+                if live {
+                    chat_history::presence_accent_color(&friend, &f.t, steam_skin)
+                } else if steam_skin { chat_history::STEAM_FRIEND_OFFLINE } else { f.t.text_faint },
                 kind,
             )
         }
@@ -25024,13 +25357,31 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     }
     let connected = f.app.state.online();
     bp.drafts.render_connected(target, connected);
-    let p = ui.painter().clone();
+    let screen = ui.max_rect();
+    let input_bottom = chat_composer_input_bottom(
+        ui.ctx(), screen, f.view.bottom(), s, bp.chat_keys.then_some(&bp.osk),
+    ).min(f.view.bottom());
+    let mut editor_view = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+    editor_view.max.y = editor_view.max.y.min(input_bottom);
+    let font = w::font_semibold(if steam_skin { 18.0 * s } else { 26.0 * s });
+    let line_h = ui.fonts_mut(|fonts| fonts.row_height(&font)).max(1.0);
 
-    // Who you're talking to.
-    let head_y = f.view.top() + 6.0 * s;
-    let av_side = if steam_skin { 52.0 * s } else { 64.0 * s };
+    // Who you're talking to. Preserve visit/login/composer handling in the
+    // header even when only a short clipped header fits above the keyboard.
+    let room = editor_view.height().max(0.0);
+    let nominal_avatar = if steam_skin { 52.0 * s } else { 64.0 * s };
+    let normal_head_h = nominal_avatar + if steam_skin { 18.0 * s } else { 24.0 * s };
+    let head_h = normal_head_h.min((room - line_h).max(room * 0.5));
+    let header_scale = (head_h / normal_head_h).clamp(0.0, 1.0);
+    let head_y = editor_view.top() + 6.0 * s * header_scale;
+    let av_side = nominal_avatar * header_scale;
     let av = Rect::from_min_size(pos2(left, head_y), vec2(av_side, av_side));
-    let mut head_bottom = av.bottom() + if steam_skin { 12.0 * s } else { 18.0 * s };
+    let mut head_bottom = editor_view.top() + head_h;
+    let root_clip = ui.clip_rect();
+    ui.set_clip_rect(editor_view.intersect(Rect::from_min_max(
+        editor_view.min, pos2(editor_view.right(), head_bottom),
+    )));
+    let p = ui.painter().clone();
     if steam_skin {
         let top_bar = Rect::from_min_max(pos2(f.view.left(), f.view.top()), pos2(f.view.right(), head_bottom));
         p.rect_filled(top_bar, egui::CornerRadius::ZERO, super::steam_skin::SpPalette::GREYNEUTRAL_4);
@@ -25078,6 +25429,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         color,
         header_right - tx,
     );
+    ui.set_clip_rect(root_clip);
+    let p = ui.painter().clone();
 
     let pending_url_key = Id::unique(("bp-chat-pending-url", target));
     let mut pending_url = ui
@@ -25122,8 +25475,11 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             .map(|entry| (super::steam_ui::VoiceRoute::Group(group), entry.subtitle)),
         _ => None,
     };
-    if let Some((route, subtitle)) = voice_route {
-        let rect = Rect::from_min_size(pos2(left,head_bottom), vec2((right-left).max(1.0), (48.0*s).max(paint::MIN_HIT_TARGET_PX)));
+    let voice_h = (48.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    if let Some((route, subtitle)) = voice_route
+        && editor_view.bottom() - head_bottom >= voice_h + 4.0 * s + line_h
+    {
+        let rect = Rect::from_min_size(pos2(left,head_bottom), vec2((right-left).max(1.0), voice_h));
         if steam_skin { p.rect_filled(rect, egui::CornerRadius::ZERO, super::steam_skin::SpPalette::GREYNEUTRAL_4); }
         let interactive = chat_interactive && !bp.chat_keys && !bp.chat_emoticon_picker
             && (!matches!(route, super::steam_ui::VoiceRoute::Group(_))
@@ -25135,11 +25491,15 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     }
 
     let input_id = chat_input_id();
-    let screen = ui.max_rect();
-    let input_bottom = chat_composer_input_bottom(
-        ui.ctx(), screen, f.view.bottom(), s, bp.chat_keys.then_some(&bp.osk),
-    );
 
+    // Use the real part of the view left after headers and the live keyboard
+    // reservation. In impossibly small clips keep the draft/OSK owner intact.
+    let composer_left = left.max(editor_view.left());
+    let composer_right = right.min(editor_view.right());
+    let available_width = composer_right - composer_left;
+    if available_width <= 0.0 {
+        return f.view.height();
+    }
     // The message box grows to four lines and keeps the caret visible.
     let emo_label = t!("Emoticons");
     let send_label = t!("Send");
@@ -25156,16 +25516,22 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     };
     let btn_gap = if steam_skin { 10.0 * s } else { 14.0 * s };
     let quick_label = t!("Quick Chat");
-    let quick_w = if steam_skin && right - left >= 3.0 * paint::MIN_HIT_TARGET_PX + 2.0 * btn_gap {
+    let quick_w = if steam_skin && available_width >= 3.0 * paint::MIN_HIT_TARGET_PX + 2.0 * btn_gap {
         (paint::text_width(&p, quick_label, w::font_bold(14.5 * s)) + 28.0 * s).max(110.0 * s)
     } else { 0.0 };
     let pair_w = emo_w + if quick_w > 0.0 { quick_w + btn_gap } else { 0.0 };
     let (field_w, picker_w, send_w, btn_gap, stacked_buttons) =
-        chat_composer_widths(right - left, 160.0 * s, pair_w, send_w, btn_gap);
+        chat_composer_widths(available_width, 160.0 * s, pair_w, send_w, btn_gap);
     let (quick_w, emo_w, picker_gap) = quick_chat::split_picker_width(picker_w, quick_w, emo_w, btn_gap);
-    let font = w::font_semibold(if steam_skin { 18.0 * s } else { 26.0 * s });
-    let text_pad_x = if steam_skin { 16.0 * s } else { 32.0 * s };
-    let text_w = (field_w - 2.0 * text_pad_x).max(60.0 * s);
+    let button_h = if steam_skin { steam_btn_h } else { 72.0 * s };
+    let Some(budget) = chat_composer_budget(
+        head_bottom, editor_view.bottom(), line_h, if steam_skin { 12.0 * s } else { 20.0 * s },
+        button_h, btn_gap, stacked_buttons,
+    ) else { return f.view.height(); };
+    let actions_fit = budget.actions && available_width >= 1.0;
+    let field_w = if actions_fit { field_w.min(available_width) } else { available_width };
+    let text_pad_x = chat_editor_hpad(field_w, if steam_skin { 16.0 * s } else { 32.0 * s });
+    let text_w = field_w - 2.0 * text_pad_x;
     let input_active_steam = steam_skin && (bp.focus.current == Some(input_id) || bp.chat_keys);
     let input_fg = if input_active_steam {
         super::steam_skin::SpPalette::FOCUS_INK
@@ -25175,26 +25541,30 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         f.t.text
     };
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(egui::text::LayoutJob::simple(bp.drafts.text.clone(), font.clone(), input_fg, text_w)));
-    let line_h = ui.fonts_mut(|fonts| fonts.row_height(&font));
     let lines = (galley.size().y / line_h).round().clamp(1.0, 4.0);
     let field_h = if steam_skin {
         (lines * line_h + 18.0 * s).max(steam_btn_h)
     } else {
         (lines * line_h + 34.0 * s).max(72.0 * s)
     };
-    let bottom = input_bottom - if steam_skin { 12.0 * s } else { 20.0 * s };
-    let button_h = if steam_skin { steam_btn_h } else { 72.0 * s };
-    let field_bottom = if stacked_buttons { bottom - button_h - btn_gap } else { bottom };
-    let field_h = field_h.min((field_bottom - head_bottom).max(1.0));
-    let field = Rect::from_min_max(pos2(left, field_bottom - field_h), pos2(left + field_w, field_bottom));
-    let button_left = if stacked_buttons { left } else { field.right() + btn_gap };
+    let bottom = budget.bottom;
+    let field_h = field_h.min(budget.field_room);
+    let field = Rect::from_min_max(
+        pos2(composer_left, (budget.field_bottom - field_h).max(head_bottom)),
+        pos2((composer_left + field_w).min(composer_right), budget.field_bottom),
+    );
+    let inner = chat_editor_clip(field, editor_view, text_pad_x, if steam_skin { 9.0 * s } else { 17.0 * s }, line_h);
+    if !inner.is_positive() {
+        return f.view.height();
+    }
+    let button_left = if stacked_buttons { composer_left } else { field.right() + btn_gap };
     let send_bounds = Rect::from_min_size(pos2(button_left + picker_w + btn_gap, bottom - button_h), vec2(send_w, button_h));
-    let send_clip = ui.clip_rect().intersect(f.view);
-    let mut send_visible = send_bounds.is_positive() && send_bounds.intersect(send_clip) == send_bounds;
+    let send_clip = editor_view;
+    let mut send_visible = actions_fit && super::recording_full_rect(send_bounds, send_clip);
     if steam_skin {
         let composer_bar = Rect::from_min_max(
-            pos2(f.view.left(), field.top() - 10.0 * s),
-            pos2(f.view.right(), input_bottom),
+            pos2(editor_view.left(), (field.top() - 10.0 * s).max(head_bottom)),
+            pos2(editor_view.right(), editor_view.bottom()),
         );
         p.rect_filled(composer_bar, egui::CornerRadius::ZERO, super::steam_skin::SpPalette::GREYNEUTRAL_4);
         p.line_segment(
@@ -25203,7 +25573,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         );
     }
     let hit = shelf_hit(chat_interactive, || {
-        bp.focus.item(ui, input_id, field, ui.clip_rect(), Place::Page)
+        bp.focus.item(ui, input_id, field, editor_view, Place::Page)
     });
     let steam_foc_field = steam_skin && (hit.focused || bp.chat_keys);
     let r = if steam_skin { 2.0 * s } else { (36.0 * s).min(field.height() / 2.0) };
@@ -25233,9 +25603,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             bp.focus.ring_around(field, r);
         }
     }
-    let inner = field.shrink2(vec2(text_pad_x, if steam_skin { 9.0 * s } else { 17.0 * s }));
+    let text_painter = p.with_clip_rect(inner);
     let selection = if steam_skin && chat_interactive && hit.focused && !bp.chat_keys
-        && ui.is_visible() && inner.intersect(ui.clip_rect()).is_positive()
+        && ui.is_visible()
         && bp.page() == Page::Chat(target) && super::handoff::focused(ui.ctx())
         && bp.drafts.accepts_editor_input_for(&f.app.state, target)
     {
@@ -25256,22 +25626,21 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     } else {
         f.t.text_faint
     };
+    let caret_width = (3.0 * s).min(inner.width());
     let caret = if bp.drafts.text.is_empty() {
-        p.text(
+        paint::line(
+            &text_painter,
             pos2(inner.left(), inner.center().y),
             Align2::LEFT_CENTER,
-            t!("Message {name}", name = name),
+            &t!("Message {name}", name = name),
             w::font(if steam_skin { 17.0 * s } else { 26.0 * s }),
             placeholder_col,
+            inner.width(),
         );
         Rect::from_min_size(pos2(inner.left(), inner.center().y - line_h * 0.5), vec2(0.0, line_h))
     } else {
-        let cursor = galley.pos_from_cursor(egui::text::CCursor::new(bp.osk.caret));
-        let scroll = (cursor.bottom() - inner.height())
-            .max(0.0)
-            .min(cursor.top());
-        let at = pos2(inner.left(), inner.top() - scroll);
-        let painter = p.with_clip_rect(inner);
+        let cursor = galley.pos_from_cursor(egui::text::CCursor::new(bp.osk.caret.min(bp.drafts.text.chars().count())));
+        let at = chat_editor_origin(inner, cursor, caret_width);
         let mut galley = galley;
         let sel_col = if steam_skin {
             super::steam_skin::SpPalette::BLUE_8.gamma_multiply(0.30)
@@ -25279,17 +25648,18 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             f.t.accent.gamma_multiply(0.30)
         };
         if bp.osk.selected_all {
-            painter.rect_filled(inner, 3.0, sel_col);
+            text_painter.rect_filled(inner, 3.0, sel_col);
         } else if let Some(range) = selection {
             paint_chat_partial_selection(&mut galley, ui.visuals(), range, sel_col, input_fg);
         }
-        painter.galley(at, galley, input_fg);
+        text_painter.galley(at, galley, input_fg);
         cursor.translate(at.to_vec2())
     };
     let blink = chat_history::caret_alpha(f.now, hit.focused || bp.chat_keys, f.app.prefs.bigpicture_instant_menus);
     if blink > 0.01 {
         let caret_col = if steam_skin { chat_history::STEAM_ACCENT_BLUE } else { f.t.accent };
-        p.vline(caret.right() + 3.0 * s, (caret.top() + 3.0 * s)..=(caret.bottom() - 3.0 * s), egui::Stroke::new(3.0 * s, caret_col.gamma_multiply(blink)));
+        let (x, visible_y) = chat_editor_caret(inner, caret, caret_width);
+        text_painter.vline(x, visible_y, egui::Stroke::new(caret_width, caret_col.gamma_multiply(blink)));
     }
     if first_pass && chat_interactive && !bp.chat_keys && (hit.activated || f.x) {
         use super::chat_drafts::ChatOverlay;
@@ -25306,7 +25676,10 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         bp.focus.redirect_direction(input_id);
     }
     let empty_box = !connected || bp.drafts.text.trim().is_empty();
-    let (emo_hit, send_hit) = if steam_skin {
+    let (emo_hit, send_hit) = if !actions_fit {
+        let inert = || Hit { activated: false, focused: false, glow: 0.0, response: None };
+        (inert(), inert())
+    } else if steam_skin {
         use super::steam_ui::primitives::{SpButtonKind, sp_button};
         let quick_rect = Rect::from_min_size(
             pos2(button_left, bottom - steam_btn_h),
@@ -25371,7 +25744,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         } else {
             SpButtonKind::InstallBlue
         };
-        let eh = shelf_hit(composer_enabled, || {
+        let eh = shelf_hit(composer_enabled && super::recording_full_rect(emo_rect, send_clip), || {
             sp_button(
                 ui,
                 &mut bp.focus,
@@ -25542,7 +25915,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
 
     // The history fills the rest and scrolls; newest at the bottom.
     let mut area = Rect::from_min_max(pos2(left, head_bottom), pos2(right, stack_bottom - 6.0 * s));
-    if chat_invites::shortcut(bp, ui, f, target, &mut area) {
+    if area.is_positive() && chat_invites::shortcut(bp, ui, f, target, &mut area) {
         return f.view.height();
     }
     if area.height() < 40.0 * s {
