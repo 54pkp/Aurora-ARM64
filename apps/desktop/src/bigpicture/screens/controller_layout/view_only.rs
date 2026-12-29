@@ -98,6 +98,7 @@ struct DocumentGroup {
     title: String,
     // None for a non-preset mapping/unknown group, not an invented action set.
     is_layer: Option<bool>,
+    mapping_uncertain: bool,
     bindings: Vec<DocumentBinding>,
 }
 
@@ -125,7 +126,29 @@ fn binding_caption(value: &str) -> String {
 }
 
 fn binding_label(command: &str) -> String {
-    Output::parse(command).map_or_else(|| binding_caption(command), |output| binding_caption(&output.display_label()))
+    let Some(output) = Output::parse(command) else { return binding_caption(command); };
+    let machine = binding_caption(&output.display_label());
+    if matches!(output, Output::Native(..))
+        && let Some(caption) = command.split(',').nth(1).and_then(metadata_caption)
+    {
+        // A VDF can supply a human display label after its native command.
+        // Keep the exact command visible too; a bare token is not a label.
+        return format!("{caption} · {machine}");
+    }
+    machine
+}
+
+fn activator_caption(kind: &str, multiple: bool) -> Option<String> {
+    let label = match kind.to_ascii_lowercase().as_str() {
+        "press" | "regular_press" | "full_press" if !multiple => return None,
+        "press" | "regular_press" | "full_press" => t!("Regular press"),
+        "long_press" => t!("Button Hold"),
+        "double_press" => t!("Double press"),
+        "start_press" => t!("Start press"),
+        "release_press" => t!("Release press"),
+        _ => return metadata_caption(kind),
+    };
+    Some(label.to_owned())
 }
 
 impl DocumentView {
@@ -163,16 +186,25 @@ impl DocumentView {
                 .and_then(|set| metadata_caption(&set.title)).or_else(|| metadata_caption(name))
                 .unwrap_or_else(|| format!("{} {}", t!("Game actions"), index + 1));
             let mut bindings = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            let mut active_proven = preset.iter().filter(|(key,_)|
-                key.eq_ignore_ascii_case("group_source_bindings")).count() == 1;
-            for (id, raw) in preset.obj("group_source_bindings").into_iter().flat_map(|o| o.iter()) {
-                if !seen.insert(id) { active_proven = false; continue; }
+            let source_maps = preset.iter().filter(|(key, _)|
+                key.eq_ignore_ascii_case("group_source_bindings")).count();
+            let sources = preset.obj("group_source_bindings").filter(|_| source_maps == 1);
+            let mut source_counts = std::collections::HashMap::new();
+            for (id, _) in sources.into_iter().flat_map(|o| o.iter()) {
+                *source_counts.entry(id).or_insert(0usize) += 1;
+            }
+            let mut mapping_uncertain = source_maps > 1 || source_counts.values().any(|&count| count > 1);
+            for (id, raw) in sources.into_iter().flat_map(|o| o.iter()) {
                 let mut words = raw.as_str().unwrap_or_default().split_whitespace();
-                let Some(source) = words.next() else { active_proven = false; continue };
+                let Some(source) = words.next() else { mapping_uncertain = true; continue };
                 if words.next() != Some("active") { continue; }
-                if duplicate_ids.contains(&*id) || words.next().is_some() { active_proven = false; }
-                let Some(group) = definitions.get(&*id) else { active_proven = false; continue; };
+                // A duplicate definition/reference cannot attest where this
+                // command belongs. Do not project either candidate.
+                if source_counts.get(id) != Some(&1) || duplicate_ids.contains(id) || words.next().is_some() {
+                    mapping_uncertain = true;
+                    continue;
+                }
+                let Some(group) = definitions.get(id) else { mapping_uncertain = true; continue; };
                 if let Some(actions) = group.obj("gameactions") {
                     for (set, action) in actions.iter().filter_map(|(set, v)| Some((set, v.as_str()?))) {
                         bindings.push(DocumentBinding { source: binding_caption(source),
@@ -187,15 +219,21 @@ impl DocumentView {
                     }
                 }
                 for (input, value) in group.obj("inputs").into_iter().flat_map(|o| o.iter()) {
-                    let Some(input_doc) = value.as_obj() else { continue; };
-                    let outputs: Vec<_> = input_doc.obj("activators").into_iter().flat_map(|o| o.iter())
-                        .filter_map(|(_, act)| act.as_obj()?.obj("bindings"))
-                        .flat_map(|bindings| bindings.iter())
-                        .filter_map(|(key, v)| key.eq_ignore_ascii_case("binding").then(|| v.as_str()).flatten())
-                        .map(binding_label).filter(|label| !label.is_empty()).collect();
-                    if !outputs.is_empty() {
+                    let Some(activators) = value.as_obj().and_then(|o| o.obj("activators")) else { continue; };
+                    let commands: Vec<_> = activators.iter().filter_map(|(kind, act)| {
+                        let outputs: Vec<_> = act.as_obj()?.obj("bindings")?.iter()
+                            .filter_map(|(key, value)| value.as_str().filter(|_| key.eq_ignore_ascii_case("binding")))
+                            .map(binding_label).filter(|label| !label.is_empty()).collect();
+                        (!outputs.is_empty()).then(|| (kind, outputs.join(" + ")))
+                    }).collect();
+                    let multiple = commands.len() > 1;
+                    for (kind, chord) in commands {
+                        // Do not turn distinct press timings into a single chord.
+                        let label = if let Some(kind) = activator_caption(kind, multiple) {
+                            format!("{kind} · {chord}")
+                        } else { chord };
                         bindings.push(DocumentBinding { source: binding_caption(source), input: binding_caption(input),
-                            label: outputs.join(" + "), control: Control::from_steam(source, input) });
+                            label, control: Control::from_steam(source, input) });
                     }
                 }
             }
@@ -204,11 +242,11 @@ impl DocumentView {
                 let unique_base = verified.as_ref().is_some_and(|keys| keys.iter().any(|(key,_)| key == name));
                 let defined = mappings.obj("actions").is_some_and(|actions|
                     actions.iter().any(|(key,value)| key == name && value.as_obj().is_some()));
-                desktop_candidates.push((group_index, unique_base && defined && active_proven && !bindings.is_empty()));
+                desktop_candidates.push((group_index, unique_base && defined && source_maps == 1 && !mapping_uncertain && !bindings.is_empty()));
             } else {
                 gamepad_groups.push(group_index);
             }
-            groups.push(DocumentGroup { title, is_layer: summary.map(|set| set.is_layer), bindings });
+            groups.push(DocumentGroup { title, is_layer: summary.map(|set| set.is_layer), mapping_uncertain, bindings });
         }
         // Overrides have their own stored scope, not an invented binding in
         // each native preset. Keep separate so set changes never mix inputs.
@@ -218,11 +256,11 @@ impl DocumentView {
         }).collect();
         if !overrides.is_empty() {
             gamepad_groups.push(groups.len());
-            groups.push(DocumentGroup { title: t!("Mappings").into(), is_layer: None, bindings: overrides });
+            groups.push(DocumentGroup { title: t!("Mappings").into(), is_layer: None, mapping_uncertain: false, bindings: overrides });
         }
         if groups.is_empty() {
             gamepad_groups.push(0);
-            groups.push(DocumentGroup { title: t!("Mappings").into(), is_layer: None, bindings: Vec::new() });
+            groups.push(DocumentGroup { title: t!("Mappings").into(), is_layer: None, mapping_uncertain: false, bindings: Vec::new() });
         }
         let desktop_group = match desktop_candidates.as_slice() {
             [(index, true)] => Some(*index),
@@ -304,7 +342,7 @@ impl ViewLayoutSnapshot {
             && explicit_preview_choice(saved_choice));
         let preview_projection = preview_source.map(DocumentView::from_document).filter(|preview|
             preview.gamepad_groups.iter().any(|&idx| preview.groups.get(idx)
-                .is_some_and(|group| !group.bindings.is_empty())));
+                .is_some_and(|group| group.mapping_uncertain || !group.bindings.is_empty())));
         // Exact parsed provenance does not depend on having renderable bindings.
         // A mapping-free preview can still have a real title and named sets.
         let preview_identity = preview_source
@@ -621,6 +659,37 @@ impl DiagramFocus<'_> {
             selection.group, lane, row, text))
     }
 
+    fn xbox(
+        &mut self, ui: &Ui, target: cfg_paint::SummaryReadOnlyTarget, rect: Rect, s: f32,
+        labels: &[Vec<(ConfiguratorIcon, String)>; 6],
+    ) -> bool {
+        use cfg_paint::SummaryReadOnlyTarget::{BottomGroup, SideRow};
+        let (lane, row, label) = match target {
+            SideRow { left, index } => {
+                let lane = usize::from(!left);
+                let Some((_, label)) = labels[lane].get(index) else { return false };
+                (lane, index, label.as_str())
+            }
+            BottomGroup { index } => {
+                let Some(&lane) = [3, 2, 4, 5].get(index) else { return false };
+                if labels[lane].is_empty() { return false; }
+                (lane, 0, "xbox-read-only-group")
+            }
+        };
+        if !rect.is_finite() || !rect.is_positive() { return false; }
+        let id = Self::id(self.scope, self.selection, lane, row, label);
+        let hit = self.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+        // Ignore activation just as in the handheld read-only diagram.
+        if !hit.focused { return false; }
+        if paint::is_steam_skin_ctx(ui.ctx()) {
+            self.focus.hide_ring();
+            true
+        } else {
+            self.focus.ring_around_clipped(rect, 2.0 * s, ui.clip_rect());
+            false
+        }
+    }
+
     fn line(&mut self, ui: &Ui, lane: usize, row: usize, line: &DeckLine, rect: Rect, s: f32) -> bool {
         if !line.focusable { return false; }
         let id = Self::id(self.scope, self.selection, lane, row, &line.text);
@@ -641,13 +710,17 @@ impl DiagramFocus<'_> {
     }
 }
 
+fn empty_callout(group: Option<&DocumentGroup>) -> &'static str {
+    if group.is_some_and(|group| !group.mapping_uncertain) { t!("Unassigned") } else { t!("Unknown") }
+}
+
 fn deck_control_rows(group: Option<&DocumentGroup>, controls: &[(Control, DeckKey)]) -> Vec<DeckLine> {
     let mut rows = Vec::new();
     for &(control, key) in controls {
         let matched: Vec<_> = group.into_iter().flat_map(|g| &g.bindings)
             .filter(|b| b.control == Some(control)).collect();
         if matched.is_empty() {
-            rows.push(DeckLine { key: Some(key), text: if group.is_some() { t!("Unassigned") } else { t!("Unknown") }.into(), heading: false, focusable: false });
+            rows.push(DeckLine { key: Some(key), text: empty_callout(group).into(), heading: false, focusable: false });
         } else {
             for binding in matched {
                 rows.push(DeckLine { key: Some(key),
@@ -676,7 +749,7 @@ fn trackpad_rows(group: Option<&DocumentGroup>, left: bool) -> Vec<DeckLine> {
             text: if binding.input.is_empty() { binding.label.clone() } else { format!("{} · {}", binding.input, binding.label) } });
     }
     if rows.len() == 1 {
-        rows.push(DeckLine { key: Some(key), text: if group.is_some() { t!("Unassigned") } else { t!("Unknown") }.into(), heading: false, focusable: false });
+        rows.push(DeckLine { key: Some(key), text: empty_callout(group).into(), heading: false, focusable: false });
     }
     rows
 }
@@ -865,8 +938,15 @@ fn paint_handheld_diagram_focused(ui: &Ui, rect: Rect, s: f32, group: Option<&Do
 }
 
 fn paint_document_diagram(ui: &Ui, rect: Rect, scale: f32, device: SummaryDeviceKind, group: &DocumentGroup) -> f32 {
+    paint_document_diagram_focused(ui, rect, scale, device, group, None)
+}
+
+fn paint_document_diagram_focused(
+    ui: &Ui, rect: Rect, scale: f32, device: SummaryDeviceKind, group: &DocumentGroup,
+    mut focus: Option<DiagramFocus<'_>>,
+) -> f32 {
     if device == SummaryDeviceKind::SteamDeck {
-        return paint_handheld_diagram(ui, rect, scale, Some(group));
+        return paint_handheld_diagram_focused(ui, rect, scale, Some(group), focus);
     }
     let labels = document_callouts(group, device);
     let rows: [Vec<SummaryCalloutRow<'_>>; 6] = std::array::from_fn(|bucket| {
@@ -897,9 +977,13 @@ fn paint_document_diagram(ui: &Ui, rect: Rect, scale: f32, device: SummaryDevice
     };
     // Flow the measured diagram before the complete mapping list, including
     // bindings without a diagram icon. Neither presentation hides the tail.
-    cfg_paint::paint_summary_flow(ui.painter(), rect, scale, device, None, family, left, right, &bottom,
-        Some(cfg_paint::SummaryFlow { clip: ui.clip_rect(), right_header_space: 0.0, trackpads: None }))
-        .content_bottom.max(rect.bottom())
+    let layout = cfg_paint::SummaryFlow { clip: ui.clip_rect(), right_header_space: 0.0, trackpads: None };
+    let has_focus = focus.is_some();
+    let mut on_focus = |target, rect| focus.as_mut().is_some_and(|f| f.xbox(ui, target, rect, scale, &labels));
+    cfg_paint::paint_summary_flow_with_read_only_focus(
+        ui.painter(), rect, scale, device, None, family, left, right, &bottom, Some(layout),
+        has_focus.then_some(&mut on_focus as &mut dyn FnMut(cfg_paint::SummaryReadOnlyTarget, Rect) -> bool),
+    ).content_bottom.max(rect.bottom())
 }
 
 fn pill(
@@ -1057,13 +1141,13 @@ pub(super) fn draw_selected(
     }
     let diagram=Rect::from_min_size(pos2(left,y+gap),vec2(width,(width*0.30).max(1.0)));
     y = match doc.and_then(|doc| doc.kind) {
-        Some(SummaryDeviceKind::SteamDeck) if group.is_some() =>
-            paint_handheld_diagram_focused(ui,diagram,s,group,Some(DiagramFocus { focus, scope, selection })),
-        Some(kind) if group.is_some() => paint_document_diagram(ui,diagram,s,kind,group.unwrap()),
+        Some(kind) if group.is_some() => paint_document_diagram_focused(
+            ui, diagram, s, kind, group.unwrap(), Some(DiagramFocus { focus, scope, selection }),
+        ),
         Some(SummaryDeviceKind::Xbox) => {
             // A known other device retains its real silhouette even when its
             // Desktop surface is unresolved, without borrowing any bindings.
-            let unknown = DocumentGroup { title: t!("Unknown").into(), is_layer: None, bindings: Vec::new() };
+            let unknown = DocumentGroup { title: t!("Unknown").into(), is_layer: None, mapping_uncertain: false, bindings: Vec::new() };
             paint_document_diagram(ui,diagram,s,SummaryDeviceKind::Xbox,&unknown)
         }
         // Valid bindings but no recognized device family: show the actual
@@ -1081,8 +1165,8 @@ pub(super) fn draw_selected(
     let mut selected_rows: Vec<Row> = Vec::new();
     if let Some(group) = group {
         selected_rows.push(Row { text: group.caption(), section:true });
-        if group.bindings.is_empty() {
-            selected_rows.push(Row { text: t!("Unassigned").into(), section:false });
+        if group.mapping_uncertain || group.bindings.is_empty() {
+            selected_rows.push(Row { text: empty_callout(Some(group)).into(), section:false });
         }
         for binding in &group.bindings {
             let source=binding.control.map_or_else(|| {
@@ -1174,6 +1258,7 @@ mod tests {
         let group = DocumentGroup {
             title: "Fixture".into(),
             is_layer: Some(false),
+            mapping_uncertain: false,
             bindings: vec![
                 DocumentBinding {
                     source: "switch".into(),
@@ -1212,6 +1297,7 @@ mod tests {
         let group = DocumentGroup {
             title: "Selected only".into(),
             is_layer: Some(false),
+            mapping_uncertain: false,
             bindings: (0..7).map(|index| DocumentBinding {
                 source: "button_diamond".into(),
                 input: "button_a".into(),
@@ -1219,7 +1305,7 @@ mod tests {
                 control: Some(Control::A),
             }).collect(),
         };
-        let other = DocumentGroup { title: "Other".into(), is_layer: Some(false), bindings: Vec::new() };
+        let other = DocumentGroup { title: "Other".into(), is_layer: Some(false), mapping_uncertain: false, bindings: Vec::new() };
         let buckets = document_callouts(&group, SummaryDeviceKind::Xbox);
         assert_eq!(buckets[5].len(), 7);
         for (index, (glyph, label)) in buckets[5].iter().enumerate() {
@@ -1240,6 +1326,121 @@ mod tests {
             assert!(scroll_at_end > 0.0);
             assert!((bottom - scroll_at_end - screen.bottom()).abs() < 0.01);
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_readonly_vdf_keeps_press_groups_and_measured_xbox_focus() {
+        let caption = format!("{} 完整后缀", "Synthetic українська 操作 ".repeat(9));
+        let fixture = r#""controller_mappings" {
+            "controller_type" "FIXTURE_DEVICE"
+            "actions" { "one" { "title" "First" } "two" { "title" "Second" } }
+            "group" { "id" "1" "mode" "switches" "inputs" {
+                "left_bumper" { "activators" {
+                    "Full_Press" { "bindings" {
+                        "binding" "game_action one examine, FIXTURE_CAPTION, "
+                        "binding" "key_press VK_11"
+                        "binding" "key_press VK_4B"
+                    } }
+                    "Long_Press" { "bindings" { "binding" "game_action one held, #MISSING_TOKEN, " } }
+                    "Release_Press" { "bindings" { "binding" "key_press VK_1B" } }
+                } }
+            } }
+            "group" { "id" "2" "mode" "four_buttons" "inputs" {
+                "button_b" { "activators" { "press" { "bindings" { "binding" "game_action two other_group" } } } }
+            } }
+            "preset" { "id" "0" "name" "one" "group_source_bindings" { "1" "switch active" } }
+            "preset" { "id" "1" "name" "two" "group_source_bindings" { "2" "button_diamond active" } }
+        }"#;
+        let scope = visit();
+        let selection = ViewSelection::default();
+        let regular = format!("{} · {caption} · one · examine + Key: Ctrl + Key: K", t!("Regular press"));
+        let hold = format!("{} · one · held", t!("Button Hold"));
+        let release = format!("{} · Key: Esc", t!("Release press"));
+        for (device, choice) in [
+            ("controller_neptune", BindingChoice::Template(TemplateChoice::Installed("grouped-preview.vdf".try_into().unwrap()))),
+            ("controller_xboxone", BindingChoice::Community(73)),
+        ] {
+            let doc = LayoutDocument::parse(&fixture.replace("FIXTURE_DEVICE", device).replace("FIXTURE_CAPTION", &caption)).unwrap();
+            let original = doc.write();
+            let snapshot = ViewLayoutSnapshot::from_snapshot(scope, "Fixture", &choice, Some(&doc), None, None, "en").unwrap();
+            let mapping = snapshot.displayed_document(selection).unwrap();
+            let group = mapping.group(selection).unwrap();
+            assert_eq!(group.bindings.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), [regular.as_str(), hold.as_str(), release.as_str()]);
+            assert!(group.bindings.iter().all(|b| b.control == Some(Control::LB)));
+            let other = snapshot.shoulder_target(selection, 1);
+            assert_eq!(mapping.group(other).unwrap().bindings[0].label, "two · other_group");
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1050.0, 3600.0));
+            let raw = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            for scale in [1.0, 1.25, 1.5] {
+                let mut focus = Focus::default();
+                let left = document_callouts(group, SummaryDeviceKind::Xbox);
+                let first = DiagramFocus::id(scope, selection, 0, 0, &left[0][0].1);
+                let second = DiagramFocus::id(scope, selection, 0, 1, &left[0][1].1);
+                let mut original_plate = None;
+                for (is_other, target) in [(false, first), (false, second), (
+                    true, DiagramFocus::id(scope, other, 5, 0, "xbox-read-only-group"),
+                )] {
+                    let active = if is_other { other } else { selection };
+                    let mut output = ctx.run_ui(raw(), |ui| {
+                        focus.current = Some(target);
+                        focus.begin(ui, None, true);
+                        let (_, intent) = draw_selected(ui, &mut focus, 30.0, 0.0, 990.0, scale,
+                            scope, &snapshot, &choice, active, false, true);
+                        assert_eq!(intent, None, "an A on a diagram row is not an edit");
+                        if device == "controller_xboxone" {
+                            assert!(!is_other || !focus.exists(first), "old group target must retire");
+                            let (rect, _) = focus.focused().expect("actual diagram focus geometry");
+                            assert!(rect.is_finite() && rect.is_positive() && ui.clip_rect().contains_rect(rect));
+                            if target == first { original_plate = Some(rect); }
+                            if target == second {
+                                let original = original_plate.expect("first measured plate");
+                                assert!(original.bottom() <= rect.top() + 0.01);
+                                assert!(original.height() > rect.height(), "long command must grow its own focus plate");
+                            }
+                        }
+                    });
+                    output.textures_delta.clear();
+                    let has = |label: &str| output.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Text(text) if !text.galley.elided && text.galley.text().contains(label)));
+                    assert_eq!(has(caption.as_str()), !is_other);
+                    assert_eq!(has("other_group"), is_other);
+                    assert!(!has("#MISSING_TOKEN"));
+                }
+                ctx.run_ui(raw(), |ui| {
+                    focus.begin(ui, None, false);
+                    assert_eq!(draw_selected(ui, &mut focus, 30.0, 0.0, 990.0, scale, scope,
+                        &snapshot, &choice, other, true, true).1, Some(ViewLayoutIntent::Back));
+                }).textures_delta.clear();
+            }
+            assert_eq!(doc.write(), original);
+        }
+    }
+
+    #[test]
+    fn w52_readonly_vdf_does_not_guess_a_duplicate_group_definition() {
+        let fixture = r#""controller_mappings" {
+            "controller_type" "controller_xboxone"
+            "group" { "id" "1" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "press" { "bindings" { "binding" "game_action one candidate_first" } } } }
+            } }
+            "group" { "id" "1" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "press" { "bindings" { "binding" "game_action one candidate_second" } } } }
+            } }
+            "preset" { "name" "one" "group_source_bindings" { "1" "button_diamond active" } }
+        }"#;
+        let doc = LayoutDocument::parse(fixture).unwrap();
+        let original = doc.write();
+        let choice = BindingChoice::Community(71);
+        let scope = visit();
+        let selection = ViewSelection::default();
+        let snapshot = ViewLayoutSnapshot::from_snapshot(scope, "Fixture", &choice, Some(&doc), None, None, "en").unwrap();
+        let group = snapshot.displayed_document(selection).unwrap().group(selection).unwrap();
+        assert!(group.mapping_uncertain && group.bindings.is_empty());
+        assert!(snapshot.details.iter().all(|row| !row.text.contains("candidate_")));
+        assert_eq!(empty_callout(Some(group)), t!("Unknown"));
+        assert_eq!(doc.write(), original);
     }
 
     #[test]
@@ -1576,7 +1777,7 @@ mod tests {
             let ctx=egui::Context::default();
             ui::install_fonts(&ctx);
             let narrow=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,8000.0));
-            let group=DocumentGroup {title:"Actual group".into(),is_layer:Some(false),bindings:vec![
+            let group=DocumentGroup {title:"Actual group".into(),is_layer:Some(false),mapping_uncertain: false,bindings:vec![
                 DocumentBinding {source:"button_diamond".into(),input:"button_a".into(),
                     control:Some(Control::A),label:format!("{} END-OF-REAL-BINDING", "long command ".repeat(80))},
                 DocumentBinding {source:"left_trackpad".into(),input:"touch".into(),control:None,label:"Genuine pad".into()}
@@ -1604,6 +1805,7 @@ mod tests {
         let group = DocumentGroup {
             title: "Synthetic".into(),
             is_layer: Some(false),
+            mapping_uncertain: false,
             bindings: [
                 (Control::A, "button_a", "W52-a-label"),
                 (Control::B, "button_b", "W52-b-label"),
@@ -1791,6 +1993,7 @@ mod tests {
         let group = DocumentGroup {
             title: "Synthetic layout".into(),
             is_layer: None,
+            mapping_uncertain: false,
             bindings: vec![DocumentBinding {
                 source: "left_trackpad".into(),
                 input: String::new(),
@@ -1866,6 +2069,7 @@ mod tests {
         let label = format!("{} END-OF-TRACKPAD-BINDING", "Synthetic trackpad command ".repeat(12));
         let group = DocumentGroup {
             title: "Synthetic layout".into(), is_layer: None,
+            mapping_uncertain: false,
             bindings: vec![DocumentBinding {
                 source: "left_trackpad".into(), input: String::new(),
                 control: None, label: label.clone(),
