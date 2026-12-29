@@ -229,12 +229,20 @@ pub(super) fn mute_input_scope(ctx: &egui::Context) -> InputScopeMute {
 
 /// Publish the decision for this actual input pass, never for a later repaint.
 pub(super) fn set_input_policy(ctx: &egui::Context, policy: PlaybackPolicy) -> PlaybackPolicy {
-    let retired = handoff_retired(ctx);
-    if ctx.current_pass_index() != 0 || input_muted(ctx) || retired {
-        // A real master veto still cancels an accepted earlier cue; sealing
-        // an input handoff must never weaken the independent master gates.
-        if retired && ctx.current_pass_index() == 0 && master_blocks(policy) {
-            observe_master_policy(policy);
+    set_input_policy_observing_master(ctx, policy, observe_master_policy)
+}
+
+fn set_input_policy_observing_master(
+    ctx: &egui::Context,
+    policy: PlaybackPolicy,
+    observe_master: impl FnOnce(PlaybackPolicy) -> u64,
+) -> PlaybackPolicy {
+    let first_pass = ctx.current_pass_index() == 0;
+    if !first_pass || input_muted(ctx) || handoff_retired(ctx) {
+        // A local denial cannot grant or revoke global authority on its own,
+        // but a fresh system veto still stops cues from other owners.
+        if first_pass && master_blocks(policy) {
+            observe_master(policy);
         }
         clear_input_policy(ctx);
         // Leave an explicit denied owner for this pass. Otherwise a retained
@@ -249,7 +257,7 @@ pub(super) fn set_input_policy(ctx: &egui::Context, policy: PlaybackPolicy) -> P
     let revision_id = policy_revision_id(viewport);
     // Retire already admitted audio on a newly observed veto, even when no
     // later key attempts a cue. Local focus/privacy gates affect only this owner.
-    let master_generation = observe_master_policy(policy);
+    let master_generation = observe_master(policy);
     ctx.data_mut(|d| {
         let epoch = d.get_temp_mut_or_insert_with(id, InputEpoch::default);
         epoch.observe(policy);
@@ -349,6 +357,8 @@ impl Drop for InputFrame {
                 && self.ctx.viewport_id() == viewport
                 && self.ctx.cumulative_pass_nr() == pass
                 && self.ctx.cumulative_frame_nr() == frame
+                // The provisional pointer action was never committed on a discarded draw.
+                && !self.ctx.will_discard()
                 && current_input(&self.ctx).is_some_and(|input| {
                     input.policy.allows_playback() && input.permit.current()
                 })
@@ -517,11 +527,7 @@ fn observe_master_policy(policy: PlaybackPolicy) -> u64 {
     // A synthetic UI run must never touch the process-wide worker or queue.
     #[cfg(test)]
     if CAPTURED_CUES.with(|slot| slot.borrow().is_some()) { return 0; }
-    let mailbox = shared_mailbox();
-    if master_blocks(policy) {
-        mailbox.revoke_master();
-    }
-    mailbox.master_generation()
+    shared_mailbox().observe_master_policy(policy)
 }
 
 fn master_blocks(policy: PlaybackPolicy) -> bool {
@@ -959,6 +965,13 @@ impl Mailbox {
         }
     }
 
+    fn observe_master_policy(&self, policy: PlaybackPolicy) -> u64 {
+        if master_blocks(policy) {
+            self.revoke_master();
+        }
+        self.master_generation()
+    }
+
     fn master_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -1367,6 +1380,54 @@ mod tests {
     }
 
     #[test]
+    fn w52_discarded_touch_release_stays_silent_and_back_has_one_owner() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let (_, cues) = record_test_cues(|| {
+            let mut discarded_repaints = 0;
+            for (step, pressed) in [true, false, true, false, true, false].into_iter().enumerate() {
+                ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(1.0 + step as f64 * 0.01),
+                        events: vec![egui::Event::PointerButton {
+                            pos: egui::pos2(50.0, 50.0),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let ctx = ui.ctx();
+                        if ctx.current_pass_index() != 0 {
+                            discarded_repaints += 1;
+                            assert!(!play_generic_focus_confirm(ctx));
+                            assert!(!play_with_policy(Cue::Confirm, audible()));
+                            return;
+                        }
+                        let _frame = input_frame(ctx);
+                        let snapshot = set_input_policy(ctx, audible());
+                        if pressed {
+                            return;
+                        }
+                        assert!(ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)));
+                        assert!(play_generic_focus_confirm(ctx));
+                        if step == 1 {
+                            ctx.request_discard("w52 provisional touch click");
+                            assert!(ctx.will_discard());
+                        } else if step == 3 {
+                            assert!(play_with_policy(Cue::Back, snapshot));
+                            assert!(!play_input_cue(ctx, Cue::Back, true));
+                        }
+                    },
+                ).textures_delta.clear();
+            }
+            assert_eq!(discarded_repaints, 1);
+        });
+        assert_eq!(cues, [Cue::Back, Cue::Confirm]);
+    }
+
+    #[test]
     fn w40_web_handoff_keeps_one_accepted_cue_and_rejects_retired_pass_suffix() {
         let ctx = egui::Context::default();
         let (_, cues) = record_test_cues(|| {
@@ -1476,6 +1537,50 @@ mod tests {
             assert!(mailbox.playable(&fresh, fresh.queued_at));
             assert!(!mailbox.playable(&fresh, fresh.queued_at + MAX_QUEUE_AGE + Duration::from_millis(1)));
             assert_eq!(*mailbox.backoff.lock().unwrap(), FailureBackoff::default());
+        }
+    }
+
+    #[test]
+    fn w52_local_scope_still_publishes_real_master_veto() {
+        let enabled = audible();
+        for veto in [
+            PlaybackPolicy { do_not_disturb: true, ..enabled },
+            PlaybackPolicy { system_muted: true, ..enabled },
+            PlaybackPolicy { volume_percent: Some(0), ..enabled },
+        ] {
+            let mailbox = Mailbox::new();
+            let foreground = InputEpoch::default();
+            let now = Instant::now();
+            let permit = foreground.permit(mailbox.master_generation());
+            assert!(mailbox.try_enqueue_owned(Cue::Back, now, Some(permit.clone())));
+            let active = mailbox.pending.lock().unwrap().take().unwrap();
+            assert!(mailbox.try_enqueue_owned(
+                Cue::FocusMove, now + FOCUS_DEBOUNCE, Some(permit.clone()),
+            ));
+            let pending = mailbox.pending.lock().unwrap();
+
+            let ctx = egui::Context::default();
+            ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                let _scope = mute_input_scope(ctx);
+                let report = |policy| {
+                    set_input_policy_observing_master(ctx, policy, |policy| {
+                        mailbox.observe_master_policy(policy)
+                    })
+                };
+                assert_eq!(report(PlaybackPolicy::SILENT), PlaybackPolicy::SILENT);
+                assert!(mailbox.authorized(&active));
+                assert!(mailbox.authorized(pending.as_ref().unwrap()));
+
+                assert_eq!(report(veto), PlaybackPolicy::SILENT);
+                assert!(!mailbox.authorized(&active));
+                assert!(!mailbox.authorized(pending.as_ref().unwrap()));
+                assert!(permit.current(), "foreground local authority did not change");
+
+                assert_eq!(report(enabled), PlaybackPolicy::SILENT);
+                assert!(!mailbox.authorized(&active));
+                assert!(!mailbox.authorized(pending.as_ref().unwrap()));
+            }).textures_delta.clear();
         }
     }
 
