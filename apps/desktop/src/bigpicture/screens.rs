@@ -5340,6 +5340,105 @@ fn news_visible_action(ids: &[Id], source: Id, dir: super::focus::Dir) -> Option
     }
 }
 
+// The article's failure control is a fixed, visit-scoped presentation. The
+// scroll owner must not clamp the saved long article against this short status.
+#[derive(Clone, Copy)]
+struct NewsStatusFocus { visit: Id, prior: Option<Id>, by_pointer: bool, scroll_pos: f32 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NewsRetryOffer { id: Id, frame: u64, rect: Rect }
+
+impl NewsRetryOffer {
+    fn accepts(self, previous: Option<Self>) -> bool {
+        previous.is_some_and(|old| old.id == self.id && old.rect == self.rect
+            && old.frame.checked_add(1) == Some(self.frame))
+    }
+}
+
+fn news_status_focus_store() -> Id { Id::new("bp-open-article-status-focus") }
+fn news_retry_offer_store() -> Id { Id::new("bp-open-article-retry-offer") }
+
+fn news_retry_reader_active(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+    ui.is_enabled() && ui.is_visible() && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard() && !f.app.exiting && !bp.launch_dialog
+        && bp.menu.is_none() && bp.quick_access.is_none()
+        && super::handoff::focused(ui.ctx()) && !super::reader_frame_marked(ui.ctx(), "covered")
+}
+
+fn news_reader_status(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, column: Rect,
+    title: &str, explanation: &str, retry_id: Option<Id>, steam_skin: bool) -> Option<(Rect, bool)> {
+    let area = column.intersect(f.view).intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    if !area.is_positive() { return None; }
+    let s = f.s;
+    let width = (area.width() - 12.0 * s).max(1.0);
+    let p = ui.painter().with_clip_rect(area);
+    let (icon_col, title_col, body_col) = if steam_skin {
+        use super::steam_skin::SpPalette;
+        (SpPalette::GREYNEUTRAL_10, SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_11)
+    } else { (f.t.text_faint, f.t.text, f.t.text_dim) };
+    let title_galley = p.layout_job(news_reading_text(title, w::font_bold(26.0 * s), title_col, width));
+    let body = (!explanation.is_empty()).then(|| p.layout_job(
+        news_reading_text(explanation, w::font(19.0 * s), body_col, width)));
+    let button_h = (72.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let icon_h = (64.0 * s).min(area.height() * 0.21);
+    let mut text_h = icon_h + 10.0 * s + title_galley.size().y;
+    if let Some(body) = &body { text_h += 6.0 * s + body.size().y; }
+    let h = text_h + retry_id.map_or(0.0, |_| 12.0 * s + button_h);
+    let y = (area.center().y - h * 0.5).max(area.top());
+    // Leave the retry row fully visible even on a short scaled viewport.
+    let button_y = (y + text_h + 12.0 * s).min(area.bottom() - button_h);
+    let text_end = if retry_id.is_some() { button_y - 4.0 * s } else { area.bottom() };
+    let text_clip = area.intersect(Rect::from_min_max(area.min, pos2(area.right(), text_end.max(area.top()))));
+    if text_clip.is_positive() {
+        let p = p.with_clip_rect(text_clip);
+        p.text(pos2(area.center().x, y + icon_h * 0.5), Align2::CENTER_CENTER,
+            icons::NOTE, w::font(icon_h.max(1.0)), icon_col);
+        let title_y = y + icon_h + 10.0 * s;
+        p.galley(pos2(area.center().x - title_galley.size().x * 0.5, title_y),
+            title_galley.clone(), title_col);
+        if let Some(body) = body {
+            p.galley(pos2(area.center().x - body.size().x * 0.5, title_y + title_galley.size().y + 6.0 * s),
+                body, body_col);
+        }
+    }
+    let retry_id = retry_id?;
+    if button_y < area.top() { return None; }
+    let wdt = paint::pill_width(ui, true, t!("Retry"), s);
+    // Geometry and active hit use the same clipped column and same scoped ID.
+    let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    body_ui.set_clip_rect(area);
+    let (rect, hit) = if wdt <= area.width() {
+        button(bp, &body_ui, f, retry_id, pos2(area.center().x - wdt * 0.5, button_y),
+            wdt, Some(icons::REFRESH), t!("Retry"), if steam_skin { Kind::Secondary } else { Kind::Primary }, None)
+    } else {
+        let rect = Rect::from_min_size(pos2(area.left(), button_y), vec2(area.width(), button_h));
+        (rect, compact_row(bp, &body_ui, f, retry_id, rect, icons::REFRESH, t!("Retry"), ""))
+    };
+    super::recording_full_rect(rect, area).then_some((rect, hit.activated))
+}
+
+#[test]
+fn w52_open_news_retry_offer_rejects_old_generation_visit_or_moved_rect() {
+    let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 72.0));
+    let id = private_ui_id(("fixture-news", "visit-one", 7_u64, 11_u32, "GID", 900_u64));
+    let first = NewsRetryOffer { id, frame: 10, rect };
+    let current = NewsRetryOffer { frame: 11, ..first };
+    assert!(current.accepts(Some(first)));
+    assert!(!current.accepts(None));
+    assert!(!current.accepts(Some(current)));
+    assert!(!current.accepts(Some(NewsRetryOffer { frame: 9, ..first })));
+    for other in [
+        private_ui_id(("fixture-news", "visit-two", 7_u64, 11_u32, "GID", 900_u64)),
+        private_ui_id(("fixture-news", "visit-one", 8_u64, 11_u32, "GID", 900_u64)),
+        private_ui_id(("fixture-news", "visit-one", 7_u64, 12_u32, "GID", 900_u64)),
+        private_ui_id(("fixture-news", "visit-one", 7_u64, 11_u32, "other", 900_u64)),
+        private_ui_id(("fixture-news", "visit-one", 7_u64, 11_u32, "GID", 901_u64)),
+    ] {
+        assert!(!NewsRetryOffer { id: other, ..current }.accepts(Some(first)));
+    }
+    assert!(!NewsRetryOffer { rect: rect.translate(vec2(0.0, 2.0)), ..current }.accepts(Some(first)));
+}
+
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5358,27 +5457,113 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let mut y = top + 20.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     let scope = news_scope(f.app);
+    let status_column = Rect::from_min_size(pos2(left, f.view.top()), vec2(width, f.view.height()));
     let Some(visit) = bp.news_visit().filter(|visit|
         visit.app == id && visit.index == index && scope.as_ref().is_some_and(|scope| visit.in_scope(scope)))
     else {
         bp.news_body_unavailable = true;
-        empty(bp, ui, f, f.view.top() + 20.0 * s, icons::NOTE, t!("Article unavailable"), "", None);
+        if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+            ui.ctx().data_mut(|d| {
+                d.remove::<NewsRetryOffer>(news_retry_offer_store());
+                d.remove::<NewsStatusFocus>(news_status_focus_store());
+            });
+        }
+        news_reader_status(bp, ui, f, status_column, t!("Article unavailable"), t!("Open the article again."), None, steam_skin);
         return 420.0 * s;
     };
-    let (event, loading) = with_library(f.app, f.actions, |lib, ctx| {
-        let (posts, loading) = lib.detail_news_posts(id);
-        let (scope_valid, pending, _, _, observed) = lib.home_news_observation(ctx.state);
-        (select_news_event(posts, scope_valid, &observed, visit), loading || pending)
-    }).unwrap_or_default();
+    let gid = visit.gid.clone();
+    let status_visit = private_ui_id(("bp-news-status", bp.page_state_key(), &scope, id, gid.as_str()));
+    let retry_epoch = bp.page_focus_epoch;
+    // The current single-app raw publication proves the exact GID afresh, even
+    // when it moved outside the capped card list. No ordinal or old-body fallback.
+    let mut read = with_library(f.app, f.actions, |lib, ctx|
+        lib.read_open_news_article(ctx.state, id, &gid));
+    let event = read.as_mut().and_then(|read| read.article.take()).and_then(|(ordinal, event)| {
+        let witness = [(id, ordinal, event.gid.clone())];
+        select_news_event(vec![(id, ordinal, event)], true, &witness, visit)
+    });
+    let active = news_retry_reader_active(bp, ui, f);
+    let frame = ui.ctx().cumulative_frame_nr();
     let Some(event) = event else {
-        if !loading && let Some(visit) = bp.news_visit_mut() {
+        if read.as_ref().is_none_or(|read| read.retire_body()) && let Some(visit) = bp.news_visit_mut() {
             visit.published = None;
         }
         bp.news_body_unavailable = true;
-        empty(bp, ui, f, f.view.top() + 20.0 * s, icons::NOTE,
-            if loading { t!("Loading…") } else { t!("Article unavailable") }, "", None);
+        let (title, reason) = read.as_ref().map_or((t!("Article unavailable"), t!("Open the article again.")),
+            |read| read.labels());
+        let generation = read.as_ref().and_then(|read| read.retry_generation());
+        let retry_id = generation.map(|generation| status_visit.with((retry_epoch, generation)));
+        let (previous, original_focus) = if active {
+            let scroll_pos = bp.scroller("page").pos;
+            let focus = NewsStatusFocus { visit: status_visit, prior: bp.focus.current,
+                by_pointer: bp.focus.by_pointer, scroll_pos };
+            ui.ctx().data_mut(|d| {
+                let previous = d.get_temp::<NewsRetryOffer>(news_retry_offer_store());
+                let first = d.get_temp::<NewsStatusFocus>(news_status_focus_store())
+                    .filter(|old| old.visit == status_visit).unwrap_or(focus);
+                d.insert_temp(news_status_focus_store(), first);
+                d.remove::<NewsRetryOffer>(news_retry_offer_store());
+                (previous, Some(first))
+            })
+        } else { (None, None) };
+        if let Some(saved) = original_focus {
+            // Up/Down is normally converted to reader scroll before this
+            // page draws. A hidden article must not consume that movement.
+            let scroll = bp.scroller("page");
+            scroll.pos = saved.scroll_pos;
+            scroll.target = saved.scroll_pos;
+        }
+        if let Some(retry_id) = retry_id {
+            bp.preferred = Some(retry_id);
+            // If the article owned the focus before this temporary status,
+            // offer Retry on the first active exhausted frame. It cannot
+            // consume that first frame's old A/release.
+            if active && previous.is_none_or(|old| old.id != retry_id)
+                && original_focus.is_some_and(|old| old.prior.is_none_or(|id| !super::is_bar_id(id)))
+                && !bp.focus.moved && bp.focus.last_dir.is_none() {
+                bp.focus.current = Some(retry_id);
+                bp.focus.by_pointer = false;
+            }
+        }
+        let hit = news_reader_status(bp, ui, f, status_column, title, reason, retry_id, steam_skin);
+        if active && let (Some(retry_id), Some(generation), Some((rect, activated))) = (retry_id, generation, hit) {
+            let offer = NewsRetryOffer { id: retry_id, frame, rect };
+            let may_retry = activated && offer.accepts(previous)
+                && !bp.focus.moved && bp.focus.last_dir.is_none()
+                && !ui.input(|input| input.key_pressed(egui::Key::Escape))
+                && !super::reader_frame_marked(ui.ctx(), "news-retry")
+                && bp.page() == Page::News(id, index) && bp.page_focus_epoch == retry_epoch
+                && news_scope(f.app) == scope
+                && bp.news_visit().is_some_and(|visit| visit.app == id && visit.index == index
+                    && visit.gid == gid && scope.as_ref().is_some_and(|scope| visit.in_scope(scope)));
+            if may_retry {
+                super::mark_reader_frame(ui.ctx(), "news-retry");
+                with_library(f.app, f.actions, |lib, ctx|
+                    lib.retry_open_news_article(ctx.state, id, &gid, generation));
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx().data_mut(|d| d.insert_temp(news_retry_offer_store(), offer));
+            }
+        }
         return 420.0 * s;
     };
+    if active {
+        let saved = ui.ctx().data_mut(|d| {
+            d.remove::<NewsRetryOffer>(news_retry_offer_store());
+            d.remove_temp::<NewsStatusFocus>(news_status_focus_store())
+        }).filter(|saved| saved.visit == status_visit);
+        if let Some(saved) = saved {
+            bp.focus.current = saved.prior;
+            bp.focus.by_pointer = saved.by_pointer;
+            bp.focus.moved = false;
+            let scroll = bp.scroller("page");
+            scroll.pos = saved.scroll_pos;
+            scroll.target = saved.scroll_pos;
+            // Suppress first recovered frame's automatic focus reveal. The
+            // measured ArticleFlow below may still re-anchor this same text.
+            bp.news_body_unavailable = true;
+        }
+    }
     if let Some(visit) = bp.news_visit_mut() {
         visit.published = Some(std::sync::Arc::clone(&event));
     }
