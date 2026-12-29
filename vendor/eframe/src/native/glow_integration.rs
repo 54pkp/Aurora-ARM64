@@ -1010,6 +1010,10 @@ impl GlowWinitRunning<'_> {
         } = full_output;
         pending_deltas.append(textures_delta);
 
+        let scoped_paste = crate::scoped_text_paste::completed_request(
+            &integration.egui_ctx, viewport_id, platform_output.num_completed_passes,
+            platform_output.requested_discard(),
+        );
         glutin.remove_viewports_not_in(&viewport_output);
 
         let GlutinWindowContext {
@@ -1070,22 +1074,33 @@ impl GlowWinitRunning<'_> {
 
             {
                 let mut screenshot_callbacks = Vec::new();
-                for action in viewport.actions_requested.drain(..) {
+                // One explicit destination per foreground paste action. The
+                // managed ticket replaces its former anonymous RequestPaste;
+                // both routes share the existing clipboard text read point.
+                let mut scoped_paste = scoped_paste.filter(|_| window.has_focus());
+                let managed_action = scoped_paste.is_some().then_some(None);
+                for action in viewport.actions_requested.drain(..).map(Some).chain(managed_action) {
                     match action {
-                        ActionRequested::Screenshot(callback) => {
+                        Some(ActionRequested::Screenshot(callback)) => {
                             screenshot_callbacks.push(callback);
                         }
-                        ActionRequested::PaintWhileHidden => {
+                        Some(ActionRequested::PaintWhileHidden) => {
                             // Painting this frame is all it asked for.
                         }
-                        ActionRequested::Cut => {
+                        Some(ActionRequested::Cut) => {
                             egui_winit.egui_input_mut().events.push(egui::Event::Cut);
                         }
-                        ActionRequested::Copy => {
+                        Some(ActionRequested::Copy) => {
                             egui_winit.egui_input_mut().events.push(egui::Event::Copy);
                         }
-                        ActionRequested::Paste => {
-                            if let Some(contents) = egui_winit.clipboard_text() {
+                        Some(ActionRequested::Paste) | None => {
+                            let text = egui_winit.clipboard_text();
+                            if action.is_none() {
+                                if let Some(reply) = scoped_paste.take() {
+                                    crate::scoped_text_paste::deliver(reply, || text);
+                                    integration.egui_ctx.request_repaint_of(viewport_id);
+                                }
+                            } else if let Some(contents) = text {
                                 let contents = contents.replace("\r\n", "\n");
                                 if !contents.is_empty() {
                                     egui_winit

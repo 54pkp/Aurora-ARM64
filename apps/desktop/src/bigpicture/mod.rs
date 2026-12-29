@@ -10425,6 +10425,11 @@ impl BigPicture {
         {
             Self::reserve_native_search_ime_input(&ctx, self.page_focus_epoch, search_system_preedit);
         }
+        let launcher_paste_scope = (typing && osk_active && !local_keyboard && !app.exiting)
+            .then(|| launcher_paste_scope(self, &page, &app.state, &ctx)).flatten();
+        // Consume at most once before the physical Tab loop binds another
+        // field. Invalid/closed visits drop only their own response ticket.
+        let mut launcher_paste = self.osk.take_launcher_paste(&ctx, launcher_paste_scope);
         while typing && (!(owns_launch_edit || status_typing || achievement_typing) || handoff::focused(&ctx))
             && (activate_open || !matches!(page, Page::Chat(target)
                 if !self.drafts.accepts_editor_input_for(&app.state, target)))
@@ -10434,9 +10439,11 @@ impl BigPicture {
             osk.sync_target(id, field);
             let (edited, tab) = match page {
                 Page::Chat(target) if !activate_open && id == Id::unique(("bp-osk-chat", target)) =>
-                    osk::edit_chat_physical(osk, field, &ctx, osk_active || !field_focused, target),
-                _ => osk::edit_physical_segment(
-                    osk, field, &ctx, osk_active || !field_focused, false, !activate_open, !activate_open && page == Page::ProfileEdit,
+                    osk::edit_launcher_chat_physical(osk, field, &ctx, osk_active || !field_focused, target,
+                        launcher_paste.take()),
+                _ => osk::edit_launcher_physical_segment(
+                    osk, field, &ctx, osk_active || !field_focused, !activate_open,
+                    !activate_open && page == Page::ProfileEdit, launcher_paste.take(),
                 ),
             };
             if edited {
@@ -12392,6 +12399,13 @@ impl BigPicture {
                 }
                 self.osk.queue_function_key(action);
                 if let Some(outcome) = apply_field_overlay_action(self, &page, action, &ctx, f.app.state.steam_id, &f.app.client, visible_h) {
+                    if outcome.request_paste {
+                        let current = launcher_paste_scope_for_action(self, &page, &f.app.state, &ctx,
+                            input_page_epoch, !local_keyboard && !f.app.exiting);
+                        if let Some(scope) = current.filter(|scope| Some(*scope) == launcher_paste_scope) {
+                            self.osk.request_launcher_paste(&ctx, scope);
+                        }
+                    }
                     if outcome.submitted && let Page::GameManage(id) = page && self.page() == page {
                         let (owner, epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);
                         if owner != 0 {
@@ -12435,7 +12449,11 @@ impl BigPicture {
                     break;
                 }
             }
+            let retained = launcher_paste_scope_for_action(self, &page, &f.app.state, &ctx,
+                input_page_epoch, !local_keyboard && !f.app.exiting);
+            self.osk.retire_launcher_paste_unless(retained);
         } else {
+            self.osk.retire_launcher_paste_unless(None);
             self.osk.sync_owned_asset_view(None);
             let mut hint_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
             if top_input.pointer || root_return_fenced || private_beta_fenced || chat_pointer_fenced {
@@ -14231,6 +14249,72 @@ impl ModeLabelsInput {
     }
 }
 
+// For the standard launcher only. Bind raw local identity as well as login
+// generation, including a legitimate offline/local Search owner; do not grant
+// chat editing or any account action merely from this ticket.
+fn launcher_paste_scope(
+    bp: &BigPicture, page: &Page, state: &client::State, ctx: &egui::Context,
+) -> Option<osk::LauncherPasteScope> {
+    if !bp.active || &bp.page() != page || !bp.osk_open()
+        || bp.menu.is_some() || bp.quick_access.is_some() || bp.game_gear_menu.is_some()
+        || bp.library_filter_drawer.is_some() || bp.cloud_conflict.is_open()
+        || bp.pin_modal_open() || bp.launch_dialog || bp.is_lock_screen_active()
+        || bp.guide_chord_sheet || bp.shortcut_picker.is_some()
+        || steam_ui::game_menus::private_beta_input_fenced(ctx)
+        || settings::quick_chat_host::fenced(ctx)
+        || ctx.viewport_id() != egui::ViewportId::ROOT || !handoff::focused(ctx)
+        || ctx.current_pass_index() != 0 || ctx.will_discard()
+        || matches!(page, Page::Chat(target) if !bp.activate_product.is_open()
+            && !bp.drafts.accepts_editor_input_for(state, *target))
+    {
+        return None;
+    }
+    Some(osk::LauncherPasteScope {
+        owner: state.steam_id, login: state.launch_epoch,
+        connection: (state.connection_attempt, state.connection_attempt_floor),
+        logged_in: state.phase == client::state::Phase::LoggedIn, online: state.online(),
+        visit: bp.page_focus_epoch, target: typing_target_id(bp, page)?,
+        viewport: ctx.viewport_id(),
+    })
+}
+
+fn launcher_paste_scope_for_action(
+    bp: &BigPicture, page: &Page, state: &client::State, ctx: &egui::Context,
+    visit: u64, ordinary: bool,
+) -> Option<osk::LauncherPasteScope> {
+    (ordinary && bp.page_focus_epoch == visit)
+        .then(|| launcher_paste_scope(bp, page, state, ctx)).flatten()
+}
+
+#[cfg(test)]
+#[test]
+fn w52_launcher_soft_paste_scope_matches_current_real_field_visit_only() {
+    let ctx = egui::Context::default();
+    let mut bp = BigPicture::default();
+    bp.active = true;
+    bp.stack = vec![Page::Search];
+    bp.search_osk_open = true;
+    let mut state = client::State::default();
+    let page = Page::Search;
+    let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        let ctx = ui.ctx();
+        let before = launcher_paste_scope(&bp, &page, &state, ctx).unwrap();
+        assert_eq!(before.target, typing_target_id(&bp, &page).unwrap());
+        assert_eq!(before.viewport, egui::ViewportId::ROOT);
+        state.launch_epoch = state.launch_epoch.wrapping_add(1);
+        let new = launcher_paste_scope(&bp, &page, &state, ctx).unwrap();
+        assert_ne!(before, new);
+        bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+        assert!(launcher_paste_scope_for_action(&bp, &page, &state, ctx,
+            before.visit, true).is_none());
+        assert!(launcher_paste_scope_for_action(&bp, &page, &state, ctx,
+            bp.page_focus_epoch, false).is_none());
+        bp.search_osk_open = false;
+        assert!(launcher_paste_scope(&bp, &page, &state, ctx).is_none());
+    });
+    output.textures_delta.clear();
+}
+
 fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
     if bp.activate_product.is_open() {
         return Some(activate_product::key_field_id());
@@ -14322,9 +14406,6 @@ fn apply_field_overlay_action(
     view_h: f32,
 ) -> Option<osk::EditOutcome> {
     let outcome = apply_launcher_field_edit(bp, page, action, ctx)?;
-    if outcome.request_paste {
-        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-    }
     if bp.activate_product.is_open() {
         if outcome.changed {
             bp.activate_product.on_key_edited();
