@@ -251,12 +251,51 @@ impl AdmissionAwait {
     }
 }
 
+// PTT mode and key have different actor fields but share one physical
+// microphone permission. A queued edit must not be combined with another
+// edit (or new grant) based on the old mode/key/capture snapshot.
+#[derive(Clone, Copy, PartialEq)]
+struct PttAwait {
+    ticket: VoiceSettingsTicket,
+    since: f64,
+}
+
+impl PttAwait {
+    fn current(self, state: &State) -> bool {
+        session_scope(state) == Some(self.ticket.session)
+            && match self.ticket.call {
+                None => state.voice.call.is_none() && state.voice_call_scope.is_none(),
+                Some(call) => state.voice.call.as_ref().is_some_and(|raw| raw.target == call.target)
+                    && state.voice_call_scope.is_none_or(|scope| scope == call)
+                    && state.voice_ended.is_none(),
+            }
+    }
+
+    fn settled(self, state: &State) -> bool {
+        let readback = &state.voice_settings.readback;
+        if readback.session != Some(self.ticket.session) { return false; }
+        readback.receipt.as_ref().is_some_and(|receipt| {
+            let ticket = receipt.ticket;
+            ticket.session == self.ticket.session && ticket.call == self.ticket.call
+                && ((ticket == self.ticket
+                    && matches!(&receipt.change, VoiceSettingsChange::PushToTalk(_) | VoiceSettingsChange::PushToTalkKey(_)))
+                    // The actor's per-session SettingsEdits.seen increases
+                    // before handling a request. A newer matching-scope
+                    // receipt also fences the older request: it may have
+                    // applied or been rejected, but cannot apply later.
+                    // Do not report success from this superseding receipt.
+                    || ticket.request > self.ticket.request)
+        })
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 struct VoiceRequests {
     session: Option<VoiceSessionScope>,
     admission: Option<AdmissionAwait>,
     leaving: Option<(VoiceCallScope, f64)>,
     declining: Vec<(VoiceInviteTicket, f64)>,
+    ptt: Option<PttAwait>,
 }
 
 impl VoiceRequests {
@@ -276,12 +315,23 @@ impl VoiceRequests {
                 self.leaving = None;
             }
             self.declining.retain(|(ticket, _)| current_invite(state, *ticket));
+            if self.ptt.is_some_and(|pending| !pending.current(state) || pending.settled(state)) {
+                self.ptt = None;
+            }
         }
         *self != previous
     }
 
     fn ordinary_ready(&self) -> bool {
         self.admission.is_none() && self.leaving.is_none()
+    }
+
+    fn ptt_ready(&self) -> bool {
+        self.ordinary_ready() && self.ptt.is_none()
+    }
+
+    fn device_ready(&self, input: bool) -> bool {
+        self.ordinary_ready() && (!input || self.ptt.is_none())
     }
 
     // The wire is globally single-flight, but a different page, visit or
@@ -310,6 +360,7 @@ impl VoiceRequests {
     fn allows_confirm(&self, action: Confirm) -> bool {
         self.ordinary_ready() && match action {
             Confirm::Accept(ticket) => self.declining(ticket).is_none(),
+            Confirm::Microphone(..) => self.ptt.is_none(),
             _ => true,
         }
     }
@@ -322,6 +373,9 @@ impl VoiceRequests {
             Intent::Scoped(_, VoiceOp::Leave) => self.leaving.is_none(),
             // Revocation must remain available even as a leave is settling.
             Intent::Scoped(_, VoiceOp::SetMuted(true)) => true,
+            Intent::Settings(press) if matches!(&press.edit,
+                SettingsEdit::PushToTalk { .. } | SettingsEdit::PushToTalkKey { .. }) => self.ptt_ready(),
+            Intent::Device { input, .. } => self.device_ready(*input),
             _ => self.ordinary_ready(),
         }
     }
@@ -345,6 +399,9 @@ impl VoiceRequests {
                 if self.declining(*ticket).is_none() { self.declining.push((*ticket, now)); }
             }
             Command::VoiceScoped(scope, VoiceOp::Leave) => self.leaving = Some((*scope, now)),
+            Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings { ticket,
+                change: VoiceSettingsChange::PushToTalk(_) | VoiceSettingsChange::PushToTalkKey(_), .. }) =>
+                self.ptt = Some(PttAwait { ticket: *ticket, since: now }),
             _ => {}
         }
     }
@@ -1293,6 +1350,25 @@ impl Panel {
             press.as_ref()).and_then(VoiceActivation::settings)
     }
 
+    fn ptt_settings_row(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, title: &str,
+        detail: Option<&str>, value: Option<&str>, enabled: bool, awaiting: bool,
+        press: Option<SettingsPress>) -> Option<SettingsPress> {
+        if awaiting && enabled && ui.is_enabled() && !self.input_blocked && press.is_some() {
+            // Keep the original navigation row while the explicitly labeled
+            // readback is waiting, or the PAD key is now selected. No operation witness or dispatch,
+            // so neither repeat A nor a surviving contact can submit it.
+            let height = ((if detail.is_some() { 74.0 } else { 56.0 }) * self.scale)
+                .max(paint::MIN_HIT_TARGET_PX);
+            let rect = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, height));
+            self.y += height + 5.0 * self.scale;
+            let _ = sp_row_action(ui, &mut bp.focus, id, rect, self.clip, title,
+                detail, value, false, self.scale);
+            None
+        } else {
+            self.settings_row(bp, ui, id, title, detail, value, enabled && !awaiting, press)
+        }
+    }
+
     fn row_action(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, title: &str,
         detail: Option<&str>, value: Option<&str>, danger: bool, enabled: bool, review: Option<Rect>,
         settings: Option<&SettingsPress>) -> Option<VoiceActivation> {
@@ -1444,7 +1520,7 @@ impl DismissedReview {
             Self::Confirmation(p) => p.valid(view, session, visit, frame)
                 && requests.allows_confirm(p.action) && confirm_allowed(state, p.action, live_room),
             Self::Picker(p) => p.same_visit(view, session, visit, frame)
-                && requests.ordinary_ready() && call_settings_in_view(state, view) && p.current(state),
+                && requests.device_ready(p.input) && call_settings_in_view(state, view) && p.current(state),
         }
     }
 }
@@ -1479,6 +1555,7 @@ struct Controls {
     pending: Option<Pending>,
     device_picker: Option<DevicePicker>,
     requests: VoiceRequests,
+    ptt_transition: bool,
     block_panel: bool,
     intent: Option<Intent>,
     enabled: bool,
@@ -1532,12 +1609,21 @@ impl Controls {
         let request_key = voice_id("wire-requests");
         let transition_key = voice_id("wire-request-transition");
         let mut requests = ui.ctx().data(|d| d.get_temp::<VoiceRequests>(request_key)).unwrap_or_default();
-        let transitioned = requests.reconcile(&f.app.state);
+        let mut previous = requests.clone();
+        requests.reconcile(&f.app.state);
+        let ptt_changed = previous.ptt != requests.ptt;
+        previous.ptt = requests.ptt;
+        let transitioned = previous != requests;
+        let ptt_key = voice_id("ptt-request-transition");
         ui.ctx().data_mut(|d| {
             if transitioned { d.insert_temp(transition_key, frame); }
+            if ptt_changed { d.insert_temp(ptt_key, frame); }
             d.insert_temp(request_key, requests.clone());
         });
         let request_transition = ui.ctx().data(|d| d.get_temp::<u64>(transition_key)) == Some(frame);
+        // Receipt repaint keeps the inert PTT row registered until a fresh
+        // real frame. No new grant or edit can consume its old physical edge.
+        let ptt_transition = ui.ctx().data(|d| d.get_temp::<u64>(ptt_key)) == Some(frame);
         let dismissed_review = ui.ctx().data_mut(|d| {
             let key = voice_id("dismissed-review-origin");
             let witness = d.get_temp::<(u64, DismissedReview)>(key);
@@ -1576,7 +1662,7 @@ impl Controls {
             d.get_temp::<u64>(voice_id("device-picker-dismissed")) == Some(frame),
         ));
         let from_this_visit = old_picker.filter(|p| p.same_visit(view, session, visit, frame));
-        let mut device_picker = from_this_visit.filter(|p| pending.is_none() && requests.ordinary_ready()
+        let mut device_picker = from_this_visit.filter(|p| pending.is_none() && requests.device_ready(p.input)
             && call_settings_in_view(&f.app.state, view) && p.current(&f.app.state));
         if let Some(p) = device_picker.as_mut() { p.seen = frame; }
         if let Some(p) = from_this_visit.filter(|_| device_picker.is_none()) {
@@ -1602,7 +1688,8 @@ impl Controls {
                 restore_dismissed_origin(bp, review.origin());
             }
         }
-        Self { view, session, frame, visit, key, pending, device_picker, requests, block_panel, intent: None, enabled }
+        Self { view, session, frame, visit, key, pending, device_picker, requests, ptt_transition,
+            block_panel, intent: None, enabled }
     }
 
     fn activate(&mut self, bp: &mut BigPicture, origin: Id, action: Confirm) {
@@ -1626,7 +1713,7 @@ impl Controls {
         let (Some(session), Some(inventory)) = (self.session, state.voice_settings.readback.inventory_revision)
             else { return };
         if self.pending.is_some() || self.intent.is_some() || self.device_picker.is_some() || self.block_panel
-            || !self.requests.ordinary_ready() { return; }
+            || !self.requests.device_ready(input) { return; }
         let picker = DevicePicker { view: self.view, visit: self.visit, session,
             call: call_scope(state), input, inventory, origin, opened: self.frame, armed: self.frame,
             seen: self.frame, page: None };
@@ -1877,7 +1964,8 @@ fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Pane
         let revision = readiness.revision();
         let mic_id = microphone_row_id(scope, revision);
         if panel.row(bp, ui, mic_id, t!("Microphone off"), None, Some(t!("Allow microphone")),
-            false, enabled && revision.is_some()) && let Some(revision) = revision {
+            false, enabled && controls.requests.ptt_ready() && !controls.ptt_transition
+                && revision.is_some()) && let Some(revision) = revision {
             controls.activate(bp, mic_id, Confirm::Microphone(scope, revision));
         }
         if let Some(notice) = readiness.notice() {
@@ -1893,6 +1981,9 @@ fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Pane
         if call.mic_problem.is_none() && !activity_route_current(state, scope, true) {
             panel.text(ui, t!("Selected, not yet verified"), false);
         }
+    }
+    if let Some(pending) = controls.requests.ptt {
+        panel.text(ui, request_label(f.now, pending.since), false);
     }
     if live && panel.row(bp, ui, voice_id((scope, "deaf")),
         if call.deaf { t!("Turn sound back on") } else { t!("Deafen") }, None, None, false, enabled) {
@@ -2273,7 +2364,9 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
         let live = state.voice.call.as_ref().is_none_or(|call| call.phase == CallPhase::InCall);
         if inputs.is_empty() { panel.text(ui, t!("No microphone devices found"), false); }
         if outputs.is_empty() { panel.text(ui, t!("No output devices found"), false); }
-        device_row(bp, ui, panel, controls, state, true, inputs, enabled && live && scope_ready);
+        let input_enabled = enabled && live && scope_ready && controls.requests.device_ready(true)
+            && !controls.ptt_transition;
+        device_row(bp, ui, panel, controls, state, true, inputs, input_enabled);
         if call_in_view(state, controls.view).is_some_and(|(call, _)| !call.muted) {
             panel.text(ui, t!("Changing microphones revokes microphone permission for this call."), false);
         }
@@ -2303,12 +2396,23 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
         }
     }
     let key_ok = client::voice::native_ptt_key_assignable(&s.push_to_talk_key);
+    let ptt_enabled = enabled && scope_ready;
+    let ptt_awaiting = controls.requests.ptt.is_some() || controls.ptt_transition;
+    if in_view && let Some(pending) = controls.requests.ptt {
+        let label = request_label(f.now, pending.since);
+        panel.text(ui, label, false);
+        if label == t!("Not confirmed") {
+            panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
     let ptt_press = baseline.map(|base| base.press(SettingsEdit::PushToTalk {
         original: s.push_to_talk, key: s.push_to_talk_key.clone(), desired: !s.push_to_talk,
     }));
-    if let Some(press) = panel.settings_row(bp, ui, voice_id((session, "ptt")), t!("Push to talk"), None,
+    if let Some(press) = panel.ptt_settings_row(bp, ui, voice_id((session, "ptt")), t!("Push to talk"), None,
         Some(if s.push_to_talk { t!("On") } else { t!("Off") }),
-        enabled && scope_ready && (s.push_to_talk || key_ok), ptt_press) {
+        ptt_enabled && (s.push_to_talk || key_ok), ptt_awaiting, ptt_press) {
         controls.choose(Intent::Settings(press));
     }
     let key_press = |desired: &str| baseline.map(|base| base.press(SettingsEdit::PushToTalkKey {
@@ -2319,9 +2423,9 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     for &key in client::voice::ptt::PAD_KEYS {
         let selected = s.push_to_talk_key == key;
-        if let Some(press) = panel.settings_row(bp, ui, voice_id((session,"pad-ptt",key)),
+        if let Some(press) = panel.ptt_settings_row(bp, ui, voice_id((session,"pad-ptt",key)),
             t!("Push-to-talk key"), Some(key), selected.then_some(t!("Selected")),
-            enabled && scope_ready && !selected, key_press(key)) {
+            ptt_enabled, ptt_awaiting || selected, key_press(key)) {
             controls.choose(Intent::Settings(press));
         }
     }
@@ -2333,9 +2437,9 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
     } else {
         t!("Unavailable")
     };
-    if let Some(press) = panel.settings_row(bp, ui, voice_id((session, "ptt-key")),
-        t!("Push-to-talk key"), Some(t!("Select next key")), Some(selected), enabled && scope_ready,
-        next.and_then(key_press)) {
+    if let Some(press) = panel.ptt_settings_row(bp, ui, voice_id((session, "ptt-key")),
+        t!("Push-to-talk key"), Some(t!("Select next key")), Some(selected), ptt_enabled,
+        ptt_awaiting, next.and_then(key_press)) {
         controls.choose(Intent::Settings(press));
     }
     if !key_ok {
@@ -3907,6 +4011,127 @@ mod tests {
         assert_eq!(call_in_view(&state, View::Friend(Some(9))).unwrap().0.phase, CallPhase::Connecting);
         assert!(!can_start(&state, CallTarget::Friend(10)));
         assert!(!state.voice.call.as_ref().is_some_and(|c| !c.muted));
+    }
+
+    #[test]
+    fn w51_ptt_wire_pending_blocks_cross_field_edits_and_grants_but_not_safety() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, call) = w17_state(target);
+            let mut requests = VoiceRequests::default();
+            requests.reconcile(&state);
+            let baseline = SettingsBaseline::observed(&state).unwrap();
+            let change = VoiceSettingsChange::PushToTalk(true);
+            let ticket = VoiceSettingsTicket { session, call: Some(call), revision: baseline.revision, request: 42 };
+            let old = Intent::Settings(baseline.press(SettingsEdit::PushToTalk {
+                original: false, key: "Mouse4".into(), desired: true,
+            }));
+            let key = Intent::Settings(baseline.press(SettingsEdit::PushToTalkKey {
+                original: "Mouse4".into(), ptt: false, desired: "Mouse5".into(),
+            }));
+            let input = Intent::Device { input: true, selected: Some("b".into()), inventory: 5, call: Some(call) };
+            let output = Intent::Device { input: false, selected: Some("b".into()), inventory: 5, call: Some(call) };
+            requests.note_other(&Command::VoiceSessionScoped(session, VoiceOp::ChangeSettings {
+                ticket, change: change.clone(),
+            }), None, &state, 1.0);
+            assert!(!requests.allows_intent(&old));
+            assert!(!requests.allows_intent(&key));
+            assert!(!requests.allows_intent(&input));
+            assert!(!requests.allows_confirm(Confirm::Microphone(call, 1)));
+            assert!(requests.allows_intent(&output));
+            assert!(requests.allows_intent(&Intent::Scoped(call, VoiceOp::Leave)));
+            assert!(requests.allows_intent(&Intent::Scoped(call, VoiceOp::SetMuted(true))));
+            assert_eq!(request_label(100.0, requests.ptt.unwrap().since), t!("Not confirmed"));
+            state.voice_settings.readback.revision += 1;
+            assert!(!requests.reconcile(&state), "revision alone does not settle the request");
+            for other in [
+                VoiceSettingsTicket { request: 41, ..ticket },
+                VoiceSettingsTicket { call: Some(VoiceCallScope { generation: call.generation + 1, ..call }), request: 43, ..ticket },
+                VoiceSettingsTicket { session: VoiceSessionScope { epoch: session.epoch + 1, ..session }, request: 43, ..ticket },
+            ] {
+                state.voice_settings.readback.receipt = Some(model::voice::VoiceSettingsReceipt {
+                    ticket: other, change: change.clone(), outcome: VoiceSettingsOutcome::Applied,
+                });
+                assert!(!requests.reconcile(&state));
+            }
+            // Same-scope exact rejection is a terminal receipt even without
+            // changing the preference, and cannot retroactively grant a mic.
+            state.voice_settings.readback.receipt = Some(model::voice::VoiceSettingsReceipt {
+                ticket, change: change.clone(), outcome: VoiceSettingsOutcome::Stale,
+            });
+            assert!(requests.reconcile(&state));
+            assert!(requests.allows_intent(&key));
+            assert!(state.voice.call.as_ref().unwrap().muted);
+        }
+    }
+
+    #[test]
+    fn w51_ptt_wire_reconnect_and_superseding_readback_never_transfer_permission() {
+        let (mut state, session, call) = w17_state(w36_room());
+        let mut requests = VoiceRequests::default();
+        requests.reconcile(&state);
+        let ticket = VoiceSettingsTicket { session, call: Some(call), revision: 5, request: 51 };
+        let cmd = Command::VoiceSessionScoped(session, VoiceOp::ChangeSettings {
+            ticket, change: VoiceSettingsChange::PushToTalkKey("Mouse5".into()),
+        });
+        requests.note_other(&cmd, None, &state, 1.0);
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert!(!requests.reconcile(&state));
+        assert!(!requests.ptt_ready());
+        // A later actor request with the same owner fences the older one,
+        // but its unrelated outcome is not a receipt for the PTT key.
+        state.voice_settings.readback.receipt = Some(model::voice::VoiceSettingsReceipt {
+            ticket: VoiceSettingsTicket { request: 52, ..ticket },
+            change: VoiceSettingsChange::OutputGain(0.5), outcome: VoiceSettingsOutcome::Applied,
+        });
+        assert!(requests.reconcile(&state));
+        assert!(requests.ptt_ready());
+        assert_ne!(state.voice_settings.push_to_talk_key, "Mouse5");
+        assert!(state.voice.call.as_ref().unwrap().muted);
+        assert!(!may_grant(session, Some(session), call, Some(call), CallPhase::Reconnecting, true));
+        state.voice_settings.readback.receipt = None;
+        requests.note_other(&cmd, None, &state, 2.0);
+        state.voice_call_scope = None;
+        assert!(!requests.reconcile(&state), "unbound raw State is not a replacement call");
+        state.voice_ended = Some(CallEnd::Finished);
+        assert!(requests.reconcile(&state));
+        assert!(requests.ptt_ready());
+        state.voice.call = None;
+        requests.note_other(&Command::VoiceSessionScoped(session, VoiceOp::ChangeSettings {
+            ticket: VoiceSettingsTicket { call: None, request: 53, ..ticket },
+            change: VoiceSettingsChange::PushToTalk(false),
+        }), None, &state, 3.0);
+        state.link = client::Link::Offline;
+        assert!(requests.reconcile(&state));
+        assert!(requests.ptt.is_none());
+    }
+
+    #[test]
+    fn w51_ptt_inert_readout_cannot_carry_a_contact_through_receipt_repaint() {
+        let (state, session, call) = w17_state(w36_room());
+        let row = voice_id((session, "ptt"));
+        let paint = w26_paint();
+        let surface = VoiceSurface { session: Some(session), call: Some(call), ..w26_surface() };
+        let press = SettingsBaseline::observed(&state).unwrap().press(SettingsEdit::PushToTalk {
+            original: false, key: "Mouse4".into(), desired: true,
+        });
+        let down = [w34_mouse(true, paint.rect.center())];
+        let up = [w34_mouse(false, paint.rect.center())];
+        let mut old = VoiceGate::new(None, surface, 10, true, false);
+        old.observe_operation(row, paint, &[], false, Some(&press));
+        let mut held = VoiceGate::new(Some(old.next), surface, 11, true, false);
+        assert!(held.observe_operation(row, paint, &down, false, Some(&press)).held);
+        // The waiting/selected navigation row does not call observe_operation.
+        let inert = VoiceGate::new(Some(held.next), surface, 12, true, false);
+        assert!(!inert.next.rows.contains_key(&row) && inert.next.contact.is_none());
+        let mut returned = VoiceGate::new(Some(inert.next), surface, 13, true, false);
+        let proof = returned.observe_operation(row, paint, &up, false, Some(&press));
+        assert!(!returned.permit(&proof, true, false));
+        assert!(!returned.permit(&proof, false, false));
+        let mut fresh = VoiceGate::new(Some(returned.next), surface, 14, true, false);
+        assert!(fresh.observe_operation(row, paint, &down, false, Some(&press)).held);
+        let mut release = VoiceGate::new(Some(fresh.next), surface, 15, true, false);
+        let proof = release.observe_operation(row, paint, &up, false, Some(&press));
+        assert!(release.permit(&proof, true, false));
     }
 
     #[test]
