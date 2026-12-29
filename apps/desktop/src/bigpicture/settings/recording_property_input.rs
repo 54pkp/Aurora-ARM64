@@ -47,6 +47,39 @@ pub(in crate::bigpicture) fn recording_property_presentation_is_current(
         && shown == live.map(|scope| recording_property_presentation_scope(scope, ui_locale, game_language))
 }
 
+/// Keep the opener's page provenance separate from the changing choice.
+/// Only that page may get focus back when the old picker is retired.
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) struct RecordingPropertyPickerWitness {
+    opener: Id,
+    shown: Id,
+}
+
+impl RecordingPropertyPickerWitness {
+    pub(in crate::bigpicture) fn new(opener: Id, shown: Id) -> Self {
+        Self { opener, shown }
+    }
+
+    pub(in crate::bigpicture) fn owns_opener(self, current: Option<Id>) -> bool {
+        current == Some(self.opener)
+    }
+
+    pub(in crate::bigpicture) fn is_current(self, opener: Option<Id>, shown: Option<Id>) -> bool {
+        self.owns_opener(opener) && shown == Some(self.shown)
+    }
+}
+
+/// The manager's saved setting governs the next background authorization.
+/// This is not available history, a live grant, or the 30-second shortcut.
+pub(in crate::bigpicture) fn recording_property_replay_retention(
+    effective: RecordingMode,
+    saved_minutes: u16,
+) -> Option<u16> {
+    use crate::bigpicture::system::recording::{MAX_BUFFER_MINUTES, MIN_BUFFER_MINUTES};
+    (effective == RecordingMode::Background)
+        .then(|| saved_minutes.clamp(MIN_BUFFER_MINUTES, MAX_BUFFER_MINUTES))
+}
+
 pub(in crate::bigpicture) fn recording_property_stack(
     label: f32, description: f32, value: f32, label_lane: f32, value_lane: f32,
 ) -> bool {
@@ -296,6 +329,61 @@ mod tests {
             assert!(hint(target, Background, Some(&active), Some(&saved)).is_none());
         }
         assert!(hint(Some(7), Background, Some(&RecordingState::Idle), Some(&saved)).is_none());
+    }
+
+    #[test]
+    fn w52_retiring_recording_picker_only_restores_its_own_opener() {
+        use super::RecordingPropertyPickerWitness as Witness;
+        // The real opener includes the account, login, app, tab visit and viewport.
+        let opener = Id::new((21u64, 3u64, 42u32, 8u64, 1u8, 0u8));
+        let inherit = opener.with((2u8, 0usize, "en"));
+        let explicit_background = opener.with((2u8, 3usize, "en"));
+        let picker = Witness::new(opener, inherit);
+
+        assert!(picker.is_current(Some(opener), Some(inherit)));
+        assert!(!picker.is_current(Some(opener), Some(explicit_background)));
+        assert!(!picker.is_current(Some(opener), None)); // master Off
+        assert!(picker.owns_opener(Some(opener)));
+        assert!(!picker.owns_opener(None)); // covered/unfocused page
+        for stale in [
+            Id::new((22u64, 3u64, 42u32, 8u64, 1u8, 0u8)), // other account
+            Id::new((21u64, 4u64, 42u32, 8u64, 1u8, 0u8)), // relogin
+            Id::new((21u64, 3u64, 43u32, 8u64, 1u8, 0u8)), // other game
+            Id::new((21u64, 3u64, 42u32, 9u64, 1u8, 0u8)), // new visit
+            Id::new((21u64, 3u64, 42u32, 8u64, 2u8, 0u8)), // other tab
+            Id::new((21u64, 3u64, 42u32, 8u64, 1u8, 1u8)), // other viewport
+        ] {
+            assert!(!picker.is_current(Some(stale), Some(inherit)));
+            assert!(!picker.owns_opener(Some(stale)));
+        }
+    }
+
+    #[test]
+    fn w52_recording_retention_tracks_the_real_effective_mode_not_the_previous_game() {
+        use super::recording_property_replay_retention as retention;
+        use super::super::property_input::recording_preference_readout;
+        use super::RecordingMode as M;
+        use crate::bigpicture::GameRecordingPolicy as P;
+
+        let project = |global, per_game, minutes| {
+            retention(recording_preference_readout(global, per_game).effective, minutes)
+        };
+        let choices = [
+            (M::Off, Ok(P::Inherit), None),
+            (M::Off, Ok(P::RequestBackground), None),
+            (M::Manual, Ok(P::Inherit), None),
+            (M::Manual, Ok(P::RequestBackground), Some(45)),
+            (M::Background, Ok(P::Inherit), Some(45)),
+            (M::Background, Ok(P::RequestManual), None),
+            (M::Background, Ok(P::Disabled), None),
+            (M::Background, Err("Capture settings unavailable"), None),
+        ];
+        for (global, per_game, shown) in choices {
+            assert_eq!(project(global, per_game, 45), shown);
+        }
+        assert_eq!(project(M::Background, Ok(P::Inherit), 75), Some(75));
+        assert_eq!(project(M::Background, Ok(P::Inherit), 0), Some(5));
+        assert_eq!(project(M::Background, Ok(P::Inherit), u16::MAX), Some(120));
     }
 
     #[test]
