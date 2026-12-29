@@ -108,9 +108,7 @@ pub fn set_language(lang: Lang) {
 
 pub const fn fixed_label(lang: Lang, key: &'static str) -> &'static str {
     match (lang, key.as_bytes()) {
-        (Lang::SimplifiedChinese, b"Eco") => "节能",
-        (Lang::SimplifiedChinese, b"Balanced|power_profile") => "平衡",
-        (Lang::SimplifiedChinese, b"Performance") => "性能",
+__POWER_PROFILE_LOCALE_ARMS__
         (_, b"Eco") => "Eco",
         (_, b"Balanced|power_profile") => "Balanced",
         (_, b"Performance") => "Performance",
@@ -134,6 +132,35 @@ macro_rules! t {
     }};
 }
 """
+
+def _rust_string_literal(value: str) -> str:
+    """Quote a repository translation as a Rust UTF-8 string, not source code."""
+    escaped = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    return '"' + "".join(
+        escaped[ch] if ch in escaped else ch if ch.isprintable() else f"\\u{{{ord(ch):x}}}"
+        for ch in value
+    ) + '"'
+
+
+def _resume_i18n_stub() -> str:
+    # Only the three power-profile labels are specialized in this stub.
+    # Consult the same checked-in locale catalog as production, rather than
+    # copying translations into a second fixture that can silently drift.
+    locales = ROOT / "crates" / "i18n" / "locales"
+    arms = []
+    for lang, code in (
+        ("SimplifiedChinese", "zh-CN"), ("Spanish", "es"),
+        ("French", "fr"), ("Russian", "ru"),
+    ):
+        with (locales / f"{code}.toml").open("rb") as catalog:
+            strings = tomllib.load(catalog)
+        for key in ("Eco", "Balanced|power_profile", "Performance"):
+            value = strings[key]  # Missing keys must fail the fixture, never fallback.
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"invalid resume probe translation {code}: {key}")
+            arms.append(f'        (Lang::{lang}, b"{key}") => {_rust_string_literal(value)},')
+    return STUB_I18N_LIB.replace("__POWER_PROFILE_LOCALE_ARMS__", "\n".join(arms), 1)
+
 
 STUB_CLIENT_TOML = """\
 [package]
@@ -773,7 +800,7 @@ def _write_resume_project(project: Path) -> None:
     )
     _write_resume_policy_fixture(DESKTOP / "bigpicture" / "system", system_dst)
     for stub_name, toml_text, lib_text in (
-        ("i18n", STUB_I18N_TOML, STUB_I18N_LIB),
+        ("i18n", STUB_I18N_TOML, _resume_i18n_stub()),
         ("client", STUB_CLIENT_TOML, STUB_CLIENT_LIB),
     ):
         stub_src = project / "stubs" / stub_name / "src"
