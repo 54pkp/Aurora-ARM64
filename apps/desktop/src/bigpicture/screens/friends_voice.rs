@@ -1614,6 +1614,106 @@ fn room_row_id(session: Option<VoiceSessionScope>, group: u64, room: u64, ticket
     voice_id((session, group, room, ticket, "room"))
 }
 
+fn friend_start_row_id(session: Option<VoiceSessionScope>, peer: SteamId) -> Id {
+    voice_id((session, peer, "call"))
+}
+
+#[derive(Clone, Copy)]
+enum VoiceFocusOwner {
+    Invitation(VoiceInviteTicket),
+    Call(VoiceCallScope, Option<VoiceRoomTicket>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VoiceFocusStep { Live, Split, Returned(Id) }
+
+// A visible exact row may hand off navigation, not permission. The actor
+// withdraws an invite by removing its ticket and retires a call in separate
+// publications. The shared focus fallback cannot identify either handoff.
+#[derive(Clone, Copy)]
+struct VoiceFocusReturn {
+    place: FeedbackPlace,
+    origin: Id,
+    owner: VoiceFocusOwner,
+    step: VoiceFocusStep,
+}
+
+impl VoiceFocusReturn {
+    fn new(place: FeedbackPlace, origin: Id, owner: VoiceFocusOwner) -> Self {
+        Self { place, origin, owner, step: VoiceFocusStep::Live }
+    }
+
+    fn take(ctx: &egui::Context) -> Option<Self> {
+        ctx.data_mut(|d| {
+            let key = voice_id("voice-focus-return");
+            let prior = d.get_temp::<Self>(key);
+            d.remove::<Self>(key);
+            prior
+        })
+    }
+
+    fn remember(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(voice_id("voice-focus-return"), self));
+    }
+
+    fn observe(self, place: FeedbackPlace, state: &State, focus: Option<Id>, idle: bool,
+        live_room: impl FnOnce(VoiceRoomTicket) -> bool) -> Option<Self> {
+        if !place.follows(self.place) || session_scope(state) != Some(place.session) {
+            return None;
+        }
+        let replay = matches!(self.step, VoiceFocusStep::Returned(_));
+        if (replay && place.frame != self.place.frame) || (!replay && (!idle || focus != Some(self.origin))) {
+            return None;
+        }
+        let (target, row) = match self.owner {
+            VoiceFocusOwner::Invitation(ticket) => {
+                if !ticket.identifies(place.session) || current_invite(state, ticket) {
+                    return None;
+                }
+                (CallTarget::Friend(ticket.peer), friend_start_row_id(Some(place.session), ticket.peer))
+            }
+            VoiceFocusOwner::Call(scope, room) => {
+                if scope.session != place.session || scope.generation == 0 || !place.view.includes(scope.target)
+                    || call_scope(state) == Some(scope)
+                    || state.voice_call_scope.is_some_and(|current| current != scope)
+                    || state.voice.call.as_ref().is_some_and(|raw| raw.target != scope.target)
+                {
+                    return None;
+                }
+                let row = match (scope.target, room) {
+                    (CallTarget::Friend(peer), None) => friend_start_row_id(Some(place.session), peer),
+                    (CallTarget::Room { group, room }, Some(ticket))
+                        if ticket.identifies(place.session) && ticket.target() == scope.target
+                            && target_allowed(state, scope.target) && live_room(ticket) =>
+                        room_row_id(Some(place.session), group, room, Some(ticket)),
+                    _ => return None,
+                };
+                if !call_slot_empty(state) {
+                    // Hold the old ID as a passive anchor through one real
+                    // split publication frame, including repeated egui passes.
+                    return (!replay && (self.step == VoiceFocusStep::Live || place.frame == self.place.frame))
+                        .then_some(Self { place, step: VoiceFocusStep::Split, ..self });
+                }
+                (scope.target, row)
+            }
+        };
+        (place.view.includes(target) && can_start(state, target))
+            .then_some(Self { place, step: VoiceFocusStep::Returned(row), ..self })
+    }
+}
+
+fn keep_voice_return(bp: &mut BigPicture, ui: &Ui, row: Id, handoff: Option<VoiceFocusReturn>) -> bool {
+    let Some(handoff) = handoff.filter(|focus| focus.step == VoiceFocusStep::Returned(row)) else {
+        return false;
+    };
+    // A repeated pass keeps the row inert, but never takes focus back from
+    // newer navigation. The initial pass still owns the exact retired ID.
+    if bp.focus.current == Some(handoff.origin) { restore_dismissed_origin(bp, row); }
+    handoff.remember(ui.ctx());
+    ui.ctx().request_repaint();
+    true
+}
+
 type RoomLeaveBookmark = (RoomLeaveFocus, LeaveReceipt);
 
 // Presentation only. The request latch still owns dispatch and receipt
@@ -2344,6 +2444,15 @@ impl Controls {
                 }
             });
             ui.ctx().request_repaint();
+        }
+        if pending.is_none() && let Some(p) = previous.as_ref()
+            && p.valid(view, session, visit, frame) && let Confirm::Accept(ticket) = p.action
+            && !current_invite(&f.app.state, ticket)
+            && let Some(origin) = bp.focus.current.filter(|id|
+                *id == confirmation_id(p.action, "confirm-cancel") || *id == confirmation_id(p.action, "confirm-apply"))
+        {
+            VoiceFocusReturn::new(FeedbackPlace { view, session: p.session, visit, frame }, origin,
+                VoiceFocusOwner::Invitation(ticket)).remember(ui.ctx());
         }
         if let Some(p) = pending.as_mut() { p.seen_frame = frame; }
         let (old_picker, dismissed) = ui.ctx().data(|d| (
@@ -3539,6 +3648,7 @@ fn room_member_caption(members: usize, current_ticket: bool) -> Option<String> {
 pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, view: View) -> f32 {
     let mut controls = Controls::new(bp, ui, f, view);
     let mut panel = Panel::new(bp, ui, f, top, &controls);
+    let prior_focus = VoiceFocusReturn::take(ui.ctx());
     let state = &f.app.state;
     // The reviewed channel is this transient room page's heading. A second
     // generic heading would spend vertical room reserved for its decisions.
@@ -3630,8 +3740,32 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         return (panel.y - top).max(f.view.height());
     }
 
+    let focus_place = controls.feedback_place().filter(|_| controls.device_picker.is_none()
+        && ui.is_visible() && panel.width >= paint::MIN_HIT_TARGET_PX);
+    let idle_focus = !panel.gate.moving && !panel.touch_scroll && !bp.focus.by_pointer
+        && ui.input(|i| !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released());
+    let return_focus = prior_focus.and_then(|prior| {
+        if let VoiceFocusOwner::Call(scope, Some(_)) = prior.owner
+            && ui.ctx().data(|d| d.get_temp::<RoomLeaveBookmark>(voice_id("room-leave-focus")))
+                .is_some_and(|(local, _)| local.call == scope)
+        {
+            // Local group Leave owns its private receipt/focus path.
+            return None;
+        }
+        prior.observe(focus_place?, state, bp.focus.current, idle_focus,
+            |ticket| current_room_ticket(state, &f.app.client, ticket))
+    });
     if let Some((call, scope)) = call_in_view(state, view) {
         render_call_safety(bp, ui, f, &mut panel, &mut controls, call, scope);
+        let origin = leave_row_id(scope, controls.visit);
+        if bp.focus.current == Some(origin) && let Some(place) = focus_place {
+            let ticket = match scope.target {
+                CallTarget::Friend(_) => None,
+                CallTarget::Room { group, room } => f.app.client.voice_room_ticket(scope.session, group, room)
+                    .filter(|ticket| current_room_ticket(state, &f.app.client, *ticket)),
+            };
+            VoiceFocusReturn::new(place, origin, VoiceFocusOwner::Call(scope, ticket)).remember(ui.ctx());
+        }
     } else if let Some(scope) = call_scope(state) {
         panel.text(ui, t!("Already in another voice chat"), false);
         if let Some(route) = other_call_route(state, view, scope) {
@@ -3662,6 +3796,13 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 return (panel.y - top + 24.0 * panel.scale).max(f.view.height());
             }
         }
+    } else if let Some(focus) = return_focus.filter(|focus| focus.step == VoiceFocusStep::Split) {
+        // Neither half makes a row actionable. Preserve only the old focus,
+        // not a name, mute status, Leave action, or permission from that call.
+        panel.card_with_readout_focus(bp, ui, focus.origin, t!("Voice chat"), None,
+            ended.is_none().then(|| t!("Waiting for confirmation")), false, false, true);
+        focus.remember(ui.ctx());
+        ui.ctx().request_repaint();
     } else if !call_slot_empty(state) && ended.is_none() {
         // A raw snapshot can survive scope retirement until the next actor
         // event. Never show its old label, members, or buttons.
@@ -3677,6 +3818,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             // Stay exclusive for admission, microphone grants and edits.
             // The separately scoped safety actions above never grant access.
             ui.ctx().data_mut(|d| d.remove::<RoomLeaveBookmark>(voice_id("room-leave-focus")));
+            let _ = VoiceFocusReturn::take(ui.ctx());
             controls.finish(&mut panel, ui, f);
             return (panel.y-top+24.0*panel.scale).max(f.view.height());
         }
@@ -3732,10 +3874,16 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                     keep_waiting_focus && answering.is_some()) {
                     controls.activate(bp, state, answer_id, Confirm::Accept(ticket));
                 }
-                if panel.card_with_readout_focus(bp, ui, voice_id((ticket, "decline")), decline,
+                let decline_id = voice_id((ticket, "decline"));
+                if panel.card_with_readout_focus(bp, ui, decline_id, decline,
                     None, None, true, armed && controls.requests.allows_intent(&Intent::Decline(ticket)),
                     keep_waiting_focus && decline_since.is_some()) {
                     controls.choose(Intent::Decline(ticket));
+                }
+                if let Some(place) = focus_place
+                    && let Some(origin) = bp.focus.current.filter(|id| *id == answer_id || *id == decline_id)
+                {
+                    VoiceFocusReturn::new(place, origin, VoiceFocusOwner::Invitation(ticket)).remember(ui.ctx());
                 }
                 panel.scale = scale;
             }
@@ -3753,12 +3901,13 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 if friends.is_empty() && incoming.is_empty() { panel.text(ui, t!("No friends available for voice"), false); }
                 for id in friends {
                     let name = state.persona(id).display_name();
-                    let key = voice_id((controls.session, id, "call"));
+                    let key = friend_start_row_id(controls.session, id);
                     let request = visible_admission.as_ref().filter(|a| a.action == Confirm::Start(CallTarget::Friend(id)));
                     let action = request.map_or(t!("Start a voice call"), |a| request_label(f.now, a.since));
-                    let waiting = keep_admission_origin(bp, &controls, key, request);
+                    let returning = keep_voice_return(bp, ui, key, return_focus);
+                    let waiting = !returning && keep_admission_origin(bp, &controls, key, request);
                     if panel.card_with_readout_focus(bp, ui, key, &name, friend_presence(state, id),
-                        Some(action), false, controls.requests.ordinary_ready(), waiting) {
+                        Some(action), false, !returning && controls.requests.ordinary_ready(), returning || waiting) {
                         controls.activate(bp, state, key, Confirm::Start(CallTarget::Friend(id)));
                     }
                 }
@@ -3824,10 +3973,11 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                         ui.ctx().request_repaint();
                     }
                     None => {
-                        let waiting = keep_admission_origin(bp, &controls, key, request.or(
+                        let returning = keep_voice_return(bp, ui, key, return_focus);
+                        let waiting = !returning && keep_admission_origin(bp, &controls, key, request.or(
                             refused.filter(|_| !ready || controls.block_panel)));
                         if panel.card_with_readout_focus(bp, ui, key, &room.name, members.as_deref(),
-                            Some(action), false, ready, waiting) && let Some(ticket) = ticket {
+                            Some(action), false, ready && !returning, returning || waiting) && let Some(ticket) = ticket {
                             controls.activate(bp, state, key, Confirm::JoinRoom(ticket));
                         }
                     }
@@ -6656,6 +6806,163 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(voice_id("confirmation-dismissed"), 11u64));
         assert!(panel_input_fence(&ctx, 11, false, false, false));
         assert!(!panel_input_fence(&ctx, 12, false, false, false));
+    }
+
+    #[test]
+    fn w52_voice_retire_withdrawn_invite_returns_navigation_only_to_original_friend() {
+        let (mut state, session, _) = w17_state(CallTarget::Friend(9));
+        state.phase = client::state::Phase::LoggedIn;
+        state.voice.call = None;
+        state.voice_call_scope = None;
+        state.friends.insert(9, Relationship::Friend);
+        let ticket = VoiceInviteTicket { session, peer: 9, voice_chat: 44, generation: 1 };
+        state.voice.incoming = vec![9];
+        state.voice.incoming_tickets = vec![ticket];
+        let place = FeedbackPlace { view: View::Friend(Some(9)), ..w36_place(session) };
+        let next = FeedbackPlace { frame: place.frame + 1, ..place };
+        let destination = friend_start_row_id(Some(session), 9);
+        let action = Confirm::Accept(ticket);
+        for origin in [voice_id((ticket, "accept")), voice_id((ticket, "decline")),
+            confirmation_id(action, "confirm-cancel"), confirmation_id(action, "confirm-apply")] {
+            let prior = VoiceFocusReturn::new(place, origin, VoiceFocusOwner::Invitation(ticket));
+            assert!(prior.observe(next, &state, Some(origin), true, |_| false).is_none(), "still incoming");
+
+            // The actor publishes the ticket removal via State, with no Ended event.
+            let mut cancelled = state.voice.clone();
+            cancelled.incoming.clear();
+            cancelled.incoming_tickets.clear();
+            let mut frame = state.clone();
+            frame.apply(&client::Event::Voice(model::voice::VoiceEvent::State(cancelled)));
+            assert!(frame.voice_ended.is_none());
+            let step = |frame: &State, place, focus, idle| {
+                prior.observe(place, frame, focus, idle, |_| false).map(|p| p.step)
+            };
+            assert_eq!(step(&frame, next, Some(origin), true), Some(VoiceFocusStep::Returned(destination)));
+            assert_eq!(step(&frame, next, Some(origin), false), None, "new navigation wins");
+            assert_eq!(step(&frame, next, Some(Id::new("different")), true), None);
+            assert_eq!(step(&frame, FeedbackPlace { visit: next.visit + 1, ..next }, Some(origin), true), None);
+            assert_eq!(step(&frame, FeedbackPlace { view: View::Friend(None), ..next }, Some(origin), true), None);
+            assert!(route_visible(&frame, next.view, session, Intent::Confirmed(action), |_| false).is_none());
+
+            frame.voice.incoming = vec![9]; // compatibility peer before a published replacement ticket
+            assert_eq!(step(&frame, next, Some(origin), true), None);
+            let replacement = VoiceInviteTicket { generation: 2, voice_chat: 45, ..ticket };
+            frame.voice.incoming_tickets = vec![replacement];
+            assert_eq!(step(&frame, next, Some(origin), true), None, "no handoff to a new invitation");
+            assert!(route_visible(&frame, next.view, session, Intent::Confirmed(action), |_| false).is_none());
+            let mut requests = VoiceRequests::default();
+            requests.reconcile(&frame);
+            requests.note_admission(Confirm::Accept(replacement), Some(next), &frame, 1.0);
+            assert!(!requests.allows_confirm(Confirm::Accept(replacement)), "existing single-flight answer");
+        }
+    }
+
+    #[test]
+    fn w52_voice_retire_remote_end_in_split_preserves_only_the_original_leave_focus() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, scope) = w17_state(target);
+            state.phase = client::state::Phase::LoggedIn;
+            w52_current_rooms(&mut state);
+            state.friends.insert(9, Relationship::Friend);
+            let (view, ticket, destination) = match target {
+                CallTarget::Friend(peer) => (View::Friend(Some(peer)), None, friend_start_row_id(Some(session), peer)),
+                CallTarget::Room { group, room } => {
+                    let t = VoiceRoomTicket { session, group, room, lease: 4 };
+                    (View::Group(group), Some(t), room_row_id(Some(session), group, room, Some(t)))
+                }
+            };
+            let place = FeedbackPlace { view, ..w36_place(session) };
+            let next = FeedbackPlace { frame: place.frame + 1, ..place };
+            let empty = FeedbackPlace { frame: place.frame + 2, ..place };
+            let origin = leave_row_id(scope, place.visit);
+            let prior = VoiceFocusReturn::new(place, origin, VoiceFocusOwner::Call(scope, ticket));
+            let live = |t| Some(t) == ticket;
+
+            state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+            assert!(prior.observe(next, &state, Some(origin), true, live).is_none(), "current Leave remains current");
+            assert!(call_playback_readout(&state, scope).is_none());
+            assert!(matches!(route_visible(&state, view, session, Intent::Scoped(scope, VoiceOp::SetMuted(true)), live),
+                Some(Command::VoiceScoped(owner, VoiceOp::SetMuted(true))) if owner == scope));
+
+            // The reducer publishes Ended before the matching empty snapshot.
+            state.apply(&client::Event::Voice(model::voice::VoiceEvent::Ended(CallEnd::Finished)));
+            assert!(!call_slot_empty(&state));
+            assert!(route_visible(&state, view, session, Intent::Scoped(scope, VoiceOp::Leave), live).is_none());
+            let held = prior.observe(next, &state, Some(origin), true, live).unwrap();
+            assert_eq!(held.step, VoiceFocusStep::Split);
+            assert_eq!(held.observe(next, &state, Some(origin), true, live).unwrap().step, VoiceFocusStep::Split);
+            assert!(held.observe(empty, &state, Some(origin), true, live).is_none(), "no indefinite ghost focus");
+
+            let mut replaced = state.clone();
+            let replacement = VoiceCallScope { generation: scope.generation + 1, ..scope };
+            replaced.apply(&client::Event::VoiceScope(Some(replacement)));
+            assert!(held.observe(empty, &replaced, Some(origin), true, live).is_none());
+            assert!(route_visible(&replaced, view, session, Intent::Scoped(scope, VoiceOp::Leave), live).is_none());
+            replaced.voice.call.as_mut().unwrap().target = CallTarget::Room { group: 23, room: 8 };
+            replaced.voice_call_scope = None; // raw first: matching room number is not matching target
+            assert!(held.observe(empty, &replaced, Some(origin), true, live).is_none());
+
+            state.apply(&client::Event::VoiceScope(None));
+            let mut cleared = state.voice.clone();
+            cleared.call = None;
+            state.apply(&client::Event::Voice(model::voice::VoiceEvent::State(cleared)));
+            let returned = held.observe(empty, &state, Some(origin), true, live).unwrap();
+            assert_eq!(returned.step, VoiceFocusStep::Returned(destination));
+            assert_eq!(returned.observe(empty, &state, Some(destination), false, live).unwrap().step, returned.step);
+            assert!(returned.observe(FeedbackPlace { frame: empty.frame + 1, ..empty }, &state,
+                Some(destination), true, live).is_none());
+            if ticket.is_some() {
+                assert!(held.observe(empty, &state, Some(origin), true, |_| false).is_none(), "room lease replaced");
+            }
+            assert!(held.observe(FeedbackPlace { visit: empty.visit + 1, ..empty }, &state,
+                Some(origin), true, live).is_none());
+            state.link = client::Link::Reconnecting { attempt: 1, retry_in: 2 };
+            assert!(held.observe(empty, &state, Some(origin), true, live).is_none(), "no stale recovery bookmark");
+        }
+    }
+
+    #[test]
+    fn w52_voice_retire_return_cannot_reuse_a_press_or_repeat_pass() {
+        let (mut state, session, scope) = w17_state(CallTarget::Friend(9));
+        state.friends.insert(9, Relationship::Friend);
+        let place = FeedbackPlace { view: View::Friend(Some(9)), ..w36_place(session) };
+        let origin = leave_row_id(scope, place.visit);
+        let destination = friend_start_row_id(Some(session), 9);
+        state.voice.call = None;
+        state.voice_call_scope = None;
+        let prior = VoiceFocusReturn::new(place, origin, VoiceFocusOwner::Call(scope, None));
+        let next = FeedbackPlace { frame: place.frame + 1, ..place };
+        let returned = prior.observe(next, &state, Some(origin), true, |_| false).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            bp.focus.begin(ui, None, true);
+            bp.focus.current = Some(origin);
+            assert!(keep_voice_return(&mut bp, ui, destination, Some(returned)));
+            assert_eq!(bp.focus.current, Some(destination));
+            let rect = Rect::from_min_size(ui.min_rect().min, vec2(260.0, 70.0));
+            assert!(keep_voice_readout_focus(&mut bp.focus, ui, destination, rect, ui.clip_rect()));
+            assert!(!bp.focus.controller_press_on(destination));
+            let other = Id::new("other-navigation");
+            bp.focus.current = Some(other);
+            let replay = VoiceFocusReturn::take(ui.ctx()).unwrap();
+            assert!(keep_voice_return(&mut bp, ui, destination, Some(replay)));
+            assert_eq!(bp.focus.current, Some(other), "a repeated pass cannot steal focus back");
+        });
+        output.textures_delta.clear();
+
+        let surface = VoiceSurface { view: place.view, visit: place.visit, session: Some(session),
+            call: None, call_presentation: None, review: None };
+        let inert = VoiceGate::new(None, surface, next.frame, true, false);
+        assert!(!inert.next.rows.contains_key(&destination));
+        let mut first = VoiceGate::new(Some(inert.next), surface, next.frame + 1, true, false);
+        let proof = first.observe(destination, w26_paint(), &[w34_mouse(false, w26_paint().rect.center())], false);
+        assert!(!first.permit(&proof, false, false));
+        assert!(!first.permit(&proof, true, false));
+        let mut fresh = VoiceGate::new(Some(first.next), surface, next.frame + 2, true, false);
+        let proof = fresh.observe(destination, w26_paint(), &[], false);
+        assert!(fresh.permit(&proof, false, false));
     }
 
     #[test]
