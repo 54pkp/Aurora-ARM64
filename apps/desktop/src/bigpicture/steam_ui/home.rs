@@ -6531,6 +6531,53 @@ mod tests {
         fn byte_size(&self) -> usize { 0 }
     }
 
+    /// Separate cache warming from a real selected texture lookup. The
+    /// existing scripted loader recognizes only the fixture's Hero URLs;
+    /// unrelated capsule/UI requests are deliberately not counted.
+    struct HeroRequestWitness {
+        fixture: HeroTestLoader,
+        texture_calls: std::sync::Mutex<Vec<String>>,
+        image_calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl HeroRequestWitness {
+        fn clear(&self) {
+            self.fixture.calls.lock().unwrap().clear();
+            self.texture_calls.lock().unwrap().clear();
+            self.image_calls.lock().unwrap().clear();
+        }
+    }
+
+    impl egui::load::TextureLoader for HeroRequestWitness {
+        fn id(&self) -> &str { "home-hero-request-witness-texture" }
+        fn load(&self, ctx: &egui::Context, uri: &str, options: egui::TextureOptions,
+            size: egui::load::SizeHint) -> egui::load::TextureLoadResult {
+            let result = egui::load::TextureLoader::load(&self.fixture, ctx, uri, options, size);
+            if !matches!(&result, Err(egui::load::LoadError::NotSupported)) {
+                self.texture_calls.lock().unwrap().push(uri.to_owned());
+            }
+            result
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    impl egui::load::ImageLoader for HeroRequestWitness {
+        fn id(&self) -> &str { "home-hero-request-witness-image" }
+        fn load(&self, ctx: &egui::Context, uri: &str, size: egui::load::SizeHint)
+            -> egui::load::ImageLoadResult {
+            let result = egui::load::ImageLoader::load(&self.fixture, ctx, uri, size);
+            if !matches!(&result, Err(egui::load::LoadError::NotSupported)) {
+                self.image_calls.lock().unwrap().push(uri.to_owned());
+            }
+            result
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
     #[test]
     fn w115_home_glow_waits_for_authoritative_art_and_rejects_wrong_aspect() {
         use egui::load::ImagePoll;
@@ -7179,11 +7226,15 @@ mod tests {
         let urls: Vec<_> = model.carousel.iter()
             .map(|card| home_draw_fixture_hero_uri(&art::hero(card.app_id), view, screen))
             .collect();
-        let loader = Arc::new(HeroTestLoader {
-            assets: std::sync::Mutex::new(urls.iter().enumerate().map(|(index, url)| {
-                (url.clone(), HeroTestState::Ready(TEXTURE_BASE + index as u64))
-            }).collect()),
-            calls: Default::default(),
+        let loader = Arc::new(HeroRequestWitness {
+            fixture: HeroTestLoader {
+                assets: std::sync::Mutex::new(urls.iter().enumerate().map(|(index, url)| {
+                    (url.clone(), HeroTestState::Ready(TEXTURE_BASE + index as u64))
+                }).collect()),
+                calls: Default::default(),
+            },
+            texture_calls: Default::default(),
+            image_calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
@@ -7200,6 +7251,7 @@ mod tests {
         assert!((0..=COUNT).all(|index| order.contains(&index)));
         let mut now = 0.0;
         let mut retained_index = 0;
+        let mut previous_visible = None;
         for index in order {
             if index != COUNT { retained_index = index; }
             let focus = if index == COUNT { go_to_library_id() }
@@ -7211,9 +7263,9 @@ mod tests {
                     else if index == 10 && !settled { Some(HeroTestState::Pending) }
                     else { Some(HeroTestState::Ready(TEXTURE_BASE + index as u64)) };
                 if let Some(state) = state {
-                    loader.assets.lock().unwrap()[index].1 = state;
+                    loader.fixture.assets.lock().unwrap()[index].1 = state;
                 }
-                loader.calls.lock().unwrap().clear();
+                loader.clear();
                 let mut frame_geometry = None;
                 let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
@@ -7247,15 +7299,13 @@ mod tests {
                     _ => None,
                 };
                 assert_eq!(bp.home_backdrop.as_deref(), expected_uri);
-                let calls = loader.calls.lock().unwrap();
-                if index == COUNT {
-                    assert!(calls.is_empty(), "GoToLibrary must retain the last Hero without new requests");
-                } else {
-                    assert!(!calls.is_empty() && calls.iter().all(|uri| uri == &urls[index]),
-                        "only the selected game's Hero may be requested");
-                }
-                let painted: Vec<_> = out.shapes.iter().filter_map(|entry| {
-                    let Shape::Mesh(mesh) = &entry.shape else { return None; };
+                let calls = loader.texture_calls.lock().unwrap();
+                // Reduced motion never warms a hidden neighbor. Image decode
+                // and texture acquisition are separate from the actual mesh.
+                assert!(loader.image_calls.lock().unwrap().is_empty(),
+                    "reduced-motion Hero must not warm another game");
+                let painted: Vec<_> = flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|entry| {
+                    let Shape::Mesh(mesh) = entry else { return None; };
                     let egui::TextureId::Managed(id) = mesh.texture_id else { return None; };
                     if !(TEXTURE_BASE..TEXTURE_BASE + COUNT as u64).contains(&id) { return None; }
                     // Horizontal recents reveal must not shift the Hero stage.
@@ -7271,6 +7321,25 @@ mod tests {
                     _ => vec![],
                 };
                 assert_eq!(painted, expected_texture, "selected or retained visible Hero at index {index}");
+                if index == COUNT {
+                    assert!(calls.is_empty(), "GoToLibrary must retain the last Hero without new requests");
+                } else {
+                    // Never request another game's Hero. A newly selected or
+                    // unresolved surface needs a genuine texture lookup;
+                    // a previously painted, still-ready exact ID must reuse
+                    // the resident same-size/source texture without reloading.
+                    assert!(calls.iter().all(|uri| uri == &urls[index]),
+                        "only the selected game's Hero may be requested: index={index} {calls:?}");
+                    let same_live_surface = matches!(state, Some(HeroTestState::Ready(id))
+                        if previous_visible == Some(id));
+                    if same_live_surface {
+                        assert!(calls.is_empty(), "exact resident rendered last pass must not be reloaded");
+                    } else {
+                        assert!(!calls.is_empty(),
+                            "new selection or unresolved source needs a real lookup");
+                    }
+                }
+                previous_visible = painted.first().copied();
                 if settled {
                     let (entry_pos, exit_pos, clip, ppp, registered, hit, cached_before, cached_inside) =
                         frame_geometry.expect("geometry from the settled draw pass");
@@ -7405,21 +7474,47 @@ mod tests {
             ]),
             calls: Default::default(),
         });
-        ctx.add_texture_loader(loader.clone());
+        // A fake Managed(id) with a no-op forget cannot test real still
+        // eviction. Feed synthetic pixels through the production bounded
+        // texture loader instead; forgetting that canonical URI genuinely
+        // retires the exact resident texture lease.
         ctx.add_image_loader(loader.clone());
-        for (i, (focus, style, enabled, state, requested, paints)) in [
-            (Some(game), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), true, true),
-            (Some(go_to_library_id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
-            (Some(super::super::chrome::top_search_id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
-            (Some(HomeTab::WhatsNew.id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
-            (None, HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
-            (Some(model.carousel[2].focus_id), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
-            (Some(game), HomeBackdropStyle::Live, true, HeroTestState::Missing, true, false),
-            (Some(game), HomeBackdropStyle::Off, true, HeroTestState::Ready(700), false, false),
-            (Some(game), HomeBackdropStyle::Live, false, HeroTestState::Ready(700), false, false),
+        crate::image_cache::install_bounded_texture_loader(&ctx);
+        let mut live_id = None;
+        let mut retired_id = None;
+        // focus, style, enabled, provider state, retire real lease, must
+        // decode, must visibly paint, may retain the selected URI.
+        for (i, (focus, style, enabled, state, retire, requested, paints, retains_uri)) in [
+            (Some(game), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true, true, true),
+            (Some(go_to_library_id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false, true, true),
+            (Some(super::super::chrome::top_search_id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false, true, true),
+            (Some(HomeTab::WhatsNew.id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false, true, true),
+            (None, HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false, true, true),
+            (Some(model.carousel[2].focus_id), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false, true, true),
+            // Source provider failure alone is not retirement of the
+            // previously verified same-source resident: no flicker/reload.
+            (Some(game), HomeBackdropStyle::Live, true, HeroTestState::Missing, false, false, true, true),
+            // Actual cache eviction plus missing source must clear the real
+            // admitted ID. Retain the original missing/no-paint assertion.
+            (Some(game), HomeBackdropStyle::Live, true, HeroTestState::Missing, true, true, false, false),
+            // Recovery must use a new real texture, never the retired ID.
+            (Some(game), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true, true, true),
+            // Suppression with a live resident can retain its metadata, but
+            // never paint or fetch it. Reopening uses that same valid ID.
+            (Some(game), HomeBackdropStyle::Live, false, HeroTestState::Ready(700), false, false, false, true),
+            (Some(game), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, false, true, true),
+            (Some(game), HomeBackdropStyle::Off, true, HeroTestState::Ready(700), false, false, false, false),
+            (Some(game), HomeBackdropStyle::Live, false, HeroTestState::Ready(700), false, false, false, false),
         ].into_iter().enumerate() {
             loader.calls.lock().unwrap().clear();
             loader.assets.lock().unwrap()[0].1 = state;
+            if retire {
+                let old = live_id.take().expect("previously painted real texture");
+                ctx.forget_image(&uri);
+                assert!(ctx.tex_manager().read().meta(old).is_none(),
+                    "the actual texture cache no longer owns the old Hero ID");
+                retired_id = Some(old);
+            }
             let now = i as f64;
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
@@ -7435,13 +7530,45 @@ mod tests {
                 },
             );
             out.textures_delta.clear();
-            assert_eq!(bp.home_backdrop.as_deref(), paints.then_some(uri.as_str()));
+            assert_eq!(bp.home_backdrop.as_deref(), retains_uri.then_some(uri.as_str()));
             assert!(bp.bg_want.is_none());
-            let calls = loader.calls.lock().unwrap();
-            assert_eq!(calls.as_slice(), if requested { std::slice::from_ref(&uri) } else { &[] });
-            assert_eq!(out.shapes.iter().filter(|shape| matches!(&shape.shape,
-                Shape::Mesh(m) if matches!(m.texture_id, egui::TextureId::Managed(700..=702))
-            )).count(), usize::from(paints));
+            // The only image loader is synthetic. A cache hit may satisfy
+            // the actual render without source decoding; new or retired
+            // selected source must reach precisely this fixture URL.
+            let calls = loader.calls.lock().unwrap().clone();
+            assert!(calls.iter().all(|call| call == &uri), "unselected Hero decode: {calls:?}");
+            assert_eq!(!calls.is_empty(), requested,
+                "new/retired selected source must be decoded, held or suppressed source must not");
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            if paints && live_id.is_none() {
+                // Look up the exact admitted real texture *after* the paint.
+                // The cached lookup must not decode or manufacture the mesh.
+                let egui::load::TexturePoll::Ready { texture } = ctx.try_load_texture(
+                    &uri, egui::TextureOptions::LINEAR, Default::default(),
+                ).expect("actually resident selected Hero") else { panic!("selected Hero is not ready"); };
+                assert_eq!(*loader.calls.lock().unwrap(), calls, "resident witness must not decode");
+                assert_ne!(Some(texture.id), retired_id, "retired texture ID cannot return");
+                live_id = Some(texture.id);
+            }
+            let count_for = |id| shapes.iter().filter(|shape|
+                matches!(shape, Shape::Mesh(m) if m.texture_id == id)).count();
+            if let Some(id) = live_id {
+                assert_eq!(count_for(id), usize::from(paints),
+                    "exact same-source resident Hero pixels for frame {i}");
+            }
+            if let Some(id) = retired_id {
+                assert_eq!(count_for(id), 0, "retired Hero must not be painted");
+            }
+            // Independent geometry witness prevents a different game's Hero
+            // from satisfying either the current or suppressed/missing cases.
+            let hero_meshes = shapes.iter().filter(|shape| matches!(shape,
+                Shape::Mesh(m) if m.texture_id != egui::TextureId::default()
+                    && m.vertices.iter().any(|v| v.pos.x == screen.left()
+                        && v.pos.y == screen.top() && v.color.a() == 184)
+                    && m.vertices.iter().any(|v| v.pos.x == screen.right()
+                        && v.pos.y == screen.top() && v.color.a() == 184)
+            )).count();
+            assert_eq!(hero_meshes, usize::from(paints), "visible Hero stage identity frame {i}");
         }
     }
 
