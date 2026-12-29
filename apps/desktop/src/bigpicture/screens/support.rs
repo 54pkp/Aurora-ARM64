@@ -554,7 +554,7 @@ mod tests {
         let id = support_key((7, Some(42)), "open");
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 300.0));
         for (y, expected) in [(280.0, false), (340.0, false), (100.0, true)] {
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(id);
                 focus.begin(ui, None, true);
                 let rect = Rect::from_min_size(pos2(40.0, y), vec2(400.0, 93.0));
@@ -563,6 +563,7 @@ mod tests {
                 assert_eq!(hit.activated, expected);
                 assert_eq!(focus.focused(), Some((rect, Place::Page)));
             });
+            out.textures_delta.clear();
         }
     }
 
