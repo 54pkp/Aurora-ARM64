@@ -79,9 +79,13 @@ impl DraftTextInput {
                         return false;
                     }
                     Event::Ime(ImeEvent::Disabled) => {
-                        // Ending a platform IME need not emit a commit or an
-                        // empty preedit. Retire it for the next frame, but
-                        // keep the current frame's edit/confirm fence.
+                        // A canceled preedit can report Disabled after the
+                        // draft accepts input again. Its terminal frame still
+                        // owns Backspace and confirmation, even after a handoff.
+                        if self.platform_preedit || self.retired_preedit {
+                            self.inhibits_confirmation = true;
+                            self.ime_owns_backspace = true;
+                        }
                         if !replay {
                             self.platform_preedit = false;
                             self.retired_preedit = false;
@@ -280,6 +284,33 @@ mod tests {
             (String::new(), true, Vec::new()));
         let fresh = vec![enter(), backspace(true, false)];
         assert_eq!(run(&mut state, &ctx, fresh.clone(), true), (String::new(), false, fresh));
+    }
+
+    #[test]
+    fn w52_late_ime_disabled_fences_the_terminal_frame_across_drafts() {
+        for replace in [false, true] {
+            let ctx = Context::default();
+            let mut state = DraftTextInput::default();
+            let empty = (String::new(), true, Vec::new());
+            assert_eq!(run(&mut state, &ctx, vec![preedit("ni")], true), empty);
+            // Losing ownership (e.g. on a language change) can precede the
+            // platform's terminal event. A reopened draft can be a new owner.
+            assert_eq!(run(&mut state, &ctx, vec![], false), empty);
+            if replace {
+                state = DraftTextInput::default();
+            }
+            let down = backspace(true, false);
+            let up = backspace(false, false);
+            let terminal = vec![down.clone(), enter(), Event::Ime(ImeEvent::Disabled),
+                up.clone(), enter_up()];
+            assert_eq!(run(&mut state, &ctx, terminal, true), empty);
+
+            // The terminal packet must neither touch the old draft nor disable
+            // a genuinely new key edge on the following frame.
+            let fresh = vec![enter(), enter_up(), down, up];
+            assert_eq!(run(&mut state, &ctx, fresh.clone(), true),
+                (String::new(), false, fresh));
+        }
     }
 
     #[test]
