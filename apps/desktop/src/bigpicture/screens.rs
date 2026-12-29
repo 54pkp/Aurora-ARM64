@@ -23956,7 +23956,14 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let wheel = if ui.rect_contains_pointer(area) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
     let nudge = std::mem::take(&mut bp.chat_nudge);
     let mut follow = bp.chat_follow;
+    let prepend = chat_history::restore_prepend(bp, ui, f, target, area,
+        follow || wheel != 0.0 || nudge != 0.0);
     let sc = bp.scroller(&key);
+    if let Some(offset) = prepend {
+        sc.pos = offset;
+        sc.target = offset;
+        follow = false;
+    }
     if wheel != 0.0 {
         sc.target -= wheel;
         follow = false;
@@ -23978,6 +23985,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let edges = (sc.target <= 0.5, sc.target >= max - 0.5);
     bp.chat_follow = follow;
     bp.chat_edges = edges;
+    chat_history::record_prepend(bp, ui, f, target, area, pos, follow && max > 1.0);
     // The scroll target may reach the bottom before the animated viewport does.
     let visible = connected && !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
         && f.app.state.phase == client::state::Phase::LoggedIn;
