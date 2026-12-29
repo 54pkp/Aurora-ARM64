@@ -598,6 +598,62 @@ impl OskPreferences {
         Ok(next)
     }
 
+    // The checklist owns the final enabled/current pair only. Compare its exact
+    // reviewed old preference object under the same lock used by Globe and
+    // every other Aurora OSK writer; leave future JSON fields untouched.
+    fn layout_set_delta(raw: Option<&str>, before: &Self, next: &Self) -> io::Result<serde_json::Value> {
+        let stale=||io::Error::from(io::ErrorKind::WouldBlock);
+        let invalid=||io::Error::from(io::ErrorKind::InvalidData);
+        let mut expected=before.clone();
+        expected.enabled_languages=next.enabled_languages.clone();
+        expected.current_layout=next.current_layout;
+        if next.enabled_languages.is_empty() || expected.sanitized()!=*next || next==before {
+            return Err(invalid());
+        }
+        let mut value=match raw {
+            Some(raw)=>{
+                if Self::try_from_json(raw).map_err(|_|invalid())?!=*before {return Err(stale());}
+                serde_json::from_str::<serde_json::Value>(raw).map_err(|_|invalid())?
+            }
+            None if *before==Self::default()=>serde_json::json!({}),
+            None=>return Err(stale()),
+        };
+        let object=value.as_object_mut().ok_or_else(invalid)?;
+        object.insert("enabled_languages".into(),serde_json::to_value(&next.enabled_languages).map_err(|_|invalid())?);
+        object.insert("current_layout".into(),serde_json::to_value(next.current_layout).map_err(|_|invalid())?);
+        Ok(value)
+    }
+
+    pub(super) fn save_layout_set_confirmed(before:&Self,next:&Self)->io::Result<()> {
+        #[cfg(test)]
+        { let _=(before,next);Err(io::ErrorKind::PermissionDenied.into()) }
+        #[cfg(not(test))]
+        {
+            let path=Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
+            Self::save_layout_set_confirmed_at(&path,before,next)
+        }
+    }
+
+    fn save_layout_set_confirmed_at(path:&Path,before:&Self,next:&Self)->io::Result<()> {
+        let _write=OSK_PREF_WRITE.lock().map_err(|_|io::ErrorKind::Other)?;
+        let raw=Self::read_layout_raw(path)?;
+        let value=Self::layout_set_delta(raw.as_deref(),before,next)?;
+        let json=serde_json::to_string_pretty(&value).map_err(|_|io::ErrorKind::InvalidData)?;
+        if Self::read_layout_raw(path)?!=raw {return Err(io::ErrorKind::WouldBlock.into());}
+        match std::fs::symlink_metadata(path.with_extension("json.tmp")) {
+            Ok(meta) if !meta.file_type().is_file()=>return Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind()!=io::ErrorKind::NotFound=>return Err(error),
+            _=>{}
+        }
+        Self::write_json_unlocked(path,&json)?;
+        let saved=Self::read_layout_raw(path)?.ok_or(io::ErrorKind::NotFound)?;
+        if serde_json::from_str::<serde_json::Value>(&saved).ok().as_ref()!=Some(&value)
+            || Self::try_from_json(&saved).ok().as_ref()!=Some(next)
+        {return Err(io::ErrorKind::InvalidData.into());}
+        Ok(())
+    }
+
+
     pub(super) fn save_confirmed(&self) -> io::Result<()> {
         let path = Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
         self.save_confirmed_to_path(&path)
@@ -967,4 +1023,58 @@ mod tests {
             });
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_layout_set_delta_preserves_unknown_and_rejects_stale_or_invalid_selection() {
+    use OskInputLanguage::*;
+    let before=OskPreferences::default();
+    let mut object=serde_json::to_value(&before).unwrap();
+    object["future_layout_field"]=serde_json::json!({"opaque":[7,8,9]});
+    let raw=object.to_string();
+    let mut next=before.clone();
+    next.enabled_languages=vec![EnUsQwerty,RuRu];
+    next.current_layout=Some(RuRu);
+    let result=OskPreferences::layout_set_delta(Some(&raw),&before,&next).unwrap();
+    assert_eq!(result["future_layout_field"],object["future_layout_field"]);
+    assert_eq!(OskPreferences::try_from_json(&result.to_string()).unwrap(),next);
+    let mut stripped=result.clone();stripped.as_object_mut().unwrap().remove("current_layout");
+    stripped.as_object_mut().unwrap().remove("enabled_languages");
+    object.as_object_mut().unwrap().remove("current_layout");
+    object.as_object_mut().unwrap().remove("enabled_languages");
+    assert_eq!(stripped,object);
+    assert!(OskPreferences::layout_set_delta(Some(&result.to_string()),&before,&next).is_err());
+    assert!(OskPreferences::layout_set_delta(Some("not-json"),&before,&next).is_err());
+    let mut invalid=next.clone();invalid.enabled_languages.clear();
+    assert!(OskPreferences::layout_set_delta(Some(&raw),&before,&invalid).is_err());
+    invalid=next.clone();invalid.scale_pct=before.scale_pct+1;
+    assert!(OskPreferences::layout_set_delta(Some(&raw),&before,&invalid).is_err());
+    invalid=next.clone();invalid.enabled_languages.push(RuRu);
+    assert!(OskPreferences::layout_set_delta(Some(&raw),&before,&invalid).is_err());
+    assert!(OskPreferences::layout_set_delta(None,&before,&next).is_ok());
+    assert!(OskPreferences::layout_set_delta(None,&next,&before).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_layout_set_confirmed_uses_isolated_file_and_keeps_external_fields_on_conflict() {
+    use OskInputLanguage::*;
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join(OSK_PREFS_FILENAME);
+    let raw=r#"{"opacity_pct":88,"current_layout":"EnUsQwerty","unknown_future":{"keep":true}}"#;
+    std::fs::write(&path,raw).unwrap();
+    let before=OskPreferences::try_from_json(raw).unwrap();
+    let mut next=before.clone();next.enabled_languages=vec![EnUsQwerty,RuRu];
+    OskPreferences::save_layout_set_confirmed_at(&path,&before,&next).unwrap();
+    let confirmed=std::fs::read_to_string(&path).unwrap();
+    assert_eq!(OskPreferences::try_from_json(&confirmed).unwrap(),next);
+    let value:serde_json::Value=serde_json::from_str(&confirmed).unwrap();
+    assert_eq!(value["unknown_future"],serde_json::json!({"keep":true}));
+    assert_eq!(value["opacity_pct"],88);
+    assert!(OskPreferences::save_layout_set_confirmed_at(&path,&before,&next).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),confirmed);
+    std::fs::write(&path,"{bad").unwrap();
+    assert!(OskPreferences::save_layout_set_confirmed_at(&path,&next,&before).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(),"{bad");
 }

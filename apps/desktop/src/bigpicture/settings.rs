@@ -85,6 +85,7 @@ pub(crate) use dropdowns::apply_live_skin_with_path;
 use dropdowns::*;
 pub(super) use dropdowns::consume_themes_back;
 
+pub(super) fn layout_checklist_visible(bp: &BigPicture) -> bool { dropdowns::layout_checklist_visible(bp) }
 pub(super) fn settings_dropdown_visible(bp: &BigPicture) -> bool {
     downloads::cap_editor_visible(bp) || dropdowns::settings_dropdown_visible(bp)
 }
