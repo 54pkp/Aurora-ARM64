@@ -260,6 +260,38 @@ pub struct DiscoveredTool {
     pub arm64: bool,
 }
 
+/// Opaque, in-memory identity of an explicit picker row. The friendly label
+/// and the saved key do not identify a particular registration.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CompatToolRegistration {
+    name: String,
+    app_id: Option<AppId>,
+    runtime_app: Option<AppId>,
+    install_dir: PathBuf,
+    command: PathBuf,
+    arguments: Vec<String>,
+}
+
+impl std::fmt::Debug for CompatToolRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Snapshot diagnostics must not expose local paths or command arguments.
+        f.debug_struct("CompatToolRegistration").finish_non_exhaustive()
+    }
+}
+
+pub fn requires_compat_tool_registration(tool: Option<&str>) -> bool {
+    tool.is_some_and(|name| !is_reserved_tool_name(name))
+}
+
+pub fn compat_tool_registration<'a>(
+    registrations: &'a [CompatToolRegistration], tool: Option<&str>,
+) -> Option<&'a CompatToolRegistration> {
+    let name = tool?;
+    let mut found = registrations.iter().filter(|registration| registration.name == name);
+    let registration = found.next()?;
+    found.next().is_none().then_some(registration)
+}
+
 /// Why a named compatibility choice is not actionable in this registry snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompatToolEligibilityError {
@@ -2005,6 +2037,63 @@ pub fn set_compat_tool_if_current(
     write_compat_tool(app_id, Some(expected), tool)
 }
 
+/// Commit a Properties picker row only while the saved preference, explicit
+/// registration and game scope still agree inside the checked runtime edit.
+pub fn set_compat_tool_if_current_with_registration(
+    app_id: AppId,
+    expected: Option<&str>,
+    tool: Option<&str>,
+    registration: Option<&CompatToolRegistration>,
+    scope_is_current: impl FnOnce() -> bool,
+) -> std::io::Result<AppRuntimeConfig> {
+    const NEED_ARM64: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    edit_live_runtime_checked(app_id, true, |file| {
+        apply_witnessed_compat_tool_choice(
+            &mut file.runtime.compat_tool, expected, tool, registration, NEED_ARM64,
+            || local::find_steam_root().as_deref().map(discover_tool_registry_at).unwrap_or_default(),
+            scope_is_current,
+        )
+    })
+}
+
+fn apply_witnessed_compat_tool_choice(
+    current: &mut Option<String>,
+    expected: Option<&str>,
+    tool: Option<&str>,
+    registration: Option<&CompatToolRegistration>,
+    require_arm64: bool,
+    fresh_registry: impl FnOnce() -> (Vec<DiscoveredTool>, Vec<CompatToolRegistration>),
+    scope_is_current: impl FnOnce() -> bool,
+) -> std::io::Result<()> {
+    if current.as_deref() != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput, "The saved compatibility choice changed.",
+        ));
+    }
+    let tools = if let Some(name) = tool.filter(|name| !is_reserved_tool_name(name)) {
+        let (tools, registrations) = fresh_registry();
+        let eligible = named_compat_tool_eligibility(&tools, name, require_arm64)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        if eligible.name != name || registration.is_none()
+            || compat_tool_registration(&registrations, Some(name)) != registration
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput, "The selected compatibility tool registration changed.",
+            ));
+        }
+        tools
+    } else {
+        Vec::new()
+    };
+    // Recheck installation after the registry read and before modification.
+    if !scope_is_current() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput, "The game installation changed.",
+        ));
+    }
+    apply_compat_tool_choice(current, Some(expected), tool, require_arm64, || tools)
+}
+
 fn admitted_compat_preference(
     tool: Option<&str>,
     tools: &[DiscoveredTool],
@@ -2520,29 +2609,46 @@ fn compat_payload_evidence(root: &Path, path: &Path) -> Option<(bool, bool)> {
     ))
 }
 
-fn registered_tool_has_arm64_payload(tool: &local::compat::CompatTool) -> bool {
+fn registered_compat_tool(tool: &local::compat::CompatTool) -> Option<CompatToolRegistration> {
+    let name = sanitize_tool_name(Some(&tool.name))?;
+    let install_dir = tool.dir.canonicalize().ok()?;
+    let (command, arguments) = tool.commandline()?;
+    let command = command.canonicalize().ok()?;
+    if !command.starts_with(&install_dir) {
+        return None;
+    }
+    Some(CompatToolRegistration {
+        name, app_id: tool.app_id, runtime_app: tool.runtime_app, install_dir, command, arguments,
+    })
+}
+
+fn registered_tool_has_arm64_payload(tool: &CompatToolRegistration) -> bool {
     // Never let a bundled helper or a misleading label relabel the known
     // x86 Valve builds. Other registrations need a native ELF witness.
     if matches!(tool.app_id, Some(1_493_710 | 4_628_710)) { return false }
-    let Ok(root) = tool.dir.canonicalize() else { return false };
-    let Some((command, _)) = tool.commandline() else { return false };
-    let Ok(command) = command.canonicalize() else { return false };
-    let Some((arm64, script)) = compat_payload_evidence(&root, &command) else { return false };
+    let root = &tool.install_dir;
+    let command = &tool.command;
+    let Some((arm64, script)) = compat_payload_evidence(root, command) else { return false };
     if arm64 {
         return true;
     }
     // The standard Proton launcher is a script. Check its conventional Wine
     // executable in the same install, not a directory/name/display hint.
-    if !script || root.join("proton").canonicalize().ok().as_ref() != Some(&command) {
+    if !script || root.join("proton").canonicalize().ok().as_ref() != Some(command) {
         return false;
     }
     ["files/bin-arm64/wine", "files/bin/wine", "files/bin/wine64",
      "dist/bin/wine", "dist/bin/wine64"]
-        .iter().any(|rel| compat_payload_evidence(&root, &root.join(rel)).is_some_and(|(arm64, _)| arm64))
+        .iter().any(|rel| compat_payload_evidence(root, &root.join(rel)).is_some_and(|(arm64, _)| arm64))
 }
 
 fn discovered_tools_at(root: &Path) -> Vec<DiscoveredTool> {
+    discover_tool_registry_at(root).0
+}
+
+fn discover_tool_registry_at(root: &Path) -> (Vec<DiscoveredTool>, Vec<CompatToolRegistration>) {
     let mut raw = Vec::new();
+    let mut registrations = Vec::new();
     for tool in local::compat::compat_tools(root) {
         if is_reserved_tool_name(&tool.name) {
             continue;
@@ -2554,7 +2660,9 @@ fn discovered_tools_at(root: &Path) -> Vec<DiscoveredTool> {
         } else {
             CompatToolOrigin::CustomCompatTool
         };
-        let arm64 = registered_tool_has_arm64_payload(&tool);
+        let registration = registered_compat_tool(&tool);
+        let arm64 = registration.as_ref().is_some_and(registered_tool_has_arm64_payload);
+        registrations.extend(registration);
         raw.push(DiscoveredTool {
             name: tool.name,
             display: tool.display,
@@ -2562,7 +2670,7 @@ fn discovered_tools_at(root: &Path) -> Vec<DiscoveredTool> {
             arm64,
         });
     }
-    order_discovered_tools(raw)
+    (order_discovered_tools(raw), registrations)
 }
 
 fn find_discovered<'a>(tools: &'a [DiscoveredTool], name: &str) -> Option<&'a DiscoveredTool> {
@@ -3158,6 +3266,7 @@ pub fn resolve_runtime(input: &ResolveInput<'_>, prefer_arm64: bool) -> RuntimeR
 pub struct GameRuntimeSnapshot {
     pub config: AppRuntimeConfig,
     pub tools: Vec<DiscoveredTool>,
+    pub tool_registrations: Vec<CompatToolRegistration>,
     pub default_tool_display: Option<String>,
     pub has_native_build: bool,
     pub has_windows_build: bool,
@@ -3198,12 +3307,27 @@ pub(super) fn default_compat_tool_at(
     pick_auto_tool(&tools, global, mapped.as_deref(), arm64).cloned()
 }
 
+/// Registry, registration identities and default label for a metadata-only
+/// Properties picker, obtained from the same discovery pass.
+pub fn inspect_metadata_compat_tools(
+    app_id: AppId,
+) -> (Vec<DiscoveredTool>, Vec<CompatToolRegistration>, Option<String>) {
+    let Some(root) = local::find_steam_root() else { return Default::default() };
+    let (tools, registrations) = discover_tool_registry_at(&root);
+    let mapped = discovered_steam_mapping(&root, app_id, &tools);
+    let global = super::proton_override();
+    let default_display = pick_auto_tool(
+        &tools, global.as_deref(), mapped.as_deref(), cfg!(target_arch = "aarch64"),
+    ).ok().map(|tool| tool.display.clone());
+    (tools, registrations, default_display)
+}
+
 /// Perform a single bounded, read-only inspection of a game's runtime properties.
 /// Callers in UI code should cache this result (never call per frame).
 pub fn inspect_game(app: Option<&OwnedApp>, app_id: AppId, install_dir: &Path) -> GameRuntimeSnapshot {
     let config = get(app_id);
     let root = local::find_steam_root();
-    let tools = root.as_deref().map(discovered_tools_at).unwrap_or_default();
+    let (tools, tool_registrations) = root.as_deref().map(discover_tool_registry_at).unwrap_or_default();
     let steam_forced = root
         .as_deref()
         .is_some_and(|r| local::compat::forced_tool(r, app_id));
@@ -3249,6 +3373,7 @@ pub fn inspect_game(app: Option<&OwnedApp>, app_id: AppId, install_dir: &Path) -
     GameRuntimeSnapshot {
         config,
         tools,
+        tool_registrations,
         default_tool_display,
         has_native_build,
         has_windows_build,
@@ -5383,6 +5508,77 @@ mod tests {
             let previous = current.clone();
             apply_compat_tool_choice(&mut current, Some(previous.as_deref()), mode, true,
                 || panic!("sentinel must not consult discovery")).unwrap();
+            assert_eq!(current.as_deref(), mode);
+        }
+    }
+
+    #[test]
+    fn w52_gap5_witness_rejects_same_key_and_label_when_registration_changes() {
+        let row = tool("fixture-arm64", "Fixture tool", CompatToolOrigin::ValveProton, true);
+        let key = Some(row.name.as_str());
+        let shown = CompatToolRegistration {
+            name: row.name.clone(), app_id: Some(601), runtime_app: Some(602),
+            install_dir: "fixture/tool-a".into(), command: "fixture/tool-a/proton".into(),
+            arguments: vec!["%verb%".into()],
+        };
+        let previous = Some(NATIVE.to_owned());
+        let mut current = previous.clone();
+        let expected = previous.as_deref();
+        let changed = [
+            CompatToolRegistration { app_id: Some(603), ..shown.clone() },
+            CompatToolRegistration {
+                install_dir: "fixture/tool-b".into(), command: "fixture/tool-b/proton".into(),
+                ..shown.clone()
+            },
+            CompatToolRegistration { runtime_app: Some(604), ..shown.clone() },
+            CompatToolRegistration { command: "fixture/tool-a/alternate".into(), ..shown.clone() },
+            CompatToolRegistration { arguments: vec!["--other".into()], ..shown.clone() },
+        ];
+        for replacement in changed {
+            let result = apply_witnessed_compat_tool_choice(
+                &mut current, expected, key, Some(&shown), true,
+                || (vec![row.clone()], vec![replacement]),
+                || panic!("replacement must be rejected before the final copy check"),
+            );
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(current, previous);
+        }
+        for (tools, witnesses) in [
+            (vec![row.clone()], Vec::new()),
+            (vec![row.clone(), row.clone()], vec![shown.clone(), shown.clone()]),
+            (vec![DiscoveredTool { arm64: false, ..row.clone() }], vec![shown.clone()]),
+        ] {
+            assert!(apply_witnessed_compat_tool_choice(
+                &mut current, expected, key, Some(&shown), true, || (tools, witnesses), || true,
+            ).is_err());
+            assert_eq!(current, previous);
+        }
+        let fresh = || (vec![row.clone()], vec![shown.clone()]);
+        assert!(apply_witnessed_compat_tool_choice(
+            &mut current, expected, key, None, true, fresh, || true,
+        ).is_err());
+        assert!(apply_witnessed_compat_tool_choice(
+            &mut current, None, key, Some(&shown), true,
+            || panic!("stale previous preference must not scan the registry"), || true,
+        ).is_err());
+        let scanned = std::cell::Cell::new(false);
+        assert!(apply_witnessed_compat_tool_choice(
+            &mut current, expected, key, Some(&shown), true,
+            || { scanned.set(true); fresh() },
+            || { assert!(scanned.get()); false },
+        ).is_err());
+        assert_eq!(current, previous);
+        apply_witnessed_compat_tool_choice(
+            &mut current, expected, key, Some(&shown), true, fresh, || true,
+        ).unwrap();
+        assert_eq!(current.as_deref(), key);
+
+        for mode in [Some(NATIVE), Some(DEFAULT_PROTON), None] {
+            let from = current.clone();
+            apply_witnessed_compat_tool_choice(
+                &mut current, from.as_deref(), mode, None, true,
+                || panic!("a mode or reset does not require a named registration"), || true,
+            ).unwrap();
             assert_eq!(current.as_deref(), mode);
         }
     }

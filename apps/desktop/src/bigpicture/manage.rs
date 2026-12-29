@@ -1419,7 +1419,7 @@ pub(crate) fn retry_show(
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct Gap5Tools {
     pub(crate) owner: model::SteamId,
     pub(crate) id: AppId,
@@ -1427,20 +1427,53 @@ pub(crate) struct Gap5Tools {
     pub(crate) current: Option<String>,
     pub(crate) properties_generation: u64,
     pub(crate) options: Vec<(Option<String>, String)>,
+    pub(crate) registrations: Vec<client::runtime_config::CompatToolRegistration>,
     pub(crate) armed: bool,
     pub(crate) initial_index: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 impl Gap5Tools {
-    /// Require the same owner, app/copy and prior key before honoring a press.
-    /// Exact actionable key equality prevents a disappearing entry from
-    /// being silently replaced by another registration behind an alias.
+    pub(crate) fn registration(
+        &self, key: Option<&str>,
+    ) -> Option<&client::runtime_config::CompatToolRegistration> {
+        client::runtime_config::compat_tool_registration(&self.registrations, key)
+    }
+
+    /// A named row cannot inherit an earlier gesture merely by keeping its
+    /// key and label when the registered target is replaced.
     pub(crate) fn selection_still_eligible(&self, fresh: &Self, key: Option<&str>) -> bool {
         let shown = self.options.iter().find(|(value, _)| value.as_deref() == key);
         let live = fresh.options.iter().find(|(value, _)| value.as_deref() == key);
         self.owner == fresh.owner && self.id == fresh.id && self.path == fresh.path
+            && self.properties_generation == fresh.properties_generation
             && self.current == fresh.current && shown.is_some() && shown == live
+            && (!client::runtime_config::requires_compat_tool_registration(key)
+                || self.registration(key).is_some_and(|stamp| fresh.registration(key) == Some(stamp)))
+    }
+}
+
+#[test]
+fn w52_gap5_picker_keeps_scope_and_reset_without_accepting_an_unwitnessed_named_row() {
+    let sheet = |owner, id, path, generation, current| Gap5Tools {
+        owner, id, path, current, properties_generation: generation,
+        options: vec![(None, "Automatic".into()), (Some("fixture-arm64".into()), "Fixture tool".into())],
+        registrations: Vec::new(), armed: true, initial_index: 0,
+    };
+    let path = Some(PathBuf::from("fixture/game-1"));
+    let previous = Some("unavailable-fixture".to_owned());
+    let shown = sheet(5, 42, path.clone(), 10, previous.clone());
+    let same = sheet(5, 42, path.clone(), 10, previous.clone());
+    assert!(shown.selection_still_eligible(&same, None));
+    assert!(!shown.selection_still_eligible(&same, Some("fixture-arm64")));
+    for changed in [
+        sheet(6, 42, path.clone(), 10, previous.clone()),
+        sheet(5, 43, path.clone(), 10, previous.clone()),
+        sheet(5, 42, path.clone(), 11, previous.clone()),
+        sheet(5, 42, Some(PathBuf::from("fixture/game-2")), 10, previous),
+        sheet(5, 42, path, 10, None),
+    ] {
+        assert!(!shown.selection_still_eligible(&changed, None));
     }
 }
 
@@ -1456,22 +1489,33 @@ fn gap5_metadata_builds(app: &model::OwnedApp) -> (bool, bool) {
 #[cfg(target_os = "linux")]
 pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: AppId,
     installed: Option<&model::InstalledGame>, app: &model::OwnedApp, show_all: bool) -> Gap5Tools {
-    let (current, valid, choices) = if let Some(g) = installed {
+    use client::runtime_config::{compat_tool_registration, requires_compat_tool_registration};
+    let (current, valid, choices, registrations) = if let Some(g) = installed {
         let snap = bp.manage.runtime.ensure_snapshot(id, g, Some(app));
         (snap.config.compat_tool.clone(), snap.resolution.selected_tool_valid, runtime_ui::tool_choices(
-            snap.has_native_build, snap.has_windows_build, snap.default_tool_display.as_deref(), &snap.tools))
+            snap.has_native_build, snap.has_windows_build, snap.default_tool_display.as_deref(), &snap.tools),
+            snap.tool_registrations.as_slice())
     } else {
         let (native, windows) = gap5_metadata_builds(app);
-        (client::runtime_config::get(id).compat_tool, true,
-            bp.manage.runtime.metadata_tool_choices(owner, id, native, windows))
+        let (choices, registrations) = bp.manage.runtime.metadata_tool_choices(owner, id, native, windows);
+        (client::runtime_config::get(id).compat_tool, true, choices, registrations)
     };
-    let choices: Vec<_> = choices.into_iter().filter(|opt| show_all || opt.badge.is_empty()
-        || opt.value.as_deref().zip(current.as_deref()).is_some_and(|(a, b)| client::runtime_config::tool_name_matches(a, b)))
-        .collect();
+    let mut visible_registrations = Vec::new();
+    let choices: Vec<_> = choices.into_iter().filter(|opt| {
+        let key = opt.value.as_deref();
+        let listed = show_all || opt.badge.is_empty()
+            || key.zip(current.as_deref()).is_some_and(|(a, b)| client::runtime_config::tool_name_matches(a, b));
+        if !listed { return false; }
+        if requires_compat_tool_registration(key) {
+            let Some(registration) = compat_tool_registration(registrations, key) else { return false };
+            visible_registrations.push(registration.clone());
+        }
+        true
+    }).collect();
     let initial_index = runtime_ui::tool_entry_index(&choices, current.as_deref(), valid).unwrap_or(0);
     let options = choices.into_iter().map(|opt| (opt.value, opt.label)).collect();
     Gap5Tools { owner, id, path: installed.map(|g| g.install_dir.clone()), current,
-        properties_generation: 0, options, armed: false, initial_index }
+        properties_generation: 0, options, registrations: visible_registrations, armed: false, initial_index }
 }
 
 /// Display-only labels. Never append these to the selectable value list.
