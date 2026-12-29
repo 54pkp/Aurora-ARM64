@@ -165,8 +165,53 @@ impl Probe {
     }
 }
 
-// A held press on "Update all" must not authorize a revised list or a
-// replacement volume. The existing queue still checks the live target.
+type UpdateRow = (AppId, String, u64, PathBuf, bool);
+
+// The generic queue uses the saved branch preference, or the installed branch
+// when there is no preference. A different selection belongs to Properties'
+// explicit branch-switch review, not the generic update button.
+fn generic_branch_matches(selected: &str, observed: Option<&(u64, String)>) -> bool {
+    selected.is_empty() || observed.is_some_and(|(build, branch)| *build != 0 && branch == selected)
+}
+
+// Presentation-only identity. A changed build, preference, manifest or copy
+// may leave all five visible update-row fields unchanged.
+fn update_target_id(game: &InstalledGame, selected: &str,
+    observed: Option<&(u64, String)>, app: Option<&model::OwnedApp>) -> egui::Id {
+    let branch = observed.map(|(_, branch)| branch.as_str()).unwrap_or(selected);
+    let mut release: Vec<_> = app.into_iter().flat_map(|app| app.branches.iter())
+        .filter(|b| b.name == branch)
+        .map(|b| (b.build_id, b.updated, b.password)).collect();
+    release.sort_unstable();
+    let manifests = app.and_then(|app| public_beta_manifests(app, branch));
+    egui::Id::new((game.app_id, &game.library, &game.install_dir, game.state as u8,
+        game.size_on_disk, game.last_updated, game.last_update_bytes, selected, observed, release, manifests))
+}
+
+#[derive(Clone, Copy)]
+struct UpdateSourceReceipt {
+    owner: SteamId,
+    epoch: u64,
+    frame: u64,
+    pass: u64,
+    current_library: bool,
+    rows: egui::Id,
+    targets: egui::Id,
+}
+
+impl UpdateSourceReceipt {
+    fn matches(self, owner: SteamId, epoch: u64, frame: u64, pass: u64, rows: &[UpdateRow]) -> bool {
+        self.current_library && self.owner == owner && self.epoch == epoch
+            && self.frame == frame && self.pass == pass && self.rows == egui::Id::new(rows)
+    }
+}
+
+fn update_source_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("bp-update-source", ctx.viewport_id()))
+}
+
+// A held press on "Update all" must not authorize a revised list, release,
+// preference or replacement volume. The existing queue still checks the live target.
 #[derive(Clone)]
 struct UpdateView {
     scope: egui::Id,
@@ -252,14 +297,22 @@ impl super::Library {
         ctx: &egui::Context, state: &client::State, active: bool,
         rows: &[(AppId, String, u64, PathBuf, bool)],
     ) -> (egui::Id, bool) {
-        let active = active && state.online() && state.steam_id != 0 && state.launch_epoch != 0
+        let frame = ctx.cumulative_frame_nr();
+        let pass = ctx.cumulative_pass_nr();
+        let key = update_source_key(ctx);
+        let source = ctx.data(|data| data.get_temp::<UpdateSourceReceipt>(key))
+            .filter(|receipt| receipt.matches(state.steam_id, state.launch_epoch, frame, pass, rows));
+        let interactive = ctx.current_pass_index() == 0 && !ctx.will_discard();
+        // Keep the painted row identity across a non-interactive extra pass.
+        let active = active && source.is_some() && state.online()
+            && ctx.viewport_id() == egui::ViewportId::ROOT
+            && state.steam_id != 0 && state.launch_epoch != 0
             && state.account != "demo" && state.phase == client::state::Phase::LoggedIn;
         let scope = egui::Id::unique(("bp-update-list", state.steam_id, state.launch_epoch,
-            state.held.visit(), state.online(), active, rows));
+            state.held.visit(), state.online(), active, rows, source.map(|receipt| receipt.targets)));
         let mut seen = std::collections::HashSet::new();
         let volumes = rows.iter().map(|row| row.3.as_path()).filter(|path| seen.insert(*path))
             .map(local::odin_storage::scanned_library).collect();
-        let frame = ctx.cumulative_frame_nr();
         let mut view = UpdateView { scope, volumes, first: frame, frame };
         let first = ctx.data_mut(|data| {
             let key = egui::Id::unique("bp-update-view");
@@ -269,13 +322,13 @@ impl super::Library {
             first
         });
         if active && first == frame { ctx.request_repaint(); }
-        (scope.with(first), active && frame > first)
+        (scope.with(first), active && interactive && frame > first)
     }
 
     pub(crate) fn games_needing_update(&mut self, ctx: &extensions::Ctx) -> Vec<(AppId, String, u64, PathBuf, bool)> {
         let state = ctx.state;
         let now = Instant::now();
-        let mut out = Vec::new();
+        let mut observed_rows: Vec<(UpdateRow, egui::Id)> = Vec::new();
         let mut rows = Vec::new();
         let push = |g: &InstalledGame| {
             let name = state.app_name(g.app_id).unwrap_or(&g.name).to_owned();
@@ -297,11 +350,12 @@ impl super::Library {
             {
                 continue;
             }
-            if g.state == InstallState::UpdateRequired {
-                out.push(push(g));
-            } else if g.state == InstallState::Installed && state.steam_id != 0 && state.account != "demo"
-                && state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|app| !app.is_dlc())
+            if g.state == InstallState::UpdateRequired || (g.state == InstallState::Installed
+                && state.steam_id != 0 && state.account != "demo"
+                && state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|app| !app.is_dlc()))
             {
+                // Required rows need the same copy/branch witness as optional
+                // catalog updates whenever explicit alternative selection exists.
                 rows.push(g);
             }
         }
@@ -319,24 +373,51 @@ impl super::Library {
             });
         });
         for (index, game) in rows.iter().enumerate() {
-            let Some((build, branch)) = self.download_builds.get(probe_owner, probe_epoch, index, game, now) else {
-                continue;
-            };
-            let Some(app) = state.apps.as_ref().and_then(|apps| apps.get(&game.app_id)) else {
-                continue;
-            };
-            // Compare borrowed metadata every frame so a catalog refresh is
-            // visible immediately without allocating one Release per title.
-            if current_beta_scope(state, self.account, state.steam_id, state.launch_epoch)
-                && *build != 0 && public_beta_release(app, game.app_id, branch).is_some_and(|b| b.build_id != *build) {
-                out.push(push(game));
+            let observed = self.download_builds.get(probe_owner, probe_epoch, index, game, now);
+            let app = state.apps.as_ref().and_then(|apps| apps.get(&game.app_id));
+            let selected = self.games.get(&game.app_id).map(|settings| settings.branch.as_str()).unwrap_or("");
+            let required = game.state == InstallState::UpdateRequired;
+            // The explicit local required marker is still truthful offline,
+            // where update_controls cannot admit any action. Online, a
+            // different/unconfirmed selected branch must use Properties review.
+            if state.online() {
+                let copies = if ctx.local.installations.iter().any(|g| g.app_id == game.app_id) {
+                    &ctx.local.installations
+                } else { &ctx.local.games };
+                if !exact_beta_copy(copies, game) || ctx.local.incomplete_scans.contains(&game.library)
+                    || !generic_branch_matches(selected, observed) {
+                    continue;
+                }
+            }
+            // Compare current catalog metadata to the actual installed release,
+            // never the desired branch. Unknown is not a positive update.
+            let available = observed.is_some_and(|(build, branch)| {
+                probe_owner != 0 && *build != 0
+                    && app.and_then(|app| public_beta_release(app, game.app_id, branch))
+                        .is_some_and(|release| release.build_id != *build)
+            });
+            if required || available {
+                observed_rows.push((push(game), update_target_id(game, selected, observed, app)));
             }
         }
-        out.sort_by(|a, b| {
+        observed_rows.sort_by(|(a, _), (b, _)| {
             model::cmp_ignore_case(&a.1, &b.1)
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.3.cmp(&b.3))
         });
+        let (out, targets): (Vec<_>, Vec<_>) = observed_rows.into_iter().unzip();
+        if let Some(ctx) = egui {
+            let frame = ctx.cumulative_frame_nr();
+            let pass = ctx.cumulative_pass_nr();
+            let key = update_source_key(ctx);
+            let receipt = UpdateSourceReceipt {
+                owner: state.steam_id, epoch: state.launch_epoch, frame, pass,
+                current_library: probe_owner != 0,
+                rows: egui::Id::new(out.as_slice()),
+                targets: egui::Id::new(&targets),
+            };
+            ctx.data_mut(|data| data.insert_temp(key, receipt));
+        }
         out
     }
 }
@@ -478,6 +559,46 @@ mod tests {
         let mut retried = false;
         p.poll(7, 1, &[&g], at + FRESH * 2, |_| retried = true);
         assert!(retried);
+    }
+
+    #[test]
+    fn w52_generic_update_does_not_apply_a_different_selected_branch_or_reuse_copy() {
+        let installed = (101, "public".to_owned());
+        assert!(generic_branch_matches("", None)); // existing local required marker
+        assert!(generic_branch_matches("public", Some(&installed)));
+        assert!(!generic_branch_matches("preview", Some(&installed)));
+        assert!(!generic_branch_matches("public", None));
+        assert!(!generic_branch_matches("public", Some(&(0, "public".into()))));
+        let g = game(42);
+        let mut app = model::OwnedApp { app_id: 42, branches: vec![
+            model::Branch { name: "public".into(), build_id: 102, updated: 6, ..Default::default() },
+        ], depots: vec![model::DepotInfo { id: 11, manifests: vec![("public".into(), 31, 100)],
+            ..Default::default() }], ..Default::default() };
+        let old = update_target_id(&g, "", Some(&installed), Some(&app));
+        let same = update_target_id(&g.clone(), "", Some(&installed), Some(&app));
+        assert_eq!(old, same);
+        assert_ne!(old, update_target_id(&g, "public", Some(&installed), Some(&app)));
+        let mut replacement = g.clone();
+        replacement.install_dir = "synthetic/replacement".into();
+        assert_ne!(old, update_target_id(&replacement, "", Some(&installed), Some(&app)));
+        app.branches[0].build_id += 1;
+        assert_ne!(old, update_target_id(&g, "", Some(&installed), Some(&app)));
+        app.branches[0].build_id -= 1;
+        app.depots[0].manifests[0].1 += 1;
+        assert_ne!(old, update_target_id(&g, "", Some(&installed), Some(&app)));
+
+        let rows = vec![(42, "sample".into(), 1, g.library, false)];
+        let receipt = UpdateSourceReceipt { owner: 7, epoch: 9, frame: 11, pass: 12, current_library: true,
+            rows: egui::Id::new(rows.as_slice()), targets: old };
+        assert!(!(UpdateSourceReceipt { current_library: false, ..receipt }).matches(7, 9, 11, 12, &rows));
+        assert!(receipt.matches(7, 9, 11, 12, &rows));
+        assert!(!receipt.matches(7, 9, 12, 12, &rows));
+        assert!(!receipt.matches(7, 9, 11, 13, &rows));
+        assert!(!receipt.matches(7, 10, 11, 12, &rows));
+        assert!(!receipt.matches(8, 9, 11, 12, &rows));
+        let mut other = rows.clone();
+        other[0].4 = true;
+        assert!(!receipt.matches(7, 9, 11, 12, &other));
     }
 
     #[test]
