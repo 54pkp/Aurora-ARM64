@@ -492,10 +492,31 @@ enum TapSource {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct VisibleTap {
     armed: Option<(Id, Rect, TapSource)>,
+    last_frame: Option<(egui::ViewportId, egui::LayerId, u64)>,
 }
 
 impl VisibleTap {
+    fn admit_frame(&mut self, viewport: egui::ViewportId, layer: egui::LayerId, frame: u64) -> bool {
+        if let Some((old_viewport, old_layer, old_frame)) = self.last_frame {
+            if old_frame == frame {
+                // Raw events can be reused by egui's multipass layout. Once
+                // read, they cannot arm/confirm another target in this frame,
+                // including after its layer or viewport has changed.
+                if old_viewport != viewport || old_layer != layer { self.armed = None; }
+                return false;
+            }
+            if old_viewport != viewport || old_layer != layer || old_frame.checked_add(1) != Some(frame) {
+                self.armed = None;
+            }
+        }
+        self.last_frame = Some((viewport, layer, frame));
+        true
+    }
+
     pub(super) fn release(&mut self, ui: &Ui, targets: &[(Id, Rect)]) -> Option<Id> {
+        if !self.admit_frame(ui.ctx().viewport_id(), ui.layer_id(), ui.ctx().cumulative_frame_nr()) {
+            return None;
+        }
         let to_local = ui.ctx().layer_transform_from_global(ui.layer_id());
         let local = |pos| to_local.map_or(pos, |tr| tr * pos);
         ui.input(|input| self.events(
@@ -1876,6 +1897,37 @@ mod tests {
     }
 
     #[test]
+    fn w52_invite_revoke_physical_contact_cannot_cross_frame_gap_or_layer() {
+        use egui::{Event, PointerButton, Modifiers};
+        let id = Id::new("synthetic-same-number-invite");
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(60.0, 40.0));
+        let p = rect.center();
+        let target = [(id, rect)];
+        let viewport = egui::ViewportId::ROOT;
+        let one = egui::LayerId::new(egui::Order::Middle, Id::new("old"));
+        let two = egui::LayerId::new(egui::Order::Middle, Id::new("new"));
+        let mouse = |pressed| Event::PointerButton {
+            pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut tap = VisibleTap::default();
+        assert!(tap.admit_frame(viewport, one, 10));
+        assert_eq!(tap.events(&target, &[mouse(true)], |p| p, true, Some(p)), None);
+        assert!(!tap.admit_frame(viewport, one, 10));
+        assert!(!tap.admit_frame(viewport, two, 10));
+        assert!(tap.admit_frame(viewport, two, 11));
+        assert_eq!(tap.events(&target, &[mouse(false)], |p| p, false, Some(p)), None);
+        assert!(tap.admit_frame(viewport, two, 12));
+        assert_eq!(tap.events(&target, &[mouse(true)], |p| p, true, Some(p)), None);
+        assert!(tap.admit_frame(viewport, two, 14)); // row absent at 13
+        assert_eq!(tap.events(&target, &[mouse(false)], |p| p, false, Some(p)), None);
+        assert!(tap.admit_frame(viewport, two, 15));
+        assert_eq!(tap.events(&target, &[mouse(true)], |p| p, true, Some(p)), None);
+        assert!(tap.admit_frame(viewport, two, 16));
+        assert_eq!(tap.events(&target, &[mouse(false)], |p| p, false, Some(p)), Some(id));
+        assert!(!tap.admit_frame(viewport, two, 16));
+    }
+
+    #[test]
     fn w51_adjacent_reopen_discards_old_cell_tap_and_inventory_request() {
         let scope = Id::unique(("synthetic-chat", 7, 3));
         let item = PickerItem::Emoticon { name: "steamheart".into() };
@@ -1884,7 +1936,7 @@ mod tests {
         let draft = Id::unique("same-draft");
         let old = TrayCursor { scope, frame: 10, tab: TrayTab::All, item: Some(item),
             focus: Some(id), painted: vec![(id, rect)], draft,
-            tap: VisibleTap { armed: Some((id, rect, TapSource::Pointer)) }, inventory_requested_at: Some(1.0) };
+            tap: VisibleTap { armed: Some((id, rect, TapSource::Pointer)), ..Default::default() }, inventory_requested_at: Some(1.0) };
         assert!(exact_cell(opened_tray_cursor(Some(old.clone()), scope, 11, true, false).as_ref(),
             11, draft, id, rect));
         let reopened = opened_tray_cursor(Some(old.clone()), scope, 11, true, true);
