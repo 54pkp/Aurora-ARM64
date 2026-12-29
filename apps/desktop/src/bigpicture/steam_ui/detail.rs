@@ -430,6 +430,38 @@ pub(crate) fn status_language(app: Option<AppId>) -> &'static str {
     if app.is_some() { detail_language() } else { i18n::language().steam_name() }
 }
 
+fn detail_wrapped_galley(p: &Painter, text: impl Into<String>, font: egui::FontId,
+    ink: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.into(), font, ink, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+// Long reviewed text is a passive reading surface, not one impossible
+// viewport-sized action. Register page stops with no pointer/A activation.
+fn detail_read_slices(rect: Rect, s: f32) -> impl Iterator<Item = Rect> {
+    let slice = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let count = if rect.is_positive() && primitives::rect_is_finite(rect) && rect.height() > 2.0 * slice {
+        (rect.height() / slice).ceil() as usize
+    } else { 0 };
+    (0..count).map(move |i| {
+        let offset = i as f32 * slice;
+        Rect::from_min_size(pos2(rect.left(), rect.top() + offset),
+            vec2(rect.width(), (rect.height() - offset).min(slice)))
+    })
+}
+
+fn passive_detail_read_stop(bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect) {
+    if bp.focus.current == Some(id) { bp.focus.take_press(); }
+    if bp.focus.item(ui, id, rect, Rect::NOTHING, super::super::focus::Place::Page).focused {
+        bp.focus.hide_ring();
+    }
+}
+
+fn status_draft_read_id(scope: StatusScope, serial: u64, revision: u64, index: usize) -> Id {
+    private_ui_id(("detail-status-draft-read", scope, serial, revision, index))
+}
+
 /// Both surfaces render the same native draft/preview. Post is a separate row
 /// below the full wrapped body, never the OSK submit key or the edit row.
 /// Prior visible geometry and the non-content scope/revision bind every press.
@@ -454,10 +486,14 @@ fn draw_status_composer_scoped(
     let state = draft.map(|d| (d.serial, d.revision, d.editing, d.reviewed, d.feedback, d.can_confirm(), d.submission_len()));
     let (serial, revision) = state.map_or((0,0), |d| (d.0,d.1));
     let mut next = None;
+    let layout = |text: String, font, ink, width: f32| {
+        if app_id.is_some() { detail_wrapped_galley(&p, text, font, ink, width) }
+        else { p.layout(text, font, ink, width) }
+    };
     let mut button = |bp: &mut BigPicture, id: Id, label: &str, top: f32, action: StatusAction, enabled: bool| {
         let enabled = enabled && scope.is_some();
         let ink = if enabled { Color32::WHITE } else { SpPalette::FIELD_LABEL };
-        let label = p.layout(label.to_owned(), w::font(15.0*s), ink, (width-24.0*s).max(1.0));
+        let label = layout(label.to_owned(), w::font(15.0*s), ink, (width-24.0*s).max(1.0));
         // Keep the stock 44px row for one line; a long locale grows the same
         // paint, focus and pointer rectangle and advances every following row.
         let rect = Rect::from_min_size(pos2(left, top), vec2(width, (44.0*s).max(label.size().y + 16.0*s)));
@@ -496,16 +532,22 @@ fn draw_status_composer_scoped(
             text.trim().chars().take(2000).collect::<String>()
         } else { text.chars().take(2000).collect::<String>() };
         let audience = if app_id.is_some() { t!("Audience: Friends · This game") } else { t!("Audience: Friends · No game") };
-        let audience = p.layout(audience.to_owned(), w::font(15.0*s), Color32::WHITE, (width-16.0*s).max(1.0));
+        let audience = layout(audience.to_owned(), w::font(15.0*s), Color32::WHITE, (width-16.0*s).max(1.0));
         let height = (24.0*s).max(audience.size().y + 6.0*s);
         p.galley(pos2(left+8.0*s,y), audience, Color32::WHITE);
         y += height;
         let shown = if body.is_empty() { t!("Write your status…").to_owned() } else { body };
-        let galley = p.layout(shown, w::font(17.0*s), Color32::WHITE, (width-24.0*s).max(1.0));
+        let galley = layout(shown, w::font(17.0*s), Color32::WHITE, (width-24.0*s).max(1.0));
         let body_height = galley.size().y.max(30.0*s)+20.0*s;
         let body_rect = Rect::from_min_size(pos2(left,y),vec2(width,body_height));
         p.rect_filled(body_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
         p.galley(pos2(left+12.0*s,y+10.0*s),galley,Color32::WHITE);
+        if app_id.is_some() && interactive && ui.is_enabled() && !editing
+            && let Some(scope) = scope {
+            for (index, rect) in detail_read_slices(body_rect, s).enumerate() {
+                passive_detail_read_stop(bp, ui, status_draft_read_id(scope, serial, revision, index), rect);
+            }
+        }
         y += body_height+8.0*s;
         let count_label = format!("{} / {}", count, DetailStatusDraft::MAX_CHARS);
         paint::line(&p, pos2(left+8.0*s,y), Align2::LEFT_TOP, &count_label, w::font(14.0*s),
@@ -521,7 +563,7 @@ fn draw_status_composer_scoped(
             _ => None,
         };
         if let Some(message) = message {
-            let galley = p.layout(message.to_owned(), w::font(15.0*s), Color32::WHITE, (width-16.0*s).max(1.0));
+            let galley = layout(message.to_owned(), w::font(15.0*s), Color32::WHITE, (width-16.0*s).max(1.0));
             let h = galley.size().y;
             p.galley(pos2(left+8.0*s,y),galley,Color32::WHITE);
             y += h+12.0*s;
@@ -529,7 +571,7 @@ fn draw_status_composer_scoped(
         // C02 exposes only redacted, user-facing terminal reasons; never a
         // raw transport response or the status text in debug metadata.
         if let Some(reason) = bp.detail_status.as_ref().and_then(|d|d.reason.as_deref()).filter(|r|!r.is_empty()) {
-            let galley = p.layout(reason.to_owned(), w::font(14.0*s), Color32::WHITE, (width-16.0*s).max(1.0));
+            let galley = layout(reason.to_owned(), w::font(14.0*s), Color32::WHITE, (width-16.0*s).max(1.0));
             let h = galley.size().y;
             p.galley(pos2(left+8.0*s,y),galley,Color32::WHITE);
             y += h+12.0*s;
@@ -1251,6 +1293,18 @@ pub(crate) fn draw(
         if !current_tab_surface || (!(f.lb ^ f.rb) && !pointer_or_a_current) {
             action = None;
         }
+    }
+
+    // Community routes are not launch actions, but must still belong to the
+    // exact uncovered app/tab receipt at return. In particular a late store
+    // shot cannot become another app's screenshot.
+    if model.active_tab == DetailTab::Community
+        && action.as_ref().and_then(community_route_action).is_some() {
+        let current = row_surface_current && bp.steam_detail_tab == model.active_tab
+            && navigation.tab_scope == Some(detail_tab_view_scope(bp, f, model));
+        let shot_current = !matches!(&action, Some(GameDetailAction::OpenStoreShot(shot))
+            if shot.scope.app != model.app_id);
+        if !current || !shot_current { action = None; }
     }
 
     // The row receipt is visit-local. Recheck the live binding immediately
@@ -1989,7 +2043,57 @@ enum DetailSecondaryAction {
     Gear { soundtrack: bool },
     Favorite { was_favorite: bool },
     Workshop,
+    Community(CommunityRoute),
     Tab { active: usize, target: usize },
+}
+
+#[derive(Clone, Copy, Hash)]
+enum CommunityRoute { Hub, Guides, Discussions, Media, StoreShot }
+
+#[derive(Clone, Copy)]
+struct CommunityAdmission {
+    scope: Option<Id>,
+    workshop_scope: Option<Id>,
+}
+
+fn community_route_action(action: &GameDetailAction) -> Option<DetailSecondaryAction> {
+    Some(match action {
+        GameDetailAction::OpenCommunityHub => DetailSecondaryAction::Community(CommunityRoute::Hub),
+        GameDetailAction::OpenGuides => DetailSecondaryAction::Community(CommunityRoute::Guides),
+        GameDetailAction::OpenDiscussions => DetailSecondaryAction::Community(CommunityRoute::Discussions),
+        GameDetailAction::OpenMedia => DetailSecondaryAction::Community(CommunityRoute::Media),
+        GameDetailAction::OpenStoreShot(_) => DetailSecondaryAction::Community(CommunityRoute::StoreShot),
+        GameDetailAction::OpenWorkshop => DetailSecondaryAction::Workshop,
+        _ => return None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn community_route_hit(ui: &Ui, id: Id, admission: Option<CommunityAdmission>,
+    action: DetailSecondaryAction, rect: Rect, clip: Rect, hit: &super::super::focus::Hit,
+    eligible: bool, controller: bool, navigated: bool) -> bool {
+    let Some(admission) = admission else {
+        // The existing unscoped unit fixtures never reach actual dispatch;
+        // keep their semantic ID/geometry tests separate from live admission.
+        return cfg!(test) && !matches!(action, DetailSecondaryAction::Workshop) && hit.activated;
+    };
+    let scope = if matches!(action, DetailSecondaryAction::Workshop) {
+        admission.workshop_scope
+    } else { admission.scope };
+    observe_detail_secondary(ui, id, scope, action, rect, clip, hit, eligible && scope.is_some(),
+        controller, navigated)
+}
+
+// A gallery key alone is not the actual store snapshot receipt. Retire the
+// old contact if same URL reappears under a new locale/account/generation.
+fn community_shot_current(ui: &Ui, id: Id, shot: &StoreShot) -> bool {
+    let key = private_ui_id(("detail-community-shot-receipt", id, ui.ctx().viewport_id()));
+    ui.ctx().data_mut(|d| {
+        let prior = d.get_temp::<crate::builtin::store::StoreShotScope>(key);
+        let stable = prior.as_ref() == Some(&shot.scope);
+        d.insert_temp(key, shot.scope.clone());
+        stable
+    })
 }
 
 fn detail_secondary_hit_rect(rect: Rect) -> Rect {
@@ -2876,11 +2980,16 @@ fn draw_inner_observed(
             }
             (height, event)
         },
-        DetailTab::Community => draw_community_tab(
-            bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots,
-            style.native_rail && !style.high_contrast,
-            input.secondary_scope.filter(|_| secondary_eligible && action.is_none() && auxiliary.is_none()),
-        ),
+        DetailTab::Community => {
+            let eligible = secondary_eligible && action.is_none() && auxiliary.is_none()
+                && !retire_old_body && !input.lb && !input.rb && !input.start;
+            let admission = (!fixture || input.secondary_scope.is_some()).then_some(CommunityAdmission {
+                scope: (if fixture { input.secondary_scope } else { navigation.tab_scope }).filter(|_| eligible),
+                workshop_scope: input.secondary_scope.filter(|_| eligible),
+            });
+            draw_community_tab(bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots,
+                style.native_rail && !style.high_contrast, admission)
+        },
         DetailTab::GameInfo => draw_game_info_tab(
             bp, content_ui, panel_area, body_clip, model, s,
             style.native_rail && !style.high_contrast,
@@ -4317,12 +4426,48 @@ fn gap2_strip_and_clip(flow: Rect, clip: Rect, view: Rect, enabled: bool) -> (Re
     (pinned, body)
 }
 
+fn community_columns(area: Rect, scale: f32) -> usize {
+    let gap = 10.0 * scale;
+    let min_tile = (120.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+    [3usize, 2, 1].into_iter().find(|&count|
+        (area.width() - (count - 1) as f32 * gap) / count as f32 >= min_tile).unwrap_or(1)
+}
+
 fn gap2_community_tile(area: Rect, index: usize, scale: f32) -> Rect {
     let gap = 10.0 * scale;
-    let w = ((area.width() - 2.0 * gap) / 3.0).max(1.0);
+    let columns = community_columns(area, scale);
+    let w = ((area.width() - (columns - 1) as f32 * gap) / columns as f32).max(1.0);
     let h = w * (9.0 / 16.0) + 36.0 * scale;
-    Rect::from_min_size(pos2(area.left() + (index % 3) as f32 * (w + gap),
-        area.top() + (index / 3) as f32 * (h + gap)), vec2(w, h))
+    Rect::from_min_size(pos2(area.left() + (index % columns) as f32 * (w + gap),
+        area.top() + (index / columns) as f32 * (h + gap)), vec2(w, h))
+}
+
+struct CommunityTile {
+    rect: Rect,
+    caption: std::sync::Arc<egui::Galley>,
+    footer: f32,
+}
+
+fn community_tiles(p: &Painter, area: Rect, labels: &[String], s: f32) -> Vec<CommunityTile> {
+    let columns = community_columns(area, s);
+    let base = gap2_community_tile(area, 0, s);
+    let w = base.width();
+    let gap = 10.0 * s;
+    let mut y = area.top();
+    let mut tiles = Vec::with_capacity(labels.len());
+    for row in labels.chunks(columns) {
+        let captions: Vec<_> = row.iter().map(|label| detail_wrapped_galley(p, label.as_str(),
+            w::font_semibold(16.0 * s), Color32::PLACEHOLDER, w - 20.0 * s)).collect();
+        let footer = captions.iter().fold(36.0 * s, |height, caption|
+            height.max(caption.size().y + 12.0 * s));
+        let h = w * (9.0 / 16.0) + footer;
+        for (i, caption) in captions.into_iter().enumerate() {
+            tiles.push(CommunityTile { rect: Rect::from_min_size(
+                pos2(area.left() + i as f32 * (w + gap), y), vec2(w, h)), caption, footer });
+        }
+        y += h + gap;
+    }
+    tiles
 }
 
 // The media card registers the same semantic ID as the legacy row. Download
@@ -4337,12 +4482,19 @@ fn gap2_card(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, title
 #[allow(clippy::too_many_arguments)]
 fn gap2_card_hit(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, title: &str,
     subtitle: Option<&str>, icon: &str, image: Option<&str>, s: f32) -> super::super::focus::Hit {
+    gap2_card_painted(bp, ui, rect, clip, id, title, subtitle, icon, image, s, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gap2_card_painted(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, title: &str,
+    subtitle: Option<&str>, icon: &str, image: Option<&str>, s: f32,
+    caption: Option<(&std::sync::Arc<egui::Galley>, f32)>) -> super::super::focus::Hit {
     use super::super::focus::Place;
     let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
     if hit.focused { bp.focus.hide_ring(); }
     if !rect.intersects(clip) { return hit; }
     let pad = 10.0 * s;
-    let footer = if subtitle.is_some() { 54.0 } else { 36.0 } * s;
+    let footer = caption.map_or(if subtitle.is_some() { 54.0 } else { 36.0 } * s, |(_, height)| height);
     let split = (rect.bottom() - footer).max(rect.top());
     let visual = Rect::from_min_max(rect.min, pos2(rect.right(), split));
     let p = ui.painter().with_clip_rect(clip.intersect(rect));
@@ -4362,7 +4514,12 @@ fn gap2_card_hit(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, t
     let visible = p.clip_rect().intersect(rect);
     let left = (rect.left() + pad).max(visible.left());
     let right = (rect.right() - pad).min(visible.right());
-    if right > left {
+    if let Some((caption, _)) = caption {
+        // Community action labels are measured against the full tile.
+        // Clipping must never relocate the actual text or shorten its hit.
+        p.galley(pos2(rect.left() + pad, split + (footer - caption.size().y) * 0.5),
+            caption.clone(), ink);
+    } else if right > left {
         paint::line(&p, pos2(left, split + 17.0*s), Align2::LEFT_CENTER,
             title, w::font_semibold(16.0*s), ink, right - left);
         if let Some(text) = subtitle {
@@ -4376,34 +4533,60 @@ fn gap2_card_hit(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, t
     hit
 }
 
+fn photo_meta_wrap(p: &Painter, width: f32, label: &str, value: &str, s: f32)
+    -> Option<(std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>)> {
+    // Same ordinary single-line column limits as sp_row_info.
+    let inner = (width - 28.0 * s).max(1.0);
+    let title_font = w::font(SpTypography::FIELD_LABEL * s);
+    let value_font = w::font(SpTypography::ACTIVITY_META * s);
+    let value_width = paint::text_width(p, value, value_font.clone());
+    let reserved = if value.is_empty() { 0.0 } else { value_width + 12.0 * s };
+    if !label.contains('\n') && !value.contains('\n') && value_width <= inner * 0.55
+        && paint::text_width(p, label, title_font.clone()) <= (inner - reserved).max(1.0) {
+        return None;
+    }
+    Some((detail_wrapped_galley(p, label, title_font, Color32::PLACEHOLDER, inner),
+        detail_wrapped_galley(p, value, value_font, Color32::PLACEHOLDER, inner)))
+}
+
 fn draw_photo_meta_row(
     ui: &Ui, row: Rect, clip: Rect, label: &str, value: &str, asset: Option<&str>, s: f32,
-) {
+) -> f32 {
+    let side = if asset.is_some() && row.width() >= 136.0 * s {
+        (28.0 * s).min(row.height() - 4.0 * s).max(0.0)
+    } else { 0.0 };
+    let art_offset = if side > 0.0 { side + 8.0 * s } else { 0.0 };
+    let wrapped = photo_meta_wrap(ui.painter(), row.width() - art_offset, label, value, s);
+    let h = wrapped.as_ref().map_or(row.height(), |(title, value_g)| row.height().max(
+        title.size().y + if value.is_empty() { 0.0 } else { 4.0 * s + value_g.size().y } + 16.0 * s));
+    let row = Rect::from_min_size(row.min, vec2(row.width(), h));
     let p = ui.painter().with_clip_rect(clip.intersect(row));
-    let Some(url) = asset.filter(|_| row.width() >= 136.0 * s) else {
-        primitives::sp_row_info(&p, row, label, value, s);
-        return;
-    };
-    let side = (28.0 * s).min(row.height() - 4.0 * s);
-    if side <= 0.0 {
-        primitives::sp_row_info(&p, row, label, value, s);
-        return;
+    if side > 0.0 && let Some(url) = asset {
+        let art = Rect::from_center_size(pos2(row.left() + 14.0 * s + side * 0.5, row.center().y),
+            vec2(side, side));
+        if clip.contains_rect(art) {
+            // Same actual asset key, only when visible.
+            w::paint_cover(ui, art, url, primitives::corner_radius(3.0 * s));
+        }
     }
-    let art = Rect::from_center_size(
-        pos2(row.left() + 14.0 * s + side * 0.5, row.center().y),
-        vec2(side, side),
-    );
-    if clip.contains_rect(art) {
-        // The ordinary cache keeps the asset key bound to the hash/URL. A
-        // missing or evicted image never gets another user's art.
-        w::paint_cover(ui, art, url, primitives::corner_radius(3.0 * s));
+    let text = Rect::from_min_max(pos2(row.left() + art_offset, row.top()), row.max);
+    if let Some((title, value_g)) = wrapped {
+        let origin = pos2(text.left() + 14.0 * s, row.top() + 8.0 * s);
+        let y = origin.y + title.size().y + 4.0 * s;
+        p.galley(origin, title, SpPalette::GREYNEUTRAL_12);
+        if !value.is_empty() {
+            p.galley(pos2(origin.x, y), value_g, SpPalette::HIGH_EMPHASIS);
+        }
+        p.line_segment([row.left_bottom(), row.right_bottom()],
+            Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
+    } else {
+        if side > 0.0 {
+            p.line_segment([row.left_bottom(), text.left_bottom()],
+                Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
+        }
+        primitives::sp_row_info(&p, text, label, value, s);
     }
-    let text = Rect::from_min_max(pos2(row.left() + side + 8.0 * s, row.top()), row.max);
-    p.line_segment(
-        [row.left_bottom(), text.left_bottom()],
-        Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
-    );
-    primitives::sp_row_info(&p, text, label, value, s);
+    h
 }
 
 // dsh44 library.detail.default and scrolled1: the Friends block uses
@@ -4755,11 +4938,10 @@ fn draw_activity_tab_observed(
         y += header_h + 4.0 * s;
         for friend in model.friends_playing.iter().take(6) {
             let status = if friend.in_game_now { t!("In-Game") } else { "" };
-            draw_photo_meta_row(
+            y += draw_photo_meta_row(
                 ui, Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                 clip, &friend.name, status, friend.avatar.as_deref(), s,
             );
-            y += row_h;
         }
         y += 14.0 * s;
     }
@@ -5224,17 +5406,22 @@ fn draw_your_stuff_tab(
         }
         y = card.bottom() + 8.0 * s;
 
-        for item in model.achievements.iter().take(6) {
+        for (index, item) in model.achievements.iter().take(6).enumerate() {
             let state = if item.unlocked {
                 t!("Unlocked")
             } else {
                 t!("Locked")
             };
-            draw_photo_meta_row(
-                ui, Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                clip, &item.name, state, item.icon.as_deref(), s,
-            );
-            y += row_h;
+            let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            let h = draw_photo_meta_row(ui, row, clip, &item.name, state, item.icon.as_deref(), s);
+            if navigation.interactive && ui.is_enabled() {
+                for (slice, rect) in detail_read_slices(Rect::from_min_size(row.min, vec2(width, h)), s).enumerate() {
+                    let id = private_ui_id(("detail-achievement-read", model.app_id, bp.page_focus_epoch,
+                        index, &item.name, slice));
+                    passive_detail_read_stop(bp, ui, id, rect);
+                }
+            }
+            y += h;
         }
     }
     let mut retry = None;
@@ -5461,6 +5648,32 @@ fn detail_note_short_view_keeps_unclipped_reading_height() {
     out.textures_delta.clear();
 }
 
+fn community_row_hit(bp: &mut BigPicture, ui: &Ui, id: Id, row: Rect, clip: Rect,
+    label: &str, s: f32) -> (Rect, super::super::focus::Hit) {
+    let hint = t!("Open");
+    let Some((title, value)) = photo_meta_wrap(ui.painter(), row.width(), label, hint, s) else {
+        let hit = primitives::sp_row_action(ui, &mut bp.focus, id, row, clip,
+            label, None, Some(hint), false, s);
+        return (row, hit);
+    };
+    let height = row.height().max(title.size().y + value.size().y + 20.0 * s);
+    let rect = Rect::from_min_size(row.min, vec2(row.width(), height));
+    let hit = primitives::sp_row_action(ui, &mut bp.focus, id, rect, clip,
+        "", None, None, false, s);
+    if let Some(response) = &hit.response {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    }
+    if rect.intersects(clip) {
+        let p = ui.painter().with_clip_rect(clip.intersect(rect));
+        let ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+        let origin = pos2(rect.left() + 14.0 * s, rect.top() + 8.0 * s);
+        let y = origin.y + title.size().y + 4.0 * s;
+        p.galley(origin, title, ink);
+        p.galley(pos2(origin.x, y), value, ink);
+    }
+    (rect, hit)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_community_tab(
     bp: &mut BigPicture,
@@ -5472,7 +5685,7 @@ fn draw_community_tab(
     gap2: bool,
     store_shots: &[StoreShot],
     stock_heading: bool,
-    workshop_scope: Option<Id>,
+    admission: Option<CommunityAdmission>,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
@@ -5517,15 +5730,24 @@ fn draw_community_tab(
     ));
 
     if gap2 {
-        if !store_shots.is_empty() {
+        let shots: Vec<_> = store_shots.iter().filter(|shot| shot.scope.app == model.app_id).take(3).collect();
+        if !shots.is_empty() {
             let title = t!("Store screenshots");
             paint_detail_friends_heading(ui.painter(), Rect::from_min_size(pos2(left, y),
                 vec2(width, header_h)), title, s, stock_heading);
             let gallery = Rect::from_min_size(pos2(left, y + header_h + header_gap), vec2(width, 1.0));
-            for (i, shot) in store_shots.iter().take(3).enumerate() {
-                let rect = gap2_community_tile(gallery, i, s);
-                if gap2_card(bp, ui, rect, clip, Id::unique(("bp-steam-detail-store-shot", model.app_id, &shot.key)),
-                    &format!("{} {}", title, shot.ordinal + 1), None, icons::CAMERA, Some(&shot.key.thumb), s) && action.is_none() {
+            let labels: Vec<_> = shots.iter().map(|shot| format!("{} {}", title, shot.ordinal + 1)).collect();
+            let tiles = community_tiles(ui.painter(), gallery, &labels, s);
+            for ((shot, label), tile) in shots.into_iter().zip(labels.iter()).zip(tiles) {
+                let rect = tile.rect;
+                let id = Id::unique(("bp-steam-detail-store-shot", model.app_id, &shot.key));
+                let controller = detail_secondary_controller(bp, id);
+                let navigated = bp.focus.last_dir.is_some();
+                let hit = gap2_card_painted(bp, ui, rect, clip, id,
+                    label, None, icons::CAMERA, Some(&shot.key.thumb), s, Some((&tile.caption, tile.footer)));
+                let current = shot.scope.app == model.app_id && (admission.is_none() || community_shot_current(ui, id, shot));
+                if community_route_hit(ui, id, admission, DetailSecondaryAction::Community(CommunityRoute::StoreShot),
+                    rect, clip, &hit, current && action.is_none(), controller, navigated) && action.is_none() && current {
                     action = Some(GameDetailAction::OpenStoreShot(shot.clone()));
                 }
                 y = rect.bottom() + 14.0*s;
@@ -5536,8 +5758,10 @@ fn draw_community_tab(
                 GameDetailAction::OpenMedia));
         }
         let grid = Rect::from_min_size(pos2(left, y), vec2(width, 1.0));
-        for (i, (id, label, act)) in rows.into_iter().enumerate() {
-            let rect = gap2_community_tile(grid, i, s);
+        let labels: Vec<_> = rows.iter().map(|(_, label, _)| (*label).to_owned()).collect();
+        let tiles = community_tiles(ui.painter(), grid, &labels, s);
+        for ((id, label, act), tile) in rows.into_iter().zip(tiles) {
+            let rect = tile.rect;
             let icon = match act {
                 GameDetailAction::OpenCommunityHub => icons::USERS,
                 GameDetailAction::OpenGuides => icons::BOOKS,
@@ -5545,14 +5769,13 @@ fn draw_community_tab(
                 GameDetailAction::OpenMedia => icons::CAMERA,
                 _ => icons::CHATS,
             };
-            let workshop = matches!(act, GameDetailAction::OpenWorkshop);
             let controller = detail_secondary_controller(bp, id);
             let navigated = bp.focus.last_dir.is_some();
-            let hit = gap2_card_hit(bp, ui, rect, clip, id, label, None, icon, None, s);
-            let activated = if workshop {
-                observe_detail_secondary(ui, id, workshop_scope, DetailSecondaryAction::Workshop,
-                    rect, clip, &hit, workshop_scope.is_some() && action.is_none(), controller, navigated)
-            } else { hit.activated };
+            let hit = gap2_card_painted(bp, ui, rect, clip, id, label, None, icon, None, s,
+                Some((&tile.caption, tile.footer)));
+            let activated = community_route_action(&act).is_some_and(|route|
+                community_route_hit(ui, id, admission, route, rect, clip, &hit,
+                    action.is_none(), controller, navigated));
             if activated && action.is_none() { action = Some(act); }
             y = rect.bottom();
         }
@@ -5563,24 +5786,12 @@ fn draw_community_tab(
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let controller = detail_secondary_controller(bp, id);
         let navigated = bp.focus.last_dir.is_some();
-        let hit = primitives::sp_row_action(
-            ui,
-            &mut bp.focus,
-            id,
-            rect,
-            clip,
-            label,
-            None,
-            Some(t!("Open")),
-            false,
-            s,
-        );
-        let activated = if matches!(act, GameDetailAction::OpenWorkshop) {
-            observe_detail_secondary(ui, id, workshop_scope, DetailSecondaryAction::Workshop,
-                rect, clip, &hit, workshop_scope.is_some() && action.is_none(), controller, navigated)
-        } else { hit.activated };
+        let (rect, hit) = community_row_hit(bp, ui, id, rect, clip, label, s);
+        let activated = community_route_action(&act).is_some_and(|route|
+            community_route_hit(ui, id, admission, route, rect, clip, &hit,
+                action.is_none(), controller, navigated));
         if activated && action.is_none() { action = Some(act); }
-        y += row_h;
+        y = rect.bottom();
     }
 
     (y - area.top(), action)
@@ -7001,6 +7212,99 @@ mod tests {
             assert!(r.is_positive());
             assert!(tiles[i+1..].iter().all(|other| !r.intersects(*other)));
         }
+    }
+
+    #[test]
+    fn w52_detail_hub_long_achievement_metadata_and_community_cards_keep_measured_text() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let title = "ОченьДлинноеНазвание_超长成就名称".repeat(5);
+            let value = "Unlocked fixture value";
+            let labels = vec![title.clone(), "Community Hub".into(), "Guides".into(), "Discussions".into()];
+            for s in [1.0, 1.42, 1.5] {
+                for width in [180.0, 254.0, 1100.0] {
+                    let area = Rect::from_min_size(pos2(20.0, 30.0), vec2(width, 1.0));
+                    let tiles = community_tiles(ui.painter(), area, &labels, s);
+                    assert_eq!(tiles.len(), labels.len());
+                    for (i, tile) in tiles.iter().enumerate() {
+                        assert_eq!(tile.caption.text(), labels[i]);
+                        assert!(!tile.caption.elided);
+                        assert!(tile.caption.size().x <= (tile.rect.width() - 20.0 * s).max(1.0) + 0.1);
+                        assert!(tile.caption.size().y + 12.0 * s <= tile.footer + 0.1);
+                        assert!(tile.rect.left() >= area.left() && tile.rect.right() <= area.right() + 0.1);
+                        assert!(tiles[i+1..].iter().all(|other| !tile.rect.intersects(other.rect)));
+                    }
+                }
+                let (name, state) = photo_meta_wrap(ui.painter(), 180.0, &title, value, s).unwrap();
+                assert_eq!(name.text(), title);
+                assert_eq!(state.text(), value);
+                assert!(!name.elided && !state.elided);
+                let row = Rect::from_min_size(pos2(0.0,0.0), vec2(180.0, 44.0*s));
+                assert!(draw_photo_meta_row(ui, row, Rect::NOTHING, &title, value, None, s) > row.height());
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_detail_hub_status_passive_read_stops_keep_current_scope_and_consume_no_action() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let scope = StatusScope { owner: 41, login: 1, app_id: Some(570), visit: 7, language: "english" };
+        let rect = Rect::from_min_size(pos2(30.0, 300.0), vec2(180.0, 720.0));
+        let stops: Vec<_> = detail_read_slices(rect, 1.5).collect();
+        assert!(stops.len() > 2);
+        assert_eq!(stops.first().unwrap().top(), rect.top());
+        assert!((stops.last().unwrap().bottom() - rect.bottom()).abs() < 0.01);
+        for (i, stop) in stops.iter().enumerate() {
+            assert!(rect.contains_rect(*stop));
+            if let Some(next) = stops.get(i+1) { assert_eq!(stop.bottom(), next.top()); }
+        }
+        let id = status_draft_read_id(scope, 4, 3, 2);
+        assert_ne!(id, status_draft_read_id(StatusScope { app_id: Some(571), ..scope }, 4, 3, 2));
+        assert_ne!(id, status_draft_read_id(scope, 4, 4, 2));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            bp.focus.current = Some(id);
+            bp.focus.begin(ui, None, true);
+            passive_detail_read_stop(&mut bp, ui, id, stops[2]);
+            assert!(!bp.focus.controller_press_on(id));
+            assert!(bp.status_intent.is_none());
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_detail_community_guides_only_accept_fresh_visible_current_surface() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut bp = BigPicture::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let area = Rect::from_min_size(pos2(54.0, 100.0), vec2(580.0, 1.0));
+        let model = sample_game_model(DetailTab::Community);
+        let id = Id::unique(("bp-steam-detail-comm-guides", model.app_id));
+        let a = Id::new(("community-fixture", model.app_id, 7u64));
+        let b = Id::new(("community-fixture", model.app_id, 8u64));
+        let mut step = |scope, clip, fresh| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                bp.focus.current = Some(id);
+                bp.recording_fresh_a = fresh;
+                bp.focus.begin(ui, None, fresh);
+                result = draw_community_tab(&mut bp, ui, area, clip, &model, 1.5, false, &[], false,
+                    Some(CommunityAdmission { scope, workshop_scope: None })).1;
+            });
+            out.textures_delta.clear();
+            result
+        };
+        assert_eq!(step(Some(a), view, true), None);
+        assert_eq!(step(Some(a), view, true), Some(GameDetailAction::OpenGuides));
+        assert_eq!(step(Some(b), view, true), None);
+        assert_eq!(step(Some(b), Rect::NOTHING, true), None);
+        assert_eq!(step(Some(b), view, true), None);
+        assert_eq!(step(Some(b), view, true), Some(GameDetailAction::OpenGuides));
+        assert_eq!(step(None, view, true), None);
     }
 
     #[test]
