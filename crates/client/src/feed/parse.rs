@@ -21,7 +21,9 @@ pub fn parse_activity(body: &str) -> Result<Feed, String> {
         let decoded = decode(url);
         let url = decoded.split('#').next()?;
         let query = url.split_once('?').map_or(url, |(_, query)| query);
-        query.split('&').find_map(|part| part.strip_prefix("start=")?.parse::<u64>().ok())
+        let mut starts = query.split('&').filter_map(|part| part.strip_prefix("start="));
+        let start = starts.next()?.parse::<u64>().ok()?;
+        (starts.next().is_none() && start != 0).then_some(start)
     }).unwrap_or(0);
     let html = v.get("blotter_html").and_then(|h| h.as_str()).unwrap_or_default();
     Ok(Feed { posts: parse_blotter(html), next })
@@ -32,11 +34,11 @@ pub fn parse_activity(body: &str) -> Result<Feed, String> {
 /// shared file, a purchase, a status, an announcement).
 pub fn parse_blotter(html: &str) -> Vec<Post> {
     let mut posts = Vec::new();
-    for day in html.split("class=\"blotter_day\"").skip(1) {
+    for day in class_slices(html, "blotter_day") {
         let when = div_inner(day, "blotter_day_header_date").map(text).unwrap_or_default();
-        for block in day.split("class=\"blotter_block\"").skip(1) {
+        for block in class_slices(day, "blotter_block") {
             if let Some(rollup) = div_inner(block, "blotter_daily_rollup") {
-                for line in rollup.split("class=\"blotter_daily_rollup_line\"").skip(1) {
+                for line in class_slices(rollup, "blotter_daily_rollup_line") {
                     posts.extend(rollup_line(line, &when));
                 }
             } else {
@@ -44,6 +46,7 @@ pub fn parse_blotter(html: &str) -> Vec<Post> {
             }
         }
     }
+    retain_distinct(&mut posts, Post::activity_record_identity);
     posts
 }
 
@@ -168,7 +171,13 @@ fn blotter_block(block: &str, when: &str) -> Option<Post> {
         }
         PostKind::Status => {
             p.text = div_inner(block, "blotter_userstatus_content").map(text_lines).unwrap_or_default();
-            p.url = links(block).into_iter().find(|l| l.contains("/status/")).unwrap_or_default();
+            // The body may quote another status; only the thread's own
+            // view-all control (or author header when absent) identifies this
+            // status. Conflicting links are not a record receipt.
+            let source = div_inner(block, "blotter_comment_thread")
+                .and_then(|thread| div_inner(thread, "blotter_viewallcomments_container"))
+                .or_else(|| div_inner(block, "blotter_author_block"));
+            p.url = source.and_then(unique_status_link).unwrap_or_default();
         }
         _ => {
             let item = div_inner(block, "blotter_workshopitem").or_else(|| div_inner(block, "blotter_screenshot")).unwrap_or(block);
@@ -245,21 +254,9 @@ fn review_fields(p: &mut Post, c: &str) {
 /// Steam's community-wide feed (`allcontenthome`): cards of screenshots,
 /// artwork, videos, broadcasts, Workshop items, guides and reviews.
 pub fn parse_explore(html: &str) -> Vec<Post> {
-    let mut starts: Vec<usize> = Vec::new();
-    let mut from = 0;
-    while let Some(i) = html[from..].find("apphub_Card").map(|i| i + from) {
-        from = i + "apphub_Card".len();
-        let next = html[from..].chars().next();
-        let in_class = html[..i].rfind("class=\"").is_some_and(|c| !html[c + 7..i].contains('"'));
-        if in_class && matches!(next, Some(' ' | '"')) {
-            starts.push(html[..i].rfind("<div").unwrap_or(i));
-        }
-    }
-    let mut posts = Vec::new();
-    for (n, &s) in starts.iter().enumerate() {
-        let end = starts.get(n + 1).copied().unwrap_or(html.len());
-        posts.extend(explore_card(&html[s..end]));
-    }
+    let mut posts: Vec<_> = class_slices(html, "apphub_Card").into_iter()
+        .filter_map(explore_card).collect();
+    retain_distinct(&mut posts, Post::community_record_identity);
     posts
 }
 
@@ -395,6 +392,36 @@ fn explore_card(card: &str) -> Option<Post> {
 
 // ---------- small HTML helpers ----------
 
+// Keep source order and each complete opening tag, including attributes
+// preceding the class name. Bound a malformed record by its next same-level
+// marker, as the old split did, without matching class-name substrings.
+fn class_slices<'a>(html: &'a str, class: &str) -> Vec<&'a str> {
+    let mut starts = Vec::new();
+    let mut from = 0;
+    while let Some((open, _, body)) = find_class(&html[from..], class) {
+        starts.push(from + open);
+        from += body;
+        if from >= html.len() { break; }
+    }
+    starts.iter().enumerate().map(|(i, &start)| {
+        let end = starts.get(i + 1).copied().unwrap_or(html.len());
+        &html[start..end]
+    }).collect()
+}
+
+fn retain_distinct(posts: &mut Vec<Post>, identity: impl Fn(&Post) -> Option<super::RecordIdentity>) {
+    let mut seen = std::collections::HashSet::new();
+    // First source occurrence wins; never sort by localized display time or
+    // turn unknown identity into an artificial shared empty key.
+    posts.retain(|post| identity(post).is_none_or(|key| seen.insert(key)));
+}
+
+fn unique_status_link(html: &str) -> Option<String> {
+    let mut candidates = links(html).into_iter().filter(|l| l.contains("/status/"));
+    let first = candidates.next()?;
+    candidates.all(|link| link == first).then_some(first)
+}
+
 fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let a = s.find(start)? + start.len();
     let b = s[a..].find(end)? + a;
@@ -419,10 +446,12 @@ fn attr(tag: &str, name: &str) -> Option<String> {
 fn find_class(html: &str, class: &str) -> Option<(usize, String, usize)> {
     let mut from = 0;
     loop {
-        let i = html[from..].find("class=\"").map(|i| i + from)? + 7;
+        let attr_start = html[from..].find("class=\"").map(|i| i + from)?;
+        let i = attr_start + 7;
         let end = html[i..].find('"')? + i;
         from = end;
-        if !html[i..end].split_whitespace().any(|c| c == class) {
+        if (attr_start != 0 && !html[..attr_start].ends_with(char::is_whitespace))
+            || !html[i..end].split_whitespace().any(|c| c == class) {
             continue;
         }
         let open = html[..i].rfind('<')?;
@@ -493,9 +522,19 @@ fn text_lines(html: &str) -> String {
     for br in ["<br>", "<br/>", "<br />", "</p>", "</div>"] {
         s = s.replace(br, "\n");
     }
-    let mut out = s.split('\n').map(strip_tags).collect::<Vec<_>>().join("\n");
-    while out.contains("\n\n\n") {
-        out = out.replace("\n\n\n", "\n\n");
+    let decoded = s.split('\n').map(strip_tags).collect::<Vec<_>>().join("\n");
+    // Preserve the same two-newline bound in one pass, instead of repeatedly
+    // copying the entire rich text body for every long newline run.
+    let mut out = String::with_capacity(decoded.len());
+    let mut run = 0;
+    for ch in decoded.chars() {
+        if ch == '\n' {
+            if run < 2 { out.push(ch); }
+            run = (run + 1).min(2);
+        } else {
+            run = 0;
+            out.push(ch);
+        }
     }
     out.trim().to_string()
 }
