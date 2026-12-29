@@ -1477,6 +1477,45 @@ pub(in crate::bigpicture) enum RecordingIntent {
 /// clipped or disabled action never participates in focus or pointer capture.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
+// Leave the normal compact action when both strings fit their real columns;
+// otherwise the same one hit target owns a measured title and status stack.
+fn recording_button_stack(p: &egui::Painter, width: f32, s: f32, icon: &str,
+    label: &str, detail: &str)
+    -> Option<(f32, f32, std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>)> {
+    let pad = (16.0*s).min(width*0.1);
+    let inner = (width-2.0*pad).max(1.0);
+    let icon_w = if icon.is_empty() { 0.0 } else { (28.0*s).min(inner*0.23) };
+    let room = (inner-icon_w).max(1.0);
+    let title_font = w::font_medium(15.0*s);
+    let detail_font = w::font_medium(14.0*s);
+    let title_w = paint::text_width(p, label, title_font.clone()).ceil();
+    let detail_w = paint::text_width(p, detail, detail_font.clone()).ceil();
+    let gap = if detail.is_empty() { 0.0 } else { (8.0*s).min(inner*0.05) };
+    let usable = (room-gap).max(0.0);
+    let min_label = (usable-room*0.47).max(0.0);
+    let value_w = detail_w.min(usable-title_w.min(min_label));
+    // Match the shared action_columns allocation, including its existing
+    // short two-line badge layout. Only genuinely clipped content stacks.
+    let native_two_lines = title_w <= min_label && detail_w > value_w && detail_w <= room;
+    if native_two_lines || (title_w <= usable-value_w && detail_w <= value_w) {
+        return None;
+    }
+    let wrap = |text: &str, font: egui::FontId| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(),font,egui::Color32::PLACEHOLDER,room);
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    };
+    Some((pad,icon_w,wrap(label,title_font),wrap(detail,detail_font)))
+}
+
+pub(in crate::bigpicture) fn recording_button_height(p: &egui::Painter, width: f32,
+    s: f32, icon: &str, label: &str, detail: &str) -> f32 {
+    recording_button_stack(p,width,s,icon,label,detail).map_or(48.0*s,|(_,_,title,value)| {
+        let value_h = if detail.is_empty() { 0.0 } else { value.size().y+4.0*s };
+        (title.size().y+value_h+18.0*s).max(48.0*s)
+    })
+}
+
 pub(in crate::bigpicture) fn draw_recording_button(
     ui: &Ui,
     focus: &mut Focus,
@@ -1495,7 +1534,8 @@ pub(in crate::bigpicture) fn draw_recording_button(
         return false;
     }
     let painter = &mut ui.painter().with_clip_rect(paint_clip);
-    let interactive = enabled && ui.is_enabled() && (paint_clip.height() + 0.5 >= rect.height());
+    let interactive = enabled && ui.is_enabled() && paint_clip.height() + 0.5 >= rect.height()
+        && paint_clip.width() + 0.5 >= rect.width();
     let hit = interactive.then(|| focus.item(ui, row_id(key), rect, paint_clip, place));
     let focused = hit.as_ref().is_some_and(|h| h.focused);
     if focused {
@@ -1504,8 +1544,35 @@ pub(in crate::bigpicture) fn draw_recording_button(
     if !enabled {
         painter.set_opacity(ui.opacity() * 0.55);
     }
-    steam_skin_panels::paint_qam_action_row(painter, rect, icon, label, detail, focused, false, scale,
-        &SteamSkinPalette::steam_deck_dark());
+    let palette = SteamSkinPalette::steam_deck_dark();
+    if let Some((pad,icon_w,title,value)) =
+        recording_button_stack(painter,rect.width(),scale,icon,label,detail)
+    {
+        if focused {
+            steam_skin_panels::paint_qam_focused_surface(painter,rect,
+                paint::radius(rect.width().min(rect.height())*0.5),scale);
+        } else {
+            steam_skin_panels::paint_qam_field_surface(painter,rect,false,scale);
+        }
+        let x = rect.left()+pad;
+        let value_h = if detail.is_empty() { 0.0 } else { value.size().y+4.0*scale };
+        let y = rect.center().y-(title.size().y+value_h)*0.5;
+        paint::qa_record_control(painter,rect,label);
+        if !icon.is_empty() {
+            paint::line(painter,egui::pos2(x,rect.center().y),egui::Align2::LEFT_CENTER,
+                icon,w::font(19.0*scale),palette.text_primary,icon_w);
+        }
+        paint::line_galley(painter,egui::pos2(x+icon_w,y),egui::Align2::LEFT_TOP,
+            label,title.clone(),palette.text_primary);
+        if !detail.is_empty() {
+            let ink = if focused { palette.text_primary } else { palette.text_secondary };
+            paint::line_galley(painter,egui::pos2(x+icon_w,y+title.size().y+4.0*scale),
+                egui::Align2::LEFT_TOP,detail,value,ink);
+        }
+    } else {
+        steam_skin_panels::paint_qam_action_row(painter, rect, icon, label, detail, focused, false, scale,
+            &palette);
+    }
     hit.is_some_and(|h| h.activated)
 }
 
@@ -2628,12 +2695,36 @@ mod tests {
     }
 
     #[test]
+    fn w51_qam_recording_action_measures_long_localized_caption_and_status() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [1.0_f32,1.25,1.42,1.5] {
+                let width = 260.0;
+                let label = "Autoriser l’enregistrement vidéo uniquement pour ce jeu et cette session";
+                let detail = "Grabación activa · 01:24:56 · Uniquement pour cette session";
+                let h = recording_button_height(ui.painter(),width,s,icons::PLAY,label,detail);
+                let (_,_,title,value) = recording_button_stack(ui.painter(),width,s,icons::PLAY,label,detail)
+                    .expect("real long captions must stack");
+                assert!(!title.elided && !value.elided);
+                assert!(h >= title.size().y+value.size().y+22.0*s-0.01);
+                assert_eq!(recording_button_height(ui.painter(),660.0,s,icons::PLAY,"OK",""),48.0*s);
+                let row = Rect::from_min_size(egui::pos2(0.0,10.0),egui::vec2(width,h));
+                let next = Rect::from_min_size(egui::pos2(0.0,row.bottom()+4.0*s),egui::vec2(width,48.0*s));
+                assert!(!row.intersects(next));
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn w09_qam_recording_button_keeps_disabled_and_clipped_actions_inert() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
         let button = Rect::from_min_size(Pos2::new(80.0, 120.0), vec2(380.0, 48.0));
         for (enabled, clip, expect) in [
             (false, screen, false),
             (true, Rect::from_min_max(Pos2::ZERO, Pos2::new(640.0, 134.0)), false),
+            (true, Rect::from_min_max(Pos2::ZERO, Pos2::new(300.0, 360.0)), false),
             (true, screen, true),
         ] {
             let ctx = egui::Context::default();
