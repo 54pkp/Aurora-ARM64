@@ -7224,3 +7224,18 @@
 "You upvoted this item." = "Вы проголосовали за эту работу."
 "Your vote could not be checked." = "Не удалось проверить ваш голос."
 "Your vote is unavailable offline." = "Без сети ваш голос недоступен."
+
+# ui-w52 M14I: branch review, help and replay
+"Branch details changed. Review the switch again." = "Данные ветки изменились. Проверьте переключение ещё раз."
+"Branch details unavailable." = "Данные ветки недоступны."
+"Branch manifest unavailable." = "Манифест ветки недоступен."
+"Check Code" = "Проверить код"
+"Enter access code to unlock a private game version or beta:" = "Введите код доступа, чтобы открыть скрытую или бета-версию игры:"
+"Invalid branch manifest." = "Недействительный манифест ветки."
+"Private Versions" = "Скрытые версии"
+"Private installation authorization unavailable. No installation changes were made." = "Разрешение на закрытую установку недоступно. Установленные файлы не изменены."
+"Replay Guided Tour" = "Повторить обзор"
+"Report a Bug" = "Сообщить об ошибке"
+"Return to the game to save a replay" = "Вернитесь в игру, чтобы сохранить повтор"
+"Visit Help Site" = "Перейти на сайт поддержки"
+"With background recording authorized and the game fully unobscured, press Guide + Select to save a clip." = "Если фоновая запись разрешена и игра ничем не закрыта, нажмите Guide + Select, чтобы сохранить клип."
