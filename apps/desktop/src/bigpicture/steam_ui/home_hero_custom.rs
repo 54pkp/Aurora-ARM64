@@ -1317,6 +1317,91 @@ mod tests {
     }
 
     #[test]
+    fn w52_hero_return_promoted_outgoing_clip_keeps_real_last_gpu_sample_after_lease_loss() {
+        use super::super::{Art, Scene, zoom};
+        use egui::load::{ImageLoader, ImageLoadResult, ImagePoll, LoadError, SizeHint, SizedTexture, TexturePoll};
+        // A genuine bounded texture-cache lease for B, independent of A's
+        // animated clip. All pixels and URI are synthetic.
+        const B_URI: &str = "fixture:hero-return-b";
+        struct Still;
+        impl ImageLoader for Still {
+            fn id(&self) -> &str { "w52-hero-return-still" }
+            fn load(&self, _: &Context, uri: &str, _: SizeHint) -> ImageLoadResult {
+                if uri != B_URI { return Err(LoadError::NotSupported); }
+                Ok(ImagePoll::Ready { image: Arc::new(egui::ColorImage::filled([64, 32], egui::Color32::WHITE)) })
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        for bytes in [APNG, WEBP] {
+            let ctx = Context::default();
+            ctx.add_image_loader(Arc::new(Still));
+            crate::image_cache::install_bounded_texture_loader(&ctx);
+            let state = Arc::new(Mutex::new(State::Ready(Some(Asset {
+                uri: "fixture:hero-return-a".into(), source_digest: Sha256::digest(bytes).into(),
+                clip: decode(bytes, true, &|| true).unwrap(), phase: Phase::default(), gpu: None,
+            }))));
+            let sample = |scene: &Scene, time: f64| {
+                let (uri, handle) = render_state(&ctx, &state, scene.custom_paint(41, time, true))
+                    .unwrap().unwrap();
+                let slot = state.lock().unwrap();
+                let State::Ready(Some(asset)) = &*slot else { panic!("missing real decoded clip") };
+                (Art { app: 41, uri, texture: SizedTexture::from_handle(&handle), _owner: Some(handle) },
+                    asset.gpu.as_ref().unwrap().0.unwrap(), asset.phase.played)
+            };
+            let mut scene = Scene::default();
+            scene.select(41, 0, 0.0);
+            let (a, index, pts) = sample(&scene, 0.0);
+            let a_id = a.texture.id;
+            assert_eq!((index, pts), (0, 0.0));
+            scene.present(Some(a), false, 0.0, true);
+            scene.sampled_motion = true;
+
+            let TexturePoll::Ready { texture } = ctx.try_load_texture(B_URI,
+                egui::TextureOptions::LINEAR, Default::default()).unwrap()
+            else { panic!("expected synthetic still") };
+            let b_id = texture.id;
+            let b = Art { app: 42, uri: B_URI.into(), texture, _owner: None };
+            assert_ne!(a_id, b_id);
+            assert!(b.retain_for_pass(&ctx), "exact B cache owns a real lease before the switch");
+            scene.select(42, 1, 0.15);
+            // No new A sample is painted after t=0, but its outgoing
+            // geometric pose is frozen at 0.15s when B becomes ready.
+            scene.present(Some(b), false, 0.15, true);
+            assert_eq!(scene.transition_direction, 1);
+            assert_eq!(scene.inactive.as_ref().unwrap().texture.id, a_id);
+            assert_eq!(scene.outgoing_elapsed, 0.15);
+            let frozen_zoom = scene.outgoing_zoom();
+
+            // Reverse while the blend is active and the real incoming B
+            // lease is retired by the bounded cache, including a resize.
+            ctx.set_pixels_per_point(1.5);
+            scene.select(41, 0, 0.21);
+            assert!(scene.defers_retarget(0.21));
+            ctx.forget_image(B_URI);
+            assert!(ctx.tex_manager().read().meta(b_id).is_none());
+            scene.retain_visible_layers(&ctx, 41, true, 0.21);
+            assert!(scene.inactive.is_none());
+            assert_eq!(scene.active.as_ref().unwrap().texture.id, a_id);
+            assert_eq!(scene.direction, -1);
+            assert!((scene.active_zoom(0.21) - frozen_zoom).abs() < 0.00001);
+            assert!((scene.active_zoom(0.21) - zoom(0.15)).abs() < 0.00001);
+
+            let (restored, index, pts) = sample(&scene, 0.21);
+            assert_eq!(restored.texture.id, a_id);
+            assert_eq!((index, pts), (0, 0.0), "restored surface must be the last actually uploaded frame");
+            scene.present(Some(restored), false, 0.21, true);
+            assert!(!scene.clip_reanchor);
+            let (fresh, index, pts) = sample(&scene, 0.36);
+            assert_eq!((fresh.texture.id, index), (a_id, 1));
+            assert!((pts - 0.15).abs() < 0.00001, "the new visible interval alone advances the clip");
+            assert!(scene.active_zoom(0.36) > frozen_zoom);
+        }
+    }
+
+    #[test]
     fn w10_qp03_cancelled_read_drops_partial_bytes() {
         use std::cell::Cell;
         struct StopAfterChunk<'a>(&'a Cell<u32>);
