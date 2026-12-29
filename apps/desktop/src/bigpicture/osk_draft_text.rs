@@ -12,6 +12,9 @@ pub(super) struct DraftTextInput {
     // A canceled platform composition can still emit its terminal Commit
     // on a later accepted frame. Do not confuse it with new literal text.
     retired_preedit: bool,
+    // A lifecycle marker is recorded by this owner only. It can qualify
+    // a new nonempty preedit on a later frame, not an untagged Commit.
+    retired_boundary: bool,
     ime_owns_backspace: bool,
     // Repeats belong to the draft that received the original down edge.
     draft_backspace_down: bool,
@@ -40,8 +43,12 @@ impl DraftTextInput {
         }
         if !accept {
             self.retired_preedit |= self.platform_preedit;
+            self.retired_boundary = false;
             self.platform_preedit = false;
         }
+        let can_rearm = accept && !replay && self.retired_boundary;
+        let mut boundary_seen = false;
+        let mut drained_terminal = false;
         let mut text = String::new();
         ctx.input_mut(|input| {
             input.events.retain(|event| {
@@ -53,10 +60,10 @@ impl DraftTextInput {
                         let retired = self.retired_preedit;
                         if !replay {
                             self.platform_preedit = false;
-                            self.retired_preedit = false;
+                            drained_terminal |= retired;
                         }
-                        // Consume the old terminal event without granting
-                        // it to the next draft or applying simultaneous Enter.
+                        // Keep the entire old terminal batch retired, even
+                        // if the backend coalesces more than one Commit.
                         if retired { return false; }
                         text
                     }
@@ -64,16 +71,25 @@ impl DraftTextInput {
                         self.inhibits_confirmation = true;
                         self.ime_owns_backspace = true;
                         if !replay {
-                            if !accept && !preedit.is_empty() { self.retired_preedit = true; }
-                            self.platform_preedit = accept && !self.retired_preedit && !preedit.is_empty();
+                            if !accept && !preedit.is_empty() {
+                                self.retired_preedit = true;
+                                self.retired_boundary = false;
+                                drained_terminal = false;
+                            }
+                            self.platform_preedit = accept && !preedit.is_empty()
+                                && (!self.retired_preedit || can_rearm);
                         }
                         return false;
                     }
                     Event::Ime(ImeEvent::Enabled) => {
-                        // A genuine new platform IME session is an explicit
-                        // lifecycle boundary; do not reuse a previous draft.
+                        // Enabled has no draft identity and can be followed
+                        // by an old Commit, in this frame or a later one.
+                        if self.retired_preedit {
+                            self.inhibits_confirmation = true;
+                            self.ime_owns_backspace = true;
+                        }
                         if !replay && accept {
-                            self.retired_preedit = false;
+                            boundary_seen = true;
                             self.platform_preedit = false;
                         }
                         return false;
@@ -88,7 +104,7 @@ impl DraftTextInput {
                         }
                         if !replay {
                             self.platform_preedit = false;
-                            self.retired_preedit = false;
+                            boundary_seen |= accept;
                         }
                         return false;
                     }
@@ -145,6 +161,17 @@ impl DraftTextInput {
                 _ => true,
             });
         });
+        // A marker alone is not a terminal packet. Resume only after draining
+        // the old batch, or after a nonempty preedit following an owner-local
+        // marker from an earlier frame. No text or cursor data is persisted.
+        if !replay {
+            if drained_terminal || (can_rearm && self.platform_preedit) {
+                self.retired_preedit = false;
+                self.retired_boundary = false;
+            } else if self.retired_preedit {
+                self.retired_boundary |= boundary_seen;
+            }
+        }
         ctx.data_mut(|data| data.insert_temp(pending,self.platform_preedit || self.retired_preedit));
         (text, self.inhibits_confirmation)
     }
@@ -357,6 +384,103 @@ mod tests {
         assert_eq!(run(&mut next,&ctx,vec![repeat,enter_up()],true),(String::new(),true,Vec::new()));
         assert_eq!(run(&mut next,&ctx,vec![enter(),enter_up()],true),
             (String::new(),false,vec![enter(),enter_up()]));
+    }
+
+    #[test]
+    fn w52_retired_ime_batches_never_reach_the_new_mixed_draft() {
+        use super::super::osk::{OskState, insert_text_at_caret};
+
+        for replace in [false, true] {
+            for split_terminal in [false, true] {
+                let ctx = Context::default();
+                let mut state = DraftTextInput::default();
+                let blocked = (String::new(), true, Vec::new());
+                let mut field = "前👩‍💻tail".to_owned();
+                let mut keyboard = OskState::default();
+                keyboard.caret = "前👩‍💻".chars().count();
+                let anchor = keyboard.caret;
+
+                let uncertain = Event::Ime(ImeEvent::Preedit {
+                    text: "ni👩‍💻e".into(),
+                    active_range_chars: Some(2..5),
+                });
+                assert_eq!(run(&mut state, &ctx, vec![uncertain], true), blocked);
+                let _ = run(&mut state, &ctx, vec![], false);
+                if replace {
+                    state = DraftTextInput::default();
+                }
+
+                if split_terminal {
+                    assert_eq!(run(&mut state, &ctx, vec![preedit(""), Event::Ime(ImeEvent::Disabled)], true), blocked);
+                    assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Enabled)], true), blocked);
+                    // A marker and a gap do not identify a later old terminal.
+                    assert_eq!(run(&mut state, &ctx, vec![], true), (String::new(), false, vec![]));
+                }
+                let mut terminal = if split_terminal {
+                    Vec::new()
+                } else {
+                    vec![Event::Ime(ImeEvent::Disabled), Event::Ime(ImeEvent::Enabled)]
+                };
+                terminal.extend([
+                    Event::Ime(ImeEvent::Commit("旧🧪x".into())),
+                    Event::Ime(ImeEvent::Commit("旧🧪x".into())),
+                    enter(), enter_up(), backspace(true, false), backspace(false, false),
+                ]);
+                let (stale, reserved, keys) = run(&mut state, &ctx, terminal, true);
+                assert!(reserved && keys.is_empty());
+                assert!(!insert_text_at_caret(&mut keyboard, &mut field, &stale, Some(64), false));
+                assert_eq!(field, "前👩‍💻tail");
+                assert_eq!(keyboard.caret, anchor);
+
+                let _ = run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Enabled), preedit("xin")], true);
+                let current = "新🦀e\u{301}";
+                let (text, reserved, keys) = run(&mut state, &ctx, vec![
+                    Event::Ime(ImeEvent::Commit(current.into())), enter(), enter_up(),
+                ], true);
+                assert_eq!(text, current);
+                assert!(reserved && keys.is_empty());
+                assert!(insert_text_at_caret(&mut keyboard, &mut field, &text, Some(64), false));
+                let (english, _, _) = run(&mut state, &ctx, vec![Event::Text("Z".into())], true);
+                assert!(insert_text_at_caret(&mut keyboard, &mut field, &english, Some(64), false));
+                assert_eq!(field, format!("前👩‍💻{current}Ztail"));
+                assert_eq!(keyboard.caret, anchor + current.chars().count() + 1);
+                assert_eq!(run(&mut state, &ctx, vec![enter(), enter_up()], true),
+                    (String::new(), false, vec![enter(), enter_up()]));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_retired_preedit_cleared_in_the_same_frame_does_not_rearm() {
+        let ctx = Context::default();
+        let mut state = DraftTextInput::default();
+        let blocked = (String::new(), true, Vec::new());
+        assert_eq!(run(&mut state, &ctx, vec![preedit("old")], true), blocked);
+        let _ = run(&mut state, &ctx, vec![], false);
+        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Enabled)], true), blocked);
+        // A nonempty update that is already gone by the end of the batch
+        // cannot prove the next frame belongs to this draft.
+        assert_eq!(run(&mut state, &ctx, vec![preedit("late"), preedit("")], true), blocked);
+        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit("旧".into()))], true), blocked);
+        assert_eq!(run(&mut state, &ctx, vec![preedit("now")], true), blocked);
+        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit("今".into()))], true),
+            ("今".into(), true, Vec::new()));
+    }
+
+    #[test]
+    fn w52_fresh_preedit_rearms_without_waiting_for_a_cancelled_commit() {
+        let ctx = Context::default();
+        let mut state = DraftTextInput::default();
+        let blocked = (String::new(), true, Vec::new());
+        assert_eq!(run(&mut state, &ctx, vec![preedit("old")], true), blocked);
+        let _ = run(&mut state, &ctx, vec![], false);
+        // Preserve standalone literal typing while the old IME owns only
+        // its own late lifecycle/terminal packets.
+        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Disabled),
+            Event::Text("e🧪中".into())], true), ("e🧪中".into(), true, Vec::new()));
+        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Enabled), preedit("new")], true), blocked);
+        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit("今".into()))], true),
+            ("今".into(), true, Vec::new()));
     }
 
     #[test]
