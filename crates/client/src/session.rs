@@ -13115,10 +13115,11 @@ async fn online(
                         owner: st.me, generation: st.generation, epoch: st.launch_epoch,
                         turn: st.catalog_retry.personal_turn,
                     };
-                    if let Some(view) = st.store_os.accept(live, receipt, &st.apps) {
-                        // Same event as normal library refresh, without modifying either cache,
-                        // ownership, install authority, or the PICS checkpoint.
-                        sink(Event::Apps(view));
+                    if let Some(update) = st.store_os.accept_update(live, receipt, &st.apps) {
+                        // Actual accepted rows display immediately; a no-row terminal still
+                        // publishes its distinct coverage and never replaces the catalogue.
+                        if let Some(view)=update.view{sink(Event::Apps(view));}
+                        sink(Event::StoreOsCoverage(live.publication(update.coverage)));
                     }
                 }
             }
@@ -13152,6 +13153,8 @@ async fn online(
                         continue;
                     }
                     CatalogAcceptOutcome::IncompleteNeedsRetry => {
+                        let scope=library::StoreOsScope{owner:st.me,generation:st.generation,epoch:st.launch_epoch,turn:license_turn};
+                        sink(Event::StoreOsCoverage(scope.publication(crate::StoreOsCoverage::Incomplete)));
                         st.schedule_catalog_retry(&catalog_retry_tx);
                         continue;
                     }
@@ -13161,6 +13164,8 @@ async fn online(
                     Ok(catalog) => catalog,
                     Err(e) => {
                         sink(Event::Error(format!("Could not load library: {e}")));
+                        let scope=library::StoreOsScope{owner:st.me,generation:st.generation,epoch:st.launch_epoch,turn:license_turn};
+                        sink(Event::StoreOsCoverage(scope.publication(crate::StoreOsCoverage::Incomplete)));
                         st.schedule_catalog_retry(&catalog_retry_tx);
                         continue;
                     }
@@ -13206,8 +13211,9 @@ async fn online(
                 });
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let priority = None;
-                st.store_os.start(scope, st.conn.clone(), &apps, priority, store_os_tx.clone());
+                let coverage=st.store_os.start(scope,st.conn.clone(),&apps,priority,store_os_tx.clone());
                 sink(Event::Apps(apps));
+                if let Some(coverage)=coverage{sink(Event::StoreOsCoverage(scope.publication(coverage)));}
                 st.language_licenses=None;
                 if let Some(apps) = personal_license_apps {
                     let license=crate::CurrentCatalogLicense {
@@ -14268,6 +14274,9 @@ impl Online {
                         self.catalog_retry.personal_packages.clear();
                         self.language_licenses=None;
                         if self.catalog_retry.personal_turn != 0 {
+                            let scope=library::StoreOsScope{owner:self.me,generation:self.generation,epoch:self.launch_epoch,
+                                turn:self.catalog_retry.personal_turn};
+                            if let Some(view)=self.store_os.retire_exact(scope,&self.apps){sink(Event::Apps(view));}
                             sink(Event::CurrentCatalogLicense(crate::CurrentCatalogLicense {
                                 owner: self.me, epoch: self.launch_epoch,
                                 turn: self.catalog_retry.personal_turn, apps: None,
@@ -14310,6 +14319,8 @@ impl Online {
                 if !accepted {
                     // An error is not an authoritative empty catalog. Keep the
                     // last view and wait for a successful list before restoring.
+                    let scope=library::StoreOsScope{owner:self.me,generation:self.generation,epoch:self.launch_epoch,turn};
+                    sink(Event::StoreOsCoverage(scope.publication(crate::StoreOsCoverage::Incomplete)));
                     sink(Event::Error("Could not load library".into()));
                     return Ok(None);
                 }

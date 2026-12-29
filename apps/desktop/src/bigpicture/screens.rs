@@ -1783,6 +1783,10 @@ fn library_steamos_rating(category: u8) -> Option<u8> {
 }
 
 /// The SteamOS tab and its count use the same rating as the SteamOS facet.
+fn visible_steamos_compatible(app:Option<&model::OwnedApp>,hidden:bool)->bool{
+    !hidden && app.is_some_and(is_steamos_compatible_app)
+}
+
 fn is_steamos_compatible_app(app: &model::OwnedApp) -> bool {
     library_search::SteamOsFilter::Compatible.includes(library_steamos_rating(app.steamos_compat))
 }
@@ -7444,6 +7448,9 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     (steam_source_fingerprint(f.app, &inputs.folders), bp.library_cache_rev, bp.in_game(),
         bp.steam_library_tab, &bp.steam_library_collection, bp.library_search_open, &bp.library_query,
         inputs.draw_deck_badges, collect_languages).hash(&mut h);
+    // Coverage can change even with an identical catalogue length and Apps
+    // revision. Only this Library presentation cache depends on the status.
+    f.app.state.store_os_coverage().hash(&mut h);
     hash_steam_filter(&inputs.steam_filter, &mut h);
     hash_library_search_sort(inputs.explicit_search_sort, f.app.state.launch_epoch, &mut h);
     // The owning Prefs supplies one monotonic owner-local revision. No map or
@@ -7884,6 +7891,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
 
     // Counts, top genre tags, and active tab items.
     let mut counts = LibraryTabCounts {
+        steamos_coverage:f.app.state.store_os_coverage(),
         collections: collections.len(),
         non_steam: non_steam_count,
         ..Default::default()
@@ -7912,9 +7920,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let mut eligible_collection_members=BTreeSet::new();
 
     for e in &entries {
-        if hidden.contains(&e.app_id) {
-            continue;
-        }
+        let is_hidden=hidden.contains(&e.app_id);
+        if is_hidden {continue;}
+        let compatible=visible_steamos_compatible(e.owned,is_hidden);
         let kind = e.owned.map(|o| o.kind.as_str()).filter(|k| !k.is_empty());
         let soundtrack = kind.map_or_else(|| local_music.contains(&e.app_id), local::is_music_kind);
         let game = !soundtrack && game_kind(kind);
@@ -7936,7 +7944,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             if favorites.contains(&e.app_id) {
                 counts.favorites += 1;
             }
-            if e.owned.is_some_and(is_steamos_compatible_app) {
+            if compatible {
                 counts.great_on_deck += 1;
             }
             if remote_apps.contains(&e.app_id) {
@@ -7958,7 +7966,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         // Determine tab membership.
         let in_tab = match active_tab {
             LibraryTab::GreatOnDeck => {
-                game && e.owned.is_some_and(is_steamos_compatible_app)
+                game && compatible
             }
             LibraryTab::AllGames => game,
             LibraryTab::Installed => game && game_installed,
@@ -29295,6 +29303,12 @@ mod steam_skin_screens_tests {
         assert_eq!(read(&state, &favorites), (vec![], vec![], 0, None));
         publish(&mut state, [make(10, 3, 2), make(20, 3, 1), make(30, 4, 2)]);
         assert_eq!(read(&state, &favorites), (vec![10], vec![10], 2, Some((1, vec![10]))));
+        let hidden=BTreeSet::from([10]);
+        let known=state.apps.as_ref().unwrap();
+        assert_eq!(known.values().filter(|a|visible_steamos_compatible(Some(*a),hidden.contains(&a.app_id)))
+            .map(|a|a.app_id).collect::<Vec<_>>(),[30]); // hide does not alter any verdict
+        assert_eq!(known.len(),3);
+
         publish(&mut state, [make(10, 0, 2), make(20, 3, 1), make(30, 2, 2)]);
         assert_eq!(read(&state, &favorites), (vec![30], vec![30], 2, Some((1, vec![30]))));
 

@@ -28,6 +28,15 @@ pub(super) fn installed_recent_metrics(content_width: f32) -> Option<InstalledRe
     Some(InstalledRecentMetrics { edge, gap, width, height, row_gap: 42.0 * css })
 }
 
+/// Same ordinary six-column pitch and resting width as the official game
+/// gallery, but soundtrack art is square; don't stretch a portrait or
+/// change the source identity.
+pub(super) fn soundtrack_six_metrics(content_width:f32)->Option<InstalledRecentMetrics>{
+    let mut m=installed_recent_metrics(content_width)?;
+    m.height=m.width;
+    Some(m)
+}
+
 fn snap_resting_raster(rect: Rect, dpr: f32) -> Rect {
     if !dpr.is_finite() || dpr <= 0.0 { return rect; }
     let snap = |x: f32| (x * dpr).round() / dpr;

@@ -674,7 +674,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
             | Event::CloudPendingOwned { .. } | Event::Wallet { .. } | Event::AccountInfo { .. }
             | Event::Licenses { .. } | Event::Wishlist(_) | Event::Cart(_)
             | Event::FollowedApps(_) | Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. }
-            | Event::Apps(_) => return Deferred,
+            | Event::Apps(_) | Event::StoreOsCoverage(_) => return Deferred,
             _ => {}
         }
     }
@@ -688,7 +688,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::GroupMessageDeleted { .. } | Event::GroupMessageReaction { .. }
         | Event::GroupJoined(_) | Event::GroupHistory { .. } => C::Group,
         Event::Friends(_) | Event::Personas(_) | Event::FamilyRunningApps { .. } => C::Presence,
-        Event::Apps(_) | Event::Licenses { .. } | Event::AppNames(_) | Event::Achievements { .. } | Event::AchievementProgress(_)
+        Event::Apps(_) | Event::StoreOsCoverage(_) | Event::Licenses { .. } | Event::AppNames(_) | Event::Achievements { .. } | Event::AchievementProgress(_)
         | Event::AchievementUnlocks { .. } | Event::Wishlist(_) | Event::Cart(_) | Event::FollowedApps(_)
         | Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. } => C::Catalog,
         Event::Wallet { .. } | Event::AccountInfo { .. } | Event::FeeRules(_) | Event::Regions(_)
@@ -12413,6 +12413,11 @@ mod tests {
 
         super::bump_state_revs(&Event::Apps(Vec::new()), 42, &mut apps_rev, &mut pg_rev);
         assert_eq!((apps_rev, pg_rev), (1, 0));
+        let coverage=Event::StoreOsCoverage(client::StoreOsCoveragePublication{
+            owner:42,epoch:7,generation:2,turn:1,status:client::StoreOsCoverage::Incomplete});
+        super::bump_state_revs(&coverage,42,&mut apps_rev,&mut pg_rev);
+        assert_eq!((apps_rev,pg_rev),(1,0)); // only the Library coverage fingerprint changes
+
 
         super::bump_state_revs(
             &Event::PlayerGames { steam_id: 42, result: Ok(Vec::new()) },
