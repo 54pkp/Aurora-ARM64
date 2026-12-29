@@ -234,18 +234,75 @@ fn fallbacks(lang: &str) -> &'static [&'static str] {
     }
 }
 
+// The additional standard locale aliases are a UI preference only. They
+// must never canonicalize stored custom tokens, mounted content, or commands.
+fn ui_fallbacks(lang: &str) -> &'static [&'static str] {
+    let existing = fallbacks(lang);
+    if !existing.is_empty() {
+        return existing;
+    }
+    let mut parts = lang.split(['-', '_']);
+    let primary = parts.next().unwrap_or("");
+    let is_script = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_region = |s: &str| (s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()));
+    // UI language, optional script and region. A malformed or custom
+    // suffix is not evidence of a known locale; keep its old fallback.
+    match parts.next() {
+        None => {}
+        Some(s) if is_script(s) => {
+            if parts.next().is_some_and(|r| !is_region(r)) || parts.next().is_some() {
+                return &[];
+            }
+        }
+        Some(s) if is_region(s) && parts.next().is_none() => {}
+        _ => return &[],
+    }
+    match primary {
+        "ar" => &["arabic"],
+        "bg" => &["bulgarian"],
+        "cs" => &["czech"],
+        "da" => &["danish"],
+        "nl" => &["dutch"],
+        "en" => &["english"],
+        "fi" => &["finnish"],
+        "fr" => &["french"],
+        "de" => &["german"],
+        "el" => &["greek"],
+        "hu" => &["hungarian"],
+        "id" => &["indonesian"],
+        "it" => &["italian"],
+        "ja" | "jp" => &["japanese"],
+        "ms" => &["malay"],
+        "no" | "nb" | "nn" => &["norwegian"],
+        "pl" => &["polish"],
+        "ro" => &["romanian"],
+        "ru" => &["russian"],
+        "sv" => &["swedish"],
+        "th" => &["thai"],
+        "tr" => &["turkish"],
+        "uk" => &["ukrainian"],
+        "vi" => &["vietnamese"],
+        _ => &[],
+    }
+}
+
 /// Preserve an actual game selection even when newer online metadata has
 /// changed since that build was installed. Keep it visible in the response.
 /// Unknown caches can have no language list at all.
 pub fn resolve(app: Option<&OwnedApp>, explicit: &str, installed: Option<&str>, steam_ui: Option<&str>) -> Selection {
-    let mut available = app.map(choices).unwrap_or_default();
+    let available = app.map(choices).unwrap_or_default();
     let chosen = canonical_token(explicit).or_else(|| installed.and_then(canonical_token));
+    resolve_choices(available, chosen, steam_ui.and_then(token))
+}
+
+fn resolve_choices(mut available: Vec<String>, chosen: Option<String>, steam_ui: Option<String>) -> Selection {
     let current = chosen.unwrap_or_else(|| {
-        let ui = steam_ui.and_then(token).unwrap_or_else(|| "english".to_owned());
+        let ui = steam_ui.unwrap_or_else(|| "english".to_owned());
         if available.is_empty() || available.contains(&ui) {
             return canonical_token(&ui).unwrap_or(ui);
         }
-        fallbacks(&ui)
+        ui_fallbacks(&ui)
             .iter()
             .copied()
             .find(|&name| available.iter().any(|v| v.as_str() == name))
@@ -261,9 +318,11 @@ pub fn resolve(app: Option<&OwnedApp>, explicit: &str, installed: Option<&str>, 
 /// tags. Leave those download preferences intact without exposing a
 /// store-only tag as a Steamworks language. No metadata is written here.
 pub fn for_runtime(app: Option<&OwnedApp>, installed: Option<&str>, steam_ui: Option<&str>) -> Selection {
+    let available = app.map(choices).unwrap_or_default();
     let game = installed.and_then(canonical_token).filter(|s| platform_key(s));
-    let ui = steam_ui.and_then(token).filter(|s| platform_key(s) || !fallbacks(s).is_empty());
-    resolve(app, "", game.as_deref(), ui.as_deref())
+    let ui = steam_ui.and_then(token).filter(|s| platform_key(s) || !fallbacks(s).is_empty()
+        || (!available.is_empty() && !ui_fallbacks(s).is_empty()));
+    resolve_choices(available, game, ui)
 }
 
 
@@ -606,6 +665,68 @@ mod tests {
         assert_eq!(resolve(Some(&no_zh), "", None, Some("bad,zh-TW")).current, "english");
         let no_en = title(&["koreana", "japanese"]);
         assert_eq!(resolve(Some(&no_en), "", None, Some("zh-TW")).current, "koreana");
+    }
+
+    #[test]
+    fn w52_ui_locales_choose_only_a_declared_steam_language() {
+        for (ui, expected) in [
+            ("ar-SA", "arabic"), ("bg-BG", "bulgarian"), ("cs-CZ", "czech"),
+            ("da-DK", "danish"), ("nl-NL", "dutch"), ("en-GB", "english"),
+            ("fi-FI", "finnish"), ("fr_FR", "french"), ("de-DE", "german"),
+            ("el-GR", "greek"), ("hu-HU", "hungarian"), ("id-ID", "indonesian"),
+            ("it-IT", "italian"), ("ja-JP", "japanese"), ("ms-MY", "malay"),
+            ("nb-NO", "norwegian"), ("pl-PL", "polish"), ("ro-RO", "romanian"),
+            ("ru-RU", "russian"), ("sv-SE", "swedish"), ("th-TH", "thai"),
+            ("tr-TR", "turkish"), ("uk-UA", "ukrainian"), ("vi-VN", "vietnamese"),
+            ("FR", "french"), ("de", "german"), (" ja_JP ", "japanese"),
+            ("ja-Latn-JP", "japanese"),
+        ] {
+            let app = title(&["english", expected]);
+            let choice = resolve(Some(&app), "", None, Some(ui));
+            assert_eq!(choice.current, expected, "{ui}");
+            assert_eq!(choice, for_runtime(Some(&app), None, Some(ui)), "{ui}");
+            assert_eq!(choice.available, choices(&app), "{ui}");
+        }
+
+        let other = title(&["german", "japanese"]);
+        assert_eq!(resolve(Some(&other), "", None, Some("fr-FR")).current, "german");
+        assert_eq!(for_runtime(Some(&other), None, Some("fr-FR")).current, "german");
+        let english = title(&["japanese", "english", "welsh"]);
+        for unknown in ["cy-GB", "custom_pack", "ja--JP", "ja-private", "bad,value"] {
+            assert_eq!(resolve(Some(&english), "", None, Some(unknown)).current, "english");
+            assert_eq!(for_runtime(Some(&english), None, Some(unknown)).current, "english");
+        }
+        assert_eq!(resolve(Some(&english), "", None, Some("fr-FR")).current, "english");
+    }
+
+    #[test]
+    fn w52_ui_locale_aliases_do_not_reinterpret_saved_or_unknown_content() {
+        let app = title(&["english", "japanese", "french", "german", "schinese", "tchinese"]);
+        for ui in ["ja-JP", "fr_FR", "de-DE", "zh-HK", "zh-Hans-TW"] {
+            assert_eq!(resolve(Some(&app), "english", Some("german"), Some(ui)).current, "english");
+            assert_eq!(resolve(Some(&app), "", Some("german"), Some(ui)).current, "german");
+            assert_eq!(for_runtime(Some(&app), Some("german"), Some(ui)).current, "german");
+            for custom in ["custom_pack", "fr", "ja-JP", "de-DE"] {
+                let preserved = custom.to_ascii_lowercase();
+                assert_eq!(canonical_token(custom).as_deref(), Some(preserved.as_str()));
+                assert_eq!(resolve(Some(&app), custom, Some("german"), Some(ui)).current, preserved);
+                assert_eq!(resolve(Some(&app), "", Some(custom), Some(ui)).current, preserved);
+            }
+        }
+        // No available metadata: keep old raw resolve / runtime English
+        // behavior rather than claiming a new alias is supported.
+        let empty = title(&[]);
+        for app in [None, Some(&empty)] {
+            for (ui, old) in [("ja-JP", "ja-jp"), ("cy-GB", "cy-gb"), ("custom_pack", "custom_pack")] {
+                assert_eq!(resolve(app, "", None, Some(ui)).available, [old]);
+                assert_eq!(for_runtime(app, None, Some(ui)).available, ["english"]);
+            }
+            assert_eq!(resolve(app, "", None, Some("zh-HK")).current, "tchinese");
+            assert_eq!(for_runtime(app, None, Some("zh-Hans-TW")).current, "schinese");
+        }
+        assert_eq!(for_runtime(Some(&app), Some("fr"), Some("ja-JP")).current, "japanese");
+        assert_eq!(resolve(Some(&app), "", None, Some("zh-HK")).current, "tchinese");
+        assert_eq!(resolve(Some(&app), "", None, Some("zh-Hans-TW")).current, "schinese");
     }
 
     #[test]
