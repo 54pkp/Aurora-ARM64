@@ -156,16 +156,26 @@ fn entry_with_rooms(
     if let Some(VoiceNoticeKey::Call(scope, phase, _)) = steam_ui::voice_projection(state).call
         && matches!(scope.target, CallTarget::Room { group: target, room } if target == group && room != 0)
     {
-        let mut subtitle = friends_voice::call_phase_label(phase).to_owned();
+        let phase_label = friends_voice::call_phase_label(phase);
+        let mut subtitle = phase_label.to_owned();
         let output = friends_voice::call_playback_readout(state, scope);
         // Inactive or retired channels retain the phase/safety entry only.
         // Only this exact live room may report either local media direction.
         if let Some(output) = output && let Some(call) = state.voice.call.as_ref() {
-            let microphone = if call.muted { Some(i18n::t!("Muted")) }
-                else if call.mic_problem.is_some() { Some(i18n::t!("Microphone unavailable")) }
-                else { None };
+            // A muted call can independently have a failed input route. The
+            // entry's single-line painter elides at the end, so give that
+            // fault the first position and keep the explicit mute, playback
+            // issue and phase rather than replacing any of them.
+            let mic_problem = call.mic_problem.is_some();
+            if mic_problem {
+                subtitle = i18n::t!("Microphone unavailable").to_owned();
+            }
             let playback = output.compact_issue();
-            for label in [microphone, playback.as_deref()].into_iter().flatten() {
+            for label in [
+                call.muted.then_some(i18n::t!("Muted")),
+                playback.as_deref(),
+                mic_problem.then_some(phase_label),
+            ].into_iter().flatten() {
                 subtitle.push_str(" · ");
                 subtitle.push_str(label);
             }
@@ -447,6 +457,109 @@ mod tests {
         assert_eq!(subtitle(&state, 22), i18n::t!("In voice chat"));
         state.link = client::Link::Offline;
         assert!(super::entry_with_rooms(&state, 22, |_, _, _| false).is_none());
+    }
+
+    fn w52_room_mic_status_fixture() -> (client::State, model::voice::VoiceSessionScope) {
+        use model::{ChatGroup, ChatRoomChannel, voice::{Call, CallPhase, CallTarget, VoiceCallScope, VoiceSessionScope}};
+        let mut state = client::State::default();
+        state.link = client::Link::Online;
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        state.voice_session_scope = Some(session);
+        for group in [22, 23] {
+            state.chat_groups.insert(group, ChatGroup { id: group, rooms: vec![ChatRoomChannel {
+                id: 8, voice_allowed: true, members_in_voice: vec![9], ..Default::default()
+            }], ..Default::default() });
+        }
+        let target = CallTarget::Room { group: 22, room: 8 };
+        state.voice_call_scope = Some(VoiceCallScope { session, generation: 1, target });
+        state.voice.call = Some(Call { target, phase: CallPhase::InCall, people: vec![],
+            muted: true, deaf: false, mic_problem: Some("synthetic microphone issue".into()),
+            speaker_problem: Some("synthetic speaker issue".into()) });
+        state.voice_settings.output_volume = 1.0;
+        (state, session)
+    }
+
+    #[test]
+    fn w52_room_mic_status_retains_independent_fault_mute_and_output_only_for_current_call() {
+        use model::voice::{CallPhase, VoiceSessionScope};
+        let (mut state, session) = w52_room_mic_status_fixture();
+        let entry = |state: &client::State, group| super::entry_with_rooms(state, group,
+            |owner, current, room| owner == session && current == group && room == 8);
+        let subtitle = |state: &client::State, group| entry(state, group).unwrap().subtitle.unwrap();
+        let mic = i18n::t!("Microphone unavailable");
+        let muted = i18n::t!("Muted");
+        let speakers = i18n::t!("Speakers unavailable");
+        let phase = i18n::t!("In voice chat");
+        assert_eq!(subtitle(&state, 22), format!("{mic} · {muted} · {speakers} · {phase}"));
+        assert!(!subtitle(&state, 22).contains("synthetic"), "never publish raw driver text");
+        assert_eq!(subtitle(&state, 23), i18n::t!("{n} in voice channels", n = 1).to_string());
+        state.voice.call.as_mut().unwrap().deaf = true;
+        assert_eq!(subtitle(&state, 22), format!("{mic} · {muted} · {} · {phase}", i18n::t!("Sound off")));
+        state.voice.call.as_mut().unwrap().deaf = false;
+        state.voice.call.as_mut().unwrap().mic_problem = None;
+        assert_eq!(subtitle(&state, 22), format!("{phase} · {muted} · {speakers}"));
+        state.voice.call.as_mut().unwrap().speaker_problem = None;
+        assert_eq!(subtitle(&state, 22), format!("{phase} · {muted}"));
+        state.voice.call.as_mut().unwrap().muted = false;
+        assert_eq!(subtitle(&state, 22), phase);
+        // Either direction can fail without explicit mute.
+        state.voice.call.as_mut().unwrap().mic_problem = Some("synthetic microphone issue".into());
+        assert_eq!(subtitle(&state, 22), format!("{mic} · {phase}"));
+        state.voice.call.as_mut().unwrap().muted = true;
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert_eq!(subtitle(&state, 22), i18n::t!("Reconnecting audio…"));
+        state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
+        state.chat_groups.get_mut(&22).unwrap().rooms.clear();
+        assert_eq!(subtitle(&state, 22), phase, "retired room is safety-navigation only");
+        state.voice_call_scope = None;
+        assert!(entry(&state, 22).is_none(), "cached call after leave is not an entry");
+        state.voice_session_scope = Some(VoiceSessionScope { epoch: 9, ..session });
+        assert!(entry(&state, 22).is_none());
+        state.link = client::Link::Offline;
+        assert!(entry(&state, 22).is_none());
+    }
+
+    #[test]
+    fn w52_room_mic_status_narrow_native_row_retains_complete_fault_before_ellipsis() {
+        use crate::bigpicture::{focus::Focus, steam_skin::SpTypography, steam_ui::primitives::sp_row_action};
+        use egui::{Color32, Id, Pos2, Rect, Shape, vec2};
+        use ui::{icons, widgets as w};
+        let (state, _) = w52_room_mic_status_fixture();
+        let subtitle = super::entry_with_rooms(&state, 22, |_, _, _| true).unwrap().subtitle.unwrap();
+        let mic = i18n::t!("Microphone unavailable");
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 300.0));
+        for scale in [1.0f32, 1.25, 1.5] {
+            let mut focus = Focus::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter();
+                // Same subtitle font, pads and right-arrow reservation as
+                // the live voice_entry -> sp_row_action painter. Fit the
+                // entire first fault but deliberately not the full subtitle.
+                let fault_w = p.layout_no_wrap(mic.to_owned(),
+                    w::font(SpTypography::FIELD_DESC * scale), Color32::WHITE).size().x;
+                let arrow_w = p.layout_no_wrap(icons::CARET_RIGHT.to_owned(),
+                    w::font(SpTypography::ACTIVITY_META * scale), Color32::WHITE).size().x;
+                let width = fault_w + 24.0*scale + 28.0*scale + arrow_w + 12.0*scale;
+                let row = Rect::from_min_size(Pos2::new(10.0, 10.0), vec2(width, 52.0*scale));
+                focus.begin(ui, None, false);
+                let _ = sp_row_action(ui, &mut focus, Id::new("synthetic-room-entry"), row, screen,
+                    i18n::t!("Voice channels"), Some(&subtitle), Some(icons::CARET_RIGHT), false, scale);
+            });
+            out.textures_delta.clear();
+            let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.job.text == subtitle => Some(text),
+                _ => None,
+            }).expect("actual native row subtitle");
+            assert!(painted.galley.elided, "narrow fixture really crops the longer subtitle");
+            let glyphs: String = painted.galley.rows.iter()
+                .flat_map(|row| row.row.glyphs.iter().map(|g| g.chr)).collect();
+            assert!(glyphs.starts_with(mic), "complete microphone fault remains visible at {scale}x");
+            assert!(glyphs.contains('…'));
+        }
     }
 
     #[test]
