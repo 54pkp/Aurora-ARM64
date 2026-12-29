@@ -2989,13 +2989,14 @@ struct AccountCreateEditor {
     page: usize,
     keyboard: Option<CreateField>,
     keyboard_return: Option<CreateField>,
+    keyboard_back_frame: Option<u64>,
     error: Option<&'static str>,
     attempted_frame: Option<u64>,
 }
 impl AccountCreateEditor {
     fn new(owner: SteamId, page_epoch: u64) -> Self {
         Self { owner, page_epoch, shelf: None, candidates: None, selected: Default::default(),
-            name: String::new(), filter: String::new(), page: 0, keyboard: None, keyboard_return: None, error: None, attempted_frame: None }
+            name: String::new(), filter: String::new(), page: 0, keyboard: None, keyboard_return: None, keyboard_back_frame: None, error: None, attempted_frame: None }
     }
     fn bound(&self, owner: SteamId, page_epoch: u64) -> bool {
         owner != 0 && self.owner == owner && self.page_epoch == page_epoch
@@ -3033,6 +3034,7 @@ impl AccountCreateEditor {
     }
     fn finish_keyboard(&mut self, field: CreateField, query_changed: bool) -> Id {
         self.keyboard = None;
+        self.keyboard_back_frame = None;
         self.keyboard_return = Some(field);
         if query_changed { self.page = 0; }
         self.field_id(field)
@@ -3054,15 +3056,73 @@ impl AccountCreateEditor {
 }
 
 
+// This route binds the page, visit and original preview opener. The shared
+// root OSK renderer must not paint over this independently drawn editor.
+pub(super) fn account_create_keyboard_open(bp: &BigPicture) -> bool {
+    if bp.in_game() { return false; }
+    let Page::DeviceCollections(owner, Some(ACCOUNT_CREATE_PREVIEW)) = bp.page() else {
+        return false;
+    };
+    preview_has_parent(bp, owner, ACCOUNT_CREATE_PREVIEW)
+        && bp.local_groups.create_editor.as_ref().is_some_and(|editor|
+            editor.bound(owner, bp.page_focus_epoch) && editor.keyboard.is_some())
+}
+
+pub(super) fn queue_account_create_keyboard_back(bp: &mut BigPicture, ctx: &egui::Context) -> bool {
+    if !account_create_keyboard_open(bp) || !super::handoff::focused(ctx) {
+        return false;
+    }
+    let editor = bp.local_groups.create_editor.as_mut().expect("bound account create keyboard");
+    editor.keyboard_back_frame = Some(ctx.cumulative_frame_nr());
+    true
+}
+
+fn finish_account_create_keyboard(bp: &mut BigPicture, editor: &mut AccountCreateEditor,
+    field: CreateField, query_changed: bool) {
+    let returned = editor.finish_keyboard(field, query_changed);
+    bp.osk.reset_focus();
+    bp.focus.pause_frame();
+    bp.focus.current = Some(returned);
+    bp.focus.by_pointer = false;
+    bp.local_groups.preview_input = PreviewInput::default();
+}
+
+/// Context-free Back/Toggle can hide the exact local keyboard without
+/// discarding its editor. The rendered B path first gives the native OSK
+/// its own popup, preedit and extra-page cancellation semantics.
+pub(super) fn close_account_create_keyboard(bp: &mut BigPicture) -> bool {
+    if !account_create_keyboard_open(bp) { return false; }
+    let mut editor = bp.local_groups.create_editor.take().expect("bound account create editor");
+    let field = editor.keyboard.expect("bound account create field");
+    finish_account_create_keyboard(bp, &mut editor, field, false);
+    bp.local_groups.create_editor = Some(editor);
+    true
+}
+
 fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, editor: &mut AccountCreateEditor, screen: Rect) -> bool {
     use super::steam_ui::primitives::sp_row_info;
     let s = f.s.min(screen.width() / 650.0).min(screen.height() / 460.0).max(0.5);
     let cancel_id = Id::unique(("bp-account-collection-create-cancel", editor.owner));
+    let active = preview_ui_active(ui);
+    let keyboard_back = active && editor.keyboard_back_frame.take() == Some(ui.ctx().cumulative_frame_nr());
+    if !active { editor.keyboard_back_frame = None; }
     let h = (46.0 * s).max(44.0);
     let gap = (6.0 * s).max(4.0);
     let pad = (16.0 * s).max(8.0);
     if !screen.is_positive() || !screen.is_finite() || screen.width() < 400.0 || screen.height() < 6.0 * h + 7.0 * gap + 2.0 * pad {
+        if keyboard_back {
+            if let Some(field) = editor.keyboard {
+                // This geometry has no keyboard to consume the edge. It can
+                // still retire that one unavailable layer, never the draft.
+                finish_account_create_keyboard(bp, editor, field, false);
+                return false;
+            }
+        }
         if draw_create_preview(ui, &mut bp.focus, &mut bp.local_groups.preview_input, screen, f.s, cancel_id) == Some(true) {
+            if let Some(field) = editor.keyboard {
+                finish_account_create_keyboard(bp, editor, field, false);
+                return false;
+            }
             bp.back(f.now); return true;
         }
         return false;
@@ -3077,7 +3137,6 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
         Rect::from_min_size(pos2(left + index as f32 * (w + gap), y), vec2(w, h))
     };
     let clip = card.intersect(ui.clip_rect()).intersect(screen);
-    let active = preview_ui_active(ui);
     let ready = preview_input_ready(&mut bp.local_groups.preview_input, &mut bp.focus, ui,
         editor.rearm_target(cancel_id));
     if ready && editor.keyboard.is_none() { editor.keyboard_return = None; }
@@ -3162,14 +3221,20 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
             // DeviceCollections is not routed through the shared OSK dispatcher:
             // reuse the real keyboard widget and text editing methods here.
             let field_id = if field == CreateField::Name { name_id } else { filter_id };
-            let nav = super::osk::OskInput { dir: bp.focus.last_dir, confirm: ready && bp.focus.take_press(),
-                x: f.x, y: f.y, lt: f.lt, rt: f.rt, lb: f.lb, rb: f.rb, ..Default::default() };
+            let nav = if keyboard_back {
+                super::osk::OskInput { back: true, ..Default::default() }
+            } else {
+                super::osk::OskInput { dir: bp.focus.last_dir, confirm: ready && bp.focus.take_press(),
+                    x: f.x, y: f.y, lt: f.lt, rt: f.rt, lb: f.lb, rb: f.rb, ..Default::default() }
+            };
             bp.focus.pause_frame();
             let previous_query = (field == CreateField::Filter).then(|| editor.filter.clone());
             let text = editor.name_or_filter(field);
             bp.osk.sync_target(field_id, text);
-            if ready {
-                super::osk::edit_physical_segment(&mut bp.osk, text, ui.ctx(), true, false, true, false);
+            if ready || keyboard_back {
+                if !keyboard_back {
+                    super::osk::edit_physical_segment(&mut bp.osk, text, ui.ctx(), true, false, true, false);
+                }
                 let actions = super::osk::draw_overlay(&mut bp.osk, ui, &f.t, f.s, screen, f.now, t!("Done"), nav);
                 let mut close = false;
                 for action in actions {
@@ -3196,11 +3261,7 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
                     }
                 }
                 if close {
-                    let returned = editor.finish_keyboard(field, query_changed);
-                    bp.osk.reset_focus();
-                    bp.focus.current = Some(returned);
-                    bp.focus.by_pointer = false;
-                    bp.local_groups.preview_input = PreviewInput::default();
+                    finish_account_create_keyboard(bp, editor, field, query_changed);
                 } else if query_changed {
                     editor.page = 0;
                 }
@@ -3212,6 +3273,7 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
     if let Some(field) = requested {
         editor.keyboard = Some(field);
         editor.keyboard_return = None;
+        editor.keyboard_back_frame = None;
         bp.osk.reset_focus();
         bp.local_groups.preview_input = PreviewInput::default();
         bp.focus.pause_frame();
@@ -3254,6 +3316,9 @@ fn account_create_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, owner
         return 0.0;
     }
     if !hidden_preview_allowed(bp, f) {
+        // Security/route revocation retires the editor, not just its keyboard.
+        bp.local_groups.create_editor = None;
+        bp.osk.reset_focus();
         bp.focus.pause_frame();
         bp.back(f.now);
         return 0.0;
@@ -4781,6 +4846,39 @@ mod tests {
             bp.memory.remove(&root.key());
             bp.focus.current = None;
         }
+    }
+
+    #[test]
+    fn w51_collection_keyboard_back_preserves_source_draft_and_parent() {
+        let mut bp = BigPicture::default();
+        bp.tab = super::super::Tab::Library;
+        bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot).unwrap();
+        assert!(open_bound_preview(&mut bp, visit, 1.0));
+        let mut editor = AccountCreateEditor::new(41, bp.page_focus_epoch);
+        editor.keyboard = Some(CreateField::Filter);
+        editor.name = "draft".into();
+        editor.filter = "search".into();
+        editor.page = 3;
+        editor.selected.insert(Member::Steam(77));
+        let field = editor.field_id(CreateField::Filter);
+        bp.local_groups.create_editor = Some(editor);
+        assert!(account_create_keyboard_open(&bp));
+        bp.back(2.0);
+        assert_eq!(bp.page(), visit.child_page());
+        assert!(!account_create_keyboard_open(&bp));
+        let editor = bp.local_groups.create_editor.as_ref().unwrap();
+        assert_eq!(editor.rearm_target(Id::new("cancel")), field);
+        assert_eq!(bp.focus.current, Some(field));
+        assert_eq!(editor.page, 3);
+        assert_eq!(editor.name, "draft");
+        assert_eq!(editor.filter, "search");
+        assert!(editor.selected.contains(&Member::Steam(77)));
+        bp.back(3.0);
+        assert_eq!(bp.page(), visit.parent_page());
+        assert_eq!(bp.focus.current, Some(visit.opener()));
+        assert!(bp.local_groups.create_editor.is_none());
+        assert!(!close_account_create_keyboard(&mut bp));
     }
 
     #[test]
