@@ -495,6 +495,15 @@ fn draw_status_composer_scoped(
     let (serial, revision) = state.map_or((0,0), |d| (d.0,d.1));
     let mut next = None;
     let detail = app_id.is_some();
+    // Home supplies its authenticated current Friends visit or no scope at
+    // all. A covered/fading pass can still paint but must not register Home
+    // destinations. A real scroll viewport may reveal offscreen geometry.
+    let home_active = !detail && interactive && ui.is_enabled() && ui.is_visible()
+        && ui.opacity() >= 0.99 && super::super::handoff::focused(ui.ctx())
+        && !ui.ctx().will_discard()
+        && clip.intersect(ui.clip_rect()).is_positive()
+        && primitives::rect_is_finite(clip.intersect(ui.clip_rect()))
+        && scope.is_some_and(|scope| scope.app_id.is_none() && scope.owner != 0 && scope.login != 0);
     let parked = scope.is_some_and(|scope| bp.status_parked.contains_key(&scope.draft_key()));
     let layout = |text: String, font, ink, width: f32| {
         if detail { detail_wrapped_galley(&p, text, font, ink, width) }
@@ -515,16 +524,17 @@ fn draw_status_composer_scoped(
         let min_height = if entry { paint::row_height(37.5, s) } else { 44.0 * s };
         let rect = Rect::from_min_size(pos2(left + inset, top),
             vec2(row_width, min_height.max(galley.size().y + 16.0 * s)));
-        let full = interactive && enabled && ui.is_enabled() && ui.is_visible()
+        let full = interactive && enabled && (detail || home_active) && ui.is_enabled() && ui.is_visible()
             && ui.opacity() >= 0.99 && super::super::handoff::focused(ui.ctx())
             && !ui.ctx().will_discard() && clip.contains_rect(rect) && ui.clip_rect().contains_rect(rect);
         // item() consumes the A edge. Inspect its provenance before registering the row.
         let controller = detail_secondary_controller(bp, id);
-        let hit = if !detail || enabled {
+        let hit = if enabled && (detail || home_active) {
             bp.focus.item(ui, id, rect, if full { clip } else { Rect::NOTHING }, super::super::focus::Place::Page)
         } else {
-            // A disabled native control is not a D-pad destination. Retire
-            // an edge from its previously focused frame instead of passing it on.
+            // A disabled or covered Home control is not a D-pad destination.
+            // Retire an edge from its previously focused frame instead of
+            // passing it on. Detail keeps its existing disabled-row rule.
             if bp.focus.current == Some(id) { bp.focus.take_press(); }
             super::super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
         };
@@ -572,7 +582,10 @@ fn draw_status_composer_scoped(
         let body_rect = Rect::from_min_size(pos2(left,y),vec2(width,body_height));
         p.rect_filled(body_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
         p.galley(pos2(left+12.0*s,y+10.0*s),galley,Color32::WHITE);
-        if app_id.is_some() && interactive && ui.is_enabled() && !editing
+        // A long Home draft uses the same passive slices as Detail. They
+        // belong to this exact owner/login/visit/serial/revision; no new
+        // action or touch hit is created, even for Sending or Unknown.
+        if (detail && interactive && ui.is_enabled() || home_active) && !editing
             && let Some(scope) = scope {
             for (index, rect) in detail_read_slices(body_rect, s).enumerate() {
                 passive_detail_read_stop(bp, ui, status_draft_read_id(scope, serial, revision, index), rect);
@@ -7638,6 +7651,220 @@ mod tests {
             out.textures_delta.clear();
             assert!(height>300.0 && bp.detail_status.as_ref().unwrap().submission_len()==1000);
         }
+    }
+
+    #[test]
+    fn w52_home_status_long_draft_passive_stops_follow_dpad_and_scroll_without_intent() {
+        use super::super::super::focus::{Dir, Place};
+        let scope = status_fixture(None);
+        let opener = status_scope_editor_id(None);
+        let publish = Id::unique(("status-confirm", None::<AppId>));
+        let discard = Id::unique(("status-discard", None::<AppId>));
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 360.0));
+            let mut bp = BigPicture::default();
+            let mut d = DetailStatusDraft::new(scope, 40);
+            d.text = "Synthetic reading fixture · 界\n".repeat(22);
+            d.hide_keyboard(); // unreviewed, but real local text is readable
+            let serial = d.serial;
+            let revision = d.revision;
+            let read = |index| status_draft_read_id(scope, serial, revision, index);
+            bp.detail_status = Some(d);
+            bp.focus.current = Some(opener);
+            let step = |bp: &mut BigPicture, dir, press, top: f32, events: Vec<egui::Event>| {
+                let mut result = (0usize, None);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, dir, press);
+                    let (height, opened) = draw_status_composer(bp, ui,
+                        Rect::from_min_size(pos2(20.0, top), vec2(280.0, 1.0)),
+                        screen, None, Some(scope), "Fixture", scale);
+                    assert!(!opened && height > screen.height());
+                    assert!(bp.focus.exists(opener) && bp.focus.exists(discard));
+                    assert!(!bp.focus.exists(publish)); // painted, not actionable
+                    let count = (0..200).take_while(|index| bp.focus.exists(read(*index))).count();
+                    assert!(count > 3 && count < 200);
+                    assert!(!bp.focus.exists(read(count)));
+                    bp.focus.end(&[opener], opener);
+                    result = (count, bp.focus.focused());
+                    assert!(bp.status_intent.is_none());
+                });
+                out.textures_delta.clear();
+                result
+            };
+            let (count, _) = step(&mut bp, None, false, 20.0, vec![]);
+            let mut previous: Option<Rect> = None;
+            for i in 0..count {
+                let (_, focused) = step(&mut bp, Some(Dir::Down), false, 20.0, vec![]);
+                assert_eq!(bp.focus.current, Some(read(i)));
+                let (rect, place) = focused.expect("read stop");
+                assert!(matches!(place, Place::Page));
+                if let Some(prev) = previous {
+                    assert!((prev.bottom() - rect.top()).abs() < 0.01);
+                }
+                previous = Some(rect);
+            }
+            step(&mut bp, Some(Dir::Down), false, 20.0, vec![]);
+            assert_eq!(bp.focus.current, Some(discard));
+            for i in (0..count).rev() {
+                step(&mut bp, Some(Dir::Up), false, 20.0, vec![]);
+                assert_eq!(bp.focus.current, Some(read(i)));
+            }
+            // A on a passive stop is retired without publishing or opening.
+            let (_, before) = step(&mut bp, None, true, 20.0, vec![]);
+            assert!(!bp.focus.take_press());
+            let before = before.unwrap().0;
+            // Simulate the outer scroll owner moving the composer during a
+            // touch swipe: the passive slices move, with no pointer hit/intent.
+            let start = before.center();
+            let end = start - vec2(0.0, 96.0);
+            let touch = |phase, pos| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(41), id: egui::TouchId(7),
+                phase, pos, force: None,
+            };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            step(&mut bp, None, false, 20.0, vec![
+                egui::Event::PointerMoved(start), button(start, true), touch(egui::TouchPhase::Start, start),
+            ]);
+            step(&mut bp, None, false, -76.0, vec![
+                egui::Event::PointerMoved(end), touch(egui::TouchPhase::Move, end),
+            ]);
+            let (_, after) = step(&mut bp, None, false, -76.0, vec![
+                button(end, false), touch(egui::TouchPhase::End, end),
+            ]);
+            assert_eq!(bp.focus.current, Some(read(0)));
+            assert!((after.unwrap().0.top() - before.top() + 96.0).abs() < 0.01);
+            assert!(bp.status_intent.is_none());
+            assert!(!bp.detail_status.as_ref().unwrap().can_confirm());
+        }
+    }
+
+    #[test]
+    fn w52_home_status_read_stops_and_disabled_rows_obey_scope_and_cover() {
+        let scope = status_fixture(None);
+        let opener = status_scope_editor_id(None);
+        let publish = Id::unique(("status-confirm", None::<AppId>));
+        let discard = Id::unique(("status-discard", None::<AppId>));
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 360.0));
+        let mut bp = BigPicture::default();
+        // Long/short, editing, reviewed, sending, unknown and rejection;
+        // only the existing actual confirmation gate determines Publish.
+        for (index, (long, editing, reviewed, feedback)) in [
+            (false, false, false, StatusFeedback::None),
+            (true, true, false, StatusFeedback::None),
+            (true, false, false, StatusFeedback::None),
+            (true, false, true, StatusFeedback::None),
+            (true, false, false, StatusFeedback::Sending),
+            (true, false, false, StatusFeedback::Unknown),
+            (true, false, false, StatusFeedback::Rejected),
+        ].into_iter().enumerate() {
+            let mut d = DetailStatusDraft::new(scope, 100 + index as u64);
+            d.text = if long { "Synthetic line 界\n".repeat(24) } else { "Short".into() };
+            d.editing = editing;
+            d.reviewed = reviewed;
+            d.feedback = feedback;
+            let read_id = status_draft_read_id(scope, d.serial, d.revision, 0);
+            let can_confirm = d.can_confirm();
+            bp.detail_status = Some(d);
+            let edit_enabled = !editing && !matches!(feedback, StatusFeedback::Sending | StatusFeedback::Unknown);
+            // A aimed at a now-disabled Publish (or a passive stop) must
+            // never become an intent when the projection changes.
+            bp.focus.current = Some(if can_confirm { read_id } else { publish });
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                bp.recording_fresh_a = true;
+                bp.focus.begin(ui, None, true);
+                draw_status_composer(&mut bp, ui,
+                    Rect::from_min_size(pos2(20.0, 20.0), vec2(280.0, 1.0)),
+                    screen, None, Some(scope), "Fixture", 1.5);
+                assert_eq!(bp.focus.exists(opener), edit_enabled);
+                assert_eq!(bp.focus.exists(publish), can_confirm);
+                assert_eq!(bp.focus.exists(discard), !editing);
+                assert_eq!(bp.focus.exists(read_id), long && !editing);
+                bp.focus.end(&[opener], opener);
+                assert!(bp.status_intent.is_none());
+                assert!(!bp.focus.take_press());
+            });
+            out.textures_delta.clear();
+        }
+        let d = bp.detail_status.as_ref().unwrap();
+        let old_read = status_draft_read_id(scope, d.serial, d.revision, 0);
+        // Scope removal/replacement or cover/opacity must not expose the
+        // old body or read IDs, and stale A is retired at reconciliation.
+        for (incoming, clip, opacity, enabled) in [
+            (None, screen, 1.0, true),
+            (Some(StatusScope { owner: scope.owner + 1, ..scope }), screen, 1.0, true),
+            (Some(StatusScope { visit: scope.visit + 1, ..scope }), screen, 1.0, true),
+            (Some(scope), Rect::NOTHING, 1.0, true),
+            (Some(scope), screen, 0.5, true),
+            (Some(scope), screen, 1.0, false),
+        ] {
+            bp.focus.current = Some(old_read);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                ui.set_opacity(opacity);
+                if !enabled { ui.disable(); }
+                bp.focus.begin(ui, None, true);
+                draw_status_composer(&mut bp, ui,
+                    Rect::from_min_size(pos2(20.0, 20.0), vec2(280.0, 1.0)),
+                    clip, None, incoming, "Fixture", 1.5);
+                assert!(!bp.focus.exists(old_read) && !bp.focus.exists(discard) && !bp.focus.exists(publish));
+                if incoming.is_none() || opacity < 0.99 || !clip.is_positive() || !enabled {
+                    assert!(!bp.focus.exists(opener));
+                }
+                bp.focus.end(&[opener], opener);
+                assert!(bp.status_intent.is_none());
+                assert!(!bp.focus.take_press());
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(bp.detail_status.as_ref().unwrap().scope, scope);
+
+        // A contact begun on the real editable row, then covered, cannot
+        // complete editing when the same geometry reappears on release.
+        bp.focus.current = Some(opener);
+        let paint_contact = |bp: &mut BigPicture, clip, events| {
+            let mut rect = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                bp.recording_fresh_a = false;
+                bp.focus.begin(ui, None, false);
+                draw_status_composer(bp, ui,
+                    Rect::from_min_size(pos2(20.0, 20.0), vec2(280.0, 1.0)),
+                    clip, None, Some(scope), "Fixture", 1.5);
+                bp.focus.end(&[opener], opener);
+                rect = bp.focus.focused().map(|(r, _)| r);
+                assert!(bp.status_intent.is_none());
+            });
+            out.textures_delta.clear();
+            rect
+        };
+        let at = paint_contact(&mut bp, screen, vec![]).expect("opener").center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        paint_contact(&mut bp, screen, vec![egui::Event::PointerMoved(at), click(true)]);
+        paint_contact(&mut bp, Rect::NOTHING, vec![]);
+        paint_contact(&mut bp, screen, vec![click(false)]);
+        assert!(bp.status_intent.is_none());
+        assert!(!bp.detail_status.as_ref().unwrap().editing);
     }
 
     #[test]
