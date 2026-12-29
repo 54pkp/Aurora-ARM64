@@ -60,6 +60,30 @@ impl TestOrigin {
     }
 }
 
+/// An input-test row is an admission for exactly one wizard visit and step,
+/// not a generic permission to start any later test. Both pointer and pad
+/// dispatch use this same witness before the existing reader is constructed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WizardVisit {
+    panel: Panel,
+    epoch: u64,
+    wake: u64,
+    viewport: egui::ViewportId,
+}
+
+impl WizardVisit {
+    pub(super) fn capture(panel: Option<Panel>, epoch: u64, wake: u64,
+        viewport: egui::ViewportId) -> Option<Self> {
+        let panel = panel.filter(|p| matches!(p, Panel::Calibration(_)))?;
+        Some(Self { panel, epoch, wake, viewport })
+    }
+
+    pub(super) fn admits(self, origin: TestOrigin, current: Option<Self>) -> bool {
+        origin.pins_instance() && origin.allows_panel(Some(self.panel))
+            && current == Some(self)
+    }
+}
+
 /// A calibration which keeps receiving moving samples must still terminate.
 /// Match the existing layout calibration's bounded ten-second attempt.
 pub(super) const MOTION_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -334,6 +358,27 @@ mod tests {
         assert!(TestOrigin::WizardGyro.pins_instance());
         assert!(!TestOrigin::ExistingRoot.pins_instance());
         assert!(!TestOrigin::CalibrationReadOnly.pins_instance());
+    }
+
+    #[test]
+    fn w52_dock_link_wizard_visit_rejects_other_step_reopened_wake_and_viewport() {
+        let root = egui::ViewportId::ROOT;
+        let other = egui::ViewportId::from_hash_of("synthetic-other");
+        let left = Some(Panel::Calibration(LeftStick));
+        let right = Some(Panel::Calibration(RightStick));
+        let review = WizardVisit::capture(left, 7, 3, root).unwrap();
+        assert!(review.admits(TestOrigin::WizardObserve, WizardVisit::capture(left, 7, 3, root)));
+        for now in [
+            WizardVisit::capture(right, 7, 3, root),
+            WizardVisit::capture(left, 8, 3, root),
+            WizardVisit::capture(left, 7, 4, root),
+            WizardVisit::capture(left, 7, 3, other),
+            WizardVisit::capture(Some(Panel::Tests), 7, 3, root),
+            None,
+        ] {
+            assert!(!review.admits(TestOrigin::WizardObserve, now));
+        }
+        assert!(!review.admits(TestOrigin::WizardGyro, Some(review)));
     }
 
     #[test]
