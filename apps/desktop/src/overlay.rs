@@ -1627,6 +1627,14 @@ impl HudPresentHistory {
 
 type ScopedHookSample = (ManagedGameHudKey, Instant, u32);
 type ScopedLayerPresent = (ManagedGameHudKey, PerfOverlayLevel, u64);
+const MANAGED_HUD_HOOK_WINDOW: Duration = Duration::from_millis(1100);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HudHookStream {
+    scope: ManagedRenderScope,
+    connection: u64,
+    chain: u64,
+}
 
 #[derive(Default)]
 struct ManagedGameHud {
@@ -1637,6 +1645,7 @@ struct ManagedGameHud {
     permitted: bool,
     hook_sample: Option<ScopedHookSample>,
     hook_sample_floor: Option<Instant>,
+    hook_stream: Option<HudHookStream>,
     layer_presented: Option<ScopedLayerPresent>,
 }
 
@@ -1657,11 +1666,28 @@ impl ManagedGameHud {
         (owner == key && age < MANAGED_HUD_SAMPLE_MAX_AGE && fps > 0).then_some((fps, age))
     }
 
-    fn retire_evidence(&mut self) {
+    fn retire_hook_rate(&mut self, now: Instant) {
         self.hook_sample = None;
-        // Legacy FPS is windowed. Do not put an in-flight window from a
-        // previous scoped surface/configuration into a newly selected HUD.
-        self.hook_sample_floor = Some(Instant::now() + std::time::Duration::from_millis(1100));
+        // Reuse the existing admission window after a scope rotation; the
+        // legacy FPS payload has no per-sample connection or chain stamp.
+        self.hook_sample_floor = now.checked_add(MANAGED_HUD_HOOK_WINDOW);
+    }
+
+    fn observe_hook_stream(&mut self, next: HudHookStream, now: Instant) -> bool {
+        let key = ManagedGameHudKey { app_id: next.scope.app_id,
+            launch_revision: next.scope.playing_revision, output_generation: next.scope.output_generation };
+        if next.connection == 0 || next.chain == 0 || self.selection(key, true).is_none() {
+            return false;
+        }
+        if self.hook_stream.replace(next).is_none_or(|old| old == next) { return false; }
+
+        self.retire_hook_rate(now);
+        true
+    }
+
+    fn retire_evidence(&mut self) {
+        self.retire_hook_rate(Instant::now());
+        self.hook_stream = None;
         self.layer_presented = None;
     }
 }
@@ -1830,6 +1856,49 @@ mod w15_managed_game_hud_tests {
         overlay.renderer_boundary();
         assert!(overlay.managed_game_hud_receipt(key).is_none());
     }
+
+    #[test]
+    fn w52_lsfg_rotation_hook_verified_stream_cannot_reuse_previous_window() {
+        let key = key();
+        let now = Instant::now();
+        let scope = ManagedRenderScope {
+            owner: 5, app_id: key.app_id, playing_revision: key.launch_revision,
+            output_generation: key.output_generation, peer_pid: 42, peer_start_ticks: 9,
+        };
+        let original = HudHookStream { scope, connection: 4, chain: 3 };
+        for successor in [
+            HudHookStream { chain: 8, ..original },
+            HudHookStream { connection: 9, ..original },
+        ] {
+            let mut hud = ManagedGameHud {
+                path: Some(ManagedGameHudPath::Hook), key: Some(key),
+                level: Some(PerfOverlayLevel::FullVertical), permitted: true,
+                ..Default::default()
+            };
+            assert!(!hud.observe_hook_stream(original, now));
+            hud.hook_sample = Some((key, now, 82));
+            assert!(!hud.observe_hook_stream(original, now));
+            assert!(!hud.observe_hook_stream(HudHookStream { chain: 0, ..original }, now));
+            assert!(!hud.observe_hook_stream(HudHookStream {
+                scope: ManagedRenderScope { output_generation: key.output_generation + 1, ..scope },
+                ..successor
+            }, now));
+            assert_eq!(hud.hook_fps(key, now).map(|(fps, _)| fps), Some(82));
+            let changed = now + Duration::from_millis(10);
+            assert!(hud.observe_hook_stream(successor, changed));
+            assert!(hud.hook_fps(key, changed).is_none());
+            let floor = changed + MANAGED_HUD_HOOK_WINDOW;
+            assert_eq!(hud.hook_sample_floor, Some(floor));
+            assert!(!hud.observe_hook_stream(successor, changed + Duration::from_millis(40)));
+            assert_eq!(hud.hook_sample_floor, Some(floor)); // idle redraw cannot rearm
+            hud.hook_sample = Some((key, floor, 59));
+            assert_eq!(hud.hook_fps(key, floor).map(|(fps, _)| fps), Some(59));
+            hud.retire_evidence();
+            assert!(hud.hook_stream.is_none());
+            assert!(hud.hook_fps(key, floor).is_none());
+        }
+    }
+
 
     #[test]
     fn uiw35_l4_present_windows_are_exact_fresh_scoped_and_never_backfilled() {
@@ -3830,6 +3899,21 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.pressed.store(false, Ordering::Relaxed);
         return;
     }
+    // The authorized renderer can replace its connection or swapchain
+    // without changing the foreground HUD key. Use the already authenticated
+    // offer returned by this sync, not the untagged FPS drained before it.
+    let hook_stream_changed = wanted.zip(feedback.as_ref()).is_some_and(|((_, intent), (scope, status))| {
+        enabled && intent.scope == *scope && scope.app_id == origin_app
+            && app.overlay.managed_game_hud.observe_hook_stream(HudHookStream {
+                scope: *scope, connection: status.half_rate.connection_generation,
+                chain: status.half_rate.resource_generation,
+            }, Instant::now())
+    });
+    if hook_stream_changed {
+        app.overlay.standalone_sample.hide();
+        s.wake_now();
+    }
+
     // Request only for the currently authorized L4 hook. The session verifies
     // the peer, connection, chain and freshness; never probe from L1/L2 or from
     // the passive native layer. A frame-rate report is not a present ticket.
@@ -3852,7 +3936,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             && app.overlay.managed_game_hud.path == Some(ManagedGameHudPath::Hook)
             && app.overlay.managed_game_hud.hook_sample_floor.is_some_and(|not_before| Instant::now() >= not_before)
             && app.overlay.managed_game_hud.level.is_some_and(PerfOverlayLevel::is_visible));
-        if let Some(key) = key.filter(|_| fps > 0) {
+        if let Some(key) = key.filter(|_| fps > 0 && !hook_stream_changed) {
             app.overlay.managed_game_hud.hook_sample = Some((key, Instant::now(), fps));
             // FromGame::Fps is a windowed count, not a per-frame duration.
             s.wake_now();

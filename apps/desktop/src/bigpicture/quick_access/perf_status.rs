@@ -2112,8 +2112,37 @@ struct QamFrameGenKey {
     page: u64,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QamOutputStamp {
+    connection: u64,
+    output: u32,
+    resource: u32,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn qam_output_stamp(status: crate::odin_sway::game_scaling::Status) -> Option<QamOutputStamp> {
+    use crate::odin_sway::game_scaling::Status;
+    let ticket = match status {
+        Status::Ready(ticket) => ticket,
+        Status::Applied(receipt) => receipt.ticket,
+        Status::Failed { retry_ready: Some(ticket), .. } => ticket,
+        // Nothing in the pending edit or before-menu diagnostics can name
+        // the currently applied native resource.
+        _ => return None,
+    };
+    (ticket.connection_generation != 0 && ticket.output_generation != 0
+        && ticket.resource_generation != 0).then_some(QamOutputStamp {
+        connection: ticket.connection_generation,
+        output: ticket.output_generation,
+        resource: ticket.resource_generation,
+    })
+}
+
 struct QamFrameGenVisit {
     key: QamFrameGenKey,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    output_stamp: Option<QamOutputStamp>,
     frame: u64,
     since: std::time::SystemTime,
     counter: super::framegen_status::QamCounterWindow,
@@ -2231,7 +2260,40 @@ impl Panel {
         self.framegen_visit = key.map(|key| QamFrameGenVisit {
             key, frame, since: now, counter: Default::default(),
             report_lifetime: Default::default(),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            output_stamp: None,
         });
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn observe_framegen_output(
+        &mut self, proof: Option<QamOutputStamp>, wall: std::time::SystemTime,
+    ) {
+        let Some((visit, proof)) = self.framegen_visit.as_mut().zip(proof) else { return };
+        if visit.output_stamp.replace(proof).is_none_or(|old| old == proof) { return; }
+
+        // A real, owner-bound generation changed while the drawer was
+        // still open. Drop pending old output work before polling its reply.
+        // The file itself carries only a launch, so require a later producer
+        // stamp and don't resurrect the old timestamp after a wall rollback.
+        let old_stamp = self.snapshot.as_ref().and_then(|s| s.framegen.report.map(|(stamp, _)| stamp));
+        visit.since = wall.max(visit.since).max(old_stamp.unwrap_or(wall));
+        visit.counter = Default::default();
+        visit.report_lifetime = Default::default();
+        self.abort_pending();
+        self.revoke_framegen_publication();
+        self.revoke_timing_publication();
+        if let Some(snapshot) = self.snapshot.as_mut() {
+            snapshot.framegen.report = None;
+            snapshot.display = DisplayTelemetry::default();
+            snapshot.scanout = DirectScanoutStatus::Unconfirmed;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { snapshot.plane_observed_at = None; }
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.last_planes_topology = None; }
+        self.last_updated = None;
+        self.lifecycle = Lifecycle::Dormant;
     }
 
     fn qam_framegen_report_at(
@@ -2464,8 +2526,18 @@ impl Panel {
                 owner: state.steam_id, login_epoch: state.launch_epoch, launch,
                 viewport: ctx.viewport_id(), configure, page: bp.page_focus_epoch,
             });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let scaling_scope = (super::is_steam_skin(rows.ui.ctx())
+            && state.phase == client::state::Phase::LoggedIn)
+            .then_some(live_launch).flatten()
+            .and_then(|(app, revision)| crate::odin_sway::game_scaling::Scope::new(
+                state.steam_id, state.launch_epoch, app, revision));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let scaling = visit.and(scaling_scope).map(crate::odin_sway::game_scaling::current_readback);
         if active {
             self.observe_framegen_visit(visit, ctx.cumulative_frame_nr(), wall);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.observe_framegen_output(scaling.and_then(qam_output_stamp), wall);
             self.poll_pending(now);
         } else {
             self.leave();
@@ -2635,12 +2707,9 @@ impl Panel {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if super::is_steam_skin(rows.ui.ctx())
-            && f.app.state.phase == client::state::Phase::LoggedIn
-            && let Some((app, playing_revision)) = live_launch
-            && let Some(scope) = crate::odin_sway::game_scaling::Scope::new(
-                f.app.state.steam_id, f.app.state.launch_epoch, app, playing_revision)
-            && let Some(value) = native_scaling_text(crate::odin_sway::game_scaling::current_readback(scope))
+        if let Some(value) = scaling
+            .or_else(|| scaling_scope.map(crate::odin_sway::game_scaling::current_readback))
+            .and_then(native_scaling_text)
         {
             let mode = format!("Sway · {}", t!("Scaling mode"));
             status_row(rows, "perf-native-game-scaling", icons::MONITOR, &mode, &value, false);
@@ -4932,6 +5001,57 @@ POWER_SUPPLY_POWER_NOW=72433729";
         assert!(panel.snapshot.is_none() && panel.profile_readout.is_none());
         assert!(panel.timing_published.is_none());
     }
+
+    #[test]
+    fn w52_lsfg_rotation_qam_verified_output_rolls_pending_data_even_without_new_configure() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let start = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let sec = Duration::from_secs(1);
+        let now = Instant::now();
+        let key = w38_fg_key();
+        let old = QamOutputStamp { connection: 2, output: 3, resource: 4 };
+        for replacement in [
+            QamOutputStamp { connection: 5, ..old },
+            QamOutputStamp { output: 6, ..old },
+            QamOutputStamp { resource: 7, ..old },
+        ] {
+            let mut panel = Panel::default();
+            panel.observe_framegen_visit(Some(key), 1, start);
+            panel.observe_framegen_output(Some(old), start);
+            panel.snapshot = Some(w38_fg_sample(key, start + sec, 100, false, false));
+            assert_eq!(panel.qam_framegen_report_at(start + sec, now).unwrap().0.generated_count, None);
+            let latest = start + 2 * sec;
+            panel.snapshot = Some(w38_fg_sample(key, latest, 101, false, false));
+            assert_eq!(panel.qam_framegen_report_at(latest, now).unwrap().0.generated_count, Some(101));
+            panel.snapshot.as_mut().unwrap().display.topology = DisplayTopology::Internal { refresh_mhz: Some(120_000) };
+            panel.snapshot.as_mut().unwrap().battery.percent = Some(58);
+            panel.last_updated = Some(now);
+            let (tx, rx) = oneshot::channel();
+            panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+            assert!(tx.send(w38_fg_sample(key, latest, 999, false, false)).is_ok());
+
+            panel.observe_framegen_output(None, latest);
+            panel.observe_framegen_output(Some(old), latest);
+            assert!(panel.pending.is_some());
+            panel.observe_framegen_output(Some(replacement), start + sec); // wall moves backwards
+            panel.poll_pending(now);
+            assert!(panel.pending.is_none());
+            assert!(panel.last_updated.is_none());
+            assert_eq!(panel.framegen_visit.as_ref().unwrap().since, latest);
+            let snapshot = panel.snapshot.as_ref().unwrap();
+            assert!(snapshot.framegen.report.is_none());
+            assert_eq!(snapshot.display.topology, DisplayTopology::Unknown);
+            assert_eq!(snapshot.battery.percent, Some(58));
+
+            panel.snapshot = Some(w38_fg_sample(key, latest, 999, false, false));
+            assert!(panel.qam_framegen_report_at(latest, now).is_none());
+            panel.snapshot = Some(w38_fg_sample(key, latest + sec, 1001, false, false));
+            assert_eq!(panel.qam_framegen_report_at(latest + sec, now).unwrap().0.generated_count, None);
+            panel.snapshot = Some(w38_fg_sample(key, latest + 2 * sec, 1002, false, false));
+            assert_eq!(panel.qam_framegen_report_at(latest + 2 * sec, now).unwrap().0.generated_count, Some(1002));
+        }
+    }
+
 
     #[test]
     fn w38_qam_revokes_ready_receivers_on_scope_loss_and_frame_gap() {
