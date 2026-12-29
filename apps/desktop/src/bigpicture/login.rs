@@ -302,6 +302,30 @@ fn splash_offline_id() -> Id {
 fn saved_tile_id(owner: Option<u64>, offline: bool) -> Id {
     Id::unique(("bp-login-saved", owner, offline))
 }
+
+fn saved_picker_reason(notice: Option<crate::login::RecoveryNotice>, error: Option<&str>) -> Option<String> {
+    notice.map(|n| n.label().to_owned()).or_else(|| error.map(crate::login::login_error_text))
+}
+
+fn saved_picker_banner(p: &egui::Painter, center: egui::Pos2, avail_w: f32, s: f32, ink: Color32, reason: &str) -> Rect {
+    let error = format!("{}  {reason}", icons::WARNING);
+    let font = w::font(18.0 * s);
+    let width = paint::text_width(p, &error, font.clone()).min(avail_w);
+    paint::wrapped(p, center - vec2(width * 0.5, 0.0), &error, font, ink, width, 3)
+}
+
+// Unfocused login passes reset Focus. They cannot consume the return
+// request from Back or a failed offline pick before a visible frame.
+fn saved_return_owner(pending: &mut Option<u64>, available: impl Iterator<Item = u64>, visible: bool) -> Option<u64> {
+    let owner = (*pending)?;
+    if owner == 0 || available.filter(|&id| id == owner).count() != 1 {
+        *pending = None;
+        return None;
+    }
+    if visible { *pending = None; }
+    Some(owner)
+}
+
 // Reserve space for one complete owner tile, including its account name and
 // removal warning. Navigation and painting must agree about column count.
 fn saved_layout(width: f32, height: f32, requested: f32, error: bool) -> (f32, bool) {
@@ -915,7 +939,12 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         pos2(screen.right(), screen.bottom() - hint_h),
     );
 
-    let (saved_scale, compact) = saved_layout(view.width() - 2.0 * pad, view.height(), s, app.state.last_error.is_some());
+    // Local cache/queue failures can exist without an actor error. Size
+    // navigation and paint from exactly the same prioritized notice.
+    let saved_reason = if screen_kind == LoginScreen::Saved {
+        saved_picker_reason(app.login.recovery_notice, app.state.last_error.as_deref())
+    } else { None };
+    let (saved_scale, compact) = saved_layout(view.width() - 2.0 * pad, view.height(), s, saved_reason.is_some());
     if !input_armed || app.login.bp_osk_open {
         bp.focus.pause_frame();
     } else {
@@ -1016,7 +1045,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         LoginScreen::Splash => draw_splash(bp, ui, &mut f),
         LoginScreen::Saved => {
             f.s = saved_scale;
-            draw_saved(bp, ui, &mut f, compact, press)
+            draw_saved(bp, ui, &mut f, compact, press, saved_reason.as_deref())
         }
         LoginScreen::Form => {
             // Measure the actual side-by-side form against its visible
@@ -2294,7 +2323,7 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
 
 // ---------- 5. Saved accounts picker ----------
 
-fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, press: bool) -> Option<Id> {
+fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, press: bool, reason: Option<&str>) -> Option<Id> {
     let initial_focus = bp.focus.current;
     let s = f.s;
     let steam_skin = bp.is_steam_skin();
@@ -2320,14 +2349,8 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
     let toggle = compact_btn(bp, ui, f, toggle_id, toggle_rect, Some(icons::PLUGS), label, offline);
     y += (if compact { 50.0 } else { 56.0 } * s).max(toggle_h + 6.0);
 
-    let reason = f.app.login.recovery_notice.map(|n| n.label().to_owned())
-        .or_else(|| f.app.state.last_error.as_deref().map(crate::login::login_error_text));
     if let Some(reason) = reason {
-        let error = format!("{}  {reason}", icons::WARNING);
-        let font = w::font(18.0 * s);
-        let width = paint::text_width(&p, &error, font.clone()).min(avail_w);
-        let at = pos2(f.view.center().x - width * 0.5, y);
-        let bounds = paint::wrapped(&p, at, &error, font, ink.danger, width, 3);
+        let bounds = saved_picker_banner(&p, pos2(f.view.center().x, y), avail_w, s, ink.danger, reason);
         y = bounds.bottom() + 8.0 * s;
     }
     y += if compact { 8.0 } else { 14.0 } * s;
@@ -2336,8 +2359,8 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
     let (avatar_y, avatar_size) = if compact { (44.0, 64.0) } else { (86.0, 124.0) };
     let gap = 22.0 * s;
     let accounts = f.app.saved.clone();
-    let restored = f.app.login.saved_focus.take()
-        .filter(|id| accounts.iter().any(|a| a.steam_id == *id));
+    let restored = saved_return_owner(&mut f.app.login.saved_focus, accounts.iter().map(|a| a.steam_id),
+        super::handoff::focused(ui.ctx()) && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard());
     if let Some(owner) = restored {
         bp.focus.current = Some(saved_tile_id(Some(owner), offline));
     }
@@ -2614,6 +2637,56 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
     }
 
     (count > 0).then(|| saved_tile_id(accounts.get(first_row * per_row).map(|a| a.steam_id), offline)).or(Some(toggle_id))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_offline_return_preserves_only_the_same_saved_tile_through_blur() {
+    let mut pending = Some(42);
+    for _ in 0..2 {
+        assert_eq!(saved_return_owner(&mut pending, [7, 42].into_iter(), false), Some(42));
+        assert_eq!(pending, Some(42));
+    }
+    assert_eq!(saved_return_owner(&mut pending, [42, 7].into_iter(), true), Some(42));
+    assert_eq!(saved_return_owner(&mut pending, [42, 7].into_iter(), true), None);
+    for stale in [[7, 8], [42, 42]] {
+        let mut pending = Some(42);
+        assert_eq!(saved_return_owner(&mut pending, stale.into_iter(), false), None);
+        assert_eq!(pending, None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_local_offline_notice_precedes_old_error_and_reserves_a_complete_tile() {
+    use crate::login::RecoveryNotice::*;
+    for notice in [QueueRejected, CacheUnavailable, AccountChanged] {
+        let text = saved_picker_reason(Some(notice), None);
+        assert_eq!(text.as_deref(), Some(notice.label()));
+        assert_eq!(saved_picker_reason(Some(notice), Some("earlier failure")), text);
+    }
+    assert_eq!(saved_picker_reason(None, None), None);
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let reason = "Connexion hors ligne indisponible. Повторите попытку. 请重试。";
+    for (scale, height) in [(1.0, 412.0), (1.25, 515.0), (1.42, 585.0), (1.5, 618.0), (1.5, 364.0)] {
+        let width = if height == 364.0 { 380.0 } else { 400.0 * scale };
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+        let (s, compact) = saved_layout(view.width(), view.height(), scale,
+            saved_picker_reason(Some(CacheUnavailable), None).is_some());
+        assert!(compact);
+        if height > 364.0 { assert_eq!(s, scale); }
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let top = (6.0 + 36.0 + 26.0) * s + (50.0 * s).max((46.0 * s).max(42.0) + 6.0);
+            let banner = saved_picker_banner(ui.painter(), pos2(view.center().x, top), view.width(), s,
+                Color32::WHITE, reason);
+            assert!(view.contains_rect(banner));
+            assert!(banner.bottom() + (8.0 + 8.0 + 154.0) * s <= view.bottom());
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+            if t.galley.job.text.contains(reason) && t.galley.rows.len() > 1 && !t.galley.elided)));
+    }
 }
 
 #[cfg(test)]
