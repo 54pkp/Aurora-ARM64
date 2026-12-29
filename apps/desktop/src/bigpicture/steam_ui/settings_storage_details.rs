@@ -1246,7 +1246,7 @@ fn root_legend_items(
         // and registers the disclosure.
         let badge = (11.0 * scale).min(text_width * 0.25);
         let info_width = if i == ROOT_OTHER_USAGE { badge + inline_gap } else { 0.0 };
-        let min_target = if i == ROOT_OTHER_USAGE { 44.0 } else { 0.0 };
+        let min_target: f32 = if i == ROOT_OTHER_USAGE { 44.0 } else { 0.0 };
         let marker = |title: &Galley| (i == ROOT_OTHER_USAGE).then(|| (
             pos2(title.size().x.ceil() + inline_gap + badge / 2.0,
                 title.size().y.min(font.size * 1.2).max(badge) / 2.0),
