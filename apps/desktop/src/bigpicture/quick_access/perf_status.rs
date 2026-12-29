@@ -2060,6 +2060,7 @@ struct QamFrameGenVisit {
     frame: u64,
     since: std::time::SystemTime,
     counter: super::framegen_status::QamCounterWindow,
+    report_lifetime: super::framegen_status::ReportLifetime,
 }
 
 #[derive(Default)]
@@ -2141,24 +2142,34 @@ impl Panel {
         self.leave();
         self.framegen_visit = key.map(|key| QamFrameGenVisit {
             key, frame, since: now, counter: Default::default(),
+            report_lifetime: Default::default(),
         });
     }
 
-    fn qam_framegen_report(
-        &mut self, now: std::time::SystemTime,
-    ) -> Option<super::framegen_status::LayerReport> {
+    fn qam_framegen_report_at(
+        &mut self, wall: std::time::SystemTime, now: Instant,
+    ) -> Option<(super::framegen_status::LayerReport, Instant)> {
         let visit = self.framegen_visit.as_mut()?;
+        let launch = visit.key.launch;
         let sample = self.snapshot.as_mut().and_then(|snap|
-            snap.framegen.take_qam_readout(visit.key.launch, visit.since, now));
-        let advancing = visit.counter.observe(sample);
-        sample.map(|(_, mut report)| {
+            snap.framegen.take_qam_readout_at(launch, visit.since, wall, now));
+        let current = visit.report_lifetime.read_qam(sample, launch, now, wall);
+        let advancing = visit.counter.observe(current.map(|(stamp, report, _)| (stamp, report)));
+        current.map(|(_, mut report, expires)| {
             // Proving an increment is separate from reporting producer FPS
             // or displaying configuration. Hide an unproved positive total.
             if !advancing && report.generated_count != Some(0) {
                 report.generated_count = None;
             }
-            report
+            (report, expires)
         })
+    }
+
+    #[cfg(test)]
+    fn qam_framegen_report(
+        &mut self, wall: std::time::SystemTime,
+    ) -> Option<super::framegen_status::LayerReport> {
+        self.qam_framegen_report_at(wall, Instant::now()).map(|(report, _)| report)
     }
 
     #[cfg(test)]
@@ -2174,14 +2185,23 @@ impl Panel {
             || self.last_updated.is_none_or(|t| now.saturating_duration_since(t) >= REFRESH_INTERVAL)
     }
 
-    fn next_repaint_delay(&self, now: Instant, demo: bool, isolated: bool, active: bool) -> Option<Duration> {
-        if demo || isolated || !active || self.lifecycle != Lifecycle::Ready {
+    fn next_repaint_delay(
+        &self, now: Instant, demo: bool, isolated: bool, active: bool,
+        framegen_expires: Option<Instant>,
+    ) -> Option<Duration> {
+        if demo || isolated || !active {
             return None;
         }
-        let elapsed = self
-            .last_updated
-            .map_or(REFRESH_INTERVAL, |t| now.saturating_duration_since(t));
-        Some(REFRESH_INTERVAL.saturating_sub(elapsed).max(MIN_REPAINT_DELAY))
+        let refresh = (self.lifecycle == Lifecycle::Ready).then(|| {
+            let elapsed = self.last_updated
+                .map_or(REFRESH_INTERVAL, |t| now.saturating_duration_since(t));
+            REFRESH_INTERVAL.saturating_sub(elapsed).max(MIN_REPAINT_DELAY)
+        });
+        // An in-flight worker wakes on completion, not at the old report's
+        // expiry. Repaint once to retire that evidence even if the read stalls.
+        refresh.into_iter()
+            .chain(framegen_expires.map(|deadline| deadline.saturating_duration_since(now)))
+            .min()
     }
 
     fn observe_playing(&mut self, playing: Option<model::AppId>, revision: u64) {
@@ -2348,7 +2368,9 @@ impl Panel {
             self.start_refresh(f, ctx.clone(), isolated, false);
         }
 
-        let report = self.qam_framegen_report(std::time::SystemTime::now());
+        let sampled = self.qam_framegen_report_at(std::time::SystemTime::now(), Instant::now());
+        let report = sampled.map(|(report, _)| report);
+        let framegen_expires = sampled.map(|(_, expires)| expires);
         let mut view = self.snapshot.clone().unwrap_or_else(|| TelemetrySnapshot {
             compositor: detect_compositor_from_env(),
             ..Default::default()
@@ -2461,7 +2483,7 @@ impl Panel {
             status_row(rows, "perf-wayland-tearing-hint", icons::MONITOR, t!("Wayland tearing hint"), hint, false);
         }
         if !show_diagnostics {
-            if let Some(delay) = self.next_repaint_delay(now, demo, isolated, active) {
+            if let Some(delay) = self.next_repaint_delay(Instant::now(), demo, isolated, active, framegen_expires) {
                 rows.ui.ctx().request_repaint_after(delay);
             }
             return;
@@ -2583,7 +2605,7 @@ impl Panel {
         rows.note(t!("Read-only hardware status. Power and NPU settings are not modified."));
         rows.separator();
 
-        if let Some(delay) = self.next_repaint_delay(now, demo, isolated, active) {
+        if let Some(delay) = self.next_repaint_delay(Instant::now(), demo, isolated, active, framegen_expires) {
             rows.ui.ctx().request_repaint_after(delay);
         }
     }
@@ -3421,7 +3443,7 @@ POWER_SUPPLY_TIME_TO_FULL_AVG=2880";
         let mut panel = Panel::default();
         assert_eq!(panel.lifecycle(), Lifecycle::Dormant);
         // Dormant panel schedules zero repaints and refreshes once entered.
-        assert_eq!(panel.next_repaint_delay(now, false, false, true), None);
+        assert_eq!(panel.next_repaint_delay(now, false, false, true, None), None);
         assert!(panel.should_start_refresh(now, false, false));
         // Demo and isolated modes never spawn background refreshes or repaint timers.
         assert!(!panel.should_start_refresh(now, true, false));
@@ -3432,17 +3454,17 @@ POWER_SUPPLY_TIME_TO_FULL_AVG=2880";
         panel.last_updated = Some(now);
         panel.lifecycle = Lifecycle::Ready;
         assert!(!panel.should_start_refresh(now + Duration::from_secs(1), false, false));
-        let delay = panel.next_repaint_delay(now + Duration::from_secs(1), false, false, true);
+        let delay = panel.next_repaint_delay(now + Duration::from_secs(1), false, false, true, None);
         assert!(delay.is_some_and(|d| d >= Duration::from_secs(1) && d <= REFRESH_INTERVAL));
         // Unfocused drawer does not schedule background repaints.
-        assert_eq!(panel.next_repaint_delay(now + Duration::from_secs(1), false, false, false), None);
+        assert_eq!(panel.next_repaint_delay(now + Duration::from_secs(1), false, false, false, None), None);
         // Once TTL elapses, next visible frame triggers a refresh.
         assert!(panel.should_start_refresh(now + REFRESH_INTERVAL, false, false));
 
         // Leaving the tab or closing QAM returns to Dormant with zero scheduled repaints.
         panel.leave();
         assert_eq!(panel.lifecycle(), Lifecycle::Dormant);
-        assert_eq!(panel.next_repaint_delay(now + Duration::from_secs(1), false, false, true), None);
+        assert_eq!(panel.next_repaint_delay(now + Duration::from_secs(1), false, false, true, None), None);
         assert!(panel.snapshot.is_none());
 
         // Invalidation clears cached telemetry completely.
@@ -4032,21 +4054,21 @@ POWER_SUPPLY_HEALTH=Good";
 
         let just_before_ttl = now + REFRESH_INTERVAL - Duration::from_millis(10);
         assert_eq!(
-            panel.next_repaint_delay(just_before_ttl, false, false, true),
+            panel.next_repaint_delay(just_before_ttl, false, false, true, None),
             Some(MIN_REPAINT_DELAY)
         );
         let far_future = now + Duration::from_secs(1_000_000);
         assert_eq!(
-            panel.next_repaint_delay(far_future, false, false, true),
+            panel.next_repaint_delay(far_future, false, false, true, None),
             Some(MIN_REPAINT_DELAY)
         );
         assert!(panel.should_start_refresh(far_future, false, false));
         assert_eq!(
-            panel.next_repaint_delay(now, true, false, true),
+            panel.next_repaint_delay(now, true, false, true, None),
             None
         );
         assert_eq!(
-            panel.next_repaint_delay(now, false, true, true),
+            panel.next_repaint_delay(now, false, true, true, None),
             None
         );
     }
@@ -4510,13 +4532,56 @@ POWER_SUPPLY_POWER_NOW=72433729";
         ] {
             let stamp = start + Duration::from_secs(offset);
             panel.snapshot = Some(w38_fg_sample(key, stamp, count, false, bypass));
-            let report = panel.qam_framegen_report(stamp).unwrap();
+            let report = panel.qam_framegen_report(stamp);
+            if (offset, count) == (3, 950) {
+                // A regressed report no longer lends its rates either.
+                assert!(report.is_none());
+                continue;
+            }
+            let report = report.unwrap();
             assert_eq!(report.native_mfps, Some(41300));
             assert_eq!(report.generated_count, expected, "sample {offset}/{count}");
             assert_eq!(observed_framegen(Some(report)), expected.is_some());
         }
         assert!(panel.qam_framegen_report(start + Duration::from_secs(21)).is_none());
         assert!(panel.snapshot.as_ref().unwrap().framegen.report.is_none());
+    }
+
+    #[test]
+    fn w52_qam_expiry_wakes_during_refresh_and_a_reread_cannot_renew_it() {
+        let mut panel = Panel::default();
+        let key = w38_fg_key();
+        let mono = Instant::now();
+        let stamp = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let sec = Duration::from_secs(1);
+        panel.observe_framegen_visit(Some(key), 1, stamp - sec);
+        panel.lifecycle = Lifecycle::Refreshing;
+        panel.snapshot = Some(w38_fg_sample(key, stamp, 900, false, false));
+        let (first, deadline) = panel.qam_framegen_report_at(stamp + 4 * sec, mono).unwrap();
+        assert_eq!((first.native_mfps, first.output_mfps, first.generated_count),
+            (Some(41300), Some(81700), None));
+        assert_eq!(deadline, mono + sec);
+        assert_eq!(panel.next_repaint_delay(mono, false, false, true, Some(deadline)), Some(sec));
+        assert_eq!(panel.next_repaint_delay(mono, false, false, false, Some(deadline)), None);
+
+        // Same producer file returned by a new worker after a backward wall
+        // step. Its clocks cannot renew the first visit-local deadline.
+        panel.snapshot = Some(w38_fg_sample(key, stamp, 900, false, false));
+        let (_, reread_deadline) = panel.qam_framegen_report_at(stamp + sec, mono).unwrap();
+        assert_eq!(reread_deadline, deadline);
+        assert!(panel.qam_framegen_report_at(stamp + sec, mono + sec).is_none());
+        assert_eq!(panel.next_repaint_delay(mono + sec, false, false, true, None), None);
+        panel.snapshot = Some(w38_fg_sample(key, stamp, 900, false, false));
+        assert!(panel.qam_framegen_report_at(stamp + sec, mono + sec).is_none());
+
+        let fresh = stamp + sec;
+        panel.snapshot = Some(w38_fg_sample(key, fresh, 905, false, false));
+        let (first_new, _) = panel.qam_framegen_report_at(fresh, mono + sec).unwrap();
+        assert_eq!((first_new.output_mfps, first_new.generated_count), (Some(81700), None));
+        let later = fresh + sec;
+        panel.snapshot = Some(w38_fg_sample(key, later, 909, false, false));
+        let (increment, _) = panel.qam_framegen_report_at(later, mono + 2 * sec).unwrap();
+        assert_eq!(increment.generated_count, Some(909));
     }
 
     #[test]
