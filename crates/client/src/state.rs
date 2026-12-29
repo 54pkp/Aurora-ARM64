@@ -303,7 +303,6 @@ pub struct State {
     /// Exactly the current pending reads for the bounded cache; never persisted.
     #[doc(hidden)]
     pub detail_news_pending: HashMap<(AppId, String), crate::DetailNewsRead>,
-    pub detail_status_posted: crate::read_cache::ReadCache<AppId, Result<(),String>,32>,
     /// Online, offline mode, or reconnecting.
     pub link: crate::Link,
     /// Play time recorded while not connected: game -> (seconds in all,
@@ -470,7 +469,6 @@ impl State {
     fn retire_detail_social(&mut self) {
         self.friends_gameplay.clear();
         self.retire_detail_news();
-        self.detail_status_posted.clear();
     }
 
     /// Once per cached app and language; reconnect or account change invalidates pending reads.
@@ -2533,9 +2531,6 @@ impl State {
                     self.detail_news_pending.remove(&key);
                     self.app_user_news.insert(key, Some(result.clone()));
                 }
-            }
-            Event::DetailStatusPosted { owner,app_id,result } => {
-                if self.accepts_detail(*owner,*app_id) {self.detail_status_posted.insert(*app_id,result.clone());}
             }
             Event::ConnectionError { message, .. } => {
                 *self = State {

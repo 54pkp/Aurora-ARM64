@@ -1656,7 +1656,6 @@ pub enum Command {
     /// Refresh a still-held launch review without consuming its offer or permitting launch.
     CheckHeldCloudCopy { source: CloudReportSource, scope: LaunchScope, review: Arc<()>, request: u64 },
     LoadAppUserNews { app_id: AppId, language: String, read: DetailNewsRead },
-    PostStatusToFriends { app_id: AppId, status_text: String, language: String },
     /// Explicit actual-login-scoped status post; receipt only via its handle.
     PostStatusScoped(StatusPostRequest),
     ReadHomeFriendThread(HomeFriendThreadRequest),
@@ -2068,7 +2067,6 @@ impl std::fmt::Debug for Command {
             Command::CartRemove { .. } => f.write_str("CartRemove"),
             Command::LoadFriendsGameplayInfo { app_id } => f.debug_struct("LoadFriendsGameplayInfo").field("app_id",app_id).finish(),
             Command::LoadAppUserNews { app_id,language,.. } => f.debug_struct("LoadAppUserNews").field("app_id",app_id).field("language",language).finish(),
-            Command::PostStatusToFriends { app_id,.. } => f.debug_struct("PostStatusToFriends").field("app_id",app_id).finish_non_exhaustive(),
             Command::PostStatusScoped(request) => f.debug_struct("PostStatusScoped")
                 .field("app_id", &request.ticket.app_id).field("attempt", &request.ticket.attempt).finish_non_exhaustive(),
             Command::Hub(hub::Request::PostStatus { app_id, .. }) => f.debug_struct("HubPostStatus").field("app_id", app_id).finish_non_exhaustive(),
@@ -2877,7 +2875,6 @@ pub enum Event {
     Hub(hub::Response),
     DetailFriendsGameplay { owner: SteamId, app_id: AppId, result: Result<model::detail_social::FriendsGameplayInfo,String> },
     DetailUserNews { read: DetailNewsRead, result: Result<Vec<model::detail_social::AppUserNewsEvent>,String> },
-    DetailStatusPosted { owner: SteamId, app_id: AppId, result: Result<(),String> },
 }
 
 /// How the client is connected to Steam right now.

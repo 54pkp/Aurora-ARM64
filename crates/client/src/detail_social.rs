@@ -405,25 +405,6 @@ pub(crate) async fn post_status_receipt_with<A: Fn() -> bool>(
     ).await
 }
 
-/// Compatibility worker uses its actual CM connection; W30's actor
-/// should additionally pass its exact revocable ticket to the above API.
-pub(crate) async fn post_status_receipt(conn: &Connection, owner: SteamId, app_id: AppId,
-    status_text: &str, refresh: &str, web: &crate::market::WebCache) -> StatusPostReceipt
-{
-    post_status_receipt_with(conn, owner, app_id, status_text, refresh, web, || true).await
-}
-
-pub(crate) async fn post_status(conn: Connection, owner: SteamId, app_id: AppId, status_text: String, requested: String,
-    refresh: String, web: crate::market::WebCache, sink: Sink)
-{
-    let language = language(&requested);
-    let receipt = post_status_receipt(&conn, owner, app_id, &status_text, &refresh, &web).await;
-    if !authenticated(&conn, owner) { return; }
-    let refresh_news = receipt.confirmed();
-    sink(Event::DetailStatusPosted { owner, app_id, result: receipt.into_legacy() });
-    if refresh_news { load_news(conn, owner, app_id, language, sink).await; }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +699,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_confirmed_post_news_refresh_only_replaces_its_registered_app_and_language() {
+        use crate::Event;
+        // The actual confirmed-post UI calls this State API. Other cached
+        // titles or language surfaces remain independent of its readback.
+        let mut s = fixture_news_state();
+        let old = news_read(s.refresh_app_user_news(42, "english").unwrap());
+        let french = news_read(s.refresh_app_user_news(42, "french").unwrap());
+        let other = news_read(s.refresh_app_user_news(43, "english").unwrap());
+        s.apply(&Event::DetailUserNews { read: french, result: Ok(fixture_news(42, 4)) });
+        s.apply(&Event::DetailUserNews { read: other, result: Ok(fixture_news(43, 5)) });
+        let latest = news_read(s.refresh_app_user_news(42, "ENGLISH").unwrap());
+        assert!(latest.matches(100, 8, 42, "english"));
+        assert!(latest.generation > old.generation);
+        assert_eq!(s.detail_news_pending.len(), 1);
+        assert_eq!(s.detail_news_pending.get(&(42, "english".into())), Some(&latest));
+        assert_eq!(s.app_user_news.get(&(42, "english".into())), Some(&None));
+        assert_eq!(s.app_user_news.get(&(42, "french".into())), Some(&Some(Ok(fixture_news(42, 4)))));
+        assert_eq!(s.app_user_news.get(&(43, "english".into())), Some(&Some(Ok(fixture_news(43, 5)))));
+        s.apply(&Event::DetailUserNews { read: old, result: Ok(fixture_news(42, 1)) });
+        assert_eq!(s.app_user_news.get(&(42, "english".into())), Some(&None));
+        s.apply(&Event::DetailUserNews { read: latest, result: Ok(fixture_news(42, 2)) });
+        assert_eq!(s.app_user_news.get(&(42, "english".into())), Some(&Some(Ok(fixture_news(42, 2)))));
+        assert_eq!(s.app_user_news.get(&(42, "french".into())), Some(&Some(Ok(fixture_news(42, 4)))));
+        assert_eq!(s.app_user_news.get(&(43, "english".into())), Some(&Some(Ok(fixture_news(43, 5)))));
+        assert!(s.detail_news_pending.is_empty());
     }
 
     #[test]

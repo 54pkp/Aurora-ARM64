@@ -2573,7 +2573,7 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
             Some(CommunityTarget::Room(*group_id, *chat_id)),
         Command::ClearAliases | Command::ResolveProfileUrl { .. }
         | Command::LoadFriendsGameplayInfo { .. } | Command::LoadAppUserNews { .. }
-        | Command::PostStatusToFriends { .. } | Command::PostStatusScoped(_)
+        | Command::PostStatusScoped(_)
         | Command::ResolveGroupInvite { .. } | Command::JoinChatGroup { .. } | Command::GroupScoped(_) => Some(CommunityTarget::Viewer),
         _ => None,
     }
@@ -12878,9 +12878,6 @@ async fn online(
                     }
                 }
                 Some(Command::PostStatusScoped(request)) => status_posts.submit(request, &st),
-                Some(Command::PostStatusToFriends { app_id,status_text,language }) => {
-                    if st.live_social() { tokio::spawn(crate::detail_social::post_status(conn.clone(),st.me,app_id,status_text,language,st.refresh_token.clone(),st.web.clone(),chat_sink.clone())); }
-                }
                 Some(Command::Hub(req)) => {
                     // Only the new exact Workshop item ticket has an
                     // authenticated transport contract. Old Item/read APIs
