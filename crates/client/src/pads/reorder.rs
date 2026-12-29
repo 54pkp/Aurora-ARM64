@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Default maximum number of active controller slots exposed to games/launcher.
 pub const DEFAULT_MAX_SLOTS: usize = 4;
@@ -395,12 +396,33 @@ fn suppress_until_neutral(guard: &mut LauncherPadSample, current: &mut LauncherP
     pending
 }
 
+// A fresh seal per change (and per manager clone). A retained ticket keeps its
+// old seal alive, so a later identical roster cannot revive it.
+#[derive(Debug, Default)]
+struct ReorderEpoch(Arc<()>);
+
+impl Clone for ReorderEpoch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// One deferred reorder, bound to the ordered live roster when it was captured.
+/// The physical key used for long-lived preference is not a connection proof.
+#[derive(Debug)]
+pub struct ReorderTicket {
+    epoch: Arc<()>,
+    from_slot: usize,
+    to_slot: usize,
+}
+
 /// Manages deterministic multi-gamepad slot assignment, user reordering, SDL3/evdev
 /// stream deduplication, zero-stuck-button disconnect/reconnect guards, and exit cleanup.
 #[derive(Debug, Clone)]
 pub struct ControllerSlotManager {
     max_slots: usize,
     has_inventory: bool,
+    reorder_epoch: ReorderEpoch,
     preferred_order: Vec<PhysicalDeviceKey>,
     // Bounded identity affinity, never a reservation: only live winners occupy slots.
     hotplug_order: Vec<PhysicalDeviceKey>,
@@ -428,6 +450,7 @@ impl ControllerSlotManager {
         Self {
             max_slots: max_slots.clamp(1, DEFAULT_MAX_SLOTS),
             has_inventory: false,
+            reorder_epoch: ReorderEpoch::default(),
             preferred_order: Vec::new(),
             hotplug_order: Vec::new(),
             slots: Vec::new(),
@@ -653,6 +676,11 @@ impl ControllerSlotManager {
                 self.awaiting_clean_reconnect.insert(s.stream_id);
             }
         }
+        // Include the ordered source streams, not just the persistent keys:
+        // reconnecting the same pad can leave the entire key order unchanged.
+        if self.slots != new_slots {
+            self.invalidate_reorder_confirmations();
+        }
         self.has_inventory = true;
         self.slots = new_slots.clone();
         self.suppressed_stream_ids = suppressed.clone();
@@ -666,8 +694,42 @@ impl ControllerSlotManager {
         }
     }
 
-    /// User-initiated controller reorder: move the controller currently in `from_slot`
-    /// to `to_slot` and persist the preference across future hotplugs.
+    /// Capture at the displayed roster, before deferring input. Both the source
+    /// and the destination are bound; neither index may be reinterpreted later.
+    pub fn capture_reorder(&self, from_slot: usize, to_slot: usize) -> Option<ReorderTicket> {
+        if !self.has_inventory
+            || from_slot == to_slot
+            || from_slot >= self.slots.len()
+            || to_slot >= self.slots.len()
+            || !self.released_before_inventory.is_empty()
+        {
+            return None;
+        }
+
+        Some(ReorderTicket {
+            epoch: Arc::clone(&self.reorder_epoch.0),
+            from_slot,
+            to_slot,
+        })
+    }
+
+    /// Apply a captured move once. Rejection leaves live order and preference
+    /// untouched. Callers must reconcile current input before confirming.
+    pub fn confirm_reorder(&mut self, ticket: ReorderTicket) -> bool {
+        if !Arc::ptr_eq(&self.reorder_epoch.0, &ticket.epoch) {
+            return false;
+        }
+        self.reorder(ticket.from_slot, ticket.to_slot)
+    }
+
+    /// Retire gestures when their interaction layer closes without clearing the
+    /// committed preference or changing ownership of any device.
+    pub fn invalidate_reorder_confirmations(&mut self) {
+        self.reorder_epoch = ReorderEpoch::default();
+    }
+
+    /// Immediate move of the current roster, e.g. restoring an existing order.
+    /// A delayed UI action must use capture/confirm instead of passing old indices.
     pub fn reorder(&mut self, from_slot: usize, to_slot: usize) -> bool {
         if from_slot >= self.slots.len() || to_slot >= self.slots.len() {
             return false;
@@ -695,6 +757,7 @@ impl ControllerSlotManager {
         }
         next_pref.truncate(2 * self.max_slots);
         self.preferred_order = next_pref;
+        self.invalidate_reorder_confirmations();
         true
     }
 
@@ -709,6 +772,7 @@ impl ControllerSlotManager {
     /// Clear user-defined ordering so the next [`reconcile`](Self::reconcile) restores
     /// default deterministic transport ordering (`BuiltIn -> Usb -> Bluetooth`).
     pub fn reset_order(&mut self) {
+        self.invalidate_reorder_confirmations();
         self.preferred_order.clear();
         self.hotplug_order.clear();
     }
@@ -756,6 +820,9 @@ impl ControllerSlotManager {
             .copied()
             .filter(|id| !present_ids.contains(id))
             .collect();
+        if !vanished.is_empty() {
+            self.invalidate_reorder_confirmations();
+        }
         for id in vanished {
             self.active_samples.remove(&id);
             self.reconnect_suppression.remove(&id);
@@ -794,6 +861,7 @@ impl ControllerSlotManager {
     /// Cleanly release all held buttons/axes on every active stream and restore all
     /// tracked original device ownerships in LIFO order. Safe to call multiple times.
     pub fn shutdown(&mut self) -> ExitCleanupReport {
+        self.invalidate_reorder_confirmations();
         let mut ids: BTreeSet<u32> = self.active_samples.keys().copied().collect();
         for slot in &self.slots {
             ids.insert(slot.stream_id);
@@ -1503,6 +1571,133 @@ mod tests {
         assert_eq!(PhysicalDeviceKey::from_hardware(0x28de, 0x1205, Some("sdl-1-4#ip=odin-0"), "Deck"),
                    PhysicalDeviceKey::from_hardware(0x045e, 0x028e, Some("linux-event2-9#ip=odin-0"), "XB"));
         assert_eq!(key(1, "64"), key(11, "64")); assert_ne!(key(1, "61"), key(1, "64"));
+    }
+
+    fn w52_reorder_fixture() -> [DiscoveredDevice; 3] {
+        [
+            dev(10, 1, 2, Some("sdl-10-1#ip=odin-0"), "Built-in", TransportKind::BuiltIn, InputSourceKind::Sdl3),
+            dev(20, 42, 2, Some("sdl-20-1#hw=61"), "Twin", TransportKind::Usb, InputSourceKind::Sdl3),
+            dev(30, 42, 2, Some("sdl-30-1#hw=62"), "Twin", TransportKind::Usb, InputSourceKind::Sdl3),
+        ]
+    }
+
+    #[test]
+    fn w52_reorder_rejects_recycled_stream_and_same_hardware_new_generation() {
+        let [builtin, first, second] = w52_reorder_fixture();
+        let mut m = ControllerSlotManager::default();
+        m.reconcile(&[builtin.clone(), first.clone(), second.clone()]);
+        assert!(m.reorder(1, 2));
+        let saved = m.preferred_order().to_vec();
+
+        let move_out = m.capture_reorder(2, 1).unwrap();
+        let replacement = dev(20, 42, 2, Some("sdl-20-2#hw=63"), "Twin", TransportKind::Usb, InputSourceKind::Sdl3);
+        assert_ne!(first.physical_key, replacement.physical_key);
+        m.reconcile(&[second.clone(), replacement, builtin.clone()]);
+        let active = m.slots().to_vec();
+        assert_eq!(active.iter().map(|s| s.stream_id).collect::<Vec<_>>(), [10, 30, 20]);
+        assert!(!m.confirm_reorder(move_out));
+        assert_eq!(m.slots(), active);
+        assert_eq!(m.preferred_order(), saved);
+
+        m.reconcile(&[builtin.clone(), first.clone(), second.clone()]);
+        let move_out = m.capture_reorder(2, 1).unwrap();
+        let returning = dev(21, 42, 2, Some("sdl-21-3#hw=61"), "Twin", TransportKind::Usb, InputSourceKind::Sdl3);
+        assert_eq!(first.physical_key, returning.physical_key);
+        m.reconcile(&[returning, builtin, second]);
+        assert!(!m.confirm_reorder(move_out));
+        assert_eq!(m.preferred_order(), saved);
+        assert_eq!(m.slots().iter().map(|s| s.stream_id).collect::<Vec<_>>(), [10, 30, 21]);
+    }
+
+    #[test]
+    fn w52_reorder_rejects_aba_but_allows_one_fresh_confirmation() {
+        let [builtin, first, second] = w52_reorder_fixture();
+        let all = [builtin.clone(), first, second.clone()];
+        let mut m = ControllerSlotManager::default();
+        m.reconcile(&all);
+        let original = m.slots().to_vec();
+        let before_hotplug = m.capture_reorder(1, 2).unwrap();
+        m.reconcile(&[builtin, second]);
+        m.reconcile(&all);
+        assert_eq!(m.slots(), original);
+        assert!(!m.confirm_reorder(before_hotplug));
+        assert!(m.preferred_order().is_empty());
+
+        let before_swap = m.capture_reorder(1, 2).unwrap();
+        assert!(m.reorder(1, 2));
+        assert!(m.reorder(2, 1));
+        assert_eq!(m.slots(), original);
+        assert!(!m.confirm_reorder(before_swap));
+
+        let first_confirm = m.capture_reorder(1, 2).unwrap();
+        let replay = m.capture_reorder(1, 2).unwrap();
+        m.reconcile(&[all[2].clone(), all[1].clone(), all[0].clone()]);
+        assert!(m.confirm_reorder(first_confirm));
+        assert!(!m.confirm_reorder(replay));
+        assert_eq!(m.slots().iter().map(|s| s.stream_id).collect::<Vec<_>>(), [10, 30, 20]);
+    }
+
+    #[test]
+    fn w52_reorder_requires_a_new_gesture_after_frame_loss_before_discovery() {
+        let all = w52_reorder_fixture();
+        let mut m = ControllerSlotManager::default();
+        m.reconcile(&all);
+        let mut frame = LauncherPadFrame {
+            connected: 3,
+            pads: vec![pad(10, 0), pad(20, 0), pad(30, 0)],
+        };
+        m.filter_frame(&mut frame);
+        let old = m.capture_reorder(1, 2).unwrap();
+
+        frame.pads.retain(|p| p.id != 20);
+        assert_eq!(m.filter_frame(&mut frame), [neutral_sample(20)]);
+        assert_eq!(m.slots().len(), 3);
+        assert!(!m.confirm_reorder(old));
+        assert!(m.capture_reorder(1, 2).is_none());
+        assert!(m.preferred_order().is_empty());
+
+        frame.pads.push(pad(20, 0));
+        assert!(m.filter_frame(&mut frame).is_empty());
+        let fresh = m.capture_reorder(1, 2).unwrap();
+        assert!(m.confirm_reorder(fresh));
+    }
+
+    #[test]
+    fn w52_reorder_layer_exit_and_manager_reset_reject_previous_gestures() {
+        let all = w52_reorder_fixture();
+        let mut m = ControllerSlotManager::default();
+        m.reconcile(&all);
+        let initial = m.capture_reorder(1, 2).unwrap();
+        assert!(m.confirm_reorder(initial));
+        let saved = m.preferred_order().to_vec();
+        let owner = DeviceOwnershipRecord {
+            device_path: "synthetic-event10".into(),
+            physical_key: all[0].physical_key.clone(),
+            original_owner: "fixture".into(),
+            original_mode: 0o640,
+            exclusive_grab: false,
+        };
+        assert!(m.ownership_mut().acquire(owner.clone()));
+
+        let other_manager = m.capture_reorder(1, 2).unwrap();
+        assert!(!m.clone().confirm_reorder(other_manager));
+
+        let leaving = m.capture_reorder(1, 2).unwrap();
+        m.invalidate_reorder_confirmations();
+        assert!(!m.confirm_reorder(leaving));
+        assert_eq!(m.preferred_order(), saved);
+        assert_eq!(m.ownership().active_records(), std::slice::from_ref(&owner));
+
+        let old_session = m.capture_reorder(1, 2).unwrap();
+        assert_eq!(m.shutdown().restored_ownerships, [owner]);
+        m.reconcile(&all);
+        assert!(!m.confirm_reorder(old_session));
+        assert_eq!(m.preferred_order(), saved);
+        let before_reset = m.capture_reorder(1, 2).unwrap();
+        m.reset_order();
+        assert!(!m.confirm_reorder(before_reset));
+        m.reconcile(&all);
+        assert_eq!(m.slots().iter().map(|s| s.stream_id).collect::<Vec<_>>(), [10, 20, 30]);
     }
 
     #[test]
