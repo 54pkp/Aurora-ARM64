@@ -7214,24 +7214,57 @@ fn authorized_static_empty_cards_keep_exact_source_and_obey_filter() {
     assert!(removed.resolve(selected.as_ref(), 41).is_none());
 }
 
-/// The existing All/Installed choices remain library-wide. The two compact
-/// filter owners use genuine members of this visit, before the selected
-/// language/query can remove other choices from the catalog.
-fn steam_library_language_candidate(
+struct SteamLibraryCatalogFacets {
+    genres: bool,
+    languages: bool,
+}
+
+/// The compact drawers share their candidate scope: visible game members,
+/// before any current search or facet makes the other choices disappear.
+fn steam_library_catalog_facets(
     tab: super::steam_ui::library::LibraryTab,
     app: AppId,
     favorite: bool,
     collection: Option<&std::collections::BTreeSet<AppId>>,
-) -> bool {
+) -> SteamLibraryCatalogFacets {
     use super::steam_ui::library::LibraryTab;
-    if tab.has_gap16_filter_sheet() {
-        return true;
+    let member = match tab {
+        LibraryTab::Favorites => Some(favorite),
+        LibraryTab::Collections => Some(collection.is_some_and(|members| members.contains(&app))),
+        _ => None,
+    };
+    SteamLibraryCatalogFacets {
+        genres: member.unwrap_or(true),
+        languages: member.unwrap_or_else(|| tab.has_gap16_filter_sheet()),
     }
-    match tab {
-        LibraryTab::Favorites => favorite,
-        LibraryTab::Collections => collection.is_some_and(|members| members.contains(&app)),
-        _ => false,
+}
+
+fn count_steam_library_genres(
+    counts: &mut std::collections::HashMap<&'static str, usize>,
+    genres: &[u32],
+) {
+    // Catalog rows are already unique by AppId. Duplicate genres on one row
+    // must not give that app more votes than another scoped member.
+    for (index, &id) in genres.iter().enumerate() {
+        if let Some(label) = steam_genre_name(id)
+            && !genres[..index].contains(&id)
+        {
+            *counts.entry(label).or_default() += 1;
+        }
     }
+}
+
+fn ranked_steam_library_genres(
+    counts: std::collections::HashMap<&'static str, usize>,
+    selected: Option<&str>,
+) -> Vec<String> {
+    let mut ranked: Vec<_> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut tags: Vec<_> = ranked.into_iter().take(16).map(|(label, _)| label.to_owned()).collect();
+    // An applied filter stays removable even when the user changes scope
+    // and the new member list has no matching games.
+    super::steam_ui::library::retain_selected_facet(&mut tags, selected);
+    tags
 }
 
 #[test]
@@ -7249,7 +7282,7 @@ fn w40_library_language_candidates_use_real_favorite_and_collection_members() {
     let drill = BTreeSet::from([2, 3, 99]);
     let project = |tab, membership: Option<&BTreeSet<AppId>>| owned.iter()
         .filter(|(app, favorite, hidden, _)| !*hidden
-            && steam_library_language_candidate(tab, *app, *favorite, membership))
+            && steam_library_catalog_facets(tab, *app, *favorite, membership).languages)
         .flat_map(|(_, _, _, names)| names.iter().copied())
         .filter(|name| !name.trim().is_empty())
         .collect::<BTreeSet<_>>();
@@ -7259,6 +7292,42 @@ fn w40_library_language_candidates_use_real_favorite_and_collection_members() {
     assert!(project(LibraryTab::Collections, None).is_empty());
     assert!(project(LibraryTab::NonSteam, Some(&root)).is_empty());
     assert_eq!(project(LibraryTab::AllGames, None), project(LibraryTab::Installed, None));
+}
+
+#[test]
+fn w52_library_genre_facets_rank_visible_members_without_duplicate_votes() {
+    use super::steam_ui::library::LibraryTab;
+    use std::collections::{BTreeSet, HashMap};
+    let rows: [(AppId, bool, bool, &[u32]); 7] = [
+        (1, true, true, &[1, 1, 4, 999]),
+        (2, true, true, &[9, 4]),
+        (3, true, false, &[23, 2]),
+        (4, false, true, &[3, 4]),
+        (5, false, true, &[3, 3, 25]),
+        (6, false, true, &[2, 2]),
+        (7, false, true, &[2]),
+    ];
+    let root = BTreeSet::from([2, 3, 4, 5, 99]);
+    let drill = BTreeSet::from([4, 5, 99]);
+    let empty = BTreeSet::new();
+    let project = |tab, membership: Option<&BTreeSet<AppId>>, selected: Option<&str>| {
+        let mut counts = HashMap::new();
+        for (app, favorite, visible_game, genres) in rows {
+            if visible_game && steam_library_catalog_facets(tab, app, favorite, membership).genres {
+                count_steam_library_genres(&mut counts, genres);
+            }
+        }
+        ranked_steam_library_genres(counts, selected)
+    };
+    assert_eq!(project(LibraryTab::Favorites, None, None), ["Casual", "Action", "Racing"]);
+    assert_eq!(project(LibraryTab::Collections, Some(&root), None), ["Casual", "RPG", "Adventure", "Racing"]);
+    assert_eq!(project(LibraryTab::Collections, Some(&drill), Some("rpg")), ["RPG", "Adventure", "Casual"]);
+    assert!(project(LibraryTab::Collections, Some(&empty), None).is_empty());
+    assert_eq!(project(LibraryTab::Collections, Some(&empty), Some("rpg")), ["rpg"]);
+    assert_eq!(project(LibraryTab::Favorites, None, Some("rpg")), ["Casual", "Action", "Racing", "rpg"]);
+    let all = project(LibraryTab::AllGames, None, None);
+    assert!(all.iter().any(|tag| tag == "Strategy"));
+    assert_eq!(all, project(LibraryTab::Installed, None, None));
 }
 
 fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
@@ -7370,7 +7439,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         non_steam: non_steam_count,
         ..Default::default()
     };
-    let mut genre_counts: HashMap<String, usize> = HashMap::new();
+    let mut genre_counts = HashMap::new();
 
     // Aggregate current friend presence once per view, not once per library row.
     let mut friends_by_app = HashMap::<AppId,u32>::new();
@@ -7386,14 +7455,10 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let mut languages = BTreeSet::new();
     let mut raw_games = Vec::new();
     let collection_root = active_tab==LibraryTab::Collections && drilled.is_none();
-    let all_collection_language_members: Option<BTreeSet<AppId>> = (collect_languages && collection_root)
+    let root_facet_members: Option<BTreeSet<AppId>> = collection_root
         .then(|| collection_members.values().flat_map(|members| members.iter().copied()).collect());
-    let language_collection = if collect_languages && active_tab == LibraryTab::Collections {
-        drilled.as_ref().and_then(|(key, _)| collection_members.get(key))
-            .or(all_collection_language_members.as_ref())
-    } else {
-        None
-    };
+    let drilled_members = drilled.as_ref().and_then(|(key, _)| collection_members.get(key));
+    let facet_members = drilled_members.or(root_facet_members.as_ref());
     let filtered_collection_root=collection_root && (steam_filter.active_filter_count()>0 || !query.is_empty());
     let mut eligible_collection_members=BTreeSet::new();
 
@@ -7429,15 +7494,14 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 counts.remote_play += 1;
             }
             if let Some(o) = e.owned {
-                if collect_languages && steam_library_language_candidate(
-                    active_tab, e.app_id, favorites.contains(&e.app_id), language_collection,
-                ) {
+                let facets = steam_library_catalog_facets(
+                    active_tab, e.app_id, favorites.contains(&e.app_id), facet_members,
+                );
+                if collect_languages && facets.languages {
                     languages.extend(o.supported_languages.iter().map(String::as_str).filter(|s| !s.trim().is_empty()));
                 }
-                for &gid in &o.genres {
-                    if let Some(label) = steam_genre_name(gid) {
-                        *genre_counts.entry(label.to_string()).or_insert(0) += 1;
-                    }
+                if facets.genres {
+                    count_steam_library_genres(&mut genre_counts, &o.genres);
                 }
             }
         }
@@ -7451,8 +7515,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             LibraryTab::Installed => game && game_installed,
             LibraryTab::Favorites => game && favorites.contains(&e.app_id),
             LibraryTab::RemotePlay => game && remote_apps.contains(&e.app_id),
-            LibraryTab::Collections => drilled.as_ref().and_then(|(key, _)| collection_members.get(key))
-                .is_some_and(|members| members.contains(&e.app_id)),
+            LibraryTab::Collections => drilled_members.is_some_and(|members| members.contains(&e.app_id)),
             LibraryTab::NonSteam => false,
             LibraryTab::Soundtracks => soundtrack,
         };
@@ -7594,11 +7657,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         aliases.as_ref(), sort_names);
     let games: Vec<LibraryCapsuleItem> = raw_games.into_iter().map(|r| r.item).collect();
 
-    let mut tag_list: Vec<(String, usize)> = genre_counts.into_iter().collect();
-    tag_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut available_tags: Vec<String> = tag_list.into_iter().take(16).map(|(g, _)| g).collect();
+    let available_tags = ranked_steam_library_genres(genre_counts, steam_filter.genre_tag.as_deref());
     let mut available_languages: Vec<String> = languages.into_iter().map(str::to_owned).collect();
-    super::steam_ui::library::retain_selected_facet(&mut available_tags, steam_filter.genre_tag.as_deref());
     super::steam_ui::library::retain_selected_facet(&mut available_languages, steam_filter.extra.language.as_deref());
 
     let deck_filter = if steam_filter.deck_verified_only {
