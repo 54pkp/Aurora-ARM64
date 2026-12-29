@@ -156,6 +156,77 @@ pub(super) fn allow_lobby_invite(
         )
 }
 
+
+// Read-only actor admission for the explicit invite receipt. The UI
+// playing_revision is NOT compared to an unrelated actor counter: the
+// actor-minted StopReviewTicket binds the exact original native launch.
+fn scoped_invite_witness(st: &Online, scope: &crate::invite_receipt::Scope)
+    -> Result<crate::invite_receipt::LobbyWitness, crate::LobbyInviteStatus> {
+    use crate::LobbyInviteStatus as Status;
+    if scope.owner == 0 || scope.owner != st.me || scope.login == 0
+        || scope.login != st.launch_epoch || st.playing != Some(scope.app) {
+        return Err(Status::Expired);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        if st.stop_reviews.ready != Some(scope.launch)
+            || !scope.launch.matches(st.me, st.launch_epoch, scope.app) {
+            return Err(Status::Expired);
+        }
+        if !st.live_social() || live_game(st) != Some(scope.app) {
+            return Err(Status::Expired);
+        }
+        if st.account == "demo" || !st.voice.friends_ready
+            || !crate::chat_delivery::may_invite(st.me, scope.owner, scope.friend,
+                st.friends.get(&scope.friend).copied()) {
+            return Err(Status::Denied);
+        }
+        let token = st.launch_tokens.get(&scope.app).ok_or(Status::Expired)?;
+        st.ipc.invite_lobby_witness(token, crate::invite_receipt::LobbyContext {
+            owner: st.me, login: st.launch_epoch, transport: st.generation, app: scope.app,
+        }, scope.lobby).ok_or(Status::Expired)
+    }
+    // Existing legacy invite stays compatible on other platforms. No
+    // authoritative native run proof there means no new receipt capability.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { Err(Status::Denied) }
+}
+
+pub(super) fn invite_review_current(st: &Online, review: &crate::invite_receipt::ActorReview) -> bool {
+    scoped_invite_witness(st, &review.scope).is_ok_and(|proof| review.current(&proof))
+}
+
+pub(super) fn handle_scoped_lobby_invite(st: &Online, request: crate::LobbyInviteRequest,
+    review: &mut Option<crate::invite_receipt::ActorReview>) {
+    use crate::{LobbyInviteResult as Result, LobbyInviteStatus as Status};
+    use crate::invite_receipt::{ActorReview, Phase};
+    let Some(work) = request.claim() else { return; }; // clone already consumed
+    if !work.current() { work.finish(Result::Finished(Status::Expired)); return; }
+    let scope = work.scope;
+    let proof = match scoped_invite_witness(st, &scope) {
+        Ok(proof) => proof,
+        Err(error) => { work.finish(Result::Finished(error)); return; }
+    };
+    // Sole existing final invite permission check, not merely local queue
+    // admission or a successful preflight. Never change recipient/destination.
+    if !allow_lobby_invite(st, scope.owner, scope.app, scope.lobby, scope.friend) {
+        work.finish(Result::Finished(Status::Denied)); return;
+    }
+    match &work.phase {
+        Phase::Prepare => {
+            let (active, offer) = ActorReview::new(scope, proof);
+            *review = Some(active);
+            work.finish(Result::Ready(offer));
+        }
+        Phase::Confirm(offer) => {
+            let status = crate::invite_receipt::submit_once(review, offer, &proof,
+                || work.current(),
+                || crate::ipc::lobby_invite(&st.conn, scope.app, scope.lobby, scope.friend).is_ok());
+            work.finish(Result::Finished(status));
+        }
+    }
+}
+
 pub(super) fn valid_presence(
     persona: Option<&Persona>,
     friend: SteamId,

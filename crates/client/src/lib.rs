@@ -18,6 +18,8 @@ pub mod hub;
 pub mod read_cache;
 pub mod ingame;
 pub mod ipc;
+mod invite_receipt;
+pub use invite_receipt::{LobbyInviteOffer, LobbyInvitePending, LobbyInviteRequest, LobbyInviteResult, LobbyInviteStatus};
 pub mod text_request;
 pub use launch::STANDALONE_ARM;
 pub use launch::armada_session;
@@ -1319,6 +1321,7 @@ pub enum Command {
     /// Invite a friend into the running game's lobby: lets them in (private
     /// lobbies) and sends a game invite that joins it.
     InviteToLobby { owner: SteamId, app_id: AppId, lobby: u64, friend: SteamId },
+    InviteToLobbyScoped(LobbyInviteRequest),
     /// Send a friend request, or accept one you received.
     AddFriend { steam_id: SteamId },
     /// Remove a friend, or ignore a friend request.
@@ -1879,6 +1882,7 @@ impl std::fmt::Debug for Command {
             Command::SendMessage { to, text } => f.debug_struct("SendMessage").field("to", to).field("text", text).finish(),
             Command::SendChatAttachment { recipient, .. } => f.debug_struct("SendChatAttachment").field("recipient", recipient).finish_non_exhaustive(),
             Command::InviteToLobby { owner: _, app_id, lobby, friend } => f.debug_struct("InviteToLobby").field("app_id", app_id).field("lobby", lobby).field("friend", friend).finish(),
+            Command::InviteToLobbyScoped(_) => f.write_str("InviteToLobbyScoped"),
             Command::AddFriend { steam_id } => f.debug_struct("AddFriend").field("steam_id", steam_id).finish(),
             Command::RemoveFriend { steam_id } => f.debug_struct("RemoveFriend").field("steam_id", steam_id).finish(),
             Command::DecideFriendRequest(_) => f.debug_struct("DecideFriendRequest").finish_non_exhaustive(),
@@ -3331,7 +3335,7 @@ mod sleep_transfer_origin_tests {
         let (tx, rx) = mpsc::unbounded_channel();
         (Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()),
             transfer_origin: Default::default(), legacy_link_origin: Default::default(),
-            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default() }, rx)
+            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default() }, rx)
     }
 
     fn grant(rx: &mut mpsc::UnboundedReceiver<session::Queued>) -> SleepGrant {
@@ -3991,6 +3995,7 @@ pub struct Client {
     generations: Arc<std::sync::Mutex<launch::LaunchGenerations>>,
     voice_rooms: VoiceRooms,
     current_controller: input_config::community::CurrentControllerSlot,
+    invite_lane: invite_receipt::InviteLane,
 }
 
 #[derive(Clone)]
@@ -4008,13 +4013,13 @@ impl Client {
         let voice_rooms = VoiceRooms::default();
         rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone()));
         Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(),
-            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms, current_controller: Default::default() }
+            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms, current_controller: Default::default(), invite_lane: Default::default() }
     }
 
     /// Create a client whose commands go to a custom channel (e.g. demo mode or tests).
     pub fn from_sender(tx: mpsc::UnboundedSender<Command>) -> Self {
         Self { tx: ClientTx::Custom(tx), transfer_origin: Default::default(),
-            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default() }
+            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default() }
     }
 
     /// Event-driven mirror of the actual GUI state revision, never a polling clock.

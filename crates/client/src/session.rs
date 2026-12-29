@@ -2959,7 +2959,7 @@ mod j1_voice_routing_tests {
         let client = crate::Client {
             tx: crate::ClientTx::Engine(tx, CloudInbox::default()),
             transfer_origin: Default::default(), legacy_link_origin: Default::default(),
-            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(),
+            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default(),
         };
         let session = VoiceSessionScope { account: 7, epoch: 2 };
         let groups = crate::chat_groups::ActiveGroups::default();
@@ -2997,7 +2997,7 @@ mod j1_voice_routing_tests {
         let client = crate::Client {
             tx: crate::ClientTx::Engine(tx, CloudInbox::default()),
             transfer_origin: Default::default(), legacy_link_origin: Default::default(),
-            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(),
+            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default(),
         };
         let session = VoiceSessionScope { account: 7, epoch: 2 };
         let call = VoiceCallScope { session, generation: 3, target: CallTarget::Room { group: 4, room: 5 } };
@@ -9593,6 +9593,7 @@ async fn online(
     let mut community_floor = community_order();
     let mut status_posts = StatusPostWindow::default();
     let mut home_thread_read: Option<HomeThreadRead> = None;
+    let mut lobby_invite_review: Option<crate::invite_receipt::ActorReview> = None;
     let mut group_requests = crate::chat_groups::GroupWindow::default();
     launch::repair_registry();
     let (ipc_server, mut ipc_rx) = crate::ipc::Server::start();
@@ -10400,6 +10401,9 @@ async fn online(
         let transport_events = st.profile_events.chat.clone();
         let chat_sink = &transport_events;
         let mut cloud_review = None;
+        if lobby_invite_review.as_ref().is_some_and(|review| !friend_join::invite_review_current(&st, review)) {
+            lobby_invite_review = None;
+        }
         if home_thread_read.as_ref().is_some_and(|job| !job.current(&st)) {
             if let Some(job) = home_thread_read.take() {
                 job.request.send(crate::HomeFriendThreadReply::Unknown);
@@ -11798,6 +11802,9 @@ async fn online(
                     crate::chat_groups::set_preferences(st.conn.clone(), st.me, st.active_groups.clone(), group_id, unread_muted, desktop_level, chat_sink.clone());
                 }
                 Some(Command::SearchGroupMembers { group_id, query }) => crate::chat_groups::search_members(st.conn.clone(), group_id, query, chat_sink.clone()),
+                Some(Command::InviteToLobbyScoped(request)) => {
+                    friend_join::handle_scoped_lobby_invite(&st, request, &mut lobby_invite_review);
+                }
                 Some(Command::InviteToLobby { owner, app_id, lobby, friend }) => {
                     if !friend_join::allow_lobby_invite(&st, owner, app_id, lobby, friend) {
                         continue;
@@ -11805,7 +11812,9 @@ async fn online(
                     // Steam's own lobby invite: it lets them in (private and
                     // friends-only lobbies) and Steam writes the [lobbyinvite]
                     // chat message every client shows.
-                    crate::ipc::lobby_invite(&st.conn, app_id, lobby, friend);
+                    if crate::ipc::lobby_invite(&st.conn, app_id, lobby, friend).is_err() {
+                        tracing::warn!("lobby invite transport submission failed");
+                    }
                 }
                 Some(Command::LoadHistory { friend }) => {
                     if let Some(order) = community_stamp { st.active_groups.history_left(None, order); }
@@ -14417,6 +14426,14 @@ impl Online {
             | crate::ipc::EMSG_P2P_CONNECTION_INFO => {
                 // Lobby changes, lobby chat and P2P signals for running games.
                 if let Some((app_id, event)) = crate::ipc::game_event(&p) {
+                    // Existing authenticated self-left event is a positive
+                    // revocation of the invite witness, never a permission.
+                    if let crate::ipc::protocol::GameEvent::LobbyMember { lobby, user, joined: false, .. } = &event
+                        && *user == self.me && let Some(token) = self.launch_tokens.get(&app_id) {
+                        self.ipc.revoke_matching_invite_lobby(token, crate::invite_receipt::LobbyContext {
+                            owner: self.me, login: self.launch_epoch, transport: self.generation, app: app_id,
+                        }, *lobby);
+                    }
                     self.ipc.push(app_id, event);
                 }
             }
@@ -17347,10 +17364,20 @@ impl Online {
             Request::LobbyCreate { kind, max_members } => {
                 let name = self.my_name();
                 let sink = _sink.clone();
+                // Observe the original successful response only for this
+                // actual current registered launch; no change to the call.
+                let witness = if self.launch_tokens.get(&app_id) == Some(&token) {
+                    self.ipc.begin_invite_lobby_change(&token, crate::invite_receipt::LobbyContext {
+                        owner: me, login: self.launch_epoch, transport: self.generation, app: app_id,
+                    })
+                } else { None };
                 tokio::spawn(async move {
                     let (eresult, lobby) = crate::ipc::lobby_create(&conn, app_id, kind, max_members, &name).await;
                     tracing::info!("game {app_id} created lobby {lobby}: result {eresult}");
                     if eresult == eresult::OK {
+                        if conn.is_logged_on() && !conn.is_closed() && conn.steam_id() == me {
+                            if let Some(witness) = witness { witness.confirm(lobby); }
+                        }
                         crate::ipc::lobby_refresh(&conn, app_id, lobby);
                         sink(Event::GameLobby { app_id, lobby: Some(lobby) });
                     }
@@ -17360,17 +17387,29 @@ impl Online {
             Request::LobbyJoin { lobby } => {
                 let name = self.my_name();
                 let sink = _sink.clone();
+                let witness = if self.launch_tokens.get(&app_id) == Some(&token) {
+                    self.ipc.begin_invite_lobby_change(&token, crate::invite_receipt::LobbyContext {
+                        owner: me, login: self.launch_epoch, transport: self.generation, app: app_id,
+                    })
+                } else { None };
                 tokio::spawn(async move {
                     let id = lobby;
                     let (response, lobby) = crate::ipc::lobby_join(&conn, app_id, lobby, &name).await;
                     // EChatRoomEnterResponse 1 = success.
                     if response == 1 {
+                        if conn.is_logged_on() && !conn.is_closed() && conn.steam_id() == me
+                            && lobby.as_ref().is_some_and(|confirmed| confirmed.id == id) {
+                            if let Some(witness) = witness { witness.confirm(id); }
+                        }
                         sink(Event::GameLobby { app_id, lobby: Some(id) });
                     }
                     let _ = reply.send(Reply::LobbyJoined { response, lobby });
                 });
             }
             Request::LobbyLeave { lobby } => {
+                if self.launch_tokens.get(&app_id) == Some(&token) {
+                    self.ipc.revoke_invite_lobby(&token, app_id);
+                }
                 _sink(Event::GameLobby { app_id, lobby: None });
                 crate::ipc::lobby_leave(&conn, app_id, lobby);
                 let _ = reply.send(Reply::Ok);
@@ -17400,8 +17439,10 @@ impl Online {
                 let _ = reply.send(Reply::Ok);
             }
             Request::LobbyInvite { lobby, user } => {
-                crate::ipc::lobby_invite(&conn, app_id, lobby, user);
-                let _ = reply.send(Reply::Ok);
+                let result = crate::ipc::lobby_invite(&conn, app_id, lobby, user);
+                let _ = reply.send(if result.is_ok() { Reply::Ok } else {
+                    Reply::Err { message: "Lobby invite transport submission failed".into() }
+                });
             }
             Request::Signal { to, data, lobby } => {
                 crate::ipc::signal(&conn, app_id, me, to, &data, lobby);
