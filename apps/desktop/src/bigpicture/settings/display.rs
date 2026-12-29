@@ -685,6 +685,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 launcher_scope, dock_visible);
             insert_night_advanced(&mut rows, bp.page_focus_epoch, ctx, color_paint, night_wake,
                 !bp.settings.display_hdr_protected() && !f.app.demo && !f.app.exiting);
+            if let Some(index) = rows.iter().position(|row| matches!(row, Row::Button {key, ..} if key == ADVANCED_VIEW)) {
+                rows.insert(index + 1, magnifier_scale_row(&bp.settings.accessibility_cfg,
+                    bp.page_focus_epoch, !f.app.demo && !f.app.exiting));
+            }
             if let Some(index) = rows.iter().position(|row| matches!(row, Row::Choice {key, ..} if key == "disp-acc-text-scale")) {
                 rows.insert(index + 1, super::account::view_scale_row(bp, f, Some(ctx)));
                 rows.splice(index + 2..index + 2, scale_preview_actions(bp, ctx));
@@ -1341,6 +1345,60 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
     brightness
 }
 
+const MAGNIFIER_SCALE: &str = "disp-magnifier-scale";
+
+fn magnifier_pct(cfg: &accessibility::AccessibilityConfig) -> u16 {
+    (accessibility::effective_magnifier_zoom(cfg) * 100.0).round() as u16
+}
+
+fn save_magnifier_scale(
+    live: &mut accessibility::AccessibilityConfig, shown: u16, next: u16,
+    persist: impl FnOnce(&accessibility::AccessibilityConfig, &accessibility::AccessibilityConfig)
+        -> std::io::Result<accessibility::AccessibilityConfig>,
+) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind};
+    if magnifier_pct(live) != shown {
+        return Err(Error::new(ErrorKind::WouldBlock, "magnifier scale changed"));
+    }
+    if shown == next { return Ok(false); }
+    let expected = live.clone().sanitized();
+    let mut desired = expected.clone();
+    if !desired.set_magnifier_zoom_pct(next) {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid magnifier scale"));
+    }
+    let observed = persist(&expected, &desired)?;
+    if magnifier_pct(&observed) != next {
+        return Err(Error::new(ErrorKind::WouldBlock, "magnifier scale not confirmed"));
+    }
+    *live = observed;
+    Ok(true)
+}
+
+fn magnifier_scale_row(cfg: &accessibility::AccessibilityConfig, visit: u64, enabled: bool) -> Row {
+    let levels = accessibility::MAGNIFIER_ZOOM_STEPS;
+    let shown = magnifier_pct(cfg);
+    let selected = levels.iter().position(|&level| level == shown);
+    let enabled = enabled && selected.is_some();
+    let index = selected.unwrap_or_default();
+    let title = i18n::steam_loc_or("#Settings_Display_Mangifier_Scale", t!("Magnifier Scale"));
+    let step = StepAct { menu: None, run: Box::new(move |bp, f, ctx, change| {
+        if !enabled || bp.page_focus_epoch != visit || bp.settings.section != DISPLAY || bp.in_game()
+            || !listed_dropdown_root(bp) || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+            || !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx))
+        { return; }
+        let next = levels[change.index(levels.len(), index)];
+        if let Err(error) = save_magnifier_scale(&mut bp.settings.accessibility_cfg, shown, next,
+            display_ergonomics::commit_accessibility_appearance) {
+            display_save_error(f.actions, t!("Could not save accessibility settings."), error);
+        }
+        ctx.request_repaint();
+    }) };
+    use_wide_slider(choice(MAGNIFIER_SCALE, &title, "", format!("{shown}%"),
+        !enabled || index == 0, !enabled || index + 1 == levels.len(), step),
+        WideSlider { kind: WideSliderKind::Magnifier, steps: levels.len(), enabled },
+        index as f32 / (levels.len() - 1) as f32)
+}
+
 const ADVANCED_VIEW: &str = "disp-night-advanced-view";
 pub(super) const NIGHT_KELVIN: &str = "disp-night-kelvin";
 const NIGHT_RESET: &str = "disp-night-reset-tint";
@@ -1484,6 +1542,38 @@ mod w06_display_controls_tests {
 
     fn fixture_choice(key: &str) -> Row {
         choice(key, key, "", "value".into(), false, false, step_act(|_,_,_,_| {}))
+    }
+
+    #[test]
+    fn w52_magnifier_rail_uses_confirmed_lens_levels_without_changing_view_scale() {
+        let mut cfg = accessibility::AccessibilityConfig::default();
+        cfg.set_ui_text_scale_pct(125);
+        let original = cfg.clone();
+        let mut raw = serde_json::to_value(&cfg).unwrap();
+        raw["future"] = serde_json::json!(19);
+        for (before, next, position) in [(150, 200, 0.5), (200, 300, 1.0), (300, 150, 0.0)] {
+            assert!(save_magnifier_scale(&mut cfg, before, next, |from, to| {
+                display_ergonomics::merge_preference_fields(from, to, from, &mut raw)
+            }).unwrap());
+            assert_eq!(raw["future"], 19);
+            assert_eq!(cfg.ui_text_scale_pct, 125);
+            assert_eq!(cfg.ui_view_scale, original.ui_view_scale);
+            assert_eq!(cfg.magnifier_zoom, original.magnifier_zoom);
+            assert_eq!(magnifier_pct(&cfg), next);
+            let Row::Choice { key, value, wide_slider: Some(slider), slider_fraction, .. }
+                = magnifier_scale_row(&cfg, 3, true) else { panic!() };
+            assert_eq!(key, MAGNIFIER_SCALE);
+            assert_eq!(value, format!("{next}%"));
+            assert_eq!(slider.kind, WideSliderKind::Magnifier);
+            assert_eq!(slider.steps, 3);
+            assert_eq!(slider_fraction, Some(position));
+        }
+        let prior = cfg.clone();
+        assert!(save_magnifier_scale(&mut cfg, 200, 300, |_, _| panic!("stale paint")).is_err());
+        assert!(save_magnifier_scale(&mut cfg, 150, 175, |_, _| panic!("unsupported zoom")).is_err());
+        assert!(save_magnifier_scale(&mut cfg, 150, 200, |from, _| Ok(from.clone())).is_err());
+        assert!(save_magnifier_scale(&mut cfg, 150, 200, |_, _| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        assert_eq!(cfg, prior);
     }
 
     #[test]

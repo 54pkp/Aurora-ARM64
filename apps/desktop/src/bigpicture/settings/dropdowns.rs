@@ -142,6 +142,7 @@ pub(super) enum WideSliderKind {
     ColorVibrance,
     ColorTemperature,
     NightWarmth,
+    Magnifier,
     Reader,
 }
 
@@ -307,6 +308,7 @@ pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f
         WideSliderKind::Brightness => 74.0,
         WideSliderKind::TextScale | WideSliderKind::ViewScale => 92.0,
         WideSliderKind::Reader => 48.0,
+        WideSliderKind::Magnifier => 52.0,
         WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth => 64.0,
     };
     logical * primitives::sanitize_scale(scale)
@@ -341,7 +343,7 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
     let s = primitives::sanitize_scale(scale);
     let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
     let interior = (rect.width() - 2.0 * pad).max(0.0);
-    if kind == WideSliderKind::Reader {
+    if matches!(kind, WideSliderKind::Reader | WideSliderKind::Magnifier) {
         // Reader rows use the standard 250 x 24 right-aligned field inside
         // both card insets. Keep a real left-label allocation when narrow.
         if !rect.is_positive() || ![rect.left(), rect.right(), rect.top(), rect.bottom()].iter().all(|v| v.is_finite()) {
@@ -379,7 +381,7 @@ pub(super) fn settings_wide_slider_can_edit(slider: WideSlider, overlay: bool, f
 fn wide_slider_pointer_id(id: Id, kind: WideSliderKind, visit: u64, fraction: Option<f32>) -> Id {
     let range = id.with("settings-wide-range");
     // A later Display visit or changed draft cannot complete a previous drag.
-    if kind == WideSliderKind::ViewScale {
+    if matches!(kind, WideSliderKind::ViewScale | WideSliderKind::Magnifier) {
         range.with((visit, fraction.map(f32::to_bits)))
     } else { range }
 }
@@ -401,23 +403,50 @@ pub(super) fn settings_wide_slider_pick(slider: WideSlider, fraction: Option<f32
     settings_wide_slider_index(x, fraction, travel, slider.steps)
 }
 
-/// Reader controls have one compact label and a true full rail, no
-/// temperature ticks, endpoint captions, numeric value or shadow status.
-fn paint_settings_reader_slider(p: &Painter, rect: Rect, slider: WideSlider, fraction: Option<f32>,
-    label: &str, focused: bool, scale: f32, steam_launcher: bool,
+#[test]
+fn w52_magnifier_target_and_touch_steps_remain_inside_scaled_cards() {
+    let slider = WideSlider { kind: WideSliderKind::Magnifier, steps: 3, enabled: true };
+    let id = Id::new("synthetic-magnifier-range");
+    let pointer = |visit, fraction| wide_slider_pointer_id(id, slider.kind, visit, Some(fraction));
+    assert_ne!(pointer(1, 0.0), pointer(2, 0.0));
+    assert_ne!(pointer(1, 0.0), pointer(1, 0.5));
+    for scale in [1.0, 1.15, 1.3, 1.42, 1.5] {
+        for width in [320.0, 1007.0 * scale] {
+            let rect = Rect::from_min_size(pos2(20.0, 33.0), vec2(width, settings_wide_slider_height(slider.kind, scale)));
+            let (field, _) = settings_wide_slider_track(rect, slider.kind, scale);
+            assert!(rect.contains_rect(field));
+            assert_eq!(settings_wide_slider_pick(slider, Some(0.5), field, scale, field.left()), Some(0));
+            assert_eq!(settings_wide_slider_pick(slider, Some(0.0), field, scale, field.center().x), Some(1));
+            assert_eq!(settings_wide_slider_pick(slider, Some(0.0), field, scale, field.right()), Some(2));
+            assert!(!settings_wide_slider_can_edit(slider, true, Some(0.5)));
+        }
+    }
+}
+
+/// Reader and magnifier use the compact right-aligned field. Only the
+/// magnifier has a visible percentage between its label and track.
+fn paint_settings_inline_slider(p: &Painter, rect: Rect, slider: WideSlider, fraction: Option<f32>,
+    label: &str, value: &str, focused: bool, scale: f32, steam_launcher: bool,
     motion: Option<primitives::SpSliderFocus>) -> Rect {
     let s = primitives::sanitize_scale(scale);
-    let (field, _) = settings_wide_slider_track(rect, WideSliderKind::Reader, s);
+    let (field, _) = settings_wide_slider_track(rect, slider.kind, s);
     if !field.is_positive() { return field; }
     let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
     let left = rect.left() + steam_skin_settings::settings_field_inset(rect.width(), s);
-    let label_width = (field.left() - left - 12.0 * s).max(0.0);
+    let mut label_width = (field.left() - left - 12.0 * s).max(0.0);
     let enabled = settings_wide_slider_can_edit(slider, false, fraction);
     let label_color = if enabled { steam_skin_settings::COLOR_SETTING_LABEL } else { SpPalette::GREYNEUTRAL_10 };
     let text_factor = if steam_launcher {
         crate::bigpicture::steam_ui::settings_paint::text_scale_factor(
             crate::bigpicture::steam_ui::settings_paint::settings_text_scale_pct(p.ctx()))
     } else { 1.0 };
+    if slider.kind == WideSliderKind::Magnifier {
+        let font = w::font(16.0 * s * text_factor);
+        let width = paint::text_width(&p, value, font.clone()).min(label_width);
+        paint::line(&p, pos2(left + label_width, rect.center().y), Align2::RIGHT_CENTER,
+            value, font, label_color, width);
+        label_width = (label_width - width - 10.0 * s).max(0.0);
+    }
     if label_width > 0.0 {
         paint::line(&p, pos2(left, rect.center().y), Align2::LEFT_CENTER, label,
             w::font(16.0 * s * text_factor), label_color, label_width);
@@ -477,8 +506,8 @@ fn paint_settings_wide_slider_with_focus(
     label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
     motion: Option<primitives::SpSliderFocus>,
 ) -> Rect {
-    if slider.kind == WideSliderKind::Reader {
-        return paint_settings_reader_slider(p, rect, slider, fraction, label, focused, scale, steam_launcher, motion);
+    if matches!(slider.kind, WideSliderKind::Reader | WideSliderKind::Magnifier) {
+        return paint_settings_inline_slider(p, rect, slider, fraction, label, value, focused, scale, steam_launcher, motion);
     }
     let s = primitives::sanitize_scale(scale);
     let (track, show_icon) = settings_wide_slider_track(rect, slider.kind, s);
@@ -2917,6 +2946,13 @@ pub(super) fn draw_choice(
         return (y, picked_step);
     }
     if steam_skin && let Some(slider) = wide_slider {
+        if steam_launcher && section == DISPLAY && slider.kind == WideSliderKind::Magnifier {
+            use crate::bigpicture::steam_ui::settings_paint;
+            let band = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, false);
+            let title = i18n::steam_loc_or("#Settings_Display_Advanced_Header", t!("Advanced Settings"));
+            settings_paint::paint_section_subheader(q, band, &title, field_label_font.clone(), control_scale);
+            y = band.bottom();
+        }
         let height = settings_wide_slider_row_height(slider.kind, control_scale, steam_launcher);
         let r = Rect::from_min_size(pos2(x, y), vec2(width, height));
         y += height + row_gap;
