@@ -61,6 +61,8 @@ use super::detail_body_paint::{DETAIL_PLAY_IDLE_FACE, detail_friend_card_rects, 
 use super::primitives::{self, SpButtonKind, SpTabAddon, SpTabItem};
 #[path = "detail_qa_tool.rs"]
 mod qa_tool_detail;
+#[path = "detail_status_thread.rs"]
+mod status_thread;
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 // ---------- Official Lower 4-Tab Enumeration ----------
@@ -240,6 +242,8 @@ struct Re5Activity {
     // UTF-8 boundary at the actual localized game-name argument.
     inline_game_at: Option<usize>,
     user_status: bool,
+    comments_snapshot: Option<u64>,
+    comments_source_known: bool,
 }
 
 #[derive(Default)]
@@ -822,6 +826,10 @@ fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
         result.activity.push(Re5Activity {
             target, time: n.time, avatar, inline_game_at,
             user_status: matches!(&n.kind, AppUserNewsKind::UserStatus(_)),
+            comments_snapshot: state.playing.is_none()
+                .then(|| client::DetailFriendThreadVisit::source_revision(state, n, detail_language())).flatten(),
+            comments_source_known: state.playing.is_none()
+                && client::DetailFriendThreadVisit::has_current_source(state, n, detail_language()),
             item: DetailActivityItem {
                 title, subtitle: activity_date(n.time, now), open_news_index: None,
                 news_focus: None, event_time: None, image: None,
@@ -1184,6 +1192,11 @@ pub(crate) fn draw(
     top: f32,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
+    // A real scoped comments visit owns the whole detail body, not a fake
+    // Home post or a drawer over actionable underlying rows.
+    if let Some(height) = status_thread::page(bp, ui, f, top, model) {
+        return (height, None);
+    }
     // The model's original cancelable result comes from copy authorization.
     // Present the actual shared admission readback while that turn remains
     // pending; neither rejection nor timeout means the game was cancelled.
@@ -1445,6 +1458,15 @@ pub(crate) fn draw(
             Some(DetailAuxiliary::RetryAchievements(key)) => {
                 retry_detail_achievements(bp, ui, f, model, key);
             }
+            Some(DetailAuxiliary::OpenThread(intent, snapshot)) => {
+                if row_surface_current && activity_enabled
+                    && bp.focus.current == Some(intent.scope.focus_id(intent.target))
+                    && detail_nav_scope(bp, f, model) == Some(intent.scope)
+                    && let DetailNavTarget::Comments(target) = intent.target
+                {
+                    status_thread::open(bp, ui, f, intent.scope, target, snapshot);
+                }
+            }
             Some(DetailAuxiliary::Navigate(intent)) => {
                 if detail_retry_input(bp, ui, f)
                     && bp.focus.current == Some(intent.scope.focus_id(intent.target))
@@ -1524,6 +1546,7 @@ enum DetailAuxiliary {
     RetryFriendsGameplay(Id),
     RetryAchievements(Id),
     Navigate(DetailNavIntent),
+    OpenThread(DetailNavIntent, u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1531,6 +1554,7 @@ enum DetailNavTarget {
     Activity(DetailActivityTarget),
     Cards,
     Dlc,
+    Comments(DetailActivityTarget),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -5156,8 +5180,11 @@ pub(in crate::bigpicture) enum FriendOverflowBack { Collapsed(Id), Duplicate }
 /// Only the launcher pre-paint Back owner calls this, after its existing
 /// higher-priority input gates. No profile/chat route or network operation.
 pub(in crate::bigpicture) fn consume_friend_overflow_back(
-    bp: &BigPicture, ctx: &egui::Context, app: &SteamApp, from_keys: bool,
+    bp: &mut BigPicture, ctx: &egui::Context, app: &SteamApp, from_keys: bool, scale: f32,
 ) -> Option<FriendOverflowBack> {
+    if let Some(back) = status_thread::consume_back(bp, ctx, app, from_keys, scale) {
+        return Some(back);
+    }
     let Page::Game(id) = bp.page() else { return None; };
     let state = &app.state;
     let owner = crate::offline_ui::session_owner(state)?;
@@ -5195,6 +5222,16 @@ pub(in crate::bigpicture) fn consume_friend_overflow_back(
     overflow.keyboard_back_held |= from_keys;
     ctx.data_mut(|data| data.insert_temp(key, overflow));
     Some(back)
+}
+
+/// Per-frame retirement on leaving the real Detail surface, and suppression
+/// of unrelated appended content while a reader owns the body.
+pub(in crate::bigpicture) fn retire_status_reader_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> Option<f32> {
+    status_thread::retire_elsewhere(bp, ui, f)
+}
+
+pub(in crate::bigpicture) fn status_reader_open(bp: &BigPicture, ctx: &egui::Context) -> bool {
+    status_thread::owns_page(bp, ctx)
 }
 
 fn friend_band_shown(count: usize, width: f32, s: f32) -> usize {
@@ -5699,9 +5736,9 @@ fn draw_activity_tab_observed(
     // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
     let mut timeline:Vec<_>=model.activities.iter().map(|item| {
         let time = item.event_time;
-        (false, item, time, None::<&str>, None, None, false)
+        (false, item, time, None::<&str>, None, None, false, None, false)
     }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r| {
-        (true, &r.item, Some(r.time), r.avatar.as_deref(), r.inline_game_at, Some(r.target), r.user_status)
+        (true, &r.item, Some(r.time), r.avatar.as_deref(), r.inline_game_at, Some(r.target), r.user_status, r.comments_snapshot, r.comments_source_known)
     })).collect();
     if social.is_some(){
         timeline.sort_by(|a,b| {
@@ -5759,10 +5796,14 @@ fn draw_activity_tab_observed(
     let mut previous_news = None;
     let mut last_native_date:Option<String>=None;
     let now=activity_now();
-    for (idx, (from_friend, item, time, avatar, inline_game_at, target, user_status)) in timeline.into_iter().enumerate() {
+    for (idx, (from_friend, item, time, avatar, inline_game_at, target, user_status, comments_snapshot, comments_source_known)) in timeline.into_iter().enumerate() {
         let intent = navigation.scope.zip(target).map(|(scope, target)| DetailNavIntent {
             scope, target: DetailNavTarget::Activity(target),
         });
+        let comments = intent.zip(comments_snapshot).filter(|_| user_status)
+            .and_then(|(intent, revision)| target.map(|target| (
+                DetailNavIntent { target: DetailNavTarget::Comments(target), ..intent }, revision)));
+        let comments_unavailable = intent.is_some() && comments_source_known && comments_snapshot.is_none();
         let readonly_stop = has_read_tail && idx >= first_tail && intent.is_none();
         let row_top = y;
         if let Some(u) = demo_unit {
@@ -5802,6 +5843,16 @@ fn draw_activity_tab_observed(
                 *auxiliary = Some(DetailAuxiliary::Navigate(intent));
             }
             y += h + 12.0 * s;
+            if let Some((comments, snapshot)) = comments {
+                let (h, open) = status_thread::opener(bp, ui, comments, snapshot,
+                    Rect::from_min_size(pos2(left, y), vec2(width, 1.0)), clip, s, navigation.interactive);
+                if open && action.is_none() && auxiliary.is_none() {
+                    *auxiliary = Some(DetailAuxiliary::OpenThread(comments, snapshot));
+                }
+                y += h + 12.0 * s;
+            } else if comments_unavailable {
+                y += status_thread::unavailable(ui, Rect::from_min_size(pos2(left, y), vec2(width, 1.0)), clip, s);
+            }
             continue;
         }
         if let (Some(news_idx), Some(news_focus)) = (item.open_news_index, item.news_focus_id(model.app_id, idx)) {
@@ -5974,6 +6025,16 @@ fn draw_activity_tab_observed(
                 s,
             );
             y += row_h;
+        }
+        if let Some((comments, snapshot)) = comments {
+            let (h, open) = status_thread::opener(bp, ui, comments, snapshot,
+                Rect::from_min_size(pos2(left, y), vec2(width, 1.0)), clip, s, navigation.interactive);
+            if open && action.is_none() && auxiliary.is_none() {
+                *auxiliary = Some(DetailAuxiliary::OpenThread(comments, snapshot));
+            }
+            y += h + 12.0 * s;
+        } else if comments_unavailable {
+            y += status_thread::unavailable(ui, Rect::from_min_size(pos2(left, y), vec2(width, 1.0)), clip, s);
         }
         if readonly_stop {
             let rect = Rect::from_min_size(pos2(left, row_top), vec2(width, y - row_top));

@@ -11128,7 +11128,7 @@ impl BigPicture {
                             && self.page_focus_frame_current(&page, input_page_epoch)
                             && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released())
                             && self.steam_detail_tab == steam_ui::detail::DetailTab::Activity
-                            && let Some(back) = steam_ui::detail::consume_friend_overflow_back(self, &ctx, app, from_keys)
+                            && let Some(back) = steam_ui::detail::consume_friend_overflow_back(self, &ctx, app, from_keys, s)
                         {
                             press = false;
                             dir = None;

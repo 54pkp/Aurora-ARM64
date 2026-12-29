@@ -140,7 +140,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     dynamic_filter_editor::retire_elsewhere(bp, ui, f);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     feed_thread::retire_elsewhere(bp, ui.ctx());
-    let top = f.view.top() - pos;
+    let retired_detail_scroll = super::steam_ui::detail::retire_status_reader_elsewhere(bp, ui, f);
+    let top = f.view.top() - retired_detail_scroll.unwrap_or(pos);
     if !matches!(bp.page(), Page::Game(..)) {
         clear_game_notes(ui.ctx());
     }
@@ -11637,6 +11638,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if no_detail_action && bp.page()==Page::Game(id)
+            && !super::steam_ui::detail::status_reader_open(bp, ui.ctx())
             && !is_soundtrack_app(&f.app.state,&f.app.local,id) {
             let (left,width,scale)=(f.view.left()+f.pad,(f.view.width()-2.0*f.pad).max(1.0),f.s);
             let (end,_,_)=draw_independent_integrity(bp,ui,f,left,width,top+height,scale,Some(id),true);

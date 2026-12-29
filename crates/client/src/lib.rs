@@ -1659,6 +1659,7 @@ pub enum Command {
     /// Explicit actual-login-scoped status post; receipt only via its handle.
     PostStatusScoped(StatusPostRequest),
     ReadHomeFriendThread(HomeFriendThreadRequest),
+    ReadDetailFriendThread(HomeFriendThreadRequest),
     Hub(hub::Request),
     /// Reply to a game's `ISteamUtils::ShowGamepadTextInput` or
     /// `ShowFloatingGamepadTextInput` request (`714` / `738`).
@@ -2071,6 +2072,7 @@ impl std::fmt::Debug for Command {
                 .field("app_id", &request.ticket.app_id).field("attempt", &request.ticket.attempt).finish_non_exhaustive(),
             Command::Hub(hub::Request::PostStatus { app_id, .. }) => f.debug_struct("HubPostStatus").field("app_id", app_id).finish_non_exhaustive(),
             Command::ReadHomeFriendThread(_) => f.write_str("ReadHomeFriendThread"),
+            Command::ReadDetailFriendThread(_) => f.write_str("ReadDetailFriendThread"),
             Command::Hub(req) => f.debug_tuple("Hub").field(req).finish(),
             // Do not log the voice target, device names or per-person volume map.
             Command::Voice(_) => f.write_str("Voice(..)"),
@@ -3460,12 +3462,26 @@ impl VoiceRooms {
 struct HomeFriendThreadLease {
     refreshed: std::sync::Mutex<std::time::Instant>,
     active: std::sync::atomic::AtomicU64,
+    // Absent only on the existing Home source. A Detail read has a weak
+    // capability to the exact successful UserNews snapshot.
+    detail_snapshot: Option<std::sync::Weak<std::sync::atomic::AtomicBool>>,
+}
+
+impl HomeFriendThreadLease {
+    fn source_current(&self) -> bool {
+        self.detail_snapshot.as_ref().is_none_or(|weak| weak.upgrade()
+            .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire)))
+    }
 }
 
 fn fresh_home_thread_number(counter: &std::sync::atomic::AtomicU64) -> Option<u64> {
     use std::sync::atomic::Ordering::Relaxed;
     counter.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()
 }
+
+// Both source domains share one unique visit namespace, so an older-page
+// cursor from Home can never collide with a Detail visit of the same post.
+static FRIEND_THREAD_VISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub struct HomeFriendThreadVisit {
     target: feed::FriendStatusThread,
@@ -3490,9 +3506,8 @@ impl HomeFriendThreadVisit {
     }
 
     pub fn open(state: &State, post: &feed::Post, language: &str) -> Option<Self> {
-        static VISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let family_id = Self::verified_home_family(state)?;
-        let visit = fresh_home_thread_number(&VISITS)?;
+        let visit = fresh_home_thread_number(&FRIEND_THREAD_VISITS)?;
         // launch_epoch rotates on login and on every actual CM reconnect.
         let target = feed::FriendStatusThread::from_current_home_activity(feed::FriendThreadView {
             viewer: state.steam_id, login_generation: state.launch_epoch, link_generation: state.launch_epoch,
@@ -3503,6 +3518,7 @@ impl HomeFriendThreadVisit {
             lease: Arc::new(HomeFriendThreadLease {
                 refreshed: std::sync::Mutex::new(std::time::Instant::now()),
                 active: std::sync::atomic::AtomicU64::new(0),
+                detail_snapshot: None,
             }),
         })
     }
@@ -3514,6 +3530,11 @@ impl HomeFriendThreadVisit {
 
     pub fn keep_visible(&self, state: &State, post: &feed::Post, language: &str) -> bool {
         if !self.is_current(state, post, language) { return false; }
+        self.renew_visible()
+    }
+
+    fn renew_visible(&self) -> bool {
+        if !self.lease.source_current() { return false; }
         let Ok(mut refreshed) = self.lease.refreshed.lock() else { return false; };
         // An expired in-flight attempt cannot be renewed. After the attempt
         // has been dropped, an explicit Retry on this still-exact visit can
@@ -3526,6 +3547,79 @@ impl HomeFriendThreadVisit {
     }
 
     pub fn target(&self) -> &feed::FriendStatusThread { &self.target }
+}
+
+/// Separate native Detail admission. The internal actor queue and one-claim
+/// machinery are shared with the Home read; no Home feed object is created.
+pub struct DetailFriendThreadVisit {
+    inner: HomeFriendThreadVisit,
+    snapshot: DetailNewsRead,
+}
+
+impl DetailFriendThreadVisit {
+    fn target_for(state: &State, post: &model::detail_social::AppUserNewsEvent,
+        language: &str, visit: u64) -> Option<feed::FriendStatusThread>
+    {
+        feed::FriendStatusThread::from_current_detail_activity(feed::FriendThreadView {
+            viewer: state.steam_id, login_generation: state.launch_epoch,
+            link_generation: state.launch_epoch, access_generation: visit,
+            reader_visit: visit, language: language.into(),
+        }, state, post)
+    }
+
+    /// A verified status locator can remain readable as an Activity row even
+    /// when comment access lacks the positive family grant. It is not a lease.
+    pub fn has_current_source(state: &State, post: &model::detail_social::AppUserNewsEvent,
+        language: &str) -> bool
+    {
+        Self::target_for(state, post, language, 1).is_some()
+    }
+
+    /// Opaque identity only for the current admitted display source. Opening
+    /// still checks the exact current row, adult-family grant and source.
+    pub fn source_revision(state: &State, post: &model::detail_social::AppUserNewsEvent,
+        language: &str) -> Option<u64>
+    {
+        HomeFriendThreadVisit::verified_home_family(state)?;
+        Self::target_for(state, post, language, 1)?;
+        Some(state.detail_news_snapshot(post.app_id, language)?.serial)
+    }
+
+    pub fn open(state: &State, post: &model::detail_social::AppUserNewsEvent,
+        language: &str) -> Option<Self>
+    {
+        let family_id = HomeFriendThreadVisit::verified_home_family(state)?;
+        let snapshot = state.detail_news_snapshot(post.app_id, language)?;
+        let target = Self::target_for(state, post, language, fresh_home_thread_number(&FRIEND_THREAD_VISITS)?)?;
+        Some(Self {
+            snapshot: snapshot.read.clone(),
+            inner: HomeFriendThreadVisit {
+                target, family_id,
+                lease: Arc::new(HomeFriendThreadLease {
+                    refreshed: std::sync::Mutex::new(std::time::Instant::now()),
+                    active: std::sync::atomic::AtomicU64::new(0),
+                    detail_snapshot: Some(Arc::downgrade(&snapshot.live)),
+                }),
+            },
+        })
+    }
+
+    pub fn is_current(&self, state: &State, post: &model::detail_social::AppUserNewsEvent,
+        language: &str) -> bool
+    {
+        self.inner.lease.source_current()
+            && HomeFriendThreadVisit::verified_home_family(state) == Some(self.inner.family_id)
+            && state.detail_news_snapshot(post.app_id, language).is_some_and(|s| s.read == self.snapshot)
+            && self.inner.target.still_current_detail_activity(state, post, language)
+    }
+
+    pub fn keep_visible(&self, state: &State, post: &model::detail_social::AppUserNewsEvent,
+        language: &str) -> bool
+    {
+        self.is_current(state, post, language) && self.inner.renew_visible()
+    }
+
+    pub fn target(&self) -> &feed::FriendStatusThread { self.inner.target() }
 }
 
 /// Clones of the public command share this one move-only work item. Claim
@@ -3574,10 +3668,15 @@ impl HomeFriendThreadRequest {
 }
 
 impl ClaimedHomeFriendThreadRequest {
+    pub(crate) fn is_detail_source(&self) -> Option<bool> {
+        Some(self.valid.upgrade()?.detail_snapshot.is_some())
+    }
+
     pub(crate) fn current(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let (valid, attempt) = (self.valid.clone(), self.attempt);
         move || valid.upgrade().is_some_and(|lease| {
-            lease.active.load(std::sync::atomic::Ordering::Acquire) == attempt
+            lease.source_current()
+                && lease.active.load(std::sync::atomic::Ordering::Acquire) == attempt
                 && lease.refreshed.lock().is_ok_and(|at| at.elapsed() < std::time::Duration::from_secs(2))
         })
     }
@@ -3641,6 +3740,7 @@ mod home_friend_thread_claim_tests {
             lease: Arc::new(HomeFriendThreadLease {
                 refreshed: std::sync::Mutex::new(std::time::Instant::now()),
                 active: std::sync::atomic::AtomicU64::new(0),
+                detail_snapshot: None,
             }),
         }
     }
@@ -3667,6 +3767,97 @@ mod home_friend_thread_claim_tests {
             panic!("wrong home-thread command");
         };
         request
+    }
+
+    fn detail_fixture(posts: Vec<model::detail_social::AppUserNewsEvent>) -> State {
+        let viewer = model::account_to_steam_id(21);
+        let actor = model::account_to_steam_id(22);
+        let mut state = State::default();
+        state.phase = state::Phase::LoggedIn;
+        state.steam_id = viewer;
+        state.account = "fixture".into();
+        state.friends.insert(actor, model::Relationship::Friend);
+        state.apply(&Event::LaunchEpoch { owner: viewer, epoch: 2 });
+        state.family = Some(Ok(model::FamilyStatus {
+            role: model::FamilyRole::Adult,
+            family: Some(model::Family { id: 2,
+                members: vec![model::FamilyMember { steam_id: viewer, role: model::FamilyRole::Adult,
+                    ..Default::default() }], ..Default::default() }),
+            ..Default::default()
+        }));
+        let Command::LoadAppUserNews { read, .. } = state.refresh_app_user_news(42, "english").unwrap()
+            else { panic!("actual detail ticket"); };
+        state.apply(&Event::DetailUserNews { read, result: Ok(posts) });
+        state
+    }
+
+    fn detail_post(time: u64, text: &str) -> model::detail_social::AppUserNewsEvent {
+        model::detail_social::AppUserNewsEvent {
+            app_id: 42, actor: model::account_to_steam_id(22), time,
+            kind: model::detail_social::AppUserNewsKind::UserStatus(text.into()),
+        }
+    }
+
+    fn detail_row(state: &State, i: usize) -> &model::detail_social::AppUserNewsEvent {
+        &state.app_user_news.get(&(42, "english".into())).unwrap().as_ref().unwrap().as_ref().unwrap()[i]
+    }
+
+    #[test]
+    fn w52_detail_thread_uses_exact_current_app_news_not_home_or_copies() {
+        let state = detail_fixture(vec![detail_post(101, "first"), detail_post(102, "second")]);
+        let row = detail_row(&state, 0);
+        let serial = DetailFriendThreadVisit::source_revision(&state, row, "english").unwrap();
+        let visit = DetailFriendThreadVisit::open(&state, row, "english").unwrap();
+        assert!(visit.is_current(&state, row, "english"));
+        assert!(!visit.is_current(&state, detail_row(&state, 1), "english"));
+        let copied = (*row).clone();
+        assert!(DetailFriendThreadVisit::open(&state, &copied, "english").is_none());
+        assert!(DetailFriendThreadVisit::open(&state, row, "french").is_none());
+        assert!(visit.target() != DetailFriendThreadVisit::open(&state, detail_row(&state, 1), "english").unwrap().target());
+        assert_eq!(DetailFriendThreadVisit::source_revision(&state, row, "english"), Some(serial));
+        for posts in [
+            vec![detail_post(101, "one"), detail_post(101, "different text")],
+            vec![detail_post(0, "invalid post ID")],
+            vec![model::detail_social::AppUserNewsEvent { app_id: 99, ..detail_post(103, "wrong app") }],
+            vec![model::detail_social::AppUserNewsEvent { actor: model::account_to_steam_id(23), ..detail_post(104, "not friend") }],
+        ] {
+            let rejected = detail_fixture(posts);
+            assert!(DetailFriendThreadVisit::open(&rejected, detail_row(&rejected, 0), "english").is_none());
+        }
+        let mut child = detail_fixture(vec![detail_post(101, "fixture")]);
+        child.family.as_mut().unwrap().as_mut().unwrap().role = model::FamilyRole::Child;
+        assert!(DetailFriendThreadVisit::has_current_source(&child, detail_row(&child, 0), "english"));
+        assert!(DetailFriendThreadVisit::open(&child, detail_row(&child, 0), "english").is_none());
+    }
+
+    #[test]
+    fn w52_detail_thread_refresh_retires_queued_claim_and_same_post_new_receipt() {
+        let mut state = detail_fixture(vec![detail_post(101, "fixture")]);
+        let previous = DetailFriendThreadVisit::source_revision(&state, detail_row(&state, 0), "english").unwrap();
+        let visit = DetailFriendThreadVisit::open(&state, detail_row(&state, 0), "english").unwrap();
+        let (client, mut queue) = engine();
+        let _pending = client.try_read_detail_friend_thread(&visit, None, || {}).unwrap();
+        let queued = queue.try_recv().unwrap();
+        let Command::ReadDetailFriendThread(request) = Command::clone(queued.transfer_parts().0)
+            else { panic!("native Detail must not fabricate Home command"); };
+        let duplicate = request.clone();
+        let claim = request.claim_for_slot(false).unwrap();
+        assert_eq!(claim.is_detail_source(), Some(true));
+        assert!((claim.current())());
+        assert!(duplicate.claim_for_slot(false).is_none());
+        let Command::LoadAppUserNews { read, .. } = state.refresh_app_user_news(42, "english").unwrap()
+            else { panic!("refresh ticket"); };
+        assert!(!(claim.current())());
+        assert!(client.try_read_detail_friend_thread(&visit, None, || {}).is_none());
+        state.apply(&Event::DetailUserNews { read, result: Ok(vec![detail_post(101, "fixture")]) });
+        let row = detail_row(&state, 0);
+        assert_ne!(DetailFriendThreadVisit::source_revision(&state, row, "english"), Some(previous));
+        assert!(!visit.is_current(&state, row, "english"));
+        let next = DetailFriendThreadVisit::open(&state, row, "english").unwrap();
+        assert!(next.is_current(&state, row, "english"));
+        state.apply(&Event::LaunchEpoch { owner: model::account_to_steam_id(21), epoch: 3 });
+        assert!(!next.inner.lease.source_current());
+        assert!(client.try_read_detail_friend_thread(&next, None, || {}).is_none());
     }
 
     #[test]
@@ -3952,7 +4143,20 @@ impl Client {
     pub fn try_read_home_friend_thread(&self, visit: &HomeFriendThreadVisit,
         cursor: Option<feed::FriendThreadCursor>, wake: impl Fn() + Send + Sync + 'static,
     ) -> Option<HomeFriendThreadPending> {
+        self.enqueue_friend_thread_read(visit, cursor, wake)
+    }
+
+    pub fn try_read_detail_friend_thread(&self, visit: &DetailFriendThreadVisit,
+        cursor: Option<feed::FriendThreadCursor>, wake: impl Fn() + Send + Sync + 'static,
+    ) -> Option<HomeFriendThreadPending> {
+        self.enqueue_friend_thread_read(&visit.inner, cursor, wake)
+    }
+
+    fn enqueue_friend_thread_read(&self, visit: &HomeFriendThreadVisit,
+        cursor: Option<feed::FriendThreadCursor>, wake: impl Fn() + Send + Sync + 'static,
+    ) -> Option<HomeFriendThreadPending> {
         use std::sync::atomic::{AtomicU64, Ordering};
+        if !visit.lease.source_current() { return None; }
         let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
         static ATTEMPTS: AtomicU64 = AtomicU64::new(1);
         let attempt = fresh_home_thread_number(&ATTEMPTS)?;
@@ -3964,7 +4168,10 @@ impl Client {
             target: visit.target.clone(), cursor, family_id: visit.family_id,
             attempt, valid, reply, wake: Arc::new(wake),
         });
-        tx.send(session::Queued::new(Command::ReadHomeFriendThread(request), inbox)).ok()?;
+        let command = if visit.lease.detail_snapshot.is_some() {
+            Command::ReadDetailFriendThread(request)
+        } else { Command::ReadHomeFriendThread(request) };
+        tx.send(session::Queued::new(command, inbox)).ok()?;
         Some(pending)
     }
 

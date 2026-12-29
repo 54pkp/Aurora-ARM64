@@ -52,6 +52,24 @@ struct PropertiesQuotaObservation {
     status: crate::cloud::PropertiesQuotaReadStatus,
 }
 
+/// A successful, exact Detail UserNews receipt. The worker can only observe
+/// its weak lease; refresh, eviction or transport retirement revokes it.
+#[derive(Debug, Clone)]
+pub struct DetailNewsSnapshot {
+    pub(crate) read: crate::DetailNewsRead,
+    pub(crate) serial: u64,
+    pub(crate) live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DetailNewsSnapshot {
+    fn retire(&self) {
+        self.live.store(false, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct State {
     #[doc(hidden)]
@@ -303,6 +321,8 @@ pub struct State {
     /// Exactly the current pending reads for the bounded cache; never persisted.
     #[doc(hidden)]
     pub detail_news_pending: HashMap<(AppId, String), crate::DetailNewsRead>,
+    #[doc(hidden)]
+    pub detail_news_snapshots: HashMap<(AppId, String), DetailNewsSnapshot>,
     /// Online, offline mode, or reconnecting.
     pub link: crate::Link,
     /// Play time recorded while not connected: game -> (seconds in all,
@@ -463,6 +483,8 @@ impl State {
     fn retire_detail_news(&mut self) {
         self.detail_news_identity = None;
         self.detail_news_pending.clear();
+        for snapshot in self.detail_news_snapshots.values() { snapshot.retire(); }
+        self.detail_news_snapshots.clear();
         self.app_user_news.clear();
     }
 
@@ -497,14 +519,31 @@ impl State {
         let language = crate::detail_social::language(lang);
         let read = crate::DetailNewsRead::issue(self.steam_id, self.launch_epoch, app_id, language.clone())?;
         let key = (app_id, language.clone());
+        if let Some(old) = self.detail_news_snapshots.remove(&key) { old.retire(); }
         self.app_user_news.insert(key.clone(), None);
         // The presentation cache's true eviction order is authoritative.
         // Pending metadata must not resurrect an evicted cache entry, nor
         // independently evict a pending key that is still being displayed.
         let cache = &self.app_user_news;
         self.detail_news_pending.retain(|k, _| cache.contains_key(k));
+        self.detail_news_snapshots.retain(|k, snapshot| {
+            let retain = cache.contains_key(k);
+            if !retain { snapshot.retire(); }
+            retain
+        });
         self.detail_news_pending.insert(key, read.clone());
         Some(crate::Command::LoadAppUserNews { app_id, language, read })
+    }
+
+    pub(crate) fn detail_news_snapshot(&self, app: AppId, language: &str) -> Option<&DetailNewsSnapshot> {
+        if !self.accepts_detail(self.steam_id, app)
+            || self.detail_news_identity != Some((self.steam_id, self.launch_epoch))
+        { return None; }
+        let key = (app, language.to_owned());
+        if !matches!(self.app_user_news.get(&key), Some(Some(Ok(_)))) { return None; }
+        let snapshot = self.detail_news_snapshots.get(&key)?;
+        (snapshot.is_live() && snapshot.read.matches(self.steam_id, self.launch_epoch, app, language))
+            .then_some(snapshot)
     }
 
     fn accepts_detail(&self, owner:SteamId, app_id:AppId)->bool {
@@ -2529,6 +2568,17 @@ impl State {
                     && matches!(self.app_user_news.get(&key), Some(None))
                 {
                     self.detail_news_pending.remove(&key);
+                    if let Some(old) = self.detail_news_snapshots.remove(&key) { old.retire(); }
+                    if result.is_ok() {
+                        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                        static NEXT: AtomicU64 = AtomicU64::new(1);
+                        if let Ok(serial) = NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)) {
+                            self.detail_news_snapshots.insert(key.clone(), DetailNewsSnapshot {
+                                read: read.clone(), serial,
+                                live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                            });
+                        }
+                    }
                     self.app_user_news.insert(key, Some(result.clone()));
                 }
             }

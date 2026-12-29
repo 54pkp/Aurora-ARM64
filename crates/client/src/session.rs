@@ -7022,6 +7022,8 @@ impl HomeThreadRead {
             st.conn.clone(), request.target.clone(), request.cursor.clone(), request.attempt,
         );
         // Polled by the session select loop, rather than a detached worker.
+        // Home and native Detail use this same read-only actor. Detail's
+        // weak accepted-snapshot capability is included in request.current().
         // The owning actor rechecks its live friendship before each poll;
         // the worker checks the visit/family leases again at each RPC boundary.
         let task = Box::pin(async move {
@@ -12874,7 +12876,16 @@ async fn online(
                 }
                 Some(Command::ReadHomeFriendThread(request)) => {
                     if let Some(claimed) = request.claim_for_slot(home_thread_read.is_some()) {
-                        home_thread_read = HomeThreadRead::start(claimed, &st);
+                        if claimed.is_detail_source() == Some(false) {
+                            home_thread_read = HomeThreadRead::start(claimed, &st);
+                        } else { claimed.send(crate::HomeFriendThreadReply::Unknown); }
+                    }
+                }
+                Some(Command::ReadDetailFriendThread(request)) => {
+                    if let Some(claimed) = request.claim_for_slot(home_thread_read.is_some()) {
+                        if claimed.is_detail_source() == Some(true) {
+                            home_thread_read = HomeThreadRead::start(claimed, &st);
+                        } else { claimed.send(crate::HomeFriendThreadReply::Unknown); }
                     }
                 }
                 Some(Command::PostStatusScoped(request)) => status_posts.submit(request, &st),
