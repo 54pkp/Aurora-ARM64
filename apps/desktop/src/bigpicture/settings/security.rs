@@ -217,7 +217,11 @@ impl PersonalPresentation {
                 if let Some(scope) = self.scope_for(state)
                     && list.iter().any(|persona| persona.steam_id == scope.owner)
                 {
-                    self.persona = state.me().is_some_and(|persona| persona.steam_id == scope.owner);
+                    // A late payload while reconnecting is not a fresh
+                    // presentation for that owner. In particular, going
+                    // Offline afterward must not make it visible again.
+                    self.persona = !matches!(state.link, client::Link::Reconnecting { .. })
+                        && state.me().is_some_and(|persona| persona.steam_id == scope.owner);
                 }
             }
             Event::Wallet { balance, currency, .. } => {
@@ -839,6 +843,97 @@ mod persistence_tests {
     }
 
     #[test]
+    fn w52_personal_picker_retires_equal_options_at_link_or_owner_transition() {
+        use client::{Event, Link};
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        let mut state=client::State::default();
+        let login=Event::LoggedIn{steam_id:7,account:"fixture".into()};
+        state.apply(&login);
+        retire_personal_review(&mut bp.settings,&state,&login);
+        let epoch=Event::LaunchEpoch{owner:7,epoch:4};
+        state.apply(&epoch);
+        retire_personal_review(&mut bp.settings,&state,&epoch);
+        let row=Id::unique(("bp-set-row",ACCOUNT,"acct-status"));
+        let open=|bp:&mut BigPicture,section,row| {
+            let step=menu_step(["fixture online","fixture away"],Some(0),
+                |_,_,_,_|panic!("old status picker must not submit"));
+            let origin=ListedChoiceOrigin{section,row,title:"fixture status".into(),
+                value:"fixture online".into(),options:step.menu.clone().unwrap()};
+            bp.settings.listed_dropdown.route_row(&ctx,origin,step,true);
+        };
+        bp.settings.section=ACCOUNT;
+        bp.focus.current=Some(row);
+        bp.settings.last_focus=Some(row);
+        bp.settings.pending_step=Some((row,1));
+        // Opened before the root's row cache is committed.
+        open(&mut bp,ACCOUNT,row);
+        assert!(bp.settings.listed_dropdown.is_open());
+        assert!(bp.settings.root_row_ids.is_empty());
+        state.apply(&Event::Link(Link::Reconnecting{attempt:1,retry_in:1}));
+        retire_personal_review(&mut bp.settings,&state,&Event::Link(state.link));
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert!(bp.settings.listed_dropdown.fresh.is_none());
+        assert!(bp.settings.listed_dropdown.closed_this_frame(&ctx));
+        assert_eq!(bp.settings.root_row_ids,vec![row]);
+        assert!(bp.settings.pending_step.is_none());
+        // Equal displayed catalogue in the very same frame cannot refresh
+        // the retired child with another account's callback.
+        open(&mut bp,ACCOUNT,row);
+        assert!(!bp.settings.listed_dropdown.is_open());
+        retire_personal_focus_on_render(&mut bp);
+        assert_eq!(bp.focus.current,Some(nav_id(ACCOUNT)));
+        assert!(bp.settings.root_row_ids.is_empty());
+        bp.focus.current=Some(row);
+        retire_personal_focus_on_render(&mut bp);
+        assert_eq!(bp.focus.current,Some(row)); // fence consumed once
+        // The same owner reauthenticating is a distinct presentation even
+        // if the status labels and epoch have not yet visibly changed.
+        let mut out=ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        open(&mut bp,ACCOUNT,row);
+        assert!(bp.settings.listed_dropdown.is_open());
+        let next_login=Event::LoggedIn{steam_id:7,account:"fixture".into()};
+        state.apply(&next_login);
+        retire_personal_review(&mut bp.settings,&state,&next_login);
+        assert!(!bp.settings.listed_dropdown.is_open());
+        retire_personal_focus_on_render(&mut bp);
+        assert_eq!(bp.focus.current,Some(nav_id(ACCOUNT)));
+        // New actual frame, a nonpersonal picker must not be retired.
+        let mut out=ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        bp.settings.section=SYSTEM;
+        let other=Id::unique(("bp-set-row",SYSTEM,"gen-lang"));
+        open(&mut bp,SYSTEM,other);
+        assert!(bp.settings.listed_dropdown.is_open());
+        retire_personal_review(&mut bp.settings,&state,&Event::Link(Link::Online));
+        assert!(bp.settings.listed_dropdown.is_open());
+        assert!(bp.settings.listed_dropdown.fresh.is_some());
+    }
+
+    #[test]
+    fn w52_personal_reconnect_payload_cannot_reappear_on_offline_transition() {
+        use client::{Event,Link};
+        let mut projection=PersonalPresentation::default();
+        let mut state=client::State::default();
+        let mut send=|event:Event| {
+            state.apply(&event);
+            projection.observe(&state,&event);
+            projection.persona
+        };
+        let persona=|name:&str| Event::Personas(vec![model::Persona{
+            steam_id:7,name:name.into(),..Default::default()}]);
+        assert!(!send(Event::LoggedIn{steam_id:7,account:"fixture".into()}));
+        assert!(!send(Event::LaunchEpoch{owner:7,epoch:4}));
+        assert!(!send(Event::Link(Link::Online)));
+        assert!(send(persona("current fixture")));
+        assert!(!send(Event::Link(Link::Reconnecting{attempt:1,retry_in:1})));
+        assert!(!send(persona("late fixture")));
+        assert!(!send(Event::Link(Link::Offline)));
+        assert!(send(persona("fresh offline fixture")));
+    }
+
+    #[test]
     fn w39_security_stale_pin_policy_or_lock_snapshot_cannot_relax_or_open_new_review() {
         let mut ctrl = family_pin::PinLockController::unconfigured();
         ctrl.set_pin(&family_pin::PinCode::from_digits("1357").unwrap());
@@ -1003,6 +1098,7 @@ pub(super) fn retire_personal_focus_on_render(bp: &mut BigPicture) {
     {
         let rail = nav_id(bp.settings.section);
         bp.focus.take_press();
+        bp.settings.pending_step=None;
         bp.focus.set_first_page_entry(false);
         bp.focus.redirect_direction(rail);
         bp.preferred=Some(rail);
@@ -1012,24 +1108,56 @@ pub(super) fn retire_personal_focus_on_render(bp: &mut BigPicture) {
     }
 }
 
+fn retire_personal_picker(state: &mut SettingsState) -> Option<(usize, Id)> {
+    let (section, row) = state.listed_dropdown.opened.as_ref().map(|(origin, _)|
+        (origin.section, origin.row))?;
+    if !matches!(section, ACCOUNT | SECURITY | FAMILY_READOUT) { return None; }
+    // The picker catalogue intentionally compares visible labels/options,
+    // not account identity. Close this actual old personal child before
+    // a successor scope with equal options can refresh its StepAct.
+    if let Some(ctx) = state.listed_dropdown.context.clone() {
+        let _ = state.listed_dropdown.close(&ctx);
+    } else {
+        // A child without its saved Context cannot be an actionable
+        // picker. Retire it without affecting the independent mode guard.
+        let preview = state.listed_dropdown.mode_preview.take();
+        state.listed_dropdown = ListedDropdown::default();
+        state.listed_dropdown.mode_preview = preview;
+    }
+    Some((section,row))
+}
+
 fn retire_personal_review(state: &mut SettingsState, live: &client::State, event: &client::Event) {
     use client::Event;
     let identity_transition = PERSONAL_PRESENTATION.with(|slot| slot.borrow_mut().observe(live, event));
-    if identity_transition || matches!(event,Event::Link(_)) {
+    let personal = matches!(state.section, ACCOUNT | SECURITY | FAMILY_READOUT);
+    let transition = identity_transition || matches!(event,Event::Link(_));
+    let retired_picker = if transition { retire_personal_picker(state) } else { None };
+    if transition {
         state.confirm_until=0.0;
         state.signout_guard=None;
         if matches!(state.section, ACCOUNT) {
             crate::bigpicture::quick_access::steam_offline_switch::cancel_surface(
                 crate::bigpicture::quick_access::steam_offline_switch::Surface::Account);
         }
+        if personal {
+            state.pending_step=None;
+            state.choice_can_step_left.clear();
+            state.choice_ids.clear();
+        }
     }
-    if identity_transition && matches!(state.section,ACCOUNT|SECURITY|FAMILY_READOUT) {
+    let picker_in_section = retired_picker.filter(|(section,_)| *section==state.section);
+    if personal && (identity_transition || picker_in_section.is_some()) {
         state.last_focus=None;
         state.last_row_index=None;
         state.nav_paused=None;
         state.rows_paused=None;
-        // Keep previous IDs only as a one-shot fence. The first actual
-        // personal projection clears them and restores its own rail.
+        // Keep previous IDs only as a one-shot fence. A dropdown can have
+        // opened before the next root row cache was committed; its real
+        // originating row is still sufficient to retire that old focus.
+        if state.root_row_ids.is_empty() && let Some((_,row)) = picker_in_section {
+            state.root_row_ids.push(row);
+        }
         state.root_rendered=false;
     }
 }

@@ -960,13 +960,28 @@ impl SignoutReviewWitness {
     }
 }
 
+fn account_status_target(change: ChoiceChange, current: PersonaState) -> Option<PersonaState> {
+    let target = match change {
+        ChoiceChange::Pick(index) => STATUSES.get(index).copied()?,
+        ChoiceChange::Step(delta) if delta != 0 => {
+            // A read-only/unlisted presence (e.g. Snooze) has no neighbour
+            // in the selectable catalogue. It can be changed by an explicit pick.
+            STATUSES.iter().position(|status| *status == current)?;
+            change.item(&STATUSES, current)
+        }
+        ChoiceChange::Step(_) => return None,
+    };
+    (target != current).then_some(target)
+}
+
 fn account_status_row(
     steam_launcher: bool, owner: Option<model::SteamId>, link: client::Link, presence: Option<PersonaState>,
     origin: Option<AccountOrigin>,
 ) -> Row {
-    if steam_launcher && (owner.is_none() || origin.is_none() || link != client::Link::Online || presence.is_none()) {
+    if steam_launcher && (owner.is_none() || origin.map(|o|o.session.owner) != owner
+        || link != client::Link::Online || presence.is_none()) {
         // A missing scope or presence receipt is not the user's selected Offline status.
-        let value = if owner.is_some() && origin.is_some() && link == client::Link::Online {
+        let value = if owner.is_some() && origin.map(|o|o.session.owner) == owner && link == client::Link::Online {
             t!("Unknown")
         } else {
             t!("Unavailable")
@@ -975,21 +990,22 @@ fn account_status_row(
     }
     let me = presence.unwrap_or(PersonaState::Offline);
     let index = STATUSES.iter().position(|s| *s == me);
-    let status_idx = index.unwrap_or(0);
     choice(
         "acct-status",
         t!("Status"),
         "",
         i18n::tr_dyn(me.label()),
-        status_idx == 0,
-        status_idx + 1 >= STATUSES.len(),
+        index.is_none_or(|i| i == 0),
+        index.is_none_or(|i| i + 1 >= STATUSES.len()),
         menu_step(STATUSES.iter().map(|state| i18n::tr_dyn(state.label())), index, move |bp, f, ctx, change| {
             if origin.is_some_and(|origin|origin.current(bp,f,ctx))
                 && f.app.state.online()
                 && super::security::personal_persona_current(&f.app.state)
                 && account_edit_matches(&f.app.state, origin.map(|o|o.session), steam_launcher, link)
-                && account_persona(&f.app.state,owner).is_some_and(|p|p.state==me) {
-                f.app.client.send(Command::SetPersonaState(change.item(&STATUSES, me)));
+                && account_persona(&f.app.state,owner).is_some_and(|p|p.state==me)
+                && let Some(target) = account_status_target(change, me)
+            {
+                f.app.client.send(Command::SetPersonaState(target));
             }
         }),
     )
@@ -1348,6 +1364,25 @@ fn launcher_account_does_not_show_fabricated_status_or_offline_toggle() {
     assert!(matches!(account_status_row(true, Some(7), Online, Some(PersonaState::Away), origin),
         Row::Choice { key, value, .. } if key == "acct-status" && value == i18n::tr_dyn(PersonaState::Away.label())));
     assert!(matches!(account_status_row(false, None, Online, None, None), Row::Choice { .. }));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_account_status_pick_is_an_actual_changed_target_not_a_fallback_write() {
+    use PersonaState::*;
+    assert_eq!(account_status_target(ChoiceChange::Pick(1), Away), None);
+    assert_eq!(account_status_target(ChoiceChange::Pick(99), Away), None);
+    assert_eq!(account_status_target(ChoiceChange::Step(0), Away), None);
+    assert_eq!(account_status_target(ChoiceChange::Step(-1), Online), None);
+    assert_eq!(account_status_target(ChoiceChange::Step(1), Offline), None);
+    assert_eq!(account_status_target(ChoiceChange::Step(1), Snooze), None);
+    assert_eq!(account_status_target(ChoiceChange::Pick(2), Snooze), Some(Busy));
+    assert_eq!(account_status_target(ChoiceChange::Pick(3), Away), Some(Invisible));
+    assert_eq!(account_status_target(ChoiceChange::Step(1), Away), Some(Busy));
+    let origin=Some(AccountOrigin{session:AccountSession{owner:8,epoch:1,generation:1},
+        visit:1,in_game:false});
+    assert!(matches!(account_status_row(true, Some(7), client::Link::Online, Some(Away), origin),
+        Row::Info{value,..} if value==t!("Unavailable")));
 }
 
 #[cfg(test)]
