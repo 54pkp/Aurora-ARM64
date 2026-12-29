@@ -3,6 +3,7 @@
 //! Linux probes are blocking: run on discovery, user action or mount change,
 //! never in a render loop. Do not substitute a parent path or another library.
 
+pub use crate::storage_breakdown::VolumeCapacity;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -455,49 +456,6 @@ pub enum StorageError {
     SizeOverflow,
     #[error("Insufficient space: need {required} bytes, {available} available")]
     Insufficient { required: u64, available: u64 },
-}
-
-/// A single filesystem-capacity observation. Never infer total capacity from
-/// the sum of file lengths or count one mount's available bytes per library.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct VolumeCapacity {
-    pub total: u64,
-    pub available: u64,
-}
-
-impl VolumeCapacity {
-    pub fn measured(total: u64, available: u64) -> Option<Self> {
-        (total > 0 && available <= total).then_some(Self { total, available })
-    }
-
-    pub fn used(self) -> Option<u64> {
-        Self::measured(self.total, self.available)?;
-        self.total.checked_sub(self.available)
-    }
-
-    pub fn fraction(self, bytes: u64) -> Option<f32> {
-        Self::measured(self.total, self.available)?;
-        (bytes <= self.total).then_some((bytes as f64 / self.total as f64) as f32)
-    }
-
-    pub(crate) fn probe(path: &Path) -> Option<Self> {
-        let stat = fs4::statvfs(path).ok()?;
-        Self::measured(stat.total_space(), stat.available_space())
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn w52_volume_capacity_is_checked_and_never_borrows_a_file_total() {
-    assert!(VolumeCapacity::measured(0, 0).is_none());
-    assert!(VolumeCapacity::measured(10, 11).is_none());
-    let full = VolumeCapacity::measured(100, 0).unwrap();
-    assert_eq!(full.used(), Some(100));
-    assert_eq!(full.fraction(100), Some(1.0));
-    assert_eq!(full.fraction(101), None);
-    let partial = VolumeCapacity::measured(100, 25).unwrap();
-    assert_eq!(partial.used(), Some(75));
-    assert_eq!(VolumeCapacity { total: 0, available: 0 }.used(), None);
 }
 
 /// Available bytes for the process, not total free bytes (may include
