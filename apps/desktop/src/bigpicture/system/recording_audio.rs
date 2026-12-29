@@ -14,8 +14,9 @@ use std::sync::atomic::AtomicU64;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) use playback_process::PlaybackProcess;
 
-// The private pw-cat receiver fixes its *output* format. A game/graph
-// quantum or upstream rate change must not redefine the stdout sample clock.
+// The private pw-cat receiver fixes its raw input layout/rate. The recording
+// feed is always stereo S16LE; proven mono is normalized without resampling.
+// A game/graph quantum must not redefine this sample clock.
 const SAMPLE_RATE: u64 = 48_000;
 const FRAME_BYTES: usize = 4; // stereo S16LE
 const CHUNK_BYTES: usize = 960 * FRAME_BYTES; // 20 ms, independent of pipe reads
@@ -24,6 +25,41 @@ const CHUNK_BYTES: usize = 960 * FRAME_BYTES; // 20 ms, independent of pipe read
 // feed's 150 ms freshness gate. Neither waits nor reads can re-anchor.
 const MAX_FIRST_CLOCK_DRIFT_NS: u64 = 40_000_000;
 const MAX_CLOCK_DRIFT_NS: u64 = 130_000_000;
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InputLayout {
+    #[default]
+    Stereo,
+    Mono,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+impl InputLayout {
+    fn channels(self) -> usize {
+        match self { Self::Mono => 1, Self::Stereo => 2 }
+    }
+
+    fn frame_bytes(self) -> usize { self.channels() * 2 }
+
+    fn chunk_bytes(self) -> usize { 960 * self.frame_bytes() }
+
+    // SampleClock sees the normalized stereo output, never the byte-rate of
+    // the input pipe. An odd mono byte is not a completed sample.
+    fn buffered_stereo_bytes(self, raw: usize) -> usize {
+        match self {
+            Self::Stereo => raw,
+            Self::Mono => (raw / self.frame_bytes()) * FRAME_BYTES,
+        }
+    }
+
+    fn channel_args(self) -> [&'static str; 2] {
+        match self {
+            Self::Stereo => ["--channels=2", "--channel-map=FL,FR"],
+            Self::Mono => ["--channels=1", "--channel-map=mono"],
+        }
+    }
+}
 
 fn pcm_frames_ns(frames: usize) -> Option<u64> {
     u64::try_from(frames).ok()?.checked_mul(1_000_000_000).map(|n| n / SAMPLE_RATE)
@@ -817,10 +853,14 @@ enum PcmRead {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
 #[derive(Default)]
-struct PcmChunks(Vec<u8>);
+struct PcmChunks(Vec<u8>, InputLayout);
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
 impl PcmChunks {
+    fn for_layout(layout: InputLayout) -> Self {
+        Self(Vec::with_capacity(layout.chunk_bytes()), layout)
+    }
+
     fn clear(&mut self) {
         self.0.fill(0);
         self.0.clear();
@@ -828,7 +868,12 @@ impl PcmChunks {
 
     fn read_from(&mut self, reader: &mut impl io::Read) -> io::Result<PcmRead> {
         let mut bytes = [0; CHUNK_BYTES];
-        let remaining = CHUNK_BYTES - self.0.len();
+        let limit = self.1.chunk_bytes();
+        if self.0.len() >= limit {
+            self.clear();
+            return Err(invalid("invalid isolated PCM receiver buffer"));
+        }
+        let remaining = limit - self.0.len();
         match reader.read(&mut bytes[..remaining]) {
             Ok(0) => {
                 self.clear();
@@ -836,14 +881,29 @@ impl PcmChunks {
             }
             Ok(n) => {
                 self.0.extend_from_slice(&bytes[..n]);
-                Ok(if self.0.len() == CHUNK_BYTES {
-                    PcmRead::Packet(std::mem::replace(&mut self.0, Vec::with_capacity(CHUNK_BYTES)))
+                Ok(if self.0.len() == limit {
+                    let mut input = std::mem::replace(&mut self.0, Vec::with_capacity(limit));
+                    if self.1 == InputLayout::Mono {
+                        // The proven private mono pipe provides one actual
+                        // S16LE sample per frame. Duplicate bytes unchanged;
+                        // never treat a missing stereo side as a sample.
+                        let mut stereo = Vec::with_capacity(CHUNK_BYTES);
+                        for sample in input.chunks_exact(2) {
+                            stereo.extend_from_slice(sample);
+                            stereo.extend_from_slice(sample);
+                        }
+                        input.fill(0);
+                        PcmRead::Packet(stereo)
+                    } else {
+                        PcmRead::Packet(input)
+                    }
                 } else {
                     PcmRead::Partial
                 })
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(PcmRead::Interrupted),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(PcmRead::Empty(self.0.len())),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock =>
+                Ok(PcmRead::Empty(self.1.buffered_stereo_bytes(self.0.len()))),
             Err(e) => {
                 self.clear();
                 Err(e)
@@ -993,11 +1053,18 @@ mod graph {
         client_serial: u64,
         pub(super) ids: [u32; 2],
         port_serials: [u64; 2],
+        pub(super) layout: InputLayout,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct MonoFormat {
+        format: String,
+        rate: u32,
     }
 
     pub(super) struct CheckedLinks {
         pub(super) serials: [u64; 2],
-        both_active: bool,
+        all_active: bool,
     }
 
     impl CheckedLinks {
@@ -1005,12 +1072,12 @@ mod graph {
             if self.serials != pinned {
                 return Err(denied("game audio route generation changed"));
             }
-            if !self.both_active {
+            if !self.all_active {
                 // Paused is valid while installing the private links, but
                 // cannot prove continuity of an authorized PCM stream.
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "isolated stereo game audio links are paused",
+                    "isolated game audio links are paused",
                 ));
             }
             Ok(())
@@ -1073,9 +1140,85 @@ mod graph {
                 .find(|e| kind(e, "Client") && id(&e["id"]) == Some(client_id))
         }
 
-        fn stereo(&self, node: &Value, client: &Value, output: bool) -> io::Result<Ports> {
+        // Only a negotiated current Format is proof. A capability list
+        // (EnumFormat), channel property alone or a node label is not.
+        // PW graph JSON uses raw audio position, channels, format and rate.
+        fn mono_position(v: &Value) -> bool {
+            if let Some(a) = v.as_array() {
+                a.len() == 1 && a[0].as_str() == Some("MONO")
+            } else {
+                v.as_str().is_some_and(|s| s.trim() == "MONO" || s.trim() == "[ MONO ]"
+                    || s.trim() == "[MONO]")
+            }
+        }
+
+        fn mono_format(&self, port: Ports) -> io::Result<MonoFormat> {
+            if port.layout != InputLayout::Mono {
+                return Err(denied("current audio layout is not mono"));
+            }
+            let node = self.0.iter().find(|e| kind(e, "Node") && id(&e["id"]) == Some(port.node)
+                && serial(&props(e)["object.serial"]) == Some(port.serial))
+                .ok_or_else(|| denied("mono node generation changed"))?;
+            let info = &node["info"];
+            let advertised = &props(node)["audio.position"];
+            let advertised_count = &props(node)["audio.channels"];
+            if (!advertised.is_null() && !Self::mono_position(advertised))
+                || (!advertised_count.is_null() && num(advertised_count) != Some(1)) {
+                return Err(denied("mono advertised layout contradicts the isolated port"));
+            }
+            let negotiated = &info["params"]["Format"];
+            let formats = negotiated.as_array().ok_or_else(|| {
+                if negotiated.is_null() {
+                    io::Error::new(io::ErrorKind::WouldBlock, "current mono format not yet available")
+                } else { invalid("malformed current mono format") }
+            })?;
+            if formats.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "current mono format not yet available"));
+            }
+            if formats.len() != 1 {
+                return Err(denied("ambiguous current mono format"));
+            }
+            let f = &formats[0];
+            let Some(rate) = id(&f["rate"]).filter(|r| (1..=768_000).contains(r)) else {
+                return Err(denied("current mono rate unverified"));
+            };
+            // Source encodings come from the actual negotiated scalar
+            // format, not requested pw-cat arguments. The receiver below
+            // must specifically expose S16LE at the fixed PCM rate.
+            let Some(format) = f["format"].as_str().filter(|format| matches!(*format,
+                "S16LE" | "S16" | "S16P" | "S24LE" | "S24_32LE" | "S32LE" | "S32P" |
+                "F32LE" | "F32" | "F32P" | "F64LE" | "F64P" | "U8")) else {
+                return Err(denied("current mono sample format unverified"));
+            };
+            if f["mediaType"].as_str() != Some("audio") || f["mediaSubtype"].as_str() != Some("raw")
+                || num(&f["channels"]) != Some(1) || !Self::mono_position(&f["position"]) {
+                return Err(denied("current mono raw layout unverified"));
+            }
+            Ok(MonoFormat { format: format.to_owned(), rate })
+        }
+
+        pub(super) fn source_format(&self, source: Ports) -> io::Result<Option<MonoFormat>> {
+            match source.layout {
+                InputLayout::Stereo => Ok(None),
+                InputLayout::Mono => self.mono_format(source).map(Some),
+            }
+        }
+
+        pub(super) fn check_receiver_format(&self, dest: Ports) -> io::Result<()> {
+            if dest.layout == InputLayout::Mono {
+                let current = self.mono_format(dest)?;
+                if current.format != "S16LE" || u64::from(current.rate) != SAMPLE_RATE {
+                    return Err(denied("private mono receiver PCM format changed or unverified"));
+                }
+            }
+            Ok(())
+        }
+
+        fn audio_ports(&self, node: &Value, client: &Value, output: bool) -> io::Result<Ports> {
             let n = id(&node["id"]).ok_or_else(|| invalid("missing PipeWire node identity"))?;
             let mut channels = [None, None];
+            let mut mono = None;
+            let mut other_direction = false;
             let (short, long) = if output {
                 ("out", "output")
             } else {
@@ -1097,34 +1240,45 @@ mod graph {
                     return Err(invalid("conflicting PipeWire port directions"));
                 }
                 if info_dir != Some(long) && prop_dir != Some(short) {
+                    other_direction = true;
                     continue;
                 }
-                let index = match props(p)["audio.channel"].as_str() {
-                    Some("FL") => 0,
-                    Some("FR") => 1,
-                    _ => return Err(invalid("isolated game audio is not stereo FL/FR")),
-                };
                 let candidate = id(&p["id"])
                     .zip(serial(&props(p)["object.serial"]))
                     .ok_or_else(|| invalid("missing PipeWire port generation"))?;
-                if channels[index].replace(candidate).is_some() {
+                let slot = match props(p)["audio.channel"].as_str() {
+                    Some("FL") => &mut channels[0],
+                    Some("FR") => &mut channels[1],
+                    Some("MONO") => &mut mono,
+                    _ => return Err(invalid("isolated game audio layout unsupported")),
+                };
+                if slot.replace(candidate).is_some() {
                     return Err(invalid("ambiguous PipeWire channel"));
                 }
             }
-            let [Some((left, ls)), Some((right, rs))] = channels else {
-                return Err(invalid("isolated audio ports are unavailable"));
+            let (layout, ids, port_serials) = match (channels, mono) {
+                ([Some((left, ls)), Some((right, rs))], None) if ls != rs =>
+                    (InputLayout::Stereo, [left, right], [ls, rs]),
+                ([None, None], Some((only, generation))) if only != 0 && !other_direction =>
+                    (InputLayout::Mono, [only, 0], [generation, 0]),
+                _ => return Err(invalid("isolated audio ports are unavailable or ambiguous")),
             };
-            if ls == rs {
-                return Err(invalid("reused PipeWire port generation"));
+            let node_serial = serial(&props(node)["object.serial"])
+                .ok_or_else(|| invalid("missing PipeWire node generation"))?;
+            let client_serial = serial(&props(client)["object.serial"])
+                .ok_or_else(|| invalid("missing PipeWire client generation"))?;
+            if layout == InputLayout::Mono && [node_serial, client_serial, port_serials[0]].into_iter()
+                .any(|generation| self.0.iter().filter(|e|
+                    serial(&props(e)["object.serial"]) == Some(generation)).count() != 1) {
+                return Err(denied("ambiguous mono endpoint generation"));
             }
             Ok(Ports {
                 node: n,
-                serial: serial(&props(node)["object.serial"])
-                    .ok_or_else(|| invalid("missing PipeWire node generation"))?,
-                client_serial: serial(&props(client)["object.serial"])
-                    .ok_or_else(|| invalid("missing PipeWire client generation"))?,
-                ids: [left, right],
-                port_serials: [ls, rs],
+                serial: node_serial,
+                client_serial,
+                ids,
+                port_serials,
+                layout,
             })
         }
 
@@ -1159,7 +1313,9 @@ mod graph {
             {
                 return Err(denied("game playback identity is ambiguous or changed"));
             }
-            self.stereo(node, client, true)
+            let source = self.audio_ports(node, client, true)?;
+            self.source_format(source)?; // MONO label alone is never enough.
+            Ok(source)
         }
 
         pub(super) fn receiver(&self, pid: u32, uid: u32, name: &str) -> io::Result<Ports> {
@@ -1185,7 +1341,16 @@ mod graph {
             {
                 return Err(denied("PipeWire receiver is not isolated"));
             }
-            self.stereo(node, client, false)
+            let dest = self.audio_ports(node, client, false)?;
+            if dest.layout == InputLayout::Mono && self.0.iter().filter(|e| {
+                kind(e, "Node") && props(e)["media.class"].as_str().is_some_and(|s| s.starts_with("Stream/"))
+                    && self.client(e).is_some_and(|other|
+                        id(&props(other)["pipewire.sec.pid"]) == Some(pid)
+                            && id(&props(other)["pipewire.sec.uid"]) == Some(uid))
+            }).count() != 1 {
+                return Err(denied("private mono receiver has ambiguous stream ownership"));
+            }
+            Ok(dest)
         }
 
         pub(super) fn check_links(
@@ -1194,20 +1359,24 @@ mod graph {
             dest: Ports,
             required: usize,
         ) -> io::Result<CheckedLinks> {
+            let count = dest.layout.channels();
+            if source.layout != dest.layout || required > count || source.node == dest.node {
+                return Err(denied("isolated audio layouts or node identity disagree"));
+            }
             let mut verified = [0; 2];
-            let mut both_active = required == 2;
+            let mut all_active = required == count;
             for link in self.0.iter().filter(|e| kind(e, "Link")) {
                 let info = &link["info"];
                 let input_port = id(&info["input-port-id"]);
                 let output_port = id(&info["output-port-id"]);
                 if id(&info["input-node-id"]) != Some(dest.node)
-                    && !dest.ids.iter().any(|port| Some(*port) == input_port || Some(*port) == output_port)
+                    && !dest.ids[..count].iter().any(|port| Some(*port) == input_port || Some(*port) == output_port)
                     && id(&info["output-node-id"]) != Some(dest.node)
                 {
                     continue;
                 }
                 let index = dest
-                    .ids
+                    .ids[..count]
                     .iter()
                     .position(|port| Some(*port) == input_port)
                     .ok_or_else(|| denied("unexpected link on private receiver"))?;
@@ -1223,20 +1392,35 @@ mod graph {
                     return Err(denied("private receiver linked to another stream"));
                 }
                 verified[index] = serial(&props(link)["object.serial"]).unwrap_or(0);
-                both_active &= state == Some("active");
+                all_active &= state == Some("active");
             }
             if verified.into_iter().filter(|v| *v != 0).count() != required
                 || (required == 2 && verified[0] == verified[1])
             {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    "private stereo links incomplete",
+                    "private audio links incomplete",
                 ));
+            }
+            if source.layout == InputLayout::Mono && required == 1
+                && self.0.iter().filter(|e| serial(&props(e)["object.serial"]) == Some(verified[0]))
+                    .count() != 1 {
+                return Err(denied("ambiguous mono link generation"));
             }
             Ok(CheckedLinks {
                 serials: verified,
-                both_active,
+                all_active,
             })
+        }
+
+        pub(super) fn check_active_format(
+            &self, source: Ports, dest: Ports, format: Option<&MonoFormat>, links: [u64; 2],
+        ) -> io::Result<()> {
+            if self.source_format(source)?.as_ref() != format {
+                return Err(denied("game audio source format changed"));
+            }
+            self.check_links(source, dest, source.layout.channels())?.require_active(links)?;
+            self.check_receiver_format(dest)
         }
     }
 }
@@ -1338,7 +1522,7 @@ fn observe_pulse_route(
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
 mod linux {
-    use super::graph::{Graph, MAX_DUMP, Ports};
+    use super::graph::{Graph, MAX_DUMP, MonoFormat, Ports};
     use super::*;
     use crate::bigpicture::system::audio_mixer::{GamePlaybackHint, parse_pactl_list_sink_inputs};
     use std::io::Read;
@@ -1519,6 +1703,7 @@ mod linux {
         name: String,
         pulse: GamePlaybackHint,
         source: Ports,
+        source_format: Option<MonoFormat>,
         dest: Ports,
         links: [u64; 2],
     }
@@ -1540,7 +1725,7 @@ mod linux {
                         {
                             return Err(denied("game audio route generation changed"));
                         }
-                        g.check_links(self.source, self.dest, 2)?.require_active(self.links)
+                        g.check_active_format(self.source, self.dest, self.source_format.as_ref(), self.links)
                     };
                     prove_same_route().inspect_err(|_| {
                         // This is an observed contradiction in a complete
@@ -1558,6 +1743,7 @@ mod linux {
         until: Instant,
         uid: u32,
         source: Ports,
+        source_format: Option<MonoFormat>,
         hint: GamePlaybackHint,
         pid: u32,
         name: String,
@@ -1565,7 +1751,8 @@ mod linux {
         let dest = loop {
             authorized(grant)?;
             let g = graph(grant, uid)?;
-            if g.playback(grant.owner.pid, uid, hint.serial)? != source {
+            if g.playback(grant.owner.pid, uid, hint.serial)? != source
+                || g.source_format(source)?.as_ref() != source_format.as_ref() {
                 return Err(denied("game source changed before linking"));
             }
             match g.receiver(pid, uid, &name) {
@@ -1581,7 +1768,7 @@ mod linux {
         };
         // Only the private receiver is changed. No system mix, default sink
         // monitor, microphone, daemon config change or auto route.
-        for index in 0..2 {
+        for index in 0..source.layout.channels() {
             authorized(grant)?;
             pulse(grant, uid, Some(hint), false)?;
             // Check the exact port generations as close as possible to linking.
@@ -1589,6 +1776,7 @@ mod linux {
             let g = graph(grant, uid)?;
             if g.playback(grant.owner.pid, uid, hint.serial)? != source
                 || g.receiver(pid, uid, &name)? != dest
+                || g.source_format(source)?.as_ref() != source_format.as_ref()
             {
                 return Err(denied("game audio ports changed before linking"));
             }
@@ -1601,16 +1789,18 @@ mod linux {
         let g = graph(grant, uid)?;
         if g.playback(grant.owner.pid, uid, hint.serial)? != source
             || g.receiver(pid, uid, &name)? != dest
+            || g.source_format(source)?.as_ref() != source_format.as_ref()
         {
             return Err(denied("game audio ports changed during linking"));
         }
-        let links = g.check_links(source, dest, 2)?.serials;
+        let links = g.check_links(source, dest, source.layout.channels())?.serials;
         let route = Route {
             uid,
             pid,
             name,
             pulse: hint,
             source,
+            source_format,
             dest,
             links,
         };
@@ -1673,7 +1863,9 @@ mod linux {
             authorized(&grant)?;
             let uid = unsafe { libc::geteuid() };
             let hint = pulse(&grant, uid, None, false)?;
-            let source = graph(&grant, uid)?.playback(grant.owner.pid, uid, hint.serial)?;
+            let snapshot = graph(&grant, uid)?;
+            let source = snapshot.playback(grant.owner.pid, uid, hint.serial)?;
+            let source_format = snapshot.source_format(source)?;
             let name = format!(
                 "aurora-game-replay-{}-{}-{}",
                 std::process::id(),
@@ -1693,23 +1885,16 @@ mod linux {
                 if grant.stopped.load(Ordering::Acquire) {
                     return Err(grant.error());
                 }
-                let mut private = ChildGuard::new(
-                    command("pw-cat", uid)
-                        .args([
-                            "--record",
-                            "--target=0",
-                            &rate,
-                            "--channels=2",
-                            "--channel-map=FL,FR",
-                            "--format=s16",
-                            "--latency=20ms",
-                            "--media-role=Game",
-                            &properties,
-                            "-",
-                        ])
-                        .stdout(Stdio::piped())
-                        .spawn()?,
-                );
+                let mut cmd = command("pw-cat", uid);
+                cmd.args(["--record", "--target=0", &rate])
+                    .args(source.layout.channel_args())
+                    .args(["--format=s16", "--latency=20ms", "--media-role=Game", &properties]);
+                if source.layout == InputLayout::Mono {
+                    // Same direct pw-cat raw mono interface used by native
+                    // audio; layout/format are still checked on the graph.
+                    cmd.arg("--raw");
+                }
+                let mut private = ChildGuard::new(cmd.arg("-").stdout(Stdio::piped()).spawn()?);
                 pid = private.child().id();
                 let pipe = private
                     .child()
@@ -1730,6 +1915,12 @@ mod linux {
                 if grant.stopped.load(Ordering::Acquire) {
                     return Err(grant.error());
                 }
+                // Bind the byte framing once to this admission's proven
+                // source layout. No receiver or buffered data is reused.
+                if pcm.pipe.is_some() || !pcm.chunks.0.is_empty() {
+                    return Err(denied("private PCM buffer already belongs to another stream"));
+                }
+                pcm.chunks = PcmChunks::for_layout(source.layout);
                 pcm.pipe = Some(pipe);
                 // Transfer the child to the shared synchronous revoke gate.
                 *child_slot = Some(private.into_inner());
@@ -1739,12 +1930,13 @@ mod linux {
                 Instant::now() + READY_LIMIT,
                 uid,
                 source,
+                source_format,
                 hint,
                 pid,
                 name,
             )?;
             // Discard the setup interval, including a possible half-connected
-            // stereo frame. Never publish bytes captured before link proof.
+            // input frame. Never publish bytes captured before link proof.
             {
                 let mut pcm = grant
                     .pcm
@@ -1770,7 +1962,7 @@ mod linux {
                         Err(e) => return Err(e),
                     }
                 }
-                if discarded % FRAME_BYTES != 0 {
+                if discarded % source.layout.frame_bytes() != 0 {
                     return Err(invalid("receiver setup had unaligned PCM"));
                 }
             }
@@ -2536,6 +2728,238 @@ mod tests {
         let mut mono = one_sided;
         mono[2]["info"]["props"]["audio.channel"] = json!("MONO");
         assert!(graph_from(&mono).playback(42, 1000, 110).is_err());
+    }
+
+    // Synthetic graph current Format, not captured from a live daemon.
+    fn mono_graph_fixture() -> Vec<Value> {
+        let mut entries = fixture();
+        entries.retain(|e| ![13, 23, 25].contains(&e["id"].as_u64().unwrap()));
+        for e in &mut entries {
+            match e["id"].as_u64().unwrap() {
+                11 | 21 => {
+                    let receiver = e["id"] == json!(21);
+                    e["info"]["props"]["audio.channels"] = json!(1);
+                    e["info"]["props"]["audio.position"] = json!("[ MONO ]");
+                    e["info"]["params"]["Format"] = json!([{
+                        "mediaType":"audio", "mediaSubtype":"raw",
+                        "format": if receiver { "S16LE" } else { "F32P" },
+                        "rate": if receiver { 48_000 } else { 44_100 },
+                        "channels":1, "position":["MONO"]
+                    }]);
+                },
+                12 | 22 => e["info"]["props"]["audio.channel"] = json!("MONO"),
+                _ => (),
+            }
+        }
+        entries
+    }
+
+    fn mono_entry(entries: &mut [Value], id: u64) -> &mut Value {
+        entries.iter_mut().find(|e| e["id"].as_u64() == Some(id)).unwrap()
+    }
+
+    #[test]
+    fn w52_replay_mono_requires_current_format_and_exclusive_single_link() {
+        let entries = mono_graph_fixture();
+        let graph = graph_from(&entries);
+        let src = graph.playback(42, 1000, 110).unwrap();
+        let dst = graph.receiver(64, 1000, "isolated").unwrap();
+        assert_eq!(src.layout, InputLayout::Mono);
+        assert_eq!(dst.layout, InputLayout::Mono);
+        assert_eq!(InputLayout::Mono.channel_args(), ["--channels=1", "--channel-map=mono"]);
+        assert_eq!(InputLayout::Stereo.channel_args(), ["--channels=2", "--channel-map=FL,FR"]);
+        assert_eq!((src.ids, dst.ids), ([12,0], [22,0]));
+        let pinned = graph.source_format(src).unwrap();
+        assert!(pinned.is_some());
+        let links = graph.check_links(src, dst, 1).unwrap().serials;
+        assert_eq!(links, [240,0]);
+        graph.check_active_format(src, dst, pinned.as_ref(), links).unwrap();
+        assert!(graph.check_links(src, dst, 0).is_err());
+        assert!(graph.check_links(src, dst, 2).is_err());
+
+        // Labels/capability advertisements, missing negotiated format,
+        // conflicting channel count, one-sided stereo and extra ports do
+        // not acquire mono authority.
+        for fault in 0..8 {
+            let mut broken = entries.clone();
+            match fault {
+                0 => {
+                    let node = mono_entry(&mut broken, 11);
+                    node["info"]["params"]["EnumFormat"] = node["info"]["params"]["Format"].clone();
+                    node["info"]["params"]["Format"] = Value::Null;
+                },
+                1 => mono_entry(&mut broken, 11)["info"]["params"]["Format"][0]["channels"] = json!(2),
+                2 => mono_entry(&mut broken, 11)["info"]["params"]["Format"][0]["position"] = json!(["FL"]),
+                3 => mono_entry(&mut broken, 12)["info"]["props"]["audio.channel"] = json!("FL"),
+                4 => mono_entry(&mut broken, 11)["info"]["props"]["audio.position"] = json!(["FL","FR"]),
+                5 => {
+                    let mut extra = mono_entry(&mut broken, 12).clone();
+                    extra["id"] = json!(99);
+                    extra["info"]["props"]["object.serial"] = json!(990);
+                    extra["info"]["props"]["audio.channel"] = json!("FR");
+                    broken.push(extra);
+                },
+                6 => {
+                    let mut extra = mono_entry(&mut broken, 12).clone();
+                    extra["id"] = json!(99); // same port serial under another object ID
+                    extra["info"]["props"]["node.id"] = json!(31);
+                    broken.push(extra);
+                },
+                _ => mono_entry(&mut broken, 10)["info"]["props"]["pipewire.sec.pid"] = json!(77),
+            }
+            assert!(graph_from(&broken).playback(42, 1000, 110).is_err(), "source fault {fault}");
+        }
+        for fault in 0..6 {
+            let mut broken = entries.clone();
+            match fault {
+                0 => mono_entry(&mut broken, 21)["info"]["params"]["Format"] = Value::Null,
+                1 => mono_entry(&mut broken, 21)["info"]["params"]["Format"][0]["format"] = json!("F32P"),
+                2 => mono_entry(&mut broken, 21)["info"]["params"]["Format"][0]["rate"] = json!(44_100),
+                3 => mono_entry(&mut broken, 21)["info"]["params"]["Format"][0]["position"] = json!(["FR"]),
+                4 => mono_entry(&mut broken, 21)["info"]["params"]["Format"][0]["channels"] = json!(2),
+                _ => mono_entry(&mut broken, 21)["info"]["props"]["node.autoconnect"] = json!(true),
+            }
+            let g = graph_from(&broken);
+            assert!(g.receiver(64, 1000, "isolated").and_then(|target|
+                g.check_active_format(src, target, pinned.as_ref(), links)).is_err(), "receiver fault {fault}");
+        }
+        let mut mixed = entries.clone();
+        let mut extra = mono_entry(&mut mixed, 24).clone();
+        extra["id"] = json!(29);
+        extra["info"]["props"]["object.serial"] = json!(290);
+        extra["info"]["output-node-id"] = json!(31);
+        extra["info"]["output-port-id"] = json!(32);
+        mixed.push(extra);
+        assert!(graph_from(&mixed).check_links(src, dst, 1).is_err()); // unrelated microphone/source
+        let mut duplicate = entries.clone();
+        let mut same_name = mono_entry(&mut duplicate, 21).clone();
+        same_name["id"] = json!(41);
+        same_name["info"]["props"]["object.serial"] = json!(410);
+        duplicate.push(same_name);
+        assert!(graph_from(&duplicate).receiver(64, 1000, "isolated").is_err());
+        mono_entry(&mut duplicate, 41)["info"]["props"]["node.name"] = json!("another-private-stream");
+        assert!(graph_from(&duplicate).receiver(64, 1000, "isolated").is_err());
+        let mut microphone = entries.clone();
+        let format = mono_entry(&mut microphone, 11)["info"]["params"]["Format"].clone();
+        mono_entry(&mut microphone, 31)["info"]["params"]["Format"] = format;
+        mono_entry(&mut microphone, 32)["info"]["props"]["audio.channel"] = json!("MONO");
+        assert!(graph_from(&microphone).playback(77, 1000, 310).is_err());
+        // A mono source cannot route into the old two-channel receiver.
+        let stereo = graph_from(&fixture()).receiver(64, 1000, "isolated").unwrap();
+        assert!(graph.check_links(src, stereo, 1).is_err());
+    }
+
+    #[test]
+    fn w52_replay_mono_layout_format_and_owner_changes_retire_existing_pcm() {
+        const START: u64 = 5_000_000_000;
+        for fault in 0..8 {
+            let mut entries = mono_graph_fixture();
+            let initial = graph_from(&entries);
+            let src = initial.playback(42, 1000, 110).unwrap();
+            let dst = initial.receiver(64, 1000, "isolated").unwrap();
+            let format = initial.source_format(src).unwrap();
+            let links = initial.check_links(src, dst, 1).unwrap().serials;
+            let probe = |entries: &[Value], time| evidence::sample_route(
+                || Ok(time), || Ok(()), || {
+                    let g = graph_from(entries);
+                    if g.playback(42, 1000, 110)? != src || g.receiver(64, 1000, "isolated")? != dst {
+                        return Err(denied("game audio route generation changed"));
+                    }
+                    g.check_active_format(src, dst, format.as_ref(), links)
+                });
+            let receipt = RecordingAudioReceipt::confirm(
+                &Scope(1, 7, 8, "test-output"), 2, owner(), true, Arc::new(|| true),
+            ).unwrap();
+            let grant = &receipt.0;
+            evidence::publish(grant, probe(&entries, START).unwrap(), || Ok(START)).unwrap();
+            let mut held = vec![0x37; CHUNK_BYTES];
+            let mut chunks = PcmChunks::for_layout(InputLayout::Mono);
+            assert!(matches!(delivery::read_if_admitted(grant, || chunks.read_from(&mut &[1,2,3][..])).unwrap(),
+                PcmRead::Partial));
+            match fault {
+                0 => mono_entry(&mut entries, 11)["info"]["params"]["Format"][0]["rate"] = json!(48_000),
+                1 => mono_entry(&mut entries, 21)["info"]["params"]["Format"][0]["format"] = json!("F32P"),
+                2 => mono_entry(&mut entries, 12)["info"]["props"]["audio.channel"] = json!("FL"),
+                3 => mono_entry(&mut entries, 24)["info"]["state"] = json!("paused"),
+                4 => mono_entry(&mut entries, 20)["info"]["props"]["pipewire.sec.pid"] = json!(77),
+                5 => mono_entry(&mut entries, 21)["info"]["props"]["object.serial"] = json!(999),
+                6 => mono_entry(&mut entries, 11)["info"]["params"]["Format"][0]["format"] = json!("S16LE"),
+                _ => mono_entry(&mut entries, 24)["info"]["props"]["object.serial"] = json!(241),
+            }
+            let now = START + 20_000_000;
+            assert!(!evidence::refresh(grant, || probe(&entries, now), || Ok(now)), "fault {fault}");
+            assert!(grant.source_fence.lost());
+            assert!(delivery::read_if_admitted::<PcmRead>(grant, || panic!("lost mono stream read")).is_err());
+            assert!(delivery::validate_pcm(&mut held, || delivery::verify(grant, || Ok(()), || Ok(now))).is_err());
+            assert!(held.iter().all(|&b| b == 0));
+            chunks.clear();
+            assert!(chunks.0.is_empty());
+            // Restoring old labels/format is not a new admission.
+            assert!(evidence::publish(grant, probe(&mono_graph_fixture(), now + 1).unwrap(), || Ok(now + 1)).is_err());
+            assert!(!grant.current(2));
+        }
+    }
+
+    #[test]
+    fn w52_replay_mono_odd_fragments_duplicate_samples_on_thirty_second_clock() {
+        let at = 9_000_000_000;
+        let mut clock = SampleClock::after_drain(7, at).unwrap();
+        let mut chunks = PcmChunks::for_layout(InputLayout::Mono);
+        let mut pts = at;
+        for block in 0..1500u32 {
+            let raw: Vec<_> = (0..960u32).flat_map(|i| {
+                let sample = (i.wrapping_mul(71).wrapping_add(block * 97) as i16).to_le_bytes();
+                sample
+            }).collect();
+            assert_eq!(raw.len(), 1920);
+            let cut = if block % 2 == 0 { 17 } else { 1451 };
+            assert!(matches!(clock.observe_read(7, pts, || chunks.read_from(&mut &raw[..1])).unwrap(), PcmRead::Partial));
+            assert!(matches!(clock.observe_read(7, pts + 1, || chunks.read_from(&mut PipeSignal(io::ErrorKind::Interrupted))).unwrap(),
+                PcmRead::Interrupted));
+            let PcmRead::Empty(buffered) = clock.observe_read(7, pts + 2, ||
+                chunks.read_from(&mut PipeSignal(io::ErrorKind::WouldBlock))).unwrap() else { panic!("odd byte cannot be a sample") };
+            assert_eq!(buffered, 0);
+            assert!(matches!(clock.observe_read(7, pts + 10_000_000, ||
+                chunks.read_from(&mut &raw[1..cut])).unwrap(), PcmRead::Partial));
+            let PcmRead::Empty(buffered) = clock.observe_read(7, pts + 10_000_001, ||
+                chunks.read_from(&mut PipeSignal(io::ErrorKind::WouldBlock))).unwrap() else { panic!("incomplete packet") };
+            assert_eq!(buffered, (cut / 2) * 4);
+            let now = pts + 20_000_000;
+            let PcmRead::Packet(pcm) = clock.observe_read(7, now, ||
+                chunks.read_from(&mut &raw[cut..])).unwrap() else { panic!("full mono input") };
+            assert_eq!(pcm.len(), CHUNK_BYTES);
+            for (sample, frame) in raw.chunks_exact(2).zip(pcm.chunks_exact(4)) {
+                assert_eq!(sample, &frame[..2]);
+                assert_eq!(sample, &frame[2..]);
+            }
+            let packet = clock.packet(7, now, pcm).unwrap();
+            assert_eq!(packet.pts_ns, pts);
+            pts = packet.end_ns().unwrap();
+        }
+        assert_eq!(pts - at, 30_000_000_000);
+    }
+
+    #[test]
+    fn w52_replay_mono_gap_and_old_layout_do_not_cross_pcm_epoch() {
+        let at = 9_000_000_000;
+        let mut clock = SampleClock::after_drain(7, at).unwrap();
+        let mut chunks = PcmChunks::for_layout(InputLayout::Mono);
+        assert!(matches!(clock.observe_read(7, at, || chunks.read_from(&mut &[1,2,3][..])).unwrap(), PcmRead::Partial));
+        let limit = at + pcm_frames_ns(1).unwrap() + MAX_FIRST_CLOCK_DRIFT_NS;
+        let mut empty = PipeSignal(io::ErrorKind::WouldBlock);
+        assert!(matches!(clock.observe_read(7, limit, || chunks.read_from(&mut empty)).unwrap(), PcmRead::Empty(4)));
+        assert!(clock.observe_read(7, limit + 1, || chunks.read_from(&mut empty)).is_err());
+        assert!(clock.observe_read(8, limit + 2, || panic!("old generation read")).is_err());
+        assert!(clock.packet(7, limit + 2, vec![0; CHUNK_BYTES]).is_err());
+        assert!(matches!(chunks.read_from(&mut &[][..]), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+        assert!(chunks.0.is_empty());
+        // Independent new stereo admission, never reinterpret a mono tail.
+        let mut fresh = PcmChunks::for_layout(InputLayout::Stereo);
+        let mut new_clock = SampleClock::after_drain(8, at).unwrap();
+        let raw = vec![0x51; CHUNK_BYTES];
+        let PcmRead::Packet(pcm) = fresh.read_from(&mut raw.as_slice()).unwrap() else { panic!("stereo frame") };
+        assert_eq!(pcm, raw);
+        assert_eq!(new_clock.packet(8, at+20_000_000, pcm).unwrap().end_ns(), Some(at+20_000_000));
     }
 
     #[test]
