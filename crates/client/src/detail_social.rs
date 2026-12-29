@@ -258,12 +258,41 @@ async fn user_news(conn:&Connection, owner:SteamId, app_id:AppId, language:&str)
     ).await
 }
 
-pub(crate) async fn load_news(conn:Connection, owner:SteamId, app_id:AppId, requested:String, sink:Sink) {
-    let language=language(&requested);
-    let result=user_news(&conn,owner,app_id,&language).await;
-    if !authenticated(&conn,owner) {return;}
+/// One immutable local read generation. Both the actor launch epoch (which
+/// rotates on login and CM reconnect) and the exact cache key survive hydration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailNewsRead {
+    pub(crate) owner: SteamId,
+    pub(crate) epoch: u64,
+    pub(crate) app_id: AppId,
+    pub(crate) language: String,
+    generation: u64,
+}
+
+impl DetailNewsRead {
+    pub(crate) fn issue(owner: SteamId, epoch: u64, app_id: AppId, language: String) -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if owner == 0 || epoch == 0 || app_id == 0 || language.is_empty() { return None; }
+        // Never reuse a number even if a State is replaced, or on wraparound.
+        let generation = NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()?;
+        Some(Self { owner, epoch, app_id, language, generation })
+    }
+
+    pub(crate) fn matches(&self, owner: SteamId, epoch: u64, app_id: AppId, language: &str) -> bool {
+        self.generation != 0 && self.owner != 0 && self.epoch != 0 && self.app_id != 0
+            && self.owner == owner && self.epoch == epoch && self.app_id == app_id
+            && self.language == language
+    }
+}
+
+pub(crate) async fn load_news(conn:Connection, read:DetailNewsRead, sink:Sink) {
+    // The canonical language captured at admission must not be re-read from
+    // preferences after the worker has been scheduled.
+    let result=user_news(&conn,read.owner,read.app_id,&read.language).await;
+    if !authenticated(&conn,read.owner) {return;}
     if let Ok(r)=&result {request_personas(&conn,r.iter().map(|n|n.actor));}
-    sink(Event::DetailUserNews { owner, app_id, language, result });
+    sink(Event::DetailUserNews { read, result });
 }
 
 use crate::feed::StatusPostReceipt;
@@ -596,9 +625,10 @@ mod tests {
 
         let mut state = State::default();
         state.apply(&Event::LoggedIn { steam_id: 100, account: "fixture-owner".into() });
+        state.apply(&Event::LaunchEpoch { owner: 100, epoch: 1 });
         let commands = state.request_detail_social(42, "japanese");
         let [Command::LoadFriendsGameplayInfo { app_id: 42 },
-            Command::LoadAppUserNews { app_id: 42, language: captured }] = commands.as_slice()
+            Command::LoadAppUserNews { app_id: 42, language: captured, read }] = commands.as_slice()
             else { panic!("detail must queue the exact platform language"); };
         assert_eq!(captured, "japanese");
         assert!(matches!(state.app_user_news.get(&(42, captured.clone())), Some(None)));
@@ -606,16 +636,167 @@ mod tests {
         let wire = user_news_request(42, &dispatched);
         assert_eq!(wire.language.as_deref(), Some("japanese"));
         assert_eq!(wire.filterappid, Some(42));
-        state.apply(&Event::DetailUserNews { owner: 100, app_id: 42, language: dispatched, result: Ok(vec![]) });
+        assert!(read.matches(100, 1, 42, &dispatched));
+        state.apply(&Event::DetailUserNews { read: read.clone(), result: Ok(vec![]) });
         assert!(matches!(state.app_user_news.get(&(42, "japanese".into())), Some(Some(Ok(events))) if events.is_empty()));
         assert!(state.request_detail_social(42, "japanese").is_empty());
 
         let other = state.request_detail_social(42, "french");
-        assert!(matches!(other.as_slice(), [Command::LoadAppUserNews { app_id: 42, language }] if language == "french"));
+        assert!(matches!(other.as_slice(), [Command::LoadAppUserNews { app_id: 42, language, .. }] if language == "french"));
         assert!(matches!(state.app_user_news.get(&(42, "french".into())), Some(None)));
         // A stale owner's receipt must not complete the new key.
-        state.apply(&Event::DetailUserNews { owner: 101, app_id: 42, language: "french".into(), result: Ok(vec![]) });
+        let Command::LoadAppUserNews { read, .. } = &other[0] else { panic!("missing read"); };
+        state.apply(&Event::DetailUserNews {
+            read: DetailNewsRead { owner: 101, ..read.clone() }, result: Ok(vec![]),
+        });
         assert!(matches!(state.app_user_news.get(&(42, "french".into())), Some(None)));
+    }
+
+    fn news_read(command: crate::Command) -> DetailNewsRead {
+        let crate::Command::LoadAppUserNews { app_id, language, read } = command
+            else { panic!("expected a Detail read, not another operation"); };
+        assert!(read.matches(read.owner, read.epoch, app_id, &language));
+        read
+    }
+
+    fn fixture_news_state() -> crate::State {
+        use crate::Event;
+        let mut s = crate::State::default();
+        s.apply(&Event::LoggedIn { steam_id: 100, account: "fixture-owner".into() });
+        s.apply(&Event::LaunchEpoch { owner: 100, epoch: 8 });
+        s
+    }
+
+    fn fixture_news(app_id: AppId, when: u64) -> Vec<AppUserNewsEvent> {
+        vec![AppUserNewsEvent {
+            app_id, actor: 100, time: when,
+            kind: AppUserNewsKind::UserStatus("synthetic activity".into()),
+        }]
+    }
+
+    #[test]
+    fn w52_detail_status_refresh_retires_older_success_and_error_on_same_key() {
+        use crate::{Command, Event};
+        for old_fails in [false, true] {
+            for old_first in [false, true] {
+                for fresh_fails in [false, true] {
+                    let mut s = fixture_news_state();
+                    let key = (42, "english".to_owned());
+                    let initial = s.request_detail_social(42, "english").into_iter()
+                        .find(|c| matches!(c, Command::LoadAppUserNews { .. })).unwrap();
+                    let r1 = news_read(initial);
+                    // Same helper invoked by the actual confirmed-post branch
+                    // and explicit failed-feed Retry; R1 is still pending.
+                    let r2 = news_read(s.refresh_app_user_news(42, "english").unwrap());
+                    assert_ne!(r1, r2);
+                    assert!(r2.generation > r1.generation);
+                    let old = Event::DetailUserNews { read: r1, result: if old_fails {
+                        Err("old failure".into())
+                    } else { Ok(fixture_news(42, 1)) }};
+                    let expected = if fresh_fails { Err("current read failed".into()) } else { Ok(fixture_news(42, 2)) };
+                    let fresh = Event::DetailUserNews { read: r2.clone(), result: expected.clone() };
+                    assert!(s.request_detail_social(42, "english").is_empty());
+                    if old_first {
+                        s.apply(&old);
+                        assert_eq!(s.app_user_news.get(&key), Some(&None));
+                    }
+                    s.apply(&fresh);
+                    s.apply(&old);
+                    // Even a duplicate current ticket cannot overwrite its
+                    // already accepted terminal receipt with a different result.
+                    s.apply(&Event::DetailUserNews { read: r2, result: Err("duplicate".into()) });
+                    assert_eq!(s.app_user_news.get(&key), Some(&Some(expected)));
+                    assert!(s.detail_news_pending.is_empty());
+                    assert!(s.request_detail_social(42, "english").is_empty());
+                    if fresh_fails {
+                        let retry = news_read(s.refresh_app_user_news(42, "english").unwrap());
+                        s.apply(&fresh);
+                        assert_eq!(s.app_user_news.get(&key), Some(&None));
+                        s.apply(&Event::DetailUserNews { read: retry, result: Ok(fixture_news(42, 3)) });
+                        assert_eq!(s.app_user_news.get(&key), Some(&Some(Ok(fixture_news(42, 3)))));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_detail_news_rejects_mismatched_key_and_transport_or_login_before_readback() {
+        use crate::{Event, Link};
+        let mut s = fixture_news_state();
+        let key = (42, "english".to_owned());
+        let r1 = news_read(s.refresh_app_user_news(42, "english").unwrap());
+        let french = news_read(s.refresh_app_user_news(42, "french").unwrap());
+        let other_app = news_read(s.refresh_app_user_news(43, "english").unwrap());
+        for wrong in [
+            DetailNewsRead { app_id: 43, ..r1.clone() },
+            DetailNewsRead { language: "french".into(), ..r1.clone() },
+            DetailNewsRead { owner: 101, ..r1.clone() },
+            DetailNewsRead { epoch: 7, ..r1.clone() },
+        ] {
+            s.apply(&Event::DetailUserNews { read: wrong, result: Ok(vec![]) });
+        }
+        assert_eq!(s.app_user_news.get(&key), Some(&None));
+        assert_eq!(s.app_user_news.get(&(42, "french".into())), Some(&None));
+        assert_eq!(s.app_user_news.get(&(43, "english".into())), Some(&None));
+        assert!(!r1.matches(100, 9, 42, "english"));
+        assert!(!r1.matches(100, 8, 43, "english"));
+        assert!(!r1.matches(100, 8, 42, "french"));
+        s.apply(&Event::DetailUserNews { read: french, result: Ok(fixture_news(42, 4)) });
+        s.apply(&Event::DetailUserNews { read: other_app, result: Ok(fixture_news(43, 5)) });
+        assert_eq!(s.app_user_news.get(&(42, "french".into())), Some(&Some(Ok(fixture_news(42, 4)))));
+        assert_eq!(s.app_user_news.get(&(43, "english".into())), Some(&Some(Ok(fixture_news(43, 5)))));
+        assert_eq!(s.app_user_news.get(&key), Some(&None));
+
+        s.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 5 }));
+        assert!(s.app_user_news.is_empty());
+        assert!(s.refresh_app_user_news(42, "english").is_none());
+        s.apply(&Event::Link(Link::Online)); // no newly published actor epoch yet
+        assert!(s.refresh_app_user_news(42, "english").is_none());
+        s.apply(&Event::DetailUserNews { read: r1.clone(), result: Ok(fixture_news(42, 1)) });
+        assert!(s.app_user_news.is_empty());
+        s.apply(&Event::LaunchEpoch { owner: 100, epoch: 9 });
+        let r2 = news_read(s.refresh_app_user_news(42, "english").unwrap());
+        s.apply(&Event::DetailUserNews { read: r1, result: Err("old transport".into()) });
+        assert_eq!(s.app_user_news.get(&key), Some(&None));
+
+        // The next login may be the same account, or a different one.
+        s.apply(&Event::LoggedIn { steam_id: 100, account: "fixture-owner".into() });
+        assert!(s.refresh_app_user_news(42, "english").is_none());
+        s.apply(&Event::LaunchEpoch { owner: 100, epoch: 10 });
+        let r3 = news_read(s.refresh_app_user_news(42, "english").unwrap());
+        s.apply(&Event::DetailUserNews { read: r2, result: Ok(fixture_news(42, 2)) });
+        assert_eq!(s.app_user_news.get(&key), Some(&None));
+        s.apply(&Event::LoggedIn { steam_id: 101, account: "fixture-other".into() });
+        s.apply(&Event::LaunchEpoch { owner: 101, epoch: 11 });
+        let current = news_read(s.refresh_app_user_news(42, "english").unwrap());
+        s.apply(&Event::DetailUserNews { read: r3, result: Err("old owner".into()) });
+        assert_eq!(s.app_user_news.get(&key), Some(&None));
+        s.apply(&Event::DetailUserNews { read: current, result: Ok(vec![]) });
+        assert_eq!(s.app_user_news.get(&key), Some(&Some(Ok(vec![]))));
+    }
+
+    #[test]
+    fn w52_detail_news_cache_eviction_does_not_restore_old_pending_generation() {
+        use crate::Event;
+        let mut s = fixture_news_state();
+        let first = news_read(s.refresh_app_user_news(1, "english").unwrap());
+        for app in 2..=33 {
+            let _ = news_read(s.refresh_app_user_news(app, "english").unwrap());
+        }
+        assert_eq!(s.app_user_news.len(), 32);
+        assert_eq!(s.detail_news_pending.len(), 32);
+        let key = (1, "english".to_owned());
+        assert!(!s.app_user_news.contains_key(&key));
+        s.apply(&Event::DetailUserNews { read: first.clone(), result: Ok(fixture_news(1, 1)) });
+        assert!(!s.app_user_news.contains_key(&key));
+        let latest = news_read(s.refresh_app_user_news(1, "english").unwrap());
+        s.apply(&Event::DetailUserNews { read: first, result: Err("evicted read".into()) });
+        assert_eq!(s.app_user_news.get(&key), Some(&None));
+        s.apply(&Event::DetailUserNews { read: latest, result: Ok(fixture_news(1, 2)) });
+        assert_eq!(s.app_user_news.get(&key), Some(&Some(Ok(fixture_news(1, 2)))));
+        assert_eq!(s.app_user_news.len(), 32);
+        assert_eq!(s.detail_news_pending.len(), 31);
     }
 
     fn activity_fixture(kind: u32, app: AppId, actor: SteamId, time: u32) -> UserNewsEvent {
@@ -667,13 +848,17 @@ mod tests {
 
             let mut state = State::default();
             state.apply(&Event::LoggedIn { steam_id: 100, account: "fixture-owner".into() });
-            assert!(state.request_detail_social(42, "english").iter().any(|command|
-                matches!(command, Command::LoadAppUserNews { app_id: 42, language } if language == "english")));
+            state.apply(&Event::LaunchEpoch { owner: 100, epoch: 1 });
+            let commands = state.request_detail_social(42, "english");
+            let read = commands.iter().find_map(|command| match command {
+                Command::LoadAppUserNews { app_id: 42, language, read } if language == "english" => Some(read.clone()),
+                _ => None,
+            }).expect("current read command");
             state.apply(&Event::DetailUserNews {
-                owner: 101, app_id: 42, language: "english".into(), result: result.clone(),
+                read: DetailNewsRead { owner: 101, ..read.clone() }, result: result.clone(),
             });
             assert!(matches!(state.app_user_news.get(&(42, "english".into())), Some(None)));
-            state.apply(&Event::DetailUserNews { owner: 100, app_id: 42, language: "english".into(), result });
+            state.apply(&Event::DetailUserNews { read, result });
             assert!(matches!(state.app_user_news.get(&(42, "english".into())), Some(Some(Err(msg))) if msg == NEWS_HYDRATION_FAILED));
             assert!(state.app_user_news.get(&(42, "french".into())).is_none());
         }

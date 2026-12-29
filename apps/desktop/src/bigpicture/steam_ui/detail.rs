@@ -1505,11 +1505,10 @@ pub(crate) fn draw(
                     && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
                     && detail_activity_retry_binding(bp, f, model, language) == Some(observed)
                 {
-                    let language = language.to_owned();
-                    let key = (model.app_id, language.clone());
-                    f.app.state.app_user_news.insert(key, None);
-                    f.app.client.send(client::Command::LoadAppUserNews { app_id: model.app_id, language });
-                    ui.ctx().request_repaint();
+                    if let Some(command) = f.app.state.refresh_app_user_news(model.app_id, language) {
+                        f.app.client.send(command);
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
             _ => {}
@@ -7259,16 +7258,19 @@ mod tests {
         let mut state=client::State::default();
         assert!(state.request_detail_social(12,"schinese").is_empty());
         state.apply(&Event::LoggedIn{steam_id:100,account:"fixture".into()});
+        state.apply(&Event::LaunchEpoch { owner: 100, epoch: 1 });
         let first=state.request_detail_social(12,"schinese");
-        assert!(matches!(first.as_slice(),[Command::LoadFriendsGameplayInfo{app_id:12},Command::LoadAppUserNews{app_id:12,language}] if language=="schinese"));
+        assert!(matches!(first.as_slice(),[Command::LoadFriendsGameplayInfo{app_id:12},Command::LoadAppUserNews{app_id:12,language,..}] if language=="schinese"));
         assert!(state.request_detail_social(12,"schinese").is_empty());
-        assert!(matches!(state.request_detail_social(12,"french").as_slice(),[Command::LoadAppUserNews{app_id:12,language}] if language=="french"));
+        assert!(matches!(state.request_detail_social(12,"french").as_slice(),[Command::LoadAppUserNews{app_id:12,language,..}] if language=="french"));
         state.apply(&Event::Link(Link::Offline));
         state.apply(&Event::DetailFriendsGameplay{owner:100,app_id:12,result:Ok(Default::default())});
         assert!(!state.friends_gameplay.contains_key(&12));
+        state.apply(&Event::LaunchEpoch { owner: 100, epoch: 2 });
         state.apply(&Event::Link(Link::Online));
         assert_eq!(state.request_detail_social(12,"schinese").len(),2);
         state.apply(&Event::LoggedIn{steam_id:101,account:"another".into()});
+        state.apply(&Event::LaunchEpoch { owner: 101, epoch: 3 });
         state.apply(&Event::DetailFriendsGameplay{owner:100,app_id:12,result:Ok(Default::default())});
         assert!(!state.friends_gameplay.contains_key(&12));
         assert_eq!(state.request_detail_social(12,"schinese").len(),2);

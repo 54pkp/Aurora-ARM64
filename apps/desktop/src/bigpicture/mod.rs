@@ -3229,9 +3229,9 @@ impl BigPicture {
                         // this exact confirmed ticket refreshes its own surface.
                         if app.state.online() {
                             if let Some(app_id) = scope.app_id {
-                                let language = scope.language.to_owned();
-                                app.state.app_user_news.insert((app_id, language.clone()), None);
-                                app.client.send(client::Command::LoadAppUserNews {app_id,language});
+                                if let Some(command) = app.state.refresh_app_user_news(app_id, scope.language) {
+                                    app.client.send(command);
+                                }
                             } else {
                                 // The existing single-flight hub can decline a
                                 // fresh read while an older one is pending or

@@ -12863,8 +12863,14 @@ async fn online(
                 Some(Command::LoadFriendsGameplayInfo { app_id }) => {
                     if st.live_social() { tokio::spawn(crate::detail_social::load_friends(conn.clone(),st.me,app_id,chat_sink.clone())); }
                 }
-                Some(Command::LoadAppUserNews { app_id,language }) => {
-                    if st.live_social() { tokio::spawn(crate::detail_social::load_news(conn.clone(),st.me,app_id,language,chat_sink.clone())); }
+                Some(Command::LoadAppUserNews { app_id,language,read }) => {
+                    // launch_epoch identifies the actual currently authenticated CM
+                    // transport, not the visible page or a raw account id.
+                    if st.live_social() && st.account != "demo"
+                        && read.matches(st.me, st.launch_epoch, app_id, &language)
+                    {
+                        tokio::spawn(crate::detail_social::load_news(conn.clone(),read,chat_sink.clone()));
+                    }
                 }
                 Some(Command::ReadHomeFriendThread(request)) => {
                     if let Some(claimed) = request.claim_for_slot(home_thread_read.is_some()) {

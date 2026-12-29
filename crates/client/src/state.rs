@@ -297,6 +297,12 @@ pub struct State {
     /// Connection-scoped bounded Detail results; None marks a pending read.
     pub friends_gameplay: crate::read_cache::ReadCache<AppId, Option<Result<model::detail_social::FriendsGameplayInfo,String>>,32>,
     pub app_user_news: crate::read_cache::ReadCache<(AppId,String), Option<Result<Vec<model::detail_social::AppUserNewsEvent>,String>>,32>,
+    /// Armed only by this viewer's actual actor LaunchEpoch publication.
+    #[doc(hidden)]
+    pub detail_news_identity: Option<(SteamId, u64)>,
+    /// Exactly the current pending reads for the bounded cache; never persisted.
+    #[doc(hidden)]
+    pub detail_news_pending: HashMap<(AppId, String), crate::DetailNewsRead>,
     pub detail_status_posted: crate::read_cache::ReadCache<AppId, Result<(),String>,32>,
     /// Online, offline mode, or reconnecting.
     pub link: crate::Link,
@@ -455,9 +461,15 @@ impl State {
 
     // Viewer-specific caches are not authoritative offline, even when their
     // keys name a friend, room, or profile rather than the current viewer.
+    fn retire_detail_news(&mut self) {
+        self.detail_news_identity = None;
+        self.detail_news_pending.clear();
+        self.app_user_news.clear();
+    }
+
     fn retire_detail_social(&mut self) {
         self.friends_gameplay.clear();
-        self.app_user_news.clear();
+        self.retire_detail_news();
         self.detail_status_posted.clear();
     }
 
@@ -472,10 +484,29 @@ impl State {
         }
         let key=(app_id,lang.clone());
         if !self.app_user_news.contains_key(&key) {
-            self.app_user_news.insert(key,None);
-            commands.push(crate::Command::LoadAppUserNews{app_id,language:lang});
+            commands.extend(self.refresh_app_user_news(app_id, &lang));
         }
         commands
+    }
+
+    /// Initial read, exact confirmed-post readback, and explicit failed-feed
+    /// retry all use one generation source. A replacement is pending before
+    /// dispatch and an older success OR error cannot overwrite it.
+    pub fn refresh_app_user_news(&mut self, app_id: AppId, lang: &str) -> Option<crate::Command> {
+        if !self.accepts_detail(self.steam_id, app_id)
+            || self.detail_news_identity != Some((self.steam_id, self.launch_epoch))
+        { return None; }
+        let language = crate::detail_social::language(lang);
+        let read = crate::DetailNewsRead::issue(self.steam_id, self.launch_epoch, app_id, language.clone())?;
+        let key = (app_id, language.clone());
+        self.app_user_news.insert(key.clone(), None);
+        // The presentation cache's true eviction order is authoritative.
+        // Pending metadata must not resurrect an evicted cache entry, nor
+        // independently evict a pending key that is still being displayed.
+        let cache = &self.app_user_news;
+        self.detail_news_pending.retain(|k, _| cache.contains_key(k));
+        self.detail_news_pending.insert(key, read.clone());
+        Some(crate::Command::LoadAppUserNews { app_id, language, read })
     }
 
     fn accepts_detail(&self, owner:SteamId, app_id:AppId)->bool {
@@ -2039,6 +2070,10 @@ impl State {
                     self.retire_properties_quota();
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
+                    // A new actor transport invalidates only this read cache,
+                    // even if the owner and app/language are unchanged.
+                    self.retire_detail_news();
+                    self.detail_news_identity = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     if *owner != 0 && self.account != "demo" && *epoch > self.notification_read_epoch_floor {
                         self.notification_read_epoch_floor = *epoch;
                         self.notification_read_epoch = Some((*owner, *epoch));
@@ -2487,8 +2522,17 @@ impl State {
             Event::DetailFriendsGameplay { owner,app_id,result } => {
                 if self.accepts_detail(*owner,*app_id) { self.friends_gameplay.insert(*app_id,Some(result.clone())); }
             }
-            Event::DetailUserNews { owner,app_id,language,result } => {
-                if self.accepts_detail(*owner,*app_id) { self.app_user_news.insert((*app_id,language.clone()),Some(result.clone())); }
+            Event::DetailUserNews { read, result } => {
+                let key = (read.app_id, read.language.clone());
+                if self.accepts_detail(read.owner, read.app_id)
+                    && self.detail_news_identity == Some((read.owner, read.epoch))
+                    && read.matches(self.steam_id, self.launch_epoch, key.0, &key.1)
+                    && self.detail_news_pending.get(&key) == Some(read)
+                    && matches!(self.app_user_news.get(&key), Some(None))
+                {
+                    self.detail_news_pending.remove(&key);
+                    self.app_user_news.insert(key, Some(result.clone()));
+                }
             }
             Event::DetailStatusPosted { owner,app_id,result } => {
                 if self.accepts_detail(*owner,*app_id) {self.detail_status_posted.insert(*app_id,result.clone());}
