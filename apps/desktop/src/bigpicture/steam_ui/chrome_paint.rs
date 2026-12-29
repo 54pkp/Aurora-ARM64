@@ -3027,8 +3027,6 @@ mod chrome_footer_material_tests {
     fn w36_long_locale_keeps_face_keys_linked_to_their_own_visible_targets() {
         let ctx = egui::Context::default();
         super::install_chrome_footer_test_fonts(&ctx);
-        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(560.0, 320.0));
-        let bar = Rect::from_min_size(pos2(0.0, 250.0), vec2(560.0, 70.0));
         let prompts = [
             FooterPrompt { glyph: SteamGlyph::FaceConfirm, label: "Auswahl bestätigen",
                 align_left: false, flashed: false, hint_index: 11 },
@@ -3039,35 +3037,61 @@ mod chrome_footer_material_tests {
             FooterPrompt { glyph: SteamGlyph::FaceBack, label: "Zurück zur Übersicht",
                 align_left: false, flashed: false, hint_index: 19 },
         ];
-        for pct in [100_u8, 125, 142, 150] {
-            let draw = |clip: Rect| {
-                let mut hits = Vec::new();
-                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
-                    hits = paint_footer_chrome_with_text(
-                        &ui.painter().with_clip_rect(clip), bar, &prompts, GlyphFamily::Xbox,
-                        1.35, false, false, Some(PageChrome::Library), None, f32::from(pct) / 100.0,
-                    );
-                });
-                out.textures_delta.clear();
-                (hits, out.shapes)
-            };
-            let (hits, shapes) = draw(view);
-            let hit = |id| hits.iter().find(|(index, _)| *index == id).unwrap().1;
-            let select = hit(11);
-            let back = hit(19);
-            assert!(select.right() < back.left());
-            assert!(hits.iter().all(|(_, r)| bar.contains_rect(*r)));
-            assert!(hits.windows(2).all(|r| r[0].1.right() <= r[1].1.left()));
-            for (target, key) in [(select, "A"), (back, "B")] {
-                assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
-                    if t.galley.job.text == key && target.contains(t.visual_bounding_rect().center()))));
+        // At 560 the navigation labels can exhaust the whole text budget.
+        // Also force the intermediate case: both face labels fit in full but
+        // neither contextual caption fits, including at 100% text size.
+        for width in [560.0, 1100.0] {
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 320.0));
+            let bar = Rect::from_min_size(pos2(0.0, 250.0), vec2(width, 70.0));
+            for pct in [100_u8, 125, 142, 150] {
+                let draw = |clip: Rect| {
+                    let mut hits = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                        hits = paint_footer_chrome_with_text(
+                            &ui.painter().with_clip_rect(clip), bar, &prompts, GlyphFamily::Xbox,
+                            1.35, false, false, Some(PageChrome::Library), None, f32::from(pct) / 100.0,
+                        );
+                    });
+                    out.textures_delta.clear();
+                    (hits, out.shapes)
+                };
+                let (hits, shapes) = draw(view);
+                let hit = |id| hits.iter().find(|(index, _)| *index == id).unwrap().1;
+                let select = hit(11);
+                let back = hit(19);
+                assert!(select.right() < back.left());
+                assert!(hits.iter().all(|(_, r)| bar.contains_rect(*r)));
+                assert!(hits.windows(2).all(|r| r[0].1.right() <= r[1].1.left()));
+                for (target, key, prompt) in [(select, "A", &prompts[0]), (back, "B", &prompts[3])] {
+                    assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.job.text == key && target.contains(t.visual_bounding_rect().center()))));
+                    let caption = prompt.label.to_uppercase();
+                    assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.job.text == caption
+                            && (width == 560.0 || !t.galley.elided)
+                            && t.galley.rows[0].row.glyphs.iter().any(|g| g.chr.is_alphabetic())
+                            && target.contains(t.visual_bounding_rect().center())
+                            && s.clip_rect.expand(0.51).contains_rect(t.visual_bounding_rect()))),
+                        "{key} caption at {width}/{pct}");
+                }
+                if width == 1100.0 {
+                    assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [29, 11, 3, 19]);
+                    for (id, prefix) in [(29, "SYSTEMEINSTELLUNGEN"), (3, "ERWEITERTE SORTIEROPTIONEN")] {
+                        let target = hit(id);
+                        assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                            if t.galley.elided && t.galley.job.text.starts_with(prefix)
+                                && t.galley.rows[0].row.glyphs.iter().any(|g| g.chr.is_alphabetic())
+                                && t.galley.rows[0].row.glyphs.iter().any(|g| g.chr == '…')
+                                && target.contains(t.visual_bounding_rect().center())
+                                && s.clip_rect.expand(0.51).contains_rect(t.visual_bounding_rect()))),
+                            "{prefix} needs a visible elided prefix in hint {id} at {pct}");
+                    }
+                }
+                // Same physical slots, but a real root/viewport clip cannot make
+                // a partial-action release actionable.
+                let (clipped, _) = draw(view.with_max_x(select.center().x));
+                assert!(!clipped.iter().any(|(id, _)| *id == 11 || *id == 19));
             }
-            assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
-                if t.galley.elided && t.galley.job.text.starts_with("SYSTEMEINSTELLUNGEN"))));
-            // Same physical slots, but a real root/viewport clip cannot make
-            // a partial-action release actionable.
-            let (clipped, _) = draw(view.with_max_x(select.center().x));
-            assert!(!clipped.iter().any(|(id, _)| *id == 11 || *id == 19));
         }
     }
 
