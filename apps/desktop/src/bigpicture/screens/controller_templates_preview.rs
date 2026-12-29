@@ -125,7 +125,8 @@ fn open_from_hit(bp: &mut BigPicture, ui: &Ui, origin: Origin, rect: Rect, activ
     let ctx = ui.ctx();
     let game = origin.game;
     if !activated || !ui.is_enabled() || !handoff::focused(ctx) || bp.focus.moved
-        || !rect.intersect(ui.clip_rect()).is_positive() || ctx.current_pass_index() != 0
+        || !rect.is_positive() || !rect.is_finite() || !ui.clip_rect().contains_rect(rect)
+        || ctx.current_pass_index() != 0 || ctx.will_discard()
         || !bp.is_steam_skin() || bp.page() != Page::Controller(game) || !owner_in_front(bp)
         || is_open(bp) || super::controller_view::is_open(bp)
         || transition_frame(bp, ctx) || super::controller_view::transition_frame(bp, ctx)
@@ -417,7 +418,8 @@ fn draw(
     }
     let (screen, game) = (active.screen, active.origin.game);
     bp.preferred = Some(active.preferred);
-    let armed = frame > active.phase_frame && ui.ctx().current_pass_index() == 0;
+    let armed = frame > active.phase_frame && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard();
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
     let hit_clip = if armed && clip.is_positive() { clip } else { Rect::NOTHING };
@@ -436,7 +438,7 @@ fn draw(
     let back = primitives::sp_row_action(ui, &mut bp.focus, back_id(game, screen), back_row,
         hit_clip, t!("Back"), None, Some(icons::CARET_LEFT), false, s);
     y += stepped;
-    let mut picked = (armed && back.activated && hit_clip.contains_rect(back_row))
+    let mut picked = (armed && !bp.focus.moved && back.activated && hit_clip.contains_rect(back_row))
         .then_some(Intent::Back);
     match screen {
         Screen::List => for option in ControllerTemplateId::ALL {
@@ -447,7 +449,7 @@ fn draw(
             let (rect, activated) = template_option(bp,ui,template_id(game,option),left,y,width,
                 hit_clip,title,note,s);
             y = rect.bottom() + 6.0*s;
-            if armed && activated && hit_clip.contains_rect(rect) && picked.is_none() {
+            if armed && !bp.focus.moved && activated && hit_clip.contains_rect(rect) && picked.is_none() {
                 picked = Some(Intent::Preview(option));
             }
         },
@@ -460,8 +462,10 @@ fn draw(
                 let galley = p.layout_job(job);
                 let rect = paint::line_galley(&p, pos2(left, y), egui::Align2::LEFT_TOP, line, galley, text_color);
                 let info = Rect::from_min_max(pos2(left, y), pos2(left + width, rect.bottom() + 8.0 * s));
+                // Passive details register scroll geometry only; never a
+                // pointer button or a misleading Select/Apply target.
                 bp.focus.item(ui, Id::unique(("bp-controller-template-detail", game, template.as_str(), index)),
-                    info, hit_clip, Place::Page);
+                    info, Rect::NOTHING, Place::Page);
                 y = info.bottom();
             }
         }
@@ -707,6 +711,28 @@ mod tests {
         assert_eq!(get_scroll(&mut bp), (29., 51.));
         frame(&ctx, |_| bp.back(2.0)); // separate deliberate gesture/frame
         assert_eq!(bp.page(), Page::Game(current.game));
+    }
+
+    #[test]
+    fn w51_readonly_template_opener_requires_full_visible_geometry() {
+        let ctx=Context::default();
+        let current=origin(54321);
+        let mut bp=virtual_controller(&ctx,current.game);
+        frame(&ctx,|ui| {
+            let clip=ui.clip_rect();
+            let partial=Rect::from_min_size(pos2(clip.left()+20.0,clip.bottom()-12.0),vec2(300.0,54.0));
+            assert!(partial.intersect(clip).is_positive());
+            assert!(!clip.contains_rect(partial));
+            assert!(!open_from_hit(&mut bp,ui,current.clone(),partial,true));
+            assert!(!is_open(&bp));
+        });
+        frame(&ctx,|ui| {
+            let clip=ui.clip_rect();
+            let full=Rect::from_min_size(clip.min+vec2(20.0,20.0),vec2(300.0,54.0));
+            assert!(clip.contains_rect(full));
+            assert!(open_from_hit(&mut bp,ui,current.clone(),full,true));
+        });
+        assert!(is_open(&bp));
     }
 
     #[test]

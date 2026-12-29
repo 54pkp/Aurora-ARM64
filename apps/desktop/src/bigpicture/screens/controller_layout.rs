@@ -6026,6 +6026,11 @@ fn draw_steam_choose_config(
     };
     let cs = calibrated_controller_scale(bp, ui, f);
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
+    // Content geometry moves with the page scroll. Actual viewport and
+    // fixed footer do not; no card can paint or activate underneath it.
+    let body_view = Rect::from_min_max(f.view.min,pos2(f.view.right(),
+        (f.view.bottom()-cfg_paint::FOOTER_HEIGHT_CSS*cs).max(f.view.top())));
+    let hit_clip = body_view.intersect(ui.clip_rect());
     let family = bp.active_glyph_family(bp.pads > 0);
     let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current"), t!("Community")];
     let editing = picker.catalog_search.editing();
@@ -6064,12 +6069,12 @@ fn draw_steam_choose_config(
     for (idx, &rect) in probe.pill_rects.iter().enumerate() {
         let tab_id = Id::unique(("bp-steam-choose-tab", scope.owner, id, picker.epoch, idx));
         if editing { continue; }
-        let hit = bp.focus.item(ui, tab_id, rect, ui.clip_rect(), Place::Page);
+        let hit = bp.focus.item(ui, tab_id, rect, hit_clip, Place::Page);
         if hit.focused {
             focused_tab = Some(idx);
             bp.focus.hide_ring();
         }
-        if ready && hit.activated {
+        if ready && !bp.focus.moved && hit.activated && hit_clip.contains_rect(rect) {
             picker.choose_tab = idx;
             ui.ctx().request_repaint();
         }
@@ -6093,16 +6098,16 @@ fn draw_steam_choose_config(
     let mut clear_focused = false;
     let mut search_transition = false;
     if !editing {
-        let hit = bp.focus.item(ui, field_id, field, ui.clip_rect(), Place::Page);
+        let hit = bp.focus.item(ui, field_id, field, hit_clip, Place::Page);
         field_focused = hit.focused;
-        if ready && hit.activated && ui.clip_rect().contains_rect(field) {
+        if ready && !bp.focus.moved && hit.activated && hit_clip.contains_rect(field) {
             picker.catalog_search.begin(field_id);
             search_transition = true;
         }
         if !picker.catalog_search.query.is_empty() {
-            let hit = bp.focus.item(ui, clear_id, clear, ui.clip_rect(), Place::Page);
+            let hit = bp.focus.item(ui, clear_id, clear, hit_clip, Place::Page);
             clear_focused = hit.focused;
-            if ready && !search_transition && hit.activated && ui.clip_rect().contains_rect(clear) {
+            if ready && !search_transition && !bp.focus.moved && hit.activated && hit_clip.contains_rect(clear) {
                 picker.catalog_search.set_query(String::new());
                 restore_template_focus(bp, field_id);
                 search_transition = true;
@@ -6114,13 +6119,13 @@ fn draw_steam_choose_config(
     let can_activate = ready && !bp.focus.moved && !search_transition && picker.choose_tab == active_tab;
     let query = picker.catalog_search.query.as_str();
     let revision = picker.catalog_search.revision;
-    let card_h = cfg_paint::EDITOR_CARD_H_CSS * cs;
     let card_gap = cfg_paint::EDITOR_CARD_GAP_CSS * cs;
     let mut y = probe.body_y;
     let mut cards: Vec<(String, String, Option<String>, bool, bool)> = Vec::new();
     let mut activated_tpl: Option<ControllerTemplateId> = None;
     let mut activated_catalog: Option<Item> = None;
     let mut activated_personal = false;
+    let mut selectable_card_focus = false;
 
     if active_tab == 0 {
         for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
@@ -6129,15 +6134,19 @@ fn draw_steam_choose_config(
             let badge = if evidence.snapshots.contains(&tpl_id) { t!("Saved") }
                 else if !snapshot_template_supported(tpl_id) { t!("Unavailable") } else { "" };
             if !catalog_matches(query, &[name, description, tpl_id.name_en(), tpl_id.template().description_en]) { continue; }
-            let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
+            let author = (!badge.is_empty()).then_some(badge);
+            let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,name,description,author);
             let cid = Id::unique(("bp-steam-choose-tpl", scope.owner, id, picker.epoch, revision, idx));
             if return_template == Some(tpl_id) {
                 restore_template_focus(bp, cid);
             }
             let focused = if editing || search_transition { false } else {
-                let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
-                if hit.focused { bp.focus.hide_ring(); }
-                if can_activate && hit.activated && ui.clip_rect().contains_rect(rect) && f.view.contains_rect(rect) {
+                let hit = bp.focus.item(ui, cid, rect, hit_clip, Place::Page);
+                if hit.focused {
+                    bp.focus.hide_ring();
+                    selectable_card_focus |= hit_clip.contains_rect(rect);
+                }
+                if can_activate && !bp.focus.moved && hit.activated && hit_clip.contains_rect(rect) {
                     activated_tpl = Some(tpl_id);
                 }
                 hit.focused
@@ -6145,21 +6154,27 @@ fn draw_steam_choose_config(
             // A saved descriptive snapshot is not the selected mapping.
             // The existing author/meta line displays the truthful local badge.
             cards.push((name.to_owned(), description.to_owned(),
-                (!badge.is_empty()).then(|| badge.to_owned()), false, focused));
-            y += card_h + card_gap;
+                author.map(str::to_owned), false, focused));
+            y = rect.bottom()+card_gap;
         }
     } else if active_tab == 1 || active_tab == 3 {
         if active_tab == 1 && catalog_matches(query, &[t!("Local Layouts"), t!("Templates"), t!("Saved")]) {
-            let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
+            let label = format!("{} · {}", t!("Local Layouts"), t!("Templates"));
+            let value = t!("Browse Layouts");
+            let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&label,value,None);
             let cid = Id::unique(("bp-personal-layouts", scope.owner, id, picker.epoch, revision));
             let focused = if editing || search_transition { false } else {
-                let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
-                if hit.focused { bp.focus.hide_ring(); }
-                activated_personal = personal_action_ready(ui, f, can_activate, &hit, rect);
+                let hit = bp.focus.item(ui, cid, rect, hit_clip, Place::Page);
+                if hit.focused {
+                    bp.focus.hide_ring();
+                    selectable_card_focus |= hit_clip.contains_rect(rect);
+                }
+                activated_personal = personal_action_ready(ui,f,
+                    can_activate && !bp.focus.moved && hit_clip.contains_rect(rect),&hit,rect);
                 hit.focused
             };
-            cards.push((format!("{} · {}", t!("Local Layouts"), t!("Templates")), t!("Browse Layouts").into(), None, false, focused));
-            y += card_h + card_gap;
+            cards.push((label,value.to_owned(),None,false,focused));
+            y = rect.bottom()+card_gap;
         }
         for (idx, item) in picker.selection.items.iter().enumerate().filter(|(_, item)|
             matches!(item.choice, BindingChoice::Community(_)) == (active_tab == 3)) {
@@ -6171,21 +6186,24 @@ fn draw_steam_choose_config(
                 value.push_str(t!("Selected, not yet verified"));
             }
             if !catalog_matches(query, &[&label, &value]) { continue; }
-            let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
+            let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&label,&value,None);
             let cid = community_row_id(Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, revision, active_tab)), item, idx);
             if restored.as_ref().is_some_and(|opener| opener.choice == item.choice)
                 && picker.selection.items.iter().filter(|row| row.choice == item.choice).count() == 1
             { restore_template_focus(bp, cid); }
             let focused = if editing || search_transition { false } else {
-                let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
-                if hit.focused { bp.focus.hide_ring(); }
-                if can_activate && hit.activated && ui.clip_rect().contains_rect(rect) && f.view.contains_rect(rect) {
+                let hit = bp.focus.item(ui, cid, rect, hit_clip, Place::Page);
+                if hit.focused {
+                    bp.focus.hide_ring();
+                    selectable_card_focus |= hit_clip.contains_rect(rect);
+                }
+                if can_activate && !bp.focus.moved && hit.activated && hit_clip.contains_rect(rect) {
                     activated_catalog = Some(item.clone());
                 }
                 hit.focused
             };
-            cards.push((label, value, None, is_saved, focused));
-            y += card_h + card_gap;
+            cards.push((label,value,None,is_saved,focused));
+            y = rect.bottom()+card_gap;
         }
     } else {
         // Current is a description, not a selectable layout.
@@ -6195,8 +6213,9 @@ fn draw_steam_choose_config(
         if catalog_matches(query, &[&current_lbl, t!("Current")]) {
             let status = if selected { t!("Saved layout. Runtime bindings not verified.") }
                 else { t!("Source layout unavailable") };
-            cards.push((current_lbl, status.to_owned(), None, selected, false));
-            y += card_h + card_gap;
+            let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&current_lbl,status,None);
+            cards.push((current_lbl,status.to_owned(),None,selected,false));
+            y = rect.bottom()+card_gap;
         }
     }
 
@@ -6210,9 +6229,23 @@ fn draw_steam_choose_config(
             focused: *focused,
         })
         .collect();
-    let layout = cfg_paint::paint_choose_config_page(
+    let empty_message = if active_tab == 3 {
+        match picker.community_state {
+            game_input::CommunityCache::NotLoaded => t!("Community cache not loaded."),
+            game_input::CommunityCache::Denied => t!("No permission to read the community cache."),
+            game_input::CommunityCache::Unavailable => t!("Community cache unreadable or invalid."),
+            _ if !query.is_empty() => t!("No matching layouts."),
+            _ => t!("No cached community layouts for this game."),
+        }
+    } else if !query.is_empty() { t!("No matching layouts.") }
+    else { t!("No saved layouts available.") };
+    if cards.is_empty() {
+        y += cfg_paint::choose_config_empty_height(ui.painter(),&probe,empty_message);
+    }
+    cfg_paint::paint_choose_config_page_in_view(
         ui.painter(),
         view,
+        body_view,
         cs,
         t!("Choose Layout"),
         &tabs,
@@ -6221,19 +6254,10 @@ fn draw_steam_choose_config(
         family,
         tabs[active_tab],
         &card_refs,
-        if active_tab == 3 {
-            match picker.community_state {
-                game_input::CommunityCache::NotLoaded => t!("Community cache not loaded."),
-                game_input::CommunityCache::Denied => t!("No permission to read the community cache."),
-                game_input::CommunityCache::Unavailable => t!("Community cache unreadable or invalid."),
-                _ if !query.is_empty() => t!("No matching layouts."),
-                _ => t!("No cached community layouts for this game."),
-            }
-        } else if !query.is_empty() { t!("No matching layouts.") }
-        else { t!("No saved layouts available.") },
+        empty_message,
     );
     // Overlay the local search control after the chooser backdrop/rows.
-    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(view));
+    let p = ui.painter().with_clip_rect(hit_clip);
     use crate::bigpicture::steam_skin::SpPalette;
     p.rect_filled(field, paint::radius(4.0 * cs), if field_focused {
         SpPalette::FOCUS_BG
@@ -6254,10 +6278,13 @@ fn draw_steam_choose_config(
             if clear_focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS }, clear.width().max(1.0));
     }
     let hints = [(SteamGlyph::FaceConfirm, t!("Select")), (SteamGlyph::FaceBack, t!("Back"))];
-    let can_select = !editing && (field_focused || clear_focused || focused_tab.is_some() || (active_tab != 2 && !cards.is_empty()));
+    let can_select = ready && !editing && ((field_focused && hit_clip.contains_rect(field))
+        || (clear_focused && hit_clip.contains_rect(clear))
+        || focused_tab.is_some_and(|idx| hit_clip.contains_rect(probe.pill_rects[idx]))
+        || selectable_card_focus);
     cfg_paint::paint_controller_footer_bar(
         ui.painter(),
-        layout.view,
+        f.view,
         cs,
         family,
         t!("Menu"),
