@@ -1696,9 +1696,33 @@ mod tests {
             !offline.rate_eta_line.contains(&t!("{time} left", time = ui::playtime(1))));
         assert!(offline.rate_eta_line.contains(&format!("{}/s", ui::bytes(256))));
         raw.downloaded = raw.download_total;
-        let settling = reviewed_transfer_metrics(status(&raw, true, None),
-            QueueVisualState::Active, None);
+        // Wire equality retires the old network window, but disk is still writing.
+        let writing_sample = status(&raw, true, None);
+        assert_eq!(writing_sample.phase, TransferActivity::DiskWrite);
+        assert_eq!(
+            (writing_sample.network_bps, writing_sample.disk_bps, writing_sample.eta_seconds),
+            (0, 256, None),
+        );
+        let writing = reviewed_transfer_metrics(
+            writing_sample, QueueVisualState::Active, Some("fixture-bits/s"),
+        );
+        assert!(writing.bytes_line.starts_with(&format!("{} 20%  ·  ", t!("Disk"))));
+        assert_eq!(writing.rate_eta_line, transfer_rate_eta_line(0, 256, None, None));
+
+        // With no live disk rate either, the same wire count is waiting, not done.
+        let waiting_raw = DownloadStatus { disk_speed: 0, ..raw.clone() };
+        let waiting_sample = status(&waiting_raw, true, None);
+        assert_eq!(waiting_sample.phase, TransferActivity::Waiting);
+        assert_eq!(
+            (waiting_sample.network_bps, waiting_sample.disk_bps, waiting_sample.eta_seconds),
+            (0, 0, None),
+        );
+        let settling = reviewed_transfer_metrics(
+            waiting_sample, QueueVisualState::Active, Some("fixture-bits/s"),
+        );
         assert!(settling.bytes_line.starts_with(t!("Network")) && !settling.bytes_line.contains('%'));
+        assert!(settling.rate_eta_line.is_empty());
+
         raw.downloaded = 0;
         raw.download_total = 0;
         // An actual local reuse witness is what retires the old wire rate in
