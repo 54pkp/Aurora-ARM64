@@ -1359,7 +1359,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                         // replacement draft or its newly edited range.
                         bp.media.cancel_trim(&mut bp.focus);
                     }
-                }else if bp.media.schedule_asset_return(){
+                }else if super::is_steam_skin(ui.ctx()) && bp.media.schedule_player_asset_return(){
                     bp.focus.take_press();
                     restore_focus(&mut bp.focus,shot_focus_id());
                 }else if source_current{
