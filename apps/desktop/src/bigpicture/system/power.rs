@@ -591,22 +591,22 @@ fn read_own_idle_lock_scope(
     scope
 }
 
+/// Settings-only readback: publish the firmware AC sample as soon as it
+/// arrives, independently of logind's observed locks. Neither read is a
+/// runtime policy decision or proof that a sleep/brightness action ran.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct IdlePolicyReadback {
-    pub(crate) source: Option<IdlePowerSource>,
-    pub(crate) lock: Result<IdleLockScope, Failure>,
-}
-
-/// Settings-only readback: a firmware AC sample and logind's observed locks,
-/// not the runtime policy decision or proof a sleep/brightness action ran.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(crate) async fn read_idle_policy() -> IdlePolicyReadback {
-    let (source, lock) = tokio::join!(
-        tokio::task::spawn_blocking(live::read_settings_power_source),
-        live::read_settings_idle_lock(),
-    );
-    IdlePolicyReadback { source: source.ok().flatten(), lock }
+pub(crate) async fn read_idle_policy(
+    publish_source: impl FnOnce(Option<IdlePowerSource>) + Send,
+    publish_lock: impl FnOnce(Result<IdleLockScope, Failure>) + Send,
+) {
+    let source = async move {
+        let source = tokio::task::spawn_blocking(live::read_settings_power_source).await;
+        publish_source(source.ok().flatten());
+    };
+    let lock = async move {
+        publish_lock(live::read_settings_idle_lock().await);
+    };
+    tokio::join!(source, lock);
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
@@ -614,7 +614,7 @@ pub(crate) async fn read_idle_policy() -> IdlePolicyReadback {
 fn m6_idle_policy_readback_future_is_send_without_polling() {
     fn require_send(_: impl std::future::Future + Send) {}
     // Constructing and dropping the future never touches firmware or D-Bus.
-    require_send(read_idle_policy());
+    require_send(read_idle_policy(|_| {}, |_| {}));
 }
 
 /// Resolve `CanSuspend` availability while ensuring Aurora's own `"Aurora"`

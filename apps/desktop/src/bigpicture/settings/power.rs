@@ -920,11 +920,40 @@ impl IdleTimer {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+type IdleLockReadback = Result<native_power::IdleLockScope, native_power::Failure>;
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct IdlePolicyView {
+    power: Option<ChargePowerStamp>,
+    lock: Option<IdleLockReadback>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl IdlePolicyView {
+    fn project(
+        boundary: ChargeScope,
+        now: Instant,
+        power: Option<ChargePowerObservation>,
+        lock: Option<(ChargeScope, Instant, IdleLockReadback)>,
+    ) -> Self {
+        Self {
+            power: power
+                .filter(|p| p.boundary == boundary && idle_power_fresh(p.requested, now))
+                .map(|p| p.stamp),
+            lock: lock
+                .filter(|(scope, requested, _)| *scope == boundary && idle_power_fresh(*requested, now))
+                .map(|(_, _, lock)| lock),
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn idle_policy_readback(f: &Frame, ctx: &egui::Context, gate: &mut ChargeGate) -> Option<native_power::IdlePolicyReadback> {
+fn idle_policy_readback(f: &Frame, ctx: &egui::Context, gate: &mut ChargeGate) -> IdlePolicyView {
     const PERIOD: Duration = Duration::from_secs(4);
     let requested = Id::unique("aurora_idle_policy_read_requested");
-    let result = Id::unique("aurora_idle_policy_read_result");
+    let lock_result = Id::unique("aurora_idle_policy_lock_read_result");
     gate.scope.power = ChargePowerStamp::default();
     if f.app.demo
         || !client::odin_sway_direct_resolution()
@@ -933,9 +962,9 @@ fn idle_policy_readback(f: &Frame, ctx: &egui::Context, gate: &mut ChargeGate) -
             .iter()
             .any(|key| std::env::var_os(key).is_some())
     {
-        return None;
+        return IdlePolicyView::default();
     }
-    if !gate.current() { return None; }
+    if !gate.current() { return IdlePolicyView::default(); }
     let boundary = gate.scope.boundary();
     let now = Instant::now();
     let start = ctx.data_mut(|d| {
@@ -951,33 +980,39 @@ fn idle_policy_readback(f: &Frame, ctx: &egui::Context, gate: &mut ChargeGate) -
         let gate = gate.clone();
         f.app._rt.spawn(async move {
             if !gate.current() { return; }
-            let observed = super::super::system::power::read_idle_policy().await;
-            ctx.data_mut(|d| {
-                // Do not accept an AC observation from a previous visit, wake
-                // or prepare cycle. Its source and revision travel together.
-                if gate.current() && d.get_temp::<(ChargeScope, Instant)>(requested) == Some((boundary, now)) {
+            native_power::read_idle_policy(|source| {
+                let published = ctx.data_mut(|d| {
+                    // Retire old charge proof as soon as the AC provider reports
+                    // a change, without waiting for the independent logind read.
+                    if !gate.current() || d.get_temp::<(ChargeScope, Instant)>(requested) != Some((boundary, now)) {
+                        return false;
+                    }
                     let key = ChargePowerObservation::key();
                     let previous = d.get_temp::<ChargePowerObservation>(key);
-                    d.insert_temp(key, ChargePowerObservation::observe(previous, boundary, now, Instant::now(), observed.source));
-                    d.insert_temp(result, (boundary, now, observed));
-                }
-            });
-            ctx.request_repaint();
+                    d.insert_temp(key, ChargePowerObservation::observe(previous, boundary, now, Instant::now(), source));
+                    true
+                });
+                if published { ctx.request_repaint(); }
+            }, |lock| {
+                let published = ctx.data_mut(|d| {
+                    if !gate.current() || d.get_temp::<(ChargeScope, Instant)>(requested) != Some((boundary, now)) {
+                        return false;
+                    }
+                    d.insert_temp(lock_result, (boundary, now, lock));
+                    true
+                });
+                if published { ctx.request_repaint(); }
+            }).await;
         });
     }
     ctx.request_repaint_after(PERIOD);
     ctx.data(|d| {
-        // Project the source label and charge controls from the exact same
-        // observation, even if a worker publishes while this page is built.
-        let now = Instant::now();
-        let (_, at, observed) = d.get_temp::<(ChargeScope, Instant, native_power::IdlePolicyReadback)>(result)
-            .filter(|(scope, at, _)| *scope == boundary && idle_power_fresh(*at, now))?;
-        if let Some(power) = d.get_temp::<ChargePowerObservation>(ChargePowerObservation::key())
-            .filter(|sample| sample.boundary == boundary && sample.requested == at)
-        {
-            gate.scope.power = power.view(boundary, now);
-        }
-        Some(native_power::IdlePolicyReadback { source: gate.scope.power.source, ..observed })
+        // Both rows retain their individual freshness. Only the exact AC
+        // observation used for the source label can authorize the charge row.
+        let view = IdlePolicyView::project(boundary, Instant::now(),
+            d.get_temp(ChargePowerObservation::key()), d.get_temp(lock_result));
+        gate.scope.power = view.power.unwrap_or_default();
+        view
     })
 }
 
@@ -985,41 +1020,36 @@ fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (source, lock) = {
         use super::super::system::power::{Blocked, Failure};
-        match idle_policy_readback(f, ctx, gate) {
-            Some(observed) => {
-                let source = match observed.source {
-                    None => t!("Unknown: no confirmed AC sensor reading").into(),
-                    Some(source) => {
-                        let label = match source {
-                            IdlePowerSource::Ac => t!("AC"),
-                            IdlePowerSource::Battery => t!("Battery"),
-                        };
-                        if let Some(sp) = sp {
-                            let (dim, sleep) = source.timers(sp);
-                            let dim = format_power_sleep_mins(dim, true);
-                            let sleep = format_power_sleep_mins(sleep, false);
-                            t!("{label} (configured dim: {dim}; sleep: {sleep})", label = label, dim = dim, sleep = sleep)
-                        } else { label.into() }
-                    }
+        let observed = idle_policy_readback(f, ctx, gate);
+        let source = match observed.power.map(|power| power.source) {
+            None => t!("No fresh AC sensor reading").into(),
+            Some(None) => t!("Unknown: no confirmed AC sensor reading").into(),
+            Some(Some(source)) => {
+                let label = match source {
+                    IdlePowerSource::Ac => t!("AC"),
+                    IdlePowerSource::Battery => t!("Battery"),
                 };
-                let lock = match observed.lock {
-                    Ok(scope) if scope.idle && scope.sleep => t!("Idle and sleep locks held"),
-                    Ok(scope) if scope.idle => t!("Idle lock held; no sleep lock"),
-                    Ok(scope) if scope.sleep => t!("Sleep lock held; no idle lock"),
-                    Ok(_) => t!("No Aurora keep-awake lock held"),
-                    Err(Failure::Blocked(Blocked::Timeout)) => t!("Unknown: logind read timed out"),
-                    Err(Failure::Blocked(Blocked::LoginUnavailable)) => t!("Unknown: logind unavailable"),
-                    Err(Failure::Blocked(Blocked::NotPermitted) | Failure::NotAuthorized) =>
-                        t!("Unknown: logind denied inhibitor readback"),
-                    Err(_) => t!("Unknown: logind inhibitor readback failed"),
-                };
-                (source, lock)
+                if let Some(sp) = sp {
+                    let (dim, sleep) = source.timers(sp);
+                    let dim = format_power_sleep_mins(dim, true);
+                    let sleep = format_power_sleep_mins(sleep, false);
+                    t!("{label} (configured dim: {dim}; sleep: {sleep})", label = label, dim = dim, sleep = sleep)
+                } else { label.into() }
             }
-            None => (
-                t!("No fresh AC sensor reading").into(),
-                t!("No fresh logind inhibitor reading"),
-            ),
-        }
+        };
+        let lock = match observed.lock {
+            Some(Ok(scope)) if scope.idle && scope.sleep => t!("Idle and sleep locks held"),
+            Some(Ok(scope)) if scope.idle => t!("Idle lock held; no sleep lock"),
+            Some(Ok(scope)) if scope.sleep => t!("Sleep lock held; no idle lock"),
+            Some(Ok(_)) => t!("No Aurora keep-awake lock held"),
+            Some(Err(Failure::Blocked(Blocked::Timeout))) => t!("Unknown: logind read timed out"),
+            Some(Err(Failure::Blocked(Blocked::LoginUnavailable))) => t!("Unknown: logind unavailable"),
+            Some(Err(Failure::Blocked(Blocked::NotPermitted) | Failure::NotAuthorized)) =>
+                t!("Unknown: logind denied inhibitor readback"),
+            Some(Err(_)) => t!("Unknown: logind inhibitor readback failed"),
+            None => t!("No fresh logind inhibitor reading"),
+        };
+        (source, lock)
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (source, lock) = {
@@ -1437,6 +1467,48 @@ mod w16_charge_pref_tests{
         assert_eq!([late.stamp.source, future.stamp.source, lost.stamp.source], [None; 3]);
         assert_eq!(replug.stamp.source, Some(Ac));
         assert_eq!(charge_receipt_view(None, false, None, true), ChargeReceiptView::Expired);
+    }
+
+    #[test]
+    fn w52_unplug_updates_charge_scope_while_lock_readback_is_pending() {
+        use IdlePowerSource::{Ac, Battery};
+        let at = Instant::now();
+        let boundary = ChargeScope { visit: 9, wake: 2, input: None, power: ChargePowerStamp::default() };
+        let ac = ChargePowerObservation::observe(None, boundary, at, at, Some(Ac));
+        let unplugged = at + Duration::from_secs(4);
+        let battery = ChargePowerObservation::observe(Some(ac), boundary, unplugged, unplugged, Some(Battery));
+        let first = IdlePolicyView::project(boundary, unplugged, Some(battery), None);
+        assert_eq!(first.power.and_then(|power| power.source), Some(Battery));
+        assert_ne!(first.power, Some(ac.stamp));
+        assert!(first.lock.is_none());
+
+        let timed_out = Err(native_power::Failure::Blocked(native_power::Blocked::Timeout));
+        let late_lock = IdlePolicyView::project(boundary, unplugged + Duration::from_secs(2), Some(battery),
+            Some((boundary, unplugged, timed_out)));
+        assert_eq!(late_lock.power, first.power);
+        assert_eq!(late_lock.lock, Some(timed_out));
+    }
+
+    #[test]
+    fn w52_power_and_lock_observations_expire_independently_per_visit_and_wake() {
+        let at = Instant::now();
+        let boundary = ChargeScope { visit: 9, wake: 2, input: None, power: ChargePowerStamp::default() };
+        let ac = ChargePowerObservation::observe(None, boundary, at, at, Some(IdlePowerSource::Ac));
+        let locked = Ok(native_power::IdleLockScope { idle: true, sleep: false });
+        let late = at + IDLE_POWER_MAX_AGE;
+        let live_lock = Some((boundary, late - Duration::from_secs(1), locked));
+        let view = IdlePolicyView::project(boundary, late, Some(ac), live_lock);
+        assert!(view.power.is_none());
+        assert_eq!(view.lock, Some(locked));
+
+        let unknown = ChargePowerObservation::observe(Some(ac), boundary, late, late, None);
+        let view = IdlePolicyView::project(boundary, late, Some(unknown), live_lock);
+        assert_eq!(view.power, Some(unknown.stamp));
+        assert_eq!(view.power.and_then(|power| power.source), None);
+        for changed in [ChargeScope { visit: 10, ..boundary }, ChargeScope { wake: 3, ..boundary }] {
+            let view = IdlePolicyView::project(changed, late, Some(unknown), live_lock);
+            assert!(view.power.is_none() && view.lock.is_none());
+        }
     }
 
     #[test]
