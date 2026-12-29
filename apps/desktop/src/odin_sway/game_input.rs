@@ -98,10 +98,13 @@ struct Shared {
     started:Instant,
     heartbeat_ns:AtomicU64,
     focus:Mutex<Option<FocusReceipt>>,
+    cursor_peer: OnceLock<ManagedPeer>,
+    cursor_query: AtomicU64,
 }
 impl Shared {
     fn new()->Self{Self{live:AtomicBool::new(true),root_generation:ROOT_REVOCATION.load(Acquire),
-        started:Instant::now(),heartbeat_ns:AtomicU64::new(0),focus:Mutex::new(None)}}
+        started:Instant::now(),heartbeat_ns:AtomicU64::new(0),focus:Mutex::new(None),
+        cursor_peer: OnceLock::new(), cursor_query: AtomicU64::new(0)}}
     fn ns(&self,now:Instant)->Option<u64>{u64::try_from(now.checked_duration_since(self.started)?.as_nanos()).ok()}
     fn live(&self,now:Instant)->bool{
         let last=self.heartbeat_ns.load(Acquire);
@@ -352,6 +355,9 @@ fn run(key:Key,shared:&Arc<Shared>,incoming:mpsc::Receiver<Motion>)->io::Result<
     let instance=key.instance(pid,candidate.scene.started).ok_or_else(invalid)?;
     let socket=rt.block_on(peer.connect_display()).ok_or_else(invalid)?;
     if !shared.live(Instant::now()){return Err(invalid());}
+    // Compare the exact original compositor lifetime again on the optional
+    // read-only IPC path. The Wayland object remains the sole motion owner.
+    let _ = shared.cursor_peer.set(peer);
     let conn=Connection::from_socket(socket).map_err(|_|invalid())?;
     let mut queue=conn.new_event_queue::<Wire>();
     let handle=queue.handle();
@@ -454,6 +460,108 @@ impl ForegroundProof {
     pub(crate) fn matches(&self, (owner, login, app, launch): (u64, u64, u32, u64)) -> bool {
         Key::new(owner, login, app, launch) == Some(self.key)
             && self.shared.retains_focus_ticket(&self.ticket, false, Instant::now())
+    }
+}
+
+/// A client request, not a claim that any particular pixels were presented.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GameCursorSource {
+    SetSurface,
+    SetShape,
+    SetNull,
+}
+
+impl GameCursorSource {
+    pub(crate) fn requested_visible(self) -> bool {
+        !matches!(self, Self::SetNull)
+    }
+}
+
+/// Optional, short-lived display-only result. The next sample (even a failed
+/// one), a root/focus revoke, or deadline makes earlier samples unusable.
+pub(crate) struct GameCursorSample {
+    foreground: ForegroundProof,
+    query: u64,
+    sent_at: Instant,
+    source: GameCursorSource,
+}
+
+impl GameCursorSample {
+    pub(crate) fn source(&self, scope: (u64, u64, u32, u64)) -> Option<GameCursorSource> {
+        let now = Instant::now();
+        (self.foreground.shared.cursor_query.load(Acquire) == self.query
+            && recent(self.sent_at, now, OBSERVE_DEADLINE)
+            && self.foreground.matches(scope)
+            && self.foreground.shared.cursor_query.load(Acquire) == self.query)
+            .then_some(self.source)
+    }
+}
+
+fn parse_game_cursor(
+    seats: &serde_json::Value,
+    key: Key,
+    ticket: &FocusReceipt,
+) -> Option<GameCursorSource> {
+    let [seat] = seats.as_array()?.as_slice() else { return None };
+    let note = seat.get("aurora_game_cursor")?;
+    let number = |field: &str| u32::try_from(note.get(field)?.as_u64()?).ok();
+    if number("version")? != 1
+        || number("epoch")? != ticket.target.epoch || ticket.target.epoch == 0
+        || number("surface")? != ticket.target.surface || ticket.target.surface == 0
+        || number("seat")? != ticket.target.seat || ticket.target.seat == 0
+        || number("app")? != key.app
+        || number("serial")? < ticket.serial || ticket.serial == 0
+        || note.get("instance")?.as_str()? != ticket.target.instance
+    {
+        return None;
+    }
+    match number("source")? {
+        1 => Some(GameCursorSource::SetSurface),
+        2 => Some(GameCursorSource::SetShape),
+        3 => Some(GameCursorSource::SetNull),
+        _ => None,
+    }
+}
+
+impl ForegroundProof {
+    /// PAD-SETS: call off the paint/input hot path; consume source(scope) on
+    /// the owning frame. None (old server, missing relative-input lease, early
+    /// game request, cover, IME, inactivity, loss or unknown) is not Hidden.
+    /// No observation creates/renews a lease or writes a preference.
+    pub(crate) async fn read_game_cursor(&self, scope: (u64, u64, u32, u64)) -> Option<GameCursorSample> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let query = self.shared.cursor_query.fetch_update(AcqRel, Acquire, |n| n.checked_add(1)).ok()? + 1;
+        if !self.matches(scope) { return None; }
+        let peer = self.shared.cursor_peer.get()?;
+        let sent_at = Instant::now();
+        let seat = tokio::time::timeout(OBSERVE_DEADLINE, async {
+            // Same managed Sway process as the original Wayland receipt, not
+            // an arbitrary SWAYSOCK. The compositor also authenticates the
+            // original launcher via SO_PEERCRED and both live pidfds.
+            let socket = std::env::var("SWAYSOCK").ok()?;
+            let pid = std::env::var("AURORA_SWAY_PID").ok()?.parse().ok()?;
+            if ManagedPeer::current().as_ref() != Some(peer) { return None; }
+            let mut stream = super::ipc::recording_candidate_connection(&socket, pid).await.ok()?;
+            if ManagedPeer::current().as_ref() != Some(peer) || !self.matches(scope) { return None; }
+            const GET_SEATS: u32 = 101;
+            let mut header = [0u8; 14];
+            header[..6].copy_from_slice(b"i3-ipc");
+            header[10..].copy_from_slice(&GET_SEATS.to_ne_bytes());
+            stream.write_all(&header).await.ok()?;
+            stream.read_exact(&mut header).await.ok()?;
+            if &header[..6] != b"i3-ipc" || header[10..] != GET_SEATS.to_ne_bytes() {
+                return None;
+            }
+            let len = u32::from_ne_bytes(header[6..10].try_into().ok()?);
+            if !(1..=128 * 1024).contains(&len) { return None; }
+            let mut body = vec![0u8; len as usize];
+            stream.read_exact(&mut body).await.ok()?;
+            serde_json::from_slice::<serde_json::Value>(&body).ok()
+        }).await.ok()??;
+        let source = parse_game_cursor(&seat, self.key, &self.ticket)?;
+        let sample = GameCursorSample { foreground: self.clone(), query, sent_at, source };
+        (ManagedPeer::current().as_ref() == Some(peer) && sample.source(scope).is_some())
+            .then_some(sample)
     }
 }
 
@@ -579,6 +687,56 @@ fn poll_gyro(
 mod tests{
     use super::*;
     fn target()->Target{Target{epoch:4,surface:7,seat:3,instance:"fixture".into()}}
+    #[test]
+    fn w52_cursor_only_explicit_current_lease_source_is_known() {
+        use serde_json::{json, Value};
+        let key = Key::new(41, 7, 42, 12).unwrap();
+        let ticket = FocusReceipt { target: target(), serial: 7, sent_at: Instant::now() };
+        let note = json!({"version":1,"epoch":4,"surface":7,"seat":3,"serial":7,
+            "app":42,"instance":"fixture","source":1});
+        let parse = |v: Value| parse_game_cursor(&v, key, &ticket);
+        assert_eq!(parse(json!([{}])), None); // original server remains usable for input
+        for (field, value) in [("version",json!(2)), ("epoch",json!(3)), ("surface",json!(8)),
+            ("seat",json!(4)), ("serial",json!(6)), ("app",json!(41)),
+            ("instance",json!("other")), ("source",json!(0)), ("source",json!(4)),
+            ("source",json!("3")), ("source",json!(4294967299u64))]
+        {
+            let mut n = note.clone(); n[field] = value;
+            assert_eq!(parse(json!([{"aurora_game_cursor":n}])), None, "{field}");
+        }
+        assert_eq!(parse(json!([{"aurora_game_cursor":note}, {}])), None);
+        for (code, expected, visible) in [(1, GameCursorSource::SetSurface, true),
+            (2, GameCursorSource::SetShape, true), (3, GameCursorSource::SetNull, false)] {
+            let mut n = note.clone(); n["source"] = json!(code); n["serial"] = json!(8);
+            let got = parse(json!([{"aurora_game_cursor":n}])).unwrap();
+            assert_eq!(got, expected); assert_eq!(got.requested_visible(), visible);
+        }
+    }
+
+    #[test]
+    fn w52_cursor_sample_is_revoked_by_new_read_focus_loss_and_expiry() {
+        let key = Key::new(41, 7, 42, 12).unwrap();
+        let scope = (41, 7, 42, 12);
+        let now = Instant::now();
+        let shared = Arc::new(Shared::new());
+        let ticket = FocusReceipt { target: target(), serial: 1, sent_at: now };
+        shared.publish(Some(ticket.clone()));
+        shared.cursor_query.store(1, Release);
+        let proof = ForegroundProof::verified(key, Some(key), shared.clone(), ticket, now).unwrap();
+        let mut sample = GameCursorSample { foreground: proof, query: 1, sent_at: now,
+            source: GameCursorSource::SetNull };
+        assert_eq!(sample.source(scope), Some(GameCursorSource::SetNull));
+        assert_eq!(sample.source((41, 8, 42, 12)), None);
+        shared.cursor_query.store(2, Release);
+        assert_eq!(sample.source(scope), None);
+        sample.query = 2;
+        sample.sent_at = now.checked_sub(OBSERVE_DEADLINE).unwrap();
+        assert_eq!(sample.source(scope), None);
+        sample.sent_at = now;
+        shared.retire();
+        assert_eq!(sample.source(scope), None);
+    }
+
     #[test]
     fn w22_foreground_readback_needs_no_pad_and_does_not_upgrade_idle() {
         // No worker thread, device enumeration, vpad, or Wayland socket.
