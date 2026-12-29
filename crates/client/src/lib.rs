@@ -98,6 +98,7 @@ pub mod state;
 pub mod store;
 
 pub use auth::Guard;
+pub use input_config::community::{CurrentControllerLookup, CurrentControllerPreview, CurrentControllerPreviewResult, CurrentControllerSource};
 pub use input_config::{
     ActionSetSummary, BindingChoice, BindingOption, BindingOrigin, BuiltInTemplate, CommunityCursor, CommunityLayout,
     CommunityDownload, CommunityPage, Control, InputConfigReport, LayoutDocument, LayoutId, LayoutRequest, Output, TemplateChoice,
@@ -1567,6 +1568,8 @@ pub enum Command {
     InspectInputConfig { key: LayoutRequest, install_dir: PathBuf },
     QueryControllerLayouts { key: LayoutRequest, cursor: Option<CommunityCursor> },
     DownloadControllerLayout { ticket: CommunityDownload },
+    /// Explicit read-only current Steam Input selection/preview, not a personal catalog.
+    InspectCurrentControllerConfig { lookup: CurrentControllerLookup },
     /// The game's own Workshop tag groups (for filters).
     LoadWorkshopTags { app_id: AppId, language: String, request_id: u64 },
     LoadWishlist { ticket: Arc<()> },
@@ -1981,6 +1984,7 @@ impl std::fmt::Debug for Command {
             Command::InspectInputConfig { key, .. } => f.debug_tuple("InspectInputConfig").field(key).finish(),
             Command::QueryControllerLayouts { key, .. } => f.debug_tuple("QueryControllerLayouts").field(key).finish(),
             Command::DownloadControllerLayout { ticket } => f.debug_tuple("DownloadControllerLayout").field(&ticket.key()).finish(),
+            Command::InspectCurrentControllerConfig { .. } => f.write_str("InspectCurrentControllerConfig"),
             Command::LoadWorkshopTags { app_id, language, .. } => f.debug_struct("LoadWorkshopTags").field("app_id", app_id).field("language", language).finish(),
             Command::LoadWishlist { .. } => f.write_str("LoadWishlist"),
             Command::WishlistAdd { app_id, .. } => f.debug_struct("WishlistAdd").field("app_id", app_id).finish(),
@@ -3695,6 +3699,18 @@ impl Client {
         if !matches!(&self.tx, ClientTx::Engine(..)) { return None; }
         let (command, request) = held_cloud_copy_command(source, scope, report)?;
         self.send_with_review(command, None).then_some(request)
+    }
+
+    /// Call from the explicit current-config preview action, with that UI's
+    /// witnessed account/LaunchEpoch and the exact connected controller's
+    /// Steam serial/type, not a name, SDL identifier, or guessed default.
+    pub fn try_inspect_current_controller_config(&self, owner: SteamId, epoch: u64, key: LayoutRequest,
+        steam_serial: String, steam_controller_type: i32)
+        -> Option<tokio::sync::oneshot::Receiver<CurrentControllerPreviewResult>>
+    {
+        if !matches!(&self.tx, ClientTx::Engine(..)) { return None; }
+        let (lookup, receipt) = CurrentControllerLookup::begin(owner, epoch, key, steam_serial, steam_controller_type)?;
+        self.send_with_review(Command::InspectCurrentControllerConfig { lookup }, None).then_some(receipt)
     }
 
     fn send_with_review(&self, mut cmd: Command, review: Option<Arc<()>>) -> bool {
