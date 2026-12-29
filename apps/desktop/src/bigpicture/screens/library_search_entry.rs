@@ -498,6 +498,22 @@ fn complete_empty_category<T>(rows: &Projection<T>) -> bool {
     matches!(rows, Projection::Ready(_) | Projection::Empty)
 }
 
+/// The blank Store tab has no dispatched query, not a failed search. Its
+/// empty grid is neutral unless the current owner has a real access limit.
+fn idle_store_notice(owner: &Owner) -> Option<&'static str> {
+    if owner.current_offline() && owner.store_allowed {
+        Some(t!("Offline"))
+    } else if !owner.can_read_store() {
+        Some(t!("Store unavailable"))
+    } else {
+        None
+    }
+}
+
+fn empty_store_results_label() -> String {
+    i18n::steam_loc_or("#Search_NoResults", t!("No results"))
+}
+
 fn projected_store_stage<T>(waiting_for_locale: bool, rows: &Projection<T>)
     -> crate::bigpicture::qa_state::SearchStoreStage {
     use crate::bigpicture::qa_state::SearchStoreStage as Stage;
@@ -2382,7 +2398,9 @@ impl Entry {
                     },
                     SearchTab::Store => {
                         if query_empty {
-                            notice(ui, left, s, &mut y, t!("Store unavailable"), false);
+                            if let Some(text) = idle_store_notice(&self.owner) {
+                                notice(ui, left, s, &mut y, text, false);
+                            }
                         } else if let Some(status) = store_rows.as_ref() {
                             match status {
                                 Projection::Error(_) => {
@@ -2872,14 +2890,14 @@ fn status_notice_ref<T>(ui: &Ui, left: f32, s: f32, y: &mut f32, status: &Projec
             if store { t!("The store didn't load") } else { t!("Could not load library") },
             true,
         ),
-        Projection::Empty => notice(
-            ui,
-            left,
-            s,
-            y,
-            if store { t!("No games found") } else { t!("No matching games") },
-            false,
-        ),
+        Projection::Empty => {
+            let label = if store {
+                empty_store_results_label()
+            } else {
+                t!("No matching games").to_owned()
+            };
+            notice(ui, left, s, y, &label, false);
+        },
         Projection::Ready(_) | Projection::Partial(_, _) => {}
     }
 }
@@ -3332,6 +3350,43 @@ mod search_idle_count_tests {
             [Some(3), Some(1), None, Some(2), Some(0)]);
         let unknown = search_pill_counts(true, || SearchCounts::idle(None, None, None), filtered);
         assert_eq!(unknown, [None, None, None, Some(0), None]);
+    }
+
+    #[test]
+    fn w50_search_idle_store_truth_distinguishes_no_query_from_offline() {
+        let (_, mut owner) = super::tests::w19_friend_visit(42);
+        let mut visit = Visit::default();
+        let session = (4, 7);
+        visit.sync_session(session);
+        visit.sync(owner.clone(), "", 1, 1, false);
+        visit.scope = Scope::Store;
+        assert_eq!(SearchCounts::idle(Some(3), Some(2), Some(1)).pill_count(SearchTab::Store), Some(0));
+        assert!(visit.store_poll(&owner, session, "", 1, "", false).is_none());
+        assert!(visit.store_retry_key().is_none() && visit.store_more_key().is_none());
+        // No provider response was requested. The online blank tab cannot
+        // present that intentional idle state as unavailable or as failure.
+        assert_eq!(idle_store_notice(&owner), None);
+
+        owner.online = false;
+        assert_eq!(idle_store_notice(&owner), Some(t!("Offline")));
+        owner.store_allowed = false;
+        assert_eq!(idle_store_notice(&owner), Some(t!("Store unavailable")));
+        owner.online = true;
+        assert_eq!(idle_store_notice(&owner), Some(t!("Store unavailable")));
+        owner.store_allowed = true;
+        owner.account = 0;
+        assert_eq!(idle_store_notice(&owner), Some(t!("Store unavailable")));
+
+        // Only a real nonblank empty projection uses the official result
+        // label; changing an idle or rejected visit must not poll or enable
+        // an old Store action.
+        owner.account = 42;
+        visit.sync(owner.clone(), "fixture", 2, 1, false);
+        assert_eq!(visit.store_poll(&owner, session, "fixture", 2, "fixture", false), Some(true));
+        visit.observe_store(true, &Projection::<Vec<store::Item>>::Empty);
+        assert!(visit.store_retry_key().is_none() && visit.store_more_key().is_none());
+        assert_eq!(empty_store_results_label(),
+            i18n::steam_loc_or("#Search_NoResults", t!("No results")));
     }
 
     #[test]
