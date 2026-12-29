@@ -853,6 +853,79 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
     }
 }
 
+// A TEAR1 Off edit is authorized once at the actual toggle, but cannot
+// withdraw anything until the exact existing profile write is read back.
+// This is a read-only subscriber: no disk writes, worker changes or retry.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct TearingOffReadback {
+    app: AppId,
+    scope: ProfileScope,
+    write_revision: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl TearingOffReadback {
+    fn observed(&self, state: &SaverState) -> Option<bool> {
+        let seq = self.write_revision;
+        if seq == 0 || state.last_error.is_some_and(|(failed, _)| failed >= seq) {
+            return Some(false);
+        }
+        if let Some((saved, store)) = &state.last_verified && *saved >= seq {
+            // Never substitute a later coincident Off (including a reset or
+            // another profile), or an earlier write that happens to match.
+            let active = Some(self.app);
+            return Some(*saved == seq && self.app != 0
+                && store.scope_applies_live(self.scope, active)
+                && store.active_scope(active) == self.scope
+                && !store.active_profile(active).allow_tearing);
+        }
+        if state.flushed_gen >= seq { return Some(false); } // Retired or coalesced without a receipt.
+        None
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn wait(&self, saver: &(Mutex<SaverState>, Condvar)) -> bool {
+        // Keep the observer bounded if a writer stalls. No proof by the
+        // deadline stays unknown; normal persistence keeps its own lifetime.
+        let deadline = Instant::now() + FLUSH_TIMEOUT * 3;
+        let (lock, wake) = saver;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(verified) = self.observed(&state) { return verified; }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { return false; };
+            let (current, result) = wake.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner());
+            state = current;
+            if result.timed_out() { return self.observed(&state) == Some(true); }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_tearing_off_requires_the_exact_verified_write_and_scope() {
+    use std::io::ErrorKind;
+    let proof = TearingOffReadback { app: 42, scope: ProfileScope::Global, write_revision: 9 };
+    let mut store = ProfileStore::default();
+    store.global.allow_tearing = false;
+    let mut state = SaverState::default();
+    assert_eq!(proof.observed(&state), None);
+    state.last_verified = Some((8, store.clone()));
+    assert_eq!(proof.observed(&state), None);
+    state.flushed_gen = 9;
+    assert_eq!(proof.observed(&state), Some(false)); // Dropped debounce/retired save.
+    state.last_verified = Some((10, store.clone()));
+    assert_eq!(proof.observed(&state), Some(false)); // Off seen in another write.
+    state.last_verified = Some((9, store.clone()));
+    state.last_error = Some((9, ErrorKind::Other));
+    assert_eq!(proof.observed(&state), Some(false));
+    state.last_error = Some((8, ErrorKind::Other));
+    assert_eq!(proof.observed(&state), Some(true));
+    assert_eq!(TearingOffReadback { scope: ProfileScope::PerGame(42), ..proof }.observed(&state), Some(false));
+    store.global.allow_tearing = true;
+    state.last_verified = Some((9, store));
+    assert_eq!(proof.observed(&state), Some(false));
+}
+
 // A HUD selection is an accepted preference, not a hardware/present receipt.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4651,6 +4724,8 @@ impl Panel {
         }
         #[cfg(target_os = "linux")]
         let mut memory_only_reset = false;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut tearing_off = None;
         if show_advanced {
             let scope = self.store.active_scope(active_app);
             let mut fps_receipt = None;
@@ -4723,8 +4798,21 @@ impl Panel {
             // bypass current-runtime admission (including another game's
             // running profile which inherits this same default).
             let prepare_rate = can_prepare_rate_preferences(native_system_power, authenticated, live_scope);
-            let tearing_edited = tearing_with_help(rows, step, profile.allow_tearing)
+            let next_tearing = tearing_with_help(rows, step, profile.allow_tearing);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if steam_skin && native_system_power && next_tearing == Some(false)
+                && self.store.active_profile(active_app).allow_tearing
+                && let Some(context) = rate_context
+                && let Some(original) = context.capture_managed_tearing_off(login)
+            {
+                // Capture before the edit and before async save: the
+                // verified write must not acquire whatever ticket is current later.
+                tearing_off = Some((context, login, scope, original));
+            }
+            let tearing_edited = next_tearing
                 .is_some_and(|next| self.store.update_active(active_app, |p| p.allow_tearing = next));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !tearing_edited { tearing_off = None; }
             changed |= tearing_edited;
             let tearing_receipt = if steam_skin && native_system_power && authenticated {
                 let selected = self.store.active_profile(active_app).allow_tearing;
@@ -5395,6 +5483,20 @@ impl Panel {
                 scope_changed || pending_refresh_sync.is_some() || self.store.is_per_game_enabled(active_app),
                 false,
             );
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some((context, login, scope, original)) = tearing_off
+                && previous_save.checked_add(1) == Some(self.saver.next_gen)
+                && self.store.active_scope(Some(context.app)) == scope
+                && !self.store.active_profile(Some(context.app)).allow_tearing
+            {
+                let proof = TearingOffReadback { app: context.app, scope, write_revision: self.saver.next_gen };
+                let saver = Arc::clone(&self.saver.shared);
+                let _ = f.app._rt.spawn_blocking(move || {
+                    if proof.wait(&saver) && original(context, login) {
+                        tracing::debug!("requested withdrawal of the original TEAR1 after verified Off");
+                    }
+                });
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let Some((before, app)) = hud_before.zip(hud_app) {
                 let selected = HudProfileValue::for_app(&self.store, app);
