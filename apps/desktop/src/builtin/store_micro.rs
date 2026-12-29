@@ -50,6 +50,7 @@ pub(super) struct Preferences {
     scope: Option<Scope>,
     pending: Option<Pending>,
     observed: Option<(bool, Instant)>,
+    tag_ids: Option<(Arc<[u32]>, Instant)>,
     next_read: Option<Instant>,
     wanted: bool,
 }
@@ -67,6 +68,19 @@ impl Preferences {
         // Automatic playback is optional. Missing/ambiguous wire flags,
         // failures and stale observations are not permission to start a clip.
         self.observed.is_some_and(|(disabled, valid_until)| !disabled && now < valid_until)
+    }
+
+    fn expire_tag_ids(&mut self, now: Instant) -> bool {
+        if self.tag_ids.as_ref().is_some_and(|(_, until)| now >= *until) {
+            self.tag_ids = None;
+            return true;
+        }
+        false
+    }
+
+    fn tag_ids(&mut self, now: Instant) -> Option<(Arc<[u32]>, Instant)> {
+        self.expire_tag_ids(now);
+        self.tag_ids.clone()
     }
 
     fn read(&mut self, now: Instant) -> Option<client::Command> {
@@ -92,13 +106,17 @@ impl Preferences {
             None
         } else {
             match pending.reply.try_recv() {
-                Ok(Ok(prefs)) => prefs.disable_microtrailers.map(|disabled| (disabled, now + PREFERENCES_AGE)),
+                Ok(Ok(prefs)) => Some(prefs),
                 Err(oneshot::error::TryRecvError::Empty) => return false,
                 Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => None,
             }
         };
         self.pending = None;
-        self.observed = observed;
+        let until = now + PREFERENCES_AGE;
+        self.observed = observed.and_then(|prefs| prefs.disable_microtrailers)
+            .map(|disabled| (disabled, until));
+        self.tag_ids = observed.and_then(|prefs| prefs.excluded_tag_ids)
+            .map(|tags| (Arc::from(tags.as_slice()), until));
         self.next_read = Some(now + PREFERENCES_REFRESH);
         true
     }
@@ -145,14 +163,32 @@ impl Store {
     pub(super) fn sync_micro_scope(&mut self, state: &client::State) {
         if self.micro_preferences.sync(Scope::current(state)) {
             self.micro = Micro::default();
+            // Same account plus a new transport is a different search lease.
+            self.retire_native_search();
         }
+    }
+
+    /// Native Search and Micro use the same current-session preference read,
+    /// including one in-flight request, timeout, owner and reconnect fence.
+    pub(super) fn native_search_tag_ids(&mut self, ctx: &extensions::Ctx<'_>) -> Option<Arc<[u32]>> {
+        self.sync_micro_scope(ctx.state);
+        self.micro_preferences.wanted = true;
+        self.tick_micro_preferences(ctx);
+        let now = Instant::now();
+        let (tags, until) = self.micro_preferences.tag_ids(now)?;
+        self.egui.request_repaint_after(until.saturating_duration_since(now));
+        Some(tags)
     }
 
     pub(super) fn tick_micro_preferences(&mut self, ctx: &extensions::Ctx<'_>) {
         self.sync_micro_scope(ctx.state);
         let now = Instant::now();
         let preferences = &mut self.micro_preferences;
-        if preferences.poll(now) {
+        let latest = preferences.poll(now);
+        let expired = preferences.expire_tag_ids(now);
+        let refresh_search_tags = (latest || expired).then(|| preferences.tag_ids.as_ref()
+            .map(|(ids, _)| ids.clone()));
+        if refresh_search_tags.is_some() {
             self.egui.request_repaint();
         }
         if !preferences.allows(now) {
@@ -167,6 +203,9 @@ impl Store {
             } else if let Some(next) = preferences.next_read {
                 self.egui.request_repaint_after(next.saturating_duration_since(now));
             }
+        }
+        if let Some(ids) = refresh_search_tags {
+            self.sync_native_search_account_tags(ids);
         }
     }
 
@@ -297,6 +336,35 @@ mod preference_tests {
         assert!(pending(&mut prefs, refresh).send(flag(Some(false))).is_ok());
         assert!(prefs.poll(refresh + PREFERENCES_TIMEOUT));
         assert!(!prefs.allows(refresh + PREFERENCES_TIMEOUT));
+    }
+
+    #[test]
+    fn w52_search_tags_share_read_and_retire_expired_or_replaced_owner() {
+        let now = Instant::now();
+        let mut prefs = Preferences::default();
+        let a = scope(21, 4, 1);
+        let b = scope(22, 5, 2);
+        assert!(prefs.sync(Some(a)));
+        assert!(prefs.tag_ids(now).is_none());
+        prefs.tag_ids = Some((Arc::from([7, 11]), now + PREFERENCES_AGE));
+        assert_eq!(&*prefs.tag_ids(now).unwrap().0, &[7, 11]);
+
+        // An explicit empty set is known; a missing/rejected reply is not.
+        prefs.tag_ids = Some((Arc::from([]), now + PREFERENCES_AGE));
+        assert!(prefs.tag_ids(now).unwrap().0.is_empty());
+        assert!(prefs.tag_ids(now + PREFERENCES_AGE).is_none());
+        prefs.tag_ids = Some((Arc::from([7, 11]), now + PREFERENCES_AGE));
+        assert!(pending(&mut prefs, now).send(Err("unavailable".into())).is_ok());
+        assert!(prefs.poll(now));
+        assert!(prefs.tag_ids(now).is_none());
+
+        prefs.tag_ids = Some((Arc::from([7, 11]), now + PREFERENCES_AGE));
+        let stale = pending(&mut prefs, now);
+        for next in [Some(b), None, Some(a), Some(scope(21, 4, 3))] {
+            assert!(prefs.sync(next));
+            assert!(prefs.tag_ids(now).is_none());
+        }
+        assert!(stale.send(flag(Some(false))).is_err());
     }
 
     #[test]

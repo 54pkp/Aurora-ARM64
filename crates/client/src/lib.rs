@@ -1162,7 +1162,8 @@ fn w50_discovery_preferences_command_clone_has_one_reply_claim() {
 /// Optional current Steam account Store preferences. This is a distinct
 /// source from a discovery queue, never a local filter or a write response.
 /// Only the needed fields are materialized: no excluded-tag names, age
-/// descriptors, country, or other personal content.
+/// descriptors, country, or other personal content. This is not serializable
+/// or printable, and the current-session consumer must not persist it.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct StoreAccountPreferences {
     pub platform_windows: Option<bool>,
@@ -1171,6 +1172,36 @@ pub struct StoreAccountPreferences {
     pub hide_store_broadcast: Option<bool>,
     pub disable_microtrailers: Option<bool>,
     pub excluded_tag_count: Option<usize>,
+    /// Sorted, unique, nonzero identities from the same authorized reply.
+    /// Missing or ambiguous collection is None, not a verified empty set.
+    pub excluded_tag_ids: Option<StoreAccountExcludedTags>,
+}
+
+const STORE_ACCOUNT_TAG_LIMIT: usize = 128;
+
+/// Bounded, in-memory identities only. Keep existing settings consumers Copy;
+/// a larger valid wire list can still supply the existing presentation count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StoreAccountExcludedTags {
+    ids: [u32; STORE_ACCOUNT_TAG_LIMIT],
+    len: usize,
+}
+
+impl StoreAccountExcludedTags {
+    pub fn as_slice(&self) -> &[u32] {
+        &self.ids[..self.len]
+    }
+
+    pub(crate) fn from_sorted(ids: &[u32]) -> Option<Self> {
+        if ids.len() > STORE_ACCOUNT_TAG_LIMIT || ids.first() == Some(&0)
+            || ids.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return None;
+        }
+        let mut slot = Self { ids: [0; STORE_ACCOUNT_TAG_LIMIT], len: ids.len() };
+        slot.ids[..ids.len()].copy_from_slice(ids);
+        Some(slot)
+    }
 }
 
 /// A cloned command shares a single claim; no duplicate read or receipt.
@@ -2578,7 +2609,10 @@ pub enum Event {
     CloudSourceRead { source: CloudReportSource, read: u64, request: Option<u64>, report: model::CloudReport },
     /// The selected read did not yield a verified result for this copy.
     CloudSourceReadRejected { source: CloudReportSource, request: u64, busy: bool },
+    /// Compatibility observation for older quota producers.
     PropertiesQuotaResult { ticket: cloud::PropertiesQuotaTicket, result: Option<cloud::PropertiesQuota> },
+    /// Actual single Properties Cloud quota readback, scoped to the same read ticket.
+    PropertiesQuotaTypedResult { ticket: cloud::PropertiesQuotaTicket, outcome: cloud::PropertiesQuotaOutcome },
     /// Same actor read as CloudSyncing / CloudReport; optional quota is not a sentinel.
     CloudQuotaReadStarted { owner: SteamId, epoch: u64, app_id: AppId, read: u64 },
     CloudQuotaReadFinished { owner: SteamId, epoch: u64, app_id: AppId, read: u64, limit: Option<u64> },

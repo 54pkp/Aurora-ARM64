@@ -32,6 +32,8 @@ struct AudioTicket {
     visit: u64,
     request: u64,
     started_at: Instant,
+    // Observation generation at graph issuance, not a new lease at repaint.
+    output_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +47,67 @@ struct AudioRouteIdentity {
 struct AudioGraph {
     verified: SettingsAudioSnapshot,
     routes: AudioRouteIdentity,
+    // Strict same-response output port identities, not inferred from names
+    // or reused Pulse indices. Absence means the port is unproved.
+    output_ports: Vec<(SettingsAudioTarget,Option<String>)>,
+    output_epoch: Option<u64>,
     bt_cards: Vec<audio_mixer::BluetoothAudioCardInfo>,
+}
+
+impl AudioGraph {
+    fn output_port(&self, target:&SettingsAudioTarget)->Option<&Option<String>> {
+        let mut matches=self.output_ports.iter().filter(|(id,_)|id==target);
+        let (_,port)=matches.next()?;
+        matches.next().is_none().then_some(port)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SettingsOutputWriteGuard {
+    epoch:u64,
+    lease:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    current:SettingsAudioTarget,
+    current_port:Option<String>,
+    requested:SettingsAudioTarget,
+    requested_port:Option<String>,
+}
+
+impl SettingsOutputWriteGuard {
+    fn epoch_current(&self)->bool {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {self.lease.load(std::sync::atomic::Ordering::Acquire)
+            && super::super::system::Controls::settings_output_epoch()==self.epoch}
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        {false}
+    }
+
+    fn matches_graph(&self, graph:&AudioGraph) -> bool {
+        self.epoch_current() && graph.output_epoch==Some(self.epoch)
+            && graph.verified.current(SettingsAudioKind::Output)
+                .is_some_and(|node|node.target==self.current)
+            && graph.output_port(&self.current)==Some(&self.current_port)
+            && graph.output_port(&self.requested)==Some(&self.requested_port)
+    }
+
+    fn matches_requested(&self, graph:&AudioGraph)->bool {
+        // After issuing the one write, a normal route change may have
+        // retired the old managed lease. Verify exact readback instead of
+        // undoing or misreporting a command already sent.
+        graph.output_port(&self.requested)==Some(&self.requested_port)
+    }
+
+    #[cfg(target_os="linux")]
+    fn matches_raw(&self, raw:&str)->bool {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {
+            use super::super::system::Controls;
+            self.epoch_current()
+                && Controls::settings_output_port(raw,&self.current)==Some(self.current_port.clone())
+                && Controls::settings_output_port(raw,&self.requested)==Some(self.requested_port.clone())
+        }
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        {let _=raw;false}
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -275,6 +337,7 @@ pub(super) struct SettingsAudioReadback {
     rx: Option<std::sync::mpsc::Receiver<AudioProbeSnapshot>>,
     snapshot: Option<AudioProbeSnapshot>,
     attempted_at: Option<Instant>,
+    output_recheck_at: Option<Instant>,
 }
 
 impl SettingsAudioReadback {
@@ -284,6 +347,7 @@ impl SettingsAudioReadback {
         self.rx = None;
         self.snapshot = None;
         self.attempted_at = None;
+        self.output_recheck_at = None;
     }
 
     fn advance(&mut self) -> Option<u64> {
@@ -309,8 +373,12 @@ impl SettingsAudioReadback {
     }
 
     fn issue(&mut self, now: Instant) -> Option<AudioTicket> {
+        self.issue_with_output_generation(now,None)
+    }
+
+    fn issue_with_output_generation(&mut self, now:Instant, output_generation:Option<u64>)->Option<AudioTicket> {
         let visit = self.visit.as_ref()?.id;
-        let ticket = AudioTicket { visit, request: self.advance()?, started_at: now };
+        let ticket = AudioTicket { visit, request: self.advance()?, started_at: now,output_generation };
         self.expected = Some(ticket);
         self.rx = None;
         Some(ticket)
@@ -377,6 +445,19 @@ impl SettingsAudioReadback {
     fn fresh(&self, now: Instant) -> Option<&AudioProbeSnapshot> {
         self.snapshot.as_ref().filter(|p| now.checked_duration_since(p.observed_at)
             .is_some_and(|age| age < AUDIO_EXPIRES))
+    }
+
+    /// Mismatched independently sampled routes trigger a fresh read, at
+    /// most once per two seconds. Never re-authorize the old graph ticket or
+    /// cancel an already-issued edit in order to schedule a probe.
+    fn recheck_output(&mut self, now:Instant) {
+        if self.visit.is_some() && self.rx.is_none()
+            && self.output_recheck_at.is_none_or(|at|now.checked_duration_since(at)
+                .is_some_and(|age|age>=AUDIO_REFRESH))
+        {
+            self.output_recheck_at=Some(now);
+            self.attempted_at=None;
+        }
     }
 
     fn needs_probe(&mut self, now: Instant) -> bool {
@@ -577,7 +658,7 @@ pub(super) enum WifiOrigin {
     Hidden,
     Scan,
     AccessPoint { bssid: String, ssid: String, security: net_diag::WifiSecurity },
-    Forget(String),
+    Forget { uuid: String, name: String, active: bool },
     Reconnect(String),
 }
 
@@ -647,8 +728,11 @@ impl WifiOrigin {
     }
 
     fn forget(uuid: &str, profiles: &[net_diag::SavedWifiNetwork]) -> Self {
-        let origin = Self::Forget(uuid.to_owned());
-        if origin.profile_index(profiles).is_some() { origin } else { Self::Scan }
+        if !net_diag::is_valid_nmcli_uuid(uuid) { return Self::Scan; }
+        let Some(index) = unique_wifi_index(profiles, |p| p.uuid.eq_ignore_ascii_case(uuid))
+            else { return Self::Scan; };
+        let p = &profiles[index];
+        Self::Forget { uuid: p.uuid.to_ascii_lowercase(), name: p.name.clone(), active: p.active }
     }
 
     fn reconnect(uuid: &str, profiles: &[net_diag::SavedWifiNetwork]) -> Self {
@@ -657,14 +741,19 @@ impl WifiOrigin {
     }
 
     fn profile_index(&self, profiles: &[net_diag::SavedWifiNetwork]) -> Option<usize> {
-        let (uuid, reconnect) = match self {
-            Self::Forget(uuid) => (uuid, false),
-            Self::Reconnect(uuid) => (uuid, true),
+        let uuid = match self {
+            Self::Forget { uuid, .. } | Self::Reconnect(uuid) => uuid,
             _ => return None,
         };
         if !net_diag::is_valid_nmcli_uuid(uuid) { return None; }
         let index = unique_wifi_index(profiles, |p| p.uuid.eq_ignore_ascii_case(uuid))?;
-        (!reconnect || !profiles[index].active).then_some(index)
+        let live = &profiles[index];
+        match self {
+            Self::Forget { name, active, .. } =>
+                (live.name == *name && live.active == *active).then_some(index),
+            Self::Reconnect(_) => (!live.active).then_some(index),
+            _ => None,
+        }
     }
 
     fn resolve(&self, scan: &[net_diag::WifiNetwork], profiles: &[net_diag::SavedWifiNetwork]) -> Id {
@@ -673,7 +762,7 @@ impl WifiOrigin {
             Self::AccessPoint { .. } => self.ap_index(scan)
                 .map(|i| wifi_row(&wifi_ap_key(i, &scan[i].bssid)))
                 .unwrap_or_else(|| wifi_row("net-wifi-scan")),
-            Self::Forget(_) => self.profile_index(profiles)
+            Self::Forget { .. } => self.profile_index(profiles)
                 .map(|i| wifi_row(&wifi_saved_forget_key(i, &profiles[i].uuid)))
                 .unwrap_or_else(|| wifi_row("net-wifi-scan")),
             Self::Reconnect(_) => self.profile_index(profiles)
@@ -721,6 +810,8 @@ fn wifi_pressed_matches(pressed: Option<&WifiInventory>, id: Id, origin: &WifiOr
 struct WifiVisitInventory {
     scope: RadioSettingsVisit,
     rows: WifiInventory,
+    prior_rows: WifiInventory,
+    prior_frame: Option<u64>,
     pressed: Option<WifiInventory>,
     pressed_frame: Option<u64>,
     action_frame: u64,
@@ -734,6 +825,8 @@ struct WifiVisitInventory {
 struct WifiVisitActions {
     retry: Option<u64>,
     disconnect: Option<u64>,
+    forget_epoch: Option<u64>,
+    forget_active_ticket: Option<u64>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -764,7 +857,11 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
         .filter(|(visit, ticket)| *visit == scope && live.wifi_networks.iter().any(|net|
             live.wifi_saved_retry_available(*ticket, &net.bssid, Instant::now())))
         .map(|(_, ticket)| ticket);
-    let actions = WifiVisitActions { retry, disconnect: live.wifi_disconnect_ticket() };
+    let forget_epoch = wifi_forget_snapshot_ready(live, bp.sys_status.visible_wifi_link()).then_some(live.wifi_receipt_epoch);
+    let disconnect = live.wifi_disconnect_ticket();
+    let forget_active_ticket = forget_epoch.and_then(|_| unique_wifi_index(&live.saved_wifi, |p| p.active))
+        .and(disconnect);
+    let actions = WifiVisitActions { retry, disconnect, forget_epoch, forget_active_ticket };
     let explicit_return = bp.settings.last_row_index.is_none() &&
         bp.focus.current.is_some() && bp.preferred == bp.focus.current &&
         bp.settings.last_focus == bp.focus.current;
@@ -792,9 +889,15 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
     // data fetched while processing this frame. Preserve the initial press
     // across multi-pass frames and all later inventory refreshes.
     let frame = ctx.cumulative_frame_nr();
+    let prior_rows = old.as_ref().map_or_else(Vec::new, |v|
+        if v.action_frame == frame { v.prior_rows.clone() } else { v.rows.clone() });
     let prior_actions = old.as_ref().map_or(WifiVisitActions::default(), |v|
         if v.action_frame == frame { v.prior_actions } else { v.actions });
-    let (pressed, pressed_frame, pressed_actions) = if press {
+    let prior_frame = old.as_ref().and_then(|v|
+        if v.action_frame == frame { v.prior_frame } else { Some(v.action_frame) });
+    let continuous = old.as_ref().is_some_and(|v|
+        v.action_frame == frame || v.action_frame.checked_add(1) == Some(frame));
+    let (mut pressed, pressed_frame, pressed_actions) = if press {
         if old.as_ref().is_some_and(|v| v.pressed_frame == Some(frame)) {
             old.map(|v| (v.pressed, Some(frame), v.pressed_actions)).unwrap_or_default()
         } else {
@@ -803,9 +906,14 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
     } else if held || release {
         old.map(|v| (v.pressed, v.pressed_frame, v.pressed_actions)).unwrap_or_default()
     } else { (None, None, WifiVisitActions::default()) };
+    // A disappearing/replaced row or lost authorization during a held press
+    // cannot come back to life if the inventory later looks the same again.
+    if let Some(pressed) = pressed.as_mut() {
+        retain_wifi_forget_press(pressed, &rows, pressed_actions, actions, continuous);
+    }
     // Temp data is per viewport/visit and never saved or sent.
     ctx.data_mut(|d| d.insert_temp(key, WifiVisitInventory {
-        scope, rows, pressed, pressed_frame, action_frame: frame,
+        scope, rows, prior_rows, prior_frame, pressed, pressed_frame, action_frame: frame,
         actions, prior_actions, pressed_actions,
     }));
 }
@@ -841,6 +949,121 @@ fn wifi_current_gesture(
         .and_then(|v| wifi_gesture_ticket(&v, scope, release, select))
 }
 
+// Bind the saved profile and existing current-association lease, not a
+// scan's name-derived saved_uuid hint; receipt epoch cuts local changes.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct WifiForgetEvidence {
+    epoch: u64,
+    active_ticket: Option<u64>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_forget_evidence(
+    origin: &WifiOrigin, profiles: &[net_diag::SavedWifiNetwork],
+    ready: bool, epoch: u64, association: Option<u64>,
+) -> Option<WifiForgetEvidence> {
+    let WifiOrigin::Forget { active, .. } = origin else { return None; };
+    if !ready { return None; }
+    let index = origin.profile_index(profiles)?;
+    let active_ticket = if *active {
+        if unique_wifi_index(profiles, |p| p.active) != Some(index) { return None; }
+        Some(association?)
+    } else { None };
+    Some(WifiForgetEvidence { epoch, active_ticket })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_forget_link_authorized(link: default_network_details::Wifi) -> bool {
+    // Unknown/connecting observations project saved rows as inactive. They
+    // are not proof that a formerly active connection has been disconnected.
+    matches!(link, default_network_details::Wifi::Connected
+        | default_network_details::Wifi::Disconnected | default_network_details::Wifi::Blocked)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn wifi_forget_snapshot_ready(live: &crate::bigpicture::system::Controls, link: default_network_details::Wifi) -> bool {
+    !live.unavailable && !live.loading && !live.wifi_busy && !live.pending_radio
+        && !live.wifi_read_pending() && wifi_forget_link_authorized(link)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn observed_wifi_forget(origin: &WifiOrigin, live: &crate::bigpicture::system::Controls,
+    link: default_network_details::Wifi) -> Option<WifiForgetEvidence>
+{
+    wifi_forget_evidence(origin, &live.saved_wifi, wifi_forget_snapshot_ready(live, link),
+        live.wifi_receipt_epoch, live.wifi_disconnect_ticket())
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn retain_wifi_forget_press(pressed: &mut WifiInventory, live: &WifiInventory,
+    original: WifiVisitActions, current: WifiVisitActions, continuous: bool,
+) {
+    pressed.retain(|(id, origin)| {
+        let WifiOrigin::Forget { active, .. } = origin else { return true; };
+        continuous && original.forget_epoch.is_some() && original.forget_epoch == current.forget_epoch
+            && (!*active || original.forget_active_ticket.is_some()
+                && original.forget_active_ticket == current.forget_active_ticket)
+            && wifi_pressed_matches(Some(live), *id, origin)
+    });
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_forget_presented(
+    inventory: &WifiVisitInventory, scope: RadioSettingsVisit, pointer_release: bool,
+    id: Id, origin: &WifiOrigin, evidence: WifiForgetEvidence,
+) -> bool {
+    let presented = if pointer_release { inventory.pressed.as_ref() }
+        else { Some(&inventory.prior_rows) };
+    matches!(origin, WifiOrigin::Forget { .. })
+        && (pointer_release || inventory.prior_frame.and_then(|f| f.checked_add(1)) == Some(inventory.action_frame))
+        && inventory.scope == scope && wifi_pressed_matches(presented, id, origin)
+        && wifi_pressed_matches(Some(&inventory.rows), id, origin)
+        && wifi_gesture_ticket(inventory, scope, pointer_release, |a| a.forget_epoch)
+            == Some(evidence.epoch)
+        && evidence.active_ticket.is_none_or(|ticket|
+            wifi_gesture_ticket(inventory, scope, pointer_release, |a| a.forget_active_ticket) == Some(ticket))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn current_wifi_forget_presented(ctx: &egui::Context, scope: RadioSettingsVisit,
+    id: Id, origin: &WifiOrigin, evidence: WifiForgetEvidence,
+) -> bool {
+    let key = wifi_inventory_key(ctx);
+    let release = ctx.input(|i| i.pointer.primary_released());
+    ctx.data(|d| d.get_temp::<WifiVisitInventory>(key))
+        .is_some_and(|v| wifi_forget_presented(&v, scope, release, id, origin, evidence))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(super) struct WifiForgetInput {
+    prior: Option<(u64, Rect, bool)>,
+    pointer_idle: bool,
+    pointer_press: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiForgetInput {
+    fn confirm(&mut self, frame: u64, rect: Rect, focused: bool, controller: bool,
+        pressed: bool, down: bool, released: bool, inside: bool, clicked: bool) -> bool
+    {
+        // Opening/sizing/repeated pass is never fresh confirmation.
+        if self.prior.is_some_and(|(previous, _, _)| previous == frame) { return false; }
+        let continuous = self.prior.is_some_and(|(previous, bounds, _)|
+            previous.checked_add(1) == Some(frame) && bounds == rect);
+        let prior_focus = self.prior.is_some_and(|(_, _, focused)| focused);
+        if !continuous { self.pointer_idle = false; self.pointer_press = false; }
+        if pressed { self.pointer_press = continuous && self.pointer_idle && inside; }
+        let pointer = continuous && released && self.pointer_press && inside && clicked;
+        let pad = continuous && controller && focused && prior_focus && !pressed && !down && !released;
+        if released { self.pointer_press = false; }
+        if !pressed && !down && !released { self.pointer_idle = true; self.pointer_press = false; }
+        self.prior = Some((frame, rect, focused));
+        pointer || pad
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) enum WifiModalState {
     Connect {
@@ -863,9 +1086,10 @@ pub(super) enum WifiModalState {
         error: Option<String>,
     },
     ForgetConfirm {
-        name: String,
-        uuid: String,
         origin: WifiOrigin,
+        scope: RadioSettingsVisit,
+        evidence: WifiForgetEvidence,
+        input: WifiForgetInput,
         /// Default `false` (Cancel-default safety).
         focus_confirm: bool,
     },
@@ -2256,10 +2480,30 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     }
     let pending = AUDIO_SETTINGS_PENDING.load(std::sync::atomic::Ordering::Acquire);
     let busy = pending || settings_managed_audio_busy(bp);
-    let readback = &mut bp.settings.audio_readback;
     let now = Instant::now();
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let managed_generation=Some(bp.sys_status.controls.settings_output_generation());
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let managed_generation=None;
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let output_join=bp.settings.audio_readback.fresh(now)
+        .and_then(|snapshot|snapshot.graph.as_ref().map(|graph|(snapshot,graph)))
+        .is_some_and(|(snapshot,graph)|graph.verified.current(SettingsAudioKind::Output)
+            .is_some_and(|node|bp.sys_status.controls.settings_output_matches(node,
+                graph.output_port(&node.target),graph.output_epoch,snapshot.ticket.output_generation,now)));
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let output_join=true;
+    if graph_allowed && !busy {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        bp.system.request_settings_output(ctx,!output_join);
+        if !output_join && bp.settings.audio_readback.fresh(now).is_some() {
+            bp.settings.audio_readback.recheck_output(now);
+        }
+    }
+    let readback = &mut bp.settings.audio_readback;
     let needs_probe = readback.needs_probe(now);
-    if !busy && graph_allowed && needs_probe && let Some(ticket) = readback.issue(now) {
+    if !busy && graph_allowed && needs_probe && let Some(ticket) =
+        readback.issue_with_output_generation(now,managed_generation) {
         readback.rx = Some(start_audio_probe(f, ctx.clone(), ticket));
     }
     if graph_allowed { ctx.request_repaint_after(readback.repaint_in(now)); }
@@ -2280,7 +2524,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         bp.system.request_settings_mixer(ctx, observed);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let output_ready = ready && settings_master_volume_available(
+    let output_ready = ready && output_join && settings_master_volume_available(
         bp.sys_status.can_set_volume, bp.sys_status.volume_percent, output,
     );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2289,8 +2533,8 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // are unchanged; explain each independent managed readback separately.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let output_mixer = SettingsMixerReadback {
-        can_adjust: bp.sys_status.can_set_volume, target_known: true,
-        level_known: bp.sys_status.volume_percent.is_some(), mute_known: true,
+        can_adjust: bp.sys_status.can_set_volume, target_known: output_join,
+        level_known: bp.sys_status.volume_percent.is_some(), mute_known: output_join,
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let input_mixer = SettingsMixerReadback {
@@ -2303,7 +2547,9 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (output_mixer, input_mixer) = (SettingsMixerReadback::GRAPH_ONLY, SettingsMixerReadback::GRAPH_ONLY);
     let input_ready = ready && input_mixer.managed_ready();
-    let output_reason = output_mixer.unavailable_reason(output);
+    let output_reason = if !output_join && readback.rx.is_some() {
+        t!("Checking audio devices…")
+    } else {output_mixer.unavailable_reason(output)};
     let input_reason = input_mixer.unavailable_reason(input);
     let gain_reason = |mixer_reason: &'static str| {
         if busy_or_unavailable.is_empty() { mixer_reason } else { busy_or_unavailable }
@@ -2344,7 +2590,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         // The Odin control worker gives an internal-speaker fallback its
         // own target-bound safety sequence; a generic Route does not do that.
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(current) = bp.sys_status.controls.current.as_ref()
+        if output_ready && let Some(current) = bp.sys_status.controls.current.as_ref()
             && bp.sys_status.controls.outputs.iter().any(|sink| sink.target != current.target)
             && let Some(output) = output {
             let native_target = current.target.clone();
@@ -2353,7 +2599,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                 label: t!("Switch to fallback audio output").into(), danger: false, checked: false,
                 act: act(move |bp, f, ctx| {
                     if f.app.demo || bp.page() != Page::Settings || bp.settings.section != AUDIO
-                        || !ready || verified_target.serial == 0 || settings_managed_audio_busy(bp)
+                        || !output_ready || verified_target.serial == 0 || settings_managed_audio_busy(bp)
                         || AUDIO_SETTINGS_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || !bp.sys_status.can_set_volume
                         || !bp.sys_status.controls.current.as_ref().is_some_and(|current| current.target == native_target) {
@@ -2366,7 +2612,10 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                     let Some(graph) = readback.fresh(now).filter(|snapshot| Some(snapshot.ticket) == ticket)
                         .and_then(|snapshot| snapshot.graph.as_ref())
                         .filter(|graph| graph.verified.current(SettingsAudioKind::Output)
-                            .is_some_and(|current| current.target == verified_target)) else { return; };
+                            .is_some_and(|current| current.target == verified_target
+                                && bp.sys_status.controls.settings_output_matches(current,
+                                    graph.output_port(&current.target),graph.output_epoch,
+                                    ticket.and_then(|ticket|ticket.output_generation),now))) else { return; };
                     let server = graph.routes.server;
                     if settings_audio_peer().is_none_or(|(_, dev, ino)|
                         (dev, ino) != (server.socket_device, server.socket_inode)) {
@@ -5111,28 +5360,42 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             }
             let origin = WifiOrigin::forget(&saved.uuid, &ctrl.saved_wifi);
             let row_id = wifi_row(&wifi_saved_forget_key(idx, &saved.uuid));
+            let label = format!("{} · {}", t!("Forget"), saved.name);
+            let Some(evidence) = observed_wifi_forget(&origin, ctrl, bp.sys_status.visible_wifi_link()) else {
+                // No destructive target when the saved identity or current
+                // activity/association is ambiguous or temporarily unavailable.
+                out.push(Row::Info { label, value: if saved.active && ctrl.radios.ssh_active {
+                    t!("Wi-Fi changes blocked while SSH is active")
+                } else if ctrl.wifi_busy || ctrl.pending_radio {
+                    t!("Another Wi-Fi change is pending.")
+                } else { t!("Unavailable") }.into() });
+                continue;
+            };
             out.push(Row::Button {
                 key: wifi_saved_forget_key(idx, &saved.uuid),
                 icon: icons::TRASH,
-                label: format!("{} · {}", t!("Forget"), saved.name),
+                label,
                 danger: true,
                 checked: false,
                 act: act(move |bp, f, ctx| {
-                    if f.app.demo || f.app.exiting { return; }
+                    if !radio_settings_action(bp, f, ctx, INTERNET, scope)
+                        || ctx.will_discard() || bp.settings.wifi_modal.is_some() { return; }
                     let live = &bp.sys_status.controls;
-                    let Some(index) = origin.profile_index(&live.saved_wifi)
-                        .filter(|_| wifi_pointer_target(ctx, row_id, &origin)) else {
-                        restore_wifi_origin(bp, &WifiOrigin::Scan); return;
-                    };
-                    if live.wifi_busy || live.unavailable || live.loading || live.pending_radio { return; }
-                    let profile = &live.saved_wifi[index];
-                    let (name, uuid) = (profile.name.clone(), profile.uuid.clone());
+                    if observed_wifi_forget(&origin, live, bp.sys_status.visible_wifi_link()) != Some(evidence)
+                        || !current_wifi_forget_presented(ctx, scope, row_id, &origin, evidence)
+                    {
+                        bp.focus.take_press();
+                        restore_wifi_origin(bp, &WifiOrigin::Scan);
+                        f.actions.push(Action::Toast(t!("Wireless change not confirmed.").into()));
+                        return;
+                    }
                     bp.settings.wifi_card_attempt = None;
                     bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
-                        name, uuid,
-                        origin: origin.clone(),
+                        origin: origin.clone(), scope, evidence, input: WifiForgetInput::default(),
                         focus_confirm: false,
                     });
+                    bp.focus.take_press();
+                    ctx.request_repaint();
                 }),
             });
         }
@@ -5878,6 +6141,8 @@ async fn settings_wire_observe(server: SettingsAudioServer)
 async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
     use AudioSampleError::{ScopeChanged, Unavailable};
     use SettingsAudioKind::*;
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let output_epoch=super::super::system::Controls::settings_output_epoch();
     let (peer, dev, ino) = settings_audio_peer().ok_or(ScopeChanged)?;
     let first = settings_audio_pactl(&peer, &["info"]).await.ok_or(Unavailable)?;
     let info = audio_mixer::settings_audio_server_info(&first).ok_or(Unavailable)?;
@@ -5926,7 +6191,23 @@ async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
         server, names: [info.1.map(str::to_owned), info.2.map(str::to_owned)],
         defaults: [Output, Input].map(|kind| verified.current(kind).map(|row| row.target.clone())),
     };
-    Ok(SampledAudio { observed_at, graph: AudioGraph { verified, routes, bt_cards } })
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let (output_ports,output_epoch)={
+        use super::super::system::Controls;
+        let stable=(Controls::settings_output_epoch()==output_epoch).then_some(output_epoch);
+        let ports=if stable.is_some() {
+            let raw=outputs.as_deref().ok_or(Unavailable)?;
+            verified.nodes.iter().filter(|node|node.target.kind==Output)
+                .filter_map(|node|Controls::settings_output_port(raw,&node.target)
+                    .map(|port|(node.target.clone(),port))).collect()
+        }else{Vec::new()};
+        (ports,stable)
+    };
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let (output_ports,output_epoch)=(Vec::new(),None);
+    Ok(SampledAudio { observed_at, graph: AudioGraph {
+        verified, routes, output_ports, output_epoch, bt_cards
+    } })
 }
 
 impl AudioRouteIdentity {
@@ -5967,12 +6248,13 @@ impl AudioRouteIdentity {
 #[cfg(target_os = "linux")]
 async fn settings_audio_execute(
     request: &SettingsAudioRequest, expected: &AudioRouteIdentity, visit_live: &std::sync::atomic::AtomicBool,
+    output_guard:Option<&SettingsOutputWriteGuard>,
 ) -> Result<SampledAudio, ()> {
     use std::sync::atomic::Ordering;
     let _writer = AUDIO_JOB.try_lock().map_err(|_| ())?;
     if !visit_live.load(Ordering::Acquire) { return Err(()); }
     let before = settings_audio_sample().await.map_err(|_| ())?;
-    if before.graph.routes != *expected { return Err(()); }
+    if before.graph.routes != *expected || output_guard.is_some_and(|guard|!guard.matches_graph(&before.graph)) { return Err(()); }
     let clear = matches!(&request.edit, SettingsAudioEdit::FollowDefault { .. });
     let clear_args = if clear { Some(request.clear_default_if_fresh(&before.graph.verified).ok_or(())?) } else { None };
     let args = if clear { None } else { Some(request.command_if_fresh(&before.graph.verified).ok_or(())?) };
@@ -6005,16 +6287,29 @@ async fn settings_audio_execute(
         // before the one directional command, under the existing visit and job lock.
         let final_before = settings_audio_sample().await.map_err(|_| ())?;
         if final_before.graph.routes != *expected
+            || output_guard.is_some_and(|guard|!guard.matches_graph(&final_before.graph))
             || request.clear_default_if_fresh(&final_before.graph.verified) != Some(clear_args)
             || settings_wire_peer(expected.server) != Some((runtime.clone(),socket))
             || settings_wpctl_stamp() != policy.clear_binary()
             || request.target.kind == SettingsAudioKind::Output
                 && audio_mixer::AudioUiPrefs::load_from_disk().max_safe_volume_pct < *ceiling
+            || output_guard.is_some_and(|guard|!guard.epoch_current())
             || !visit_live.load(Ordering::Acquire) { return Err(()); }
         settings_wire_snapshot_tool(&runtime,"/usr/bin/wpctl",&clear_args,64*1024).await.ok_or(())?;
         if settings_wire_peer(expected.server) != Some((runtime,socket))
             || settings_wpctl_stamp() != policy.clear_binary() { return Err(()); }
     } else {
+        // One bounded last pure native read, no fallback target. The
+        // existing separate-CLI non-atomic limitation still applies.
+        if let Some(guard)=output_guard {
+            let raw=settings_audio_pactl(&peer,&["--format=json","list","sinks"]).await.ok_or(())?;
+            let info=settings_audio_pactl(&peer,&["info"]).await.ok_or(())?;
+            let (cookie,sink,source)=audio_mixer::settings_audio_server_info(&info).ok_or(())?;
+            if cookie!=expected.server.cookie
+                || [sink,source]!=[expected.names[0].as_deref(),expected.names[1].as_deref()]
+                || settings_audio_peer().as_ref()!=Some(&(peer.clone(),dev,ino))
+                || !guard.matches_raw(&raw) || !visit_live.load(Ordering::Acquire) {return Err(());}
+        }
         let args = args.ok_or(())?;
         let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
         settings_audio_pactl(&peer, &refs).await.ok_or(())?;
@@ -6023,7 +6318,8 @@ async fn settings_audio_execute(
         if !visit_live.load(Ordering::Acquire) { return Err(()); }
         let after = settings_audio_sample().await.map_err(|_| ())?;
         if after.graph.routes.server != expected.server || !visit_live.load(Ordering::Acquire) { return Err(()); }
-        if request.confirmed(&after.graph.verified) && expected.confirms(&after.graph.routes, request) {
+        if request.confirmed(&after.graph.verified) && expected.confirms(&after.graph.routes, request)
+            && output_guard.is_none_or(|guard|guard.matches_requested(&after.graph)) {
             return Ok(after);
         }
         if attempt != 4 { tokio::time::sleep(Duration::from_millis(120)).await; }
@@ -6043,17 +6339,36 @@ fn submit_settings_audio(
         use std::sync::atomic::Ordering;
         let key = AudioVisitKey::current(bp, f, ctx);
         let now = Instant::now();
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let managed_generation=Some(bp.sys_status.controls.settings_output_generation());
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let managed_generation=None;
         let readback = &mut bp.settings.audio_readback;
         readback.observe_visit(key, ctx.cumulative_frame_nr(), now);
         let Some(current) = readback.fresh(now).filter(|snapshot| Some(snapshot.ticket) == drawn) else { return; };
-        let Some(expected) = current.graph.as_ref().map(|graph| graph.routes.clone()) else { return; };
+        let Some(graph)=current.graph.as_ref() else{return;};
+        let expected=graph.routes.clone();
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let output_guard=if request.target.kind==SettingsAudioKind::Output {
+            let Some(default)=graph.verified.current(SettingsAudioKind::Output) else{return;};
+            let Some(epoch)=graph.output_epoch else{return;};
+            let Some(current_port)=graph.output_port(&default.target) else{return;};
+            let Some(requested_port)=graph.output_port(&request.target) else{return;};
+            if !bp.sys_status.can_set_volume || !bp.sys_status.controls.settings_output_matches(default,
+                Some(current_port),Some(epoch),current.ticket.output_generation,now){return;}
+            let Some(lease)=bp.sys_status.controls.settings_output_lease() else{return;};
+            Some(SettingsOutputWriteGuard {epoch,lease,current:default.target.clone(),current_port:current_port.clone(),
+                requested:request.target.clone(),requested_port:requested_port.clone()})
+        }else{None};
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let output_guard:Option<SettingsOutputWriteGuard>=None;
         let Some(visit_live) = readback.visit.as_ref().map(|visit| visit.live.clone()) else { return; };
         if AUDIO_SETTINGS_PENDING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
         let pending = AudioSettingsPending;
         // Starting a write fences an older probe without optimistic UI mutation.
-        let Some(ticket) = readback.issue(now) else { return; };
+        let Some(ticket) = readback.issue_with_output_generation(now,managed_generation) else { return; };
         let dock = if request.target.kind == SettingsAudioKind::Output
             && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. }) {
             capture_audio_dock(bp.settings.dock_revision)
@@ -6063,7 +6378,7 @@ fn submit_settings_audio(
         ctx.request_repaint();
         let ctx = ctx.clone();
         f.app._rt.spawn(async move {
-            let sample = settings_audio_execute(&request, &expected, &visit_live).await.map_err(|_| AudioSampleError::Unavailable);
+            let sample = settings_audio_execute(&request, &expected, &visit_live,output_guard.as_ref()).await.map_err(|_| AudioSampleError::Unavailable);
             let edit = if sample.is_ok() {
                 let preferred_sink = (request.target.kind == SettingsAudioKind::Output
                     && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. })).then_some(request.target.name);
@@ -6163,6 +6478,81 @@ mod w19_audio_freshness_tests {
     }
 
     #[test]
+    fn w52_settings_audio_departure_retires_before_next_paint_and_inner_visit_survives() {
+        use std::sync::atomic::Ordering;
+        let mut bp=BigPicture::default();
+        bp.open(Page::Settings,1.0);
+        assert_eq!(bp.page(),Page::Settings);
+        bp.settings.section=AUDIO;
+        let t=Instant::now();
+        let key=visit(bp.page_focus_epoch);
+        bp.settings.audio_readback.observe_visit(key,10,t);
+        let ticket=bp.settings.audio_readback.issue_with_output_generation(t,Some(7)).unwrap();
+        let live=bp.settings.audio_readback.visit.as_ref().unwrap().live.clone();
+        // Returning from an internal device picker stays in this exact page.
+        bp.settings.audio_readback.observe_visit(key,11,t+Duration::from_millis(30));
+        assert!(live.load(Ordering::Acquire));
+        assert_eq!(bp.settings.audio_readback.expected,Some(ticket));
+        // Real page transition executes arrive synchronously, without
+        // drawing any subsequent Settings frame.
+        bp.open(Page::Tab(crate::bigpicture::Tab::Home),2.0);
+        assert_ne!(bp.page(),Page::Settings);
+        assert!(!live.load(Ordering::Acquire));
+        assert!(bp.settings.audio_readback.expected.is_none());
+        let mut late=packet(ticket,t+Duration::from_millis(40),server(5),false);
+        late.edit=Some(AudioEditOutcome::Confirmed{preferred_sink:None,dock:None});
+        assert!(bp.settings.audio_readback.accept(t+Duration::from_millis(41),late).is_none());
+        assert!(bp.settings.audio_readback.fresh(t+Duration::from_millis(41)).is_none());
+    }
+
+    #[test]
+    fn w52_settings_output_mismatch_recheck_is_bounded_and_never_replays_old_ticket() {
+        let mut r=SettingsAudioReadback::default();
+        let now=Instant::now();
+        r.observe_visit(visit(1),1,now);
+        let ticket=r.issue_with_output_generation(now,Some(7)).unwrap();
+        r.accept(now,packet(ticket,now,server(5),false));
+        r.recheck_output(now);
+        assert!(r.needs_probe(now));
+        let next=r.issue_with_output_generation(now,Some(8)).unwrap();
+        let later=now+Duration::from_millis(20);
+        r.accept(later,packet(next,later,server(5),false));
+        r.recheck_output(later);
+        assert!(!r.needs_probe(later),"same mismatch cannot repaint-loop");
+        assert_eq!(r.fresh(later).unwrap().ticket,next);
+        assert!(r.accept(later,packet(ticket,later,server(5),false)).is_none());
+        assert_eq!(r.fresh(later).unwrap().ticket.output_generation,Some(8));
+        r.recheck_output(now+AUDIO_REFRESH);
+        assert!(r.needs_probe(now+AUDIO_REFRESH));
+    }
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    #[test]
+    fn w52_settings_output_prewrite_lease_checks_exact_port_without_undoing_issued_receipt() {
+        use std::sync::atomic::{AtomicBool,Ordering};
+        let server=server(5);
+        let target=target(server,SettingsAudioKind::Output,5,"fixture");
+        let epoch=super::super::super::system::Controls::settings_output_epoch();
+        let lease=std::sync::Arc::new(AtomicBool::new(true));
+        let guard=SettingsOutputWriteGuard{epoch,lease:lease.clone(),current:target.clone(),
+            current_port:Some("speaker".into()),requested:target.clone(),requested_port:Some("speaker".into())};
+        let mut graph=AudioGraph{verified:SettingsAudioSnapshot{server,nodes:vec![SettingsAudioNode{
+            target:target.clone(),label:"Fixture".into(),volume:Some(41),mute:Some(false),is_default:true,
+            active_profile:None,profiles:vec![]}],captures_idle:None,policy:None},
+            routes:AudioRouteIdentity{server,names:[Some(target.name.clone()),None],defaults:[Some(target.clone()),None]},
+            output_ports:vec![(target.clone(),Some("speaker".into()))],output_epoch:Some(epoch),bt_cards:vec![]};
+        let raw=r#"[{"index":11,"name":"fixture","properties":{"object.serial":"5"},"active_port":"speaker"}]"#;
+        assert!(guard.matches_graph(&graph) && guard.matches_raw(raw));
+        graph.output_ports[0].1=Some("headphones".into());
+        assert!(!guard.matches_graph(&graph));
+        assert!(!guard.matches_raw(&raw.replace("speaker","headphones")));
+        graph.output_ports[0].1=Some("speaker".into());
+        lease.store(false,Ordering::Release);
+        assert!(!guard.matches_graph(&graph) && !guard.matches_raw(raw),"old lease cannot start command");
+        assert!(guard.matches_requested(&graph),"already issued receipt still uses actual exact readback");
+    }
+
+    #[test]
     fn w28_audio_same_numeric_account_relogin_retires_old_completion() {
         let t = Instant::now();
         let mut readback = SettingsAudioReadback::default();
@@ -6196,6 +6586,7 @@ mod w19_audio_freshness_tests {
             ticket, observed_at, edit: None, invalidates: false,
             graph: Some(AudioGraph {
                 routes: AudioRouteIdentity { server: svc, names: [None, None], defaults: [None, None] },
+                output_ports:Vec::new(),output_epoch:None,
                 verified: SettingsAudioSnapshot { server: svc, nodes: vec![], captures_idle: None, policy: None },
                 bt_cards,
             }),
@@ -7768,19 +8159,27 @@ pub(super) fn show_wifi_modal(
     let radius = if steam_skin { CornerRadius::same(4) } else { paint::radius(14.0 * s) };
 
     match &mut modal {
-        WifiModalState::ForgetConfirm { name, uuid, focus_confirm, origin } => {
-            let live = &bp.sys_status.controls;
-            let Some(index) = origin.profile_index(&live.saved_wifi) else {
+        WifiModalState::ForgetConfirm { origin, scope, evidence, input, focus_confirm } => {
+            if ui.ctx().will_discard() {
+                bp.settings.wifi_modal = Some(modal);
+                return true;
+            }
+            // Review is immutable. Even an otherwise valid reused UUID or
+            // an exact same-named reconnect needs a fresh explicit review.
+            if !radio_settings_action(bp, f, ui.ctx(), INTERNET, *scope)
+                || !ui.is_visible() || !ui.is_enabled()
+                || observed_wifi_forget(origin, &bp.sys_status.controls, bp.sys_status.visible_wifi_link()) != Some(*evidence)
+            {
+                bp.focus.take_press();
+                if matches!(bp.page(), Page::Settings) && bp.settings.section == INTERNET {
+                    restore_wifi_origin(bp, &WifiOrigin::Scan);
+                }
+                ui.ctx().request_repaint();
+                return true;
+            }
+            let WifiOrigin::Forget { name, .. } = origin else {
                 restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
             };
-            let profile = &live.saved_wifi[index];
-            if !profile.uuid.eq_ignore_ascii_case(uuid) {
-                restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
-            }
-            // Same UUID may be presented under a renamed profile. The
-            // confirmation label and subsequent action use the live name/id.
-            *name = profile.name.clone();
-            *uuid = profile.uuid.clone();
             let card_w = (520.0 * s).min(screen.width() - 48.0 * s);
             let card_h = (220.0 * s).min(screen.height() - 48.0 * s);
             let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
@@ -7811,10 +8210,15 @@ pub(super) fn show_wifi_modal(
             let forget_rect = Rect::from_min_size(pos2(cancel_rect.right() + 16.0 * s, btn_y), vec2(btn_w, btn_h));
             let cancel_id = Id::unique("bp-set-wifi-forget-cancel");
             let forget_id = Id::unique("bp-set-wifi-forget-confirm");
-            if bp.focus.current != Some(cancel_id) && bp.focus.current != Some(forget_id) {
+            let fresh = input.prior.is_none();
+            if fresh {
+                bp.focus.current = Some(cancel_id);
+                bp.focus.take_press();
+            } else if bp.focus.current != Some(cancel_id) && bp.focus.current != Some(forget_id) {
                 bp.focus.current = Some(if *focus_confirm { forget_id } else { cancel_id });
             }
             bp.preferred = Some(cancel_id);
+            let controller = bp.focus.controller_press_on(forget_id);
             let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, screen, Place::Bar);
             let forget_hit = bp.focus.item(ui, forget_id, forget_rect, screen, Place::Bar);
             *focus_confirm = forget_hit.focused;
@@ -7834,31 +8238,40 @@ pub(super) fn show_wifi_modal(
                 w::font_semibold(20.0 * s),
                 if forget_hit.focused { Color32::WHITE } else { f.t.danger },
             );
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            if esc || cancel_hit.activated {
+            let (pressed, down, released, inside, esc) = ui.input(|i| (
+                i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(),
+                i.pointer.interact_pos().is_some_and(|p| forget_rect.contains(p)),
+                i.key_pressed(egui::Key::Escape)));
+            if esc || (!fresh && cancel_hit.activated) {
                 restore_wifi_origin(bp, origin);
                 return true;
             }
-            if forget_hit.activated {
+            let clicked = forget_hit.response.as_ref().is_some_and(|r|
+                r.clicked_by(egui::PointerButton::Primary));
+            let complete = forget_rect.is_positive() && forget_rect.is_finite()
+                && screen.contains_rect(forget_rect) && ui.clip_rect().contains_rect(forget_rect);
+            if !complete { *input = WifiForgetInput::default(); }
+            let submit = complete && input.confirm(ui.ctx().cumulative_frame_nr(), forget_rect,
+                forget_hit.focused, controller && forget_hit.activated, pressed, down, released,
+                inside, clicked);
+            if submit {
+                // Consume the one-shot modal before passing the *current,
+                // exactly reviewed* persisted UUID to the existing command.
+                // Do not manufacture success from queue admission.
                 let live = &bp.sys_status.controls;
-                let Some(index) = origin.profile_index(&live.saved_wifi) else {
-                    restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
-                };
-                let target = &live.saved_wifi[index];
-                if !target.uuid.eq_ignore_ascii_case(uuid) || f.app.demo || f.app.exiting {
-                    restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
+                let allowed = radio_settings_action(bp, f, ui.ctx(), INTERNET, *scope)
+                    && !ui.ctx().will_discard()
+                    && observed_wifi_forget(origin, live, bp.sys_status.visible_wifi_link()) == Some(*evidence);
+                let uuid = allowed.then(|| origin.profile_index(&live.saved_wifi))
+                    .flatten().map(|index| live.saved_wifi[index].uuid.clone());
+                if let Some(uuid) = uuid {
+                    bp.settings.wifi_card_attempt = None;
+                    bp.system.forget_saved_wifi(uuid, ui.ctx());
+                } else {
+                    f.actions.push(Action::Toast(t!("Wireless change not confirmed.").into()));
                 }
-                if live.wifi_busy || live.unavailable || live.loading || live.pending_radio {
-                    f.actions.push(Action::Toast(t!("Another Wi-Fi change is pending.").into()));
-                    bp.settings.wifi_modal = Some(modal);
-                    return true;
-                }
-                let uuid = target.uuid.clone();
-                bp.settings.wifi_card_attempt = None;
-                bp.system.forget_saved_wifi(uuid, ui.ctx());
-                // The worker removes the row asynchronously; do not leave a
-                // dangerous index-based fallback behind after explicit Forget.
                 restore_wifi_origin(bp, &WifiOrigin::Scan);
+                ui.ctx().request_repaint();
                 return true;
             }
         }
@@ -9135,12 +9548,120 @@ mod wave8_settings_tests {
     }
 
     #[test]
+    fn w52_wifi_forget_persistent_profile_lifetime_never_borrows_a_same_name_row() {
+        use default_network_details::Wifi;
+        for link in [Wifi::Unknown, Wifi::Connecting, Wifi::Unavailable] {
+            assert!(!wifi_forget_link_authorized(link));
+        }
+        for link in [Wifi::Connected, Wifi::Disconnected, Wifi::Blocked] {
+            assert!(wifi_forget_link_authorized(link));
+        }
+        let a = net_diag::SavedWifiNetwork { name: "synthetic duplicate".into(),
+            uuid: "abcdef00-0000-4000-8000-000000000001".into(), active: false };
+        let b = net_diag::SavedWifiNetwork {
+            uuid: "abcdef00-0000-4000-8000-000000000002".into(), ..a.clone() };
+        let origin = WifiOrigin::forget(&a.uuid, &[a.clone(), b.clone()]);
+        let evidence = wifi_forget_evidence(&origin, &[a.clone(), b.clone()], true, 10, None).unwrap();
+        assert_eq!(wifi_forget_evidence(&origin, &[b.clone(), a.clone()], true, 10, None), Some(evidence));
+        let upper = net_diag::SavedWifiNetwork { uuid: a.uuid.to_ascii_uppercase(), ..a.clone() };
+        assert_eq!(wifi_forget_evidence(&origin, &[upper], true, 10, None), Some(evidence));
+        let renamed = net_diag::SavedWifiNetwork { name: "new label".into(), ..a.clone() };
+        let active = net_diag::SavedWifiNetwork { active: true, ..a.clone() };
+        for rows in [vec![b.clone()], vec![renamed], vec![active.clone()], vec![a.clone(), a.clone()]] {
+            assert_eq!(wifi_forget_evidence(&origin, &rows, true, 10, None), None);
+        }
+        assert_eq!(wifi_forget_evidence(&origin, &[a.clone()], false, 10, None), None);
+        assert_ne!(wifi_forget_evidence(&origin, &[a.clone()], true, 11, None), Some(evidence));
+        let active_origin = WifiOrigin::forget(&active.uuid, &[active.clone(), b.clone()]);
+        let live = [active.clone(), b.clone()];
+        let lease = wifi_forget_evidence(&active_origin, &live, true, 10, Some(21)).unwrap();
+        assert_eq!(wifi_forget_evidence(&active_origin, &live, true, 10, None), None);
+        assert_ne!(wifi_forget_evidence(&active_origin, &live, true, 10, Some(22)), Some(lease));
+        assert_eq!(wifi_forget_evidence(&active_origin, &[a], true, 10, Some(21)), None);
+        let other_active = net_diag::SavedWifiNetwork { active: true, ..b };
+        assert_eq!(wifi_forget_evidence(&active_origin, &[active, other_active], true, 10, Some(21)), None);
+    }
+
+    #[test]
+    fn w52_wifi_forget_presented_press_cannot_resurrect_after_observed_drift() {
+        let a = net_diag::SavedWifiNetwork { name: "synthetic duplicate".into(),
+            uuid: "abcdef00-0000-4000-8000-000000000001".into(), active: true };
+        let b = net_diag::SavedWifiNetwork {
+            uuid: "abcdef00-0000-4000-8000-000000000002".into(), active: false, ..a.clone() };
+        let rows = wifi_inventory(&[], &[a.clone(), b.clone()]);
+        let reordered = wifi_inventory(&[], &[b.clone(), a.clone()]);
+        let id = wifi_row(&wifi_saved_forget_key(0, &a.uuid));
+        let origin = WifiOrigin::forget(&a.uuid, &[a, b]);
+        let scope = wifi_synthetic_visit();
+        let actions = WifiVisitActions { forget_epoch: Some(10), forget_active_ticket: Some(21), ..Default::default() };
+        let evidence = WifiForgetEvidence { epoch: 10, active_ticket: Some(21) };
+        let mut inventory = WifiVisitInventory {
+            scope, rows: rows.clone(), prior_rows: rows.clone(), prior_frame: Some(6),
+            pressed: Some(rows.clone()), pressed_frame: Some(6), action_frame: 7,
+            actions, prior_actions: actions, pressed_actions: actions,
+        };
+        for pointer in [false, true] {
+            assert!(wifi_forget_presented(&inventory, scope, pointer, id, &origin, evidence));
+            assert!(!wifi_forget_presented(&inventory, RadioSettingsVisit { login_epoch: 1, ..scope },
+                pointer, id, &origin, evidence));
+        }
+        inventory.prior_frame = Some(4);
+        assert!(!wifi_forget_presented(&inventory, scope, false, id, &origin, evidence));
+        inventory.prior_frame = Some(6);
+        inventory.rows = reordered.clone();
+        assert!(!wifi_forget_presented(&inventory, scope, true, id, &origin, evidence));
+        for (live, current, continuous) in [
+            (&reordered, actions, true),
+            (&rows, WifiVisitActions { forget_epoch: Some(11), ..actions }, true),
+            (&rows, WifiVisitActions { forget_active_ticket: None, ..actions }, true),
+            (&rows, WifiVisitActions { forget_active_ticket: Some(22), ..actions }, true),
+            (&rows, actions, false),
+        ] {
+            let mut pressed = rows.clone();
+            retain_wifi_forget_press(&mut pressed, live, actions, current, continuous);
+            retain_wifi_forget_press(&mut pressed, &rows, actions, actions, true);
+            assert!(!wifi_pressed_matches(Some(&pressed), id, &origin));
+        }
+        inventory.rows = rows;
+        inventory.actions.forget_active_ticket = Some(22);
+        assert!(!wifi_forget_presented(&inventory, scope, true, id, &origin, evidence));
+    }
+
+    #[test]
+    fn w52_wifi_forget_requires_a_fresh_independent_review_contact_or_controller_press() {
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 40.0));
+        let shifted = rect.translate(vec2(1.0, 0.0));
+        let mut gate = WifiForgetInput::default();
+        assert!(!gate.confirm(1, rect, false, true, false, false, false, false, false));
+        assert!(!gate.confirm(1, rect, true, true, false, false, false, false, false));
+        assert!(!gate.confirm(2, rect, true, true, false, false, false, false, false));
+        assert!(gate.confirm(3, rect, true, true, false, false, false, false, false));
+        assert!(!gate.confirm(3, rect, true, true, false, false, false, false, false));
+        assert!(!gate.confirm(5, rect, true, true, false, false, false, false, false));
+
+        for (release_rect, release_frame, inside, clicked, expected) in [
+            (rect, 13, true, true, true), (shifted, 13, true, true, false),
+            (rect, 14, true, true, false), (rect, 13, false, true, false),
+            (rect, 13, true, false, false),
+        ] {
+            let mut gate = WifiForgetInput::default();
+            assert!(!gate.confirm(10, rect, true, false, false, false, true, true, true));
+            assert!(!gate.confirm(11, rect, true, false, false, false, false, true, false));
+            assert!(!gate.confirm(12, rect, true, false, true, true, false, true, false));
+            assert_eq!(gate.confirm(release_frame, release_rect, true, false,
+                false, false, true, inside, clicked), expected);
+            assert!(!gate.confirm(release_frame, release_rect, true, false,
+                false, false, true, inside, clicked));
+        }
+    }
+
+    #[test]
     fn w52_wifi_gesture_rejects_a_retry_or_disconnect_replaced_since_press() {
         let scope = wifi_synthetic_visit();
-        let earlier = WifiVisitActions { retry: Some(11), disconnect: Some(21) };
-        let refreshed = WifiVisitActions { retry: Some(12), disconnect: Some(22) };
+        let earlier = WifiVisitActions { retry: Some(11), disconnect: Some(21), ..Default::default() };
+        let refreshed = WifiVisitActions { retry: Some(12), disconnect: Some(22), ..Default::default() };
         let mut inventory = WifiVisitInventory {
-            scope, rows: Vec::new(), pressed: None, pressed_frame: Some(6), action_frame: 7,
+            scope, rows: Vec::new(), prior_rows: Vec::new(), prior_frame: Some(6), pressed: None, pressed_frame: Some(6), action_frame: 7,
             actions: refreshed, prior_actions: earlier, pressed_actions: earlier,
         };
         for pointer in [false, true] {
@@ -9186,7 +9707,7 @@ mod wave8_settings_tests {
             let key=wifi_inventory_key(ctx);
             assert_eq!(key,Id::unique(("bp-wifi-visit-inventory",egui::ViewportId::ROOT)));
             let frame=ctx.cumulative_frame_nr();
-            let snapshot=WifiVisitInventory{scope,rows:rows.clone(),pressed:Some(rows.clone()),
+            let snapshot=WifiVisitInventory{scope,rows:rows.clone(),prior_rows:rows.clone(),pressed:Some(rows.clone()),
                 pressed_frame:Some(frame), action_frame: frame, actions: WifiVisitActions::default(),
                 prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default()};
             ctx.data_mut(|d|d.insert_temp(key,snapshot));
@@ -9205,7 +9726,7 @@ mod wave8_settings_tests {
             ambiguous.extend(rows.clone());
             let frame=ctx.cumulative_frame_nr();
             ctx.data_mut(|d|d.insert_temp(key,WifiVisitInventory {
-                scope,rows:rows.clone(),pressed:Some(ambiguous),pressed_frame:Some(frame),
+                scope,rows:rows.clone(),prior_rows:rows.clone(),prior_frame:frame.checked_sub(1),pressed:Some(ambiguous),pressed_frame:Some(frame),
                 action_frame: frame, actions: WifiVisitActions::default(),
                 prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default(),
             }));
@@ -9281,9 +9802,10 @@ mod wave8_settings_tests {
             active: false,
         }];
         bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
-            name: saved[0].name.clone(),
-            uuid: saved[0].uuid.clone(),
             origin: WifiOrigin::forget(&saved[0].uuid, &saved),
+            scope: wifi_synthetic_visit(),
+            evidence: WifiForgetEvidence { epoch: 1, active_ticket: None },
+            input: WifiForgetInput::default(),
             focus_confirm: true,
         });
         bp.focus.current = Some(Id::unique("bp-set-wifi-forget-confirm"));

@@ -972,9 +972,203 @@ impl SignoutReviewWitness {
             witness
         })
     }
-    fn current(self,origin:Option<AccountOrigin>,visit:u64,viewport:egui::ViewportId,frame:u64,demo:bool)->bool {
-        self.origin==origin && self.visit==visit && self.viewport==viewport
-            && self.demo==demo && frame>self.frame && (origin.is_some() || demo)
+    fn same_surface(self, origin: Option<AccountOrigin>, visit: u64, viewport: egui::ViewportId, demo: bool) -> bool {
+        self.origin == origin && self.visit == visit && self.viewport == viewport
+            && self.demo == demo && (origin.is_some() || demo)
+    }
+
+    fn current(self, origin: Option<AccountOrigin>, visit: u64, viewport: egui::ViewportId, frame: u64, demo: bool) -> bool {
+        self.same_surface(origin, visit, viewport, demo) && frame > self.frame
+    }
+}
+
+const SIGNOUT_ENTRY: &str = "acct-signout";
+const SIGNOUT_CANCEL: &str = "acct-signout-review-cancel";
+const SIGNOUT_CONFIRM: &str = "acct-signout-review-confirm";
+const SIGNOUT_REVIEW_SECONDS: f64 = 4.0;
+
+fn signout_row_id(key: &str) -> Id {
+    Id::unique(("bp-set-row", ACCOUNT, key))
+}
+
+fn signout_review_focus(focus: Option<Id>) -> bool {
+    focus == Some(signout_row_id(SIGNOUT_CANCEL)) || focus == Some(signout_row_id(SIGNOUT_CONFIRM))
+}
+
+fn signout_review_available(origin: Option<AccountOrigin>, demo: bool, link: client::Link) -> bool {
+    demo || (origin.is_some() && !matches!(link, client::Link::Reconnecting { .. }))
+}
+
+fn signout_context(state: &client::State) -> ConfirmContext {
+    ConfirmContext {
+        account: state.steam_id,
+        active_download: active_download_id(state),
+        playing: state.playing,
+        power_availability: None,
+    }
+}
+
+fn signout_witness_key(ctx: &egui::Context) -> Id {
+    Id::new(("account-signout-review", ctx.viewport_id()))
+}
+
+fn signout_review_time(now: f64, deadline: f64) -> bool {
+    now.is_finite() && deadline.is_finite() && now < deadline
+}
+
+fn exit_review_focus(bp: &mut BigPicture, key: &str) {
+    let id = signout_row_id(key);
+    bp.focus.take_press();
+    bp.focus.pause_frame();
+    bp.focus.redirect_direction(id);
+    bp.settings.last_focus = Some(id);
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+    bp.preferred = Some(id);
+}
+
+fn begin_signout_review(bp: &mut BigPicture, now: f64, context: ConfirmContext) {
+    // Independent scrollers: the confirmation body can be shorter or longer
+    // than Account, so never let its clamp overwrite the original position.
+    let (pos, target) = {
+        let parent = bp.scroller("rows");
+        (parent.pos, parent.target)
+    };
+    let saved = bp.scroller("account-signout-return");
+    saved.pos = pos;
+    saved.target = target;
+    *bp.scroller("rows") = Default::default();
+    let mut guard = ConfirmModal::open(DestructiveAction::SignOut);
+    let _ = guard.review(context);
+    bp.settings.signout_guard = Some(guard);
+    bp.settings.confirm_until = now + SIGNOUT_REVIEW_SECONDS;
+    exit_review_focus(bp, SIGNOUT_CANCEL);
+    // Initial paint shows consequences first; A on a clipped Cancel only reveals it.
+    bp.settings.rows_paused = Some(signout_row_id(SIGNOUT_CANCEL));
+}
+
+fn close_signout_review(bp: &mut BigPicture, restore: bool) {
+    let was_open = bp.settings.signout_guard.take().is_some();
+    bp.settings.confirm_until = 0.0;
+    if !was_open && !signout_review_focus(bp.focus.current) {
+        return;
+    }
+    if restore {
+        let (pos, target) = {
+            let saved = bp.scroller("account-signout-return");
+            (saved.pos, saved.target)
+        };
+        let rows = bp.scroller("rows");
+        rows.pos = pos;
+        rows.target = target;
+        exit_review_focus(bp, SIGNOUT_ENTRY);
+        bp.settings.rows_paused = Some(signout_row_id(SIGNOUT_ENTRY));
+    } else if signout_review_focus(bp.focus.current) {
+        bp.focus.take_press();
+        super::focus_current_section_rail(bp);
+        bp.preferred = bp.focus.current;
+    }
+}
+
+// Controller B and bridged Escape reach this before the Account root's
+// own Back. A covered page must not steal the higher layers' input.
+pub(super) fn consume_signout_review_back(bp: &mut BigPicture) -> bool {
+    if !bp.active || bp.page() != Page::Settings || bp.settings.section != ACCOUNT
+        || bp.pin_modal_open() || bp.osk_open() || bp.menu.is_some() || bp.quick_access.is_some()
+        || !signout_review_focus(bp.focus.current)
+    {
+        return false;
+    }
+    let live = bp.settings.signout_guard.is_some();
+    close_signout_review(bp, live);
+    true
+}
+
+fn signout_confirmation_allowed(guard: &mut ConfirmModal, shown: ConfirmContext, live: ConfirmContext,
+    focused: Option<Id>, admitted: bool) -> bool
+{
+    if !admitted || shown != live || focused != Some(signout_row_id(SIGNOUT_CONFIRM)) {
+        return false;
+    }
+    guard.set_focus(ConfirmFocus::Confirm);
+    guard.try_confirm(live) == Some(DestructiveAction::SignOut)
+}
+
+fn signout_display_name(name: &str, owner: Option<model::SteamId>) -> String {
+    let name: String = name.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(64)
+        .collect();
+    match owner {
+        Some(id) if !name.trim().is_empty() => format!("{} · #{}", name.trim(), model::account_id(id)),
+        Some(id) => format!("#{}", model::account_id(id)),
+        None => t!("Unknown").to_owned(),
+    }
+}
+
+fn signout_review_rows(who: String, shown: ConfirmContext, cancel: Act, confirm: Act) -> Vec<Row> {
+    let mut out = vec![
+        Row::Info {
+            label: t!("Sign out of account").into(),
+            value: t!("To switch accounts, sign out and choose another account on the sign-in screen.").into(),
+        },
+        Row::Info { label: t!("Account").into(), value: who },
+    ];
+    if shown.active_download.is_some() {
+        out.push(Row::Info {
+            label: t!("Downloads").into(),
+            value: t!("A download is in progress. It may be interrupted.").into(),
+        });
+    }
+    if shown.playing.is_some() {
+        out.push(Row::Info {
+            label: t!("Game").into(),
+            value: t!("A game is running. Signing out may interrupt it.").into(),
+        });
+    }
+    out.extend([
+        Row::Button { key: SIGNOUT_CANCEL.into(), icon: "", label: t!("Cancel").into(),
+            danger: false, checked: false, act: cancel },
+        Row::Button { key: SIGNOUT_CONFIRM.into(), icon: icons::SIGN_OUT, label: t!("Sign out").into(),
+            danger: true, checked: false, act: confirm },
+    ]);
+    out
+}
+
+fn apply_signout_review(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    shown: ConfirmContext, visit: u64, painted: u64, confirm: bool)
+{
+    // This action comes from the current fully visible Settings row. The
+    // host already owns the pointer press/release lease for that exact row.
+    if !account_surface_current(bp, f, ctx) || visit != bp.page_focus_epoch
+        || painted != f.now.to_bits() || bp.settings.signout_guard.is_none()
+    {
+        return;
+    }
+    let origin = AccountOrigin::actionable(bp, f);
+    let demo = f.app.demo;
+    let key = signout_witness_key(ctx);
+    let witness = SignoutReviewWitness::take(ctx, key);
+    let frame = ctx.cumulative_frame_nr();
+    let same_review = witness.is_some_and(|w| w.current(origin, visit, ctx.viewport_id(), frame, demo));
+    // The opening edge and first review paint never authorize Sign out.
+    // An explicit action must follow both, without touching the deadline.
+    let reviewed_in_between = witness.is_some_and(|w| frame > w.frame.saturating_add(1));
+    let still_available = signout_review_available(origin, demo, f.app.state.link);
+    let admitted = same_review && reviewed_in_between && still_available
+        && signout_review_time(f.now, bp.settings.confirm_until);
+    let live = signout_context(&f.app.state);
+    let focus = bp.focus.current;
+    let accepted = confirm && bp.settings.signout_guard.as_mut()
+        .is_some_and(|guard| signout_confirmation_allowed(guard, shown, live, focus, admitted));
+    close_signout_review(bp, same_review && still_available && !accepted);
+    ctx.request_repaint();
+    if accepted {
+        super::super::pin_modal::retire_session(bp);
+        bp.leave(ctx);
+        if !demo {
+            f.app.client.send(Command::LogOut);
+        }
     }
 }
 
@@ -1165,7 +1359,9 @@ pub(super) fn session_offline_rows(
     rows
 }
 
-pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
+pub(super) fn account_rows(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, flags: AppFlags, steam_launcher: bool,
+) -> Vec<Row> {
     super::security::retire_personal_focus_on_render(bp);
     let demo = f.app.demo;
     let origin = AccountOrigin::actionable(bp, f);
@@ -1175,7 +1371,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
     let persona = visible_owner.filter(|_| super::security::personal_persona_current(&f.app.state))
         .and_then(|id| account_persona(&f.app.state, Some(id)));
     let online = origin.is_some() && link == client::Link::Online;
-    let signout_available = origin.is_some() && !matches!(link, client::Link::Reconnecting { .. });
+    let signout_available = signout_review_available(origin, demo, link);
     // A retained persona from a previous same-account login cannot display
     // until its new scope receives an owner-specific admitted readback.
     // Steam never substitutes the credential/login alias. Preserve only the
@@ -1183,27 +1379,40 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
     let name = persona.map(|m| m.name.as_str()).filter(|s| !s.is_empty())
         .or_else(|| (!steam_launcher && visible_owner.is_some()).then_some(f.app.state.account.as_str()))
         .unwrap_or_default().to_owned();
-    let signout_ctx = ConfirmContext {
-        account: f.app.state.steam_id,
-        active_download: active_download_id(&f.app.state),
-        playing: f.app.state.playing,
-        power_availability: None,
-    };
-    let signout_row_id = Id::unique(("bp-set-row", ACCOUNT, "acct-signout"));
-    let armed = if (signout_available || demo) && f.now < bp.settings.confirm_until
-        && bp.focus.current == Some(signout_row_id) && bp.menu.is_none()
-        && bp.quick_access.is_none() && !bp.osk_open() && !bp.pin_modal_open() {
-        bp.settings.signout_guard.as_mut().is_some_and(|guard| {
-            let _ = guard.review(signout_ctx);
-            !guard.is_invalidated()
-        })
-    } else {
-        false
-    };
-    if !armed {
-        bp.settings.confirm_until = 0.0;
-        bp.settings.signout_guard = None;
+    let signout_ctx = signout_context(&f.app.state);
+    let review_focus = signout_review_focus(bp.focus.current);
+    let witness_key = signout_witness_key(ctx);
+    let same_review = ctx.data(|d| d.get_temp::<SignoutReviewWitness>(witness_key))
+        .is_some_and(|w| w.same_surface(origin, bp.page_focus_epoch, ctx.viewport_id(), demo));
+    let review_uncovered = bp.active && !f.app.exiting && !account_authenticating(f)
+        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.osk_open()
+        && !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && !bp.launch_dialog && !bp.guide_chord_sheet
+        && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+        && crate::bigpicture::handoff::focused(ctx);
+    let reviewing = review_focus && same_review && signout_available && review_uncovered
+        && signout_review_time(f.now, bp.settings.confirm_until)
+        && bp.settings.signout_guard.as_mut().is_some_and(|guard| {
+            guard.review(signout_ctx)
+        });
+    if reviewing {
+        let visit = bp.page_focus_epoch;
+        let painted = f.now.to_bits();
+        // The owner was admitted by this Account visit. Never use the raw
+        // login alias or a persona retained from another login generation.
+        let who = signout_display_name(persona.map(|p| p.name.as_str()).unwrap_or_default(), visible_owner);
+        return signout_review_rows(
+            who, signout_ctx,
+            act(move |bp, f, ctx| apply_signout_review(bp, f, ctx, signout_ctx, visit, painted, false)),
+            act(move |bp, f, ctx| apply_signout_review(bp, f, ctx, signout_ctx, visit, painted, true)),
+        );
     }
+    if bp.settings.signout_guard.is_some() || review_focus {
+        let restore = same_review && signout_available && review_uncovered;
+        close_signout_review(bp, restore);
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.remove::<SignoutReviewWitness>(witness_key));
     // market_currency is retired on each login until this session receives
     // a new wallet snapshot. A leftover balance alone proves no ownership.
     let balance = f.app.state.wallet
@@ -1276,56 +1485,37 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
     ]);
     // Stage 2: Family View / Lock Screen PIN settings (family_pin.rs + Contract E).
     out.extend(family_pin_rows(bp, "acct-pin"));
-    if signout_available || demo { out.push(Row::Button {
-        key: "acct-signout".into(),
-        icon: icons::SIGN_OUT,
-        label: if armed {
-            t!("Select again to sign out").to_string()
-        } else {
-            t!("Sign out of account").to_string()
-        },
-        danger: true,
-        checked: false,
-        act: act(move |bp, f, ctx| {
-            if !account_surface_current(bp,f,ctx)
-                || (!(demo && f.app.demo) && (!origin.is_some_and(|origin|origin.current(bp,f,ctx))
-                    || matches!(f.app.state.link, client::Link::Reconnecting { .. }))) { return; }
-            let key=Id::new(("account-signout-review",ctx.viewport_id()));
-            let frame=ctx.cumulative_frame_nr();
-            let live_ctx = ConfirmContext {
-                account: f.app.state.steam_id,
-                active_download: active_download_id(&f.app.state),
-                playing: f.app.state.playing,
-                power_availability: None,
-            };
-            if armed {
-                let witness=SignoutReviewWitness::take(ctx,key);
-                let current=witness.is_some_and(|w|w.current(origin,bp.page_focus_epoch,ctx.viewport_id(),frame,demo));
-                let confirmed = current && f.now < bp.settings.confirm_until && bp.focus.current==Some(signout_row_id)
-                    && bp.settings.signout_guard.as_mut().is_some_and(|guard| {
-                        guard.set_focus(ConfirmFocus::Confirm);
-                        guard.try_confirm(live_ctx) == Some(DestructiveAction::SignOut)
-                    });
-                bp.settings.confirm_until = 0.0;
-                bp.settings.signout_guard = None;
-                if confirmed {
-                    super::super::pin_modal::retire_session(bp);
-                    bp.leave(ctx);
-                    if !f.app.demo {
-                        f.app.client.send(Command::LogOut);
-                    }
+    if signout_available {
+        let visit = bp.page_focus_epoch;
+        let painted = f.now.to_bits();
+        out.push(Row::Button {
+            key: SIGNOUT_ENTRY.into(),
+            icon: icons::SIGN_OUT,
+            label: t!("Sign out of account").into(),
+            danger: true,
+            checked: false,
+            act: act(move |bp, f, ctx| {
+                if !account_surface_current(bp, f, ctx) || visit != bp.page_focus_epoch
+                    || painted != f.now.to_bits() || bp.settings.signout_guard.is_some()
+                    || !f.now.is_finite()
+                    || AccountOrigin::actionable(bp, f) != origin || f.app.demo != demo
+                    || !signout_review_available(origin, demo, f.app.state.link)
+                    || signout_context(&f.app.state) != signout_ctx
+                {
+                    return;
                 }
-            } else {
-                let mut guard = ConfirmModal::open(DestructiveAction::SignOut);
-                let _ = guard.review(live_ctx);
-                bp.settings.signout_guard = Some(guard);
-                bp.settings.confirm_until = f.now + 4.0;
-                let witness=SignoutReviewWitness{origin,visit:bp.page_focus_epoch,viewport:ctx.viewport_id(),frame,demo};
-                ctx.data_mut(|d|d.insert_temp(key,witness));
-            }
-        }),
-    }); } else {
-        out.push(Row::Info {label:t!("Sign out of account").into(),value:t!("Unavailable").into()});
+                let witness = SignoutReviewWitness {
+                    origin, visit, viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr(), demo,
+                };
+                let key = signout_witness_key(ctx);
+                ctx.data_mut(|d| d.insert_temp(key, witness));
+                begin_signout_review(bp, f.now, signout_ctx);
+                ctx.request_repaint();
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(SIGNOUT_REVIEW_SECONDS));
+            }),
+        });
+    } else {
+        out.push(Row::Info { label: t!("Sign out of account").into(), value: t!("Unavailable").into() });
     }
     out
 }
@@ -1531,6 +1721,107 @@ fn w45_signout_review_is_exact_session_visit_and_fresh_frame() {
     changed=origin.unwrap();changed.session.generation+=1;
     assert!(!review.current(Some(changed),12,viewport,21,false));
     assert!(!review.current(None,12,viewport,21,false));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_account_exit_review_b_owns_one_layer_and_restores_both_scroll_values() {
+    let ctx = egui::Context::default();
+    let mut bp = BigPicture::new(&ctx);
+    bp.active = true;
+    bp.open_settings_at(ACCOUNT, 1.0);
+    bp.focus.current = Some(signout_row_id(SIGNOUT_ENTRY));
+    let rows = bp.scroller("rows");
+    rows.pos = 75.0;
+    rows.target = 83.0;
+
+    begin_signout_review(&mut bp, 2.0, ConfirmContext::default());
+    assert_eq!(bp.focus.current, Some(signout_row_id(SIGNOUT_CANCEL)));
+    assert_eq!(bp.settings.confirm_until, 6.0);
+    let review = bp.scroller("rows");
+    assert_eq!((review.pos, review.target), (0.0, 0.0));
+    review.pos = 212.0;
+    review.target = 218.0;
+    bp.focus.current = Some(signout_row_id(SIGNOUT_CONFIRM));
+
+    assert!(super::consume_active_settings_back(&mut bp));
+    assert_eq!(bp.page(), Page::Settings);
+    assert_eq!(bp.settings.section, ACCOUNT);
+    assert_eq!(bp.focus.current, Some(signout_row_id(SIGNOUT_ENTRY)));
+    assert_eq!(bp.settings.last_focus, bp.focus.current);
+    let restored = bp.scroller("rows");
+    assert_eq!((restored.pos, restored.target), (75.0, 83.0));
+    assert!(bp.settings.signout_guard.is_none());
+    assert_eq!(bp.settings.confirm_until, 0.0);
+    assert!(!consume_signout_review_back(&mut bp));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_account_exit_review_requires_exact_context_and_confirm_focus_in_later_window() {
+    let base = ConfirmContext { account: 7, active_download: Some(41), playing: Some(32), power_availability: None };
+    let cancel = Some(signout_row_id(SIGNOUT_CANCEL));
+    let confirm = Some(signout_row_id(SIGNOUT_CONFIRM));
+    let origin = Some(AccountOrigin {
+        session: AccountSession { owner: 7, epoch: 4, generation: 2 }, visit: 12, in_game: false,
+    });
+    let witness = SignoutReviewWitness {
+        origin, visit: 12, viewport: egui::ViewportId::ROOT, frame: 20, demo: false,
+    };
+    assert!(!signout_review_available(origin, false, client::Link::Reconnecting { attempt: 1, retry_in: 1 }));
+    assert!(signout_review_available(origin, false, client::Link::Offline));
+    assert!(!signout_review_available(None, false, client::Link::Online));
+    assert!(!witness.current(origin, 12, egui::ViewportId::ROOT, 20, false));
+    assert!(witness.current(origin, 12, egui::ViewportId::ROOT, 21, false));
+    assert!(!witness.current(origin, 13, egui::ViewportId::ROOT, 22, false));
+    assert!(signout_review_time(5.999, 6.0));
+    assert!(!signout_review_time(6.0, 6.0));
+    assert!(!signout_review_time(f64::NAN, 6.0));
+
+    let mut guard = ConfirmModal::open(DestructiveAction::SignOut);
+    assert!(!guard.review(base));
+    assert!(!signout_confirmation_allowed(&mut guard, base, base, cancel, true));
+    // Same focus isn't enough if the frame is stale, the session is
+    // reconnecting, or a PIN/cover owns Settings input.
+    assert!(!signout_confirmation_allowed(&mut guard, base, base, confirm, false));
+    for live in [
+        ConfirmContext {account: 8, ..base},
+        ConfirmContext {active_download: None, ..base},
+        ConfirmContext {active_download: Some(42), ..base},
+        ConfirmContext {playing: None, ..base},
+        ConfirmContext {playing: Some(33), ..base},
+    ] {
+        assert!(!signout_confirmation_allowed(&mut guard, base, live, confirm, true));
+        let mut retired = guard;
+        assert!(!retired.review(live));
+        assert!(retired.is_invalidated());
+        assert!(!signout_confirmation_allowed(&mut retired, base, base, confirm, true));
+    }
+    assert!(signout_confirmation_allowed(&mut guard, base, base, confirm, true));
+    assert!(!signout_confirmation_allowed(&mut guard, base, base, confirm, true));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_account_exit_review_has_separate_cancel_and_confirm_without_background_actions() {
+    let long = format!("{}\u{202e}\u{0000}", "Synthetic profile ".repeat(9));
+    let who = signout_display_name(&long, Some(7));
+    assert!(who.ends_with("#7") && !who.contains('\u{202e}') && !who.contains('\u{0000}'));
+    assert_eq!(signout_display_name("Unverified alias", None), t!("Unknown"));
+    assert_ne!(signout_row_id(SIGNOUT_ENTRY), signout_row_id(SIGNOUT_CANCEL));
+    assert_ne!(signout_row_id(SIGNOUT_CANCEL), signout_row_id(SIGNOUT_CONFIRM));
+    for download in [None, Some(41)] {
+        for game in [None, Some(32)] {
+            let context = ConfirmContext { active_download: download, playing: game, ..Default::default() };
+            let rows = signout_review_rows(who.clone(), context, act(|_,_,_| {}), act(|_,_,_| {}));
+            let warning_count = usize::from(download.is_some()) + usize::from(game.is_some());
+            assert_eq!(rows.len(), 4 + warning_count);
+            assert!(rows[..(2+warning_count)].iter().all(|r| matches!(r, Row::Info { .. })));
+            assert!(matches!(&rows[1], Row::Info { value, .. } if value == &who));
+            assert!(matches!(&rows[rows.len()-2], Row::Button {key, danger:false, ..} if key == SIGNOUT_CANCEL));
+            assert!(matches!(rows.last(), Some(Row::Button {key, danger:true,..}) if key == SIGNOUT_CONFIRM));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,8 @@ use model::{AppId, SteamId};
 use std::collections::{BTreeMap, BTreeSet};
 use ui::icons;
 
+mod hidden_preview;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
@@ -270,6 +272,7 @@ pub(super) struct Local {
     shelf: Option<Shelf>,
     membership_input: MembershipInput,
     preview_input: PreviewInput,
+    hidden_preview: hidden_preview::View,
     preview_visit: Option<PreviewVisit>,
     preview_return: Option<PreviewReturn>,
     preview_recovery: Option<ManagerPreviewFrame>,
@@ -290,6 +293,7 @@ impl Local {
         self.delete_target = None;
         self.membership_input.painted.clear();
         self.preview_input = PreviewInput::default();
+        self.hidden_preview = Default::default();
         // Only the page transition retiring a real visit gets a one-shot
         // return marker. Any later navigation discards an unconsumed marker.
         self.preview_return = self.preview_visit.take().map(PreviewReturn::from_visit);
@@ -2721,91 +2725,94 @@ fn account_hidden_rows(state: &client::State, hidden: &BTreeSet<AppId>) -> Vec<(
     rows
 }
 
-fn hidden_preview_status(rows: Option<&[(AppId, String)]>) -> Option<&'static str> {
-    match rows {
-        None => Some(t!("Unavailable")),
-        Some([]) => Some(t!("No hidden games")),
-        Some(_) => None,
+struct AccountHiddenRow {
+    id: AppId,
+    name: String,
+    history: hidden_preview::History,
+}
+
+fn account_hidden_readonly_rows(
+    state: &client::State, owner: SteamId, hidden: &BTreeSet<AppId>,
+) -> Vec<AccountHiddenRow> {
+    use hidden_preview::History;
+    let mut evidence = BTreeMap::new();
+    if owner != 0 && state.steam_id == owner
+        && let Some(Ok(games)) = state.player_games.get(&owner)
+    {
+        for game in games.iter().filter(|game| hidden.contains(&game.app_id)) {
+            evidence.entry(game.app_id)
+                .and_modify(|seen| *seen = History::Unknown)
+                .or_insert_with(|| History::from_record(game.last_played, game.playtime_minutes));
+        }
     }
+    account_hidden_rows(state, hidden).into_iter()
+        .map(|(id, name)| AccountHiddenRow { id, name, history: evidence.remove(&id).unwrap_or_default() })
+        .collect()
+}
+
+// Native Back already fences the whole collection input batch. This only
+// closes the inner read-only disclosure; the next B uses the unchanged
+// stack/memory return to the correct manager or Library-root opener.
+pub(super) fn close_hidden_readonly_detail(bp: &mut BigPicture) -> bool {
+    let Some(visit) = bp.local_groups.preview_visit else { return false; };
+    if visit.kind != ACCOUNT_HIDDEN_DETAIL || bp.page() != visit.child_page()
+        || !bp.is_steam_skin() || bp.in_game() || !preview_has_parent(bp, visit.owner, visit.kind)
+    { return false; }
+    let scope = hidden_preview::Scope::new(visit, bp.page_focus_epoch);
+    if !bp.local_groups.hidden_preview.close_detail(scope) { return false; }
+    bp.focus.pause_frame();
+    true
 }
 
 fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId) -> f32 {
-    // Do not accept a stale or out-of-context detail as an account entry point.
     let login = preview_login(f);
-    if !hidden_preview_surface(bp, f) || !preview_has_login_parent(bp, owner, ACCOUNT_HIDDEN_DETAIL, login) {
-        // Do not display stale rows or make the covered parent take focus.
+    let Some(visit) = bp.local_groups.preview_visit.filter(|visit| {
+        !f.app.demo && !f.app.exiting && super::identity::viewer(&f.app.state) == Some(owner)
+            && login.launch != 0 && login.ui != 0 && hidden_preview_surface(bp, f)
+            && visit.owner == owner && visit.kind == ACCOUNT_HIDDEN_DETAIL
+            && preview_has_login_parent(bp, owner, ACCOUNT_HIDDEN_DETAIL, login)
+    }) else {
+        // Retiring an invalid owner must not let its inner Back hook swallow
+        // the safe parent transition or keep an old title visible.
+        bp.local_groups.hidden_preview = Default::default();
         if preview_return_active(ui) { invalid_preview_back(bp, owner, f.now, login); }
         return 0.0;
-    }
-    let rows = if hidden_preview_allowed(bp, f) {
-        with_account_hidden(f, owner, account_hidden_rows)
-    } else { None };
-    let s = f.s;
-    let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
-    let h = (58.0 * s).max(44.0);
-    let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, h));
-    let back = Id::unique(("bp-hidden-preview-back", owner, login.launch, login.ui));
-    let epoch = bp.page_focus_epoch;
-    let active = preview_ui_active(ui);
-    let ready = preview_input_ready(&mut bp.local_groups.preview_input, &mut bp.focus, ui, back);
-    let mut y = top + 20.0 * s;
-    if f.is_steam_skin() {
-        let vs = super::screens::steam_views_scale(bp, ui, f);
-        let vp_fill = Rect::from_min_size(
-            pos2(f.view.left(), top),
-            vec2(f.view.width(), f.view.height().max(720.0 * vs)),
-        );
-        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
-        let tab_bottom = super::screens::draw_steam_library_collections_tab_bar(
-            bp, ui, f, top, ready, vs,
-        );
-        if !bp.page_focus_frame_current(&Page::DeviceCollections(owner, Some(ACCOUNT_HIDDEN_DETAIL)), epoch) {
-            // A tab edge owns this frame; do not register the retired Back row.
-            return 0.0;
-        }
-        y = tab_bottom + 24.0 * vs;
-        zoo::paint_zoo_section_heading(ui.painter(), left, &mut y, width, t!("Hidden Games"), true, vs);
-    } else {
-        heading(ui, f, &mut y, t!("Hidden Games"));
-    }
-    if active { bp.preferred = Some(back); }
-    let activated = if active {
-        if f.is_steam_skin() {
-            zoo::zoo_action_row(ui, &mut bp.focus, back, rect(y), ui.clip_rect(), Some(icons::CARET_LEFT), t!("Collections"), t!("Back"), false, false, s).activated
-        } else {
-            collection_row(bp, ui, f, back, rect(y), icons::CARET_LEFT, t!("Collections"), t!("Back")).activated
-        }
-    } else {
-        super::steam_ui::primitives::sp_row_info(ui.painter(), rect(y), t!("Collections"), t!("Back"), s);
-        false
     };
-    if ready && activated {
+    let epoch = bp.page_focus_epoch;
+    let scope = hidden_preview::Scope::new(visit, epoch);
+    bp.local_groups.hidden_preview.bind(scope);
+    let allowed = hidden_preview_allowed(bp, f);
+    let view = f.view;
+    let vs = super::screens::steam_views_scale(bp, ui, f);
+    let content = Rect::from_min_size(pos2(view.left(), top),
+        vec2(view.width(), view.height().max(720.0 * vs)));
+    ui.painter().rect_filled(content, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    let tab_input = allowed && !bp.local_groups.hidden_preview.detail_open()
+        && preview_return_active(ui)
+        && preview_input_ready(&mut bp.local_groups.preview_input, &mut bp.focus,
+            ui, hidden_preview::browse_id(scope));
+    let tab_bottom = super::screens::draw_steam_library_collections_tab_bar(bp, ui, f, top,
+        tab_input && !f.x && !f.y, vs);
+    if !bp.page_focus_frame_current(&visit.child_page(), epoch) {
+        return 0.0; // The tab edge owns this frame; no stale controls/reads.
+    }
+
+    let rows = if allowed {
+        with_account_hidden(f, owner, |state, hidden| account_hidden_readonly_rows(state, owner, hidden))
+    } else { None };
+    let mut y = tab_bottom + 22.0 * vs;
+    let left = view.left() + f.pad;
+    zoo::paint_zoo_section_heading(ui.painter(), left, &mut y, (view.width() - 2.0 * f.pad).max(1.0),
+        t!("Hidden Games"), true, vs);
+    let (bottom, outcome) = hidden_preview::draw(ui, &mut bp.focus, &mut bp.preferred,
+        &mut bp.local_groups.hidden_preview, scope, rows.as_deref(), view, y, vs,
+        f.x, f.y, allowed && !f.lb && !f.rb);
+    if outcome == hidden_preview::Outcome::Back {
         bp.focus.pause_frame();
         bp.back(f.now);
-        return y - top + h + 24.0 * s;
+        ui.ctx().request_repaint();
     }
-    y += h + 12.0 * s;
-    paint_hidden_preview_rows(ui, rows.as_deref(), rect(y), s) - top + 24.0 * s
-}
-
-// Intentionally paint-only: no input registration, launch, unhide, or edit.
-// The live page and headless regression use this same production painter.
-fn paint_hidden_preview_rows(ui: &Ui, rows: Option<&[(AppId, String)]>, first: Rect, s: f32) -> f32 {
-    use super::steam_ui::primitives::sp_row_info;
-
-    if let Some(status) = hidden_preview_status(rows) {
-        sp_row_info(ui.painter(), first, t!("Hidden Games"), status, s);
-        return first.bottom();
-    }
-    let rows = rows.unwrap_or_default();
-    for (n, (id, name)) in rows.iter().enumerate() {
-        let row = first.translate(vec2(0.0, n as f32 * first.height()));
-        if row.intersects(ui.clip_rect()) {
-            sp_row_info(ui.painter(), row, name, &format!("#{id}"), s);
-        }
-    }
-    first.top() + rows.len() as f32 * first.height()
+    bottom - top + 24.0 * vs
 }
 
 // Fit the preview without shrinking the only real control below the usual
@@ -5013,33 +5020,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_preview_paints_passive_rows_and_distinguishes_unknown_from_empty() {
-        let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(880.0, 480.0));
-        let first = Rect::from_min_size(pos2(20.0, 20.0), vec2(760.0, 58.0));
-        let rows = [(7, "Fixture 7".to_owned()), (9, "Fixture 9".to_owned())];
-        for (i, result) in [None, Some(&[][..]), Some(&rows[..])].into_iter().enumerate() {
-            let mut bottom = None;
-            let mut out = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(screen), time: Some(i as f64 + 1.0), ..Default::default()
-            }, |ui| {
-                bottom = Some(paint_hidden_preview_rows(ui, result, first, 1.0));
-            });
-            out.textures_delta.clear();
-            assert_eq!(bottom, Some(first.top() + if i == 2 { 116.0 } else { 58.0 }));
-            let labels = preview_labels(&out);
-            match i {
-                0 => assert!(labels.iter().any(|text| text.contains(t!("Unavailable")))),
-                1 => assert!(labels.iter().any(|text| text.contains(t!("No hidden games")))),
-                _ => for expected in ["Fixture 7", "Fixture 9", "#7", "#9"] {
-                    assert!(labels.iter().any(|text| text.contains(expected)), "missing passive label {expected}");
-                }
-            }
-        }
-        assert_ne!(hidden_preview_status(None), hidden_preview_status(Some(&[])));
-    }
-
-    #[test]
     fn collection_create_preview_cancel_reveals_exact_opener_and_preserves_shelf() {
         let mut bp = BigPicture::default();
         let parent = Page::DeviceCollections(41, None);
@@ -5392,9 +5372,9 @@ mod tests {
         assert!(rows.contains(&(9, t!("App {id}", id = 9))));
         assert!(rows.contains(&(11, t!("App {id}", id = 11))));
         assert_eq!(hidden, BTreeSet::from([0, 7, 9, 11]));
-        assert_eq!(hidden_preview_status(Some(&rows)), None);
-        assert_eq!(hidden_preview_status(Some(&[])), Some(t!("No hidden games")));
-        assert_eq!(hidden_preview_status(None), Some(t!("Unavailable")));
+        let projected = account_hidden_readonly_rows(&state, 41, &hidden);
+        assert_eq!(projected.len(), rows.len());
+        assert!(projected.iter().all(|row| row.history == hidden_preview::History::Unknown));
     }
 
     #[test]
@@ -5488,6 +5468,30 @@ mod tests {
         assert_eq!(local.take_group_return(true, [93]), Some(None));
         let shelf = local.shelf.as_ref().unwrap();
         assert_eq!(matching_shelf(shelf, "  wEeKeNd   set  "), Ok(Some(2)));
+    }
+
+    #[test]
+    fn w52_hidden_readonly_details_back_then_exact_manager_or_library_root() {
+        for parent in [PreviewParent::Manager, PreviewParent::LibraryRoot] {
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.tab = super::super::Tab::Library;
+            bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
+            let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, parent, PREVIEW_LOGIN).unwrap();
+            if parent == PreviewParent::Manager { bp.open(visit.parent_page(), 1.0); }
+            assert!(open_bound_preview(&mut bp, visit, 2.0));
+            let scope = hidden_preview::Scope::new(visit, bp.page_focus_epoch);
+            bp.local_groups.hidden_preview.open_fixture(scope, 7);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            bp.back(2.5); // through the true native page stack input owner
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            assert!(close_hidden_readonly_detail(&mut bp));
+            assert_eq!(bp.page(), visit.child_page());
+            assert!(!bp.local_groups.hidden_preview.detail_open());
+            bp.back(3.0);
+            assert_eq!(bp.page(), visit.parent_page());
+            assert_eq!(bp.focus.current, Some(visit.opener()));
+        }
     }
 
     #[test]

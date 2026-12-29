@@ -1,0 +1,478 @@
+//! Bounded, read-only search of the authenticated account's subscriptions.
+//! GetUserFiles has no proven full-text parameter. Only publish the visible
+//! match count and requested slice after all raw subscription pages validate.
+
+use super::{SUBSCRIPTION_MAX_PAGES, SubscriptionScan};
+use model::{AppId, SteamId, WorkshopEntry};
+use net::Connection;
+use proto::{CPublishedFileGetUserFilesRequest, CPublishedFileGetUserFilesResponse, PublishedFileDetails};
+use std::future::Future;
+use std::time::Duration;
+
+const PAGE_SIZE: usize = 30;
+const MAX_ROWS: usize = PAGE_SIZE * SUBSCRIPTION_MAX_PAGES as usize;
+const ATTEMPT_BUDGET: Duration = Duration::from_secs(18);
+
+/// Capture these fields from one admitted native query, never from a later
+/// login or visit. Blank search stays on the existing server-page path.
+#[derive(Clone, Copy)]
+pub(crate) struct SubscribedSearchRequest<'a> {
+    pub owner: SteamId,
+    pub launch_epoch: u64,
+    pub request_id: u64,
+    pub app_id: AppId,
+    pub language: &'a str,
+    pub page: u32,
+    pub search: &'a str,
+}
+
+#[derive(Debug)]
+pub(crate) struct SubscribedSearchPage {
+    pub request_id: u64,
+    pub total: u64,
+    pub items: Vec<WorkshopEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubscribedSearchError {
+    InvalidRequest,
+    Retired,
+    Incomplete,
+    Limit,
+    ReadFailed,
+    Timeout,
+}
+
+impl std::fmt::Display for SubscribedSearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidRequest => "Workshop subscription search request is invalid.",
+            Self::Retired => "Workshop subscription search is no longer current.",
+            Self::Incomplete => "Workshop subscription search is incomplete. Try again.",
+            Self::Limit => "Workshop subscription search exceeds the scan limit.",
+            Self::ReadFailed => "Could not read Workshop subscriptions. Try again.",
+            Self::Timeout => "Workshop subscription search timed out. Try again.",
+        })
+    }
+}
+
+/// Native session adapter. Supply the existing login/transport liveness
+/// check (the downgraded workshop_events source); retain the UI's current
+/// request-ID and query-key gate. A retired attempt must not publish an
+/// error or result into a newer login. The returned ID is the original ID.
+pub(crate) async fn search_subscribed(
+    conn: &Connection,
+    request: SubscribedSearchRequest<'_>,
+    is_current: impl Fn() -> bool,
+) -> Result<SubscribedSearchPage, SubscribedSearchError> {
+    search_with(
+        request,
+        || is_current() && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == request.owner,
+        |wire| async move {
+            conn.call::<_, CPublishedFileGetUserFilesResponse>("PublishedFile.GetUserFiles#1", &wire)
+                .await
+                .map_err(|_| SubscribedSearchError::ReadFailed)
+        },
+        ATTEMPT_BUDGET,
+    )
+    .await
+}
+
+fn get_user_files(request: SubscribedSearchRequest<'_>, page: u32) -> CPublishedFileGetUserFilesRequest {
+    CPublishedFileGetUserFilesRequest {
+        steamid: Some(request.owner),
+        appid: Some(request.app_id),
+        page: Some(page),
+        numperpage: Some(PAGE_SIZE as u32),
+        r#type: Some("mysubscriptions".into()),
+        ids_only: Some(false),
+        return_previews: Some(true),
+        return_short_description: Some(true),
+        return_vote_data: Some(true),
+        return_tags: Some(true),
+        cache_max_age_seconds: Some(0),
+        language: Some(crate::hub::language_id(request.language)),
+        ..Default::default()
+    }
+}
+
+async fn search_with<F, Fut>(
+    request: SubscribedSearchRequest<'_>,
+    is_current: impl Fn() -> bool,
+    mut fetch: F,
+    budget: Duration,
+) -> Result<SubscribedSearchPage, SubscribedSearchError>
+where
+    F: FnMut(CPublishedFileGetUserFilesRequest) -> Fut,
+    Fut: Future<Output = Result<CPublishedFileGetUserFilesResponse, SubscribedSearchError>>,
+{
+    use SubscribedSearchError as ErrKind;
+    let needle = request.search.trim().to_lowercase();
+    if request.owner == 0 || request.launch_epoch == 0 || request.request_id == 0
+        || request.app_id == 0 || needle.is_empty()
+    {
+        return Err(ErrKind::InvalidRequest);
+    }
+    if !is_current() {
+        return Err(ErrKind::Retired);
+    }
+    // The visible page may be past the new last page; return the proven
+    // total and that empty slice so the current UI can rebase normally.
+    let first = u64::from(request.page.max(1) - 1) * PAGE_SIZE as u64;
+    let mut scan = SubscriptionScan::default();
+    let mut count = 0u64;
+    let mut items = Vec::new();
+    let attempt = tokio::time::timeout(budget, async {
+        for page in 1..=SUBSCRIPTION_MAX_PAGES {
+            if !is_current() {
+                return Err(ErrKind::Retired);
+            }
+            let reply = fetch(get_user_files(request, page)).await;
+            if !is_current() {
+                return Err(ErrKind::Retired);
+            }
+            let reply = reply?;
+            if reply.total.is_some_and(|total| total as usize > MAX_ROWS) {
+                return Err(ErrKind::Limit);
+            }
+            let complete = scan.page_with_size(&reply, PAGE_SIZE).map_err(|_| ErrKind::Incomplete)?;
+            for row in &reply.publishedfiledetails {
+                if !visible(row, request.app_id)? || !matches_needle(row, &needle) {
+                    continue;
+                }
+                if (first..first + PAGE_SIZE as u64).contains(&count) {
+                    items.push(to_entry(row));
+                }
+                count += 1;
+            }
+            if complete {
+                return Ok(SubscribedSearchPage { request_id: request.request_id, total: count, items });
+            }
+        }
+        Err(ErrKind::Incomplete)
+    })
+    .await;
+    if !is_current() {
+        return Err(ErrKind::Retired);
+    }
+    attempt.map_err(|_| ErrKind::Timeout)?
+}
+
+// Apply visibility before comparing or copying metadata. Restricted rows
+// structurally count only toward raw scan completeness. Unexplained row
+// failures or contradictory app identity are not negative search evidence.
+fn visible(row: &PublishedFileDetails, app_id: AppId) -> Result<bool, SubscribedSearchError> {
+    if row.consumer_appid.is_some_and(|received| received != app_id) {
+        return Err(SubscribedSearchError::Incomplete);
+    }
+    if row.result() == 15 {
+        return Ok(false);
+    }
+    if row.result() != 1 {
+        return Err(SubscribedSearchError::Incomplete);
+    }
+    if row.banned()
+        || row.maybe_inappropriate_sex()
+        || row.spoiler_tag()
+        || row.content_descriptorids.iter().any(|c| crate::hub::MATURE.contains(c))
+    {
+        return Ok(false);
+    }
+    if row.consumer_appid != Some(app_id) {
+        return Err(SubscribedSearchError::Incomplete);
+    }
+    Ok(true)
+}
+
+// Preserve the native policy: case-folded title, short description and ID.
+// Tags are display data (only non-admin tags); neither tag text nor a full
+// description is an extra search surface.
+fn matches_needle(row: &PublishedFileDetails, needle: &str) -> bool {
+    row.title().to_lowercase().contains(needle)
+        || row.short_description().to_lowercase().contains(needle)
+        || row.publishedfileid().to_string().contains(needle)
+}
+
+fn to_entry(row: &PublishedFileDetails) -> WorkshopEntry {
+    WorkshopEntry {
+        id: row.publishedfileid(),
+        title: row.title().to_owned(),
+        preview: Some(row.preview_url().to_owned()).filter(|url| !url.is_empty()),
+        description: row.short_description().to_owned(),
+        size: row.file_size(),
+        subscriptions: row.subscriptions() as u64,
+        favorited: row.favorited() as u64,
+        updated: row.time_updated() as u64,
+        votes_up: row.vote_data.as_ref().map(|v| v.votes_up()).unwrap_or(0),
+        votes_down: row.vote_data.as_ref().map(|v| v.votes_down()).unwrap_or(0),
+        tags: row
+            .tags
+            .iter()
+            .filter(|t| !t.adminonly() && !t.tag().is_empty())
+            .map(|t| t.tag().to_owned())
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::published_file_details::Tag;
+    use std::cell::Cell;
+    use std::future::{pending, ready};
+
+    const OWNER: SteamId = 1;
+    const APP: AppId = 620;
+
+    fn request(search: &str, page: u32) -> SubscribedSearchRequest<'_> {
+        SubscribedSearchRequest {
+            owner: OWNER,
+            launch_epoch: 7,
+            request_id: 42,
+            app_id: APP,
+            language: "schinese",
+            page,
+            search,
+        }
+    }
+
+    fn detail(id: u64, title: &str) -> PublishedFileDetails {
+        PublishedFileDetails {
+            result: Some(1),
+            publishedfileid: Some(id),
+            consumer_appid: Some(APP),
+            title: Some(title.into()),
+            ..Default::default()
+        }
+    }
+
+    fn packet(
+        total: Option<u32>,
+        startindex: Option<u32>,
+        publishedfiledetails: Vec<PublishedFileDetails>,
+    ) -> CPublishedFileGetUserFilesResponse {
+        CPublishedFileGetUserFilesResponse { total, startindex, publishedfiledetails, ..Default::default() }
+    }
+
+    async fn scan(
+        seek: SubscribedSearchRequest<'_>,
+        mut replies: impl Iterator<Item = Result<CPublishedFileGetUserFilesResponse, SubscribedSearchError>>,
+    ) -> Result<SubscribedSearchPage, SubscribedSearchError> {
+        search_with(
+            seek,
+            || true,
+            |_| ready(replies.next().expect("unexpected extra raw page")),
+            ATTEMPT_BUDGET,
+        )
+        .await
+    }
+
+    fn rows(ids: impl IntoIterator<Item = u64>, title: &str) -> Vec<PublishedFileDetails> {
+        ids.into_iter().map(|id| detail(id, title)).collect()
+    }
+
+    fn ids(result: &SubscribedSearchPage) -> Vec<u64> {
+        result.items.iter().map(|row| row.id).collect()
+    }
+
+    #[tokio::test]
+    async fn workshop_subscribed_search_reaches_31_and_uses_fresh_exact_get_user_files() {
+        let mut performed = Vec::new();
+        let result = search_with(
+            request("  pOrTaL  ", 1),
+            || true,
+            |rq| {
+                assert_eq!(rq.steamid, Some(OWNER));
+                assert_eq!(rq.appid, Some(APP));
+                assert_eq!(rq.numperpage, Some(30));
+                assert_eq!(rq.r#type.as_deref(), Some("mysubscriptions"));
+                assert_eq!(rq.language, Some(crate::hub::language_id("schinese")));
+                assert_eq!(rq.cache_max_age_seconds, Some(0));
+                assert_eq!(rq.ids_only, Some(false));
+                assert_eq!(rq.return_short_description, Some(true));
+                assert_eq!(rq.return_tags, Some(true));
+                assert!(rq.requiredtags.is_empty());
+                let page = rq.page.unwrap();
+                performed.push(page);
+                ready(Ok(match page {
+                    1 => packet(Some(31), None, rows(1..=30, "no hit")),
+                    2 => packet(Some(31), Some(31), rows([31], "Portal")),
+                    _ => panic!("attempt must end after the proven total"),
+                }))
+            },
+            ATTEMPT_BUDGET,
+        )
+        .await
+        .unwrap();
+        assert_eq!(performed, [1, 2]);
+        assert_eq!((result.request_id, result.total, ids(&result)), (42, 1, vec![31]));
+    }
+
+    #[tokio::test]
+    async fn workshop_subscribed_search_slices_matches_not_raw_pages_and_preserves_order() {
+        // 61 raw rows; only the last 31 match. No sorting by ID.
+        let snapshot = || [
+            Ok(packet(Some(61), Some(0), rows(1..=30, "no"))),
+            Ok(packet(Some(61), Some(30), rows((31..=60).rev(), "hit"))),
+            Ok(packet(Some(61), Some(60), rows([61], "hit"))),
+        ];
+        let first = scan(request("hit", 0), snapshot().into_iter()).await.unwrap();
+        assert_eq!(first.total, 31);
+        assert_eq!(ids(&first), (31..=60).rev().collect::<Vec<_>>());
+        let second = scan(request("hit", 2), snapshot().into_iter()).await.unwrap();
+        assert_eq!((second.total, ids(&second)), (31, vec![61]));
+        let old_page = scan(request("hit", u32::MAX), snapshot().into_iter()).await.unwrap();
+        assert_eq!((old_page.total, ids(&old_page)), (31, Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn workshop_subscribed_search_only_searches_visible_title_short_text_and_id() {
+        let mut denied = detail(11, "needle");
+        denied.result = Some(15);
+        denied.consumer_appid = None;
+        let mut banned = detail(12, "needle");
+        banned.banned = Some(true);
+        let mut mature = detail(13, "needle");
+        mature.content_descriptorids.push(crate::hub::MATURE[0]);
+        let mut sexual = detail(14, "needle");
+        sexual.maybe_inappropriate_sex = Some(true);
+        let mut spoiler = detail(15, "needle");
+        spoiler.spoiler_tag = Some(true);
+        let mut long_only = detail(16, "no");
+        long_only.file_description = Some("needle".into());
+        let tag = |name: &str, adminonly: bool| Tag {
+            tag: Some(name.into()),
+            adminonly: Some(adminonly),
+            ..Default::default()
+        };
+        long_only.tags.push(tag("needle", false));
+        let mut short = detail(17, "no");
+        short.short_description = Some("NeEdLe in summary".into());
+        short.tags = vec![tag("display", false), tag("admin secret", true), tag("", false)];
+        let sample = vec![denied, banned, mature, sexual, spoiler, long_only, short];
+        let snapshot = || std::iter::once(Ok(packet(Some(7), Some(0), sample.clone())));
+        let found = scan(request("needle", 1), snapshot()).await.unwrap();
+        assert_eq!((found.total, ids(&found)), (1, vec![17]));
+        assert_eq!(found.items[0].tags, vec!["display".to_string()]);
+        assert_eq!(found.items[0].description, "NeEdLe in summary");
+        let by_id = scan(request("16", 1), snapshot()).await.unwrap();
+        assert_eq!((by_id.total, ids(&by_id)), (1, vec![16]));
+        let none = scan(request("14", 1), snapshot()).await.unwrap();
+        assert_eq!((none.total, ids(&none)), (0, Vec::new()));
+        let zero = scan(request("needle", 1), [Ok(packet(Some(0), None, vec![]))].into_iter())
+            .await
+            .unwrap();
+        assert_eq!((zero.total, ids(&zero)), (0, Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn workshop_subscribed_search_rejects_drift_overlap_offsets_and_missing_pages() {
+        for bad in [
+            packet(None, Some(30), rows([31], "hit")),
+            packet(Some(32), Some(30), rows([31, 32], "hit")),
+            packet(Some(31), Some(29), rows([31], "hit")),
+            packet(Some(31), Some(31), rows([31], "hit")),
+            packet(Some(31), Some(30), rows([30], "hit")),
+            packet(Some(31), Some(30), vec![]),
+            packet(Some(31), Some(30), rows([31, 32], "hit")),
+            packet(Some(31), Some(30), rows([0], "hit")),
+        ] {
+            let first = packet(Some(31), Some(0), rows(1..=30, "hit"));
+            let result = scan(request("hit", 1), [Ok(first), Ok(bad)].into_iter()).await;
+            assert_eq!(result.unwrap_err(), SubscribedSearchError::Incomplete);
+        }
+        for first in [
+            packet(None, None, vec![]),
+            packet(Some(31), Some(0), rows(1..30, "hit")),
+            packet(Some(31), Some(0), rows(1..=31, "hit")),
+            packet(Some(0), Some(0), rows([1], "hit")),
+        ] {
+            let result = scan(request("hit", 1), [Ok(first)].into_iter()).await;
+            assert_eq!(result.unwrap_err(), SubscribedSearchError::Incomplete);
+        }
+    }
+
+    #[tokio::test]
+    async fn workshop_subscribed_search_errors_do_not_publish_partial_counts() {
+        use SubscribedSearchError as Error;
+        let first = || packet(Some(31), Some(0), rows(1..=30, "hit"));
+        let failed = scan(request("hit", 1), [Ok(first()), Err(Error::ReadFailed)].into_iter()).await;
+        assert_eq!(failed.unwrap_err(), Error::ReadFailed);
+        for (code, app) in [(None, Some(APP)), (Some(2), Some(APP)), (Some(1), Some(APP + 1)), (Some(1), None)] {
+            let mut last = detail(31, "hit");
+            last.result = code;
+            last.consumer_appid = app;
+            let last = packet(Some(31), Some(30), vec![last]);
+            let result = scan(request("hit", 1), [Ok(first()), Ok(last)].into_iter()).await;
+            assert_eq!(result.unwrap_err(), Error::Incomplete);
+        }
+    }
+
+    #[tokio::test]
+    async fn workshop_subscribed_search_caps_work_but_accepts_an_exact_complete_limit() {
+        use SubscribedSearchError as Error;
+        let total = MAX_ROWS as u32;
+        let too_large = packet(Some(total + 1), Some(0), rows(1..=30, "hit"));
+        let error = scan(request("hit", 1), [Ok(too_large)].into_iter()).await;
+        assert_eq!(error.unwrap_err(), Error::Limit);
+        let replies = (0..SUBSCRIPTION_MAX_PAGES).map(|page| {
+            let start = page * PAGE_SIZE as u32;
+            let next = start + PAGE_SIZE as u32;
+            Ok(packet(Some(total), Some(start + 1), rows((start + 1..=next).map(u64::from), "hit")))
+        });
+        let last = scan(request("hit", SUBSCRIPTION_MAX_PAGES), replies).await.unwrap();
+        assert_eq!(last.total, u64::from(total));
+        assert_eq!(last.items.len(), PAGE_SIZE);
+        assert_eq!(last.items.last().unwrap().id, u64::from(total));
+    }
+
+    #[tokio::test]
+    async fn workshop_subscribed_search_retires_before_dispatch_and_after_a_stale_reply() {
+        use SubscribedSearchError as Error;
+        let already_retired = search_with(request("hit", 1), || false, |_| -> std::future::Ready<Result<CPublishedFileGetUserFilesResponse, Error>> {
+            panic!("must not dispatch after retirement")
+        }, ATTEMPT_BUDGET).await;
+        assert_eq!(already_retired.unwrap_err(), Error::Retired);
+        let live = Cell::new(true);
+        let mut sent = Vec::new();
+        let dropped = search_with(
+            request("hit", 1),
+            || live.get(),
+            |rq| {
+                let page = rq.page.unwrap();
+                sent.push(page);
+                ready(Ok(match page {
+                    1 => packet(Some(31), Some(0), rows(1..=30, "hit")),
+                    2 => {
+                        live.set(false);
+                        packet(Some(31), Some(30), rows([31], "hit"))
+                    }
+                    _ => panic!("retired attempt should not dispatch"),
+                }))
+            },
+            ATTEMPT_BUDGET,
+        )
+        .await;
+        assert_eq!(dropped.unwrap_err(), Error::Retired);
+        assert_eq!(sent, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn workshop_subscribed_search_rejects_blank_or_bad_scope_and_is_deadline_bounded() {
+        use SubscribedSearchError as Error;
+        let normal = request("hit", 1);
+        for invalid in [
+            request("  ", 1),
+            SubscribedSearchRequest { owner: 0, ..normal },
+            SubscribedSearchRequest { launch_epoch: 0, ..normal },
+            SubscribedSearchRequest { app_id: 0, ..normal },
+            SubscribedSearchRequest { request_id: 0, ..normal },
+        ] {
+            assert_eq!(scan(invalid, std::iter::empty()).await.unwrap_err(), Error::InvalidRequest);
+        }
+        let timeout = search_with(normal, || true, |_| {
+            pending::<Result<CPublishedFileGetUserFilesResponse, Error>>()
+        }, Duration::ZERO).await;
+        assert_eq!(timeout.unwrap_err(), Error::Timeout);
+    }
+}

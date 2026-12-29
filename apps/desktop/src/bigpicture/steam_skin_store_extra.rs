@@ -96,6 +96,109 @@ fn fit_aspect_16_9(max_w: f32, max_h: f32) -> (f32, f32) {
 }
 
 // ============================================================================
+// Native StoreApp read-only edition comparison (no action or checkout target).
+// ============================================================================
+
+pub(crate) struct EditionRowLayout {
+    pub rect: Rect,
+    name: std::sync::Arc<egui::Galley>,
+    amount: std::sync::Arc<egui::Galley>,
+    name_pos: Pos2,
+    amount_pos: Pos2,
+}
+
+fn edition_text(p: &Painter, value: &str, font: egui::FontId, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(value.to_owned(), font, Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+pub(crate) fn paint_edition_caption(p: &Painter, at: Pos2, width: f32, scale: f32,
+    value: &str, title: bool) -> f32
+{
+    let s = sanitize_scale(scale);
+    let font = if title { w::font_semibold(20.0 * s) } else { w::font(16.0 * s) };
+    let galley = edition_text(p, value, font, width);
+    let height = galley.size().y;
+    let ink = if title { STEAM_STORE_PALETTE.text_primary } else { STEAM_STORE_PALETTE.text_secondary };
+    let clip = Rect::from_min_size(at, vec2(width.max(1.0), height.max(1.0)));
+    p.with_clip_rect(clip).galley(at - galley.rect.min.to_vec2(), galley, ink);
+    height
+}
+
+pub(crate) fn layout_edition_row(p: &Painter, at: Pos2, width: f32, scale: f32,
+    name: &str, amount: &str) -> Option<EditionRowLayout>
+{
+    let s = sanitize_scale(scale);
+    if !at.x.is_finite() || !at.y.is_finite() || !width.is_finite() || width <= 1.0 {
+        return None;
+    }
+    let pad = (14.0 * s).min(width * 0.08);
+    let inner = (width - 2.0 * pad).max(1.0);
+    let gap = (12.0 * s).min(inner * 0.1);
+    let name_font = w::font_semibold(20.0 * s);
+    let amount_font = w::font_semibold(19.0 * s);
+    let amount_natural = p.layout_no_wrap(amount.to_owned(), amount_font.clone(),
+        Color32::PLACEHOLDER).size().x;
+    // Narrow pages and long prices stack instead of clipping a currency
+    // or letting the amount displace the entire edition name.
+    let stack = inner < 380.0 * s || amount_natural > inner * 0.40;
+    let amount_w = if stack { inner } else { amount_natural.max(120.0 * s).min(inner * 0.40) };
+    let name_w = if stack { inner } else { (inner - amount_w - gap).max(1.0) };
+    let name = edition_text(p, name, name_font, name_w);
+    let amount = edition_text(p, amount, amount_font, amount_w);
+    let content_h = if stack { name.size().y + gap + amount.size().y }
+        else { name.size().y.max(amount.size().y) };
+    let height = (content_h + 2.0 * pad).max((52.0 * s).max(paint::MIN_HIT_TARGET_PX));
+    let rect = Rect::from_min_size(at, vec2(width, height));
+    let content_top = rect.center().y - content_h * 0.5;
+    let name_pos = pos2(at.x + pad, if stack { content_top } else { rect.center().y - name.size().y * 0.5 });
+    let amount_pos = if stack {
+        pos2(at.x + pad, content_top + name.size().y + gap)
+    } else {
+        pos2(rect.right() - pad - amount.size().x, rect.center().y - amount.size().y * 0.5)
+    };
+    Some(EditionRowLayout { rect, name, amount, name_pos, amount_pos })
+}
+
+pub(crate) fn paint_edition_row(p: &Painter, row: &EditionRowLayout, focused: bool, known: bool, scale: f32) {
+    let s = sanitize_scale(scale);
+    let pal = STEAM_STORE_PALETTE;
+    let p = p.with_clip_rect(row.rect);
+    let fill = if focused { pal.focus_fill } else { pal.surface_raised };
+    let name_ink = if focused { pal.focus_ink } else { pal.text_primary };
+    let amount_ink = if focused { pal.focus_ink } else if known { pal.price_green } else { pal.text_secondary };
+    p.rect_filled(row.rect, paint::radius(4.0 * s), fill);
+    p.galley(row.name_pos - row.name.rect.min.to_vec2(), row.name.clone(), name_ink);
+    p.galley(row.amount_pos - row.amount.rect.min.to_vec2(), row.amount.clone(), amount_ink);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_native_edition_row_wraps_long_names_and_amounts_at_all_scales() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let out = ctx.run_ui(Default::default(), |ui| {
+        let painter = ui.painter();
+        for scale in [0.85, 1.0, 1.25, 1.42, 1.5] {
+            for width in [230.0, 480.0, 960.0] {
+                let row = layout_edition_row(painter, pos2(10.0, 10.0), width, scale,
+                    "An extremely long edition name with extra words and 独立版本名称很长",
+                    "Price: 92233720368547758.07 USD").unwrap();
+                let name = Rect::from_min_size(row.name_pos, row.name.size());
+                let amount = Rect::from_min_size(row.amount_pos, row.amount.size());
+                assert!(row.rect.expand(0.5).contains_rect(name));
+                assert!(row.rect.expand(0.5).contains_rect(amount));
+                assert!(!name.intersect(amount).is_positive());
+                assert!(row.rect.height() >= paint::MIN_HIT_TARGET_PX);
+                paint_edition_row(painter, &row, true, true, scale);
+                paint_edition_row(painter, &row, false, false, scale);
+            }
+        }
+    });
+    out.drop_without_applying_deltas();
+}
+// ============================================================================
 // 1. Discovery Queue Card (N01.07)
 // ============================================================================
 

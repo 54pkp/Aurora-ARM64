@@ -62,6 +62,72 @@ fn storage_row_whole(rect: egui::Rect, clip: egui::Rect) -> bool {
         && clip.is_positive() && clip.contains_rect(rect)
 }
 
+/// Retain the calibrated pill height unless the tallest fully measured label
+/// would make the common target unreachable in the actual scroll reveal area.
+fn storage_tab_reach_height(ideal:f32, normal_floor:f32, reveal_height:f32)->(f32,bool){
+    let minimum=steam_skin_settings::MIN_TOUCH_TARGET_PX;
+    if ideal.is_finite() && reveal_height.is_finite() && ideal<=reveal_height{
+        return (ideal.max(minimum),false);
+    }
+    let budget=if reveal_height.is_finite(){reveal_height.max(minimum)}else{minimum};
+    (normal_floor.min(budget).max(minimum),true)
+}
+
+/// Compact labels are only an affordance. Their ordinal matches the full
+/// readout; the actual selection ID is always the existing VolumeKey.
+fn storage_tab_compact_title(i:usize,tab:&host::storage_details::VolumeTab)->String{
+    format!("#{} · {}",i+1,tab.title)
+}
+fn storage_tab_full_readout(i:usize,tab:&host::storage_details::VolumeTab)->String{
+    format!("#{} · {}",i+1,tab.accessible_label())
+}
+fn storage_tab_one_line(p:&egui::Painter,text:&str,font:egui::FontId,width:f32)->std::sync::Arc<egui::Galley>{
+    let mut job=egui::text::LayoutJob::simple(text.to_owned(),font,egui::Color32::PLACEHOLDER,width.max(1.0));
+    job.wrap.break_anywhere=true;
+    job.wrap.max_rows=1;
+    job.wrap.overflow_character=Some('…');
+    p.layout_job(job)
+}
+
+/// At exceptionally narrow widths don't let the ellipsis consume the
+/// tab's stable disambiguating number. Keep the ordinary scaled font when
+/// possible; if even the number cannot fit, fit that one anchor only.
+fn storage_tab_compact_galley(p:&egui::Painter,i:usize,tab:&host::storage_details::VolumeTab,
+    mut font:egui::FontId,width:f32,height:f32)->std::sync::Arc<egui::Galley>{
+    let ordinal=format!("#{}",i+1);
+    let digit=p.layout_no_wrap(ordinal.clone(),font.clone(),egui::Color32::PLACEHOLDER);
+    let ellipsis=p.layout_no_wrap("…".to_owned(),font.clone(),egui::Color32::PLACEHOLDER);
+    if digit.size().x+ellipsis.size().x>width || digit.size().y>height{
+        let mut number=digit;
+        // Re-measure the actual font after fitting because shaping may round
+        // the width. Never abbreviate away the ordinal itself.
+        for _ in 0..3{
+            let fit=(width.max(1.0)/number.size().x.max(1.0))
+                .min(height.max(1.0)/number.size().y.max(1.0)).min(1.0);
+            if fit>=1.0{break;}
+            font.size=(font.size*fit*0.98).max(1.0);
+            number=p.layout_no_wrap(ordinal.clone(),font.clone(),egui::Color32::PLACEHOLDER);
+        }
+        return number;
+    }
+    storage_tab_one_line(p,&storage_tab_compact_title(i,tab),font,width)
+}
+
+/// Divide the separate complete text into logical scroll/focus anchors,
+/// none of which is a selection action. A sub-44 viewport does not license
+/// a sub-44 target, and scroll anchors never enlarge the tab buttons.
+fn storage_tab_readout_spans(height:f32,reveal_height:f32)->(usize,f32){
+    let minimum=steam_skin_settings::MIN_TOUCH_TARGET_PX;
+    let limit=if reveal_height.is_finite(){reveal_height.max(minimum)}else{minimum};
+    let height=if height.is_finite(){height.max(minimum)}else{minimum};
+    let parts=((height/limit).ceil() as usize).max(1);
+    (parts,(height/parts as f32).max(minimum))
+}
+fn storage_tab_neighbor(i:usize,len:usize,forward:bool)->Option<usize>{
+    if i>=len{return None;}
+    if forward{i.checked_add(1).filter(|&next|next<len)}else{i.checked_sub(1)}
+}
+
 fn current_storage_stamp(ctx: &egui::Context, bp: &crate::bigpicture::BigPicture) -> Option<StorageFooterStamp> {
     let (key, _, _) = storage_footer_keys(ctx);
     let stamp = ctx.data(|data| data.get_temp::<StorageFooterStamp>(key))?;
@@ -98,6 +164,87 @@ fn storage_shortcut_edge(old: Option<&StorageFooterStamp>, now: &StorageFooterSt
 
 #[derive(Clone, Copy)]
 struct StorageActionAccepted { frame: u64, viewport: egui::ViewportId, visit: u64, opened: u64, app: model::AppId }
+
+#[cfg(test)]
+#[test]
+fn w52_storage_volume_tabs_compact_overflow_without_changing_identity_or_whole_target_admission(){
+    use std::{path::PathBuf,time::Instant};
+    use crate::bigpicture::system::hardware_info::StorageKind;
+    use crate::bigpicture::focus::{Focus,Place};
+    use host::storage_details::{MountInstance,VolumeKey,VolumeTab};
+    let receipt=Instant::now();
+    let long=format!("{} · External USB","VeryLong无断点卷名".repeat(48));
+    let make=|i:u64,title:String,preferred:bool|VolumeTab{
+        key:VolumeKey{root:PathBuf::from(format!("/synthetic/library{i}")),
+            mount:MountInstance{canonical:PathBuf::from(format!("/synthetic/library{i}")),dev:i,inode:i,
+                mount:format!("fixture-{i}")},receipt},title,capacity:"50 GiB free / 100 GiB".into(),
+        preferred,kind:if i==3{StorageKind::InternalStorage}else{StorageKind::ExternalUsb},
+    };
+    let tabs=[make(1,long.clone(),true),make(2,long.clone(),false),make(3,"Short · Internal Storage".into(),false)];
+    let ids=tabs.each_ref().map(|tab|tab.key.tab_id());
+    assert_ne!(ids[0],ids[1]);
+    assert!(storage_tab_full_readout(0,&tabs[0]).contains(long.as_str()));
+    assert!(storage_tab_full_readout(0,&tabs[0]).contains(t!("Default install drive")));
+    assert!(storage_tab_full_readout(1,&tabs[1]).contains(long.as_str()));
+    assert!(storage_tab_full_readout(1,&tabs[1]).contains(tabs[1].capacity.as_str()));
+    assert!(storage_tab_full_readout(1,&tabs[1]).starts_with("#2 · "));
+    assert_eq!(storage_tab_neighbor(0,ids.len(),false),None);
+    assert_eq!(storage_tab_neighbor(0,ids.len(),true),Some(1));
+    assert_eq!(storage_tab_neighbor(1,ids.len(),true),Some(2));
+    assert_eq!(storage_tab_neighbor(2,ids.len(),true),None);
+    assert_eq!(storage_tab_neighbor(2,ids.len(),false),Some(1));
+    let ctx=egui::Context::default();
+    let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(850.,480.));
+    let mut focus=Focus::default();
+    let clip=egui::Rect::from_min_size(egui::pos2(20.,20.),egui::vec2(230.,260.));
+    for scale in [1.0,1.25,1.42,1.5]{
+        for text in [1.0,1.25,1.5]{
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                let font=egui::FontId::proportional(16.0*scale*text);
+                let width=180.;
+                let budget=clip.height()-8.*scale;
+                let normal=(50.0*scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                let full=host::storage_details::storage_text_galley(ui.painter(),&tabs[0].title,font.clone(),width);
+                let cap=host::storage_details::storage_text_galley(ui.painter(),&tabs[0].capacity,font.clone(),width);
+                let ideal=full.size().y+cap.size().y+10.*scale;
+                assert!(ideal>budget);
+                let (h,compact)=storage_tab_reach_height(ideal,normal,budget);
+                assert!(compact && h>=44.0 && h<=budget);
+                assert_eq!(storage_tab_reach_height(normal,normal,budget),(normal,false));
+                let short=egui::Rect::from_min_size(clip.min,egui::vec2(200.,h));
+                let prior=egui::Rect::from_min_size(clip.min,egui::vec2(200.,ideal));
+                assert!(storage_row_whole(short,clip));
+                assert!(!storage_row_whole(prior,clip));
+                assert!(!storage_row_whole(short,egui::Rect::from_min_max(clip.min,
+                    egui::pos2(clip.right(),short.bottom()-1.))));
+                let (tiny,compact)=storage_tab_reach_height(ideal,normal,43.0);
+                assert!(compact && tiny>=44.0);
+                assert!(!storage_row_whole(egui::Rect::from_min_size(clip.min,egui::vec2(200.,tiny)),
+                    egui::Rect::from_min_size(clip.min,egui::vec2(200.,43.))));
+                let small=storage_tab_compact_galley(ui.painter(),1,&tabs[1],font.clone(),18.,h-4.);
+                assert_eq!(small.rows.len(),1);
+                assert!(small.size().x<=18.5);
+                let full_readout=host::storage_details::storage_text_galley(ui.painter(),
+                    &storage_tab_full_readout(0,&tabs[0]),font,width);
+                let (count,span)=storage_tab_readout_spans(full_readout.size().y+16.,budget);
+                assert!(count>1 && span>=44.0 && span<=budget);
+                assert!(count as f32*span>=full_readout.size().y+16.-0.01);
+                // Same logical tab IDs, distinct same-name tabs. A direction
+                // and explicit focus redirect select the next actual target,
+                // not a text readout or a different mount's label.
+                focus.begin(ui,None,false);
+                focus.current=Some(ids[1]);
+                let next=storage_tab_neighbor(1,ids.len(),true).unwrap();
+                focus.redirect_direction(ids[next]);
+                let target=focus.item(ui,ids[next],short,clip,Place::Bar);
+                assert!(target.focused);
+                assert_eq!(focus.current,Some(ids[2]));
+                assert_ne!(ids[2],ids[2].with(("storage-volume-readout",0usize)));
+            });
+            output.textures_delta.clear();
+        }
+    }
+}
 
 #[test]
 fn w32_storage_footer_edge_requires_previous_current_complete_same_copy_and_cancel_precedence() {
@@ -3299,6 +3446,30 @@ mod row_renderer {
     }
 
     #[test]
+    fn w52_account_exit_review_wrap_produces_scrollable_consequences_at_large_scale() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let long = "Synthetic long account warning. Review your signed-in account, active download, and running game before you choose Sign out.";
+            for (width, pct) in [(320.0, 100), (260.0, 125), (220.0, 150)] {
+                let scale = settings_paint::text_scale_factor(pct);
+                let inset = steam_skin_settings::settings_field_inset(width, 1.0);
+                let font = settings_paint::with_text_scale(egui::FontId::proportional(16.0), scale);
+                let (label, body) = native_wrapped_info(ui.painter(), "Sign out of account",
+                    long, font.clone(), font, (width - inset * 2.0).max(1.0));
+                assert_eq!(body.job.text, long);
+                assert!(!label.elided && !body.elided && body.rows.len() > 1);
+                let height = SettingsPageLayout::steam_wrapped_info_row_height(label.size().y, body.size().y, 1.0);
+                let row = Rect::from_min_size(pos2(8.0, 8.0), vec2(width, height));
+                let stack = label.size().y + 6.0 + body.size().y;
+                assert!(height >= stack + 24.0);
+                steam_skin_settings::paint_wrapped_settings_info(ui.painter(), row, inset, label, body, 1.0);
+            }
+        });
+        frame.textures_delta.clear();
+    }
+
+    #[test]
     fn w46_notification_matrix_wrapped_text_at_150_percent_does_not_cover_either_hit() {
         let ctx=egui::Context::default();
         let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
@@ -4541,25 +4712,43 @@ mod row_renderer {
                                 field_note_font.clone(), available);
                             (title, capacity)
                         }).collect();
-                        let h = labels.iter().map(|(title, capacity)|
+                        let normal_floor=(50.0 * scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                        let ideal = labels.iter().map(|(title, capacity)|
                             title.size().y + capacity.size().y + 10.0 * scale)
-                            .fold((50.0 * scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX), f32::max);
+                            .fold(normal_floor, f32::max);
+                        let (h,compact)=storage_tab_reach_height(ideal,normal_floor,storage_action_height);
+                        // At normal width preserve the exact old insets.
+                        // Compact/narrow targets reserve the badge and ordinal
+                        // even when there is room for only one readable line.
+                        let title_offset=if compact && w<96.0*scale{title_offset.min(w*0.08)}else{title_offset};
+                        let compact_badge_scale=scale.min(w/40.0).min(h/36.0);
+                        let compact_available=(w-title_offset-(12.0*scale).min(w*0.08)).max(1.0);
+                        let labels=if compact{
+                            tabs.iter().enumerate().map(|(i,tab)|{
+                                let badge=if tab.preferred{18.0 * compact_badge_scale}else{0.0};
+                                let title=storage_tab_compact_galley(&q,i,tab,field_label_font.clone(),
+                                    (compact_available-badge).max(1.0),(h-4.0*scale).max(1.0));
+                                let capacity=storage_tab_one_line(&q,&tab.capacity,field_note_font.clone(),compact_available);
+                                (title,capacity)
+                            }).collect::<Vec<_>>()
+                        }else{labels};
                         let per_row = (((wide + gap) / (w + gap)).floor() as usize).max(1);
                         let ids: Vec<Id> = tabs.iter().map(|tab| tab.key.tab_id()).collect();
                         let source = bp.focus.direction_source().map(|(id, _)| id);
                         let horizontal = match (source.and_then(|id| ids.iter().position(|x| *x == id)), dir) {
-                            (Some(i), Some(Dir::Left)) => i.checked_sub(1),
-                            (Some(i), Some(Dir::Right)) => (i + 1 < ids.len()).then_some(i + 1),
+                            (Some(i), Some(Dir::Left)) => storage_tab_neighbor(i,ids.len(),false),
+                            (Some(i), Some(Dir::Right)) => storage_tab_neighbor(i,ids.len(),true),
                             _ => None,
                         };
                         let current = tabs.iter().position(|tab| tab.key == selected);
                         let shoulder = match (current, f.lb, f.rb) {
-                            (Some(i), true, false) => i.checked_sub(1),
-                            (Some(i), false, true) => (i + 1 < tabs.len()).then_some(i + 1),
+                            (Some(i), true, false) => storage_tab_neighbor(i,tabs.len(),false),
+                            (Some(i), false, true) => storage_tab_neighbor(i,tabs.len(),true),
                             _ => None,
                         };
                         let enabled = !skin_overlay && child.is_enabled() && !settings_dropdown_open(bp)
-                            && body_input.active;
+                            && body_input.active && w>=steam_skin_settings::MIN_TOUCH_TARGET_PX
+                            && h>=steam_skin_settings::MIN_TOUCH_TARGET_PX;
                         let step = if enabled { horizontal.or(shoulder) } else { None };
                         let mixed_confirm = if let Some(i) = step {
                             bp.focus.redirect_direction(ids[i]);
@@ -4570,7 +4759,7 @@ mod row_renderer {
                         let mut qa_volumes = (enabled && section == STORAGE
                             && crate::bigpicture::qa_state::native_visit_enabled())
                             .then(|| storage_details::RootVolumeQa::new(&ids)).flatten();
-                        for (i, tab) in tabs.into_iter().enumerate() {
+                        for (i, tab) in tabs.iter().enumerate() {
                             let r = Rect::from_min_size(
                                 pos2(x + (i % per_row) as f32 * (w + gap),
                                      y + (i / per_row) as f32 * (h + gap)), vec2(w, h));
@@ -4602,14 +4791,25 @@ mod row_renderer {
                             let (title, capacity) = &labels[i];
                             let label_x = r.left() + title_offset;
                             let gap_text = 2.0 * scale;
-                            let label_y = r.center().y - (title.size().y + capacity.size().y + gap_text) / 2.0;
+                            let capacity_visible=!compact || title.size().y+capacity.size().y+gap_text<=h-4.0*scale;
+                            let label_h=title.size().y+if capacity_visible{capacity.size().y+gap_text}else{0.0};
+                            let label_y = r.center().y - label_h / 2.0;
                             let tab_p = q.with_clip_rect(r.intersect(row_clip));
-                            tab.paint_preference(&tab_p, Rect::from_min_size(pos2(label_x, label_y), title.size()), scale);
+                            let title_rect=Rect::from_min_size(pos2(label_x,label_y),title.size());
+                            // Keep the same star in normal geometry. In the
+                            // compact case reserve its stable trailing anchor,
+                            // independent of any ellipsized volume text.
+                            let badge_rect=if compact{
+                                Rect::from_min_size(pos2(r.right()-22.0*compact_badge_scale,label_y),vec2(0.0,title.size().y))
+                            }else{title_rect};
+                            tab.paint_preference(&tab_p,badge_rect,if compact{compact_badge_scale}else{scale});
                             tab_p.galley(pos2(label_x, label_y), title.clone(), if active { Color32::WHITE }
                                 else { steam_skin_settings::COLOR_SETTING_LABEL });
-                            tab_p.galley(pos2(label_x, label_y + title.size().y + gap_text),
-                                capacity.clone(), if active { Color32::WHITE }
-                                else { steam_skin_settings::COLOR_SETTING_SECONDARY });
+                            if capacity_visible{
+                                tab_p.galley(pos2(label_x, label_y + title.size().y + gap_text),
+                                    capacity.clone(), if active { Color32::WHITE }
+                                    else { steam_skin_settings::COLOR_SETTING_SECONDARY });
+                            }
                             if let Some(qa) = &mut qa_volumes {
                                 qa.observe(i, id, active, hit.focused, enabled && child.is_visible()
                                     && row_clip.contains_rect(r) && child.clip_rect().contains_rect(r)
@@ -4618,8 +4818,9 @@ mod row_renderer {
                             let activation = body_input.activate(&child, id, &hit, r, None);
                             let step_visible = step == Some(i) && (!body_input.native || !mixed_confirm)
                                 && body_input.step(&child, id, &hit, r, None, Some(1)).is_some();
-                            if enabled && (step_visible || (step.is_none() && activation != Activation::None)) {
-                                volume_pick = Some(Act::SelectStorageVolume { before: selected.clone(), after: tab.key });
+                            if enabled && storage_row_whole(r,row_clip.intersect(child.clip_rect()))
+                                && (step_visible || (step.is_none() && activation != Activation::None)) {
+                                volume_pick = Some(Act::SelectStorageVolume { before: selected.clone(), after: tab.key.clone() });
                                 body_input.confirm(child.ctx(), activation);
                             }
                         }
@@ -4628,6 +4829,50 @@ mod row_renderer {
                             crate::bigpicture::qa_state::record_native_visit(bp, f.app, &child, focus, None, receipt);
                         }
                         y += ids.len().div_ceil(per_row) as f32 * (h + gap) + row_gap;
+                        if compact {
+                            // All original selection pills have already been
+                            // registered and painted. Long names cannot push
+                            // a sibling target down or expand its hit rectangle.
+                            // Read the complete title/type/capacity/default badge
+                            // in this separate scrollable, non-action surface.
+                            let pad=(8.0*scale).min((width*0.15).max(1.0));
+                            for (i,tab) in tabs.iter().enumerate(){
+                                let full=storage_tab_full_readout(i,tab);
+                                let galley=storage_details::storage_text_galley(&q,&full,
+                                    field_label_font.clone(),(width-2.0*pad).max(1.0));
+                                let (parts,span)=storage_tab_readout_spans(galley.size().y+2.0*pad,storage_action_height);
+                                let start=y;
+                                for part in 0..parts{
+                                    let rect=Rect::from_min_size(pos2(x,y),vec2(width,span));
+                                    let id=ids[i].with(("storage-volume-readout",part));
+                                    let bounds=(id,rect.top()-row_top,rect.bottom()-row_top);
+                                    rendered_rows.push(bounds);
+                                    // Logical reading anchors can be revealed
+                                    // with a controller, but never register a
+                                    // pointer action or spend a selection edge.
+                                    let hit=body_input.focus_item(&mut bp.focus,&child,id,rect,Rect::NOTHING);
+                                    if hit.focused{
+                                        bp.settings.last_row_index=Some(rendered_rows.len()-1);
+                                        reveal=Some(bounds);
+                                        let shown=rect.intersect(row_clip);
+                                        if shown.is_positive(){
+                                            q.rect_filled(shown,paint::radius(4.0*scale),Color32::from_white_alpha(24));
+                                        }
+                                    }
+                                    y+=span;
+                                }
+                                // The unchanged full galley is painted once,
+                                // without ellipsis or a tooltip dependency;
+                                // the existing body scroller exposes all text.
+                                let detail=Rect::from_min_max(pos2(x,start),pos2(x+width,y));
+                                let clip=detail.intersect(row_clip);
+                                if clip.is_positive(){
+                                    q.with_clip_rect(clip).galley(pos2(x+pad,start+pad),galley,
+                                        steam_skin_settings::COLOR_SETTING_LABEL);
+                                }
+                                y+=row_gap;
+                            }
+                        }
                     }
                     Row::StorageBar { label, detail, segments } => {
                         if steam_skin && section == STORAGE
@@ -6050,7 +6295,7 @@ mod categories {
                     rows
                 },
                 APPEARANCE => notifications::appearance_rows(bp, f),
-                ACCOUNT => account::account_rows(bp, f, flags, steam_launcher),
+                ACCOUNT => account::account_rows(bp, f, ctx, flags, steam_launcher),
                 #[cfg(target_os = "linux")]
                 COMPATIBILITY => notifications::compatibility_rows(bp, f, ctx),
                 SYSTEM => system::system_rows(bp, f, ctx, steam_skin, _gap2_system),

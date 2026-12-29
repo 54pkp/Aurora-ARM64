@@ -1,6 +1,7 @@
 //! Local per-game screenshot gallery. Legacy shared pictures require an explicit
 //! source toggle and remain read-only.
 use super::*;
+mod crop_review;
 mod player;
 #[cfg(test)]
 use crate::bigpicture::steam_skin_switch::ActiveSkin;
@@ -4627,6 +4628,7 @@ pub(in crate::bigpicture) struct Gallery {
     focus_before_overlay: Option<Id>,
     pending_focus: Option<Id>,
     confirm: Option<ConfirmState>,
+    crop: Option<crop_review::Modal>,
     trim: Option<TrimModalState>,
     trim_review: Option<TrimReview>,
     trim_body_offset: f32,
@@ -5494,6 +5496,16 @@ impl Gallery {
         // The rest of this input batch still belongs to the dismissed child.
         if self.d01_cancel_edge || self.trim_child_return_edge { return true; }
         if self.cancel_playback() { return true; }
+        if let Some(crop) = self.crop.take() {
+            let target = crop.return_focus;
+            drop(crop); // revoke any not-yet-published crop before returning
+            self.step = 0;
+            self.page_step = 0;
+            self.select_index = None;
+            self.pending_focus = Some(target);
+            self.trim_child_return_edge = true;
+            return true;
+        }
         if self.steam_overlay.is_some() {
             let target = self.pop_steam_overlay();
             self.pending_focus = Some(target);
@@ -5592,7 +5604,7 @@ impl Gallery {
 
     /// Returns `true` while a Delete/Share confirmation or Clip Trim modal is open.
     pub(crate) fn has_open_confirm(&self) -> bool {
-        self.confirm.is_some() || self.trim.is_some()
+        self.confirm.is_some() || self.trim.is_some() || self.crop.is_some()
     }
 
     fn take_carousel_steps(&mut self) -> (i8, i8, Option<usize>) {
@@ -5992,6 +6004,7 @@ impl Gallery {
     fn reset_for_scope_change(&mut self, focus: &mut super::super::focus::Focus) {
         let was_modal = self.fullscreen
             || self.confirm.is_some()
+            || self.crop.is_some()
             || self.trim.is_some()
             || self.steam_overlay.is_some();
         self.fullscreen = false;
@@ -6015,6 +6028,7 @@ impl Gallery {
         self.steam_shelf_signature = None;
         self.steam_shelf_pointer_fence = false;
         self.confirm = None;
+        self.crop = None;
         self.trim = None;
         self.trim_review=None;
         self.trim_body_offset = 0.0;
@@ -6622,13 +6636,17 @@ fn native_replay_page_valid(bp: &BigPicture, f: &Frame, ctx: &egui::Context, id:
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
     if bp.media.storage_visit.is_some() {
+        bp.media.crop = None;
         bp.media.cloud_projection.clear();
         return storage_media_page(bp,ui,f,id);
     }
     let gallery = &mut bp.media;
     let visit_changed = gallery.preview_visit.replace(bp.page_focus_epoch)
         .is_some_and(|old| old != bp.page_focus_epoch);
-    if visit_changed { gallery.cloud_projection.clear(); }
+    if visit_changed {
+        gallery.crop = None;
+        gallery.cloud_projection.clear();
+    }
     if visit_changed && !gallery.pending_trim_focus && gallery.explicit_replay.is_none() {
         gallery.pending = None;
         gallery.pending_passive_scan = false;
@@ -6679,8 +6697,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         bp.media.apply_pending_focus(&mut bp.focus);
     }
     if !steam_skin {
+        if bp.media.crop.take().is_some() { bp.focus.take_press(); }
         bp.media.d01_cancel_edge = false;
         bp.media.steam_shelf_return = None;
+    } else if crop_review::page(bp, ui, f, id, area) {
+        return f.view.height();
     }
     // Input runs before paint. Consume the return fence on the first paint
     // of either destination (including a still-open trim modal).
@@ -7841,6 +7862,7 @@ enum MediaD01Action {
     PlayVideo,
     OpenFullscreen,
     TrimClip,
+    CropScreenshot,
     SharePath,
     DeleteShot,
     Recording(MediaRecordingAction),
@@ -8940,6 +8962,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let mut share_req = false;
     let mut play_req = tile_play_origin.is_some();
     let mut trim_req = false;
+    let mut crop_req = false;
     let mut delete_req = false;
     let mut recording_req = None;
     let mut open_fullscreen_req = false;
@@ -9159,6 +9182,14 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         divider_after: false,
                         enabled: can_trim,
                         action: MediaD01Action::TrimClip,
+                    });
+                }
+                if scoped_asset && crop_review::offer(&bp.media, f.app, id, bp.page_focus_epoch) {
+                    rows.push(MediaD01Row {
+                        label: t!("Crop screenshot").to_owned(),
+                        divider_after: false,
+                        enabled: true,
+                        action: MediaD01Action::CropScreenshot,
                     });
                 }
                 if scoped_asset && show_share {
@@ -9523,7 +9554,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     bp.media.open_d01_filter_options(&mut bp.focus);
                 }
                 action @ (MediaD01Action::PlayVideo | MediaD01Action::OpenFullscreen
-                    | MediaD01Action::TrimClip | MediaD01Action::SharePath | MediaD01Action::DeleteShot) => {
+                    | MediaD01Action::TrimClip | MediaD01Action::CropScreenshot
+                    | MediaD01Action::SharePath | MediaD01Action::DeleteShot) => {
                     if !same || !bp.media.d01_action_current(scope) {
                         bp.media.cancel_steam_overlay(&mut bp.focus);
                         bp.media.refresh = true;
@@ -9534,6 +9566,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                             MediaD01Action::PlayVideo => { play_req = can_play; }
                             MediaD01Action::OpenFullscreen => { open_fullscreen_req = has_decoded; }
                             MediaD01Action::TrimClip => { trim_req = can_trim; }
+                            MediaD01Action::CropScreenshot => { crop_req = true; }
                             MediaD01Action::SharePath => { share_req = show_share; }
                             MediaD01Action::DeleteShot => { delete_req = show_delete; }
                             _ => unreachable!("only item actions enter this arm"),
@@ -9566,6 +9599,16 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             f.app.state.launch_epoch, bp.page_focus_epoch);
         ui.ctx().request_repaint();
         return f.view.height();
+    }
+
+    if crop_req && bp.media.selection_ready(same)
+        && !toggle && !cycle_sort && next_tab.is_none()
+        && bp.media.step == 0 && bp.media.page_step == 0
+    {
+        if crop_review::begin(bp, ui, f, id, active_tile) {
+            return f.view.height();
+        }
+        f.app.toast(f.now, t!("Unable to load local media"), "");
     }
 
     if let Some(action) = recording_req {

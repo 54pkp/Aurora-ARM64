@@ -12,7 +12,11 @@ use super::super::super::paint;
 use super::super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::primitives;
 
-pub(crate) const MAX_NOTIFICATIONS: usize = 15;
+// The host uses this same bound for its real snapshot projection and the
+// exact (id, index) receiver. Fifteen was a hard truncation, not a viewport.
+// Keep a bounded drawer timeline and the existing full Notifications page;
+// only complete visible rows paint/resolve media, every valid slot navigates.
+pub(crate) const MAX_NOTIFICATIONS: usize = 512;
 
 /// Accept only the exact visible slot and ID from the current account snapshot.
 /// A refresh/reorder invalidates the old selection; do not search by ID.
@@ -23,7 +27,7 @@ pub(crate) fn matching_notice<T>(
     index: usize,
     id_of: impl Fn(&T) -> u64,
 ) -> Option<&T> {
-    if !actor_matches || index >= MAX_NOTIFICATIONS {
+    if !actor_matches || id == 0 || index >= MAX_NOTIFICATIONS {
         return None;
     }
     let item = current.get(index).filter(|item| id_of(item) == id)?;
@@ -205,6 +209,25 @@ fn order_notice_rows(
     rows
 }
 
+// The service slot is the receiver's original position before the local
+// date ordering. Validate all model IDs once, including duplicates outside
+// the visible viewport; never register an unknown/repeated slot as an action.
+fn selectable_notice_slots(items: &[NotificationRowItem]) -> std::collections::HashSet<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut duplicates = std::collections::HashSet::new();
+    for item in items {
+        if !seen.insert(item.id) { duplicates.insert(item.id); }
+    }
+    items.iter().take(MAX_NOTIFICATIONS).enumerate()
+        .filter(|(slot, item)| item.index == *slot && item.id != 0 && !duplicates.contains(&item.id))
+        .map(|(slot, _)| slot).collect()
+}
+
+fn notice_slot_selectable(model: &NotificationsModel, slots: &std::collections::HashSet<usize>, item: &NotificationRowItem) -> bool {
+    model.owner_epoch.is_some() && slots.contains(&item.index)
+        && model.items.get(item.index).is_some_and(|actual| actual.id == item.id && actual.index == item.index)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NoticeRowStamp {
     id: u64,
@@ -213,6 +236,7 @@ struct NoticeRowStamp {
     day: Option<u64>,
     read: bool,
     is_chat: bool,
+    selectable: bool,
 }
 
 // The view remembers only the opaque row IDs/slots and public read flags.
@@ -232,9 +256,11 @@ struct NoticeRoster {
 
 impl NoticeRoster {
     fn from_model(model: &NotificationsModel, ordered: &[(Option<u64>, &NotificationRowItem)]) -> Self {
+        let slots = selectable_notice_slots(&model.items);
         Self {
             items: ordered.iter().map(|(day, n)| NoticeRowStamp {
                 id: n.id, index: n.index, time: n.time, day: *day, read: n.read, is_chat: n.is_chat,
+                selectable: notice_slot_selectable(model, &slots, n),
             }).collect(),
             owner_epoch: model.owner_epoch,
             refresh: model.refresh,
@@ -254,7 +280,7 @@ impl NoticeRoster {
         if id == 0 { return None; }
         let mut matches = self.items.iter().filter(|row| row.id == id);
         let first = matches.next()?;
-        matches.next().is_none().then_some(first)
+        (first.selectable && matches.next().is_none()).then_some(first)
     }
 
     fn same_event(&self, old: &NoticeRowStamp) -> Option<&NoticeRowStamp> {
@@ -340,7 +366,7 @@ fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &Notif
         let retired = changed || previous.as_ref().is_some_and(|p| p.retired_frame == Some(frame));
         // A new server refresh invalidates read gestures even if all painted
         // rows look alike; only a semantic reorder/owner change scrolls focus.
-        let layout_key = |n: &NoticeRowStamp| (n.id, n.index, n.time, n.day, n.is_chat);
+        let layout_key = |n: &NoticeRowStamp| (n.id, n.index, n.time, n.day, n.is_chat, n.selectable);
         let reflow = previous.as_ref().is_some_and(|p|
             p.roster.items.iter().map(layout_key).ne(roster.items.iter().map(layout_key))
                 || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts
@@ -613,6 +639,18 @@ fn activity_press_key(ui: &Ui, domain: ActivityPressDomain) -> Id {
     ui.id().with(("qam-activity-press", domain, ui.ctx().viewport_id()))
 }
 
+// An offscreen notice has no pointer response or fresh contact to inspect.
+// Retire only its own held token, avoiding an input-event scan for every
+// clipped row in a long drawer while preserving the existing gesture rule.
+fn retire_offscreen_notice_contact(ui: &Ui, id: Id) {
+    let key = activity_press_key(ui, ActivityPressDomain::Notice);
+    ui.ctx().data_mut(|data| {
+        if data.get_temp::<NoticePress>(key).is_some_and(|held| held.id == id) {
+            data.remove::<NoticePress>(key);
+        }
+    });
+}
+
 /// Egui may attribute a release using the previous pass's widget bounds.
 /// The host still validates (index, id) for routing; this visual receipt
 /// additionally prevents an older press following the row through a relayout.
@@ -726,9 +764,41 @@ fn activity_thumbnail(row: Rect, size: f32, leading: f32) -> Rect {
     Rect::from_min_max(pos2(left, top), pos2(left + size, top + size))
 }
 
+/// Fit the same wrapped title the row actually paints. On a short or narrow
+/// high-scale card don't let a clip bisect the last glyph/line: choose a
+/// measured line count and font that has room, preserving the normal pitch.
+fn notice_title_fit(p: &egui::Painter, title: &str, font: egui::FontId, width: f32, height: f32) -> (egui::FontId, usize) {
+    use egui::text::LayoutJob;
+    let measure = |font: egui::FontId, rows| {
+        let mut job = LayoutJob::simple(title.to_owned(), font, SpPalette::HIGH_EMPHASIS, width.max(1.0));
+        job.wrap.max_rows = rows;
+        job.wrap.overflow_character = Some('\u{2026}');
+        p.layout_job(job).size().y
+    };
+    for rows in [2, 1] {
+        if measure(font.clone(), rows) <= height {
+            return (font, rows);
+        }
+    }
+    let mut fitted = font;
+    fitted.size = fitted.size.min((height * 0.72).max(1.0));
+    for _ in 0..3 {
+        let measured = measure(fitted.clone(), 1);
+        if measured <= height || !measured.is_finite() || measured <= 0.0 { break; }
+        fitted.size = (fitted.size * (height / measured * 0.95)).max(1.0);
+    }
+    (fitted, 1)
+}
+
 impl Rows<'_> {
     fn next(&mut self, height: f32) -> Rect {
-        let bottom = self.y + paint::row_height(height, self.scale);
+        let nominal = paint::row_height(height, self.scale);
+        // A genuinely short notification aperture must also be able to
+        // settle its Settings/summary/page action, not only a compact notice.
+        let height = if matches!(self.press_domain, ActivityPressDomain::Notice) {
+            super::rail::adaptive_activity_height(nominal, self.viewport.height())
+        } else { nominal };
+        let bottom = self.y + height;
         let rect = Rect::from_min_max(pos2(self.span.min, self.y), pos2(self.span.max, bottom));
         self.y = bottom;
         rect
@@ -815,6 +885,17 @@ impl Rows<'_> {
         text: Option<Preview<'_>>,
         paint_image: impl FnOnce(&Ui, Rect),
     ) -> bool {
+        self.preview_with_selection(id, kind, text, true, paint_image)
+    }
+
+    fn preview_with_selection(
+        &mut self,
+        id: Id,
+        kind: PreviewKind,
+        text: Option<Preview<'_>>,
+        selectable: bool,
+        paint_image: impl FnOnce(&Ui, Rect),
+    ) -> bool {
         let s = self.scale;
         let friend = matches!(kind, PreviewKind::Friend { .. });
         let compact_friend = matches!(kind, PreviewKind::Friend { compact: true });
@@ -852,18 +933,30 @@ impl Rows<'_> {
         // it into view. A slice at any edge must not flash a half-card,
         // fetch an avatar, or become an invisible pointer/controller action.
         let Some(visible) = super::rail::complete_activity_row(rect, viewport) else {
-            activity_pointer_allows(self.ui, domain, id, Rect::NOTHING, false, None);
-            self.register_for_reveal(id, rect);
+            if friend {
+                activity_pointer_allows(self.ui, domain, id, Rect::NOTHING, false, None);
+            } else {
+                retire_offscreen_notice_contact(self.ui, id);
+            }
+            if selectable { self.register_for_reveal(id, rect); }
             return false;
         };
         let hit_rect = visible.intersect(self.clip);
-        let hit = self.focus.item(self.ui, id, rect, hit_rect, self.place);
-        let pointer_ok = activity_pointer_allows(
-            self.ui, domain, id, hit_rect, self.active, hit.response.as_ref(),
-        );
+        let (focused, activated, pointer_ok) = if selectable {
+            let hit = self.focus.item(self.ui, id, rect, hit_rect, self.place);
+            let pointer_ok = activity_pointer_allows(
+                self.ui, domain, id, hit_rect, self.active, hit.response.as_ref(),
+            );
+            (hit.focused, hit.activated, pointer_ok)
+        } else {
+            // Paint only the already-redacted cached row, but never give a
+            // zero, duplicate or mismatched service slot an invisible action.
+            activity_pointer_allows(self.ui, domain, id, Rect::NOTHING, false, None);
+            (false, false, false)
+        };
         {
             let p = self.ui.painter().with_clip_rect(visible);
-            if hit.focused {
+            if focused {
                 self.focus.hide_ring();
                 p.rect_filled(rect, CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
             }
@@ -972,15 +1065,14 @@ impl Rows<'_> {
                         paint::line(&meta_p, pos2(left, meta_clip.center().y), Align2::LEFT_CENTER,
                             text.meta, w::font(meta_font), text.status_color, title_w);
                     } else {
-                        paint::wrapped(
-                            &title_p,
-                            pos2(left, rect.top() + if timeline { 13.0 * s } else { 7.0 * s }),
-                            text.title,
-                            w::font_medium(SpTypography::FIELD_LABEL * s),
-                            SpPalette::HIGH_EMPHASIS,
-                            title_w,
-                            2,
-                        );
+                        let top = rect.top() + if timeline { 13.0 * s } else { 7.0 * s };
+                        let title_height = (title_clip.bottom() - top).max(0.0);
+                        if title_height >= 1.0 {
+                            let (font, lines) = notice_title_fit(&title_p, text.title,
+                                w::font_medium(SpTypography::FIELD_LABEL * s), title_w, title_height);
+                            paint::wrapped(&title_p, pos2(left, top), text.title, font,
+                                SpPalette::HIGH_EMPHASIS, title_w, lines);
+                        }
                         let age_y = rect.bottom() - 7.0 * s;
                         paint::line(
                             &meta_p,
@@ -999,7 +1091,7 @@ impl Rows<'_> {
                 }
             }
         }
-        self.active && hit.activated && pointer_ok
+        self.active && activated && pointer_ok
     }
 }
 
@@ -1050,6 +1142,7 @@ pub(crate) fn draw_notifications(
     use NotificationSummaryKind as K;
 
     let ordered = order_notice_rows(&model.items, notice_local_day);
+    let selectable_slots = selectable_notice_slots(&model.items);
     observe_notice_roster(ui, focus, active, model, &ordered, preferences_open);
     let mut rows = Rows {
         ui,
@@ -1148,7 +1241,8 @@ pub(crate) fn draw_notifications(
             previous_day = day;
         }
         let masked = model.hide_chat_previews && item.is_chat;
-        let hit = rows.preview(
+        let selectable = notice_slot_selectable(model, &selectable_slots, item);
+        let hit = rows.preview_with_selection(
             notice_id(item.id, item.index),
             PreviewKind::Notice,
             can_paint_previews.then_some(Preview {
@@ -1162,6 +1256,7 @@ pub(crate) fn draw_notifications(
                 unread_dot: !item.read,
                 unread_count: 0,
             }),
+            selectable,
             |ui, rect| {
                 if masked {
                     // Do not hand private chat items to the image receiver:
@@ -1176,14 +1271,14 @@ pub(crate) fn draw_notifications(
                         w::font(20.0 * image_scale),
                         SpPalette::HIGH_EMPHASIS,
                     );
-                } else {
+                } else if selectable {
                     paint_picture(ui, item.id, item.index, rect);
                 }
             },
         );
         record(
             &mut action,
-            hit && model.items.iter().filter(|n| n.id == item.id).take(2).count() == 1,
+            hit && selectable,
             A::OpenNotification {
                 id: item.id,
                 index: item.index,
@@ -1262,6 +1357,216 @@ pub(crate) fn draw_friends(
 mod tests {
     use super::*;
     use egui::{Pos2, Shape};
+
+    fn w52_long_notice_fixture(count: usize) -> NotificationsModel {
+        let mut model = w27_live_notice_fixture();
+        model.items = (0..count).map(|index| NotificationRowItem {
+            id: 1000 + index as u64,
+            index,
+            time: 1_767_270_000 - index as u64,
+            preview_text: "A long synthetic notification title with no private data — ".repeat(12),
+            is_chat: false,
+            age_label: "fixture".into(),
+            read: false,
+        }).collect();
+        model.unread = count as u32;
+        model
+    }
+
+    #[test]
+    fn w52_qam_notice_middle_and_tail_reveal_then_activate_exact_current_slot() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let pane = Rect::from_min_max(pos2(620.0, 80.0), pos2(1180.0, 740.0));
+        let span = Rangef::new(642.0, 1158.0);
+        for (target_index, scale) in [(119, 1.0), (239, 1.5)] {
+            let mut model = w52_long_notice_fixture(240);
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let id = model.items[target_index].id;
+            let original = notice_id(id, target_index);
+            focus.current = Some(original);
+            let frame = |focus: &mut Focus, model: &NotificationsModel, start, pressed, events, time| {
+                let mut observed = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, time: Some(time), ..Default::default()
+                }, |ui| {
+                    if observed.is_some() { return; }
+                    focus.begin(ui, None, pressed);
+                    let mut pictures = Vec::new();
+                    let (end, action) = draw_notifications(ui, focus, pane, span, start, scale,
+                        true, Place::Page, model, false, |_, id, index, rect| pictures.push((id, index, rect)));
+                    let held = ui.ctx().data(|d| d.get_temp::<NoticePress>(
+                        activity_press_key(ui, ActivityPressDomain::Notice)));
+                    observed = Some((action, end, focus.focused().map(|(rect, _)| rect), pictures, held));
+                });
+                output.textures_delta.clear();
+                observed.unwrap()
+            };
+            let mut start = pane.top();
+            let initial = frame(&mut focus, &model, start, true, vec![], 1.0);
+            assert_eq!(initial.0, None, "offscreen confirm only reveals");
+            let bounds = initial.2.expect("all real notification slots remain in focus order");
+            assert_eq!(focus.current, Some(original));
+            assert!(bounds.top() > pane.bottom());
+            assert!(initial.1 >= bounds.bottom());
+            assert!(!initial.3.iter().any(|(item, _, _)| *item == id), "no offscreen media lookup");
+            start -= bounds.center().y - pane.center().y;
+            let revealed = frame(&mut focus, &model, start, false, vec![], 1.1);
+            let painted = revealed.2.expect("same actual settled card");
+            assert!(pane.contains_rect(painted));
+            assert!(revealed.3.iter().any(|(item, slot, _)| (*item, *slot) == (id, target_index)));
+            assert!(revealed.3.iter().all(|(_, _, rect)| pane.contains_rect(*rect)));
+            assert!(revealed.3.len() < 12, "only viewport cards request media");
+            assert_eq!(frame(&mut focus, &model, start, true, vec![], 1.2).0,
+                Some(ActivityAction::OpenNotification { id, index: target_index }));
+
+            // Take a real synthesized touch down on the card, then insert a
+            // new event before its slot. A combined late release and confirm
+            // must not navigate/mark any item of the changed roster.
+            let pos = painted.center();
+            let touch = |pressed| vec![
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                Event::Touch { device_id: TouchDeviceId(7), id: TouchId(2),
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
+            ];
+            assert_eq!(frame(&mut focus, &model, start, false, vec![Event::PointerMoved(pos)], 1.3).0, None);
+            let down = frame(&mut focus, &model, start, false, touch(true), 1.4);
+            assert_eq!(down.0, None);
+            assert_eq!(down.4.map(|p| p.id), Some(original));
+            let mut arrived = model.items[0].clone();
+            arrived.id = 990_000;
+            arrived.time += 1;
+            model.items.insert(0, arrived);
+            for (index, item) in model.items.iter_mut().enumerate() { item.index = index; }
+            model.unread += 1;
+            model.refresh += 1;
+            let new_index = target_index + 1;
+            let new_id = notice_id(id, new_index);
+            let changed = frame(&mut focus, &model, start, true, touch(false), 1.5);
+            assert_eq!(changed.0, None);
+            assert!(changed.4.is_none());
+            assert_eq!(focus.current, Some(new_id));
+            start -= changed.2.unwrap().center().y - pane.center().y;
+            let settled = frame(&mut focus, &model, start, false, vec![], 1.6);
+            assert!(pane.contains_rect(settled.2.unwrap()));
+            assert_eq!(frame(&mut focus, &model, start, true, vec![], 1.7).0,
+                Some(ActivityAction::OpenNotification { id, index: new_index }));
+
+            // Readback keeps this exact identity and retires the current edge.
+            model.items[new_index].read = true;
+            model.refresh += 1;
+            assert_eq!(frame(&mut focus, &model, start, true, vec![], 1.8).0, None);
+            assert_eq!(focus.current, Some(new_id));
+            let neighbor = model.items.get(new_index + 1).unwrap_or(&model.items[new_index - 1]).id;
+            model.items.remove(new_index);
+            for (index, item) in model.items.iter_mut().enumerate() { item.index = index; }
+            model.refresh += 1;
+            let removed = frame(&mut focus, &model, start, true, vec![], 1.9);
+            assert_eq!(removed.0, None);
+            let neighbor_index = model.items.iter().position(|row| row.id == neighbor).unwrap();
+            assert_eq!(focus.current, Some(notice_id(neighbor, neighbor_index)));
+            // A zero-item fresh real snapshot cannot borrow the old focus.
+            model.items.clear();
+            model.unread = 0;
+            model.refresh += 1;
+            assert_eq!(frame(&mut focus, &model, start, true, vec![], 2.0).0, None);
+            assert_eq!(focus.current, Some(qa_id("notification-preferences")));
+        }
+    }
+
+    #[test]
+    fn w52_qam_notice_original_slot_bound_and_ambiguity_do_not_grant_actions() {
+        let mut model = w52_long_notice_fixture(MAX_NOTIFICATIONS + 2);
+        let original_tail = MAX_NOTIFICATIONS - 1;
+        let tail_id = model.items[original_tail].id;
+        assert_eq!(order_notice_rows(&model.items, |_| None).len(), MAX_NOTIFICATIONS);
+        assert_eq!(matching_notice(true, &model.items, tail_id, original_tail, |n| n.id).map(|n| n.id), Some(tail_id));
+        assert!(matching_notice(false, &model.items, tail_id, original_tail, |n| n.id).is_none());
+        assert!(matching_notice(true, &model.items, tail_id, original_tail - 1, |n| n.id).is_none());
+        assert!(matching_notice(true, &model.items, model.items[MAX_NOTIFICATIONS].id,
+            MAX_NOTIFICATIONS, |n| n.id).is_none());
+        model.items[MAX_NOTIFICATIONS].id = tail_id;
+        model.items[42].id = 0;
+        model.items[44].index = 43;
+        assert!(matching_notice(true, &model.items, 0, 42, |n| n.id).is_none());
+        assert!(matching_notice(true, &model.items, tail_id, original_tail, |n| n.id).is_none());
+        let slots = selectable_notice_slots(&model.items);
+        assert!(!slots.contains(&42) && !slots.contains(&44) && !slots.contains(&original_tail));
+        assert!(slots.contains(&43), "a malformed index cannot displace the real slot");
+        let ordered = order_notice_rows(&model.items, |_| None);
+        let roster = NoticeRoster::from_model(&model, &ordered);
+        assert!(roster.unique_row(tail_id).is_none());
+    }
+
+    #[test]
+    fn w52_qam_notice_long_title_measured_fit_and_shallow_action_reveal() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let long = "很长的合成通知名WIDEUNBROKEN文字".repeat(20);
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for scale in [1.0, 1.15, 1.42, 1.5] {
+                for width in [88.0, 180.0, 340.0] {
+                    for height in [20.0, 36.0, 52.0] {
+                        let (font, lines) = notice_title_fit(ui.painter(), &long,
+                            w::font_medium(SpTypography::FIELD_LABEL * scale), width, height);
+                        let mut job = egui::text::LayoutJob::simple(long.clone(), font, SpPalette::HIGH_EMPHASIS, width);
+                        job.wrap.max_rows = lines;
+                        job.wrap.overflow_character = Some('\u{2026}');
+                        let galley = ui.painter().layout_job(job);
+                        assert!(galley.size().y <= height + 0.5, "no sliced last line");
+                        assert!((1..=2).contains(&lines) && galley.rows.len() <= lines);
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
+
+        // A shallow viewport at 150% can fit one whole 44px action, not
+        // the nominal 54px/longer Settings or disclosure row. It remains
+        // registered offscreen and becomes actionable only when fully shown.
+        let pane = Rect::from_min_max(pos2(620.0, 80.0), pos2(900.0, 129.0));
+        let span = Rangef::new(632.0, 888.0);
+        let mut model = w52_long_notice_fixture(0);
+        let mut focus = Focus::default();
+        let settings = qa_id("notification-preferences");
+        focus.current = Some(settings);
+        let mut seen = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            if seen.is_some() { return; }
+            focus.begin(ui, None, true);
+            let action = draw_notifications(ui, &mut focus, pane, span, pane.top(), 1.5, true,
+                Place::Page, &model, false, |_, _, _, _| panic!("empty model")).1;
+            seen = Some((action, focus.focused().unwrap().0));
+        });
+        out.textures_delta.clear();
+        let (action, rect) = seen.unwrap();
+        assert_eq!(action, None);
+        assert!(rect.height() >= paint::MIN_HIT_TARGET_PX && rect.height() <= pane.height());
+        let start = pane.top() - (rect.top() - pane.top());
+        model.unread = 0;
+        let mut neutral = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            if neutral.is_some() { return; }
+            focus.begin(ui, None, false);
+            neutral = Some(draw_notifications(ui, &mut focus, pane, span, start, 1.5, true,
+                Place::Page, &model, false, |_, _, _, _| panic!("empty model")).1);
+        });
+        out.textures_delta.clear();
+        assert_eq!(neutral.unwrap(), None);
+        let mut settled = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            if settled.is_some() { return; }
+            focus.begin(ui, None, true);
+            let action = draw_notifications(ui, &mut focus, pane, span, start, 1.5, true,
+                Place::Page, &model, false, |_, _, _, _| panic!("empty model")).1;
+            settled = Some((action, focus.focused().unwrap().0));
+        });
+        out.textures_delta.clear();
+        assert_eq!(settled.unwrap().0, Some(ActivityAction::ToggleNotificationPreferences));
+    }
 
     #[test]
     fn w52_activity_pointer_loss_retires_contact_before_release() {

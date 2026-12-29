@@ -318,6 +318,142 @@ impl CopyFocus {
     }
 }
 
+fn owner_row_id(key: Key, owner: SteamId) -> Id {
+    Id::unique(("family-owner", key, owner))
+}
+
+fn refresh_row_id(key: Key) -> Id {
+    Id::unique(("family-refresh", key))
+}
+
+// Status text has no action ID, even if the catalogue retains that owner or
+// a separate DLC paging button is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnerRow {
+    Preferred,
+    Unavailable,
+    Select(Target),
+}
+
+impl OwnerRow {
+    fn project(book: &Catalog, owner: SteamId) -> Self {
+        if book.preferred == Some(owner) {
+            Self::Preferred
+        } else if let Some(target) = book.review_target(owner) {
+            Self::Select(target)
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    fn description(self, label: &str) -> Option<String> {
+        let status = match self {
+            Self::Preferred => t!("PREFERRED COPY"),
+            Self::Unavailable => t!("Unavailable"),
+            Self::Select(_) => return None,
+        };
+        Some(format!("{label} · {status}"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OwnerHit {
+    owner: SteamId,
+    rect: Rect,
+}
+
+struct ChooserPaint {
+    key: Key,
+    frame: u64,
+    wake: Option<InputStamp>,
+    viewport: egui::ViewportId,
+    actions: Vec<SteamId>,
+    visible: Vec<OwnerHit>,
+    held: Option<OwnerHit>,
+}
+
+impl ChooserPaint {
+    fn focused_owner(&self, key: Key, current: Option<Id>) -> bool {
+        self.key == key && self.actions.iter()
+            .any(|owner| current == Some(owner_row_id(key, *owner)))
+    }
+
+    fn follows(&self, key: Key, frame: u64, wake: Option<InputStamp>, viewport: egui::ViewportId) -> bool {
+        self.key == key && self.wake == wake && self.viewport == viewport
+            && self.frame.checked_add(1) == Some(frame)
+    }
+}
+
+fn chooser_actions(book: &Catalog) -> Vec<SteamId> {
+    book.copies.iter().filter_map(|copy| match OwnerRow::project(book, copy.owner) {
+        OwnerRow::Select(target) => Some(target.lender),
+        _ => None,
+    }).collect()
+}
+
+fn chooser_return(
+    book: &Catalog,
+    actions: &[SteamId],
+    prior: Option<&ChooserPaint>,
+    current: Option<Id>,
+    hint: Option<&CopyFocus>,
+    review_disappeared: bool,
+) -> Option<Id> {
+    let fallback = || actions.first().map_or_else(
+        || refresh_row_id(book.key), |owner| owner_row_id(book.key, *owner));
+    if let Some(hint) = hint {
+        return Some(if !hint.retained_by(book) {
+            refresh_row_id(book.key)
+        } else if actions.contains(&hint.owner) {
+            owner_row_id(book.key, hint.owner)
+        } else {
+            fallback()
+        });
+    }
+    if review_disappeared {
+        return Some(refresh_row_id(book.key));
+    }
+    let was_owner = book.copies.iter().any(|copy| current == Some(owner_row_id(book.key, copy.owner)))
+        || prior.is_some_and(|paint| paint.focused_owner(book.key, current));
+    (was_owner && !actions.iter().any(|owner| current == Some(owner_row_id(book.key, *owner))))
+        .then(fallback)
+}
+
+#[derive(Default)]
+struct OwnerPointer {
+    down: Option<egui::Pos2>,
+    up: Option<egui::Pos2>,
+    held: bool,
+    valid: bool,
+}
+
+impl OwnerPointer {
+    fn from_events(events: &[egui::Event], held_before: bool) -> Self {
+        use egui::{Event, PointerButton};
+        let projection = super::super::input::primary_projection(events, held_before);
+        let mut result = Self { held: projection.held_after, valid: projection.retired.is_none(), ..Default::default() };
+        for event in events {
+            if let Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } = event {
+                if *pressed { result.down = Some(*pos); } else { result.up = Some(*pos); }
+            }
+        }
+        result
+    }
+
+    fn resolve(&self, row: OwnerHit, prior: Option<&ChooserPaint>, down_on_row: bool) -> (bool, bool) {
+        let Some(prior) = prior.filter(|paint| self.valid && paint.visible.contains(&row)) else {
+            return (false, false);
+        };
+        let bound = match self.down {
+            Some(pos) => prior.held.is_none() && row.rect.contains(pos),
+            None => prior.held == Some(row),
+        };
+        let released = bound && self.up.is_some_and(|pos| row.rect.contains(pos));
+        let held = bound && self.held && self.up.is_none() && down_on_row;
+        (released, held)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Review {
     lender: SteamId,
@@ -334,6 +470,7 @@ pub(super) struct Panel {
     dlc_pages: std::collections::BTreeMap<SteamId, usize>,
     review: Option<Review>,
     return_focus: Option<CopyFocus>,
+    chooser_paint: Option<ChooserPaint>,
     // Event-driven replacement precedes the next paint. A previously queued
     // A/touch release must not arm the new rows on that first pass.
     retired_input: bool,
@@ -576,6 +713,8 @@ impl Panel {
     }
 
     pub(super) fn clear_view(&mut self) {
+        // The last paint is only a focus-retirement hint until show takes it;
+        // retired_input prevents it from issuing a gesture to the next view.
         self.retired_input = true;
         self.catalog = None;
         self.dlc_pages.clear();
@@ -730,13 +869,15 @@ impl BigPicture {
             panel.retired_input = true;
             self.focus.current = Some(Id::unique(("family-source", key)));
         } else if self.focus.current == Some(Id::unique(("family-source", key)))
-            || self.focus.current == Some(Id::unique(("family-refresh", key)))
+            || self.focus.current == Some(refresh_row_id(key))
             || self.manage.family_copy.catalog.as_ref().is_some_and(|book| {
                 book.key == key && book.copies.iter().any(|c| {
-                    self.focus.current == Some(Id::unique(("family-owner", key, c.owner)))
+                    self.focus.current == Some(owner_row_id(key, c.owner))
                         || self.focus.current == Some(Id::unique(("family-dlc", key, c.owner)))
                 })
             })
+            || self.manage.family_copy.chooser_paint.as_ref()
+                .is_some_and(|paint| paint.focused_owner(key, self.focus.current))
         {
             self.manage.dismiss_family();
             self.focus.current = Some(Id::unique(("family-source", key)));
@@ -776,6 +917,13 @@ fn family_row_overflow(width:f32,s:f32,label_width:f32,value_width:f32)->bool {
 #[allow(clippy::too_many_arguments)]
 fn family_action_row(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,width:f32,
     id:Id,icon:&str,label:&str,value:&str,short:&str,selected:bool)->super::super::focus::Hit{
+    action_with_geometry(bp, ui, f, y, left, width, id, icon, label, value, short, selected).0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_with_geometry(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,width:f32,
+    id:Id,icon:&str,label:&str,value:&str,short:&str,selected:bool)
+    -> (super::super::focus::Hit, Option<Rect>) {
     let label_width = |caption| paint::text_width(ui.painter(), caption, w::font_semibold(21.0 * f.s));
     let value_font = if f.is_steam_skin() { w::font(15.0 * f.s) } else { w::font_medium(18.0 * f.s) };
     let value_width = paint::text_width(ui.painter(), value, value_font);
@@ -797,11 +945,11 @@ fn family_action_row(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,widt
     let clip=f.view.intersect(ui.clip_rect());
     // Keep logical focus/scroll reveal, but a partly visible row is never an
     // actionable confirmation or page transition. B remains independent.
-    hit.activated = hit.activated && ui.is_enabled() && ui.is_visible()
+    let visible = rect.is_positive() && ui.is_enabled() && ui.is_visible() && clip.contains_rect(rect);
+    hit.activated = hit.activated && visible
         && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
-        && clip.contains_rect(rect)
         && hit.response.as_ref().is_some_and(|response|response.enabled() && clip.contains_rect(response.rect));
-    hit
+    (hit, visible.then_some(rect))
 }
 
 fn copy_use_note(copy_use: CopyUse) -> &'static str {
@@ -910,6 +1058,16 @@ fn wait_for_copy_note() -> &'static str {
     t!("Wait for Steam to update copy availability.")
 }
 
+fn redirect_chooser_focus(bp: &mut BigPicture, id: Id) {
+    // This paint restores logical focus only. Never lend its old down/A to
+    // a newly registered row, even if its ID or rectangle is reused.
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.current = None;
+    bp.preferred = Some(id);
+    bp.focus.moved = true;
+}
+
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mut f32, left: f32, width: f32) {
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let wake = input.as_ref().map(Input::stamp);
@@ -949,6 +1107,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         arm_display_expiry(top, *y);
     };
     let panel = &mut bp.manage.family_copy;
+    let prior = panel.chooser_paint.take();
+    let review_was_open = panel.review.is_some();
     let retired_by_event=std::mem::take(&mut panel.retired_input);
     let mut review_retired=panel.revisit(enabled && scope.is_some(),frame,wake)||retired_by_event;
     if panel.catalog.as_ref().is_some_and(|book| book.key != key || book.scope != scope) {
@@ -996,9 +1156,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     if !enabled {
         return;
     }
+    let review_disappeared = review_was_open && panel.review.is_none();
     if panel.review.is_none() {
         let action = if f.app.state.family.is_none() { t!("Load family copies") } else { t!("Refresh family copies") };
-        let refresh=family_action_row(bp,ui,f,y,left,width,Id::unique(("family-refresh",key)),
+        let refresh=family_action_row(bp,ui,f,y,left,width,refresh_row_id(key),
             icons::REFRESH,action,"",action,false).activated;
         if refresh && !bp.focus.moved && !review_retired {
             bp.manage.family_copy.begin_reload();
@@ -1009,7 +1170,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             return;
         }
     }
+    let return_to_refresh = review_disappeared || prior.as_ref()
+        .is_some_and(|paint| paint.focused_owner(key, bp.focus.current));
     if !bp.manage.family_copy.fresh(key) {
+        if return_to_refresh { redirect_chooser_focus(bp, refresh_row_id(key)); }
         return;
     }
     let panel = &mut bp.manage.family_copy;
@@ -1017,6 +1181,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         panel.catalog = Catalog::read(&f.app.state, key);
     }
     let Some(book) = panel.catalog.take() else {
+        if return_to_refresh { redirect_chooser_focus(bp, refresh_row_id(key)); }
         if let Some(copy) = sole {
             paint_sole_copy(f, y, copy);
         }
@@ -1024,6 +1189,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     };
     if book.key != key || panel.fresh_family != Some(book.family) {
         panel.clear_view();
+        if return_to_refresh { redirect_chooser_focus(bp, refresh_row_id(key)); }
         return;
     }
     if book.complete {
@@ -1162,24 +1328,44 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         }
         return;
     }
-    if let Some(restore) = bp.manage.family_copy.return_focus.take()
-        && restore.retained_by(&book)
-    {
-        bp.focus.current = None;
-        bp.preferred = Some(Id::unique(("family-owner", key, restore.owner)));
-        bp.focus.moved = true;
-    }
+    let actions = chooser_actions(&book);
+    let restore = bp.manage.family_copy.return_focus.take();
+    let viewport = ui.ctx().viewport_id();
+    let redirect = chooser_return(&book, &actions, prior.as_ref(), bp.focus.current,
+        restore.as_ref(), review_disappeared);
+    if let Some(id) = redirect { redirect_chooser_focus(bp, id); }
+    let stable = prior.as_ref().filter(|paint| !review_retired && redirect.is_none()
+        && paint.follows(key, frame, wake, viewport));
+    let pointer = ui.input(|i| OwnerPointer::from_events(&i.raw.events, stable.is_some_and(|paint| paint.held.is_some())));
+    let mut paint = ChooserPaint { key, frame, wake, viewport, actions, visible: Vec::new(), held: None };
     let mut choice = None;
     for copy in &book.copies {
-        let current = Some(copy.owner) == book.preferred;
         let label = identity::label(&f.app.state, copy.owner);
-        let selectable = book.review_target(copy.owner).is_some();
-        let action = if current { t!("PREFERRED COPY") } else if selectable { t!("Select") }
-            else { t!("Unavailable") };
-        let short_owner = copy.short_owner_label();
-        let picked = family_action_row(bp, ui, f, y, left, width, Id::unique(("family-owner", key, copy.owner)),
-            if current { icons::STAR } else { icons::USERS }, &label, action, &short_owner, current).activated;
         let usage_top = *y;
+        let row = OwnerRow::project(&book, copy.owner);
+        if let OwnerRow::Select(target) = row {
+            let id = owner_row_id(key, target.lender);
+            let already_focused = bp.focus.current == Some(id);
+            let short_owner = copy.short_owner_label();
+            let (hit, visible) = action_with_geometry(bp, ui, f, y, left, width, id,
+                icons::USERS, &label, t!("Select"), &short_owner, false);
+            if let Some(rect) = visible {
+                let row_hit = OwnerHit { owner: target.lender, rect };
+                paint.visible.push(row_hit);
+                let (same_release, held) = pointer.resolve(row_hit, stable,
+                    hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on()));
+                if held { paint.held = Some(row_hit); }
+                let primary_click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+                let input_matches = if primary_click { same_release } else {
+                    already_focused && stable.is_some_and(|paint| paint.visible.contains(&row_hit))
+                };
+                if hit.activated && !bp.focus.moved && input_matches {
+                    choice = Some(target.lender);
+                }
+            }
+        } else if let Some(description) = row.description(&label) {
+            note(ui, f, y, left, width, &description);
+        }
         note(ui, f, y, left, width, &copy_use_detail(&f.app.state, &book, copy.owner));
         if book.occupancy.is_some() { arm_display_expiry(usage_top, *y); }
         if !copy.extras.is_empty() {
@@ -1214,12 +1400,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             let text = if book.common.is_empty() { t!("Base game only") } else { t!("Only the common DLC") };
             note(ui, f, y, left, width, text);
         }
-        if picked && selectable && !bp.focus.moved && !review_retired {
-            choice = Some(copy.owner);
-        }
     }
     let panel = &mut bp.manage.family_copy;
     panel.catalog = Some(book);
+    // Until this actual paint an unavailable or newly restored action has
+    // neither an owner registration nor a pointer binding to inherit.
+    panel.chooser_paint = Some(paint);
     if let Some(lender) = choice {
         panel.select(lender, frame, wake);
         ui.ctx().request_repaint();
@@ -2130,6 +2316,187 @@ mod tests {
         state.apply(&Event::FamilyRunningApps {
             steam_id: 7, family_id: 12, apps: vec![model::FamilyRunningApp { app_id, playing_members }],
         });
+    }
+
+    fn chooser_fixture() -> (State, Family) {
+        let (mut state, mut family) = w47_copy_fixture(&[8, 9, 10]);
+        family.members.push(model::FamilyMember {
+            steam_id: 10, role: model::FamilyRole::Adult, ..Default::default()
+        });
+        family.shared_dlc_complete = true;
+        family.shared_dlc = (100..=103).map(|app_id| model::SharedDlc {
+            app_id, parent: 91, name: format!("Fixture DLC #{app_id}"), owners: vec![9],
+        }).collect();
+        w47_copy_catalogue(&mut state, &family);
+        (state, family)
+    }
+
+    #[test]
+    fn w52_family_chooser_only_selects_live_targets_not_preferred_or_unavailable_text() {
+        let key = (7, 91);
+        let (mut state, _) = chooser_fixture();
+        let unknown = Catalog::read(&state, key).unwrap();
+        assert_eq!(OwnerRow::project(&unknown, 8), OwnerRow::Preferred);
+        assert_eq!(OwnerRow::project(&unknown, 9), OwnerRow::Unavailable);
+        assert_eq!(unknown.copy_use(9), CopyUse::Unknown);
+        assert!(chooser_actions(&unknown).is_empty());
+
+        let occupied = model::FamilyPlayingMember { member: 10, owner: 9 };
+        w47_copy_running(&mut state, key.1, vec![occupied]);
+        let busy = Catalog::read(&state, key).unwrap();
+        assert_eq!(busy.copy_use(9), CopyUse::InUse);
+        assert_eq!(OwnerRow::project(&busy, 9), OwnerRow::Unavailable);
+        assert_eq!(chooser_actions(&busy), [10]);
+        let copy = busy.copies.iter().find(|copy| copy.owner == 9).unwrap();
+        assert_eq!(copy.page_count(), 2, "an unavailable owner can still have a real DLC paging button");
+        let (page, next) = copy.page_cursor(0);
+        assert_eq!((page, next), (0, 1));
+        assert_eq!(copy.page(next)[0].0, 103);
+
+        let mut panel = Panel { fresh_for: Some(key.0), catalog: Some(busy), ..Default::default() };
+        panel.select(9, 10, None);
+        assert!(panel.review.is_none() && panel.pending.is_none());
+        w47_copy_running(&mut state, key.1, vec![]);
+        let released = Catalog::read(&state, key).unwrap();
+        assert!(panel.replace_occupancy(released.occupancy.as_ref()));
+        assert_eq!(chooser_actions(&released), [9, 10]);
+        assert!(matches!(OwnerRow::project(&released, 9), OwnerRow::Select(Target { lender: 9, .. })));
+        assert!(panel.review.is_none() && panel.pending.is_none(), "the report does not select or write");
+        assert_eq!(panel.catalog.as_ref().unwrap().preferred, Some(8));
+        assert!(panel.confirm(Some(&released), 11, None).is_none());
+        panel.select(9, 12, None);
+        assert!(panel.review.is_some(), "a new deliberate selection can review");
+        assert!(panel.pending.is_none(), "selection is still not confirmation");
+    }
+
+    #[test]
+    fn w52_family_chooser_rehomes_invalid_focus_without_consuming_new_target_as_a() {
+        let key = (7, 91);
+        let (mut state, mut family) = chooser_fixture();
+        w47_copy_running(&mut state, key.1, vec![]);
+        let live = Catalog::read(&state, key).unwrap();
+        let hint = CopyFocus::new(9, &live);
+        let old = Some(owner_row_id(key, 9));
+        let prior = ChooserPaint {
+            key, frame: 10, wake: None, viewport: egui::ViewportId::ROOT,
+            actions: chooser_actions(&live), visible: Vec::new(), held: None,
+        };
+        assert!(prior.focused_owner(key, old));
+        assert!(!prior.focused_owner((7, 92), old));
+        assert_eq!(chooser_return(&live, &chooser_actions(&live), Some(&prior), old, None, false), None);
+        let occupied = model::FamilyPlayingMember { member: 10, owner: 9 };
+        w47_copy_running(&mut state, key.1, vec![occupied]);
+        let busy = Catalog::read(&state, key).unwrap();
+        for hint in [None, Some(&hint)] {
+            assert_eq!(chooser_return(&busy, &chooser_actions(&busy), Some(&prior), old, hint, false),
+                Some(owner_row_id(key, 10)));
+        }
+        let dlc = Some(Id::unique(("family-dlc", key, 9)));
+        assert_eq!(chooser_return(&busy, &chooser_actions(&busy), Some(&prior), dlc, None, false), None);
+        let mut unknown = busy.clone();
+        assert!(unknown.replace_occupancy(None));
+        assert_eq!(chooser_return(&unknown, &chooser_actions(&unknown), Some(&prior), old, None, false),
+            Some(refresh_row_id(key)));
+        assert_eq!(chooser_return(&unknown, &[], None, None, None, true), Some(refresh_row_id(key)));
+
+        family.shared[0].owners.retain(|owner| *owner != 9);
+        w47_copy_catalogue(&mut state, &family);
+        let removed = Catalog::read(&state, key).unwrap();
+        assert_eq!(chooser_return(&removed, &chooser_actions(&removed), Some(&prior), old, Some(&hint), false),
+            Some(refresh_row_id(key)));
+        assert_ne!(chooser_return(&removed, &chooser_actions(&removed), Some(&prior), old, None, false), old);
+    }
+
+    #[test]
+    fn w52_family_chooser_rejects_old_touch_after_clip_scale_occupancy_or_cover() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let key = (7, 91);
+        let viewport = egui::ViewportId::ROOT;
+        let rect = Rect::from_min_size(pos2(24.0, 32.0), vec2(220.0, 64.0));
+        let row = OwnerHit { owner: 9, rect };
+        let point = rect.center();
+        let edge = |pressed| Event::PointerButton {
+            pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let cancel = Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+            phase: TouchPhase::Cancel, pos: point, force: None,
+        };
+        let mut prior = ChooserPaint {
+            key, frame: 15, wake: None, viewport, actions: vec![9, 10], visible: vec![row], held: None,
+        };
+        let down = OwnerPointer::from_events(&[edge(true)], false);
+        assert_eq!(down.resolve(row, Some(&prior), true), (false, true));
+        assert_eq!(down.resolve(row, Some(&prior), false), (false, false), "egui must own the down");
+        let same_frame_tap = OwnerPointer::from_events(&[edge(true), edge(false), Event::PointerGone], false);
+        assert_eq!(same_frame_tap.resolve(row, Some(&prior), false), (true, false));
+
+        prior.held = Some(row);
+        assert!(prior.follows(key, 16, None, viewport));
+        assert!(!prior.follows(key, 15, None, viewport), "a replay cannot reissue the action");
+        assert!(!prior.follows(key, 17, None, viewport), "the chooser was obscured");
+        assert!(!prior.follows((7, 92), 16, None, viewport));
+        assert_eq!(OwnerPointer::from_events(&[], true).resolve(row, Some(&prior), true), (false, true));
+        let up = OwnerPointer::from_events(&[edge(false)], true);
+        assert_eq!(up.resolve(row, Some(&prior), false), (true, false));
+        for replacement in [
+            OwnerHit { rect: rect.translate(vec2(0.0, 2.0)), ..row },
+            OwnerHit { rect: Rect::from_min_size(rect.min, vec2(220.0, 96.0)), ..row },
+            OwnerHit { owner: 10, ..row },
+        ] {
+            assert!(replacement.rect.contains(point));
+            assert_eq!(up.resolve(replacement, Some(&prior), false), (false, false));
+        }
+        assert_eq!(up.resolve(row, None, false), (false, false), "replacement/cover passes no stable witness");
+        let gone = OwnerPointer::from_events(&[cancel, edge(false)], true);
+        assert_eq!(gone.resolve(row, Some(&prior), false), (false, false));
+        prior.visible.clear();
+        assert_eq!(up.resolve(row, Some(&prior), false), (false, false), "a clipped row was not actionable");
+        prior.visible.push(row);
+        prior.held = None;
+        assert_eq!(up.resolve(row, Some(&prior), false), (false, false), "release cannot resurrect a drained down");
+        assert_eq!(down.resolve(row, Some(&prior), true), (false, true), "new independent contact still works");
+    }
+
+    #[test]
+    fn w52_family_chooser_wraps_passive_long_names_at_scaled_widths() {
+        let ctx = egui::Context::default();
+        let title = "Fixture library member with a very long descriptive and distinctive title ".repeat(5);
+        let unavailable = OwnerRow::Unavailable.description(&title).unwrap();
+        let preferred = OwnerRow::Preferred.description(&title).unwrap();
+        assert!(unavailable.starts_with(&title) && unavailable.ends_with(t!("Unavailable")));
+        assert!(preferred.starts_with(&title) && preferred.ends_with(t!("PREFERRED COPY")));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.25, 1.5] {
+                let visible = paint::wrapped(ui.painter(), pos2(0.0, 0.0), &unavailable,
+                    egui::FontId::proportional(19.0 * scale), egui::Color32::WHITE, 330.0, usize::MAX);
+                assert!(visible.height() > 2.0 * 19.0 * scale);
+                assert!(visible.width() <= 331.0, "wrapped text stays in the narrow column");
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_family_chooser_b_before_a_keeps_restored_owner_inert_on_the_return_paint() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let key = (7, 91);
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.stack.push(Page::GameManage(key.1));
+        bp.manage.family_details = Some(key);
+        bp.manage.family_copy = ready();
+        assert!(bp.cancel_family_review());
+        let panel = &mut bp.manage.family_copy;
+        assert!(panel.retired_input && panel.review.is_none() && panel.pending.is_none());
+        let book = panel.catalog.as_ref().unwrap();
+        let restore = chooser_return(book, &chooser_actions(book), None, bp.focus.current, panel.return_focus.as_ref(), true);
+        assert_eq!(restore, Some(owner_row_id(key, 8)));
+        let book = book.clone();
+        assert!(panel.confirm(Some(&book), 11, None).is_none(), "A after B cannot inherit the old confirmation");
+        bp.focus.current = restore;
+        assert!(bp.cancel_family_review(), "B from a real owner row still closes the chooser");
+        assert!(bp.manage.family_details.is_none());
     }
 
     #[test]

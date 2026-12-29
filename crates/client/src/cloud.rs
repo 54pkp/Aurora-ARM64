@@ -77,13 +77,13 @@ impl CloudCapacity {
 
 /// Pure account metadata: neither request nor response contains a filesystem path.
 /// Missing fields are not zero. Available bytes are derived only from the same reply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PropertiesQuota {
     pub used: Option<u64>,
     pub limit: Option<u64>,
 }
 impl PropertiesQuota {
-    pub fn available(self) -> Option<u64> { Some(self.limit?.saturating_sub(self.used?)) }
+    pub fn available(self) -> Option<u64> { self.limit?.checked_sub(self.used?) }
 }
 impl From<CCloudClientGetAppQuotaUsageResponse> for PropertiesQuota {
     fn from(r: CCloudClientGetAppQuotaUsageResponse) -> Self {
@@ -113,17 +113,337 @@ impl PropertiesQuotaTicket {
     }
 }
 
-/// One quota RPC only. No list, save scan, configured fallback, transfer or automatic retry.
-pub(crate) async fn properties_quota_rpc(conn: &Connection, ticket: &PropertiesQuotaTicket)
-    -> Option<PropertiesQuota>
+/// Optional fields reported together by the same quota response. File counts
+/// do not stand in for byte telemetry, and absence is not zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PropertiesQuotaReadout {
+    pub bytes: PropertiesQuota,
+    pub existing_files: Option<u32>,
+    pub max_files: Option<u32>,
+}
+
+/// Result of one scoped quota read, not a cache or permission receipt. The
+/// actor must still admit the ticket and permit before publishing any result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PropertiesQuotaOutcome {
+    /// Both byte fields are present; the optional file-count pair may be absent.
+    Complete(PropertiesQuotaReadout),
+    /// Some fields are present but a byte field or one reported file count is missing.
+    Partial(PropertiesQuotaReadout),
+    /// A successful response with no quota fields, not a transport failure.
+    Empty,
+    /// The reported usage exceeds its reported limit in at least one pair.
+    /// Keep the observations; do not infer a server or on-device root cause.
+    Conflict(PropertiesQuotaReadout),
+    TimedOut,
+    ServerUnavailable,
+    TransportUnavailable,
+    /// Local catalog or QA admission prevented sending or publishing a read.
+    ScopeUnavailable,
+    PermissionDenied,
+    IdentityLost,
+    InvalidReply,
+    RequestFailed,
+}
+
+impl PropertiesQuotaOutcome {
+    fn from_reply(reply: CCloudClientGetAppQuotaUsageResponse) -> Self {
+        let readout = PropertiesQuotaReadout {
+            existing_files: reply.existing_files,
+            max_files: reply.max_num_files,
+            bytes: reply.into(),
+        };
+        Self::from_readout(readout)
+    }
+
+    fn from_readout(readout: PropertiesQuotaReadout) -> Self {
+        let bytes = (readout.bytes.used, readout.bytes.limit);
+        let files = (readout.existing_files, readout.max_files);
+        if (bytes, files) == ((None, None), (None, None)) {
+            Self::Empty
+        } else if matches!(bytes, (Some(used), Some(limit)) if used > limit)
+            || matches!(files, (Some(used), Some(limit)) if used > limit)
+        {
+            Self::Conflict(readout)
+        } else if matches!(bytes, (Some(_), Some(_)))
+            && matches!(files, (None, None) | (Some(_), Some(_)))
+        {
+            Self::Complete(readout)
+        } else {
+            Self::Partial(readout)
+        }
+    }
+
+    pub(crate) fn from_legacy(quota: Option<PropertiesQuota>) -> Self {
+        match quota {
+            Some(bytes) => Self::from_readout(PropertiesQuotaReadout {
+                bytes, existing_files: None, max_files: None,
+            }),
+            None => Self::RequestFailed,
+        }
+    }
+
+    fn legacy(self) -> Option<PropertiesQuota> {
+        match self {
+            Self::Complete(r) | Self::Partial(r) | Self::Conflict(r) => Some(r.bytes),
+            Self::Empty => Some(PropertiesQuota { used: None, limit: None }),
+            _ => None,
+        }
+    }
+}
+
+/// Visit-local typed state. Pending is not a transport result. The legacy
+/// projection is kept for existing consumers, but never drives the real page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PropertiesQuotaReadStatus {
+    Pending,
+    Finished(PropertiesQuotaOutcome),
+}
+impl PropertiesQuotaReadStatus {
+    pub fn can_retry(self) -> bool {
+        !matches!(self, Self::Pending | Self::Finished(
+            PropertiesQuotaOutcome::Complete(_) | PropertiesQuotaOutcome::PermissionDenied
+                | PropertiesQuotaOutcome::IdentityLost
+        ))
+    }
+
+    pub(crate) fn legacy(self) -> PropertiesQuotaStatus {
+        match self {
+            Self::Pending => PropertiesQuotaStatus::Pending,
+            Self::Finished(outcome) => outcome.legacy()
+                .map_or(PropertiesQuotaStatus::Failed, PropertiesQuotaStatus::Ready),
+        }
+    }
+}
+
+const PROPERTIES_QUOTA_METHOD: &str = "Cloud.ClientGetAppQuotaUsage#1";
+const PROPERTIES_QUOTA_DEADLINE: Duration = Duration::from_secs(15);
+
+fn properties_quota_scope(
+    ticket: &PropertiesQuotaTicket,
+    owner: model::SteamId,
+    logged_on: bool,
+    closed: bool,
+) -> Result<(), PropertiesQuotaOutcome> {
+    // Retain the existing lease check and both connection checks. The actor,
+    // not this transport, owns the current launch epoch and revocable permit.
+    if !ticket.current(owner, ticket.epoch) || !logged_on {
+        Err(PropertiesQuotaOutcome::IdentityLost)
+    } else if closed {
+        Err(PropertiesQuotaOutcome::TransportUnavailable)
+    } else {
+        Ok(())
+    }
+}
+
+fn properties_quota_error(error: net::Error) -> PropertiesQuotaOutcome {
+    use net::{Error, ErrorClass, eresult};
+    use PropertiesQuotaOutcome::*;
+
+    const ERESULT_TIMEOUT: i32 = 16;
+    // Use codes and variants only, not server-provided strings. AccessDenied
+    // alone is not evidence that the currently held identity changed.
+    match error {
+        Error::EResult(ERESULT_TIMEOUT, _) => TimedOut,
+        Error::EResult(eresult::ACCESS_DENIED | eresult::ACCOUNT_LOGON_DENIED, _) => PermissionDenied,
+        Error::EResult(eresult::EXPIRED | eresult::LOGGED_IN_ELSEWHERE
+            | eresult::LOGON_SESSION_REPLACED, _) => IdentityLost,
+        other => match other.classify() {
+            ErrorClass::Timeout => TimedOut,
+            ErrorClass::ServiceTransient => ServerUnavailable,
+            ErrorClass::TransportDrop | ErrorClass::ProxyDrop | ErrorClass::ProxyGateway
+            | ErrorClass::NoServers | ErrorClass::Tls => TransportUnavailable,
+            ErrorClass::Protocol | ErrorClass::TruncatedFrame => InvalidReply,
+            _ => RequestFailed,
+        },
+    }
+}
+
+async fn read_properties_quota_once<F>(
+    app: AppId,
+    deadline: Duration,
+    scope: impl Fn() -> Result<(), PropertiesQuotaOutcome>,
+    call: impl FnOnce(&'static str, CCloudClientGetAppQuotaUsageRequest) -> F,
+) -> PropertiesQuotaOutcome
+where
+    F: std::future::Future<Output = net::Result<CCloudClientGetAppQuotaUsageResponse>>,
 {
-    if !ticket.current(conn.steam_id(), ticket.epoch) || !conn.is_logged_on() || conn.is_closed() { return None; }
-    let request = CCloudClientGetAppQuotaUsageRequest { appid: Some(ticket.app) };
-    let reply: CCloudClientGetAppQuotaUsageResponse = tokio::time::timeout(
-        Duration::from_secs(15), conn.call("Cloud.ClientGetAppQuotaUsage#1", &request)
-    ).await.ok()?.ok()?;
-    (ticket.current(conn.steam_id(), ticket.epoch) && conn.is_logged_on() && !conn.is_closed())
-        .then(|| reply.into())
+    if let Err(outcome) = scope() {
+        return outcome;
+    }
+    let request = CCloudClientGetAppQuotaUsageRequest { appid: Some(app) };
+    let reply = tokio::time::timeout(deadline, call(PROPERTIES_QUOTA_METHOD, request)).await;
+    // Retired or disconnected scope takes precedence over a late result or error.
+    if let Err(outcome) = scope() {
+        return outcome;
+    }
+    match reply {
+        Ok(Ok(reply)) => PropertiesQuotaOutcome::from_reply(reply),
+        Ok(Err(error)) => properties_quota_error(error),
+        Err(_) => PropertiesQuotaOutcome::TimedOut,
+    }
+}
+
+/// Typed downstream entry point, after the existing actor's quota permission
+/// preflight. One RPC only; no list, scan, mutation, caching or retry.
+pub(crate) async fn properties_quota_rpc_outcome(
+    conn: &Connection,
+    ticket: &PropertiesQuotaTicket,
+) -> PropertiesQuotaOutcome {
+    read_properties_quota_once(
+        ticket.app,
+        PROPERTIES_QUOTA_DEADLINE,
+        || properties_quota_scope(ticket, conn.steam_id(), conn.is_logged_on(), conn.is_closed()),
+        |method, request| async move { conn.call(method, &request).await },
+    ).await
+}
+
+/// Legacy projection retained for Option-based callers. Do not send this
+/// alongside the typed route: successful empty remains ready-but-unknown.
+#[allow(dead_code)]
+pub(crate) async fn properties_quota_rpc(
+    conn: &Connection,
+    ticket: &PropertiesQuotaTicket,
+) -> Option<PropertiesQuota> {
+    properties_quota_rpc_outcome(conn, ticket).await.legacy()
+}
+
+#[cfg(test)]
+mod w52_properties_quota_outcome_tests {
+    use super::*;
+    use PropertiesQuotaOutcome::*;
+    use std::cell::Cell;
+    use std::future::{pending, ready};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    type Reply = CCloudClientGetAppQuotaUsageResponse;
+
+    async fn fake_packet(body: &[u8], code: Option<i32>) -> PropertiesQuotaOutcome {
+        let packet = net::Packet {
+            emsg: 0,
+            header: CMsgProtoBufHeader { eresult: code, ..Default::default() },
+            body: body.to_vec(),
+        };
+        let calls = Cell::new(0);
+        let outcome = read_properties_quota_once(10, PROPERTIES_QUOTA_DEADLINE, || Ok(()), |method, req| {
+            calls.set(calls.get() + 1);
+            assert_eq!(method, "Cloud.ClientGetAppQuotaUsage#1");
+            assert_eq!(req.appid, Some(10));
+            // Same envelope check and protobuf decoder as the real Connection::call.
+            ready(packet.check().and_then(|reply| reply.body::<Reply>()))
+        }).await;
+        assert_eq!(calls.get(), 1);
+        outcome
+    }
+
+    #[tokio::test]
+    async fn w52_quota_fake_wire_preserves_blank_partial_and_explicit_zero() {
+        let blank = PropertiesQuota { used: None, limit: None };
+        let zero = PropertiesQuota { used: Some(0), limit: Some(0) };
+        let empty = fake_packet(&[], Some(net::eresult::OK)).await;
+        assert_eq!(empty, Empty);
+        assert_eq!(empty.legacy(), Some(blank));
+        let usage_only = fake_packet(&[0x10, 0], Some(net::eresult::OK)).await;
+        assert!(matches!(usage_only, Partial(r) if r.bytes.used == Some(0) && r.bytes.limit.is_none()));
+        let limit_only = fake_packet(&[0x20, 0], Some(net::eresult::OK)).await;
+        assert!(matches!(limit_only, Partial(r) if r.bytes.used.is_none() && r.bytes.limit == Some(0)));
+        let count_only = fake_packet(&[0x08, 0, 0x18, 5], Some(net::eresult::OK)).await;
+        assert!(matches!(count_only, Partial(r) if r.bytes == blank
+            && r.existing_files == Some(0) && r.max_files == Some(5)));
+        let zero_quota = fake_packet(&[0x10, 0, 0x20, 0], Some(net::eresult::OK)).await;
+        assert!(matches!(zero_quota, Complete(r) if r.bytes == zero));
+        assert_eq!(zero_quota.legacy().and_then(PropertiesQuota::available), Some(0));
+        let partial_counts = fake_packet(&[0x08, 0, 0x10, 0, 0x20, 0], Some(net::eresult::OK)).await;
+        assert!(matches!(partial_counts, Partial(r) if r.bytes == zero && r.max_files.is_none()));
+    }
+
+    #[tokio::test]
+    async fn w52_quota_fake_wire_does_not_masquerade_as_an_ordinary_zero() {
+        let over = fake_packet(&[0x10, 9, 0x20, 8], Some(net::eresult::OK)).await;
+        assert!(matches!(over, Conflict(r) if r.bytes.used == Some(9) && r.bytes.limit == Some(8)));
+        assert_eq!(over.legacy().and_then(PropertiesQuota::available), None);
+        let exhausted = fake_packet(&[0x10, 8, 0x20, 8], Some(net::eresult::OK)).await;
+        assert!(matches!(exhausted, Complete(_)));
+        assert_eq!(exhausted.legacy().and_then(PropertiesQuota::available), Some(0));
+        let files_over = fake_packet(&[0x08, 2, 0x10, 1, 0x18, 1, 0x20, 6], Some(net::eresult::OK)).await;
+        assert!(matches!(files_over, Conflict(r) if r.existing_files == Some(2) && r.max_files == Some(1)));
+        assert_eq!(files_over.legacy().and_then(PropertiesQuota::available), Some(5));
+    }
+
+    #[tokio::test]
+    async fn w52_quota_fake_errors_are_bounded_and_not_empty() {
+        for (code, expected) in [
+            (Some(net::eresult::SERVICE_UNAVAILABLE), ServerUnavailable),
+            (Some(net::eresult::TRY_ANOTHER_CM), ServerUnavailable),
+            (Some(16), TimedOut),
+            (Some(net::eresult::EXPIRED), IdentityLost),
+            (Some(net::eresult::LOGON_SESSION_REPLACED), IdentityLost),
+            (Some(net::eresult::ACCESS_DENIED), PermissionDenied),
+            (Some(net::eresult::ACCOUNT_LOGON_DENIED), PermissionDenied),
+            (None, RequestFailed),
+        ] {
+            let result = fake_packet(&[], code).await;
+            assert_eq!(result, expected);
+            assert_eq!(result.legacy(), None);
+        }
+        assert_eq!(fake_packet(&[0x10, 0x80], Some(net::eresult::OK)).await, InvalidReply);
+        assert_eq!(properties_quota_error(net::Error::Disconnected), TransportUnavailable);
+        assert_eq!(properties_quota_error(net::Error::Timeout), TimedOut);
+        assert_eq!(properties_quota_error(net::Error::EResult(
+            net::eresult::FAIL, "untrusted fixture: request timed out".into(),
+        )), RequestFailed);
+    }
+
+    #[tokio::test]
+    async fn w52_quota_fake_deadline_does_not_retry() {
+        let calls = Cell::new(0);
+        let checks = Cell::new(0);
+        let outcome = read_properties_quota_once(10, Duration::ZERO, || {
+            checks.set(checks.get() + 1);
+            Ok(())
+        }, |_, _| {
+            calls.set(calls.get() + 1);
+            pending::<net::Result<Reply>>()
+        }).await;
+        assert_eq!(outcome, TimedOut);
+        assert_eq!((calls.get(), checks.get()), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn w52_quota_fake_scope_rejects_before_request_and_after_reply() {
+        let live = Arc::new(AtomicBool::new(true));
+        let ticket = PropertiesQuotaTicket {
+            owner: 7, epoch: 4, app: 10, lease: Arc::downgrade(&live),
+        };
+        assert!(!ticket.current(7, 5), "actor still owns epoch admission");
+        let calls = Cell::new(0);
+        for (owner, logged_on, closed, expected) in [
+            (8, true, false, IdentityLost),
+            (7, false, false, IdentityLost),
+            (7, true, true, TransportUnavailable),
+        ] {
+            let result = read_properties_quota_once(ticket.app, PROPERTIES_QUOTA_DEADLINE,
+                || properties_quota_scope(&ticket, owner, logged_on, closed),
+                |_, _| {
+                    calls.set(calls.get() + 1);
+                    ready(Ok(Reply::default()))
+                },
+            ).await;
+            assert_eq!(result, expected);
+        }
+        assert_eq!(calls.get(), 0);
+        let result = read_properties_quota_once(ticket.app, PROPERTIES_QUOTA_DEADLINE,
+            || properties_quota_scope(&ticket, 7, true, false),
+            |_, _| async {
+                calls.set(calls.get() + 1);
+                live.store(false, Ordering::Release);
+                Ok(Reply { existing_bytes: Some(0), max_num_bytes: Some(0), ..Default::default() })
+            },
+        ).await;
+        assert_eq!(result, IdentityLost);
+        assert_eq!(result.legacy(), None);
+        assert_eq!(calls.get(), 1);
+    }
 }
 
 fn apply_quota_readout(report: &mut CloudReport, q: CCloudClientGetAppQuotaUsageResponse) -> Option<u64> {

@@ -1034,6 +1034,7 @@ pub(super) mod notifications;
 pub(super) mod private_apps;
 mod discovery_preferences;
 mod store_preferences;
+mod workshop_search;
 pub use store_preferences::compat_feedback as compatibility_feedback;
 mod cart_scope;
 pub use cart_scope::{Decision, TransactionKind};
@@ -6575,7 +6576,7 @@ struct Online {
     family_launch: crate::family::FamilyLaunchSnapshot,
     store_recs_attempt: u64,
     family_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
-    rich_presence: std::sync::Arc<tokio::sync::Mutex<crate::rich_presence::RichPresenceCache>>,
+    rich_presence: std::sync::Arc<crate::rich_presence::RichPresenceCache>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_since: u64,
     inbox: Inbox,
@@ -8875,8 +8876,8 @@ fn finish_scoped_reconnect(pending: &mut Option<ScopedReconnect>, owner: SteamId
 /// Publish only metadata already fetched with the original live permit.
 fn properties_quota_readout_event(
     ticket: crate::cloud::PropertiesQuotaTicket,
-    quota: Option<crate::cloud::PropertiesQuota>,
-    scope_current: bool,
+    readout: crate::cloud::PropertiesQuotaOutcome,
+    scope: Result<(), crate::cloud::PropertiesQuotaOutcome>,
     policy: &cloud_policy::Policy,
     permit: &cloud_policy::Permit,
 ) -> Event {
@@ -8884,14 +8885,19 @@ fn properties_quota_readout_event(
     // current policy must be applied and enabled, and the original app,
     // root and connection witnesses must all still be live. A revocation
     // followed by re-enable cannot revive that permit.
-    let result = quota.filter(|_| scope_current && policy.enabled(ticket.app) && permit.valid());
-    Event::PropertiesQuotaResult { ticket, result }
+    let outcome = match scope {
+        Err(reason) => reason,
+        Ok(()) if policy.enabled(ticket.app) && permit.valid() => readout,
+        Ok(()) => crate::cloud::PropertiesQuotaOutcome::PermissionDenied,
+    };
+    Event::PropertiesQuotaTypedResult { ticket, outcome }
 }
 
 #[cfg(test)]
 #[test]
 fn w52_properties_quota_readout_keeps_an_accepted_refresh_but_not_a_revocation() {
-    use crate::cloud::{PropertiesQuota as Q, PropertiesQuotaStatus::*};
+    use crate::cloud::{PropertiesQuota as Q, PropertiesQuotaOutcome as Outcome,
+        PropertiesQuotaReadStatus::Finished, PropertiesQuotaStatus::*};
 
     let owner = 7;
     let app_id = 42;
@@ -8919,36 +8925,45 @@ fn w52_properties_quota_readout_keeps_an_accepted_refresh_but_not_a_revocation()
     let visit = (1, 1);
     let ticket = state.begin_properties_quota(app_id, visit, false).unwrap();
     let permit = policy.preflight(app_id).unwrap();
-    let scope = ticket.current(owner, 9);
+    assert!(ticket.current(owner, 9));
+    let scope = Ok(());
     accept(&mut policy, prefs(Vec::new()));
     assert!(!policy.current(issued, app_id));
     assert!(permit.valid());
     let used = Q { used: Some(17), limit: None };
-    state.apply(&properties_quota_readout_event(ticket, Some(used), scope, &policy, &permit));
+    state.apply(&properties_quota_readout_event(ticket, Outcome::from_legacy(Some(used)), scope, &policy, &permit));
     assert_eq!(state.properties_quota_status(app_id, visit), Some(Ready(used)));
 
     for reply in [Q { used: None, limit: Some(240) }, Q { used: None, limit: None }] {
         let retry = state.begin_properties_quota(app_id, visit, true).unwrap();
-        let scope = retry.current(owner, 9);
+        assert!(retry.current(owner, 9));
+        let scope = Ok(());
         let permit = policy.preflight(app_id).unwrap();
-        state.apply(&properties_quota_readout_event(retry, Some(reply), scope, &policy, &permit));
+        state.apply(&properties_quota_readout_event(retry, Outcome::from_legacy(Some(reply)), scope, &policy, &permit));
         assert_eq!(state.properties_quota_status(app_id, visit), Some(Ready(reply)));
         assert_eq!(reply.available(), None); // no data from a previous reply or config
     }
     let retry = state.begin_properties_quota(app_id, visit, true).unwrap();
-    let scope = retry.current(owner, 9);
+    assert!(retry.current(owner, 9));
+    let scope = Ok(());
     let before_revoke = policy.preflight(app_id).unwrap();
     accept(&mut policy, prefs(vec![app_id]));
     accept(&mut policy, prefs(Vec::new()));
     assert!(policy.enabled(app_id) && !before_revoke.valid());
     let both = Q { used: Some(0), limit: Some(0) };
-    state.apply(&properties_quota_readout_event(retry, Some(both), scope, &policy, &before_revoke));
+    state.apply(&properties_quota_readout_event(retry, Outcome::from_legacy(Some(both)), scope, &policy, &before_revoke));
     assert_eq!(state.properties_quota_status(app_id, visit), Some(Failed));
-    let retry = state.begin_properties_quota(app_id, visit, true).unwrap();
-    let scope = retry.current(owner, 9);
+    assert_eq!(state.properties_quota_read_status(app_id, visit), Some(Finished(Outcome::PermissionDenied)));
+    assert!(state.begin_properties_quota(app_id, visit, true).is_none());
+
+    // A deliberate revisit after re-enable gets a new ticket and permit.
+    let followup_visit = (1, 2);
+    let retry = state.begin_properties_quota(app_id, followup_visit, false).unwrap();
+    assert!(retry.current(owner, 9));
+    let scope = Ok(());
     let current = policy.preflight(app_id).unwrap();
-    state.apply(&properties_quota_readout_event(retry, Some(both), scope, &policy, &current));
-    assert_eq!(state.properties_quota_status(app_id, visit), Some(Ready(both)));
+    state.apply(&properties_quota_readout_event(retry, Outcome::from_legacy(Some(both)), scope, &policy, &current));
+    assert_eq!(state.properties_quota_status(app_id, followup_visit), Some(Ready(both)));
     assert_eq!(both.available(), Some(0));
 }
 
@@ -9009,7 +9024,7 @@ async fn online(
     let (region_probe_tx, mut region_probe_rx) = mpsc::unbounded_channel::<crate::RegionProbeReceipt>();
     let mut region_probes = RegionProbeGate::default();
     let (quota_tx, mut quota_rx) = mpsc::unbounded_channel::<(
-        crate::cloud::PropertiesQuotaTicket, cloud_policy::Permit, Option<crate::cloud::PropertiesQuota>
+        crate::cloud::PropertiesQuotaTicket, cloud_policy::Permit, crate::cloud::PropertiesQuotaOutcome
     )>();
     let mut last_quota: Option<crate::cloud::PropertiesQuotaTicket> = None;
     let (manual_app_tx,mut manual_app_rx)=mpsc::unbounded_channel::<ManualAppReceipt>();
@@ -9113,7 +9128,7 @@ async fn online(
         family_launch: Default::default(),
         store_recs_attempt: 0,
         family_gate: family_gate.clone(),
-        rich_presence: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+        rich_presence: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         family_since: download_login,
         inbox: Inbox::default(),
@@ -9797,8 +9812,8 @@ async fn online(
                 if last_quota.as_ref().is_some_and(|latest| latest.same(&ticket))
                     && ticket.current(st.me, st.launch_epoch)
                 {
-                    let scope_current = st.properties_quota_scope_current(&ticket);
-                    sink(properties_quota_readout_event(ticket, result, scope_current, &st.auto_cloud, &permit));
+                    let scope = st.properties_quota_scope(&ticket);
+                    sink(properties_quota_readout_event(ticket, result, scope, &st.auto_cloud, &permit));
                 }
             }
             Some(receipt) = region_probe_rx.recv() => {
@@ -10785,17 +10800,24 @@ async fn online(
                     if !ticket.current(st.me, st.launch_epoch)
                         || last_quota.as_ref().is_some_and(|old| old.same(&ticket)) { continue; }
                     last_quota = Some(ticket.clone());
-                    let permit = st.properties_quota_authorized(&ticket, cloud_revision)
-                        .then(|| st.auto_cloud.preflight(ticket.app)).flatten().filter(|p| p.valid());
-                    let Some(permit) = permit else {
-                        sink(Event::PropertiesQuotaResult { ticket, result: None });
-                        continue;
+                    use crate::cloud::PropertiesQuotaOutcome as Quota;
+                    let permit = st.properties_quota_scope(&ticket).and_then(|()| {
+                        st.auto_cloud.current(cloud_revision, ticket.app)
+                            .then(|| st.auto_cloud.preflight(ticket.app)).flatten().filter(|p| p.valid())
+                            .ok_or(Quota::PermissionDenied)
+                    });
+                    let permit = match permit {
+                        Ok(permit) => permit,
+                        Err(outcome) => {
+                            sink(Event::PropertiesQuotaTypedResult { ticket, outcome });
+                            continue;
+                        }
                     };
                     let (conn, tx) = (st.conn.clone(), quota_tx.clone());
                     tokio::spawn(async move {
                         let result = if permit.valid() {
-                            crate::cloud::properties_quota_rpc(&conn, &ticket).await
-                        } else { None };
+                            crate::cloud::properties_quota_rpc_outcome(&conn, &ticket).await
+                        } else { Quota::PermissionDenied };
                         let _ = tx.send((ticket, permit, result));
                     });
                 }
@@ -13593,10 +13615,7 @@ impl Online {
                                 let (conn, cache, sink_rp) = (self.conn.clone(), self.rich_presence.clone(), sink.clone());
                                 let language = crate::ipc::preferred_steam_ui_language().unwrap_or("english").to_owned();
                                 tokio::spawn(async move {
-                                    let tokens = {
-                                        let mut guard = cache.lock().await;
-                                        guard.fetch(&conn, app_id, &language).await
-                                    };
+                                    let tokens = cache.fetch(&conn, app_id, &language).await;
                                     if let Some(tokens) = tokens
                                         && let Some(resolved) = crate::rich_presence::resolve_rich_presence(&raw, &params, &tokens)
                                     {
@@ -14773,6 +14792,34 @@ impl Online {
 
     #[allow(clippy::too_many_arguments)]
     fn workshop_query(&self, caller: WorkshopQueryCaller, request_id: u64, language: String, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String>, sink: &Sink) {
+        // Only native subscribed nonblank search needs the complete raw scan.
+        // Do not change legacy search, normal Browse or blank server paging.
+        if workshop_search::selected(caller, query_type, &search) {
+            use crate::workshop::subscribed_search::SubscribedSearchRequest;
+            let (owner, launch_epoch) = (self.me, self.launch_epoch);
+            // Keep the same existing source and unconditional scoped sink;
+            // never hold a strong LoginEvents reference in the worker.
+            let source = std::sync::Arc::downgrade(&self.workshop_events);
+            let output = self.workshop_events.chat.clone();
+            let request = SubscribedSearchRequest {
+                owner, launch_epoch, request_id, app_id, language: &language, page, search: &search,
+            };
+            if let Err(error) = workshop_search::admit(
+                request, self.link, self.account != "demo", self.conn.steam_id(),
+                self.conn.is_logged_on() && !self.conn.is_closed(),
+            ) {
+                output(caller.failure(request_id, error.to_string()));
+                return;
+            }
+            let conn = self.conn.clone();
+            tokio::spawn(async move {
+                let request = SubscribedSearchRequest {
+                    owner, launch_epoch, request_id, app_id, language: &language, page, search: &search,
+                };
+                workshop_search::read(&conn, request, source, output).await;
+            });
+            return;
+        }
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(async move {
             if crate::workshop::is_subscribed_query(query_type) {
@@ -15537,16 +15584,25 @@ impl Online {
         });
     }
 
-    /// Pure metadata scope: do not construct a file target/Proton prefix.
-    fn properties_quota_scope_current(&self, ticket: &crate::cloud::PropertiesQuotaTicket) -> bool {
-        ticket.current(self.me, self.launch_epoch) && self.account != "demo" && self.link == Link::Online
-            && self.conn.is_logged_on() && !self.conn.is_closed() && self.conn.steam_id() == self.me
-            && self.apps_fresh && !store::qa_transfers_active()
-            && crate::cloud::ownership::supports_cloud(self.apps.get(&ticket.app).and_then(|a| a.cloud.as_ref()))
-    }
-
-    fn properties_quota_authorized(&self, ticket: &crate::cloud::PropertiesQuotaTicket, revision: u64) -> bool {
-        self.properties_quota_scope_current(ticket) && self.auto_cloud.current(revision, ticket.app)
+    /// Pure metadata scope: preserve every original gate without constructing
+    /// a file target/Proton prefix or treating retired work as a quota result.
+    fn properties_quota_scope(&self, ticket: &crate::cloud::PropertiesQuotaTicket)
+        -> Result<(), crate::cloud::PropertiesQuotaOutcome>
+    {
+        use crate::cloud::PropertiesQuotaOutcome::*;
+        if !ticket.current(self.me, self.launch_epoch) || self.account == "demo" {
+            Err(IdentityLost)
+        } else if self.link != Link::Online || !self.conn.is_logged_on() || self.conn.is_closed() {
+            Err(TransportUnavailable)
+        } else if self.conn.steam_id() != self.me {
+            Err(IdentityLost)
+        } else if !self.apps_fresh || store::qa_transfers_active()
+            || !crate::cloud::ownership::supports_cloud(self.apps.get(&ticket.app).and_then(|a| a.cloud.as_ref()))
+        {
+            Err(ScopeUnavailable)
+        } else {
+            Ok(())
+        }
     }
 
     /// What Steam Cloud needs for this game, if it uses the cloud and the

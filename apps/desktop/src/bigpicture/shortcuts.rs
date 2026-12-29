@@ -7,6 +7,7 @@ use super::screens::{apply_page_target, button, compact_row, empty, heading, lib
 use super::steam_skin::SpPalette;
 use super::steam_ui::modals::zoo;
 use super::{BigPicture, Frame, Page, Tab};
+use crate::builtin::library::{ResolvedShortcutLaunch, ShortcutPropertyDraft, ShortcutPropertyValues};
 use egui::{Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
@@ -3385,7 +3386,7 @@ mod w27_shortcut_action_tests {
     }
 }
 
-type ShortcutLiveStamp = ShortcutActionStamp<crate::builtin::library::ResolvedShortcutLaunch>;
+type ShortcutLiveStamp = ShortcutActionStamp<(ResolvedShortcutLaunch, Option<ShortcutPropertyDraft>)>;
 
 // The per-action cache is temporary only, never authority for another visit.
 
@@ -3628,7 +3629,11 @@ fn sample_shortcut_visit(
     let front = shortcut_detail_active_pass(bp, ui, arg);
     if !bound.observe(sample.as_ref().map(|(_, target)| target), front) {
         if front && had_target {
-            retire_property_ime(ui.ctx());
+            if stage == "properties" {
+                discard_shortcut_properties(bp, ui.ctx());
+            } else {
+                retire_property_ime(ui.ctx());
+            }
             let owns_picker = bp.shortcut_picker.as_ref().is_some_and(|picker| {
                 picker.owner == bound.visit.owner && picker.cover_browser.as_ref()
                     .is_some_and(|browser| browser.target_key == bound.visit.key)
@@ -3666,12 +3671,85 @@ pub(super) fn open_shortcut_detail(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
     true
 }
 
+// A Properties route never learns a new record from drawing the page. Only a
+// witnessed Manage action or a verified local Save issues a new origin.
+#[derive(Clone)]
+struct ShortcutPropertyOrigin<T> {
+    visit: ShortcutVisit,
+    page_epoch: u64,
+    expected: std::sync::Arc<T>,
+}
+
+impl<T: PartialEq> ShortcutPropertyOrigin<T> {
+    fn accepts(&self, visit: &ShortcutVisit, page_epoch: u64, fresh: Option<&T>) -> bool {
+        &self.visit == visit && self.page_epoch == page_epoch
+            && fresh == Some(self.expected.as_ref())
+    }
+
+    fn observe(origin: &mut Option<Self>, visit: &ShortcutVisit, page_epoch: u64,
+        fresh: Option<&T>, front: bool) -> Option<std::sync::Arc<T>> {
+        let verified = origin.as_ref().filter(|origin| origin.accepts(visit, page_epoch, fresh))
+            .map(|origin| origin.expected.clone());
+        if front && verified.is_none() { *origin = None; }
+        verified
+    }
+}
+
+type LiveShortcutPropertyOrigin = ShortcutPropertyOrigin<ShortcutPropertyDraft>;
+const REOPEN_SHORTCUT_PROPERTIES: &str = "Shortcut changed. Reopen Properties.";
+
+fn shortcut_property_origin_id() -> Id { Id::unique("bp-shortcut-property-origin") }
+
+fn read_shortcut_property_source(f: &mut Frame, visit: &ShortcutVisit) -> Option<ShortcutPropertyDraft> {
+    if !visit.current(f) { return None; }
+    with_library(f.app, f.actions, |lib, ctx| {
+        active_shortcut_count(lib, ctx.state, visit.owner)?;
+        lib.shortcut_property_draft(visit.owner, visit.key)
+    }).flatten()
+}
+
+fn arm_shortcut_properties(bp: &mut BigPicture, ctx: &egui::Context,
+    visit: ShortcutVisit, expected: Option<ShortcutPropertyDraft>) {
+    discard_shortcut_properties(bp, ctx);
+    if let Some(expected) = expected {
+        let origin = LiveShortcutPropertyOrigin {
+            visit, page_epoch: bp.page_focus_epoch, expected: std::sync::Arc::new(expected),
+        };
+        ctx.data_mut(|d| d.insert_temp(shortcut_property_origin_id(), origin));
+    }
+}
+
+fn discard_shortcut_properties(bp: &mut BigPicture, ctx: &egui::Context) {
+    let owns_osk = !bp.osk_open() && ctx.data(|d| {
+        d.get_temp::<ShortcutPropertiesEditor>(shortcut_properties_editor_id())
+            .is_some_and(|editor| editor.keyboard.is_some())
+    });
+    forget_shortcut_property_input(ctx);
+    ctx.data_mut(|d| {
+        d.remove::<LiveShortcutPropertyOrigin>(shortcut_property_origin_id());
+        d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id());
+    });
+    if owns_osk {
+        bp.osk.discard_presses();
+        bp.osk.reset_focus();
+    }
+}
+
+fn forget_shortcut_property_input(ctx: &egui::Context) {
+    retire_property_ime(ctx);
+    let key = keyboard_key(ctx);
+    ctx.data_mut(|d| {
+        d.remove::<PropertyKeyboard>(key);
+        d.remove::<Option<FieldInput>>(key.with("input"));
+    });
+}
+
 #[derive(Clone)]
 struct ShortcutPropertiesEditor {
     visit: ShortcutVisit,
     page_epoch: u64,
-    expected: crate::builtin::library::ShortcutPropertyDraft,
-    values: crate::builtin::library::ShortcutPropertyValues,
+    expected: std::sync::Arc<ShortcutPropertyDraft>,
+    values: ShortcutPropertyValues,
     keyboard: Option<usize>,
     keyboard_started: u64,
     limit_rejected: bool,
@@ -3927,6 +4005,96 @@ mod property_keyboard_tests {
     }
 
     #[test]
+    fn w52_shortcut_property_origin_same_name_reorder_recreation_and_missing_readback() {
+        let field = owner();
+        let named_record = (17, 2, "Same title", "  \"fixture workdir\"  ", "--fixture");
+        let other_row = (23, 2, "Same title", "  \"fixture workdir\"  ", "--fixture");
+        let next_version = (17, 3, "Same title", "  \"fixture workdir\"  ", "--fixture");
+        let seed = || Some(ShortcutPropertyOrigin {
+            visit: field.visit.clone(), page_epoch: field.epoch, expected: std::sync::Arc::new(named_record),
+        });
+        let check = |origin: &mut _, source, front| {
+            ShortcutPropertyOrigin::observe(origin, &field.visit, field.epoch, source, front).is_some()
+        };
+        let mut active = seed();
+        let rows = [(field.visit.key.with("other"), other_row), (field.visit.key, named_record)];
+        let reordered = rows.iter().rev().find(|(key, _)| *key == field.visit.key).map(|(_, row)| row);
+        assert!(check(&mut active, reordered, true));
+        assert!(!check(&mut active, Some(&other_row), false));
+        assert!(check(&mut active, Some(&named_record), true)); // outgoing pass did not retire
+        for changed in [Some(&other_row), Some(&next_version), None] {
+            let mut active = seed();
+            assert!(!check(&mut active, changed, true));
+            assert!(active.is_none());
+            assert!(!check(&mut active, Some(&named_record), true));
+        }
+        assert!(check(&mut seed(), Some(&named_record), true)); // explicit new Properties open
+    }
+
+    #[test]
+    fn w52_shortcut_property_origin_refuses_other_owner_login_key_epoch_and_old_press() {
+        let field = owner();
+        let record = (7, 2, "Same title");
+        let origin = ShortcutPropertyOrigin {
+            visit: field.visit.clone(), page_epoch: field.epoch, expected: std::sync::Arc::new(record),
+        };
+        assert!(origin.accepts(&field.visit, field.epoch, Some(&record)));
+        for changed in [
+            ShortcutVisit { owner: 8, ..field.visit.clone() },
+            ShortcutVisit { login: field.visit.login + 1, ..field.visit.clone() },
+            ShortcutVisit { launch_epoch: field.visit.launch_epoch + 1, ..field.visit.clone() },
+            ShortcutVisit { nonce: field.visit.nonce + 1, ..field.visit.clone() },
+            ShortcutVisit { key: field.visit.key.with("recreated"), ..field.visit.clone() },
+        ] {
+            assert!(!origin.accepts(&changed, field.epoch, Some(&record)));
+        }
+        assert!(!origin.accepts(&field.visit, field.epoch + 1, Some(&record)));
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(90.0, 36.0));
+        let stamp = ShortcutActionStamp {
+            visit: field.visit.clone(), page_epoch: field.epoch, stage: "properties", action: "property-args",
+            control: field.visit.property_control(field.slot), online: true, target: origin.expected.clone(),
+            name: String::new(), cover: None, rect, clip: rect.expand(2.0),
+        };
+        let prior = ShortcutActionHistory { stamp: stamp.clone(), frame: 12, focused: true, down: None };
+        assert!(prior.permits(&stamp, 13, true, true, false, false));
+        assert!(prior.permits(&stamp, 13, true, false, true, true));
+        let changed = ShortcutActionStamp { target: std::sync::Arc::new((9, 2, "Same title")), ..stamp.clone() };
+        let reopened = ShortcutActionStamp { page_epoch: field.epoch + 1, ..stamp.clone() };
+        for stale in [changed, reopened] {
+            assert!(!prior.permits(&stale, 13, true, true, false, false));
+            assert!(!prior.permits(&stale, 13, true, false, true, true));
+        }
+        assert!(!prior.permits(&stamp, 14, true, true, false, false));
+    }
+
+    #[test]
+    fn w52_shortcut_property_retire_clears_old_osk_input_without_canceling_new_owner() {
+        let ctx = egui::Context::default();
+        let field = owner();
+        let back = field.visit.detail_control("properties", "back-fixture");
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(field.visit.property_control(field.slot));
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            if ctx.current_pass_index() != 0 { return; }
+            let key = keyboard_key(&ctx);
+            ctx.data_mut(|d| d.insert_temp(key, field.clone()));
+            let mut old_input = vec![(Press::A, false), (Press::Rt, false)];
+            route_property_keyboard(&ctx, field.clone(), &mut old_input);
+            assert!(old_input.is_empty());
+            retire_shortcut_properties_to_back(&mut bp, ui, back);
+            assert_eq!(bp.focus.current, Some(back));
+            assert!(ctx.data(|d| d.get_temp::<PropertyKeyboard>(key)).is_none());
+            assert!(take_property_input(&ctx, &field).is_none());
+            let next = PropertyKeyboard { epoch: field.epoch + 1, opened: field.opened + 1, ..field.clone() };
+            let mut new_input = vec![(Press::B, false), (Press::A, false)];
+            route_property_keyboard(&ctx, next.clone(), &mut new_input);
+            let next_input = take_property_input(&ctx, &next).unwrap();
+            assert!(next_input.back && !next_input.confirm && !next_input.rt);
+            assert!(take_property_input(&ctx, &next).is_none());
+        }).textures_delta.clear();
+    }
+
+    #[test]
     fn w52_shortcut_native_ime_cancel_late_commit_and_exact_same_frame_text() {
         use egui::{Event, ImeEvent, Key, Modifiers};
         let ctx = egui::Context::default();
@@ -4116,19 +4284,27 @@ fn shortcut_properties_page(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut y: f32,
     visit: ShortcutVisit, row: &crate::builtin::library::ShortcutRow,
 ) -> f32 {
-    use crate::builtin::library::{ShortcutPropertyDraft, ShortcutPropertyValues};
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
-    let source = with_library(f.app, f.actions, |lib, ctx| {
-        active_shortcut_count(lib, ctx.state, visit.owner)?;
-        lib.shortcut_property_draft(visit.owner, visit.key)
-    }).flatten();
+    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    let front = bp.active && bp.page() == visit.route("properties")
+        && ui.is_visible() && ui.opacity() >= 0.99 && !ui.ctx().will_discard();
+    let back_id = Id::unique(("shortcut-property-back", visit.owner, visit.key, visit.nonce));
+    let mut origin = ui.ctx().data(|d| d.get_temp::<LiveShortcutPropertyOrigin>(shortcut_property_origin_id()))
+        .filter(|origin| origin.visit == visit && origin.page_epoch == bp.page_focus_epoch);
     let old = ui.ctx().data(|d| d.get_temp::<ShortcutPropertiesEditor>(shortcut_properties_editor_id()))
         .filter(|editor| editor.visit == visit && editor.page_epoch == bp.page_focus_epoch);
-    let stale = old.as_ref().is_some_and(|editor| source.as_ref() != Some(&editor.expected));
-    let mut editor = match (old, source) {
-        (Some(editor), Some(_)) if !stale => Some(editor),
+    let source = origin.as_ref().and_then(|_| read_shortcut_property_source(f, &visit));
+    let had_origin = origin.is_some();
+    let expected = ShortcutPropertyOrigin::observe(&mut origin, &visit, bp.page_focus_epoch, source.as_ref(), front);
+    let draft_conflicts = old.as_ref().is_some_and(|editor| Some(&editor.expected) != expected.as_ref());
+    if front && ((had_origin && expected.is_none()) || draft_conflicts) {
+        retire_shortcut_properties_to_back(bp, ui, back_id);
+    }
+    let expected = expected.filter(|_| !draft_conflicts);
+    let mut editor = match (old, expected) {
+        (Some(editor), Some(_)) => Some(editor),
         (None, Some(expected)) => {
             let mut compatible = vec![(None, t!("Default").to_owned())];
             #[cfg(not(windows))]
@@ -4147,28 +4323,28 @@ fn shortcut_properties_page(
         }
         _ => None,
     };
-    let back_id = Id::unique(("shortcut-property-back", visit.owner, visit.key, visit.nonce));
     let keyboard_open = editor.as_ref().is_some_and(|editor| editor.keyboard.is_some());
     let keyboard_id = keyboard_key(ui.ctx());
-    if bp.page() == visit.route("properties") {
+    if front {
         ui.ctx().data_mut(|d| d.remove::<PropertyKeyboard>(keyboard_id));
     }
     if keyboard_open { bp.focus.pause_frame(); }
     let (_, back) = button(bp, ui, f, back_id, pos2(left, y),
         0.0, Some(icons::CARET_LEFT), t!("Cancel"), Kind::Secondary, None);
-    if back.activated && !keyboard_open && detail_input_allowed(bp, ui, f) {
-        retire_property_ime(ui.ctx());
-        ui.ctx().data_mut(|d| d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id()));
+    if back.activated && !keyboard_open && front && detail_input_allowed(bp, ui, f) {
+        discard_shortcut_properties(bp, ui.ctx());
         bp.back(f.now);
         return y - top + 72.0 * s;
     }
     if bp.focus.current.is_none() { bp.preferred = Some(back_id); }
     y += 85.0 * s;
     let Some(mut editor) = editor.take() else {
-        if bp.page() == visit.route("properties") { retire_property_ime(ui.ctx()); }
-        ui.ctx().data_mut(|d| d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id()));
-        let msg = if stale { "Shortcut changed. Reopen Properties." } else { t!("Running") };
-        let r = paint::wrapped(ui.painter(), pos2(left, y), msg,
+        let msg = if row.running {
+            format!("{}. {REOPEN_SHORTCUT_PROPERTIES}", t!("Running"))
+        } else {
+            REOPEN_SHORTCUT_PROPERTIES.to_owned()
+        };
+        let r = paint::wrapped(ui.painter(), pos2(left, y), &msg,
             ui::widgets::font(18.0 * s), f.t.text_dim, width, 3);
         return r.bottom() - top + 40.0 * s;
     };
@@ -4207,7 +4383,8 @@ fn shortcut_properties_page(
         }
     }
     let mut requested = None;
-    for (slot, label) in [t!("Name"), t!("Target"), t!("Start in"), t!("Launch Options")].into_iter().enumerate() {
+    for (slot, (label, action)) in [(t!("Name"), "property-name"), (t!("Target"), "property-target"),
+        (t!("Start in"), "property-start-in"), (t!("Launch Options"), "property-args")].into_iter().enumerate() {
         let r = paint::wrapped(ui.painter(), pos2(left, y), label,
             ui::widgets::font_semibold(17.0 * s), f.t.text, width, 2);
         y = r.bottom() + 6.0 * s;
@@ -4227,6 +4404,7 @@ fn shortcut_properties_page(
         } else {
             let id = editor_id(slot);
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s));
+            let controller_before = bp.focus.controller_press_on(id);
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
             let steam = f.is_steam_skin();
             let radius = paint::radius(if steam { 2.0 * s } else { 6.0 * s });
@@ -4245,7 +4423,12 @@ fn shortcut_properties_page(
             } else {
                 paint_shortcut_property_preview(ui.painter(), inner, value, font, f.t.text);
             }
-            if hit.activated && live && settled && super::recording_full_rect(rect, f.view.intersect(ui.clip_rect())) {
+            let stamp = ShortcutActionStamp {
+                visit: visit.clone(), page_epoch: editor.page_epoch, stage: "properties", action,
+                control: id, online: f.app.state.online(), target: editor.expected.clone(),
+                name: String::new(), cover: None, rect, clip,
+            };
+            if visible_shortcut_action(bp, ui, stamp, &hit, controller_before, settled, live && requested.is_none()) {
                 requested = Some(slot);
             }
             y += 72.0 * s;
@@ -4255,9 +4438,19 @@ fn shortcut_properties_page(
     let pin_label = pin.map(|index| editor.compatible[index].1.as_str()).unwrap_or("Unavailable");
     let label = format!("{}: {}", t!("Compatibility"), pin_label);
     let pin_id = editor_id(4);
-    let (_, pick) = button(bp, ui, f, pin_id, pos2(left, y), 0.0, Some(icons::GEAR), &label,
+    let pin_at = pos2(left, y);
+    let pin_width = paint::pill_width(ui, true, &label, s);
+    let controller_before = bp.focus.controller_press_on(pin_id);
+    let (_, pick) = button(bp, ui, f, pin_id, pin_at, 0.0, Some(icons::GEAR), &label,
         if editor.compatible.len() > 1 { Kind::Secondary } else { Kind::Muted }, None);
-    if pick.activated && live && settled && editor.compatible.len() > 1 {
+    let stamp = ShortcutActionStamp {
+        visit: visit.clone(), page_epoch: editor.page_epoch, stage: "properties", action: "property-compat",
+        control: pin_id, online: f.app.state.online(), target: (editor.expected.clone(), editor.values.pin.clone()),
+        name: String::new(), cover: None,
+        rect: shortcut_button_hit_rect(pin_at, pin_width, s, paint::is_steam_skin_ctx(ui.ctx())), clip,
+    };
+    if visible_shortcut_action(bp, ui, stamp, &pick, controller_before, settled,
+        live && requested.is_none() && editor.compatible.len() > 1) {
         let index = pin.map_or(0, |i| (i + 1) % editor.compatible.len());
         editor.values.pin = editor.compatible[index].0.clone();
     }
@@ -4275,45 +4468,55 @@ fn shortcut_properties_page(
         if dirty && !too_long { Kind::Primary } else { Kind::Muted }, None);
     // The previous frame must have painted this exact complete draft. Input-only
     // changes never commit on the same frame or via the OSK confirm key.
-    let stamp: ShortcutActionStamp<(ShortcutPropertyDraft, ShortcutPropertyValues)> = ShortcutActionStamp {
-        visit: visit.clone(), page_epoch: bp.page_focus_epoch, stage: "properties", action: "save",
+    let stamp = ShortcutActionStamp {
+        visit: visit.clone(), page_epoch: editor.page_epoch, stage: "properties", action: "save",
         control: id, online: f.app.state.online(), target: (editor.expected.clone(), editor.values.clone()),
         name: row.name.clone(), cover: row.custom_cover.clone(),
-        rect: shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx())),
-        clip: f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect()),
+        rect: shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx())), clip,
     };
     let apply = visible_shortcut_action(bp, ui, stamp, &save, controller_before, settled,
         live && dirty && !too_long && requested.is_none());
     if apply {
         let result = with_library(f.app, f.actions, |lib, ctx| {
             active_shortcut_count(lib, ctx.state, visit.owner)?;
-            let saved = lib.commit_shortcut_properties(&editor.expected, editor.values.clone());
-            Some(saved.map(|key| (key, lib.resolve_shortcut_launch_by_key(key))))
+            let fresh = lib.shortcut_property_draft(visit.owner, visit.key);
+            if !origin.as_ref()?.accepts(&visit, editor.page_epoch, fresh.as_ref()) { return None; }
+            let saved = lib.commit_shortcut_properties(editor.expected.as_ref(), editor.values.clone());
+            Some(saved.map(|key| {
+                let readback = lib.shortcut_property_draft(visit.owner, key)
+                    .filter(|draft| editor.expected.same_instance(draft) && draft.values == editor.values);
+                (key, lib.resolve_shortcut_launch_by_key(key), readback)
+            }))
         }).flatten();
         match result {
-            Some(Ok((key, target))) => {
+            Some(Ok((key, target, readback))) => {
                 let mut next = visit.clone();
                 next.key = key;
                 reanchor_edited_shortcut(bp, &visit, &next);
                 let properties_scroll = *bp.scroller("page");
-                ui.ctx().data_mut(|d| {
-                    d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id());
-                    d.insert_temp(shortcut_visit_id(), BoundShortcutVisit { visit: next.clone(), target });
-                });
+                let can_rearm = target.is_some() && readback.is_some();
+                ui.ctx().data_mut(|d| d.insert_temp(shortcut_visit_id(),
+                    BoundShortcutVisit { visit: next.clone(), target }));
                 let route = next.route("properties");
                 bp.replace_top(route.clone(), f.now);
-                if bp.page() == route {
+                if bp.page() == route && can_rearm {
+                    arm_shortcut_properties(bp, ui.ctx(), next.clone(), readback);
                     *bp.scroller("page") = properties_scroll;
                     bp.focus.current = Some(next.property_control(5));
                     bp.focus.by_pointer = false;
                     bp.focus.pause_frame();
+                } else {
+                    discard_shortcut_properties(bp, ui.ctx());
                 }
                 f.actions.push(Action::Toast(t!("Saved").into()));
                 ui.ctx().request_repaint();
                 return y - top + 76.0 * s;
             }
             Some(Err(error)) => f.actions.push(Action::Toast(crate::builtin::library::format_generic_io_error(error))),
-            None => f.actions.push(Action::Toast(t!("No matching games").into())),
+            None => {
+                retire_shortcut_properties_to_back(bp, ui, back_id);
+                return y - top + 76.0 * s;
+            }
         }
     }
     if editor.limit_rejected || too_long {
@@ -4359,14 +4562,27 @@ fn shortcut_properties_page(
         }
         ui.ctx().request_repaint();
     }
-    if let Some(slot) = editor.keyboard && bp.page() == visit.route("properties")
-        && bp.page_focus_epoch == editor.page_epoch {
-        let owner = PropertyKeyboard { visit: visit.clone(), epoch: editor.page_epoch,
-            slot, opened: editor.keyboard_started };
-        ui.ctx().data_mut(|d| d.insert_temp(keyboard_id, owner));
+    if front && bp.page_focus_epoch == editor.page_epoch {
+        ui.ctx().data_mut(|d| {
+            if let Some(slot) = editor.keyboard {
+                let owner = PropertyKeyboard { visit: visit.clone(), epoch: editor.page_epoch,
+                    slot, opened: editor.keyboard_started };
+                d.insert_temp(keyboard_id, owner);
+            }
+            d.insert_temp(shortcut_properties_editor_id(), editor);
+        });
     }
-    ui.ctx().data_mut(|d| d.insert_temp(shortcut_properties_editor_id(), editor));
     y - top + 105.0 * s
+}
+
+fn retire_shortcut_properties_to_back(bp: &mut BigPicture, ui: &Ui, back: Id) {
+    discard_shortcut_properties(bp, ui.ctx());
+    *bp.scroller("page") = Default::default();
+    bp.focus.current = Some(back);
+    bp.focus.by_pointer = false;
+    bp.focus.pause_frame();
+    bp.preferred = Some(back);
+    ui.ctx().request_repaint();
 }
 
 pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, arg: Option<&str>) -> f32 {
@@ -4393,7 +4609,10 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
             }
         }
         y += 70.0 * s;
-        empty(bp, ui, f, y, icons::CONTROLLER, t!("No matching games"), "", None);
+        let properties = ui.ctx().data(|d| d.get_temp::<LiveShortcutVisit>(shortcut_visit_id()))
+            .is_some_and(|bound| bound.visit.stage(arg) == Some("properties"));
+        let hint = if properties { REOPEN_SHORTCUT_PROPERTIES } else { "" };
+        empty(bp, ui, f, y, icons::CONTROLLER, t!("No matching games"), hint, None);
         return y - top + 320.0 * s;
     };
     if bp.shortcut_picker.is_some() {
@@ -4409,6 +4628,7 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     if stage == "properties" {
         return shortcut_properties_page(bp, ui, f, top, y, visit, &row);
     }
+    let properties_source = (stage == "manage").then(|| read_shortcut_property_source(f, &visit)).flatten();
     let button_id = |name: &str| visit.detail_control(stage, name);
     let manual_scroll = ui.input(|i| shortcut_manual_scroll(f.stick_scroll, i));
     let settled = {
@@ -4434,8 +4654,9 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
         let activated = if name != "back" {
             let stamp = ShortcutLiveStamp {
                 visit: visit.clone(), page_epoch: bp.page_focus_epoch, stage, action: name, control: id,
-                online: f.app.state.online(), target: target.clone(), name: row.name.clone(),
-                cover: row.custom_cover.clone(),
+                online: f.app.state.online(),
+                target: (target.clone(), if name == "properties" { properties_source.clone() } else { None }),
+                name: row.name.clone(), cover: row.custom_cover.clone(),
                 rect: hit_rect, clip,
             };
             let live = shortcut_action_scope_open(bp, ui, f, &visit, stage);
@@ -4488,9 +4709,23 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
         {
             match action {
                 "play" if !fresh.running => launch_shortcut(bp, ui, f, &fresh),
-                "manage" | "properties" => {
+                "manage" => {
                     bp.focus.current = Some(button_id(action));
                     bp.open(visit.route(action), f.now);
+                },
+                "properties" => {
+                    let expected = read_shortcut_property_source(f, &visit);
+                    if expected != properties_source {
+                        f.actions.push(Action::Toast(REOPEN_SHORTCUT_PROPERTIES.into()));
+                        ui.ctx().request_repaint();
+                    } else {
+                        bp.focus.current = Some(button_id(action));
+                        let route = visit.route(action);
+                        bp.open(route.clone(), f.now);
+                        if bp.page() == route {
+                            arm_shortcut_properties(bp, ui.ctx(), visit.clone(), expected);
+                        }
+                    }
                 },
                 "cover" if !fresh.running => {
                     let scroll = *bp.scroller("page");

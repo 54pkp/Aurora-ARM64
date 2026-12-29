@@ -3614,6 +3614,12 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        // Navigation has already installed the destination. Retire the
+        // Settings Audio worker before any other paint or page transition
+        // can leave a live old write ticket. In-page pickers never arrive.
+        if self.page() != Page::Settings || !self.settings.is_section(settings::AUDIO) {
+            self.settings.retire_audio_visit();
+        }
         steam_ui::compat_feedback::retire(self);
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
@@ -3963,7 +3969,8 @@ impl BigPicture {
             && !self.cloud_conflict.is_open() && !self.launch_dialog
             && self.menu.is_none() && self.quick_access.is_none()
             && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none()
-            && collections::close_account_create_keyboard(self) {
+            && (collections::close_account_create_keyboard(self)
+                || collections::close_hidden_readonly_detail(self)) {
             return;
         }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]

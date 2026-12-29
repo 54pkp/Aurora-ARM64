@@ -5,7 +5,7 @@
 pub mod compat_feedback;
 
 use super::discovery_preferences::{AuthenticatedStore, EXPIRED};
-use crate::{StoreAccountPreferences, discovery::QueueReadLane};
+use crate::{StoreAccountExcludedTags, StoreAccountPreferences, discovery::QueueReadLane};
 use model::SteamId;
 use net::Connection;
 use prost::{Message, encoding};
@@ -94,7 +94,12 @@ fn decode_preferences(body: &[u8]) -> Result<StoreAccountPreferences, String> {
             }
         }
         // Missing panel is unknown; present valid empty list is known zero.
-        result.excluded_tag_count = valid.then_some(ids.len());
+        if valid {
+            result.excluded_tag_count = Some(ids.len());
+            let mut sorted = ids.into_iter().collect::<Vec<_>>();
+            sorted.sort_unstable();
+            result.excluded_tag_ids = StoreAccountExcludedTags::from_sorted(&sorted);
+        }
     }
     Ok(result)
 }
@@ -151,21 +156,42 @@ mod tests {
         assert_eq!((data.platform_windows,data.platform_mac,data.platform_linux),(Some(false),Some(true),Some(true)));
         assert_eq!((data.hide_store_broadcast,data.disable_microtrailers),(Some(true),Some(false)));
         assert_eq!(data.excluded_tag_count, Some(2));
+        assert_eq!(data.excluded_tag_ids.as_ref().map(StoreAccountExcludedTags::as_slice), Some(&[7, 11][..]));
         let absent = decode_preferences(&[]).unwrap();
         assert_eq!(absent.platform_linux, None);
         assert_eq!(absent.excluded_tag_count, None);
+        assert!(absent.excluded_tag_ids.is_none());
         let empty = decode_preferences(&envelope(vec![vec![]], vec![vec![]])).unwrap();
         assert_eq!(empty.platform_linux, None);
         assert_eq!(empty.excluded_tag_count, Some(0));
+        assert_eq!(empty.excluded_tag_ids.as_ref().map(StoreAccountExcludedTags::as_slice), Some(&[][..]));
         let ambiguous = decode_preferences(&envelope(vec![vec![0x28,1,0x28,0]], vec![
             ExcludedTags { entries: vec![vec![8,7], vec![8,7]] }.encode_to_vec()
         ])).unwrap();
         assert_eq!(ambiguous.platform_linux, None);
         assert_eq!(ambiguous.excluded_tag_count, None);
+        assert!(ambiguous.excluded_tag_ids.is_none());
         assert!(decode_preferences(&envelope(vec![vec![],vec![]], vec![])).is_err());
         assert!(decode_preferences(&envelope(vec![], vec![vec![],vec![]])).is_err());
         assert!(decode_preferences(&[0x0a, 0x08, 0x28]).is_err());
         assert!(decode_preferences(&vec![0;MAX_REPLY+1]).is_err());
+    }
+
+    #[test]
+    fn w52_store_account_tag_sets_not_counts_and_invalid_entries_fail_closed() {
+        let decode = |entries: Vec<Vec<u8>>| {
+            decode_preferences(&envelope(vec![], vec![ExcludedTags { entries }.encode_to_vec()]))
+                .unwrap()
+        };
+        let first = decode(vec![vec![8, 11], vec![8, 7]]);
+        let second = decode(vec![vec![8, 11], vec![8, 9]]);
+        assert_eq!(first.excluded_tag_count, second.excluded_tag_count);
+        assert_eq!(first.excluded_tag_ids.as_ref().map(StoreAccountExcludedTags::as_slice), Some(&[7, 11][..]));
+        assert_eq!(second.excluded_tag_ids.as_ref().map(StoreAccountExcludedTags::as_slice), Some(&[9, 11][..]));
+        for bad in [vec![], vec![8, 0], vec![8, 9, 8, 9], vec![8, 7]] {
+            let value = decode(vec![vec![8, 7], bad]);
+            assert!(value.excluded_tag_count.is_none() && value.excluded_tag_ids.is_none());
+        }
     }
 
     #[tokio::test]

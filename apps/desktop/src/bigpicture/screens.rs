@@ -9,6 +9,7 @@ pub(crate) mod community_news;
 pub(super) mod hub_reader;
 pub(super) mod library_search;
 mod library_search_entry;
+mod store_editions;
 mod friends_voice;
 mod group_voice;
 pub(super) mod account_privacy;
@@ -15338,12 +15339,14 @@ fn store_tile_discount(owned: bool, price: &store::Price) -> Option<String> {
     (price.discount > 0 && !owned).then(|| format!("-{}%", price.discount))
 }
 
-fn store_app_buy_label(details: Option<&store::Details>) -> String {
-    let price = details.and_then(crate::builtin::localized_details_price).unwrap_or_default();
-    if price.is_empty() {
-        t!("Buy in the store window").to_string()
+fn store_app_buy_label(cart_add_ready: bool) -> String {
+    // The existing action adds a particular package or opens the store.
+    // An AppDetails app-level price is not a quote for that package, and
+    // even a source-matched edition comparison is browse-only.
+    if cart_add_ready {
+        t!("Add to cart").to_string()
     } else {
-        t!("Buy for {price}", price = price)
+        t!("Buy in the store window").to_string()
     }
 }
 
@@ -15464,9 +15467,14 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
     y = header.bottom() + 44.0 * s;
 
+    // Compare source-proven versions before the existing action strip.
+    // The comparison never selects a package or changes purchase authority.
+    let main_id = Id::unique(("bp-sa-main", id));
+    if steam_skin {
+        store_editions::show(bp, ui, f, &mut y, id, details.as_deref(), main_id);
+    }
     // Buttons: open it, get it, or remember it.
     let x = left;
-    let main_id = Id::unique(("bp-sa-main", id));
     bp.preferred = Some(main_id);
     let free = details.as_ref().is_some_and(|d| d.is_free);
     if owned {
@@ -15491,7 +15499,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         let label = if in_cart {
             t!("In cart").to_string()
         } else {
-            store_app_buy_label(details.as_deref())
+            store_app_buy_label(pkg_id.is_some() && cart_ticket.is_some())
         };
         let (r, hit) = button(bp, ui, f, main_id, pos2(x, y), 280.0 * s, Some(icons::CART), &label, Kind::Primary, None);
         if hit.activated {
@@ -25893,21 +25901,24 @@ mod store_price_tests {
             assert_eq!(store_tile_price(false, &discounted), "¥ 34.00");
             assert_eq!(store_tile_discount(false, &discounted).as_deref(), Some("-50%"));
 
-            // Store app buy button localizes raw price_text and 0-cent details.
+            // App-level price localization remains intact for displays of
+            // app data, but is no longer a package purchase button quote.
             let mut details = store::Details::default();
-            assert_eq!(store_app_buy_label(None), t!("Buy in the store window"));
-            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy in the store window"));
+            assert_eq!(crate::builtin::localized_details_price(&details), None);
+            assert_eq!(store_app_buy_label(false), t!("Buy in the store window"));
+            assert_eq!(store_app_buy_label(true), t!("Add to cart"));
 
             details.price_text = Some("Free to Play".into());
-            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "免费"));
+            assert_eq!(crate::builtin::localized_details_price(&details).as_deref(), Some("免费"));
             details.price_text = Some("Free".into());
-            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "免费"));
+            assert_eq!(crate::builtin::localized_details_price(&details).as_deref(), Some("免费"));
             details.price_text = Some("$19.99".into());
-            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "$19.99"));
+            assert_eq!(crate::builtin::localized_details_price(&details).as_deref(), Some("$19.99"));
             details.price = Some(zero_cent);
-            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "免费"));
+            assert_eq!(crate::builtin::localized_details_price(&details).as_deref(), Some("免费"));
             details.price = Some(discounted);
-            assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "¥ 34.00"));
+            assert_eq!(crate::builtin::localized_details_price(&details).as_deref(), Some("¥ 34.00"));
+            assert_eq!(store_app_buy_label(true), t!("Add to cart"));
         });
     }
 

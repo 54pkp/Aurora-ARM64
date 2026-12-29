@@ -1,7 +1,8 @@
 //! Game-owned Steam Rich Presence dictionaries and bounded display expansion.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use model::AppId;
@@ -10,6 +11,8 @@ use net::Connection;
 const RPC: &str = "Community.GetAppRichPresenceLocalization#1";
 const CACHE_CAPACITY: usize = 64;
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const FETCH_BUDGET: Duration = Duration::from_secs(2);
+const RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_TOKENS: usize = 512;
 const MAX_DICTIONARY_BYTES: usize = 128 * 1024;
 const MAX_OUTPUT: usize = 4096;
@@ -99,59 +102,160 @@ fn select_dictionary(response: LocalizationResponse, appid: i32, language: &str)
 pub async fn fetch(conn: &Connection, app_id: AppId, language: &str) -> Option<Tokens> {
     let appid = i32::try_from(app_id).ok().filter(|id| *id > 0)?;
     let language = canonical_language(language)?;
-    if !conn.is_logged_on() {
+    if !conn.is_logged_on() || conn.is_closed() {
         return None;
     }
     let request = LocalizationRequest { appid, language };
-    let response: LocalizationResponse = conn.call(RPC, &request).await.ok()?;
+    let response: LocalizationResponse = tokio::time::timeout(FETCH_BUDGET, conn.call(RPC, &request))
+        .await.ok()?.ok()?;
+    if !conn.is_logged_on() || conn.is_closed() {
+        return None;
+    }
     select_dictionary(response, request.appid, &request.language)
 }
 
 type CacheKey = (AppId, String);
 
-/// Session-owned LRU with bounded entry count, bounded dictionaries and TTL.
+fn cache_key(app_id: AppId, language: &str) -> Option<CacheKey> {
+    i32::try_from(app_id).ok().filter(|id| *id > 0)?;
+    Some((app_id, canonical_language(language)?))
+}
+
+/// One cache belongs to the signed-in session. Only the short LRU lookup
+/// takes the map lock; the potentially slow dictionary read is per app/language.
 #[derive(Default)]
 pub struct RichPresenceCache {
-    entries: HashMap<CacheKey, (Instant, Arc<Tokens>)>,
+    slots: Mutex<CacheSlots>,
+}
+
+#[derive(Default)]
+struct CacheSlots {
+    entries: HashMap<CacheKey, Arc<tokio::sync::Mutex<CacheEntry>>>,
     order: VecDeque<CacheKey>,
 }
 
-impl RichPresenceCache {
-    pub async fn fetch(&mut self, conn: &Connection, app_id: AppId, language: &str) -> Option<Arc<Tokens>> {
-        let key = (app_id, canonical_language(language)?);
-        if let Some(tokens) = self.get(&key) {
-            return Some(tokens);
-        }
-        let tokens = Arc::new(fetch(conn, app_id, &key.1).await?);
-        self.insert(key, Arc::clone(&tokens));
-        Some(tokens)
-    }
+#[derive(Default)]
+enum CacheEntry {
+    #[default]
+    Empty,
+    Ready {
+        created: Instant,
+        tokens: Arc<Tokens>,
+    },
+    RetryAfter(Instant),
+}
 
-    fn get(&mut self, key: &CacheKey) -> Option<Arc<Tokens>> {
-        let (created, tokens) = self.entries.get(key)?;
-        if created.elapsed() >= CACHE_TTL {
-            self.entries.remove(key);
-            self.order.retain(|entry| entry != key);
-            return None;
-        }
-        let tokens = Arc::clone(tokens);
-        self.touch(key);
-        Some(tokens)
+impl CacheEntry {
+    fn can_evict(&self, now: Instant) -> bool {
+        !matches!(self, Self::RetryAfter(until) if now < *until)
     }
+}
 
-    fn insert(&mut self, key: CacheKey, tokens: Arc<Tokens>) {
-        if self.entries.len() >= CACHE_CAPACITY && !self.entries.contains_key(&key)
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.entries.remove(&oldest);
+impl CacheSlots {
+    fn slot(&mut self, key: CacheKey, now: Instant) -> Option<Arc<tokio::sync::Mutex<CacheEntry>>> {
+        if let Some(entry) = self.entries.get(&key).cloned() {
+            self.touch(&key);
+            return Some(entry);
         }
+
+        if self.entries.len() >= CACHE_CAPACITY {
+            // Do not evict a key with a live request/follower, nor a failed
+            // key during its retry window: either could cause duplicate RPCs.
+            // Under full pressure, a new key falls back without issuing a call.
+            let victim = self
+                .order
+                .iter()
+                .find(|candidate| {
+                    self.entries.get(*candidate).is_some_and(|entry| {
+                        Arc::strong_count(entry) == 1
+                            && entry.try_lock().is_ok_and(|state| state.can_evict(now))
+                    })
+                })
+                .cloned()?;
+            self.entries.remove(&victim);
+            self.order.retain(|entry| entry != &victim);
+        }
+
+        let entry = Arc::new(tokio::sync::Mutex::new(CacheEntry::Empty));
+        self.entries.insert(key.clone(), Arc::clone(&entry));
         self.touch(&key);
-        self.entries.insert(key, (Instant::now(), tokens));
+        Some(entry)
     }
 
     fn touch(&mut self, key: &CacheKey) {
         self.order.retain(|entry| entry != key);
         self.order.push_back(key.clone());
+    }
+}
+
+impl RichPresenceCache {
+    pub async fn fetch(&self, conn: &Connection, app_id: AppId, language: &str) -> Option<Arc<Tokens>> {
+        let key = cache_key(app_id, language)?;
+        if !conn.is_logged_on() || conn.is_closed() {
+            return None;
+        }
+        let tokens = self.fetch_with(key, FETCH_BUDGET, Instant::now, || fetch(conn, app_id, language))
+            .await?;
+        (conn.is_logged_on() && !conn.is_closed()).then_some(tokens)
+    }
+
+    fn slot(&self, key: CacheKey, now: Instant) -> Option<Arc<tokio::sync::Mutex<CacheEntry>>> {
+        self.slots.lock().ok()?.slot(key, now)
+    }
+
+    /// A single deadline covers both joining an existing same-key request and
+    /// performing a fresh RPC; different keys never wait on this key's mutex.
+    async fn fetch_with<F, Fut>(
+        &self,
+        key: CacheKey,
+        budget: Duration,
+        now: impl Fn() -> Instant,
+        load: F,
+    ) -> Option<Arc<Tokens>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<Tokens>>,
+    {
+        let deadline = tokio::time::Instant::now() + budget;
+        let slot = self.slot(key, now())?;
+        let mut entry = tokio::time::timeout_at(deadline, slot.lock()).await.ok()?;
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let started = now();
+        match &*entry {
+            CacheEntry::Ready { created, tokens }
+                if started.saturating_duration_since(*created) < CACHE_TTL =>
+            {
+                return Some(Arc::clone(tokens));
+            }
+            CacheEntry::RetryAfter(until) if started < *until => return None,
+            _ => {}
+        }
+
+        // Stamp before awaiting the loader as well: dropping the future must
+        // release the keyed lock without causing an immediate retry storm.
+        *entry = CacheEntry::RetryAfter(started + RETRY_BACKOFF);
+        let loaded = tokio::time::timeout_at(deadline, load())
+            .await
+            .ok()
+            .flatten()
+            .filter(|tokens| !tokens.is_empty() && tokio::time::Instant::now() < deadline);
+        let finished = now();
+        match loaded {
+            Some(tokens) => {
+                let tokens = Arc::new(tokens);
+                *entry = CacheEntry::Ready {
+                    created: finished,
+                    tokens: Arc::clone(&tokens),
+                };
+                Some(tokens)
+            }
+            None => {
+                *entry = CacheEntry::RetryAfter(finished + RETRY_BACKOFF);
+                None
+            }
+        }
     }
 }
 
@@ -294,19 +398,211 @@ mod tests {
         assert_eq!(resolve_rich_presence("#a", &args, &repetitive), None);
     }
 
-    #[test]
-    fn cache_keys_by_app_language_and_evicts_least_recently_used() {
-        let mut cache = RichPresenceCache::default();
-        let tokens = Arc::new(Tokens::new());
+    fn dictionary() -> Tokens {
+        Tokens::from([("#status".into(), "Synthetic".into())])
+    }
+
+    async fn unexpected_load(reason: &str) -> Option<Tokens> {
+        panic!("{reason}")
+    }
+
+    #[tokio::test]
+    async fn cache_keys_by_app_language_and_evicts_least_recently_used() {
+        let cache = RichPresenceCache::default();
         for app_id in 1..=CACHE_CAPACITY as AppId {
-            cache.insert((app_id, "english".into()), Arc::clone(&tokens));
+            cache.fetch_with(cache_key(app_id, "english").unwrap(), FETCH_BUDGET, Instant::now,
+                || async { Some(dictionary()) }).await.unwrap();
         }
-        assert!(cache.get(&(1, "english".into())).is_some());
-        assert!(cache.get(&(1, "french".into())).is_none());
-        cache.insert((1, "french".into()), tokens);
-        assert_eq!(cache.entries.len(), CACHE_CAPACITY);
-        assert!(cache.get(&(2, "english".into())).is_none());
-        assert!(cache.get(&(1, "english".into())).is_some());
-        assert!(cache.get(&(1, "french".into())).is_some());
+        let cached = || unexpected_load("cache hit must not issue a load");
+        assert!(cache.fetch_with(cache_key(1, "english").unwrap(), FETCH_BUDGET, Instant::now, cached).await.is_some());
+        assert!(!cache.slots.lock().unwrap().entries.contains_key(&cache_key(1, "french").unwrap()));
+        assert!(cache.fetch_with(cache_key(1, "french").unwrap(), FETCH_BUDGET, Instant::now,
+            || async { Some(dictionary()) }).await.is_some());
+        {
+            let slots = cache.slots.lock().unwrap();
+            assert_eq!(slots.entries.len(), CACHE_CAPACITY);
+            assert!(!slots.entries.contains_key(&cache_key(2, "english").unwrap()));
+        }
+        assert!(cache.fetch_with(cache_key(1, "english").unwrap(), FETCH_BUDGET, Instant::now, cached).await.is_some());
+        assert!(cache.fetch_with(cache_key(1, "french").unwrap(), FETCH_BUDGET, Instant::now, cached).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn failure_backoff_is_session_app_language_scoped_and_does_not_slide() {
+        use std::cell::Cell;
+        let cache = RichPresenceCache::default();
+        let start = Instant::now();
+        let time = Cell::new(start);
+        let calls = Cell::new(0);
+        let fail = || async { calls.set(calls.get() + 1); None };
+        let english = cache_key(42, "english").unwrap();
+        assert_eq!(english, cache_key(42, " ENGLISH ").unwrap());
+        assert!(cache.fetch_with(english.clone(), FETCH_BUDGET, || time.get(), fail).await.is_none());
+        // Suppress consecutive requests and no sliding deadline.
+        for delta in [Duration::ZERO, Duration::from_secs(1), RETRY_BACKOFF - Duration::from_millis(1)] {
+            time.set(start + delta);
+            assert!(cache.fetch_with(english.clone(), FETCH_BUDGET, || time.get(), fail).await.is_none());
+        }
+        assert_eq!(calls.get(), 1);
+        assert!(cache.fetch_with(cache_key(42, "french").unwrap(), FETCH_BUDGET, || time.get(),
+            || async { Some(dictionary()) }).await.is_some());
+        assert!(cache.fetch_with(cache_key(43, "english").unwrap(), FETCH_BUDGET, || time.get(),
+            || async { Some(dictionary()) }).await.is_some());
+        // A new signed-in session has its own cache.
+        let other_session = RichPresenceCache::default();
+        assert!(other_session.fetch_with(english.clone(), FETCH_BUDGET, || time.get(),
+            || async { Some(dictionary()) }).await.is_some());
+        time.set(start + RETRY_BACKOFF);
+        let retry = || async { calls.set(calls.get() + 1); Some(dictionary()) };
+        let recovered = cache.fetch_with(english.clone(), FETCH_BUDGET, || time.get(), retry).await.unwrap();
+        assert_eq!(recovered["#status"], "Synthetic");
+        assert_eq!(calls.get(), 2);
+        assert!(cache.fetch_with(english, FETCH_BUDGET, || time.get(), fail).await.is_some());
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_key_coalesces_without_holding_back_other_keys() {
+        let cache = RichPresenceCache::default();
+        let english = cache_key(42, "english").unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let leader = cache.fetch_with(english.clone(), FETCH_BUDGET, Instant::now, || async {
+            entered_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            Some(dictionary())
+        });
+        let observe = async {
+            entered_rx.await.unwrap();
+            let follower = cache.fetch_with(english, FETCH_BUDGET, Instant::now,
+                || unexpected_load("same-key follower must not load a second dictionary"));
+            let independent = async {
+                for key in [cache_key(43, "english").unwrap(), cache_key(42, "french").unwrap()] {
+                    assert!(cache.fetch_with(key, FETCH_BUDGET, Instant::now,
+                        || async { Some(dictionary()) }).await.is_some());
+                }
+                release_tx.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(follower, independent);
+            result.unwrap()
+        };
+        let (first, second) = tokio::join!(leader, observe);
+        assert!(Arc::ptr_eq(&first.unwrap(), &second));
+    }
+
+    #[tokio::test]
+    async fn concurrent_failed_key_coalesces_and_cools_down_without_blocking_another_game() {
+        let cache = RichPresenceCache::default();
+        let key = cache_key(42, "english").unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let leader = cache.fetch_with(key.clone(), FETCH_BUDGET, Instant::now, || async {
+            entered_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            None
+        });
+        let observe = async {
+            entered_rx.await.unwrap();
+            let follower = cache.fetch_with(key.clone(), FETCH_BUDGET, Instant::now,
+                || unexpected_load("same-key follower must share failed attempt"));
+            let independent = async {
+                assert!(cache.fetch_with(cache_key(43, "english").unwrap(), FETCH_BUDGET, Instant::now,
+                    || async { Some(dictionary()) }).await.is_some());
+                release_tx.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(follower, independent);
+            result
+        };
+        let (first, second) = tokio::join!(leader, observe);
+        assert!(first.is_none());
+        assert!(second.is_none());
+        assert!(cache.fetch_with(key, FETCH_BUDGET, Instant::now,
+            || unexpected_load("shared failure must enter cooldown")).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn one_wait_budget_times_out_and_preserves_failure_backoff() {
+        let cache = RichPresenceCache::default();
+        let key = cache_key(42, "english").unwrap();
+        let start = Instant::now();
+        // No real RPC: a permanently pending synthetic loader.
+        assert!(cache.fetch_with(key.clone(), Duration::from_millis(10), || start,
+            std::future::pending::<Option<Tokens>>).await.is_none());
+        assert!(cache.fetch_with(key.clone(), FETCH_BUDGET, || start,
+            || unexpected_load("timed out load must enter backoff")).await.is_none());
+        assert!(cache.fetch_with(key, FETCH_BUDGET, || start + RETRY_BACKOFF,
+            || async { Some(dictionary()) }).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn waiting_follower_has_its_own_deadline_and_never_starts_an_rpc() {
+        let cache = RichPresenceCache::default();
+        let key = cache_key(42, "english").unwrap();
+        let slot = cache.slot(key.clone(), Instant::now()).unwrap();
+        let guard = slot.lock().await;
+        assert!(cache.fetch_with(key.clone(), Duration::from_millis(10), Instant::now,
+            || unexpected_load("waiting follower must not load")).await.is_none());
+        drop(guard);
+        assert!(cache.fetch_with(key, FETCH_BUDGET, Instant::now,
+            || async { Some(dictionary()) }).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn dropped_loader_leaves_a_short_retry_window() {
+        let cache = RichPresenceCache::default();
+        let key = cache_key(42, "english").unwrap();
+        let start = Instant::now();
+        {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let load = cache.fetch_with(key.clone(), FETCH_BUDGET, || start, || async {
+                entered_tx.send(()).unwrap();
+                std::future::pending::<Option<Tokens>>().await
+            });
+            tokio::pin!(load);
+            tokio::select! {
+                _ = &mut load => panic!("synthetic loader unexpectedly finished"),
+                result = entered_rx => result.unwrap(),
+            }
+        }
+        assert!(cache.fetch_with(key.clone(), FETCH_BUDGET, || start,
+            || unexpected_load("cancelled load must not be retried immediately")).await.is_none());
+        assert!(cache.fetch_with(key, FETCH_BUDGET, || start + RETRY_BACKOFF,
+            || async { Some(dictionary()) }).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn full_retry_budget_remains_bounded_without_eviction_storm() {
+        let cache = RichPresenceCache::default();
+        let start = Instant::now();
+        for app_id in 1..=CACHE_CAPACITY as AppId {
+            assert!(cache.fetch_with(cache_key(app_id, "english").unwrap(), FETCH_BUDGET, || start,
+                || async { None }).await.is_none());
+        }
+        let fresh = cache_key(CACHE_CAPACITY as AppId + 1, "english").unwrap();
+        assert!(cache.fetch_with(fresh.clone(), FETCH_BUDGET, || start,
+            || unexpected_load("all bounded slots in cooldown")).await.is_none());
+        assert!(cache.fetch_with(cache_key(1, "english").unwrap(), FETCH_BUDGET, || start,
+            || unexpected_load("cooldown must not be evicted")).await.is_none());
+        assert_eq!(cache.slots.lock().unwrap().entries.len(), CACHE_CAPACITY);
+        assert!(cache.fetch_with(fresh, FETCH_BUDGET, || start + RETRY_BACKOFF,
+            || async { Some(dictionary()) }).await.is_some());
+        assert_eq!(cache.slots.lock().unwrap().entries.len(), CACHE_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn empty_dictionary_is_retryable_and_positive_ttl_is_preserved() {
+        let cache = RichPresenceCache::default();
+        let key = cache_key(42, "english").unwrap();
+        let start = Instant::now();
+        assert!(cache.fetch_with(key.clone(), FETCH_BUDGET, || start,
+            || async { Some(Tokens::new()) }).await.is_none());
+        let ready = start + RETRY_BACKOFF;
+        assert!(cache.fetch_with(key.clone(), FETCH_BUDGET, || ready,
+            || async { Some(dictionary()) }).await.is_some());
+        assert!(cache.fetch_with(key.clone(), FETCH_BUDGET, || ready + CACHE_TTL - Duration::from_millis(1),
+            || unexpected_load("positive TTL should still hold")).await.is_some());
+        let result = cache.fetch_with(key, FETCH_BUDGET, || ready + CACHE_TTL,
+            || async { Some(Tokens::from([("#status".into(), "Recovered".into())])) }).await.unwrap();
+        assert_eq!(result["#status"], "Recovered");
     }
 }
