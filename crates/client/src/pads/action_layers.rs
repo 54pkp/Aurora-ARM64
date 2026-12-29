@@ -460,6 +460,57 @@ impl R5Runtime {
     }
 }
 
+/// A deliberate per-action-set choice. Old banks have no override marker and
+/// retain exactly the same legacy precedence, including their saved R5 entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum R5BankOverride {
+    #[default]
+    Inherit,
+    Unbound,
+    Program(#[serde(deserialize_with = "deserialize_r5_bank_program")] R5Program),
+}
+
+fn deserialize_r5_bank_program<'de, D>(deserializer: D) -> Result<R5Program, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    // A new scoped Program must name its main action. Legacy R5Program's
+    // permissive empty-object default would otherwise implicitly bind Y.
+    if value.get("main").is_none() {
+        return Err(serde::de::Error::missing_field("main"));
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
+}
+
+impl R5BankOverride {
+    pub(crate) fn is_inherit(&self) -> bool {
+        matches!(self, Self::Inherit)
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        match self {
+            Self::Program(p) => p.bounded() == p,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn runtime_program(self) -> Option<R5Program> {
+        match self {
+            Self::Inherit => None,
+            // Own the input but produce no events. None would let the
+            // legacy paddle binding or source reorder take over.
+            Self::Unbound => Some(R5Program {
+                main: R5Button::Unbound,
+                sub: R5Button::Unbound,
+                ..Default::default()
+            }),
+            Self::Program(program) => Some(program),
+        }
+    }
+}
+
 /// Advanced virtual-pad programs in physical SDL order R4, L4, R5, L5.
 /// A missing entry does not own its input; legacy/reorder mappings may use it.
 /// An explicitly configured program owns the source even while it emits zero.
