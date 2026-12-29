@@ -18,31 +18,56 @@ fn current_hdr_label(sampled: Option<bool>) -> String {
     }
 }
 
+// The read-only requests belong to the menu's captured wake and live/demo
+// surface. This is not a hardware/color application or connector lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadScope {
+    wake: u64,
+    demo: bool,
+}
+
+struct ScopedRead<T> {
+    scope: ReadScope,
+    receiver: oneshot::Receiver<Option<T>>,
+    task: JoinHandle<()>,
+}
+
+impl<T> ScopedRead<T> {
+    fn poll(&mut self) -> Option<(ReadScope, Option<T>)> {
+        match self.receiver.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            result => Some((self.scope, result.unwrap_or_default())),
+        }
+    }
+}
+
+impl<T> Drop for ScopedRead<T> {
+    fn drop(&mut self) {
+        // Receiver retirement is the authority boundary, even if the async
+        // completion was already queued before abort took effect.
+        self.task.abort();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
-    pending: Option<(oneshot::Receiver<Option<Report>>, JoinHandle<()>)>,
+    pending: Option<ScopedRead<Report>>,
     result: Option<Option<Report>>,
     requested: bool,
     demo: Option<bool>,
-    counters: Option<(oneshot::Receiver<Option<OutputSummary>>, JoinHandle<()>)>,
+    counters: Option<ScopedRead<OutputSummary>>,
     snapshot: Option<View>,
     summary: Option<OutputSummary>,
     last_wake_epoch: u64,
 }
 
-impl Drop for Panel {
-    fn drop(&mut self) {
-        if let Some((_, task)) = self.counters.take() {
-            task.abort();
-        }
-        self.clear_check();
-    }
-}
-
 impl Panel {
     // Even a stop and restart of the same game invalidates this menu window.
     pub(super) fn invalidate(&mut self) {
-        let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
+        self.invalidate_at(crate::odin_resume::recovery::global_wake_epoch());
+    }
+
+    fn invalidate_at(&mut self, wake_epoch: u64) {
         *self = Self::default();
         self.last_wake_epoch = wake_epoch;
         self.requested = true;
@@ -69,16 +94,52 @@ impl Panel {
 
     pub(super) fn clear_check(&mut self) {
         self.result = None;
-        if let Some((_, task)) = self.pending.take() {
-            task.abort();
-        }
+        self.pending = None;
     }
 
     pub(super) fn enter(&mut self, demo: bool) {
+        self.prepare_view(demo, crate::odin_resume::recovery::global_wake_epoch());
+    }
+
+    fn prepare_view(&mut self, demo: bool, wake: u64) -> ReadScope {
+        // A wake reset removes the old surface flag. Rebind the actual
+        // current surface after resetting, before admitting any reply.
+        self.sync_wake_epoch(wake);
         if self.demo.is_some_and(|old| old != demo) {
-            self.invalidate();
+            self.invalidate_at(wake);
         }
         self.demo = Some(demo);
+        ReadScope { wake, demo }
+    }
+
+    fn poll_summary(&mut self, demo: bool, wake_now: impl FnOnce() -> u64) -> ReadScope {
+        let reply = self.counters.as_mut().and_then(ScopedRead::poll);
+        // Read the real epoch after draining the channel, not only before
+        // it. A wake can retire an already-delivered old result mid-pass.
+        let current = self.prepare_view(demo, wake_now());
+        if let Some((scope, summary)) = reply {
+            self.counters = None;
+            if scope == current {
+                self.record_before_menu(summary);
+            }
+        } else if self.counters.as_ref().is_some_and(|read| read.scope != current) {
+            self.counters = None;
+        }
+        current
+    }
+
+    fn poll_check(&mut self, demo: bool, wake_now: impl FnOnce() -> u64) -> ReadScope {
+        let reply = self.pending.as_mut().and_then(ScopedRead::poll);
+        let current = self.prepare_view(demo, wake_now());
+        if let Some((scope, report)) = reply {
+            self.pending = None;
+            if scope == current {
+                self.result = Some(report);
+            }
+        } else if self.pending.as_ref().is_some_and(|read| read.scope != current) {
+            self.pending = None;
+        }
+        current
     }
 
     /// Before-menu receipt readiness is not a current output observation.
@@ -134,7 +195,7 @@ impl Panel {
     }
 
     pub(super) fn before(&mut self, rows: &mut DrawerRows<'_>, frame: &Frame<'_>) {
-        let _ = self.sync_wake_epoch(crate::odin_resume::recovery::global_wake_epoch());
+        let scope = self.prepare_view(frame.app.demo, crate::odin_resume::recovery::global_wake_epoch());
         if !self.requested {
             self.requested = true;
             if let Some(request) = Request::detect(frame.app.demo) {
@@ -145,14 +206,14 @@ impl Panel {
                         ctx.request_repaint();
                     }
                 });
-                self.counters = Some((rx, task));
+                self.counters = Some(ScopedRead { scope, receiver: rx, task });
             }
         }
-        if let Some((rx, _)) = &mut self.counters {
-            match rx.try_recv() {
-                Err(oneshot::error::TryRecvError::Empty) => {}
-                other => self.record_before_menu(other.unwrap_or(None)),
-            }
+        let current = self.poll_summary(frame.app.demo, crate::odin_resume::recovery::global_wake_epoch);
+        if current != scope {
+            // A mid-pass wake retired the old receiver before a new query
+            // could be started. One repaint permits the new one-shot read.
+            rows.ui.ctx().request_repaint();
         }
         let Some(snapshot) = self.snapshot else { return };
         qa_caption(rows, t!("Before opening the menu · Last 2 s"));
@@ -175,22 +236,13 @@ impl Panel {
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, frame: &Frame<'_>) {
         rows.separator();
         qa_caption(rows, t!("Direct scanout and color"));
-        let wake = crate::odin_resume::recovery::global_wake_epoch();
-        let _ = self.sync_wake_epoch(wake);
+        let painted_scope = self.poll_check(frame.app.demo, crate::odin_resume::recovery::global_wake_epoch);
         if !frame.app.demo {
-            let sampled = scoped_color_feedback_for_wake(wake).and_then(|receipt| receipt.hdr);
+            let sampled = scoped_color_feedback_for_wake(painted_scope.wake).and_then(|receipt| receipt.hdr);
             rows.note(&current_hdr_label(sampled));
         }
-        if let Some((rx, _)) = self.pending.as_mut() {
-            match rx.try_recv() {
-                Err(oneshot::error::TryRecvError::Empty) => {
-                    rows.note(t!("Reading display capabilities…"));
-                }
-                result => {
-                    self.result = Some(result.unwrap_or_default());
-                    self.pending = None;
-                }
-            }
+        if self.pending.is_some() {
+            rows.note(t!("Reading display capabilities…"));
         }
         if let Some(result) = &self.result {
             if frame.app.demo {
@@ -246,6 +298,13 @@ impl Panel {
             false,
         ) && self.pending.is_none()
         {
+            let scope = self.prepare_view(frame.app.demo, crate::odin_resume::recovery::global_wake_epoch());
+            if scope != painted_scope {
+                // The press belonged to the retired diagnostics paint.
+                // Only a fresh choice on the new surface starts a read.
+                rows.ui.ctx().request_repaint();
+                return;
+            }
             let (tx, rx) = oneshot::channel();
             let ctx = rows.ui.ctx().clone();
             let demo = frame.app.demo;
@@ -259,7 +318,7 @@ impl Panel {
                     ctx.request_repaint();
                 }
             });
-            self.pending = Some((rx, task));
+            self.pending = Some(ScopedRead { scope, receiver: rx, task });
             self.result = None;
             rows.ui.ctx().request_repaint();
         }
@@ -380,10 +439,10 @@ mod tests {
         let task = rt.spawn(async {
             std::future::pending::<()>().await;
         });
-        panel.counters = Some((rx, task));
+        panel.counters = Some(ScopedRead { scope: ReadScope { wake: 2, demo: false }, receiver: rx, task });
         let (caps_tx, caps_rx) = oneshot::channel();
         let caps_task = rt.spawn(std::future::pending::<()>());
-        panel.pending = Some((caps_rx, caps_task));
+        panel.pending = Some(ScopedRead { scope: ReadScope { wake: 2, demo: false }, receiver: caps_rx, task: caps_task });
 
         // Same wake epoch is a no-op: no recurring refresh.
         assert!(!panel.sync_wake_epoch(2));
@@ -404,6 +463,78 @@ mod tests {
         panel.requested = true;
         assert!(!panel.sync_wake_epoch(3));
         assert!(panel.requested);
+    }
+
+    #[test]
+    fn w52_color_replies_recheck_the_real_wake_after_channel_drain() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = rt.enter();
+        let mut panel = Panel::default();
+        let old = panel.prepare_view(true, 10);
+        let (tx, receiver) = oneshot::channel();
+        let task = rt.spawn(std::future::pending::<()>());
+        panel.counters = Some(ScopedRead { scope: old, receiver, task });
+        panel.requested = true;
+        assert!(tx.send(Some(summary_of("DSI-1", true))).is_ok());
+        let (tx, receiver) = oneshot::channel();
+        let task = rt.spawn(std::future::pending::<()>());
+        panel.pending = Some(ScopedRead { scope: old, receiver, task });
+        assert!(tx.send(Some(panel_report())).is_ok());
+
+        // The old message was already delivered before the epoch changed.
+        // The after-drain witness wins and keeps the actual demo binding.
+        let current = panel.poll_summary(true, || 11);
+        assert_eq!(current, ReadScope { wake: 11, demo: true });
+        assert_eq!(panel.demo, Some(true));
+        assert!(panel.summary.is_none() && panel.snapshot.is_none() && panel.result.is_none());
+        assert!(panel.counters.is_none() && panel.pending.is_none());
+        assert!(!panel.requested, "next paint may request exactly one fresh summary");
+
+        let fresh = summary_of("HDMI-A-1", false);
+        let (tx, receiver) = oneshot::channel();
+        let task = rt.spawn(std::future::pending::<()>());
+        panel.counters = Some(ScopedRead { scope: current, receiver, task });
+        panel.requested = true;
+        assert!(tx.send(Some(fresh.clone())).is_ok());
+        assert_eq!(panel.poll_summary(true, || 11), current);
+        assert_eq!(panel.summary.as_ref(), Some(&fresh), "the fresh demo keeps its actual sampled HDR bit");
+        assert_eq!(panel.demo, Some(true));
+
+        let (tx, receiver) = oneshot::channel();
+        let task = rt.spawn(std::future::pending::<()>());
+        panel.pending = Some(ScopedRead { scope: current, receiver, task });
+        assert!(tx.send(Some(panel_report())).is_ok());
+        assert_eq!(panel.poll_check(true, || 12), ReadScope { wake: 12, demo: true });
+        assert!(panel.result.is_none() && panel.pending.is_none() && panel.summary.is_none());
+    }
+
+    #[test]
+    fn w52_color_leave_and_surface_switch_retire_only_owned_requests() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = rt.enter();
+        let mut panel = Panel::default();
+        let live = panel.prepare_view(false, 21);
+        let (old_tx, receiver) = oneshot::channel();
+        let task = rt.spawn(std::future::pending::<()>());
+        panel.pending = Some(ScopedRead { scope: live, receiver, task });
+        panel.clear_check(); // production leave-section/close-check path
+        assert!(old_tx.send(Some(panel_report())).is_err());
+
+        let (tx, receiver) = oneshot::channel();
+        let task = rt.spawn(std::future::pending::<()>());
+        panel.pending = Some(ScopedRead { scope: live, receiver, task });
+        assert!(tx.send(Some(panel_report())).is_ok());
+        let demo = panel.poll_check(true, || 21);
+        assert_eq!(demo, ReadScope { wake: 21, demo: true });
+        assert!(panel.result.is_none() && panel.pending.is_none());
+        let (tx, receiver) = oneshot::channel();
+        let task = rt.spawn(std::future::pending::<()>());
+        panel.pending = Some(ScopedRead { scope: demo, receiver, task });
+        assert!(tx.send(Some(panel_report())).is_ok());
+        assert_eq!(panel.poll_check(true, || 21), demo);
+        assert!(matches!(panel.result, Some(Some(_))), "fresh exact-surface read remains usable");
+        panel.clear_check();
+        assert!(panel.result.is_none());
     }
 
     #[test]
@@ -431,7 +562,7 @@ mod tests {
         let task = rt.spawn(async {
             std::future::pending::<()>().await;
         });
-        panel.counters = Some((rx, task));
+        panel.counters = Some(ScopedRead { scope: ReadScope { wake: 2, demo: false }, receiver: rx, task });
 
         panel.reset_for_wake(3);
         assert!(panel.summary.is_none());
