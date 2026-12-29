@@ -2,7 +2,7 @@
 //! like Steam's "Compare achievements".
 
 use super::{HubView, Io, View};
-use crate::bigpicture::{self as bp,RunningAchievementControl as AchControl};
+use crate::bigpicture::{self as bp,RunningAchievementControl as AchControl,LauncherAchievementControl as PadControl};
 use crate::builtin::achievement_summary::{completion_stats, model_global_percent};
 use client::Command;
 use client::hub::Request;
@@ -20,6 +20,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     let detail_page = running.is_none() && !io.overlay
         && crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
     if !detail_page { hv.ach_page = AchievementPage::default(); }
+    let launcher=detail_page.then(||bp::launcher_achievement_input(ui,io.state,app,friend)).flatten();
     if let Some(input)=running{
         ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
         if !input.allowed{return;}
@@ -139,7 +140,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             ui.label(w::text(t!("Couldn't refresh achievements. Showing previous results."), 13.0, t.text_dim));
             if io.state.online() {
                 let response=w::button(ui,t,Some(icons::REFRESH),t!("Try again"),w::Kind::Secondary,w::Size::Sm);
-                let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::RetryRefresh)}else{response.clicked()};
+                let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::RetryRefresh)}
+                else if launcher.is_some(){bp::launcher_achievement_control(ui,&response,PadControl::RetryRefresh)}else{response.clicked()};
                 if accepted{io.send(Command::LoadAchievements{app_id:app,language:lang.clone()});}
             }
         });
@@ -163,7 +165,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             if !detail_page { if let Some((done, total)) = progress { summary_only(ui, t, io.state, done, total); } }
             let e = error.to_string();
             let message=t!("Couldn't load achievements: {error}", error=e);
-            let again=if running.is_some(){
+            let again=if running.is_some()||launcher.is_some(){
                 let mut accepted=false;
                 ui.vertical_centered(|ui|{
                     ui.add_space(40.0);
@@ -173,7 +175,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                     ui.add_space(8.0);
                     if io.state.online(){
                         let response=w::button(ui,t,Some(icons::REFRESH),t!("Try again"),w::Kind::Secondary,w::Size::Sm);
-                        accepted=bp::running_achievement_control(ui,&response,AchControl::RetryError);
+                        accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::RetryError)}
+                            else{bp::launcher_achievement_control(ui,&response,PadControl::RetryError)};
                     }
                 });
                 accepted
@@ -245,9 +248,10 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                     (true, "#Achievements_Tab_GlobalAchievements", "Global Achievements"),
                 ] {
                     let label = i18n::steam_loc_or(token, fallback);
-                    if ui.selectable_label(hv.ach_page.global == global, label).clicked()
-                        && !hv.ach_page.editing && !ui.ctx().will_discard()
-                    {
+                    let response=ui.selectable_label(hv.ach_page.global == global,label);
+                    let hit=if launcher.is_some(){bp::launcher_achievement_control(ui,&response,PadControl::Tab(global))}
+                        else{response.clicked()};
+                    if hit && !hv.ach_page.editing && !ui.ctx().will_discard() {
                         if hv.ach_page.global != global {
                             hv.ach_page.global = global;
                             ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
@@ -257,7 +261,12 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             });
         });
         let previous_query = hv.ach_page.query.clone();
-        detail_search(ui, t, &mut hv.ach_page);
+        if launcher.is_some(){
+            if let Some(text)=bp::launcher_achievement_take_search(ui){
+                hv.ach_page.draft=text;hv.ach_page.submit_search();
+            }
+        }
+        ui.add_enabled_ui(launcher.is_none_or(|i|i.allowed),|ui|detail_search(ui, t, &mut hv.ach_page, launcher));
         if hv.ach_page.editing || previous_query != hv.ach_page.query {
             ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
         }
@@ -296,6 +305,28 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             }else{
                 ui.label(w::text(&current,13.0,t.text_dim));
             }
+        }else if let Some(input)=launcher {
+            // Ordinary launcher comparison opens its own real rows, not
+            // an inaccessible popup and not the running-menu authorization.
+            if online {
+                let response=w::button(ui,t,None,&current,w::Kind::Secondary,w::Size::Sm);
+                if bp::launcher_achievement_control(ui,&response,PadControl::Compare){
+                    bp::launcher_achievement_compare(ui,!input.compare_open);
+                }
+                if input.compare_open{
+                    ui.vertical(|ui|{
+                        let response=ui.selectable_label(friend.is_none(),t!("Nobody"));
+                        if bp::launcher_achievement_control(ui,&response,PadControl::Friend(None)){pick=Some(None);}
+                        for p in io.state.friend_list(){
+                            if p.steam_id==0||p.steam_id==owner{continue;}
+                            let response=ui.selectable_label(friend==Some(p.steam_id),&p.name);
+                            if bp::launcher_achievement_control(ui,&response,PadControl::Friend(Some(p.steam_id))){
+                                pick=Some(Some(p.steam_id));
+                            }
+                        }
+                    });
+                }
+            }else{ui.label(w::text(&current,13.0,t.text_dim));}
         }else if online{
             egui::ComboBox::from_id_salt(("ach-compare",owner,scope.epoch,app)).selected_text(current).width(200.0).show_ui(ui,|ui|{
                 if ui.selectable_label(friend.is_none(),t!("Nobody")).clicked(){pick=Some(None);}
@@ -308,6 +339,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             ui.label(w::text(&current,13.0,t.text_dim));
         }
         if let Some(f)=pick{
+            if launcher.is_some(){bp::launcher_achievement_compare(ui,false);}
             subject_changed = f != friend;
             if running.is_some() || io.overlay{
                 if let Some(last)=hv.stack.last_mut(){
@@ -322,6 +354,12 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                 running_segments(ui,t,&mut hv.ach_filter,&[(0,t!("All")),(1,t!("Unlocked")),(2,t!("Locked"))],AchControl::Filter);
                 ui.add_space(6.0);
                 running_segments(ui,t,&mut hv.ach_sort,&[(0,t!("Default order")),(1,t!("Recently unlocked")),(2,t!("Rarest first"))],AchControl::Sort);
+            });
+        }else if let Some(input)=launcher{
+            ui.add_enabled_ui(!input.compare_open,|ui|{
+                launcher_segments(ui,t,&mut hv.ach_filter,&[(0,t!("All")),(1,t!("Unlocked")),(2,t!("Locked"))],PadControl::Filter);
+                ui.add_space(6.0);
+                launcher_segments(ui,t,&mut hv.ach_sort,&[(0,t!("Default order")),(1,t!("Recently unlocked")),(2,t!("Rarest first"))],PadControl::Sort);
             });
         }else{
             w::segmented(ui,t,&mut hv.ach_filter,&[(0,&t!("All")),(1,&t!("Unlocked")),(2,&t!("Locked"))]);
@@ -351,7 +389,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         if hv.ach_filter != 0 || (detail_page && !hv.ach_page.query.is_empty()) {
             ui.vertical_centered(|ui| {
                 let response=w::button(ui,t,None,t!("All"),w::Kind::Secondary,w::Size::Sm);
-                let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::Clear)}else{response.clicked()};
+                let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::Clear)}
+                else if launcher.is_some(){bp::launcher_achievement_control(ui,&response,PadControl::Clear)}else{response.clicked()};
                 if accepted{hv.ach_filter=0;if detail_page { hv.ach_page.clear_search(); }}
             });
         }
@@ -359,7 +398,9 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     }
     // The running overlay has a separate native control allowlist. This is a
     // read-only inline detail, not a new controller action on that surface.
-    let allow_details = running.is_none() && detail_scope.is_bound() && (!detail_page || !hv.ach_page.editing);
+    let allow_details = running.is_none() && detail_scope.is_bound()
+        && (!detail_page || !hv.ach_page.editing)
+        && launcher.is_none_or(|input|!input.compare_open);
     let counts = if allow_details { achievement_key_counts(&mine) } else { HashMap::new() };
     let frame = ui.ctx().cumulative_frame_nr();
     let held = ui.ctx().data(|d| d.get_temp::<AchievementSelection>(selection_id));
@@ -395,7 +436,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                 &hv.ach_page.scope, hv.ach_page.global, &hv.ach_page.query, hv.ach_filter, hv.ach_sort,
             ))) } else { id }
         });
-        if row(ui, t, a, other, friend.is_some(), button_id, expanded) {
+        if row(ui, t, a, other, friend.is_some(), button_id, expanded, launcher.is_some()) {
             if let Some((name, icon)) = key {
                 ui.ctx().data_mut(|d| {
                     if expanded {
@@ -466,7 +507,7 @@ impl AchievementPage {
     }
 }
 
-fn detail_search(ui: &mut Ui, t: &Theme, page: &mut AchievementPage) {
+fn detail_search(ui: &mut Ui, t: &Theme, page: &mut AchievementPage, launcher:Option<bp::LauncherAchievementInput>) {
     let mut escape = false;
     let mut enter = false;
     let mut ime_frame = page.composing;
@@ -494,7 +535,7 @@ fn detail_search(ui: &mut Ui, t: &Theme, page: &mut AchievementPage) {
     }
     let mut response = None;
     let mut submit = false;
-    let mut cancel = false;
+    let mut cancel = launcher.is_some_and(|input|input.cancel_search);
     ui.horizontal_wrapped(|ui| {
         let field_scope = egui::Id::new(AchievementRowSalt(("achievement-detail-search", &page.scope)));
         ui.push_id(field_scope, |ui| {
@@ -504,15 +545,23 @@ fn detail_search(ui: &mut Ui, t: &Theme, page: &mut AchievementPage) {
             } else {
                 ui.add(egui::TextEdit::singleline(&mut page.draft).hint_text(t!("Search")).desired_width(width))
             };
-            if field.has_focus() || field.gained_focus() {
-                page.editing = true;
-            }
+            let osk_requested=launcher.is_some() && bp::launcher_achievement_control(ui,&field,PadControl::Search)
+                && bp::launcher_achievement_request_search(ui,&page.draft);
+            if osk_requested {
+                // Root owns a separate copy; cancellation leaves the committed
+                // query untouched. No old inline editor competes for input.
+                page.cancel_search();
+                field.surrender_focus();
+            } else if field.has_focus() || field.gained_focus() { page.editing = true; }
             response = Some(field);
         });
         if page.editing || page.draft != page.query {
             let action = w::button(ui,t,Some(icons::SEARCH),t!("Search"),w::Kind::Secondary,w::Size::Sm);
-            submit = action.clicked() && !ime_frame && !page.composing;
-            cancel = w::button(ui,t,None,t!("Cancel"),w::Kind::Secondary,w::Size::Sm).clicked();
+            submit = (if launcher.is_some(){bp::launcher_achievement_control(ui,&action,PadControl::Submit)}
+                else{action.clicked()}) && !ime_frame && !page.composing;
+            let action=w::button(ui,t,None,t!("Cancel"),w::Kind::Secondary,w::Size::Sm);
+            cancel |= if launcher.is_some(){bp::launcher_achievement_control(ui,&action,PadControl::Cancel)}
+                else{action.clicked()};
         }
     });
     if ui.ctx().will_discard() { return; }
@@ -523,6 +572,7 @@ fn detail_search(ui: &mut Ui, t: &Theme, page: &mut AchievementPage) {
         page.submit_search();
         if let Some(r) = response { r.surrender_focus(); }
     }
+    if launcher.is_some(){bp::launcher_achievement_editing(ui,page.editing);}
 }
 
 fn header_progress(view: &AchievementView<'_>) -> Option<(usize, usize)> {
@@ -625,6 +675,15 @@ fn apply_detail_projection(rows: &mut Vec<(usize, &Achievement)>, matched: &[Opt
             }
         });
     }
+}
+
+fn launcher_segments(ui:&mut Ui,t:&Theme,value:&mut u8,options:&[(u8,&str)],key:impl Fn(u8)->PadControl){
+    ui.horizontal_wrapped(|ui|{
+        for (opt,label) in options{
+            let response=w::button(ui,t,None,label,if *value==*opt{w::Kind::Primary}else{w::Kind::Secondary},w::Size::Sm);
+            if bp::launcher_achievement_control(ui,&response,key(*opt)){*value=*opt;}
+        }
+    });
 }
 
 /// Scoped segmented controls preserve the real filter/sort state and expose
@@ -962,14 +1021,15 @@ fn achievement_detail(ui: &mut Ui, t: &Theme, row: &Achievement, friend: Option<
 
 fn row(
     ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>,
-    compare: bool, button_id: Option<egui::Id>, expanded: bool,
+    compare: bool, button_id: Option<egui::Id>, expanded: bool, launcher:bool,
 ) -> bool {
     let width = ui.available_width().max(0.0);
     let layout = row_layout(width, compare);
     let (auto_id, r) = ui.allocate_space(vec2(width, 72.0));
     let (id, sense) = button_id.map_or((auto_id, Sense::hover()), |id| (id, Sense::click()));
     let resp = ui.interact(r, id, sense);
-    let clicked = button_id.is_some() && resp.clicked() && !ui.ctx().will_discard();
+    let launcher_response=button_id.filter(|_|launcher).map(|id|(id,resp.clone()));
+    let clicked=launcher_response.is_none()&&button_id.is_some()&&resp.clicked()&&!ui.ctx().will_discard();
     let focused = resp.has_focus();
     let bg = if expanded || resp.hovered() { t.surface_hover } else { t.surface };
     ui.painter().rect_filled(r, t.corner_small(), bg);
@@ -1049,7 +1109,8 @@ fn row(
             ui.painter().vline(r.right() - layout.divider_offset, (r.top() + 10.0)..=(r.bottom() - 10.0), egui::Stroke::new(1.0, t.border));
         }
     }
-    clicked
+    // The native focus rectangle belongs on top of the actual row fill.
+    launcher_response.map_or(clicked,|(id,response)|bp::launcher_achievement_control(ui,&response,PadControl::Row(id)))
 }
 
 #[cfg(test)]
