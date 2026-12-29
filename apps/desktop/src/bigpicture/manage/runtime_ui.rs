@@ -209,10 +209,22 @@ impl super::ManageState {
         self.runtime.invalidate();
     }
 
-    pub(crate) fn steam_compat_selected_summary(
+    pub(crate) fn steam_compat_selection(
         &mut self, app_id: AppId, installed: &InstalledGame, owned: &OwnedApp,
-    ) -> String {
-        current_tool_summary(self.runtime.ensure_snapshot(app_id, installed, Some(owned)))
+        observed_global: Option<&str>,
+    ) -> (String, Option<&'static str>) {
+        let (summary, inherited) = {
+            let snap = self.runtime.ensure_snapshot(app_id, installed, Some(owned));
+            (current_tool_summary(snap),
+                inherited_global_tool_block(snap, observed_global, HOST_NEEDS_ARM64))
+        };
+        // The snapshot and this Properties visit must witness the same
+        // global override. Do not let an invalidated read paint a reason.
+        let inherited = inherited.filter(|_| {
+            self.runtime.key.as_ref().is_some_and(|key| key.global_proton.as_deref() == observed_global)
+                && client::proton_override().as_deref() == observed_global
+        });
+        (summary, inherited.map(InheritedGlobalToolBlock::note))
     }
 }
 
@@ -471,6 +483,69 @@ pub(super) fn current_tool_summary(snap: &GameRuntimeSnapshot) -> String {
         return t!("Unavailable").to_owned();
     }
     steam_compat_tool_display_summary(saved, default, &snap.tools)
+}
+
+/// An Automatic preference can be valid while the globally inherited
+/// registration fails. This is display-only, not a persisted choice.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InheritedGlobalToolBlock(CompatToolEligibilityError);
+
+#[cfg(any(target_os = "linux", test))]
+impl InheritedGlobalToolBlock {
+    fn note(self) -> &'static str {
+        use CompatToolEligibilityError::{Ambiguous, IncompatibleArchitecture, InvalidName, NotInstalled};
+        use i18n::Lang;
+        // Keep these short in the existing selector subtitle. The original
+        // picker remains the action; the note also names where inheritance is set.
+        let reasons = match i18n::language() {
+            Lang::English => ["Settings tool unavailable", "Ambiguous Settings tool",
+                "Settings tool not verified for ARM64", "Invalid tool in Settings"],
+            Lang::Russian => ["Инструмент из настроек недоступен", "Неоднозначный инструмент в настройках",
+                "Инструмент из настроек не проверен для ARM64", "Неверный инструмент в настройках"],
+            Lang::French => ["Outil des paramètres indisponible", "Outil des paramètres ambigu",
+                "Outil des paramètres non vérifié pour ARM64", "Outil des paramètres invalide"],
+            Lang::Spanish => ["Herramienta de Ajustes no disponible", "Herramienta de Ajustes ambigua",
+                "Herramienta de Ajustes sin verificar para ARM64", "Herramienta de Ajustes no válida"],
+            Lang::SimplifiedChinese => ["设置中的兼容工具不可用", "设置中的工具注册有歧义",
+                "设置中的工具未通过 ARM64 验证", "设置中的兼容工具无效"],
+        };
+        reasons[match self.0 {
+            NotInstalled => 0,
+            Ambiguous => 1,
+            IncompatibleArchitecture => 2,
+            InvalidName => 3,
+        }]
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn inherited_global_tool_block(
+    snap: &GameRuntimeSnapshot, observed_global: Option<&str>, needs_arm64: bool,
+) -> Option<InheritedGlobalToolBlock> {
+    if snap.config.compat_tool.is_some() || !snap.resolution.selected_tool_valid
+        || !snap.has_windows_build
+    {
+        return None;
+    }
+    let EffectiveRuntime::Unavailable { reason } = &snap.resolution.effective else { return None };
+    let global = observed_global?.trim();
+    if global.is_empty() {
+        return None;
+    }
+    let issue = named_compat_tool_eligibility(&snap.tools, global, needs_arm64).err()?;
+    // The backend snapshot has no structured reason field. Match only its
+    // concrete Settings failure for this observed key, never a generic
+    // launch error, a per-game failure or a failure for an older global key.
+    // The displayed reason is typed registry evidence, not raw launch text.
+    let uses_observed_global = match reason.strip_prefix("The Proton version '")
+        .and_then(|tail| tail.strip_suffix("' selected in Settings is unavailable. Check Settings or choose a version for this game."))
+    {
+        Some(key) => key == global,
+        None => issue == CompatToolEligibilityError::InvalidName
+            && reason == "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game.",
+    };
+    uses_observed_global.then_some(InheritedGlobalToolBlock(issue))
 }
 
 /// Show remediation even when the picker is collapsed or hosted by Steam Properties.
@@ -1459,6 +1534,77 @@ mod tests {
                 proton_wayland: ProtonWaylandState::Off,
                 selected_tool_valid: true,
             },
+        }
+    }
+
+    #[test]
+    fn w52_game_compat_inherited_reports_registry_block_without_changing_automatic() {
+        use client::runtime_config::{ResolveInput, resolve_runtime};
+        use CompatToolEligibilityError::{Ambiguous, IncompatibleArchitecture, InvalidName, NotInstalled};
+        let fixture_tool = |name: &str, arm64| DiscoveredTool {
+            name: name.to_owned(), display: name.to_owned(),
+            origin: CompatToolOrigin::CustomCompatTool, arm64,
+        };
+        let a = fixture_tool("fixture-tool-a", true);
+        let b = fixture_tool("fixture-tool-b", true);
+        let x86 = fixture_tool(&a.name, false);
+        let fixture = |saved: Option<&str>, global: Option<&str>, tools: Vec<DiscoveredTool>,
+                       native, windows, forced| {
+            let config = config_with_tool(saved);
+            let binary = if windows && (!native || forced) {
+                BinaryKind::WindowsX64ViaProtonFex
+            } else if native {
+                BinaryKind::NativeArm64
+            } else {
+                BinaryKind::Unknown
+            };
+            let resolution = resolve_runtime(&ResolveInput {
+                binary, has_native_build: native, has_windows_build: windows,
+                config: &config, global_proton: global, discovered_tools: &tools,
+                steam_default_tool: None, steam_forced_tool: forced, has_steam_drm: false,
+                anti_cheat: None, verified_guest_pair_present: false,
+            }, true);
+            GameRuntimeSnapshot {
+                config, tools, tool_registrations: Vec::new(), default_tool_display: None,
+                has_native_build: native, has_windows_build: windows, resolution,
+            }
+        };
+
+        // Windows-only and the Steam-forced Windows route must both preserve
+        // Automatic while an alternative admitted registration is available.
+        for (native, forced) in [(false, false), (true, true)] {
+            for (global, tools, expected) in [
+                (a.name.as_str(), vec![b.clone()], NotInstalled),
+                (a.name.as_str(), vec![a.clone(), a.clone(), b.clone()], Ambiguous),
+                (a.name.as_str(), vec![x86.clone(), b.clone()], IncompatibleArchitecture),
+                (client::NATIVE, vec![b.clone()], InvalidName),
+            ] {
+                let snap = fixture(None, Some(global), tools, native, true, forced);
+                assert!(snap.resolution.selected_tool_valid);
+                assert_eq!(snap.config.compat_tool, None);
+                assert_eq!(current_tool_summary(&snap), t!("Automatic"));
+                assert_eq!(inherited_global_tool_block(&snap, Some(global), true),
+                    Some(InheritedGlobalToolBlock(expected)));
+                assert!(inherited_global_tool_block(&snap, Some(&b.name), true).is_none(),
+                    "a late read for the old global choice must not be applied");
+            }
+        }
+
+        let pin = fixture(Some(&b.name), Some(&a.name), vec![b.clone()], false, true, false);
+        assert_eq!(pin.config.compat_tool.as_deref(), Some(b.name.as_str()));
+        assert_eq!(current_tool_summary(&pin), b.display);
+        let stale_pin = fixture(Some(&a.name), Some(&b.name), vec![b.clone()], false, true, false);
+        assert_eq!(current_tool_summary(&stale_pin), t!("Unavailable"));
+        for (snap, observed) in [
+            (pin, Some(a.name.as_str())),
+            (stale_pin, Some(b.name.as_str())),
+            (fixture(Some(client::DEFAULT_PROTON), Some(&a.name), vec![b.clone()], false, true, false), Some(a.name.as_str())),
+            (fixture(None, Some(&a.name), vec![b.clone()], true, true, false), Some(a.name.as_str())),
+            (fixture(None, Some(&a.name), vec![b.clone()], false, false, false), Some(a.name.as_str())),
+            (fixture(None, Some(&a.name), vec![a.clone(), b.clone()], false, true, false), Some(a.name.as_str())),
+            (fixture(None, None, vec![], false, true, false), Some(a.name.as_str())),
+        ] {
+            assert!(inherited_global_tool_block(&snap, observed, true).is_none());
         }
     }
 
