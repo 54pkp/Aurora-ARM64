@@ -428,6 +428,29 @@ impl Probe {
         }))
     }
 
+    /// Before a signed private game can start, independently confirm the
+    /// existing Sway socket's UID/PID using the same peer verifier the
+    /// observer already uses. No window query, command, proof ticket or
+    /// process is created. This bounded check is not game-window readiness.
+    pub(super) async fn verify_private_peer(self, app_id: AppId) -> Result<Self, &'static str> {
+        if self.app_id != app_id || !crate::launch::odin_sway_direct_resolution() {
+            return Err(UNAVAILABLE);
+        }
+        let peer = tokio::time::timeout(Duration::from_millis(500),
+            sway_socket(&self.socket, self.sway, self.uid)).await
+            .map_err(|_| UNAVAILABLE)?.map_err(|_| UNAVAILABLE)?;
+        drop(peer);
+        // A previous scope could have appeared while the local connection
+        // was awaiting. Keep only a fresh, identical prepared plan.
+        let current = Self::prepare(app_id)?.ok_or(UNAVAILABLE)?;
+        if !crate::launch::odin_sway_direct_resolution()
+            || current.socket != self.socket || current.sway != self.sway || current.uid != self.uid
+            || current.unit != self.unit || current.dir != self.dir {
+            return Err(UNAVAILABLE);
+        }
+        Ok(self)
+    }
+
     fn scope(&mut self, live_child: Option<u32>) -> Scope {
         if self.identity.is_none()
             && let Some(pid) = live_child
