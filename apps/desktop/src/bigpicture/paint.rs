@@ -545,7 +545,7 @@ pub fn art_tile(ui: &mut Ui, t: &Theme, rect: Rect, urls: &[&str], title: &str, 
         } else {qa_record(ui.painter(),shown,title);}
     }
     shadow(ui.painter(), shown, r, s, 0.35 + 0.65 * hit.glow, Color32::from_black_alpha(200));
-    if !w::paint_cover_first(ui, shown, urls, r_corner) {
+    if !w::paint_portrait_capsule_first(ui, shown, urls, r_corner) {
         // Loading, or no art at all: the name on a gradient (like the library's tiles).
         title_card(ui.painter(), t, shown, title, s);
     }

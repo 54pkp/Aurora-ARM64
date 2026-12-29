@@ -1027,6 +1027,22 @@ fn paint_capsule_card(
     let paint_texture = |texture: egui::load::SizedTexture, exact_aspect: bool, opacity: f32| -> bool {
         let a = (255.0 * opacity).round() as u8;
         if a == 0 { return true; }
+        // Resolve/retain/fade with the existing texture first. Only the
+        // portrait capsule's final sampling changes; a wide header or album
+        // still uses its original cover treatment. The fallback's matte is
+        // part of this same opacity layer, including a resident old texture.
+        let portrait = meta.is_none_or(|m| m.kind == CapsuleCoverKind::Portrait);
+        let tint = if matches!(treatment, CapsuleArtTreatment::OdinHomeIdle) {
+            Color32::from_rgba_unmultiplied(230, 230, 230, a)
+        } else { Color32::from_white_alpha(a) };
+        let soften = match treatment {
+            CapsuleArtTreatment::OdinHomeIdle => None,
+            CapsuleArtTreatment::OdinLibraryMeasuredIdle if exact_aspect => None,
+            _ => (spread > 0.0).then_some((spread, opacity)),
+        };
+        if portrait && w::paint_portrait_fallback_banner_at(ui, shown, texture, cr, tint, soften) {
+            return true;
+        }
         match treatment {
             CapsuleArtTreatment::OdinHomeIdle => {
                 // Keep BasicUI's 90% RGB independent of the transition's opacity.
@@ -4895,6 +4911,110 @@ mod tests {
         assert!(cache.retain_other_bucket(&ctx,ResidentCoverKey{kind:CapsuleCoverKind::Header,..key},&[url],px2).is_none());
         cache.remove(key);
         assert!(cache.retain_other_bucket(&ctx,key,&[url],px2).is_none());
+    }
+
+    #[test]
+    fn w52_portrait_capsule_fallback_waits_for_primary_and_keeps_resident_banner_through_fade() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}};
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        const PRIMARY: &str = "https://cdn.example/w52/portrait.jpg";
+        const BANNER: &str = "https://cdn.example/w52/header.jpg";
+        const PORTRAIT_ID: egui::TextureId = egui::TextureId::User(528);
+        const BANNER_ID: egui::TextureId = egui::TextureId::User(529);
+        struct Fixture { phase: AtomicU8, calls: Mutex<Vec<String>> }
+        impl TextureLoader for Fixture {
+            fn id(&self) -> &str { "w52-portrait-banner-fixture" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                self.calls.lock().unwrap().push(uri.to_owned());
+                let base = w::parse_sized(uri).map_or(uri, |(base, ..)| base);
+                match (base, self.phase.load(Ordering::Relaxed)) {
+                    (PRIMARY, 0 | 3) => Ok(TexturePoll::Pending { size: None }),
+                    (PRIMARY, 1) => Err(LoadError::Loading("HTTP 404 Not Found".into())),
+                    (PRIMARY, 2) => Ok(TexturePoll::Ready { texture: SizedTexture::new(PORTRAIT_ID, vec2(300.0, 450.0)) }),
+                    (BANNER, _) => Ok(TexturePoll::Ready { texture: SizedTexture::new(BANNER_ID, vec2(460.0, 215.0)) }),
+                    _ => Err(LoadError::NotSupported),
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        let ctx = egui::Context::default();
+        let loader = Arc::new(Fixture { phase: AtomicU8::new(0), calls: Mutex::new(Vec::new()) });
+        ctx.add_texture_loader(loader.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0));
+        let slot = Rect::from_min_size(pos2(90.0, 60.0), vec2(200.0, 300.0));
+        let hit = Hit { focused: false, glow: 0.0, activated: false, response: None };
+        let meta = CapsuleCoverMeta { account: 7, app_id: 52, kind: CapsuleCoverKind::Portrait,
+            request_size: slot.size(), upstream_pending: CardArtProbe::Checked(Id::new("checked-fixture-source")) };
+        let frame = |phase, time| {
+            loader.phase.store(phase, Ordering::Relaxed);
+            loader.calls.lock().unwrap().clear();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
+                let shown = sp_capsule_card_with_meta(ui, slot, &[PRIMARY, BANNER], meta, &hit,
+                    SpCapsuleStyle::default(), 1.0, 0.0, CapsuleArtTreatment::Standard,
+                    |_, _| panic!("loading or admitted fallback must never paint missing title"));
+                assert_eq!(shown, slot);
+            });
+            out.textures_delta.clear();
+            let calls = loader.calls.lock().unwrap().clone();
+            let paints = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let layer = |id| {
+                let mut a = 0;
+                let mut bounds = Rect::NOTHING;
+                let mut u0 = f32::INFINITY;
+                let mut u1 = f32::NEG_INFINITY;
+                for mesh in paints.iter().filter_map(|m| match &m.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id => Some(mesh),
+                    _ => None,
+                }) {
+                    for v in &mesh.vertices {
+                        if v.color.a() == 0 { continue; }
+                        a = a.max(v.color.a());
+                        bounds = bounds.union(Rect::from_min_max(v.pos, v.pos));
+                        u0 = u0.min(v.uv.x); u1 = u1.max(v.uv.x);
+                    }
+                }
+                (a, bounds, u0, u1)
+            };
+            (layer(PORTRAIT_ID), layer(BANNER_ID), calls)
+        };
+        let has_banner_call = |calls: &[String]| calls.iter().any(|uri|
+            w::parse_sized(uri).map_or(uri.as_str(), |(base, ..)| base) == BANNER);
+        let check_banner = |(a, bounds, u0, u1): (u8, Rect, f32, f32), alpha: u8| {
+            assert!((i32::from(a) - i32::from(alpha)).abs() <= 1);
+            assert!((bounds.width() - slot.width()).abs() <= 2.0);
+            assert!((bounds.height() - slot.width() * 215.0 / 460.0).abs() <= 2.0);
+            assert!((bounds.center().y - slot.center().y).abs() <= 1.0);
+            assert!(u0.abs() < 0.001 && (u1 - 1.0).abs() < 0.001);
+        };
+        let (p, b, calls) = frame(0, 0.0);
+        assert_eq!((p.0, b.0), (0, 0));
+        assert!(!has_banner_call(&calls), "pending primary cannot start its fallback");
+        let (p, b, calls) = frame(1, 1.0);
+        assert_eq!((p.0, b.0), (0, 0), "cold ready still starts at original zero-opacity fade");
+        assert!(has_banner_call(&calls));
+        let (p, b, _) = frame(1, 1.075);
+        assert_eq!(p.0, 0);
+        check_banner(b, 128);
+        let (p, b, _) = frame(1, 1.151);
+        assert_eq!(p.0, 0);
+        check_banner(b, 255);
+        let (p, b, calls) = frame(2, 2.0);
+        assert_eq!(p.0, 0);
+        check_banner(b, 255);
+        assert!(!has_banner_call(&calls));
+        let (p, b, _) = frame(2, 2.075);
+        assert!((i32::from(p.0) - 128).abs() <= 1);
+        check_banner(b, 255);
+        let (p, b, _) = frame(2, 2.151);
+        assert_eq!(p.0, 255);
+        assert_eq!(b.0, 0);
+        assert!((p.1.width() - slot.width()).abs() <= 2.0 && (p.1.height() - slot.height()).abs() <= 2.0);
+        assert!(p.2.abs() < 0.01 && (p.3 - 1.0).abs() < 0.01);
+        let (p, b, calls) = frame(3, 3.0);
+        assert_eq!((p.0, b.0), (255, 0), "loading retains the actual resolved primary, not a new fallback");
+        assert!(!has_banner_call(&calls));
     }
 
     #[test]

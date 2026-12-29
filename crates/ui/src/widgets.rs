@@ -497,6 +497,64 @@ pub fn paint_tinted_cover_texture_at(
     }
 }
 
+/// Only a distinctly landscape texture in a distinctly portrait capsule
+/// gets banner treatment. Leave same-orientation and near-square art on
+/// the existing cover path; this does not change the loaded URI or texture.
+fn portrait_fallback_banner_rect(rect: Rect, tex: Vec2) -> Option<Rect> {
+    if !rect.is_finite() || !rect.is_positive() || !tex.x.is_finite() || !tex.y.is_finite()
+        || tex.x <= 0.0 || tex.y <= 0.0
+        || rect.width() / rect.height() >= 0.95 || tex.x / tex.y <= 1.15
+    {
+        return None;
+    }
+    // Contain at the full slot width. The opposing orientations guarantee
+    // positive top/bottom margins and no stretch or crop at either banner end.
+    let height = rect.width() * (tex.y / tex.x);
+    let cy = rect.center().y;
+    let banner = Rect::from_min_max(pos2(rect.left(), cy - height * 0.5), pos2(rect.right(), cy + height * 0.5));
+    (banner.is_finite() && banner.is_positive() && banner.top() > rect.top()
+        && banner.bottom() < rect.bottom()).then_some(banner)
+}
+
+/// Explicit portrait-capsule treatment of an already-resolved fallback.
+/// Returns false for ordinary cover art (the caller retains the old paint).
+/// Each gutter and the image receive the layer's opacity once, rather than
+/// fading a whole matte *under* a separately faded banner. An existing soft
+/// backdrop may supply its original spread/opacity; no new blur is introduced.
+pub fn paint_portrait_fallback_banner_at(
+    ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, radius: CornerRadius,
+    tint: Color32, soften: Option<(f32, f32)>,
+) -> bool {
+    let Some(banner) = portrait_fallback_banner_rect(rect, texture.size) else { return false; };
+    if tint.a() == 0 { return true; }
+    let matte = Color32::from_rgba_unmultiplied(20, 24, 30, tint.a());
+    // Round only the outside card corners; neither banner edge loses content.
+    let top = Rect::from_min_max(rect.min, pos2(rect.right(), banner.top()));
+    let bottom = Rect::from_min_max(pos2(rect.left(), banner.bottom()), rect.max);
+    ui.painter().rect_filled(top, CornerRadius { nw: radius.nw, ne: radius.ne, sw: 0, se: 0 }, matte);
+    ui.painter().rect_filled(bottom, CornerRadius { nw: 0, ne: 0, sw: radius.sw, se: radius.se }, matte);
+    if let Some((spread, opacity)) = soften {
+        paint_soft_cover_layer(ui, banner, texture, CornerRadius::ZERO, spread, false, opacity);
+    } else {
+        egui::Image::from_texture(texture)
+            .uv(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))
+            .corner_radius(CornerRadius::ZERO)
+            .tint(tint)
+            .paint_at(ui, banner);
+    }
+    true
+}
+
+/// Art-tile-only variant: same existing first-available resolver and sized
+/// request, but a horizontal fallback on a vertical tile remains legible.
+pub fn paint_portrait_capsule_first(ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius) -> bool {
+    let Some(texture) = cover_texture_first(ui, rect, urls) else { return false; };
+    if !paint_portrait_fallback_banner_at(ui, rect, texture, radius, Color32::WHITE, None) {
+        paint_cover_texture(ui, rect, texture, radius);
+    }
+    true
+}
+
 /// The first available cover uses the same ordinary decoded texture in
 /// either rendering mode. Do not start a fallback while its primary loads.
 pub fn cover_texture_first(ui: &Ui, rect: Rect, urls: &[&str]) -> Option<egui::load::SizedTexture> {
@@ -634,6 +692,66 @@ pub fn paint_soft_cover_first_on_disabled_backdrop(
 #[cfg(test)]
 mod cover_frost_tests {
     use super::*;
+
+    #[test]
+    fn w52_portrait_fallback_banner_contains_both_ends_with_one_opacity_layer() {
+        let slot = Rect::from_min_size(pos2(80.0, 60.0), vec2(200.0, 300.0));
+        let tex = vec2(460.0, 215.0);
+        let banner = portrait_fallback_banner_rect(slot, tex).unwrap();
+        assert_eq!(banner.left(), slot.left());
+        assert_eq!(banner.right(), slot.right());
+        assert!((banner.height() - 200.0 * 215.0 / 460.0).abs() < 0.001);
+        assert!((banner.center().y - slot.center().y).abs() < 0.001);
+        let old = cover_texture_uv(slot, tex).unwrap();
+        assert!((old.width() - (2.0 / 3.0) / (460.0 / 215.0)).abs() < 0.00001);
+        assert!(old.left() > 0.34 && old.right() < 0.66);
+        // No change to same-orientation and near-square cover art.
+        assert!(portrait_fallback_banner_rect(slot, vec2(400.0, 600.0)).is_none());
+        assert!(portrait_fallback_banner_rect(slot, vec2(200.0, 200.0)).is_none());
+        assert!(portrait_fallback_banner_rect(Rect::from_min_size(slot.min, tex), tex).is_none());
+        assert!(portrait_fallback_banner_rect(slot, vec2(f32::NAN, 100.0)).is_none());
+        assert!(portrait_fallback_banner_rect(Rect::ZERO, tex).is_none());
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 500.0));
+        let id = egui::TextureId::User(527);
+        let texture = egui::load::SizedTexture::new(id, tex);
+        for alpha in [0, 64, 128, 255] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert!(paint_portrait_fallback_banner_at(ui, slot, texture,
+                    CornerRadius::same(4), Color32::from_white_alpha(alpha), None));
+            });
+            out.textures_delta.clear();
+            let matte = Color32::from_rgba_unmultiplied(20, 24, 30, alpha);
+            if alpha != 0 {
+                let gutters = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r) if r.fill == matte && r.brush.is_none() => Some(r.rect),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(gutters, vec![
+                    Rect::from_min_max(slot.min, pos2(slot.right(), banner.top())),
+                    Rect::from_min_max(pos2(slot.left(), banner.bottom()), slot.max),
+                ], "only two non-overlapping matte margins, never an extra alpha layer beneath the banner");
+            }
+            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let vertices = meshes.iter().filter_map(|m| match &m.primitive {
+                egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id => Some(mesh.vertices.iter()),
+                _ => None,
+            }).flatten().collect::<Vec<_>>();
+            if alpha == 0 {
+                assert!(vertices.is_empty());
+                continue;
+            }
+            assert!(!vertices.is_empty());
+            let uv_min = vertices.iter().map(|v| v.uv.x).fold(f32::INFINITY, f32::min);
+            let uv_max = vertices.iter().map(|v| v.uv.x).fold(f32::NEG_INFINITY, f32::max);
+            assert!(uv_min.abs() < 0.0001 && (uv_max - 1.0).abs() < 0.0001, "both full UV ends remain sampled");
+            assert_eq!(vertices.iter().map(|v| v.color.a()).max(), Some(alpha));
+            let min_x = vertices.iter().filter(|v| v.color.a() != 0).map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+            let max_x = vertices.iter().filter(|v| v.color.a() != 0).map(|v| v.pos.x).fold(f32::NEG_INFINITY, f32::max);
+            assert!((min_x - slot.left()).abs() <= 1.0 && (max_x - slot.right()).abs() <= 1.0);
+        }
+    }
 
     #[test]
     fn w30_disabled_cover_frost_preserves_total_opacity_and_kernel_weights() {
