@@ -1240,6 +1240,8 @@ struct HeldDirections {
     last_raw: client::LauncherPadSample,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     blocked: client::LauncherPadSample,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    blocked_magnifier: bool,
     pending_west: Option<Instant>,
     prev_buttons: u16,
     prev_misc: bool,
@@ -1419,10 +1421,16 @@ impl HeldDirections {
         // Hotplug can expose the same held shortcut first as Misc and
         // then as Guide+South (or vice versa). Carry the block across
         // overlapping reports on this pad only, before clearing old bits.
-        // Some reconnects report the held face button before Guide.
+        // A reconnect can report a held partner before Guide. After seeing
+        // both halves of the retired magnifier chord, even alternating
+        // single-button reports need a joint release on this pad.
+        const MAGNIFIER: u16 = BTN_GUIDE | BTN_LB;
+        if self.blocked_magnifier {
+            blocked.buttons |= sample.buttons & MAGNIFIER;
+        }
         // Keep independent Guide taps and newly pressed partners usable.
-        if sample.buttons & BTN_GUIDE != 0 && blocked.buttons & (BTN_A | BTN_B | BTN_X) != 0 {
-            let partners = BTN_A | BTN_X | if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { 0 };
+        if sample.buttons & BTN_GUIDE != 0 && blocked.buttons & (BTN_A | BTN_B | BTN_X | BTN_LB) != 0 {
+            let partners = BTN_A | BTN_X | BTN_LB | if SWAP_AB.load(Ordering::Relaxed) { BTN_B } else { 0 };
             let down = sample.buttons & partners;
             if down != 0 && down & !blocked.buttons == 0 {
                 blocked.buttons = (blocked.buttons & sample.buttons) | BTN_GUIDE;
@@ -1443,14 +1451,16 @@ impl HeldDirections {
                 self.guide_sheet_shown = false;
             }
             if blocked.buttons & BTN_GUIDE != 0 {
-                // Never turn an invalidated Guide chord into a bare A or X.
-                // The face button must be released even if Guide lifts first.
-                blocked.buttons |= sample.buttons & (quick | BTN_X);
+                // Never turn an invalidated Guide chord into a bare A, X or LB.
+                // Each partner must be released even if Guide lifts first.
+                blocked.buttons |= sample.buttons & (quick | BTN_X | BTN_LB);
                 if blocked.buttons & quick != 0 {
                     blocked.misc |= sample.misc;
                 }
             }
         }
+        self.blocked_magnifier = sample.buttons & MAGNIFIER != 0
+            && (self.blocked_magnifier || blocked.buttons & MAGNIFIER == MAGNIFIER);
         blocked.buttons &= sample.buttons;
         sample.buttons &= !blocked.buttons;
         blocked.misc &= sample.misc;
@@ -3543,6 +3553,70 @@ mod tests {
         let both = BTN_A | BTN_X | BTN_GUIDE;
         assert_eq!(run(BTN_A, both), [Press::ToggleOsk, Press::Guide]);
         assert_eq!(run(BTN_X, both), [Press::QuickAccess, Press::Guide]);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn w52_rejoined_magnifier_waits_for_joint_neutral_then_restores_guide() {
+        let pair = BTN_GUIDE | BTN_LB;
+        let raw = |buttons| client::LauncherPadSample { id: 7, buttons, ..Default::default() };
+        let step = |pad: &mut HeldDirections, buttons| {
+            let mut sample = raw(buttons);
+            let mut out = Vec::new();
+            pad.suppress_held(&mut sample);
+            Navigation::default().update(pad, &sample, &mut out);
+            out
+        };
+        for first in [BTN_LB, BTN_GUIDE, pair] {
+            for tail in [BTN_LB, BTN_GUIDE] {
+                let mut pad = HeldDirections::baseline(raw(first));
+                for buttons in [first, pair, tail, pair ^ tail, pair, tail, 0] {
+                    assert!(step(&mut pad, buttons).is_empty());
+                    assert!(!pad.guide_down && !pad.guide_sheet_shown);
+                    assert_eq!(pad.guide_sheet_deadline, None);
+                }
+                assert!(step(&mut pad, BTN_GUIDE).is_empty());
+                assert_eq!(step(&mut pad, 0), [Press::Guide]);
+                assert!(step(&mut pad, BTN_GUIDE).is_empty());
+                let deadline = pad.guide_sheet_deadline.unwrap();
+                assert!(pad.due_chords(deadline).is_empty());
+                assert!(pad.guide_sheet_shown);
+                assert!(step(&mut pad, 0).is_empty());
+                for (buttons, expected) in [(pair, Press::ToggleMagnifier),
+                    (BTN_GUIDE | BTN_X, Press::ToggleOsk), (BTN_LB, Press::Lb)] {
+                    assert_eq!(step(&mut pad, buttons), [expected]);
+                    assert!(step(&mut pad, buttons).is_empty());
+                    assert!(step(&mut pad, 0).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn w52_reused_pad_id_cannot_fire_or_silence_a_peer_magnifier() {
+        for first in [BTN_GUIDE, BTN_LB] {
+            let (send, frames) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            let sample = |id, buttons| client::LauncherPadSample { id, buttons, ..Default::default() };
+            let pair = BTN_GUIDE | BTN_LB;
+            for (peer, rejoined) in [
+                (0, Some(0)), (0, None), (0, Some(first)), (BTN_GUIDE, Some(pair)),
+                (pair, Some(first)), (0, Some(pair)), (BTN_LB, Some(pair ^ first)),
+                (0, Some(0)), (0, Some(pair)), (0, Some(0)),
+            ] {
+                let mut pads = vec![sample(1, peer)];
+                if let Some(buttons) = rejoined { pads.push(sample(2, buttons)); }
+                send.send((InputStamp::default(), LauncherPadFrame { connected: pads.len(), pads })).unwrap();
+            }
+            drop(send);
+            read_pads(frames, tx, egui::Context::default());
+            let presses: Vec<_> = rx.try_iter().filter_map(|event| match event {
+                PadEvent::Press(press) => Some(press),
+                _ => None,
+            }).collect();
+            assert_eq!(presses, [Press::ToggleMagnifier, Press::Lb, Press::ToggleMagnifier]);
+        }
     }
 
     #[test]
