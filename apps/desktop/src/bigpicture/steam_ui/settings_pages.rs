@@ -2347,6 +2347,52 @@ mod row_renderer {
         assert!(!handle(&mut slot, 81, 3, true, true, false, true)); // exact once
     }
 
+    // The audio Field uses a 48 CSS px rail card. Keep the inset rail
+    // and the optional wrapped unavailable reason in separate vertical bands.
+    fn audio_slider_layout(origin: egui::Pos2, width: f32, u: f32, reason_h: f32) -> (Rect, Rect, egui::Pos2, Rect) {
+        let rail_h = (48.0 * u).max(paint::MIN_HIT_TARGET_PX);
+        let left = (44.0 * u).min(width * 0.40);
+        let right = (12.0 * u).min(width * 0.18);
+        let reason_top = origin.y + rail_h;
+        let extra = if reason_h > 0.0 { reason_h + 8.0 * u } else { 0.0 };
+        let card = Rect::from_min_size(origin, vec2(width, rail_h + extra));
+        let track = Rect::from_min_max(origin + vec2(left, 0.0),
+            pos2(card.right() - right, reason_top));
+        let icon = origin + vec2(left * 0.5, rail_h * 0.5);
+        let reason = Rect::from_min_size(pos2(origin.x + right, reason_top),
+            vec2((width - 2.0 * right).max(1.0), reason_h));
+        (card, track, icon, reason)
+    }
+
+    #[test]
+    fn w50_audio_card_measures_reason_below_the_same_inset_hit_track() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for u in [1.0, 1.25, 1.5] {
+                let origin = pos2(20.0, 30.0);
+                let width = 240.0;
+                let (plain, track, icon, room) = audio_slider_layout(origin, width, u, 0.0);
+                assert_eq!(plain.height(), (48.0 * u).max(paint::MIN_HIT_TARGET_PX));
+                assert!(track.right() < plain.right() && icon.x < track.left());
+                let reason = layout_wrapped(ui.painter(),
+                    "A localized long unavailable reason must remain readable without covering the rail or touching another setting.",
+                    egui::FontId::proportional(12.0 * u), Color32::WHITE, room.width(), usize::MAX);
+                assert!(reason.rows.len() > 1);
+                let (card, same_track, same_icon, reason_rect) =
+                    audio_slider_layout(origin, width, u, reason.size().y);
+                assert_eq!(same_track, track);
+                assert_eq!(same_icon, icon);
+                assert!(card.contains_rect(reason_rect) && reason_rect.top() >= track.bottom());
+                assert!(card.height() > plain.height());
+                assert!(!track.contains(reason_rect.center()));
+                let clip = card;
+                assert_eq!(super::audio_footer_steps(true, Some(50), 100, false, false, track, clip), (true, true));
+                assert_eq!(super::audio_footer_steps(false, Some(50), 100, false, false, track, clip), (false, false));
+            }
+        });
+        out.textures_delta.clear();
+    }
+
     fn paint_audio_mic(p: &egui::Painter, c: egui::Pos2, u: f32, ink: Color32) {
         let stroke = egui::Stroke::new(1.5 * u, ink);
         p.rect_filled(Rect::from_center_size(c - vec2(0., 3.*u), vec2(6.*u, 12.*u)), paint::radius(3.*u), ink);
@@ -3650,21 +3696,21 @@ mod row_renderer {
                             && matches!(key.as_str(), "audio-master-volume" | "audio-mic-gain")
                         {
                             let u = control_scale;
-                            let card = Rect::from_min_size(pos2(x, y), vec2(width, (35.0*u).max(paint::MIN_HIT_TARGET_PX)));
+                            let ink = if audio.enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
+                            let (_, _, _, reason_room) = audio_slider_layout(pos2(x, y), width, u, 0.0);
+                            let reason = (!audio.enabled && !note.is_empty()).then(|| layout_wrapped(
+                                &q, &note, field_note_font.clone(), ink, reason_room.width(), usize::MAX));
+                            let (card, track, icon, reason_rect) = audio_slider_layout(pos2(x, y), width, u,
+                                reason.as_ref().map_or(0.0, |g| g.size().y));
                             y = card.bottom() + row_gap;
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, &key, card, paint::qa_choice_label(&label).unwrap_or(""));
                             let p = q.with_clip_rect(shown.intersect(row_clip));
-                            let inset = (44.0*u).min(width * 0.40);
-                            let icon = pos2(shown.left() + inset * 0.50, shown.center().y);
-                            let ink = if audio.enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
                             if key == "audio-mic-gain" {
                                 paint_audio_mic(&p, icon, u, ink);
                             } else {
                                 paint_audio_speaker(&p, icon, u, ink);
                             }
-                            let track = Rect::from_min_max(pos2(shown.left() + inset, shown.top()),
-                                pos2(shown.right(), shown.bottom()));
                             let visible = shown.intersect(row_clip);
                             let touch = track.intersect(visible);
                             let allowed = audio.enabled && !skin_overlay && child.is_enabled() && touch.is_positive()
@@ -3705,13 +3751,8 @@ mod row_renderer {
                             );
                             super::publish_audio_footer(child.ctx(), id, bp.page_focus_epoch,
                                 bp.page_since.to_bits(), track, actual_clip, steps);
-                            if !audio.enabled && !note.is_empty() {
-                                let badge = layout_wrapped(&p, &note, field_note_font.clone(), ink,
-                                    (track.width()-20.0*u).max(1.), 1);
-                                let badge_r = Align2::RIGHT_CENTER.anchor_size(
-                                    pos2(track.right()-8.0*u, track.center().y), badge.size() + vec2(12.0*u, 2.0*u));
-                                p.rect_filled(badge_r, paint::radius(2.*u), Color32::from_rgb(36, 39, 46));
-                                p.galley(badge_r.min + vec2(6.*u, 1.*u), badge, ink);
+                            if let Some(reason) = reason {
+                                p.galley(reason_rect.min, reason, ink);
                             }
                             let (pos, pressed, down, released) = child.input(|i| (
                                 i.pointer.interact_pos(), i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(),
