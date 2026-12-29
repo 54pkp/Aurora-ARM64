@@ -665,6 +665,10 @@ fn tearing_with_help(rows: &mut DrawerRows<'_>, step: Step, on: bool) -> Option<
     let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
     super::paint_steam_sp_toggle_row(rows.ui.painter(), rect, item, TEARING_ICON,
         t!("Allow tearing"), on, hit.focused, rows.s, &SteamSkinPalette::steam_deck_dark());
+    if hit.focused {
+        let label = super::reader_switch(t!("Allow tearing"), on);
+        super::offer_qam_reader(rows, item, &label);
+    }
     let delta = super::qa_value_step(rows, step, item, rect, &hit);
     if let Some(response) = hit.response {
         response.on_hover_text(launch_control_help(LaunchHelpControl::Tearing, i18n::language()));
@@ -3687,6 +3691,10 @@ impl Panel {
 
     pub(super) fn steam_basic_view(&self) -> bool {
         self.steam_basic_view
+    }
+
+    pub(super) fn dismiss_launch_help(&mut self) -> bool {
+        std::mem::take(&mut self.launch_help.open)
     }
 
     fn draw_view_mode_toggle(&mut self, rows: &mut DrawerRows<'_>) {
@@ -6785,6 +6793,24 @@ struct PerfLaunchHelp {
     open: bool,
 }
 
+pub(super) fn launch_help_id() -> egui::Id { qa_id("perf-launch-conditions-info") }
+
+fn launch_help_reader_label(open: bool, lang: i18n::Lang) -> &'static str {
+    // Fixed public strings, not tooltip or runtime/status data. The expanded
+    // string reads the inline help without adding a second focus target.
+    match (open, lang) {
+        (false, i18n::Lang::SimplifiedChinese) => "性能设置：启动条件帮助按钮，已折叠。",
+        (true, i18n::Lang::SimplifiedChinese) =>
+            "性能设置：启动条件帮助按钮，已展开。帧率限制和允许撕裂是启动偏好，需要渲染器支持，当前开关或设置不代表已经生效。",
+        (false, i18n::Lang::Russian) => "Настройки производительности: кнопка справки об условиях запуска, свёрнута.",
+        (true, i18n::Lang::Russian) =>
+            "Настройки производительности: кнопка справки об условиях запуска, развёрнута. Ограничение кадров и разрывы экрана зависят от поддержки рендерера; настройки не подтверждают текущий эффект.",
+        (false, _) => "Performance settings, launch conditions help button, collapsed.",
+        (true, _) =>
+            "Performance settings, launch conditions help button, expanded. Frame limit and tearing are launch preferences that require renderer support. These settings do not confirm an effect in the current game.",
+    }
+}
+
 impl PerfLaunchHelp {
     fn observe(&mut self, scope: PerfLaunchHelpScope, frame: u64, active: bool) {
         if !active || self.scope != Some(scope)
@@ -6868,7 +6894,8 @@ fn performance_settings_info(rows: &mut DrawerRows<'_>, help: &mut PerfLaunchHel
     let full = clip.contains_rect(rect);
     // Keep clipped logical rows navigable/revealable. An A or tap that
     // merely reveals this header cannot activate the disclosure.
-    let hit = rows.focus.item(rows.ui, qa_id("perf-launch-conditions-info"), rect,
+    let item = launch_help_id();
+    let hit = rows.focus.item(rows.ui, item, rect,
         if full { clip } else { egui::Rect::NOTHING }, rows.place);
     if !full { return; }
     if hit.focused {
@@ -6888,6 +6915,9 @@ fn performance_settings_info(rows: &mut DrawerRows<'_>, help: &mut PerfLaunchHel
     if hit.activated && !rows.ui.ctx().will_discard() {
         help.toggle(frame);
         rows.ui.ctx().request_repaint();
+    }
+    if hit.focused {
+        super::offer_qam_reader(rows, item, launch_help_reader_label(help.open, i18n::language()));
     }
 }
 
@@ -7001,6 +7031,95 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
         assert!(!frame(false, clip, click(true)).0);
         assert!(!frame(false, clip, click(false)).0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_perf_info_reader_uses_presented_help_state_and_back_returns_focus() {
+    use super::super::focus::{Place, reader::{self, Effect}};
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    paint::set_reduced_motion_ctx(&ctx, true);
+    assert!(super::is_steam_skin(&ctx), "default SteamGameMode path");
+
+    let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(800., 600.));
+    let clipped = egui::Rect::from_min_max(screen.min, pos2(screen.right(), 130.));
+    let theme = ui::Theme::daylight();
+    let mut drawer = super::QuickAccess::new(0.0, super::Section::Performance);
+    assert!(drawer.steam_mode);
+    let section = super::Section::Performance.index();
+    let help_id = launch_help_id();
+    let tearing_id = qa_id("perf-profile-tearing");
+    let help_scope = PerfLaunchHelpScope {
+        owner: 1, login: 2, app: Some(3), running: Some(3),
+        revision: 4, visit: Some(5), profile: ProfileScope::PerGame(3),
+    };
+    let scope = reader::Scope { owner: 1, login: 2, visit: 5, layer: reader::Layer::Qam };
+    let paint = |drawer: &mut super::QuickAccess, clip, enabled, tearing_on| {
+        let mut effect = Effect::None;
+        let input = std::mem::take(&mut drawer.pending);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+            ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            reader::begin(ctx, enabled);
+            reader::begin_layer(ctx, Some(scope));
+            let focus = &mut drawer.sections[section].focus;
+            focus.begin(ui, None, input.press);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus, clip,
+                span: egui::Rangef::new(100., 360.), y: 100.,
+                s: 1.0, active: true, place: Place::Page, open_style: true,
+            };
+            performance_settings_info(&mut rows, &mut drawer.perf_profile.launch_help, help_scope, true);
+            if drawer.perf_profile.launch_help.open {
+                performance_launch_help_body(&mut rows, true);
+            }
+            assert_eq!(tearing_with_help(&mut rows, Step { item: None, delta: 0 }, tearing_on), None);
+            reader::select_with_scope(ctx, Some(scope), rows.focus.reader_visible_focus(ctx));
+            effect = reader::end(ctx, true);
+        });
+        out.textures_delta.clear();
+        effect
+    };
+
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+        let closed = launch_help_reader_label(false, lang);
+        let expanded = launch_help_reader_label(true, lang);
+        assert_ne!(closed, expanded);
+        for label in [closed, expanded] {
+            assert!(!label.trim().is_empty() && label.len() <= 512);
+            assert!(!label.chars().any(char::is_control));
+        }
+    }
+    let speak_help = |open| Effect::Speak(launch_help_reader_label(open, i18n::language()).into());
+    drawer.sections[section].focus.current = Some(help_id);
+    assert_eq!(paint(&mut drawer, screen, false, false), Effect::None);
+    assert_eq!(paint(&mut drawer, screen, true, false), speak_help(false));
+    assert_eq!(paint(&mut drawer, screen, true, false), Effect::None);
+
+    drawer.input(&[(Press::A, false)], 0.10);
+    assert_eq!(paint(&mut drawer, screen, true, false), speak_help(true));
+    assert!(drawer.perf_profile.launch_help.open);
+
+    drawer.sections[section].focus.current = Some(tearing_id);
+    for on in [false, true] {
+        assert_eq!(paint(&mut drawer, screen, true, on),
+            Effect::Speak(super::reader_switch(t!("Allow tearing"), on)));
+    }
+    drawer.sections[section].steam_manual_row = Some(tearing_id);
+    drawer.sections[section].focus.by_pointer = true;
+    drawer.input(&[(Press::B, false)], 0.20);
+    drawer.input(&[(Press::A, false), (Press::B, false)], 0.20);
+    assert_eq!(drawer.sections[section].focus.current, Some(help_id));
+    assert!(!drawer.sections[section].focus.by_pointer);
+    assert_eq!(drawer.sections[section].steam_manual_row, None);
+    assert!(drawer.closing.is_none() && !drawer.perf_profile.launch_help.open);
+    assert!(drawer.pending.perf_help_back && !drawer.pending.press);
+    assert_eq!(paint(&mut drawer, clipped, true, true), Effect::Cancel);
+    assert_eq!(paint(&mut drawer, screen, true, true), speak_help(false));
+
+    drawer.input(&[(Press::B, false)], 0.30);
+    assert!(drawer.closing.is_some(), "ordinary Back still closes collapsed QAM");
 }
 
 #[cfg(test)]

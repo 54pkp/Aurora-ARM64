@@ -1677,6 +1677,7 @@ struct PendingInput {
     preset_back: bool,
     // Consume the whole input drain while a Help detail goes back.
     help_back: bool,
+    perf_help_back: bool,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     recording_back: bool,
     // Focus-only handoff after changing tabs; never carry the A press.
@@ -2553,6 +2554,7 @@ impl QuickAccess {
         }
         self.perf_status.leave();
         self.perf_profile.preset_preview.dismiss();
+        self.perf_profile.dismiss_launch_help();
         self.reset_help_visit();
         if self.closing.is_none() {
             self.pending_sound = Some(Cue::Back);
@@ -2870,6 +2872,7 @@ impl QuickAccess {
         }
         if !self.help_active && self.section == Section::Performance {
             self.perf_profile.preset_preview.dismiss();
+            self.perf_profile.dismiss_launch_help();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.color.clear_check();
             self.perf_status.leave();
@@ -3243,7 +3246,7 @@ impl QuickAccess {
                 }
             }
         }
-        if self.pending.help_back {
+        if self.pending.help_back || self.pending.perf_help_back {
             if presses.iter().any(|&(p, _)| p == Press::QuickAccess) {
                 self.close(now);
             }
@@ -3416,6 +3419,23 @@ impl QuickAccess {
                     self.queue_help_back();
                     return;
                 }
+                Press::B if self.steam_mode && !self.help_active && self.section == Section::Performance
+                    && self.perf_profile.dismiss_launch_help() =>
+                {
+                    if toggle {
+                        self.close(now);
+                        return;
+                    }
+                    let state = &mut self.sections[Section::Performance.index()];
+                    state.focus.current = Some(perf_profile::launch_help_id());
+                    state.focus.by_pointer = false;
+                    state.steam_manual_row = None;
+                    // Native dispatch can deliver the remaining edges in separate calls.
+                    // Neither confirm nor another Back belongs to the collapsed surface.
+                    self.pending = PendingInput { perf_help_back: true, block_activate: true, ..Default::default() };
+                    self.pending_sound = Some(Cue::Back);
+                    return;
+                }
                 Press::A => self.pending.press = !self.pending.block_activate,
                 Press::Scroll(delta) => self.pending.stick += f32::from(*delta),
                 Press::Lb => self.step_section(-1, true),
@@ -3494,7 +3514,6 @@ fn reader_perf_static_label(id: Id) -> Option<&'static str> {
     // module. Speak their control name alone, never caption/value_text.
     [
         ("perf-profile-overlay", t!("Performance overlay level")),
-        ("perf-profile-tearing", t!("Allow tearing")),
         ("perf-profile-scaling-mode", t!("Scaling mode")),
         ("perf-profile-scaling", t!("Scaling filter")),
         ("perf-gpu-mhz", t!("Manual GPU clock")),
@@ -3516,6 +3535,7 @@ fn w50_reader_performance_whitelist_rejects_dynamic_or_unbounded_values() {
     assert_eq!(reader_perf_switch_label(qa_id("friend-status"), true), None);
     assert_eq!(reader_perf_static_label(qa_id("perf-profile-overlay")), Some(t!("Performance overlay level")));
     assert_eq!(reader_perf_static_label(qa_id("perf-profile-scope")), None);
+    assert_eq!(reader_perf_static_label(qa_id("perf-profile-tearing")), None);
     assert_eq!(reader_perf_static_label(qa_id("system-output")), None);
 }
 
@@ -4933,7 +4953,7 @@ fn show_with_geometry(
         (repeated, fresh)
     });
     if native_odin && repeat_confirm && !fresh_confirm { input.press = false; }
-    if input.preset_back {
+    if input.preset_back || input.perf_help_back {
         ui.ctx().request_repaint();
     }
     #[cfg(target_os = "linux")]
