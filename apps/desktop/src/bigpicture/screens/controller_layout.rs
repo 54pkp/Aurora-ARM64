@@ -1,4 +1,5 @@
-//! Local, per-game layout chooser. No controller discovery, downloads or live commands.
+//! Per-game layout chooser and controller overview. The optional handheld
+//! motion preview consumes UI observations only and never drives game input.
 mod gap10_press;
 #[path = "gap11_r5.rs"]
 mod gap11;
@@ -3037,6 +3038,7 @@ enum View {
     OverviewHelp,
     OverviewPaddle(usize, bool),
     OverviewGyro,
+    OdinMotion,
     ConfigChoice,
     Preview,
     Confirm,
@@ -3403,6 +3405,7 @@ pub(in crate::bigpicture) struct Picker {
     gap10_input: gap10_press::SheetInput,
     gap11: gap11::Demo,
     gyro_from_overview: bool,
+    odin_motion: Option<OdinMotion>,
     overview_r5: bool,
     restore_gyro_focus: bool,
     // Restore the exact R5 field/gear on return from this epoch-scoped editor.
@@ -3972,6 +3975,7 @@ impl Picker {
     }
 
     fn switch(&mut self, view: View) {
+        if view != View::OdinMotion { self.odin_motion = None; }
         self.action_set_focus_return = None;
         if matches!(view, View::R5(_)) {
             if self.rear_scope().is_some() {
@@ -4229,7 +4233,7 @@ impl Picker {
             self.switch(if self.gyro_from_overview { View::Closed } else { View::Browse });
             return true;
         }
-        if matches!(self.view, View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro) {
+        if matches!(self.view, View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::OdinMotion) {
             self.return_to_entry = true;
             self.switch(View::Closed);
             return true;
@@ -7156,7 +7160,7 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
     use super::super::steam_ui::controller::ControllerQuickSummary;
     let cfg = controller_config(id).rear_display(id, None);
     let rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&cfg)).to_owned());
-    ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None,
+    ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None, odin_test:None,
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
         r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(t!("Unavailable")),
         axes:client::STANDALONE_ARM.then(||ControllerQuickAxes::blocked(t!("Unavailable"))),
@@ -7282,8 +7286,128 @@ pub(super) fn overview_summary_scoped(
     }
     if client::STANDALONE_ARM {
         (out.gyro_mode,out.gyro_proof)=gyro_overview_presentation(bp,ui,f,id,observed);
+        if out.gyro_proof.is_none() && let Some(snapshot) = observed {
+            out.odin_test = odin_motion_ticket(bp, ui, f, id, snapshot).map(|(proof, _)| proof);
+        }
+        if out.odin_test.is_none() && bp.preferred == Some(crate::bigpicture::steam_ui::controller::odin_test_id(id)) {
+            bp.preferred = Some(crate::bigpicture::steam_ui::controller::choose_layout_id(id));
+        }
     }
     out
+}
+
+fn odin_motion_surface(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId) -> bool {
+    client::STANDALONE_ARM && !bp.in_game() && overview_interactive(bp, ui, f, id)
+        && ui.is_visible() && ui.opacity() >= 0.99 && !bp.pin_modal_open() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && f.app.state.playing.is_none() && f.app.state.launching.is_none() && !overview_busy(f, id)
+}
+
+fn odin_motion_ticket(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId,
+    snapshot: &client::DetectionSnapshot) -> Option<(Id, u64)> {
+    use client::pads::GyroOverview as G;
+    let scope = visit(bp, f, id)?;
+    let login = catalog_login(f);
+    if !odin_motion_surface(bp, ui, f, id) || login.0 == 0 || login.1 == 0
+        || !matches!(client::pads::gyro_overview(snapshot, bp.settings.layout.gyro_native_endpoint.as_ref()),
+            G::Missing | G::SensorOnly | G::NoSensor) { return None; }
+    let generation = client::pads::odin_gyro_generation().filter(|g| *g != 0)?;
+    let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
+    Some((Id::unique(("odin-local-motion", scope.owner, id, scope.opened, login,
+        format!("{wake:?}"), generation)), generation))
+}
+
+// Preview angular velocity directly. The host receipt orders updates only:
+// it cannot measure angle, supply a device clock or qualify calibration.
+struct OdinMotion {
+    generation: u64,
+    login: (u64, u64),
+    opened: std::time::Instant,
+    last_event: u64,
+    frame: Option<u64>,
+    rates: Option<[f32; 3]>,
+    release: fn(u64),
+}
+
+impl Drop for OdinMotion {
+    fn drop(&mut self) { (self.release)(self.generation); }
+}
+
+impl OdinMotion {
+    fn new(generation: u64, login: (u64, u64), release: fn(u64)) -> Self {
+        Self { generation, login, opened: std::time::Instant::now(), last_event: 0,
+            frame: None, rates: None, release }
+    }
+
+    fn refresh(&mut self, frame: u64, login: (u64, u64), generation: impl Fn() -> Option<u64>,
+        sample: impl FnOnce() -> Option<client::pads::OdinGyroSample>) -> bool {
+        if login != self.login || self.generation == 0 || generation() != Some(self.generation) {
+            self.rates = None;
+            return false;
+        }
+        if self.frame == Some(frame) { return true; }
+        self.frame = Some(frame);
+        self.rates = None;
+        let Some(sample) = sample() else { return true; };
+        if sample.generation != self.generation || generation() != Some(self.generation) { return false; }
+        if sample.host_event_ns > self.last_event && sample.received_at >= self.opened
+            && std::time::Instant::now().checked_duration_since(sample.received_at)
+                .is_some_and(|age| age < client::pads::GYRO_REPORT_MAX_AGE)
+            && sample.degrees_per_second.iter().all(|v| v.is_finite())
+        {
+            self.last_event = sample.host_event_ns;
+            self.rates = Some(sample.degrees_per_second);
+        }
+        true
+    }
+}
+
+fn motion_target([x, y, z]: [f32; 3]) -> (egui::Vec2, egui::Vec2) {
+    let offset = vec2((y / 90.0).tanh(), -(x / 90.0).tanh());
+    let (sin, cos) = (z / 90.0).atan().sin_cos();
+    (offset / offset.length().max(1.0), vec2(cos, sin))
+}
+
+fn draw_odin_motion(ui: &Ui, focus: &mut crate::bigpicture::focus::Focus, screen: Rect,
+    scale: f32, close_id: Id, ready: bool, rates: Option<[f32; 3]>) -> bool {
+    use crate::bigpicture::{steam_skin::SpPalette as P, steam_ui::primitives::{self, SpButtonKind}};
+    let s = scale.min(screen.width() / 640.0).min(screen.height() / 500.0);
+    if !s.is_finite() || s <= 0.0 { return true; }
+    let card = Rect::from_center_size(screen.center(), vec2(604.0, 468.0) * s);
+    let chrome = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(t!("Test Odin gyro")), s);
+    let inner = chrome.content_rect.shrink(16.0 * s);
+    let close = Rect::from_min_max(pos2(inner.left(), inner.bottom() - (46.0 * s).max(paint::MIN_HIT_TARGET_PX)), inner.max);
+    let p = ui.painter().with_clip_rect(inner);
+    let hint = paint::wrapped(&p, inner.min,
+        t!("Turn the handheld to move the target. This local test uses host timing and does not change game controls."),
+        w::font(16.0 * s), P::HIGH_EMPHASIS, inner.width(), 4);
+    let field = Rect::from_min_max(pos2(inner.left(), hint.bottom() + 12.0 * s),
+        pos2(inner.right(), close.top() - 44.0 * s));
+    if !field.is_positive() { return true; }
+    p.rect_filled(field, paint::radius(4.0 * s), P::GREYNEUTRAL_6);
+    let center = field.center();
+    let radius = field.height().min(field.width()) * 0.46;
+    let grid = egui::Stroke::new(s, P::GREYNEUTRAL_11);
+    for r in [0.5, 1.0] { p.circle_stroke(center, radius * r, grid); }
+    for axis in [vec2(radius, 0.0), vec2(0.0, radius)] {
+        p.line_segment([center - axis, center + axis], grid);
+    }
+    let label = if let Some(rates) = rates {
+        let (offset, tilt) = motion_target(rates);
+        let dot = center + offset * (radius - 20.0 * s).max(0.0);
+        let wing = tilt * (16.0 * s);
+        p.line_segment([dot - wing, dot + wing], egui::Stroke::new(3.0 * s, P::FOCUS_BG));
+        p.circle_filled(dot, 7.0 * s, egui::Color32::from_rgb(26, 159, 255));
+        p.circle_stroke(dot, 7.0 * s, egui::Stroke::new(2.0 * s, P::HIGH_EMPHASIS));
+        let [x, y, z] = rates;
+        format!("X {x:+.1}     Y {y:+.1}     Z {z:+.1}   °/s")
+    } else { t!("No live gyro sample").to_owned() };
+    paint::line(&p, pos2(center.x, field.bottom() + 21.0 * s), egui::Align2::CENTER_CENTER,
+        &label, w::font(17.0 * s), P::HIGH_EMPHASIS, inner.width());
+    focus.current = Some(close_id);
+    let hit = primitives::sp_button(ui, focus, close_id, close, screen,
+        None, t!("Close"), SpButtonKind::Neutral, None, s);
+    chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) || (ready && hit.activated)
 }
 
 fn gyro_overview_state_label(status:&client::pads::GyroOverview,empty:bool)->&'static str{
@@ -7725,7 +7849,19 @@ pub(super) fn overview_control(
         open_from_overview(bp,ui,f,id,opener,Some(ControllerBindingSection::Gyro),false);
         return;
     }
+    let mut motion = None;
     let (view, opener, r5, rear_anchor) = match action {
+        Action::OpenOdinMotionTest(proof) => {
+            let opener = controller::odin_test_id(id);
+            let Some((card, Place::Page)) = bp.focus.focused() else { return; };
+            if bp.focus.current != Some(opener) || !f.view.contains_rect(card)
+                || !controller::take_odin_test_witness(ui, id, card, proof) { return; }
+            let Some((now, generation)) = odin_motion_ticket(bp, ui, f, id, &client::poll_controllers())
+                else { return; };
+            if proof != now { return; }
+            motion = Some(OdinMotion::new(generation, catalog_login(f), client::pads::odin_gyro_end_test));
+            (View::OdinMotion, opener, false, None)
+        }
         Action::OpenOverviewHelp => (View::OverviewHelp, controller::overview_help_id(id), false, None),
         Action::OpenOverviewGyro(_) => (View::OverviewGyro, controller::overview_gyro_id(id), false, None),
         Action::OpenPaddle(slot, source) => {
@@ -7760,6 +7896,7 @@ pub(super) fn overview_control(
     picker.overview_opener = Some(opener);
     picker.rear_anchor = rear_anchor;
     picker.overview_r5 = r5;
+    picker.odin_motion = motion;
     picker.r5_save_failed = false;
     picker.switch(view);
     // Avoid delivering the activation that opened the sheet to a choice row.
@@ -8064,6 +8201,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         chooser_evidence(bp, ui, f, &mut picker, scope, &saved)
     } else { ChooserEvidence::default() };
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
+    if picker.view == View::OdinMotion {
+        // The roster refresh above already keeps the UI reader active.
+        // No sample demand survives a closed, interrupted or replaced picker.
+        let screen = f.view.intersect(ui.clip_rect());
+        let live = !devices_changed && screen.is_positive() && odin_motion_surface(bp, ui, f, id)
+            && picker.odin_motion.as_mut().is_some_and(|test| test.refresh(input_frame, login,
+                client::pads::odin_gyro_generation, client::pads::odin_gyro_sample));
+        let rates = picker.odin_motion.as_ref().and_then(|test| test.rates);
+        if !live || draw_odin_motion(ui, &mut bp.focus, screen, s, key(0), ready, rates) {
+            if !live { picker.overview_opener = None; }
+            picker.back();
+            bp.focus.take_press();
+            bp.focus.moved = true;
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        bp.settings.layout = picker;
+        return Some(f.view.height());
+    }
     // The Action Sets renderer will resolve its return against the already
     // admitted current display snapshot; do not spend the obsolete write ID.
     let action_tab=picker.steam_nav_tab.unwrap_or_else(|| nav_tab_for_section(picker.steam_section))
@@ -10460,7 +10617,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 } // Placeholder has no verified bindings, flags or save action.
             }
             View::Closed | View::Calibration | View::GyroCalibration | View::Verified | View::GyroIntro | View::GyroChoices
-            | View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::Gap4RightPad(_) | View::ConfigChoice => {}
+            | View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::OdinMotion | View::Gap4RightPad(_) | View::ConfigChoice => {}
         }
     }
     // The visible Back row, like B, must retire a queued verification before
@@ -12906,6 +13063,81 @@ mod w25_native_card_tests {
     }
 
     #[test]
+    fn w52_motion_test_orders_host_receipts_and_releases_only_its_generation() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static RELEASED: AtomicU64 = AtomicU64::new(0);
+        let login = (3, 5);
+        let mut test = OdinMotion::new(7, login, |g| RELEASED.store(g, Relaxed));
+        let sample = client::pads::OdinGyroSample { generation: 7, host_event_ns: 123,
+            received_at: std::time::Instant::now(), degrees_per_second: [40.0, -60.0, 20.0] };
+        assert!(test.refresh(1, login, || Some(7), || Some(sample)));
+        assert_eq!(test.rates, Some(sample.degrees_per_second));
+        assert!(test.refresh(1, login, || Some(7), || panic!("same frame must not consume twice")));
+        for (frame, value) in [
+            (2, Some(sample)), (3, None),
+            (4, Some(client::pads::OdinGyroSample { host_event_ns: 122, ..sample })),
+            (5, Some(client::pads::OdinGyroSample { host_event_ns: 124, degrees_per_second: [f32::NAN;3], ..sample })),
+            (6, Some(client::pads::OdinGyroSample { host_event_ns: 125,
+                received_at: sample.received_at + std::time::Duration::from_secs(60), ..sample })),
+        ] {
+            assert!(test.refresh(frame, login, || Some(7), || value));
+            assert!(test.rates.is_none());
+        }
+        assert_eq!(test.last_event, 123);
+        assert!(!test.refresh(7, login, || Some(7), || Some(client::pads::OdinGyroSample { generation: 8, ..sample })));
+        assert!(!test.refresh(8, (3,6), || Some(7), || panic!("new login")));
+        assert!(!test.refresh(9, login, || None, || panic!("disconnected")));
+        assert!(!test.refresh(10, login, || Some(8), || panic!("reconnected")));
+        let opener = crate::bigpicture::steam_ui::controller::odin_test_id(42);
+        let mut picker = Picker { view: View::OdinMotion, odin_motion: Some(test),
+            overview_opener: Some(opener), ..Default::default() };
+        assert!(picker.back() && picker.view == View::Closed && picker.return_to_entry);
+        assert!(picker.odin_motion.is_none());
+        assert_eq!(picker.overview_opener, Some(opener));
+        assert_eq!(RELEASED.load(Relaxed), 7);
+        let (position, tilt) = motion_target(sample.degrees_per_second);
+        assert!(position.x < 0.0 && position.y < 0.0 && tilt.y > 0.0);
+        assert!(motion_target([5000.0;3]).0.length() <= 1.001);
+    }
+
+    #[test]
+    fn w52_motion_preview_consumes_entry_press_and_closes_by_pad_or_pointer() {
+        use crate::bigpicture::focus::Focus;
+        let close = Id::new("motion-test-close");
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let mut focus = Focus::default();
+            let mut target = None;
+            for frame in 0..4 {
+                let mut events = Vec::new();
+                if frame >= 2 {
+                    let pos = target.unwrap();
+                    events.push(egui::Event::PointerMoved(pos));
+                    events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                        pressed: frame == 2, modifiers: egui::Modifiers::NONE });
+                }
+                let mut dismissed = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), events,
+                    focused: true, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, frame < 2);
+                    dismissed |= draw_odin_motion(ui, &mut focus, view, s, close, frame != 0,
+                        (frame < 2).then_some([40.0, -60.0, 20.0]));
+                });
+                out.textures_delta.clear();
+                assert_eq!(dismissed, frame == 1 || frame == 3);
+                let rect = ctx.read_response(close).unwrap().rect;
+                assert!(view.contains_rect(rect));
+                target = Some(rect.center());
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if !t.galley.elided && t.galley.text() == if frame < 2 {
+                        "X +40.0     Y -60.0     Z +20.0   °/s"
+                    } else { t!("No live gyro sample") })));
+            }
+        }
+    }
+
+    #[test]
     fn w52_managed_gyro_status_never_replaces_chooser_or_creates_edit_identity() {
         use client::pads::{GyroOverview as G, OdinGyroStatus as O};
         for status in [G::SelectDevice, G::Stale] {
@@ -12933,7 +13165,7 @@ mod w25_native_card_tests {
         let opener = c::overview_gyro_id(42);
         for state in [O::Waiting, O::Reporting, O::Unavailable] {
             let label = managed_gyro_hint(&G::NoSensor, || Some(state)).unwrap();
-            let model = c::ControllerOverviewModel {
+            let mut model = c::ControllerOverviewModel {
                 app_id: 42, game_title: "Fixture", steam_input_preference: c::ControllerInputPreference::Enabled,
                 virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
                 device_preset_label: None, observed: None, layout_name: "Auto", can_edit: true,
@@ -12941,7 +13173,7 @@ mod w25_native_card_tests {
                 quick: Some(c::ControllerQuickSummary {
                     extended_buttons_enabled: false, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
-                    gyro_mode: label, gyro_proof: None, action_sets: vec![], active_action_set: None,
+                    gyro_mode: label, gyro_proof: None, odin_test: None, action_sets: vec![], active_action_set: None,
                     saved_layout: None, axes: None,
                 }),
             };
@@ -12958,6 +13190,30 @@ mod w25_native_card_tests {
                 assert!(action.is_none() && ctx.read_response(opener).is_none());
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                     if t.galley.text() == label && !t.galley.elided)), "{label} at {scale}");
+            }
+            if state == O::Unavailable {
+                assert!(ctx.read_response(c::odin_test_id(42)).is_none());
+                continue;
+            }
+            let old = Id::new("motion-generation-1");
+            let new = Id::new("motion-generation-2");
+            let mut focus = Focus::default();
+            for (proof, press, expected) in [
+                (old, false, None), (new, true, None), (new, false, None),
+                (new, true, Some(c::ControllerOverviewAction::OpenOdinMotionTest(new))),
+            ] {
+                model.quick.as_mut().unwrap().odin_test = Some(proof);
+                let mut action = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+                    ..Default::default() }, |ui| {
+                    focus.current = Some(c::odin_test_id(42));
+                    focus.begin(ui, None, press);
+                    let intent = c::draw_controller_overview_mode(ui, &mut focus, view, 0.0, 1.0, &model, None).1;
+                    if ui.ctx().current_pass_index() == 0 { action = intent; }
+                });
+                out.textures_delta.clear();
+                assert_eq!(action, expected);
+                assert!(ctx.read_response(opener).is_none());
             }
         }
     }
