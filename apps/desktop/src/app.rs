@@ -3367,10 +3367,16 @@ mod popup_policy_tests {
         state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 1 });
         state.playing = Some(12);
         assert!(scope.remains_current(&state, Some((12, launch))));
+        assert!(!scope.remains_current(&state, None));
         assert!(!scope.remains_current(&state, Some((12, launch + std::time::Duration::from_millis(1)))));
         state.playing = Some(13);
         assert!(!scope.remains_current(&state, Some((12, launch))));
         state.playing = None;
+        assert!(!scope.remains_current(&state, Some((12, launch))));
+        assert!(scope.remains_current(&state, None));
+        state.launching = Some(12);
+        assert!(!scope.remains_current(&state, None));
+        state.launching = None;
         state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture".into() });
         assert!(!scope.remains_current(&state, None));
     }
@@ -5794,8 +5800,8 @@ impl SteamApp {
         // queued presence toast to either the launcher or game overlay.
         let presence = &self.friend_presence;
         let state = &self.state;
-        let (login, game) = self.qam_identity_epochs();
-        let scope = (state.steam_id, login, game);
+        let (login, game_instance) = self.qam_identity_epochs();
+        let scope = (state.steam_id, login, game_instance);
         let controller = self.header_controller_observer.as_ref()
             .filter(|observer| !self.demo && !self.hidden && !self.exiting && observer.belongs_to(scope));
         let now = std::time::Instant::now();
