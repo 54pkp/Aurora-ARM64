@@ -2131,6 +2131,7 @@ impl BigPicture {
     /// Enforce `lock_on_wake` Family View PIN policy when the device resumes from sleep.
     /// Returns `true` if the PIN lock screen was engaged.
     pub(crate) fn on_wake_from_sleep(&mut self, now_secs: u64) -> bool {
+        client::voice::local_monitor::revoke_all();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.saw_prepare_for_sleep = false;
@@ -3770,6 +3771,8 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        // A different page visit cannot retain even a local microphone test.
+        client::voice::local_monitor::revoke_all();
         // Only the exact direct Media detail visit can restore its QAM row.
         self.qam_soundtrack_return = None;
         self.install_storage_return = None;
@@ -6287,6 +6290,7 @@ fn hard_recording_boundary(owner: Option<u64>, launch: Option<RecordingIdentity>
 /// only do that once per actual transition, not on normal repeated frames.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
+    client::voice::local_monitor::revoke_all();
     retire_manual_transition_toast(app);
     app.replay_exit_notice = None;
     crate::overlay::revoke_pending_screenshot();
@@ -6302,6 +6306,7 @@ pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
 /// Process boundary: immediately revoke grants, not just presentation state.
 /// Called for suspend, logout/game changes and exit, including no-draw paths.
 pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
+    client::voice::local_monitor::revoke_all();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     retire_manual_transition_toast(app);
     app.replay_exit_notice = None;
@@ -6332,6 +6337,7 @@ pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
+    client::voice::local_monitor::revoke_all();
     retire_manual_transition_toast(app);
     crate::overlay::revoke_pending_screenshot();
     publish_replay_queue_target(None);
@@ -8887,6 +8893,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let saver_pin_scope=system::family_pin::PinSessionScope::new(
         crate::offline_ui::session_owner(&app.state),app.state.launch_epoch);
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
+        client::voice::local_monitor::revoke_all();
         // Do not let an already-open decoder keep playing under another
         // successful full-frame owner. The saver does not own real power.
         app.bigpicture.startup_movie.leave(ui.ctx());
@@ -8939,6 +8946,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         color_pass::retire_root_night(ui.ctx());
     }
     bp.frame(app, ui, actions);
+    client::voice::local_monitor::retain_scope(bp.local_mic_test_scope(app, ui.ctx()).as_ref());
     bp.observe_reader_privacy(ui.ctx(), app);
     // If a boundary changed while this pass was being built, discard its
     // labels and wait for a fresh retained paint, never relabel old text.
@@ -9981,6 +9989,27 @@ impl BigPicture {
         }
     }
 
+    /// Only an authenticated, unobscured actual launcher voice visit may
+    /// retain a local device test. The root only revokes, never renews/starts.
+    fn local_mic_test_scope(&self, app: &SteamApp, ctx: &egui::Context)
+        -> Option<client::voice::local_monitor::Scope> {
+        if ctx.viewport_id() != egui::ViewportId::ROOT || !handoff::focused(ctx)
+            || !self.active || !self.is_steam_skin() || self.in_game()
+            || app.demo || app.exiting || self.menu.is_some() || self.quick_access.is_some()
+            || self.focus_arbitrator.active_layer() != focus_arbitrator::ForegroundLayer::LauncherBase
+            || self.reader_private_owner(ctx, app) {
+            return None;
+        }
+        let Page::Voice(session, route) = self.page() else { return None; };
+        if steam_ui::voice_session(&app.state) != Some(session) { return None; }
+        use client::voice::local_monitor::AccessView;
+        let view = match route {
+            steam_ui::VoiceRoute::Friends(peer) => AccessView::Friends(peer),
+            steam_ui::VoiceRoute::Group(group) => AccessView::Group(group),
+        };
+        client::voice::local_monitor::visible_scope(&app.state, self.page_focus_epoch, view)
+    }
+
     fn authenticated_voice_reader_page(page: Page, state: &client::State) -> bool {
         matches!(page, Page::Voice(session, _) if steam_ui::voice_session(state) == Some(session))
     }
@@ -10085,6 +10114,7 @@ impl BigPicture {
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
         self.sync_modal_focus_arbitration();
+        client::voice::local_monitor::retain_scope(self.local_mic_test_scope(app, &ctx).as_ref());
         steam_ui::compat_feedback::reconcile(self, app, &ctx);
         let quick_chat_owned = settings::quick_chat_host::prepare_root(self,&app.state,app.demo,app.exiting,&ctx);
         // The real view is on this stack, not app.bigpicture's temporary

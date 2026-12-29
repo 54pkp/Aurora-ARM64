@@ -1,0 +1,293 @@
+//! Process-local self-test admission, independent of VoiceOp, packets,
+//! codec or saved preferences. The authenticated voice actor supplies only
+//! its current idle inventory/selection; the visible UI supplies a fresh click.
+
+use super::DeviceLists;
+use crate::{State, state::Phase as LoginPhase};
+use model::voice::{VoiceSessionScope, VoiceSettings};
+use std::sync::Mutex;
+use ::voice::local_monitor::Monitor;
+pub use ::voice::local_monitor::{Phase, Readback};
+
+#[derive(Clone, PartialEq, Eq)]
+struct Witness {
+    session: VoiceSessionScope,
+    inventory: u64,
+    input: String,
+    output: Option<String>,
+}
+
+fn witness(session: VoiceSessionScope, settings: &VoiceSettings, lists: &DeviceLists) -> Option<Witness> {
+    let read = &settings.readback;
+    if session.account == 0 || session.epoch == 0 || read.session != Some(session)
+        || read.input_device.pending.is_some() || read.output_device.pending.is_some() {
+        return None;
+    }
+    let inventory = read.inventory_revision.filter(|n| *n != 0)?;
+    // Never follow a default/unverified alias. An explicit selected concrete
+    // endpoint with unique identity is required; current actual pipe serial
+    // and instance are separately resolved/pinned by the local backend.
+    let input = settings.input.clone().filter(|id| !id.is_empty() && id.len() <= 1024
+        && super::endpoint_is_listed(&lists.0, &Some(id.clone())))?;
+    let output = settings.output.clone().filter(|id| !id.is_empty() && id.len() <= 1024
+        && super::endpoint_is_listed(&lists.1, &Some(id.clone())));
+    Some(Witness { session, inventory, input, output })
+}
+
+/// Does not grant a device; a matching current actor witness and new visible
+/// activation are still required. No device preference is changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AccessView { Friends(Option<u64>), Group(u64) }
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Scope {
+    witness: Witness,
+    login: u64,
+    visit: u64,
+    view: AccessView,
+}
+
+impl Scope {
+    pub fn has_output(&self) -> bool { self.witness.output.is_some() }
+}
+
+pub fn visible_scope(state: &State, visit: u64, view: AccessView) -> Option<Scope> {
+    if state.phase != LoginPhase::LoggedIn || state.account == "demo"
+        || !state.online() || state.steam_id == 0 || state.launch_epoch == 0 || visit == 0
+        || state.voice.call.is_some() || state.voice_call_scope.is_some() {
+        return None;
+    }
+    let session = state.voice_session_scope.filter(|s| s.account == state.steam_id)?;
+    let witness = witness(session, &state.voice_settings, state.voice_devices.as_ref()?)?;
+    Some(Scope { witness, login: state.launch_epoch, visit, view })
+}
+
+struct Active {
+    scope: Scope,
+    monitor: Monitor,
+}
+
+struct Registry {
+    session: Option<VoiceSessionScope>,
+    latest_epoch: u64,
+    actor: Option<Witness>,
+    active: Option<Active>,
+    failed: Option<Scope>,
+    last_gesture: Option<u64>,
+}
+
+impl Registry {
+    const fn new() -> Self {
+        Self { session: None, latest_epoch: 0, actor: None, active: None, failed: None, last_gesture: None }
+    }
+
+    fn retire(&mut self) {
+        if let Some(active) = &self.active { active.monitor.stop(); }
+        self.failed = None;
+    }
+
+    fn bind(&mut self, session: VoiceSessionScope) {
+        if session.epoch > self.latest_epoch && session.account != 0 {
+            self.retire();
+            self.latest_epoch = session.epoch;
+            self.session = Some(session);
+            self.actor = None;
+            self.last_gesture = None;
+        }
+    }
+
+    fn publish(&mut self, session: VoiceSessionScope, witness: Option<Witness>) {
+        if self.session != Some(session) { return; }
+        if self.actor != witness {
+            self.retire();
+            self.actor = witness;
+        }
+    }
+
+    fn disconnect(&mut self, session: VoiceSessionScope) {
+        if self.session == Some(session) {
+            self.retire();
+            self.session = None;
+            self.actor = None;
+            self.last_gesture = None;
+        }
+    }
+
+    fn retain(&mut self, scope: Option<&Scope>) {
+        if self.active.as_ref().is_some_and(|a| Some(&a.scope) != scope
+            || self.actor.as_ref() != Some(&a.scope.witness)) {
+            self.retire();
+        }
+        if self.failed.as_ref().is_some_and(|failed| Some(failed) != scope) {
+            self.failed = None;
+        }
+    }
+
+    fn allows(&self, scope: &Scope, playback: bool) -> bool {
+        self.session == Some(scope.witness.session)
+            && self.actor.as_ref() == Some(&scope.witness)
+            && (!playback || scope.has_output())
+            && self.active.as_ref().is_none_or(|a| a.monitor.readback().released)
+    }
+
+    fn claim(&mut self, scope: &Scope, gesture: u64, playback: bool) -> bool {
+        if gesture == 0 || self.last_gesture.is_some_and(|old| gesture <= old)
+            || !self.allows(scope, playback) { return false; }
+        self.last_gesture = Some(gesture);
+        true
+    }
+}
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
+
+pub(super) fn bind(session: VoiceSessionScope) {
+    if let Ok(mut r) = REGISTRY.lock() { r.bind(session); }
+}
+pub(super) fn disconnect(session: VoiceSessionScope) {
+    if let Ok(mut r) = REGISTRY.lock() { r.disconnect(session); }
+}
+pub(super) fn disconnect_epoch(epoch: u64) {
+    if let Ok(mut r) = REGISTRY.lock()
+        && let Some(session) = r.session.filter(|s| s.epoch == epoch) {
+        r.disconnect(session);
+    }
+}
+pub(super) fn block(session: VoiceSessionScope) {
+    if let Ok(mut r) = REGISTRY.lock() { r.publish(session, None); }
+}
+pub(super) fn publish_actor(session: VoiceSessionScope, settings: &VoiceSettings,
+    inventory: Option<&DeviceLists>, idle: bool, query: u64) {
+    let observed = idle.then(|| {
+        let witness = witness(session, settings, inventory?)?;
+        (witness.inventory == query).then_some(witness)
+    }).flatten();
+    if let Ok(mut r) = REGISTRY.lock() { r.publish(session, observed); }
+}
+
+/// Root lifecycle boundaries only revoke; this does not renew a view or start
+/// playback. A new gesture is necessary even if the same page appears again.
+pub fn retain_scope(scope: Option<&Scope>) {
+    if let Ok(mut r) = REGISTRY.lock() { r.retain(scope); }
+}
+pub fn revoke_all() {
+    if let Ok(mut r) = REGISTRY.lock() { r.retire(); }
+}
+
+pub fn supported() -> bool { Monitor::supported() }
+
+pub fn can_start(scope: &Scope, playback: bool) -> bool {
+    supported() && REGISTRY.lock().is_ok_and(|r| r.allows(scope, playback))
+}
+
+pub fn start(scope: &Scope, gesture: u64, playback: bool) -> bool {
+    if !supported() { return false; }
+    let Ok(mut r) = REGISTRY.lock() else { return false; };
+    if !r.claim(scope, gesture, playback) { return false; }
+    let input = scope.witness.input.clone();
+    let output = if playback { scope.witness.output.clone() } else { None };
+    match Monitor::start(input, output) {
+        Ok(monitor) => {
+            r.failed = None;
+            r.active = Some(Active { scope: scope.clone(), monitor });
+            true
+        }
+        Err(()) => {
+            r.failed = Some(scope.clone());
+            false
+        }
+    }
+}
+
+pub fn stop(scope: &Scope) {
+    if let Ok(mut r) = REGISTRY.lock()
+        && r.active.as_ref().is_some_and(|a| &a.scope == scope) {
+        r.retire();
+    }
+}
+
+/// Called only from actual, uncovered voice-page rendering; the root's
+/// revoke-only hook handles other pages and no-draw boundaries separately.
+pub fn observe(scope: &Scope) -> Option<Readback> {
+    let mut r = REGISTRY.lock().ok()?;
+    r.retain(Some(scope));
+    if let Some(active) = r.active.as_ref().filter(|a| &a.scope == scope) {
+        active.monitor.keep_visible();
+    }
+    read_locked(&r, scope)
+}
+
+/// Readback alone never renews the narrow access lease.
+pub fn readback(scope: &Scope) -> Option<Readback> {
+    let mut r = REGISTRY.lock().ok()?;
+    r.retain(Some(scope));
+    read_locked(&r, scope)
+}
+
+fn read_locked(r: &Registry, scope: &Scope) -> Option<Readback> {
+    if let Some(active) = r.active.as_ref().filter(|a| &a.scope == scope) {
+        return Some(active.monitor.readback());
+    }
+    r.failed.as_ref().filter(|failed| *failed == scope).map(|_| Readback {
+        phase: Phase::Unavailable, level: None, monitoring: false, released: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn witness_fixture(session: VoiceSessionScope) -> Witness {
+        Witness { session, inventory: 3, input: "synthetic-mic".into(), output: Some("synthetic-out".into()) }
+    }
+    #[test]
+    fn w52_local_mic_actor_claim_is_single_gesture_and_exact_inventory() {
+        // Exercise actual registry admission without constructing a Monitor
+        // or opening even a fake worker; backend tests cover PCM separately.
+        let mut r = Registry::new();
+        let session = VoiceSessionScope { account: 7, epoch: 9 };
+        let w = witness_fixture(session);
+        let scope = Scope { witness: w.clone(), login: 2, visit: 1, view: AccessView::Friends(None) };
+        r.bind(session);
+        assert!(!r.claim(&scope, 10, false));
+        r.publish(session, Some(w.clone()));
+        assert!(r.claim(&scope, 10, false));
+        assert!(!r.claim(&scope, 10, true));
+        let other_view = Scope { view: AccessView::Group(8), ..scope.clone() };
+        assert!(scope != other_view, "same numeric visit is not the same route");
+        assert!(!r.claim(&other_view, 10, false));
+        let mut changed = w.clone();
+        changed.input = "other-mic".into();
+        r.publish(session, Some(changed.clone()));
+        assert!(!r.claim(&scope, 11, false));
+        let newer = Scope { witness: changed, ..scope.clone() };
+        assert!(r.claim(&newer, 11, true));
+        r.publish(session, None); // actual occupied/inventory retirement
+        assert!(!r.claim(&newer, 12, true));
+        let next = VoiceSessionScope { account: 7, epoch: 10 };
+        r.bind(next);
+        r.publish(session, Some(w)); // retired actor cannot authorize
+        r.bind(session);
+        assert!(!r.claim(&scope, 13, false));
+        assert!(r.actor.is_none());
+    }
+
+    #[test]
+    fn w52_local_mic_only_unique_selected_concrete_device_and_current_receipt() {
+        use model::voice::AudioDevice;
+        let session = VoiceSessionScope { account: 7, epoch: 9 };
+        let mut s = VoiceSettings::default();
+        s.readback.session = Some(session);
+        s.readback.inventory_revision = Some(3);
+        let mic = AudioDevice { id: "fixture-mic".into(), name: "same".into() };
+        let out = AudioDevice { id: "fixture-out".into(), name: "same".into() };
+        let devices = (vec![mic.clone()], vec![out]);
+        assert!(witness(session, &s, &devices).is_none());
+        s.input = Some(mic.id.clone());
+        assert!(witness(session, &s, &devices).unwrap().output.is_none());
+        s.output = Some("fixture-out".into());
+        assert!(witness(session, &s, &devices).unwrap().output.is_some());
+        let duplicate = (vec![mic.clone(), mic], devices.1.clone());
+        assert!(witness(session, &s, &duplicate).is_none());
+        s.readback.inventory_revision = None;
+        assert!(witness(session, &s, &devices).is_none());
+    }
+}

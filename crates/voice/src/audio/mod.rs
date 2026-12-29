@@ -178,6 +178,10 @@ pub trait Stream: Send {
     /// can become the Engine's active output. Capture and legacy stand-ins
     /// need not implement it. Drop continues to own teardown and reap.
     fn output_retirement(&self)->Option<OutputRetirement>{None}
+    /// Local self-test may seal an exact capture stream using the same
+    /// nonblocking retirement handle; this is never a transport grant.
+    #[doc(hidden)]
+    fn local_input_retirement(&self) -> Option<OutputRetirement> { None }
     /// Report a terminal backend failure. No capture is automatically reopened.
     /// Consumers should drop the stream and reacquire current consent before
     /// opening a fresh microphone after a routing change or session revocation.
@@ -210,6 +214,15 @@ pub trait Backend: Send + Sync {
         let stream = self.open_input_pinned(device, expected, on_frame)?;
         input_cancelled(cancelled)?;
         Ok(stream)
+    }
+    /// Local monitoring optionally pins an output route before opening it,
+    /// rather than interpreting a selection string as a current device proof.
+    fn resolve_local_output(&self, _device: &str, _cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
+        Err("local playback route unavailable".into())
+    }
+    fn open_local_output(&self, _device: &str, _expected: &DeviceRoute, _pull: Pull,
+        _cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+        Err("local playback route unavailable".into())
     }
     /// Only call from an engine with current explicit capture permission.
     fn open_input(&self, device: Option<&str>, on_frame: OnFrame) -> Result<Box<dyn Stream>, String>;
@@ -256,6 +269,21 @@ impl Backend for System {
         #[cfg(not(target_os = "linux"))]
         { input_cancelled(cancelled)?; let stream = self.open_input_pinned(device, expected, on_frame)?;
           input_cancelled(cancelled)?; Ok(stream) }
+    }
+
+    fn resolve_local_output(&self, device: &str, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
+        #[cfg(target_os = "linux")]
+        { platform::resolve_local_output(device, cancelled) }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = (device, cancelled); Err("local playback route unavailable".into()) }
+    }
+
+    fn open_local_output(&self, device: &str, expected: &DeviceRoute, pull: Pull,
+        cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+        #[cfg(target_os = "linux")]
+        { platform::open_local_output(device, expected, pull, cancelled) }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = (device, expected, pull, cancelled); Err("local playback route unavailable".into()) }
     }
 
     fn open_input(&self, device: Option<&str>, on_frame: OnFrame) -> Result<Box<dyn Stream>, String> {

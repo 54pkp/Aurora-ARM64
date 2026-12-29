@@ -3609,6 +3609,83 @@ fn processing_rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls
     else if !ready && !controls.block_panel { panel.text(ui, t!("This voice setting is unavailable."), false); }
 }
 
+fn local_mic_test_rows(bp: &mut BigPicture, ui: &mut Ui, f: &Frame,
+    panel: &mut Panel, controls: &Controls, enabled: bool) {
+    use client::voice::local_monitor as local;
+    let top = panel.y;
+    panel.stage_text(ui, t!("Microphone test"), true);
+    panel.stage_text(ui, t!("Local only, up to 12 seconds. Nothing is sent or recorded."), false);
+    let visible = controls.enabled && enabled && !controls.block_panel && controls.pending.is_none()
+        && controls.device_picker.is_none() && controls.intent.is_none() && ui.is_visible()
+        && ui.is_enabled();
+    let scope = visible.then(|| bp.local_mic_test_scope(&*f.app, ui.ctx())).flatten();
+    if scope.is_none() { local::revoke_all(); }
+    let status = scope.as_ref().and_then(local::readback);
+    let running = status.is_some_and(|r| matches!(r.phase, local::Phase::Starting | local::Phase::Running));
+    let level = status.and_then(|r| r.level);
+    // Actual sample measurement only; no fake zero while starting/unavailable.
+    let level_label = level.map_or_else(|| t!("Unknown").to_string(), |n| format!("{n}%"));
+    panel.stage_text(ui, &format!("{}: {}", t!("Microphone level"), level_label), false);
+    let rail = Rect::from_min_size(pos2(panel.left, panel.y), vec2(panel.width, 10.0 * panel.scale));
+    let painter = ui.painter().with_clip_rect(panel.clip);
+    painter.rect_filled(rail, 0.0, SpPalette::GREYNEUTRAL_5);
+    if let Some(level) = level.filter(|v| *v > 0) {
+        let filled = Rect::from_min_size(rail.min, vec2(rail.width() * f32::from(level) / 100.0, rail.height()));
+        painter.rect_filled(filled, 0.0, SpPalette::BLUE_8);
+    }
+    panel.y += rail.height() + 12.0 * panel.scale;
+    if let Some(status) = status {
+        panel.stage_text(ui, match status.phase {
+            local::Phase::Starting => t!("Opening local microphone test…"),
+            local::Phase::Running => if status.monitoring { t!("Local playback is on") } else { t!("Testing microphone") },
+            local::Phase::Stopped => t!("Microphone test stopped"),
+            local::Phase::Unavailable => t!("Microphone test unavailable"),
+        }, false);
+    }
+    let settings = &f.app.state.voice_settings;
+    let row = |kind| voice_id(("local-mic-test", controls.session, controls.visit,
+        settings.readback.inventory_revision, &settings.input, &settings.output, kind));
+    // Ordinary guarded rows consume the actual touch/gamepad action and
+    // require a same-visible-row witness, never an inherited focus/release.
+    let start_level = !running && scope.as_ref().is_some_and(|s| local::can_start(s, false));
+    let start_monitor = !running && scope.as_ref().is_some_and(|s| local::can_start(s, true));
+    let start = panel.row(bp, ui, row("start"), t!("Start microphone test"), None, None, false, start_level);
+    let monitor = panel.row(bp, ui, row("monitor"), t!("Start test with quiet local playback"),
+        Some(t!("Use headphones to avoid feedback.")), None, false, start_monitor && !start);
+    let stop = panel.row(bp, ui, row("stop"), t!("Stop microphone test"), None, None, false, running);
+    if let Some(scope) = scope.as_ref() {
+        if stop {
+            local::stop(scope);
+            return_to_row(bp, row("start"));
+            ui.ctx().request_repaint();
+        } else if (start || monitor) && local::start(scope, controls.frame, monitor) {
+            return_to_row(bp, row("stop"));
+            ui.ctx().request_repaint();
+        }
+    }
+    if !local::supported() {
+        panel.stage_text(ui, t!("Microphone test unavailable"), false);
+    } else if scope.is_none() && !running {
+        panel.stage_text(ui, t!("Select a listed microphone while voice chat is idle."), false);
+    } else if !running && status.is_some_and(|s| !s.released) {
+        panel.stage_text(ui, t!("Pending"), false);
+    } else if !running && !start_level {
+        panel.stage_text(ui, t!("Microphone test unavailable"), false);
+    } else if !running && scope.as_ref().is_some_and(|s| !s.has_output()) {
+        panel.stage_text(ui, t!("Select a listed output device for local playback."), false);
+    }
+    // Renew access only when this section really occupies visible geometry.
+    let section = Rect::from_min_max(pos2(panel.left, top), pos2(panel.left + panel.width, panel.y));
+    if let Some(scope) = scope.as_ref().filter(|_| section.intersect(panel.clip).is_positive()) {
+        let latest = local::observe(scope);
+        if latest.is_some_and(|r| !r.released) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+        }
+    } else {
+        local::revoke_all();
+    }
+}
+
 fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, controls: &mut Controls) {
     let Some(session) = controls.session else { return };
     let state = &f.app.state;
@@ -3657,6 +3734,7 @@ fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, cont
         device_row(bp, ui, panel, controls, state, true, &[], false);
         device_row(bp, ui, panel, controls, state, false, &[], false);
     }
+    local_mic_test_rows(bp, ui, f, panel, controls, enabled && scope_ready);
     for (key, label, target) in [
         ("input-vol", t!("Microphone volume"), GainTarget::Input),
         ("output-vol", t!("Voice volume"), GainTarget::Output),
@@ -3763,6 +3841,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         panel.text(ui, match view { View::Friend(_) => t!("Voice chat"), View::Group(_) => t!("Voice channels") }, true);
     }
     if session_scope(state).is_none() || f.app.demo {
+        client::voice::local_monitor::revoke_all();
         if !f.app.demo {
             match state.link {
                 client::Link::Reconnecting { .. } => { panel.text(ui, t!("Reconnecting…"), false); }
@@ -4130,6 +4209,10 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     }
     settings(bp, ui, f, &mut panel, &mut controls);
     draw_device_picker(bp, ui, f, &mut controls, &mut panel);
+    if controls.pending.is_some() || controls.device_picker.is_some() || controls.intent.is_some() {
+        // This same-pass edit/review/cover retires the old test before dispatch.
+        client::voice::local_monitor::revoke_all();
+    }
     // A review, picker, group editor or navigation never reuses an
     // underlying status. The root retained pass also checks final owner,
     // visibility, the explicit reader preference, and cover revocation.

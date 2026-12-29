@@ -30,6 +30,7 @@
 //! Every asynchronous result belongs to its originating session and call.
 
 mod machine;
+pub mod local_monitor;
 
 pub use ::voice::ptt;
 
@@ -347,7 +348,9 @@ impl Voice {
         ingress.session = Some(scope);
         self.epoch.store(scope.epoch, Ordering::Release);
         self.capture.retire(|_| true);
+        local_monitor::bind(scope);
         if self.tx.send(Msg::Connection(conn, scope)).is_err() {
+            local_monitor::disconnect(scope);
             ingress.session = None;
             self.epoch.store(0, Ordering::Release);
             return None;
@@ -382,6 +385,7 @@ impl Voice {
             ingress.groups = None;
             self.epoch.store(0, Ordering::Release);
             self.capture.retire(|call| call.session == scope);
+            local_monitor::disconnect(scope);
             let _ = self.tx.send(Msg::Disconnected(scope));
         }
     }
@@ -405,6 +409,7 @@ impl Voice {
                 } else if matches!(op, VoiceOp::SetMuted(true)) {
                     self.capture.revoke(|call| call.session == scope);
                 }
+                if matches!(&op, VoiceOp::ListDevices) { local_monitor::block(scope); }
                 Msg::Op(scope, op)
             });
         }
@@ -426,6 +431,10 @@ impl Voice {
                 | VoiceOp::ChangeSettings { .. }
         ) && ingress.session == Some(origin)
         {
+            if matches!(&op, VoiceOp::CallFriend(_) | VoiceOp::Accept(_) | VoiceOp::ListDevices
+                | VoiceOp::ChangeSettings { change: VoiceSettingsChange::Input(_) | VoiceSettingsChange::Output(_), .. }) {
+                local_monitor::block(origin);
+            }
             let _ = self.tx.send(Msg::Op(origin, op));
         }
     }
@@ -446,6 +455,7 @@ impl Voice {
         {
             return false;
         }
+        local_monitor::block(ticket.session);
         self.tx.send(Msg::JoinRoom(ticket, delivery)).is_ok()
     }
 
@@ -558,6 +568,7 @@ impl Voice {
 
 impl Drop for Voice {
     fn drop(&mut self) {
+        local_monitor::disconnect_epoch(self.epoch.load(Ordering::Acquire));
         self.epoch.store(0, Ordering::Release);
         self.capture.retire(|_| true);
         let _ = self.tx.send(Msg::Shutdown);
@@ -2616,6 +2627,8 @@ impl Runner {
     fn actions(&mut self, actions: Vec<Action>, machine: &Machine) {
         let call = machine.call_scope();
         let session = machine.session_scope();
+        // Revoke local-only PCM before any call engine or transport action.
+        if let Some(call) = call { local_monitor::block(call.session); }
         if let Some((old, d)) = self.preparing_join.take_if(|(scope, _)| Some(*scope) != call) {
             let failed = actions.iter().any(|a| matches!(a, Action::Ended(CallEnd::Failed(_) | CallEnd::NoAnswer)));
             d.retire_before_wire(old, failed);
@@ -3006,6 +3019,17 @@ impl Runner {
                 voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
             }
         }
+        // Only the current authenticated actor's idle, exact inventory may
+        // enable a new user gesture; no admission is derived from a UI cache.
+        if let Some(session) = machine.session_scope() {
+            let idle = self.is_current(machine, session)
+                && self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, session))
+                && scope.is_none() && self.engine.is_none() && self.transport.is_none()
+                && self.ring.is_none() && self.pending.is_empty()
+                && self.edits.devices.is_empty();
+            local_monitor::publish_actor(session, &machine.settings,
+                self.edits.inventory.as_ref(), idle, self.edits.inventory_query);
+        }
         // Also check due work after each mailbox turn, so a continuous
         // stream of route/roster events cannot starve the bounded timer.
         self.flush_status(machine);
@@ -3173,6 +3197,7 @@ impl Runner {
                         self.actions(mute, machine);
                     }
                 }
+                local_monitor::block(session);
                 self.edits.devices.insert(field, (ticket, change));
                 machine.settings.readback.device_mut(is_input).pending = Some((ticket, selected.clone()));
                 voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
@@ -3406,6 +3431,7 @@ impl Runner {
             VoiceOp::SetPersonVolume(_, _) => return,
             VoiceOp::ListDevices => {
                 let Some(query) = machine.settings.readback.revision.checked_add(1) else { return; };
+                local_monitor::block(session);
                 self.edits.inventory_query = query;
                 self.edits.inventory = None;
                 machine.settings.readback.revision = query;
@@ -3772,6 +3798,7 @@ impl Runner {
     }
 
     fn detach(&mut self, machine: &mut Machine, scope: VoiceSessionScope) {
+        local_monitor::disconnect(scope);
         self.flush_settings(machine, scope, false);
         self.conn = None;
         let actions = machine.revoke_session(scope);
