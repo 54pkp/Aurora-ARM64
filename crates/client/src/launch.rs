@@ -1107,6 +1107,15 @@ pub(crate) fn managed_launch_frame_limit_source(
     { let _ = (owner, login, app, revision, pid, birth); None }
 }
 
+pub(crate) fn managed_launch_tearing_preference(
+    owner: u64, login: u64, app: AppId, revision: u64,
+) -> Option<bool> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { managed_render_launch::tearing_preference(owner, login, app, revision) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (owner, login, app, revision); None }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub fn observe_managed_render_launch(
     before: (u64, u64, Option<AppId>, u64),
@@ -1573,6 +1582,15 @@ mod managed_render_launch {
             if !self.active_process_confirmed || self.view != Some(scope) { return None; }
             self.active.filter(|ticket| ticket.expected == scope)
         }
+        fn tearing_preference(&self, scope: View) -> Option<bool> {
+            if scope.owner == 0 || scope.login == 0 || scope.playing.is_none_or(|app| app == 0) {
+                return None;
+            }
+            let ticket = self.process_ticket(scope)?;
+            // An unmanaged child has no classified policy, not a proven Off.
+            ticket.policy.map(|_| ticket.allow_tearing)
+        }
+
         fn retire(&mut self, root: Process) {
             let not_same = |t: &Ticket| (t.root.pid, t.root.birth) != (root.pid, root.birth);
             if self.pending.is_some_and(|t| !not_same(&t)) {
@@ -1838,6 +1856,40 @@ mod managed_render_launch {
             assert!(lease.active_in(&b));
             b.advance(active, Some(view(17,31,Some(7),11)), None, None, true);
             assert!(!lease.active_in(&b));
+        }
+
+        #[test]
+        fn w52_tearing_preference_reads_only_the_confirmed_managed_child_scope() {
+            let before = view(17, 30, None, 10);
+            let active = view(17, 30, Some(7), 11);
+            let child = identity(10, 2, 90, 12);
+            for allowed in [false, true] {
+                let mut b = Book::new();
+                let now = Instant::now();
+                b.advance_at(before, Some(before), None, None, false, now);
+                let issued = grant(before, 7);
+                b.issue(&issued);
+                b.register_ticket(&issued, child, Some(ClassifiedPolicy {
+                    eligibility: (true, true), frame_limit: None,
+                }), None, allowed, now);
+                assert_eq!(b.tearing_preference(active), None, "pending isn't this live launch");
+                b.advance_at(before, Some(active), Some(7), None, false, now);
+                assert_eq!(b.tearing_preference(active), Some(allowed));
+                for wrong in [view(14, 30, Some(7), 11), view(17, 31, Some(7), 11),
+                    view(17, 30, Some(8), 11), view(17, 30, Some(7), 12), before] {
+                    assert_eq!(b.tearing_preference(wrong), None);
+                }
+                b.retire(child);
+                assert_eq!(b.tearing_preference(active), None);
+            }
+            let mut b = Book::new();
+            let now = Instant::now();
+            b.advance_at(before, Some(before), None, None, false, now);
+            let issued = grant(before, 7);
+            b.issue(&issued);
+            b.register_ticket(&issued, child, None, None, false, now);
+            b.advance_at(before, Some(active), Some(7), None, false, now);
+            assert_eq!(b.tearing_preference(active), None, "unmanaged isn't Off");
         }
 
         #[test]
@@ -2125,6 +2177,13 @@ mod managed_render_launch {
         owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64,
     ) -> Option<LaunchFrameLimitSource> {
         verified_ticket(owner, login, app, revision, pid, birth)?.frame_limit
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn tearing_preference(owner: u64, login: u64, app: AppId, revision: u64) -> Option<bool> {
+        // Called on the UI thread. A contended or unknown ticket has no
+        // readout; it never authorizes an operation or falls back to env.
+        BOOK.try_lock().ok()?.tearing_preference(View { owner, login, playing: Some(app), revision })
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

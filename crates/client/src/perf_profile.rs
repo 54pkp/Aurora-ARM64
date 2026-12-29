@@ -1753,6 +1753,14 @@ pub fn managed_launch_frame_limit_source(
     )
 }
 
+/// The frozen tearing opt-in of the exact confirmed managed launch, not a
+/// capability, Wayland hint receipt, physical scanout result or runtime grant.
+pub fn managed_launch_tearing_preference(context: NativePerfContext, login: u64) -> Option<bool> {
+    crate::launch::managed_launch_tearing_preference(
+        context.owner, login, context.app, context.playing_revision,
+    )
+}
+
 // A private record of what the exporter itself inserted, not a child marker
 // or evidence that DXVK, MangoHud, or the native layer acted on it.
 #[derive(Clone, Copy, Default)]
