@@ -1442,7 +1442,7 @@ fn gear_full_rect(rect: Rect, clip: Rect) -> bool {
         && rect.is_positive() && clip.is_positive() && clip.contains_rect(rect)
 }
 fn gear_guarded_row(view: GearMenuView, row: &GearMenuRowSpec) -> bool {
-    view == GearMenuView::Manage
+    row.host_intent.is_some() || view == GearMenuView::Manage
         || (view == GearMenuView::Root && matches!(row.key, "favorite" | "manage" | "play_ready"))
 }
 
@@ -1685,6 +1685,32 @@ pub(crate) struct GearLocalCollectionRow {
     pub is_member: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GearHostState {
+    Absent, Installed, Downloading, Launching, Running, Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GearHostAction {
+    Play, Install, Update, Downloads, Resume, RunningDetails, CancelLaunch, Uninstall,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GearHostReceipt {
+    pub key: Id,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub volume: Option<local::odin_storage::LibraryId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GearHostModel {
+    pub state: GearHostState,
+    pub primary: Option<GearHostAction>,
+    pub show_primary: bool,
+    pub can_uninstall: bool,
+    pub receipt: GearHostReceipt,
+}
+
 /// Read-only context model for the `⚙` Gear Context Menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GameGearMenuModel {
@@ -1692,6 +1718,8 @@ pub(crate) struct GameGearMenuModel {
     pub detail_gear: bool,
     /// Verified gap6 keyboard root only. Some(true) is a live, playable local copy.
     pub gap6_keyboard_play: Option<bool>,
+    /// Steam host projection only; native shortcuts keep their own menu and owner.
+    pub host: Option<GearHostModel>,
     pub app_id: AppId,
     pub title: String,
     pub is_soundtrack: bool,
@@ -1716,6 +1744,7 @@ pub(crate) struct GameGearMenuModel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GameGearAction {
     PlayReadyCopy(AppId),
+    Host(AppId, GearHostAction, GearHostReceipt),
     ToggleFavorite(AppId),
     ToggleLocalCollection { app_id: AppId, group_key: u64, member: bool },
     OpenLocalCollectionsManager(AppId),
@@ -1743,6 +1772,7 @@ pub(crate) struct GearMenuRowSpec {
     /// Stable focus identity only; no Steam mutation intent is representable.
     steam_key: Option<String>,
     local_collection_intent: Option<(u64, bool)>,
+    host_intent: Option<(GearHostAction, GearHostReceipt)>,
 }
 
 /// Build the exact Gear Menu rows for `(model, view)`, enforcing strict Soundtrack safety
@@ -1782,7 +1812,29 @@ fn gear_rows_for_language(
     match view {
         GearMenuView::Root => {
             let mut rows = Vec::new();
-            if model.gap6_keyboard_play == Some(true) && model.installed {
+            if let Some(host) = &model.host {
+                use GearHostAction as A;
+                let displayed = host.primary.filter(|a| host.show_primary
+                    || (*a == A::Play && model.gap6_keyboard_play == Some(true)))
+                    .and_then(|action| Some((action, match action {
+                        A::Play => ("play_ready", t!("Play", @lang language)),
+                        A::Install => ("host_install", t!("Install", @lang language)),
+                        A::Update => ("host_update", t!("Update", @lang language)),
+                        A::Downloads => ("host_downloads", t!("View Downloads", @lang language)),
+                        A::Resume => ("host_resume", t!("Resume", @lang language)),
+                        A::RunningDetails => ("host_running", t!("Game details", @lang language)),
+                        A::CancelLaunch => ("host_cancel_launch", t!("Cancel launch", @lang language)),
+                        A::Uninstall => return None,
+                    })));
+                if let Some((action, (key, label))) = displayed {
+                    let mut row = gear_row(key, label);
+                    row.host_intent = Some((action, host.receipt.clone()));
+                    rows.push(row);
+                } else if host.show_primary && host.state == GearHostState::Launching {
+                    // Unticketed Steam/local prep may be observed but never activated.
+                    rows.push(gear_row("host_launch_status", t!("Preparing to launch…", @lang language)));
+                }
+            } else if model.gap6_keyboard_play == Some(true) && model.installed {
                 rows.push(gear_row("play_ready", t!("Play", @lang language)));
             }
             rows.push(favorite);
@@ -1845,9 +1897,13 @@ fn gear_rows_for_language(
                 rows.push(row);
             }
             if model.installed {
-                let mut uninstall = gear_row("uninstall", t!("Uninstall", @lang language));
-                uninstall.danger = true;
-                rows.push(uninstall);
+                if model.host.as_ref().is_none_or(|host| host.can_uninstall) {
+                    let mut uninstall = gear_row("uninstall", t!("Uninstall", @lang language));
+                    uninstall.danger = true;
+                    uninstall.host_intent = model.host.as_ref().map(|host|
+                        (GearHostAction::Uninstall, host.receipt.clone()));
+                    rows.push(uninstall);
+                }
                 rows.push(gear_row("browse", t!("Browse local files", @lang language)));
             }
             if model.can_open_controller {
@@ -1909,7 +1965,7 @@ fn can_remove_local_collection(model: &GameGearMenuModel) -> bool {
 fn gear_row(key: &'static str, label: &str) -> GearMenuRowSpec {
     GearMenuRowSpec {
         key, label: label.to_owned(), has_submenu: false, danger: false, checked: None,
-        steam_key: None, local_collection_intent: None,
+        steam_key: None, local_collection_intent: None, host_intent: None,
     }
 }
 
@@ -2449,9 +2505,13 @@ pub(crate) fn draw_gear_menu(
     let observed_login = state.login.filter(|(owner, epoch)| *owner == model.steam_account && *epoch != 0);
     let prior_tap = state.input_guard.tap.take();
     let mut next_tap = None;
-    if !rows.iter().enumerate().any(|(i, row)| Some(row_id(row, i)) == state.focus.current) {
+    let focusable = |row: &GearMenuRowSpec| row.key != "host_launch_status";
+    if !rows.iter().enumerate().any(|(i, row)| focusable(row)
+        && Some(row_id(row, i)) == state.focus.current)
+    {
         state.focus.take_press();
-        state.focus.current = rows.first().map(|row| row_id(row, 0));
+        state.focus.current = rows.iter().enumerate().find(|(_, row)| focusable(row))
+            .map(|(i, row)| row_id(row, i));
     }
     let body_ui = menu::clipped_child(ui, viewport, body_clip);
     let scroll_pos = if state.scroll.pos.is_finite() {
@@ -2476,13 +2536,14 @@ pub(crate) fn draw_gear_menu(
 
     for (idx, row) in rows.iter().enumerate() {
         let id = row_id(row, idx);
-        if first_id.is_none() {
+        let enabled = focusable(row);
+        if enabled && first_id.is_none() {
             first_id = Some(id);
         }
         let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
         let guarded = gear_guarded_row(view, row);
         let visible = rect.intersect(body_clip);
-        let local_response = (local_pointer && visible.is_positive())
+        let local_response = (enabled && local_pointer && visible.is_positive())
             .then(|| body_ui.interact(visible, id, egui::Sense::click()));
         let clicked = local_response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         let witness = observed_login.filter(|_| pointer_eligible && positioned && !ui.ctx().will_discard()
@@ -2526,7 +2587,8 @@ pub(crate) fn draw_gear_menu(
             }
             resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-        let hit = state.focus.item(&body_ui, id, rect, body_clip, Place::Page);
+        let hit = if enabled { state.focus.item(&body_ui, id, rect, body_clip, Place::Page) }
+            else { focus::Hit { focused: false, activated: false, glow: 0.0, response: None } };
         let pad_edge = hit.activated && press && !pointer_busy && !repeat && dir.is_none() && !state.focus.moved;
         let activated = if guarded {
             let valid = row_ready && (pad_edge || confirmed_click);
@@ -2557,7 +2619,7 @@ pub(crate) fn draw_gear_menu(
             GearRowTone::Primary
         } else if row.danger && !flat {
             GearRowTone::Destructive
-        } else if row.key == "steam_collection_readonly" {
+        } else if !enabled || row.key == "steam_collection_readonly" {
             GearRowTone::ReadOnly
         } else {
             GearRowTone::Normal
@@ -2667,6 +2729,18 @@ pub(crate) fn draw_gear_menu(
         if !input_retired && activated && rect.intersect(body_clip).is_positive()
             && emitted_action.is_none() && !close_menu && submenu_push.is_none() && !pop_submenu {
             match row.key {
+                _ if row.host_intent.is_some() => {
+                    if let Some((action, receipt)) = &row.host_intent {
+                        if *action == GearHostAction::Uninstall {
+                            let origin = GearReturn { frame: ui.ctx().cumulative_frame_nr(), owner: model.steam_account,
+                                app: model.app_id, row: id, scroll: state.scroll,
+                                root_row: state.root_return_focus, root_scroll: state.root_return_scroll };
+                            ui.ctx().data_mut(|d| d.insert_temp(GearReturn::key(model.app_id), origin));
+                        }
+                        emitted_action = Some(GameGearAction::Host(model.app_id, *action, receipt.clone()));
+                        close_menu = true;
+                    }
+                }
                 "play_ready" if model.gap6_keyboard_play == Some(true) && model.installed && !model.is_soundtrack => {
                     emitted_action = Some(GameGearAction::PlayReadyCopy(model.app_id));
                     close_menu = true;
@@ -12370,6 +12444,7 @@ mod tests {
         GameGearMenuModel {
             detail_gear: false,
             gap6_keyboard_play: None,
+            host: None,
             app_id: if is_soundtrack { 9900 } else { 440 },
             title: if is_soundtrack {
                 "Portal 2 Soundtrack".to_owned()
@@ -12397,6 +12472,54 @@ mod tests {
             steam_static_rows: vec![],
             steam_read_only_collections: vec!["Valve Classics".to_owned()],
         }
+    }
+
+    #[test]
+    fn w52_gear_host_menu_rows_follow_current_ticket_without_empty_actions() {
+        use GearHostAction as A;
+        use GearHostState as H;
+        let mut model = sample_game_gear_model(false, true);
+        let receipt = GearHostReceipt {
+            key: Id::new(("w52-host", 1)),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            volume: None,
+        };
+        for (state, primary, installed, can_uninstall, key) in [
+            (H::Installed, Some(A::Play), true, true, "play_ready"),
+            (H::Installed, Some(A::Update), true, false, "host_update"),
+            (H::Absent, Some(A::Install), false, false, "host_install"),
+            (H::Downloading, Some(A::Downloads), false, false, "host_downloads"),
+            (H::Downloading, Some(A::Downloads), true, false, "host_downloads"),
+            (H::Running, Some(A::RunningDetails), true, false, "host_running"),
+            (H::Launching, Some(A::CancelLaunch), true, false, "host_cancel_launch"),
+            (H::Launching, None, true, false, "host_launch_status"),
+            (H::Unavailable, None, false, false, "favorite"),
+        ] {
+            model.installed = installed;
+            model.host = Some(GearHostModel { state, primary, show_primary: true, can_uninstall,
+                receipt: receipt.clone() });
+            let root = build_gear_menu_rows(&model, GearMenuView::Root);
+            assert_eq!(root[0].key, key);
+            assert_eq!(root[0].host_intent, primary.map(|action| (action, receipt.clone())));
+            assert_eq!(root.last().map(|row| row.key), Some("cancel"));
+            if primary.is_some() { assert!(gear_guarded_row(GearMenuView::Root, &root[0])); }
+            let manage = build_gear_menu_rows(&model, GearMenuView::Manage);
+            assert_eq!(manage.iter().find(|row| row.key == "uninstall").and_then(|row| row.host_intent.clone()),
+                can_uninstall.then(|| (A::Uninstall, receipt.clone())));
+            assert_eq!(manage.iter().any(|row| row.key == "browse"), installed);
+        }
+        model.installed = true;
+        model.host = Some(GearHostModel { state: H::Installed, primary: Some(A::Play),
+            show_primary: false, can_uninstall: true, receipt: receipt.clone() });
+        assert_eq!(build_gear_menu_rows(&model, GearMenuView::Root)[0].key, "favorite");
+        model.gap6_keyboard_play = Some(true);
+        let old = build_gear_menu_rows(&model, GearMenuView::Root).remove(0);
+        model.host.as_mut().unwrap().receipt.key = Id::new(("w52-host", 2));
+        let new = build_gear_menu_rows(&model, GearMenuView::Root).remove(0);
+        assert_eq!(old.key, new.key);
+        assert_ne!(old, new, "even the same caption has a fresh input witness after a copy/login change");
+        model.is_soundtrack = true;
+        assert!(build_gear_menu_rows(&model, GearMenuView::Root).iter().all(|row| row.host_intent.is_none()));
     }
 
     #[test]
@@ -14341,6 +14464,54 @@ mod tests {
         assert_eq!(frame(&mut state, vec![touch(3, egui::TouchPhase::End), primary(false)]),
             (Some(GameGearAction::TogglePrivate(model.app_id)), true));
         assert!(!state.take_accepted_confirm(), "a valid touch is not a pad action");
+    }
+
+    #[test]
+    fn w52_gear_host_cancel_never_consumes_the_replaced_attempt() {
+        let mut model = sample_game_gear_model(false, true);
+        model.host = Some(GearHostModel {
+            state: GearHostState::Launching, primary: Some(GearHostAction::CancelLaunch),
+            show_primary: true, can_uninstall: false,
+            receipt: GearHostReceipt {
+                key: Id::new(("w52-host-launch", 1)),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                volume: None,
+            },
+        });
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut state = w29_gear_fixture(&model, GearMenuView::Root, "host_cancel_launch");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1004.0));
+        let mut now = 1.0;
+        let mut frame = |state: &mut GameGearMenuState, model: &GameGearMenuModel, confirm| {
+            now += 0.1;
+            if confirm { assert!(!state.handle_press(Press::A, now)); }
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                result = draw_gear_menu(state, ui, screen, 1.8, now, 0.0, model);
+            }).textures_delta.clear();
+            result
+        };
+        assert_eq!(frame(&mut state, &model, false), (None, false));
+        model.host.as_mut().unwrap().receipt.key = Id::new(("w52-host-launch", 2));
+        assert_eq!(frame(&mut state, &model, true), (None, false), "same row, different launch");
+        assert!(!state.take_accepted_confirm());
+        assert_eq!(frame(&mut state, &model, false), (None, false));
+        let receipt = model.host.as_ref().unwrap().receipt.clone();
+        assert_eq!(frame(&mut state, &model, true),
+            (Some(GameGearAction::Host(model.app_id, GearHostAction::CancelLaunch, receipt)), true));
+        assert!(state.take_accepted_confirm());
+        assert!(!state.take_accepted_confirm());
+
+        model.host.as_mut().unwrap().primary = None;
+        let mut passive = w29_gear_fixture(&model, GearMenuView::Root, "host_launch_status");
+        assert_eq!(frame(&mut passive, &model, true), (None, false));
+        assert_ne!(passive.focus.current,
+            Some(gear_row_id(model.app_id, GearMenuView::Root, "host_launch_status", 0)));
+        assert!(!passive.take_accepted_confirm());
     }
 
     #[test]

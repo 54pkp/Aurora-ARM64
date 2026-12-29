@@ -1,5 +1,5 @@
-//! Logical metrics for the game Properties rail. No app, locale, screenshot or
-//! frame number participates in choosing the presentation.
+//! Game Properties rail and body geometry. Rail profile selection uses only
+//! the supplied viewport and runtime interface facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RailProfile {
     Existing,
@@ -147,6 +147,69 @@ impl WideBody {
     pub fn subheading_height(self) -> f32 { 36.0 * self.unit }
 }
 
+pub(super) fn beta_display_description(raw: &str) -> std::borrow::Cow<'_, str> {
+    // Change only layout line breaks, not the raw catalog string used by the
+    // scoped branch-selection signature.
+    if raw.contains('\r') {
+        std::borrow::Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BetaVersionStatus {
+    Installed,
+    CurrentInstalled,
+    Pending,
+    Selected,
+}
+
+pub(super) fn beta_version_status(
+    name: &str, chosen: &str, installed: Option<&str>, saved: Option<&str>,
+) -> Option<BetaVersionStatus> {
+    use BetaVersionStatus::*;
+    // The radio tracks the saved/effective choice. Only the current
+    // copy's app manifest proves installation. A different saved choice
+    // needs applying; an app-wide download or a catalog build is not proof.
+    let pending = saved == Some(chosen) && installed.is_some_and(|current| current != chosen);
+    if installed == Some(name) {
+        Some(if pending { CurrentInstalled } else { Installed })
+    } else if name == chosen {
+        Some(if pending { Pending } else { Selected })
+    } else {
+        None
+    }
+}
+
+pub(super) fn beta_expanded_layout(reason: Option<&str>, date_stacked: bool,
+    requires_detail: bool, name_width: f32, sub_width: f32, limit: f32) -> bool {
+    reason.is_some() || date_stacked || requires_detail || name_width > limit || sub_width > limit
+}
+
+pub(super) fn beta_has_hard_break(name: &str, description: &str) -> bool {
+    // Measuring natural width alone cannot distinguish two short lines
+    // from one. The compact painters have only a one-line description slot.
+    name.contains(['\r', '\n']) || description.contains(['\r', '\n'])
+}
+
+pub(super) fn beta_leading_target(row: egui::Rect, minimum: f32) -> egui::Rect {
+    // The text can be taller than the viewport, but the leading radio hit
+    // rectangle must still be fully revealable and require a fresh press.
+    egui::Rect::from_min_size(row.min, egui::vec2(row.width(), minimum.min(row.height())))
+}
+
+pub(super) fn beta_restore_focus(pending: &mut Option<egui::Id>, target: egui::Id, preferred: &mut Option<egui::Id>,
+    focus: &mut crate::bigpicture::focus::Focus) {
+    if *pending != Some(target) { return; }
+    *pending = None;
+    *preferred = Some(target);
+    // Apply only where the real target is painted. The page scroller
+    // follows moved rows, not a preferred ID without real geometry.
+    focus.take_press();
+    focus.redirect_direction(target);
+}
+
 #[cfg(test)]
 mod tests {
     use super::RailProfile::{self, Existing, OdinWide};
@@ -206,6 +269,69 @@ mod tests {
                 let tall = a.beta_wrapped_height(minimum, 220.0 * unit, Some(55.0 * unit), Some(21.0 * unit));
                 assert!(tall > minimum && tall >= (220.0+55.0+21.0+18.0+4.0) * unit - 0.001);
             }
+        }
+    }
+
+    #[test]
+    fn w52_beta_locale_keeps_truth_and_reveals_the_leading_radio() {
+        use super::{BetaVersionStatus::*, beta_display_description, beta_expanded_layout,
+            beta_has_hard_break, beta_leading_target, beta_restore_focus, beta_version_status};
+        use super::super::complete_row_clip;
+        use crate::bigpicture::focus::{Focus, Place, Scroller};
+        use egui::{Color32, FontId, Id, Rect, pos2, vec2};
+
+        let state = beta_version_status;
+        assert_eq!(state("public", "preview", Some("public"), Some("preview")), Some(CurrentInstalled));
+        assert_eq!(state("preview", "preview", Some("public"), Some("preview")), Some(Pending));
+        assert_eq!(state("preview", "preview", Some("preview"), Some("preview")), Some(Installed));
+        assert_eq!(state("preview", "preview", None, Some("preview")), Some(Selected));
+        assert_eq!(state("other", "preview", Some("public"), Some("preview")), None);
+
+        let raw = "Court\r\nУточнение\r第二行\nVersión nueva";
+        let description = beta_display_description(raw);
+        assert_eq!(description, "Court\nУточнение\n第二行\nVersión nueva");
+        assert!(beta_expanded_layout(None, false, beta_has_hard_break("preview", raw),
+            50.0, 75.0, 150.0));
+        assert!(!beta_expanded_layout(None, false, beta_has_hard_break("preview", "Court"),
+            50.0, 75.0, 150.0));
+
+        let ctx = egui::Context::default();
+        let tab = Id::new("beta-fixture-tab");
+        let opener = Id::new("beta-fixture-old-opener");
+        let option = Id::new("beta-fixture-option");
+        for scale in [1.0, 1.5] {
+            let viewport = Rect::from_min_size(pos2(10.0, 20.0), vec2(220.0, 110.0 * scale));
+            let input = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                let mut job = egui::text::LayoutJob::simple(description.to_string(),
+                    FontId::proportional(15.0 * scale), Color32::WHITE, 110.0);
+                job.wrap.break_anywhere = true;
+                let text = ui.painter().layout_job(job);
+                assert!(text.rows.len() >= 4 && !text.elided);
+                let row = Rect::from_min_size(pos2(10.0, 400.0),
+                    vec2(220.0, text.size().y + 48.0 * scale));
+                let target = beta_leading_target(row, 54.0 * scale);
+                assert!(!complete_row_clip(target, viewport));
+
+                let mut focus = Focus::default();
+                focus.begin(ui, None, true);
+                focus.current = Some(tab);
+                let (mut pending, mut preferred) = (Some(option), Some(tab));
+                beta_restore_focus(&mut pending, opener, &mut preferred, &mut focus);
+                assert_eq!((pending, focus.current), (Some(option), Some(tab)));
+                beta_restore_focus(&mut pending, option, &mut preferred, &mut focus);
+                assert_eq!((pending, preferred, focus.current), (None, Some(option), Some(option)));
+                assert!(focus.moved && !focus.by_pointer);
+                assert!(!focus.item(ui, option, target, viewport, Place::Page).activated);
+
+                let mut scroll = Scroller::default();
+                scroll.reveal(target.top() - viewport.top(), target.bottom() - viewport.top(),
+                    viewport.height(), 8.0 * scale);
+                assert!(scroll.target > 0.0);
+                let offset = vec2(0.0, -scroll.target);
+                assert!(complete_row_clip(target.translate(offset), viewport));
+                assert!(!complete_row_clip(row.translate(offset), viewport));
+            }).textures_delta.clear();
         }
     }
 

@@ -1317,12 +1317,21 @@ pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, 
 pub(crate) fn paint_live_card_decorations(
     p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>, deck_status: Option<bool>,
 ) {
-    if !card.is_finite() || !card.is_positive() || !unit.is_finite() || unit <= 0.0 { return; }
     let card = if decor.focused {
         super::library_material_paint::focused_compositor_rect(card, p.pixels_per_point())
     } else {
         card
     };
+    paint_raster_card_decorations(p, card, unit, decor, deck_status);
+}
+
+/// For the ordinary capsule painter, the incoming rectangle is already the
+/// artwork raster. Applying the Recent compositor a second time would shift
+/// the compatibility/count badges and date relative to the cover.
+pub(super) fn paint_raster_card_decorations(
+    p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>, deck_status: Option<bool>,
+) {
+    if !card.is_finite() || !card.is_positive() || !unit.is_finite() || unit <= 0.0 { return; }
     if decor.focused && let Some(rim) = decor.rim {
         paint_recent_focus_rim(p, card, unit, rim);
     }

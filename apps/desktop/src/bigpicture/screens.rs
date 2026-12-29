@@ -5466,7 +5466,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         let start = y;
         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        flow.extent(flow_scope.with(("header", &url)), start - top, y - top);
+        flow.image_extent(flow_scope.with(("header", &url)), start - top, y - top - 26.0 * s);
     }
 
     if event.body.is_empty() && !event.summary.is_empty() {
@@ -5506,7 +5506,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                         let start = y;
                         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        flow.extent(flow_scope.with(("image", ordinal, &url)), start - top, y - top);
+                        flow.image_extent(flow_scope.with(("image", ordinal, &url)), start - top, y - top - 26.0 * s);
                     }
                 }
                 store::html::Block::Video(id) => {
@@ -10333,6 +10333,134 @@ fn dispatch_game_detail_action(
     ui.ctx().request_repaint();
 }
 
+/// Resolve the authoritative same-app host state, not a different app's
+/// running/launching state or the presence of a manifest alone.
+fn gear_host_state(
+    id: AppId, has_copy: bool, unavailable: bool, running: Option<AppId>, launching: Option<AppId>,
+    action: Option<MainAction>,
+) -> super::steam_ui::game_menus::GearHostState {
+    use super::steam_ui::game_menus::GearHostState as S;
+    if unavailable || action.is_none() {
+        return S::Unavailable;
+    }
+    if running == Some(id) { return S::Running; }
+    if launching == Some(id) || action == Some(MainAction::Preparing) { return S::Launching; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if action == Some(MainAction::Finishing) { return S::Downloading; }
+    if matches!(action, Some(MainAction::Busy { .. } | MainAction::Queued | MainAction::DownloadIssue { .. })) {
+        return S::Downloading;
+    }
+    if has_copy { S::Installed } else { S::Absent }
+}
+
+fn gear_host_primary(
+    state: super::steam_ui::game_menus::GearHostState, safe_to_start: bool,
+    action: Option<MainAction>, in_game: bool, cancellable: bool,
+) -> Option<super::steam_ui::game_menus::GearHostAction> {
+    use super::steam_ui::game_menus::{GearHostAction as A, GearHostState as S};
+    match (state, action) {
+        (S::Installed, Some(MainAction::Play)) if safe_to_start => Some(A::Play),
+        (S::Installed, Some(MainAction::Update)) if safe_to_start => Some(A::Update),
+        (S::Absent, Some(MainAction::Install)) if safe_to_start => Some(A::Install),
+        (S::Downloading, _) => Some(A::Downloads),
+        (S::Launching, _) if cancellable => Some(A::CancelLaunch),
+        (S::Running, _) if in_game => Some(A::Resume),
+        (S::Running, _) => Some(A::RunningDetails),
+        _ => None,
+    }
+}
+
+fn gear_host_model(
+    bp: &mut BigPicture, f: &mut Frame, id: AppId, copy: Option<&model::InstalledGame>,
+) -> (super::steam_ui::game_menus::GearHostModel, Option<client::LaunchScope>) {
+    use super::steam_ui::game_menus::{GearHostModel, GearHostReceipt, GearHostState};
+    let copy = copy.filter(|copy| copy.app_id == id);
+    let library = with_library(f.app, f.actions, |lib, cx| (
+        lib.action_for_copy(cx, id, copy), lib.is_app_busy(cx, id), lib.launch_dialog_pending(),
+    ));
+    let action = library.map(|(action, _, _)| reconcile_detail_download_action(action, &f.app.state, id, copy));
+    let state = &f.app.state;
+    let trusted = !f.app.demo && !f.app.exiting && id != 0 && state.launch_epoch != 0
+        && crate::offline_ui::session_owner(state).is_some();
+    let unavailable = !trusted || detail_copy_unavailable(bp, id, copy);
+    let phase = gear_host_state(id, copy.is_some(), unavailable, state.playing, state.launching, action);
+    let (busy, launch_dialog) = library.map_or((true, true), |(_, busy, dialog)| (busy, dialog));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let busy = busy || state.download_held(id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let volume = copy.and_then(|game| local::odin_storage::scanned_library(&game.library).ok());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let selected_volume_ready = !bp.slot.active(id) || volume.is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let selected_volume_ready = true;
+    let in_game = bp.in_game();
+    let may_start = trusted && !busy && !launch_dialog && !in_game && selected_volume_ready
+        && state.playing.is_none() && state.launching.is_none() && detail_catalog_license(state, id);
+
+    let cancel = detail_cancel_scope(state, copy, phase == GearHostState::Launching
+        && state.playing.is_none() && state.launching == Some(id)
+        && f.app.launch_progress.for_app(id) == crate::launch_popup::Preparation::Local)
+        .filter(|scope| f.app.launch_progress.cancel_turn_available(scope));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let cancel = cancel.filter(|scope| copy.is_some_and(|game|
+        state.accepts_pending_launch_cancel_for_copy(scope, game)));
+    let primary = gear_host_primary(phase, may_start, action, in_game, cancel.is_some());
+    let show_primary = matches!(bp.page(), Page::Tab(Tab::Home | Tab::Library));
+    // The existing review destination rejects secondary copies; require the
+    // same primary installation and the native storage proof before offering it.
+    let can_uninstall = phase == GearHostState::Installed && !busy && !launch_dialog
+        && copy.is_some_and(|game| game.state == model::InstallState::Installed
+            && f.app.local.games.iter().any(|row| row.app_id == id && row.state == game.state
+                && row.library == game.library && row.install_dir == game.install_dir));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let can_uninstall = can_uninstall && volume.is_some() && f.app.local.incomplete_scans.is_empty()
+        && copy.is_some_and(|game| {
+            let mut matches = f.app.local.installations.iter().filter(|row| row.app_id == id
+                && (row.library == game.library || row.install_dir == game.install_dir));
+            matches.next().is_some_and(|row| row.state == game.state
+                && row.library == game.library && row.install_dir == game.install_dir)
+                && matches.next().is_none()
+        });
+    let key = detail_primary_scope(bp, f, id).key.with((phase, primary, show_primary, can_uninstall,
+        cancel.map(client::LaunchScope::turn_key)));
+    (GearHostModel {
+        state: phase, primary, show_primary, can_uninstall,
+        receipt: GearHostReceipt {
+            key,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            volume,
+        },
+    }, cancel)
+}
+
+#[test]
+fn w52_gear_host_projects_only_same_app_and_real_cancel() {
+    use super::steam_ui::game_menus::{GearHostAction as A, GearHostState as S};
+    let classify = |copy, unavailable, running, launching, action|
+        gear_host_state(42, copy, unavailable, running, launching, action);
+    assert_eq!(classify(true, false, Some(99), Some(99), Some(MainAction::Play)), S::Installed);
+    assert_eq!(classify(false, false, Some(99), None, Some(MainAction::Install)), S::Absent);
+    assert_eq!(classify(false, false, None, None, Some(MainAction::Queued)), S::Downloading);
+    assert_eq!(classify(true, false, None, None, Some(MainAction::Busy {
+        fraction: 0.25, verifying: false, paused: true,
+    })), S::Downloading);
+    assert_eq!(classify(true, false, Some(42), Some(42), Some(MainAction::Queued)), S::Running);
+    assert_eq!(classify(true, false, None, Some(42), Some(MainAction::Queued)), S::Launching);
+    assert_eq!(classify(false, true, None, None, Some(MainAction::Install)), S::Unavailable);
+    assert_eq!(classify(true, false, None, None, None), S::Unavailable);
+
+    assert_eq!(gear_host_primary(S::Installed, true, Some(MainAction::Play), false, false), Some(A::Play));
+    assert_eq!(gear_host_primary(S::Installed, false, Some(MainAction::Play), false, false), None);
+    assert_eq!(gear_host_primary(S::Installed, true, Some(MainAction::Update), false, false), Some(A::Update));
+    assert_eq!(gear_host_primary(S::Absent, true, Some(MainAction::Install), false, false), Some(A::Install));
+    assert_eq!(gear_host_primary(S::Absent, false, Some(MainAction::Install), false, false), None);
+    assert_eq!(gear_host_primary(S::Downloading, false, Some(MainAction::Queued), false, false), Some(A::Downloads));
+    assert_eq!(gear_host_primary(S::Running, false, Some(MainAction::Running), true, false), Some(A::Resume));
+    assert_eq!(gear_host_primary(S::Running, false, Some(MainAction::Running), false, false), Some(A::RunningDetails));
+    assert_eq!(gear_host_primary(S::Launching, false, Some(MainAction::Preparing), false, false), None);
+    assert_eq!(gear_host_primary(S::Launching, false, Some(MainAction::Preparing), false, true), Some(A::CancelLaunch));
+}
+
 pub(crate) fn build_gear_menu_model(
     bp: &mut BigPicture,
     f: &mut Frame,
@@ -10341,11 +10469,14 @@ pub(crate) fn build_gear_menu_model(
     use super::steam_ui::game_menus::{GameGearMenuModel, GearLocalCollectionRow};
 
     let is_soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
-    let installed = if is_soundtrack {
-        music_copy(&f.app.state, &f.app.local, id).is_some()
+    let copy = if is_soundtrack {
+        music_copy(&f.app.state, &f.app.local, id)
     } else {
-        bp.installation(f.app, id).is_some()
+        bp.installation(f.app, id).filter(|game| game.app_id == id).cloned()
     };
+    let installed = copy.is_some();
+    let host = (bp.is_steam_skin() && !is_soundtrack)
+        .then(|| gear_host_model(bp, f, id, copy.as_ref()).0);
     let title = f
         .app
         .state
@@ -10404,6 +10535,7 @@ pub(crate) fn build_gear_menu_model(
             && matches!(bp.page(), Page::Game(app) if app == id)
             && !bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints),
         gap6_keyboard_play: None,
+        host,
         app_id: id,
         title,
         is_soundtrack,
@@ -10442,9 +10574,47 @@ pub(crate) fn apply_gear_menu_action(
     f: &mut Frame,
     action: super::steam_ui::game_menus::GameGearAction,
 ) {
-    use super::steam_ui::game_menus::{GameGearAction, GamePropertiesTab};
+    use super::steam_ui::game_menus::{GameGearAction, GamePropertiesTab, GearHostAction as A};
 
     match action {
+        GameGearAction::Host(id, action, receipt) => {
+            if !bp.is_steam_skin() || is_soundtrack_app(&f.app.state, &f.app.local, id) {
+                return;
+            }
+            let copy = bp.installation(f.app, id).filter(|game| game.app_id == id).cloned();
+            let (live, cancel) = gear_host_model(bp, f, id, copy.as_ref());
+            let enabled = if action == A::Uninstall { live.can_uninstall } else {
+                live.primary == Some(action) && (live.show_primary || (action == A::Play && gap6_can_play(bp, f, id)))
+            };
+            if !enabled || live.receipt != receipt {
+                f.actions.push(Action::Toast(t!("Unavailable").into()));
+                return;
+            }
+            // Never re-interpret a primary press as a different action.
+            match action {
+                A::Play | A::Install | A::Update => dispatch_game_detail_action(bp, ui, f, id,
+                    super::steam_ui::detail::GameDetailAction::PrimaryCta, None),
+                A::Downloads => open_detail_downloads(bp, ui, f, id, copy.as_ref()),
+                A::Resume => bp.leave(ui.ctx()),
+                A::RunningDetails => bp.open(Page::Game(id), f.now),
+                A::CancelLaunch => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let (Some(scope), Some(game)) = (cancel, copy.as_ref())
+                        && f.app.state.accepts_pending_launch_cancel_for_copy(&scope, game)
+                    {
+                        crate::launch_popup::send_detail_cancel(f.app, scope, f.now);
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let _ = cancel;
+                }
+                A::Uninstall => {
+                    if let Some(game) = &copy {
+                        let request = super::manage::GearUninstallRequest::for_copy(f.app.state.steam_id, game);
+                        bp.open_gear_uninstall_review(request, f.now);
+                    }
+                }
+            }
+        }
         GameGearAction::PlayReadyCopy(id) => {
             if gap6_can_play(bp, f, id) {
                 dispatch_game_detail_action(bp, ui, f, id, super::steam_ui::detail::GameDetailAction::PrimaryCta, None);
@@ -10524,9 +10694,6 @@ pub(crate) fn apply_gear_menu_action(
                 if let Some(game) = bp.installation(f.app, id).filter(|game| game.app_id == id) {
                     let request = super::manage::GearUninstallRequest::for_copy(f.app.state.steam_id, game);
                     bp.open_gear_uninstall_review(request, f.now);
-                } else {
-                    // The copy vanished before the menu action was consumed.
-                    bp.open(Page::GameManage(id), f.now);
                 }
                 ui.ctx().request_repaint();
             }

@@ -4189,18 +4189,30 @@ fn draw_capsule_grid(
             ((input.now - bp.focus.changed_at) as f32 / 0.55).clamp(0.0, 1.0)
         };
         let spread = backdrop.for_card(resting, clip);
-        let rect = if spread == 0.0 {
-            inside_pixel_cover_input(resting, clip, hit.glow,
-                paint::is_reduced_motion_ctx(ui.ctx()), ui.pixels_per_point())
-        } else { resting };
+        let ppp = ui.pixels_per_point();
         let settled = input.reduced_motion || input.now - bp.focus.changed_at >= 0.55;
-        let ready_material = material.as_ref().filter(|(i, ..)| *i == item_idx && spread == 0.0 && settled);
-        let shown = if let Some((_, unit, capsule, ..)) = ready_material {
-            let shown = gallery_paint::settled_recent_focus_rect(resting, *unit, input.reduced_motion);
-            let shown = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
+        let projection = measured.filter(|_| spread == 0.0 && settled)
+            .map(|unit| recent_focus_projection(resting, unit, input.reduced_motion, ppp));
+        let ordinary_steam = bp.is_steam_skin() && matches!(model.active_tab,
+            LibraryTab::GreatOnDeck | LibraryTab::AllGames | LibraryTab::Installed);
+        // The focus timer owns the shape, not the asynchronous material worker.
+        // A settled matte or resident cover already occupies the measured box,
+        // so the late material can change the pixels without moving the edges.
+        let fallback_raster = projection
+            .filter(|_| ordinary_steam && !reduced_motion && !input.reduced_motion
+                && !item.soundtrack && focused.map(|(id, _)| id) == paint_focus)
+            .map(|card| super::library_material_paint::focused_compositor_rect(card, ppp));
+        let ready_material = material.as_ref().filter(|(i, ..)| *i == item_idx && projection.is_some());
+        let shown = if let (Some(shown), Some((_, _, capsule, ..))) = (projection, ready_material) {
             gallery_paint::paint_recent_card_art(ui.painter(), shown, capsule.id(), capsule.size(), true);
             shown
         } else {
+            let rect = if let Some(raster) = fallback_raster {
+                let native = primitives::sp_capsule_card_rect(resting, hit.glow, reduced_motion);
+                capsule_input_for_painted_rect(resting, native, raster)
+            } else if spread == 0.0 {
+                inside_pixel_cover_input(resting, clip, hit.glow, reduced_motion, ppp)
+            } else { resting };
             paint_shelf_or_capsule(
                 input.shelf, input.game_art, ui, resting, rect, item, hit,
                 LibraryPosterPaint {
@@ -4231,18 +4243,30 @@ fn draw_capsule_grid(
                     }
                     sample
                 });
-                gallery_paint::paint_live_card_decorations(ui.painter(), painted, unit,
-                    gallery_paint::RecentCardDecor {
-                        focused: true, rim, badges,
-                        date: date.as_deref(), reserve_date_strip: false,
-                    }, live_deck_status(item));
+                let decor = gallery_paint::RecentCardDecor {
+                    focused: true, rim, badges,
+                    date: date.as_deref(), reserve_date_strip: false,
+                };
+                if ordinary_steam && ready_material.is_none() {
+                    gallery_paint::paint_raster_card_decorations(ui.painter(), painted, unit, decor,
+                        live_deck_status(item));
+                } else {
+                    gallery_paint::paint_live_card_decorations(ui.painter(), painted, unit, decor,
+                        live_deck_status(item));
+                }
             } else {
                 let unit = input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
-                gallery_paint::paint_live_card_decorations(ui.painter(), painted, unit,
-                    gallery_paint::RecentCardDecor {
-                        focused: true, rim: None, badges: live_card_badges(input.family_state, item),
-                        date: None, reserve_date_strip: false,
-                    }, live_deck_status(item));
+                let decor = gallery_paint::RecentCardDecor {
+                    focused: true, rim: None, badges: live_card_badges(input.family_state, item),
+                    date: None, reserve_date_strip: false,
+                };
+                if ordinary_steam {
+                    gallery_paint::paint_raster_card_decorations(ui.painter(), painted, unit, decor,
+                        live_deck_status(item));
+                } else {
+                    gallery_paint::paint_live_card_decorations(ui.painter(), painted, unit, decor,
+                        live_deck_status(item));
+                }
                 if let Some(unix) = timestamp(item_idx) {
                     let focus_date_h = date_h * (shown.width() / card_size.x);
                     paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s,
@@ -4296,12 +4320,21 @@ fn inside_pixel_cover_input(rect: Rect, clip: Rect, glow: f32, reduced: bool, pp
         pos2((visible.right() * ppp).floor() / ppp, (visible.bottom() * ppp).floor() / ppp),
     );
     if !aligned.is_positive() { return rect; }
-    if shown == rect { return aligned; }
-    // The primitive owns zoom, shadows and sheen. Undo its scale here so it
-    // receives its ordinary unzoomed input and paints the aligned result.
-    Rect::from_center_size(aligned.center(), vec2(
-        aligned.width() * rect.width() / shown.width(),
-        aligned.height() * rect.height() / shown.height(),
+    capsule_input_for_painted_rect(rect, shown, aligned)
+}
+
+fn recent_focus_projection(resting: Rect, unit: f32, reduced_motion: bool, ppp: f32) -> Rect {
+    let projected = gallery_paint::settled_recent_focus_rect(resting, unit, reduced_motion);
+    egui::emath::GuiRounding::round_to_pixels(projected, ppp)
+}
+
+fn capsule_input_for_painted_rect(resting: Rect, native: Rect, target: Rect) -> Rect {
+    if native == resting { return target; }
+    // Undo only the primitive's visual zoom. Its input state and artwork
+    // request size still come from the original resting card.
+    Rect::from_center_size(target.center(), vec2(
+        target.width() * resting.width() / native.width(),
+        target.height() * resting.height() / native.height(),
     ))
 }
 
@@ -8886,6 +8919,113 @@ mod tests {
         assert!(covered(&loaded, 1));
         assert!(!named(&loaded, titles[1], 1) && named(&loaded, titles[0], 0));
         assert_eq!(bp.focus.current, Some(model.games[1].focus_id));
+    }
+
+    #[test]
+    fn w52_library_late_portrait_keeps_focus_raster_across_scroll_and_filtered_repack() {
+        use std::sync::atomic::Ordering;
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 760.0));
+        let view = Rect::from_min_size(pos2(1.25, 88.25), vec2(1353.5, 620.0));
+        let m = LibraryGridMetrics {
+            gutter: 46.0, cols: 6, gap: 46.0, row_gap: 42.0, card_w: 172.0, card_h: 258.0,
+        };
+        let left = view.left() + m.gutter;
+        let mut original = sample_model(LibraryTab::AllGames);
+        original.sort_mode = LibrarySortMode::Recent;
+        original.games.truncate(1);
+        let first = &mut original.games[0];
+        first.app_id = 4_290_154;
+        first.focus_id = Id::new(first.app_id);
+        first.title = "W52 late portrait".into();
+        let mut filtered = original.clone();
+        filtered.active_filter_count = 1;
+        let second = &mut filtered.games[0];
+        second.app_id = 4_290_155;
+        second.focus_id = Id::new(second.app_id);
+        second.title = "W52 offline fallback".into();
+        let mut grid = gap15::shelf_grid(&m, 1.0, false);
+        grid.installed_recent_css = Some(1.0);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+
+        for dpr in [1.42_f32, 2.25] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(dpr);
+            let (texture, ready) = install_fixture_covers(&ctx, &[
+                (original.games[0].app_id, FixtureArt::PendingThenReady, FixtureArt::Missing),
+                (filtered.games[0].app_id, FixtureArt::Missing, FixtureArt::Missing),
+            ]);
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            let frame = |bp: &mut BigPicture, model: &LibraryModel, measured, time, y| {
+                let item = &model.games[0];
+                bp.focus.current = Some(item.focus_id);
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), ..Default::default()
+                }, |ui| {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                    child.set_clip_rect(view);
+                    assert!((child.pixels_per_point() - dpr).abs() < 0.001);
+                    bp.focus.begin(&child, None, false);
+                    bp.focus.changed_at = time - 1.0;
+                    let mut input = base_draw_input(view, &theme);
+                    input.now = time;
+                    input.reduced_motion = false;
+                    if measured {
+                        input.gallery_contrast = Some(false);
+                        input.shelf = Some(gap15::Reference {
+                            grid, steam_root: std::path::Path::new("."), installed: &[],
+                            runtime: runtime.handle(),
+                        });
+                    }
+                    let (_, action) = draw_capsule_grid(bp, &child, left, y, view.width() - 2.0*m.gutter,
+                        view, &input, &m, model, 1.8);
+                    assert!(action.is_none());
+                    assert_eq!(bp.focus.current, Some(item.focus_id));
+                });
+                output.textures_delta.clear();
+                flatten_clipped_shapes(&output.shapes)
+            };
+            let title_count = |shapes: &[Shape]| shapes.iter()
+                .filter(|shape| matches!(shape, Shape::Text(t) if t.galley.text().starts_with("W52 ")))
+                .count();
+            let rim = |shapes: &[Shape]| shapes.iter().find_map(|shape| match shape {
+                Shape::Rect(r) if r.stroke.color == SpPalette::FOCUS_BG => Some(r.rect),
+                _ => None,
+            }).expect("cover focus rim");
+
+            // A newly exposed row starts as an opaque matte without a title.
+            let y = 88.0;
+            let cold = frame(&mut bp, &original, true, 2.0, y);
+            let resting = Rect::from_min_size(pos2(left, y), vec2(m.card_w, m.card_h));
+            let projected = recent_focus_projection(resting, 1.0, false, dpr);
+            let raster = crate::bigpicture::steam_ui::library_material_paint::focused_compositor_rect(projected, dpr);
+            let expected = egui::emath::GuiRounding::round_to_pixels(raster, dpr);
+            assert_eq!(rim(&cold), expected, "settled pending card already uses the material raster");
+            assert_eq!(title_count(&cold), 0);
+            assert!(cold.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.fill == SpPalette::GREYNEUTRAL_6 && r.rect.contains(resting.center()))));
+            assert!(cold.iter().all(|s| s.texture_id() != texture.id()));
+
+            ready.store(true, Ordering::Relaxed);
+            let warm = frame(&mut bp, &original, true, 3.0, y);
+            assert_eq!(rim(&warm), expected);
+            assert_eq!(title_count(&warm), 0);
+            assert!(warm.iter().any(|s| s.texture_id() == texture.id()));
+            let scrolled = frame(&mut bp, &original, true, 4.0, y - 24.5);
+            assert_eq!(title_count(&scrolled), 0);
+            assert!(scrolled.iter().any(|s| s.texture_id() == texture.id()));
+
+            // Filtering puts a different AppId in the old cell. Only this
+            // checked missing portrait can show a title; the warm art is not its fallback.
+            let repacked = frame(&mut bp, &filtered, false, 5.0, y);
+            assert!(repacked.iter().all(|s| s.texture_id() != texture.id()));
+            assert_eq!(title_count(&repacked), 1);
+            assert!(repacked.iter().any(|s| matches!(s, Shape::Text(t)
+                if t.galley.text() == filtered.games[0].title)));
+        }
     }
 
     #[test]
