@@ -1002,15 +1002,21 @@ mod measured_level {
         Some((pct.max(u16::from(ratio > 0.0)), muted))
     }
 
-    pub(super) fn panel(max: u32, actual: Option<u32>, requested: Option<u32>) -> Option<u32> {
+    pub(super) fn panel(max: u32, actual: Option<u32>, actual_absent: bool,
+        requested: Option<u32>) -> Option<u32> {
         if max == 0 {
             return None;
         }
-        // actual_brightness is what the panel reports. The requested register
-        // can still be zero immediately after a display wake.
-        actual
-            .filter(|&v| v <= max)
-            .or_else(|| requested.filter(|&v| v <= max))
+        // A valid actual_brightness is the observed value, including zero.
+        // A present but invalid/unreadable readback cannot be replaced by the
+        // requested register and presented as a successful observation.
+        // Retain the existing fallback only if this driver has no actual
+        // attribute at all, not during a transient read failure.
+        match actual {
+            Some(v) => (v <= max).then_some(v),
+            None if actual_absent => requested.filter(|&v| v <= max),
+            None => None,
+        }
     }
 
     #[cfg(test)]
@@ -1038,12 +1044,15 @@ mod measured_level {
         }
         #[test]
         fn first_backlight_prefers_measured_nonzero_but_never_invents_light() {
-            assert_eq!(panel(4095, Some(1536), Some(0)), Some(1536));
-            assert_eq!(panel(4095, Some(0), Some(1536)), Some(0));
-            assert_eq!(panel(4095, None, Some(1536)), Some(1536));
-            assert_eq!(panel(100, Some(101), Some(32)), Some(32));
-            assert_eq!(panel(100, None, None), None);
-            assert_eq!(panel(0, Some(0), Some(0)), None);
+            assert_eq!(panel(4095, Some(1536), false, Some(0)), Some(1536));
+            assert_eq!(panel(4095, Some(0), false, Some(1536)), Some(0));
+            assert_eq!(panel(4095, None, true, Some(1536)), Some(1536));
+            assert_eq!(panel(4095, None, false, Some(1536)), None);
+            assert_eq!(panel(100, Some(101), false, Some(32)), None);
+            assert_eq!(panel(100, Some(101), true, Some(32)), None);
+            assert_eq!(panel(100, None, true, Some(101)), None);
+            assert_eq!(panel(100, None, true, None), None);
+            assert_eq!(panel(0, Some(0), false, Some(0)), None);
         }
     }
 }
@@ -2067,9 +2076,13 @@ fn read_number(path: &Path) -> Option<u32> {
 
 fn read_panel(path: &Path) -> Option<Light> {
     let max = read_number(&path.join("max_brightness"))?;
-    let actual=read_number(&path.join("actual_brightness"));
-    let requested=read_number(&path.join("brightness"));
-    let raw=measured_level::panel(max,actual,requested)?;
+    let actual_path = path.join("actual_brightness");
+    let actual = read_number(&actual_path);
+    // Distinguish an unsupported attribute from a transient inaccessible or
+    // malformed observed value. Permission/metadata errors stay unknown.
+    let actual_absent = actual.is_none() && matches!(actual_path.try_exists(), Ok(false));
+    let requested = actual_absent.then(|| read_number(&path.join("brightness"))).flatten();
+    let raw = measured_level::panel(max, actual, actual_absent, requested)?;
     let writable = std::fs::OpenOptions::new().write(true).open(path.join("brightness")).is_ok()
         || (sane_name(path.file_name()?.to_str()?) && brightnessctl_available());
     Some(Light { id: Backlight { path: path.to_owned(), max }, raw, writable })
@@ -2080,24 +2093,58 @@ pub(super) fn choose_panel(mut paths: Vec<PathBuf>, read: impl Fn(&Path) -> Opti
     paths.into_iter().filter_map(|p| read(&p)).max_by_key(|p| p.writable)
 }
 
+// The explicitly identified internal panel owns its own readback even if it
+// is temporarily read-only or unavailable. A cached generic fallback is not
+// proof that it is the same output; once the internal panel has been observed,
+// losing it must not silently retarget the slider to a different panel.
+pub(super) fn prefer_internal_panel(
+    present: impl Fn() -> Option<bool>, seen: &OnceLock<()>,
+    read_internal: impl FnOnce() -> Option<Light>,
+    read_fallback: impl FnOnce() -> Option<Light>,
+) -> Option<Light> {
+    match present() {
+        Some(true) => {
+            let _ = seen.set(());
+            read_internal()
+        }
+        Some(false) if seen.get().is_none() => {
+            let candidate = read_fallback();
+            // Recheck the same known path after the fallback probe. An
+            // internal panel appearing during enumeration wins immediately,
+            // and concurrent known observations retire the generic result.
+            match present() {
+                Some(true) => {
+                    let _ = seen.set(());
+                    read_internal()
+                }
+                Some(false) if seen.get().is_none() => candidate,
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn cached_light() -> Option<Light> {
+    static INTERNAL_SEEN: OnceLock<()> = OnceLock::new();
     static BACKLIGHT_PATH: OnceLock<PathBuf> = OnceLock::new();
-    if let Some(cached) = BACKLIGHT_PATH.get()
-        && let Some(light) = read_panel(cached)
-    {
-        return Some(light);
-    }
     let odin_path = Path::new(ODIN3_BACKLIGHT_PATH);
-    if let Some(light) = read_panel(odin_path)
-        && light.writable
-    {
-        let _ = BACKLIGHT_PATH.set(light.id.path.clone());
-        return Some(light);
-    }
-    let paths = std::fs::read_dir("/sys/class/backlight").ok()?.flatten().map(|e| e.path()).collect();
-    let light = choose_panel(paths, read_panel)?;
-    let _ = BACKLIGHT_PATH.set(light.id.path.clone());
-    Some(light)
+    prefer_internal_panel(
+        || odin_path.try_exists().ok(), &INTERNAL_SEEN,
+        || read_panel(odin_path),
+        || {
+            if let Some(cached) = BACKLIGHT_PATH.get()
+                && let Some(light) = read_panel(cached)
+            {
+                return Some(light);
+            }
+            let paths = std::fs::read_dir("/sys/class/backlight").ok()?.flatten()
+                .map(|e| e.path()).filter(|path| path.as_path() != odin_path).collect();
+            let light = choose_panel(paths, read_panel)?;
+            let _ = BACKLIGHT_PATH.set(light.id.path.clone());
+            Some(light)
+        },
+    )
 }
 
 impl<E: Executor> Backend for Host<E> {
