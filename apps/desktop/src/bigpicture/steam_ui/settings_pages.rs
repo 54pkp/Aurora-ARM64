@@ -3299,6 +3299,30 @@ mod row_renderer {
     }
 
     #[test]
+    fn w52_account_exit_review_wrap_produces_scrollable_consequences_at_large_scale() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let long = "Synthetic long account warning. Review your signed-in account, active download, and running game before you choose Sign out.";
+            for (width, pct) in [(320.0, 100), (260.0, 125), (220.0, 150)] {
+                let scale = settings_paint::text_scale_factor(pct);
+                let inset = steam_skin_settings::settings_field_inset(width, 1.0);
+                let font = settings_paint::with_text_scale(egui::FontId::proportional(16.0), scale);
+                let (label, body) = native_wrapped_info(ui.painter(), "Sign out of account",
+                    long, font.clone(), font, (width - inset * 2.0).max(1.0));
+                assert_eq!(body.job.text, long);
+                assert!(!label.elided && !body.elided && body.rows.len() > 1);
+                let height = SettingsPageLayout::steam_wrapped_info_row_height(label.size().y, body.size().y, 1.0);
+                let row = Rect::from_min_size(pos2(8.0, 8.0), vec2(width, height));
+                let stack = label.size().y + 6.0 + body.size().y;
+                assert!(height >= stack + 24.0);
+                steam_skin_settings::paint_wrapped_settings_info(ui.painter(), row, inset, label, body, 1.0);
+            }
+        });
+        frame.textures_delta.clear();
+    }
+
+    #[test]
     fn w46_notification_matrix_wrapped_text_at_150_percent_does_not_cover_either_hit() {
         let ctx=egui::Context::default();
         let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
@@ -6050,7 +6074,7 @@ mod categories {
                     rows
                 },
                 APPEARANCE => notifications::appearance_rows(bp, f),
-                ACCOUNT => account::account_rows(bp, f, flags, steam_launcher),
+                ACCOUNT => account::account_rows(bp, f, ctx, flags, steam_launcher),
                 #[cfg(target_os = "linux")]
                 COMPATIBILITY => notifications::compatibility_rows(bp, f, ctx),
                 SYSTEM => system::system_rows(bp, f, ctx, steam_skin, _gap2_system),
