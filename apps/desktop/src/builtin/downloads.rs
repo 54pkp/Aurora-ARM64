@@ -172,9 +172,55 @@ pub(crate) struct CapsuleTransfer {
     pub worker: CapsuleWorker,
     pub phase: CapsulePhase,
     pub amount: Option<(u64, u64)>,
+    network_rate: Option<CapsuleNetworkRate>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapsuleNetworkRate {
+    worker: CapsuleWorker,
+    login_epoch: u64,
+    recorded_at: std::time::Instant,
+    bytes_per_sec: u64,
+    show_bits: bool,
+}
+
+const NATIVE_RATE_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn formatted_network_rate(bytes_per_sec: u64, show_bits: bool) -> String {
+    if show_bits {
+        format!("{:.1} Mbps", bytes_per_sec as f64 * 8.0 / 1_000_000.0)
+    } else {
+        format!("{}/s", ui::bytes(bytes_per_sec))
+    }
 }
 
 impl CapsuleTransfer {
+    /// A presentation-only scalar receipt from the same worker's fresh
+    /// graph sample. Check the current login and age again at presentation;
+    /// the render never moves the sample clock, queries I/O or admits a job.
+    pub(crate) fn current_network_rate(self, owner: model::SteamId, login_epoch: u64,
+        now: std::time::Instant) -> Option<(String, std::time::Duration)> {
+        let rate = self.network_rate?;
+        if self.phase != CapsulePhase::Network || self.worker != rate.worker
+            || self.worker.owner != owner || rate.login_epoch != login_epoch
+            || login_epoch == 0 || rate.bytes_per_sec == 0
+        {
+            return None;
+        }
+        let age = now.checked_duration_since(rate.recorded_at)?;
+        let remaining = NATIVE_RATE_FRESHNESS.checked_sub(age)?;
+        // Retain the configured bit/byte convention, but don't show a
+        // positive wire measurement rounded to 0.0 Mbps as a zero rate.
+        let text = if rate.show_bits && rate.bytes_per_sec <= 6_250 {
+            let bits = rate.bytes_per_sec * 8;
+            if bits >= 1000 { format!("{:.1} Kbps", bits as f64 / 1000.0) }
+            else { format!("{bits} bps") }
+        } else {
+            formatted_network_rate(rate.bytes_per_sec, rate.show_bits)
+        };
+        Some((text, remaining))
+    }
+
     /// A link to this job is not a Pause/Retry/Resume command. Idle and
     /// non-active statuses may be painted, but must never register a click.
     pub(crate) fn focus_target(self) -> Option<CapsuleWorker> {
@@ -290,15 +336,18 @@ impl NativeThroughputHistory {
         else { self.paused = false; self.current = None; }
     }
 
+    fn fresh_sample(&self, now: std::time::Instant) -> Option<(std::time::Instant, u64, u64)> {
+        // Real native events are published about twice a second. Four
+        // missed nominal ticks do not renew the last instantaneous rate.
+        self.current.filter(|(at, _, _)| !self.paused &&
+            now.checked_duration_since(*at).is_some_and(|dt| dt <= NATIVE_RATE_FRESHNESS))
+    }
+
     pub(crate) fn view(&self, now: std::time::Instant, paused: bool) -> NativeThroughputView {
         let rates = if paused {
             Some((0, 0)) // current worker's explicitly observed policy
         } else {
-            // Real native events are published about twice a second. Four
-            // missed nominal ticks do not renew the last instantaneous rate.
-            self.current.filter(|(at, _, _)| !self.paused &&
-                now.checked_duration_since(*at).is_some_and(|dt| dt <= std::time::Duration::from_secs(2)))
-                .map(|(_, net, disk)| (net, disk))
+            self.fresh_sample(now).map(|(_, net, disk)| (net, disk))
         };
         let mut view = NativeThroughputView { peak: self.peak, rates, ..Default::default() };
         let Some(second) = self.origin.and_then(|origin| Self::second(origin, now)) else { return view };
@@ -395,11 +444,32 @@ impl CapsuleEvidence {
         }
     }
 
+    fn network_rate(&self, scope: (model::SteamId, u64), capsule: &CapsuleTransfer,
+        metrics: client::download::TransferReadback, now: std::time::Instant,
+        show_bits: bool) -> Option<CapsuleNetworkRate> {
+        use client::download::TransferActivity;
+        let worker = capsule.worker;
+        if scope.0 == 0 || scope.1 == 0 || scope.0 != worker.owner
+            || worker.app == 0 || worker.job == 0
+            || self.scope != Some(scope) || !self.ready(worker)
+            || capsule.phase != CapsulePhase::Network || metrics.phase != TransferActivity::Downloading
+            || metrics.network_bps == 0
+        {
+            return None;
+        }
+        let (recorded_at, net, disk) = self.graph.fresh_sample(now)?;
+        // Same exact equality as the existing graph projection, including
+        // disk. No Vec allocation or sample mutation on the chrome path.
+        (net == metrics.network_bps && disk == metrics.disk_bps).then_some(CapsuleNetworkRate {
+            worker, login_epoch: scope.1, recorded_at, bytes_per_sec: net, show_bits,
+        })
+    }
+
     fn recent_failure(&self, owner: model::SteamId, online: bool, now: std::time::Instant) -> Option<CapsuleTransfer> {
         let (worker, recorded) = self.failure?;
         (worker.owner == owner && online
             && now.saturating_duration_since(recorded) < std::time::Duration::from_secs(4))
-            .then_some(CapsuleTransfer { worker, phase: CapsulePhase::Failed, amount: None })
+            .then_some(CapsuleTransfer { worker, phase: CapsulePhase::Failed, amount: None, network_rate: None })
     }
 }
 
@@ -445,7 +515,7 @@ fn capsule_sample(
             _ => unreachable!("non-worker phase was rejected above"),
         }
     };
-    Some(CapsuleTransfer { worker, phase, amount })
+    Some(CapsuleTransfer { worker, phase, amount, network_rate: None })
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -522,6 +592,62 @@ mod capsule_tests {
         evidence.graph.record(at(25000), (80, 25), false);
         evidence.set_scope((7, 4));
         assert_eq!(evidence.graph.view(at(26000), false).rates, None);
+    }
+
+    #[test]
+    fn w51_header_scalar_rate_requires_exact_fresh_network_job_and_unit() {
+        use std::time::{Duration, Instant};
+        use client::download::transfer_readback;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let scope = (WORKER.owner, 3);
+        let mut d = live(WORKER.app, Phase::Downloading);
+        d.speed = 125_000; d.disk_speed = 40;
+        let metrics = transfer_readback(&d, true, None);
+        let mut e = CapsuleEvidence::default();
+        e.set_scope(scope); e.announce(Some(WORKER)); e.sample(&d);
+        let mut c = capsule_sample(WORKER, &d, true, false).unwrap();
+        assert!(e.network_rate(scope, &c, metrics, at(0), true).is_none());
+        e.graph.record(at(0), (metrics.network_bps, metrics.disk_bps), false);
+        c.network_rate = e.network_rate(scope, &c, metrics, at(100), true);
+        assert_eq!(c.current_network_rate(WORKER.owner, 3, at(100)).unwrap().0, "1.0 Mbps");
+        assert_eq!(c.current_network_rate(WORKER.owner, 3, at(2000)).unwrap().1, Duration::ZERO);
+        assert!(c.current_network_rate(WORKER.owner, 3, at(2001)).is_none());
+        assert!(c.current_network_rate(WORKER.owner, 4, at(100)).is_none());
+        assert!(c.current_network_rate(WORKER.owner + 1, 3, at(100)).is_none());
+        assert!(e.network_rate((scope.0, 0), &c, metrics, at(100), true).is_none());
+        assert!(e.network_rate((scope.0, 4), &c, metrics, at(100), true).is_none());
+        let mut bytes = c;
+        bytes.network_rate = e.network_rate(scope, &bytes, metrics, at(100), false);
+        assert_eq!(bytes.current_network_rate(scope.0, 3, at(100)).unwrap().0,
+            format!("{}/s", ui::bytes(125_000)));
+        let mut tiny = c;
+        tiny.network_rate.as_mut().unwrap().bytes_per_sec = 1;
+        assert_eq!(tiny.current_network_rate(scope.0, 3, at(100)).unwrap().0, "8 bps");
+        let mut mismatch = metrics;
+        mismatch.disk_bps += 1;
+        assert!(e.network_rate(scope, &c, mismatch, at(100), true).is_none());
+        mismatch = metrics; mismatch.network_bps += 1;
+        assert!(e.network_rate(scope, &c, mismatch, at(100), true).is_none());
+        assert!(e.network_rate(scope, &c, metrics, at(2001), true).is_none());
+        for (online, pause) in [(false, false), (true, true)] {
+            let passive = capsule_sample(WORKER, &d, online, pause).unwrap();
+            assert!(e.network_rate(scope, &passive, metrics, at(100), true).is_none());
+        }
+        let mut disk = d.clone();
+        disk.downloaded = disk.download_total;
+        let disk_capsule = capsule_sample(WORKER, &disk, true, false).unwrap();
+        assert!(e.network_rate(scope, &disk_capsule, transfer_readback(&disk, true, None), at(100), true).is_none());
+        let mut idle = d.clone(); idle.speed = 0;
+        assert!(e.network_rate(scope, &c, transfer_readback(&idle, true, None), at(100), true).is_none());
+        e.graph.pause_boundary(at(200), true);
+        e.graph.pause_boundary(at(300), false);
+        assert!(e.network_rate(scope, &c, metrics, at(300), true).is_none());
+        e.graph.record(at(400), (metrics.network_bps, metrics.disk_bps), false);
+        e.announce(Some(CapsuleWorker { job: WORKER.job + 1, ..WORKER }));
+        assert!(e.network_rate(scope, &c, metrics, at(400), true).is_none());
+        e.set_scope((scope.0, 4));
+        assert!(e.network_rate(scope, &c, metrics, at(400), true).is_none());
     }
 
     #[test]
@@ -1765,7 +1891,8 @@ impl Downloads {
     pub(crate) fn header_capsule(&self, state: &client::State) -> Option<CapsuleTransfer> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            if self.capsule.scope != Some(native_queue_scope(state)?) { return None; }
+            let scope = native_queue_scope(state)?;
+            if self.capsule.scope != Some(scope) { return None; }
             let now = std::time::Instant::now();
             let Some(worker) = capsule_worker(state) else {
                 return self.capsule.recent_failure(state.steam_id, state.online(), now);
@@ -1780,10 +1907,15 @@ impl Downloads {
             {
                 return None;
             }
-            let observed_pause = state.held.paused_for_game(worker.app)
-                || state.held.paused.as_ref().is_some_and(|(app, _)| *app == worker.app);
+            let pause = native_transfer_pause(state, worker.app);
             let live = state.downloads.get(&worker.app)?;
-            capsule_sample(worker, live, state.online(), observed_pause)
+            let mut capsule = capsule_sample(worker, live, state.online(), pause.is_some())?;
+            if capsule.phase == CapsulePhase::Network {
+                let metrics = client::download::transfer_readback(live, state.online(), pause);
+                capsule.network_rate = self.capsule.network_rate(scope, &capsule, metrics, now,
+                    self.settings.show_bits);
+            }
+            Some(capsule)
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         {
@@ -2370,11 +2502,7 @@ impl Downloads {
     }
 
     fn rate(&self, bytes_per_sec: u64) -> String {
-        if self.settings.show_bits {
-            format!("{:.1} Mbps", bytes_per_sec as f64 * 8.0 / 1_000_000.0)
-        } else {
-            format!("{}/s", ui::bytes(bytes_per_sec))
-        }
+        formatted_network_rate(bytes_per_sec, self.settings.show_bits)
     }
 
     /// The running download, the queue, and what finished this session.
