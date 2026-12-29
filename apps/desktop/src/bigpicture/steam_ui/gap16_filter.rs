@@ -395,6 +395,17 @@ fn unique_language_choices(values: &[String]) -> impl Iterator<Item = &str> {
         && identities.insert(lang.to_ascii_lowercase()))
 }
 
+fn deck_filter_options(selected: DeckFilter) -> [Choice; 2] {
+    [
+        (DeckFilter::Verified, drawer_deck_verified_id(), t!("Deck Verified").to_string()),
+        // This predicate admits both ratings, not the Playable badge alone.
+        (DeckFilter::PlayableOrVerified, drawer_deck_playable_id(),
+            format!("{} + {}", t!("Deck Playable"), t!("Verified"))),
+    ].map(|(mode, id, label)| Choice {
+        id, label, checked: selected == mode, action: Some(LibraryAction::ToggleDeckFilter(mode)),
+    })
+}
+
 fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choice> {
     let mut rows = Vec::new();
     let mut add = |id: Id, label: &str, checked: bool, action| {
@@ -1339,6 +1350,25 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     (r, activated && !chosen)
 }
 
+fn deck_disclosure_rows(p: &Painter, viewport: Rect, y: f32, radio_h: f32, s: f32,
+    title: &str, description: &str) -> (Rect, Rect, Rect)
+{
+    let left = (12.0 * s).min(viewport.width() * 0.15);
+    let right = (8.0 * s).min(viewport.width() * 0.10);
+    let x0 = viewport.left() + left;
+    let x1 = viewport.right() - right;
+    let width = x1 - x0;
+    let title_h = (32.0 * s).max(row_text_height(p, width, title, 16.0 * s, 8.0 * s));
+    let desc_h = (radio_h + 21.0 * s - title_h)
+        .max(row_text_height(p, width, description, 13.0 * s, 6.0 * s));
+    let split = y + title_h;
+    let bottom = split + desc_h;
+    let row = Rect::from_min_max(pos2(viewport.left(), y), pos2(viewport.right(), bottom));
+    let title_rect = Rect::from_min_max(pos2(x0, y), pos2(x1, split));
+    let desc_rect = Rect::from_min_max(pos2(x0, split), pos2(x1, bottom));
+    (row, title_rect, desc_rect)
+}
+
 fn actionable(rect: Rect, clip: Rect) -> bool {
     // Offscreen focus rows are registered for the controller, but a press
     // while scrolling must not activate an invisible/too-clipped option.
@@ -1760,26 +1790,34 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         }
         y=r.bottom()+2.0*s;
     }
-    let deck_label=t!("Use Steam Deck filters|library-filter");
-    let deck_desc=t!("Steam Deck ratings may not apply to your device.");
-    let dh1=(32.0*s).max(row_text_height(&paintp,viewport.width()-20.0*s,deck_label,16.0*s,8.0*s));
-    let dh2=(radio_h+21.0*s-dh1).max(row_text_height(&paintp,viewport.width()-20.0*s,deck_desc,13.0*s,6.0*s));
-    let deck=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),dh1+dh2));
+    let deck_label = t!("Use Steam Deck filters|library-filter");
+    let deck_caution = t!("Steam Deck ratings may not apply to your device.");
+    let deck_options = deck_filter_options(selection.deck);
+    let deck_selected = deck_options.iter().find(|row| row.checked);
+    // Closing the disclosure must not conceal an active Deck predicate,
+    // particularly when the independent SteamOS radio reads All games.
+    let deck_desc = deck_selected.map_or_else(|| deck_caution.to_string(),
+        |row| format!("{deck_caution}\n{}", row.label));
+    let deck_a11y = deck_selected.map_or_else(|| deck_label.to_string(),
+        |row| format!("{deck_label}: {}", row.label));
+    let (deck, deck_title, deck_details) =
+        deck_disclosure_rows(&paintp, viewport, y, radio_h, s, deck_label, &deck_desc);
     let deck_id = deck_options_id();
     let (_, toggle_advanced) = state.gap16.live_input.control(&body, &mut state.focus, deck_id,
-        deck, viewport, blocked, |focus| Some(button(&body, focus, deck_id, deck, viewport, deck_label)));
+        deck, viewport, blocked, |focus| Some(button(&body, focus, deck_id, deck, viewport, &deck_a11y)));
     let deck_focused = state.focus.current == Some(deck_id);
-    paintp.rect_filled(deck,CornerRadius::ZERO,if deck_focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});
-    wrapped_row_text(&paintp,Rect::from_min_max(deck.min+vec2(12.0*s,0.0),pos2((deck.right()-8.0*s).max(deck.left()+13.0*s),deck.top()+dh1)),deck_label,16.0*s,if deck_focused{FOCUS}else{normal});
-    wrapped_row_text(&paintp,Rect::from_min_max(pos2(deck.left()+12.0*s,deck.top()+dh1),pos2((deck.right()-8.0*s).max(deck.left()+13.0*s),deck.bottom())),deck_desc,13.0*s,if deck_focused{FOCUS}else{MUTED});
+    paintp.rect_filled(deck, CornerRadius::ZERO,
+        if deck_focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 });
+    wrapped_row_text(&paintp.with_clip_rect(deck_title), deck_title, deck_label, 16.0*s,
+        if deck_focused { FOCUS } else { normal });
+    wrapped_row_text(&paintp.with_clip_rect(deck_details), deck_details, &deck_desc, 13.0*s,
+        if deck_focused { FOCUS } else { MUTED });
     y=deck.bottom()+gap;
     if scope_hint_for(m.active_tab,selection.install)==Some(InstallScope::InstalledLocal) {
         y=inline_installed_summary(&paintp,viewport,y,s,normal)+gap;
     }
     if state.gap16.advanced {
-        for (mode,id,label) in [(DeckFilter::Verified,drawer_deck_verified_id(),t!("Deck Verified")),
-            (DeckFilter::PlayableOrVerified,drawer_deck_playable_id(),t!("Deck Playable"))] {
-            let row=Choice{id,label:label.into(),checked:selection.deck==mode,action:Some(LibraryAction::ToggleDeckFilter(mode))};
+        for row in deck_options {
             let h=checkbox_height(&paintp,viewport,row_h,s,&row);
             if draw_checkbox(state,&body,&paintp,viewport,y,h,s,normal,&row,blocked)&&action.is_none(){action=row.action;}
             y+=h+2.0*s;
@@ -2491,6 +2529,55 @@ mod w40_library_filter_tests {
             assert!(painted > old, "fixture must overflow the original one-line measurement");
             assert!(painted < h && layout.row.contains_rect(layout.label));
         }
+    }
+
+    #[test]
+    fn w52_compat_disclosure_names_both_deck_ratings_without_changing_independent_filters() {
+        let mut m = model(LibraryTab::AllGames, "");
+        m.steamos_filter = SteamOsFilter::CompatibleOrUntested;
+        m.deck_filter = DeckFilter::PlayableOrVerified;
+        m.gap16_facets.categories.push(2);
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        let draft = drawer.draft_for_live(&m, None).unwrap();
+        assert_eq!(pending_facet_count(&draft, m.sort_mode), 3);
+        let [verified, playable_or_verified] = deck_filter_options(draft.deck_filter);
+        assert!(!verified.checked && playable_or_verified.checked);
+        assert!(playable_or_verified.label.contains(t!("Deck Playable")));
+        assert!(playable_or_verified.label.contains(t!("Verified")));
+        drawer.stage_filter(playable_or_verified.action.unwrap());
+        let draft = drawer.draft_for_live(&m, None).unwrap();
+        assert_eq!(draft.deck_filter, DeckFilter::Any);
+        assert_eq!(draft.steamos_filter, SteamOsFilter::CompatibleOrUntested);
+        assert_eq!(draft.gap16_facets.categories, vec![2]);
+        assert_eq!(pending_facet_count(&draft, m.sort_mode), 2);
+        assert_eq!(m.deck_filter, DeckFilter::PlayableOrVerified);
+    }
+
+    #[test]
+    fn w52_compat_disclosure_keeps_long_summary_inside_the_measured_button() {
+        let ctx = egui::Context::default();
+        let mut checked = 0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let title = "Use Steam Deck compatibility filters";
+            let detail = "Steam Deck ratings may not apply to your device.\nDeck Playable + Verified";
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let viewport = Rect::from_min_size(pos2(30.0, 40.0), vec2(108.0, 360.0));
+                let p = ui.painter();
+                let (row, heading, body) = deck_disclosure_rows(p, viewport, 40.0, 44.0, scale,
+                    title, detail);
+                assert!(row.contains_rect(heading) && row.contains_rect(body));
+                assert_eq!(heading.bottom(), body.top());
+                let height = p.layout(detail.into(), w::font(13.0 * scale), INK,
+                    body.width()).size().y;
+                assert!(height < body.height());
+                assert!(height > p.layout_no_wrap("Deck Playable + Verified".into(),
+                    w::font(13.0 * scale), INK).size().y);
+                checked += 1;
+            }
+        });
+        out.textures_delta.clear();
+        assert!(checked >= 4);
     }
 
     #[test]
