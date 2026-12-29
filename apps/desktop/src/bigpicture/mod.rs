@@ -1763,7 +1763,7 @@ impl BigPicture {
         self.menu = None;
         self.system.refresh_now(Some(ctx));
         if let Some(qa) = &mut self.quick_access {
-            qa.select(section);
+            qa.open_to(section, now);
         } else {
             self.quick_access = Some(quick_access::QuickAccess::new(now, section));
         }
@@ -1779,7 +1779,8 @@ impl BigPicture {
         self.support_pending = None;
         self.store_handoff = None;
         self.quick_access = None;
-        self.menu = Some(menu::Menu::new(now));
+        let steam_skin = self.is_steam_skin();
+        self.menu = Some(menu::Menu::open_from(self.menu.take(), now, steam_skin));
         self.apply_focus_event(focus_arbitrator::FocusEvent::OpenLeftMenu);
     }
 
@@ -9109,11 +9110,16 @@ impl BigPicture {
         let mut osk_input = osk::OskInput::default();
         let steam_launcher = !self.in_game() && self.is_steam_skin();
         let mut restored_note_focus = None;
-        if let Some(m) = &mut self.menu {
+        if self.menu.is_some() {
             if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
                 self.open_quick_access(&ctx, quick_access::Section::System, now);
                 nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
-            } else {
+            } else if steam_launcher && self.menu.as_ref().is_some_and(|m| m.wants_guide_reopen(&presses)) {
+                // This drain still belongs to the drawer, including any B/A suffix.
+                self.open_menu(now);
+                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                ctx.request_repaint();
+            } else if let Some(m) = &mut self.menu {
                 if steam_launcher {
                     m.input_steam_launcher_for_frame(&presses, now, nav_sounds);
                 } else if m.input_for_frame(&presses, now, nav_sounds) == menu::Outcome::LeaveBigPicture {
@@ -9129,6 +9135,8 @@ impl BigPicture {
             let blocks_menu = false;
             if !blocks_menu && presses.iter().any(|(p, _)| matches!(p, Press::Start | Press::Guide)) {
                 self.open_menu(now);
+            } else if qa.is_closing() && presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
+                self.open_quick_access(&ctx, quick_access::Section::System, now);
             } else {
                 qa.input(&presses, now);
             }
