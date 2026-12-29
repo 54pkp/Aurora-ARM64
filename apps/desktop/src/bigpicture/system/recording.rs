@@ -269,6 +269,34 @@ impl RecordingQuality {
     }
 }
 
+/// Handheld maximum video height choices. Zero keeps the authorized game source.
+pub(crate) const RECORDING_MAX_HEIGHTS: [u16; 7] = [0, 1440, 1200, 1080, 800, 720, 480];
+
+/// Snapshot when capture starts. A live ring must never mix encoder settings.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordingVideo {
+    quality: RecordingQuality,
+    max_height: u16,
+}
+
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
+impl RecordingVideo {
+    // Source layout is validated before this call. A native frame retains the
+    // existing one-pixel pad for odd 4:2:0 dimensions, never a resampled image.
+    fn resize(self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let cap = u32::from(self.max_height);
+        if cap == 0 || height <= cap {
+            return None;
+        }
+        // Nearest even width, bounded by the original. Keep the entire game
+        // surface, including portrait and ultrawide edges.
+        let pairs = (u64::from(width) * u64::from(cap) + u64::from(height))
+            / (2 * u64::from(height));
+        Some(((pairs as u32 * 2).min(width & !1), cap))
+    }
+}
+
 /// Persisted Game Recording configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -277,6 +305,8 @@ pub(crate) struct RecordingConfig {
     /// Rolling background buffer length in minutes, clamped to `5..=120`.
     pub buffer_minutes: u16,
     pub quality: RecordingQuality,
+    /// Zero is automatic. Applies on the next capture, independently of bitrate.
+    pub max_height: u16,
     /// Maximum local clip storage in GiB, clamped to `1..=64`.
     pub max_storage_gb: u16,
 }
@@ -287,6 +317,7 @@ impl Default for RecordingConfig {
             mode: RecordingMode::Off,
             buffer_minutes: DEFAULT_BUFFER_MINUTES,
             quality: RecordingQuality::Medium,
+            max_height: 0,
             max_storage_gb: DEFAULT_STORAGE_GB,
         }
     }
@@ -294,13 +325,19 @@ impl Default for RecordingConfig {
 
 impl RecordingConfig {
     /// Return a copy of this configuration with all numeric bounds clamped.
-    pub(crate) const fn clamped(self) -> Self {
+    pub(crate) fn clamped(self) -> Self {
         Self {
             mode: self.mode,
             buffer_minutes: clamp_u16(self.buffer_minutes, MIN_BUFFER_MINUTES, MAX_BUFFER_MINUTES),
             quality: self.quality,
+            max_height: if RECORDING_MAX_HEIGHTS.contains(&self.max_height) { self.max_height } else { 0 },
             max_storage_gb: clamp_u16(self.max_storage_gb, MIN_STORAGE_GB, MAX_STORAGE_GB),
         }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn video(&self) -> RecordingVideo {
+        RecordingVideo { quality: self.quality, max_height: self.max_height }
     }
 
     /// Maximum allowed recording storage quota in bytes.
@@ -1530,7 +1567,7 @@ impl ReplayReadLease{
 struct RingCapture {
     limits: Arc<Mutex<(usize, u64)>>,
     stop_flag: Arc<AtomicBool>,
-    quality: RecordingQuality,
+    video: RecordingVideo,
     expected_audio: bool,
     started_unix_secs: u64,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -3340,7 +3377,7 @@ impl RecordingManager {
                     let prefix=format!("ring_{}_",now_unix_secs());
                     let ledger=Arc::new(ReplayLedger::new(directory.path().to_owned(),prefix));
                     grant.bind_replay_source(&ledger)?;
-                    let captures = spawn_linux_ring_recorder(recorder, cfg.quality, ledger.clone(),grant.clone())?;
+                    let captures = spawn_linux_ring_recorder(recorder, cfg.video(), ledger.clone(),grant.clone())?;
                     let [capture] = captures.as_slice() else { return Err("Approved game recording backend is unavailable"); };
                     let expected_audio = capture.audio_expected();
                     let children = Arc::new(Mutex::new(captures));
@@ -3348,7 +3385,7 @@ impl RecordingManager {
                     grant.limit_segments(max_segments);
                     let limits=grant.ring_limits.clone();
                     let mut ring = RingCapture { directory: directory.clone(), started_unix_secs: now_unix_secs(),
-                        worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, expected_audio,
+                        worker: None, stop_flag: stop_flag.clone(), video: cfg.video(), expected_audio,
                         limits: limits.clone(), children: children.clone(),ledger:ledger.clone() };
                     if worker_cancel.load(Ordering::Acquire) || !grant.valid() { return Err("Replay start cancelled"); }
                     ring.worker = Some(spawn_ring_pruner(stop_flag,directory,limits,children,report,ledger)
@@ -3472,7 +3509,7 @@ impl RecordingManager {
             #[cfg(target_os = "linux")]
             if self.pending_ring.is_some() { lines.push(i18n::t!("Starting replay buffer").to_string()); }
             #[cfg(target_os = "linux")]
-            if let Some(ring) = &self.ring && ring.quality != self.config.quality {
+            if let Some(ring) = &self.ring && ring.video != self.config.video() {
                 lines.push(i18n::t!("Restart background recording to apply recording quality").to_string());
             }
             if let Some(reason) = info.ring_issue { lines.push(reason.to_string()); }
@@ -3889,7 +3926,7 @@ impl RecordingManager {
             if caps.ffmpeg.is_none() { out_path.set_extension("mkv"); }
             let staging = work.path().join("capture.mkv");
             if !grant.valid() { return Err("Current recording authorization expired"); }
-            let child = match spawn_linux_recorder(recorder,&staging,self.config.quality,grant){
+            let child = match spawn_linux_recorder(recorder,&staging,self.config.video(),grant){
                 Ok(child)=>child,Err(err)=>{if is_valid_non_empty_file(&staging){let _=preserve_capture_dir(Some(work));}return Err(err);}
             };
             *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
@@ -6175,18 +6212,18 @@ pub(crate) fn media_command(bin: &Path) -> std::process::Command {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn spawn_linux_ring_recorder(recorder:&RecorderBackend,quality:RecordingQuality,ledger:Arc<ReplayLedger>,grant:CaptureGrant)
+fn spawn_linux_ring_recorder(recorder:&RecorderBackend,video:RecordingVideo,ledger:Arc<ReplayLedger>,grant:CaptureGrant)
 ->Result<Vec<Capture>,&'static str>{
     if !grant.valid(){return Err("Current recording authorization expired");}
     let RecorderBackend::NativeGameCaptureFfmpeg{ffmpeg,encoder}=recorder else{return Err("Approved game recording backend is unavailable");};
     let pattern=ledger.root.join(format!("{}%06d.ts",ledger.prefix));
-    screencopy::Capture::start(ffmpeg,*encoder,quality,screencopy::Target::Ring(pattern,ledger),grant)
+    screencopy::Capture::start(ffmpeg,*encoder,video,screencopy::Target::Ring(pattern,ledger),grant)
         .map(|h|vec![Capture::Native(h)]).map_err(|_|unavailable_reason())
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn spawn_linux_recorder(
-    recorder:&RecorderBackend,output:&Path,quality:RecordingQuality,grant:CaptureGrant,
+    recorder:&RecorderBackend,output:&Path,video:RecordingVideo,grant:CaptureGrant,
 )->Result<Capture,&'static str>{
     let RecorderBackend::NativeGameCaptureFfmpeg{ffmpeg,encoder}=recorder
         else{return Err("Approved managed game recording backend is unavailable");};
@@ -6194,7 +6231,7 @@ fn spawn_linux_recorder(
     // Do not block the main observer that renews the exact launch lease.
     // The pending worker rechecks the current encoder and verifier with the
     // target-geometry encode/decode proof before reporting a ready capture.
-    screencopy::Capture::start_pending(ffmpeg,*encoder,quality,
+    screencopy::Capture::start_pending(ffmpeg,*encoder,video,
         screencopy::Target::Manual(output.to_owned()),grant)
         .map(Capture::Native).map_err(|_|unavailable_reason())
 }
@@ -6203,7 +6240,7 @@ fn spawn_linux_recorder(
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn spawn_linux_ring_recorder(
     _recorder: &RecorderBackend,
-    _quality: RecordingQuality,
+    _video: RecordingVideo,
     _ledger: Arc<ReplayLedger>,
     _grant: CaptureGrant,
 ) -> Result<Vec<Capture>, &'static str> {
@@ -6214,7 +6251,7 @@ fn spawn_linux_ring_recorder(
 fn spawn_linux_recorder(
     _recorder: &RecorderBackend,
     _output: &Path,
-    _quality: RecordingQuality,
+    _video: RecordingVideo,
     _grant: CaptureGrant,
 ) -> Result<Capture, &'static str> {
     Err(unavailable_reason())
@@ -6446,11 +6483,45 @@ mod tests {
     }
 
     #[test]
+    fn w52_recording_height_caps_keep_legacy_native_and_never_enlarge() {
+        let mut cfg: RecordingConfig = serde_json::from_str(
+            r#"{"mode":"Manual","quality":"High","buffer_minutes":15,"max_storage_gb":12}"#
+        ).unwrap();
+        let started = cfg.video();
+        assert_eq!(started.resize(3840, 2160), None);
+        assert_eq!(RECORDING_MAX_HEIGHTS, [0, 1440, 1200, 1080, 800, 720, 480]);
+        for cap in RECORDING_MAX_HEIGHTS {
+            cfg.max_height = cap;
+            let saved: RecordingConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(saved.clamped(), cfg);
+            let video = cfg.video();
+            assert_eq!(video.resize(640, 480), None);
+            if cap == 0 { continue; }
+            let h = u32::from(cap);
+            assert_eq!(video.resize(1920, h), None);
+            for (w0, h0) in [(3840, 2160), (3440, 1600), (1080, 1920), (2559, 1599)] {
+                let (w, out_h) = video.resize(w0, h0).unwrap();
+                assert_eq!(out_h, h);
+                assert!(w > 0 && w <= w0 && w % 2 == 0);
+                assert!((w * h0).abs_diff(w0 * h) <= h0);
+            }
+        }
+        assert_eq!(started.resize(3840, 2160), None);
+        assert_ne!(started, cfg.video());
+        cfg.max_height = 999;
+        let safe = cfg.clamped();
+        assert_eq!(safe.video(), started);
+        assert_eq!(safe.mode, RecordingMode::Manual);
+        assert_eq!((safe.buffer_minutes, safe.max_storage_gb), (15, 12));
+    }
+
+    #[test]
     fn config_clamps_buffer_minutes_and_storage_quota() {
         let too_low = RecordingConfig {
             mode: RecordingMode::Background,
             buffer_minutes: 0,
             quality: RecordingQuality::Low,
+            max_height: 0,
             max_storage_gb: 0,
         }
         .clamped();
@@ -6461,6 +6532,7 @@ mod tests {
             mode: RecordingMode::Manual,
             buffer_minutes: 999,
             quality: RecordingQuality::High,
+            max_height: 0,
             max_storage_gb: 500,
         }
         .clamped();
@@ -6471,6 +6543,7 @@ mod tests {
             mode: RecordingMode::Background,
             buffer_minutes: 45,
             quality: RecordingQuality::Medium,
+            max_height: 0,
             max_storage_gb: 16,
         }
         .clamped();
@@ -6643,6 +6716,7 @@ mod tests {
             mode: RecordingMode::Background,
             buffer_minutes: 250,
             quality: RecordingQuality::High,
+            max_height: 720,
             max_storage_gb: 0,
         };
         save_config_to(&cfg_path, &raw_cfg).unwrap();
@@ -6650,6 +6724,7 @@ mod tests {
         assert_eq!(loaded.mode, RecordingMode::Background);
         assert_eq!(loaded.buffer_minutes, MAX_BUFFER_MINUTES);
         assert_eq!(loaded.quality, RecordingQuality::High);
+        assert_eq!(loaded.max_height, 720);
         assert_eq!(loaded.max_storage_gb, MIN_STORAGE_GB);
 
         // Corrupt JSON -> safe default fallback.
@@ -6950,6 +7025,7 @@ mod tests {
         assert_eq!(partial.mode, RecordingMode::Background);
         assert_eq!(partial.buffer_minutes, DEFAULT_BUFFER_MINUTES);
         assert_eq!(partial.quality, RecordingQuality::Medium);
+        assert_eq!(partial.max_height, 0);
         assert_eq!(partial.max_storage_gb, DEFAULT_STORAGE_GB);
     }
 
@@ -7857,7 +7933,7 @@ mod ui_w10_rolling_replay_tests{
         m.observe_running_scope(Some(owner.clone()));
         let grant=m.authorize_scope(&owner).unwrap();grant.bind_replay_source(&l).unwrap();
         m.ring=Some(RingCapture{limits:Arc::new(Mutex::new((20,1<<20))),
-            stop_flag:Arc::new(AtomicBool::new(false)),quality:m.config.quality,expected_audio:false,
+            stop_flag:Arc::new(AtomicBool::new(false)),video:m.config.video(),expected_audio:false,
             started_unix_secs:1,worker:None,directory:dir,children:Arc::new(Mutex::new(vec![Capture::FrozenFixture])),
             ledger:l.clone()});m.background_armed=true;
         (m,owner,l,grant)

@@ -5,6 +5,7 @@
                 recording_property_stack, recording_property_info_layout, recording_property_exit_focus,
                 recording_replay_instruction, recording_property_input_pass,
                 recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
+                recording_property_replay_retention, RecordingPropertyPickerWitness,
             };
             use super::super::settings::property_input::{
                 PropertyCommit, commit_property_value, recording_preference_readout,
@@ -13,9 +14,10 @@
             use super::super::system::recording::{RecordingManager, RecordingMode, RecordingState};
             use super::super::{PropertyRecordingAction, RecordingUiAction};
             use crate::app::client_lifecycle::{RecordingSurface, RecentRecordingState};
-            let global_mode = {
+            let (global_mode, buffer_minutes) = {
                 let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-                manager.config().mode
+                let config = manager.config();
+                (config.mode, config.buffer_minutes)
             };
             use super::super::{GameRecordingPolicy, RecordingPolicyDropdown};
             let policy = super::super::game_recording_policy(f.app, id);
@@ -33,15 +35,15 @@
             let settings_id = Id::unique(("bp-game-recording-settings", id));
             let key = super::super::recording_policy_dropdown_key();
             let input_key = key.with("input");
-            let identity_key = key.with("login-global-policy");
+            let witness_key = key.with("preference-picker-witness");
             let owner = super::super::signed_recording_owner(f.app);
             let live_scope = live_properties_dropdown_scope(bp, ui, id, owner, has_inline_confirm);
             let ui_locale = i18n::language().code();
             let presentation_scope = |scope, locale| {
                 recording_property_presentation_scope(scope, locale, &snap.language)
             };
-            let preference_scope = property_preference_key(bp,ui,id,owner,&f.app.state,has_inline_confirm)
-                .map(|scope| presentation_scope(scope, ui_locale));
+            let preference_opener = property_preference_key(bp,ui,id,owner,&f.app.state,has_inline_confirm);
+            let preference_scope = preference_opener.map(|scope| presentation_scope(scope, ui_locale));
             let mode_code = |mode| match mode { RecordingMode::Off => 0u8, RecordingMode::Manual => 1, RecordingMode::Background => 2 };
             let policy_index = preference.selected;
             let identity = preference_scope.zip(policy_index).map(|(scope,index)| scope.with((mode_code(global_mode),index)));
@@ -53,26 +55,30 @@
                 focus.moved = true;
                 focus.set_first_page_entry(false);
             };
-            let (current, previous_identity) = ui.ctx().data(|d| (d.get_temp::<RecordingPolicyDropdown>(key),
-                d.get_temp::<Id>(identity_key)));
+            let (current, witness) = ui.ctx().data(|d| (d.get_temp::<RecordingPolicyDropdown>(key),
+                d.get_temp::<RecordingPropertyPickerWitness>(witness_key)));
             let input_unfenced = !focus_rebased && !retired_dropdown && !controller_handoff
                 && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
             let mut dropdown = current.filter(|sheet| !controller_handoff
                 && live_scope.is_some_and(|scope|
                     scope.owner == sheet.owner && scope.app == sheet.app_id && scope.visit == sheet.visit)
                 && frame.checked_sub(sheet.frame).is_some_and(|age| age <= 1) && policy == Ok(sheet.initial)
-                && policy_ready && identity == previous_identity);
+                && policy_ready
+                && witness.is_some_and(|shown| shown.is_current(preference_opener, identity)));
             let picker_retired = current.is_some() && dropdown.is_none();
             if picker_retired {
                 ui.ctx().data_mut(|d| {
                     d.remove::<RecordingPolicyDropdown>(key);
                     d.remove::<PropertiesDropdownInput>(input_key);
-                    d.remove::<Id>(identity_key);
+                    d.remove::<RecordingPropertyPickerWitness>(witness_key);
                 });
-                // Restore a real opener only on the still-live Properties page.
-                let next = recording_property_exit_focus(property_view_clear(bp, ui, id, has_inline_confirm),
-                    policy_ready, policy_id, settings_id);
-                reset_recording_focus(&mut bp.focus, next);
+                // The shared temp key can still hold another game's picker.
+                // Retiring it must not steal this page's current rail/row focus.
+                if witness.is_some_and(|shown| shown.owns_opener(preference_opener)) {
+                    let next = recording_property_exit_focus(property_view_clear(bp, ui, id, has_inline_confirm),
+                        policy_ready, policy_id, settings_id);
+                    reset_recording_focus(&mut bp.focus, next);
+                }
             }
             if let Some(mut sheet) = dropdown.take() {
                 // Same focused owner/app/visit and unchanged original choice.
@@ -136,7 +142,7 @@
                     ui.ctx().data_mut(|d| {
                         d.remove::<RecordingPolicyDropdown>(key);
                         d.remove::<PropertiesDropdownInput>(input_key);
-                        d.remove::<Id>(identity_key);
+                        d.remove::<RecordingPropertyPickerWitness>(witness_key);
                     });
                     // Restore only a real opener after the terminal reread.
                     // The master can turn Off or the signed page can retire
@@ -317,7 +323,7 @@
                         Some(t!("Manage Game Recording")), false, s).activated)
             };
             if rec_act && recording_property_input_pass(ui.ctx()) {
-                bp.open_settings_at(super::super::settings::GAME_RECORDING, f.now);
+                bp.open_property_recording_settings(ui.ctx(), f, id);
                 return (y - top + 36.0 * s).max(orig_view.height());
             }
             let policy_value = if global_mode == RecordingMode::Off { t!("Disabled") } else {
@@ -417,14 +423,15 @@
                 }
             };
             if policy_act && recording_property_input_pass(ui.ctx())
-                && let (Some(scope), Ok(initial), Some(identity)) = (live_scope, policy, identity)
+                && let (Some(scope), Ok(initial), Some(identity), Some(opener)) =
+                    (live_scope, policy, identity, preference_opener)
             {
                 // This activation opens a chooser only; no mode or capture write.
                 bp.focus.take_press();
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(key, RecordingPolicyDropdown { owner: scope.owner, app_id: id,
                         visit: scope.visit, initial, frame });
-                    d.insert_temp(identity_key,identity);
+                    d.insert_temp(witness_key, RecordingPropertyPickerWitness::new(opener, identity));
                     d.remove::<PropertiesDropdownInput>(input_key);
                 });
                 ui.ctx().request_repaint();
@@ -724,6 +731,14 @@
                 }
             }
 
+            // Read the manager's saved preference for this game's effective
+            // background mode even when the global mode is Manual. This is
+            // informational and never seeds a gesture or extends a live grant.
+            if let Some(minutes) = recording_property_replay_retention(mode, buffer_minutes) {
+                y = paint_recording_info(ui, y,
+                    &t!("Background retention preference ({min} min)", min = minutes),
+                    t!("Applies to the next authorization. It can shorten but cannot extend the current authorization."));
+            }
             if !super::super::property_recording_audio_available() {
                 if odin_body {
                     y = paint_recording_info(ui, y, t!("Game audio"), t!("Unavailable"));

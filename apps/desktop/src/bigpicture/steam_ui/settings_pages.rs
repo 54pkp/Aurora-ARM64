@@ -271,6 +271,58 @@ fn w30_settings_audio_footer_receipt_is_current_pass_visit_and_row_only() {
     }
 }
 
+// A direct Properties -> Manage visit may target a game that is not
+// running. Never borrow a different game's session or authorize capture.
+#[derive(Clone, Copy)]
+struct RecordingSettingsLink {
+    game: model::AppId,
+    login: (u64, u64, u64),
+    visit: u64,
+    depth: usize,
+}
+
+impl RecordingSettingsLink {
+    fn key(ctx: &egui::Context) -> egui::Id {
+        egui::Id::new(("recording-properties-link", ctx.viewport_id()))
+    }
+
+    fn login(f: &host::Frame) -> Option<(u64, u64, u64)> {
+        Some((crate::bigpicture::signed_recording_owner(f.app)?,
+            f.app.state.launch_epoch, f.app.qam_identity_epochs().0))
+    }
+
+    fn current(self, stack: &[host::Page], visit: u64, login: Option<(u64, u64, u64)>) -> bool {
+        self.game != 0 && login == Some(self.login) && self.visit == visit
+            && stack.len() == self.depth && stack.ends_with(&[host::Page::GameManage(self.game), host::Page::Settings])
+    }
+}
+
+fn recording_parameter_mode(global: RecordingMode,
+    policy: Result<crate::bigpicture::GameRecordingPolicy, &'static str>) -> RecordingMode {
+    if global == RecordingMode::Manual
+        && host::property_input::recording_preference_readout(global, policy).effective == RecordingMode::Background
+    {
+        RecordingMode::Background
+    } else { global }
+}
+
+fn recording_parameters_for_visit(bp: &host::BigPicture, f: &host::Frame,
+    ctx: &egui::Context, global: RecordingMode) -> RecordingMode {
+    if global != RecordingMode::Manual { return global; }
+    let game = if matches!(bp.stack.as_slice(), [.., host::Page::GameManage(_), host::Page::Settings]) {
+        let key = RecordingSettingsLink::key(ctx);
+        ctx.data(|d| d.get_temp::<RecordingSettingsLink>(key))
+            .filter(|link| link.current(&bp.stack, bp.page_focus_epoch, RecordingSettingsLink::login(f)))
+            .map(|link| link.game)
+    } else {
+        crate::bigpicture::recording_identity(f.app)
+            .filter(|&(owner, game, revision)| f.app.recording_ui.matches_session(owner,
+                f.app.state.launch_epoch, Some((owner, game, revision))))
+            .map(|(_, game, _)| game)
+    };
+    game.map_or(global, |id| recording_parameter_mode(global, crate::bigpicture::game_recording_policy(f.app, id)))
+}
+
 /// Native recording only filters rows; the shared production row owns its
 /// translated note, value, limit and activation semantics.
 fn steam_recording_parameter_visible(mode: crate::bigpicture::system::recording::RecordingMode, choice_key: Option<&str>) -> bool {
@@ -341,7 +393,7 @@ fn steam_recording_session_row(row: &Row) -> bool {
 }
 
 fn partition_steam_recording_rows(
-    global_mode: crate::bigpicture::system::recording::RecordingMode,
+    parameter_mode: crate::bigpicture::system::recording::RecordingMode,
     rows: Vec<Row>,
 ) -> (Vec<Row>, Vec<Row>) {
     let mut parameters = Vec::new();
@@ -356,7 +408,7 @@ fn partition_steam_recording_rows(
             Row::Choice { key, .. } => Some(key.as_str()),
             _ => None,
         };
-        if steam_recording_parameter_visible(global_mode, choice_key) {
+        if steam_recording_parameter_visible(parameter_mode, choice_key) {
             parameters.push(row);
         }
     }
@@ -1368,6 +1420,56 @@ mod tests {
         assert!(!paint(old,vec![Event::PointerMoved(at),click(at,false)],true), "dragged release cannot save");
         assert!(!paint(old,vec![click(at,true)],false));
         assert!(!paint(new,vec![click(at,false)],true), "old gesture cannot activate a new recording ticket");
+    }
+
+    #[test]
+    fn w52_recording_manage_back_restores_the_actual_properties_button() {
+        use crate::bigpicture::{BigPicture, Page, steam_ui::game_menus::GamePropertiesTab};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        bp.manage.app_id = Some(42);
+        bp.manage.property_tab = GamePropertiesTab::GameRecording;
+        let opener = egui::Id::unique(("bp-game-recording-settings", 42u32));
+        bp.focus.current = Some(opener);
+        let owner = Some((1, 2, 3));
+        bp.open_recording_link(&ctx, 42, owner, 2.0);
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(bp.settings.section, host::GAME_RECORDING);
+        let key = RecordingSettingsLink::key(&ctx);
+        let link = ctx.data(|data| data.get_temp::<RecordingSettingsLink>(key)).unwrap();
+        assert!(link.current(&bp.stack, bp.page_focus_epoch, owner));
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::GameManage(42));
+        assert_eq!(bp.manage.property_tab, GamePropertiesTab::GameRecording);
+        assert_eq!(bp.focus.current, Some(opener));
+        bp.open_settings_at(host::GAME_RECORDING, 4.0);
+        assert!(!link.current(&bp.stack, bp.page_focus_epoch, owner));
+    }
+
+    #[test]
+    fn w52_recording_manage_reveals_shared_retention_only_for_the_current_background_override() {
+        use crate::bigpicture::{GameRecordingPolicy::*, Page, system::recording::RecordingMode::*};
+        let link = RecordingSettingsLink { game: 42, login: (1, 2, 3), visit: 4, depth: 2 };
+        let pages = [Page::GameManage(42), Page::Settings];
+        let owner = Some(link.login);
+        assert!(link.current(&pages, 4, owner));
+        assert!(!link.current(&pages, 5, owner));
+        assert!(!link.current(&pages, 4, Some((1, 2, 9))));
+        assert!(!link.current(&pages, 4, None));
+        assert!(!link.current(&[Page::GameManage(43), Page::Settings], 4, owner));
+        assert!(!link.current(&pages[..1], 4, owner));
+        assert!(!link.current(&[Page::Game(42), Page::GameManage(42), Page::Settings], 4, owner));
+        for global in [Off, Manual, Background] {
+            for policy in [Ok(Inherit), Ok(Disabled), Ok(RequestManual), Ok(RequestBackground), Err("unavailable")] {
+                let mode = recording_parameter_mode(global, policy);
+                let keep = global == Background || (global == Manual && policy == Ok(RequestBackground));
+                assert_eq!(steam_recording_parameter_visible(mode, Some("rec-buffer-min")), keep);
+                for key in ["rec-max-height", "rec-quality", "rec-max-storage"] {
+                    assert_eq!(steam_recording_parameter_visible(mode, Some(key)), global != Off);
+                }
+            }
+        }
     }
 
     #[test]
@@ -5035,7 +5137,15 @@ mod categories {
             let mode_row = mode_row.map(|i| base.remove(i));
             // Keep the provider's real parameter effects and preserve scoped
             // status/action rows even when the global preference is Off.
-            let (mut out, session_rows) = super::partition_steam_recording_rows(mode, base);
+            let parameter_mode = super::recording_parameters_for_visit(bp, f, ctx, mode);
+            let (mut out, session_rows) = super::partition_steam_recording_rows(parameter_mode, base);
+            if parameter_mode != mode {
+                for row in &mut out {
+                    if let Row::Choice { key, note, .. } = row && key == "rec-buffer-min" {
+                        *note = format!("{} {}", t!("Shared by all games using background recording."), note);
+                    }
+                }
+            }
             if let Some(row) = mode_row { out.insert(0, row); }
             let info = |label: &str, value: String| Row::Info { label: label.into(), value };
             let usage_text = match usage {
@@ -6631,6 +6741,26 @@ mod page_session {
     use super::host::*;
 
     impl BigPicture {
+        pub(in crate::bigpicture) fn open_property_recording_settings(&mut self, ctx: &egui::Context,
+            f: &Frame, game: model::AppId) {
+            self.open_recording_link(ctx, game, super::RecordingSettingsLink::login(f), f.now);
+        }
+
+        pub(super) fn open_recording_link(&mut self, ctx: &egui::Context, game: model::AppId,
+            login: Option<(u64, u64, u64)>, now: f64) {
+            let prior = self.stack.len();
+            // open_settings_at remembers this exact button for B/Back.
+            // A PIN challenge that never pushed Settings has no link.
+            self.open_settings_at(GAME_RECORDING, now);
+            if self.stack.len() == prior + 1 && let Some(login) = login {
+                let link = super::RecordingSettingsLink { game, login, visit: self.page_focus_epoch, depth: prior + 1 };
+                if link.current(&self.stack, self.page_focus_epoch, Some(login)) {
+                    let key = super::RecordingSettingsLink::key(ctx);
+                    ctx.data_mut(|data| data.insert_temp(key, link));
+                }
+            }
+        }
+
         /// Chrome consumes this only after the actual Settings body pass.
         /// Some(false,false) means a real focused range with no currently
         /// executable direction, not permission to invent a Select action.
