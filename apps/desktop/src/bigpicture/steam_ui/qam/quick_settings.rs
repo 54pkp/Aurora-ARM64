@@ -1473,10 +1473,7 @@ pub(in crate::bigpicture) enum RecordingIntent {
     Save30,
 }
 
-/// Recording rows retain their native capsule while unavailable. A covered,
-/// clipped or disabled action never participates in focus or pointer capture.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-#[allow(clippy::too_many_arguments)]
 // Leave the normal compact action when both strings fit their real columns;
 // otherwise the same one hit target owns a measured title and status stack.
 fn recording_button_stack(p: &egui::Painter, width: f32, s: f32, icon: &str,
@@ -1508,6 +1505,7 @@ fn recording_button_stack(p: &egui::Painter, width: f32, s: f32, icon: &str,
     Some((pad,icon_w,wrap(label,title_font),wrap(detail,detail_font)))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(in crate::bigpicture) fn recording_button_height(p: &egui::Painter, width: f32,
     s: f32, icon: &str, label: &str, detail: &str) -> f32 {
     recording_button_stack(p,width,s,icon,label,detail).map_or(48.0*s,|(_,_,title,value)| {
@@ -1516,6 +1514,10 @@ pub(in crate::bigpicture) fn recording_button_height(p: &egui::Painter, width: f
     })
 }
 
+/// Recording rows retain their native capsule while unavailable. A covered,
+/// clipped or disabled action never participates in focus or pointer capture.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
 pub(in crate::bigpicture) fn draw_recording_button(
     ui: &Ui,
     focus: &mut Focus,
