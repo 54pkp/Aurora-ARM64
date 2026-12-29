@@ -58,6 +58,17 @@ fn observe_capture(capture: &mut Option<CaptureEpoch>, code: u8) {
     }
 }
 
+#[derive(Default)]
+struct ManualGuardEdge { seen:bool }
+impl ManualGuardEdge {
+    fn taking(&mut self){self.seen=false;}
+    fn take(&mut self,capture:Option<&CaptureEpoch>)->bool{
+        if self.seen || !capture.is_some_and(CaptureEpoch::is_live){return false;}
+        self.seen=true;
+        true
+    }
+}
+
 enum Event {
     Ready,
     Captured(CaptureEpoch),
@@ -345,10 +356,15 @@ impl Bridge {
                         let _ = receiver.shutdown(std::net::Shutdown::Write);
                     }
                     let mut capture = None;
+                    // The exact guard capture owns one Manual packet; a
+                    // repeat in this same physical hold cannot become Stop
+                    // after the manager reports the first frame.
+                    let mut manual_edge=ManualGuardEdge::default();
                     while receiver.read_exact(&mut buf).is_ok() {
                         let code = buf[0];
                         if receipt.as_mut().is_some_and(|r| r.update(code)) {
                             observe_capture(&mut capture, code);
+                            if code==plumber::TAKING{manual_edge.taking();}
                             if sending && code == plumber::RELEASED {
                                 // The layer may still be waiting for Hidden/Closed.
                                 wake.request();
@@ -371,7 +387,11 @@ impl Bridge {
                             // Never route a direct OSK without the guard's preceding TAKING.
                             continue;
                         } else if code == Key::SaveClip as u8 {
-                            Event::Replay(super::super::capture_replay_queue_stamp(), capture.clone())
+                            // Spend the native capture edge even if there is
+                            // no current Manual ticket: a held/pre-approval
+                            // chord may not be promoted after a phase changes.
+                            let queued=super::super::capture_guard_replay_queue_stamp(manual_edge.take(capture.as_ref()));
+                            Event::Replay(queued, capture.clone())
                         } else if code == Key::Screenshot as u8 {
                             Event::Screenshot(crate::overlay::shot_route::capture_pad_stamp(), capture.clone())
                         } else if decode(code, false).is_some() {
@@ -849,6 +869,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_manual_clip_key_one_edge_per_actual_guard_capture_even_before_approval(){
+        let mut edge=ManualGuardEdge::default();
+        let a=CaptureEpoch::new();
+        assert!(!edge.take(None));
+        assert!(edge.take(Some(&a))); // even an unapproved packet spends this hold
+        assert!(!edge.take(Some(&a)));
+        a.revoke();assert!(!edge.take(Some(&a)));
+        edge.taking();
+        assert!(!edge.take(Some(&a)));
+        let b=CaptureEpoch::new();
+        assert!(edge.take(Some(&b)));
+        assert!(!edge.take(Some(&b)));
     }
 
     #[test]

@@ -475,6 +475,7 @@ struct RecordingReview {
     surface: RecordingSurface,
     expires: Instant,
     confirmed_at: Option<Instant>,
+    manual_key: bool,
 }
 
 #[derive(Debug, Default)]
@@ -583,6 +584,7 @@ struct SealedTail {
 
 #[derive(Default)]
 pub(crate) struct RecordingUiLifecycle {
+    pub(crate) manual_key: crate::bigpicture::manual_clip_key::ManualClipKey,
     owner: Option<u64>,
     login_generation: u64,
     launch: Option<RecordingIdentity>,
@@ -653,6 +655,7 @@ impl RecordingUiLifecycle {
     pub(crate) fn observe(&mut self, scope: &RecordingScope) {
         if Some(identity(scope)) == self.launch {
             if self.target.as_ref() != Some(scope) {
+                self.manual_key.retire_wrong_scope(scope);
                 self.last_recent = None;
                 if self.sealed.as_ref().is_some_and(|tail| &tail.scope != scope) {
                     self.clear_seal();
@@ -672,7 +675,7 @@ impl RecordingUiLifecycle {
         surface: RecordingSurface,
         now: Instant,
     ) -> bool {
-        if mode == RecordingMode::Off || self.review.is_some() {
+        if mode == RecordingMode::Off || self.review.is_some() || self.manual_key.waiting() {
             return false;
         }
         let Some(scope) = self.target(launch).cloned() else {
@@ -684,6 +687,7 @@ impl RecordingUiLifecycle {
             surface,
             expires: now + REVIEW_WINDOW,
             confirmed_at: None,
+            manual_key: false,
         });
         true
     }
@@ -711,16 +715,41 @@ impl RecordingUiLifecycle {
         true
     }
 
+    pub(crate) fn confirm_manual_key(&mut self,launch:Option<RecordingIdentity>,now:Instant)->bool{
+        if !self.confirm(launch,RecordingMode::Manual,RecordingSurface::QuickAccess,now){return false;}
+        if let Some(review)=self.review.as_mut(){review.manual_key=true;true}else{false}
+    }
+
+    pub(crate) fn awaiting_manual_key(&self)->bool{
+        self.review.as_ref().is_some_and(|r|r.manual_key && r.confirmed_at.is_some()) || self.manual_key.waiting()
+    }
+    /// A new ordinary cover (not the confirming QAM's intentional return)
+    /// invalidates its predecessor's shortcut, including any active Stop ticket.
+    pub(crate) fn retire_manual_key_cover(&mut self){
+        if self.review.as_ref().is_some_and(|r|r.manual_key){self.review=None;}
+        self.manual_key.retire();
+    }
+    /// The original same-output return consumes the review but merely arms
+    /// the explicit shortcut for the remainder of the original 20s lease.
+    pub(crate) fn consume_manual_key_return(&mut self,observed:Option<&RecordingScope>,now:Instant)->Option<bool>{
+        let observed=observed?;
+        let review=self.review.as_ref().filter(|r|r.manual_key)?;
+        let approved=review.confirmed_at?;
+        if now<=approved{return None;}
+        let review=self.review.take()?;
+        Some(now<review.expires && &review.scope==observed && self.manual_key.arm(review.scope,now,review.expires))
+    }
+
     pub(crate) fn is_reviewing(&self, surface: RecordingSurface) -> bool {
         self.review.as_ref().is_some_and(|r| r.confirmed_at.is_none() && r.surface == surface)
     }
 
     pub(crate) fn awaiting_return(&self) -> bool {
-        self.review.as_ref().is_some_and(|r| r.confirmed_at.is_some())
+        self.review.as_ref().is_some_and(|r| r.confirmed_at.is_some()) || self.manual_key.waiting()
     }
 
     pub(crate) fn has_review(&self) -> bool {
-        self.review.is_some()
+        self.review.is_some() || self.manual_key.waiting()
     }
 
     pub(crate) fn cancel_unconfirmed(&mut self) {
@@ -731,6 +760,7 @@ impl RecordingUiLifecycle {
 
     pub(crate) fn cancel(&mut self) {
         self.review = None;
+        self.manual_key.retire();
     }
 
     pub(crate) fn revoke(&mut self) {
@@ -754,10 +784,10 @@ impl RecordingUiLifecycle {
             self.sealed = None;
         }
         let expired = self.review.as_ref().is_some_and(|r| r.expires <= now || r.mode != mode);
-        if expired {
-            self.cancel();
-        }
-        expired
+        let shortcut_expired=self.manual_key.expire(now);
+        if expired {self.cancel();}
+        if mode!=RecordingMode::Manual{self.manual_key.retire();}
+        expired || shortcut_expired
     }
 
     /// Only the root can consume approval. Zero dispatch while a surface is
@@ -768,7 +798,7 @@ impl RecordingUiLifecycle {
         now: Instant,
     ) -> Option<(RecordingScope, RecordingMode)> {
         let observed = observed?;
-        let review = self.review.as_ref()?;
+        let review = self.review.as_ref().filter(|r|!r.manual_key)?;
         let approved = review.confirmed_at?;
         if now <= approved {
             return None;
@@ -988,6 +1018,40 @@ mod tests {
 
     fn scope(owner: u64, session: u64, output: &str) -> RecordingScope {
         RecordingScope { account: owner, app_id: 77, session, output: output.into() }
+    }
+
+    #[test]
+    fn w52_manual_clip_key_alternate_review_return_holds_original_expiry_and_default_unchanged(){
+        let now=Instant::now();let later=now+Duration::from_millis(1);
+        let current=scope(1,9,"synthetic");let launch=Some(identity(&current));
+        let mut ui=RecordingUiLifecycle::default();
+        ui.bind_session(Some(1),4,launch);ui.observe(&current);
+        assert!(ui.review(launch,RecordingMode::Manual,RecordingSurface::QuickAccess,now));
+        assert!(ui.confirm(launch,RecordingMode::Manual,RecordingSurface::QuickAccess,later));
+        assert!(!ui.awaiting_manual_key());
+        assert_eq!(ui.consume_return(Some(&current),later+Duration::from_millis(1)),Some((current.clone(),RecordingMode::Manual)));
+        assert!(ui.review(launch,RecordingMode::Manual,RecordingSurface::QuickAccess,now));
+        assert!(ui.confirm_manual_key(launch,later));
+        assert!(ui.awaiting_manual_key());
+        assert!(ui.consume_return(Some(&current),later+Duration::from_millis(1)).is_none());
+        assert!(ui.consume_manual_key_return(None,later+Duration::from_millis(1)).is_none());
+        let returned=later+Duration::from_secs(10);
+        assert_eq!(ui.consume_manual_key_return(Some(&current),returned),Some(true));
+        assert!(ui.manual_key.waiting());
+        assert!(!ui.review(launch,RecordingMode::Manual,RecordingSurface::QuickAccess,returned));
+        assert!(ui.manual_key.phase(&current,returned,true,None).is_some());
+        assert!(ui.expire(later+RETURN_WINDOW,RecordingMode::Manual)); // not 20s after return
+        assert!(!ui.awaiting_manual_key());
+        assert!(ui.manual_key.phase(&current,later+RETURN_WINDOW,true,None).is_none());
+        assert!(ui.review(launch,RecordingMode::Manual,RecordingSurface::QuickAccess,now));
+        assert!(ui.confirm_manual_key(launch,later));
+        ui.retire_manual_key_cover();
+        assert!(ui.consume_manual_key_return(Some(&current),returned).is_none());
+        assert!(ui.review(launch,RecordingMode::Manual,RecordingSurface::QuickAccess,now));
+        assert!(ui.confirm_manual_key(launch,later));
+        assert_eq!(ui.consume_manual_key_return(Some(&current),returned),Some(true));
+        assert!(ui.bind_session(Some(1),5,launch));
+        assert!(ui.manual_key.phase(&current,returned,true,None).is_none());
     }
 
     #[test]
