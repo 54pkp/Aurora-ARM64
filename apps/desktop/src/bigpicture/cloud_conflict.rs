@@ -127,8 +127,9 @@ impl ConflictSummary {
         for c in &report.conflicts {
             if let Some(f) = remote.get(c.name.as_str()) {
                 cloud_file_count += 1;
-                cloud_latest_time = cloud_latest_time.max(f.time);
-                cloud_times_known &= f.time != 0;
+                let time = reviewed_cloud_time(c, f);
+                cloud_latest_time = cloud_latest_time.max(time);
+                cloud_times_known &= time != 0;
                 // The raw size must belong to this exact listed version.
                 // Legacy or mixed metadata cannot make a verified total.
                 cloud_size_exact &= f.reported_size() == Some(c.cloud_size)
@@ -1982,6 +1983,44 @@ fn review_footer_ink(galley: &egui::Galley) -> Rect {
     }
 }
 
+struct ReviewGameName {
+    galley: Arc<egui::Galley>,
+    offset: egui::Vec2,
+    header_h: f32,
+}
+
+impl ReviewGameName {
+    fn measure(p: &egui::Painter, name: &str, inner_w: f32, s: f32) -> Self {
+        let offset = vec2(44.0 * s, 36.0 * s);
+        let name: String = name
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &name,
+            0.0,
+            egui::TextFormat {
+                font_id: w::font_semibold(18.0 * s),
+                color: Color32::PLACEHOLDER,
+                ..Default::default()
+            },
+        );
+        // Give the game name its own width below the drive badge. Cap
+        // unusually long names so they cannot crowd out the review or footer.
+        job.wrap.max_width = (inner_w - offset.x - 4.0 * s).max(1.0);
+        job.wrap.max_rows = 2;
+        job.wrap.break_anywhere = true;
+        let galley = p.layout_job(job);
+        let header_h = (66.0 * s).max(offset.y + galley.size().y + 8.0 * s);
+        Self { galley, offset, header_h }
+    }
+
+    fn paint(&self, p: &egui::Painter, top_left: egui::Pos2, color: Color32) {
+        p.galley(top_left + self.offset, self.galley.clone(), color);
+    }
+}
+
 /// Measure the same regular-font glyphs (including the shortcut icon) that
 /// will be painted. A wrapped translation owns its full row height; the hit
 /// rectangle cannot outlive the shown text or borrow space from another row.
@@ -2180,7 +2219,8 @@ pub(crate) fn show(
         (control, label)
     }).collect();
     // Compute card layout height cleanly for Deck (1280x800) and desktop monitors.
-    let header_h = 66.0 * s;
+    let game_name = ReviewGameName::measure(p, &game_name, inner_w, s);
+    let header_h = game_name.header_h;
     let max_card_h = (screen.height() - 64.0 * s).max(400.0 * s);
     let footer_budget = (max_card_h - 2.0 * inner_pad - header_h - 40.0 * s).max(0.0);
     let (footer_buttons, needed_btn_h, footer_cancel_only) =
@@ -2296,7 +2336,7 @@ pub(crate) fn show(
         session.reset_controls(frame);
     }
     let identity = session.presentation_identity(page_visit, f.app.state.steam_id,
-        f.app.state.launch_epoch, card, s, active);
+        f.app.state.launch_epoch, card, s, active).with(header_h.to_bits());
     let mut entrance = None;
     let mut ready = !steam_skin && active;
     if steam_skin {
@@ -2388,15 +2428,7 @@ pub(crate) fn show(
         t.text,
         title_w,
     );
-    paint::line(
-        p,
-        pos2(title_x, y + 36.0 * s),
-        Align2::LEFT_TOP,
-        &game_name,
-        w::font_semibold(18.0 * s),
-        t.text_dim,
-        title_w,
-    );
+    game_name.paint(p, inner.min, t.text_dim);
     let cloud_accent = if !summary.can_use_cloud { t.away }
         else if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent_2 };
     let local_accent = if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent };
@@ -2765,6 +2797,12 @@ pub(crate) fn show(
 }
 
 
+fn reviewed_cloud_time(conflict: &model::CloudConflict, listed: &model::CloudFile) -> u64 {
+    // A nonzero timestamp on a different listed version is not an observed
+    // time for the copy under review. Both surfaces use the same proof.
+    if conflict.cloud_time == listed.time { listed.time } else { 0 }
+}
+
 fn review_cloud_file_label(c: &model::CloudConflict, remote: Option<&model::CloudFile>) -> String {
     let Some(remote) = remote else { return t!("No cloud copy").to_string(); };
     let size = if remote.size == c.cloud_size && remote.time == c.cloud_time {
@@ -2772,7 +2810,7 @@ fn review_cloud_file_label(c: &model::CloudConflict, remote: Option<&model::Clou
     } else {
         None
     };
-    format!("{} \u{00b7} {}", timestamp_label(c.cloud_time), review_size_label(size))
+    format!("{} \u{00b7} {}", timestamp_label(reviewed_cloud_time(c, remote)), review_size_label(size))
 }
 
 fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, reading: &mut ReviewReading,
@@ -5356,6 +5394,138 @@ mod tests {
         assert_eq!(local_only.cloud_file_count, 0);
         assert!(!local_only.can_use_cloud);
         assert_eq!(local_only.cloud_size_label(), "\u{2014}");
+    }
+
+    #[test]
+    fn w52_mixed_cloud_version_never_supplies_the_reviewed_time_or_size() {
+        let mut report = sample_report(true);
+        let known = report.files[0].time;
+        let exact = ConflictSummary::from_report(&report, DriveLocation::Internal);
+        assert!(exact.cloud_latest_time > 0 && exact.can_use_cloud);
+        for unproven in [0, known - 1] {
+            report.conflicts[0].cloud_time = unproven;
+            let summary = ConflictSummary::from_report(&report, DriveLocation::Internal);
+            assert_eq!(summary.cloud_latest_time, 0);
+            assert_eq!(summary.cloud_file_count, 2, "unverified is not absent");
+            assert_eq!(summary.cloud_size_label(), "\u{2014}");
+            assert!(!summary.can_use_cloud, "do not change exact-receipt admission");
+            assert_eq!(
+                review_cloud_file_label(&report.conflicts[0], report.files.first()),
+                format!("{} · {}", timestamp_label(0), review_size_label(None)),
+            );
+            assert_eq!(summary.local_latest_time, exact.local_latest_time);
+            assert_eq!(summary.local_size_label(), exact.local_size_label());
+        }
+    }
+
+    #[test]
+    fn w52_cloud_game_name_paints_below_badge_and_above_reading_and_footer() {
+        let long = "Synthetic game 長編史詩 ".repeat(40);
+        for (view, h, s) in [(800.0, 600.0, 0.9), (1280.0, 800.0, 1.0), (1920.0, 1080.0, 1.42),
+            (1920.0, 1080.0, 1.5)]
+        {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(view, h));
+            let mut header = Rect::NOTHING;
+            let mut badge = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let width = cloud_review_width(view, 40.0 * s, s) - 56.0 * s;
+                let inner = Rect::from_min_size(pos2(45.0 * s, 64.0 * s), vec2(width, h - 150.0 * s));
+                let name = ReviewGameName::measure(ui.painter(), &long, inner.width(), s);
+                let short = ReviewGameName::measure(ui.painter(), "Fixture", inner.width(), s);
+                assert_eq!(short.galley.rows.len(), 1);
+                assert!(name.header_h > short.header_h && name.galley.elided);
+                let footer_top = inner.bottom() - 110.0 * s;
+                let body = review_body(inner, inner.top() + name.header_h, footer_top, 16.0 * s,
+                    95.0 * s, 46.0 * s);
+                assert!(body.reading.height() >= 95.0 * s && body.reading.bottom() < footer_top);
+                header = Rect::from_min_max(inner.min, pos2(inner.right(), body.reading.top()));
+                let p = ui.painter().with_clip_rect(header);
+                badge = paint::badge(&p, pos2(inner.right(), inner.top() + 18.0 * s),
+                    Align2::RIGHT_CENTER, "Synthetic drive", 1.05 * s, Color32::BLUE, Color32::WHITE);
+                name.paint(&p, inner.min, Color32::WHITE);
+            });
+            out.textures_delta.clear();
+            let drawn = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(g) if g.galley.job.text.as_str() == long.as_str() => Some((shape.clip_rect, g)),
+                _ => None,
+            }).expect("the wrapped game name was painted");
+            let (clip, title) = drawn;
+            let ink = title.galley.rect.union(title.galley.mesh_bounds).translate(title.pos.to_vec2());
+            assert_eq!(title.galley.rows.len(), 2);
+            assert!(badge.bottom() < ink.top(), "game name must not intersect drive badge");
+            assert!(header.contains_rect(ink) && clip.contains_rect(ink), "neither line may be clipped");
+        }
+    }
+
+    #[test]
+    fn w52_held_review_never_carries_an_old_confirmation_after_failure_or_another_game() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let failed_scope = client::LaunchScope {
+            owner: 7, login_epoch: 9, app_id: 440, turn: 17, phase: client::LaunchPhase::Cloud,
+        };
+        let observe = |state: &mut client::State, scope: client::LaunchScope| {
+            let mut report = sample_report(true);
+            report.app_id = scope.app_id;
+            state.cloud_review_origins.insert(scope.app_id, (report.review.clone().unwrap(), Some(scope)));
+            state.cloud.insert(scope.app_id, report);
+            state.launch_scope = Some(scope);
+            state.launch_outcome = Some(client::LaunchOutcome::HeldCloudReview);
+        };
+        let sync = |modal: &mut ReviewModal, state: &client::State, scope, frame| {
+            let observed = current_held_review(state, scope).cloned();
+            modal.sync_launch_hold(state.steam_id, observed.map(|report| (
+                report.app_id, PathBuf::from("synthetic-install"), report,
+                client::LaunchArgs::user(String::new()), DriveLocation::Internal,
+            )), frame);
+            if let Some(session) = modal.session.as_mut() {
+                session.origin = Some(scope);
+                session.login_epoch = state.launch_epoch;
+            }
+        };
+        let mut modal = ReviewModal::default();
+        observe(&mut state, failed_scope);
+        sync(&mut modal, &state, failed_scope, 10);
+        let session = modal.session.as_mut().unwrap();
+        assert_eq!(session.click_control(Action(UseCloudWithBackup), 11), None);
+        assert_eq!(session.selected_source(), Some(UseCloudWithBackup));
+
+        // The old, otherwise matching report remains cached across the failure.
+        state.launch_outcome = Some(client::LaunchOutcome::CloudFailed("synthetic failure".into()));
+        assert!(current_held_review(&state, failed_scope).is_none());
+        sync(&mut modal, &state, failed_scope, 12);
+        assert!(!modal.is_open());
+        assert_eq!(modal.choose_frame_press(&[(Press::A, false)], 12, || {}), None);
+
+        for (frame, scope) in [
+            (20, client::LaunchScope { turn: 18, ..failed_scope }),
+            (30, client::LaunchScope { app_id: 441, turn: 19, ..failed_scope }),
+        ] {
+            observe(&mut state, scope);
+            assert!(current_held_review(&state, failed_scope).is_none());
+            sync(&mut modal, &state, scope, frame);
+            let session = modal.session.as_mut().unwrap();
+            assert_eq!(session.app_id, scope.app_id);
+            assert_eq!(session.focused_control(), Action(Cancel));
+            assert!(!session.control_enabled(Continue));
+            assert_eq!(session.handle_press(Press::A, frame), None);
+            assert!(session.control_enabled(Action(PlayWithoutSyncing)));
+            session.set_focus(Action(PlayWithoutSyncing));
+            let signals = [(Press::A, false), (Press::B, false)];
+            let hardware = session.choose_presented_frame_press(&signals, frame + 1, true,
+                Some(&[Action(PlayWithoutSyncing), Action(Cancel)]), || {});
+            assert_eq!(apply_review_pointer(session, hardware, true, Some(Action(PlayWithoutSyncing)),
+                frame + 1), Some(Cancel));
+            assert!(session.resolving.is_none() && session.selected_source().is_none());
+            assert_eq!(session.click_control(Action(KeepLocalUpload), frame + 2), None);
+            assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        }
     }
 
     #[test]
