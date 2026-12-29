@@ -102,6 +102,13 @@ mod tests {
         assert!(indexed.plan_for(6_989_999).is_none());
         assert!(indexed.plan_for(7_033_000).is_none());
 
+        let bounds = crate::native_file::SelectionBounds { start_us: 7_000_000, end_us: 7_010_000 };
+        assert!(covered_selection(&spans, bounds));
+        assert_eq!(super::seek_start(&track, bounds.start_us), 3);
+        assert_eq!(super::selection_seek_start(&track, &spans, bounds.start_us, bounds, || true), Some(1));
+        assert_eq!(super::selection_seek_start(&track, &spans, bounds.end_us - 1, bounds, || true), Some(1));
+        assert_eq!(super::selection_seek_start(&track, &spans, bounds.end_us, bounds, || true), None);
+
         let sh=crate::Player::new_shared(&egui::Context::default(),Default::default(),None);
         let mut st=sh.lock();
         st.duration=8.0;
@@ -126,6 +133,40 @@ mod tests {
         state.duration=8.0; // identical duration, distinct verified source
         assert_eq!(state.local_index_tail,None);
         assert_eq!(state.ordinary_local_target(7.5),Some(7.5));
+    }
+
+    #[test]
+    fn w52_trim_seek_keeps_reordered_interior_picture_and_rejects_a_gap() {
+        use crate::mp4::{Codec, Sample, Track};
+        use crate::native_file::SelectionBounds;
+
+        let mut track = Track::local_index(1, 1_000,
+            Codec::H264 { nal_len: 4, sps: vec![], pps: vec![] }, 16, 16).unwrap();
+        track.duration = 8_000;
+        track.delay = 10;
+        let s = |dts, cts, duration, key| Sample { offset: 0, size: 1, dts, cts, duration, key };
+        track.samples = vec![
+            s(100, 0, 50, true),
+            s(1_000, 0, 35, true),
+            s(2_000, 3_000, 43, false), // 4990..5033ms, in the prior decode GOP
+            s(3_000, 1_957, 43, true),  // 4947..4990ms, earlier PTS but later in decode order
+            s(4_000, 2_000, 40, true),  // 5990..6030ms leaves a genuine gap
+        ];
+        let spans = presentation_spans(&track, || true).unwrap();
+        let bounds = SelectionBounds { start_us: 4_980_000, end_us: 5_020_000 };
+        assert!(covered_selection(&spans, bounds));
+        // Before the PTS boundary both pictures are required; inside the
+        // reordered picture the same earlier key is its decode predecessor.
+        assert_eq!(super::seek_start(&track, 4_990_000), 3);
+        for target in [4_980_000, 4_989_999, 4_990_000, 5_019_999] {
+            assert_eq!(super::selection_seek_start(&track, &spans, target, bounds, || true), Some(1));
+        }
+        let earlier_only = SelectionBounds { end_us: 4_990_000, ..bounds };
+        assert_eq!(super::selection_seek_start(&track, &spans, bounds.start_us, earlier_only, || true), Some(3));
+        let gap = SelectionBounds { start_us: 5_033_000, end_us: 6_000_000 };
+        assert!(!covered_selection(&spans, gap));
+        assert_eq!(super::selection_seek_start(&track, &spans, gap.start_us, gap, || true), None);
+        assert_eq!(super::selection_seek_start(&track, &spans, bounds.start_us, bounds, || false), None);
     }
 
     #[test]
@@ -645,6 +686,48 @@ fn seek_start(track: &Track, target: i64) -> usize {
         && times(s,track.delay,track.timescale).is_some_and(|(pts,_)|pts<=target)).unwrap_or(0)
 }
 
+/// Select a decode start for an exact, already verified selection. A key
+/// with an earlier PTS can occur *after* the covering picture in decode
+/// order. Only the verified interval can identify that picture.
+fn selection_seek_start(
+    track: &Track,
+    spans: &[(i64, i64)],
+    target: i64,
+    bounds: crate::native_file::SelectionBounds,
+    live: impl Fn() -> bool,
+) -> Option<usize> {
+    if target < bounds.start_us || target >= bounds.end_us || !live() {
+        return None;
+    }
+    let i = spans.partition_point(|span| span.0 <= target).checked_sub(1)?;
+    let span = spans[i];
+    if !clipped_picture_span(span, target, Some(bounds)).is_some_and(|(lo, _)| lo == target) {
+        return None;
+    }
+
+    let mut key = None;
+    let mut first = None;
+    for (i, sample) in track.samples.iter().enumerate() {
+        if !live() {
+            return None;
+        }
+        if sample.key {
+            key = Some(i);
+        }
+        let (pts, _) = times(sample, track.delay, track.timescale)?;
+        // Prefer the covering picture's preceding key, unless a later
+        // presentation inside this selection must be decoded even earlier.
+        // The verified table has one interval per PTS and no selected gaps.
+        if pts >= span.0 && pts < bounds.end_us && first.is_none() {
+            first = Some(key?);
+        }
+        if pts == span.0 {
+            return first.filter(|_| live());
+        }
+    }
+    None
+}
+
 fn run_epoch(
     sh: &Shared, epoch: u64, track: &Track, bytes: &[u8], target: i64,
     dec: &mut codec::Decoder, output: impl FnMut(codec::Frame) -> Result<bool, String>,
@@ -969,7 +1052,14 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)],
         let retry_start = retry.take().and_then(|(generation, start)| (generation == epoch).then_some(start));
         let planned = indexed_plan.map(|plan| plan.start)
             .or_else(|| tail_plan.and_then(|plan| plan.start_for(target)));
-        let start = retry_start.or(planned).unwrap_or_else(|| seek_start(t,target));
+        let start = if let Some(bounds) = selection {
+            let selected = selection_seek_start(t, spans, target, bounds, || current(sh, epoch))
+                .ok_or_else(|| "No indexed picture seek start for authorized selection".to_owned());
+            let Some(start) = decode_epoch_result(sh, epoch, selected)? else { continue; };
+            start
+        } else {
+            retry_start.or(planned).unwrap_or_else(|| seek_start(t,target))
+        };
         if decode_epoch_result(sh, epoch, dec.flush().map_err(|e| e.to_string()))?.is_none() {
             continue;
         }
