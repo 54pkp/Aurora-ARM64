@@ -7,6 +7,22 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 type Reply = Result<Vec<(AppId, u64)>, ()>;
 
+type WireItem = proto::webui::CWishlistGetWishlistResponseWishlistItem;
+
+// The UI ranks every returned row, but the reorder encoder deduplicates by
+// AppID. A repeated or missing ID is not a snapshot we can authorize against:
+// the same position may address a different game after deduplication.
+fn checked_wishlist_items(items: Vec<WireItem>) -> Result<Vec<WireItem>, ()> {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    for item in &items {
+        let app_id = item.appid();
+        if app_id == 0 || !seen.insert(app_id) {
+            return Err(());
+        }
+    }
+    Ok(items)
+}
+
 #[derive(Default)]
 pub(super) struct Worker {
     status: Status,
@@ -102,8 +118,14 @@ impl Online {
         self.wishlist.task = Some(Box::pin(async move {
             use proto::webui::*;
             let read = || async {
-                conn.call::<_, CWishlistGetWishlistResponse>("Wishlist.GetWishlist#1", &CWishlistGetWishlistRequest { steamid: Some(me) })
-                    .await.map(|r| r.items).map_err(|_| ())
+                let reply = conn
+                    .call::<_, CWishlistGetWishlistResponse>(
+                        "Wishlist.GetWishlist#1",
+                        &CWishlistGetWishlistRequest { steamid: Some(me) },
+                    )
+                    .await
+                    .map_err(|_| ())?;
+                checked_wishlist_items(reply.items)
             };
             if let Some(refresh) = refresh {
                 let web = crate::market::web(&conn, me, &refresh, &cache).await;
@@ -232,6 +254,73 @@ mod tests {
         let mut current = [rank(8, 2, 18), rank(7, 1, 17)];
         assert_eq!(prepare_move(&mut shown, &mut current, 8, 0), Ok(vec![(8, 1), (7, 2)]));
         assert_eq!(shown, [(8, 18), (7, 17)]);
+    }
+
+    fn wire_item(appid: Option<AppId>, priority: u32, date_added: u32) -> WireItem {
+        WireItem {
+            appid,
+            priority: Some(priority),
+            date_added: Some(date_added),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ambiguous_read_never_publishes_a_list_or_grants_a_move_ticket() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut w = Worker::default();
+        w.connected(&sink);
+        let Status::Initial(mut ticket) = w.status.clone() else { panic!() };
+
+        // These rows previously put index 2 before game 9 in the UI, but
+        // move_updates removed a duplicate before interpreting the index.
+        let duplicate = vec![
+            wire_item(Some(7), 1, 17),
+            wire_item(Some(8), 2, 18),
+            wire_item(Some(8), 3, 18),
+            wire_item(Some(9), 4, 19),
+        ];
+        for malformed in [duplicate, vec![wire_item(None, 0, 0)], vec![wire_item(Some(0), 0, 0)]] {
+            assert!(w.begin(Action::Load, &ticket, &sink));
+            w.finish(checked_wishlist_items(malformed).map(|rows| wishlist_in_order(&rows)), &sink);
+            let Status::Failed(retry) = w.status.clone() else { panic!() };
+            assert!(!w.begin(Action::Move(7, 2), &ticket, &sink));
+            assert!(!w.begin(Action::Move(7, 2), &retry, &sink));
+            assert!(!rx.try_iter().any(|event| matches!(event, Event::Wishlist(_))));
+            ticket = retry;
+        }
+
+        assert!(w.begin(Action::Load, &ticket, &sink));
+        w.finish(checked_wishlist_items(vec![]).map(|rows| wishlist_in_order(&rows)), &sink);
+        assert!(matches!(w.status, Status::Ready(_)));
+        assert!(rx.try_iter().any(|event| matches!(event, Event::Wishlist(rows) if rows.is_empty())));
+    }
+
+    #[test]
+    fn ambiguous_post_write_readback_requires_a_new_read_not_a_second_write() {
+        let sink: Sink = Arc::new(|_| {});
+        let mut w = Worker::default();
+        w.connected(&sink);
+        let Status::Initial(load) = w.status.clone() else { panic!() };
+        assert!(w.begin(Action::Load, &load, &sink));
+        // Real unranked entries and matching priority ties are valid.
+        let good = vec![wire_item(Some(8), 0, 18), wire_item(Some(7), 0, 17)];
+        w.finish(checked_wishlist_items(good).map(|rows| wishlist_in_order(&rows)), &sink);
+        assert_eq!(w.confirmed, [(7, 17), (8, 18)]);
+        let Status::Ready(ready) = w.status.clone() else { panic!() };
+        assert!(w.begin(Action::Change(9, true), &ready, &sink));
+
+        let repeated = wire_item(Some(9), 0, 19);
+        w.finish(checked_wishlist_items(vec![repeated.clone(), repeated]).map(|rows| wishlist_in_order(&rows)), &sink);
+        let Status::Unconfirmed(retry) = w.status.clone() else { panic!() };
+        assert!(!w.begin(Action::Change(9, true), &ready, &sink));
+        assert!(!w.begin(Action::Change(9, true), &retry, &sink));
+        assert!(w.begin(Action::Load, &retry, &sink));
+        let refreshed = vec![wire_item(Some(9), 1, 19), wire_item(Some(8), 0, 18)];
+        w.finish(checked_wishlist_items(refreshed).map(|rows| wishlist_in_order(&rows)), &sink);
+        assert_eq!(w.confirmed, [(9, 19), (8, 18)]);
+        assert!(matches!(w.status, Status::Ready(_)));
     }
 
     #[test]
