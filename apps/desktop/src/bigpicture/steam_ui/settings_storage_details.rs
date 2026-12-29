@@ -1767,7 +1767,7 @@ pub(super) fn clear_root_capacity(ctx: &egui::Context) {
 // readouts; no copy-action ticket is produced.
 pub(super) fn append_first_observed_rows(out: &mut Vec<super::Row>, ctx: &egui::Context,
     selected: &VolumeKey, entry: &StorageEntry, steam: bool,
-    titles: storage_top_apps::VolumeTitles<'_>) -> Vec<StorageFirstCard>
+    titles: storage_top_apps::VolumeTitles<'_>, played: &storage_top_apps::PlayedDates) -> Vec<StorageFirstCard>
 {
     use super::Row;
     clear_root_capacity(ctx);
@@ -1789,12 +1789,12 @@ pub(super) fn append_first_observed_rows(out: &mut Vec<super::Row>, ctx: &egui::
     let mut games = storage_top_apps::first_volume_games(entry);
     let order = if steam && !games.is_empty() {
         append_root_order(out, ctx, &ReadOnlyLibrarySelection::from_volume(selected),
-            games.len(), 0, false, true)
+            games.len(), 0, false, true, !played.is_empty())
     } else {
         out.push(Row::Info { label: t!("Items").into(), value: t!("Scanning…").into() });
         storage_top_apps::RootOrder::Largest
     };
-    titles.sort(&mut games, order);
+    titles.sort(&mut games, order, played);
     let mut cards = Vec::new();
     let copies = steam.then(|| storage_top_apps::copy_by_app(entry));
     for game in games {
@@ -1840,7 +1840,7 @@ fn w50_first_volume_paints_measured_free_and_passive_base_list_only() {
     let ctx = egui::Context::default();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         let mut rows = Vec::new();
-        let cards = append_first_observed_rows(&mut rows, ui.ctx(), &key, &entry, true, Default::default());
+        let cards = append_first_observed_rows(&mut rows, ui.ctx(), &key, &entry, true, Default::default(), &Default::default());
         let capacity = root_capacity(ui.ctx(), &key).expect("first measured capacity");
         assert_eq!(capacity.values, [None, None, None, None, None, Some(40)]);
         assert_eq!(capacity.total, Some(100));
@@ -1857,7 +1857,7 @@ fn w50_first_volume_paints_measured_free_and_passive_base_list_only() {
         assert!(rows.iter().all(|r| !matches!(r, Row::Button{..})));
         let mut wrong = key.clone();
         wrong.root = PathBuf::from("/fixture/replacement");
-        assert!(append_first_observed_rows(&mut Vec::new(), ui.ctx(), &wrong, &entry, true, Default::default()).is_empty());
+        assert!(append_first_observed_rows(&mut Vec::new(), ui.ctx(), &wrong, &entry, true, Default::default(), &Default::default()).is_empty());
         assert!(root_capacity(ui.ctx(), &key).is_none(), "wrong selected root retires same-pass paint");
     });
     output.textures_delta.clear();
@@ -1869,30 +1869,30 @@ pub(super) fn append_observed_rows(
     snapshot: VolumeSnapshot<'_>,
     copy_row: fn(&StorageCopyRow) -> super::Act,
 ) -> bool {
-    append_measured_rows(out, ctx, selected, snapshot, &[], copy_row, Default::default())
+    append_measured_rows(out, ctx, selected, snapshot, &[], copy_row, Default::default(), &Default::default())
 }
 
 pub(super) fn append_measured_rows(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>, media: &[StorageMediaRow], copy_row: fn(&StorageCopyRow) -> super::Act,
-    titles: storage_top_apps::VolumeTitles<'_>,
+    titles: storage_top_apps::VolumeTitles<'_>, played: &storage_top_apps::PlayedDates,
 ) -> bool {
-    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, titles, false, media)
+    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, titles, false, media, played)
 }
 
 pub(super) fn append_retained_rows(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>, copy_row: fn(&StorageCopyRow) -> super::Act,
-    titles: storage_top_apps::VolumeTitles<'_>,
+    titles: storage_top_apps::VolumeTitles<'_>, played: &storage_top_apps::PlayedDates,
 ) -> bool {
-    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, titles, true, &[])
+    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, titles, true, &[], played)
 }
 
 fn append_observed_rows_phase(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>, copy_row: fn(&StorageCopyRow) -> super::Act,
     titles: storage_top_apps::VolumeTitles<'_>, retained: bool,
-    media: &[StorageMediaRow],
+    media: &[StorageMediaRow], played: &storage_top_apps::PlayedDates,
 ) -> bool {
     use super::Row;
 
@@ -1934,9 +1934,9 @@ fn append_observed_rows_phase(
         segments: total.map_or_else(Vec::new, |total| volume_segments(values, total)),
     });
 
-    let order = append_root_order(out, ctx, selected, view.games.len(), usage.omitted_copies, retained, false);
+    let order = append_root_order(out, ctx, selected, view.games.len(), usage.omitted_copies, retained, false, !played.is_empty());
     let mut games = view.games;
-    titles.sort(&mut games, order);
+    titles.sort(&mut games, order, played);
     let copies = storage_top_apps::copy_by_app(entry);
     for game in games {
         let Some(copy) = copies.get(&game.app_id) else { continue };
@@ -1953,14 +1953,28 @@ fn append_observed_rows_phase(
     true
 }
 
+fn root_order_caption(order: storage_top_apps::RootOrder, has_played: bool) -> String {
+    if order == storage_top_apps::RootOrder::LastPlayed && !has_played {
+        // Selecting the preference still works. Do not falsely imply that
+        // unknown dates form a measured recent-play order.
+        format!("{} · {}", order.label(), t!("Unknown"))
+    } else {
+        order.label().to_owned()
+    }
+}
+
 fn append_root_order(out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
-    count: usize, omitted_copies: usize, retained: bool, first: bool) -> storage_top_apps::RootOrder
+    count: usize, omitted_copies: usize, retained: bool, first: bool, has_played: bool) -> storage_top_apps::RootOrder
 {
     use super::{Row, choice, keyed_menu_step};
     use storage_top_apps::RootOrder;
     let path = selected.root();
     let key = sort_id(path).with(("root-order", selected.volume().map(|k| &k.mount)));
-    let order = ctx.data(|d| d.get_temp::<RootOrder>(key)).unwrap_or_default();
+    // The legacy root has no attested selected volume for played dates.
+    // Preserve its prior modes; the Steam root is the new production surface.
+    let order_count = if selected.volume().is_some() { RootOrder::ALL.len() } else { 3 };
+    let order = ctx.data(|d| d.get_temp::<RootOrder>(key))
+        .filter(|order| order.index() < order_count).unwrap_or_default();
     let title = if retained || first {
         format!("{} {count} · {}", t!("Items"), t!("Scanning…"))
     } else {
@@ -1971,19 +1985,19 @@ fn append_root_order(out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &
     if count > 1 || (count == 1 && selected.volume().is_some()) {
         let volume = selected.volume().cloned();
         let row_key = volume.as_ref().map_or_else(|| entry_key(path) + "-sort", root_sort_row_key);
-        let options = RootOrder::ALL.map(|option| {
+        let options = RootOrder::ALL.into_iter().take(order_count).map(|option| {
             let mut option_key = root_sort_phase_option_key(volume.as_ref(), option.index(), retained);
             if first { option_key.push_str("-first"); }
-            (option_key, option.label().to_owned())
-        });
-        out.push(choice(row_key, t!("Sort"), &title, order.label().into(),
-            order.index() == 0, order.index() + 1 == RootOrder::ALL.len(),
+            (option_key, root_order_caption(option, has_played))
+        }).collect::<Vec<_>>();
+        out.push(choice(row_key, t!("Sort"), &title, root_order_caption(order, has_played),
+            order.index() == 0, order.index() + 1 == order_count,
             keyed_menu_step(options, Some(order.index()), move |bp, f, ctx, change| {
                 if volume.as_ref().is_some_and(|v| {
                     if first { !super::downloads::storage_first_sort_current(bp, f, ctx, v) }
                     else { !super::downloads::storage_root_sort_current(bp, f, ctx, v, retained) }
                 }) { return; }
-                let index = change.index(RootOrder::ALL.len(), order.index());
+                let index = change.index(order_count, order.index());
                 ctx.data_mut(|d| d.insert_temp(key, RootOrder::ALL[index]));
                 ctx.request_repaint();
             })));
@@ -4073,6 +4087,76 @@ mod tests {
     }
 
     #[test]
+    fn w52_recent_order_same_preference_in_first_ready_retained_and_focus_by_copy() {
+        use super::super::{Act, Row};
+        use storage_top_apps::{PlayedDates, RootOrder};
+        let ctx = egui::Context::default();
+        let receipt = Instant::now();
+        let mut entry = w37_observed_entry("/fixture/recent/Games", 40, 7);
+        entry.mount_summary.total_bytes = 100;
+        entry.mount_summary.available_bytes = 40;
+        for (app_id, base_bytes) in [(2, 90), (5, 15)] {
+            entry.cached_copies.push(CachedCopy { app_id, name: format!("Fixture {app_id}"),
+                base_bytes, install_dir: entry.path.join(format!("steamapps/common/{app_id}")) });
+        }
+        let key = root_focus_volume("/fixture/recent/Games", 4, receipt);
+        let selected = ReadOnlyLibrarySelection::from_volume(&key);
+        let snapshot = || VolumeSnapshot::Ready { receipt, entries: std::slice::from_ref(&entry) };
+        let copy_act = |copy: &StorageCopyRow| Act::InspectStorageCopy(copy.clone());
+        let dates = PlayedDates::from([(5, 300), (7, 200)]);
+        let preference = sort_id(&key.root).with(("root-order", Some(&key.mount)));
+        let tabs = || Row::StorageTabs { tabs: vec![VolumeTab { key: key.clone(),
+            kind: StorageKind::InternalStorage, title: "Fixture".into(),
+            preferred: true, capacity: "Known".into() }], selected: key.clone() };
+        let app_ids = |rows: &[Row]| rows.iter().filter_map(|row| match row {
+            Row::Button { act: Act::InspectStorageCopy(copy), .. } => Some(copy.app_id),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut rows = vec![tabs()];
+            assert!(append_measured_rows(&mut rows, ctx, &selected, snapshot(), &[],
+                copy_act, Default::default(), &dates));
+            assert_eq!(app_ids(&rows), [2, 5, 7]);
+            let focus = rows.iter().find_map(|r| match r {
+                Row::Button { act: Act::InspectStorageCopy(copy), .. } if copy.app_id == 2 => Some(copy.row_id()),
+                _ => None,
+            }).expect("current physical copy");
+            let before = StorageRootFocusRows::from_rows(&rows);
+            ctx.data_mut(|d| d.insert_temp(preference, RootOrder::LastPlayed));
+            rows = vec![tabs()];
+            let first = append_first_observed_rows(&mut rows, ctx, &key, &entry, true,
+                Default::default(), &dates);
+            assert_eq!(first.iter().map(|card| card.app_id).collect::<Vec<_>>(), [5, 7, 2]);
+            assert!(app_ids(&rows).is_empty(), "first paint stays presentation-only");
+            assert!(rows.iter().any(|row| matches!(row, Row::Choice { key: row_key, value, step, .. }
+                if row_key == &root_sort_row_key(&key)
+                    && value == RootOrder::LastPlayed.label()
+                    && step.menu.as_ref().is_some_and(|menu| menu.entries.len() == 4 && menu.selected == Some(3)
+                        && menu.entries[3].1 == RootOrder::LastPlayed.label()))));
+            rows = vec![tabs()];
+            assert!(append_measured_rows(&mut rows, ctx, &selected, snapshot(), &[],
+                copy_act, Default::default(), &dates));
+            assert_eq!(app_ids(&rows), [5, 7, 2]);
+            let after = StorageRootFocusRows::from_rows(&rows);
+            assert_ne!(before, after);
+            assert_eq!(after.focus_after_change(Some(&before), Some(focus)), Some(focus));
+            rows = vec![tabs()];
+            assert!(append_retained_rows(&mut rows, ctx, &selected, snapshot(), copy_act,
+                Default::default(), &dates));
+            assert_eq!(app_ids(&rows), [5, 7, 2]);
+            rows = vec![tabs()];
+            assert!(append_retained_rows(&mut rows, ctx, &selected, snapshot(), copy_act,
+                Default::default(), &PlayedDates::new()));
+            assert_eq!(app_ids(&rows), [2, 5, 7]);
+            assert!(rows.iter().any(|row| matches!(row, Row::Choice { key: row_key, value, .. }
+                if row_key == &root_sort_row_key(&key) && value.contains(t!("Unknown")))));
+            assert_eq!(StorageRootFocusRows::from_rows(&rows).focus_after_change(Some(&after), Some(focus)), Some(focus));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn w50_root_capacity_retires_old_same_pass_on_switch_failure_and_replacement() {
         let ctx = egui::Context::default();
         let receipt = Instant::now();
@@ -4114,7 +4198,7 @@ mod tests {
             } if copy.app_id == 17)));
 
             rows.clear();
-            assert!(append_retained_rows(&mut rows, ctx, &selected_b, ready(), copy_act, Default::default()));
+            assert!(append_retained_rows(&mut rows, ctx, &selected_b, ready(), copy_act, Default::default(), &Default::default()));
             assert!(rows.iter().any(|row| match row {
                 super::super::Row::Info { label, .. } => label.contains(t!("Scanning…")),
                 super::super::Row::Choice { key, note, .. } =>

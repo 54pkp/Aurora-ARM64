@@ -154,13 +154,14 @@ pub(super) enum RootOrder {
     Largest,
     Smallest,
     Name,
+    LastPlayed,
 }
 
 impl RootOrder {
-    pub(super) const ALL: [Self; 3] = [Self::Largest, Self::Smallest, Self::Name];
+    pub(super) const ALL: [Self; 4] = [Self::Largest, Self::Smallest, Self::Name, Self::LastPlayed];
 
     pub(super) fn index(self) -> usize {
-        match self { Self::Largest => 0, Self::Smallest => 1, Self::Name => 2 }
+        match self { Self::Largest => 0, Self::Smallest => 1, Self::Name => 2, Self::LastPlayed => 3 }
     }
 
     pub(super) fn label(self) -> &'static str {
@@ -168,6 +169,7 @@ impl RootOrder {
             Self::Largest => i18n::t!("By size on disk"),
             Self::Smallest => i18n::t!("Smallest first"),
             Self::Name => i18n::t!("By name"),
+            Self::LastPlayed => i18n::t!("Recently played"),
         }
     }
 }
@@ -200,20 +202,55 @@ impl<'a> VolumeTitles<'a> {
         if name != title.as_str() { name.clone_into(title); }
     }
 
-    pub(super) fn sort(self, games: &mut [super::storage_details::GameLine], order: RootOrder) {
+    pub(super) fn sort(self, games: &mut [super::storage_details::GameLine], order: RootOrder,
+        played: &PlayedDates) {
         for game in games.iter_mut() { self.apply(game.app_id, &mut game.name); }
-        sort_volume_games(games, order);
+        sort_volume_games(games, order, played);
     }
 }
 
-pub(super) fn sort_volume_games(games: &mut [super::storage_details::GameLine], order: RootOrder) {
+// Frame-local, already validated for the selected volume and active owner.
+// Unknown is absence, never an arbitrary timestamp or a cached other-copy value.
+pub(super) type PlayedDates = BTreeMap<AppId, u64>;
+
+pub(super) fn sort_volume_games(games: &mut [super::storage_details::GameLine], order: RootOrder,
+    played: &PlayedDates) {
     match order {
         RootOrder::Name => games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.app_id)),
+        RootOrder::LastPlayed => games.sort_by(|a, b| {
+            let date = |id| played.get(&id).copied().filter(|&at| at > 0);
+            date(b.app_id).cmp(&date(a.app_id)).then(a.app_id.cmp(&b.app_id))
+        }),
         _ => games.sort_by(|a, b| {
             let bytes = if order == RootOrder::Largest { b.bytes.cmp(&a.bytes) } else { a.bytes.cmp(&b.bytes) };
             bytes.then(a.app_id.cmp(&b.app_id))
         }),
     }
+}
+
+#[test]
+fn w52_storage_last_played_known_descending_unknown_last_and_appid_ties() {
+    use super::storage_details::GameLine;
+    let mut games = vec![
+        GameLine { app_id: 9, name: "Z".into(), bytes: 500 },
+        GameLine { app_id: 6, name: "B".into(), bytes: 100 },
+        GameLine { app_id: 2, name: "Y".into(), bytes: 20 },
+        GameLine { app_id: 4, name: "A".into(), bytes: 30 },
+        GameLine { app_id: 1, name: "R".into(), bytes: 10 },
+    ];
+    let dates = PlayedDates::from([(9, 90), (2, 90), (6, 60), (4, 0)]);
+    for _ in 0..2 {
+        sort_volume_games(&mut games, RootOrder::LastPlayed, &dates);
+        assert_eq!(games.iter().map(|g| g.app_id).collect::<Vec<_>>(), [2, 9, 6, 1, 4]);
+        games.reverse();
+    }
+    sort_volume_games(&mut games, RootOrder::LastPlayed, &PlayedDates::new());
+    assert_eq!(games.iter().map(|g| g.app_id).collect::<Vec<_>>(), [1, 2, 4, 6, 9]);
+    assert_eq!(RootOrder::ALL[3], RootOrder::LastPlayed);
+    assert_eq!(RootOrder::LastPlayed.index(), 3);
+    // The additional mode must not alter any copy's physical byte rank.
+    sort_volume_games(&mut games, RootOrder::Largest, &dates);
+    assert_eq!(games.iter().map(|g| g.app_id).collect::<Vec<_>>(), [9, 6, 4, 2, 1]);
 }
 
 /// Aggregate the already-received storage snapshot, not an unrelated latest
@@ -376,10 +413,10 @@ mod tests {
         let volume = entry("/fixture/drive", vec![copy(11, 34, "A"), copy(12, 20, "B")], []);
         let titles = VolumeTitles::current(&state, true);
         for mut games in [first_volume_games(&volume), detail_games(&volume).0] {
-            titles.sort(&mut games, RootOrder::Name);
+            titles.sort(&mut games, RootOrder::Name, &Default::default());
             assert_eq!((games[0].app_id, games[0].name.as_str(), games[0].bytes), (12, "Alpha", 20));
             assert_eq!((games[1].app_id, games[1].name.as_str(), games[1].bytes), (11, "合成标题", 34));
-            titles.sort(&mut games, RootOrder::Largest);
+            titles.sort(&mut games, RootOrder::Largest, &Default::default());
             assert_eq!(games[0].app_id, 11);
         }
         assert_eq!(unambiguous_copy(&volume, 11).unwrap().name, "A");
@@ -394,7 +431,7 @@ mod tests {
         state.apps.as_mut().unwrap().insert(11, named(11, "Alpha"));
         let mut same_name = detail_games(&volume).0;
         same_name.reverse();
-        VolumeTitles::current(&state, true).sort(&mut same_name, RootOrder::Name);
+        VolumeTitles::current(&state, true).sort(&mut same_name, RootOrder::Name, &Default::default());
         assert_eq!(same_name.iter().map(|g| g.app_id).collect::<Vec<_>>(), [11, 12]);
         state.launch_epoch = 0;
         VolumeTitles::current(&state, true).apply(11, &mut name);
@@ -413,11 +450,11 @@ mod tests {
         let (mut games, omitted) = detail_games(&volume);
         assert_eq!(omitted, 0);
         let ids = |xs: &[super::super::storage_details::GameLine]| xs.iter().map(|g| g.app_id).collect::<Vec<_>>();
-        sort_volume_games(&mut games, RootOrder::Largest);
+        sort_volume_games(&mut games, RootOrder::Largest, &Default::default());
         assert_eq!(ids(&games), [11, 13, 12]);
-        sort_volume_games(&mut games, RootOrder::Smallest);
+        sort_volume_games(&mut games, RootOrder::Smallest, &Default::default());
         assert_eq!(ids(&games), [12, 11, 13]);
-        sort_volume_games(&mut games, RootOrder::Name);
+        sort_volume_games(&mut games, RootOrder::Name, &Default::default());
         assert_eq!(ids(&games), [12, 11, 13]);
         assert_eq!(games[0].bytes, 26);
         assert_eq!(volume.cached_copies[1].base_bytes, 20);
@@ -546,9 +583,9 @@ mod tests {
         assert_eq!(recorded_bytes_label(u128::from(u64::MAX)), ui::bytes(u64::MAX));
         let (mut games, omitted) = detail_games(&roots[0]);
         assert_eq!(omitted, 0);
-        sort_volume_games(&mut games, RootOrder::Largest);
+        sort_volume_games(&mut games, RootOrder::Largest, &Default::default());
         assert_eq!((games[0].app_id, games[0].bytes), (9, u128::from(u64::MAX) + 3));
-        sort_volume_games(&mut games, RootOrder::Smallest);
+        sort_volume_games(&mut games, RootOrder::Smallest, &Default::default());
         assert_eq!(games[0].app_id, 7);
     }
 
