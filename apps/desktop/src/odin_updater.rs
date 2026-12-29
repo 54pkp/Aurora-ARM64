@@ -356,39 +356,28 @@ fn redact_sensitive_line(line: &str) -> String {
         "psk",
     ];
     if lower.contains("bearer ") || line.contains("eyJ") {
-        let mut tokens: Vec<String> = Vec::new();
-        let mut redact_next = false;
-        for part in line.split_whitespace() {
-            if redact_next {
-                tokens.push("<REDACTED_TOKEN>".to_owned());
-                redact_next = false;
-            } else if part.eq_ignore_ascii_case("bearer") {
-                tokens.push(part.to_owned());
-                redact_next = true;
-            } else if part.starts_with("eyJ") && part.matches('.').count() >= 2 {
-                tokens.push("<REDACTED_TOKEN>".to_owned());
-            } else {
-                tokens.push(part.to_owned());
-            }
-        }
-        let rebuilt = tokens.join(" ");
-        return redact_sensitive_kv(&rebuilt, SENSITIVE_KEYS);
+        // A bearer/JWT marker can be embedded in a quoted field or attached
+        // to a key, not a whitespace-delimited token. For those lines, do
+        // not attempt a partial reconstruction that could retain the value.
+        return "<REDACTED_TOKEN>".to_owned();
     }
     redact_sensitive_kv(line, SENSITIVE_KEYS)
 }
 
 fn redact_sensitive_kv(line: &str, keys: &[&str]) -> String {
     let lower = line.to_ascii_lowercase();
-    for key in keys {
-        if let Some(pos) = lower.find(key) {
-            let after_key = &line[pos + key.len()..];
-            if let Some(sep_idx) = after_key.find(['=', ':']) {
-                let prefix_end = pos + key.len() + sep_idx + 1;
-                return format!("{} <REDACTED>", line[..prefix_end].trim_end());
-            }
-        }
+    // Redact from the earliest sensitive assignment, not the first key in
+    // priority order: a later password must not leave an earlier cookie.
+    let earliest = keys.iter().filter_map(|key| {
+        let pos = lower.find(key)?;
+        let after_key = &line[pos + key.len()..];
+        let sep_idx = after_key.find(['=', ':'])?;
+        Some(pos + key.len() + sep_idx + 1)
+    }).min();
+    match earliest {
+        Some(prefix_end) => format!("{} <REDACTED>", line[..prefix_end].trim_end()),
+        None => line.to_owned(),
     }
-    line.to_owned()
 }
 
 /// Redact SteamID64s, OAuth/JWT/Bearer tokens, Wi-Fi PSKs, passwords, cookies,
@@ -411,16 +400,23 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
 fn read_drm_outputs_readonly() -> String {
     let mut lines = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-        let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        let mut names: Vec<PathBuf> = Vec::new();
+        for entry in entries.take(DIAG_DIR_ENTRIES + 1) {
+            if names.len() >= DIAG_DIR_ENTRIES {
+                return DiagFailure::OutputLimit.safe_status().into();
+            }
+            let Ok(entry) = entry else { return DiagFailure::Io.safe_status().into(); };
+            names.push(entry.path());
+        }
         names.sort();
         for path in names {
             let status_path = path.join("status");
-            if let Ok(status) = std::fs::read_to_string(&status_path) {
+            if let Ok(status) = read_small_diagnostic_text(&status_path, DIAG_SYSFS_LIMIT) {
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("unknown");
-                let enabled = std::fs::read_to_string(path.join("enabled"))
+                let enabled = read_small_diagnostic_text(&path.join("enabled"), DIAG_SYSFS_LIMIT)
                     .unwrap_or_else(|_| "unknown".into());
                 lines.push(format!(
                     "{name}: status={} enabled={}",
@@ -445,11 +441,15 @@ fn read_decky_inventory_readonly() -> String {
     let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
         return "no Decky plugins directory found\n".to_owned();
     };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for (index, entry) in entries.take(DIAG_DIR_ENTRIES + 1).enumerate() {
+        if index >= DIAG_DIR_ENTRIES { return DiagFailure::OutputLimit.safe_status().into(); }
+        let Ok(entry) = entry else { return DiagFailure::Io.safe_status().into(); };
+        if entry.path().is_dir() {
+            let Ok(name) = entry.file_name().into_string() else { return DiagFailure::Redaction.safe_status().into(); };
+            names.push(name);
+        }
+    }
     names.sort();
     if names.is_empty() {
         "no Decky plugins installed\n".to_owned()
@@ -458,34 +458,391 @@ fn read_decky_inventory_readonly() -> String {
     }
 }
 
-fn run_readonly_cmd_capture(program: &str, args: &[&str]) -> String {
-    match Command::new(program).args(args).output() {
-        Ok(out) if out.status.success() => {
-            redact_diagnostic_text(&String::from_utf8_lossy(&out.stdout))
+const DIAG_DIR_ENTRIES: usize = 128;
+const DIAG_SYSFS_LIMIT: usize = 4096;
+const DIAG_SECTION_LIMIT: usize = 1024 * 1024;
+const DIAG_STDERR_LIMIT: usize = 256 * 1024;
+const DIAG_ARCHIVE_LIMIT: usize = 16 * 1024 * 1024;
+const DIAG_COLLECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DIAG_ARCHIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+mod bounded_diag {
+    use std::io::{self, Read};
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Failure {
+        Unavailable,
+        Timeout,
+        OutputLimit,
+        Io,
+        Exit,
+        Reap,
+        Redaction,
+    }
+
+    impl Failure {
+        pub(super) fn safe_status(self) -> &'static str {
+            match self {
+                Self::Unavailable => "diagnostic command unavailable\n",
+                Self::Timeout => "diagnostic command timed out\n",
+                Self::OutputLimit => "diagnostic output exceeded the limit\n",
+                Self::Io => "diagnostic command I/O failed\n",
+                Self::Exit => "diagnostic command failed\n",
+                Self::Reap => "diagnostic command could not be reaped within the cleanup deadline\n",
+                Self::Redaction => "diagnostic output could not be safely redacted\n",
+            }
         }
-        Ok(out) => redact_diagnostic_text(&format!(
-            "command `{program}` exited with {}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        )),
-        Err(err) => format!("command `{program}` unavailable: {err}\n"),
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Stream { Out, Err }
+
+    // The transport must return WouldBlock, not wait for a writer to emit
+    // more bytes. Tests inject this exact pump with no real process or I/O.
+    pub(super) trait Process {
+        fn read(&mut self, stream: Stream, buf: &mut [u8]) -> io::Result<usize>;
+        fn exited(&mut self) -> io::Result<bool>;
+        fn retire(&mut self) -> Result<bool, Failure>;
+    }
+
+    fn drain(
+        process: &mut impl Process,
+        limit: [usize; 2],
+        timeout: Duration,
+        mut elapsed: impl FnMut() -> Duration,
+        mut idle: impl FnMut(),
+    ) -> Result<Vec<u8>, Failure> {
+        let mut count = [0usize; 2];
+        let mut eof = [false; 2];
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            if elapsed() >= timeout { return Err(Failure::Timeout); }
+            let mut progress = false;
+            for (idx, stream) in [Stream::Out, Stream::Err].into_iter().enumerate() {
+                if eof[idx] { continue; }
+                match process.read(stream, &mut buf) {
+                    Ok(0) => { eof[idx] = true; progress = true; }
+                    Ok(n) => {
+                        count[idx] = count[idx].checked_add(n).ok_or(Failure::OutputLimit)?;
+                        if n > buf.len() || count[idx] > limit[idx] { return Err(Failure::OutputLimit); }
+                        // Drain stderr equally and count it, but never retain
+                        // raw diagnostics from a failed command.
+                        if idx == 0 { bytes.extend_from_slice(&buf[..n]); }
+                        progress = true;
+                    }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                    Err(_) => return Err(Failure::Io),
+                }
+            }
+            let exited = process.exited().map_err(|_| Failure::Io)?;
+            if elapsed() >= timeout { return Err(Failure::Timeout); }
+            if eof == [true, true] && exited { return Ok(bytes); }
+            // One chunk per stream per turn, so a saturated stdout cannot
+            // starve stderr, timeout, or the leader-exit check.
+            if !progress { idle(); }
+        }
+    }
+
+    pub(super) fn collect(
+        process: &mut impl Process,
+        limit: [usize; 2],
+        timeout: Duration,
+        elapsed: impl FnMut() -> Duration,
+        idle: impl FnMut(),
+    ) -> Result<Vec<u8>, Failure> {
+        // Retire the owned process on *every* path, including failed read,
+        // output cap, direct exit with an inherited pipe, and deadline.
+        let drained = drain(process, limit, timeout, elapsed, idle);
+        let success = process.retire()?;
+        match (drained, success) {
+            (Ok(bytes), true) => Ok(bytes),
+            (Ok(_), false) => Err(Failure::Exit),
+            (Err(failure), _) => Err(failure),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, ChildStderr, ChildStdout, Stdio};
+        use std::time::Instant;
+
+        const REAP_GRACE: Duration = Duration::from_secs(1);
+
+        struct OwnedProcess {
+            child: Option<Child>,
+            stdout: Option<ChildStdout>,
+            stderr: Option<ChildStderr>,
+            lost: bool,
+        }
+
+        fn nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                Err(io::Error::last_os_error())
+            } else { Ok(()) }
+        }
+
+        impl OwnedProcess {
+            fn spawn(cmd: &mut Command) -> Result<Self, Failure> {
+                // No shell, and a private process group owned by this exact
+                // spawn. In particular tar's compression helper is in it.
+                cmd.process_group(0).stdin(Stdio::null())
+                    .stdout(Stdio::piped()).stderr(Stdio::piped());
+                let mut child = cmd.spawn().map_err(|_| Failure::Unavailable)?;
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                let mut owned = Self { child: Some(child), stdout, stderr, lost: false };
+                let setup = (|| -> Result<(), Failure> {
+                    let stdout = owned.stdout.as_ref().ok_or(Failure::Io)?;
+                    let stderr = owned.stderr.as_ref().ok_or(Failure::Io)?;
+                    nonblocking(stdout.as_raw_fd()).map_err(|_| Failure::Io)?;
+                    nonblocking(stderr.as_raw_fd()).map_err(|_| Failure::Io)?;
+                    Ok(())
+                })();
+                if let Err(failure) = setup {
+                    // Even a setup failure must propagate uncertain cleanup;
+                    // Drop alone could hide a failed reap and allow publish.
+                    owned.retire()?;
+                    return Err(failure);
+                }
+                Ok(owned)
+            }
+
+            fn defer_reap(mut child: Child) {
+                // A kernel-blocked process may not exit promptly even after
+                // SIGKILL. Transfer the Child handle for reap-only waiting;
+                // never reuse its numeric PID or prolong the caller deadline.
+                let _ = std::thread::Builder::new().name("aurora-diag-reap".into()).spawn(move || {
+                    loop {
+                        match child.wait() {
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        }
+
+        impl Process for OwnedProcess {
+            fn read(&mut self, stream: Stream, buf: &mut [u8]) -> io::Result<usize> {
+                let missing = || io::Error::new(io::ErrorKind::BrokenPipe, "missing diagnostic pipe");
+                match stream {
+                    Stream::Out => self.stdout.as_mut().ok_or_else(missing)?.read(buf),
+                    Stream::Err => self.stderr.as_mut().ok_or_else(missing)?.read(buf),
+                }
+            }
+
+            fn exited(&mut self) -> io::Result<bool> {
+                let child = self.child.as_ref().ok_or_else(|| io::Error::other("missing diagnostic child"))?;
+                // Observe but do not reap. The leader PID remains reserved
+                // while its private group is still addressed during retire.
+                let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+                let rc = unsafe { libc::waitid(libc::P_PID, child.id(), info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ECHILD) { self.lost = true; }
+                    if err.kind() == io::ErrorKind::Interrupted { return Ok(false); }
+                    return Err(err);
+                }
+                Ok(unsafe { info.assume_init().si_pid() } != 0)
+            }
+
+            fn retire(&mut self) -> Result<bool, Failure> {
+                // Perform the non-reaping identity check even on early setup
+                // or pipe-read failure. ECHILD retires numeric group authority.
+                if self.child.is_some() && !self.lost { let _ = self.exited(); }
+                // Close our own pipe handles before terminating any helper.
+                self.stdout.take();
+                self.stderr.take();
+                let Some(mut child) = self.child.take() else { return Err(Failure::Reap); };
+                if self.lost {
+                    // waitid reported ECHILD: the numeric PID/group is no
+                    // longer pinned. Never signal an unrelated process.
+                    return Err(Failure::Reap);
+                }
+                let pid = child.id() as libc::pid_t;
+                if pid > 0 { unsafe { libc::killpg(pid, libc::SIGKILL); } }
+                let _ = child.kill();
+                let start = Instant::now();
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => return Ok(status.success()),
+                        Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return Err(Failure::Reap),
+                        Err(e) if e.kind() != io::ErrorKind::Interrupted => {
+                            Self::defer_reap(child);
+                            return Err(Failure::Reap);
+                        }
+                        _ => {}
+                    }
+                    if start.elapsed() >= REAP_GRACE {
+                        Self::defer_reap(child);
+                        return Err(Failure::Reap);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+
+        impl Drop for OwnedProcess {
+            fn drop(&mut self) {
+                if self.child.is_some() { let _ = self.retire(); }
+            }
+        }
+
+        pub(super) fn run(cmd: &mut Command, timeout: Duration, limit: [usize; 2])
+            -> Result<Vec<u8>, Failure> {
+            let started = Instant::now();
+            let mut process = OwnedProcess::spawn(cmd)?;
+            collect(&mut process, limit, timeout, || started.elapsed(),
+                || std::thread::sleep(Duration::from_millis(5)))
+        }
+    }
+
+    pub(super) fn run(cmd: &mut Command, timeout: Duration, limit: [usize; 2]) -> Result<Vec<u8>, Failure> {
+        #[cfg(target_os = "linux")]
+        { linux::run(cmd, timeout, limit) }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = (cmd, timeout, limit); Err(Failure::Unavailable) }
     }
 }
 
-/// Export a strictly redacted diagnostic bundle (`.tar.gz` via `/usr/bin/tar` or
-/// `python3 -I -B` stdlib `tarfile`, falling back to a redacted directory) for
-/// `--odin-diag-bundle`. Performs zero writes to `/run/vela-npu/power/` or Steam VDFs.
+use bounded_diag::Failure as DiagFailure;
+
+fn checked_diagnostic_redaction(raw: &[u8]) -> Result<String, DiagFailure> {
+    if raw.len() > DIAG_SECTION_LIMIT { return Err(DiagFailure::OutputLimit); }
+    // Lossy conversion or binary/control characters can obscure a sensitive
+    // token boundary. Never publish a partially decoded or truncated body.
+    let text = std::str::from_utf8(raw).map_err(|_| DiagFailure::Redaction)?;
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
+        return Err(DiagFailure::Redaction);
+    }
+    let clean = redact_diagnostic_text(text);
+    if clean.len() > DIAG_SECTION_LIMIT { return Err(DiagFailure::OutputLimit); }
+    Ok(clean)
+}
+
+fn diagnostic_text(result: Result<Vec<u8>, DiagFailure>) -> String {
+    match result.and_then(|bytes| checked_diagnostic_redaction(&bytes)) {
+        Ok(clean) => clean,
+        Err(failure) => failure.safe_status().into(),
+    }
+}
+
+fn run_readonly_cmd_capture(program: &str, args: &[&str]) -> Result<String, DiagFailure> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let result = bounded_diag::run(&mut cmd, DIAG_COLLECT_TIMEOUT, [DIAG_SECTION_LIMIT, DIAG_STDERR_LIMIT]);
+    // If the process hasn't reaped, stop the transaction; do not start
+    // additional collection/archiving while a helper may still own resources.
+    if matches!(&result, Err(DiagFailure::Reap)) { return Err(DiagFailure::Reap); }
+    Ok(diagnostic_text(result))
+}
+
+const DIAG_FILES: [&str; 5] = [
+    "summary.json", "drm_outputs.txt", "decky_inventory.txt", "sway_outputs.txt", "journal_tail.txt",
+];
+
+fn write_diagnostic_sections<T>(
+    sections: [String; 5],
+    mut write: impl FnMut(&str, &[u8]) -> std::io::Result<()>,
+    finish: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    // No archive/directory is returned until all five required files are
+    // successfully written. A caller cannot accidentally ignore a leaf error.
+    for (name, text) in DIAG_FILES.into_iter().zip(sections) {
+        if text.len() > DIAG_SECTION_LIMIT { return Err(format!("diagnostic section {name} exceeded limit")); }
+        write(name, text.as_bytes()).map_err(|e| format!("failed to write {name}: {e}"))?;
+    }
+    finish()
+}
+
+#[derive(Clone, Copy)]
+enum DiagArchiver { Tar, Python }
+
+enum DiagPackage {
+    Archive(Vec<u8>),
+    Directory,
+}
+
+fn choose_diagnostic_package(
+    mut archive: impl FnMut(DiagArchiver) -> Result<Vec<u8>, DiagFailure>,
+) -> Result<DiagPackage, String> {
+    for tool in [DiagArchiver::Tar, DiagArchiver::Python] {
+        match archive(tool) {
+            // Exit success and complete bounded stdout are primary. The gzip
+            // signature/minimum size also reject empty or non-archive stdout.
+            Ok(bytes) if bytes.len() >= 18 && bytes.len() <= DIAG_ARCHIVE_LIMIT
+                && bytes.starts_with(&[0x1f, 0x8b, 8]) =>
+                return Ok(DiagPackage::Archive(bytes)),
+            Err(DiagFailure::Reap) => return Err(DiagFailure::Reap.safe_status().trim().into()),
+            _ => {}
+        }
+    }
+    // Only a complete, already-redacted directory may be returned. Neither
+    // compressor has ever received the final destination as a writable path.
+    Ok(DiagPackage::Directory)
+}
+
+fn pack_diagnostic_directory(staging: &Path) -> Result<DiagPackage, String> {
+    let parent = staging.parent().ok_or("invalid diagnostic staging parent")?;
+    let name = staging.file_name().ok_or("invalid diagnostic staging name")?;
+    choose_diagnostic_package(|tool| {
+        let mut cmd;
+        match tool {
+            DiagArchiver::Tar => {
+                cmd = Command::new("/usr/bin/tar");
+                cmd.args(["-czf", "-", "--no-recursion", "-C"]).arg(parent).arg("--");
+                for file in DIAG_FILES { cmd.arg(Path::new(name).join(file)); }
+                // Do not accept inherited tar options that could redirect
+                // archive output or traversal.
+                cmd.env_remove("TAR_OPTIONS").env_remove("GZIP");
+            }
+            DiagArchiver::Python => {
+                cmd = Command::new("python3");
+                cmd.args(["-I", "-B", "-c",
+                    "import os, sys, tarfile; t=tarfile.open(fileobj=sys.stdout.buffer, mode='w|gz'); [t.add(os.path.join(sys.argv[1], n), arcname=os.path.join(sys.argv[2], n), recursive=False) for n in sys.argv[3:]]; t.close()"])
+                    .arg(staging).arg(name).args(DIAG_FILES);
+            }
+        }
+        bounded_diag::run(&mut cmd, DIAG_ARCHIVE_TIMEOUT, [DIAG_ARCHIVE_LIMIT, DIAG_STDERR_LIMIT])
+    })
+}
+
+fn publish_diagnostic_archive(dest: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("failed to create destination directory: {e}"))?;
+    // Same-directory staging, never opening the final name for writing.
+    // No-clobber preserves any existing archive/configuration, and the
+    // private temporary file is removed on write/sync/persist failure.
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("failed to stage diagnostic archive: {e}"))?;
+    staged.write_all(bytes).and_then(|_| staged.as_file().sync_all())
+        .map_err(|e| format!("failed to write diagnostic archive: {e}"))?;
+    staged.persist_noclobber(dest).map_err(|e| format!("failed to publish diagnostic archive: {}", e.error))?;
+    Ok(dest.to_path_buf())
+}
+
+/// Export a redacted diagnostic bundle (tar or Python, falling back only to
+/// a complete redacted directory). Performs zero writes to system/Steam state.
 pub fn export_diagnostic_bundle(output_path: Option<&Path>) -> Result<PathBuf, String> {
     let pid = std::process::id();
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let staging_name = format!("aurora-diag-{ts}-{pid}");
-    let staging_parent = std::env::temp_dir();
-    let staging_dir = staging_parent.join(&staging_name);
-    std::fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("failed to create staging directory: {e}"))?;
+    // Unique private owner; never reuse a public predictable staging path
+    // or remove another invocation's directory.
+    let staging = tempfile::Builder::new().prefix(&format!("aurora-diag-{ts}-{pid}-"))
+        .tempdir_in(std::env::temp_dir()).map_err(|e| format!("failed to create staging directory: {e}"))?;
+    let staging_dir = staging.path();
 
     let rollback = std::env::current_exe()
         .map(|p| probe_rollback_readiness(&p))
@@ -496,17 +853,20 @@ pub fn export_diagnostic_bundle(output_path: Option<&Path>) -> Result<PathBuf, S
         });
 
     let cached_manifest_path = client::store::config_dir().join("release_manifest.json");
-    let manifest_status = std::fs::read_to_string(&cached_manifest_path)
+    let manifest_status = read_small_diagnostic_text(&cached_manifest_path, DIAG_SECTION_LIMIT)
         .ok()
         .map(|raw| {
-            format!(
-                "{:?}",
-                parse_and_compare_release_manifest(
-                    env!("CARGO_PKG_VERSION"),
-                    option_env!("GITHUB_SHA"),
-                    &raw
-                )
-            )
+            match parse_and_compare_release_manifest(env!("CARGO_PKG_VERSION"),
+                option_env!("GITHUB_SHA"), &raw) {
+                UpdateCheckStatus::UpdateAvailable { latest_version, commit_short } => {
+                    // The parsed version core is safe; arbitrary suffixes in
+                    // cached input are not diagnostic status information.
+                    let (major, minor, patch) = parse_semver_triple(&latest_version).unwrap_or_default();
+                    format!("{:?}", UpdateCheckStatus::UpdateAvailable {
+                        latest_version: format!("{major}.{minor}.{patch}"), commit_short })
+                }
+                other => format!("{other:?}"),
+            }
         })
         .unwrap_or_else(|| "NotChecked".to_owned());
 
@@ -520,71 +880,229 @@ pub fn export_diagnostic_bundle(output_path: Option<&Path>) -> Result<PathBuf, S
         "rollback": rollback,
         "diagnostic_rows": diagnostic_rows(),
     });
-    let summary_text = redact_diagnostic_text(
-        &serde_json::to_string_pretty(&summary)
-            .map_err(|e| format!("failed to serialize summary: {e}"))?,
-    );
-    std::fs::write(staging_dir.join("summary.json"), summary_text)
-        .map_err(|e| format!("failed to write summary.json: {e}"))?;
-    let _ = std::fs::write(
-        staging_dir.join("drm_outputs.txt"),
-        redact_diagnostic_text(&read_drm_outputs_readonly()),
-    );
-    let _ = std::fs::write(
-        staging_dir.join("decky_inventory.txt"),
-        redact_diagnostic_text(&read_decky_inventory_readonly()),
-    );
-    let _ = std::fs::write(
-        staging_dir.join("sway_outputs.txt"),
-        run_readonly_cmd_capture("swaymsg", &["-t", "get_outputs"]),
-    );
-    let _ = std::fs::write(
-        staging_dir.join("journal_tail.txt"),
-        run_readonly_cmd_capture("journalctl", &["--user", "-n", "200", "--no-pager"]),
-    );
+    let summary_raw = serde_json::to_vec_pretty(&summary).map_err(|_| "failed to serialize diagnostic summary")?;
+    let summary_text = checked_diagnostic_redaction(&summary_raw)
+        .map_err(|e| e.safe_status().trim().to_owned())?;
+    // Redaction must not turn the mandatory summary into malformed JSON.
+    serde_json::from_str::<serde_json::Value>(&summary_text)
+        .map_err(|_| "diagnostic summary redaction invalidated JSON")?;
+    let sections = [
+        summary_text,
+        diagnostic_text(Ok(read_drm_outputs_readonly().into_bytes())),
+        diagnostic_text(Ok(read_decky_inventory_readonly().into_bytes())),
+        run_readonly_cmd_capture("swaymsg", &["-t", "get_outputs"]).map_err(|e| e.safe_status().trim().to_owned())?,
+        run_readonly_cmd_capture("journalctl", &["--user", "-n", "200", "--no-pager"]).map_err(|e| e.safe_status().trim().to_owned())?,
+    ];
+    let package = write_diagnostic_sections(sections, |name, bytes| {
+        use std::io::Write;
+        // Even inside our private directory, never follow/overwrite a leaf
+        // that already exists. A short write or sync failure vetoes packing.
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(staging_dir.join(name))?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }, || pack_diagnostic_directory(staging_dir))?;
+    match package {
+        DiagPackage::Archive(bytes) => {
+            let dest = output_path.map(Path::to_path_buf)
+                .unwrap_or_else(|| staging_dir.with_extension("tar.gz"));
+            publish_diagnostic_archive(&dest, &bytes)
+        }
+        DiagPackage::Directory => Ok(staging.keep()),
+    }
+}
 
-    let dest = output_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| staging_parent.join(format!("{staging_name}.tar.gz")));
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
+fn read_small_diagnostic_text(path: &Path, limit: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
     {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create destination directory: {e}"))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err(std::io::Error::other("invalid diagnostic input"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit { return Err(std::io::Error::other("diagnostic input exceeded limit")); }
+    String::from_utf8(bytes).map_err(|_| std::io::Error::other("invalid diagnostic input"))
+}
+
+#[cfg(test)]
+mod diagnostic_bound_tests {
+    use super::*;
+    use bounded_diag::{Process, Stream};
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::io;
+
+    enum Step { Bytes(Vec<u8>), Eof, Block, Error }
+
+    struct FakeProcess {
+        out: VecDeque<Step>,
+        err: VecDeque<Step>,
+        reads: [usize; 2],
+        exited: bool,
+        success: bool,
+        retire_fails: bool,
+        retired: usize,
     }
 
-    let tar_ok = Command::new("/usr/bin/tar")
-        .arg("-czf")
-        .arg(&dest)
-        .arg("-C")
-        .arg(&staging_parent)
-        .arg(&staging_name)
-        .status()
-        .is_ok_and(|s| s.success());
-    if tar_ok {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return Ok(dest);
+    impl FakeProcess {
+        fn new(out: Vec<Step>, err: Vec<Step>) -> Self {
+            Self { out: out.into(), err: err.into(), reads: [0; 2], exited: true,
+                success: true, retire_fails: false, retired: 0 }
+        }
     }
 
-    let py_ok = Command::new("python3")
-        .args([
-            "-I",
-            "-B",
-            "-c",
-            "import sys, tarfile; t = tarfile.open(sys.argv[1], 'w:gz'); t.add(sys.argv[2], arcname=sys.argv[3]); t.close()",
-        ])
-        .arg(&dest)
-        .arg(&staging_dir)
-        .arg(&staging_name)
-        .status()
-        .is_ok_and(|s| s.success());
-    if py_ok {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return Ok(dest);
+    impl Process for FakeProcess {
+        fn read(&mut self, stream: Stream, buf: &mut [u8]) -> io::Result<usize> {
+            let (queue, index) = match stream {
+                Stream::Out => (&mut self.out, 0),
+                Stream::Err => (&mut self.err, 1),
+            };
+            self.reads[index] += 1;
+            match queue.pop_front().unwrap_or(Step::Block) {
+                Step::Bytes(bytes) => {
+                    assert!(bytes.len() <= buf.len());
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+                Step::Eof => Ok(0),
+                Step::Block => Err(io::ErrorKind::WouldBlock.into()),
+                Step::Error => Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+        fn exited(&mut self) -> io::Result<bool> { Ok(self.exited) }
+        fn retire(&mut self) -> Result<bool, DiagFailure> {
+            self.retired += 1;
+            if self.retire_fails { Err(DiagFailure::Reap) } else { Ok(self.success) }
+        }
     }
 
-    // Fallback: return the redacted staging directory itself if neither tar nor python3 is available.
-    Ok(staging_dir)
+    fn run_fake(process: &mut FakeProcess, limit: [usize; 2]) -> Result<Vec<u8>, DiagFailure> {
+        let tick = Cell::new(0u64);
+        bounded_diag::collect(process, limit, std::time::Duration::from_millis(10),
+            || { let at = tick.get(); tick.set(at + 1); std::time::Duration::from_millis(at) }, || {})
+    }
+
+    #[test]
+    fn w52_diag_hung_or_inherited_pipe_times_out_and_retires_exactly_once() {
+        let mut p = FakeProcess::new(vec![Step::Block], vec![Step::Block]);
+        p.exited = false;
+        assert_eq!(run_fake(&mut p, [8, 8]), Err(DiagFailure::Timeout));
+        assert_eq!(p.retired, 1);
+        assert!(p.reads[0] > 0 && p.reads[1] > 0);
+        let mut inherited = FakeProcess::new(vec![Step::Eof], vec![Step::Block]);
+        // Leader exited but a helper still owns stderr.
+        assert_eq!(run_fake(&mut inherited, [8, 8]), Err(DiagFailure::Timeout));
+        assert_eq!(inherited.retired, 1);
+        inherited.retire_fails = true;
+        assert_eq!(run_fake(&mut inherited, [8, 8]), Err(DiagFailure::Reap));
+        assert_eq!(inherited.retired, 2);
+    }
+
+    #[test]
+    fn w52_diag_dual_stream_caps_reap_and_discard_all_failed_output() {
+        let mut p = FakeProcess::new(
+            vec![Step::Bytes(b"ab".to_vec()), Step::Bytes(b"cd".to_vec()), Step::Eof],
+            vec![Step::Bytes(b"xx".to_vec()), Step::Bytes(b"yy".to_vec()), Step::Eof]);
+        assert_eq!(run_fake(&mut p, [4, 4]), Ok(b"abcd".to_vec()));
+        assert_eq!(p.reads, [3, 3]);
+        assert_eq!(p.retired, 1);
+        for limits in [[3, 8], [8, 3]] {
+            let mut p = FakeProcess::new(
+                vec![Step::Bytes(b"ab".to_vec()), Step::Bytes(b"cd".to_vec()), Step::Eof],
+                vec![Step::Bytes(b"xy".to_vec()), Step::Bytes(b"z!".to_vec()), Step::Eof]);
+            assert_eq!(run_fake(&mut p, limits), Err(DiagFailure::OutputLimit));
+            assert_eq!(p.retired, 1);
+        }
+        let mut nonzero = FakeProcess::new(vec![Step::Bytes(b"token=RAW".to_vec()), Step::Eof],
+            vec![Step::Bytes(b"secret=RAW".to_vec()), Step::Eof]);
+        nonzero.success = false;
+        let safe = diagnostic_text(run_fake(&mut nonzero, [32, 32]));
+        assert_eq!(safe, DiagFailure::Exit.safe_status());
+        assert!(!safe.contains("RAW"));
+        let mut broken = FakeProcess::new(vec![Step::Error], vec![]);
+        assert_eq!(run_fake(&mut broken, [8, 8]), Err(DiagFailure::Io));
+        assert_eq!(broken.retired, 1);
+    }
+
+    #[test]
+    fn w52_diag_redaction_is_whole_body_or_safe_status_never_partial() {
+        let clean = diagnostic_text(Ok(b"cookie=EARLY password=LATE\nnormal\n".to_vec()));
+        assert!(!clean.contains("EARLY") && !clean.contains("LATE"));
+        assert!(clean.contains("<REDACTED>") && clean.contains("normal"));
+        let embedded = diagnostic_text(Ok(b"credential=Bearer RAW_AUTH\njwt=eyJRAW.one.two\n".to_vec()));
+        assert!(!embedded.contains("RAW_AUTH") && !embedded.contains("eyJRAW"));
+        assert!(embedded.contains("<REDACTED_TOKEN>"));
+        assert_eq!(diagnostic_text(Ok(vec![b'a', 0xff, b'b'])), DiagFailure::Redaction.safe_status());
+        assert_eq!(diagnostic_text(Ok(b"secret\0RAW".to_vec())), DiagFailure::Redaction.safe_status());
+        assert_eq!(diagnostic_text(Ok(vec![b'x'; DIAG_SECTION_LIMIT + 1])), DiagFailure::OutputLimit.safe_status());
+    }
+
+    #[test]
+    fn w52_diag_each_required_write_failure_prevents_any_archive_publication() {
+        for bad in DIAG_FILES {
+            let finished = Cell::new(false);
+            let mut names = Vec::new();
+            let result = write_diagnostic_sections(std::array::from_fn(|_| "redacted mock".into()), |name, _| {
+                names.push(name.to_owned());
+                if name == bad { Err(io::ErrorKind::PermissionDenied.into()) } else { Ok(()) }
+            }, || { finished.set(true); Ok(()) });
+            assert!(result.unwrap_err().contains(bad));
+            assert!(!finished.get());
+            assert_eq!(names.last().map(String::as_str), Some(bad));
+        }
+        let mut names = Vec::new();
+        assert_eq!(write_diagnostic_sections(std::array::from_fn(|_| "redacted mock".into()), |name, _| {
+            names.push(name.to_owned()); Ok(())
+        }, || Ok("finished")), Ok("finished"));
+        assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), DIAG_FILES);
+    }
+
+    #[test]
+    fn w52_diag_archive_selection_success_fallback_and_reap_failure_are_distinct() {
+        // This is a mock compressor receipt, not a real generated archive.
+        let mock = || { let mut v = vec![0u8; 18]; v[..3].copy_from_slice(&[0x1f, 0x8b, 8]); v };
+        let mut calls = 0;
+        let package = choose_diagnostic_package(|tool| {
+            calls += 1;
+            assert!(matches!(tool, DiagArchiver::Tar));
+            Ok(mock())
+        }).unwrap();
+        assert!(matches!(package, DiagPackage::Archive(bytes) if bytes == mock()));
+        assert_eq!(calls, 1);
+        let mut calls = 0;
+        let package = choose_diagnostic_package(|tool| {
+            calls += 1;
+            match tool { DiagArchiver::Tar => Err(DiagFailure::Timeout), DiagArchiver::Python => Ok(mock()) }
+        }).unwrap();
+        assert!(matches!(package, DiagPackage::Archive(bytes) if bytes == mock()));
+        assert_eq!(calls, 2);
+        assert!(matches!(choose_diagnostic_package(|_| Ok(vec![0, 1])).unwrap(), DiagPackage::Directory));
+        let mut calls = 0;
+        assert!(choose_diagnostic_package(|_| { calls += 1; Err(DiagFailure::Reap) }).is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn w52_diag_publish_staged_bytes_never_overwrite_existing_fixture() {
+        // Isolated synthetic paths only; no archive tool or actual logs.
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("fixture.tar.gz");
+        std::fs::write(&destination, b"existing fixture").unwrap();
+        assert!(publish_diagnostic_archive(&destination, b"new synthetic bytes").is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing fixture");
+        let fresh = dir.path().join("fresh.tar.gz");
+        assert_eq!(publish_diagnostic_archive(&fresh, b"complete synthetic bytes").unwrap(), fresh);
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"complete synthetic bytes");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "only final fixture names remain");
+    }
 }
 
 pub(crate) fn update_rehearsal_enabled() -> bool {
