@@ -380,7 +380,17 @@ pub(crate) fn native_reader_owner(state: &State) -> Option<(SteamId, u64)> {
     (stamp.owner == state.steam_id && stamp.generation != 0).then_some((stamp.owner, stamp.generation))
 }
 
-type ReaderFocus<'a> = &'a mut dyn FnMut(&Ui, &egui::Response) -> bool;
+/// The native host is the sole arbiter of a fresh, visible contact/confirm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReaderAdmission { None, Confirm, Pointer }
+
+enum ReaderFocus<'a> {
+    Witnessed(&'a mut dyn FnMut(&Ui, &egui::Response) -> ReaderAdmission),
+    // Retain the existing isolated guide-painter fixture API, not a second
+    // production path for unscoped native pointer dispatch.
+    #[cfg(test)]
+    Fixture(&'a mut dyn FnMut(&Ui, &egui::Response) -> bool),
+}
 
 /// A frame's choices are owned by one login, app and reader visit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,8 +484,19 @@ impl<'a> Io<'a> {
             native_app: None, reader_visit: None, reader_hit: None, reader_choice: None, reader_scroll: 0.0, focus: None }
     }
 
-    pub(crate) fn new_reader(state: &'a State, visit: ReaderVisit, focus: ReaderFocus<'a>, reader_scroll: f32) -> Self {
-        Self { native_app: Some(visit.app), reader_visit: Some(visit), focus: Some(focus), reader_scroll, ..Self::new(state, false) }
+    pub(crate) fn new_witnessed_reader(
+        state: &'a State, visit: ReaderVisit,
+        focus: &'a mut dyn FnMut(&Ui, &egui::Response) -> ReaderAdmission, reader_scroll: f32,
+    ) -> Self {
+        Self { native_app: Some(visit.app), reader_visit: Some(visit),
+            focus: Some(ReaderFocus::Witnessed(focus)), reader_scroll, ..Self::new(state, false) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_reader(state: &'a State, visit: ReaderVisit,
+        focus: &'a mut dyn FnMut(&Ui, &egui::Response) -> bool, reader_scroll: f32) -> Self {
+        Self { native_app: Some(visit.app), reader_visit: Some(visit),
+            focus: Some(ReaderFocus::Fixture(focus)), reader_scroll, ..Self::new(state, false) }
     }
 
     pub(crate) fn finish_reader(self, visit: ReaderVisit) -> (Vec<Command>, Option<ReaderChoice>) {
@@ -487,10 +508,24 @@ impl<'a> Io<'a> {
 
     fn hit(&mut self, ui: &Ui, response: &egui::Response) -> Option<ReaderHit> {
         if !ui.is_enabled() || !response.enabled() { return None; }
-        let confirm = self.focus.as_mut().is_some_and(|hit| hit(ui, response));
-        let source = if confirm { ReaderSource::Confirm }
-            else if response.clicked() { ReaderSource::Pointer }
-            else { return None };
+        let source = match self.focus.as_mut() {
+            Some(ReaderFocus::Witnessed(hit)) => match hit(ui, response) {
+                ReaderAdmission::Confirm => ReaderSource::Confirm,
+                ReaderAdmission::Pointer if response.clicked() => ReaderSource::Pointer,
+                // Direct retry/header actions use hit() before host applies
+                // a ReaderChoice. A clicked Response alone is insufficient.
+                _ => return None,
+            },
+            #[cfg(test)]
+            Some(ReaderFocus::Fixture(hit)) => {
+                if hit(ui, response) { ReaderSource::Confirm }
+                else if response.clicked() { ReaderSource::Pointer }
+                else { return None; }
+            }
+            // Non-native desktop hub keeps its ordinary egui path.
+            None if response.clicked() => ReaderSource::Pointer,
+            None => return None,
+        };
         Some(ReaderHit { source, anchor: Some(response.id) })
     }
 
@@ -1453,6 +1488,51 @@ fn file_query(app: AppId, kind: FileKind, l: &ListState, per_page: u32, page: u3
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_native_direct_retry_requires_witnessed_pointer_or_confirm() {
+        use super::*;
+        use egui::{Event as E, Modifiers, PointerButton, RawInput, pos2, vec2};
+        let state = State::default();
+        let visit = ReaderVisit { app: 42, generation: 9, token: 11 };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 530.0));
+        let draw = |ctx: &egui::Context, events: Vec<E>, admission: ReaderAdmission| {
+            let mut raw_clicked = false;
+            let mut center = None;
+            let mut retry = false;
+            let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let mut witness = |_: &Ui, response: &egui::Response| {
+                    raw_clicked |= response.clicked();
+                    center = Some(response.rect.center());
+                    admission
+                };
+                let mut io = Io::new_witnessed_reader(&state, visit, &mut witness, 0.0);
+                // The real direct guide/forum error button returns its hit
+                // before a ReaderChoice is applied. No actual request here.
+                retry = reader_error(&mut io, ui, &Theme::default(), "fixture");
+                assert!(io.cmds.is_empty(), "fixture never performs a read");
+            });
+            output.textures_delta.clear();
+            (raw_clicked, retry, center)
+        };
+        for (admission, expected) in [(ReaderAdmission::None, false), (ReaderAdmission::Pointer, true)] {
+            let ctx = egui::Context::default();
+            let (_, retry, center) = draw(&ctx, vec![], admission);
+            assert!(!retry, "no raw contact");
+            let pos = center.unwrap();
+            assert!(!draw(&ctx, vec![E::PointerMoved(pos), E::PointerButton {
+                pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+            }], admission).1);
+            let (raw_clicked, retry, _) = draw(&ctx, vec![E::PointerButton {
+                pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+            }], admission);
+            assert!(raw_clicked, "the real error control reports a click");
+            assert_eq!(retry, expected, "raw clicks cannot outrun the native host witness");
+        }
+        let ctx = egui::Context::default();
+        let (clicked, retry, _) = draw(&ctx, vec![], ReaderAdmission::Confirm);
+        assert!(!clicked && retry, "fresh host confirm remains independent of pointer");
+    }
+
     use super::*;
 
 

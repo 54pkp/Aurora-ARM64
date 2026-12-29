@@ -3,7 +3,7 @@
 use super::super::{input::Press, menu::RunningGuidesOrigin, nav_sound, osk};
 use super::{BigPicture, Frame, Page, Place};
 use super::community_news::{ReaderRowsPaint, reader_pointer_edges};
-use crate::builtin::hub::{self, HubTab, HubView, Io, ReaderChoice, ReaderUpdate, ReaderVisit, View};
+use crate::builtin::hub::{self, HubTab, HubView, Io, ReaderAdmission, ReaderChoice, ReaderUpdate, ReaderVisit, View};
 use client::{Command, hub::Request};
 use egui::{Id, Rect, Ui};
 use i18n::t;
@@ -628,6 +628,9 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     } else {
         None
     };
+    // One hardware confirmation owns this batch. A coincident pointer on
+    // a different row cannot enqueue an early retry before that A resolves.
+    let controller_confirm_pending = confirm.is_some();
     let desired = reader.requested_focus;
     let mut recovered = false;
     let mut pointer_replaced_anchor = false;
@@ -637,7 +640,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     let (commands, choice) = {
         let mut focus = |row_ui: &Ui, response: &egui::Response| {
             if !response.enabled() || !row_ui.is_enabled() {
-                return false;
+                return ReaderAdmission::None;
             }
             let clip = row_ui.clip_rect().intersect(area).intersect(ctx.content_rect());
             let fully_shown=reader_confirm_visible(response.rect,response.interact_rect,clip);
@@ -647,7 +650,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             // A removed or failed list row cannot supply the old return
             // anchor. Let an explicit new press take over, never a release
             // inherited from the child, a clipped row, or changed geometry.
-            let replaces = reader_pointer_replaces_anchor(
+            let replaces = !controller_confirm_pending && reader_pointer_replaces_anchor(
                 desired, response.id, response.rect, stable, pointer_down,
             );
             pointer_replaced_anchor |= replaces;
@@ -662,8 +665,12 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             if hit.focused && bp.focus.moved && !clip.contains_rect(response.rect) {
                 response.scroll_to_me(Some(egui::Align::Center));
             }
+            let admitted_pointer = response.clicked()
+                && !controller_confirm_pending
+                && pointer_admitted == 0 && !invalid_pointer
+                && (desired.is_none() || replaces) && pointer && !bp.focus.moved;
             if response.clicked() {
-                if (desired.is_none() || replaces) && pointer && !bp.focus.moved {
+                if admitted_pointer {
                     pointer_admitted += 1;
                     hub::rich::witness_guide_index_hit(row_ui, response.id);
                 } else {
@@ -671,20 +678,20 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
                 }
             }
             if confirm != Some(response.id) {
-                return false;
+                return if admitted_pointer { ReaderAdmission::Pointer } else { ReaderAdmission::None };
             }
             confirm.take();
             if desired.is_none() && stable {
                 controller_admitted=true;
-                true
+                ReaderAdmission::Confirm
             } else {
                 // Reveal without navigating or replaying this A; only a new
                 // confirm on the fully visible row can perform the action.
                 response.scroll_to_me(Some(egui::Align::Center));
-                false
+                ReaderAdmission::None
             }
         };
-        let mut io = Io::new_reader(&f.app.state, visit.key(), &mut focus, scroll_delta);
+        let mut io = Io::new_witnessed_reader(&f.app.state, visit.key(), &mut focus, scroll_delta);
         reader.view.show(&mut child, &f.t, &mut io);
         io.finish_reader(visit.key())
     };
