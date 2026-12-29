@@ -8135,7 +8135,7 @@ fn draw_properties_inner(
                         } else if let Some(code) = language_codes.get(idx)
                             && idx != language_selected
                             && let Some(scope) = game_language::preference_scope(f, id)
-                            && game_language::save_preference(f, scope, &snap.language, code)
+                            && game_language::save_preference(f, scope, &snap.language, code, installed.as_ref())
                         {
                             // Only the existing native reviewer may plan or confirm an actual
                             // download, and only after the preference has a real readback.
