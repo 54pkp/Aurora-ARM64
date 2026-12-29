@@ -78,6 +78,31 @@ pub struct Output {
     held: Vec<f32>,
 }
 
+// Always retire the local buffered state, even when the server rejected the
+// flush. Only the local playback retirement path consumes that raw result.
+fn flush_reset_state(
+    held: &mut Vec<f32>,
+    running: &mut bool,
+    written: &mut u64,
+    last: &mut f64,
+    flush: impl FnOnce(&mut c_int) -> c_int,
+) -> (c_int, c_int) {
+    let mut error = 0;
+    let status = flush(&mut error);
+    held.clear();
+    *running = false;
+    *written = 0;
+    *last = 0.0;
+    (status, error)
+}
+
+fn checked_flush_result((status, error): (c_int, c_int)) -> Result<()> {
+    if status < 0 {
+        return Err(format!("audio output flush failed (PulseAudio error {error})"));
+    }
+    Ok(())
+}
+
 impl Output {
     pub fn new(rate: u32, channels: u16) -> Result<Self> {
         let api = api().ok_or("PulseAudio isn't available (libpulse-simple)")?;
@@ -163,15 +188,27 @@ impl Output {
         Ok(())
     }
 
-    /// Drop what's buffered (a seek).
+    fn flush_and_reset(&mut self) -> (c_int, c_int) {
+        let flush = self.api.flush;
+        let stream = self.s;
+        flush_reset_state(
+            &mut self.held,
+            &mut self.running,
+            &mut self.written,
+            &mut self.last,
+            |error| unsafe { flush(stream, error) },
+        )
+    }
+
+    /// Drop what's buffered (a seek). Keep the legacy best-effort contract.
     pub fn reset(&mut self) -> Result<()> {
-        let mut err = 0;
-        unsafe { (self.api.flush)(self.s, &mut err) };
-        self.held.clear();
-        self.running = false;
-        self.written = 0;
-        self.last = 0.0;
+        let _ = self.flush_and_reset();
         Ok(())
+    }
+
+    /// Local PCM retirement must know whether the native server discarded its queue.
+    pub(crate) fn reset_checked(&mut self) -> Result<()> {
+        checked_flush_result(self.flush_and_reset())
     }
 
     pub fn set_volume(&mut self, v: f32) -> Result<()> {
@@ -187,5 +224,45 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         unsafe { (self.api.free)(self.s) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w52_pulse_checked_flush_clears_state_and_reports_c_status() {
+        // The shim supplies the C status and out error without loading Pulse.
+        for (status, error) in [(0, 0), (0, 29), (-1, 29), (c_int::MIN, 0)] {
+            let mut held = vec![0.25, -0.25];
+            let mut running = true;
+            let mut written = 1_920;
+            let mut last = 0.04;
+            let mut calls = 0;
+            let outcome = flush_reset_state(
+                &mut held, &mut running, &mut written, &mut last,
+                |reported| {
+                    calls += 1;
+                    assert_eq!(*reported, 0);
+                    *reported = error;
+                    status
+                },
+            );
+            assert_eq!(calls, 1);
+            assert_eq!(outcome, (status, error));
+            assert!(held.is_empty());
+            assert!(!running);
+            assert_eq!(written, 0);
+            assert_eq!(last, 0.0);
+            if status < 0 {
+                assert_eq!(
+                    checked_flush_result(outcome),
+                    Err(format!("audio output flush failed (PulseAudio error {error})")),
+                );
+            } else {
+                assert_eq!(checked_flush_result(outcome), Ok(()));
+            }
+        }
     }
 }

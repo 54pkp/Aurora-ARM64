@@ -1505,7 +1505,7 @@ impl Pcm {
 
     fn clear_sink(&mut self) -> Result<(),String> {
         self.started=false;
-        self.retirement.clear(&mut self.out, crate::pulse::Output::stop, crate::pulse::Output::reset)
+        self.retirement.clear(&mut self.out, crate::pulse::Output::stop, crate::pulse::Output::reset_checked)
     }
 
     /// No output device is even opened before the matching video epoch is
@@ -1656,11 +1656,21 @@ mod playback_contract {
                 if stop_ok { Ok(()) } else { Err("old stop failed".into()) }
             }, |_| {
                 reset.set(true);
-                if reset_ok { Ok(()) } else { Err("old flush failed".into()) }
+                if reset_ok { Ok(()) } else {
+                    Err("audio output flush failed (PulseAudio error 29)".into())
+                }
             });
             assert!(stopped.get() && reset.get());
             assert!(slot.is_none() && dropped.get() == 1);
             assert_eq!(early.is_ok(), stop_ok && reset_ok);
+            let expected_error = if !stop_ok {
+                Some("old stop failed")
+            } else if !reset_ok {
+                Some("audio output flush failed (PulseAudio error 29)")
+            } else {
+                None
+            };
+            assert_eq!(early.as_ref().err().map(String::as_str), expected_error);
             let outer = retirement.clear(&mut slot,
                 |_| panic!("cleared sink cannot be stopped again"),
                 |_| panic!("cleared sink cannot be reset again"));
