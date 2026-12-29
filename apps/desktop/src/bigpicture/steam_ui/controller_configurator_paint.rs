@@ -1293,6 +1293,33 @@ pub(crate) fn paint_summary_flow(
     bottom_columns: &[SummaryCalloutGroup<'_>],
     flow: Option<SummaryFlow<'_>>,
 ) -> SummaryLayout {
+    paint_summary_flow_with_read_only_focus(
+        p, view, scale, device, header_title, family, left_rows, right_rows, bottom_columns, flow, None,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SummaryReadOnlyTarget {
+    SideRow { left: bool, index: usize },
+    BottomGroup { index: usize },
+}
+
+/// Give the read-only host the very same rectangles used to paint the diagram.
+/// The optional callback supplies focus appearance only, never edit intents.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_summary_flow_with_read_only_focus(
+    p: &Painter,
+    view: Rect,
+    scale: f32,
+    device: SummaryDeviceKind,
+    header_title: Option<&str>,
+    family: paint::GlyphFamily,
+    left_rows: &[SummaryCalloutRow<'_>],
+    right_rows: &[SummaryCalloutRow<'_>],
+    bottom_columns: &[SummaryCalloutGroup<'_>],
+    flow: Option<SummaryFlow<'_>>,
+    mut read_only_focus: Option<&mut dyn FnMut(SummaryReadOnlyTarget, Rect) -> bool>,
+) -> SummaryLayout {
     let s = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(view) || !view.is_positive() {
         return SummaryLayout::compute(view, s);
@@ -1357,10 +1384,14 @@ pub(crate) fn paint_summary_flow(
         (false, if device == SummaryDeviceKind::SteamDeck { 79.0 } else { 134.5 }, right_rows),
     ].into_iter().enumerate() {
         let mut stage_y = start;
-        for &row in rows {
+        for (index, &row) in rows.iter().enumerate() {
             let mut rect = layout.side_row_rect(is_left, stage_y, row.tall);
             let height = summary_side_row_height(&p, rect, row, is_left, layout.stage_scale);
             rect.max.y = rect.top() + height;
+            let mut row = row;
+            if let Some(focus) = read_only_focus.as_deref_mut() {
+                row.focused |= focus(SummaryReadOnlyTarget::SideRow { left: is_left, index }, rect);
+            }
             paint_summary_callout_row(&p, rect, row, is_left, family, layout.stage_scale);
             stage_y += height / layout.stage_scale;
         }
@@ -1402,6 +1433,7 @@ pub(crate) fn paint_summary_flow(
             let x = layout.stage_origin.x + x_stage * ss;
             let col_w = (right - x_stage - 5.0).clamp(1.0, 135.0) * ss;
             let mut y = layout.bottom_y;
+            let plate = read_only_focus.as_ref().map(|_| p.add(Shape::Noop));
             let header = summary_heading(&p, col.heading, col_w, ss);
             let h = header.size().y;
             let cy = summary_text_y(y, y + 8.7 * ss, h, ss);
@@ -1426,6 +1458,14 @@ pub(crate) fn paint_summary_flow(
                 let cy = summary_text_y(y, g_rect.center().y - 0.95 * ss, h, ss);
                 paint::line_galley(&p, pos2(text_x, cy), Align2::LEFT_CENTER, row.label, galley, ink);
                 y += summary_text_step(y, cy, h, step, ss);
+            }
+            if let (Some(plate), Some(focus)) = (plate, read_only_focus.as_deref_mut()) {
+                let rect = Rect::from_min_max(pos2(x, layout.bottom_y), pos2(x + col_w, y));
+                if focus(SummaryReadOnlyTarget::BottomGroup { index: idx }, rect) {
+                    p.set(plate, Shape::rect_filled(
+                        rect, primitives::corner_radius(SUMMARY_ROW_RADIUS_CSS * ss), SUMMARY_FOCUS_BG,
+                    ));
+                }
             }
             layout.content_bottom = layout.content_bottom.max(y);
         }
