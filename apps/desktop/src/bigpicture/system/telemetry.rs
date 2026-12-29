@@ -1714,6 +1714,324 @@ fn read_vpower_value(key: &str) -> Option<String> {
     (s.len() <= 64).then_some(s)
 }
 
+// Automatic ROOT saver source is deliberately independent from the battery
+// percentage/status tuple and from Settings' idle/sleep readback. A healthy
+// firmware AC observation can stand alone; a missing/contradictory one cannot
+// borrow a charge direction, percentage, sysfs fallback or older source.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const SAVER_ORIGIN_POLL: Duration = Duration::from_secs(5);
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const SAVER_ORIGIN_TTL: Duration = Duration::from_secs(15);
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const SAVER_ORIGIN_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SaverPowerVisit {
+    owner: model::SteamId,
+    login: u64,
+    playing_revision: u64,
+    visit: u64,
+    wake_epoch: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SaverPowerTicket {
+    visit: SaverPowerVisit,
+    context_revision: u64,
+    serial: u64,
+    started: Instant,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SaverPowerReceipt {
+    ticket: SaverPowerTicket,
+    source: super::power::IdlePowerSource,
+    // Changes only on a new/non-contiguous source; a normal same-source
+    // refresh must not reset the minutes-long idle eligibility interval.
+    generation: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl SaverPowerReceipt {
+    fn fresh(self, now: Instant) -> bool {
+        now.checked_duration_since(self.ticket.started).is_some_and(|age| age < SAVER_ORIGIN_TTL)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Default)]
+struct SaverPowerCache {
+    visit: Option<SaverPowerVisit>,
+    context_revision: u64,
+    serial: u64,
+    source_generation: u64,
+    pending: Option<SaverPowerTicket>,
+    last_attempt: Option<Instant>,
+    accepted: Option<SaverPowerReceipt>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl SaverPowerCache {
+    fn enter(&mut self, visit: Option<SaverPowerVisit>) {
+        if self.visit == visit { return; }
+        // Keep the old actual worker owned until it drains; this generation
+        // can no longer publish, even after an A -> B -> A visit round trip.
+        self.context_revision = self.context_revision.saturating_add(1);
+        self.visit = if self.context_revision == u64::MAX { None } else { visit };
+        self.accepted = None;
+        self.last_attempt = None;
+    }
+
+    fn begin(&mut self, visit: SaverPowerVisit, now: Instant)
+        -> (Option<(super::power::IdlePowerSource, u64)>, Option<SaverPowerTicket>)
+    {
+        self.enter(Some(visit));
+        if self.visit != Some(visit) { return (None, None); }
+        if self.accepted.is_some_and(|r| !r.fresh(now)) { self.accepted = None; }
+        let value = self.accepted.map(|r| (r.source, r.generation));
+        let due = self.last_attempt.is_none_or(|at|
+            now.checked_duration_since(at).is_none_or(|age| age >= SAVER_ORIGIN_POLL));
+        if self.pending.is_some() || !due { return (value, None); }
+        let Some(serial) = self.serial.checked_add(1) else {
+            self.accepted = None;
+            return (None, None);
+        };
+        self.serial = serial;
+        let ticket = SaverPowerTicket { visit, context_revision: self.context_revision, serial, started: now };
+        self.last_attempt = Some(now);
+        self.pending = Some(ticket);
+        (value, Some(ticket))
+    }
+
+    fn permits(&self, ticket: SaverPowerTicket, wake_epoch: u64) -> bool {
+        self.pending == Some(ticket) && self.visit == Some(ticket.visit)
+            && self.context_revision == ticket.context_revision
+            && ticket.visit.wake_epoch == wake_epoch
+    }
+
+    fn finish(&mut self, ticket: SaverPowerTicket, now: Instant, wake_epoch: u64,
+        source: Option<super::power::IdlePowerSource>)
+    {
+        if self.pending != Some(ticket) { return; }
+        let current = self.permits(ticket, wake_epoch);
+        self.pending = None;
+        if !current {
+            // On a wake without a new ROOT pass, the old accepted value
+            // must also disappear immediately.
+            if self.visit.is_some_and(|v| v.wake_epoch != wake_epoch) { self.enter(None); }
+            return;
+        }
+        let timely = now.checked_duration_since(ticket.started)
+            .is_some_and(|age| age < SAVER_ORIGIN_PROBE_BUDGET);
+        let previous = self.accepted.take();
+        let Some(source) = source.filter(|_| timely) else { return; };
+        let generation = previous.filter(|r| r.source == source && r.fresh(now)
+            && r.ticket.started < ticket.started && r.ticket.context_revision == ticket.context_revision)
+            .map(|r| r.generation).or_else(|| self.source_generation.checked_add(1));
+        let Some(generation) = generation else { return; };
+        self.source_generation = generation;
+        self.accepted = Some(SaverPowerReceipt { ticket, source, generation });
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn confirmed_saver_power_source(mut read: impl FnMut() -> Option<String>) -> Option<super::power::IdlePowerSource> {
+    let first = super::power::parse_idle_power_source(&read()?)?;
+    let second = super::power::parse_idle_power_source(&read()?)?;
+    (first == second).then_some(first)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn saver_power_cache_id() -> egui::Id { egui::Id::unique("root-automatic-saver-power-origin") }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl SystemStatus {
+    /// Requested only from an eligible automatic ROOT draw; cached readback
+    /// from the original bounded background ticket, never I/O on UI thread.
+    pub(crate) fn saver_power_origin(ctx: &egui::Context, owner: model::SteamId,
+        login: u64, playing_revision: u64, visit: u64, wake_epoch: u64)
+        -> Option<(super::power::IdlePowerSource, u64)>
+    {
+        #[cfg(test)]
+        { let _ = (ctx, owner, login, playing_revision, visit, wake_epoch); None }
+        #[cfg(not(test))]
+        {
+            if crate::odin_resume::recovery::global_wake_epoch() != wake_epoch {
+                Self::retire_saver_power_origin(ctx);
+                return None;
+            }
+            let now = Instant::now();
+            let visit = SaverPowerVisit { owner, login, playing_revision, visit, wake_epoch };
+            let key = saver_power_cache_id();
+            let (value, ticket) = ctx.data_mut(|d| {
+                let mut st = d.get_temp::<SaverPowerCache>(key).unwrap_or_default();
+                let out = st.begin(visit, now);
+                d.insert_temp(key, st);
+                out
+            });
+            // The preference timer may be minutes long, and initial AC may be
+            // unknown. Retry only on a real eligible ROOT draw, never a spin.
+            ctx.request_repaint_after(SAVER_ORIGIN_POLL);
+            if let Some(ticket) = ticket {
+                fn complete(ctx: &egui::Context, ticket: SaverPowerTicket, source: Option<super::power::IdlePowerSource>) {
+                    let epoch = crate::odin_resume::recovery::global_wake_epoch();
+                    ctx.data_mut(|d| {
+                        if let Some(mut st) = d.get_temp::<SaverPowerCache>(saver_power_cache_id()) {
+                            st.finish(ticket, Instant::now(), epoch, source);
+                            d.insert_temp(saver_power_cache_id(), st);
+                        }
+                    });
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                let worker = ctx.clone();
+                let spawned = std::thread::Builder::new().name("aurora-saver-power-origin".into()).spawn(move || {
+                    let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| confirmed_saver_power_source(|| {
+                        let epoch = crate::odin_resume::recovery::global_wake_epoch();
+                        let allowed = worker.data(|d| d.get_temp::<SaverPowerCache>(saver_power_cache_id())
+                            .is_some_and(|st| st.permits(ticket, epoch)))
+                            && Instant::now().checked_duration_since(ticket.started)
+                                .is_some_and(|age| age < SAVER_ORIGIN_PROBE_BUDGET);
+                        // Existing allowlisted regular, non-followed, nonblocking
+                        // AC firmware read. No battery, device-control or Settings I/O.
+                        allowed.then(|| read_vpower_value("ac_status")).flatten()
+                    }))).unwrap_or(None);
+                    complete(&worker, ticket, source);
+                });
+                if spawned.is_err() { complete(ctx, ticket, None); }
+            }
+            if crate::odin_resume::recovery::global_wake_epoch() != wake_epoch {
+                Self::retire_saver_power_origin(ctx);
+                None
+            } else { value }
+        }
+    }
+
+    pub(crate) fn retire_saver_power_origin(ctx: &egui::Context) {
+        ctx.data_mut(|d| {
+            if let Some(mut st) = d.get_temp::<SaverPowerCache>(saver_power_cache_id()) {
+                st.enter(None);
+                d.insert_temp(saver_power_cache_id(), st);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod saver_power_origin_tests {
+    use super::*;
+    use super::super::power::IdlePowerSource::{Ac, Battery as OnBattery};
+
+    fn visit() -> SaverPowerVisit {
+        SaverPowerVisit { owner: 42, login: 3, playing_revision: 7, visit: 9, wake_epoch: 4 }
+    }
+
+    #[test]
+    fn w52_saver_power_source_independent_of_bad_percent_charge_and_pack_absence() {
+        let fallback = |charge| Battery::Present { percent: Some(100), charge, details: Details::default() };
+        for (ac, charge, source) in [("offline", Charge::Stopped, OnBattery), ("online", Charge::Discharging, Ac)] {
+            let invalid = |key: &str| match key {
+                "ac_status" => Some(ac.to_owned()),
+                "battery_percent" => Some("invalid".into()),
+                _ => None,
+            };
+            // The old composite returns None, and the fallback would choose
+            // the opposite AC policy. The new proof needs no valid pack.
+            assert!(vpower_sample(invalid, fallback(charge)).is_none());
+            assert_eq!(confirmed_saver_power_source(|| invalid("ac_status")), Some(source));
+            assert!(vpower_sample(invalid, Battery::Absent).is_none());
+            assert!(vpower_sample(invalid, Battery::Unknown).is_none());
+        }
+        let mut two = ["online", "offline"].into_iter();
+        assert_eq!(confirmed_saver_power_source(|| two.next().map(str::to_owned)), None);
+        let mut second_missing = [Some("online"), None].into_iter();
+        assert_eq!(confirmed_saver_power_source(|| second_missing.next().flatten().map(str::to_owned)), None);
+        for invalid in ["", "Full", "Stopped", "Discharging", "1\n0", "online\noffline"] {
+            assert_eq!(confirmed_saver_power_source(|| Some(invalid.to_owned())), None);
+        }
+    }
+
+    #[test]
+    fn w52_saver_power_origin_refresh_switch_loss_and_expiry_are_exact() {
+        let mut cache = SaverPowerCache::default();
+        let t = Instant::now();
+        let v = visit();
+        let secs = |n| t + Duration::from_secs(n);
+        let (value, first) = cache.begin(v, t);
+        assert!(value.is_none());
+        let first = first.unwrap();
+        assert_eq!(cache.begin(v, t), (None, None), "single flight");
+        cache.finish(first, t + Duration::from_millis(10), v.wake_epoch, Some(Ac));
+        let (value, next) = cache.begin(v, secs(5));
+        let ac = value.unwrap();
+        assert_eq!(ac.0, Ac);
+        let next = next.unwrap();
+        cache.finish(next, secs(5) + Duration::from_millis(10), v.wake_epoch, Some(Ac));
+        let (value, changed) = cache.begin(v, secs(10));
+        assert_eq!(value, Some(ac), "same-source real refresh is contiguous");
+        cache.finish(changed.unwrap(), secs(10) + Duration::from_millis(20), v.wake_epoch, Some(OnBattery));
+        let (value, unknown) = cache.begin(v, secs(15));
+        let battery = value.unwrap();
+        assert_eq!(battery.0, OnBattery);
+        assert_ne!(battery.1, ac.1);
+        cache.finish(unknown.unwrap(), secs(15) + Duration::from_millis(10), v.wake_epoch, None);
+        let (value, retry) = cache.begin(v, secs(16));
+        assert_eq!((value, retry), (None, None), "no stale source or tight retry after failure");
+        let (_, retry) = cache.begin(v, secs(20));
+        cache.finish(retry.unwrap(), secs(20) + Duration::from_millis(10), v.wake_epoch, Some(Ac));
+        let (value, spawn) = cache.begin(v, secs(21));
+        let after_loss = value.unwrap();
+        assert_eq!(after_loss.0, Ac);
+        assert_ne!(after_loss.1, ac.1, "A-B-unknown-A requires a new idle window");
+        assert!(spawn.is_none());
+        let (value, expired) = cache.begin(v, secs(35)); // exactly original TTL
+        assert!(value.is_none());
+        cache.finish(expired.unwrap(), secs(35) + Duration::from_millis(10), v.wake_epoch, Some(Ac));
+        let (value, _) = cache.begin(v, secs(36));
+        assert_ne!(value.unwrap().1, after_loss.1, "no renewal over a proof gap");
+    }
+
+    #[test]
+    fn w52_saver_power_origin_wake_old_ticket_timeout_rollback_and_visit_aba() {
+        let mut cache = SaverPowerCache::default();
+        let t = Instant::now();
+        let v = visit();
+        let (_, pending) = cache.begin(v, t);
+        let pending = pending.unwrap();
+        let other = SaverPowerVisit { playing_revision: v.playing_revision + 2, ..v };
+        assert_eq!(cache.begin(other, t + Duration::from_secs(1)), (None, None));
+        assert_eq!(cache.begin(v, t + Duration::from_secs(1)), (None, None));
+        assert!(!cache.permits(pending, v.wake_epoch), "same visit ABA cannot revive old request");
+        cache.finish(pending, t + Duration::from_secs(1), v.wake_epoch, Some(Ac));
+        let (value, next) = cache.begin(v, t + Duration::from_secs(1));
+        assert!(value.is_none());
+        let next = next.unwrap();
+        let wake = SaverPowerVisit { wake_epoch: v.wake_epoch + 1, ..v };
+        assert_eq!(cache.begin(wake, t + Duration::from_secs(2)), (None, None));
+        cache.finish(next, t + Duration::from_secs(2), wake.wake_epoch, Some(Ac));
+        let (value, retry) = cache.begin(wake, t + Duration::from_secs(2));
+        assert!(value.is_none());
+        let retry = retry.unwrap();
+        cache.finish(retry, t + Duration::from_secs(4), wake.wake_epoch, Some(OnBattery));
+        assert_eq!(cache.begin(wake, t + Duration::from_secs(4)), (None, None), "deadline is not renewed at completion");
+        let (_, fresh) = cache.begin(wake, t + Duration::from_secs(7));
+        let fresh = fresh.unwrap();
+        cache.finish(fresh, t + Duration::from_secs(7) + Duration::from_millis(10), wake.wake_epoch, Some(Ac));
+        assert!(cache.begin(wake, t + Duration::from_secs(8)).0.is_some());
+        let (value, new) = cache.begin(wake, t + Duration::from_secs(6));
+        assert!(value.is_none(), "clock reversal retires the accepted proof");
+        let new = new.unwrap();
+        cache.finish(fresh, t + Duration::from_secs(8), wake.wake_epoch, Some(OnBattery));
+        assert_eq!(cache.pending, Some(new), "old result cannot drain newer worker");
+        cache.finish(new, t + Duration::from_secs(6) + Duration::from_millis(10), wake.wake_epoch, Some(Ac));
+        assert!(cache.begin(wake, t + Duration::from_secs(7)).0.is_some());
+        cache.enter(None);
+        assert!(cache.accepted.is_none(), "leaving ROOT or explicit preview retires automatic proof");
+    }
+}
+
 /// Some kernels expose the attributes even if their uevent is incomplete.
 /// Only supplement the literal system battery; never stitch across a direction
 /// change, an absent pack, or an unrelated peripheral.
