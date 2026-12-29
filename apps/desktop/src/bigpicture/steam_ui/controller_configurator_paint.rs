@@ -1921,14 +1921,21 @@ pub(crate) fn paint_editor_page_title(
             bounds.min, pos2(bounds.right(), layout.first_content_y() - 2.0 * s),
         );
         let ink = SpPalette::HIGH_EMPHASIS;
-        let regular = paint::layout_line(p, title, w::font_bold(22.0 * s), ink, bounds.width());
+        // An unregistered named family produces synthetic boxes in epaint.
+        // Measure and paint with the same available face at every size.
+        let bold = w::font_bold(22.0 * s);
+        let has_bold = p.ctx().fonts(|fonts| {
+            fonts.definitions().families.get(&bold.family).is_some_and(|faces| !faces.is_empty())
+        });
+        let title_font = |css: f32| if has_bold { w::font_bold(css * s) } else { w::font(css * s) };
+        let regular = paint::layout_line(p, title, title_font(22.0), ink, bounds.width());
         let mut compact = None;
         if regular.elided {
             // Reuse the existing title lane and preserve the help hit target
             // and first row's position. Prefer a full two-line title to a
             // single-line ellipsis when a longer translation fits.
             for font_css in [18.0, 16.0, 14.0, 12.0] {
-                let mut job = LayoutJob::simple(title.to_owned(), w::font_bold(font_css * s), ink, bounds.width());
+                let mut job = LayoutJob::simple(title.to_owned(), title_font(font_css), ink, bounds.width());
                 job.wrap.break_anywhere = true;
                 job.wrap.max_rows = 2;
                 job.wrap.overflow_character = Some('…');
@@ -2755,7 +2762,23 @@ mod tests {
 
     #[test]
     fn w52_editor_title_uses_a_measured_second_line_before_the_help_hit_target() {
+        check_editor_title(egui::Context::default(), egui::FontFamily::Proportional);
+    }
+
+    #[test]
+    fn w52_editor_title_keeps_the_installed_bold_face_in_the_same_compact_lane() {
         let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let family = w::font_bold(22.0).family;
+        fonts.font_data.insert("inter-bold".into(), egui::FontData::from_static(
+            include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Bold.ttf"),
+        ).into());
+        fonts.families.insert(family.clone(), vec!["inter-bold".into()]);
+        ctx.set_fonts(fonts);
+        check_editor_title(ctx, family);
+    }
+
+    fn check_editor_title(ctx: egui::Context, family: egui::FontFamily) {
         let title = "Erweitert: Aktionssatzverwaltung";
         for s in [0.85, 1.0, 1.5] {
             // Keep the same compact CSS title lane at each paint scale, and
@@ -2767,6 +2790,8 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 assert!(paint::layout_line(ui.painter(), title, w::font_bold(22.0*s),
                     SpPalette::HIGH_EMPHASIS, width).elided);
+                let actual = egui::FontId::new(22.0 * s, family.clone());
+                assert!(paint::layout_line(ui.painter(), title, actual, SpPalette::HIGH_EMPHASIS, width).elided);
                 paint_editor_page_title(ui.painter(), &layout, title, true, true);
             });
             out.textures_delta.clear();
@@ -2774,6 +2799,7 @@ mod tests {
                 Shape::Text(t) if t.galley.text() == title => Some((t, s.clip_rect)),
                 _ => None,
             }).expect("compact action set title");
+            assert_eq!(text.galley.job.sections[0].format.font_id.family, family);
             assert_eq!(text.galley.rows.len(), 2);
             assert!(!text.galley.elided);
             assert!(clip.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
