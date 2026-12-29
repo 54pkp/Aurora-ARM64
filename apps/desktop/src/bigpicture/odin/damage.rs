@@ -12,8 +12,10 @@ const MAX_COMPARABLE_TEXTURE_FREES: usize = 16;
 // Match the native egui_glow scissor conversion: round in physical pixels,
 // then clamp to the *same configured framebuffer* as the renderer. A clip
 // going fully out of any edge can no longer keep an idle layer committing.
-// Never infer visibility from vertex alpha, UVs or callbacks. Nonfinite
-// coordinates use the existing exact-comparison fallback.
+// Never infer visibility from vertex alpha, UVs or callbacks. Unbounded
+// clips must have the same saturating edge conversion as the painter: an
+// infinite edge on one axis does not make the other axis visible. Only NaN
+// remains unprovable using the existing exact-comparison fallback.
 fn viewport_raster_clip(
     item: &ClippedPrimitive,
     ppp: f32,
@@ -24,7 +26,7 @@ fn viewport_raster_clip(
     }
     let r = item.clip_rect;
     let physical = [r.min.x, r.min.y, r.max.x, r.max.y].map(|v| v * ppp);
-    if !physical.iter().all(|v| v.is_finite()) {
+    if physical.iter().any(|v| v.is_nan()) {
         return None;
     }
     let [x0, y0, x1, y1] = physical.map(|v| v.round() as i32);
@@ -645,6 +647,91 @@ mod tests {
             );
         }
         assert_eq!((damage.committed_frames, damage.suppressed_frames), (6, 4));
+    }
+
+    #[test]
+    fn w52_two_edge_regions_retire_their_last_pixels_in_one_wake() {
+        let size = [96_u32, 64];
+        let bounds = size.map(|v| v as i32);
+        let textures = TexturesDelta::default();
+        let label = Some("guide");
+
+        for ppp in [1.0_f32, 1.25, 1.42, 1.5] {
+            let mut damage = Damage::default();
+            let frame = |left: [f32; 3], bottom: [f32; 2], tint| {
+                [
+                    ([f32::NEG_INFINITY, left[0], left[1], left[2]], Color32::WHITE),
+                    ([bottom[0], bottom[1], f32::INFINITY, f32::INFINITY], Color32::from_rgb(tint, 64, 128)),
+                ]
+                .into_iter()
+                .map(|([x0, y0, x1, y1], color)| {
+                    let mut mesh = Mesh::default();
+                    mesh.add_colored_rect(
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(96.0, 64.0)),
+                        color,
+                    );
+                    ClippedPrimitive {
+                        clip_rect: Rect::from_min_max(
+                            Pos2::new(x0 / ppp, y0 / ppp),
+                            Pos2::new(x1 / ppp, y1 / ppp),
+                        ),
+                        primitive: Primitive::Mesh(mesh),
+                    }
+                })
+                .collect::<Vec<_>>()
+            };
+
+            // Each tick is an 8.333 ms synthetic wake, including the terminal
+            // updates when no next animation frame is requested. A real
+            // submit clears the old buffer and paints this whole new scene.
+            let wakes = [
+                ([4.12, 3.49, 12.0], [70.25, 62.49], [[0, 4, 3, 12], [70, 62, 96, 64]], true),
+                ([6.13, 7.49, 13.1], [70.20, 63.51], [[0, 6, 7, 13], [70, 64, 96, 64]], true),
+                ([6.20, 7.35, 13.2], [73.00, 64.01], [[0, 6, 7, 13], [73, 64, 96, 64]], false),
+                ([6.20, 0.49, 13.2], [72.20, 63.49], [[0, 6, 0, 13], [72, 63, 96, 64]], true),
+                ([7.20, 0.51, 13.2], [72.20, 63.49], [[0, 7, 1, 13], [72, 63, 96, 64]], true),
+                // Both last physical edges vanish in this same terminal wake.
+                ([6.20, 0.48, 13.2], [72.20, 63.51], [[0, 6, 0, 13], [72, 64, 96, 64]], true),
+            ];
+            for (tick, (left, bottom, clips, submit)) in wakes.into_iter().enumerate() {
+                let scene = frame(left, bottom, tick as u8);
+                for (item, clip) in scene.iter().zip(clips) {
+                    assert_eq!(viewport_raster_clip(item, ppp, bounds), Some(clip));
+                }
+                let prepared = damage.prepare_sized(scene, ppp, size, &textures, label, true);
+                assert_eq!(prepared.is_some(), submit, "scale {ppp}, tick {tick}");
+                if let Some(scene) = prepared {
+                    assert_eq!(scene.len(), 2, "send the original scene, not the comparison subset");
+                }
+            }
+            // Both regions are now outside the physical scissor. Their
+            // clipped geometry and color can churn without another clear/swap.
+            for tick in 1..=120_u8 {
+                let scene = frame([8.0, 0.49, 15.0], [70.0 + f32::from(tick % 4), 64.2], tick);
+                assert!(damage.prepare_sized(scene, ppp, size, &textures, label, true).is_none());
+            }
+            assert!(damage.prepare_sized(Vec::new(), ppp, size, &textures, label, true).is_none());
+            assert_eq!((damage.committed_frames, damage.suppressed_frames), (5, 122));
+        }
+    }
+
+    #[test]
+    fn w52_unbounded_and_finite_viewport_clips_compare_without_eliding_nan() {
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        let size = [32, 16];
+        let finite = square();
+        let mut unbounded = finite.clone();
+        unbounded[0].clip_rect = Rect::EVERYTHING;
+        assert_eq!(viewport_raster_clip(&unbounded[0], 1.0, [32, 16]), Some([0, 0, 32, 16]));
+        assert!(damage.prepare_sized(finite, 1.0, size, &textures, None, true).is_some());
+        assert!(damage.prepare_sized(unbounded.clone(), 1.0, size, &textures, None, true).is_none());
+
+        unbounded[0].clip_rect.max.x = f32::NAN;
+        assert!(viewport_raster_clip(&unbounded[0], 1.0, [32, 16]).is_none());
+        for _ in 0..2 {
+            assert!(damage.prepare_sized(unbounded.clone(), 1.0, size, &textures, None, true).is_some());
+        }
     }
 
     #[test]
