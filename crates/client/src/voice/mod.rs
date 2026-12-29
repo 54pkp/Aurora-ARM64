@@ -41,7 +41,7 @@ use model::SteamId;
 use model::voice::{
     AudioDevice, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceEvent, VoiceOp,
     VoiceInviteTicket, VoiceRoomTicket, VoiceSessionScope, VoiceSettings, VoiceSettingsChange,
-    VoiceSettingsOutcome, VoiceSettingsReceipt, VoiceSettingsTicket, VoiceState,
+    VoicePersistField, VoiceSettingsOutcome, VoiceSettingsReceipt, VoiceSettingsTicket, VoiceState,
 };
 use net::{Connection, Packet};
 use proto::webui::*;
@@ -797,6 +797,11 @@ struct SettingsWrites(BTreeMap<SteamId, (u64, u64)>);
 
 static SETTINGS_WRITES: Mutex<SettingsWrites> = Mutex::new(SettingsWrites(BTreeMap::new()));
 
+/// The write gate may deliberately skip a retired or already persisted save.
+/// Only Written is a new storage acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsWriteOutcome { Written, Skipped }
+
 impl SettingsWrites {
     fn opened(&mut self, session: VoiceSessionScope) {
         let latest = self.0.entry(session.account).or_default();
@@ -811,9 +816,9 @@ impl SettingsWrites {
         settings: &VoiceSettings,
         dir: impl FnOnce() -> std::path::PathBuf,
         write_private: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<SettingsWriteOutcome> {
         let Some(latest) = self.0.get_mut(&save.session.account) else {
-            return Ok(());
+            return Ok(SettingsWriteOutcome::Skipped);
         };
         if save.session.account == 0
             || save.session.epoch == 0
@@ -821,12 +826,12 @@ impl SettingsWrites {
             || latest.1 >= save.revision
             || settings.readback.session != Some(save.session)
         {
-            return Ok(());
+            return Ok(SettingsWriteOutcome::Skipped);
         }
         let bytes = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
         write_private(&settings_path(dir(), save.session.account), &bytes)?;
         latest.1 = save.revision;
-        Ok(())
+        Ok(SettingsWriteOutcome::Written)
     }
 }
 
@@ -2499,8 +2504,8 @@ impl Runner {
             self.is_current(machine, scope) && machine.call_scope() == ticket.call
                 && self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, scope))
                 && writes.0.get(&scope.account).is_some_and(|(epoch, rev)| *epoch == scope.epoch && *rev < revision)
-                && writes.replace(SettingsSave { session: scope, revision }, &candidate,
-                    crate::store::config_dir_for_read, crate::store::write_private).is_ok()
+                && matches!(writes.replace(SettingsSave { session: scope, revision }, &candidate,
+                    crate::store::config_dir_for_read, crate::store::write_private), Ok(SettingsWriteOutcome::Written))
                 && writes.0.get(&scope.account) == Some(&(scope.epoch, revision))
         };
         if !saved {
@@ -2512,6 +2517,9 @@ impl Runner {
         machine.settings.noise_gate = gate;
         machine.settings.auto_gain_control = agc;
         machine.settings.readback.revision = ui_revision;
+        // The successful existing processing transaction wrote the entire
+        // candidate, including the earlier accepted ordinary fields.
+        machine.settings.readback.persistence.settle(scope, revision, ui_revision, true);
         let applied = self.processing_observed(machine);
         machine.settings.readback.processing_applied = applied;
         self.edits.fields.insert(SettingsField::Processing, ui_revision);
@@ -3042,7 +3050,7 @@ impl Runner {
         self.flush_status(machine);
     }
 
-    fn flush_settings(&mut self, machine: &Machine, scope: VoiceSessionScope, live_only: bool) {
+    fn flush_settings(&mut self, machine: &mut Machine, scope: VoiceSessionScope, live_only: bool) {
         if machine.session_scope() != Some(scope)
             || machine.settings.readback.session != Some(scope)
             || self.settings_saves.dirty.is_none_or(|save| save.session != scope)
@@ -3059,20 +3067,34 @@ impl Runner {
             let Some(save) = self.settings_saves.take_dirty(scope) else {
                 return;
             };
-            writes.replace(
+            let settings_revision = machine.settings.readback.revision;
+            let outcome = writes.replace(
                 save,
                 &machine.settings,
                 crate::store::config_dir_for_read,
                 crate::store::write_private,
-            ).map_err(|error| (save, error))
+            );
+            (save, settings_revision, outcome)
         };
-        if let Err((save, _)) = result {
-            tracing::warn!("voice: couldn't save audio preferences");
-            // Preserve the pending revision for a later edit or detach, but
-            // do not start an unbounded retry loop on a full disk.
-            if live_only {
-                self.settings_saves.dirty = Some(save);
+        let (save, settings_revision, outcome) = result;
+        let saved = match outcome {
+            Ok(SettingsWriteOutcome::Skipped) => return,
+            Ok(SettingsWriteOutcome::Written) => true,
+            Err(_) => {
+                tracing::warn!("voice: couldn't save audio preferences");
+                // Preserve the pending revision for a later edit or detach,
+                // but do not start a retry loop on a full disk.
+                if live_only { self.settings_saves.dirty = Some(save); }
+                false
             }
+        };
+        // Publish after releasing the storage lock, on the same real actor
+        // only. The detached actor's original terminal flush stays private.
+        if live_only && self.is_current(machine, scope)
+            && machine.settings.readback.session == Some(scope)
+            && machine.settings.readback.persistence.settle(scope, save.revision, settings_revision, saved)
+        {
+            voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
         }
     }
 }
@@ -3153,6 +3175,15 @@ impl Runner {
         }
         machine.settings.readback.revision += 1;
         self.edits.fields.insert(SettingsField::of(&change), machine.settings.readback.revision);
+        // SaveSettings below is the existing sole next write generation;
+        // note() increments it even when coalesced into the current timer.
+        // A new accepted value clears only its own previous failure.
+        if let Some(field) = VoicePersistField::from_change(&change)
+            && let Some(write_revision) = self.settings_saves.revision.checked_add(1)
+        {
+            let readback = &mut machine.settings.readback;
+            readback.persistence.stage(ticket.session, field, readback.revision, write_revision);
+        }
         Self::remember_settings_receipt(machine, VoiceSettingsReceipt { ticket, change, outcome });
         actions.push(Action::SaveSettings);
         self.actions(actions, machine);
@@ -4071,7 +4102,7 @@ async fn run(
                 runner.finish_device(&mut machine, None, request, input, &selection, available, None);
             }
             Msg::SaveSettings(wake) if runner.settings_saves.take_wake(wake) => {
-                runner.flush_settings(&machine, wake.session, true);
+                runner.flush_settings(&mut machine, wake.session, true);
             }
             Msg::Shutdown => {
                 if let Some(scope) = machine.session_scope() {
@@ -5593,6 +5624,74 @@ mod tests {
         assert_eq!(reopened.output_volume, 1.5);
         assert_eq!(reopened.volume_of(9), 0.25);
         assert!(!reopened.muted_for_me(9));
+    }
+
+
+    #[test]
+    fn w52_voice_persistence_fake_writer_failure_coalesced_success_and_retired_skip() {
+        use model::voice::VoicePersistField::*;
+        let scope = VoiceSessionScope { account: 7, epoch: 11 };
+        let renewed = VoiceSessionScope { account: 7, epoch: 12 };
+        let mut writes = SettingsWrites::default();
+        writes.opened(scope);
+        let mut saves = SettingsSaves::default();
+        let mut settings = VoiceSettings::default();
+        settings.readback.session = Some(scope);
+        settings.input = Some("fixture-mic".into());
+        settings.readback.revision = 1;
+        let wake = saves.note(scope).unwrap();
+        settings.readback.persistence.stage(scope, Input, 1, wake.revision);
+        let receipt = VoiceSettingsReceipt {
+            ticket: VoiceSettingsTicket { session: scope, call: None, revision: 0, request: 1 },
+            change: VoiceSettingsChange::Input(settings.input.clone()), outcome: VoiceSettingsOutcome::Preference,
+        };
+        settings.readback.input_device.receipt = Some(receipt.clone());
+        settings.output_volume = 0.6;
+        settings.readback.revision = 2;
+        assert!(saves.note(scope).is_none());
+        settings.readback.persistence.stage(scope, OutputGain, 2, saves.revision);
+        assert!(saves.take_wake(wake));
+        let failed = saves.take_dirty(scope).unwrap();
+        assert_eq!(failed.revision, 2);
+        let mut disk = serde_json::to_vec(&VoiceSettings::default()).unwrap();
+        let old_disk = disk.clone();
+        let dir = || std::path::PathBuf::from("synthetic-preferences-only");
+        let result = writes.replace(failed, &settings, dir, |_, _| Err(std::io::ErrorKind::StorageFull.into()));
+        assert!(result.is_err());
+        assert!(settings.readback.persistence.settle(scope, failed.revision, 2, false));
+        assert!(settings.readback.persistence.failed(scope, 2, Input));
+        assert!(settings.readback.persistence.failed(scope, 2, OutputGain));
+        assert!(!settings.readback.persistence.failed(scope, 2, Output));
+        assert_eq!(settings.readback.input_device.receipt, Some(receipt.clone()));
+        assert!(settings.readback.input_device.verified_route.is_none());
+        assert_eq!(disk, old_disk);
+        saves.dirty = Some(failed);
+        assert!(saves.wake.is_none()); // live failure never starts a retry timer
+
+        settings.input = Some("fixture-replacement".into());
+        settings.readback.revision = 3;
+        let next = saves.note(scope).unwrap();
+        settings.readback.persistence.stage(scope, Input, 3, next.revision);
+        assert!(!settings.readback.persistence.failed(scope, 3, Input));
+        assert!(settings.readback.persistence.failed(scope, 3, OutputGain));
+        assert!(saves.take_wake(next));
+        let latest = saves.take_dirty(scope).unwrap();
+        assert_eq!(writes.replace(latest, &settings, dir, |_, bytes| { disk = bytes.to_vec(); Ok(()) }).unwrap(),
+            SettingsWriteOutcome::Written);
+        assert!(settings.readback.persistence.settle(scope, latest.revision, 3, true));
+        assert!(!settings.readback.persistence.failed(scope, 3, OutputGain));
+        assert!(!settings.readback.persistence.settle(scope, failed.revision, 2, false));
+        assert!(!settings.readback.persistence.settle(scope, latest.revision, 3, false));
+        let reopened: VoiceSettings = serde_json::from_slice(&disk).unwrap();
+        assert_eq!(reopened.input.as_deref(), Some("fixture-replacement"));
+        assert_eq!(reopened.output_volume, 0.6);
+        assert_eq!(reopened.readback, Default::default());
+        assert_eq!(settings.readback.input_device.receipt, Some(receipt));
+        assert!(settings.readback.input_device.verified_route.is_none());
+        writes.opened(renewed);
+        assert_eq!(writes.replace(SettingsSave { session: scope, revision: 4 }, &settings, dir,
+            |_, _| panic!("retired actor cannot write")).unwrap(), SettingsWriteOutcome::Skipped);
+        assert!(!settings.readback.persistence.settle(renewed, 4, 3, false));
     }
 
     #[test]
