@@ -9,6 +9,8 @@
 //! same steamcommunity.com calls as the page, and items, themes, and the
 //! featured badge use the Player service over the Steam connection.
 
+pub mod private_apps;
+
 use crate::market::Web;
 use model::{ProfileEdit, ProfileItemChoice, ProfilePrivacy};
 use net::Connection;

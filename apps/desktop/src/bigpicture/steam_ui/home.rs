@@ -646,6 +646,7 @@ impl HomeRailInput {
         if reveal_only {
             bp.focus.take_press();
         }
+        home_pane_observe_row(ui, id, rect, self.clip);
         let hit = bp.focus.item(ui, id, rect, if blocked { Rect::NOTHING } else { self.clip }, Place::Page);
         if ui.is_enabled() && !self.manual
             && (hit.focused && bp.focus.moved || reveal_only && offscreen_x)
@@ -694,6 +695,386 @@ enum HomeOpenTarget {
     Activity(Option<SteamId>, SteamId),
     ActivityObject(Option<SteamId>, Id, Id),
     Discovery,
+}
+
+// A pane visit owns only anonymous widget IDs and relative geometry. Never
+// preserve the feed/card objects or the shared page scroller's absolute value.
+#[derive(Clone, Copy, PartialEq)]
+struct HomePaneScope {
+    owner: SteamId,
+    login: u64,
+    launch: u64,
+    visit: u64,
+    language: &'static str,
+    view: Rect,
+    scale: f32,
+    dpr: f32,
+    text_pct: u32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HomePaneAnchor {
+    id: Id,
+    gap: f32,
+    panel_scale: f32,
+}
+
+#[derive(Clone, Copy)]
+struct HomePaneRestore {
+    anchor: HomePaneAnchor,
+    positioned: bool,
+    deadline: f64,
+}
+
+#[derive(Clone)]
+struct HomePaneVisit {
+    scope: HomePaneScope,
+    tab: HomeTab,
+    frame: u64,
+    slots: [Option<HomePaneAnchor>; 3],
+    stable: Option<HomePaneAnchor>,
+    requested: Option<HomeTab>,
+    restore: Option<HomePaneRestore>,
+}
+
+impl HomePaneVisit {
+    fn new(scope: HomePaneScope, tab: HomeTab, frame: u64) -> Self {
+        Self { scope, tab, frame, slots: [None; 3], stable: None,
+            requested: None, restore: None }
+    }
+
+    fn observe(&mut self, scope: HomePaneScope, tab: HomeTab, frame: u64, now: f64) {
+        if self.scope != scope || frame != self.frame.saturating_add(1) || !now.is_finite() {
+            *self = Self::new(scope, tab, frame);
+            return;
+        }
+        self.frame = frame;
+        let requested = self.requested.take();
+        if tab != self.tab {
+            if requested != Some(tab) {
+                // A non-witnessed navigation isn't a tab round trip.
+                *self = Self::new(scope, tab, frame);
+                return;
+            }
+            self.tab = tab;
+            self.stable = None;
+            self.restore = self.slots[tab.index()].take().map(|anchor| HomePaneRestore {
+                anchor, positioned: false, deadline: now + 2.0,
+            });
+        } else if requested.is_some() {
+            self.restore = None;
+        }
+    }
+
+    fn remember(&mut self, anchor: Option<HomePaneAnchor>) {
+        // Only consecutive, settled, fully visible registrations are saved.
+        if anchor.is_some() && self.stable == anchor {
+            self.slots[self.tab.index()] = anchor;
+        } else {
+            self.slots[self.tab.index()] = None;
+        }
+        self.stable = anchor;
+    }
+
+    fn switch(&mut self, next: HomeTab) {
+        if next != self.tab {
+            self.requested = Some(next);
+            self.restore = None;
+            self.stable = None;
+        }
+    }
+}
+
+fn home_pane_visit_key(ctx: &egui::Context) -> Id {
+    Id::unique(("steam-home-pane-visit", ctx.viewport_id()))
+}
+
+fn home_pane_probe_key(ctx: &egui::Context) -> Id {
+    Id::unique(("steam-home-pane-probe", ctx.viewport_id()))
+}
+
+// Only the single requested widget is probed, including when vertically
+// offscreen. A duplicated ID has no unambiguous geometry to restore.
+#[derive(Clone, Copy)]
+struct HomePaneProbe {
+    id: Id,
+    count: u8,
+    row: Option<Rect>,
+}
+
+impl HomePaneProbe {
+    fn observe(&mut self, id: Id, rect: Rect, clip: Rect) {
+        if id != self.id { return; }
+        self.count = self.count.saturating_add(1);
+        self.row = (self.count == 1 && rect.is_finite() && rect.is_positive()
+            && clip.is_finite() && clip.width() > 0.0
+            && rect.left() >= clip.left() && rect.right() <= clip.right()).then_some(rect);
+    }
+}
+
+fn home_pane_observe_row(ui: &Ui, id: Id, rect: Rect, clip: Rect) {
+    let key = home_pane_probe_key(ui.ctx());
+    let clip = clip.intersect(ui.clip_rect());
+    ui.ctx().data_mut(|d| {
+        if let Some(mut probe) = d.get_temp::<HomePaneProbe>(key) {
+            probe.observe(id, rect, clip);
+            d.insert_temp(key, probe);
+        }
+    });
+}
+
+fn home_pane_offset(anchor: HomePaneAnchor, rect: Rect, view: Rect, pos: f32, max_scroll: f32) -> Option<f32> {
+    if !anchor.gap.is_finite() || !rect.is_finite() || !rect.is_positive()
+        || !view.is_finite() || !view.is_positive()
+        || rect.height() > view.height() || !pos.is_finite() || !max_scroll.is_finite() {
+        return None;
+    }
+    let gap = anchor.gap.clamp(0.0, view.height() - rect.height());
+    let desired = pos + rect.top() - view.top() - gap;
+    desired.is_finite().then_some(desired.clamp(0.0, max_scroll.max(0.0)))
+}
+
+fn home_pane_content_id(ctx: &egui::Context, model: &HomeModel, id: Id) -> bool {
+    if HomeTab::ALL.iter().any(|tab| tab.id() == id) { return false; }
+    match model.active_tab {
+        HomeTab::WhatsNew => model.news_feed_focus(id) || observed_news_focus(ctx, model, id),
+        HomeTab::Friends => model.friends_panel_focus(id),
+        HomeTab::Recommended => id == discovery_queue_entry_id() || model.store_recommendation_focus(id)
+            || model.recommended.iter().any(|r| Id::unique(("bp-steam-home-rec", r.app_id, r.owned_play_next)) == id),
+    }
+}
+
+fn home_pane_prepare_body(ui: &Ui, model: &HomeModel) {
+    let ctx = ui.ctx();
+    let key = home_pane_probe_key(ctx);
+    let visit_key = home_pane_visit_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        d.remove::<HomePaneProbe>(key);
+        if let Some(visit) = d.get_temp::<HomePaneVisit>(visit_key)
+            && visit.tab == model.active_tab
+            && visit.frame == frame
+            && let Some(restore) = visit.restore
+        {
+            d.insert_temp(key, HomePaneProbe { id: restore.anchor.id, count: 0, row: None });
+        }
+    });
+}
+
+// Called after the actual lower pane is registered, never before hit testing.
+#[allow(clippy::too_many_arguments)]
+fn home_pane_finish_body(
+    bp: &mut BigPicture, ui: &Ui, model: &HomeModel, body: Rect, panel_scale: f32,
+    total_height: f32, screen_view: Rect, now: f64, action: Option<HomeAction>,
+    switching_input: bool, explicit_input: bool, animated: bool,
+) {
+    let ctx = ui.ctx();
+    let key = home_pane_visit_key(ctx);
+    let probe_key = home_pane_probe_key(ctx);
+    let (visit, probe) = ctx.data_mut(|d| (
+        d.remove_temp::<HomePaneVisit>(key),
+        d.remove_temp::<HomePaneProbe>(probe_key),
+    ));
+    let Some(mut visit) = visit else { return; };
+    if visit.frame != ctx.cumulative_frame_nr() || visit.tab != model.active_tab
+        || ctx.current_pass_index() != 0 || ctx.will_discard()
+        || !home_art_interaction_allowed(bp, ui) || !body.is_finite() || !body.is_positive() {
+        return;
+    }
+    let current = bp.focus.current;
+    let focused_body = current.is_some_and(|id| home_pane_content_id(ctx, model, id));
+    let focused_tab = current.is_some_and(|id| HomeTab::ALL.iter().any(|tab| tab.id() == id));
+    let settled = { let sc=bp.scroller("page"); sc.pos == sc.target };
+    // Keep the outgoing anchor even when a pointer tap changed focus to a pill.
+    if !animated && !switching_input && !explicit_input
+        && action.is_none() && visit.restore.is_none() && focused_body {
+        let anchor = bp.focus.reader_visible_focus(ctx).and_then(|id| {
+            let (rect, place) = bp.focus.focused()?;
+            let gap = rect.top() - body.top();
+            (place == Place::Page && settled && body.contains_rect(rect)
+                && gap.is_finite()).then_some(HomePaneAnchor { id, gap, panel_scale })
+        });
+        if anchor.is_some() && visit.stable != anchor {
+            // Reduced-motion / idle rendering need not otherwise produce
+            // a second neutral frame to prove the candidate.
+            ctx.request_repaint();
+        }
+        visit.remember(anchor);
+    } else if !switching_input && focused_body && visit.restore.is_none() {
+        visit.remember(None);
+    }
+
+    if let Some(HomeAction::SelectTab(next)) = action {
+        if next != model.active_tab {
+            if (focused_body || focused_tab) && !explicit_input {
+                visit.switch(next);
+                // The target pill is registered in this very Home pass. Do
+                // not carry an actionable focus from the retired pane.
+                if bp.focus.exists(next.id()) {
+                    bp.focus.take_press();
+                    bp.focus.current = Some(next.id());
+                    bp.focus.by_pointer = false;
+                    bp.focus.moved = false;
+                }
+            } else {
+                visit.requested = None;
+                visit.restore = None;
+            }
+        }
+    } else if let Some(mut restore) = visit.restore.take() {
+        // A user edge, global header, other action, or an unobserved visit wins.
+        if !explicit_input && !switching_input && action.is_none()
+            && current == Some(model.active_tab.id())
+            && now.is_finite() && now <= restore.deadline
+            && restore.anchor.panel_scale == panel_scale
+        {
+            if animated || !settled {
+                visit.restore = Some(restore);
+                ctx.request_repaint();
+            } else if let Some(probe) = probe
+                && probe.count == 1 && probe.id == restore.anchor.id
+                && home_pane_content_id(ctx, model, probe.id)
+                && let Some(rect) = probe.row
+            {
+                // This is a complete new-pane registration; prove the final
+                // restored focus via the real Focus visible-registration gate.
+                if body.contains_rect(rect) {
+                    let prior = bp.focus.current;
+                    bp.focus.current = Some(probe.id);
+                    if bp.focus.reader_visible_focus(ctx) == Some(probe.id) {
+                        if restore.positioned || (rect.top()-body.top()-restore.anchor.gap).abs() <= 1.0 {
+                            bp.focus.take_press();
+                            bp.focus.by_pointer = false;
+                            bp.focus.moved = false;
+                            let actual = HomePaneAnchor {
+                                gap: rect.top() - body.top(),
+                                ..restore.anchor
+                            };
+                            visit.stable = Some(actual);
+                            visit.slots[model.active_tab.index()] = Some(actual);
+                            ctx.request_repaint();
+                            ctx.data_mut(|d| d.insert_temp(key,visit));
+                            return;
+                        }
+                    }
+                    bp.focus.current = prior;
+                }
+                if !restore.positioned {
+                    let pos = bp.scroller("page").pos;
+                    if let Some(desired) = home_pane_offset(restore.anchor, rect, body, pos,
+                        total_height - screen_view.height())
+                    {
+                        let sc = bp.scroller("page");
+                        sc.pos = desired;
+                        sc.target = desired;
+                        bp.focus.take_press();
+                        bp.focus.moved = false;
+                        restore.positioned = true;
+                        visit.restore = Some(restore);
+                        ctx.request_repaint();
+                    }
+                }
+                // A missing, clipped, changed or ambiguous registration
+                // retires the anchor; the actual selected tab remains.
+            }
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(key, visit));
+}
+
+#[cfg(test)]
+mod home_pane_visit_tests {
+    use super::*;
+
+    fn scope() -> HomePaneScope {
+        HomePaneScope {
+            owner: 1, login: 1, launch: 1, visit: 1, language: "english",
+            view: Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)),
+            scale: 1.0, dpr: 1.0, text_pct: 100,
+        }
+    }
+
+    fn anchor(id: &'static str, gap: f32) -> HomePaneAnchor {
+        HomePaneAnchor { id: Id::new(id), gap, panel_scale: 1.0 }
+    }
+
+    #[test]
+    fn home_pane_visit_witnessed_round_trip_consumes_the_independent_anchor() {
+        let scope = scope();
+        let news = anchor("news", 30.0);
+        let friends = anchor("friends", 60.0);
+        let mut visit = HomePaneVisit::new(scope, HomeTab::WhatsNew, 10);
+        visit.remember(Some(news));
+        assert!(visit.slots[0].is_none());
+        visit.remember(Some(news));
+        visit.switch(HomeTab::Friends);
+        visit.observe(scope, HomeTab::Friends, 11, 1.0);
+        assert!(visit.restore.is_none());
+        visit.remember(Some(friends));
+        visit.remember(Some(friends));
+        visit.switch(HomeTab::WhatsNew);
+        visit.observe(scope, HomeTab::WhatsNew, 12, 1.1);
+        assert!(visit.restore.is_some_and(|r| r.anchor == news && !r.positioned));
+        assert!(visit.slots[0].is_none());
+        assert!(visit.slots[1] == Some(friends));
+    }
+
+    #[test]
+    fn home_pane_visit_retires_unstable_refresh_and_foreign_scope() {
+        let s = scope();
+        for changed in [
+            HomePaneScope { owner: 2, ..s }, HomePaneScope { login: 2, ..s },
+            HomePaneScope { launch: 2, ..s }, HomePaneScope { visit: 2, ..s },
+            HomePaneScope { language: "german", ..s }, HomePaneScope { scale: 1.15, ..s },
+            HomePaneScope { dpr: 2.0, ..s }, HomePaneScope { text_pct: 150, ..s },
+            HomePaneScope { view: s.view.shrink(10.0), ..s },
+        ] {
+            let mut v = HomePaneVisit::new(s, HomeTab::Friends, 10);
+            let a = anchor("visible", 0.0);
+            v.remember(Some(a));
+            v.remember(Some(a));
+            v.switch(HomeTab::Recommended);
+            v.observe(changed, HomeTab::Recommended, 11, 1.0);
+            assert!(v.restore.is_none() && v.slots.iter().all(Option::is_none));
+        }
+        let a = anchor("visible", 0.0);
+        let mut v = HomePaneVisit::new(s, HomeTab::Friends, 10);
+        v.remember(Some(a));
+        v.remember(Some(a));
+        v.remember(Some(anchor("new row", 0.0)));
+        assert!(v.slots[1].is_none());
+        v.remember(None);
+        v.observe(s, HomeTab::Recommended, 11, 1.0);
+        assert!(v.slots.iter().all(Option::is_none) && v.restore.is_none());
+        v.remember(Some(a));
+        v.remember(Some(a));
+        v.observe(s, HomeTab::Recommended, 13, 1.1);
+        assert!(v.slots.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn home_pane_visit_requires_unique_usable_geometry_and_bounds_relative_scroll() {
+        let a = anchor("real", 24.0);
+        for scale in [0.85, 1.0, 1.15, 1.3, 1.5] {
+            let view = Rect::from_min_size(pos2(0.0, 100.0*scale), vec2(300.0*scale, 200.0*scale));
+            let row = Rect::from_min_size(pos2(5.0*scale, 355.0*scale), vec2(280.0*scale, 40.0*scale));
+            let a = HomePaneAnchor { gap: 24.0*scale, panel_scale: scale, ..a };
+            let expected = (40.0 + 355.0 - 100.0 - 24.0)*scale;
+            assert!((home_pane_offset(a, row, view, 40.0*scale, 800.0*scale).unwrap()-expected).abs()<0.01);
+            assert_eq!(home_pane_offset(a, row, view, 0.0, 10.0), Some(10.0));
+            assert!(home_pane_offset(a, row.expand(200.0*scale), view, 0.0, 10.0).is_none());
+            let mut probe = HomePaneProbe { id: a.id, count: 0, row: None };
+            probe.observe(Id::new("unrelated"), row, view);
+            assert!(probe.row.is_none());
+            probe.observe(a.id, row, view);
+            assert_eq!(probe.row, Some(row));
+            probe.observe(a.id, row, view);
+            assert!(probe.row.is_none());
+            let mut clipped = HomePaneProbe { id: a.id, count: 0, row: None };
+            clipped.observe(a.id, row.translate(vec2(-20.0*scale,0.0)), view);
+            assert!(clipped.row.is_none());
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -928,6 +1309,7 @@ fn home_open_item(
             }
         });
     }
+    home_pane_observe_row(ui, id, rect, clip);
     let mut hit = bp.focus.item(ui, id, rect, if pointer_allowed { clip } else { Rect::NOTHING }, Place::Page);
     let genuine_touch = native_tap && active && !manual && !direction && still && stable;
     let pointer = pointer_allowed && home_open_pointer(ui, state_id, item, visible, hit.response.as_ref());
@@ -1731,6 +2113,31 @@ pub(crate) fn draw(
         else {d.remove::<FriendReaderSession>(friend_session_id);}
     });
     let friend_online = f.app.state.online();
+    let pane_scope = (!f.app.demo && !f.app.exiting
+        && crate::offline_ui::session_owner(&f.app.state).is_some()
+        && f.app.state.steam_id != 0 && f.app.qam_identity_epochs().0 != 0
+        && f.app.state.launch_epoch != 0 && home_art_interaction_allowed(bp,ui)
+        && f.view.is_finite() && f.view.is_positive() && f.s.is_finite() && f.s > 0.0
+        && ui.ctx().pixels_per_point().is_finite() && ui.ctx().pixels_per_point() > 0.0
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard())
+        .then(|| HomePaneScope { owner: f.app.state.steam_id, login: f.app.qam_identity_epochs().0,
+            launch: f.app.state.launch_epoch, visit: bp.page_focus_epoch,
+            language: i18n::language().steam_name(), view: f.view, scale: f.s,
+            dpr: ui.ctx().pixels_per_point(), text_pct: ui_text_scale_pct.into() });
+    let frame = ui.ctx().cumulative_frame_nr();
+    let key = home_pane_visit_key(ui.ctx());
+    let probe_key = home_pane_probe_key(ui.ctx());
+    ui.ctx().data_mut(|d| {
+        d.remove::<HomePaneProbe>(probe_key);
+        if let Some(scope) = pane_scope {
+            let mut visit = d.remove_temp::<HomePaneVisit>(key)
+                .unwrap_or_else(|| HomePaneVisit::new(scope, model.active_tab, frame));
+            visit.observe(scope, model.active_tab, frame, f.now);
+            d.insert_temp(key, visit);
+        } else {
+            d.remove::<HomePaneVisit>(key);
+        }
+    });
     let result = draw_inner_with_open_scope(
         bp,
         ui,
@@ -3355,6 +3762,8 @@ fn draw_lower_tabs(
         // without ever capturing or replaying those shapes in another pass.
         motion.forbid_retaining_snapshot();
     }
+    let pane_animated = lower_motion.is_some() || block_pointer;
+    home_pane_prepare_body(ui,model);
     let (panel_top, panel_h) = {
     // A new pointer contact can be based on previously translated ink. On
     // that frame snap and fence pointer activation, as the library does.
@@ -3486,6 +3895,14 @@ fn draw_lower_tabs(
 
     let mut total_height = (panel_top + panel_h - top + 36.0 * panel_s).max(view.height());
     if let Some(a) = bp.steam_home_navigation.news_anchor { total_height = total_height.max(a + view.height()); }
+    let selecting = matches!(action, Some(HomeAction::SelectTab(tab)) if tab != model.active_tab);
+    // A tab click/shoulder is itself explicit selection; other directions,
+    // actions and pointer/wheel motion retire, rather than replay, a restore.
+    let explicit = other_pad_input || input.start || bp.focus.last_dir.is_some()
+        || ((input.lb || input.rb) && fresh_confirm)
+        || (!selecting && (fresh_confirm || super::content_transition::pointer_or_key(ui.ctx())));
+    home_pane_finish_body(bp,ui,model,body_rect,panel_s,total_height,view,input.now,
+        action,input.lb || input.rb || selecting,explicit,pane_animated);
     (total_height, action.filter(|_| ui.is_enabled()))
 }
 
@@ -4319,6 +4736,7 @@ fn paint_news_entry_border(p: &Painter, rect: Rect, clip: Rect, u: f32, focused:
 fn paint_news_store_entry(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, u: f32, scale: f32) -> bool {
     let id = news_store_id();
     let (dragged, _) = news_gesture(ui, "store", rect.intersect(clip), scale);
+    home_pane_observe_row(ui, id, rect, clip);
     let hit = bp.focus.item(ui, id, rect, if dragged { Rect::NOTHING } else { clip }, Place::Page);
     if let Some(resp) = &hit.response {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), t!("Store")));

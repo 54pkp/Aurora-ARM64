@@ -273,6 +273,7 @@ pub(super) struct Local {
     preview_visit: Option<PreviewVisit>,
     preview_return: Option<PreviewReturn>,
     preview_recovery: Option<ManagerPreviewFrame>,
+    library_preview_recovery: Option<ManagerPreviewFrame>,
     create_editor: Option<AccountCreateEditor>,
     rule_editor: Option<RuleEditor>,
     rename_editor: Option<RenameEditor>,
@@ -293,6 +294,7 @@ impl Local {
         // return marker. Any later navigation discards an unconsumed marker.
         self.preview_return = self.preview_visit.take().map(PreviewReturn::from_visit);
         self.preview_recovery = None;
+        self.library_preview_recovery = None;
         self.reveal_group = None;
         self.recovered_group_frame = None;
         self.mode = Mode::Browse;
@@ -2288,6 +2290,10 @@ fn collection_root(bp: &BigPicture) -> bool {
         && bp.steam_library_collection.is_none()
 }
 
+pub(super) fn library_hidden_root_id() -> Id {
+    root_preview_entry(ACCOUNT_HIDDEN_DETAIL)
+}
+
 fn root_preview_entry(kind: usize) -> Id {
     if kind == ACCOUNT_HIDDEN_DETAIL {
         Id::unique("bp-steam-lib-account-hidden-preview")
@@ -2326,12 +2332,14 @@ struct PreviewVisit {
     kind: usize,
     parent: PreviewParent,
     login: PreviewLogin,
+    // Lossless, finite nonnegative page offset only for a Library-root visit.
+    root_scroll: Option<u32>,
 }
 
 impl PreviewVisit {
     fn new(owner: SteamId, kind: usize, parent: PreviewParent, login: PreviewLogin) -> Option<Self> {
         (owner != 0 && matches!(kind, ACCOUNT_HIDDEN_DETAIL | ACCOUNT_CREATE_PREVIEW))
-            .then_some(Self { owner, kind, parent, login })
+            .then_some(Self { owner, kind, parent, login, root_scroll: None })
     }
 
     fn parent_page(self) -> Page {
@@ -2363,15 +2371,17 @@ struct PreviewReturn {
     parent: PreviewParent,
     opener_kind: Option<usize>,
     login: PreviewLogin,
+    root_scroll: Option<u32>,
 }
 
 impl PreviewReturn {
     fn from_visit(visit: PreviewVisit) -> Self {
-        Self { owner: visit.owner, parent: visit.parent, opener_kind: Some(visit.kind), login: visit.login }
+        Self { owner: visit.owner, parent: visit.parent, opener_kind: Some(visit.kind), login: visit.login,
+            root_scroll: visit.root_scroll }
     }
 
     fn safe(owner: SteamId, parent: PreviewParent, login: PreviewLogin) -> Self {
-        Self { owner, parent, opener_kind: None, login }
+        Self { owner, parent, opener_kind: None, login, root_scroll: None }
     }
 
     fn parent_page(self) -> Page {
@@ -2510,10 +2520,13 @@ fn invalid_preview_back(bp: &mut BigPicture, owner: SteamId, now: f64, login: Pr
 // Integration hook for #3: no shared Library painter/dispatcher changes in this lane.
 fn open_library_preview(bp: &mut BigPicture, ui: &Ui, f: &Frame, kind: usize) -> bool {
     let Some(owner) = super::identity::viewer(&f.app.state) else { return false; };
-    let Some(visit) = PreviewVisit::new(owner, kind, PreviewParent::LibraryRoot, preview_login(f)) else { return false; };
-    if f.app.demo || !hidden_preview_allowed(bp, f) || !preview_ui_active(ui) {
+    let Some(mut visit) = PreviewVisit::new(owner, kind, PreviewParent::LibraryRoot, preview_login(f)) else { return false; };
+    if f.app.demo || !hidden_preview_allowed(bp, f) || !preview_ui_active(ui)
+        || !ui.is_visible() || ui.ctx().will_discard() {
         return false;
     }
+    let offset = bp.scroller("page").pos;
+    visit.root_scroll = (offset.is_finite() && offset >= 0.0).then_some(offset.to_bits());
     open_bound_preview(bp, visit, f.now)
 }
 
@@ -2568,23 +2581,47 @@ fn manager_preview_target(owner: SteamId, target: Id, steam_skin: bool, hidden: 
     }
 }
 
+fn restore_library_preview_scroll(bp: &mut BigPicture, marker: Option<PreviewReturn>, target: Id) {
+    if let Some(offset) = marker.filter(|m| m.target() == target)
+        .and_then(|m| m.root_scroll).map(f32::from_bits)
+        .filter(|offset| offset.is_finite() && *offset >= 0.0)
+    {
+        let scroll = bp.scroller("page");
+        scroll.cancel_drawer_gesture();
+        scroll.pos = offset;
+        scroll.target = offset;
+    }
+}
+
 pub(super) fn restore_library_preview_focus(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> Option<Id> {
     let Some(owner) = super::identity::viewer(&f.app.state) else {
         discard_preview_return(bp);
+        bp.local_groups.library_preview_recovery = None;
         return None;
     };
     if f.app.demo || !hidden_preview_surface(bp, f) || !collection_root(bp)
         || bp.page() != Page::Tab(super::Tab::Library)
     {
         discard_preview_return(bp);
+        bp.local_groups.library_preview_recovery = None;
         return None;
     }
-    let target = take_visible_preview_return(bp, ui, owner, PreviewParent::LibraryRoot, preview_login(f))?;
-    let target = if hidden_preview_allowed(bp, f) {
-        target
-    } else {
-        super::steam_ui::library::LibraryTab::Collections.id()
-    };
+    let login = preview_login(f);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let marker = bp.local_groups.preview_return;
+    if let Some(target) = take_visible_preview_return(bp, ui, owner, PreviewParent::LibraryRoot, login) {
+        let target = if hidden_preview_allowed(bp, f) { target }
+            else { super::steam_ui::library::LibraryTab::Collections.id() };
+        restore_library_preview_scroll(bp,marker,target);
+        bp.local_groups.library_preview_recovery = Some(ManagerPreviewFrame { owner, login, frame, target });
+    }
+    // A second layout pass sees the same return-only frame, not fresh input.
+    bp.local_groups.library_preview_recovery = bp.local_groups.library_preview_recovery.filter(|r|
+        r.owner == owner && r.login == login && r.frame == frame);
+    let recovery = bp.local_groups.library_preview_recovery?;
+    if !preview_return_active(ui) { return None; }
+    let target = if hidden_preview_allowed(bp, f) { recovery.target }
+        else { super::steam_ui::library::LibraryTab::Collections.id() };
     restore_preview_focus(bp, target);
     Some(target)
 }
@@ -2595,15 +2632,13 @@ pub(super) fn finish_library_preview_focus(bp: &mut BigPicture, target: Id) {
     }
     // Draw may prefer the first collection or omit the preview control after
     // provider/context drift. Recover only to a control on the current rail.
-    let target = if bp.focus.exists(target) {
-        target
-    } else {
-        super::steam_ui::library::LibraryTab::Collections.id()
-    };
-    bp.focus.current = Some(target);
+    let tab = super::steam_ui::library::LibraryTab::Collections.id();
+    let target = if bp.focus.exists(target) { Some(target) }
+        else { bp.focus.exists(tab).then_some(tab) };
+    bp.focus.current = target;
     bp.focus.by_pointer = false;
-    bp.focus.moved = true;
-    bp.preferred = Some(target);
+    bp.focus.moved = target.is_some();
+    bp.preferred = target;
 }
 
 fn hidden_preview_surface(bp: &BigPicture, f: &Frame) -> bool {
@@ -2627,6 +2662,46 @@ fn with_account_hidden<R>(
         let hidden = lib.managed_hidden(owner, ctx.state.steam_id)?;
         Some(read(ctx.state, hidden))
     }).flatten()
+}
+
+// Current same-account provider evidence for the collection root only. The
+// renderer must prove a fresh visible input receipt before opening the existing
+// read-only preview; neither this offer nor its count can restore a game.
+#[derive(Clone, Copy)]
+pub(super) struct LibraryHiddenRootOffer {
+    pub(super) owner: SteamId,
+    login: PreviewLogin,
+    visit: u64,
+    pub(super) count: Option<usize>,
+}
+
+impl LibraryHiddenRootOffer {
+    #[cfg(test)]
+    pub(super) fn fixture(owner: SteamId, launch: u64, ui: u64, visit: u64, count: Option<usize>) -> Self {
+        Self { owner, login: PreviewLogin { launch,ui }, visit, count }
+    }
+
+    pub(super) fn paint_scope(self) -> (SteamId, u64, u64, u64, Option<usize>) {
+        (self.owner, self.login.launch, self.login.ui, self.visit, self.count)
+    }
+
+    pub(super) fn current(self, bp: &BigPicture, f: &Frame) -> bool {
+        self.count.is_some() && super::identity::viewer(&f.app.state) == Some(self.owner)
+            && self.login == preview_login(f) && self.visit == bp.page_focus_epoch
+            && !f.app.demo && hidden_preview_allowed(bp, f) && collection_root(bp)
+            && bp.page() == Page::Tab(super::Tab::Library)
+    }
+}
+
+pub(super) fn library_hidden_root_offer(bp: &BigPicture, f: &mut Frame) -> Option<LibraryHiddenRootOffer> {
+    let owner = super::identity::viewer(&f.app.state)?;
+    let login = preview_login(f);
+    if f.app.demo || owner == 0 || login.launch == 0 || login.ui == 0
+        || !hidden_preview_allowed(bp, f) || !collection_root(bp)
+        || bp.page() != Page::Tab(super::Tab::Library)
+    { return None; }
+    let count = with_account_hidden(f, owner, |_, hidden| hidden.iter().filter(|&&id| id != 0).count());
+    Some(LibraryHiddenRootOffer { owner, login, visit: bp.page_focus_epoch, count })
 }
 
 fn account_hidden_rows(state: &client::State, hidden: &BTreeSet<AppId>) -> Vec<(AppId, String)> {
@@ -5069,6 +5144,44 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52_hidden_root_return_preserves_only_the_exact_scoped_scroll() {
+        let mut bp = BigPicture::default();
+        bp.tab = super::super::Tab::Library;
+        bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
+        let mut visit = PreviewVisit::new(41,ACCOUNT_HIDDEN_DETAIL,PreviewParent::LibraryRoot,PREVIEW_LOGIN).unwrap();
+        visit.root_scroll=Some(437.5f32.to_bits());
+        let opener = visit.opener();
+        let tab = super::super::steam_ui::library::LibraryTab::Collections.id();
+        assert!(open_bound_preview(&mut bp,visit,1.0));
+        bp.back(2.0);
+        let marker = bp.local_groups.preview_return;
+        assert_eq!(marker,Some(PreviewReturn::from_visit(visit)));
+        bp.scroller("page").pos=9.0;
+        let target=take_preview_return(&mut bp,41,PreviewParent::LibraryRoot,PREVIEW_LOGIN).unwrap();
+        assert_eq!(target,opener);
+        restore_library_preview_scroll(&mut bp,marker,target);
+        assert_eq!(bp.scroller("page").pos,437.5);
+        assert_eq!(bp.scroller("page").target,437.5);
+        assert!(take_preview_return(&mut bp,41,PreviewParent::LibraryRoot,PREVIEW_LOGIN).is_none());
+
+        assert!(open_bound_preview(&mut bp,visit,3.0));
+        bp.back(4.0);
+        let marker=bp.local_groups.preview_return;
+        bp.memory.insert(visit.parent_page().key(),Id::unique("unrelated"));
+        let target=take_preview_return(&mut bp,41,PreviewParent::LibraryRoot,PREVIEW_LOGIN).unwrap();
+        assert_eq!(target,tab);
+        bp.scroller("page").pos=0.0;
+        restore_library_preview_scroll(&mut bp,marker,target);
+        assert_eq!(bp.scroller("page").pos,0.0);
+
+        assert!(open_bound_preview(&mut bp,visit,5.0));
+        bp.back(6.0);
+        assert!(take_preview_return(&mut bp,42,PreviewParent::LibraryRoot,PREVIEW_LOGIN).is_none());
+        assert!(take_preview_return(&mut bp,41,PreviewParent::LibraryRoot,PREVIEW_LOGIN).is_none());
+        assert!(bp.local_groups.preview_return.is_none());
     }
 
     #[test]
