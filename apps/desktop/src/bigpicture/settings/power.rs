@@ -181,7 +181,7 @@ impl ChargePowerObservation {
 
     fn view(self, boundary: ChargeScope, now: Instant) -> ChargePowerStamp {
         if self.boundary != boundary { return ChargePowerStamp::default(); }
-        if now.saturating_duration_since(self.requested) >= IDLE_POWER_MAX_AGE {
+        if !idle_power_fresh(self.requested, now) {
             return ChargePowerStamp { source: None, ..self.stamp };
         }
         self.stamp
@@ -194,11 +194,16 @@ impl ChargePowerObservation {
         let old = previous.map_or(ChargePowerStamp::default(), |p| p.stamp);
         // A delayed result must not re-open a revision that was already stale
         // while that observation was running, even if the AC bit is identical.
+        let source = source.filter(|_| idle_power_fresh(requested, published));
         let expired = previous.is_some_and(|p| old.source.is_some()
-            && published.saturating_duration_since(p.requested) >= IDLE_POWER_MAX_AGE);
+            && !idle_power_fresh(p.requested, published));
         let revision = if old.source != source || expired { old.revision.wrapping_add(1) } else { old.revision };
         Self { boundary, requested, stamp: ChargePowerStamp { revision, source } }
     }
+}
+
+fn idle_power_fresh(request: Instant, now: Instant) -> bool {
+    now.checked_duration_since(request).is_some_and(|age| age < IDLE_POWER_MAX_AGE)
 }
 
 fn charge_power_stamp(get: impl FnOnce(Id) -> Option<ChargePowerObservation>, boundary: ChargeScope,
@@ -219,6 +224,12 @@ struct ChargeScope {
 
 impl ChargeScope {
     fn boundary(self) -> Self { Self { power: ChargePowerStamp::default(), ..self } }
+
+    fn source_ready(self, odin_session: bool) -> bool {
+        // Two missing stamps compare equal. This cannot establish a live
+        // connection on Odin. Other desktops have no Odin AC producer.
+        !odin_session || self.power.source.is_some()
+    }
 }
 
 #[derive(Clone)]
@@ -267,7 +278,12 @@ impl ChargeGate {
     }
 
     fn live(&self, ctx: &egui::Context) -> bool {
-        self.current() && ctx.data(|d| self.power_current(|key| d.get_temp(key)))
+        self.source_ready() && self.current() && ctx.data(|d| self.power_current(|key| d.get_temp(key)))
+    }
+
+    fn source_ready(&self) -> bool {
+        self.scope.source_ready(cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && client::odin_sway_direct_resolution())
     }
 }
 
@@ -279,6 +295,7 @@ struct ChargeProbeMemo {
 #[derive(Clone)]
 struct ChargeJournal {
     scope: ChargeScope,
+    saved: PowerPreferenceReadback,
     request:armada_power::ChargeRequest, result:Option<armada_power::ChargeResult>,
     evidence: ChargeReceiptEvidence,
 }
@@ -290,7 +307,7 @@ fn charge_journal(ctx:&egui::Context)->Option<ChargeJournal>{
 }
 fn charge_pending(ctx:&egui::Context)->bool{charge_journal(ctx).is_some_and(|j|j.result.is_none())}
 #[derive(Clone)]
-enum ChargeView { Waiting, Stale, Probe(armada_power::ChargeProbe) }
+enum ChargeView { Waiting, NoSource, Stale, Probe(armada_power::ChargeProbe) }
 impl ChargeView {
     fn writable(&self)->Option<&armada_power::ChargeCapability>{
         match self{Self::Probe(armada_power::ChargeProbe::Writable(c))=>Some(c),_=>None}
@@ -299,6 +316,7 @@ impl ChargeView {
         use armada_power::ChargeProbe::*;
         match self{
             Self::Waiting=>t!("Checking charge limit capability…"),
+            Self::NoSource=>t!("No fresh AC sensor reading"),
             Self::Stale=>t!("Charge limit observation expired"),
             Self::Probe(Unknown)=>t!("Charge limit capability unknown"),
             Self::Probe(Unsupported)=>t!("Charge limit unsupported on this kernel"),
@@ -339,6 +357,7 @@ fn current_charge_view(ctx: &egui::Context, gate: &ChargeGate) -> ChargeView {
     }
     #[cfg(target_os = "linux")]
     {
+        if !gate.source_ready() { return ChargeView::NoSource; }
         if !gate.current() { return ChargeView::Waiting; }
         ctx.data(|d| {
             if !gate.power_current(|key| d.get_temp(key)) { return ChargeView::Waiting; }
@@ -408,10 +427,10 @@ fn charge_receipt_view(
     fresh_probe_pending: bool,
 ) -> ChargeReceiptView {
     use armada_power::ChargeResult::*;
-    let Some(result) = result else { return ChargeReceiptView::Pending };
     if !same_policy || current.is_some_and(|(same_generation, _)| !same_generation) {
         return ChargeReceiptView::Expired;
     }
+    let Some(result) = result else { return ChargeReceiptView::Pending };
     match result {
         Applied(_) | AlreadyObserved(_) if fresh_probe_pending && current.is_none() => ChargeReceiptView::Verifying,
         Applied(v) | AlreadyObserved(v) if current != Some((true, v)) => ChargeReceiptView::Expired,
@@ -450,10 +469,54 @@ impl ChargeReceiptEvidence {
     }
 }
 
+fn charge_threshold_row(saved: Option<armada_power::ChargeLimitPolicy>, enabled: bool, note: &str, step: StepAct) -> Row {
+    let key = "power-charge-limit-pct";
+    let Some(policy) = saved else {
+        // Keep the disabled row, but no thumb at 60% for an unknown value.
+        return choice(key, t!("Charge limit threshold"), note, t!("Unknown").into(),
+            true, true, step_act(|_, _, _, _| {}));
+    };
+    let pct = policy.sanitized().threshold_pct;
+    let fraction = f32::from(pct - armada_power::CHARGE_LIMIT_MIN_PCT)
+        / f32::from(armada_power::CHARGE_LIMIT_MAX_PCT - armada_power::CHARGE_LIMIT_MIN_PCT);
+    slider_choice(key, &t!("Charge limit threshold ({pct}%)", pct = pct), note, format!("{pct}%"),
+        !enabled || pct <= armada_power::CHARGE_LIMIT_MIN_PCT,
+        !enabled || pct >= armada_power::CHARGE_LIMIT_MAX_PCT, fraction, step)
+}
+
 fn charge_threshold_visible(saved: Option<armada_power::ChargeLimitPolicy>) -> bool {
     // A known Off policy needs no range well, but an unreadable preference
     // is not Off. Keep disabled controls visible with their short reason.
     saved.is_none_or(|policy| policy.enabled)
+}
+
+// A valid saved duration may fall between presets. Give it a checked row
+// instead of letting the picker focus its last option. Only actual presets
+// can be written, and the callback still receives the original preset index.
+fn idle_minute_menu(
+    presets: &'static [u16],
+    current: u16,
+    label: impl Fn(u16) -> String,
+    run: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context, ChoiceChange) + 'static,
+) -> StepAct {
+    let mut minutes = presets.to_vec();
+    let selected = minutes.binary_search(&current).unwrap_or_else(|i| {
+        minutes.insert(i, current);
+        i
+    });
+    let entries = minutes.iter().map(|&m| (m.to_string(), label(m))).collect::<Vec<_>>();
+    keyed_menu_step(entries, Some(selected), move |bp, f, ctx, change| {
+        if let Some(change) = idle_minute_change(presets, &minutes, change) {
+            run(bp, f, ctx, change);
+        }
+    })
+}
+
+fn idle_minute_change(presets: &[u16], shown: &[u16], change: ChoiceChange) -> Option<ChoiceChange> {
+    match change {
+        ChoiceChange::Step(_) => Some(change),
+        ChoiceChange::Pick(i) => presets.binary_search(shown.get(i)?).ok().map(ChoiceChange::Pick),
+    }
 }
 
 pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
@@ -545,6 +608,9 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         let mins = timer.mins(source, sp);
         let dim = matches!(timer, IdleTimer::Dim);
         if !sleep_enabled {
+            // A disabled row has no menu to refresh or revoke the first
+            // pass's callback when a read fails on a later pass.
+            bp.settings.listed_dropdown.retire_row(POWER, Id::unique(("bp-set-row", POWER, key)));
             out.push(choice(key, label,
                 if sleep_known { help } else { t!("Sleep preference could not be read") },
                 if sleep_known { format_power_sleep_mins(mins, dim) } else { t!("Unknown").into() },
@@ -558,9 +624,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             format_power_sleep_mins(mins, dim),
             mins == 0,
             mins >= POWER_SLEEP_PRESETS_MINS[POWER_SLEEP_PRESETS_MINS.len() - 1],
-            menu_step(
-                POWER_SLEEP_PRESETS_MINS.map(|m| format_power_sleep_mins(m, dim)),
-                POWER_SLEEP_PRESETS_MINS.iter().position(|&m| m == mins),
+            idle_minute_menu(
+                &POWER_SLEEP_PRESETS_MINS, mins, |m| format_power_sleep_mins(m, dim),
                 move |bp, f, ctx, change| {
                     if !power_edit_origin_current(bp, f, ctx, visit, prefs.wake) || !sleep_edit_current(bp, ctx, prefs, sp) { return; }
                     let mut proposed = sp;
@@ -603,9 +668,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             out.push(choice(
                 key, label, note, value, mins == 0,
                 mins >= *display_ergonomics::saver::PRESETS.last().expect("nonempty presets"),
-                menu_step(
-                    display_ergonomics::saver::PRESETS.map(format_saver_mins),
-                    display_ergonomics::saver::PRESETS.iter().position(|&m| m == mins),
+                idle_minute_menu(
+                    &display_ergonomics::saver::PRESETS, mins, format_saver_mins,
                     move |bp, f, ctx, change| {
                         if !power_edit_origin_current(bp, f, ctx, visit, wake) { return; }
                         let Some(next) = saver_choice(mins, change) else { return; };
@@ -618,6 +682,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         } else {
             // Keep the original control shape while the private preference
             // is not yet known; never write against a speculative default.
+            bp.settings.listed_dropdown.retire_row(POWER, Id::unique(("bp-set-row", POWER, key)));
             out.push(choice(key, label, note, value, true, true, step_act(|_, _, _, _| {})));
         }
         out.push(Row::Info {
@@ -640,7 +705,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             publish_sleep_preference(&mut bp.settings.power_sleep_policy, proposed, ctx);
         }),
     ));
-    append_idle_policy_readback(&mut out, prefs.sleep, f, ctx, visit);
+    let mut charge_gate = ChargeGate::capture(ctx, visit);
+    append_idle_policy_readback(&mut out, prefs.sleep, f, ctx, &mut charge_gate);
     if let Some(reason) = ctx.data(|d| d.get_temp::<String>(Id::unique(SLEEP_SAVE_ERROR))) {
         out.push(Row::Info {
             label: t!("Sleep preference write not confirmed").into(),
@@ -650,21 +716,21 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // Keep the toggle and any applicable slider even while probing, unavailable or stale.
     // The value is the saved preference; only a matching request readback
     // below it may say that this attempt was applied.
-    let charge_gate = ChargeGate::capture(ctx, visit);
     let charge_scope = charge_gate.scope;
     let charge = refresh_charge_probe(f, ctx, &charge_gate);
-    let journal = charge_journal(ctx).filter(|j| j.scope == charge_scope && charge_gate.live(ctx));
-    let pending = charge_pending(ctx);
-    let pending_here = journal.as_ref().is_some_and(|j| j.result.is_none());
+    let journal = charge_journal(ctx);
+    let pending = journal.as_ref().is_some_and(|j| j.result.is_none());
+    let journal = journal.filter(|j| j.scope == charge_scope && charge_gate.live(ctx));
+    let pending_here = journal.as_ref().is_some_and(|j| j.result.is_none() && prefs.same_charge(j.saved));
     let cap=charge.writable().cloned();
     let saved = if prefs.wake == charge_scope.wake { prefs.charge } else { None };
     let known = saved.is_some();
     let enabled=cap.is_some()&&!pending&&known&&!f.app.demo&&charge_gate.live(ctx);
     let pol=saved.unwrap_or(bp.settings.charge_limit_policy).sanitized();
-    let pct=pol.threshold_pct;
-    let note=if pending_here{t!("Charge limit request pending")}
+    let note=if !known { t!("Charge limit preference could not be read") }
+        else if pending_here { t!("Charge limit request pending") }
+        else if matches!(&charge, ChargeView::NoSource) { charge.message() }
         else if pending { ChargeView::Waiting.message() }
-        else if !known { t!("Charge limit preference could not be read") }
         else { charge.message() };
     let toggle_cap=cap.clone();
     out.push(toggle_enabled("power-charge-limit-enable",t!("Battery charge limit"),note,pol.enabled,enabled,
@@ -674,16 +740,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         })));
     if charge_threshold_visible(saved) {
         let step_cap = cap.clone();
-        let thresh_label = if known { t!("Charge limit threshold ({pct}%)",pct=pct) }
-            else { t!("Charge limit threshold").into() };
-        let frac = if known {
-            f32::from(pct.saturating_sub(armada_power::CHARGE_LIMIT_MIN_PCT))
-                / f32::from(armada_power::CHARGE_LIMIT_MAX_PCT - armada_power::CHARGE_LIMIT_MIN_PCT)
-        } else { 0.0 };
-        out.push(slider_choice("power-charge-limit-pct", &thresh_label, note,
-            if known { format!("{pct}%") } else { t!("Unknown").into() },
-            !enabled || pct <= armada_power::CHARGE_LIMIT_MIN_PCT,
-            !enabled || pct >= armada_power::CHARGE_LIMIT_MAX_PCT, frac,
+        out.push(charge_threshold_row(saved, enabled, note,
             step_act(move|bp,f,ctx,delta|{
                 let mut next=pol;next.set_threshold_pct(super::step_charge_limit_pct(pol.threshold_pct,delta));
                 charge_edit(bp,f,ctx,charge_scope,prefs,step_cap,pol,next,next.enabled,None);
@@ -706,7 +763,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         let current = cap.as_ref().map(|c| (c.generation == j.request.before.generation, c.threshold_pct));
         let fresh_probe_pending = matches!(&charge, ChargeView::Waiting | ChargeView::Stale);
         let old_evidence = j.evidence;
-        let view = j.evidence.project(j.result, saved == Some(j.request.policy), current, fresh_probe_pending);
+        let same_policy = prefs.same_charge(j.saved) && saved == Some(j.request.policy);
+        let view = j.evidence.project(j.result, same_policy, current, fresh_probe_pending);
         if j.evidence != old_evidence {
             ctx.data_mut(|d| {
                 if d.get_temp::<ChargeJournal>(journal_key()).is_some_and(|old|
@@ -727,7 +785,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             Outcome(Unconfirmed(None)) => t!("Charge limit not confirmed").into(),
         };
         out.push(Row::Info{label:t!("Charge limit request").into(),value:message});
-        if let Some(retry_cap) = cap.filter(|c| enabled && retryable_charge(&j, saved, j.request.ticket, c)) {
+        if let Some(retry_cap) = cap.filter(|c| enabled && retryable_charge(&j, prefs, j.request.ticket, c)) {
             let retry_ticket=j.request.ticket;
             out.push(Row::Button{key:"power-charge-limit-retry".into(),icon:icons::POWER,label:t!("Retry").into(),danger:false,checked:false,
                 act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,charge_scope,prefs,Some(retry_cap),pol,pol,true,Some(retry_ticket)))});
@@ -774,7 +832,38 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // every original row key and action intact for native focus and B return.
     // Stable ordering also preserves the relative order of extension rows.
     order_power_rows(&mut out);
+    restore_charge_focus(&mut bp.focus, &mut bp.settings, &out);
     out
+}
+
+fn restore_charge_focus(focus: &mut Focus, settings: &mut SettingsState, rows: &[Row]) {
+    // Index fallback would move a disappearing threshold to Battery dim
+    // or a disappearing Retry to the power menu. Keep the same setting.
+    let id = |key: &str| Id::unique(("bp-set-row", POWER, key));
+    let toggle = id("power-charge-limit-enable");
+    for key in ["power-charge-limit-pct", "power-charge-limit-retry"] {
+        if rows.iter().any(|row| matches!(row,
+            Row::Choice { key: shown, .. } | Row::Button { key: shown, .. } if shown == key)) {
+            continue;
+        }
+        let retired = id(key);
+        if settings.last_focus == Some(retired) {
+            settings.last_focus = Some(toggle);
+            settings.last_row_index = None;
+        }
+        if settings.rows_paused == Some(retired) {
+            settings.rows_paused = None;
+        }
+        if settings.pending_step.is_some_and(|(row, _)| row == retired) {
+            settings.pending_step = None;
+        }
+        if focus.current == Some(retired) {
+            focus.take_press();
+            focus.redirect_direction(toggle);
+            settings.last_focus = Some(toggle);
+            settings.last_row_index = None;
+        }
+    }
 }
 
 fn power_primary_order(key: &str) -> usize {
@@ -803,7 +892,7 @@ fn order_power_rows(rows: &mut [Row]) {
 // last-good sample too: an unavailable reader must not publish old battery
 // information indefinitely as a current observation.
 pub(super) fn battery_health_readback_current(sample: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(sample) < Duration::from_secs(30)
+    now.checked_duration_since(sample).is_some_and(|age| age < Duration::from_secs(30))
 }
 
 #[derive(Clone, Copy)]
@@ -832,10 +921,11 @@ impl IdleTimer {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn idle_policy_readback(f: &Frame, ctx: &egui::Context, visit: u64) -> Option<super::super::system::power::IdlePolicyReadback> {
+fn idle_policy_readback(f: &Frame, ctx: &egui::Context, gate: &mut ChargeGate) -> Option<native_power::IdlePolicyReadback> {
     const PERIOD: Duration = Duration::from_secs(4);
     let requested = Id::unique("aurora_idle_policy_read_requested");
     let result = Id::unique("aurora_idle_policy_read_result");
+    gate.scope.power = ChargePowerStamp::default();
     if f.app.demo
         || !client::odin_sway_direct_resolution()
         || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|s| s.is_empty())
@@ -845,7 +935,6 @@ fn idle_policy_readback(f: &Frame, ctx: &egui::Context, visit: u64) -> Option<su
     {
         return None;
     }
-    let gate = ChargeGate::capture(ctx, visit);
     if !gate.current() { return None; }
     let boundary = gate.scope.boundary();
     let now = Instant::now();
@@ -859,6 +948,7 @@ fn idle_policy_readback(f: &Frame, ctx: &egui::Context, visit: u64) -> Option<su
     });
     if start {
         let ctx = ctx.clone();
+        let gate = gate.clone();
         f.app._rt.spawn(async move {
             if !gate.current() { return; }
             let observed = super::super::system::power::read_idle_policy().await;
@@ -877,17 +967,25 @@ fn idle_policy_readback(f: &Frame, ctx: &egui::Context, visit: u64) -> Option<su
     }
     ctx.request_repaint_after(PERIOD);
     ctx.data(|d| {
-        d.get_temp::<(ChargeScope, Instant, super::super::system::power::IdlePolicyReadback)>(result)
-            .filter(|(scope, at, _)| *scope == boundary && now.saturating_duration_since(*at) < IDLE_POWER_MAX_AGE)
-            .map(|(_, _, observed)| observed)
+        // Project the source label and charge controls from the exact same
+        // observation, even if a worker publishes while this page is built.
+        let now = Instant::now();
+        let (_, at, observed) = d.get_temp::<(ChargeScope, Instant, native_power::IdlePolicyReadback)>(result)
+            .filter(|(scope, at, _)| *scope == boundary && idle_power_fresh(*at, now))?;
+        if let Some(power) = d.get_temp::<ChargePowerObservation>(ChargePowerObservation::key())
+            .filter(|sample| sample.boundary == boundary && sample.requested == at)
+        {
+            gate.scope.power = power.view(boundary, now);
+        }
+        Some(native_power::IdlePolicyReadback { source: gate.scope.power.source, ..observed })
     })
 }
 
-fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>, f: &Frame, ctx: &egui::Context, visit: u64) {
+fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>, f: &Frame, ctx: &egui::Context, gate: &mut ChargeGate) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (source, lock) = {
         use super::super::system::power::{Blocked, Failure};
-        match idle_policy_readback(f, ctx, visit) {
+        match idle_policy_readback(f, ctx, gate) {
             Some(observed) => {
                 let source = match observed.source {
                     None => t!("Unknown: no confirmed AC sensor reading").into(),
@@ -925,7 +1023,7 @@ fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>,
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (source, lock) = {
-        let _ = (sp, f, ctx, visit);
+        let _ = (sp, f, ctx, gate);
         (
             t!("Unavailable on this platform").to_string(),
             t!("Unavailable on this platform"),
@@ -1174,12 +1272,13 @@ pub(super) fn save_charge_limit_policy_to_disk(previous:armada_power::ChargeLimi
 }
 fn retryable_charge(
     j: &ChargeJournal,
-    saved: Option<armada_power::ChargeLimitPolicy>,
+    prefs: PowerPreferenceReadback,
     ticket: u64,
     current: &armada_power::ChargeCapability,
 ) -> bool {
-    !j.evidence.expired && retryable_charge_receipt(j.request.ticket, j.request.policy, j.result, saved, ticket,
-        current.generation == j.request.before.generation)
+    !j.evidence.expired && prefs.same_charge(j.saved)
+        && retryable_charge_receipt(j.request.ticket, j.request.policy, j.result, prefs.charge, ticket,
+            current.generation == j.request.before.generation)
 }
 
 fn retryable_charge_receipt(request_ticket: u64, policy: armada_power::ChargeLimitPolicy,
@@ -1202,7 +1301,7 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,
         ||current_charge_view(ctx,&gate).writable()!=Some(&cap)||f.app.demo{return;}
     let next=next.sanitized();
     if let Some(ticket) = retry_ticket {
-        if !charge_journal(ctx).is_some_and(|j| j.scope == scope && retryable_charge(&j, observed.charge, ticket, &cap)) { return; }
+        if !charge_journal(ctx).is_some_and(|j| j.scope == scope && retryable_charge(&j, observed, ticket, &cap)) { return; }
     } else if before == next { return; }
     if !claim_power_edit_frame(ctx) || !gate.live(ctx) { return; }
     if save_charge_limit_policy_to_disk(before,next).is_err(){
@@ -1223,16 +1322,20 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,
         ctx.data_mut(|d|d.remove::<ChargeJournal>(journal_key()));
         ctx.request_repaint();return;
     }
-    spawn_hardware_charge_limit(f,ctx,gate,armada_power::ChargeRequest{ticket,before:cap,policy:next});
+    let Some(saved) = preference_readback(ctx).filter(|p| p.visit == scope.visit
+        && p.wake == scope.wake && p.charge == Some(next)) else { return };
+    spawn_hardware_charge_limit(f,ctx,gate,saved,armada_power::ChargeRequest{ticket,before:cap,policy:next});
 }
-fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate, request: armada_power::ChargeRequest) {
+fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
+    saved: PowerPreferenceReadback, request: armada_power::ChargeRequest) {
     #[cfg(target_os = "linux")]
     {
         use std::sync::atomic::Ordering;
         let scope = gate.scope;
         ctx.data_mut(|d| {
             d.insert_temp(journal_key(), ChargeJournal {
-                scope, request: request.clone(), result: None, evidence: ChargeReceiptEvidence::default(),
+                scope, saved, request: request.clone(),
+                result: None, evidence: ChargeReceiptEvidence::default(),
             });
             // A worker receipt is never a new UI probe, even when it observed
             // success. Drop the old sample now, not a newer sample at callback time.
@@ -1242,7 +1345,8 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
         });
         let ctx = ctx.clone();
         f.app._rt.spawn_blocking(move || {
-            let live = || CHARGE_REQUEST.load(Ordering::Acquire) == request.ticket && gate.live(&ctx);
+            let live = || CHARGE_REQUEST.load(Ordering::Acquire) == request.ticket && gate.live(&ctx)
+                && preference_readback(&ctx).is_some_and(|p| p.same_charge(saved));
             let current = || live()
                 && read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME)).ok().flatten() == Some(request.policy)
                 && live();
@@ -1253,14 +1357,15 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
                         .is_none_or(|j| j.scope != scope || j.request != request || j.result.is_some())
                 { return; }
                 d.insert_temp(journal_key(), ChargeJournal {
-                    scope, request, result: Some(result), evidence: ChargeReceiptEvidence::default(),
+                    scope, saved, request, result: Some(result),
+                    evidence: ChargeReceiptEvidence::default(),
                 });
             });
             ctx.request_repaint();
         });
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = (f, ctx, gate, request); }
+    { let _ = (f, ctx, gate, saved, request); }
 }
 
 #[cfg(test)]
@@ -1301,6 +1406,114 @@ mod w16_charge_pref_tests{
         let sample = Instant::now();
         assert!(battery_health_readback_current(sample, sample + Duration::from_secs(29)));
         assert!(!battery_health_readback_current(sample, sample + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn w51_power_source_loss_timeout_and_replug_never_admit_the_old_probe() {
+        use IdlePowerSource::{Ac, Battery};
+        let at = Instant::now();
+        let next = at + IDLE_POWER_MAX_AGE;
+        let boundary = ChargeScope { visit: 9, wake: 1, input: None, power: ChargePowerStamp::default() };
+        let scope = |power| ChargeScope { power, ..boundary };
+        assert!(boundary.source_ready(false));
+        assert!(!boundary.source_ready(true));
+        let ac = ChargePowerObservation::observe(None, boundary, at, at, Some(Ac));
+        let old = scope(ac.view(boundary, at));
+        assert!(old.source_ready(true));
+        assert!(!scope(ac.view(boundary, next)).source_ready(true));
+        let late = ChargePowerObservation::observe(Some(ac), boundary, at, next, Some(Ac));
+        let future = ChargePowerObservation::observe(Some(ac), boundary, next, at, Some(Ac));
+        let lost = ChargePowerObservation::observe(Some(ac), boundary, next, next, None);
+        let battery = ChargePowerObservation::observe(Some(lost), boundary, next, next, Some(Battery));
+        let replug = ChargePowerObservation::observe(Some(battery), boundary, next, next, Some(Ac));
+        assert!(!battery_health_readback_current(next, at));
+        let memo = ChargeProbeMemo { scope: old, request: at, running: false,
+            observed: Some((at, armada_power::ChargeProbe::ReadOnly(80))) };
+        for observed in [late, future, lost, battery, replug] {
+            let current = scope(observed.view(boundary, next));
+            assert_eq!(current.source_ready(true), matches!(observed.stamp.source, Some(Battery | Ac)));
+            assert!(matches!(memo.clone().view_for(current, next), ChargeView::Waiting));
+        }
+        assert_eq!([late.stamp.source, future.stamp.source, lost.stamp.source], [None; 3]);
+        assert_eq!(replug.stamp.source, Some(Ac));
+        assert_eq!(charge_receipt_view(None, false, None, true), ChargeReceiptView::Expired);
+    }
+
+    #[test]
+    fn w51_power_threshold_unknown_never_marks_the_minimum_and_saved_ticks_keep_their_value() {
+        let row = |pct: Option<u8>, enabled| charge_threshold_row(
+            pct.map(|threshold_pct| armada_power::ChargeLimitPolicy { enabled: true, threshold_pct }),
+            enabled, "fixture", step_act(|_, _, _, _| {}),
+        );
+        assert!(matches!(row(None, false), Row::Choice {
+            at_start: true, at_end: true, slider_fraction: None, value, ..
+        } if value == t!("Unknown")));
+        for pct in CHARGE_LIMIT_STEPS_PCT.into_iter().chain([63, 99]) {
+            for enabled in [true, false] {
+                let Row::Choice { value, at_start, at_end, slider_fraction, .. } = row(Some(pct), enabled)
+                    else { panic!("missing threshold row") };
+                assert_eq!(value, format!("{pct}%"));
+                assert_eq!(slider_fraction, Some(f32::from(pct - 60) / 40.0));
+                assert_eq!((at_start, at_end), (!enabled || pct == 60, !enabled || pct == 100));
+            }
+        }
+    }
+
+    #[test]
+    fn w51_power_idle_menu_checks_exact_duration_without_retargeting_a_preset() {
+        use ChoiceChange::{Pick, Step};
+        let lists: [&'static [u16]; 2] = [&POWER_SLEEP_PRESETS_MINS, &display_ergonomics::saver::PRESETS];
+        for presets in lists {
+            for current in [0, 12, 20, 60, 90] {
+                let menu = idle_minute_menu(presets, current, format_saver_mins, |_, _, _, _| {}).menu.unwrap();
+                let shown = menu.entries.iter().map(|(key, _)| key.parse::<u16>().unwrap()).collect::<Vec<_>>();
+                assert_eq!(shown[menu.selected.unwrap()], current);
+                assert!(shown.windows(2).all(|pair| pair[0] < pair[1]));
+                for (i, minute) in shown.iter().enumerate() {
+                    assert_eq!(idle_minute_change(presets, &shown, Pick(i)),
+                        presets.iter().position(|m| m == minute).map(Pick));
+                }
+                assert_eq!(idle_minute_change(presets, &shown, Pick(shown.len())), None);
+                assert_eq!(idle_minute_change(presets, &shown, Step(-1)), Some(Step(-1)));
+            }
+        }
+    }
+
+    #[test]
+    fn w51_power_retired_charge_rows_reveal_toggle_and_consume_old_press_at_all_scales() {
+        let ctx = egui::Context::default();
+        let id = |key: &str| Id::unique(("bp-set-row", POWER, key));
+        let target = id("power-charge-limit-enable");
+        let rows = [toggle("power-charge-limit-enable", "fixture", "", false, act(|_, _, _| {}))];
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820.0, 680.0));
+        for scale in [1.0, 1.25, 1.5] {
+            let rect = Rect::from_min_size(pos2(220.0, 90.0), vec2(420.0, 64.0 * scale));
+            for retired in [id("power-charge-limit-pct"), id("power-charge-limit-retry")] {
+                let mut focus = Focus::default();
+                let mut settings = SettingsState::default();
+                focus.current = Some(retired);
+                settings.last_focus = Some(retired);
+                settings.pending_step = Some((retired, 1));
+                for (press, expected) in [(true, false), (false, false), (true, true)] {
+                    let mut activated = false;
+                    let mut edge = Some(press);
+                    let _ = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, None, edge.take().unwrap_or(false));
+                        restore_charge_focus(&mut focus, &mut settings, &rows);
+                        let hit = SettingsPageLayout::steam_settings_row_item(
+                            &mut focus, ui, ui.painter(), target, rect, screen, scale, false,
+                        );
+                        assert!(hit.focused && ui.clip_rect().contains_rect(rect));
+                        activated |= hit.activated;
+                    });
+                    assert_eq!(settings.last_focus, Some(target));
+                    assert!(settings.pending_step.is_none());
+                    assert_eq!(activated, expected);
+                }
+            }
+        }
     }
 
     #[test]
