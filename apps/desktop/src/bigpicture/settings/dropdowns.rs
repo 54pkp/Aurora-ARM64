@@ -539,6 +539,15 @@ fn paint_settings_wide_slider_with_focus(
     let left = rect.left() + pad;
     let right = rect.right() - pad;
     let inner = (right - left).max(0.0);
+    // Endpoint handles touch the card edge. Let their rim and focus pop use
+    // the Display pane's horizontal gutter, still clipped by its viewport.
+    // Labels, vertical clipping, thumb travel and hit targets stay unchanged.
+    let track_clip = if steam_launcher && matches!(slider.kind, WideSliderKind::ViewScale | WideSliderKind::TextScale) {
+        rect.expand2(vec2(12.0 * s, 0.0))
+    } else {
+        rect
+    };
+    let mut track_p = p.with_clip_rect(track_clip);
     let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
     let pos_y = rect.top() + 12.0 * s;
     let label_color = if slider.enabled {
@@ -569,7 +578,6 @@ fn paint_settings_wide_slider_with_focus(
         paint_settings_sun(&p, pos2(left + 9.5 * s, track.center().y), s, label_color);
     }
     if track.is_positive() {
-        let mut track_p = p.with_clip_rect(rect);
         if !slider.enabled && slider.kind == WideSliderKind::Brightness {
             let geometry = primitives::compute_sp_slider_geometry(track, fraction.unwrap_or(0.0), s);
             if geometry.track.is_positive() {
@@ -2218,6 +2226,49 @@ pub(super) struct ChoiceEntry {
     pub(super) slider_fraction: Option<f32>,
     pub(super) wide_slider: Option<WideSlider>,
     pub(super) step: StepAct,
+}
+
+#[cfg(test)]
+#[test]
+fn w52_display_scale_endpoint_halos_fit_the_pane_without_moving_the_thumb() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    for (kind, steps) in [
+        (WideSliderKind::ViewScale, SIZES.len()),
+        (WideSliderKind::TextScale, TEXT_SCALE_STEPS.len()),
+    ] {
+        let slider = WideSlider { kind, steps, enabled: true };
+        for (index, s) in [(0, 1.2), (steps - 1, 2.2)] {
+            let card = Rect::from_min_size(pos2(580.0, 300.0),
+                vec2(1286.0, settings_wide_slider_row_height(kind, s, true)));
+            let pane = steam_skin_settings::display_rows_viewport(screen, card.left(), card.width(), 57.0, s);
+            let fraction = index as f32 / (steps - 1) as f32;
+            let field = settings_wide_slider_track(card, kind, s).0;
+            let thumb = primitives::compute_sp_slider_geometry(field, fraction, s);
+            assert_eq!(settings_wide_slider_pick(slider, Some(0.4), field, s, thumb.handle_center.x), Some(index));
+            let id = Id::unique(("scale-halo", steps, index, kind == WideSliderKind::ViewScale));
+            for animate in [true, false] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let painted = paint_settings_wide_slider_with_focus(
+                        &ui.painter().with_clip_rect(pane), card, slider, Some(fraction),
+                        "Scale", "", "", true, s, true, Some(primitives::SpSliderFocus { id, animate }),
+                    );
+                    assert_eq!(painted, field);
+                });
+                out.textures_delta.clear();
+                let (clip, radius) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(c) if c.center == thumb.handle_center && c.stroke.width > 2.0 * s =>
+                        Some((shape.clip_rect, c.radius + c.stroke.width * 0.5)),
+                    _ => None,
+                }).expect("focused scale endpoint halo");
+                assert!(radius > thumb.handle_radius);
+                assert!(pane.contains_rect(clip));
+                assert!(clip.top() >= card.top() && clip.bottom() <= card.bottom());
+                assert!(clip.contains_rect(Rect::from_center_size(thumb.handle_center, vec2(2.0 * radius, 2.0 * radius))));
+            }
+        }
+    }
 }
 
 /// Register every interactive row in the same shell queue, including recording radios.
