@@ -2056,6 +2056,51 @@ struct QamSoundtrackPaintKey {
     card: Rect,
 }
 
+impl QamSoundtrackPaintKey {
+    fn identity(self) -> Id {
+        Id::unique((
+            "bp-qa", "soundtrack-live", self.scope, self.shown.app_id, self.shown.generation,
+        ))
+    }
+
+    fn has_action_focus(self, id: Id) -> bool {
+        let identity = self.identity();
+        self.shown.controls().into_iter().any(|(action, available)| {
+            available && identity.with(action) == id
+        })
+    }
+}
+
+fn qam_soundtrack_lost_focus(
+    focused: Option<Id>,
+    old: Option<QamSoundtrackPaintKey>,
+    new: Option<QamSoundtrackPaintKey>,
+) -> bool {
+    focused.is_some_and(|id| {
+        old.is_some_and(|key| key.has_action_focus(id))
+            && !new.is_some_and(|key| key.has_action_focus(id))
+    })
+}
+
+fn retire_qam_soundtrack_focus(
+    rows: &mut DrawerRows<'_>,
+    old: Option<QamSoundtrackPaintKey>,
+    new: Option<QamSoundtrackPaintKey>,
+) {
+    let browse = qa_id("browse-soundtracks");
+    if !qam_soundtrack_lost_focus(rows.focus.current, old, new)
+        || !rows.active || !rows.ui.is_enabled() || !rows.ui.is_visible()
+        || rows.ui.ctx().will_discard() || !rows.focus.exists(browse)
+    {
+        return;
+    }
+    // An activation on the retired card is not an activation of Browse or
+    // any similar-looking replacement action.
+    rows.focus.take_press();
+    rows.focus.retire_drawer_pointer_for_repaint();
+    rows.focus.redirect_direction(browse);
+}
+
 fn qam_soundtrack_command(
     shown: QamSoundtrackWitness,
     current: QamSoundtrackWitness,
@@ -2094,6 +2139,9 @@ fn draw_qam_soundtrack(
         ctx.request_repaint_after(Duration::from_millis(250));
     }
     let Some(snapshot) = super::soundtrack::snapshot(app) else {
+        if admit_input {
+            retire_qam_soundtrack_focus(rows, gate.scope, None);
+        }
         gate.observe(None, frame);
         return;
     };
@@ -2108,10 +2156,12 @@ fn draw_qam_soundtrack(
     let visible = admit_input && full && rows.active && rows.ui.is_enabled()
         && rows.ui.is_visible() && !ctx.will_discard();
     let key = QamSoundtrackPaintKey { scope, shown, card };
+    if admit_input {
+        retire_qam_soundtrack_focus(rows, gate.scope, Some(key));
+    }
     let armed = gate.observe(visible.then_some(key), frame);
-    let identity = Id::unique(("bp-qa", "soundtrack-live", scope, shown.app_id, shown.generation));
     let (intent, pressed) = qam::activity::soundtrack_card(
-        rows, card, layout, &snapshot.title, identity, shown.controls(), armed,
+        rows, card, layout, &snapshot.title, key.identity(), shown.controls(), armed,
     );
     if let Some(action) = intent {
         gate.spend(frame);
@@ -2133,6 +2183,39 @@ fn draw_qam_soundtrack(
     if gate.presented(frame, visible, pointer_neutral && input_neutral && !pressed) {
         ctx.request_repaint();
     }
+}
+
+#[test]
+fn w52_qam_soundtrack_only_retires_focus_from_the_obsolete_card_action() {
+    use qam::activity::SoundtrackAction as A;
+    let scope = QamSoundtrackScope {
+        owner: 9, login: 1, visit: 2, page: 3, wake: 4, viewport: egui::ViewportId::ROOT,
+    };
+    let shown = QamSoundtrackWitness {
+        app_id: 1, generation: 7, paused: false, can_previous: false, can_next: true,
+    };
+    let key = QamSoundtrackPaintKey {
+        scope, shown, card: Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0)),
+    };
+    let focused = Some(key.identity().with(A::Pause));
+    let reflow = QamSoundtrackPaintKey { card: key.card.translate(vec2(10.0, 0.0)), ..key };
+    assert!(!qam_soundtrack_lost_focus(focused, Some(key), Some(reflow)));
+    assert!(qam_soundtrack_lost_focus(focused, Some(key), None));
+    let replacement = QamSoundtrackPaintKey {
+        shown: QamSoundtrackWitness { generation: 8, ..shown }, ..key
+    };
+    assert!(qam_soundtrack_lost_focus(focused, Some(key), Some(replacement)));
+    let paused = QamSoundtrackPaintKey {
+        shown: QamSoundtrackWitness { paused: true, ..shown }, ..key
+    };
+    assert!(qam_soundtrack_lost_focus(focused, Some(key), Some(paused)));
+    let unavailable = QamSoundtrackPaintKey {
+        shown: QamSoundtrackWitness { can_next: false, ..shown }, ..key
+    };
+    let next = Some(key.identity().with(A::Next));
+    assert!(qam_soundtrack_lost_focus(next, Some(key), Some(unavailable)));
+    let browse = Some(qa_id("browse-soundtracks"));
+    assert!(!qam_soundtrack_lost_focus(browse, Some(key), None));
 }
 
 #[test]

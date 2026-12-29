@@ -96,6 +96,7 @@ struct Active {
     grant: Grant,
     token: u64,
     view: Option<(Snapshot, Instant)>,
+    pending: Option<PendingTransport>,
     #[cfg(target_os = "linux")]
     child: Option<transport::Revoker>,
 }
@@ -105,9 +106,70 @@ impl Active {
             grant,
             token,
             view: None,
+            pending: None,
             #[cfg(target_os = "linux")]
             child: None,
         }
+    }
+
+    // The internal view is the worker's admission proof. Do not publish it
+    // while a different track/player or pause state is awaiting readback.
+    fn published_view(&mut self, now: Instant) -> Option<&Snapshot> {
+        let (view, seen) = self.view.as_ref()?;
+        if now.checked_duration_since(*seen)? > FRESH {
+            return None;
+        }
+        if let Some(pending) = self.pending {
+            if !pending.is_confirmed(view, *seen) {
+                return None;
+            }
+            self.pending = None;
+        }
+        Some(view)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn begin_pending(&mut self, generation: u64, action: Transport, now: Instant) -> bool {
+        let Some(pending) = self.pending.as_mut().filter(|p| {
+            p.generation == generation && p.action == action && p.started_at.is_none()
+        }) else {
+            return false;
+        };
+        // A refreshed view does not renew the lifetime of a queued press.
+        let fresh = |when| now.checked_duration_since(when).is_some_and(|age| age <= FRESH);
+        if !fresh(pending.queued_at)
+            || !self.view.as_ref().is_some_and(|(v, seen)| {
+                fresh(*seen) && admitted(v, generation, action)
+            })
+        {
+            self.pending = None;
+            return false;
+        }
+        pending.started_at = Some(now);
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingTransport {
+    generation: u64,
+    action: Transport,
+    queued_at: Instant,
+    started_at: Option<Instant>,
+}
+
+impl PendingTransport {
+    fn is_confirmed(self, view: &Snapshot, seen: Instant) -> bool {
+        // The serial worker cannot publish a replacement track until that
+        // player's readback succeeds. Do not treat later polls of the old
+        // state, or a stale timestamp, as completion.
+        self.started_at.is_some_and(|started| seen > started)
+            && match self.action {
+                Transport::Pause => view.generation == self.generation && view.paused,
+                Transport::Resume => view.generation == self.generation && !view.paused,
+                Transport::Next | Transport::Previous => view.generation > self.generation,
+                Transport::Stop => false,
+            }
     }
 }
 type Shared = Arc<Mutex<Option<Active>>>;
@@ -191,34 +253,36 @@ pub(super) fn revoke() {
 }
 
 pub(crate) fn snapshot(app: &SteamApp) -> Option<Snapshot> {
-    observe(app);
     let s = SERVICE.get()?.as_ref()?;
-    let v = s.state.lock().ok()?;
-    let (view, seen) = v.as_ref()?.view.as_ref()?;
-    (seen.elapsed() <= FRESH).then(|| view.clone())
+    let mut v = s.state.lock().ok()?;
+    retain_grant(&mut v, |old| grant(app, old.app_id, &old.root));
+    v.as_mut()?.published_view(Instant::now()).cloned()
 }
 
 pub(crate) fn transport(app: &SteamApp, generation: u64, action: Transport) -> bool {
-    observe(app);
     let Some(s) = SERVICE.get().and_then(Option::as_ref) else {
         return false;
     };
     let Ok(mut v) = s.state.lock() else {
         return false;
     };
-    let Some(a) = v.as_ref() else { return false };
-    let Some((read, t)) = a.view.as_ref() else {
-        return false;
-    };
-    if t.elapsed() > FRESH || !admitted(read, generation, action) {
+    retain_grant(&mut v, |old| grant(app, old.app_id, &old.root));
+    let Some(a) = v.as_mut() else { return false };
+    let now = Instant::now();
+    if !a.published_view(now).is_some_and(|read| admitted(read, generation, action)) {
         return false;
     }
     if action == Transport::Stop {
         *v = None;
         return true;
     }
-    s.tx.try_send(Request::Command(a.token, generation, action))
-        .is_ok()
+    if s.tx.try_send(Request::Command(a.token, generation, action)).is_err() {
+        return false;
+    }
+    a.pending = Some(PendingTransport {
+        generation, action, queued_at: now, started_at: None,
+    });
+    true
 }
 fn admitted(v: &Snapshot, g: u64, a: Transport) -> bool {
     g != 0
@@ -271,6 +335,81 @@ pub(crate) fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_soundtrack_readback_retires_controls_while_transport_is_pending() {
+        let grant = Grant {
+            owner: 1, epoch: 1, catalog_turn: 1, app_id: 2,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        let mut active = Active::new(grant.clone(), 5);
+        let start = Instant::now();
+        let later = start + Duration::from_millis(10);
+        let playing = Snapshot {
+            app_id: 2, title: "Track A".into(), paused: false,
+            can_next: true, can_previous: false, generation: 6,
+        };
+        active.view = Some((playing.clone(), start));
+        assert_eq!(active.published_view(start), Some(&playing));
+        active.pending = Some(PendingTransport {
+            generation: 6, action: Transport::Pause, queued_at: start, started_at: None,
+        });
+        // Neither a matching earlier poll nor later unchanged truth settles
+        // the pause. Only what the worker verifies after dispatch can do so.
+        assert!(active.published_view(start).is_none());
+        let paused = Snapshot { paused: true, ..playing.clone() };
+        active.view = Some((paused.clone(), later));
+        assert!(active.published_view(later).is_none());
+        active.view = Some((playing.clone(), start));
+        assert!(!active.begin_pending(7, Transport::Pause, start));
+        assert!(!active.begin_pending(6, Transport::Resume, start));
+        assert!(active.begin_pending(6, Transport::Pause, start));
+        assert!(!active.begin_pending(6, Transport::Pause, later));
+        active.view = Some((playing.clone(), later));
+        assert!(active.published_view(later).is_none());
+        active.view = Some((paused.clone(), start));
+        assert!(active.published_view(later).is_none());
+        active.view = Some((paused.clone(), later));
+        assert_eq!(active.published_view(later), Some(&paused));
+        assert!(active.pending.is_none());
+
+        let after = later + Duration::from_millis(10);
+        active.pending = Some(PendingTransport {
+            generation: 6, action: Transport::Resume, queued_at: later, started_at: None,
+        });
+        assert!(active.begin_pending(6, Transport::Resume, later));
+        active.view = Some((paused.clone(), after));
+        assert!(active.published_view(after).is_none());
+        active.view = Some((playing.clone(), after));
+        assert_eq!(active.published_view(after), Some(&playing));
+
+        active.pending = Some(PendingTransport {
+            generation: 6, action: Transport::Next, queued_at: later, started_at: None,
+        });
+        assert!(active.begin_pending(6, Transport::Next, after));
+        let after = after + Duration::from_millis(10);
+        active.view = Some((paused, after));
+        assert!(active.published_view(after).is_none());
+        // The replacement must itself read back from the verified player.
+        active.view = None;
+        assert!(active.published_view(after).is_none());
+        let next = Snapshot { title: "Track B".into(), generation: 7, ..playing };
+        active.view = Some((next.clone(), after));
+        assert_eq!(active.published_view(after), Some(&next));
+        assert!(active.published_view(after + FRESH + Duration::from_millis(1)).is_none());
+        let expired = after + FRESH + Duration::from_millis(1);
+        active.pending = Some(PendingTransport {
+            generation: 7, action: Transport::Pause, queued_at: after, started_at: None,
+        });
+        active.view = Some((next.clone(), expired));
+        assert!(!active.begin_pending(7, Transport::Pause, expired));
+        assert!(active.pending.is_none());
+        assert_eq!(active.published_view(expired), Some(&next));
+        let mut retired = Some(active);
+        retain_grant(&mut retired, |_| None);
+        assert!(retired.is_none());
+        assert!(Active::new(grant, 9).published_view(after).is_none());
+    }
     #[test]
     fn w44_transport_is_bound_to_observed_track_and_buttons() {
         let view = Snapshot {
