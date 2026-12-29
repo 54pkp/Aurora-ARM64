@@ -3726,7 +3726,9 @@ fn dismiss_compat_picker_on_back(
     let input_key = compat_picker_input_key(ctx);
     let back = ctx.data_mut(|d| {
         d.remove::<(u64, PropertiesDropdownInput)>(input_key);
-        d.remove_temp::<PropertiesPickerReturn>(back_key)
+        let pending = d.get_temp::<PropertiesPickerReturn>(back_key);
+        d.remove::<PropertiesPickerReturn>(back_key);
+        pending
     });
     let Some(back) = back.filter(|old| old.opener == Id::unique(("bp-manage-compat-tool", sheet.id))
         && old.current_parent(scope, bp.page_focus_epoch, ctx.viewport_id(), ctx.cumulative_frame_nr()))
