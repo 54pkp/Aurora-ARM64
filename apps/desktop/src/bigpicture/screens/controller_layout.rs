@@ -705,7 +705,13 @@ impl ActionSetContext {
         // Keep the same source-backed disambiguation as the overview pills.
         let label = self.overview_set_label(index).unwrap_or_else(|| t!("Unknown").into());
         if self.selected(cfg) == Some(index) {
-            format!("{}: {label}", t!("Saved"))
+            let active = self.endpoint.is_some() && self.actor_login != 0
+                && self.scope.get("game").and_then(|v| v.as_u64()).and_then(|app| AppId::try_from(app).ok())
+                    .zip(self.identity(index)).is_some_and(|(app, identity)|
+                        client::ActionSetSummary::cached_action_status(app, &identity, index, self.revision)
+                            .native_action_set_applied());
+            let status = if active { t!("Active") } else { t!("Saved") };
+            format!("{status}: {label}")
         } else {
             label
         }
@@ -5960,6 +5966,10 @@ fn draw_steam_configurator_editor(
             let display=display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref());
             let action_sets=display.ready();
             let action_reason=display.action_set_reason(cfg);
+            if f.app.state.playing == Some(scope.game) && action_sets.as_ref()
+                .is_some_and(|ctx| ctx.endpoint.is_some() && ctx.selected(cfg).is_some()) {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
             if let Some(reason)=action_reason {
                 y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,reason);
             }

@@ -150,12 +150,7 @@ impl ActionSetSummary {
             || current.proof.digest != digest { return None; }
         let summarize = |entry: &RuntimeActionReceipt| {
             use crate::ipc::protocol::InputActionApi;
-            (entry.launch.ptr_eq(&Arc::downgrade(&current.launch))
-                && entry.active_epoch == current.active_epoch
-                && fresh(entry.at, Instant::now(), Duration::from_secs(2))
-                && entry.observation.instance == current.launch.key.instance
-                && entry.observation.revision == revision
-                && entry.observation.layout_sha256 == digest
+            (entry.current_for(&current, device, Instant::now())
                 && match entry.observation.api {
                     InputActionApi::Native => true,
                     InputActionApi::Legacy { slot, connection } =>
@@ -185,11 +180,36 @@ impl ActionSetSummary {
 }
 
 struct RuntimeActionReceipt {
+    focus: Weak<()>,
+    config_generation: Option<u64>,
     launch: Weak<StagedActionLaunch>,
     active_epoch: u64,
     at: Instant,
     pid: u32,
     observation: crate::ipc::protocol::InputActionObservation,
+}
+
+impl RuntimeActionReceipt {
+    fn current_for(&self, current: &CurrentAction, device: u32, now: Instant) -> bool {
+        self.focus.upgrade().is_some()
+            && self.launch.ptr_eq(&Arc::downgrade(&current.launch))
+            && self.active_epoch == current.active_epoch
+            && fresh(self.at, now, Duration::from_secs(2))
+            && self.observation.device == device
+            && self.observation.instance == current.launch.key.instance
+            && self.observation.revision == current.proof.revision
+            && self.observation.layout_sha256 == current.proof.digest
+    }
+
+    fn native_matches(&self, current: &CurrentAction, device: u32, generation: u64,
+        index: usize, now: Instant) -> bool {
+        self.current_for(current, device, now)
+            && self.config_generation == Some(generation)
+            && current.launch.layout_ack.load(Acquire)
+            && matches!(self.observation.api, crate::ipc::protocol::InputActionApi::Native)
+            && current.proof.sets.get(index).is_some_and(|set| !set.is_layer
+                && self.observation.set.as_deref() == Some(set.name.as_str()))
+    }
 }
 
 /// SHA-256 over canonical parsed layout, matching the editor's prior SHA256
@@ -403,6 +423,9 @@ struct SdlReadyReceipt {
     sole: bool,
 }
 struct ForegroundPublication {
+    // A cover or a gap in foreground evidence ends this interval even when
+    // the same process and active AppId return. Keep sequence fences intact.
+    focus: Arc<()>,
     launch: Weak<StagedActionLaunch>,
     active_epoch:u64,
     observed_at:Instant,
@@ -549,38 +572,66 @@ fn saved_identity_well_formed(app:AppId,identity:&serde_json::Value,index:usize)
 /// producer gives the local R5 state machine a set index; it never changes
 /// a native game's ISteamInput/ISteamController action set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActionSetRuntimeStatus { Unavailable, SavedOnly, SdlR5Ready }
+pub enum ActionSetRuntimeStatus {
+    Unavailable,
+    SavedOnly,
+    SdlR5Ready,
+    NativeObserved { sdl_r5_ready: bool },
+}
 impl ActionSetRuntimeStatus {
     pub fn is_saved(self)->bool{self!=Self::Unavailable}
-    pub fn is_sdl_r5_ready(self)->bool{self==Self::SdlR5Ready}
-    pub fn native_action_set_applied(self)->bool{false}
+    pub fn is_sdl_r5_ready(self)->bool{
+        matches!(self, Self::SdlR5Ready | Self::NativeObserved { sdl_r5_ready: true })
+    }
+    pub fn native_action_set_applied(self)->bool{matches!(self, Self::NativeObserved { .. })}
+    // Legacy observations do not include a set name. A virtual write proves
+    // a button transition only. Neither can identify a game's active set.
     pub fn legacy_action_set_applied(self)->bool{false}
     pub fn virtual_action_set_applied(self)->bool{false}
 }
 
 impl ActionSetSummary {
-    /// Same desired identity readback and, if available, an independently
-    /// observed fresh SDL3 R5 consumer handoff. Never claim physical delivery.
     pub fn runtime_action_status(app:AppId,identity:&serde_json::Value,index:usize)->ActionSetRuntimeStatus{
-        let stored_generation={
-            let mut cache=game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
-            cache.refresh_if_stale(&game_controller_config_path(),false);
-            (cache.scoped_games.contains(&app) && cache.identities.get(&app).is_some_and(|ids|ids.contains(identity))
-                && cache.store.games.contains_key(&app)).then_some(cache.readback_generation)
-        };
-        let Some(config_generation)=stored_generation.filter(|_|saved_identity_well_formed(app,identity,index))else{
-            return ActionSetRuntimeStatus::Unavailable;
-        };
-        let now=Instant::now();
-        let runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
-        if let Some(current)=foreground_current(&runtime,app,now)
-            && identity.get("device").and_then(|device|identity_for_current(&current,device,index)).as_ref()==Some(identity)
-            && runtime.foreground.as_ref().is_some_and(|fg|fg.sdl_ready.values()
-                .any(|receipt|receipt.scope.identity==*identity && receipt.scope.config_generation==config_generation
-                    && fresh(receipt.at,now,SDL_READY_MAX_AGE))){
-            return ActionSetRuntimeStatus::SdlR5Ready;
+        game_config_cache().lock().unwrap_or_else(|e|e.into_inner())
+            .refresh_if_stale(&game_controller_config_path(),false);
+        Self::cached_action_status(app,identity,index,Self::selection_revision(app))
+    }
+
+    /// The editor must never reload a file on the paint thread. Use the
+    /// producer's bounded cache and require the displayed document revision.
+    pub fn cached_action_status(app: AppId, identity: &serde_json::Value, index: usize,
+        revision: u64) -> ActionSetRuntimeStatus {
+        use ActionSetRuntimeStatus::*;
+        if !saved_identity_well_formed(app,identity,index) { return Unavailable; }
+        let Some(cache) = GAME_CONTROLLER_CONFIG_CACHE.get().and_then(|c| c.try_lock().ok())
+            else { return Unavailable };
+        if !cache.scoped_games.contains(&app) || !cache.store.games.contains_key(&app)
+            || !cache.identities.get(&app).is_some_and(|ids| ids.contains(identity)) {
+            return Unavailable;
         }
-        ActionSetRuntimeStatus::SavedOnly
+        if !cache.last_checked.is_some_and(|at| fresh(at, Instant::now(),
+            Duration::from_millis(GAME_CONFIG_RELOAD_POLL_MS))) { return SavedOnly; }
+        let config_generation = cache.readback_generation;
+        let Ok(runtime) = action_runtime().try_lock() else { return SavedOnly };
+        let now = Instant::now();
+        let Some(current) = foreground_current(&runtime, app, now) else { return SavedOnly };
+        let Some(device) = identity.get("device") else { return SavedOnly };
+        if current.proof.revision != revision
+            || identity_for_current(&current, device, index).as_ref() != Some(identity) {
+            return SavedOnly;
+        }
+        let sdl_r5_ready = runtime.foreground.as_ref().is_some_and(|fg| fg.sdl_ready.values()
+            .any(|receipt| receipt.scope.identity == *identity
+                && receipt.scope.config_generation == config_generation
+                && fresh(receipt.at, now, SDL_READY_MAX_AGE)));
+        // Only a real per-controller native report can promote the saved
+        // selection. The game may have independently chosen the same set.
+        if let Some((generation, since)) = crate::pads::native_action_generation(device)
+            && runtime.native.get(&generation).is_some_and(|entry|
+                entry.at >= since && entry.native_matches(&current, generation, config_generation, index, now)) {
+            return NativeObserved { sdl_r5_ready };
+        }
+        if sdl_r5_ready { SdlR5Ready } else { SavedOnly }
     }
     /// Revision transport ACK alone does not prove the native parsed action
     /// or any set was selected. Older legacy receivers do not ACK at all.
@@ -920,9 +971,14 @@ impl LaunchLayout {
         if observation.set.as_deref().is_some_and(|name| !unique(name, false))
             || (observation.set.is_none() && !observation.layers.is_empty())
             || observation.layers.iter().any(|name| !unique(name, true)) { return false; }
+        let config_generation = GAME_CONTROLLER_CONFIG_CACHE.get().and_then(|cache| cache.try_lock().ok())
+            .map(|cache| cache.readback_generation);
         let mut runtime = action_runtime().lock().unwrap_or_else(|e| e.into_inner());
         if !latest_launch(&runtime, launch) || selection(app) != (proof.revision, proof.choice.clone()) { return false; }
         let weak = Arc::downgrade(launch);
+        let focus = runtime.foreground.as_ref().filter(|fg| fg.launch.ptr_eq(&weak)
+            && fresh(fg.observed_at, Instant::now(), FOREGROUND_MAX_AGE))
+            .map(|fg| Arc::downgrade(&fg.focus)).unwrap_or_default();
         let receipts = match observation.api {
             InputActionApi::Native => &mut runtime.native,
             InputActionApi::Legacy { .. } => &mut runtime.legacy,
@@ -934,7 +990,7 @@ impl LaunchLayout {
         receipts.retain(|_, old| old.launch.upgrade().is_some_and(|old| old.live.load(Acquire)));
         if receipts.len() >= 16 && !receipts.contains_key(&observation.device) { return false; }
         receipts.insert(observation.device, RuntimeActionReceipt {
-            launch: weak, active_epoch: ACTIVE_ACTIVATION.load(Acquire), at: Instant::now(),
+            focus, config_generation, launch: weak, active_epoch: ACTIVE_ACTIVATION.load(Acquire), at: Instant::now(),
             pid, observation: observation.clone(),
         });
         true
@@ -999,12 +1055,12 @@ impl LaunchLayout {
         }
         *floor=observed_at;
         drop(floor);
-        let inherited=runtime.foreground.take().and_then(|prior|{
+        let (focus, inherited)=runtime.foreground.take().and_then(|prior|{
             (prior.launch.ptr_eq(&Arc::downgrade(&launch)) && prior.active_epoch==epoch
                 && observed_at>=prior.observed_at && fresh(prior.observed_at,now,FOREGROUND_MAX_AGE))
-                .then_some(prior.sdl_ready)
+                .then_some((prior.focus, prior.sdl_ready))
         }).unwrap_or_default();
-        runtime.foreground=Some(ForegroundPublication{launch:Arc::downgrade(&launch),active_epoch:epoch,
+        runtime.foreground=Some(ForegroundPublication{focus,launch:Arc::downgrade(&launch),active_epoch:epoch,
             observed_at,sdl_ready:inherited});
         true
     }
@@ -3734,7 +3790,7 @@ mod tests {
         // Parsed/staged and playing AppID are insufficient on their own.
         let selection=(1,BindingChoice::Auto);
         assert!(checked_foreground(&runtime,42,42,9,&selection,now).is_none());
-        runtime.foreground=Some(ForegroundPublication{launch:Arc::downgrade(&first),
+        runtime.foreground=Some(ForegroundPublication{focus:Arc::new(()),launch:Arc::downgrade(&first),
             active_epoch:9,observed_at:now,sdl_ready:HashMap::new()});
         assert!(checked_foreground(&runtime,42,42,9,&selection,now).is_some());
         assert!(checked_foreground(&runtime,42,0,9,&selection,now).is_none());
@@ -3757,6 +3813,58 @@ mod tests {
         assert_ne!(independently_scoped_identity(&proof,&replug,0).unwrap(),original);
         drop(proof);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn w52_native_action_set_requires_named_live_game_observation() {
+        use crate::ipc::protocol::{InputActionApi, InputActionObservation};
+        let current = w30_merge_fixture_current("copy-a", 11);
+        let now = Instant::now();
+        let focus = Arc::new(());
+        let mut receipt = RuntimeActionReceipt {
+            focus: Arc::downgrade(&focus), config_generation: Some(3),
+            launch: Arc::downgrade(&current.launch), active_epoch: current.active_epoch,
+            at: now, pid: 42, observation: InputActionObservation {
+                instance: 11, revision: 5, layout_sha256: current.proof.digest.clone(),
+                device: 7, sequence: 1, api: InputActionApi::Native,
+                set: Some("InGame".into()), layers: vec!["Aim".into()],
+            },
+        };
+        let matches = |r: &RuntimeActionReceipt| r.native_matches(&current, 7, 3, 0, now);
+        assert!(receipt.observation.well_formed());
+        assert!(!matches(&receipt));
+        current.launch.layout_ack.store(true, Release);
+        assert!(matches(&receipt));
+        assert!(!receipt.native_matches(&current, 8, 3, 0, now));
+        assert!(!receipt.native_matches(&current, 7, 4, 0, now));
+        assert!(!receipt.native_matches(&current, 7, 3, 1, now));
+        assert!(!receipt.native_matches(&current, 7, 3, 0, now + Duration::from_millis(2001)));
+        let other = w30_merge_fixture_current("copy-a", 11);
+        other.launch.layout_ack.store(true, Release);
+        assert!(!receipt.native_matches(&other, 7, 3, 0, now));
+        receipt.observation.revision += 1;
+        assert!(!matches(&receipt));
+        receipt.observation.revision -= 1;
+        receipt.observation.layout_sha256 = "d".repeat(64);
+        assert!(!matches(&receipt));
+        receipt.observation.layout_sha256 = current.proof.digest.clone();
+        receipt.observation.set = None;
+        receipt.observation.layers.clear();
+        assert!(!matches(&receipt));
+        receipt.observation.api = InputActionApi::Legacy { slot: 0, connection: 9 };
+        assert!(receipt.observation.well_formed());
+        assert!(!matches(&receipt));
+        receipt.observation.api = InputActionApi::Native;
+        receipt.observation.set = Some("InGame".into());
+        assert!(matches(&receipt));
+        drop(focus);
+        assert!(!matches(&receipt));
+        for sdl_r5_ready in [false, true] {
+            let status = ActionSetRuntimeStatus::NativeObserved { sdl_r5_ready };
+            assert!(status.is_saved() && status.native_action_set_applied());
+            assert_eq!(status.is_sdl_r5_ready(), sdl_r5_ready);
+            assert!(!status.legacy_action_set_applied() && !status.virtual_action_set_applied());
+        }
     }
 
     #[test]
@@ -3840,7 +3948,7 @@ mod tests {
         reacquired.lease+=1;
         assert!(reacquired.same_inputs(&sa) && reacquired!=sa);
         let mut runtime=ActionRuntime::default();
-        runtime.foreground=Some(ForegroundPublication{launch:Arc::downgrade(&current.launch),active_epoch:4,
+        runtime.foreground=Some(ForegroundPublication{focus:Arc::new(()),launch:Arc::downgrade(&current.launch),active_epoch:4,
             observed_at:now,sdl_ready:HashMap::new()});
         let fg=runtime.foreground.as_mut().unwrap();
         for (generation,scope) in [(7,sa),(8,sb)] {
