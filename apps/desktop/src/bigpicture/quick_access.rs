@@ -4702,14 +4702,24 @@ fn paint_steam_qam_outer_backdrop(
     if is_ingame {
         return;
     }
+    let glass = (!acc_high_contrast).then(|| super::menu::root_glass_sample(
+        painter.ctx(), super::menu::DrawerEdge::Right, extent)).flatten();
+    let glass_extent = glass.map_or(extent, |glass| glass.extent);
     super::steam_ui::modal_backdrop_gl::paint_launcher_qam_backdrop(
         painter,
         bounds,
         panel_left,
         scale,
-        extent,
+        glass_extent,
         !acc_high_contrast,
     );
+    let exposed = Rect::from_min_max(bounds.min, pos2(panel_left.min(bounds.right()), bounds.bottom()));
+    if let Some(glass) = glass
+        && bounds.is_finite() && panel_left.is_finite() && exposed.intersect(painter.clip_rect()).is_positive()
+        && painter.opacity() >= 0.999
+        && (255.0 * super::steam_ui::modal_backdrop_paint::BACKGROUND_GLASS_DIM * glass.extent).round() > 0.0 {
+        super::menu::record_root_glass(painter.ctx(), glass);
+    }
 }
 
 /// Paint only the visible drawer, and use its same moving edge for pointer
@@ -5897,6 +5907,8 @@ fn show_with_geometry(
     let mut battery_open = None;
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
         let is_ingame = bp.in_game() || drawer_surface;
+        super::menu::root_glass_motion(ui.ctx(), super::menu::DrawerEdge::Right, drawer.opened, now, drawer.closing,
+            OPEN_SECS, qam_instant_motion(f.app.prefs.bigpicture_instant_menus, qam_reduced_motion));
         paint_steam_qam_outer_backdrop(
             ui.painter(),
             layout.bounds,
@@ -18612,6 +18624,107 @@ fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
         );
     }
     let _ = cal_s;
+}
+
+#[cfg(test)]
+#[test]
+fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_reusing_stale_scope() {
+    use super::menu::{self, DrawerEdge::{Left, Right}, RootGlassScope};
+    use super::steam_ui::main_menu::{self, MainMenuModel, MainMenuRoute, MainMenuScope};
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    for s in [1.0_f32, 1.5] {
+        let ctx = egui::Context::default();
+        let _gl = super::steam_ui::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+        let body = Rect::from_min_max(pos2(0.0, 40.0*s), pos2(1920.0, 1080.0-40.0*s));
+        let scope = RootGlassScope { owner: 17, login: 2, page: 3, playing: None, playing_revision: 5,
+            screen: full, body, picture_scale: s, ppp: 1.0, text_scale: 100, high_contrast: false };
+        let model = MainMenuModel { active_route: MainMenuRoute::Home, running_game: None, settings_update_pending: false };
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut selection = main_menu::MainMenuSelection::default();
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let mut draw = |side: menu::DrawerEdge, switch: Option<(menu::DrawerEdge, menu::DrawerEdge)>,
+                        scope: RootGlassScope, panel: f32, now: f64, closing: Option<f64>, instant: bool, visible: bool| {
+            let mut sigmas = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), focused: true, ..Default::default() }, |ui| {
+                menu::begin_root_glass(ui.ctx(), Some((scope, side)), switch);
+                menu::root_glass_motion(ui.ctx(), side, 1.0, now, closing, 0.30, instant);
+                if !visible { return; }
+                if side == Left {
+                    focus.begin_drawer(ui, None, false, |_| false, true);
+                    let _ = main_menu::draw_with_shortcut(&mut focus, &mut scroll, &mut selection,
+                        MainMenuScope::default(), ui, full, s, panel, 0.0, false, false, false, false,
+                        &model, None, None, Some(body), scope.high_contrast);
+                } else {
+                    let (layout, scale) = LauncherQamFrame { full, body, picture_scale: s, auto_view: false }
+                        .layout(1.0, 100, scope.high_contrast, panel);
+                    assert_eq!(scale, s);
+                    // The production QAM uses the actual moving panel edge; a
+                    // zero extent must expose the whole body, not a wider pane.
+                    let p = ui.painter().with_clip_rect(full);
+                    paint_steam_qam_outer_backdrop(&p, layout.bounds, layout.panel_rect.left(), s, panel, false, scope.high_contrast);
+                    let _ = draw_steam_qam_panel(ui, layout, &palette, s, panel, false);
+                }
+                sigmas = super::steam_ui::modal_backdrop_gl::take_test_glass_sigmas(ui.ctx());
+                assert!(super::steam_ui::modal_backdrop_gl::take_test_glass_sigmas(ui.ctx()).is_empty());
+            });
+            out.textures_delta.clear();
+            let callbacks: Vec<Rect> = out.shapes.iter().filter_map(|sh| match &sh.shape {
+                egui::Shape::Callback(cb) => Some(cb.rect), _ => None,
+            }).collect();
+            let body_mask = out.shapes.iter().filter_map(|sh| match &sh.shape {
+                egui::Shape::Rect(r) if r.rect.top() == body.top() && r.rect.bottom() == body.bottom()
+                    && r.fill.r() == 0 && r.fill.g() == 0 && r.fill.b() == 0 && r.fill.a() > 0 => Some(r.fill.a()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(callbacks.len(), sigmas.len(), "actual admitted callbacks must match the painted output");
+            (callbacks, body_mask, sigmas)
+        };
+        let (left, mask, sigmas) = draw(Left, None, scope, 0.4, 1.0, None, false, true);
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s*0.4).abs() < 0.001));
+        let alpha = (255.0 * 0.70 * 0.4_f32).round() as u8;
+        assert_eq!(mask, vec![alpha]);
+        assert!(left[0].left() > body.left());
+        let (right, mask, sigmas) = draw(Right, Some((Left, Right)), scope, 0.0, 1.1, None, false, true);
+        // Preserve the independently calibrated right 6 CSS point token.
+        // P2 sigma unification is separate; the normalized prior strength is continuous.
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 6.0*s*0.4).abs() < 0.001));
+        assert_eq!(mask, vec![alpha], "first right frame must match the actual prior paint");
+        assert_eq!(right[0], body, "new panel still starts fully retracted");
+        assert!(right.iter().skip(1).all(|r| !r.intersect(body).is_positive()));
+        let (_, mask, sigmas) = draw(Right, None, scope, 1.0, 1.5, None, false, true);
+        assert_eq!(mask, vec![179]);
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 6.0*s).abs() < 0.001));
+        let (left, mask, sigmas) = draw(Left, Some((Right, Left)), scope, 0.0, 1.6, None, false, true);
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s).abs() < 0.001));
+        assert_eq!(mask, vec![179], "steady right-to-left must not flash clear");
+        assert_eq!(left[0], body);
+        let (_, closing, _) = draw(Left, None, scope, 0.35, 1.8, Some(1.7), false, true);
+        assert_eq!(closing.len(), 1);
+        assert!(closing[0] > 0 && closing[0] < 179);
+        let (_, reopened, _) = draw(Left, None, scope, 0.35, 1.9, None, false, true);
+        assert_eq!(reopened, closing, "same-side reversal starts at actual previous glass");
+        // A changed login, skipped actual paint, or no explicit swap cannot
+        // transfer that old amount to a new zero-edge drawer.
+        let changed = RootGlassScope { login: 9, ..scope };
+        let (callbacks, mask, _) = draw(Right, Some((Left, Right)), changed, 0.0, 2.0, None, false, true);
+        assert!(callbacks.is_empty() && mask.is_empty());
+        let (_, mask, _) = draw(Right, None, changed, 1.0, 2.1, None, false, true);
+        assert_eq!(mask, vec![179]);
+        let _ = draw(Right, None, changed, 1.0, 2.2, None, false, false);
+        let (callbacks, mask, _) = draw(Left, Some((Right, Left)), changed, 0.0, 2.3, None, false, true);
+        assert!(callbacks.is_empty() && mask.is_empty());
+        let _ = draw(Left, None, changed, 1.0, 2.4, None, false, true);
+        let (callbacks, mask, _) = draw(Right, None, changed, 0.0, 2.5, None, false, true);
+        assert!(callbacks.is_empty() && mask.is_empty());
+        let (_, mask, _) = draw(Right, None, changed, 1.0, 2.6, None, true, true);
+        assert_eq!(mask, vec![179], "reduced motion stays instant");
+        let (_, mask, _) = draw(Left, Some((Right, Left)), changed, 1.0, 2.7, None, true, true);
+        assert_eq!(mask, vec![179]);
+        let contrast = RootGlassScope { high_contrast: true, ..changed };
+        let (callbacks, mask, _) = draw(Right, Some((Left, Right)), contrast, 0.0, 2.8, None, false, true);
+        assert!(callbacks.is_empty() && mask.is_empty(), "contrast/geometry state may not inherit");
+    }
 }
 
 #[cfg(test)]

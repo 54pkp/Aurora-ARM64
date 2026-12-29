@@ -512,6 +512,32 @@ fn side_capture_role(
     })
 }
 
+// Test-only admission witness. The actual callback has passed the ROOT,
+// Glow, kernel and adjacent-source gates before this is recorded; no pixels
+// are sampled and no production render or capture state is changed.
+#[cfg(test)]
+fn record_test_glass_sigma(ctx: &Context, sigma: f32) {
+    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+    let key = Id::unique("test-accepted-root-glass-sigma");
+    ctx.data_mut(|d| {
+        let mut v = d.get_temp::<((ViewportId, u64, u64), Vec<f32>)>(key)
+            .filter(|(old, _)| *old == stamp).map_or_else(Vec::new, |(_, v)| v);
+        v.push(sigma);
+        d.insert_temp(key, (stamp, v));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_glass_sigmas(ctx: &Context) -> Vec<f32> {
+    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+    let key = Id::unique("test-accepted-root-glass-sigma");
+    ctx.data_mut(|d| {
+        let receipt = d.get_temp::<((ViewportId, u64, u64), Vec<f32>)>(key);
+        d.remove::<((ViewportId, u64, u64), Vec<f32>)>(key);
+        receipt.filter(|(old, _)| *old == stamp).map_or_else(Vec::new, |(_, v)| v)
+    })
+}
+
 fn same_frame_callback(
     p: &Painter,
     surface: Surface,
@@ -550,6 +576,10 @@ fn same_frame_callback(
         Some((rect, require_pair)) => side_capture_role(p, rect, blur.sigma_points(), require_pair)?,
         None => SideCapture::Independent,
     };
+    #[cfg(test)]
+    if matches!(surface, Surface::BackgroundGlass) {
+        record_test_glass_sigma(p.ctx(), blur.sigma_points());
+    }
     Some(Arc::new(CallbackFn::new(move |info, painter| {
         let kernel = blur.kernel(info.pixels_per_point);
         let metrics = (info.screen_size_px, info.pixels_per_point);

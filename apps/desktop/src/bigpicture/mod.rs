@@ -1305,6 +1305,7 @@ pub struct BigPicture {
     slide: f32,
     top_level_motion: TopLevelMotion,
     root_return_frame: Option<u64>,
+    root_glass_switch: Option<(menu::DrawerEdge, menu::DrawerEdge)>,
     top_level_input: TopLevelInputFence,
     menu: Option<menu::Menu>,
     launch_menu_handoff: Option<LaunchMenuHandoff>,
@@ -1558,6 +1559,7 @@ impl BigPicture {
             slide: 0.0,
             top_level_motion: TopLevelMotion::default(),
             root_return_frame: None,
+            root_glass_switch: None,
             top_level_input: TopLevelInputFence::default(),
             skin: steam_skin_switch::SteamSkinSwitcher::load_default(),
             pin_controller: Some(system::family_pin::PinLockController::load_from_disk(
@@ -1778,6 +1780,8 @@ impl BigPicture {
         self.close_m3_overlays();
         self.support_pending = None;
         self.store_handoff = None;
+        self.root_glass_switch = (self.menu.is_some() && self.quick_access.is_none())
+            .then_some((menu::DrawerEdge::Left, menu::DrawerEdge::Right));
         self.menu = None;
         self.system.refresh_now(Some(ctx));
         if let Some(qa) = &mut self.quick_access {
@@ -1797,6 +1801,8 @@ impl BigPicture {
         self.close_m3_overlays();
         self.support_pending = None;
         self.store_handoff = None;
+        self.root_glass_switch = (self.quick_access.is_some() && self.menu.is_none())
+            .then_some((menu::DrawerEdge::Right, menu::DrawerEdge::Left));
         self.quick_access = None;
         let steam_skin = self.is_steam_skin();
         self.menu = Some(menu::Menu::open_from(self.menu.take(), now, steam_skin));
@@ -11707,6 +11713,29 @@ impl BigPicture {
         let modal_covers_drawers = self.pin_modal_open() || self.cloud_conflict.is_open() || self.launch_dialog || self.activate_product.is_open();
         let root_drawer_fenced = root_drawer_changed || root_drawer_reopening || root_return_replay
             || (steam_launcher && (top_input.pointer || top_input.confirm_keys));
+        // The receipt is presentation-only. A hidden/changed ROOT, missed
+        // frame, login, game or geometry may not lend its prior glass amount.
+        let glass_edge = match self.root_drawer_owner() {
+            (true, false, false, false) => Some(menu::DrawerEdge::Left),
+            (false, true, false, false) => Some(menu::DrawerEdge::Right),
+            _ => None,
+        };
+        let glass_scope = (root_nav_eligible && !modal_covers_drawers && self.active
+            && self.is_steam_skin() && self.surface == PictureSurface::Launcher && !self.chat_input_blocked
+            && handoff::focused(&ctx) && !f.app.demo && !f.app.exiting
+            && f.app.state.steam_id != 0 && f.app.state.launch_epoch != 0
+            && screen.is_finite() && screen.is_positive() && view.is_finite() && view.is_positive()
+            && picture_scale.is_finite() && picture_scale > 0.0
+            && ctx.pixels_per_point().is_finite() && ctx.pixels_per_point() > 0.0
+            && glass_edge.is_some()).then(|| {
+                let acc = self.settings.ensure_accessibility_loaded();
+                menu::RootGlassScope { owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+                    page: self.page_focus_epoch, playing: f.app.state.playing,
+                    playing_revision: f.app.state.playing_revision,
+                    screen, body: view, picture_scale, ppp: ctx.pixels_per_point(),
+                    text_scale: acc.ui_text_scale_pct, high_contrast: acc.high_contrast }
+            });
+        menu::begin_root_glass(&ctx, glass_scope.zip(glass_edge), self.root_glass_switch.take());
         if !modal_covers_drawers && self.menu.is_some() {
             let speech_menu_scope = (!speech_sensitive_at_start && !launch_menu_input.blocks_activation() && !root_drawer_fenced)
                 .then(|| self.public_reader_scope(&ctx, f.app, focus::reader::Layer::Menu)).flatten();

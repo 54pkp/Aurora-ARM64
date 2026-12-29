@@ -921,10 +921,13 @@ pub(crate) fn draw_with_shortcut(
     // a geometry fallback. High-contrast chrome owns its opaque footer;
     // neither body nor that invisible footer needs Gaussian sampling.
     // The existing body tint/scrim below still paints exactly once.
-    if !is_ingame_drawer && !accessibility_high_contrast && extent.is_finite() && extent > 0.0 {
-        let e = extent.clamp(0.0, 1.0);
+    let glass = (!is_ingame_drawer && !accessibility_high_contrast)
+        .then(|| menu::root_glass_sample(ui.ctx(), menu::DrawerEdge::Left, extent)).flatten();
+    let glass_extent = glass.map_or(extent, |glass| glass.extent);
+    if !is_ingame_drawer && !accessibility_high_contrast && glass_extent.is_finite() && glass_extent > 0.0 {
+        let e = glass_extent.clamp(0.0, 1.0);
         let drawer_w = (left_width + right_width).min(layout.bounds.width());
-        let panel_right = (layout.bounds.left() + drawer_w * e)
+        let panel_right = (layout.bounds.left() + drawer_w * extent.clamp(0.0, 1.0))
             .clamp(layout.bounds.left(), layout.bounds.right());
         let exposed = launcher_exposed_backdrop_rect(layout.bounds, panel_right);
         let mut body_marker = false;
@@ -980,6 +983,18 @@ pub(crate) fn draw_with_shortcut(
     } else {
         paint_launcher_dark_tint
     };
+    // Substitute the existing single launcher tint's extent, not another
+    // layer. Panel position, hit geometry, and in-game scrims remain unchanged.
+    let paint_scrim = if let Some(glass) = glass {
+        let painter = ui.painter().with_clip_rect(layout.bounds);
+        paint_launcher_dark_tint(&painter, layout.bounds, glass.extent);
+        if ui.is_visible() && painter.opacity() >= 0.999 && painter.clip_rect().is_positive()
+            && (255.0 * super::modal_backdrop_paint::BACKGROUND_GLASS_DIM * glass.extent).round() > 0.0
+            && left_width + right_width > 0.0 {
+            menu::record_root_glass(ui.ctx(), glass);
+        }
+        (|_: &egui::Painter, _: Rect, _: f32| {}) as fn(&egui::Painter, Rect, f32)
+    } else { paint_scrim };
     let (panel, dismissed_outside) = primitives::sp_slide_drawer_with_scrim(
         ui, layout.bounds, false, left_width + right_width, extent,
         SpPalette::GREYNEUTRAL_2, "bp-menu", s, paint_scrim,
