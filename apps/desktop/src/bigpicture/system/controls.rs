@@ -460,6 +460,7 @@ pub struct Controls {
     pub(crate) wifi_network_details: Option<WifiNetworkDetails>,
     scoped_wifi_readback: Option<ScopedWifiReadback>,
     ethernet_readback: Option<EthernetReadback>,
+    default_route_interfaces: [Option<String>; 2],
     /// Aggregate picker/serialization interlock, including discovery scans.
     pub wifi_busy: bool,
     /// A queued or active association/profile mutation, not discovery/readback.
@@ -546,6 +547,12 @@ impl Controls {
     /// Wired evidence is independent of Wi-Fi power/pending state.
     pub(crate) fn ethernet_readback(&self) -> Option<&EthernetReadback> {
         self.ethernet_readback.as_ref()
+    }
+
+    /// Independent, display-only IPv4 / IPv6 default-route observations.
+    /// These interface names never grant an action or select a speed sample.
+    pub(crate) fn default_route_interfaces(&self) -> [Option<&str>; 2] {
+        self.default_route_interfaces.each_ref().map(Option::as_deref)
     }
 
     /// This is distinct from the legacy AP picker/detail cache. A current
@@ -753,6 +760,7 @@ struct Job {
     read_mixer: bool,
     read_wifi: bool,
     read_ethernet: bool,
+    read_default_interfaces: bool,
     require_muted: bool,
     audio_queued_at: Option<Instant>,
     light_queued_at: Option<Instant>,
@@ -783,6 +791,7 @@ impl Job {
             && !self.read_mixer
             && !self.read_wifi
             && !self.read_ethernet
+            && !self.read_default_interfaces
             && self.audio.is_none()
             && self.light.is_none()
             && self.radio.is_none()
@@ -853,6 +862,9 @@ trait Backend {
     fn ethernet_readback(&mut self) -> Option<EthernetReadback> {
         None
     }
+    fn default_route_interfaces(&mut self) -> [Option<String>; 2] {
+        [None, None]
+    }
     fn wifi_snapshot_with_details(&mut self) -> (WifiSnapshot, Option<(ScopedWifiReadback, Instant)>) {
         (self.wifi_snapshot(false), None)
     }
@@ -891,6 +903,7 @@ struct Report {
     wifi_route_details: Option<(ScopedWifiReadback, NetworkObservation)>,
     // Capture attempt also retires stale evidence on provider failure.
     ethernet_readback: Option<(Option<EthernetReadback>, NetworkObservation)>,
+    default_route_interfaces: Option<([Option<String>; 2], NetworkObservation)>,
     // Worker completion of an attempted Wi-Fi read; scheduling throttle,
     // never authority for the scoped detail payload's own timestamp.
     wifi_read_finished: Option<Instant>,
@@ -1883,6 +1896,20 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
             }));
         }
     }
+    if job.read_default_interfaces && running() {
+        // Leave the per-link read's budget intact. This passive sample is not
+        // requested by the root, an AP picker, or a regular telemetry poll.
+        let at = Instant::now();
+        let deadline = at + ETHERNET_PROBE_BUDGET;
+        backend.begin(deadline);
+        let result = backend.default_route_interfaces();
+        if running() {
+            let result = if Instant::now() < deadline { result } else { [None, None] };
+            report.default_route_interfaces = Some((result, NetworkObservation {
+                generation: job.network_generation, at,
+            }));
+        }
+    }
     report
 }
 
@@ -2371,6 +2398,7 @@ impl State {
             || self.queued.read_mixer
             || self.queued.read_wifi
             || self.queued.read_ethernet
+            || self.queued.read_default_interfaces
             || self.queued.radio.is_some()
             || self.queued.wifi.is_some()
     }
@@ -2428,6 +2456,7 @@ impl State {
             read_mixer: std::mem::take(&mut self.queued.read_mixer),
             read_wifi: std::mem::take(&mut self.queued.read_wifi),
             read_ethernet: std::mem::take(&mut self.queued.read_ethernet),
+            read_default_interfaces: std::mem::take(&mut self.queued.read_default_interfaces),
             radio_queued_at: self.queued.radio_queued_at.take(),
             wifi_queued_at: self.queued.wifi_queued_at.take(),
             read_sysfs: std::mem::take(&mut self.queued.read_sysfs),
@@ -2530,6 +2559,16 @@ impl State {
             self.report.ethernet_readback = Some((received, stamp));
         }
         self.merge_network(&job, &mut report, Instant::now());
+        if job.read_default_interfaces && report.network_generation == job.network_generation
+            && let Some((interfaces, stamp)) = report.default_route_interfaces.take()
+            && stamp.generation == job.network_generation
+            && self.report.default_route_interfaces.as_ref()
+                .is_none_or(|(_, previous)| stamp.supersedes(*previous))
+        {
+            // Keep the attempt even when no family was witnessed. A late
+            // successful report must not resurrect a retired interface.
+            self.report.default_route_interfaces = Some((interfaces, stamp));
+        }
         let obsolete_qam = matches!(&job.audio, Some(Request::QamOutput { ticket, .. })
             if ticket.key.route != self.qam_route_generation
                 || ticket.key.invocation != self.qam_invocation_generation
@@ -3073,6 +3112,14 @@ impl State {
                 .filter(|(_, stamp)| now.checked_duration_since(stamp.at)
                     .is_some_and(|age| age < ETHERNET_VALID))
                 .and_then(|(readback, _)| readback.clone());
+        }
+        if !state.unavailable && !state.wifi_read_pending() {
+            state.default_route_interfaces = self.report.default_route_interfaces.as_ref()
+                .filter(|(_, stamp)| now.checked_duration_since(stamp.at)
+                    .is_some_and(|age| age < ETHERNET_VALID)
+                    && self.wifi_cutover.is_none_or(|edge| stamp.follows(edge)))
+                .map(|(interfaces, _)| interfaces.clone())
+                .unwrap_or_default();
         }
         let wifi_associated =
             !state.unavailable && !state.wifi_read_pending() && status.health.wifi == Wifi::Connected;
@@ -3654,6 +3701,7 @@ impl SystemMonitor {
         state.wifi_live_active = None;
         state.wifi_attempt_at = None;
         state.wifi_cutover = None;
+        state.report.default_route_interfaces = None;
         state.bluetooth_cutover = None;
         state.network_recheck_at = None;
         state.mixer_at = None;
@@ -3965,6 +4013,22 @@ impl SystemMonitor {
                     .is_none_or(|(_, stamp)| stamp.at.elapsed() >= ETHERNET_RECHECK)
             {
                 s.queued.read_ethernet = true;
+            }
+        });
+        ctx.request_repaint_after(ETHERNET_RECHECK);
+    }
+
+    /// Existing slow worker, visible Network Details only. Global routing
+    /// reads have no dependency on Wi-Fi radio state or Ethernet selection.
+    pub(crate) fn refresh_default_route_details(&mut self, ctx: &egui::Context) {
+        self.update(Some(ctx), |s| {
+            if !s.unavailable && !s.wifi_mutating()
+                && !s.active.read_default_interfaces && !s.queued.read_default_interfaces
+                && s.report.default_route_interfaces.as_ref().is_none_or(|(_, stamp)|
+                    s.wifi_cutover.is_some_and(|edge| !stamp.follows(edge))
+                    || stamp.at.elapsed() >= ETHERNET_RECHECK)
+            {
+                s.queued.read_default_interfaces = true;
             }
         });
         ctx.request_repaint_after(ETHERNET_RECHECK);
@@ -6070,4 +6134,34 @@ mod w41_scoped_wifi_publication_tests {
         assert!(state.report.wifi_route_details.is_none());
         assert!(state.cached_at(now).controls.scoped_wifi_readback().is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_default_route_publication_retires_failed_read_pre_cutover_and_expired_receipts() {
+    let started = Instant::now();
+    let mut state = State::default();
+    let job = |generation| Job {
+        read_default_interfaces: true, network_generation: generation, ..Job::default()
+    };
+    let report = |generation, at, dev: Option<&str>| Report {
+        network_generation: generation,
+        default_route_interfaces: Some((
+            [dev.map(str::to_owned), None], NetworkObservation { generation, at },
+        )),
+        ..Report::default()
+    };
+    let next = started + Duration::from_millis(1);
+    state.complete_job(job(1), report(1, started, Some("a-one")), None);
+    assert_eq!(state.cached_at(started).controls.default_route_interfaces(),
+        [Some("a-one"), None]);
+    assert_eq!(state.cached_at(started + ETHERNET_VALID).controls.default_route_interfaces(),
+        [None, None]);
+    state.wifi_cutover = Some(NetworkObservation { generation: 2, at: next });
+    assert_eq!(state.cached_at(next).controls.default_route_interfaces(), [None, None]);
+    state.complete_job(job(3), report(3, next, Some("b-two")), None);
+    assert_eq!(state.cached_at(next).controls.default_route_interfaces(), [Some("b-two"), None]);
+    state.complete_job(job(4), report(4, next, None), None);
+    state.complete_job(job(3), report(3, next, Some("b-two")), None);
+    assert_eq!(state.cached_at(next).controls.default_route_interfaces(), [None, None]);
 }
