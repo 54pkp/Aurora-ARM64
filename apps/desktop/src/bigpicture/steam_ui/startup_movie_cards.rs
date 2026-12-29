@@ -96,8 +96,10 @@ impl Geometry {
     }
 
     fn art(self, row: Rect) -> Rect {
-        Rect::from_center_size(pos2(row.right() - self.inset - self.thumb_width*0.5,
-            row.center().y), vec2(self.thumb_width, self.thumb_height))
+        // The image starts at the top of the 68px radio field (nodes
+        // 097/098). Its shorter 62.5px art does not center in the row.
+        Rect::from_min_size(pos2(row.right() - self.inset - self.thumb_width,
+            row.top() + self.inset), vec2(self.thumb_width, self.thumb_height))
     }
 
     fn height(self, text: f32) -> f32 {
@@ -212,6 +214,8 @@ mod tests {
         assert_eq!(golden.thumb_width,100.0);
         assert_eq!(golden.thumb_height,62.5);
         assert_eq!(golden.text_left,42.0);
+        let row=Rect::from_min_size(pos2(308.5,300.0),vec2(1007.0,92.0));
+        assert_eq!(golden.art(row).min,pos2(1203.5,312.0));
         for u in [1.0,1.15,1.3,1.42,1.5] {
             for w in [280.0,560.0,1430.0] {
                 let g=Geometry::new(w,u);
