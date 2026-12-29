@@ -359,16 +359,27 @@ fn resolve_connection(
     accepted
 }
 
-fn recovery_owner(app: &SteamApp, account: &str) -> Option<u64> {
+// The saved list can refresh while a recovery dialog is on screen.
+// Resolve the same unique account for presentation and command admission.
+fn matching_saved<'a>(saved: &'a [client::SavedAccount], expected: Option<u64>, account: &str)
+    -> Option<&'a client::SavedAccount>
+{
+    let mut matches = saved.iter().filter(|a| {
+        a.steam_id != 0 && a.account_name.eq_ignore_ascii_case(account)
+    });
+    let first = matches.next()?;
+    (matches.next().is_none() && expected.is_none_or(|id| id == first.steam_id)).then_some(first)
+}
+
+pub(crate) fn recovery_account<'a>(app: &'a SteamApp, account: &str) -> Option<&'a client::SavedAccount> {
     if app.demo || app.state.phase == client::state::Phase::LoggedIn {
         return None;
     }
-    let mut matches = app.saved.iter().filter(|a| {
-        a.steam_id != 0 && a.account_name.eq_ignore_ascii_case(account)
-    });
-    let owner = matches.next()?.steam_id;
-    (matches.next().is_none() && app.login.saved_focus.is_none_or(|expected| expected == owner))
-        .then_some(owner)
+    matching_saved(&app.saved, app.login.saved_focus, account)
+}
+
+fn recovery_owner(app: &SteamApp, account: &str) -> Option<u64> {
+    recovery_account(app, account).map(|a| a.steam_id)
 }
 
 fn offline_cache_ready(owner: u64, account: &str) -> bool {
@@ -397,7 +408,7 @@ pub(crate) fn choose_connection(app: &mut SteamApp, shown: &ConnectionError, vis
 
 pub(crate) fn dismiss_connection(app: &mut SteamApp) {
     if let (Some(err), Some(visit)) = (app.login.connection_error.clone(), app.login.connection_visit()) {
-        choose_connection(app, &err, visit, ConnectionChoice::Back);
+        choose_connection(app, &err, visit, default_connection_choice());
     }
 }
 
@@ -431,6 +442,24 @@ pub(crate) fn choose_splash_offline(app: &mut SteamApp) -> bool {
         app.state.phase = client::state::Phase::LoggedOut;
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn w51_recovery_display_and_actions_require_the_same_unique_saved_account() {
+    let row = |steam_id, name: &str| client::SavedAccount {
+        steam_id, account_name: name.into(), persona_name: format!("fixture-{steam_id}"),
+        avatar_hash: None, refresh_token: String::new(), guard_data: None,
+    };
+    let saved = [row(7, "fixture"), row(8, "other")];
+    assert_eq!(matching_saved(&saved, Some(7), "FIXTURE").unwrap().persona_name, "fixture-7");
+    assert!(matching_saved(&saved, Some(8), "fixture").is_none());
+    assert!(matching_saved(&saved[1..], Some(7), "fixture").is_none());
+    assert!(matching_saved(&[row(0, "fixture")], None, "fixture").is_none());
+    let duplicate = [row(7, "fixture"), row(8, "FIXTURE")];
+    for expected in [None, Some(7), Some(8)] {
+        assert!(matching_saved(&duplicate, expected, "fixture").is_none());
+    }
 }
 
 #[cfg(test)]
@@ -911,22 +940,22 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
     // The desktop dialog has only 472 logical points for the translated
     // controls. Wrap the actions and keep raw diagnostics below them.
     let Some(visit) = app.login.connection_visit() else { return };
-    let id = ("connection-recovery", visit, app.login.saved_focus, err.offline_ready);
+    let who = recovery_account(app, &err.account);
+    let owner = who.map(|a| a.steam_id);
+    let id = ("connection-recovery", visit, owner, err.offline_ready);
+    // login::show owns Escape, including repeat, IME, popup and focus guards.
     let mut actions = ConnectionActions::default();
-    if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        actions.record(default_connection_choice());
-    }
     let old_auto = app.prefs.auto_offline;
     let mut auto = old_auto;
     egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.label(w::text(icons::PLUGS, 32.0, t.away));
             ui.label(w::text_bold(t!("Connection error"), 22.0, t.text));
-            let subtitle = app.login.recovery_notice.map_or_else(
-                || t!("Aurora can't reach the Steam servers right now."), RecoveryNotice::label);
+            let subtitle = if owner.is_none() { RecoveryNotice::AccountChanged.label() }
+                else { app.login.recovery_notice.map_or_else(
+                || t!("Aurora can't reach the Steam servers right now."), RecoveryNotice::label) };
             ui.add(egui::Label::new(w::text(subtitle, 13.5, t.text_dim)).wrap());
             // Avoid asking the image loader for a remote avatar while disconnected.
-            let who = app.saved.iter().find(|a| a.account_name.eq_ignore_ascii_case(&err.account));
             let name = who.map(|a| a.persona_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&err.account);
             ui.add(egui::Label::new(w::text_semibold(name, 14.0, t.text)).truncate());
             ui.add_space(10.0);
@@ -934,11 +963,11 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 let retry = if err.offline_ready { w::Kind::Secondary } else { w::Kind::Primary };
-                if w::button(ui, t, Some(icons::REFRESH), t!("Retry connection"), retry, w::Size::Md).clicked() {
+                if ui.add_enabled_ui(owner.is_some(), |ui| w::button(ui, t, Some(icons::REFRESH), t!("Retry connection"), retry, w::Size::Md)).inner.clicked() {
                     actions.record(ConnectionChoice::Retry);
                 }
                 if err.offline_ready
-                    && w::button(ui, t, Some(icons::PLUGS), t!("Start in offline mode"), w::Kind::Primary, w::Size::Md).clicked()
+                    && ui.add_enabled_ui(owner.is_some(), |ui| w::button(ui, t, Some(icons::PLUGS), t!("Start in offline mode"), w::Kind::Primary, w::Size::Md)).inner.clicked()
                 {
                     actions.record(ConnectionChoice::Offline);
                 }
@@ -949,7 +978,7 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
             ui.add_space(12.0);
             if err.offline_ready {
                 ui.horizontal(|ui| {
-                    ui.add(crate::builtin::settings::toggle(&mut auto));
+                    ui.add_enabled(owner.is_some(), crate::builtin::settings::toggle(&mut auto));
                     let label = t!("Next time, start in offline mode by itself when Steam can't be reached");
                     ui.add(egui::Label::new(w::text(label, 12.5, t.text_dim)).wrap());
                 });
