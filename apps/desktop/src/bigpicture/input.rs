@@ -548,6 +548,58 @@ pub enum Press {
     ForceQuitPrompt,
 }
 
+/// Actual projected primary contact batch, shared by ordinary focus and
+/// drawer scrolling. An event is not permission to retarget a retired touch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PrimaryProjection {
+    pub(super) last: Option<bool>,
+    pub(super) down_edge: bool,
+    pub(super) up_edge: bool,
+    pub(super) held_after: bool,
+    // Some(awaiting_up): retire the whole batch, not just later events.
+    pub(super) retired: Option<bool>,
+}
+
+pub(super) fn primary_projection(events: &[egui::Event], held_before: bool) -> PrimaryProjection {
+    use egui::{Event, PointerButton, TouchPhase, MouseWheelSource};
+    let mut out = PrimaryProjection { held_after: held_before, ..Default::default() };
+    let mut bad = false;
+    let mut lost = false;
+    let mut native_end = false;
+    let mut cancelled_touch = false;
+    for event in events {
+        match *event {
+            Event::PointerButton { button: PointerButton::Primary, pressed, .. } => {
+                out.last = Some(pressed);
+                out.down_edge |= pressed;
+                out.up_edge |= !pressed;
+                out.held_after = pressed;
+                if pressed { native_end = false; }
+            }
+            Event::Touch { phase: TouchPhase::Cancel, .. } => {
+                cancelled_touch = true;
+                bad = true;
+            }
+            Event::Touch { phase: TouchPhase::Start, .. } => native_end = false,
+            Event::Touch { phase: TouchPhase::End, .. } => native_end = true,
+            // A normal projected release followed by PointerGone is not a
+            // cancellation. Neither is hover departure without a contact.
+            Event::PointerGone if out.held_after && !native_end => bad = true,
+            Event::WindowFocused(false) => lost = true,
+            // Old compositor momentum before a new down is not that tap.
+            // Momentum during an already held projection retires the contact.
+            Event::MouseWheel { source: MouseWheelSource::Momentum, delta, .. }
+                if out.held_after && delta.x.is_finite() && delta.y.is_finite()
+                    && (delta.x != 0.0 || delta.y != 0.0) => bad = true,
+            _ => {}
+        }
+    }
+    if bad || (lost && (held_before || out.down_edge || out.up_edge)) {
+        out.retired = Some(out.last.unwrap_or(held_before || cancelled_touch));
+    }
+    out
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 pub(super) struct NativeDeckyInputDrain {
@@ -2746,6 +2798,30 @@ mod tests {
             assert!(!ui.input(|i| i.events.contains(&edge(Key::Enter))));
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_primary_projection_fences_loss_and_held_momentum_not_fresh_tap() {
+        use egui::{Event, PointerButton, Modifiers, TouchPhase, MouseWheelSource, pos2, vec2};
+        let edge = |pressed| Event::PointerButton { pos: pos2(40.0, 40.0),
+            button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let momentum = Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 18.0), phase: TouchPhase::Move, source: MouseWheelSource::Momentum,
+            modifiers: Modifiers::NONE };
+        assert_eq!(primary_projection(&[momentum.clone(), edge(true)], false).retired, None);
+        assert_eq!(primary_projection(&[momentum.clone(), edge(false)], true).retired, Some(false));
+        assert_eq!(primary_projection(&[edge(true), momentum.clone()], false).retired, Some(true));
+        assert_eq!(primary_projection(&[edge(false), Event::PointerGone], true).retired, None);
+        assert_eq!(primary_projection(&[Event::PointerGone, edge(false)], true).retired, Some(false));
+        for events in [vec![Event::WindowFocused(false), edge(false)],
+            vec![edge(false), Event::WindowFocused(false), Event::WindowFocused(true)]]
+        {
+            assert_eq!(primary_projection(&events, true).retired, Some(false));
+        }
+        assert_eq!(primary_projection(&[Event::PointerGone], false).retired, None);
+        let end = Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2),
+            phase: TouchPhase::End, pos: pos2(40.0, 40.0), force: None };
+        assert_eq!(primary_projection(&[end, Event::PointerGone, edge(false)], true).retired, None);
     }
 
     #[test]

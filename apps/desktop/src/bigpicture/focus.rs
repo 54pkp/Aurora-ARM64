@@ -82,6 +82,9 @@ pub struct Focus {
     // A native Touch::Cancel may precede (or follow) its projected primary
     // release. A cancelled contact can never turn into a click/sound.
     cancelled_pointer_release: bool,
+    // Physical projected edges, not egui's temporary current-level cache.
+    primary_contact_active: bool,
+    primary_projection: super::input::PrimaryProjection,
     // First active registration after a covered/changed view is a restore
     // pass, not a navigation/activation pass over yesterday's geometry.
     restoring: bool,
@@ -147,6 +150,8 @@ impl Default for Focus {
             pointer_contact_quarantined: false,
             pointer_quarantine_frame: None,
             cancelled_pointer_release: false,
+            primary_contact_active: false,
+            primary_projection: Default::default(),
             restoring: false,
             resume_frame: None,
             restore_reveal: None,
@@ -190,21 +195,8 @@ fn input_context_id(ctx: &egui::Context) -> u64 {
     ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
-// A native Cancel and its projected button-up can arrive in either order.
-// Retire the entire batch, then use its last primary edge (if any) to tell
-// whether a subsequent up still needs to be drained.
-fn cancelled_projection(events: &[egui::Event]) -> Option<bool> {
-    events.iter().any(|event| matches!(event,
-        egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }))
-        .then(|| last_primary_edge(events).unwrap_or(true))
-}
-
-fn last_primary_edge(events: &[egui::Event]) -> Option<bool> {
-    events.iter().rev().find_map(|event| match event {
-        egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => Some(*pressed),
-        _ => None,
-    })
-}
+// Pointer retirement classification is shared with the actual drawer drag
+// reader; no fabricated pointer release or input injection is needed.
 
 impl Focus {
     /// Start a frame: apply a move using last frame's item positions.
@@ -290,33 +282,53 @@ impl Focus {
             // Repeated paint registers geometry, but cannot replay an action.
             self.activation_claimed = true;
         }
-        if changed_scope { self.pointer_return_fence = true; }
+        if changed_scope {
+            self.pointer_return_fence = true;
+            self.cancelled_pointer_release |= self.primary_contact_active;
+            self.primary_contact_active = false;
+        }
         let pointer_busy = ui.input(|i| i.pointer.primary_down()
             || i.pointer.primary_pressed() || i.pointer.primary_released());
         if self.pointer_return_fence && !pointer_busy {
             self.pointer_return_fence = false;
         }
         let clip = ui.clip_rect();
-        let (cancelled_contact, last_edge, primary_down_edge, primary_up_edge) = ui.input(|i| (
-            cancelled_projection(&i.events),
-            last_primary_edge(&i.events),
-            i.pointer.primary_pressed(),
-            i.events.iter().any(|event| matches!(event,
-                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. })),
+        let (mut projection, window_live) = ui.input(|i| (
+            super::input::primary_projection(&i.raw.events, self.primary_contact_active),
+            i.raw.focused && i.viewport().focused != Some(false)
+                && i.viewport().minimized != Some(true)
+                && !i.raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))),
         ));
+        if replay {
+            // Do not evaluate the same old wheel/down against its *new*
+            // post-batch contact level on a later egui paint pass.
+            projection = self.primary_projection;
+        } else {
+            projection.retired = projection.retired.or_else(||
+                (!window_live && (self.primary_contact_active || projection.down_edge || projection.up_edge))
+                    .then_some(projection.last.unwrap_or(self.primary_contact_active)));
+            self.primary_contact_active = projection.held_after;
+            self.primary_projection = projection;
+        }
+        let cancelled_contact = projection.retired;
+        let last_edge = projection.last;
+        let primary_down_edge = projection.down_edge;
+        let primary_up_edge = projection.up_edge;
         let awaiting_cancelled_release = self.cancelled_pointer_release;
         // Only an actual new down may supersede an old cancellation, and a
         // release sharing that frame remains blocked. Never infer a release
         // just from the temporary absence of the synthetic pointer.
-        let cancel_blocks_pointer = cancelled_contact.is_some()
+        let cancel_blocks_pointer = !window_live || cancelled_contact.is_some()
             || (awaiting_cancelled_release && (!primary_down_edge || primary_up_edge));
-        if let Some(awaiting) = cancelled_contact {
+        if !replay && let Some(awaiting) = cancelled_contact {
             self.cancelled_pointer_release = awaiting;
-        } else if awaiting_cancelled_release {
+        } else if !replay && awaiting_cancelled_release {
             // A lone fresh down starts a new contact. A mixed down/up batch
             // is still suppressed and any final down must be drained.
-            if primary_down_edge && !primary_up_edge {
+            if window_live && primary_down_edge && !primary_up_edge && !replay {
                 self.cancelled_pointer_release = false;
+                // A distinct new down supersedes a cancelled, missing old up.
+                self.pointer_contact_quarantined = false;
             } else if let Some(last) = last_edge {
                 self.cancelled_pointer_release = last;
             }
@@ -337,7 +349,7 @@ impl Focus {
         // guessed replacement, including while its row is still clipped.
         let unpainted_return = resumed && self.current.is_some()
             && !self.last.iter().any(|item| Some(item.id) == self.current);
-        let controller_owned = !replay && !pointer_owns && !unpainted_return && !self.restoring;
+        let controller_owned = window_live && !replay && !pointer_owns && !unpainted_return && !self.restoring;
         // A returned logical opener must be painted in the live viewport
         // before direction can leave it, just as before A can activate it.
         // Do not treat a repeat gap on a physically held keyboard key as a
@@ -396,7 +408,8 @@ impl Focus {
             || self.pointer_quarantine_frame == Some(frame);
         // Cancellation has its own release fence; do not also latch an
         // ordinary contact quarantine that would swallow the next fresh down.
-        self.pointer_contact_quarantined = ordinary_quarantine && contact_down;
+        self.pointer_contact_quarantined = ordinary_quarantine && !cancel_blocks_pointer
+            && (contact_down || self.primary_contact_active);
         self.pointer_quarantine_frame = block_pointer.then_some(frame);
         let prior_registration = !self.drawer_pointer_blocked || self.pointer_registration_only;
         self.drawer_pointer_blocked = replay || self.pointer_return_fence || cancel_blocks_pointer
@@ -412,7 +425,9 @@ impl Focus {
             } else {
                 !ordinary_quarantine && !self.restoring && cancel_blocks_pointer
             };
-        if block_pointer && (contact_down || contact_edge) {
+        if block_pointer && (contact_down || contact_edge || cancelled_contact.is_some() || primary_up_edge) {
+            // PointerGone can erase egui's current down/edge cache on this
+            // very frame; its retired contact still cannot lend a confirm.
             self.press = false;
         }
         // Movement under a covered parent becomes the new baseline, never a
@@ -456,6 +471,8 @@ impl Focus {
         self.paused = true;
         self.restoring = false;
         self.restore_direction = None;
+        self.cancelled_pointer_release |= self.primary_contact_active;
+        self.primary_contact_active = false;
         self.pointer_contact_quarantined = true;
         self.drawer_pointer_blocked = true;
         self.pointer_registration_only = false;
@@ -1149,6 +1166,7 @@ struct DrawerPointerDrag {
 struct DrawerDragSample {
     blocked: bool,
     cancelled_only: bool,
+    started: bool,
     scroll: f32,
 }
 
@@ -1157,17 +1175,27 @@ impl DrawerPointerDrag {
         let mut out = DrawerDragSample::default();
         // Resolve a Cancel before any motion or release in the batch. In
         // particular release-then-Cancel must not manufacture an extra drain.
-        if let Some(awaiting) = cancelled_projection(events) {
+        let projection = super::input::primary_projection(events,
+            self.contact.is_some() || self.drain_release || self.cancelled_release);
+        if let Some(awaiting) = projection.retired {
             self.contact = None;
             self.cancelled_release = awaiting;
-            if last_primary_edge(events) == Some(false) { self.drain_release = false; }
+            if projection.last == Some(false) { self.drain_release = false; }
             return DrawerDragSample { blocked: true, cancelled_only: active && !self.drain_release, ..out };
         }
+        if !active {
+            // A covered owner may still receive delivered pointer edges.
+            // Keep its actual down retired through the later up, never
+            // start a contact from an inactive pane or clear it on silence.
+            let previous = self.contact.take().is_some() || self.drain_release || self.cancelled_release;
+            self.cancelled_release = projection.last.unwrap_or(previous);
+            self.drain_release = false;
+            return DrawerDragSample { blocked: previous || projection.down_edge || projection.up_edge,
+                ..out };
+        }
         if self.cancelled_release {
-            let last = last_primary_edge(events);
-            let up = events.iter().any(|event| matches!(event,
-                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }));
-            if active && last == Some(true) && !up {
+            let last = projection.last;
+            if active && last == Some(true) && !projection.up_edge {
                 // A genuine separate down may supersede a missing projected up.
                 self.cancelled_release = false;
             } else {
@@ -1176,15 +1204,19 @@ impl DrawerPointerDrag {
                 return DrawerDragSample { blocked: true, cancelled_only: active && !self.drain_release, ..out };
             }
         }
-        if self.contact.is_some_and(|c| !active || c.bounds != bounds) {
+        if self.contact.is_some_and(|c| c.bounds != bounds) {
             self.contact = None;
-            self.drain_release = true;
+            self.drain_release = false;
+            self.cancelled_release = projection.last.unwrap_or(true);
+            return DrawerDragSample { blocked: true, cancelled_only: true, ..out };
         }
         out.blocked = self.drain_release || self.contact.is_some_and(|c| c.axis.is_some());
+        let mut native_end = false;
         for event in events {
             use egui::{Event, PointerButton};
             match *event {
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => {
+                    native_end = false;
                     if self.contact.is_some() {
                         self.contact = None;
                         self.drain_release = true;
@@ -1193,6 +1225,7 @@ impl DrawerPointerDrag {
                         self.drain_release = false;
                         if active && bounds.is_positive() && bounds.contains(pos) {
                             self.contact = Some(DrawerContact { origin: pos, last: pos, bounds, axis: None });
+                            out.started = true;
                         }
                     }
                 }
@@ -1207,6 +1240,10 @@ impl DrawerPointerDrag {
                     }
                     out.blocked |= std::mem::take(&mut self.drain_release);
                 }
+                Event::Touch { phase: egui::TouchPhase::End, .. } => native_end = true,
+                // The native End can be followed by Gone before its primary
+                // up in the same batch; the genuine up still owns resolution.
+                Event::PointerGone if native_end && projection.up_edge => {}
                 Event::PointerGone | Event::WindowFocused(false) => {
                     if self.contact.take().is_some() {
                         self.drain_release = true;
@@ -1248,21 +1285,48 @@ pub struct Scroller {
     pub target: f32,
     drawer_anchor: Option<(Id, bool)>,
     drawer_drag: DrawerPointerDrag,
+    drawer_gesture_frame: Option<(u64, egui::ViewportId, u64, Rect, bool)>,
+    drawer_gesture_sample: DrawerDragSample,
 }
 
 impl Scroller {
     /// Quarantine a contact crossing into a differently owned view.
     pub(super) fn cancel_drawer_gesture(&mut self) -> bool {
-        let contact = self.drawer_drag.contact.take().is_some();
-        let pending = std::mem::take(&mut self.drawer_drag.drain_release);
-        let cancelled = std::mem::take(&mut self.drawer_drag.cancelled_release);
-        contact || pending || cancelled
+        let retired = self.drawer_drag.contact.take().is_some()
+            || self.drawer_drag.drain_release || self.drawer_drag.cancelled_release;
+        self.drawer_drag.drain_release = false;
+        self.drawer_drag.cancelled_release = retired;
+        // Preserve the frame stamp: reopening in the same frame must not
+        // re-read the raw down from the old owner.
+        self.drawer_gesture_sample = DrawerDragSample { blocked: retired, cancelled_only: retired,
+            ..Default::default() };
+        retired
     }
 
     /// Only called by Steam Main Menu and Power lists before row hit tests.
     /// Return true for the latched drag, including release onto the scrim.
     pub(super) fn drawer_gesture(&mut self, ui: &Ui, focus: &mut Focus, bounds: Rect, active: bool) -> bool {
-        let sample = ui.input(|i| self.drawer_drag.update(&i.raw.events, bounds, active));
+        let ctx = ui.ctx();
+        let key = (input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_frame_nr(), bounds, active);
+        let repeated = self.drawer_gesture_frame.is_some_and(|old|
+            (old.0, old.1, old.2) == (key.0, key.1, key.2));
+        let owner_changed = self.drawer_gesture_frame.is_some_and(|old|
+            (old.0, old.1) != (key.0, key.1));
+        if owner_changed {
+            self.cancel_drawer_gesture();
+        }
+        let sample = if self.drawer_gesture_frame == Some(key) {
+            self.drawer_gesture_sample
+        } else {
+            let sample = if repeated || owner_changed {
+                self.drawer_drag.update(&[], bounds, active)
+            } else {
+                ui.input(|i| self.drawer_drag.update(&i.raw.events, bounds, active))
+            };
+            self.drawer_gesture_frame = Some(key);
+            self.drawer_gesture_sample = sample;
+            sample
+        };
         if sample.blocked {
             if sample.cancelled_only {
                 focus.retire_drawer_pointer_for_repaint();
@@ -1270,7 +1334,15 @@ impl Scroller {
                 focus.suppress_drawer_pointer();
             }
         }
-        if active && sample.scroll.is_finite() && sample.scroll != 0.0 {
+        // A genuinely new contact stops a previous animated drawer scroll at
+        // the visible position. Do not let an inertial target move the row
+        // from underneath the first short tap, or steal it with focus-follow.
+        if !repeated && !owner_changed && active && sample.started && !sample.blocked && self.pos.is_finite()
+            && self.target != self.pos {
+            self.target = self.pos;
+            self.drawer_anchor = focus.current.map(|id| (id, false));
+        }
+        if !repeated && !owner_changed && active && sample.scroll.is_finite() && sample.scroll != 0.0 {
             self.target = self.pos + sample.scroll;
             self.pos = self.target;
             self.drawer_anchor = focus.current.map(|id| (id, false));
@@ -1743,6 +1815,88 @@ mod tests {
             });
             assert_eq!(cues, [Cue::Confirm]);
         }
+    }
+
+    #[test]
+    fn w52_focus_lost_or_gone_contact_cannot_click_after_return_but_fresh_tap_can() {
+        use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+        let row = Rect::from_min_size(pos2(30.0, 35.0), vec2(160.0, 45.0));
+        let point = row.center();
+        let old = Id::new("w52-retired-old");
+        let new = Id::new("w52-retired-new");
+        let edge = |pressed| Event::PointerButton {
+            pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        for boundary in [Event::PointerGone, Event::WindowFocused(false)] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus { current: Some(old), ..Default::default() };
+            let mut run = |focus: &mut Focus, id, events: Vec<Event>, press, expected| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, press);
+                    let hit = focus.item(ui, id, row, screen, Place::Page);
+                    assert_eq!(hit.activated, expected);
+                    if focus.drawer_pointer_blocked { assert!(hit.response.is_none()); }
+                });
+                out.textures_delta.clear();
+            };
+            run(&mut focus, old, vec![], false, false);
+            run(&mut focus, old, vec![Event::PointerMoved(point), edge(true)], false, false);
+            run(&mut focus, old, vec![boundary.clone()], true, false);
+            // B or a modal leaves the old logical owner; a neutral raw
+            // frame is not proof that the physical primary up was consumed.
+            focus.pause_frame();
+            focus.current = Some(new);
+            run(&mut focus, new, vec![Event::WindowFocused(true)], false, false);
+            run(&mut focus, new, vec![], false, false);
+            run(&mut focus, new, vec![edge(false)], true, false);
+            run(&mut focus, new, vec![Event::PointerMoved(point), edge(true)], false, false);
+            run(&mut focus, new, vec![edge(false)], false, true);
+        }
+    }
+
+    #[test]
+    fn w52_drawer_first_touch_after_momentum_holds_visible_scroll_and_single_action() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase, MouseWheelSource, pos2, vec2};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+        let row = Rect::from_min_size(pos2(30.0, 35.0), vec2(160.0, 45.0));
+        let point = row.center();
+        let id = Id::new("w52-momentum-fresh-row");
+        let edge = |pressed| Event::PointerButton {
+            pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let momentum = Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 15.0), phase: TouchPhase::Move, source: MouseWheelSource::Momentum,
+            modifiers: Modifiers::NONE };
+        let mut focus = Focus { current: Some(id), ..Default::default() };
+        let mut scroll = Scroller { pos: 100.0, target: 200.0, ..Default::default() };
+        let mut run = |events: Vec<Event>, press, expected, scroll_check| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, press);
+                let blocked = scroll.drawer_gesture(ui, &mut focus, screen, true);
+                let hit = focus.item(ui, id, row, screen, Place::Page);
+                assert_eq!(hit.activated, expected);
+                assert!(!blocked);
+                if scroll_check {
+                    assert_eq!(scroll.pos, 100.0);
+                    assert_eq!(scroll.target, 100.0);
+                    // Repaint/helper repetition of the same frame must not
+                    // re-consume down or transform old momentum into a drag.
+                    focus.begin(ui, None, true);
+                    assert!(!scroll.drawer_gesture(ui, &mut focus, screen, true));
+                    assert!(!focus.item(ui, id, row, screen, Place::Page).activated);
+                }
+            });
+            out.textures_delta.clear();
+        };
+        run(vec![], false, false, false);
+        run(vec![momentum, Event::PointerMoved(point), edge(true)], true, false, true);
+        run(vec![edge(false)], false, true, false);
     }
 
     #[test]
@@ -2993,6 +3147,48 @@ mod drawer_drag_contract {
         assert!(drag.update(&[left(p, false), cancel(), left(p, true)], bounds, true).blocked);
         assert!(drag.update(&[left(p, false)], bounds, true).blocked);
         assert!(!drag.update(&[left(p, true), left(p, false)], bounds, true).blocked);
+    }
+
+    #[test]
+    fn w52_drawer_loss_retires_whole_batch_and_old_release_on_reopen() {
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 300.0));
+        let p = pos2(20.0, 100.0);
+        let moved = p + vec2(0.0, 40.0);
+        for events in [
+            vec![Event::PointerMoved(moved), left(moved, false), Event::WindowFocused(false)],
+            vec![Event::PointerMoved(moved), Event::PointerGone, left(moved, false)],
+        ] {
+            let mut drag = DrawerPointerDrag::default();
+            assert!(drag.update(&[left(p, true)], bounds, true).started);
+            let retired = drag.update(&events, bounds, true);
+            assert!(retired.blocked && retired.scroll == 0.0);
+            assert!(!drag.update(&[left(p, true), left(p, false)], bounds, true).blocked);
+        }
+        let mut genuine = DrawerPointerDrag::default();
+        genuine.update(&[left(p, true)], bounds, true);
+        let end = Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2),
+            phase: egui::TouchPhase::End, pos: p, force: None };
+        assert!(!genuine.update(&[end, Event::PointerGone, left(p, false)], bounds, true).blocked);
+        let mut scroll = Scroller::default();
+        assert!(scroll.drawer_drag.update(&[left(p, true)], bounds, true).started);
+        assert!(scroll.cancel_drawer_gesture());
+        assert!(scroll.drawer_drag.update(&[], bounds, true).blocked);
+        assert!(scroll.drawer_drag.update(&[left(p, false)], bounds, true).blocked);
+        assert!(!scroll.drawer_drag.update(&[left(p, true), left(p, false)], bounds, true).blocked);
+        // The owner may be covered before its down is delivered. It cannot
+        // donate that release to a reactivated pane.
+        let mut inactive = DrawerPointerDrag::default();
+        assert!(inactive.update(&[left(p, true)], bounds, false).blocked);
+        assert!(inactive.update(&[], bounds, false).blocked);
+        assert!(inactive.update(&[left(p, false)], bounds, true).blocked);
+        assert!(!inactive.update(&[left(p, true), left(p, false)], bounds, true).blocked);
+        // Changed pane bounds retire the entire in-flight batch as well.
+        let mut changed = DrawerPointerDrag::default();
+        changed.update(&[left(p, true)], bounds, true);
+        let new_bounds = bounds.translate(vec2(4.0, 0.0));
+        assert!(changed.update(&[left(p, true)], new_bounds, true).blocked);
+        assert!(changed.update(&[left(p, false)], new_bounds, true).blocked);
+        assert!(!changed.update(&[left(p, true), left(p, false)], new_bounds, true).blocked);
     }
 
     #[test]
