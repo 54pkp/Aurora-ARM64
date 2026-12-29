@@ -4107,6 +4107,7 @@ fn draw_overlay_pass(
         }
         if !state.pinyin.is_empty() || state.chat_preedit_retired_on == Some(overlay_frame) {
             state.cancel_preedit();
+            state.discard_presses();
             state.cancel_confirm();
             let focus = state.focus.current.filter(|id| {
                 *id != submit_key_id()
@@ -5588,6 +5589,20 @@ fn draw_panel(
     let fresh_launcher_x = std::mem::take(&mut state.launcher_x_fresh);
     let backspace_cap = |id| caps.iter().find(|c| c.id == id && matches!(c.op, KeyOp::Action(OverlayAction::Backspace)));
     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    // A competing press can own a key before its primary/secondary action fires.
+    // Snapshot pending edges before the pointer, confirm and pad holds are drained.
+    let pointer_editing = (pressed || down || released)
+        && (pointer_down_cap.is_some()
+            || pointer_pos.is_some_and(|pos| live_clip.contains(pos))
+            || state.pointer_hold.is_some()
+            || game_cancel_gesture);
+    let confirm_editing = input.confirm || state.confirm_down || state.confirm_hold.is_some();
+    let pad_editing = [0usize, 1].map(|side| {
+        state.touchpads[side].click
+            || state.pad_holds[side].is_some()
+            || state.pad_clicks.iter().any(|&(index, _)| index == side)
+    });
+    let any_pad_editing = pad_editing[0] || pad_editing[1];
     let mut repeat_start = None;
     let mut repeat_conflict = false;
     let mut offer_repeat = |hold| {
@@ -5820,7 +5835,7 @@ fn draw_panel(
     }
 
     let x_exclusive = can_repeat && state.launcher_x_down
-        && !input.confirm && !state.confirm_down && !pressed && !down && !released
+        && !confirm_editing && !any_pad_editing && !pressed && !down && !released
         && state.touchpads.iter().all(|finger| !finger.down && !finger.click);
     if x_exclusive && fresh_launcher_x && input.x
         && shortcut == Some(OverlayAction::Backspace) && operations.is_empty()
@@ -5840,13 +5855,16 @@ fn draw_panel(
                 BackspaceOrigin::LauncherX(focus) => x_exclusive && (!input.x || fresh_launcher_x)
                     && state.focus.current == focus,
                 BackspaceOrigin::Confirm => can_repeat_backspace && state.confirm_down
+                    && !pointer_editing && !any_pad_editing
                     && state.focus.current == Some(hold.id),
                 BackspaceOrigin::Pointer => can_repeat_backspace && down && !released && !stale_pointer
+                    && !confirm_editing && !any_pad_editing
                     && pointer_down_cap == Some(hold.id)
                     && pointer_pos.is_some_and(|pos| hold.rect.contains(pos)),
                 BackspaceOrigin::Pad(index) => {
                     let finger = state.touchpads[index];
                     can_repeat_backspace && finger.down && finger.click
+                        && !pointer_editing && !confirm_editing && !pad_editing[1 - index]
                         && hold.rect.contains(project_trackpad_pos_with_sensitivity(
                             keys_rect, index, finger.x, finger.y, tp_sensitivity))
                 }
@@ -10698,6 +10716,116 @@ mod tests {
         assert!(frame(&mut state, 3.06, vec![button(center, false)]).is_empty());
         assert_eq!(frame(&mut state, 3.2, vec![button(center, true)]), [OverlayAction::Backspace]);
         assert!(frame(&mut state, 3.3, vec![button(center, false)]).is_empty());
+    }
+
+    #[test]
+    fn w52_backspace_repeat_retires_when_another_stream_captures_a_key() {
+        #[derive(Clone, Copy)]
+        enum Capture { Pad, Pointer, Arrow }
+        for capture in [Capture::Pad, Capture::Pointer, Capture::Arrow] {
+            let ctx = m5_steam_context();
+            let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+            let mut text = String::from("safe\u{4F60}\u{1F469}\u{200D}\u{1F4BB}e\u{301}");
+            state.sync_target(Id::unique("w52-backspace-owner"), &text);
+            let frame = |state: &mut OskState, now, events| {
+                w112_tail_frame(&ctx, state, now, OskInput::default(), events, true)
+            };
+            let idle = client::TouchpadFinger::default();
+            assert!(frame(&mut state, 1.0, vec![]).is_empty());
+            assert!(frame(&mut state, 1.1, vec![]).is_empty());
+            let right = client::TouchpadFinger { down: true, click: false, x: 0.9, y: 0.08 };
+            let right_held = client::TouchpadFinger { click: true, ..right };
+            state.update_touchpads([idle, right], true);
+            assert!(frame(&mut state, 1.2, vec![]).is_empty());
+            assert_eq!(state.last_hovered_key[1], Some(Id::unique(("bp-osk-k", 0usize, 13usize))));
+
+            state.update_touchpads([idle, right_held], true);
+            let actions = frame(&mut state, 2.0, vec![]);
+            assert_eq!(actions, [OverlayAction::Backspace]);
+            apply_overlay_action(&mut state, &mut text, actions[0], None, false);
+            assert_eq!(text, "safe\u{4F60}\u{1F469}\u{200D}\u{1F4BB}");
+
+            assert!(frame(&mut state, 2.449, vec![]).is_empty());
+            let actions = frame(&mut state, 2.45, vec![]);
+            assert_eq!(actions, [OverlayAction::Backspace]);
+            apply_overlay_action(&mut state, &mut text, actions[0], None, false);
+            assert_eq!(text, "safe\u{4F60}");
+
+            let one = Id::unique(("bp-osk-k", 0usize, 1usize));
+            let pos = state.last_caps.iter().find(|(id, _)| *id == one).unwrap().1.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            let arrow = |pressed| egui::Event::Key {
+                key: egui::Key::ArrowLeft, physical_key: None, pressed, repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let press = match capture {
+                Capture::Pointer => vec![egui::Event::PointerMoved(pos), button(true)],
+                Capture::Arrow => vec![arrow(true)],
+                Capture::Pad => {
+                    let left = client::TouchpadFinger { down: true, click: true, x: 0.16, y: 0.08 };
+                    state.update_touchpads([left, right_held], true);
+                    vec![]
+                }
+            };
+            let before = state.focus.current;
+            assert!(frame(&mut state, 2.66, press).is_empty(),
+                "the competing press has not committed yet; the old repeat must not tick");
+            assert!(state.backspace_repeat.is_none());
+
+            let release = match capture {
+                Capture::Pointer => vec![button(false)],
+                Capture::Arrow => {
+                    assert_ne!(state.focus.current, before, "physical arrow moves OSK focus");
+                    vec![arrow(false)]
+                }
+                Capture::Pad => {
+                    state.update_touchpads([idle, right_held], true);
+                    vec![]
+                }
+            };
+            let actions = frame(&mut state, 2.7, release);
+            if matches!(capture, Capture::Arrow) {
+                assert!(actions.is_empty(), "navigation is not a text edit");
+            } else {
+                assert!(matches!(actions.as_slice(), [OverlayAction::Char(_)]),
+                    "the new short press should type exactly once");
+            }
+            assert!(frame(&mut state, 3.2, vec![]).is_empty(), "held Backspace must not resume");
+        }
+    }
+
+    #[test]
+    fn w52_pinyin_back_retires_same_batch_pad_click_and_release() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        state.sync_target(Id::unique("w52-pinyin-cancel"), "safe\u{4F60}");
+        state.allow_pinyin(true);
+        let mut composed = Vec::new();
+        compose(&mut state, OverlayAction::Char('d'), &mut composed);
+        compose(&mut state, OverlayAction::Char('a'), &mut composed);
+        assert!(composed.is_empty() && state.composing());
+        let frame = |state: &mut OskState, now, input| {
+            w112_tail_frame(&ctx, state, now, input, vec![], true)
+        };
+        assert!(frame(&mut state, 1.0, OskInput::default()).is_empty());
+        assert!(frame(&mut state, 1.1, OskInput::default()).is_empty());
+        let left = client::TouchpadFinger { down: true, click: true, x: 0.16, y: 0.08 };
+        state.update_touchpads([left, Default::default()], true);
+        assert_eq!(state.pad_clicks.len(), 1);
+        let mut back = OskInput::default();
+        back.handle_press(super::super::input::Press::Rt, false);
+        back.back = true;
+        assert!(frame(&mut state, 1.2, back).is_empty());
+        assert!(!state.composing());
+        assert!(state.pad_clicks.is_empty());
+
+        state.update_touchpads(Default::default(), true);
+        assert!(frame(&mut state, 1.3, OskInput::default()).is_empty(), "retired click must not replay");
+        w112_pad_tap(&mut state, 0, 0.16, 0.08);
+        assert!(matches!(frame(&mut state, 1.4, OskInput::default()).as_slice(), [OverlayAction::Char(_)]));
+        assert!(frame(&mut state, 1.5, OskInput::default()).is_empty());
     }
 
     #[test]
