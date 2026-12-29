@@ -160,22 +160,22 @@ async fn confirm_bound_device_state<O, F>(
     expected: &BtDeviceWitness,
     readback: BtDeviceReadback,
     mut observe: O,
-) -> Result<BtDeviceWitness, String>
+) -> Result<BtDeviceWitness, BtNativeFailure>
 where
     O: FnMut() -> F,
-    F: std::future::Future<Output = Result<BtDeviceWitness, String>>,
+    F: std::future::Future<Output = Result<BtDeviceWitness, BtNativeFailure>>,
 {
     for attempt in 0..4 {
         let current = observe().await?;
         if !expected.same_object(&current) {
-            return Err("Bluetooth device target changed".into());
+            return Err(BtNativeFailure::TargetChanged);
         }
         let confirmed = match readback {
             BtDeviceReadback::Pair => current.paired,
             BtDeviceReadback::Connection(want) if current.paired == expected.paired => {
                 current.connected == want
             }
-            BtDeviceReadback::Connection(_) => return Err("Bluetooth pairing state changed".into()),
+            BtDeviceReadback::Connection(_) => return Err(BtNativeFailure::TargetChanged),
         };
         if confirmed {
             return Ok(current);
@@ -184,7 +184,7 @@ where
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
     }
-    Err("BlueZ did not confirm the selected device state".into())
+    Err(BtNativeFailure::Unconfirmed)
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -583,6 +583,51 @@ impl ArgvCommand {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
         }
+    }
+}
+
+/// Native observation/operation outcomes. Classification uses typed D-Bus
+/// names or an exact local lifecycle event, never raw error-message text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BtNativeFailure {
+    Failed, Rejected, Cancelled, PromptExpired, TimedOut, PermissionDenied,
+    TargetChanged, DaemonNotRunning, ControllerMissing, Unconfirmed,
+}
+impl fmt::Display for BtNativeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Failed => "Bluetooth operation failed",
+            Self::Rejected => "Bluetooth pairing rejected",
+            Self::Cancelled => "Bluetooth operation cancelled",
+            Self::PromptExpired => "Bluetooth pairing prompt expired",
+            Self::TimedOut => "Bluetooth operation timed out",
+            Self::PermissionDenied => "Bluetooth permission denied",
+            Self::TargetChanged => "Bluetooth target changed or unavailable",
+            Self::DaemonNotRunning => "Bluetooth service is not running",
+            Self::ControllerMissing => "Bluetooth controller not found",
+            Self::Unconfirmed => "Could not confirm device state",
+        })
+    }
+}
+impl std::error::Error for BtNativeFailure {}
+// Compatibility helpers return strings. Their untyped failures remain unknown;
+// do not infer permission, cancellation or timeout from wording.
+impl From<String> for BtNativeFailure { fn from(_: String) -> Self { Self::Failed } }
+impl From<&str> for BtNativeFailure { fn from(_: &str) -> Self { Self::Failed } }
+
+#[cfg(any(test, target_os = "linux"))]
+fn classify_bt_error_name(name: &str) -> BtNativeFailure {
+    use BtNativeFailure::*;
+    match name {
+        "org.freedesktop.DBus.Error.AccessDenied" | "org.freedesktop.DBus.Error.AuthFailed"
+        | "org.bluez.Error.NotAuthorized" | "org.bluez.Error.NotPermitted" => PermissionDenied,
+        "org.freedesktop.DBus.Error.NameHasNoOwner" | "org.freedesktop.DBus.Error.ServiceUnknown" => DaemonNotRunning,
+        "org.freedesktop.DBus.Error.UnknownObject" | "org.bluez.Error.DoesNotExist" => TargetChanged,
+        "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout"
+        | "org.freedesktop.DBus.Error.TimedOut" | "org.bluez.Error.AuthenticationTimeout" => TimedOut,
+        "org.bluez.Error.AuthenticationRejected" | "org.bluez.Error.Rejected" => Rejected,
+        "org.bluez.Error.AuthenticationCanceled" | "org.bluez.Error.Canceled" => Cancelled,
+        _ => Failed,
     }
 }
 
@@ -1291,6 +1336,7 @@ struct PairState {
     active: bool,
     saw_connection: bool,
     target_retired: bool,
+    terminal: Option<BtNativeFailure>,
     visible_at: Instant,
     phase: PairPhase,
     entry: Option<PairEntry>,
@@ -1299,7 +1345,8 @@ struct PairState {
 }
 
 impl PairState {
-    fn cancel(&mut self) {
+    fn cancel_with(&mut self, reason: BtNativeFailure) {
+        self.terminal.get_or_insert(reason);
         self.active = false;
         self.entry = None;
         if let Some((_, Some(tx))) = self.pending.take() { let _ = tx.send(BtPairDecision::Cancel); }
@@ -1317,7 +1364,7 @@ const PAIR_VIEW_LEASE: Duration = Duration::from_secs(2);
 impl BtPairSession {
     pub(crate) fn new(mac: String, device_name: String) -> Arc<Self> {
         Arc::new(Self { mac, device_name, state: std::sync::Mutex::new(PairState {
-            active: true, saw_connection: false, target_retired: false,
+            active: true, saw_connection: false, target_retired: false, terminal: None,
             visible_at: Instant::now(), phase: PairPhase::Ready, entry: None, pending: None,
         }) })
     }
@@ -1328,10 +1375,12 @@ impl BtPairSession {
 
     fn expire(state: &mut PairState, now: Instant) {
         let view_lost = now.saturating_duration_since(state.visible_at) >= PAIR_VIEW_LEASE;
-        let stale = state.pending.as_ref().is_some_and(|(p, tx)|
-            now.saturating_duration_since(p.requested_at) >= PAIR_PROMPT_TIMEOUT
-                || tx.as_ref().is_some_and(|tx| tx.is_closed()));
-        if view_lost || stale { state.cancel(); }
+        let exceeded = state.pending.as_ref().is_some_and(|(p, _)|
+            now.saturating_duration_since(p.requested_at) >= PAIR_PROMPT_TIMEOUT);
+        let closed = state.pending.as_ref().is_some_and(|(_, tx)| tx.as_ref().is_some_and(|tx| tx.is_closed()));
+        if exceeded { state.cancel_with(BtNativeFailure::PromptExpired); }
+        else if view_lost { state.cancel_with(BtNativeFailure::TargetChanged); }
+        else if closed { state.cancel_with(BtNativeFailure::Failed); }
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -1412,14 +1461,31 @@ impl BtPairSession {
     }
 
     pub(crate) fn answer(&self, id: u64, choice: BtPairDecision) -> bool {
+        self.answer_with_reason(id, choice, None)
+    }
+
+    // Existing Cancel/Back sends BlueZ the same negative reply as before;
+    // the owning UI knows it was a cancellation, not a remote rejection.
+    pub(crate) fn answer_cancelled(&self, id: u64) -> bool {
+        self.answer_with_reason(id, BtPairDecision::Reject, Some(BtNativeFailure::Cancelled))
+    }
+    pub(crate) fn answer_unavailable(&self, id: u64) -> bool {
+        self.answer_with_reason(id, BtPairDecision::Reject, Some(BtNativeFailure::TargetChanged))
+    }
+    fn answer_with_reason(&self, id: u64, choice: BtPairDecision, reason: Option<BtNativeFailure>) -> bool {
         let mut s = self.locked();
         Self::expire(&mut s, Instant::now());
         if !s.active || !s.pending.as_ref().is_some_and(|(p, tx)|
             p.id == id && p.kind.accepts(&choice) && (tx.is_some() || matches!(choice, BtPairDecision::Reject | BtPairDecision::Cancel))) { return false; }
         let (_, tx) = s.pending.take().expect("checked above under lock");
         s.entry = None;
-        if matches!(choice, BtPairDecision::Reject | BtPairDecision::Cancel) { s.active = false; }
-        if tx.is_some_and(|tx| tx.send(choice).is_err()) { s.cancel(); return false; }
+        if matches!(choice, BtPairDecision::Reject | BtPairDecision::Cancel) {
+            s.terminal.get_or_insert(reason.unwrap_or(if matches!(choice, BtPairDecision::Reject) {
+                BtNativeFailure::Rejected
+            } else { BtNativeFailure::Cancelled }));
+            s.active = false;
+        }
+        if tx.is_some_and(|tx| tx.send(choice).is_err()) { s.cancel_with(BtNativeFailure::Failed); return false; }
         true
     }
 
@@ -1432,7 +1498,7 @@ impl BtPairSession {
         match s.phase {
             PairPhase::Keyboard => s.pending = None,
             PairPhase::Finished => (),
-            _ => s.cancel(),
+            _ => s.cancel_with(BtNativeFailure::Cancelled),
         }
     }
 
@@ -1454,10 +1520,10 @@ impl BtPairSession {
         match connected {
             Some(true) => s.saw_connection = true,
             Some(false) if !s.saw_connection => {}
-            Some(false) => s.cancel(),
+            Some(false) => s.cancel_with(BtNativeFailure::TargetChanged),
             None => {
                 s.target_retired = true;
-                s.cancel();
+                s.cancel_with(BtNativeFailure::TargetChanged);
             }
         }
     }
@@ -1469,13 +1535,22 @@ impl BtPairSession {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn retire_target(&self) {
+    pub(crate) fn retire_target(&self) { self.retire_target_with(BtNativeFailure::TargetChanged); }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn retire_target_with(&self, reason: BtNativeFailure) {
         let mut s = self.locked();
         s.target_retired = true;
-        s.cancel();
+        s.cancel_with(reason);
     }
 
-    pub(crate) fn cancel(&self) { self.locked().cancel(); }
+    pub(crate) fn failure(&self) -> Option<BtNativeFailure> {
+        let mut state = self.locked();
+        Self::expire(&mut state, Instant::now());
+        state.terminal
+    }
+    fn fail_with(&self, reason: BtNativeFailure) { self.locked().cancel_with(reason); }
+    pub(crate) fn cancel(&self) { self.fail_with(BtNativeFailure::Cancelled); }
 }
 
 /// Cancellation belongs to this outstanding Pair, not just to its Device1 path.
@@ -1932,10 +2007,23 @@ pub(crate) mod native {
     const DEVICE: &str = "org.bluez.Device1";
     const PROPS: &str = "org.freedesktop.DBus.Properties";
 
-    async fn objects_from(bus: &Connection, owner: &str) -> Result<Objects, String> {
+    pub(crate) fn native_failure(error: &zbus::Error) -> BtNativeFailure {
+        match error {
+            zbus::Error::MethodError(name, _, _) => classify_bt_error_name(name.as_str()),
+            zbus::Error::FDO(error) => classify_bt_error_name(zbus::DBusError::name(error.as_ref()).as_str()),
+            zbus::Error::InputOutput(error) => match error.kind() {
+                std::io::ErrorKind::PermissionDenied => BtNativeFailure::PermissionDenied,
+                std::io::ErrorKind::TimedOut => BtNativeFailure::TimedOut,
+                _ => BtNativeFailure::Failed,
+            },
+            _ => BtNativeFailure::Failed,
+        }
+    }
+
+    async fn objects_from(bus: &Connection, owner: &str) -> Result<Objects, BtNativeFailure> {
         let reply = bus.call_method(Some(owner), "/", Some("org.freedesktop.DBus.ObjectManager"),
-            "GetManagedObjects", &()).await.map_err(|e| e.to_string())?;
-        reply.body().deserialize().map_err(|e| e.to_string())
+            "GetManagedObjects", &()).await.map_err(|e| native_failure(&e))?;
+        reply.body().deserialize().map_err(|_| BtNativeFailure::Failed)
     }
 
     pub(super) fn hci_path(name: &str) -> Result<String, String> {
@@ -1951,13 +2039,13 @@ pub(crate) mod native {
 
     pub(crate) async fn snapshot(name: &str) -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>), String> {
         let bus = Connection::system().await.map_err(|e| e.to_string())?;
-        let (adapter, mut devices, _) = observe_inventory(&bus, name, None).await?;
+        let (adapter, mut devices, _) = observe_inventory(&bus, name, None).await.map_err(|e| e.to_string())?;
         devices.sort_by(cmp_devices_for_game_mode);
         Ok((adapter, devices))
     }
 
     pub(crate) async fn bound_snapshot(bus: &Connection, name: &str)
-        -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>, Vec<BtDeviceWitness>), String>
+        -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>, Vec<BtDeviceWitness>), BtNativeFailure>
     {
         let (adapter, mut devices, observations) = observe_inventory(bus, name, None).await?;
         devices.sort_by(cmp_devices_for_settings);
@@ -1965,20 +2053,20 @@ pub(crate) mod native {
     }
 
     async fn observe_inventory(bus: &Connection, name: &str, expected: Option<&BtDeviceWitness>)
-        -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>, BtForgetObservation), String>
+        -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>, BtForgetObservation), BtNativeFailure>
     {
-        let adapter = hci_path(name)?;
-        let owner = bluez_owner(bus).await.map_err(|_| "Bluetooth daemon unavailable")?;
+        let adapter = hci_path(name).map_err(|_| BtNativeFailure::Failed)?;
+        let owner = bluez_owner_typed(bus).await?;
         if expected.is_some_and(|w| w.owner != owner.as_str() || w.adapter != name) {
-            return Err("Bluetooth daemon or controller changed".into());
+            return Err(BtNativeFailure::TargetChanged);
         }
         let all = objects_from(bus, owner.as_str()).await?;
         let target_path_present = expected.is_some_and(|w|
             all.keys().any(|path| path.as_str() == w.path.as_str()));
         let adapter_props = all.iter().find(|(path, _)| path.as_str() == adapter.as_str())
-            .and_then(|(_, interfaces)| interfaces.get(ADAPTER)).ok_or("Bluetooth controller unavailable")?;
+            .and_then(|(_, interfaces)| interfaces.get(ADAPTER)).ok_or(BtNativeFailure::ControllerMissing)?;
         let flag = |p: &Properties, k: &str| p.get(k).and_then(|v| bool::try_from(v).ok());
-        let powered = flag(adapter_props, "Powered").ok_or("Cannot read Bluetooth power state")?;
+        let powered = flag(adapter_props, "Powered").ok_or(BtNativeFailure::Failed)?;
         let adapter_address = adapter_props.get("Address").and_then(|v| <&str>::try_from(v).ok())
             .and_then(|mac| normalize_mac(mac).ok());
         let mut devices = Vec::new();
@@ -2023,8 +2111,8 @@ pub(crate) mod native {
             devices.push(BluetoothDeviceInfo { mac: mac.to_ascii_uppercase(), name, kind, paired, connected,
                 rssi: p.get("RSSI").and_then(|v| i16::try_from(v).ok()), battery_pct });
         }
-        if bluez_owner(bus).await.ok().as_ref().map(|current| current.as_str()) != Some(owner.as_str()) {
-            return Err("Bluetooth daemon changed during observation".into());
+        if bluez_owner_typed(bus).await? != owner {
+            return Err(BtNativeFailure::TargetChanged);
         }
         let observation = BtForgetObservation {
             owner: owner.as_str().into(), adapter: name.into(), adapter_address, powered,
@@ -2077,7 +2165,10 @@ pub(crate) mod native {
                 Ok(Ok(choice)) if !matches!(choice, BtPairDecision::Reject | BtPairDecision::Cancel)
                     && kind.accepts(&choice) && self.session.active() => Ok(choice),
                 Ok(Ok(BtPairDecision::Reject)) => Err(AgentError::Rejected("User declined pairing".into())),
-                _ => { self.session.cancel(); self.ctx.request_repaint(); Err(AgentError::Canceled("Pairing canceled".into())) }
+                Err(_) => { self.session.fail_with(BtNativeFailure::PromptExpired); self.ctx.request_repaint();
+                    Err(AgentError::Canceled("Pairing prompt expired".into())) }
+                _ => { self.session.fail_with(BtNativeFailure::Cancelled); self.ctx.request_repaint();
+                    Err(AgentError::Canceled("Pairing canceled".into())) }
             }
         }
     }
@@ -2143,10 +2234,8 @@ pub(crate) mod native {
         owners: zbus::proxy::SignalStream<'static>,
     }
 
-    const BT_DEVICE_SCOPE_CHANGED: &str = "Bluetooth device or controller changed";
-
     impl DeviceScopeMonitor {
-        async fn arm(bus: &Connection, name: &str, expected: &BtDeviceWitness) -> Result<Self, String> {
+        async fn arm(bus: &Connection, name: &str, expected: &BtDeviceWitness) -> Result<Self, BtNativeFailure> {
             use zbus::Proxy;
 
             let adapter = hci_path(name)?;
@@ -2162,7 +2251,7 @@ pub(crate) mod native {
                 Ok::<_, zbus::Error>((removed, power, owners))
             };
             let (removed, power, owners) = subscribe.await
-                .map_err(|_| "Bluetooth device lifecycle unavailable")?;
+                .map_err(|e| native_failure(&e))?;
             // The first require_device observation happens after subscriptions.
             Ok(Self { adapter, removed, power, owners })
         }
@@ -2207,7 +2296,7 @@ pub(crate) mod native {
     }
 
     pub(crate) async fn pair_device_with_agent(name: &str, session: Arc<BtPairSession>, ctx: egui::Context,
-        expected: &BtDeviceWitness) -> Result<BtDeviceWitness, String> {
+        expected: &BtDeviceWitness) -> Result<BtDeviceWitness, BtNativeFailure> {
         static NEXT_AGENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let agent = format!("/org/aurora/bluez_agent/{}_{}", std::process::id(), NEXT_AGENT.fetch_add(1, AtomicOrdering::Relaxed));
         // A dropped future (caller timeout, suspend, adapter loss) must also
@@ -2215,43 +2304,43 @@ pub(crate) mod native {
         // session for its separately verified connect operation.
         struct OnFailure<'a> { session: &'a BtPairSession, armed: bool }
         impl Drop for OnFailure<'_> {
-            fn drop(&mut self) { if self.armed { self.session.cancel(); } }
+            fn drop(&mut self) { if self.armed { self.session.fail_with(BtNativeFailure::Failed); } }
         }
         let mut cleanup = OnFailure { session: session.as_ref(), armed: true };
         let unregistering = Arc::new(AtomicBool::new(false));
         const MGR: &str = "org.bluez.AgentManager1";
         let device = device_path(&hci_path(name)?, &session.mac)?;
         // Dedicated sender: dropping the future cannot leave a process-wide agent registered.
-        let bus = Connection::system().await.map_err(|e| e.to_string())
-            .inspect_err(|_| session.retire_target())?;
-        let owner = bluez_owner(&bus).await.map_err(|_| "Bluetooth daemon unavailable")
-            .inspect_err(|_| session.retire_target())?;
+        let bus = Connection::system().await.map_err(|e| native_failure(&e))
+            .inspect_err(|reason| session.retire_target_with(*reason))?;
+        let owner = bluez_owner_typed(&bus).await
+            .inspect_err(|reason| session.retire_target_with(*reason))?;
         if owner.as_str() != expected.owner || device != expected.path || expected.paired || expected.connected {
             session.retire_target();
-            return Err("Bluetooth pairing target changed".into());
+            return Err(BtNativeFailure::TargetChanged);
         }
         let mut scope = DeviceScopeMonitor::arm(&bus, name, expected).await
-            .inspect_err(|_| session.retire_target())?;
+            .inspect_err(|reason| session.retire_target_with(*reason))?;
         let notifier = ctx.clone();
         let result = while_bt_device_scope(scope.lost(expected), async {
             require_action_target(&bus, name, expected, true, Some(session.as_ref())).await?;
-            let path = OwnedObjectPath::try_from(agent.as_str()).map_err(|e| e.to_string())?;
+            let path = OwnedObjectPath::try_from(agent.as_str()).map_err(|_| BtNativeFailure::Failed)?;
             bus.object_server().at(agent.as_str(), PairAgent { unregistering: unregistering.clone(), binding: PairBinding { owner: owner.as_str().into(), device: device.clone() },
-                session: session.clone(), ctx }).await.map_err(|e| e.to_string())?;
-            if !session.active() { return Err("Pairing canceled".into()); }
+                session: session.clone(), ctx }).await.map_err(|e| native_failure(&e))?;
+            if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
             bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
-                &(&path, "KeyboardDisplay")).await.map_err(|e| e.to_string())?;
+                &(&path, "KeyboardDisplay")).await.map_err(|e| native_failure(&e))?;
             let mut dispatch = PairDispatch::default();
             let pair = async {
                 require_action_target(&bus, name, expected, true, Some(session.as_ref())).await?;
-                if !session.active() { return Err("Pairing canceled".to_owned()); }
+                if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
                 dispatch.begin();
                 let reply = bus.call_method(Some(owner.as_str()), device.as_str(), Some(DEVICE), "Pair", &()).await;
                 // A completed call, including BlueZ declining to start it, is not
                 // authority to cancel whatever may now be running on that path.
                 dispatch.reply();
-                reply.map_err(|_| "Bluetooth pairing did not complete".to_owned())?;
-                if !session.finish_pair() { return Err("Pairing canceled".to_owned()); }
+                reply.map_err(|e| session.failure().unwrap_or_else(|| native_failure(&e)))?;
+                if !session.finish_pair() { return Err(session.failure().unwrap_or(BtNativeFailure::Failed)); }
                 Ok(())
             };
             let canceled = async {
@@ -2260,23 +2349,26 @@ pub(crate) mod native {
                     // never infer disconnection from another device or touch Wi-Fi.
                     let read = async {
                         let r = bus.call_method(Some(owner.as_str()), device.as_str(), Some(PROPS),
-                            "Get", &(DEVICE, "Connected")).await.ok()?;
-                        let v: OwnedValue = r.body().deserialize().ok()?;
-                        bool::try_from(&v).ok()
+                            "Get", &(DEVICE, "Connected")).await.map_err(|e| native_failure(&e))?;
+                        let v: OwnedValue = r.body().deserialize().map_err(|_| BtNativeFailure::Failed)?;
+                        bool::try_from(&v).map_err(|_| BtNativeFailure::Failed)
                     };
-                    let connected = tokio::time::timeout(Duration::from_secs(1), read).await.ok().flatten();
-                    session.observe_connection(connected);
+                    match tokio::time::timeout(Duration::from_secs(1), read).await {
+                        Ok(Ok(connected)) => session.observe_connection(Some(connected)),
+                        Ok(Err(reason)) => session.retire_target_with(reason),
+                        Err(_) => session.retire_target_with(BtNativeFailure::TimedOut),
+                    }
                     if !session.active() { break; }
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
             };
             let result = tokio::select! {
                 r = pair => r,
-                _ = canceled => Err("Pairing canceled".to_owned()),
-                _ = tokio::time::sleep(Duration::from_secs(35)) => Err("Pairing timed out".to_owned()),
+                _ = canceled => Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)),
+                _ = tokio::time::sleep(Duration::from_secs(35)) => Err(session.failure().unwrap_or(BtNativeFailure::TimedOut)),
             };
-            if result.is_err() {
-                session.cancel();
+            if let Err(reason) = result {
+                session.fail_with(reason);
                 if dispatch.outstanding {
                     let current = tokio::time::timeout(Duration::from_secs(1),
                         require_action_target(&bus, name, expected, false, Some(session.as_ref())))
@@ -2291,54 +2383,54 @@ pub(crate) mod native {
             let unregister = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()), "/org/bluez",
                 Some(MGR), "UnregisterAgent", &(&path,))).await;
             result?;
-            unregister.map_err(|_| "Bluetooth agent cleanup timed out".to_owned())?.map_err(|e| e.to_string())?;
+            unregister.map_err(|_| BtNativeFailure::TimedOut)?.map_err(|e| native_failure(&e))?;
             let current = confirm_bound_device_state(expected, BtDeviceReadback::Pair, || async {
-                if !session.active() { return Err("Pairing canceled".into()); }
+                if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
                 require_action_target(&bus, name, expected, false, Some(session.as_ref())).await
             }).await?;
-            if !session.active() { return Err("Pairing canceled".into()); }
-            Ok::<_, String>(current)
+            if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
+            Ok::<_, BtNativeFailure>(current)
         }).await;
         let Some(current) = result else {
             // On lifecycle loss, release only our dedicated connection.
             // Never send CancelPairing to a replacement at the old path.
             session.retire_target();
             notifier.request_repaint();
-            return Err(BT_DEVICE_SCOPE_CHANGED.into());
+            return Err(session.failure().unwrap_or(BtNativeFailure::TargetChanged));
         };
         let current = current?;
-        if !session.active() { return Err("Pairing canceled".into()); }
+        if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
         cleanup.armed = false;
         Ok(current)
     }
 
     async fn require_device(bus: &Connection, name: &str, expected: &BtDeviceWitness,
-        exact_state: bool) -> Result<BtDeviceWitness, String> {
+        exact_state: bool) -> Result<BtDeviceWitness, BtNativeFailure> {
         let (adapter, _, observation) = observe_inventory(bus, name, Some(expected)).await?;
-        if !adapter.powered { return Err("Bluetooth controller unavailable".into()); }
+        if !adapter.powered { return Err(BtNativeFailure::TargetChanged); }
         expected.select_current(observation.witnesses, exact_state)
-            .ok_or_else(|| "Bluetooth device target changed or unavailable".into())
+            .ok_or(BtNativeFailure::TargetChanged)
     }
 
     async fn require_action_target(bus: &Connection, name: &str, expected: &BtDeviceWitness,
-        exact_state: bool, pair: Option<&BtPairSession>) -> Result<BtDeviceWitness, String> {
-        require_device(bus, name, expected, exact_state).await.inspect_err(|_| {
-            if let Some(session) = pair { session.retire_target(); }
+        exact_state: bool, pair: Option<&BtPairSession>) -> Result<BtDeviceWitness, BtNativeFailure> {
+        require_device(bus, name, expected, exact_state).await.inspect_err(|reason| {
+            if let Some(session) = pair { session.retire_target_with(*reason); }
         })
     }
 
     /// One write and its readback pinned to the observed daemon and object.
     pub(crate) async fn bound_device_action(bus: &Connection, name: &str,
-        cmd: &ArgvCommand, expected: &BtDeviceWitness, pair: Option<&BtPairSession>) -> Result<(), String> {
+        cmd: &ArgvCommand, expected: &BtDeviceWitness, pair: Option<&BtPairSession>) -> Result<(), BtNativeFailure> {
         validate_safe_radio_command(cmd, &[]).map_err(|e| e.to_string())?;
         if cmd.program != "bluetoothctl" || cmd.args.len() != 2 || cmd.args[1] != expected.mac {
-            return Err("Invalid Bluetooth operation".into());
+            return Err(BtNativeFailure::TargetChanged);
         }
-        let retire_pair_target = || {
-            if let Some(session) = pair { session.retire_target(); }
+        let retire_pair_target = |reason| {
+            if let Some(session) = pair { session.retire_target_with(reason); }
         };
         let mut scope = DeviceScopeMonitor::arm(bus, name, expected).await
-            .inspect_err(|_| retire_pair_target())?;
+            .inspect_err(|reason| retire_pair_target(*reason))?;
         while_bt_device_scope(scope.lost(expected), async {
             // Pairing may have established the connection already; confirm the
             // exact returned object once more rather than issue a redundant write.
@@ -2349,21 +2441,21 @@ pub(crate) mod native {
             let (method, want) = match cmd.args[0].as_str() {
                 "connect" if expected.paired && !expected.connected => ("Connect", true),
                 "disconnect" if expected.connected => ("Disconnect", false),
-                _ => return Err("Bluetooth device action changed".into()),
+                _ => return Err(BtNativeFailure::TargetChanged),
             };
             require_action_target(bus, name, expected, true, pair).await?;
             // The user can cancel while the arm / exact observation is in
             // flight. That old gesture must not dispatch a later Connect.
             if pair.is_some_and(|session| !session.active()) {
-                return Err("Pairing canceled".into());
+                return Err(pair.and_then(BtPairSession::failure).unwrap_or(BtNativeFailure::Cancelled));
             }
             bus.call_method(Some(expected.owner.as_str()), expected.path.as_str(), Some(DEVICE), method, &())
-                .await.map_err(|e| e.to_string())?;
+                .await.map_err(|e| native_failure(&e))?;
             confirm_bound_device_state(expected, BtDeviceReadback::Connection(want),
                 || require_action_target(bus, name, expected, false, pair)).await.map(|_| ())
         }).await.ok_or_else(|| {
-            retire_pair_target();
-            BT_DEVICE_SCOPE_CHANGED.to_owned()
+            retire_pair_target(BtNativeFailure::TargetChanged);
+            BtNativeFailure::TargetChanged
         })?
     }
 
@@ -2376,7 +2468,7 @@ pub(crate) mod native {
         let target = OwnedObjectPath::try_from(expected.path.as_str()).map_err(|e| e.to_string())?;
         drive_bound_forget(expected, expires,
             || async move {
-                let (_, _, readback) = observe_inventory(bus, name, Some(expected)).await?;
+                let (_, _, readback) = observe_inventory(bus, name, Some(expected)).await.map_err(|e| e.to_string())?;
                 Ok(readback)
             },
             || async move {
@@ -2410,10 +2502,13 @@ pub(crate) mod native {
         check_prop(bus, &path, DEVICE, property, want).await
     }
 
-    async fn bluez_owner(bus: &Connection) -> Result<zbus::names::OwnedUniqueName, ()> {
+    async fn bluez_owner_typed(bus: &Connection) -> Result<zbus::names::OwnedUniqueName, BtNativeFailure> {
         let reply = bus.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"), "GetNameOwner", &(SERVICE,)).await.map_err(|_| ())?;
-        reply.body().deserialize().map_err(|_| ())
+            Some("org.freedesktop.DBus"), "GetNameOwner", &(SERVICE,)).await.map_err(|e| native_failure(&e))?;
+        reply.body().deserialize().map_err(|_| BtNativeFailure::Failed)
+    }
+    async fn bluez_owner(bus: &Connection) -> Result<zbus::names::OwnedUniqueName, ()> {
+        bluez_owner_typed(bus).await.map_err(|_| ())
     }
 
     pub(crate) async fn scan(
@@ -3169,6 +3264,71 @@ mod wave8_pair_tests {
             assert_eq!(session.active(), choice == BtPairDecision::Confirm);
             assert!(binding.request(Some(":1.42"), selected, &session, AuthorizeJustWorks).is_none());
         }
+    }
+
+    #[test]
+    fn w52_native_pair_terminal_reason_is_exact_and_first_wins() {
+        use BtNativeFailure::*;
+        for (choice, reason) in [(BtPairDecision::Reject, Rejected), (BtPairDecision::Cancel, Cancelled)] {
+            let (_, session) = selected_fixture();
+            let mut rx = session.request(BtPairPromptKind::AuthorizeJustWorks).unwrap();
+            let id = session.visible_prompt().unwrap().id;
+            assert!(session.answer(id, choice.clone()));
+            assert_eq!(rx.try_recv(), Ok(choice));
+            assert_eq!(session.failure(), Some(reason));
+            session.retire_target();
+            session.cancel();
+            assert_eq!(session.failure(), Some(reason));
+            assert!(!session.answer(id, BtPairDecision::Confirm));
+        }
+        for reason in [Cancelled, TargetChanged] {
+            let (_, session) = selected_fixture();
+            let mut rx = session.request(BtPairPromptKind::AuthorizeJustWorks).unwrap();
+            let id = session.visible_prompt().unwrap().id;
+            assert!(!session.answer_cancelled(id + 1));
+            assert!(session.failure().is_none());
+            assert!(if reason == Cancelled { session.answer_cancelled(id) } else { session.answer_unavailable(id) });
+            assert_eq!(rx.try_recv(), Ok(BtPairDecision::Reject)); // unchanged native reply
+            assert_eq!(session.failure(), Some(reason));
+        }
+        let (_, session) = selected_fixture();
+        let mut rx = session.request(BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let mut state = session.locked();
+        let now = state.pending.as_ref().unwrap().0.requested_at + PAIR_PROMPT_TIMEOUT;
+        state.visible_at = now;
+        BtPairSession::expire(&mut state, now);
+        drop(state);
+        assert_eq!(rx.try_recv(), Ok(BtPairDecision::Cancel));
+        assert_eq!(session.failure(), Some(PromptExpired));
+        session.fail_with(TimedOut);
+        assert_eq!(session.failure(), Some(PromptExpired));
+
+        let (_, session) = selected_fixture();
+        let mut rx = session.request(BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        session.retire_target_with(PermissionDenied);
+        assert_eq!(rx.try_recv(), Ok(BtPairDecision::Cancel));
+        assert!(session.target_retired());
+        assert_eq!(session.failure(), Some(PermissionDenied));
+        let (_, session) = selected_fixture();
+        session.observe_connection(None);
+        assert_eq!(session.failure(), Some(TargetChanged));
+    }
+
+    #[test]
+    fn w52_native_error_name_preserves_unknown_and_explicit_faults() {
+        use BtNativeFailure::*;
+        for (name, reason) in [
+            ("org.bluez.Error.AuthenticationRejected", Rejected),
+            ("org.bluez.Error.AuthenticationCanceled", Cancelled),
+            ("org.bluez.Error.AuthenticationTimeout", TimedOut),
+            ("org.bluez.Error.NotAuthorized", PermissionDenied),
+            ("org.freedesktop.DBus.Error.AccessDenied", PermissionDenied),
+            ("org.freedesktop.DBus.Error.NameHasNoOwner", DaemonNotRunning),
+            ("org.freedesktop.DBus.Error.UnknownObject", TargetChanged),
+            ("org.bluez.Error.Failed", Failed),
+            ("Fake.PermissionDenied", Failed),
+        ] { assert_eq!(classify_bt_error_name(name), reason); }
+        assert_eq!(BtNativeFailure::from("permission denied"), Failed);
     }
 
     #[test]
