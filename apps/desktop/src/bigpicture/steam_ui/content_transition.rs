@@ -18,7 +18,7 @@ enum Phase {
     Done,
 }
 
-use super::super::ui_motion::{css_tab_transition, lerp};
+use super::super::ui_motion::{TabMotionBoundary, css_tab_transition, lerp, tab_motion_boundary};
 
 // Store segment origins and the absolute monotonic deadline, not a frame
 // counter. A new logical tab can redirect the still-visible outgoing ink.
@@ -134,20 +134,40 @@ pub(in crate::bigpicture) fn pointer_or_key(ctx: &Context) -> bool {
     })
 }
 
-#[derive(Clone)]
-struct Pending {
+#[derive(Clone, PartialEq)]
+struct PaintDomain {
     scope: Id,
     // Real hidden-set proof, not a per-frame Arc address or revision alone.
     hidden: Option<Arc<BTreeSet<u32>>>,
-    from: u32,
-    to: u32,
     view: Rect,
     body: Rect,
     ppp: f32,
+    viewport: egui::ViewportId,
+    layer: LayerId,
+    boundary: TabMotionBoundary,
+}
+
+#[derive(Clone)]
+struct Pending {
+    domain: PaintDomain,
+    from: u32,
+    to: u32,
     timeline: Timeline,
     sampled_at: f64,
     frame: u64,
+    // A newly captured range in a discarded pass is not presented ink.
+    snapshot_frame: Option<u64>,
     old: Vec<ClippedShape>,
+}
+
+// A pointer snap removes the transition. Keep only the compact authorization
+// fence for the rest of this logical frame, not the captured body. A repeated
+// paint cannot grant the old down/release a different settled hit.
+#[derive(Clone)]
+struct PointerFence {
+    domain: PaintDomain,
+    frame: u64,
+    current: u32,
 }
 
 pub(in crate::bigpicture) struct BodyPaint {
@@ -182,43 +202,69 @@ impl BodyPaint {
         switch: Option<(u32, f32)>,
         interrupted: bool,
     ) -> (Option<Self>, bool) {
+        let (boundary, blocked) = tab_motion_boundary(ui.ctx());
+        Self::begin_at_boundary(
+            ui, key, scope, hidden, view, body, now, current, switch, interrupted,
+            boundary, blocked,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_at_boundary(
+        ui: &Ui,
+        key: Id,
+        scope: Option<Id>,
+        hidden: Option<&Arc<BTreeSet<u32>>>,
+        view: Rect,
+        body: Rect,
+        now: f64,
+        current: u32,
+        switch: Option<(u32, f32)>,
+        interrupted: bool,
+        boundary: TabMotionBoundary,
+        boundary_blocked: bool,
+    ) -> (Option<Self>, bool) {
         let ctx = ui.ctx();
-        let old = ctx
-            .data_mut(|d| d.remove_temp::<Option<Pending>>(key))
-            .flatten();
-        // A pointer release can be based on the preceding translated paint.
-        // Snap to the settled layout, but don't activate an unrelated static
-        // hit box on that very frame. The rail and controller remain owned
-        // by their existing input paths; no second event consumption.
+        let (old, fence) = ctx.data_mut(|d| (
+            d.remove_temp::<Option<Pending>>(key).flatten(),
+            d.remove_temp::<Option<PointerFence>>(key).flatten(),
+        ));
         let frame = ctx.cumulative_frame_nr();
         let ppp = ctx.pixels_per_point();
-        let old = old.filter(|p| {
-            Some(p.scope) == scope
-                && p.hidden.as_deref() == hidden.map(Arc::as_ref)
-                && p.to == current
-                && p.view == view && p.body == body && p.ppp == ppp
-                && frame >= p.frame && frame.saturating_sub(p.frame) <= 1
-                && now.is_finite() && now >= p.sampled_at
+        let layer = ui.layer_id();
+        let domain = scope.filter(|_| {
+            !boundary_blocked && now.is_finite() && view.is_finite() && body.is_finite()
+                && view.is_positive() && body.is_positive() && ppp.is_finite() && ppp > 0.0
+        }).map(|scope| PaintDomain {
+            scope, hidden: hidden.cloned(), view, body, ppp,
+            viewport: ctx.viewport_id(), layer, boundary,
         });
-        // Scope retirement wins before pointer fencing. A modal, account
-        // change, reduced motion or reflow cannot inherit another page's
-        // one-frame input fence. A genuine release against the previous
-        // shifted/old ink still snaps and fences even at the terminal tick.
-        let block_pointer = old.is_some() && ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        let old = old.filter(|p| {
+            Some(&p.domain) == domain.as_ref() && p.to == current
+                && frame >= p.frame && frame.saturating_sub(p.frame) <= 1
+                && now >= p.sampled_at
+                && (p.old.is_empty() || p.snapshot_frame != Some(frame))
+        });
+        // Scope retirement wins before pointer fencing. Modal, account,
+        // viewport, native wake, reduced motion and reflow are independent
+        // boundaries. A real pointer addressed to earlier translated ink
+        // fences every pass of this frame, including the terminal tick.
+        let inherited_fence = fence.is_some_and(|f| {
+            f.frame == frame && f.current == current && Some(&f.domain) == domain.as_ref()
+        });
+        let block_pointer = inherited_fence
+            || (old.is_some() && ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()));
+        if block_pointer && let Some(domain) = domain.as_ref() {
+            ctx.data_mut(|d| d.insert_temp(key, Some(PointerFence {
+                domain: domain.clone(), frame, current,
+            })));
+        }
         let transition = (|| {
-            let scope = scope?;
-            if !now.is_finite()
-                || !view.is_finite()
-                || !body.is_finite()
-                || !view.is_positive()
-                || !body.is_positive()
-                || !ppp.is_finite() || ppp <= 0.0
-            {
-                return None;
-            }
+            let domain = domain?;
             let make_pending = |to, dir, origin| Pending {
-                scope, hidden: hidden.cloned(), from: current, to, view, body, ppp,
-                timeline: Timeline::new(now, dir, origin), sampled_at: now, frame, old: Vec::new(),
+                domain: domain.clone(), from: current, to,
+                timeline: Timeline::new(now, dir, origin), sampled_at: now, frame,
+                snapshot_frame: None, old: Vec::new(),
             };
             let (pending, capture, reverse_snapshot) = if let Some((to, dir)) =
                 switch.filter(|(to, dir)| *to != current && dir.is_finite() && dir.abs() == 1.0)
@@ -254,7 +300,6 @@ impl BodyPaint {
                 }
                 (p, false, false)
             };
-            let layer = ui.layer_id();
             let first = ctx.graphics(|g| g.get(layer).map_or(ShapeIdx(0), |l| l.next_idx()));
             Some(Self {
                 key,
@@ -282,12 +327,22 @@ impl BodyPaint {
     pub(in crate::bigpicture) fn forbid_retaining_snapshot(&mut self) {
         self.retain_snapshot = false;
         self.pending.old.clear();
+        self.pending.snapshot_frame = None;
     }
 
     /// Paint only the range owned by the existing body. Input/actual action
     /// interruptions win, and old texture/callback failure snaps to live ink.
-    pub(in crate::bigpicture) fn finish(mut self, ui: &Ui, interrupted: bool) {
-        if interrupted {
+    pub(in crate::bigpicture) fn finish(self, ui: &Ui, interrupted: bool) {
+        let (boundary, blocked) = tab_motion_boundary(ui.ctx());
+        self.finish_at_boundary(ui, interrupted, boundary, blocked);
+    }
+
+    fn finish_at_boundary(mut self, ui: &Ui, interrupted: bool,
+        boundary: TabMotionBoundary, boundary_blocked: bool,
+    ) {
+        // A native monitor update during the existing widget paint retires
+        // the source before any old shapes or altered geometry can be used.
+        if interrupted || boundary_blocked || boundary != self.pending.domain.boundary {
             return;
         }
         let ctx = ui.ctx();
@@ -314,6 +369,7 @@ impl BodyPaint {
                 if !replayable(ctx, &snapshot) {
                     return;
                 }
+                self.pending.snapshot_frame = (!snapshot.is_empty()).then_some(self.frame);
                 self.pending.old = snapshot;
             } else if !ctx.graphics(|g| {
                 g.get(self.layer).is_none_or(|list| {
@@ -334,7 +390,7 @@ impl BodyPaint {
                         let list = g.entry(self.layer);
                         for i in self.first.0..end.0 {
                             list.mutate_shape(ShapeIdx(i), |c| {
-                                translate_fade(c, self.body, self.pending.view.width() * off, alpha)
+                                translate_fade(c, self.body, self.pending.domain.view.width() * off, alpha)
                             });
                         }
                     });
@@ -377,7 +433,7 @@ impl BodyPaint {
                             translate_fade(
                                 &mut paint,
                                 self.body,
-                                self.pending.view.width() * off,
+                                self.pending.domain.view.width() * off,
                                 alpha,
                             );
                             let i = list.add(paint.clip_rect, Shape::Noop);
@@ -387,11 +443,12 @@ impl BodyPaint {
                 }
                 Phase::Enter(off, alpha) => {
                     self.pending.old.clear();
+                    self.pending.snapshot_frame = None;
                     ctx.graphics_mut(|g| {
                         let list = g.entry(self.layer);
                         for i in self.first.0..end.0 {
                             list.mutate_shape(ShapeIdx(i), |c| {
-                                translate_fade(c, self.body, self.pending.view.width() * off, alpha)
+                                translate_fade(c, self.body, self.pending.domain.view.width() * off, alpha)
                             });
                         }
                     });
@@ -663,6 +720,162 @@ mod tests {
         let next = motion_frame(&ctx, key, scope, 0.42, 1, None, egui::Color32::GREEN, vec![]);
         assert!(!next.0 && !next.1);
         assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+    }
+
+    #[test]
+    fn w51_tab_snap_fence_survives_real_same_frame_repaint_then_retires() {
+        let ctx = Context::default();
+        let key = Id::new("mt14-snap-repaint");
+        let scope = Some(Id::new("owner-visit"));
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let ink = Rect::from_min_size(egui::pos2(100.0, 200.0), vec2(40.0, 40.0));
+        motion_frame(&ctx, key, scope, 1.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
+        ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let click = egui::Event::PointerButton {
+            pos: ink.center(), button: egui::PointerButton::Primary,
+            pressed: true, modifiers: egui::Modifiers::NONE,
+        };
+        let mut passes = 0;
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(view), time: Some(1.04), events: vec![click],
+            ..Default::default()
+        }, |ui| {
+            let (motion, fence) = BodyPaint::begin(
+                ui, key, scope, None, view, view, 1.04, 1, None, pointer_or_key(ui.ctx()),
+            );
+            assert!(motion.is_none() && fence, "each pass must fence the old translated hit");
+            ui.painter().rect_filled(ink, 0.0, egui::Color32::GREEN);
+            if passes == 0 { ui.ctx().request_discard("synthetic same-frame tab snap"); }
+            passes += 1;
+        });
+        assert_eq!(passes, 2);
+        assert!(ctx.input(|i| i.pointer.any_down()), "do not consume the pointer");
+        output.textures_delta.clear();
+        let settled = motion_frame(&ctx, key, scope, 1.06, 1, None, egui::Color32::GREEN, vec![]);
+        assert!(!settled.0 && !settled.1);
+        assert_sampled_ink(settled.2, 0.0, 1.0, egui::Color32::GREEN);
+        assert!(ctx.data(|d| d.get_temp::<Option<PointerFence>>(key).flatten().is_none()));
+        assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+    }
+
+    #[test]
+    fn w51_discarded_capture_never_replays_unpresented_outgoing_ink() {
+        let ctx = Context::default();
+        ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let key = Id::new("mt14-discarded-capture");
+        let scope = Some(Id::new("owner-visit"));
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let ink = Rect::from_min_size(egui::pos2(100.0, 200.0), vec2(40.0, 40.0));
+        let mut passes = 0;
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(view), time: Some(1.0), ..Default::default()
+        }, |ui| {
+            let switched = passes == 0;
+            let (motion, _) = BodyPaint::begin(
+                ui, key, scope, None, view, view, 1.0,
+                u32::from(!switched), switched.then_some((1, 1.0)), false,
+            );
+            assert_eq!(motion.is_some(), switched,
+                "the discarded pass did not present its newly captured source");
+            ui.painter().rect_filled(ink, 0.0,
+                if switched { egui::Color32::RED } else { egui::Color32::GREEN });
+            if let Some(motion) = motion { motion.finish(ui, false); }
+            // A different widget can request the re-pass after BodyPaint has
+            // already finished. Do not rely only on will_discard at finish.
+            if switched { ui.ctx().request_discard("synthetic late discard"); }
+            passes += 1;
+        });
+        assert_eq!(passes, 2);
+        let painted = output.shapes.iter().find_map(|c| match &c.shape {
+            Shape::Rect(r) if r.rect == ink => Some((r.rect, r.fill)),
+            _ => None,
+        });
+        assert_sampled_ink(painted, 0.0, 1.0, egui::Color32::GREEN);
+        output.textures_delta.clear();
+        assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+    }
+
+    #[test]
+    fn w51_native_tab_boundary_retires_ink_even_without_intervening_paint() {
+        use crate::bigpicture::ui_motion::tab_motion_boundary_at;
+        let ctx = Context::default();
+        let (input, notify) = crate::odin_resume::Input::test_pair();
+        ctx.data_mut(|d| d.insert_temp(Id::NULL, input));
+        let key = Id::new("mt14-native-boundary");
+        let scope = Some(Id::new("same-owner-visit"));
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let ink = Rect::from_min_size(egui::pos2(100.0, 200.0), vec2(40.0, 40.0));
+        let run = |time, wake, current, switch, color, expected, screen: Rect| {
+            let mut first = true;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), ..Default::default()
+            }, |ui| {
+                if !std::mem::take(&mut first) { return; }
+                let (boundary, blocked) = tab_motion_boundary_at(&ctx, wake);
+                let (motion, fence) = BodyPaint::begin_at_boundary(
+                    ui, key, scope, None, screen, screen, time, current, switch, false,
+                    boundary, blocked,
+                );
+                assert_eq!((motion.is_some(), fence), (expected, false));
+                ui.painter().rect_filled(ink, 0.0, color);
+                if let Some(motion) = motion {
+                    motion.finish_at_boundary(ui, false, boundary, blocked);
+                }
+            });
+            let actual = output.shapes.iter().find_map(|c| match &c.shape {
+                Shape::Rect(r) if r.rect == ink => Some((r.rect, r.fill)),
+                _ => None,
+            });
+            output.textures_delta.clear();
+            actual
+        };
+        let red = egui::Color32::RED;
+        let green = egui::Color32::GREEN;
+        assert_sampled_ink(run(2.0, 7, 0, Some((1, 1.0)), red, true, view), 0.0, 1.0, red);
+        // No frame was drawn during the native prepare/resume. GUI time is
+        // still inside EXIT. Even with identical owner/page geometry the
+        // monitor's new generation invalidates captured red ink.
+        notify(crate::odin_resume::Action::PrepareForSleep);
+        notify(crate::odin_resume::Action::Resume);
+        assert_sampled_ink(run(2.04, 7, 1, None, green, false, view), 0.0, 1.0, green);
+        assert_sampled_ink(run(2.06, 7, 1, Some((0, -1.0)), green, true, view), 0.0, 1.0, green);
+        // The process-wide wake epoch can advance independently of the
+        // monitor; this is still an actual boundary, not elapsed CSS time.
+        assert_sampled_ink(run(2.08, 8, 0, None, red, false, view), 0.0, 1.0, red);
+        assert_sampled_ink(run(2.10, 8, 0, Some((1, 1.0)), red, true, view), 0.0, 1.0, red);
+        let resized = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 720.0));
+        assert_sampled_ink(run(2.12, 8, 1, None, green, false, resized), 0.0, 1.0, green);
+        notify(crate::odin_resume::Action::PrepareForSleep);
+        assert_sampled_ink(run(2.14, 8, 1, Some((0, -1.0)), green, false, resized), 0.0, 1.0, green);
+        assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+
+        // A boundary may also arrive *during* the existing body paint,
+        // after begin admitted it but before finish could retain the range.
+        notify(crate::odin_resume::Action::Resume);
+        let mut first = true;
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(resized), time: Some(2.18), ..Default::default()
+        }, |ui| {
+            if !std::mem::take(&mut first) { return; }
+            let (boundary, blocked) = tab_motion_boundary_at(&ctx, 8);
+            let (motion, fence) = BodyPaint::begin_at_boundary(
+                ui, key, scope, None, resized, resized, 2.18, 1, Some((0, -1.0)), false,
+                boundary, blocked,
+            );
+            assert!(!fence);
+            ui.painter().rect_filled(ink, 0.0, green);
+            notify(crate::odin_resume::Action::PrepareForSleep);
+            let (boundary, blocked) = tab_motion_boundary_at(&ctx, 8);
+            assert!(blocked);
+            motion.expect("initially admitted").finish_at_boundary(ui, false, boundary, blocked);
+            assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+        });
+        let actual = output.shapes.iter().find_map(|c| match &c.shape {
+            Shape::Rect(r) if r.rect == ink => Some((r.rect, r.fill)),
+            _ => None,
+        });
+        assert_sampled_ink(actual, 0.0, 1.0, green);
+        output.textures_delta.clear();
     }
 
     #[test]
