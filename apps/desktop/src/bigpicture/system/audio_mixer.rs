@@ -456,6 +456,31 @@ pub struct WpctlStatusSnapshot {
 
 #[cfg(any(test, target_os = "linux"))]
 impl WpctlStatusSnapshot {
+    /// A single default source row must be role-unique. A torn graph
+    /// cannot supply a selected numeric source even for a fallback read.
+    pub(super) fn unique_default_source(&self) -> Option<&WpctlNodeEntry> {
+        let mut starred = self.sources.iter().filter(|row| row.is_default);
+        let row = starred.next()?;
+        if starred.next().is_some() || !self.matches_route(true, &row.id, &row.friendly_name, true) {
+            return None;
+        }
+        Some(row)
+    }
+
+    /// No status/empty status is not authority, but the independently
+    /// bracketed concrete inspect can still prove identity as before.
+    /// An actual conflicting or ambiguous status must never be ignored.
+    pub(super) fn conflicts_with_default_source(&self, id: u32) -> bool {
+        let same_id = |row: &&WpctlNodeEntry| row.id.parse::<u32>() == Ok(id);
+        if self.sinks.iter().chain(&self.streams).any(|row| same_id(&row))
+            || self.sources.iter().filter(same_id).take(2).count() > 1
+        {
+            return true;
+        }
+        self.sources.iter().any(|row| row.is_default)
+            && self.unique_default_source().is_none_or(|row| row.id.parse::<u32>() != Ok(id))
+    }
+
     /// A transient numeric id is valid only in the original role and with its observed name.
     pub(crate) fn matches_route(&self, source: bool, id: &str, name: &str, default: bool) -> bool {
         // The node number is transient across daemon restarts. A torn status
@@ -2167,6 +2192,17 @@ pub(in crate::bigpicture) struct SettingsAudioSnapshot {
     // None is unobserved, not "there are no captures".
     pub(in crate::bigpicture) captures_idle: Option<bool>,
     pub(in crate::bigpicture) policy: Option<SettingsRoutePolicy>,
+}
+
+impl SettingsAudioNode {
+    // Pulse's index and Wire's node id are different namespaces. This pure
+    // comparison associates a current graph presentation with an independently
+    // inspected source; it never confers write permission.
+    pub(super) fn matches_wire_source(&self, serial: u64, name: &str) -> bool {
+        self.is_default && self.target.kind == SettingsAudioKind::Input
+            && serial != 0 && self.target.serial == serial
+            && !name.is_empty() && !name.ends_with(".monitor") && self.target.name == name
+    }
 }
 
 impl SettingsAudioSnapshot {

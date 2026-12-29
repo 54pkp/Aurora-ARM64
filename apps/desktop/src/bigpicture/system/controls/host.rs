@@ -943,6 +943,33 @@ fn wire_node(text: &str, media_class: &str) -> Option<Output> {
     })
 }
 
+// Microphone controls require the same positive identity as the Settings
+// input graph and must not interpret an output monitor as a capture source.
+fn wire_mic_node(text: &str) -> Option<Output> {
+    let property = |key: &str| -> Option<Option<&str>> {
+        let mut values = text.lines().filter_map(|line| {
+            let (k, v) = line.trim().trim_start_matches('*').trim().split_once('=')?;
+            (k.trim() == key).then(|| v.trim().trim_matches('"'))
+        });
+        let first = values.next();
+        values.next().is_none().then_some(first)
+    };
+    let node = wire_node(text, "Audio/Source")?;
+    let Target::Wire { id, serial, name } = &node.target else { return None };
+    for key in ["media.class", "node.name", "object.serial"] {
+        property(key)??;
+    }
+    if *id == 0 || *id == u32::MAX || *serial == 0 || name.is_empty()
+        || name.chars().any(char::is_control) || name.ends_with(".monitor")
+        || property("device.class")? == Some("monitor")
+        || matches!(property("stream.monitor")?, Some("true" | "1"))
+        || property("api.alsa.pcm.stream")? == Some("playback")
+    {
+        return None;
+    }
+    Some(node)
+}
+
 // A first frame is a readback, never an implicit write or a guessed zero.
 // Pulse's machine value is 16.16 with 65536 at 100%; wpctl uses a unit ratio.
 mod measured_level {
@@ -1265,7 +1292,12 @@ impl<E: Executor> Host<E> {
         &mut self,
         wpctl_snap: Option<&WpctlStatusSnapshot>,
     ) -> (Option<String>, Option<u8>, Option<bool>) {
-        if let Some(src) = wpctl_snap.and_then(|s| s.sources.iter().find(|src| src.is_default)) {
+        if wpctl_snap.is_some_and(|s| s.sources.iter().any(|row| row.is_default)
+            && s.unique_default_source().is_none())
+        {
+            return (None, None, None);
+        }
+        if let Some(src) = wpctl_snap.and_then(WpctlStatusSnapshot::unique_default_source) {
             let id = src.id.clone();
             if let Some(vol) = src.volume_pct {
                 return (Some(id), Some(vol.min(100)), Some(src.muted));
@@ -1278,7 +1310,7 @@ impl<E: Executor> Host<E> {
             {
                 return (Some(id), Some(vol.min(100) as u8), Some(muted));
             }
-            return (Some(id), None, Some(src.muted));
+            return (Some(id), None, None);
         }
         if let Some((vol, muted)) = self
             .exec
@@ -1314,24 +1346,27 @@ impl<E: Executor> Host<E> {
             .command("wpctl", &["status"])
             .as_deref()
             .map(parse_wpctl_status);
-        let (mut mic_source_id, mut mic_volume_pct, mut mic_muted) = self.read_default_mic(wpctl_snap.as_ref());
-        // Aliases are valid for observations, not writes. Bind a mutable control
-        // only when a concrete default-source generation and its levels agree.
-        let mic_target = self.default_mic_target().and_then(|target| {
+        // Prioritize the exact, bracketed identity/levels within the existing
+        // probe budget. A missing [vol:] or status must not spend it on a
+        // redundant alias/number read before inspect. A contradictory actual
+        // graph is still a failure; aliases remain observation-only fallback.
+        let mic = self.default_mic_target().and_then(|target| {
             let Target::Wire { id, serial, name } = &target else { return None };
-            let concrete = id.to_string();
-            if mic_source_id.as_deref().is_some_and(|source|
-                source.bytes().all(|b| b.is_ascii_digit()) && source != concrete.as_str())
-            {
+            if wpctl_snap.as_ref().is_some_and(|s| s.conflicts_with_default_source(*id)) {
                 return None;
             }
+            let concrete = id.to_string();
             let (volume, muted) = wire_levels(&self.exec.command("wpctl", &["get-volume", &concrete])?)?;
             if self.default_mic_target().as_ref() != Some(&target) { return None; }
-            mic_source_id = Some(format!("wire:{id}:{serial}:{name}"));
-            mic_volume_pct = Some(volume.min(u16::from(super::super::audio_mixer::MAX_VOLUME_PCT)) as u8);
-            mic_muted = Some(muted);
-            Some(target)
+            let source = format!("wire:{id}:{serial}:{name}");
+            Some((source, volume.min(u16::from(super::super::audio_mixer::MAX_VOLUME_PCT)) as u8, muted, target))
         });
+        let (mic_source_id, mic_volume_pct, mic_muted, mic_target) = if let Some((source, level, muted, target)) = mic {
+            (Some(source), Some(level), Some(muted), Some(target))
+        } else {
+            let (source, level, muted) = self.read_default_mic(wpctl_snap.as_ref());
+            (source, level, muted, None)
+        };
 
         let mut streams = observe_pulse_tracks(&mut |tool, args| self.exec.command(tool, args), None)
             .unwrap_or_default();
@@ -1824,7 +1859,7 @@ impl<E: Executor> Host<E> {
 
     fn default_mic_target(&mut self) -> Option<Target> {
         let raw = self.exec.command("wpctl", &["inspect", DEFAULT_SOURCE])?;
-        Some(wire_node(&raw, "Audio/Source")?.target)
+        Some(wire_mic_node(&raw)?.target)
     }
 
     fn write_mic_change(
