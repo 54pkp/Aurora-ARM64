@@ -11814,7 +11814,14 @@ mod tests {
                         .replace('\\', "\\\\").replace('"', "\\\"");
                     std::fs::write(library.join("steamapps/libraryfolders.vdf"),
                         format!(r#""libraryfolders" {{ "1" {{ "path" "{path}" }} }}"#)).unwrap();
-                    if cfg!(target_os = "linux") {
+                    if !cloud_only {
+                        // The DLC editor requires a real current installed build and unique
+                        // nonzero installed depot/manifest. An empty directory (and the old
+                        // Linux-only identity ACF) is intentionally read-only. Seed the same
+                        // isolated synthetic ACF on both platforms; do not bypass that gate.
+                        std::fs::write(library.join("steamapps").join(format!("appmanifest_{id}.acf")),
+                            format!(r#""AppState" {{ "appid" "{id}" "name" "{name}" "installdir" "{name}" "StateFlags" "4" "SizeOnDisk" "64" "buildid" "17" "InstalledDepots" {{ "701" {{ "manifest" "803" "size" "64" }} }} }}"#)).unwrap();
+                    } else if cfg!(target_os = "linux") {
                         // Compatibility and Cloud scope capture must identify
                         // the same synthetic AppID and folder via its pinned ACF,
                         // not merely an existing directory on the volume.
@@ -12072,6 +12079,15 @@ mod tests {
             }).textures_delta.clear();
         };
         tick(app, &mut bp, false, vec![]);
+        // Prove the real renderer loaded the fixture's actual installation
+        // metadata, not an injected draft or an assumed writable catalog.
+        assert_eq!(bp.manage.installed_build.0, 17);
+        assert_eq!(bp.manage.installed_build.1, "public");
+        assert_eq!(bp.manage.installed_depots.len(), 1);
+        let installed = &bp.manage.installed_depots[0];
+        assert_eq!((installed.depot, installed.manifest, installed.size, installed.dlc_app),
+            (701, 803, 64, None));
+        assert_eq!(identity::viewer(&app.state), Some(app.state.steam_id));
         bp.manage.property_tab = GamePropertiesTab::Dlc;
         bp.focus.current = Some(first_key);
         tick(app, &mut bp, false, vec![]);
