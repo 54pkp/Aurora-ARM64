@@ -502,6 +502,18 @@ pub(super) fn reader_pointer_edges(ctx:&egui::Context)->(Option<Pos2>,bool,bool)
 struct FlowBlock {
     id:Id,start:f32,end:f32,galley:Option<Arc<egui::Galley>>,
 }
+
+impl FlowBlock {
+    fn same_reading_anchor(&self, other: &Self) -> bool {
+        self.id == other.id
+            && match (&self.galley, &other.galley) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.job.text == b.job.text,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ArticleFlow {
     scope:Id,frame:u64,blocks:Vec<FlowBlock>,
@@ -524,7 +536,24 @@ impl ArticleFlow {
         // Exact same block only; never remap an old article into a different
         // item or a new text revision. Prefer the row containing the first
         // visible character, not the old absolute pixel offset.
-        let from=old.blocks.iter().find(|b|scroll>=b.start&&scroll<b.end)?;
+        let Some(from) = old.blocks.iter().find(|b| scroll >= b.start && scroll < b.end) else {
+            // Headline/date spacers and paragraph padding are real scroll
+            // positions too. Keep their relative position only between the
+            // same, still-adjacent blocks with the same reading content.
+            let old_pair = old.blocks.windows(2)
+                .find(|pair| pair[0].end <= scroll && scroll < pair[1].start)?;
+            let new_pair = self.blocks.windows(2).find(|pair| {
+                pair[0].same_reading_anchor(&old_pair[0])
+                    && pair[1].same_reading_anchor(&old_pair[1])
+            })?;
+            let gap = new_pair[1].start - new_pair[0].end;
+            if !gap.is_finite() || gap < 0.0 {
+                return None;
+            }
+            let fraction = (scroll - old_pair[0].end) / (old_pair[1].start - old_pair[0].end);
+            let target = new_pair[0].end + fraction * gap;
+            return target.is_finite().then_some(target - scroll);
+        };
         let to=self.blocks.iter().find(|b|b.id==from.id)?;
         let offset=scroll-from.start;
         let target=match (&from.galley,&to.galley) {
@@ -1358,6 +1387,71 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn w52_article_reflow_preserves_gap_between_the_same_visible_blocks() {
+        let scope = Id::new("article-flow-gap");
+        let header = scope.with("header");
+        let body = scope.with("body");
+        let mut old = ArticleFlow::new(scope, 20);
+        old.extent(header, 25.0, 105.0);
+        old.extent(body, 135.0, 1000.0);
+        let mut resized = ArticleFlow::new(scope, 21);
+        resized.extent(header, 30.0, 210.0);
+        resized.extent(body, 270.0, 1500.0);
+
+        // Reading at 1/2 of the drawn 30-point gap should remain at
+        // 1/2 of the new 60-point gap, not jump into the resized header.
+        assert_eq!(resized.delta(&old, 120.0), Some(120.0));
+        assert_eq!(resized.delta(&old, 105.0), Some(105.0));
+        assert_eq!(resized.delta(&old, 135.0), Some(135.0));
+        assert_eq!(resized.delta(&old, 10.0), None);
+        assert_eq!(resized.delta(&old, 1008.0), None);
+
+        let mut replacement = ArticleFlow::new(scope, 21);
+        replacement.extent(header, 30.0, 210.0);
+        replacement.extent(scope.with("different-body"), 270.0, 1500.0);
+        assert_eq!(replacement.delta(&old, 120.0), None);
+        let mut inserted = ArticleFlow::new(scope, 21);
+        inserted.extent(header, 30.0, 210.0);
+        inserted.extent(scope.with("new-image"), 220.0, 250.0);
+        inserted.extent(body, 270.0, 1500.0);
+        assert_eq!(inserted.delta(&old, 120.0), None);
+        let mut other_visit = resized.clone();
+        other_visit.scope = scope.with("another-visit");
+        assert_eq!(other_visit.delta(&old, 120.0), None);
+    }
+
+    #[test]
+    fn w52_article_reflow_does_not_adopt_a_changed_heading_across_a_gap() {
+        let ctx = egui::Context::default();
+        let scope = Id::new("article-flow-caption");
+        let title = scope.with("title");
+        let body = scope.with("body");
+        let mut exercised = false;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            let font = egui::FontId::proportional(20.0);
+            let heading = reader_galley(p, "News headline", font.clone(), Color32::WHITE, 210.0);
+            let different = reader_galley(p, "Replacement headline", font, Color32::WHITE, 210.0);
+            let previous_end = 25.0 + heading.size().y;
+            let mut old = ArticleFlow::new(scope, 1);
+            old.text(title, 25.0, heading.clone());
+            old.extent(body, previous_end + 30.0, previous_end + 600.0);
+            let mut new = ArticleFlow::new(scope, 2);
+            new.text(title, 40.0, heading);
+            new.extent(body, previous_end + 75.0, previous_end + 600.0);
+            assert_eq!(new.delta(&old, previous_end + 15.0), Some(30.0));
+
+            let mut changed = ArticleFlow::new(scope, 2);
+            let changed_end = 40.0 + different.size().y;
+            changed.text(title, 40.0, different);
+            changed.extent(body, changed_end + 60.0, changed_end + 600.0);
+            assert_eq!(changed.delta(&old, previous_end + 15.0), None);
+            exercised = true;
+        });
+        assert!(exercised);
     }
 
     #[test]
