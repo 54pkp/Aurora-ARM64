@@ -232,7 +232,7 @@ impl Visit {
             && self.owner.as_ref().is_some_and(|old| old != owner && old.keeps_category_for(owner))
     }
 
-    /// Carry a paint-only local focus target across an availability change.
+    /// Carry a paint-only non-Store focus target across a Store authority change.
     /// The old input key and all Store projection state still retire in sync;
     /// only the current grid can attest that the re-keyed row still exists.
     pub(super) fn sync_with_local_focus(
@@ -252,12 +252,15 @@ impl Visit {
                     anchor,
                     FocusAnchor::Row(RowKey { source: Source::Library, .. })
                         | FocusAnchor::Shortcut(_)
+                        | FocusAnchor::Friend { .. }
                 )
         });
         let (changed, returned) = self.sync(owner, query, edit_epoch, arrival, back);
         let local = local.and_then(|anchor| match anchor {
             FocusAnchor::Row(key) => Some(FocusAnchor::Row(self.key(Source::Library, key.app))),
             FocusAnchor::Shortcut(key) => self.shortcut_key(key.key).map(FocusAnchor::Shortcut),
+            FocusAnchor::Friend { key, slot } => self.friend_key(key.steam_id)
+                .map(|key| FocusAnchor::Friend { key, slot }),
             _ => None,
         });
         (changed, returned, local)
@@ -1055,6 +1058,62 @@ mod tests {
         assert!(!view.shortcut_current(old_shortcut, &online, query, 1));
         assert_eq!(view.store_poll(&online, (7, 19), query, 1, query, false), Some(true));
         assert!(!view.more_current(old_more, &online, query, 1));
+    }
+
+    #[test]
+    fn w52_friend_focus_rekeys_only_for_same_view_store_authority() {
+        for (language, query) in [
+            ("english", "orbit"),
+            ("schinese", "\u{661f}\u{6cb3}"),
+            ("russian", "\u{43e}\u{440}\u{431}\u{438}\u{442}\u{430}"),
+            ("french", "\u{e9}toile"),
+            ("spanish", "constelaci\u{f3}n"),
+        ] {
+            for scope in [Scope::All, Scope::Friends] {
+                let initial = owner(7, language);
+                let restricted = Owner { store_allowed: false, ..initial.clone() };
+                let mut visit = Visit::default();
+                visit.sync_session((7, 19));
+                visit.sync(initial.clone(), query, 1, 8, false);
+                visit.scope = scope;
+                let steam_id = 0x1_0000_0042;
+                let key = visit.friend_key(steam_id).unwrap();
+                let old = FocusAnchor::Friend { key, slot: 9 };
+                visit.remember_focus(old);
+
+                let (changed, back, retained) = visit.clone().sync_with_local_focus(
+                    restricted.clone(), query, 1, 8, false, None,
+                );
+                assert_eq!((changed, back, retained), (true, false, None));
+                let mut relogged = visit.clone();
+                assert!(relogged.sync_session((7, 20)));
+                assert!(relogged.sync_with_local_focus(
+                    restricted.clone(), query, 1, 8, false, Some(old),
+                ).2.is_none());
+                assert!(visit.clone().sync_with_local_focus(
+                    restricted.clone(), query, 2, 8, false, Some(old),
+                ).2.is_none());
+
+                let (changed, back, retained) = visit.sync_with_local_focus(
+                    restricted.clone(), query, 1, 8, false, Some(old),
+                );
+                let new_key = visit.friend_key(steam_id).unwrap();
+                assert_ne!(key, new_key);
+                assert_eq!((changed, back, retained),
+                    (true, false, Some(FocusAnchor::Friend { key: new_key, slot: 9 })));
+                assert_eq!(visit.scope, scope);
+                assert!(visit.focus_anchor().is_none(), "no membership proof before paint");
+                assert!(!visit.friend_current(key, &restricted, query, 1));
+
+                let painted = FocusAnchor::Friend { key: new_key, slot: 2 };
+                assert_eq!(visit.reconcile_focus(Some(painted), true), None);
+                assert_eq!(visit.focus_anchor(), Some(painted));
+                assert_eq!(visit.sync(restricted.clone(), query, 1, 9, true), (false, true));
+                assert_eq!(visit.focus_anchor(), Some(painted));
+                assert_eq!(visit.reconcile_focus(None, true), Some(scope));
+                assert_eq!(visit.focus_anchor(), None);
+            }
+        }
     }
 
     #[test]
