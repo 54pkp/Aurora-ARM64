@@ -1905,8 +1905,13 @@ fn append_storage_volume(
         storage_details::ReadOnlyLibrarySelection::from_volume,
     );
     let snapshot = storage_details::VolumeSnapshot::Ready { receipt, entries };
-    let valid = storage_details::append_observed_rows(out, ctx, &selected, snapshot,
-        |copy| Act::InspectStorageCopy(copy.clone()));
+    let valid = if retained.is_some() {
+        storage_details::append_retained_rows(out, ctx, &selected, snapshot,
+            |copy| Act::InspectStorageCopy(copy.clone()))
+    } else {
+        storage_details::append_observed_rows(out, ctx, &selected, snapshot,
+            |copy| Act::InspectStorageCopy(copy.clone()))
+    };
     if !valid {
         if retained.is_some() { out.push(unavailable_install_drive(t!("Scanning…"), t!("Scanning…").into())); }
         else { append_default_install_drive(out, bp, ctx, receipt, entries, &options); }
@@ -2406,9 +2411,9 @@ fn volume_key_observed(ctx: &egui::Context, key: &storage_details::VolumeKey) ->
             if identities.get(&key.root) == Some(&key.mount))
 }
 
-/// The sort menu is presentation-only, but can only commit against its
-/// currently selected, exact published volume (never a stale dropdown row).
-pub(super) fn storage_root_sort_current(
+// Exact currently selected live volume, not just any volume sharing a
+// fresh full-scan receipt. This also fences a deferred old copy-row intent.
+fn storage_root_selection_current(
     bp: &BigPicture, f: &Frame, ctx: &egui::Context, volume: &storage_details::VolumeKey,
 ) -> bool {
     if !storage_details_scope(bp) || bp.settings.storage_detail_parent.is_some()
@@ -2421,8 +2426,64 @@ pub(super) fn storage_root_sort_current(
     let keys = volume_keys(ctx, receipt, entries);
     let preferred = bp.settings.storage_prefs.default_library_path.as_deref()
         .and_then(|pref| entries.iter().position(|entry| entry.path.display().to_string() == pref));
-    choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), preferred)
-        .is_some_and(|(_, chosen)| chosen == volume)
+    selected_volume_matches(&keys, bp.settings.storage_volume_view.as_ref(), preferred, volume)
+}
+
+// Duplicate volume identities are not valid navigation or action targets.
+fn selected_volume_matches(
+    keys: &[(usize, storage_details::VolumeKey)],
+    current: Option<&storage_details::VolumeKey>, preferred: Option<usize>,
+    expected: &storage_details::VolumeKey,
+) -> bool {
+    choose_volume(keys, current, preferred).is_some_and(|(_, chosen)| chosen == expected)
+        && keys.iter().filter(|(_, key)| key == expected).count() == 1
+}
+
+/// Retained snapshots only permit a matching, view-local navigation/sort.
+/// They never become an authoritative cache or a copy/drive/media receipt.
+fn retained_storage_view_matches(
+    scan: &StorageProbe, scope: &ScanScope, now: Instant,
+    current: Option<&storage_details::VolumeKey>, preferred_root: Option<&str>,
+    before: &storage_details::VolumeKey, after: Option<&storage_details::VolumeKey>,
+) -> bool {
+    if scan.scope != *scope || scope.demo || !matches!(&scan.phase, ProbePhase::Idle | ProbePhase::Scanning(_))
+        || now.checked_duration_since(scan.ticket).is_none_or(|age| age >= SCAN_TIMEOUT)
+    {
+        return false;
+    }
+    let Some(retained) = scan.retained.as_ref() else { return false };
+    let keys = volume_keys_from_identities(retained.receipt, &retained.entries, &retained.identities);
+    let preferred = preferred_root.and_then(|path| retained.entries.iter()
+        .position(|entry| entry.path.display().to_string() == path));
+    selected_volume_matches(&keys, current, preferred, before)
+        && after.is_none_or(|after| keys.iter().filter(|(_, key)| key == after).count() == 1
+            && after.receipt == before.receipt)
+}
+
+fn retained_storage_view_current(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, before: &storage_details::VolumeKey,
+    after: Option<&storage_details::VolumeKey>,
+) -> bool {
+    if !storage_details_scope(bp) || bp.settings.storage_detail_parent.is_some()
+        || bp.settings.cache_clearing || f.app.demo { return false; }
+    let now = Instant::now();
+    let scope = current_storage_scan_scope(bp, f, ctx, now, true);
+    let Some(state) = storage_probe_state(ctx) else { return false };
+    let scan = state.lock().unwrap_or_else(|e| e.into_inner());
+    retained_storage_view_matches(&scan, &scope, now, bp.settings.storage_volume_view.as_ref(),
+        bp.settings.storage_prefs.default_library_path.as_deref(), before, after)
+}
+
+/// Pure sort state is qualified by the phase that actually presented it.
+pub(super) fn storage_root_sort_current(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, volume: &storage_details::VolumeKey,
+    retained: bool,
+) -> bool {
+    if retained {
+        retained_storage_view_current(bp, f, ctx, volume, None)
+    } else {
+        storage_root_selection_current(bp, f, ctx, volume)
+    }
 }
 
 pub(super) fn choose_storage_tab(
@@ -2436,7 +2497,9 @@ pub(super) fn choose_storage_tab(
     }
     // First-screen tabs are presentation only. They can move the view, not
     // publish a cache receipt, select a default install drive or authorize a copy.
-    if first_storage_tab_current(bp, f, ctx, &before, &after) {
+    if first_storage_tab_current(bp, f, ctx, &before, &after)
+        || retained_storage_view_current(bp, f, ctx, &before, Some(&after))
+    {
         apply_storage_tab_transition(bp, after);
         ctx.request_repaint();
         return;
@@ -2448,9 +2511,8 @@ pub(super) fn choose_storage_tab(
     let keys = volume_keys(ctx, receipt, entries);
     let default = bp.settings.storage_prefs.default_library_path.as_deref()
         .and_then(|pref| entries.iter().position(|entry| entry.path.display().to_string() == pref));
-    if choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), default)
-        .is_none_or(|(_, current)| current != &before)
-        || !keys.iter().any(|(_, key)| key == &after)
+    if !selected_volume_matches(&keys, bp.settings.storage_volume_view.as_ref(), default, &before)
+        || keys.iter().filter(|(_, key)| key == &after).count() != 1
     {
         return;
     }
@@ -3964,7 +4026,8 @@ pub(super) fn inspect_storage_copy(
         if storage_manage_copy_is_current(bp, f, &copy) {
             open_storage_top_app(bp, copy.app_id, f.now);
         }
-    } else if storage_selection_is_live(bp, f, ctx, &copy.volume)
+    } else if copy.volume.volume().is_some_and(|volume|
+        storage_root_selection_current(bp, f, ctx, volume))
         && enter_storage_details(bp, &f.app.local.libraries, Instant::now(), copy.volume.clone())
         && let Some(parent) = bp.settings.storage_detail_parent.as_mut()
     {
@@ -4592,6 +4655,57 @@ mod volume_snapshot_tests {
         assert!(ScanLease::acquire(&IMAGE).is_none());
         drop(volume);
         assert!(ScanLease::acquire(&VOLUME).is_some());
+    }
+
+    #[test]
+    fn w51_retained_refresh_switch_and_sort_are_same_scope_presentation_only() {
+        let now = Instant::now();
+        let a = test_volume_key("/fixture/one/Games", 1, now);
+        let b = test_volume_key("/fixture/two/Games", 2, now);
+        let make_entry = |key: &storage_details::VolumeKey| {
+            let mut observed = entry(&key.root);
+            observed.breakdown.library = key.root.clone();
+            observed.breakdown.free_space_bytes = Some(8);
+            observed.free_bytes = Some(8);
+            observed
+        };
+        let scope = ScanScope { visit: 1, owner: 7, login: 2, session_owner: Some(7), demo: false,
+            inventory_rev: 3, libraries: vec![(a.root.clone(), Default::default()), (b.root.clone(), Default::default())],
+            mounts: Some(Arc::from("fixture mount")) };
+        let identities = VolumeIdentities::from([(a.root.clone(), a.mount.clone()), (b.root.clone(), b.mount.clone())]);
+        let mut cache = Some((now, vec![make_entry(&a), make_entry(&b)], 0));
+        let mut scan = StorageProbe { scope: scope.clone(), ticket: now, retained: None,
+            first: FirstVolumeProbe::new(now), phase: ProbePhase::Ready { cache_size: None,
+                identities, installable: Default::default() } };
+        let refresh = now + STORAGE_REFRESH_AGE;
+        retire_volume_authority(&mut scan, &mut cache, scope.clone(), refresh);
+        assert!(cache.is_none(), "old scan is no longer authoritative");
+        assert!(retained_storage_view_matches(&scan, &scope, refresh, Some(&a), None, &a, Some(&b)));
+        assert!(retained_storage_view_matches(&scan, &scope, refresh, Some(&b), None, &b, None));
+        assert!(!retained_storage_view_matches(&scan, &scope, refresh, Some(&b), None, &a, None),
+            "old volume sort/copy must not follow the new selected tab");
+        let replacement = storage_details::VolumeKey { mount: storage_details::MountInstance {
+            inode: 99, ..b.mount.clone() }, ..b.clone() };
+        assert!(!retained_storage_view_matches(&scan, &scope, refresh, Some(&a), None, &a, Some(&replacement)));
+        let new_receipt = storage_details::VolumeKey { receipt: refresh, ..b.clone() };
+        assert!(!retained_storage_view_matches(&scan, &scope, refresh, Some(&a), None, &a, Some(&new_receipt)));
+        for changed in [ScanScope { login: 8, ..scope.clone() }, ScanScope { visit: 8, ..scope.clone() },
+            ScanScope { inventory_rev: 8, ..scope.clone() }, ScanScope { mounts: None, ..scope.clone() }] {
+            assert!(!retained_storage_view_matches(&scan, &changed, refresh, Some(&a), None, &a, Some(&b)));
+        }
+        assert!(!retained_storage_view_matches(&scan, &scope, refresh + SCAN_TIMEOUT, Some(&a), None, &a, Some(&b)));
+        let retained = scan.retained.as_ref().unwrap();
+        let keys = volume_keys_from_identities(retained.receipt, &retained.entries, &retained.identities);
+        assert!(!selected_volume_matches(&keys, Some(&b), None, &a));
+        assert!(selected_volume_matches(&keys, Some(&b), None, &b));
+        let duplicate = vec![(0, b.clone()), (1, b.clone())];
+        assert!(!selected_volume_matches(&duplicate, Some(&b), None, &b));
+        // The exact same retained receipt does not become a live write/copy lease.
+        let ctx = egui::Context::default();
+        let state = Arc::new(Mutex::new(scan));
+        ctx.data_mut(|data| data.insert_temp(Id::unique(STORAGE_SCAN), Arc::clone(&state)));
+        assert!(!volume_key_observed(&ctx, &a));
+        assert!(!volume_key_observed(&ctx, &b));
     }
 
     #[test]
