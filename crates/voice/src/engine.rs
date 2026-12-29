@@ -178,9 +178,19 @@ pub(crate) struct Presentation {
     pub(crate) window_ended: PcmTime,
 }
 pub(crate) trait PresentedReference: Send + Sync {
+    /// Called only on the engine control thread with its existing live
+    /// capture/receive/route scope, before the producer collects a window.
+    /// Existing test/manual source integrations need not implement this hook.
+    fn arm_scope(&self, _origin: PresentedScope) -> bool { false }
+
     /// Nonblocking, idempotent cutoff: clear transient windows; no I/O, waits
     /// or engine reentry. Old in-flight windows cannot be published thereafter.
     fn discard(&self);
+    /// Permanently retire this stream-owned source, not another activation.
+    fn retire_source(&self) { self.discard(); }
+    /// Recheck after filter work and before applied readback. The sink can
+    /// cut its playback clock without granting a new capture/output scope.
+    fn receipt_current(&self, _origin: PresentedScope, _sequence: u64) -> bool { true }
     fn try_copy(
         &self,
         origin: PresentedScope,
@@ -366,8 +376,8 @@ fn process_bound_frame(
                 let applied = dsp.filters.echo(&mut trial, &played);
                 // Don't hold speaker/mixer locks through FIR work, but do fence
                 // the commit against a replaced stream or changed mix.
-                let current = with_presented_source(shared, input, selected, |scope, _| {
-                    if scope != r.origin {
+                let current = with_presented_source(shared, input, selected, |scope, source| {
+                    if scope != r.origin || !source.receipt_current(scope,r.sequence) {
                         return false;
                     }
                     if applied {
@@ -1081,10 +1091,10 @@ impl Engine {
                 .is_some_and(|(p, t)| p == proof.permit() && timely(now, t, RECEIPT_AGE));
             let echo_applied = fresh
                 && d.echo_applied
-                && d.reference.is_some_and(|(origin, _, t)| {
+                && d.reference.is_some_and(|(origin, sequence, t)| {
                     timely(now, t, RECEIPT_AGE)
-                        && with_presented_source(&self.shared, proof, d.selection, |s, _| {
-                            s == origin
+                        && with_presented_source(&self.shared, proof, d.selection, |s, source| {
+                            s == origin && source.receipt_current(s,sequence)
                         }) == Some(true)
                 });
             Some(DuplexReadback {
@@ -1118,17 +1128,7 @@ impl Engine {
         else {
             return false;
         };
-        // A reader may outlive an engine. Never reuse a tap identity even
-        // across simultaneous engines with identical route/request counters.
-        static NEXT_TAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let Ok(next) = NEXT_TAP.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) else {
-            return false;
-        };
-        active.tap_generation = next;
-        if let Some(old) = active.presented.replace(source) {
-            old.discard();
-        }
-        true
+        active.bind_presentation(source)
     }
 
     /// Establish an origin on the backend control thread *before* collecting
@@ -1521,6 +1521,57 @@ struct ActiveOutput {
     retirement:OutputRetirement,
 }
 
+impl ActiveOutput {
+    fn bind_presentation(&mut self, source: Arc<dyn PresentedReference>) -> bool {
+        // A reader may outlive an engine. Never reuse a tap identity even
+        // across simultaneous engines with identical route/request counters.
+        static NEXT_TAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let Ok(next)=NEXT_TAP.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v|v.checked_add(1)) else {
+            return false;
+        };
+        if !self.retirement.is_live() { return false; }
+        source.discard(); // no preactivation window or origin may join a new output
+        self.tap_generation=next;
+        if let Some(old)=self.presented.replace(source) { old.discard(); }
+        true
+    }
+}
+
+/// Control-thread bridge for the optional source of the exact active backend.
+/// Never called by Pull, the capture callback, or a network decoder. The
+/// existing gate/PTT and output->receive order retain authority.
+fn refresh_presented_origin(shared: &Shared) {
+    let candidate = {
+        let Ok(output)=shared.output.try_lock() else { return; };
+        let Some(active)=output.active.as_ref() else { return; };
+        let Some(source)=active.retirement.presented_source() else { return; };
+        (active.generation,source)
+    };
+    let (generation,source)=candidate;
+    let Ok(gate)=shared.gate.try_lock() else { source.discard(); return; };
+    let armed=(|| {
+        if shared.retired.load(Ordering::Acquire) { return None; }
+        let live=gate.live_capture.as_ref()?;
+        let proof=&live.proof;
+        if gate.capture_context!=Some(proof.context)
+            || gate.input_route.as_ref()!=Some(&proof.route)
+            || gate.duplex_call!=Some(proof.context.call)
+            || !live.confirms(proof) { return None; }
+        ptt::with_key(gate.key.as_deref(), |key| {
+            if gate.permit(key)!=Some(proof.permit()) { return None; }
+            let mut dsp=gate.duplex.borrow_mut();
+            if !dsp.config.echo_cancellation { return None; }
+            with_presented_source(shared,proof,dsp.selection,|scope,current| {
+                if scope.output_generation!=generation || !Arc::ptr_eq(current,&source)
+                    || !source.arm_scope(scope) { return false; }
+                dsp.observer=Some(Arc::downgrade(current));
+                true
+            })
+        })
+    })()==Some(true);
+    if !armed { source.discard(); }
+}
+
 /// The latest UI request supersedes pending candidates, not the live output.
 #[derive(Default)]
 struct OutputGate {
@@ -1546,7 +1597,10 @@ impl OutputGate {
         }
         // Seal the outgoing pipe before the replacement can consume a frame.
         self.retire_active();
-        self.active=Some(ActiveOutput{generation,request,route,retirement,presented:None,tap_generation:0});
+        let source=retirement.presented_source();
+        let mut active=ActiveOutput{generation,request,route,retirement,presented:None,tap_generation:0};
+        if let Some(source)=source { let _=active.bind_presentation(source); }
+        self.active=Some(active);
         true
     }
     fn stop(&mut self){
@@ -2207,6 +2261,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         }
         for ack in barriers.drain(..) { let _ = ack.send(()); }
         speakers.poll(&backend, &shared, &on_event);
+        refresh_presented_origin(&shared);
 
         // The final gate is deliberately checked AGAIN immediately before
         // encoding/egress. A key release/re-press between polls changes the
@@ -2730,6 +2785,38 @@ mod tests {
             if f.queue.load(Ordering::SeqCst) > 0 { return; }
         }
         panic!("bounded voice fixture did not stage an admitted frame");
+    }
+
+    #[test]
+    fn w52_clocked_source_belongs_to_exact_activated_output_and_retires_without_reuse() {
+        use crate::audio::presented::PresentedQueue;
+        let route=DeviceRoute{id:"synthetic-output".into(),serial:41,instance:12};
+        let mut gate=OutputGate{media_online:true,latest_request:7,..Default::default()};
+        let ordinary=OutputRetirement::with_frame_control(||{},||true,||{});
+        assert!(gate.activate(7,Some(1),route.clone(),ordinary.clone()));
+        assert!(gate.active.as_ref().unwrap().presented.is_none());
+        assert!(ordinary.presented_source().is_none());
+        let q=Arc::new(PresentedQueue::new());
+        let clocked=OutputRetirement::with_clocked_frame_control(||{},||true,||{},q.clone());
+        assert!(q.begin_window().is_none()); // cannot collect before exact activation and scope
+        gate.latest_request=8;
+        assert!(!gate.activate(7,Some(2),route.clone(),clocked.clone()));
+        assert!(gate.active.as_ref().unwrap().presented.is_none());
+        assert!(gate.activate(8,Some(2),route.clone(),clocked.clone()));
+        assert!(!ordinary.is_live());
+        let active=gate.active.as_ref().unwrap();
+        let source=active.presented.as_ref().unwrap();
+        assert_eq!(active.route,route);
+        assert!(active.tap_generation!=0);
+        assert!(Arc::ptr_eq(source,&clocked.presented_source().unwrap()));
+        let scope=PresentedScope{capture:proof_context(1),permission:5,key_epoch:6,input_device:(20,12),
+            output_device:(41,12),output_generation:8,receive_revision:9,tap_generation:active.tap_generation,selection:1};
+        assert!(source.arm_scope(scope));assert!(q.begin_window().is_some());
+        assert!(!gate.retire_generation(7));assert!(q.begin_window().is_some());
+        assert!(gate.retire_generation(8));assert!(q.begin_window().is_none());
+        assert!(!q.arm_scope(scope));assert!(!clocked.is_live());
+        let reused=OutputRetirement::with_clocked_frame_control(||{},||true,||{},q);
+        assert!(reused.presented_source().is_none());
     }
 
     fn proof_context(revision: u64) -> InputCaptureContext {

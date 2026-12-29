@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT
+//! Single-slot reference from one verified clock-capable output. Never use
+//! pw-cat stdin writes, a mixer Pull, a graph snapshot or a system sink tap
+//! as a presentation receipt. Current pw-cat has no clocked producer.
+#![allow(dead_code)] // Until the safe same-stream clock provider is integrated.
+use super::PcmTime;
+use crate::codec::FRAME;
+use crate::engine::{Presentation, PresentedReference, PresentedScope};
+use crate::input_processing::PLAYED_WINDOW;
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
+use std::time::Duration;
+
+const CLOCK_SKEW:Duration=Duration::from_millis(5);
+const MAX_RECEIPT_AGE:Duration=Duration::from_millis(100);
+const MAX_CAPTURE_AGE:Duration=Duration::from_millis(60);
+const WINDOW_LENGTH:Duration=Duration::from_nanos(PLAYED_WINDOW as u64*1_000_000_000/48_000);
+fn elapsed(later:PcmTime,earlier:PcmTime)->Option<Duration>{
+    let a=later.monotonic.checked_duration_since(earlier.monotonic)?;
+    let b=later.wall.duration_since(earlier.wall).ok()?;
+    (a.abs_diff(b)<CLOCK_SKEW).then_some(a)
+}
+#[derive(Clone,Copy)]
+pub(crate) struct WindowTicket {
+    origin:PresentedScope,
+    epoch:u64,
+    opened:PcmTime,
+}
+
+/// Construct ONLY from this exact stream's accepted frames and validated
+/// 48 kHz playback clock: [first_sample, first_sample+PLAYED_WINDOW) is a
+/// contiguous post-fader mono block. Times are mapped presentation times,
+/// NOT pipe-write or network-receipt times; observation is the clock receipt.
+#[derive(Clone,Copy)]
+pub(crate) struct ClockedWindow {
+    pub(crate) first_sample:u64,
+    pub(crate) started:PcmTime,
+    pub(crate) ended:PcmTime,
+    pub(crate) observed:PcmTime,
+}
+struct Slot {
+    epoch:u64,
+    origin:Option<PresentedScope>,
+    sequence:u64,
+    last:Option<(u64,PcmTime)>,
+    receipt:Option<Presentation>,
+    consumed:Option<u64>,
+    pcm:[f32;PLAYED_WINDOW],
+}
+impl Slot {
+    fn clear(&mut self) { self.receipt=None;self.pcm.fill(0.0); }
+    fn reset(&mut self, epoch:u64) {
+        self.clear();self.origin=None;self.last=None;self.consumed=None;self.epoch=epoch;
+        // The sequence never restarts, even after same-scope discard.
+    }
+}
+
+/// At most one complete window; try_lock only. Retire/discard invalidate
+/// admission atomically even if a concurrent holder owns its scratch.
+pub(crate) struct PresentedQueue {
+    attached:AtomicBool,
+    closed:AtomicBool,
+    epoch:AtomicU64,
+    slot:Mutex<Slot>,
+}
+impl PresentedQueue {
+    pub(crate) fn new()->Self{
+        Self{attached:AtomicBool::new(false),closed:AtomicBool::new(false),epoch:AtomicU64::new(1),
+            slot:Mutex::new(Slot{epoch:1,origin:None,sequence:0,last:None,receipt:None,consumed:None,pcm:[0.0;PLAYED_WINDOW]})}
+    }
+    /// No reuse across replacement streams.
+    pub(crate) fn attach_once(&self)->bool {
+        !self.closed.load(Ordering::Acquire) && !self.attached.swap(true,Ordering::AcqRel)
+            && !self.closed.load(Ordering::Acquire)
+    }
+    fn bump(&self)->Option<u64>{
+        match self.epoch.fetch_update(Ordering::AcqRel,Ordering::Acquire,|e|e.checked_add(1)) {
+            Ok(old)=>old.checked_add(1),Err(_)=>{self.closed.store(true,Ordering::Release);None}
+        }
+    }
+    /// A bad clock on the currently armed ticket invalidates that ticket,
+    /// never a newer origin installed after it.
+    fn cut_ticket(&self,epoch:u64) {
+        let Some(next)=epoch.checked_add(1) else {self.closed.store(true,Ordering::Release);return;};
+        if self.epoch.compare_exchange(epoch,next,Ordering::AcqRel,Ordering::Acquire).is_ok() {
+            if let Ok(mut s)=self.slot.try_lock(){s.reset(next);}
+        }
+    }
+    fn current(&self,epoch:u64)->bool {
+        self.attached.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire)
+            && self.epoch.load(Ordering::Acquire)==epoch
+    }
+    fn sync(&self,slot:&mut Slot)->bool {
+        let epoch=self.epoch.load(Ordering::Acquire);
+        if slot.epoch!=epoch {slot.reset(epoch);}
+        if !self.current(epoch) {slot.clear();return false;}
+        true
+    }
+    /// Before collecting the entire window, never retrospective labeling.
+    /// This local timestamp is only a lower bound, NOT presentation proof.
+    pub(crate) fn begin_window(&self)->Option<WindowTicket>{self.begin_at(PcmTime::now())}
+    fn begin_at(&self,opened:PcmTime)->Option<WindowTicket>{
+        let mut s=self.slot.try_lock().ok()?;
+        if !self.sync(&mut s){return None;}
+        let ticket=WindowTicket{origin:s.origin?,epoch:s.epoch,opened};
+        self.current(ticket.epoch).then_some(ticket)
+    }
+    /// Only a verified same-stream accepted-buffer + clock adapter may call
+    /// this. No allocation/wait, no partial block or scope relabel at read.
+    pub(crate) fn publish_clocked(&self,ticket:WindowTicket,window:ClockedWindow,
+        pcm:&[f32;PLAYED_WINDOW])->bool {
+        if !self.current(ticket.epoch) {return false;}
+        if window.first_sample.checked_add(PLAYED_WINDOW as u64).is_none()
+            || elapsed(window.started,ticket.opened).is_none()
+            || !elapsed(window.ended,window.started).is_some_and(|d|d.abs_diff(WINDOW_LENGTH)<Duration::from_millis(1))
+            || !elapsed(window.observed,window.ended).is_some_and(|d|d<MAX_RECEIPT_AGE)
+            || !pcm.iter().all(|v|v.is_finite() && v.abs()<=1.0) {
+            self.cut_ticket(ticket.epoch);return false;
+        }
+        let Ok(mut s)=self.slot.try_lock() else {return false;};
+        if !self.sync(&mut s) || ticket.epoch!=s.epoch || s.origin!=Some(ticket.origin) {return false;}
+        let step=if let Some((last,ended))=s.last {
+            let Some(delta)=window.first_sample.checked_sub(last) else{return false;};
+            if delta==0 {return false;}
+            if delta%(FRAME as u64)!=0 {self.cut_ticket(ticket.epoch);return false;}
+            // Missing blocks advance the sequence by their actual position gap.
+            let Some(dt)=elapsed(window.ended,ended) else{self.cut_ticket(ticket.epoch);return false;};
+            let Some(ns)=delta.checked_mul(1_000_000_000) else{self.cut_ticket(ticket.epoch);return false;};
+            if dt.abs_diff(Duration::from_nanos(ns/48_000))>=Duration::from_millis(2) {
+                self.cut_ticket(ticket.epoch);return false;
+            }
+            delta/FRAME as u64
+        }else{2}; // First receipt after a cutoff is discontinuous.
+        let Some(seq)=s.sequence.checked_add(step) else {self.closed.store(true,Ordering::Release);s.clear();return false;};
+        s.sequence=seq;s.last=Some((window.first_sample,window.ended));
+        s.pcm.copy_from_slice(pcm);
+        s.receipt=Some(Presentation{origin:ticket.origin,sequence:seq,window_ended:window.ended});
+        if !self.current(ticket.epoch) {s.clear();return false;}
+        true
+    }
+}
+impl PresentedReference for PresentedQueue {
+    fn arm_scope(&self, origin:PresentedScope)->bool {
+        let Ok(mut s)=self.slot.try_lock() else{return false;};
+        if !self.sync(&mut s){return false;}
+        if s.origin!=Some(origin) {
+            // A cutoff racing an old arm must win; do not jump over it.
+            let Some(epoch)=s.epoch.checked_add(1) else {self.closed.store(true,Ordering::Release);s.clear();return false;};
+            if self.epoch.compare_exchange(s.epoch,epoch,Ordering::AcqRel,Ordering::Acquire).is_err(){
+                s.clear();return false;
+            }
+            s.reset(epoch);s.origin=Some(origin);
+        }
+        if !self.current(s.epoch){s.clear();return false;}
+        // Age out a forgotten block on the ordinary control tick even if
+        // no capture asks for it. This local time is only an expiry check.
+        if s.receipt.is_some_and(|r| !elapsed(PcmTime::now(),r.window_ended)
+            .is_some_and(|d|d<MAX_RECEIPT_AGE)){s.clear();}
+        true
+    }
+    fn discard(&self) {
+        let epoch=self.bump();
+        if let Ok(mut s)=self.slot.try_lock() {
+            if let Some(epoch)=epoch {s.reset(epoch);}else{s.clear();s.origin=None;}
+        }
+    }
+    fn retire_source(&self) {self.closed.store(true,Ordering::Release);self.discard();}
+    fn receipt_current(&self,origin:PresentedScope,sequence:u64)->bool{
+        let Ok(mut s)=self.slot.try_lock() else{return false;};
+        self.sync(&mut s) && s.origin==Some(origin) && s.consumed==Some(sequence)
+            && self.current(s.epoch)
+    }
+    fn try_copy(&self,origin:PresentedScope,captured:PcmTime,into:&mut [f32;PLAYED_WINDOW])->Option<Presentation>{
+        let mut s=self.slot.try_lock().ok()?;
+        if !self.sync(&mut s) || s.origin!=Some(origin){return None;}
+        let r=s.receipt?;
+        if r.origin!=origin || !elapsed(captured,r.window_ended).is_some_and(|d|d<MAX_CAPTURE_AGE){
+            s.clear();return None;
+        }
+        into.copy_from_slice(&s.pcm);
+        s.clear(); // consumed, never peek/replay
+        s.consumed=Some(r.sequence);
+        if !self.current(s.epoch) {s.consumed=None;into.fill(f32::NAN);return None;}
+        Some(r)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{engine::InputCaptureContext,ptt::{PadCall,PadTarget}};
+    fn scope(epoch:u64)->PresentedScope {
+        PresentedScope{capture:InputCaptureContext{call:PadCall{owner:1,epoch:2,generation:3,target:PadTarget::Friend(4)},
+            setup:5,settings_revision:6,capture_revision:7},permission:8,key_epoch:9,input_device:(10,11),
+            output_device:(12,11),output_generation:13,receive_revision:epoch,tap_generation:15,selection:16}
+    }
+    fn at(base:PcmTime,delta:Duration)->PcmTime{
+        PcmTime{monotonic:base.monotonic+delta,wall:base.wall+delta}
+    }
+    fn window(base:PcmTime,first:u64,offset:Duration)->ClockedWindow{
+        let started=at(base,offset);let ended=at(started,WINDOW_LENGTH);
+        ClockedWindow{first_sample:first,started,ended,observed:at(ended,Duration::from_millis(1))}
+    }
+    #[test]
+    fn w52_clocked_reference_consumes_exact_current_contiguous_window_once() {
+        let q=PresentedQueue::new();let base=PcmTime::now();let s=scope(14);
+        assert!(!q.arm_scope(s));assert!(q.attach_once());assert!(!q.attach_once());assert!(q.arm_scope(s));
+        let ticket=q.begin_at(base).unwrap();let a=window(base,100,Duration::ZERO);
+        let pcm=[0.25;PLAYED_WINDOW];assert!(q.publish_clocked(ticket,a,&pcm));
+        let mut out=[f32::NAN;PLAYED_WINDOW];
+        assert!(q.try_copy(scope(99),a.observed,&mut out).is_none());
+        let r=q.try_copy(s,a.observed,&mut out).unwrap();assert_eq!(out,pcm);assert_eq!(r.origin,s);
+        assert!(q.receipt_current(s,r.sequence));
+        assert!(q.try_copy(s,a.observed,&mut out).is_none());assert!(!q.publish_clocked(ticket,a,&pcm));
+        let b=window(base,100+FRAME as u64,Duration::from_millis(20));
+        assert!(q.publish_clocked(ticket,b,&pcm));
+        assert_eq!(q.try_copy(s,b.observed,&mut out).unwrap().sequence,r.sequence+1);
+        let skipped=window(base,100+3*FRAME as u64,Duration::from_millis(60));
+        assert!(q.publish_clocked(ticket,skipped,&pcm));
+        let last=q.try_copy(s,skipped.observed,&mut out).unwrap();
+        assert_eq!(last.sequence,r.sequence+3);
+        assert!(!q.receipt_current(s,r.sequence));assert!(q.receipt_current(s,last.sequence));
+        q.discard();
+        assert!(!q.receipt_current(s,last.sequence));
+    }
+    #[test]
+    fn w52_clocked_reference_rejects_stale_clock_scope_replay_and_contention() {
+        let q=PresentedQueue::new();assert!(q.attach_once());let s=scope(14);assert!(q.arm_scope(s));
+        let base=PcmTime::now();let t=q.begin_at(base).unwrap();let a=window(base,100,Duration::ZERO);
+        let pcm=[0.1;PLAYED_WINDOW];let mut out=[f32::NAN;PLAYED_WINDOW];
+        let mut invalid=a;invalid.ended.wall=invalid.ended.wall+Duration::from_secs(1);
+        assert!(!q.publish_clocked(t,invalid,&pcm));assert!(!q.publish_clocked(t,a,&pcm));
+        assert!(q.arm_scope(s));let t=q.begin_at(base).unwrap();
+        assert!(!q.publish_clocked(t,a,&[f32::NAN;PLAYED_WINDOW]));
+        assert!(q.arm_scope(s));let t=q.begin_at(base).unwrap();
+        let mut future=a;future.observed=base;assert!(!q.publish_clocked(t,future,&pcm));
+        assert!(q.arm_scope(s));let t=q.begin_at(base).unwrap();
+        assert!(q.publish_clocked(t,a,&pcm));assert!(q.try_copy(s,at(a.ended,MAX_CAPTURE_AGE),&mut out).is_none());
+        let held=q.slot.lock().unwrap();q.discard();
+        assert!(q.try_copy(s,a.observed,&mut out).is_none());assert!(!q.publish_clocked(t,a,&pcm));
+        drop(held);assert!(q.arm_scope(s));assert!(!q.publish_clocked(t,a,&pcm));
+        let next=q.begin_at(base).unwrap();let newer=window(base,1000,Duration::from_millis(80));
+        assert!(q.publish_clocked(next,newer,&pcm));q.discard();assert!(q.try_copy(s,newer.observed,&mut out).is_none());
+        assert!(q.arm_scope(scope(15)));assert!(q.arm_scope(s));assert!(!q.publish_clocked(next,newer,&pcm));
+        q.retire_source();assert!(!q.arm_scope(s));assert!(!q.attach_once());assert!(q.begin_at(base).is_none());
+    }
+}
