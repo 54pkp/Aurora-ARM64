@@ -1160,6 +1160,44 @@ fn w52_empty_audio_sources_requires_explicit_complete_ordered_status_section() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn w52_mic_empty_graph_with_untrusted_success_is_unknown_without_extra_queries() {
+    struct Fixture {
+        malformed_reply: Option<usize>,
+        calls: Vec<String>,
+    }
+    impl Executor for Fixture {
+        fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+            let index = self.calls.len();
+            self.calls.push(format!("{tool} {}", args.join(" ")));
+            if index == 0 {
+                return Some("PipeWire fixture\nAudio\n ├─ Sinks:\n ├─ Sources:\n │\n └─ Streams:\nVideo\n".into());
+            }
+            (Some(index) == self.malformed_reply).then(|| "undecodable synthetic response".into())
+        }
+    }
+    let expected = [
+        "wpctl status".to_owned(),
+        format!("wpctl inspect {DEFAULT_SOURCE}"),
+        format!("wpctl get-volume {DEFAULT_SOURCE}"),
+        format!("pactl get-source-volume {DEFAULT_PULSE_SOURCE}"),
+        "pactl info".to_owned(),
+        "pactl list sink-inputs".to_owned(),
+        "pactl list cards".to_owned(),
+    ];
+    for malformed_reply in [None, Some(1), Some(2), Some(3)] {
+        let mut host = Host { exec: Fixture { malformed_reply, calls: Vec::new() } };
+        let observation = host.read_mixer_snapshot(None);
+        assert_eq!(observation.observed_no_mic_source, malformed_reply.is_none());
+        assert!(observation.mic_source_id.is_none());
+        assert!(observation.mic_volume_pct.is_none());
+        assert!(observation.mic_muted.is_none());
+        assert!(observation.mic_target.is_none());
+        assert_eq!(host.exec.calls.as_slice(), expected.as_slice());
+    }
+}
+
 // Microphone controls require the same positive identity as the Settings
 // input graph and must not interpret an output monitor as a capture source.
 fn wire_mic_node(text: &str) -> Option<Output> {
@@ -1553,16 +1591,18 @@ impl<E: Executor> Host<E> {
     fn read_default_mic(
         &mut self,
         wpctl_snap: Option<&WpctlStatusSnapshot>,
-    ) -> (Option<String>, Option<u8>, Option<bool>) {
+    ) -> (Option<String>, Option<u8>, Option<bool>, bool) {
+        // A successful but undecodable independent response is not proof of
+        // absence. Keep that witness separately from the parsed readback.
         if wpctl_snap.is_some_and(|s| s.sources.iter().any(|row| row.is_default)
             && s.unique_default_source().is_none())
         {
-            return (None, None, None);
+            return (None, None, None, true);
         }
         if let Some(src) = wpctl_snap.and_then(WpctlStatusSnapshot::unique_default_source) {
             let id = src.id.clone();
             if let Some(vol) = src.volume_pct {
-                return (Some(id), Some(vol.min(100)), Some(src.muted));
+                return (Some(id), Some(vol.min(100)), Some(src.muted), true);
             }
             if let Some((vol, muted)) = self
                 .exec
@@ -1570,36 +1610,29 @@ impl<E: Executor> Host<E> {
                 .as_deref()
                 .and_then(wire_levels)
             {
-                return (Some(id), Some(vol.min(100) as u8), Some(muted));
+                return (Some(id), Some(vol.min(100) as u8), Some(muted), true);
             }
-            return (Some(id), None, None);
+            return (Some(id), None, None, true);
         }
-        if let Some((vol, muted)) = self
-            .exec
-            .command("wpctl", &["get-volume", DEFAULT_SOURCE])
-            .as_deref()
-            .and_then(wire_levels)
-        {
+        let wire_reply = self.exec.command("wpctl", &["get-volume", DEFAULT_SOURCE]);
+        if let Some((vol, muted)) = wire_reply.as_deref().and_then(wire_levels) {
             return (
                 Some(DEFAULT_SOURCE.to_owned()),
                 Some(vol.min(100) as u8),
                 Some(muted),
+                true,
             );
         }
-        if let Some(vol) = self
-            .exec
-            .command("pactl", &["get-source-volume", DEFAULT_PULSE_SOURCE])
-            .as_deref()
-            .and_then(super::super::parse_pactl_volume)
-        {
+        let pulse_reply = self.exec.command("pactl", &["get-source-volume", DEFAULT_PULSE_SOURCE]);
+        if let Some(vol) = pulse_reply.as_deref().and_then(super::super::parse_pactl_volume) {
             let muted = self
                 .exec
                 .command("pactl", &["get-source-mute", DEFAULT_PULSE_SOURCE])
                 .as_deref()
                 .and_then(super::super::parse_pactl_mute);
-            return (Some(DEFAULT_PULSE_SOURCE.to_owned()), Some(vol.min(100)), muted);
+            return (Some(DEFAULT_PULSE_SOURCE.to_owned()), Some(vol.min(100)), muted, true);
         }
-        (None, None, None)
+        (None, None, None, wire_reply.is_some() || pulse_reply.is_some())
     }
 
     fn read_mixer_snapshot(&mut self, priority: Option<PulsePriority>) -> MixerSnapshot {
@@ -1610,8 +1643,9 @@ impl<E: Executor> Host<E> {
         // probe budget. A missing [vol:] or status must not spend it on a
         // redundant alias/number read before inspect. A contradictory actual
         // graph is still a failure; aliases remain observation-only fallback.
-        let inspected_mic = self.default_mic_target();
-        let concrete_mic_observed = inspected_mic.is_some();
+        let inspected_raw = self.exec.command("wpctl", &["inspect", DEFAULT_SOURCE]);
+        let inspected_mic = inspected_raw.as_deref().and_then(wire_mic_node).map(|node| node.target);
+        let independent_inspect_reply = inspected_raw.is_some();
         let mic = inspected_mic.and_then(|target| {
             let Target::Wire { id, serial, name } = &target else { return None };
             if wpctl_snap.as_ref().is_some_and(|s| s.conflicts_with_default_source(*id)) {
@@ -1623,11 +1657,11 @@ impl<E: Executor> Host<E> {
             let source = format!("wire:{id}:{serial}:{name}");
             Some((source, volume.min(u16::from(super::super::audio_mixer::MAX_VOLUME_PCT)) as u8, muted, target))
         });
-        let (mic_source_id, mic_volume_pct, mic_muted, mic_target) = if let Some((source, level, muted, target)) = mic {
-            (Some(source), Some(level), Some(muted), Some(target))
+        let (mic_source_id, mic_volume_pct, mic_muted, mic_target, independent_source_reply) = if let Some((source, level, muted, target)) = mic {
+            (Some(source), Some(level), Some(muted), Some(target), true)
         } else {
-            let (source, level, muted) = self.read_default_mic(wpctl_snap.as_ref());
-            (source, level, muted, None)
+            let (source, level, muted, reply) = self.read_default_mic(wpctl_snap.as_ref());
+            (source, level, muted, None, reply)
         };
 
         let mut streams = observe_pulse_tracks(&mut |tool, args| self.exec.command(tool, args), priority)
@@ -1660,9 +1694,10 @@ impl<E: Executor> Host<E> {
             .map(parse_pactl_list_cards_bluetooth)
             .unwrap_or_default();
         // Preserve a positive inspect even if its level read later failed.
-        // Only the existing successful, complete, empty Sources section plus
-        // no independent source evidence is a confirmed absent source.
-        let observed_no_mic_source = no_sources && !concrete_mic_observed
+        // An undecodable successful independent response also leaves presence
+        // unknown. Only a complete, explicit empty graph without any such
+        // witness is a confirmed absent source.
+        let observed_no_mic_source = no_sources && !independent_inspect_reply && !independent_source_reply
             && mic_source_id.is_none() && mic_volume_pct.is_none()
             && mic_muted.is_none() && mic_target.is_none();
         MixerSnapshot {
