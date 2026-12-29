@@ -23,6 +23,10 @@ fn face_colors(tone: GearRowTone, focused: bool, glow: f32) -> (Color32, Color32
         (Primary, false) => Color32::from_rgb(63, 140, 49),
         (Destructive, true) => SpPalette::DESTRUCTIVE_RED,
         (_, true) => SpPalette::FOCUS_BG,
+        // An inspectable, read-only row has no actionable hover face.
+        // Keep its original focus treatment, and do not wash out its
+        // quieter label against the lighter interactive hover surface.
+        (ReadOnly, false) => Color32::TRANSPARENT,
         (_, false) if glow > 0.01 => SpPalette::GREYNEUTRAL_7.gamma_multiply(glow.clamp(0.0, 1.0)),
         _ => Color32::TRANSPARENT,
     };
@@ -82,6 +86,11 @@ fn gear_row_face_keeps_focus_hover_and_readonly_colors_distinct() {
         (Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_11)
     );
     assert_eq!(
+        face_colors(ReadOnly, false, 1.0),
+        face_colors(ReadOnly, false, 0.0),
+        "read-only hovered without focus must not advertise an actionable face"
+    );
+    assert_eq!(
         face_colors(Destructive, true, 1.0),
         (SpPalette::DESTRUCTIVE_RED, SpPalette::HIGH_EMPHASIS)
     );
@@ -112,6 +121,7 @@ fn gear_primary_and_destructive_labels_meet_contrast_in_every_face() {
     for (name, tone) in [
         ("primary", GearRowTone::Primary),
         ("destructive", GearRowTone::Destructive),
+        ("read-only", GearRowTone::ReadOnly),
     ] {
         for focused in [false, true] {
             // The idle transparent face shows the compact modal's background.

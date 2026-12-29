@@ -195,7 +195,10 @@ pub(super) fn paint_private_scope(
     let quiet_ink = if focused {
         SpPalette::FOCUS_INK
     } else {
-        SpPalette::GREYNEUTRAL_11
+        // Reuse the real row's ink. The smaller scope label is already
+        // visually secondary; gray11 only just passes on the idle card and
+        // falls under 4.5:1 on an unfocused hover face.
+        ink
     };
     let right = row.right() - 14.0 * s;
     let cell = Rect::from_min_max(pos2(right - w, row.top()), pos2(right, row.bottom()));
@@ -270,5 +273,46 @@ fn manage_long_parent_labels_and_local_scope_stay_in_their_columns() {
             }
         }
         assert_eq!(seen, 3);
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_gear_local_scope_uses_legible_ink_in_actual_idle_hover_and_focus_faces() {
+    use super::game_menu_row_paint::{GearRowTone, paint_gear_row_face};
+    use crate::bigpicture::steam_skin::wcag_contrast_ratio;
+    let ctx = egui::Context::default();
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1500.0, 800.0));
+    let mut frames = Vec::new();
+    for s in [1.0, 1.25, 1.5] {
+        for (focused, glow) in [(false, 0.0), (false, 1.0), (true, 0.0)] {
+            let mut frame = ctx.run_ui(egui::RawInput {screen_rect:Some(bounds),..Default::default()}, |ui| {
+                let rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(280.0*s, 48.0*s));
+                let p = ui.painter();
+                let ink = paint_gear_row_face(p,rect,GearRowTone::Normal,focused,glow);
+                let reserved = paint_private_scope(p,rect,s,"Local only",w::font(12.0*s),focused,ink);
+                assert!(reserved > 10.0*s && reserved < rect.width()*0.5);
+            });
+            frame.textures_delta.clear();
+            frames.push((focused,glow,frame.shapes));
+        }
+    }
+    for (focused,glow,shapes) in frames {
+        let bg = if focused {SpPalette::FOCUS_BG}
+            else if glow > 0.0 {SpPalette::GREYNEUTRAL_7} else {SpPalette::GREYNEUTRAL_6};
+        let expected = if focused {SpPalette::FOCUS_INK} else {SpPalette::GREYNEUTRAL_12};
+        let mut count = 0;
+        for item in shapes {
+            if let egui::Shape::Text(text) = &item.shape
+                && text.galley.text() == "Local only"
+            {
+                assert_eq!(text.fallback_color, expected);
+                assert!(wcag_contrast_ratio(text.fallback_color,bg) >= 4.5);
+                assert!(item.clip_rect.expand(1.0).contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+                count+=1;
+            }
+        }
+        assert_eq!(count,1);
     }
 }
