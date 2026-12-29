@@ -2755,7 +2755,7 @@ mod tests {
         }
         for scale in [1.0, 1.25, 1.5] {
             for width in [240.0, 320.0, 1007.0] {
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     let layout = StorageCopyLayout::new(ui.painter(), width, scale, "Fixture", &facts,
                         "99.1 GB", FontId::proportional(16.0 * scale), FontId::proportional(12.0 * scale));
                     let row = Rect::from_min_size(pos2(4.3, 5.7), egui::vec2(width, layout.height));
@@ -2780,6 +2780,13 @@ mod tests {
                     if width == 1007.0 && scale == 1.0 { assert_eq!(boxes[3].top(), boxes[0].top()); }
                     layout.paint_text(ui.painter(), row, false);
                 });
+                // No renderer in this fixture: retire the texture delta but keep the shapes.
+                output.textures_delta.clear();
+                for value in ["Fixture", "99.1 GB"].into_iter().chain(facts.iter().map(|fact| fact.parts().1)) {
+                    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Text(text) if text.galley.job.text == value)),
+                        "the headless frame must paint {value}");
+                }
             }
         }
     }
@@ -2792,10 +2799,11 @@ mod tests {
                 let tab = VolumeTab { key: root_focus_volume("/fixture", 1, Instant::now()),
                     title: "Fixture".into(), capacity: "8 GB".into(), preferred, kind };
                 assert_eq!(tab.accessible_label().contains(t!("Default install drive")), preferred);
-                let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     tab.paint_device(ui.painter(), pos2(30., 30.), 1., Color32::WHITE);
                     tab.paint_preference(ui.painter(), Rect::from_min_max(pos2(50.,20.), pos2(100.,40.)), 1.);
                 });
+                output.textures_delta.clear();
                 let stars = output.shapes.iter().filter(|s| matches!(&s.shape,
                     egui::Shape::Path(path) if path.fill == Color32::from_rgb(255, 204, 51))).count();
                 assert_eq!(stars, if preferred { 5 } else { 0 });
