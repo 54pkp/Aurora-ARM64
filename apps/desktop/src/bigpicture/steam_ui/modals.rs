@@ -1349,6 +1349,38 @@ pub(super) fn draw_scoped_uninstall_confirm_modal(
     )
 }
 
+/// Read Page Up/Down from the owning modal's original keyboard edges. The
+/// main input mapper already consumes them into LB/RB; treating LB/RB itself
+/// as paging here would also hijack Tab and the physical shoulder buttons.
+pub(crate) fn review_page_key(ui: &Ui) -> i8 {
+    let native_sway = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty())
+        && std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_none_or(|v| v.is_empty());
+    if (!native_sway && !cfg!(test)) || ui.ctx().current_pass_index() != 0 {
+        return 0;
+    }
+    ui.input(|input| {
+        let down_edge = |wanted| input.raw.events.iter().any(|event| matches!(event,
+            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+            if *key == wanted && *modifiers == egui::Modifiers::NONE));
+        if down_edge(egui::Key::Escape) {
+            return 0;
+        }
+        down_edge(egui::Key::PageDown) as i8 - down_edge(egui::Key::PageUp) as i8
+    })
+}
+
+pub(crate) fn review_page_distance(clip: Rect, page: i8, scale: f32) -> f32 {
+    if !clip.is_positive() || page == 0 {
+        return 0.0;
+    }
+    let height = clip.height();
+    // Preserve a line of overlap without swallowing the step in a compact view.
+    f32::from(page) * (height - 28.0 * scale).max(height * 0.5)
+}
+
 fn take_confirm_wheel(ui: &Ui, clip: Rect, scale: f32) -> f32 {
     if !clip.is_positive() || !ui.input(|i| i.pointer.hover_pos().is_some_and(|p| clip.contains(p))) {
         return 0.0;
@@ -1530,11 +1562,18 @@ fn draw_confirm_modal_with_style(
             pixels_per_point: ui.ctx().pixels_per_point(),
         }, active && entrance.confirmation_allowed() && max_body_offset > 0.0, uninstall)
     });
+    let page = if !uninstall && active && !replaced && max_body_offset > 0.0
+        && !ui.ctx().will_discard() && super::super::handoff::focused(ui.ctx())
+    {
+        review_page_key(ui)
+    } else { 0 };
     let delta = if active {
         let wheel = if !uninstall && super::super::handoff::focused(ui.ctx()) {
             take_confirm_wheel(ui, body_clip, s)
         } else { 0.0 };
-        if replaced { 0.0 } else { stick_delta + touch.scroll + wheel }
+        if replaced { 0.0 } else {
+            stick_delta + touch.scroll + wheel + review_page_distance(body_clip, page, s)
+        }
     } else { 0.0 };
     // The clipped disclosure decides the actual limit, not the entire card;
     // only its text moves. Cancel/Confirm stay in the fixed action row.
@@ -1581,7 +1620,8 @@ fn draw_confirm_modal_with_style(
         &spec.confirm_label,
         spec.destructive,
         active,
-        entrance.confirmation_allowed() && !input_blocked,
+        // A reading key cannot also spend an affirmative input in this frame.
+        entrance.confirmation_allowed() && !input_blocked && page == 0,
         s,
         presentation,
         input_blocked,
@@ -5636,6 +5676,81 @@ mod tests {
                 if frame > 0 {
                     assert!(scroll.pos > 0.0 && scroll.target == scroll.pos);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn w50_keyboard_pages_long_exit_copy_without_arming_the_footer() {
+        use egui::{Event, Key, Modifiers};
+
+        for (heading, copy) in [
+            ("退出 Aurora？", "这个合成测试的下载仍在进行。这里只核对离线对话的正文。"),
+            ("Выйти из Aurora?", "Проверка показывает длинное предупреждение о приостановке загрузки. "),
+        ] {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 330.0));
+                let mut spec = restart_confirm_spec();
+                spec.title = heading.to_owned();
+                let body = format!("{} END", copy.repeat(14));
+                spec.body_lines = vec![body.clone()];
+                spec.warning_callout = None;
+                let mut focus = Focus::default();
+                let mut scroll = Scroller::default();
+                let mut footer_rects = None;
+                let mut tail_seen = false;
+
+                for frame in 0..80 {
+                    let key_edge = |key, pressed: bool| Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    };
+                    let page_down = (4..44).contains(&frame);
+                    let page_up = (46..78).contains(&frame);
+                    let events = if page_down || page_up {
+                        vec![key_edge(if page_down { Key::PageDown } else { Key::PageUp }, frame % 2 == 0)]
+                    } else { Vec::new() };
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, events, ..Default::default()
+                    }, |ui| {
+                        // As in production, global keyboard routing consumes each mapped key.
+                        let _ = crate::bigpicture::input::keyboard(ui.ctx(), false);
+                        let coincident_confirm = frame == 4;
+                        if coincident_confirm {
+                            focus.current = Some(spec.confirm_id);
+                        } else if frame == 5 {
+                            focus.current = Some(spec.cancel_id);
+                        }
+                        focus.begin(ui, None, coincident_confirm);
+                        let result = draw_confirm_modal(ui, &mut focus, &mut scroll, screen,
+                            scale, 1.0, 0.0, true, &spec);
+                        assert!(!result.confirm_activated && !result.cancel_activated);
+                        if frame > 2 {
+                            let cancel = ui.ctx().read_response(spec.cancel_id).expect("visible Cancel");
+                            let confirm = ui.ctx().read_response(spec.confirm_id).expect("visible confirmation");
+                            assert!(screen.contains_rect(cancel.rect) && screen.contains_rect(confirm.rect));
+                            assert_eq!(*footer_rects.get_or_insert((cancel.rect, confirm.rect)), (cancel.rect, confirm.rect));
+                            if !coincident_confirm { assert_eq!(focus.current, Some(spec.cancel_id)); }
+                        }
+                    });
+                    if let Some((text, clip)) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == body => Some((text, shape.clip_rect)),
+                        _ => None,
+                    }) {
+                        assert!(!text.galley.elided);
+                        let tail = text.pos.y + text.galley.size().y;
+                        tail_seen |= scroll.pos > 0.0 && tail > clip.top() && tail <= clip.bottom() + 1.0;
+                    }
+                    out.textures_delta.clear();
+                }
+                assert!(tail_seen, "Page Down must expose the last disclosure line at {scale}");
+                assert_eq!(scroll.pos, 0.0, "Page Up must return to the start at {scale}");
             }
         }
     }
