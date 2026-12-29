@@ -539,8 +539,14 @@ pub(super) mod tests {
                         });
                         let outcome = picker.draw(ui, viewport, scale, live, lang, None, confirm);
                         let after = ui.input(|input| wheel_y(&input.events));
+                        // Read this exact option after its real draw, while
+                        // this pass's widget registration is still current.
+                        // After run_ui, read_response can return the prior
+                        // pass's clipped row even with max_passes == 1.
+                        let response = ui.ctx().read_response(id(target)).map(|r| r.interact_rect);
                         seen = Some((
                             outcome,
+                            response,
                             format!(
                                 "frame={frame} target={target:?} clip={clip:?} pointer={pointer:?} \
                                  wheel raw={raw:?} before={before:?} after={after:?} A={confirm}"
@@ -550,10 +556,11 @@ pub(super) mod tests {
                 );
                 output.textures_delta.clear();
 
-                let (outcome, inputs) = seen.expect("real egui modal frame");
-                let response = ctx.read_response(id(target)).map(|r| r.interact_rect);
-                // Unlike read_response's fallback, this is the hit registry of
-                // the frame just painted. Independently inspect its draw output.
+                let (outcome, response, inputs) = seen.expect("real egui modal frame");
+                // Keep the after-frame cache only for diagnosis, never as
+                // proof of the new row. The independent last-pass registry
+                // and painted label must agree with the in-frame response.
+                let cached_after = ctx.read_response(id(target)).map(|r| r.interact_rect);
                 let hits = ctx.interactive_rects_last_pass();
                 let current_hit = response.is_some_and(|r| hits.contains(&r));
                 let mut painted = Vec::new();
@@ -562,7 +569,7 @@ pub(super) mod tests {
                     collect_label_centers(&shape.shape, label, shape.clip_rect, &mut painted);
                 }
                 let trace = format!(
-                    "{inputs} outcome={outcome:?} response={response:?} \
+                    "{inputs} outcome={outcome:?} response={response:?} cached_after={cached_after:?} \
                      current_hit={current_hit} hits={hits:?} label={label:?} painted={painted:?}"
                 );
                 FrameSample { outcome, response, current_hit, painted, trace }
