@@ -1624,6 +1624,14 @@ mod tests {
         foreign.chat_id = 8;
         foreign.time = 2;
         let mut state = client::State::default();
+        state.apply(&client::Event::ChatGroups(vec![model::ChatGroup {
+            id: 3, my_rank: 20, time_joined: 1, default_role_id: 7,
+            role_actions: vec![model::ChatRoleActions {
+                role_id: 7, can_view_history: true, ..Default::default()
+            }],
+            rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }],
+            ..Default::default()
+        }]));
         let page = |items| client::Event::GroupHistory {
             group_id: 3, chat_id: 4, prepend: false, more: true, messages: items,
         };
