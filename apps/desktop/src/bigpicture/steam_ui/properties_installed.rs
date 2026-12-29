@@ -336,6 +336,9 @@
         let back_key = installed_back_key(ui.ctx());
         let panel_key = Id::unique(("bp-installed-files-panel",ui.ctx().viewport_id()));
         let scan_key = panel_key.with("inventory-request");
+        // One outstanding opener for this Context, including after a retired
+        // visit. A new visit never inherits its result or starts a duplicate.
+        let browse_key = Id::unique("bp-installed-browse-worker");
         let scan_scope = Id::new((f.app.state.steam_id,f.app.state.launch_epoch,id,
             bp.page_focus_epoch,bp.page_since.to_bits()));
         let scan_revision = f.app.local_rev;
@@ -398,6 +401,7 @@
                     d.remove::<InstalledBackReceipt>(back_key.with("retired"));
                     d.remove::<PanelVisit>(panel_key);
                 });
+                observe_browse(ui.ctx(), browse_key, None, f.now);
                 f.view = orig_view;
                 f.pad = orig_pad;
                 f.s = orig_s;
@@ -424,6 +428,7 @@
                     d.remove::<InstalledBackReceipt>(back_key.with("retired"));
                     d.remove::<PanelVisit>(panel_key);
                 });
+                observe_browse(ui.ctx(), browse_key, None, f.now);
                 f.view = orig_view;
                 f.pad = orig_pad;
                 f.s = orig_s;
@@ -444,6 +449,271 @@
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             volume: Option<local::odin_storage::LibraryId>,
         }
+        #[derive(Clone, PartialEq, Eq)]
+        struct BrowseScope {
+            copy: InstalledCopy,
+            inventory_revision: u64,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        enum BrowseOutcome {
+            Pending, HandedOff, Missing, PermissionDenied, NoHandler, Rejected, Retired,
+        }
+        impl BrowseOutcome {
+            fn read(value: u8) -> Self {
+                match value {
+                    v if v == Self::Pending as u8 => Self::Pending,
+                    v if v == Self::HandedOff as u8 => Self::HandedOff,
+                    v if v == Self::Missing as u8 => Self::Missing,
+                    v if v == Self::PermissionDenied as u8 => Self::PermissionDenied,
+                    v if v == Self::NoHandler as u8 => Self::NoHandler,
+                    v if v == Self::Rejected as u8 => Self::Rejected,
+                    _ => Self::Retired,
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum BrowseReadout {
+            Idle, Pending, Unconfirmed, Finished(BrowseOutcome),
+        }
+        impl BrowseReadout {
+            fn busy(self) -> bool { matches!(self, Self::Pending | Self::Unconfirmed) }
+            fn failed(self) -> bool {
+                matches!(self, Self::Finished(BrowseOutcome::Missing | BrowseOutcome::PermissionDenied
+                    | BrowseOutcome::NoHandler | BrowseOutcome::Rejected))
+            }
+            fn message(self) -> Option<&'static str> {
+                match self {
+                    Self::Idle | Self::Finished(BrowseOutcome::Retired) => None,
+                    Self::Pending | Self::Finished(BrowseOutcome::Pending) => Some(t!("Request pending")),
+                    Self::Unconfirmed => Some(t!("Not confirmed")),
+                    // A zero-status system launcher is a completed handoff,
+                    // not proof that a file-manager window appeared.
+                    Self::Finished(BrowseOutcome::HandedOff) => Some(t!("Request sent.")),
+                    Self::Finished(BrowseOutcome::Missing) => Some(t!("Drive unavailable")),
+                    Self::Finished(BrowseOutcome::PermissionDenied) => Some(t!("Permission denied")),
+                    Self::Finished(BrowseOutcome::NoHandler) => Some(t!("Unavailable")),
+                    Self::Finished(BrowseOutcome::Rejected) => Some(t!("The system could not complete the request.")),
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        struct BrowseJob {
+            scope: BrowseScope,
+            result: std::sync::Arc<std::sync::atomic::AtomicU8>,
+            last_seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+            requested_at: f64,
+        }
+        impl BrowseJob {
+            const RETIRED_FRAME: u64 = u64::MAX;
+            fn new(scope: BrowseScope, frame: u64, now: f64) -> Self {
+                Self { scope,
+                    result: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(BrowseOutcome::Pending as u8)),
+                    last_seen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(frame)),
+                    requested_at: now }
+            }
+            fn current(&self, frame: u64) -> bool {
+                let previous = self.last_seen.load(std::sync::atomic::Ordering::Acquire);
+                previous != Self::RETIRED_FRAME && (previous..=previous.saturating_add(1)).contains(&frame)
+            }
+            fn finish(&self, state: BrowseOutcome) {
+                self.result.store(state as u8, std::sync::atomic::Ordering::Release);
+            }
+            fn outcome(&self) -> BrowseOutcome {
+                BrowseOutcome::read(self.result.load(std::sync::atomic::Ordering::Acquire))
+            }
+            // Observe only the exact active Manage copy/visit. Retiring this
+            // view does NOT free an unfinished worker slot or reissue its call.
+            fn observe(&self, scope: Option<&BrowseScope>, frame: u64, now: f64) -> (BrowseReadout, bool) {
+                let same = scope == Some(&self.scope) && self.current(frame);
+                self.last_seen.store(if same { frame } else { Self::RETIRED_FRAME }, std::sync::atomic::Ordering::Release);
+                let outcome = self.outcome();
+                if outcome == BrowseOutcome::Pending {
+                    let elapsed = now - self.requested_at;
+                    let readout = if elapsed.is_finite() && (0.0..15.0).contains(&elapsed) {
+                        BrowseReadout::Pending
+                    } else { BrowseReadout::Unconfirmed };
+                    // A still-running old handoff can only occupy the one lane.
+                    return (readout, true);
+                }
+                if same && outcome != BrowseOutcome::Retired {
+                    (BrowseReadout::Finished(outcome), true)
+                } else { (BrowseReadout::Idle, false) }
+            }
+        }
+        fn observe_browse(ctx: &egui::Context, key: Id, scope: Option<&BrowseScope>, now: f64) -> BrowseReadout {
+            let Some(job) = ctx.data(|d| d.get_temp::<BrowseJob>(key)) else { return BrowseReadout::Idle; };
+            let frame = ctx.cumulative_frame_nr();
+            // Neither a discarded pass nor an auxiliary viewport may spend or
+            // retire the actual root visit's lifecycle.
+            if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.will_discard() || ctx.current_pass_index() != 0 {
+                return if job.outcome() == BrowseOutcome::Pending { BrowseReadout::Pending } else { BrowseReadout::Idle };
+            }
+            let (readout, keep) = job.observe(scope, frame, now);
+            if !keep { ctx.data_mut(|d| d.remove::<BrowseJob>(key)); }
+            if readout.busy() { ctx.request_repaint_after(std::time::Duration::from_millis(250)); }
+            readout
+        }
+
+        fn run_browse_handoff(
+            folder: &std::path::Path,
+            validate: impl FnOnce() -> Result<(), BrowseOutcome>,
+            still_current: impl FnOnce() -> bool,
+            opener: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+        ) -> BrowseOutcome {
+            if let Err(reason) = validate() { return reason; }
+            if !still_current() { return BrowseOutcome::Retired; }
+            match opener(folder) {
+                Ok(()) => BrowseOutcome::HandedOff,
+                Err(e) => match e.kind() {
+                    std::io::ErrorKind::NotFound => BrowseOutcome::NoHandler,
+                    std::io::ErrorKind::PermissionDenied => BrowseOutcome::PermissionDenied,
+                    _ => BrowseOutcome::Rejected,
+                },
+            }
+        }
+
+        fn validate_browse_copy(copy: &InstalledCopy) -> Result<(), BrowseOutcome> {
+            // No parent/default/fallback and no shell interpretation of this
+            // path. Native Odin repeats its existing read-only mount and
+            // exact installed-directory/no-symlink check off the UI thread.
+            if !copy.folder.is_absolute() || copy.folder == copy.library || !copy.folder.starts_with(&copy.library)
+                || copy.folder.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+                return Err(BrowseOutcome::Missing);
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                let Some(volume) = copy.volume.as_ref() else { return Err(BrowseOutcome::Missing); };
+                if volume.check_launch(&copy.folder).is_err() { return Err(BrowseOutcome::Missing); }
+            }
+            match std::fs::metadata(&copy.folder) {
+                Ok(meta) if meta.is_dir() => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(BrowseOutcome::PermissionDenied),
+                _ => Err(BrowseOutcome::Missing),
+            }
+        }
+
+        fn browse_admissible(prior: Option<&BrowseJob>, qa: bool) -> bool {
+            !qa && prior.is_none_or(|job| job.outcome() != BrowseOutcome::Pending)
+        }
+
+        fn start_browse(ctx: &egui::Context, key: Id, scope: BrowseScope, now: f64, qa: bool) -> bool {
+            if cfg!(test) || !now.is_finite() || ctx.viewport_id()!=egui::ViewportId::ROOT
+                || ctx.current_pass_index()!=0 || ctx.will_discard() { return false; }
+            let frame = ctx.cumulative_frame_nr();
+            let prior = ctx.data(|d| d.get_temp::<BrowseJob>(key));
+            if !browse_admissible(prior.as_ref(), qa) { return false; }
+            let job = BrowseJob::new(scope, frame, now);
+            ctx.data_mut(|d| d.insert_temp(key, job.clone()));
+            let worker = job.clone();
+            let wake = ctx.clone();
+            // open::that waits on the actual platform launcher status. It
+            // never runs on the paint pass. Some system launchers own a
+            // foreground window; allow only ONE in-flight worker, even when
+            // its UI readout times out. Do not kill an external application,
+            // declare success, or start a second one on an unobserved exit.
+            if std::thread::Builder::new().name("installed-browse".into()).spawn(move || {
+                let result = run_browse_handoff(&worker.scope.copy.folder,
+                    || validate_browse_copy(&worker.scope.copy),
+                    || worker.current(wake.cumulative_frame_nr()),
+                    |path| open::that(path));
+                worker.finish(result);
+                wake.request_repaint();
+            }).is_err() {
+                job.finish(BrowseOutcome::Rejected);
+            }
+            ctx.request_repaint();
+            true
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn w52_installed_browse_actual_result_and_no_fallback() {
+            use std::io::{Error, ErrorKind};
+            let folder = std::path::Path::new("synthetic-selected-copy");
+            for (error, expected) in [
+                (None, BrowseOutcome::HandedOff),
+                (Some(ErrorKind::NotFound), BrowseOutcome::NoHandler),
+                (Some(ErrorKind::PermissionDenied), BrowseOutcome::PermissionDenied),
+                (Some(ErrorKind::Other), BrowseOutcome::Rejected), // launcher nonzero
+            ] {
+                let calls = std::cell::Cell::new(0);
+                let result = run_browse_handoff(folder, || Ok(()), || true, |path| {
+                    assert_eq!(path, folder);
+                    calls.set(calls.get()+1);
+                    error.map_or(Ok(()), |kind| Err(Error::from(kind)))
+                });
+                assert_eq!(result, expected);
+                assert_eq!(calls.get(), 1);
+            }
+            for (validation, current, expected) in [
+                (Err(BrowseOutcome::Missing), true, BrowseOutcome::Missing),
+                (Ok(()), false, BrowseOutcome::Retired),
+            ] {
+                assert_eq!(run_browse_handoff(folder, || validation, || current,
+                    |_| panic!("stale/missing copy must never open a directory")), expected);
+            }
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn w52_installed_browse_busy_retry_and_retired_receipt() {
+            let scope = BrowseScope { copy: InstalledCopy {
+                account: 77, login_epoch: 3, app: 4, visit: (5, 6),
+                library: "fixture-library".into(), folder: "fixture-library/steamapps/common/game".into(),
+                bytes: 256, updated: None, state: model::InstallState::Installed,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                volume: None,
+            }, inventory_revision: 7 };
+            let job = BrowseJob::new(scope.clone(), 1, 1.0);
+            assert!(browse_admissible(None, false));
+            assert!(!browse_admissible(None, true));
+            assert!(!browse_admissible(Some(&job), false));
+            assert_eq!(job.observe(Some(&scope), 2, 2.0), (BrowseReadout::Pending, true));
+            assert_eq!(job.observe(Some(&scope), 3, 16.0), (BrowseReadout::Unconfirmed, true));
+            assert!(BrowseReadout::Unconfirmed.busy());
+            assert!(!browse_admissible(Some(&job), false), "unconfirmed timeout does not release a worker");
+            job.finish(BrowseOutcome::Rejected);
+            let (failed, keep) = job.observe(Some(&scope), 4, 17.0);
+            assert_eq!(failed, BrowseReadout::Finished(BrowseOutcome::Rejected));
+            assert!(keep && failed.failed() && !failed.busy(), "the same visible row can explicitly retry");
+            assert!(browse_admissible(Some(&job), false));
+            assert!(!browse_admissible(Some(&job), true));
+            let retry = BrowseJob::new(scope.clone(), 4, 17.0);
+            assert_eq!(retry.outcome(), BrowseOutcome::Pending);
+            assert_eq!(job.outcome(), BrowseOutcome::Rejected);
+            let mut changed = scope.clone();
+            changed.copy.folder.push("replacement");
+            assert_eq!(retry.observe(Some(&changed), 5, 18.0), (BrowseReadout::Pending, true));
+            assert!(!retry.current(5));
+            assert!(!browse_admissible(Some(&retry), false), "retired but still in-flight");
+            retry.finish(BrowseOutcome::HandedOff);
+            assert_eq!(retry.observe(Some(&changed), 6, 19.0), (BrowseReadout::Idle, false));
+            assert_eq!(retry.observe(Some(&scope), 7, 20.0), (BrowseReadout::Idle, false), "old return cannot revive");
+            let left = BrowseJob::new(scope.clone(), 10, 21.0);
+            left.finish(BrowseOutcome::Rejected);
+            assert_eq!(left.observe(Some(&scope), 12, 23.0), (BrowseReadout::Idle, false), "unpainted visit gap");
+            let mut account = scope.clone(); account.copy.account += 1;
+            let mut login = scope.clone(); login.copy.login_epoch += 1;
+            let mut app = scope.clone(); app.copy.app += 1;
+            let mut visit = scope.clone(); visit.copy.visit.0 += 1;
+            for changed in [account, login, app, visit] {
+                let old = BrowseJob::new(scope.clone(), 20, 24.0);
+                old.finish(BrowseOutcome::Rejected);
+                assert_eq!(old.observe(Some(&changed), 21, 25.0), (BrowseReadout::Idle, false));
+            }
+            let other_inventory = BrowseScope { inventory_revision: 8, ..scope.clone() };
+            let old = BrowseJob::new(scope.clone(), 30, 26.0);
+            old.finish(BrowseOutcome::Rejected);
+            assert_eq!(old.observe(Some(&other_inventory), 31, 27.0), (BrowseReadout::Idle, false));
+            let ctx = egui::Context::default();
+            assert!(!start_browse(&ctx, Id::new("fake-browse"), scope, 1.0, true));
+            assert!(ctx.data(|d| d.get_temp::<BrowseJob>(Id::new("fake-browse"))).is_none());
+        }
+
         #[derive(Clone)]
         enum FilePanel {
             Move,
@@ -592,6 +862,20 @@
             let fresh=fresh&&!closing;
             let mut next_panel = visible.map(|v| v.panel.clone());
             let panel = next_panel.clone();
+            let browse_id = Id::unique(("bp-manage-browse", id));
+            let browse_owner = identity::viewer(&f.app.state) == Some(copy.account) && copy.account != 0;
+            let browse_live = matches!(panel.as_ref(), Some(FilePanel::Manage)) && allow_scoped_panel
+                && base_enabled && browse_owner && bp.manage.cleanup_plan.is_none()
+                && !has_inline_confirm && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+                && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+                && !f.app.overlay.is_visible() && f.app.launch_popup.is_none();
+            let browse_scope = browse_live.then(|| BrowseScope { copy: copy.clone(), inventory_revision: scan_revision });
+            let browse_readout = observe_browse(ui.ctx(), browse_key, browse_scope.as_ref(), f.now);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let browse_qa = cfg!(test) || client::store::qa_transfers_active() || qa_tool_properties::enabled(id)
+                || std::env::var_os("AURORA_QA_PRESENT").as_deref() == Some(std::ffi::OsStr::new("1"));
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let browse_qa = cfg!(test);
             if bp.manage.cleanup_plan.is_some()
                 && !matches!(panel.as_ref(), Some(FilePanel::Manage))
             {
@@ -665,11 +949,15 @@
             // lanes fit. At a narrow viewport or larger type, measure a
             // stacked fallback instead of clipping the action or its reason.
             let move_action_scope = |row| {
+                if row == browse_id {
+                    return (fresh && browse_scope.is_some() && !browse_readout.busy()
+                        && i18n::language().code() == locale).then(|| copy_key.with(("browse", browse_readout, locale)));
+                }
                 (fresh && i18n::language().code() == locale).then(|| installed_move_input(
                     copy_key, row == move_back, locale, &snap.language,
                 ))
             };
-            let is_scoped_move_action = |row| odin_body && (row == move_id || row == move_back
+            let is_scoped_move_action = |row| row == browse_id || odin_body && (row == move_id || row == move_back
                 || row == scan_id || row == manage_id || row == manage_back);
             let verify_id = Id::unique(("bp-manage-verify", id));
             let reveal_verify = |ui: &Ui, focus: &mut Focus, row: Id, target: Rect| {
@@ -1178,19 +1466,35 @@
                     ui.ctx().request_repaint();
                 }
                 if next_panel.is_some() && bp.manage.cleanup_plan.is_none() {
-                    let browse_id = Id::unique(("bp-manage-browse", id));
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(browse_id));
+                    let caption = if browse_readout.busy() { t!("Busy") }
+                        else if browse_readout.failed() { t!("Retry") } else { t!("Browse") };
                     let browse = action(ui, &mut bp.focus, &mut y, browse_id, t!("Browse local files"),
-                        t!("Browse"), (!copy_live).then(|| t!("Drive unavailable")));
+                        caption, (!browse_live).then(|| if !copy_live { t!("Drive unavailable") }
+                            else if !browse_owner { t!("Sign in") } else { t!("Unavailable") }));
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if let Some(start) = tool_ink && !browse && bp.focus.current == Some(browse_id)
                         && let Some((rect, Place::Page)) = bp.focus.focused()
                     {
                         start.finish(ui, browse_id, rect, clip, qa_tool_properties::Action::Browse);
                     }
-                    if browse && fresh && copy_live && bp.manage.cleanup_plan.is_none() {
-                        local::open_folder(&g.install_dir);
+                    if let Some(message) = browse_readout.message() {
+                        let p = ui.painter().with_clip_rect(clip);
+                        let galley = installed_verify_status_galley(&p, message, width, s);
+                        y = paint::line_galley(&p, pos2(left, y + 4.0*s), Align2::LEFT_TOP,
+                            message, galley, SpPalette::HIGH_EMPHASIS).bottom() + 8.0*s;
+                    }
+                    if browse && fresh && !browse_readout.busy() && bp.manage.cleanup_plan.is_none()
+                        && let Some(scope) = browse_scope.clone()
+                        && start_browse(ui.ctx(), browse_key, scope, f.now, browse_qa)
+                    {
+                        // Retain the original Browse focus, not a different
+                        // parent or another directory. Only a later new
+                        // complete press on this row can retry a failure.
+                        bp.focus.take_press();
+                        bp.focus.pause_frame();
+                        bp.focus.current = Some(browse_id);
                     }
                 }
             }
@@ -1469,6 +1773,9 @@
                     }
                 }
             if ui.ctx().current_pass_index() == 0 {
+                if !matches!(next_panel.as_ref(), Some(FilePanel::Manage)) || bp.manage.cleanup_plan.is_some() {
+                    observe_browse(ui.ctx(), browse_key, None, f.now);
+                }
                 ui.ctx().data_mut(|d| {
                     if let Some(panel) = next_panel {
                         let opener = match &panel {
@@ -1491,6 +1798,7 @@
                 });
             }
             } else {
+                observe_browse(ui.ctx(), browse_key, None, f.now);
                 let retired=take_installed_back_receipt(ui.ctx(),back_key.with("retired")).is_some_and(|receipt|
                     installed_back_current(receipt,f.app.state.steam_id,id,
                         (bp.page_focus_epoch,bp.page_since.to_bits()),ui.ctx().cumulative_frame_nr()));
