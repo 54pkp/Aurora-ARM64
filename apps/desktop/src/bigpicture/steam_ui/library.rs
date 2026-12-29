@@ -6959,7 +6959,7 @@ enum ShortcutOptionsRow {
 }
 
 impl ShortcutOptionsRow {
-    fn id(self) -> Id { Id::unique(("bp-w08-shortcut-modal", self)) }
+    fn id(self) -> Id { super::super::screens::private_ui_id(("bp-w08-shortcut-modal", self)) }
 }
 
 fn draw_w08_nonsteam(
