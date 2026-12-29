@@ -70,20 +70,22 @@ fn revoke_reader(ctx:&egui::Context) {
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct Scope {viewport:egui::ViewportId,visit:u64,since:u64,in_game:bool}
+struct Scope {viewport:egui::ViewportId,visit:u64,since:u64,in_game:bool,wake:u64}
 impl Scope {
     fn capture(bp:&BigPicture,ctx:&egui::Context)->Option<Self>{
         (ctx.viewport_id()==egui::ViewportId::ROOT
             &&bp.active&&bp.is_steam_skin()&&bp.page()==Page::Settings
             &&bp.settings.section==ACCESSIBILITY&&listed_dropdown_root(bp)
+            &&!bp.is_lock_screen_active()&&!bp.launch_modal_owns_input()
             &&!bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings))
             .then_some(Self{viewport:ctx.viewport_id(),visit:bp.page_focus_epoch,
-                since:bp.page_since.to_bits(),in_game:bp.in_game()})
+                since:bp.page_since.to_bits(),in_game:bp.in_game(),wake:reader::live_wake_epoch()})
     }
     fn current(self,bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool{
         Self::capture(bp,ctx)==Some(self)&&!ctx.will_discard()
             &&ctx.current_pass_index()==0&&!settings_dropdown_open(bp)
-            &&!f.app.exiting&&!f.app.demo&&crate::bigpicture::handoff::focused(ctx)
+            &&!f.app.exiting&&!f.app.demo&&!f.app.overlay.is_visible()&&f.app.launch_popup.is_none()
+            &&crate::bigpicture::handoff::focused(ctx)
     }
 }
 #[derive(Clone,Copy)]
@@ -99,7 +101,9 @@ fn set_status(ctx:&egui::Context,scope:Scope,known:bool){
 }
 fn read_known(ctx:&egui::Context,scope:Scope)->bool{
     let id=status_id(ctx);
-    ctx.data(|d|d.get_temp::<ReadStatus>(id)).is_some_and(|v|v.scope==scope&&v.known)
+    let frame=ctx.cumulative_frame_nr();
+    ctx.data(|d|d.get_temp::<ReadStatus>(id)).is_some_and(|v|v.scope==scope&&v.known
+        &&frame.checked_sub(v.frame).is_some_and(|gap|gap<=1))
 }
 // A failed read cannot manufacture a known default for an invalid file.
 // Refresh only for an actual new settings visit or explicit Retry.
@@ -126,7 +130,7 @@ pub(super) fn prepare(bp:&mut BigPicture,ctx:&egui::Context){
     let prior=ctx.data(|d|d.get_temp::<ReadStatus>(id));
     let frame=ctx.cumulative_frame_nr();
     if let Some(previous)=prior.filter(|v|v.scope==scope&&
-        frame.saturating_sub(v.frame)<=1) {
+        frame.checked_sub(v.frame).is_some_and(|gap|gap<=1)) {
         // A live contiguous paint does not hit storage. Re-entering after
         // another category/cover missed a frame must read the file again.
         set_status(ctx,scope,previous.known);
@@ -156,7 +160,11 @@ fn save_with(
 }
 fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context){
     if !scope.current(bp,f,ctx)||!read_known(ctx,scope)||next==before{return;}
-    if before.enabled&&(!next.enabled||before.language!=next.language){revoke_reader(ctx);}
+    // Every real change to a playing voice retires its old ticket before
+    // the persistence/CAS call can stall, including muting by volume=0,
+    // pitch or rate. Re-read still decides the saved value; no optimistic
+    // setting or speech can escape a failed commit.
+    if before.enabled { revoke_reader(ctx); }
     let outcome=(||{
         let cached=&bp.settings.accessibility_cfg;
         let mut current=display_ergonomics::read_scale_preferences()?;
@@ -406,7 +414,7 @@ mod tests{
     #[test]
     fn w50_reader_language_dropdown_is_separate_and_selectable_when_off(){
         let ctx=egui::Context::default();
-        let scope=Scope{viewport:ctx.viewport_id(),visit:1,since:2,in_game:false};
+        let scope=Scope{viewport:ctx.viewport_id(),visit:1,since:2,in_game:false,wake:0};
         let mut current=ReaderSettings::default();current.volume=80;
         let old_locale=i18n::language();
         for (index,expected) in ReaderLanguage::ALL.into_iter().enumerate(){
@@ -462,9 +470,27 @@ mod tests{
         assert_eq!(raw["ui_text_scale_pct"],serde_json::json!(125));
     }
     #[test]
+    fn w52_access_speech_drain_panel_known_read_cannot_cross_wake_or_missing_frames(){
+        let ctx=egui::Context::default();
+        let scope=Scope{viewport:ctx.viewport_id(),visit:9,since:17,in_game:false,wake:0};
+        ctx.run_ui(egui::RawInput::default(),|ui|{
+            set_status(ui.ctx(),scope,true);
+            assert!(read_known(ui.ctx(),scope));
+            assert!(!read_known(ui.ctx(),Scope{wake:1,..scope}));
+        }).textures_delta.clear();
+        // Skip the actual settings paint; the old read must not serve a
+        // later frame just because the same logical row/visit reappears.
+        ctx.run_ui(egui::RawInput::default(),|ui|{
+            assert!(read_known(ui.ctx(),scope));
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(),|ui|{
+            assert!(!read_known(ui.ctx(),scope));
+        }).textures_delta.clear();
+    }
+    #[test]
     fn w50_reader_panel_stamp_and_unknown_preference_revoke_root_permission(){
         let ctx=egui::Context::default();
-        let scope=Scope{viewport:ctx.viewport_id(),visit:9,since:17,in_game:false};
+        let scope=Scope{viewport:ctx.viewport_id(),visit:9,since:17,in_game:false,wake:0};
         let other=Scope{visit:10,..scope};
         use crate::bigpicture::focus::reader::preference_read_known;
         assert!(preference_read_known(&ctx));
