@@ -510,6 +510,16 @@ fn process_start(pid: u32, stat: &str) -> Option<u64> {
     fields.nth(18)?.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
+fn probe_process_start(
+    command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
+    pid: u32,
+) -> Option<u64> {
+    let path = format!("/proc/{pid}/stat");
+    command("/usr/bin/cat", &[&path])
+        .as_deref()
+        .and_then(|stat| process_start(pid, stat))
+}
+
 fn sink_serials(raw: &str) -> BTreeMap<u32,u64> {
     let mut staging = BTreeMap::new();
     for block in raw.split("Sink #").skip(1) {
@@ -556,10 +566,7 @@ fn sample_pulse_tracks(
             || (starts.len() >= 16 && !starts.contains_key(&pid)) {
             continue;
         }
-        let start = *starts.entry(pid).or_insert_with(|| {
-            let path = format!("/proc/{pid}/stat");
-            command("/usr/bin/cat", &[&path]).as_deref().and_then(|s| process_start(pid, s))
-        });
+        let start = *starts.entry(pid).or_insert_with(|| probe_process_start(command, pid));
         if let Some(process_start) = start {
             receipt.track_owner = Some(PulseTrackOwner {
                 daemon_cookie: cookie, process_start, sink_serial,
@@ -572,6 +579,23 @@ fn sample_pulse_tracks(
         // never the old list's gain or mute. Passive mixer polling is unchanged.
         let mut latest = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
         retain_unchanged_track_owners(&sample.streams, &mut latest.streams);
+        // A stale Pulse row can outlive its process. Even an unchanged row in
+        // the second list cannot attest that its numeric PID is the same
+        // incarnation seen before that list. Recheck only the selected PID;
+        // losing its proof must not transfer authority to another track.
+        if let Some(pid) = only_pid
+            && let Some(&Some(earlier_birth)) = starts.get(&pid)
+            && latest.streams.iter().any(|row| row.pulse_receipt.is_some_and(|r| {
+                r.process_pid == Some(pid) && r.track_owner.is_some()
+            }))
+            && probe_process_start(command, pid) != Some(earlier_birth)
+        {
+            for receipt in latest.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
+                if receipt.process_pid == Some(pid) {
+                    receipt.track_owner = None;
+                }
+            }
+        }
         sample = latest;
     }
     if command("pactl", &["info"]).as_deref().and_then(server_cookie) != Some(cookie) {
@@ -2660,6 +2684,51 @@ mod tests {
                 _ => panic!("unexpected fake call {tool} {args:?}"),
             }), "{label}");
             assert_eq!((reads, writes), (2, 0), "{label}");
+        }
+    }
+
+    #[test]
+    fn w52_mixer_checks_process_birth_after_each_fresh_track_list() {
+        let picked = w15_stream(41, 74, 19, Some(38), "no");
+        let other = w15_stream(42, 75, 20, Some(62), "no")
+            .replace("fixture", "other-bin")
+            .replace("steam.app_id = \"42\"", "steam.app_id = \"43\"");
+        let before = format!("{picked}{other}");
+        let after = format!("{other}{}", w15_stream(41, 74, 19, Some(38), "yes"));
+        let intent = w15_intent(&before, TrackChange::Mute { was: false, set: true });
+
+        for (change_at, disappeared, accepted, expected_writes) in [
+            (None, false, true, 1),
+            (Some(2), false, false, 0),
+            (Some(4), false, false, 1),
+            (Some(4), true, false, 1),
+        ] {
+            let (mut lists, mut probes, mut writes) = (0, 0, 0);
+            let result = execute_pulse(&intent, 80, || true, |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("pactl", ["list", "sink-inputs"]) => {
+                    lists += 1;
+                    Some(if writes == 0 { before.clone() } else { after.clone() })
+                }
+                ("/usr/bin/cat", ["/proc/19/stat"]) => {
+                    probes += 1;
+                    assert_eq!(lists, probes, "each list must precede its process check");
+                    if Some(probes) == change_at {
+                        (!disappeared).then(|| w15_start(19, 900))
+                    } else {
+                        Some(w15_start(19, 732))
+                    }
+                }
+                ("pactl", ["set-sink-input-mute", "41", "1"]) => {
+                    assert_eq!((lists, probes, writes), (2, 2, 0));
+                    writes += 1;
+                    Some(String::new())
+                }
+                _ => panic!("unexpected fake call {tool} {args:?}"),
+            });
+            assert_eq!((result, writes), (accepted, expected_writes));
+            assert_eq!((lists, probes), if expected_writes == 0 { (2, 2) } else { (4, 4) });
         }
     }
 
