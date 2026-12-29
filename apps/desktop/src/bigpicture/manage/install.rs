@@ -1,7 +1,7 @@
 //! First installs share the game detail page's picker. Never treat a lost
 //! copy or a failed download as an invitation to choose a new destination.
 use super::*;
-use crate::builtin::library::MainAction;
+use crate::builtin::library::{InstallDepotEstimate, MainAction, install_depot_estimate};
 use crate::builtin::library::install_storage::{self, Picker, Probe};
 use crate::builtin::{is_soundtrack_app, is_soundtrack_entry};
 use local::odin_storage::{Space, StorageError};
@@ -110,22 +110,9 @@ fn record_install_location_qa(
     }
 }
 
+#[cfg(test)]
 fn estimated_install_bytes(app: Option<&model::OwnedApp>, platform: &str) -> u64 {
-    // The modal caches its plan and probe across frames. That is not a
-    // manifest snapshot: the current app may have acquired depots meanwhile.
-    app.map(|o| {
-            o.depots
-                .iter()
-                .filter(|d| {
-                    d.dlc_app.is_none()
-                        && !d.shared_install
-                        && (d.os.is_empty() || d.os.split(',').any(|x| x.trim() == platform))
-                })
-                .filter_map(|d| d.manifest("public").map(|m| m.1))
-                // Never wrap many large depot estimates into a small eligible install.
-                .fold(0_u64, u64::saturating_add)
-        })
-        .unwrap_or(0)
+    install_depot_estimate(app, platform).lower_bound
 }
 
 /// The host header and location rows must use the same current depot estimate,
@@ -143,9 +130,20 @@ pub(crate) fn install_location_readout(
     app: Option<&model::OwnedApp>, platform: &str, picker: &Picker,
     chosen: &Path, incomplete: bool,
 ) -> InstallLocationReadout {
-    let estimated_bytes = estimated_install_bytes(app, platform);
+    install_location_readout_with(
+        install_depot_estimate(app, platform), picker, chosen, incomplete,
+    )
+}
+
+fn install_location_readout_with(
+    estimate: InstallDepotEstimate, picker: &Picker, chosen: &Path, incomplete: bool,
+) -> InstallLocationReadout {
+    // The host displays Unknown for 0, independently of the existing
+    // numeric safety margin and comparison against the known subtotal.
+    let estimated_bytes = estimate.lower_bound;
     let mut readout = InstallLocationReadout {
-        estimated_bytes, required_bytes: install_required_bytes(estimated_bytes).ok(),
+        estimated_bytes: estimate.total.unwrap_or(0),
+        required_bytes: install_required_bytes(estimated_bytes).ok(),
         available_bytes: None, ready: false, issue: None,
     };
     if chosen.as_os_str().is_empty() {
@@ -734,16 +732,163 @@ fn paint_install_stack(ui: &Ui, bp: &mut BigPicture, key: Id, row: Rect, clip: R
     let x = row.left() + (zoo::CONTEXT_MENU_PAD_CSS + 28.0) * s;
     let width = (row.right() - x - zoo::CONTEXT_MENU_PAD_CSS * s).max(1.0);
     let title_font = w::font_medium(16.0 * s);
-    let title = install_title_for_width(&p, title, title_font.clone(), width);
     let ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
     let sub = if hit.focused { SpPalette::FOCUS_INK }
         else if selected { SpPalette::BLUE_8 } else { zoo::CONTEXT_MENU_IDLE_INK };
     let top = row.center().y - (24.0 * s + galley.size().y) * 0.5;
     paint::line(&p, pos2(x, top + 10.0 * s), Align2::LEFT_CENTER,
-        &title, title_font, ink, width);
+        title, title_font, ink, width);
     paint::line_galley(&p, pos2(x, top + 24.0 * s), Align2::LEFT_TOP,
         status, galley, sub);
     hit
+}
+
+/// Keep human row numbers stable across a recheck and reshuffle during
+/// this visit. These local IDs don't attest to storage or escape the UI.
+#[derive(Clone, Default)]
+struct InstallOrdinals(std::collections::HashMap<Id, usize>);
+
+impl InstallOrdinals {
+    fn number(&mut self, path: &Path) -> usize {
+        let next = self.0.len() + 1;
+        *self.0.entry(Id::unique(("install-path-number", path))).or_insert(next)
+    }
+}
+
+fn install_target_title(path: &Path, main: &Path, probe: &Probe, number: usize) -> String {
+    use std::fmt::Write as _;
+    let mount = probe.as_ref().ok().map(|(volume, _)| volume.mount_point());
+    let role = install_storage::location(path, main, mount);
+    // Do not silently turn two different non-Unicode paths into U+FFFD,
+    // or let a path newline replace the real status line in the review.
+    let mut title = format!("{number} · {role}   ·   ");
+    for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                title.extend(ch.escape_default());
+            } else {
+                title.push(ch);
+            }
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(&mut title, "\\x{byte:02x}");
+        }
+    }
+    title
+}
+
+fn install_compact_title_width(p: &egui::Painter, width: f32, s: f32, status: &str, stacked: bool) -> f32 {
+    use super::super::steam_ui::modals::zoo;
+    let padding = 2.0 * zoo::CONTEXT_MENU_PAD_CSS * s;
+    let status_width = if stacked { 0.0 } else {
+        12.0 * s + paint::text_width(p, status, w::font(15.0 * s))
+            .min(((width - padding) * 0.42).max(1.0))
+    };
+    (width - padding - 28.0 * s - status_width).max(1.0)
+}
+
+fn install_readable_galley(
+    p: &egui::Painter, title: &str, status: &str, width: f32, s: f32,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        format!("{title}\n{status}"), w::font(15.0 * s), egui::Color32::PLACEHOLDER,
+        width.max(1.0),
+    );
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    p.layout_job(job)
+}
+
+fn install_summary_lines_fit(p: &egui::Painter, clip: Rect,
+    title: (&str, egui::FontId, egui::Pos2), status: (&str, egui::FontId, egui::Pos2),
+) -> bool {
+    let bounds = |(text, font, at): (&str, egui::FontId, egui::Pos2)| {
+        let galley = paint::layout_line(p, text, font, egui::Color32::WHITE, clip.width());
+        if galley.elided { return None; }
+        let layout = Align2::LEFT_CENTER.anchor_size(at, galley.size());
+        let ink = galley.mesh_bounds.translate(layout.min.to_vec2() - galley.rect.min.to_vec2());
+        Some(if ink.is_positive() { layout.union(ink) } else { layout })
+    };
+    bounds(title).zip(bounds(status)).is_some_and(|(title, status)| {
+        title.bottom() <= status.top()
+            && install_row_fully_visible(title, clip) && install_row_fully_visible(status, clip)
+    })
+}
+
+fn install_line_bounds(galley: &egui::Galley, origin: egui::Pos2) -> Vec<Rect> {
+    galley.rows.iter().filter_map(|row| {
+        let logical = row.rect().translate(origin.to_vec2());
+        let ink = row.visuals.mesh_bounds.translate((origin + row.pos.to_vec2()).to_vec2());
+        let bounds = if ink.is_positive() { logical.union(ink) } else { logical };
+        bounds.is_positive().then_some(bounds)
+    }).collect()
+}
+
+#[derive(Clone)]
+struct InstallReadableProof {
+    key: Id,
+    batch: Weak<Results>,
+    frame: u64,
+    seen_lines: Vec<bool>,
+}
+
+impl InstallReadableProof {
+    fn observe(previous: Option<&Self>, key: Id, batch: &Arc<Results>, frame: u64,
+        lines: &[Rect], clip: Rect) -> Self
+    {
+        let batch = Arc::downgrade(batch);
+        let mut seen_lines = previous.filter(|old| {
+            old.key == key && old.batch.ptr_eq(&batch) && old.seen_lines.len() == lines.len()
+                && old.frame.checked_add(1) == Some(frame)
+        }).map_or_else(|| vec![false; lines.len()], |old| old.seen_lines.clone());
+        for (seen, rect) in seen_lines.iter_mut().zip(lines) {
+            *seen |= install_row_fully_visible(*rect, clip);
+        }
+        Self { key, batch, frame, seen_lines }
+    }
+
+    fn complete(&self) -> bool {
+        !self.seen_lines.is_empty() && self.seen_lines.iter().all(|shown| *shown)
+    }
+}
+
+// A non-installing continuation inside the existing scroll owner. A
+// controller can reach each measured line; touch uses that same scroll
+// area. None of these focus stops is a disk selection or an Install action.
+#[allow(clippy::too_many_arguments)]
+fn draw_install_readable(
+    ui: &Ui, bp: &mut BigPicture, key: Id, left: f32, y: &mut f32, width: f32,
+    clip: Rect, title: &str, status: &str, usable: bool, s: f32,
+) -> (Vec<Rect>, bool) {
+    use super::super::steam_skin::SpPalette;
+    let pad = (12.0 * s).min(width * 0.1);
+    let galley = install_readable_galley(ui.painter(), title, status, width - 2.0 * pad, s);
+    let origin = pos2(left + pad, *y);
+    let lines = install_line_bounds(&galley, origin);
+    for (index, &line) in lines.iter().enumerate() {
+        let stop = Rect::from_min_max(pos2(left, line.top()), pos2(left + width, line.bottom()));
+        let hit = bp.focus.item(ui, key.with(("read-line", index)), stop, clip, Place::Page);
+        if hit.focused {
+            bp.focus.ring_around_clipped(stop, 0.0, clip);
+            if !bp.focus.by_pointer && (bp.focus.moved || bp.focus.last_dir.is_some() || hit.activated)
+                && !install_row_fully_visible(stop, clip)
+            {
+                ui.scroll_to_rect(stop, None);
+            }
+        }
+    }
+    let ink = if usable { SpPalette::HIGH_EMPHASIS } else { SpPalette::AMBER };
+    let p = ui.painter().with_clip_rect(clip);
+    let full = !galley.elided;
+    let height = galley.size().y.max(if galley.mesh_bounds.is_positive() { galley.mesh_bounds.bottom() } else { 0.0 });
+    let rect = Rect::from_min_size(origin, vec2(galley.size().x, height));
+    if rect.intersect(clip).is_positive() {
+        // Real path text is shown locally, not recorded as a QA focus label.
+        p.galley(origin, galley, ink);
+    }
+    *y += height;
+    (lines, full)
 }
 
 fn install_display_status(incomplete: bool, probe: &Probe, estimated: u64,
@@ -892,9 +1037,10 @@ pub(crate) fn locations(
             }
         }
     }
-    let selected_readout = install_location_readout(app, platform, picker, chosen,
+    let estimate = install_depot_estimate(app, platform);
+    let selected_readout = install_location_readout_with(estimate, picker, chosen,
         f.app.local.incomplete_scans.iter().any(|path| path.as_path() == chosen));
-    let estimated_bytes = selected_readout.estimated_bytes;
+    let estimated_bytes = estimate.lower_bound;
     let review = (f.app.state.launch_epoch, bp.page_focus_epoch, platform, estimated_bytes);
     let rows = picker.rows.clone();
     let ready = rows.get();
@@ -935,7 +1081,11 @@ pub(crate) fn locations(
     let mut details = Details::default();
     let mut steam_detail = None;
     let mut presented_now = None;
+    let mut current_presentation = None;
     let mut revealed_now = Vec::new();
+    let readable_key = seen_key.with("readable-lines");
+    let old_readable = ui.ctx().data(|data| data.get_temp::<InstallReadableProof>(readable_key));
+    let mut readable_now = None;
     let caller_scale = if steam_skin {
         super::super::screens::steam_views_scale(bp, ui, f)
     } else {
@@ -954,6 +1104,22 @@ pub(crate) fn locations(
         // Keep the path as the user's intent, never the pre-unplug approval.
         // Even the same card returning at the same path must be picked again.
         let listed = entries.iter().find(|(path, _)| path == chosen);
+        let missing = had_choice && listed.is_none();
+        let missing_probe = Err(StorageError::Unavailable);
+        let entry_rows = || entries.iter().map(|(path, probe)| (path.as_path(), probe, false))
+            .chain(missing.then_some((chosen, &missing_probe, true)));
+        let number_key = Id::unique(("install-ordinals", ui.ctx().viewport_id()));
+        let retain_numbers = owner_view && retained_pass && ui.is_visible();
+        let numbers = ui.ctx().data_mut(|data| {
+            let mut ordinals = data.get_temp::<(InstallVisit, InstallOrdinals)>(number_key)
+                .filter(|(old_visit, _)| *old_visit == visit).map(|(_, values)| values)
+                .unwrap_or_default();
+            let numbers: Vec<_> = entry_rows().map(|(path, _, _)| ordinals.number(path)).collect();
+            if retain_numbers {
+                data.insert_temp(number_key, (visit, ordinals));
+            }
+            numbers
+        });
         if let Some((_, path, ..)) = bp.install.as_mut() && path.as_path() == chosen {
             withdraw_unavailable_approval(picker, path, listed.map(|(_, probe)| probe), selected_readout.ready);
         }
@@ -971,46 +1137,52 @@ pub(crate) fn locations(
                 && probe.as_ref().is_ok_and(|(_, space)| preflight_space(*space, estimated_bytes).is_ok())
         });
         let list_height = if steam_skin {
-            let rows = entries.len().max(1) + (had_choice && listed.is_none()) as usize;
+            let count = entries.len().max(1) + usize::from(missing);
             let recover_h = if recovery_needed { (58.0 * s).max(44.0) + 14.0 * s } else { 0.0 };
-            let extra: f32 = entries.iter().map(|(path, probe)| {
+            let mut scroll_details = false;
+            let extra: f32 = entry_rows().zip(&numbers).map(|((path, probe, _), &number)| {
                 let (_, status, _) = install_display_status(
-                    f.app.local.incomplete_scans.contains(path), probe, estimated_bytes,
+                    f.app.local.incomplete_scans.iter().any(|item| item.as_path() == path), probe, estimated_bytes,
                     path == chosen, picker.marks_selected(chosen, path, probe));
                 let stack = install_status_stack(ui.painter(), width, ms, &status);
-                install_status_row_height(steam_row_h, ms, stack.as_deref()) - steam_row_h
+                let height = install_status_row_height(steam_row_h, ms, stack.as_deref());
+                let title = install_target_title(path, &f.app.local.steam_root, probe, number);
+                let text_w = install_compact_title_width(ui.painter(), width, ms, &status, stack.is_some());
+                scroll_details |= !install_stack_in_row(height, list_budget, outer_scroll)
+                    || paint::text_width(ui.painter(), &title, w::font_medium(16.0 * ms)) > text_w;
+                height - steam_row_h
             }).sum();
-            let missing_extra = if had_choice && listed.is_none() {
-                let stack = install_status_stack(ui.painter(), width, ms,
-                    t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage."));
-                install_status_row_height(steam_row_h, ms, stack.as_deref()) - steam_row_h
-            } else { 0.0 };
-            (rows as f32 * (steam_row_h + steam_row_gap) + recover_h + extra + missing_extra).min(list_budget)
+            if scroll_details {
+                list_budget
+            } else {
+                (count as f32 * (steam_row_h + steam_row_gap) + recover_h + extra).min(list_budget)
+            }
         } else {
             0.0
         };
         let mut draw_rows = |ui: &mut Ui, y: &mut f32| {
             let row_width = if steam_skin { width.min(ui.available_width()).max(1.0) } else { width };
             let clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
-            for (index, (path, probe)) in entries.iter().enumerate() {
+            for ((path, probe, missing), &number) in entry_rows().zip(&numbers) {
                 // A release can arrive several frames after a card swap.
-                let key = Id::unique(("bp-install-lib", owner, id, first, path));
-                let incomplete = f.app.local.incomplete_scans.contains(path);
+                let key = if missing { refresh.with(("missing", path)) }
+                    else { Id::unique(("bp-install-lib", owner, id, first, path)) };
+                let incomplete = !missing && f.app.local.incomplete_scans.iter()
+                    .any(|item| item.as_path() == path);
                 let matches = picker.marks_selected(chosen, path, probe);
                 let (usable, status, awaiting_reselect) = install_display_status(
                     incomplete, probe, estimated_bytes, path == chosen, matches);
                 let is_chosen = matches || (path == chosen && !usable);
                 // A replacement at the same path must not inherit preferred focus.
-                targets.add(key, usable, is_chosen);
+                if !missing { targets.add(key, usable, is_chosen); }
                 let selected = usable && matches;
-                let folder = install_storage::destination(path, &f.app.local.steam_root, probe);
-                let title = format!("{} · {folder}", index + 1);
+                let title = install_target_title(path, &f.app.local.steam_root, probe, number);
                 let canonical = probe.as_ref().ok().map(|(lib_id, _)| lib_id.canonical_root());
                 // The installed rows are cached, not measured by the current probe.
                 // A removable/secondary library snapshot has no atomic mount stamp,
                 // so only show the existing installed-media summary for the fixed
                 // main root on its verified root filesystem, not a reinserted drive.
-                let media = if path == &f.app.local.steam_root
+                let media = if !missing && path == f.app.local.steam_root.as_path()
                     && probe.as_ref().is_ok_and(|(volume, _)| volume.mount_point() == Path::new("/"))
                     && storage_media_has_scan_identity(incomplete, probe, local::odin_storage::scanned_library(path).ok().as_ref())
                 {
@@ -1019,10 +1191,19 @@ pub(crate) fn locations(
                     None
                 };
                 let mut stack = if steam_skin { install_status_stack(ui.painter(), row_width, ms, &status) } else { None };
-                let spill = if steam_skin && !install_stack_in_row(
-                    install_status_row_height(steam_row_h, ms, stack.as_deref()), list_budget, outer_scroll) {
-                    stack.take()
-                } else { None };
+                let status_spills = steam_skin && !install_stack_in_row(
+                    install_status_row_height(steam_row_h, ms, stack.as_deref()), list_budget, outer_scroll);
+                if status_spills { stack = None; }
+                let title_font = w::font_medium(16.0 * ms);
+                let title_w = install_compact_title_width(ui.painter(), row_width, ms, &status, stack.is_some());
+                let status_clips = stack.as_ref().is_some_and(|lines| lines.elided
+                    || lines.size().x > title_w || lines.mesh_bounds.right() > title_w);
+                let long = steam_skin && (status_spills || status_clips
+                    || paint::text_width(ui.painter(), &title, title_font.clone()) > title_w);
+                let presentation = key.with(("install-readable", &title, &status,
+                    row_width.to_bits(), ms.to_bits(), estimate.total, long));
+                if selected { current_presentation = Some(presentation); }
+
                 let row_h = if steam_skin { install_status_row_height(steam_row_h, ms, stack.as_deref()) } else { (62.0 * s).max(44.0) };
                 let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
                 let row_rect = Rect::from_min_size(pos2(left, *y), vec2(row_width, row_h));
@@ -1032,18 +1213,12 @@ pub(crate) fn locations(
                     // shaping long labels until those rows actually scroll in.
                     bp.focus.item(ui, key, row_rect, clip, Place::Page)
                 } else if let Some(galley) = stack {
+                    let fit = install_title_for_width(ui.painter(), &title, title_font, title_w);
                     paint_install_stack(ui, bp, key, row_rect, clip,
-                        if selected { icons::CHECK } else { icons::DRIVES }, &title, &status,
+                        if selected { icons::CHECK } else { icons::DRIVES }, &fit, &status,
                         selected, ms, galley)
                 } else if steam_skin {
-                    use super::super::steam_ui::modals::zoo;
-                    let padding = 2.0 * zoo::CONTEXT_MENU_PAD_CSS * ms;
-                    let status_width = paint::text_width(ui.painter(), &status, w::font(15.0 * ms))
-                        .min(((row_width - padding) * 0.42).max(1.0));
-                    let title_width = (row_width - padding - status_width - 40.0 * ms).max(1.0);
-                    let fit = install_title_for_width(
-                        ui.painter(), &title, w::font_medium(16.0 * ms), title_width,
-                    );
+                    let fit = install_title_for_width(ui.painter(), &title, title_font, title_w);
                     super::super::steam_ui::modals::zoo::zoo_action_row(
                         ui,
                         &mut bp.focus,
@@ -1061,8 +1236,8 @@ pub(crate) fn locations(
                     super::steam_or_aurora_row(bp, ui, f, key, Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
                         if selected { icons::CHECK } else { icons::DRIVES }, &title, &status, selected, false)
                 };
-                if visible {
-                    record_install_location_qa(&hit, key, path, &f.app.local.steam_root, index);
+                if visible && !missing {
+                    record_install_location_qa(&hit, key, path, &f.app.local.steam_root, number - 1);
                 }
                 if steam_skin && !visible && hit.focused && !bp.focus.by_pointer
                     && (bp.focus.last_dir.is_some() || !shown || hit.activated)
@@ -1079,7 +1254,7 @@ pub(crate) fn locations(
                 let fully_revealed = install_row_fully_visible(row_rect, clip)
                     && hit.response.as_ref().is_some_and(|r|
                         r.enabled() && r.rect == row_rect && r.interact_rect == row_rect);
-                let target_active = input_active && !ui.ctx().will_discard()
+                let target_active = !missing && input_active && !ui.ctx().will_discard()
                     && ui.is_visible() && fully_revealed;
                 let previous = previously_revealed.iter().copied().find(|old| old.same_presentation(target));
                 let can_select = target_active && shown && !changed && !bp.focus.moved && previous.is_some();
@@ -1110,21 +1285,26 @@ pub(crate) fn locations(
                     }
                     changed = true;
                 }
-                let mut review_visible = selected && install_row_fully_visible(row_rect, clip);
+                // A visible compact row only counts if it actually showed
+                // the full path AND status, not a middle ellipsis.
+                let mut reviewed = selected && !long && install_row_fully_visible(row_rect, clip);
                 *y += row_h + row_gap;
-                if let Some(galley) = spill {
-                    use super::super::steam_skin::SpPalette;
-                    use super::super::steam_ui::modals::zoo;
-                    let x = left + (zoo::CONTEXT_MENU_PAD_CSS + 28.0) * ms;
-                    let p = ui.painter().with_clip_rect(clip);
-                    let ink = if usable { SpPalette::GREYNEUTRAL_12 } else { SpPalette::AMBER };
-                    let status_rect = paint::line_galley(&p, pos2(x, *y), Align2::LEFT_TOP,
-                        &status, galley, ink);
-                    review_visible &= install_row_fully_visible(status_rect, clip);
-                    *y = status_rect.bottom() + row_gap;
+                if long {
+                    let (lines, unelided) = draw_install_readable(ui, bp, presentation, left, y,
+                        row_width, clip, &title, &status, usable && !awaiting_reselect, ms);
+                    *y += row_gap;
+                    if selected && unelided && input_active && !changed
+                        && ui.is_visible() && !ui.ctx().will_discard()
+                    {
+                        let proof = InstallReadableProof::observe(
+                            old_readable.as_ref(), presentation, &rows, frame, &lines, clip,
+                        );
+                        reviewed = proof.complete();
+                        readable_now = Some(proof);
+                    }
                 }
-                if review_visible {
-                    presented_now = Some(key);
+                if reviewed && !changed {
+                    presented_now = Some(presentation);
                 }
             }
             if entries.is_empty() {
@@ -1134,44 +1314,6 @@ pub(crate) fn locations(
                     );
                 } else {
                     heading(ui, f, y, t!("No library folders found"));
-                }
-            }
-            if had_choice && listed.is_none() {
-                // Keep an identifiable, non-dispatching row even when discovery
-                // no longer returns this mount. Recheck stays the focus fallback.
-                let title = chosen.display().to_string();
-                let status = t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.");
-                let mut stack = if steam_skin { install_status_stack(ui.painter(), row_width, ms, status) } else { None };
-                let spill = if steam_skin && !install_stack_in_row(
-                    install_status_row_height(steam_row_h, ms, stack.as_deref()), list_budget, outer_scroll) {
-                    stack.take()
-                } else { None };
-                let height = if steam_skin { install_status_row_height(steam_row_h, ms, stack.as_deref()) } else { (62.0 * s).max(44.0) };
-                let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
-                let rect = Rect::from_min_size(pos2(left, *y), vec2(row_width, height));
-                let key = refresh.with(("missing", chosen));
-                let hit = if let Some(galley) = stack {
-                    paint_install_stack(ui, bp, key, rect, clip, icons::DRIVES,
-                        &title, status, false, ms, galley)
-                } else {
-                    super::steam_or_aurora_row(bp, ui, f, key, rect, icons::DRIVES,
-                        &title, status, false, false)
-                };
-                // A settled missing result is not "Checking storage..." and
-                // cannot substitute the first attached drive's details.
-                let visible = install_row_fully_visible(rect, clip);
-                if steam_skin && !visible && hit.focused && !bp.focus.by_pointer
-                    && (bp.focus.last_dir.is_some() || !shown || hit.activated)
-                {
-                    ui.scroll_to_rect(rect, None);
-                }
-                details.observe(&title, status, None, false, true, hit.focused && visible);
-                *y += height + row_gap;
-                if let Some(galley) = spill {
-                    let x = left + (super::super::steam_ui::modals::zoo::CONTEXT_MENU_PAD_CSS + 28.0) * ms;
-                    let p = ui.painter().with_clip_rect(clip);
-                    *y = paint::line_galley(&p, pos2(x, *y), Align2::LEFT_TOP,
-                        status, galley, super::super::steam_skin::SpPalette::AMBER).bottom() + row_gap;
                 }
             }
             if steam_skin && recovery_needed && recovery_input && shown && !changed {
@@ -1277,32 +1419,31 @@ pub(crate) fn locations(
             let top_font = w::font_semibold(14.0 * ms);
             let top_line = install_title_for_width(&p, &detail.title, top_font.clone(), text_w);
             let bottom_line = status_detail(detail.usable, &detail.status).unwrap_or_default();
-            // A complete visible selected summary can also witness the
-            // refreshed capacity when the user is at the action footer.
-            // Do not let a focused different/unapproved drive, clipped
-            // control or elided identity/reason stand in for the selection.
-            if detail.chosen && detail.usable && !bottom_line.is_empty()
-                && top_line == detail.title && install_row_fully_visible(summary_rect, clip)
-                && paint::text_width(&p, &bottom_line, w::font(13.0 * ms)) <= text_w
-            {
-                presented_now = targets.selected;
-            }
             let text_rect = Rect::from_min_max(
                 pos2(summary_rect.left() + pad_x, summary_rect.top()),
                 pos2(summary_rect.left() + pad_x + text_w, summary_rect.bottom()),
             ).intersect(clip);
-            if text_rect.is_positive() {
-                let full = match &detail.media {
-                    Some(media) => format!("{}\n{bottom_line}\n{media}", detail.title),
-                    None => format!("{}\n{bottom_line}", detail.title),
-                };
-                ui.interact(text_rect, refresh.with("details"), egui::Sense::hover())
-                    .on_hover_text(full);
+            let title_at = pos2(summary_rect.left() + pad_x,
+                summary_rect.top() + steam_summary_h * 0.23);
+            let status_at = pos2(summary_rect.left() + pad_x,
+                summary_rect.top() + steam_summary_h * if detail.media.is_some() { 0.52 } else { 0.70 });
+            let status_font = w::font(13.0 * ms);
+            // A genuinely complete selected summary can also witness the
+            // new sample at the footer, but never clipped or elided ink.
+            if detail.chosen && detail.usable && !bottom_line.is_empty()
+                && top_line == detail.title && install_row_fully_visible(summary_rect, clip)
+                && install_summary_lines_fit(&p, text_rect, (&top_line, top_font.clone(), title_at),
+                    (&bottom_line, status_font.clone(), status_at))
+            {
+                presented_now = current_presentation;
             }
+            // The summary is compact chrome, not the only means of reading
+            // a path. The full in-list continuation is reachable without hover.
+            let p = p.with_clip_rect(text_rect);
             let status_ink = if detail.usable { SpPalette::BLUE_8 } else { SpPalette::AMBER };
             paint::line(
                 &p,
-                pos2(summary_rect.left() + pad_x, summary_rect.top() + steam_summary_h * 0.23),
+                title_at,
                 Align2::LEFT_CENTER,
                 &top_line,
                 top_font,
@@ -1312,10 +1453,10 @@ pub(crate) fn locations(
             if !bottom_line.is_empty() {
                 paint::line(
                     &p,
-                    pos2(summary_rect.left() + pad_x, summary_rect.top() + steam_summary_h * if detail.media.is_some() { 0.52 } else { 0.70 }),
+                    status_at,
                     Align2::LEFT_CENTER,
                     &bottom_line,
-                    w::font(13.0 * ms),
+                    status_font,
                     status_ink,
                     text_w,
                 );
@@ -1381,14 +1522,19 @@ pub(crate) fn locations(
     let input_active = input_active && !ui.ctx().will_discard();
     if input_active {
         ui.ctx().data_mut(|data| {
+            if let Some(proof) = readable_now.filter(|_| !changed) {
+                data.insert_temp(readable_key, proof);
+            } else {
+                data.remove::<InstallReadableProof>(readable_key);
+            }
             if let Some(mut seen) = data.get_temp::<Seen>(seen_key)
                 && seen.owner == owner && seen.app == id && seen.review == review && seen.frame == frame
                 && seen.batch.ptr_eq(&Arc::downgrade(&rows))
             {
-                if let Some(presented) = presented_now {
-                    seen.presented = Some(presented);
-                }
-                if !changed {
+                if changed {
+                    seen.presented = None;
+                } else {
+                    if let Some(presented) = presented_now { seen.presented = Some(presented); }
                     seen.target_rows = revealed_now.into();
                 }
                 data.insert_temp(seen_key, seen);
@@ -1399,7 +1545,7 @@ pub(crate) fn locations(
         }
     }
     let Some((app, path, shortcut, platform)) = &bp.install else { return Location::Review };
-    let reviewed = reviewed_footer_target(targets.selected, previously_presented, outer_scroll, recheck.1);
+    let reviewed = reviewed_footer_target(current_presentation, previously_presented, outer_scroll, recheck.1);
     confirmation(reviewed, input_active && shown && !changed
         && selected_readout.ready && *app == id && path == chosen, *shortcut, platform)
 }
@@ -3033,6 +3179,101 @@ mod tests {
             let used = 2.0 * (row_h + row_gap) + summary_h + row_gap;
             assert!(used <= card_h * 0.42 + 4.0 * ms, "locations section {used} too tall for D01 card {card_h}");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod install_readable_tests {
+    use super::*;
+
+    #[test]
+    fn w52_install_long_path_retains_middle_identity_and_full_status_at_scaled_widths() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let common = "same_shared_prefix_".repeat(8);
+            let a = PathBuf::from(format!("/media/{common}/left-secret/{common}/steamapps"));
+            let b = PathBuf::from(format!("/media/{common}/right-secret/{common}/steamapps"));
+            let mut numbers = InstallOrdinals::default();
+            let a_number = numbers.number(&a);
+            let b_number = numbers.number(&b);
+            assert_ne!(a_number, b_number);
+            assert_eq!(numbers.number(&b), b_number);
+            assert_eq!(numbers.number(&a), a_number);
+            let unavailable = Err(StorageError::Unavailable);
+            let title = |path: &Path, number| {
+                install_target_title(path, Path::new("/not-this-library"), &unavailable, number)
+            };
+            for scale in [1.25, 1.5] {
+                let width = 218.0;
+                let note = "Storage changed. Select the library again.";
+                for (text, different) in [(title(&a, a_number), "left-secret"), (title(&b, b_number), "right-secret")] {
+                    let g = install_readable_galley(ui.painter(), &text, note, width, scale);
+                    assert!(!g.elided && g.rows.len() > 2);
+                    assert_eq!(g.text(), format!("{text}\n{note}"));
+                    let painted: String = g.rows.iter().map(|row| row.text()).collect();
+                    assert!(painted.contains(different) && painted.ends_with("again."));
+                    let rects = install_line_bounds(&g, pos2(12.0, 2.0));
+                    assert_eq!(rects.len(), g.rows.len());
+                    assert!(rects.iter().all(|rect| rect.is_finite() && rect.is_positive()
+                        && rect.left() >= 10.0 && rect.right() <= 12.0 + width + 2.0));
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_install_readable_receipt_needs_every_complete_line_and_never_crosses_remount() {
+        let a = Arc::new(Results::new());
+        let remount = Arc::new(Results::new());
+        let key = Id::unique("one mounted destination and layout");
+        let rows = [
+            Rect::from_min_max(pos2(3.0, 0.0), pos2(80.0, 17.0)),
+            Rect::from_min_max(pos2(3.0, 17.0), pos2(84.0, 34.0)),
+            Rect::from_min_max(pos2(3.0, 34.0), pos2(76.0, 51.0)),
+        ];
+        let clip = |top, bottom| Rect::from_min_max(pos2(0.0, top), pos2(90.0, bottom));
+        let first = InstallReadableProof::observe(None, key, &a, 10, &rows, clip(0.0, 32.0));
+        assert_eq!(first.seen_lines, [true, false, false]);
+        assert!(!first.complete());
+        let complete = InstallReadableProof::observe(Some(&first), key, &a, 11, &rows, clip(17.0, 51.0));
+        assert!(complete.complete(), "real scroll exposes remaining lines without a second approval");
+        let corrupt = clip(17.0, 51.0).intersect(Rect::from_min_max(pos2(0.0, 0.0), pos2(81.0, 51.0)));
+        assert!(!InstallReadableProof::observe(Some(&first), key, &a, 11, &rows, corrupt).complete());
+        for (other, batch, frame) in [
+            (key.with("different layout or receipt"), &a, 11),
+            (key, &remount, 11),
+            (key, &a, 12),
+        ] {
+            assert!(!InstallReadableProof::observe(
+                Some(&first), other, batch, frame, &rows, clip(17.0, 51.0),
+            ).complete());
+        }
+    }
+
+    #[test]
+    fn w52_install_unknown_total_preserves_conservative_space_bound() {
+        let app = model::OwnedApp {
+            depots: vec![
+                model::DepotInfo {
+                    os: "windows".into(), manifests: vec![("public".into(), 1, 96 << 20)],
+                    ..Default::default()
+                },
+                model::DepotInfo { os: "windows".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let readout = install_location_readout(Some(&app), "windows", &Picker::default(),
+            Path::new(""), false);
+        assert_eq!(readout.estimated_bytes, 0, "header must show Unknown");
+        assert_eq!(readout.required_bytes, install_required_bytes(96 << 20).ok());
+        assert!(!readout.ready && readout.available_bytes.is_none());
+        let overflow = InstallDepotEstimate { lower_bound: u64::MAX, total: None };
+        let full = install_location_readout_with(overflow, &Picker::default(), Path::new(""), false);
+        assert_eq!(full.estimated_bytes, 0);
+        assert_eq!(full.required_bytes, None);
+        assert!(!full.ready);
     }
 }
 

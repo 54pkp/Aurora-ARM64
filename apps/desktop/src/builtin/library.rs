@@ -7339,10 +7339,11 @@ impl Library {
                             }
                         } else if let Some(o) = &owned {
                             let platform = client::download::default_platform(o);
-                            let size: u64 = o.depots.iter().filter(|d| d.dlc_app.is_none() && !d.shared_install && (d.os.is_empty() || d.os.split(',').any(|x| x.trim() == platform))).filter_map(|d| d.manifest("public").map(|m| m.1)).sum();
-                            if size > 0 {
-                                w::stat(ui, t, t!("Download size"), &format!("≈ {}", ui::bytes(size)));
-                            }
+                            let size = install_depot_estimate(Some(o), platform)
+                                .total.filter(|&size| size > 0)
+                                .map(|size| format!("≈ {}", ui::bytes(size)))
+                                .unwrap_or_else(|| t!("Unknown").to_owned());
+                            w::stat(ui, t, t!("Download size"), &size);
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7910,16 +7911,18 @@ impl Library {
                 }
             }
             ui.add_space(8.0);
-            let size = dlg.size(ctx);
-            if size > 0 {
+            let estimate = dlg.size(ctx);
+            if let Some(size) = estimate.total.filter(|&size| size > 0) {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 ui.label(w::text(format!("{}   {}", t!("Estimated size"), ui::bytes(size)), 13.5, t.text));
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 ui.label(w::text(t!("Space required: {size}", size = ui::bytes(size)), 13.5, t.text));
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                if fs4_free(&dlg.library).is_some_and(|f| f < size) {
-                    ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Not enough free space on this drive.")), 13.0, t.danger));
-                }
+            } else {
+                ui.label(w::text(format!("{}   {}", t!("Estimated size"), t!("Unknown")), 13.5, t.text_dim));
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if estimate.lower_bound > 0 && fs4_free(&dlg.library).is_some_and(|free| free < estimate.lower_bound) {
+                ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Not enough free space on this drive.")), 13.0, t.danger));
             }
             ui.add_space(6.0);
             w::check(ui, t, &mut dlg.desktop, t!("Create a desktop shortcut"));
@@ -9558,15 +9561,116 @@ impl InstallDialog {
         }
     }
 
-    /// Download size of the chosen build (base game, no DLC).
-    fn size(&self, ctx: &Ctx) -> u64 {
-        let os = self.platform.as_str();
-        ctx.state
-            .apps
-            .as_ref()
-            .and_then(|a| a.get(&self.app))
-            .map(|o| o.depots.iter().filter(|d| d.dlc_app.is_none() && !d.shared_install && (d.os.is_empty() || d.os.split(',').any(|x| x.trim() == os))).filter_map(|d| d.manifest("public").map(|m| m.1)).sum())
-            .unwrap_or(0)
+    /// Download size evidence of the chosen build (base game, no DLC).
+    fn size(&self, ctx: &Ctx) -> InstallDepotEstimate {
+        install_depot_estimate(
+            ctx.state.apps.as_ref().and_then(|apps| apps.get(&self.app)),
+            self.platform.as_str(),
+        )
+    }
+}
+
+/// A known subtotal is still useful for a conservative existing free-space
+/// check, but it is not the displayable total of an incomplete PICS result.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct InstallDepotEstimate {
+    pub(crate) lower_bound: u64,
+    pub(crate) total: Option<u64>,
+}
+
+pub(crate) fn install_depot_estimate(
+    app: Option<&model::OwnedApp>, platform: &str,
+) -> InstallDepotEstimate {
+    let Some(app) = app else { return InstallDepotEstimate::default() };
+    let mut lower_bound = 0_u64;
+    let mut complete = true;
+    let mut any = false;
+    for depot in app.depots.iter().filter(|depot| {
+        depot.dlc_app.is_none() && !depot.shared_install
+            && (depot.os.is_empty() || depot.os.split(',').any(|os| os.trim() == platform))
+    }) {
+        any = true;
+        let Some((gid, bytes)) = depot.manifest("public") else {
+            complete = false;
+            continue;
+        };
+        // PICS may supply zero for a missing size. A numeric subtotal from
+        // other depots must not pass as the size of the full chosen build.
+        complete &= gid != 0 && bytes != 0;
+        match lower_bound.checked_add(bytes) {
+            Some(next) => lower_bound = next,
+            None => {
+                lower_bound = u64::MAX;
+                complete = false;
+            }
+        }
+    }
+    InstallDepotEstimate {
+        lower_bound,
+        total: (any && complete).then_some(lower_bound),
+    }
+}
+
+#[cfg(test)]
+mod install_estimate_tests {
+    use super::*;
+
+    fn sample(os: &str, manifest: Option<(u64, u64)>) -> model::DepotInfo {
+        model::DepotInfo {
+            os: os.to_owned(),
+            manifests: manifest.into_iter()
+                .map(|(gid, bytes)| ("public".to_owned(), gid, bytes)).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w52_install_estimate_keeps_filters_and_distinguishes_incomplete_from_total() {
+        let empty = InstallDepotEstimate::default();
+        assert_eq!(install_depot_estimate(None, "linux"), empty);
+        assert_eq!(install_depot_estimate(Some(&model::OwnedApp::default()), "linux"), empty);
+        let app = model::OwnedApp {
+            depots: vec![
+                sample("windows", Some((1, 29))),
+                sample("macos, linux", Some((2, 11))),
+                sample("", Some((3, 7))),
+                model::DepotInfo { dlc_app: Some(42), ..sample("", None) },
+                model::DepotInfo { shared_install: true, ..sample("", Some((4, u64::MAX))) },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(install_depot_estimate(Some(&app), "linux"),
+            InstallDepotEstimate { lower_bound: 18, total: Some(18) });
+        assert_eq!(install_depot_estimate(Some(&app), "windows"),
+            InstallDepotEstimate { lower_bound: 36, total: Some(36) });
+        for manifest in [None, Some((0, 0)), Some((5, 0)), Some((0, 3))] {
+            let mut partial = app.clone();
+            partial.depots.push(sample("linux", manifest));
+            assert_eq!(install_depot_estimate(Some(&partial), "linux"),
+                InstallDepotEstimate {
+                    lower_bound: 18 + manifest.map_or(0, |(_, bytes)| bytes),
+                    total: None,
+                });
+            assert_eq!(install_depot_estimate(Some(&partial), "windows").total, Some(36));
+        }
+    }
+
+    #[test]
+    fn w52_install_estimate_saturates_gate_but_never_displays_overflow_as_total() {
+        for sizes in [[u64::MAX - 7, 8], [8, u64::MAX - 7], [u64::MAX, u64::MAX]] {
+            let app = model::OwnedApp {
+                depots: sizes.into_iter().map(|size| sample("", Some((1, size)))).collect(),
+                ..Default::default()
+            };
+            assert_eq!(install_depot_estimate(Some(&app), "windows"),
+                InstallDepotEstimate { lower_bound: u64::MAX, total: None });
+        }
+        let exact = model::OwnedApp {
+            depots: vec![sample("", Some((1, u64::MAX - 7))), sample("", Some((2, 7)))],
+            ..Default::default()
+        };
+        assert_eq!(install_depot_estimate(Some(&exact), "linux"),
+            InstallDepotEstimate { lower_bound: u64::MAX, total: Some(u64::MAX) });
     }
 }
 
@@ -13185,7 +13289,7 @@ impl Library {
         d.platform = platform.into();
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let libraries = d.libraries.iter().map(|l| (l.clone(), fs4_free(l).unwrap_or(0))).collect();
-        let size = d.size(ctx);
+        let size = d.size(ctx).lower_bound;
         InstallPlan {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             picker: d.picker,
