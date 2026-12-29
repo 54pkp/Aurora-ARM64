@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Single-slot reference from one verified clock-capable output. Never use
 //! pw-cat stdin writes, a mixer Pull, a graph snapshot or a system sink tap
-//! as a presentation receipt. Current pw-cat has no clocked producer.
-#![allow(dead_code)] // Until the safe same-stream clock provider is integrated.
+//! as a presentation receipt. Ordinary pw-cat has no clocked producer; the optional native call output does.
+#![allow(dead_code)] // Also built when an SDK provider is unavailable.
 use super::PcmTime;
 use crate::codec::FRAME;
 use crate::engine::{Presentation, PresentedReference, PresentedScope};
@@ -24,6 +24,11 @@ pub(crate) struct WindowTicket {
     origin:PresentedScope,
     epoch:u64,
     opened:PcmTime,
+}
+impl WindowTicket {
+    pub(crate) fn same_scope(self, other: Self) -> bool {
+        self.origin == other.origin && self.epoch == other.epoch
+    }
 }
 
 /// Construct ONLY from this exact stream's accepted frames and validated

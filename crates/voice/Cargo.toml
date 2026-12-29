@@ -26,5 +26,9 @@ str0m = { version = "=0.25.0", default-features = false, features = ["apple-cryp
 [target.'cfg(not(any(windows, target_vendor = "apple")))'.dependencies]
 str0m = { version = "=0.25.0", default-features = false, features = ["rust-crypto"] }
 
-# On Linux audio/linux.rs uses the existing PipeWire pw-dump/pw-cat tools and
-# serde_json; there is no libpipewire/libspa linkage or bindgen dependency.
+# The optional native playback time provider is built only against a
+# sufficiently recent target SDK. The existing pw-cat path remains available
+# when that SDK is absent; local mic and input use their existing route.
+[build-dependencies]
+cc = "=1.11.1"
+pkg-config = "=0.3.34"

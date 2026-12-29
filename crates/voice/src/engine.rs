@@ -1675,7 +1675,7 @@ impl OpeningOutput {
         // Keep receiving/mixing on the old route and service mute/revoke barriers.
         let worker = std::thread::Builder::new().name("voice-output-selection".into()).spawn(move || {
             let prepared = (|| {
-                let stream = backend.open_output_candidate(device.as_deref(), speaker_pull(shared, generation), &cancel_worker)?;
+                let stream = backend.open_call_output_candidate(device.as_deref(), speaker_pull(shared, generation), &cancel_worker)?;
                 let route = stream.confirm_output_route(&cancel_worker)?;
                 if device.as_deref().is_some_and(|id| id != route.id.as_str())
                     || route.id.is_empty() || route.serial == 0 || route.instance == 0

@@ -154,7 +154,7 @@ impl OutputRetirement {
     /// playback activation. Ordinary pw-cat and capture/local-monitor handles
     /// deliberately use with_frame_control/new and never attach a source.
     #[cfg(any(target_os = "linux", test))]
-    #[allow(dead_code)] // Until a verified native PipeWire time/buffer provider is available.
+    #[allow(dead_code)] // Native SDK is optional; ordinary/Linux-no-SDK code has no provider.
     pub(crate) fn with_clocked_frame_control(
         retire: impl Fn() + Send + Sync + 'static,
         live: impl Fn() -> bool + Send + Sync + 'static,
@@ -271,6 +271,13 @@ pub trait Backend: Send + Sync {
         output_cancelled(cancelled)?;
         self.open_output(device, pull)
     }
+
+    /// Clock-capable playback is a call-engine purpose, not a generic
+    /// ringer/local output. Existing fake/custom backends retain their
+    /// exact candidate behavior unless they explicitly implement it.
+    fn open_call_output_candidate(&self, device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+        self.open_output_candidate(device, pull, cancelled)
+    }
 }
 
 /// The real devices. Holds neither preferences nor microphone consent.
@@ -337,5 +344,11 @@ impl Backend for System {
         { platform::open_output_candidate(device, pull, cancelled) }
         #[cfg(not(target_os = "linux"))]
         { output_cancelled(cancelled)?; platform::open_output(device, pull) }
+    }
+    fn open_call_output_candidate(&self, device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+        #[cfg(target_os = "linux")]
+        { platform::open_call_output_candidate(device, pull, cancelled) }
+        #[cfg(not(target_os = "linux"))]
+        { self.open_output_candidate(device, pull, cancelled) }
     }
 }
