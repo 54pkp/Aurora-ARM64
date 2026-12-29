@@ -110,6 +110,23 @@ impl OskPositionMode {
     }
 }
 
+/// Identifies the position preference owner, not an input or window grant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum OskPositionSurface {
+    #[default]
+    Desktop,
+    GameOverlay,
+}
+
+/// Unknown new optional choices must not discard valid legacy preferences.
+fn optional_supported<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
+}
+
 /// Supported on-screen keyboard input languages / layouts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OskInputLanguage {
@@ -120,7 +137,6 @@ pub enum OskInputLanguage {
 }
 
 impl OskInputLanguage {
-    #[cfg(test)]
     pub const ALL: [Self; 3] = [Self::ZhCnPinyin, Self::EnUsQwerty, Self::RuRu];
 
     pub const fn bcp47(self) -> &'static str {
@@ -151,7 +167,13 @@ impl OskInputLanguage {
 #[serde(default)]
 pub struct OskPreferences {
     pub theme: OskThemePreset,
+    /// Desktop position; legacy files used this key for both surfaces.
     pub position: OskPositionMode,
+    #[serde(default, deserialize_with = "optional_supported", skip_serializing_if = "Option::is_none")]
+    pub overlay_position: Option<OskPositionMode>,
+    /// None preserves the previous locale/field default for legacy files.
+    #[serde(default, deserialize_with = "optional_supported", skip_serializing_if = "Option::is_none")]
+    pub current_layout: Option<OskInputLanguage>,
     pub scale_pct: u8,
     pub opacity_pct: u8,
     pub trackpad_sensitivity_pct: u8,
@@ -167,6 +189,8 @@ impl Default for OskPreferences {
         Self {
             theme: OskThemePreset::default(),
             position: OskPositionMode::default(),
+            overlay_position: None,
+            current_layout: None,
             scale_pct: DEFAULT_SCALE_PCT,
             opacity_pct: DEFAULT_OPACITY_PCT,
             trackpad_sensitivity_pct: DEFAULT_TRACKPAD_SENSITIVITY_PCT,
@@ -210,6 +234,57 @@ impl OskPreferences {
             deduped = Self::default_enabled_languages();
         }
         self.enabled_languages = deduped;
+        self.repair_current_layout();
+    }
+
+    fn repair_current_layout(&mut self) {
+        if self.current_layout.is_some_and(|lang| !self.enabled_languages.contains(&lang)) {
+            self.current_layout = self.enabled_languages.first().copied();
+        }
+    }
+
+    pub(super) fn position_for(&self, surface: OskPositionSurface) -> OskPositionMode {
+        match surface {
+            OskPositionSurface::Desktop => self.position,
+            OskPositionSurface::GameOverlay => self.overlay_position.unwrap_or(self.position),
+        }
+    }
+
+    pub(super) fn set_position_for(&mut self, surface: OskPositionSurface, next: OskPositionMode) -> bool {
+        if self.position_for(surface) == next { return false; }
+        match surface {
+            OskPositionSurface::Desktop => {
+                // Preserve the old shared value on the first separate desktop write.
+                self.overlay_position.get_or_insert(self.position);
+                self.position = next;
+            }
+            OskPositionSurface::GameOverlay => self.overlay_position = Some(next),
+        }
+        true
+    }
+
+    pub(super) fn select_layout(&mut self, lang: OskInputLanguage) -> bool {
+        if self.current_layout == Some(lang) || !self.enabled_languages.contains(&lang) {
+            return false;
+        }
+        self.current_layout = Some(lang);
+        true
+    }
+
+    pub(super) fn move_layout_earlier(&mut self, lang: OskInputLanguage) -> bool {
+        let Some(index) = self.enabled_languages.iter().position(|&item| item == lang) else {
+            return false;
+        };
+        if index == 0 { return false; }
+        self.enabled_languages.swap(index - 1, index);
+        true
+    }
+
+    /// Apply the field's admission rules before using any saved default.
+    pub(super) fn selected_layout_for_field(&self, allow_pinyin: bool) -> Option<OskInputLanguage> {
+        let selected = self.current_layout?;
+        let cycle = self.languages_for_field(allow_pinyin);
+        Some(if cycle.contains(&selected) { selected } else { cycle[0] })
     }
 
     /// Resolve saved preferences without ever offering composition in a
@@ -278,6 +353,7 @@ impl OskPreferences {
             return false;
         }
         self.enabled_languages.remove(pos);
+        self.repair_current_layout();
         true
     }
 
@@ -362,6 +438,33 @@ impl OskPreferences {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, path)
+    }
+
+    /// Require the exact saved object, not a fallback projection.
+    fn confirms_exact_readback(&self, raw: &str) -> bool {
+        let Ok(expected) = serde_json::to_value(self.clone().sanitized()) else { return false; };
+        serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|actual| actual == expected)
+    }
+
+    pub(super) fn save_confirmed_to_path(&self, path: &Path) -> io::Result<()> {
+        use std::io::Read as _;
+        self.save_to_path(path)?;
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() || meta.len() > MAX_PREFS_FILE_BYTES { return Err(invalid()); }
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() { return Err(invalid()); }
+        let mut raw = String::new();
+        file.take(MAX_PREFS_FILE_BYTES + 1).read_to_string(&mut raw)?;
+        if raw.len() as u64 > MAX_PREFS_FILE_BYTES || !self.confirms_exact_readback(&raw) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_confirmed(&self) -> io::Result<()> {
+        let path = Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
+        self.save_confirmed_to_path(&path)
     }
 
     /// Load OSK preferences from [`Self::default_store_path()`], or return defaults.
@@ -449,6 +552,61 @@ mod tests {
     }
 
     #[test]
+    fn w52_keyboard_position_legacy_value_splits_without_moving_the_other_surface() {
+        use OskPositionMode::{AutoAvoidFocus, DockBottom, DockTop};
+        use OskPositionSurface::{Desktop, GameOverlay};
+        let legacy = OskPreferences::try_from_json(r#"{"position":"DockTop","opacity_pct":88}"#).unwrap();
+        assert_eq!((legacy.position_for(Desktop), legacy.position_for(GameOverlay)), (DockTop, DockTop));
+        let mut desktop_first = legacy.clone();
+        assert!(desktop_first.set_position_for(Desktop, DockBottom));
+        assert_eq!((desktop_first.position_for(Desktop), desktop_first.position_for(GameOverlay)), (DockBottom, DockTop));
+        let mut overlay_first = legacy;
+        assert!(overlay_first.set_position_for(GameOverlay, AutoAvoidFocus));
+        assert_eq!((overlay_first.position_for(Desktop), overlay_first.position_for(GameOverlay)), (DockTop, AutoAvoidFocus));
+        assert_eq!(OskPreferences::try_from_json(&desktop_first.to_json().unwrap()).unwrap(), desktop_first);
+        assert_eq!(OskPreferences::try_from_json(&overlay_first.to_json().unwrap()).unwrap(), overlay_first);
+    }
+
+    #[test]
+    fn w52_layout_order_default_removal_and_protected_fallback_are_independent() {
+        use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru, ZhCnPinyin as Zh};
+        let mut prefs = OskPreferences::from_json(
+            r#"{"position":"DockBottom","overlay_position":"UnknownPosition","current_layout":"UnknownLayout","enabled_languages":["EnUsQwerty","ZhCnPinyin"]}"#,
+        );
+        assert_eq!(prefs.position, OskPositionMode::DockBottom);
+        assert_eq!(prefs.overlay_position, None);
+        assert_eq!(prefs.current_layout, None);
+        assert!(!prefs.select_layout(Ru));
+        prefs.enable_language(Ru);
+        assert!(prefs.select_layout(Zh));
+        assert!(prefs.move_layout_earlier(Ru));
+        assert_eq!(prefs.enabled_languages, [En, Ru, Zh]);
+        assert_eq!(prefs.selected_layout_for_field(false), Some(En));
+        assert_eq!(prefs.selected_layout_for_field(true), Some(Zh));
+        assert_eq!(prefs.current_layout, Some(Zh));
+        assert!(prefs.disable_language(Zh));
+        assert_eq!(prefs.current_layout, Some(En));
+        assert!(prefs.disable_language(Ru));
+        assert!(!prefs.disable_language(En));
+        assert_eq!(prefs.enabled_languages, [En]);
+    }
+
+    #[test]
+    fn w52_exact_readback_rejects_a_missing_explicit_layout_even_if_defaults_match() {
+        let mut prefs = OskPreferences::default();
+        assert!(prefs.select_layout(OskInputLanguage::ZhCnPinyin));
+        assert!(prefs.set_position_for(OskPositionSurface::GameOverlay, OskPositionMode::DockBottom));
+        let raw = prefs.to_json().unwrap();
+        assert!(prefs.confirms_exact_readback(&raw));
+        let mut missing = serde_json::from_str::<serde_json::Value>(&raw).unwrap();
+        missing.as_object_mut().unwrap().remove("current_layout");
+        assert!(!prefs.confirms_exact_readback(&missing.to_string()));
+        missing["current_layout"] = serde_json::Value::String("ZhCnPinyin".into());
+        missing["overlay_position"] = serde_json::Value::String("DockTop".into());
+        assert!(!prefs.confirms_exact_readback(&missing.to_string()));
+    }
+
+    #[test]
     fn numeric_clamping_enforced_by_setters_and_sanitize() {
         let mut prefs = OskPreferences::default();
         prefs.set_scale_pct(10);
@@ -483,6 +641,8 @@ mod tests {
         let original = OskPreferences {
             theme: OskThemePreset::OdinDark,
             position: OskPositionMode::DockTop,
+            overlay_position: None,
+            current_layout: None,
             scale_pct: 115,
             opacity_pct: 85,
             trackpad_sensitivity_pct: 140,

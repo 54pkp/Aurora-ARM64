@@ -12,6 +12,39 @@ use super::KEYBOARD;
 pub(super) const ROW_KEY: &str = "osk-position";
 pub(super) const THEME_ROW_KEY: &str = "osk-theme";
 
+/// Narrow, non-account-specific visit for these device preferences. Neither
+/// reopening Settings nor replacing its viewport can reuse a reviewed choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct KeyboardPrefsVisit {
+    page: u64,
+    entered_at: u64,
+    viewport: egui::ViewportId,
+}
+
+impl KeyboardPrefsVisit {
+    pub(super) fn for_root(bp: &crate::bigpicture::BigPicture, ctx: &egui::Context) -> Self {
+        Self { page: bp.page_focus_epoch, entered_at: bp.page_since.to_bits(), viewport: ctx.viewport_id() }
+    }
+
+    fn id(ctx: &egui::Context) -> Id {
+        Id::unique(("osk-picker-visit", ctx.viewport_id()))
+    }
+
+    pub(super) fn publish(self, ctx: &egui::Context) {
+        let id = Self::id(ctx);
+        ctx.data_mut(|data| data.insert_temp(id, self));
+    }
+
+    fn read(ctx: &egui::Context) -> Option<Self> {
+        let id = Self::id(ctx);
+        ctx.data(|data| data.get_temp(id))
+    }
+
+    pub(super) fn option_key(self, action: &str) -> String {
+        format!("osk-choice:{:?}:{}:{}:{action}", self.viewport, self.page, self.entered_at)
+    }
+}
+
 pub(super) fn theme_root_focus_id() -> Id {
     Id::unique(("bp-set-row", KEYBOARD, THEME_ROW_KEY))
 }
@@ -33,6 +66,7 @@ fn theme_title() -> &'static str {
 pub(super) trait PickerValue: Copy + Default + Eq + 'static {
     const OPTIONS: &'static [Self];
     const CHECK_LEAF_FOCUS: bool = false;
+    const CHECK_KEYBOARD_VISIT: bool = false;
     const RETIRE_POINTER_ON_MOVE: bool = false;
     fn title() -> &'static str;
     fn label(self, lang: i18n::Lang) -> &'static str;
@@ -40,6 +74,8 @@ pub(super) trait PickerValue: Copy + Default + Eq + 'static {
 
 impl PickerValue for OskPositionMode {
     const OPTIONS: &'static [Self] = &Self::ALL;
+    const CHECK_LEAF_FOCUS: bool = true;
+    const CHECK_KEYBOARD_VISIT: bool = true;
     const RETIRE_POINTER_ON_MOVE: bool = true;
     fn title() -> &'static str {
         title()
@@ -98,6 +134,7 @@ pub(super) enum PickerOutcome<T> {
 struct OpenState<T> {
     value: T,
     frame: u64,
+    visit: Option<KeyboardPrefsVisit>,
 }
 
 #[derive(Default)]
@@ -125,7 +162,8 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         self.focus = Focus::default();
         self.geometry = Default::default();
         self.opening_context = Some(ctx.clone());
-        self.opened = Some(OpenState { value: live, frame });
+        let visit = if T::CHECK_KEYBOARD_VISIT { KeyboardPrefsVisit::read(ctx) } else { None };
+        self.opened = Some(OpenState { value: live, frame, visit });
         ctx.request_repaint();
         true
     }
@@ -193,6 +231,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         };
         let ctx = ui.ctx();
         if (T::CHECK_LEAF_FOCUS && !super::super::handoff::focused(ctx))
+            || (T::CHECK_KEYBOARD_VISIT && opened.visit != KeyboardPrefsVisit::read(ctx))
             || ui.input(|input| input.key_pressed(Key::Escape))
             || live != opened.value
         {
@@ -345,6 +384,29 @@ pub(super) mod tests {
             picker.draw(ui, screen(), 1.0, live, i18n::language(), None, false)
         });
         assert_eq!(opening, Outcome::Open);
+    }
+
+    #[test]
+    fn w52_osk_position_picker_retires_the_previous_visit_on_release() {
+        let ctx = egui::Context::default();
+        let prior = KeyboardPrefsVisit { page: 11, entered_at: 2, viewport: egui::ViewportId::ROOT };
+        let next = KeyboardPrefsVisit { page: 12, ..prior };
+        assert_ne!(prior.option_key("overlay:top"), next.option_key("overlay:top"));
+        prior.publish(&ctx);
+        let mut picker = PositionDropdown::default();
+        let live = OskPositionMode::DockBottom;
+        open_virtual_picker(&ctx, &mut picker, live);
+        assert_eq!(frame(&ctx, &mut picker, live, vec![], false), Outcome::Open);
+        let pos = ctx.read_response(Id::unique(("sp-dropdown-opt", title(), index(OskPositionMode::DockTop))))
+            .expect("visible option").rect.center();
+        let pointer = |pressed| vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+        ];
+        assert_eq!(frame(&ctx, &mut picker, live, pointer(true), false), Outcome::Open);
+        next.publish(&ctx);
+        assert_eq!(frame(&ctx, &mut picker, live, pointer(false), true), Outcome::Cancelled);
+        assert!(!picker.is_open());
     }
 
     #[derive(Default)]
