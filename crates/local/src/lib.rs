@@ -197,10 +197,15 @@ fn read_vdf(path: &Path) -> Result<vdf::Obj> {
     vdf::parse(&text).map_err(|e| Error::Parse(path.into(), e))
 }
 
-/// Sort rows into a stable order and split them into the primary per-AppId
-/// list plus every physical copy. When an AppID is installed in more than one
-/// library, the first row after sorting wins for the primary list, while
-/// `all` keeps every library record.
+fn has_complete_installation(game: &InstalledGame) -> bool {
+    game.state == InstallState::Installed
+        && fs::symlink_metadata(&game.install_dir)
+            .is_ok_and(|meta| meta.is_dir() && !is_symlink_or_reparse(&meta))
+}
+
+/// Split the sorted rows into the primary per-AppId list and all copies.
+/// Within duplicate AppIDs, prefer a fully installed row with a real content
+/// directory. Equal candidates keep their original sort order.
 fn merge_installations(mut rows: Vec<InstalledGame>) -> (Vec<InstalledGame>, Vec<InstalledGame>) {
     rows.sort_by(|a, b| {
         a.name
@@ -209,10 +214,28 @@ fn merge_installations(mut rows: Vec<InstalledGame>) -> (Vec<InstalledGame>, Vec
             .then_with(|| a.library.cmp(&b.library))
             .then_with(|| a.install_dir.cmp(&b.install_dir))
     });
-    let all = rows.clone();
-    let mut seen = std::collections::HashSet::new();
-    rows.retain(|g| seen.insert(g.app_id));
-    (rows, all)
+
+    // Delay metadata lookups until an AppID actually has duplicate rows.
+    let mut preferred = HashMap::<AppId, (usize, Option<bool>)>::new();
+    for (index, row) in rows.iter().enumerate() {
+        let (winner, complete) = preferred.entry(row.app_id).or_insert((index, None));
+        if *winner == index {
+            continue;
+        }
+        let complete = complete.get_or_insert_with(|| has_complete_installation(&rows[*winner]));
+        if !*complete && has_complete_installation(row) {
+            *winner = index;
+            *complete = true;
+        }
+    }
+
+    let primary = rows
+        .iter()
+        .enumerate()
+        .filter(|(index, row)| preferred[&row.app_id].0 == *index)
+        .map(|(_, row)| row.clone())
+        .collect();
+    (primary, rows)
 }
 
 /// Load the full local state. Missing optional files are skipped, not errors.
@@ -2032,13 +2055,17 @@ mod tests {
         let sd = base.join("sdcard").join("SteamLibrary");
         for (lib, size) in [(&internal, 1111u64), (&sd, 2222u64)] {
             let apps = lib.join("steamapps");
-            fs::create_dir_all(apps.join("common").join("Duplicated")).unwrap();
+            fs::create_dir_all(&apps).unwrap();
+            if lib == &sd {
+                fs::create_dir_all(apps.join("common").join("Duplicated")).unwrap();
+            }
             write_manifest(&apps, 500, "Duplicated", "Duplicated", size);
         }
 
-        // Each library scan keeps that library's own physical record.
-        let internal_rows = scan_library(&internal);
-        let sd_rows = scan_library(&sd);
+        // A missing content directory does not invalidate the ACF scan.
+        let (internal_rows, internal_complete) = scan_rows(&internal, false);
+        let (sd_rows, sd_complete) = scan_rows(&sd, false);
+        assert!(internal_complete && sd_complete);
         assert_eq!(internal_rows.len(), 1);
         assert_eq!(sd_rows.len(), 1);
         let internal_row = internal_rows[0].clone();
@@ -2050,8 +2077,35 @@ mod tests {
         assert_eq!(internal_row.size_on_disk, 1111);
         assert_eq!(sd_row.size_on_disk, 2222);
 
-        // Input order must not change the primary winner, and every physical
-        // copy remains available in the full installation list.
+        let check_prefer_sd = |internal_candidate: &InstalledGame| {
+            for (first, second) in [
+                (internal_candidate, &sd_row),
+                (&sd_row, internal_candidate),
+            ] {
+                let (primary, all) = merge_installations(vec![first.clone(), second.clone()]);
+                assert_eq!(primary.len(), 1);
+                assert_eq!(primary[0].app_id, 500);
+                assert_eq!(primary[0].install_dir, sd_row.install_dir);
+                assert_eq!(primary[0].size_on_disk, 2222);
+                assert_eq!(all.len(), 2);
+                assert_eq!(all[0].install_dir, internal_candidate.install_dir);
+                assert_eq!(all[1].install_dir, sd_row.install_dir);
+            }
+        };
+
+        // An installed ACF alone must not let the lexically first copy win.
+        assert_eq!(internal_row.state, InstallState::Installed);
+        assert!(!internal_row.install_dir.exists());
+        check_prefer_sd(&internal_row);
+
+        // A real directory without an installed state is not enough either.
+        fs::create_dir_all(&internal_row.install_dir).unwrap();
+        let mut downloading = internal_row.clone();
+        downloading.state = InstallState::Downloading;
+        check_prefer_sd(&downloading);
+
+        // Both full copies tie: input order must not change the primary winner,
+        // and every physical copy remains in the full installation list.
         let forward = merge_installations(vec![internal_row.clone(), sd_row.clone()]);
         let reverse = merge_installations(vec![sd_row.clone(), internal_row.clone()]);
         assert_eq!(forward.0.len(), 1);
