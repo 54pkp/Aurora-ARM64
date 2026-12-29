@@ -81,6 +81,7 @@ mod shortcut_alias_tests {
 pub(crate) struct SearchScratch {
     norm_title: String,
     norm_localized: String,
+    alias_token_hits: Vec<bool>,
     words: WordScratch,
     dp: AcronymDpScratch,
 }
@@ -172,13 +173,38 @@ impl CompiledQuery {
     /// Evaluate the winning [`MatchTier`] for a single candidate using `scratch`
     /// with zero per-candidate heap allocations once `scratch` is warmed.
     pub(crate) fn match_aliases(&self, title: &str, aliases: &[&str], scratch: &mut SearchScratch) -> Option<MatchTier> {
-        let mut best = self.match_candidate(title, None, scratch);
-        for (i, &alias) in aliases.iter().enumerate() {
-            if best == Some(MatchTier::Exact) { break; }
-            if alias.is_empty() || alias == title || aliases[..i].contains(&alias) { continue; }
-            best = best_tier(best, self.match_candidate(title, Some(alias), scratch));
+        if self.norm_query.is_empty(){return Some(MatchTier::Unfiltered);}
+        let single=self.single_acronym.map(|(start,end)|&self.acronym_chars[start..end]);
+        let multi=self.token_ranges.len()>=2;
+        scratch.alias_token_hits.clear();
+        if multi{scratch.alias_token_hits.resize(self.token_ranges.len(),false);}
+        let mut best=None;
+        // Normalize each distinct title once. A paired primary+alias loop
+        // repeatedly decoded the primary and missed a query split over three
+        // real names of the *same* app. The caller still controls alias scope.
+        for name in std::iter::once(title).chain(aliases.iter().enumerate()
+            .filter_map(|(i,&alias)|(!alias.is_empty()&&alias!=title&&!aliases[..i].contains(&alias)).then_some(alias))) {
+            normalize_into(name,&mut scratch.norm_title);
+            best=best_tier(best,match_title(&self.norm_query,single,name,&scratch.norm_title,
+                &mut scratch.words,&mut scratch.dp));
+            if best==Some(MatchTier::Exact){return best;}
+            if multi&&best.is_none(){
+                let mut words_ready=false;
+                for (index,(&(start,end),&acronym)) in self.token_ranges.iter().zip(&self.token_acronyms).enumerate(){
+                    if scratch.alias_token_hits[index]{continue;}
+                    if scratch.norm_title.contains(&self.norm_query[start..end]){
+                        scratch.alias_token_hits[index]=true;
+                    }else if let Some((first,last))=acronym {
+                        if !words_ready {extract_words_into(name,&mut scratch.words);words_ready=true;}
+                        scratch.alias_token_hits[index]=matches_acronym_scratch(&scratch.words,
+                            &self.acronym_chars[first..last],&mut scratch.dp);
+                    }
+                }
+            }
         }
-        best
+        if best.is_none()&&multi&&scratch.alias_token_hits.iter().all(|hit|*hit){
+            Some(MatchTier::Substring)
+        }else{best}
     }
 
     pub(crate) fn match_candidate(
@@ -669,6 +695,17 @@ mod tests {
         last_played: u64,
     ) -> SearchCandidate<'a> {
         SearchCandidate { app_id, title, localized_title, installed, last_played }
+    }
+
+    #[test]
+    fn w52_rank_splits_mixed_tokens_across_current_aliases_without_cross_candidate_leak(){
+        let mut scratch=SearchScratch::default();
+        let mixed=CompiledQuery::new("ALPHA beta gaMmA");
+        assert_eq!(mixed.match_aliases("Alpha", &["Beta","Gamma","Alpha","Gamma"],&mut scratch),Some(MatchTier::Substring));
+        assert_eq!(mixed.match_aliases("Alpha",&["Beta"],&mut scratch),None);
+        assert_eq!(mixed.match_aliases("Alpha",&["Gamma","Beta"],&mut scratch),Some(MatchTier::Substring));
+        assert_eq!(CompiledQuery::new("ＢＥＴＡ").match_aliases("Alpha",&["Beta"],&mut scratch),Some(MatchTier::Exact));
+        assert_eq!(CompiledQuery::new("  ").match_aliases("Alpha",&["Beta"],&mut scratch),Some(MatchTier::Unfiltered));
     }
 
     #[test]
