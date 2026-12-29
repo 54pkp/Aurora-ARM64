@@ -7,7 +7,7 @@
 
 use client::LauncherPadFrame;
 use client::pads::chords::{
-    DEFAULT_FORCE_CLOSE_HOLD_MS, DEFAULT_REPEAT_INTERVAL_MS, GamepadButton, GuideChordAction,
+    DEFAULT_FORCE_CLOSE_HOLD_MS, DEFAULT_REPEAT_INTERVAL_MS, GamepadButton,
     GuideChordRecognizer,
 };
 use egui::{Key, Modifiers};
@@ -1294,6 +1294,11 @@ struct HeldDirections {
     blocked: client::LauncherPadSample,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     blocked_magnifier: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    blocked_quick: bool,
+    // One physical Quick Access gesture may migrate between Misc and
+    // Guide+South reports. Keep ownership until their joint neutral.
+    quick_latched: bool,
     pending_west: Option<Instant>,
     prev_buttons: u16,
     prev_misc: bool,
@@ -1324,8 +1329,17 @@ struct HeldDirections {
     chords: GuideChordRecognizer,
     chord_origin: Option<Instant>,
     guide_b_deadline: Option<Instant>,
+    guide_b_bit: Option<u16>,
+    // Even an aborted hold is not a bare Guide tap. Keep the existing
+    // guide_chorded distinction: a pending hold has not fired an action.
+    guide_b_touched: bool,
     guide_ls_dir: i8,
     next_guide_ls: Option<Instant>,
+}
+
+fn quick_partner_mask(swap: bool) -> u16 {
+    let confirm = if swap { BTN_B } else { BTN_A };
+    confirm | if cfg!(all(target_os = "linux", target_arch = "aarch64")) { BTN_A } else { 0 }
 }
 
 const CHORD_SHEET_HOLD_DELAY: Duration = Duration::from_millis(550);
@@ -1461,7 +1475,20 @@ impl HeldDirections {
     fn baseline(sample: client::LauncherPadSample) -> Self {
         let mut fps_raw = QamFpsRawPad::default();
         fps_raw.observe(&sample, &mut 0, false, None);
-        Self { last_raw: sample, blocked: sample, fps_raw, ..Default::default() }
+        let quick = quick_partner_mask(swapped_ab());
+        let blocked_quick = sample.misc || sample.buttons & BTN_GUIDE != 0
+            && sample.buttons & quick != 0;
+        Self { last_raw: sample, blocked: sample, fps_raw, blocked_quick, ..Default::default() }
+    }
+
+    // Keep the same already observed alias transaction on an input/focus
+    // epoch change. Its raw tail alone may no longer expose a complete chord.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn rebaseline(&mut self, sample: client::LauncherPadSample) {
+        let retired_quick = self.quick_latched || self.blocked_quick;
+        *self = Self::baseline(sample);
+        self.blocked_quick |= retired_quick && (sample.misc
+            || sample.buttons & (BTN_GUIDE | quick_partner_mask(swapped_ab())) != 0);
     }
 
     // A held button at wake is not a new press. Release each control
@@ -1477,6 +1504,16 @@ impl HeldDirections {
         // both halves of the retired magnifier chord, even alternating
         // single-button reports need a joint release on this pad.
         const MAGNIFIER: u16 = BTN_GUIDE | BTN_LB;
+        let quick = quick_partner_mask(swapped_ab());
+        if self.blocked_quick {
+            blocked.buttons |= sample.buttons & (BTN_GUIDE | quick);
+            blocked.misc |= sample.misc;
+            self.blocked_quick = sample.misc || sample.buttons & (BTN_GUIDE | quick) != 0;
+        } else if (blocked.misc || blocked.buttons & BTN_GUIDE != 0)
+            && (sample.misc || sample.buttons & BTN_GUIDE != 0 && sample.buttons & quick != 0)
+        {
+            self.blocked_quick = true;
+        }
         if self.blocked_magnifier {
             blocked.buttons |= sample.buttons & MAGNIFIER;
         }
@@ -1573,6 +1610,17 @@ impl HeldDirections {
 
     fn update_sample_with_swap(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>, swap: bool) {
         let start = out.len();
+        let consumed_guide = self.guide_down && (self.guide_chorded || self.guide_b_touched);
+        let quick = quick_partner_mask(swap);
+        // A changed swap policy cannot reassign a pending physical hold.
+        if self.guide_b_bit.is_some_and(|bit| button_press(bit, swap) != Some(Press::B)
+            || quick & bit != 0 || sample.buttons & (BTN_GUIDE | bit) != (BTN_GUIDE | bit))
+        {
+            self.guide_b_deadline = None;
+            self.guide_b_bit = None;
+            let now_ms = self.chord_now_ms(Instant::now());
+            let _ = self.chords.on_button(GamepadButton::B, false, now_ms);
+        }
         // Flush an old standalone X before evaluating a newer Guide edge,
         // regardless of whether the sample or timer was serviced first.
         if self.pending_west.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -1584,21 +1632,42 @@ impl HeldDirections {
         if changed != 0 {
             for bit in TRACKED_BUTTONS {
                 if changed & bit != 0 {
-                    if let Some(p) = self.update_button(bit, sample.buttons, swap) {
+                    if let Some(p) = self.update_button(bit, sample.buttons, sample.misc, swap) {
                         out.push(p);
                     }
                 }
             }
             self.prev_buttons = sample.buttons;
         }
-        // A single controller can report the same shortcut both ways.
-        // Only coalesce this device's overlapping signals, never another pad.
-        if let Some(at) = out[start..].iter().position(|p| *p == Press::QuickAccess) {
-            if self.prev_misc && sample.misc {
+        // Treat the dedicated and chord reports as one per-device gesture,
+        // including staggered releases and a report changing representation
+        // without joint neutral. Do not touch earlier presses from other pads.
+        let chord_quick = out[start..].contains(&Press::QuickAccess);
+        let misc_edge = sample.misc && !self.prev_misc;
+        if self.quick_latched {
+            if let Some(at) = out[start..].iter().position(|p| *p == Press::QuickAccess) {
                 out.remove(start + at);
             }
-        } else if sample.misc && !self.prev_misc && !(self.guide_chorded && sample.buttons & (BTN_A | BTN_B) != 0) {
-            out.push(Press::QuickAccess);
+        } else if chord_quick {
+            self.quick_latched = true;
+        } else if misc_edge {
+            // A still-live other Guide chord owns the hold; otherwise Misc
+            // supersedes a bare Guide release in this same ambiguous sample.
+            if !consumed_guide && !(self.guide_down && (self.guide_chorded || self.guide_b_touched)) {
+                if let Some(at) = out[start..].iter().position(|p| *p == Press::Guide) {
+                    out.remove(start + at);
+                }
+                out.push(Press::QuickAccess);
+            }
+            self.quick_latched = true;
+        }
+        if self.quick_latched && self.guide_down {
+            self.guide_chorded = true;
+            self.guide_sheet_deadline = None;
+            self.guide_sheet_shown = false;
+        }
+        if !sample.misc && sample.buttons & (BTN_GUIDE | quick) == 0 {
+            self.quick_latched = false;
         }
         self.prev_misc = sample.misc;
 
@@ -1628,10 +1697,12 @@ impl HeldDirections {
                 0
             };
             if ls_dir != 0 {
+                raw_stick = [false; 4];
+            }
+            if ls_dir != 0 && (!self.guide_chorded || self.guide_ls_dir != 0) {
                 self.guide_chorded = true;
                 self.guide_sheet_deadline = None;
                 self.guide_sheet_shown = false;
-                raw_stick = [false; 4];
                 if self.guide_ls_dir != ls_dir {
                     self.guide_ls_dir = ls_dir;
                     self.next_guide_ls = None;
@@ -1655,6 +1726,14 @@ impl HeldDirections {
             let now_ms = self.chord_now_ms(Instant::now());
             let btn = if prev > 0 { GamepadButton::DpadUp } else { GamepadButton::DpadDown };
             let _ = self.chords.on_button(btn, false, now_ms);
+        }
+
+        if self.guide_chorded {
+            self.guide_b_deadline = None;
+            if self.guide_b_bit.take().is_some() {
+                let now_ms = self.chord_now_ms(Instant::now());
+                let _ = self.chords.on_button(GamepadButton::B, false, now_ms);
+            }
         }
 
         for i in 0..4 {
@@ -1720,7 +1799,7 @@ impl HeldDirections {
         u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn update_button(&mut self, bit: u16, buttons: u16, swap: bool) -> Option<Press> {
+    fn update_button(&mut self, bit: u16, buttons: u16, misc: bool, swap: bool) -> Option<Press> {
         let pressed = buttons & bit != 0;
         let now = Instant::now();
         let now_ms = self.chord_now_ms(now);
@@ -1730,21 +1809,30 @@ impl HeldDirections {
                 self.guide_down = true;
                 // Only an overlapping X still in the chord window can be consumed.
                 let follows_held_x = self.prev_buttons & buttons & BTN_X != 0;
-                self.guide_chorded = follows_held_x;
-                self.guide_sheet_deadline = (!follows_held_x).then_some(now + CHORD_SHEET_HOLD_DELAY);
+                self.guide_chorded = follows_held_x || self.quick_latched;
+                self.guide_sheet_deadline = (!self.guide_chorded).then_some(now + CHORD_SHEET_HOLD_DELAY);
                 self.guide_sheet_shown = false;
                 self.guide_b_deadline = None;
-                return (follows_held_x && self.pending_west.take().is_some()).then_some(Press::ToggleOsk);
+                self.guide_b_bit = None;
+                self.guide_b_touched = false;
+                return (follows_held_x && self.pending_west.take().is_some() && !self.quick_latched)
+                    .then_some(Press::ToggleOsk);
             }
-            let emit_guide = self.guide_down && !self.guide_chorded && !self.guide_sheet_shown;
+            let emit_guide = self.guide_down && !self.guide_chorded
+                && !self.guide_b_touched && !self.guide_sheet_shown && !self.quick_latched;
             self.guide_down = false;
             self.guide_chorded = false;
             self.guide_sheet_deadline = None;
             self.guide_sheet_shown = false;
             self.guide_b_deadline = None;
+            self.guide_b_bit = None;
+            self.guide_b_touched = false;
             self.guide_ls_dir = 0;
             self.next_guide_ls = None;
             return emit_guide.then_some(Press::Guide);
+        }
+        if !self.guide_down && (self.quick_latched || misc) && bit & quick_partner_mask(swap) != 0 {
+            return None;
         }
         if bit == BTN_X && !pressed {
             return self.pending_west.take().map(|_| Press::X);
@@ -1794,17 +1882,19 @@ impl HeldDirections {
             if mapped == Some(Press::B) {
                 let _ = self.chords.on_button(GamepadButton::B, pressed, now_ms);
                 if pressed {
-                    self.guide_b_deadline = Some(now + Duration::from_millis(DEFAULT_FORCE_CLOSE_HOLD_MS));
+                    self.guide_b_touched = true;
+                    if !self.guide_chorded {
+                        self.guide_b_deadline = Some(now + Duration::from_millis(DEFAULT_FORCE_CLOSE_HOLD_MS));
+                        self.guide_b_bit = Some(bit);
+                    }
                     self.guide_sheet_deadline = None;
                     self.guide_sheet_shown = false;
-                } else {
+                } else if self.guide_b_bit == Some(bit) {
                     self.guide_b_deadline = None;
+                    self.guide_b_bit = None;
                 }
                 return None;
             }
-        } else if bit == BTN_B && !pressed && self.guide_b_deadline.take().is_some() {
-            let _ = self.chords.on_button(GamepadButton::B, false, now_ms);
-            return None;
         }
         if bit == BTN_X && pressed {
             self.pending_west = Some(now + super::quick_access::chord_bridge::GUIDE_CHORD_WINDOW);
@@ -1823,9 +1913,12 @@ impl HeldDirections {
             && now >= deadline
         {
             self.guide_b_deadline = None;
+            let bit = self.guide_b_bit.take();
             let now_ms = self.chord_now_ms(now);
-            let fired = self.chords.tick(now_ms);
-            if fired.contains(&GuideChordAction::ForceCloseActiveGame) || self.guide_down {
+            let _ = self.chords.tick(now_ms);
+            if self.guide_down && !self.guide_chorded && bit.is_some_and(|bit|
+                self.prev_buttons & (BTN_GUIDE | bit) == (BTN_GUIDE | bit))
+            {
                 self.guide_chorded = true;
                 self.guide_sheet_deadline = None;
                 self.guide_sheet_shown = false;
@@ -2007,7 +2100,7 @@ impl ConfirmHold {
     ) -> Option<PadEvent> {
         let mut down = pads.iter().filter(|p| p.buttons & bit != 0);
         let first = down.next();
-        let single = first.filter(|p| p.buttons & BTN_GUIDE == 0 && down.next().is_none());
+        let single = first.filter(|p| p.buttons & BTN_GUIDE == 0 && !p.misc && down.next().is_none());
         if let Some((id, original, start)) = self.owner {
             presses.retain(|p| *p != Press::A);
             if bit == original && single.is_some_and(|p| p.id == id) {
@@ -2016,7 +2109,7 @@ impl ConfirmHold {
             self.owner = None;
             self.wait_neutral = first.is_some();
             let released = original == bit && first.is_none()
-                && pads.iter().any(|p| p.id == id && p.buttons & BTN_GUIDE == 0);
+                && pads.iter().any(|p| p.id == id && p.buttons & BTN_GUIDE == 0 && !p.misc);
             return Some(PadEvent::ConfirmDown(false, released.then_some(start), now));
         }
         // Require a fresh, non-chorded edge. Releasing Guide first or
@@ -2197,7 +2290,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 force_quit_raw = client::LauncherPadFrame::default();
                 stamp = current;
                 for pad in held.values_mut() {
-                    *pad = HeldDirections::baseline(pad.last_raw);
+                    pad.rebaseline(pad.last_raw);
                 }
                 presses.clear();
                 connected = None;
@@ -2211,8 +2304,12 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             if let Ok((published, raw)) = &frame
                 && (*published != stamp || !input.accepts(stamp))
             {
-                held.clear();
-                held.extend(raw.pads.iter().map(|p| (p.id, HeldDirections::baseline(*p))));
+                let mut previous = std::mem::take(&mut held);
+                held.extend(raw.pads.iter().map(|p| {
+                    let mut state = previous.remove(&p.id).unwrap_or_default();
+                    state.rebaseline(*p);
+                    (p.id, state)
+                }));
                 sheet_sent = false;
                 continue;
             }
@@ -2229,7 +2326,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 force_quit_raw = client::LauncherPadFrame::default();
                 seen_focus = current;
                 for state in held.values_mut() {
-                    *state = HeldDirections::baseline(state.last_raw);
+                    state.rebaseline(state.last_raw);
                 }
                 confirm = ConfirmHold::default();
                 revoked_osk_x |= osk_x_hold.cancel();
@@ -2400,6 +2497,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             state.scroll_dir = 0;
                             state.next_scroll = None;
                             state.guide_b_deadline = None;
+                            state.guide_b_bit = None;
                             state.guide_ls_dir = 0;
                             state.next_guide_ls = None;
                             state.guide_sheet_deadline = None;
@@ -2975,6 +3073,35 @@ mod tests {
 
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn w52_rejoined_quick_alias_waits_for_joint_neutral_and_keeps_peer_independent() {
+        let raw = |id, buttons, misc| client::LauncherPadSample {id,buttons,misc,..Default::default()};
+        let step = |pad: &mut HeldDirections, mut raw| {
+            let mut out = Vec::new();
+            pad.suppress_held(&mut raw);
+            pad.update_sample_with_swap(&raw,&mut out,false);
+            out
+        };
+        for first in [raw(7,0,true), raw(7,BTN_GUIDE|BTN_A,false)] {
+            let mut pad=HeldDirections::baseline(first);
+            let mut peer=HeldDirections::default();
+            for sample in [first,raw(7,BTN_GUIDE,false),raw(7,BTN_A,false),
+                raw(7,0,true),raw(7,BTN_GUIDE|BTN_A,false),raw(7,BTN_A,false)] {
+                assert!(step(&mut pad,sample).is_empty(),"{first:?} {sample:?}");
+            }
+            // Focus/input scope retired while only the old South tail stays.
+            pad.rebaseline(raw(7,BTN_A,false));
+            assert!(step(&mut pad,raw(7,BTN_GUIDE,false)).is_empty());
+            assert_eq!(step(&mut peer,raw(8,0,true)),[Press::QuickAccess]);
+            assert!(step(&mut pad,raw(7,0,false)).is_empty());
+            assert!(step(&mut pad,raw(7,BTN_GUIDE,false)).is_empty());
+            assert_eq!(step(&mut pad,raw(7,0,false)),[Press::Guide]);
+            assert_eq!(step(&mut pad,raw(7,BTN_GUIDE|BTN_A,true)),[Press::QuickAccess]);
+            assert!(step(&mut pad,raw(7,0,false)).is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn replacement_shortcut_cannot_wake_or_silence_another_pad() {
         let (send, frames) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
@@ -3455,6 +3582,104 @@ mod tests {
             Press::Screenshot, Press::SaveClip, Press::Move(Dir::Up)];
         assert_eq!(sample.into_iter().filter(|p| is_background_hotkey(*p)).collect::<Vec<_>>(),
             [Press::Guide, Press::QuickAccess, Press::ToggleOsk, Press::Screenshot, Press::SaveClip]);
+    }
+
+    #[test]
+    fn w52_quick_access_alias_rollover_releases_jointly_and_never_opens_guide() {
+        let run = |swap: bool, samples: &[(u16, bool)]| {
+            let mut pad = HeldDirections::default();
+            let mut out = Vec::new();
+            for &(buttons, misc) in samples {
+                pad.update_sample_with_swap(
+                    &client::LauncherPadSample { id: 1, buttons, misc, ..Default::default() },
+                    &mut out, swap);
+            }
+            out
+        };
+        for swap in [false, true] {
+            let confirm = if swap { BTN_B } else { BTN_A };
+            let chord = BTN_GUIDE | confirm;
+            for samples in [
+                [(BTN_GUIDE,false), (BTN_GUIDE,true), (BTN_GUIDE,false), (0,false)],
+                [(0,true), (BTN_GUIDE,true), (chord,false), (0,false)],
+                [(chord,false), (0,true), (chord,true), (0,false)],
+                [(chord,false), (confirm,false), (chord,false), (0,false)],
+                [(BTN_GUIDE,false), (0,true), (0,true), (0,false)],
+                [(0,true), (confirm,false), (chord,true), (0,false)],
+            ] {
+                let mut sequence = samples.to_vec();
+                sequence.extend([(BTN_GUIDE,false),(0,false),(0,true),(0,false)]);
+                assert_eq!(run(swap,&sequence),
+                    [Press::QuickAccess,Press::Guide,Press::QuickAccess], "{swap}: {samples:?}");
+            }
+            // Misc and an otherwise plain confirm in the same sample
+            // cannot also press through to the newly opened menu.
+            assert_eq!(run(swap,&[(confirm,true),(confirm,false),(0,false),
+                (confirm,false),(0,false)]),[Press::QuickAccess,Press::A]);
+        }
+    }
+
+    #[test]
+    fn w52_misc_alias_cancels_existing_confirm_hold_and_does_not_replay_it() {
+        let now = Instant::now();
+        let mut hold = ConfirmHold::default();
+        let down = client::LauncherPadSample { id:7, buttons:BTN_A, ..Default::default() };
+        let aliased = client::LauncherPadSample {misc:true,..down};
+        let up = client::LauncherPadSample {buttons:0,..down};
+        assert!(matches!(hold.update(&[down],BTN_A,&mut vec![Press::A],now),
+            Some(PadEvent::ConfirmDown(true,Some(_),_))));
+        assert!(matches!(hold.update(&[aliased],BTN_A,&mut vec![Press::QuickAccess],now),
+            Some(PadEvent::ConfirmDown(false,None,_))));
+        assert!(hold.update(&[down],BTN_A,&mut vec![Press::A],now).is_none());
+        assert!(hold.update(&[up],BTN_A,&mut vec![],now).is_none());
+        assert!(matches!(hold.update(&[down],BTN_A,&mut vec![Press::A],now),
+            Some(PadEvent::ConfirmDown(true,Some(_),_))));
+        // If the release and dedicated QAM edge share a sample, no old tap.
+        assert!(matches!(hold.update(&[client::LauncherPadSample{misc:true,..up}],BTN_A,
+            &mut vec![Press::QuickAccess],now),Some(PadEvent::ConfirmDown(false,None,_))));
+    }
+
+    #[test]
+    fn w52_guide_b_aborted_or_competing_hold_never_falls_through_or_replays() {
+        let raw = |buttons| client::LauncherPadSample {id:1,buttons,..Default::default()};
+        for first_release in [BTN_GUIDE, BTN_B, 0] {
+            let mut pad = HeldDirections::default();
+            let mut out = Vec::new();
+            pad.update_sample_with_swap(&raw(BTN_GUIDE | BTN_B),&mut out,false);
+            let deadline = pad.guide_b_deadline.unwrap();
+            pad.update_sample_with_swap(&raw(first_release),&mut out,false);
+            pad.update_sample_with_swap(&raw(0),&mut out,false);
+            assert!(out.is_empty());
+            assert!(pad.due_chords(deadline + Duration::from_secs(1)).is_empty());
+            pad.update_sample_with_swap(&raw(BTN_GUIDE),&mut out,false);
+            pad.update_sample_with_swap(&raw(0),&mut out,false);
+            assert_eq!(out,[Press::Guide]);
+        }
+        for initial in [BTN_B, BTN_X] {
+            let mut pad = HeldDirections::default();
+            let mut out = Vec::new();
+            pad.update_sample_with_swap(&raw(BTN_GUIDE|initial),&mut out,false);
+            let due = pad.guide_b_deadline.unwrap_or_else(Instant::now) + Duration::from_secs(2);
+            pad.update_sample_with_swap(&raw(BTN_GUIDE|BTN_B|BTN_X),&mut out,false);
+            assert_eq!(out,[Press::ToggleOsk]);
+            assert!(pad.due_chords(due).is_empty());
+            pad.update_sample_with_swap(&raw(0),&mut out,false);
+            assert_eq!(out,[Press::ToggleOsk]);
+            pad.update_sample_with_swap(&raw(BTN_GUIDE|BTN_B),&mut out,false);
+            let fresh = pad.guide_b_deadline.unwrap();
+            assert_eq!(pad.due_chords(fresh),[Press::ForceQuitPrompt]);
+            assert!(pad.due_chords(fresh + Duration::from_secs(1)).is_empty());
+            pad.update_sample_with_swap(&raw(0),&mut out,false);
+            assert_eq!(out,[Press::ToggleOsk]);
+        }
+        let mut pad = HeldDirections::default();
+        let mut out = Vec::new();
+        pad.update_sample_with_swap(&raw(BTN_GUIDE|BTN_B),&mut out,false);
+        let deadline = pad.guide_b_deadline.unwrap();
+        pad.update_sample_with_swap(&raw(BTN_GUIDE|BTN_B),&mut out,true);
+        assert!(pad.due_chords(deadline+Duration::from_secs(1)).is_empty());
+        pad.update_sample_with_swap(&raw(0),&mut out,true);
+        assert!(out.is_empty());
     }
 
     #[test]
