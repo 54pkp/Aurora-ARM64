@@ -1691,10 +1691,19 @@ pub(super) fn steam_views_scale(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> f32 
     steam_views_scale_for(bp, ui, f.s)
 }
 
-/// In this view both Playable and Verified qualify; preserve the distinct badge.
-/// Explicit PICS SteamOS compatibility is not inferred from a Deck badge.
+// OwnedApp can also come from saved snapshots, not just the validated PICS decoder.
+// enums.proto: Steam Deck is 0..=3; SteamOS is 0..=2. Unrecognized is untested.
+fn library_deck_rating(category: u8) -> Option<u8> {
+    matches!(category, 0..=3).then_some(category)
+}
+
+fn library_steamos_rating(category: u8) -> Option<u8> {
+    matches!(category, 0..=2).then_some(category)
+}
+
+/// The SteamOS tab and its count use the same rating as the SteamOS facet.
 fn is_steamos_compatible_app(app: &model::OwnedApp) -> bool {
-    library_search::SteamOsFilter::Compatible.includes(Some(app.steamos_compat))
+    library_search::SteamOsFilter::Compatible.includes(library_steamos_rating(app.steamos_compat))
 }
 
 /// PICS supplies lowercase kinds. Keep local-only installations with unknown type
@@ -1746,8 +1755,8 @@ fn matches_steam_library_filter(
         }
     }
     let entry = library_search::LibraryFacetEntry {
-        deck_compat: app.map(|o| o.deck.min(3)),
-        steamos_compat: app.map(|o| o.steamos_compat),
+        deck_compat: app.and_then(|o| library_deck_rating(o.deck)),
+        steamos_compat: app.and_then(|o| library_steamos_rating(o.steamos_compat)),
         controller_full: app.is_some_and(|o| o.categories.contains(&28)),
         installed_local,
         installed_remote,
@@ -6209,10 +6218,10 @@ impl LibraryGrid {
 
 fn steam_capsule_deck_badge(deck: u8) -> super::steam_ui::library::CapsuleDeckBadge {
     use super::steam_ui::library::CapsuleDeckBadge;
-    match deck {
-        3 => CapsuleDeckBadge::Verified,
-        2 => CapsuleDeckBadge::Playable,
-        1 => CapsuleDeckBadge::Unsupported,
+    match library_deck_rating(deck) {
+        Some(3) => CapsuleDeckBadge::Verified,
+        Some(2) => CapsuleDeckBadge::Playable,
+        Some(1) => CapsuleDeckBadge::Unsupported,
         _ => CapsuleDeckBadge::None,
     }
 }
@@ -23824,6 +23833,47 @@ fn narrow_chat_composer_keeps_send_inside_viewport() {
     }
 }
 
+// Paint the keyboard-owned Unicode range in the existing clipped galley,
+// including a selected line break, with the chat composer's own colors.
+fn paint_chat_partial_selection(
+    galley: &mut std::sync::Arc<egui::Galley>,
+    visuals: &egui::Visuals,
+    range: std::ops::Range<usize>,
+    bg: egui::Color32,
+    fg: egui::Color32,
+) {
+    let mut visuals = visuals.clone();
+    visuals.selection.bg_fill = bg;
+    visuals.selection.stroke.color = fg;
+    let range = egui::text_selection::CCursorRange::two(
+        egui::text::CCursor::new(range.start), egui::text::CCursor::new(range.end),
+    );
+    egui::text_selection::visuals::paint_text_selection(galley, &visuals, &range, None);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_chat_galley_paints_only_the_selected_rows_of_the_unicode_draft() {
+    let ctx = egui::Context::default();
+    let mut witness = None;
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        if witness.is_some() { return; }
+        let mut galley = ui.fonts_mut(|f| f.layout_job(egui::text::LayoutJob::simple(
+            "甲e\u{301}\n👩‍💻乙\n末尾".into(), egui::FontId::proportional(18.0),
+            egui::Color32::WHITE, 240.0,
+        )));
+        let counts = |galley: &egui::Galley| galley.rows.iter()
+            .map(|row| row.visuals.mesh.indices.len()).collect::<Vec<_>>();
+        let before = counts(&galley);
+        paint_chat_partial_selection(&mut galley, ui.visuals(), 1..7,
+            egui::Color32::DARK_BLUE, egui::Color32::WHITE);
+        witness = Some((before, counts(&galley)));
+    }).textures_delta.clear();
+    let (before, after) = witness.expect("composer galley was drawn");
+    assert_eq!(before.len(), 3);
+    assert_eq!(after, vec![before[0] + 6, before[1] + 6, before[2]]);
+}
+
 fn chat_composer_input_bottom(
     ctx: &egui::Context,
     screen: Rect,
@@ -24371,6 +24421,21 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
     }
     let inner = field.shrink2(vec2(text_pad_x, if steam_skin { 9.0 * s } else { 17.0 * s }));
+    let selection = if steam_skin && chat_interactive && hit.focused && !bp.chat_keys
+        && ui.is_visible() && inner.intersect(ui.clip_rect()).is_positive()
+        && bp.page() == Page::Chat(target) && super::handoff::focused(ui.ctx())
+        && bp.drafts.accepts_editor_input_for(&f.app.state, target)
+    {
+        if first_pass {
+            bp.osk.observe_chat_selection_surface(ui.ctx(), target);
+        }
+        bp.osk.chat_selection_range(&bp.drafts.text)
+    } else {
+        if first_pass {
+            bp.osk.clear_chat_selection_surface();
+        }
+        None
+    };
     let placeholder_col = if steam_foc_field {
         super::steam_skin::SpPalette::GREYNEUTRAL_10
     } else if steam_skin {
@@ -24394,13 +24459,16 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             .min(cursor.top());
         let at = pos2(inner.left(), inner.top() - scroll);
         let painter = p.with_clip_rect(inner);
+        let mut galley = galley;
+        let sel_col = if steam_skin {
+            super::steam_skin::SpPalette::BLUE_8.gamma_multiply(0.30)
+        } else {
+            f.t.accent.gamma_multiply(0.30)
+        };
         if bp.osk.selected_all {
-            let sel_col = if steam_skin {
-                super::steam_skin::SpPalette::BLUE_8.gamma_multiply(0.30)
-            } else {
-                f.t.accent.gamma_multiply(0.30)
-            };
             painter.rect_filled(inner, 3.0, sel_col);
+        } else if let Some(range) = selection {
+            paint_chat_partial_selection(&mut galley, ui.visuals(), range, sel_col, input_fg);
         }
         painter.galley(at, galley, input_fg);
         cursor.translate(at.to_vec2())
@@ -26801,6 +26869,114 @@ mod steam_skin_screens_tests {
         assert_eq!(steam_detail_compat_badge(Some(&verified)), steam_detail::DetailCompatBadge::Verified);
         assert_eq!(steam_detail_compat_badge(Some(&playable)), steam_detail::DetailCompatBadge::Playable);
         assert_eq!(steam_detail_compat_badge(Some(&unsupported)), steam_detail::DetailCompatBadge::Unsupported);
+    }
+
+    #[test]
+    fn w52_library_compat_filters_and_badges_validate_independent_domains() {
+        use library_search::{LibraryFilterState, SteamOsFilter};
+        use steam_library::CapsuleDeckBadge::{None as NoBadge, Playable, Unsupported, Verified};
+
+        let compatible = LibraryFilterState { steamos: SteamOsFilter::Compatible, ..Default::default() };
+        let untested = LibraryFilterState { steamos: SteamOsFilter::CompatibleOrUntested, ..Default::default() };
+        let deck_verified = LibraryFilterState { deck_verified_only: true, ..Default::default() };
+        let deck_playable = LibraryFilterState { deck_playable_or_verified: true, ..Default::default() };
+        let both = LibraryFilterState { deck_verified_only: true, ..compatible.clone() };
+        let all = LibraryFilterState::default();
+        fn matches(filter: &LibraryFilterState, app: Option<&model::OwnedApp>) -> bool {
+            matches_steam_library_filter(filter, false, app, false, false)
+        }
+
+        for (deck, badge, verified, playable) in [
+            (0, NoBadge, false, false),
+            (1, Unsupported, false, false),
+            (2, Playable, false, true),
+            (3, Verified, true, true),
+            (4, NoBadge, false, false),
+            (255, NoBadge, false, false),
+        ] {
+            assert_eq!(steam_capsule_deck_badge(deck), badge);
+            for (steamos_compat, os_ok, os_ok_or_unknown) in [
+                (0, false, true),
+                (1, false, false),
+                (2, true, true),
+                (3, false, true),
+                (255, false, true),
+            ] {
+                let app = model::OwnedApp { deck, steamos_compat, ..Default::default() };
+                let shown = |filter| matches(filter, Some(&app));
+                assert_eq!(is_steamos_compatible_app(&app), os_ok);
+                assert_eq!(matches_steam_library_filter(&all, true, Some(&app), false, false), os_ok);
+                assert_eq!(shown(&compatible), os_ok);
+                assert_eq!(shown(&untested), os_ok_or_unknown);
+                assert_eq!(shown(&deck_verified), verified);
+                assert_eq!(shown(&deck_playable), playable);
+                assert_eq!(shown(&both), verified && os_ok);
+                assert!(shown(&all));
+            }
+        }
+
+        assert!(!matches(&compatible, None));
+        assert!(matches(&untested, None));
+        assert!(!matches(&deck_verified, None));
+        assert!(!matches(&deck_playable, None));
+    }
+
+    #[test]
+    fn w52_library_compat_same_app_updates_and_same_title_collection_counts() {
+        use library_search::{LibraryFilterState, SteamOsFilter};
+        use std::collections::BTreeSet;
+        use steam_library::{CollectionIndex, CollectionKey};
+
+        let make = |app_id, deck, steamos_compat| model::OwnedApp {
+            app_id, name: "Twin".into(), kind: "game".into(), deck, steamos_compat, ..Default::default()
+        };
+        let both = LibraryFilterState {
+            deck_playable_or_verified: true, steamos: SteamOsFilter::Compatible, ..Default::default()
+        };
+        let favorites = BTreeSet::from([10, 30]);
+        let read = |state: &client::State, favorites: &BTreeSet<AppId>| {
+            let apps = || state.apps.iter().flat_map(|rows| rows.values());
+            let grid: BTreeSet<_> = apps()
+                .filter(|app| matches_steam_library_filter(&both, false, Some(*app), false, false))
+                .map(|app| app.app_id)
+                .collect();
+            let favorite_cards: Vec<_> = grid.intersection(favorites).copied().collect();
+            let steam_os_count = apps().filter(|app| is_steamos_compatible_app(app)).count();
+            let mut groups = CollectionIndex::default();
+            let key = CollectionKey::LocalGroup { owner: state.steam_id, id: 1 };
+            groups.insert(key, "Synthetic set".into(), (*favorites).clone(), true);
+            project_collection_cards(&mut groups.cards, &groups.members, &grid);
+            let group = groups.cards.first().map(|card| (card.count, card.collage_apps.clone()));
+            (grid.into_iter().collect::<Vec<_>>(), favorite_cards, steam_os_count, group)
+        };
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture_a".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+
+        // The fixtures are catalog snapshots, not a worker or disk cache.
+        // All names are identical; the late catalog update is for ID 30, not ID 20.
+        let publish = |state: &mut client::State, rows: [model::OwnedApp; 3]| {
+            state.apply(&client::Event::Apps(Vec::from(rows)));
+        };
+        publish(&mut state, [make(10, 0, 0), make(20, 3, 1), make(30, 4, 0)]);
+        assert_eq!(read(&state, &favorites), (vec![], vec![], 0, None));
+        publish(&mut state, [make(10, 3, 2), make(20, 3, 1), make(30, 4, 2)]);
+        assert_eq!(read(&state, &favorites), (vec![10], vec![10], 2, Some((1, vec![10]))));
+        publish(&mut state, [make(10, 0, 2), make(20, 3, 1), make(30, 2, 2)]);
+        assert_eq!(read(&state, &favorites), (vec![30], vec![30], 2, Some((1, vec![30]))));
+
+        // Same order as session::set_link: the base PICS snapshot replaces
+        // the online StoreOS enrichment before Offline is published.
+        publish(&mut state, [make(10, 0, 0), make(20, 3, 1), make(30, 2, 0)]);
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert_eq!(state.apps.as_ref().map(|rows| rows.len()), Some(3));
+        assert_eq!(read(&state, &favorites), (vec![], vec![], 0, None));
+
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture_b".into() });
+        let other_favorites = BTreeSet::from([20]);
+        assert!(state.apps.is_none(), "a new owner cannot project the previous catalog");
+        publish(&mut state, [make(10, 3, 0), make(20, 2, 2), make(30, 3, 1)]);
+        assert_eq!(read(&state, &other_favorites), (vec![20], vec![20], 1, Some((1, vec![20]))));
     }
 
     #[test]

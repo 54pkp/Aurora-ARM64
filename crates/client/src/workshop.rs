@@ -102,6 +102,270 @@ pub async fn subscribed(conn: &Connection, me: SteamId, app: AppId) -> Result<Ve
     Ok(ids)
 }
 
+/// An exact Workshop detail visit, not a general grant to vote elsewhere.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VoteScope {
+    pub owner: SteamId,
+    pub launch_epoch: u64,
+    pub app: AppId,
+    pub item: u64,
+    pub detail_attempt: u64,
+}
+
+impl VoteScope {
+    fn valid(self) -> bool {
+        self.owner != 0 && self.launch_epoch != 0 && self.app != 0
+            && self.item != 0 && self.detail_attempt != 0
+    }
+
+    pub(crate) fn current(self, owner: SteamId, epoch: u64, online: bool) -> bool {
+        self.valid() && online && self.owner == owner && self.launch_epoch == epoch
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoteDirection { Up, Down }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserVote {
+    NotVoted,
+    VoteLater,
+    Voted(VoteDirection),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoteOp {
+    Read,
+    Confirm { expected: UserVote, direction: VoteDirection },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoteFailure { Unavailable, Unconfirmed }
+
+pub type VoteResult = Result<UserVote, VoteFailure>;
+pub(crate) type VoteSender = tokio::sync::oneshot::Sender<VoteResult>;
+pub const WORKSHOP_VOTE_TIMEOUT: Duration = Duration::from_secs(18);
+
+/// Cloning a queued command cannot duplicate its one vote or its receipt.
+/// Dropping the exact visit's receiver revokes undispatched work.
+#[derive(Clone)]
+pub struct VoteRequest {
+    scope: VoteScope,
+    op: VoteOp,
+    reply: Arc<std::sync::Mutex<Option<VoteSender>>>,
+}
+
+impl VoteRequest {
+    pub fn new(scope: VoteScope, op: VoteOp)
+        -> Option<(Self, tokio::sync::oneshot::Receiver<VoteResult>)>
+    {
+        if !scope.valid() || matches!(op, VoteOp::Confirm { expected, direction }
+            if expected == UserVote::Voted(direction))
+        {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        Some((Self { scope, op, reply: Arc::new(std::sync::Mutex::new(Some(tx))) }, rx))
+    }
+
+    pub(crate) fn take(&self) -> Option<(VoteScope, VoteOp, VoteSender)> {
+        self.reply.lock().ok()?.take().map(|reply| (self.scope, self.op, reply))
+    }
+
+    pub(crate) fn reject(&self) {
+        if let Some((_, _, reply)) = self.take() {
+            let _ = reply.send(Err(VoteFailure::Unavailable));
+        }
+    }
+}
+
+fn vote_summary(item: u64, reply: &CPublishedFileGetUserVoteSummaryResponse) -> VoteResult {
+    // Proto defaults apply only to a single, matching receipt. No row,
+    // malformed duplicates or contradictory bits cannot prove "not voted".
+    let [row] = reply.summaries.as_slice() else { return Err(VoteFailure::Unavailable); };
+    if row.publishedfileid() != item || item == 0 {
+        return Err(VoteFailure::Unavailable);
+    }
+    match (row.vote_for(), row.vote_against(), row.vote_later()) {
+        (true, false, false) => Ok(UserVote::Voted(VoteDirection::Up)),
+        (false, true, false) => Ok(UserVote::Voted(VoteDirection::Down)),
+        (false, false, true) => Ok(UserVote::VoteLater),
+        (false, false, false) => Ok(UserVote::NotVoted),
+        _ => Err(VoteFailure::Unavailable),
+    }
+}
+
+fn valid_vote_target(scope: VoteScope, reply: &CPublishedFileGetDetailsResponse) -> bool {
+    matches!(reply.publishedfiledetails.as_slice(), [row] if
+        row.publishedfileid() == scope.item && row.consumer_appid() == scope.app
+        && row.result() == net::eresult::OK as u32 && row.file_type() == 0 && !row.banned()
+        && !row.spoiler_tag() && !row.maybe_inappropriate_sex()
+        && !row.content_descriptorids.iter().any(|id| crate::hub::MATURE.contains(id)))
+}
+
+async fn read_user_vote(conn: &Connection, item: u64) -> VoteResult {
+    let reply: CPublishedFileGetUserVoteSummaryResponse = conn.call(
+        "PublishedFile.GetUserVoteSummary#1",
+        &CPublishedFileGetUserVoteSummaryRequest { publishedfileids: vec![item] },
+    ).await.map_err(|_| VoteFailure::Unavailable)?;
+    vote_summary(item, &reply)
+}
+
+// The single write is reachable only through a matching pre-read. RPC OK
+// alone is never displayed as success; the same live account must read it back.
+async fn vote_with<Check, Read, Write>(
+    op: VoteOp, live: impl Fn() -> bool,
+    check: impl FnOnce() -> Check, read: impl Fn() -> Read,
+    write: impl FnOnce(VoteDirection) -> Write,
+) -> VoteResult
+where
+    Check: std::future::Future<Output = Result<(), VoteFailure>>,
+    Read: std::future::Future<Output = VoteResult>,
+    Write: std::future::Future<Output = Result<(), VoteFailure>>,
+{
+    if !live() { return Err(VoteFailure::Unavailable); }
+    check().await?;
+    if !live() { return Err(VoteFailure::Unavailable); }
+    let before = read().await?;
+    if !live() { return Err(VoteFailure::Unavailable); }
+    let VoteOp::Confirm { expected, direction } = op else { return Ok(before); };
+    let desired = UserVote::Voted(direction);
+    if before != expected || before == desired {
+        return Err(VoteFailure::Unconfirmed);
+    }
+    write(direction).await.map_err(|_| VoteFailure::Unconfirmed)?;
+    if !live() { return Err(VoteFailure::Unconfirmed); }
+    match read().await {
+        Ok(after) if after == desired && live() => Ok(after),
+        _ => Err(VoteFailure::Unconfirmed),
+    }
+}
+
+pub(crate) async fn perform_vote(
+    conn: Connection, scope: VoteScope, op: VoteOp, sender: VoteSender,
+    current: impl Fn() -> bool,
+) {
+    let result = {
+        let conn = &conn;
+        let live = || current() && !sender.is_closed() && !conn.is_closed()
+            && conn.is_logged_on() && conn.steam_id() == scope.owner;
+        let work = vote_with(op, live, || async {
+            // Verify actual app/file ownership independently of the UI.
+            let reply = conn.call("PublishedFile.GetDetails#1", &CPublishedFileGetDetailsRequest {
+                publishedfileids: vec![scope.item], appid: Some(scope.app),
+                includevotes: Some(false), short_description: Some(true), ..Default::default()
+            }).await.map_err(|_| VoteFailure::Unavailable)?;
+            valid_vote_target(scope, &reply).then_some(()).ok_or(VoteFailure::Unavailable)
+        }, || read_user_vote(conn, scope.item), |direction| async move {
+            let rc = crate::game_ugc::vote(conn, scope.item, direction == VoteDirection::Up).await;
+            (rc == net::eresult::OK).then_some(()).ok_or(VoteFailure::Unconfirmed)
+        });
+        tokio::time::timeout(WORKSHOP_VOTE_TIMEOUT, work).await
+            .unwrap_or(Err(VoteFailure::Unconfirmed))
+    };
+    if current() && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == scope.owner {
+        let _ = sender.send(result);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_workshop_user_vote_requires_single_exact_personal_receipt() {
+    let mut reply = CPublishedFileGetUserVoteSummaryResponse::default();
+    assert_eq!(vote_summary(7, &reply), Err(VoteFailure::Unavailable));
+    reply.summaries.push(Default::default());
+    reply.summaries[0].publishedfileid = Some(8);
+    assert_eq!(vote_summary(7, &reply), Err(VoteFailure::Unavailable));
+    reply.summaries[0].publishedfileid = Some(7);
+    assert_eq!(vote_summary(7, &reply), Ok(UserVote::NotVoted));
+    reply.summaries[0].vote_later = Some(true);
+    assert_eq!(vote_summary(7, &reply), Ok(UserVote::VoteLater));
+    reply.summaries[0].vote_later = Some(false);
+    reply.summaries[0].vote_for = Some(true);
+    assert_eq!(vote_summary(7, &reply), Ok(UserVote::Voted(VoteDirection::Up)));
+    reply.summaries[0].vote_against = Some(true);
+    assert_eq!(vote_summary(7, &reply), Err(VoteFailure::Unavailable));
+    reply.summaries[0].vote_for = Some(false);
+    assert_eq!(vote_summary(7, &reply), Ok(UserVote::Voted(VoteDirection::Down)));
+    reply.summaries.push(reply.summaries[0].clone());
+    assert_eq!(vote_summary(7, &reply), Err(VoteFailure::Unavailable));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_workshop_vote_detail_guard_requires_visible_exact_app_and_item() {
+    let scope = VoteScope { owner: 9, launch_epoch: 3, app: 42, item: 7, detail_attempt: 5 };
+    let mut reply = CPublishedFileGetDetailsResponse::default();
+    assert!(!valid_vote_target(scope, &reply));
+    reply.publishedfiledetails.push(PublishedFileDetails {
+        publishedfileid: Some(scope.item), consumer_appid: Some(scope.app),
+        result: Some(net::eresult::OK as u32), ..Default::default()
+    });
+    assert!(valid_vote_target(scope, &reply));
+    assert!(!valid_vote_target(VoteScope { app: 43, ..scope }, &reply));
+    assert!(!valid_vote_target(VoteScope { item: 8, ..scope }, &reply));
+    reply.publishedfiledetails[0].result = Some(net::eresult::ACCESS_DENIED as u32);
+    assert!(!valid_vote_target(scope, &reply));
+    reply.publishedfiledetails[0].result = Some(net::eresult::OK as u32);
+    reply.publishedfiledetails[0].content_descriptorids = vec![crate::hub::MATURE[0]];
+    assert!(!valid_vote_target(scope, &reply));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn w52_workshop_vote_once_only_after_match_and_current_readback() {
+    use std::{cell::Cell, future::ready};
+    let scope = VoteScope { owner: 9, launch_epoch: 3, app: 42, item: 7, detail_attempt: 5 };
+    assert!(scope.current(9, 3, true));
+    assert!(!scope.current(8, 3, true) && !scope.current(9, 4, true) && !scope.current(9, 3, false));
+    let op = VoteOp::Confirm { expected: UserVote::NotVoted, direction: VoteDirection::Up };
+    let (request, mut receipt) = VoteRequest::new(scope, op).unwrap();
+    let clone = request.clone();
+    request.reject();
+    assert!(clone.take().is_none());
+    assert_eq!(receipt.try_recv().unwrap(), Err(VoteFailure::Unavailable));
+
+    let up = UserVote::Voted(VoteDirection::Up);
+    let down = UserVote::Voted(VoteDirection::Down);
+    for (check_ok, before, after, disconnect, write_ok, expected_writes, expected) in [
+        (true, Ok(UserVote::NotVoted), Ok(up), false, true, 1, Ok(up)),
+        (false, Ok(UserVote::NotVoted), Ok(up), false, true, 0, Err(VoteFailure::Unavailable)),
+        (true, Err(VoteFailure::Unavailable), Ok(up), false, true, 0, Err(VoteFailure::Unavailable)),
+        (true, Ok(down), Ok(up), false, true, 0, Err(VoteFailure::Unconfirmed)),
+        (true, Ok(UserVote::NotVoted), Ok(down), false, true, 1, Err(VoteFailure::Unconfirmed)),
+        (true, Ok(UserVote::NotVoted), Ok(up), true, true, 1, Err(VoteFailure::Unconfirmed)),
+        (true, Ok(UserVote::NotVoted), Ok(up), false, false, 1, Err(VoteFailure::Unconfirmed)),
+    ] {
+        let reads = Cell::new(0);
+        let writes = Cell::new(0);
+        let live = Cell::new(true);
+        let result = vote_with(op, || live.get(),
+            || ready(check_ok.then_some(()).ok_or(VoteFailure::Unavailable)),
+            || {
+                let count = reads.get();
+                reads.set(count + 1);
+                ready(if count == 0 { before } else { after })
+            },
+            |direction| {
+                assert_eq!(direction, VoteDirection::Up);
+                writes.set(writes.get() + 1);
+                live.set(!disconnect);
+                ready(write_ok.then_some(()).ok_or(VoteFailure::Unconfirmed))
+            },
+        ).await;
+        assert_eq!((result, writes.get()), (expected, expected_writes));
+        assert_eq!(reads.get(), if !check_ok { 0 } else if expected_writes == 1 && write_ok && !disconnect { 2 } else { 1 });
+    }
+    assert_eq!(vote_with(VoteOp::Read, || false,
+        || -> std::future::Ready<_> { panic!("offline check must not dispatch") },
+        || -> std::future::Ready<_> { panic!("offline read must not dispatch") },
+        |_| -> std::future::Ready<_> { panic!("offline write must not dispatch") },
+    ).await, Err(VoteFailure::Unavailable));
+    assert_eq!(vote_with(VoteOp::Read, || true, || ready(Ok(())), || ready(Ok(up)),
+        |_| -> std::future::Ready<_> { panic!("a read must never vote") },
+    ).await, Ok(up));
+}
+
 /// Native Workshop favorites use the existing PublishedFile list, never
 /// subscription state, download, or a global favorite-count statistic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -8,7 +8,7 @@ use proto::{CMsgProtoBufHeader, CPublishedFileGetDetailsResponse, PublishedFileD
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CurrentReadError {
     Offline, Revoked, WrongOwner, NoSelection, WrongTarget, MissingDescriptor,
-    Duplicate, Ambiguous, Rejected, Transport, Malformed, TooLarge,
+    Duplicate, Ambiguous, PermissionDenied, Rejected, Transport, Malformed, TooLarge,
     NoDetails, WrongFile, WrongApp, UnprovenOwner, ForeignPrivate, TemplateOnly,
     UnsafeUrl, FetchFailed, InvalidDocument, ConflictingBody,
 }
@@ -25,6 +25,7 @@ impl CurrentReadError {
             MissingDescriptor => "The selected configuration has no unambiguous descriptor",
             Duplicate => "Steam returned a duplicate current-configuration row",
             Ambiguous => "Steam returned multiple competing current configurations",
+            PermissionDenied => "Permission to read this controller configuration was denied",
             Rejected => "Steam rejected the current controller lookup",
             Transport => "Current controller lookup unavailable",
             Malformed => "Invalid current controller response",
@@ -79,7 +80,12 @@ pub(super) async fn authenticated<Req: prost::Message, Res: prost::Message + Def
     if packet.header.steamid.is_some_and(|id| id != 0 && id != owner) {
         return Err(CurrentReadError::WrongOwner);
     }
-    packet.check().map_err(|_| CurrentReadError::Rejected)?;
+    match packet.header.eresult {
+        Some(net::eresult::OK) => {}
+        Some(net::eresult::ACCESS_DENIED) => return Err(CurrentReadError::PermissionDenied),
+        Some(_) => return Err(CurrentReadError::Rejected),
+        None => return Err(CurrentReadError::Malformed),
+    }
     if packet.body.len() > limit { return Err(CurrentReadError::TooLarge); }
     packet.body().map_err(|_| CurrentReadError::Malformed)
 }
@@ -93,6 +99,10 @@ fn detail_for(details: &[PublishedFileDetails], id: u64, app: AppId, owner: Stea
         many if many.iter().all(|d| d.publishedfileid == Some(id)) => return Err(Duplicate),
         _ => return Err(Ambiguous),
     };
+    // A denial may intentionally omit all descriptive fields. This is a
+    // terminal failure, never evidence of a selection or permission to fetch.
+    if id != 0 && d.publishedfileid.is_none_or(|v| v == id)
+        && d.result == Some(net::eresult::ACCESS_DENIED as u32) { return Err(PermissionDenied); }
     if id == 0 || d.publishedfileid != Some(id) || d.file_type != Some(community::DETAIL_CONTROLLER_BINDING) { return Err(WrongFile); }
     if d.result != Some(1) || d.banned() || d.incompatible() { return Err(Rejected); }
     if owner == 0 || !d.creator.is_some_and(|creator| creator != 0) { return Err(UnprovenOwner); }
@@ -128,12 +138,21 @@ fn verify_body(doc: &LayoutDocument, id: u64, app: AppId) -> Result<(), CurrentR
     Ok(())
 }
 
+fn verify_length(declared: Option<u64>, actual: usize) -> Result<(), CurrentReadError> {
+    // The authenticated descriptor may omit its length. When it supplies one,
+    // do not accept a truncated body which happens to remain parseable.
+    if declared.is_some_and(|n| n != actual as u64) { return Err(CurrentReadError::ConflictingBody); }
+    Ok(())
+}
+
 pub(super) async fn published(conn: &Connection, id: u64, app: AppId, owner: SteamId,
     check: &impl Fn() -> Result<(), CurrentReadError>) -> Result<LayoutDocument, CurrentReadError> {
     let response: CPublishedFileGetDetailsResponse = authenticated(conn, owner, "PublishedFile.GetDetails#1",
         &community::details_request(id), 1024 * 1024, check).await?;
     let detail = detail_for(&response.publishedfiledetails, id, app, owner)?;
+    if detail.file_size.is_some_and(|n| n > super::MAX_BYTES as u64) { return Err(CurrentReadError::TooLarge); }
     let (text, doc) = community::read_layout_body(detail.file_url(), check).await?;
+    verify_length(detail.file_size, text.len())?;
     // LayoutDocument validates the first mappings object. Reject a second root
     // rather than letting a different consumer interpret a second layout.
     unique_root(&text)?;
@@ -176,7 +195,11 @@ mod tests {
         assert_eq!(exact(untyped), Err(WrongFile));
         let mut denied = row(9, owner, Some(0));
         denied.result = Some(15);
-        assert_eq!(exact(denied), Err(Rejected));
+        assert_eq!(exact(denied), Err(PermissionDenied));
+        assert_eq!(exact(PublishedFileDetails { result: Some(15), ..Default::default() }), Err(PermissionDenied));
+        let mut rejected = row(9, owner, Some(0));
+        rejected.result = Some(2);
+        assert_eq!(exact(rejected), Err(Rejected));
     }
 
     #[test]
@@ -228,6 +251,9 @@ mod tests {
             let doc = LayoutDocument::parse(&text).map_err(|_| InvalidDocument)?;
             verify_body(&doc, 9, 41)
         };
+        assert_eq!(verify_length(Some(99), 98), Err(ConflictingBody));
+        assert_eq!(verify_length(Some(98), 98), Ok(()));
+        assert_eq!(verify_length(None, 98), Ok(()));
         assert_eq!(check(""), Ok(())); // no guessed identity from text
         assert_eq!(check(r#""appid" "41" "publishedfileid" "9""#), Ok(()));
         assert_eq!(check(r#""appid" "42""#), Err(ConflictingBody));

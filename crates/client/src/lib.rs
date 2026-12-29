@@ -98,7 +98,9 @@ pub mod state;
 pub mod store;
 
 pub use auth::Guard;
-pub use input_config::community::{CurrentControllerLookup, CurrentControllerPreview, CurrentControllerPreviewResult, CurrentControllerSource};
+pub use input_config::community::{CurrentControllerLookup, CurrentControllerPreview, CurrentControllerPreviewResult,
+    CurrentControllerSource, CurrentControllerStatus, CurrentControllerVisit};
+pub use input_config::current::CurrentReadError;
 pub use input_config::{
     ActionSetSummary, BindingChoice, BindingOption, BindingOrigin, BuiltInTemplate, CommunityCursor, CommunityLayout,
     CommunityDownload, CommunityPage, Control, InputConfigReport, LayoutDocument, LayoutId, LayoutRequest, Output, TemplateChoice,
@@ -1533,6 +1535,8 @@ pub enum Command {
     WorkshopMutation(WorkshopMutationTicket),
     /// Independent authenticated Workshop favorite read/change, with single-use reply.
     WorkshopFavorite(workshop::FavoriteRequest),
+    /// Exact authenticated Workshop vote read or explicitly confirmed update.
+    WorkshopVote(workshop::VoteRequest),
     /// Check an installed game's files against Steam's manifests, shown on
     /// the Downloads page like Steam's "Verify integrity of game files".
     VerifyGame {
@@ -1979,6 +1983,7 @@ impl std::fmt::Debug for Command {
             Command::QueryNativeWorkshop { request_id, app_id, query_type, page, search, days, tags, .. } => f.debug_struct("QueryNativeWorkshop").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
             Command::WorkshopMutation(ticket) => f.debug_struct("WorkshopMutation").field("app_id", &ticket.app_id).field("file_id", &ticket.file_id).field("subscribe", &ticket.subscribe).finish(),
             Command::WorkshopFavorite(_) => f.write_str("WorkshopFavorite"),
+            Command::WorkshopVote(_) => f.write_str("WorkshopVote"),
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::VerifyGame { game, steam_root, .. } => f.debug_struct("VerifyGame").field("game", game).field("steam_root", steam_root).finish(),
             Command::CancelVerify { app_id } => f.debug_struct("CancelVerify").field("app_id", app_id).finish(),
@@ -3103,7 +3108,7 @@ mod sleep_transfer_origin_tests {
         let (tx, rx) = mpsc::unbounded_channel();
         (Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()),
             transfer_origin: Default::default(), legacy_link_origin: Default::default(),
-            generations: Default::default(), voice_rooms: Default::default() }, rx)
+            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default() }, rx)
     }
 
     fn grant(rx: &mut mpsc::UnboundedReceiver<session::Queued>) -> SleepGrant {
@@ -3236,6 +3241,7 @@ pub struct Client {
     legacy_link_origin: Arc<std::sync::Mutex<Option<LegacyLinkOrigin>>>,
     generations: Arc<std::sync::Mutex<launch::LaunchGenerations>>,
     voice_rooms: VoiceRooms,
+    current_controller: input_config::community::CurrentControllerSlot,
 }
 
 #[derive(Clone)]
@@ -3253,13 +3259,13 @@ impl Client {
         let voice_rooms = VoiceRooms::default();
         rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone()));
         Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(),
-            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms }
+            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms, current_controller: Default::default() }
     }
 
     /// Create a client whose commands go to a custom channel (e.g. demo mode or tests).
     pub fn from_sender(tx: mpsc::UnboundedSender<Command>) -> Self {
         Self { tx: ClientTx::Custom(tx), transfer_origin: Default::default(),
-            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default() }
+            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default() }
     }
 
     /// Event-driven mirror of the actual GUI state revision, never a polling clock.
@@ -3735,7 +3741,26 @@ impl Client {
     {
         if !matches!(&self.tx, ClientTx::Engine(..)) { return None; }
         let (lookup, receipt) = CurrentControllerLookup::begin(owner, epoch, key, steam_serial, steam_controller_type)?;
+        if !self.current_controller.install(&lookup) { return None; }
         self.send_with_review(Command::InspectCurrentControllerConfig { lookup }, None).then_some(receipt)
+    }
+
+    /// Explicit "preview current cloud configuration" only. Keep the returned
+    /// visit for this menu, call visit.poll(state, key, serial, ty) while shown,
+    /// and drop it on Back or when the hardware changes. No enumeration, apply
+    /// or write is performed. Starting again never reuses the prior readout.
+    pub fn open_current_controller_preview(&self, state: &State, key: LayoutRequest, serial: String, ty: i32)
+        -> Result<CurrentControllerVisit, CurrentReadError> {
+        if !matches!(&self.tx, ClientTx::Engine(..)) { return Err(CurrentReadError::Offline); }
+        let (owner, epoch) = CurrentControllerVisit::scope(state)?;
+        if key.account != model::account_id(owner) { return Err(CurrentReadError::WrongOwner); }
+        let (lookup, visit) = CurrentControllerLookup::begin_visit(owner, epoch, key, serial, ty)
+            .ok_or(CurrentReadError::WrongTarget)?;
+        if !self.current_controller.install(&lookup) { return Err(CurrentReadError::Revoked); }
+        if !self.send_with_review(Command::InspectCurrentControllerConfig { lookup }, None) {
+            return Err(CurrentReadError::Transport);
+        }
+        Ok(visit)
     }
 
     fn send_with_review(&self, mut cmd: Command, review: Option<Arc<()>>) -> bool {
@@ -3772,6 +3797,34 @@ impl Client {
             ClientTx::Custom(tx) => tx.send(cmd).is_ok(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_current_session_ui_uses_only_its_private_command_and_stamped_visit() {
+    // Queue the production command into memory, without starting a CM or actor.
+    let (custom_tx, mut custom_rx) = mpsc::unbounded_channel();
+    let custom = Client::from_sender(custom_tx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let client = Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()), ..custom.clone() };
+    let owner = model::account_to_steam_id(7);
+    let key = LayoutRequest { account: 7, app_id: 41, request_id: 6 };
+    let mut state = State::default();
+    state.apply(&Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+    state.apply(&Event::LaunchEpoch { owner, epoch: 13 });
+    state.apply(&Event::Link(Link::Online));
+    assert!(matches!(custom.open_current_controller_preview(&state, key, "fixture".into(), 2), Err(CurrentReadError::Offline)));
+    assert!(matches!(custom_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    let mut view = client.open_current_controller_preview(&state, key, "fixture".into(), 2).unwrap();
+    let queued = rx.try_recv().unwrap();
+    let Command::InspectCurrentControllerConfig { lookup } = queued.transfer_parts().0 else { panic!("not a current-preview query") };
+    lookup.take_reply().unwrap().finish(Err(CurrentReadError::Duplicate));
+    assert!(matches!(view.poll(&state, key, "fixture", 2), CurrentControllerStatus::Failed(CurrentReadError::Duplicate)));
+    // Same visible SteamId, same numeric epoch until the new LaunchEpoch arrives.
+    state.apply(&Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+    assert!(matches!(view.poll(&state, key, "fixture", 2), CurrentControllerStatus::Failed(CurrentReadError::Revoked)));
+    assert!(matches!(client.open_current_controller_preview(&state, key, "fixture".into(), 2), Err(CurrentReadError::Revoked)));
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 }
 
 #[derive(Debug, thiserror::Error)]

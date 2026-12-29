@@ -66,13 +66,39 @@ pub enum CurrentControllerSource {
     TemplateName(String),
 }
 
-#[derive(Clone)]
 struct CurrentControllerTarget {
     owner: model::SteamId,
     epoch: u64,
     key: LayoutRequest,
     serial: String,
     controller_type: i32,
+    retired: std::sync::atomic::AtomicBool,
+    // Bound exactly once by the actor, never inferred from the next account.
+    transport: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl CurrentControllerTarget {
+    fn matches(&self, owner: model::SteamId, epoch: u64, key: LayoutRequest, serial: &str, ty: i32) -> bool {
+        self.owner == owner && self.epoch == epoch && self.key == key && self.serial == serial && self.controller_type == ty
+    }
+    fn intent_live(&self) -> bool { !self.retired.load(std::sync::atomic::Ordering::Acquire) }
+    fn live(&self) -> bool { self.intent_live() && self.transport.get().is_none_or(|check| check()) }
+    fn retire(&self) { self.retired.store(true, std::sync::atomic::Ordering::Release); }
+}
+
+/// Per Client, shared with its clones. A replacement intent retires the previous
+/// view immediately, even if the actor has not dequeued the new command yet.
+#[derive(Clone, Default)]
+pub(crate) struct CurrentControllerSlot(Arc<Mutex<(u64, std::sync::Weak<CurrentControllerTarget>)>>);
+
+impl CurrentControllerSlot {
+    pub(crate) fn install(&self, lookup: &CurrentControllerLookup) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if lookup.order <= last.0 { lookup.target.retire(); return false; }
+        if let Some(old) = last.1.upgrade() { old.retire(); }
+        *last = (lookup.order, Arc::downgrade(&lookup.target));
+        true
+    }
 }
 
 /// A current-selection preview only. This never selects or caches a layout.
@@ -85,18 +111,100 @@ pub struct CurrentControllerPreview {
 impl CurrentControllerPreview {
     pub fn matches(&self, owner: model::SteamId, epoch: u64, key: LayoutRequest,
         serial: &str, controller_type: i32) -> bool {
-        self.target.owner == owner && self.target.epoch == epoch && self.target.key == key
-            && self.target.serial == serial && self.target.controller_type == controller_type
+        self.target.live() && self.target.matches(owner, epoch, key, serial, controller_type)
     }
 
     pub fn source(&self) -> &CurrentControllerSource { &self.source }
     pub fn document(&self) -> Result<&LayoutDocument, &str> { self.checked_document().map_err(CurrentReadError::reason) }
     pub fn checked_document(&self) -> Result<&LayoutDocument, CurrentReadError> {
+        if !self.target.live() { return Err(CurrentReadError::Revoked); }
         self.document.as_ref().map_err(|err| *err)
     }
 }
 
 pub type CurrentControllerPreviewResult = Result<CurrentControllerPreview, &'static str>;
+
+type TypedResult = Result<CurrentControllerPreview, CurrentReadError>;
+
+pub(crate) enum CurrentControllerReply {
+    Legacy(tokio::sync::oneshot::Sender<CurrentControllerPreviewResult>),
+    Typed(tokio::sync::oneshot::Sender<TypedResult>),
+}
+impl CurrentControllerReply {
+    pub(crate) fn is_closed(&self) -> bool {
+        match self { Self::Legacy(tx) => tx.is_closed(), Self::Typed(tx) => tx.is_closed() }
+    }
+    pub(crate) fn finish(self, value: TypedResult) {
+        match self {
+            Self::Legacy(tx) => { let _ = tx.send(value.map_err(CurrentReadError::reason)); }
+            Self::Typed(tx) => { let _ = tx.send(value); }
+        }
+    }
+}
+
+/// A readout borrowed for one draw; no cross-page result bus or config writes.
+pub enum CurrentControllerStatus<'a> {
+    Pending,
+    Layout { published_file_id: u64, document: &'a LayoutDocument },
+    Template { name: &'a str },
+    Failed(CurrentReadError),
+}
+
+pub struct CurrentControllerVisit {
+    target: Arc<CurrentControllerTarget>,
+    inbox: Option<tokio::sync::oneshot::Receiver<TypedResult>>,
+    result: Option<TypedResult>,
+}
+
+impl CurrentControllerVisit {
+    pub(crate) fn scope(state: &crate::State) -> Result<(model::SteamId, u64), CurrentReadError> {
+        if !state.online() { return Err(CurrentReadError::Offline); }
+        if state.account == "demo" { return Err(CurrentReadError::PermissionDenied); }
+        if state.phase != crate::state::Phase::LoggedIn || state.steam_id == 0 { return Err(CurrentReadError::WrongOwner); }
+        let scope = (state.steam_id, state.launch_epoch);
+        // The reducer clears this accepted LaunchEpoch tuple on LoggedIn
+        // (including same-owner) and transport loss; no store read is needed.
+        if scope.1 == 0 || state.store_recs_identity != Some(scope) { return Err(CurrentReadError::Revoked); }
+        Ok(scope)
+    }
+    /// Poll only for the controller and request currently shown in this menu.
+    /// A mismatch permanently retires the visit; changing away and back cannot revive it.
+    pub fn poll(&mut self, state: &crate::State, key: LayoutRequest, serial: &str, ty: i32) -> CurrentControllerStatus<'_> {
+        let scope = Self::scope(state).ok();
+        self.read(scope, key, serial, ty)
+    }
+    fn read(&mut self, scope: Option<(model::SteamId, u64)>, key: LayoutRequest, serial: &str, ty: i32) -> CurrentControllerStatus<'_> {
+        if !scope.is_some_and(|(owner, epoch)| self.target.matches(owner, epoch, key, serial, ty)) || !self.target.live() {
+            self.close();
+        }
+        if let Some(rx) = self.inbox.as_mut() {
+            use tokio::sync::oneshot::error::TryRecvError;
+            match rx.try_recv() {
+                Ok(result) => { self.inbox = None; self.result = Some(result); }
+                Err(TryRecvError::Empty) => return CurrentControllerStatus::Pending,
+                Err(TryRecvError::Closed) => { self.inbox = None; self.result = Some(Err(CurrentReadError::Transport)); }
+            }
+        }
+        match self.result.as_ref() {
+            None => CurrentControllerStatus::Pending,
+            Some(Err(e)) => CurrentControllerStatus::Failed(*e),
+            Some(Ok(p)) if !Arc::ptr_eq(&p.target, &self.target) || !self.target.live() => CurrentControllerStatus::Failed(CurrentReadError::Revoked),
+            Some(Ok(p)) => match (p.source(), p.checked_document()) {
+                (CurrentControllerSource::PublishedFile(id), Ok(document)) => CurrentControllerStatus::Layout { published_file_id: *id, document },
+                (CurrentControllerSource::TemplateName(name), Err(CurrentReadError::TemplateOnly)) => CurrentControllerStatus::Template { name },
+                (_, Err(e)) => CurrentControllerStatus::Failed(e),
+                _ => CurrentControllerStatus::Failed(CurrentReadError::ConflictingBody),
+            },
+        }
+    }
+    /// Call on Back or controller removal, or simply drop this non-cloneable visit.
+    pub fn close(&mut self) {
+        self.target.retire();
+        self.inbox = None;
+        self.result = Some(Err(CurrentReadError::Revoked));
+    }
+}
+impl Drop for CurrentControllerVisit { fn drop(&mut self) { self.target.retire(); } }
 
 /// Captures the explicit UI intent. The one-shot can be claimed only once even
 /// if the command is cloned. Serial numbers and returned documents are not logged.
@@ -104,12 +212,27 @@ pub type CurrentControllerPreviewResult = Result<CurrentControllerPreview, &'sta
 pub struct CurrentControllerLookup {
     target: Arc<CurrentControllerTarget>,
     order: u64,
-    reply: Arc<Mutex<Option<tokio::sync::oneshot::Sender<CurrentControllerPreviewResult>>>>,
+    reply: Arc<Mutex<Option<CurrentControllerReply>>>,
 }
 
 impl CurrentControllerLookup {
     pub(crate) fn begin(owner: model::SteamId, epoch: u64, key: LayoutRequest, serial: String,
         controller_type: i32) -> Option<(Self, tokio::sync::oneshot::Receiver<CurrentControllerPreviewResult>)> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let lookup = Self::prepare(owner, epoch, key, serial, controller_type, CurrentControllerReply::Legacy(tx))?;
+        Some((lookup, rx))
+    }
+
+    pub(crate) fn begin_visit(owner: model::SteamId, epoch: u64, key: LayoutRequest, serial: String,
+        ty: i32) -> Option<(Self, CurrentControllerVisit)> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let lookup = Self::prepare(owner, epoch, key, serial, ty, CurrentControllerReply::Typed(tx))?;
+        let visit = CurrentControllerVisit { target: lookup.target.clone(), inbox: Some(rx), result: None };
+        Some((lookup, visit))
+    }
+
+    fn prepare(owner: model::SteamId, epoch: u64, key: LayoutRequest, serial: String, controller_type: i32,
+        reply: CurrentControllerReply) -> Option<Self> {
         if owner == 0 || epoch == 0 || key.account == 0 || key.account != model::account_id(owner)
             || key.app_id == 0 || key.request_id == 0 || controller_type <= 0 || serial.is_empty()
             || serial.len() > 128 || serial.trim() != serial || serial.chars().any(char::is_control) {
@@ -118,19 +241,23 @@ impl CurrentControllerLookup {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let order = NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        Some((Self {
-            target: Arc::new(CurrentControllerTarget { owner, epoch, key, serial, controller_type }),
-            order,
-            reply: Arc::new(Mutex::new(Some(tx))),
-        }, rx))
+        Some(Self {
+            target: Arc::new(CurrentControllerTarget { owner, epoch, key, serial, controller_type,
+                retired: false.into(), transport: OnceLock::new() }),
+            order, reply: Arc::new(Mutex::new(Some(reply))),
+        })
     }
 
     pub(crate) fn order(&self) -> u64 { self.order }
     pub(crate) fn admits(&self, owner: model::SteamId, epoch: u64) -> bool {
         (self.target.owner, self.target.epoch) == (owner, epoch)
     }
-    pub(crate) fn take_reply(&self) -> Option<tokio::sync::oneshot::Sender<CurrentControllerPreviewResult>> {
+    pub(crate) fn bind_transport(&self, check: impl Fn() -> bool + Send + Sync + 'static) -> bool {
+        self.target.intent_live() && self.target.transport.set(Box::new(check)).is_ok()
+    }
+    pub(crate) fn intent_live(&self) -> bool { self.target.intent_live() }
+    pub(crate) fn live(&self) -> bool { self.target.live() }
+    pub(crate) fn take_reply(&self) -> Option<CurrentControllerReply> {
         self.reply.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -169,13 +296,6 @@ fn exact_current_source(rows: &[DesiredControllerRow], target: &CurrentControlle
             Ok(CurrentControllerSource::TemplateName(name.to_owned())),
         _ => Err(MissingDescriptor),
     }
-}
-
-/// Existing actor adapter. The typed read below does not cache, import, select
-/// or enumerate layouts, or turn a failed content read into a successful one.
-pub(crate) async fn inspect_current_controller(conn: &Connection, lookup: CurrentControllerLookup,
-    current: impl Fn() -> bool) -> CurrentControllerPreviewResult {
-    read_current_controller(conn, lookup, current).await.map_err(CurrentReadError::reason)
 }
 
 pub(crate) async fn read_current_controller(conn: &Connection, lookup: CurrentControllerLookup,
@@ -518,6 +638,7 @@ pub(super) async fn read_layout_body(raw: &str, check: &impl Fn() -> Result<(), 
                 if redirects == 5 || !trusted(&url) { return Err(UnsafeUrl); }
                 continue;
             }
+            if matches!(response.status().as_u16(), 401 | 403) { return Err(PermissionDenied); }
             if !response.status().is_success() { return Err(FetchFailed); }
             if response.content_length().is_some_and(|n| n > MAX_BYTES as u64) { return Err(TooLarge); }
             let mut bytes = Vec::new();
@@ -753,6 +874,95 @@ mod tests {
         assert_eq!(pick(&[a, b]), Err(Ambiguous));
         assert_eq!(pick(&[row(None, Some("same.vdf"))]), Ok(CurrentControllerSource::TemplateName("same.vdf".into())));
         assert_eq!(pick(&vec![row(None, Some("same")); 65]), Err(TooLarge));
+    }
+
+    // In-memory one-shots only: no CM job, HTTP client, cache path or device.
+    fn current_session_fixture() -> (model::SteamId, LayoutRequest, CurrentControllerLookup, CurrentControllerVisit) {
+        let owner = model::account_to_steam_id(7);
+        let key = LayoutRequest { account: 7, app_id: 41, request_id: 9 };
+        let (lookup, view) = CurrentControllerLookup::begin_visit(owner, 13, key, "fixture".into(), 2).unwrap();
+        (owner, key, lookup, view)
+    }
+
+    #[test]
+    fn w52_current_session_visit_preserves_typed_terminals_and_verified_layout_only() {
+        use CurrentControllerStatus::*;
+        for reason in [CurrentReadError::PermissionDenied, CurrentReadError::Rejected, CurrentReadError::ForeignPrivate, CurrentReadError::Duplicate,
+            CurrentReadError::Ambiguous, CurrentReadError::NoSelection, CurrentReadError::WrongTarget] {
+            let (owner, key, lookup, mut view) = current_session_fixture();
+            assert!(matches!(view.read(Some((owner, 13)), key, "fixture", 2), Pending));
+            lookup.take_reply().unwrap().finish(Err(reason));
+            assert!(matches!(view.read(Some((owner, 13)), key, "fixture", 2), Failed(e) if e == reason));
+        }
+        let (owner, key, lookup, mut view) = current_session_fixture();
+        let body = LayoutDocument::parse(r#""controller_mappings" { "appid" "41" "title" "Synthetic" }"#).unwrap();
+        let row = CurrentControllerPreview { target: lookup.target.clone(),
+            source: CurrentControllerSource::PublishedFile(19), document: Ok(body) };
+        lookup.take_reply().unwrap().finish(Ok(row));
+        assert!(matches!(view.read(Some((owner, 13)), key, "fixture", 2),
+            Layout { published_file_id: 19, document } if document.title() == Some("Synthetic")));
+        let (_, _, lookup, mut other) = current_session_fixture();
+        lookup.take_reply().unwrap().finish(Ok(CurrentControllerPreview { target: lookup.target.clone(),
+            source: CurrentControllerSource::TemplateName("simple.vdf".into()), document: Err(CurrentReadError::TemplateOnly) }));
+        assert!(matches!(other.read(Some((owner, 13)), key, "fixture", 2), Template { name: "simple.vdf" }));
+        let (_, _, lookup, mut other) = current_session_fixture();
+        lookup.take_reply().unwrap().finish(Ok(CurrentControllerPreview { target: lookup.target.clone(),
+            source: CurrentControllerSource::PublishedFile(19), document: Err(CurrentReadError::ConflictingBody) }));
+        assert!(matches!(other.read(Some((owner, 13)), key, "fixture", 2), Failed(CurrentReadError::ConflictingBody)));
+    }
+
+    #[test]
+    fn w52_current_session_visit_retires_even_buffered_results_on_any_target_change() {
+        let owner = model::account_to_steam_id(7);
+        let key = LayoutRequest { account: 7, app_id: 41, request_id: 9 };
+        for (scope, seen, serial, ty) in [
+            (None, key, "fixture", 2),
+            (Some((model::account_to_steam_id(9), 13)), key, "fixture", 2),
+            (Some((owner, 14)), key, "fixture", 2),
+            (Some((owner, 13)), LayoutRequest { app_id: 42, ..key }, "fixture", 2),
+            (Some((owner, 13)), LayoutRequest { request_id: 10, ..key }, "fixture", 2),
+            (Some((owner, 13)), key, "other", 2),
+            (Some((owner, 13)), key, "fixture", 4),
+        ] {
+            let (_, _, lookup, mut view) = current_session_fixture();
+            lookup.take_reply().unwrap().finish(Err(CurrentReadError::Duplicate));
+            assert!(matches!(view.read(scope, seen, serial, ty), CurrentControllerStatus::Failed(CurrentReadError::Revoked)));
+            assert!(!lookup.live());
+            assert!(matches!(view.read(Some((owner,13)), key, "fixture", 2), CurrentControllerStatus::Failed(CurrentReadError::Revoked)));
+        }
+    }
+
+    #[test]
+    fn w52_current_session_visit_fences_dispatch_replacement_back_and_transport_after_publication() {
+        let slot = CurrentControllerSlot::default();
+        let (owner, key, old, mut previous) = current_session_fixture();
+        assert!(slot.install(&old));
+        let old_reply = old.take_reply().unwrap();
+        let (_, _, new, mut current) = current_session_fixture(); // identical public fields, different ticket lifetime
+        assert!(slot.install(&new));
+        assert!(!old.live());
+        old_reply.finish(Err(CurrentReadError::Rejected));
+        assert!(matches!(previous.read(Some((owner,13)), key, "fixture", 2),
+            CurrentControllerStatus::Failed(CurrentReadError::Revoked)));
+        drop(previous);
+        assert!(new.live());
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let witness = live.clone();
+        assert!(new.bind_transport(move || witness.load(std::sync::atomic::Ordering::Acquire)));
+        assert!(!new.bind_transport(|| true));
+        new.take_reply().unwrap().finish(Err(CurrentReadError::NoSelection));
+        assert!(matches!(current.read(Some((owner,13)), key, "fixture", 2),
+            CurrentControllerStatus::Failed(CurrentReadError::NoSelection)));
+        live.store(false, std::sync::atomic::Ordering::Release);
+        assert!(matches!(current.read(Some((owner,13)), key, "fixture", 2),
+            CurrentControllerStatus::Failed(CurrentReadError::Revoked)));
+        live.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!new.live()); // once the visit observed retirement it cannot be revived
+        let (_, _, another, menu) = current_session_fixture();
+        let pending = another.take_reply().unwrap();
+        drop(menu);
+        assert!(pending.is_closed());
+        assert!(!another.live());
     }
 
     #[test]
