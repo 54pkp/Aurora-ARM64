@@ -4499,6 +4499,39 @@ impl RecordingManager {
         &self.config
     }
 
+    /// A non-Off preference change must not implicitly discard an unresolved
+    /// manual tail or revoke an already admitted save in the current scope.
+    /// Only ROOT's observed running/covered scope is evidence; the optional
+    /// launch is the per-game caller's additional current-session constraint.
+    /// This is read-only: no ticket, permit, capture, or config is changed.
+    pub(crate) fn preflight_non_off_mode_change(
+        &self,
+        old: RecordingMode,
+        next: RecordingMode,
+        launch: Option<(u64, u32, u64)>,
+    ) -> Result<(), &'static str> {
+        if old == RecordingMode::Off || next == RecordingMode::Off { return Ok(()); }
+        let current_scope = self.running_scope();
+        #[cfg(target_os="linux")]
+        let current_scope = current_scope.or_else(|| {
+            if self.observed.is_some() { return None; }
+            self.covered.as_ref().filter(|cover| Instant::now() < cover.expires)
+                .map(|cover| cover.scope.clone())
+        });
+        let Some(scope) = current_scope.filter(|scope| launch.is_none_or(|launch|
+            launch == (scope.account, scope.app_id, scope.session))) else { return Ok(()); };
+        if self.sealed_manual_ticket(&scope).is_some() {
+            return Err("Manual recording stopped. Save or discard this recording.");
+        }
+        let status = self.async_save.lock().map_err(|_| "Recording save status unavailable")?;
+        if status.scoped_pending.values().any(|pending| pending == &scope) {
+            return Err(if matches!(self.state, RecordingState::Saving) {
+                "Wait for the manual recording to finish saving"
+            } else { "Replay save is busy" });
+        }
+        Ok(())
+    }
+
     /// Update and atomically persist the recording configuration (values clamped),
     /// starting or stopping background segmented ring-buffer capture cleanly.
     pub(crate) fn update_config(&mut self, cfg: RecordingConfig) -> io::Result<()> {
@@ -4509,25 +4542,16 @@ impl RecordingManager {
         // its terminal receipt; do not carry its permission into a new mode.
         // Off, a lower storage ceiling, and lost/foreign scope retain the
         // existing hard revocation behavior.
-        let current_scope = self.running_scope();
-        #[cfg(target_os="linux")]
-        let current_scope=current_scope.or_else(|| {
-            if self.observed.is_some() {return None;}
-            self.covered.as_ref().filter(|cover|Instant::now()<cover.expires)
-                .map(|cover|cover.scope.clone())
-        });
-        if old_mode != clamped.mode && old_mode != RecordingMode::Off
-            && clamped.mode != RecordingMode::Off
+        if old_mode != clamped.mode
             && clamped.max_storage_bytes() >= self.config.max_storage_bytes()
-            && let Some(scope) = current_scope
         {
-            let status = self.async_save.lock().map_err(|_|io::Error::other("Recording save status unavailable"))?;
-            if status.scoped_pending.values().any(|pending| pending == &scope) {
-                let reason = if matches!(self.state, RecordingState::Saving) {
-                    "Wait for the manual recording to finish saving"
-                } else { "Replay save is busy" };
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, reason));
-            }
+            self.preflight_non_off_mode_change(old_mode, clamped.mode, None)
+                .map_err(|reason| {
+                    let kind = if reason == "Recording save status unavailable" {
+                        io::ErrorKind::Other
+                    } else { io::ErrorKind::WouldBlock };
+                    io::Error::new(kind, i18n::tr(reason).to_string())
+                })?;
         }
         // Persistence failure must not change preference or capture lifecycle.
         let path = self.config_path.as_ref().ok_or_else(|| io::Error::other("Recording configuration path unavailable"))?;
@@ -4539,8 +4563,11 @@ impl RecordingManager {
         // Background arms only this current process; the dedicated explicit
         // start action is available after a cold launch.
         if clamped.mode != old_mode {
-            #[cfg(target_os="linux")]
-            self.cancel_cover_offer();
+            // Now the preference has committed and any same-scope non-Off
+            // ownership conflict was already rejected. An expired/foreign
+            // tail (or explicit Off) must not survive this revocation.
+            self.clear_sealed_replay();
+            #[cfg(not(target_os="linux"))]
             self.revoke_save_permits();
             if self.background_armed {self.stop_background_capture();}
         }
@@ -10912,6 +10939,133 @@ mod ui_w10_rolling_replay_tests{
         assert_eq!(load_config_from(&path),next);
         assert!(!hard.valid(),"Off always revokes pending publication");
         assert!(mgr.capture_scope.is_none());
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w52_non_off_switch_preserves_unresolved_manual_ticket_and_pending_save() {
+        // Only temporary synthetic source metadata; the mock close completes
+        // without a real encoder, capture, tool probe or publication.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("cfg.json");
+        let mut config = RecordingConfig::default();
+        config.mode = RecordingMode::Manual;
+        save_config_to(&path, &config).unwrap();
+        let mut mgr = RecordingManager::new_for_test(path.clone(),
+            root.path().join("recordings"), BackendCaps::default());
+        let owner = scope(2, 3, 4, "synthetic");
+        let launch = Some((owner.account, owner.app_id, owner.session));
+        let foreign = Some((owner.account, owner.app_id, owner.session + 1));
+        let make_tail = |mgr: &mut RecordingManager, ticket, expires| {
+            let directory = Arc::new(tempfile::tempdir_in(root.path()).unwrap());
+            let staging = directory.path().join("unpublished.synthetic");
+            std::fs::write(&staging, b"synthetic not media").unwrap();
+            let output = root.path().join("never-published.synthetic");
+            mgr.observed = None;
+            mgr.covered = Some(CoveredRecordingScope {
+                scope: owner.clone(), expires, background_replay: false,
+            });
+            mgr.sealed_manual = Some(SealedManual {
+                scope: owner.clone(), ticket, expires, directory: directory.clone(),
+                staging: staging.clone(), output, max_bytes: 4096, remaining: 4096,
+                closed: std::thread::spawn(|| Err("synthetic close only")),
+            });
+            (Arc::downgrade(&directory), staging)
+        };
+        let (private, staging) = make_tail(&mut mgr, 93, Instant::now() + Duration::from_secs(20));
+        let permit = PublicationPermit::new();
+        mgr.async_save.lock().unwrap().save_permits.insert(94, permit.clone());
+        let mut next = config.clone();
+        next.mode = RecordingMode::Background;
+        let blocked = mgr.update_config(next.clone()).unwrap_err();
+        assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+        let reason = "Manual recording stopped. Save or discard this recording.";
+        // Same exact preflight is also invoked by per-game preference commits.
+        assert_eq!(mgr.preflight_non_off_mode_change(config.mode, next.mode, launch), Err(reason));
+        assert_eq!(mgr.preflight_non_off_mode_change(config.mode, config.mode, launch), Err(reason));
+        assert!(mgr.preflight_non_off_mode_change(config.mode, next.mode, foreign).is_ok());
+        assert!(mgr.preflight_non_off_mode_change(config.mode, RecordingMode::Off, launch).is_ok());
+        assert_eq!(mgr.config(), &config);
+        assert_eq!(load_config_from(&path), config);
+        assert_eq!(mgr.sealed_manual_ticket(&owner), Some(93));
+        assert_eq!(std::fs::read(&staging).unwrap().as_slice(), b"synthetic not media");
+        assert!(private.upgrade().is_some() && permit.valid());
+        assert!(mgr.async_save.lock().unwrap().scoped_pending.is_empty());
+        // A wrong/old discard confirmation does not release ownership.
+        assert!(!mgr.discard_sealed_manual(&owner, 92));
+        assert!(mgr.update_config(next.clone()).is_err());
+        assert!(mgr.discard_sealed_manual(&owner, 93));
+        assert!(private.upgrade().is_none());
+        assert!(mgr.sealed_manual_ticket(&owner).is_none());
+        assert!(mgr.preflight_non_off_mode_change(config.mode, next.mode, launch).is_ok());
+
+        // Simulate the already admitted manual save, never actual export.
+        mgr.state = RecordingState::Saving;
+        let saving_permit = PublicationPermit::new();
+        {
+            let mut status = mgr.async_save.lock().unwrap();
+            status.in_flight = 1;
+            status.scoped_pending.insert(95, owner.clone());
+            status.save_permits.insert(95, saving_permit.clone());
+        }
+        assert_eq!(mgr.update_config(next.clone()).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(mgr.preflight_non_off_mode_change(config.mode, next.mode, launch),
+            Err("Wait for the manual recording to finish saving"));
+        assert_eq!(load_config_from(&path), config);
+        assert!(saving_permit.valid() && permit.valid());
+        record_scoped_save_receipt(&mgr.async_save, 95, Some(owner.app_id), None,
+            Some(owner.clone()), Err("synthetic terminal"), None, None);
+        assert!(mgr.save_receipt(&owner, 95).unwrap().result.is_err());
+        mgr.update_config(next.clone()).unwrap();
+        assert_eq!(mgr.config(), &next);
+        assert_eq!(load_config_from(&path), next);
+        assert!(!mgr.background_capture_requested() && mgr.capture_scope.is_none());
+        assert!(!permit.valid());
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w52_manual_mode_ownership_does_not_block_expiry_or_scope_loss() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("cfg.json");
+        let mut config = RecordingConfig::default();
+        config.mode = RecordingMode::Manual;
+        save_config_to(&path, &config).unwrap();
+        let owner = scope(2, 3, 4, "synthetic");
+        let next = RecordingConfig { mode: RecordingMode::Background, ..config.clone() };
+        let off = RecordingConfig { mode: RecordingMode::Off, ..config.clone() };
+        for boundary in 0..4 {
+            save_config_to(&path, &config).unwrap();
+            let mut mgr = RecordingManager::new_for_test(path.clone(),
+                root.path().join("recordings"), BackendCaps::default());
+            let directory = Arc::new(tempfile::tempdir_in(root.path()).unwrap());
+            let private = Arc::downgrade(&directory);
+            let expires = if boundary == 0 { Instant::now() - Duration::from_millis(1) }
+                else { Instant::now() + Duration::from_secs(20) };
+            mgr.covered = Some(CoveredRecordingScope {
+                scope: owner.clone(), expires, background_replay: false,
+            });
+            mgr.sealed_manual = Some(SealedManual {
+                scope: owner.clone(), ticket: 96, expires,
+                staging: directory.path().join("fixture-only"),
+                output: root.path().join("never-published"), directory,
+                max_bytes: 4096, remaining: 4096,
+                closed: std::thread::spawn(|| Err("synthetic close only")),
+            });
+            let permit = PublicationPermit::new();
+            mgr.async_save.lock().unwrap().save_permits.insert(97, permit.clone());
+            match boundary {
+                1 => mgr.observe_running_scope(None),
+                2 => mgr.observe_running_scope(Some(scope(2, 3, 5, "synthetic"))),
+                _ => {}
+            }
+            let wanted = if boundary == 3 { &off } else { &next };
+            mgr.update_config(wanted.clone()).unwrap();
+            assert!(mgr.sealed_manual.is_none() && private.upgrade().is_none());
+            assert!(!permit.valid(), "hard boundary revokes even an unresolved source's old lease");
+            assert_eq!(load_config_from(&path), *wanted);
+            assert!(!mgr.background_capture_requested() && mgr.capture_scope.is_none());
+        }
     }
 
     #[cfg(target_os="linux")]
