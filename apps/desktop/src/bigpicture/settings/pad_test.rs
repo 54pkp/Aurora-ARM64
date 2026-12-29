@@ -3877,7 +3877,7 @@ mod selection_tests {
                     pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
                 ..Default::default()
             }, |ui| {
-                bp.queued.extend([Press::A, Press::B, Press::Move(Dir::Down)]);
+                bp.queued.extend([Press::A, Press::B, Press::Move(crate::bigpicture::Dir::Down)]);
                 bp.pointer_hint = Some(Press::A);
                 assert!(bp.preempt_input_test_for_modal(&ctx));
                 assert!(bp.settings.input_test.is_none() && reader.lock().unwrap().retired);
