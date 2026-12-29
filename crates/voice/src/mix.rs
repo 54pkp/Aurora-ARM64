@@ -123,6 +123,20 @@ impl Speaker {
         }
         self.queue.clear();
     }
+    // A transport poll started before this same stream's mute/zero-gain
+    // cut can return after it reopens. That exact old sequence is irrevocable,
+    // but a later fresh queue suffix must not be discarded with it. Never
+    // apply this to a replacement stream (ReceivePolicy proves continuity).
+    fn retire_delayed(&mut self, seq: u64) {
+        if self.played_through.is_some_and(|last| seq <= last) { return; }
+        while self.queue.first_key_value().is_some_and(|(&first, _)| first <= seq) {
+            self.queue.pop_first();
+        }
+        self.retire_sequence(seq);
+        self.next = None;
+        self.last_audible_mix = None;
+        self.clear_decode_state();
+    }
     fn clear_pending_audio(&mut self) {
         self.discard_queue();
         self.next = None;
@@ -199,7 +213,7 @@ impl Speaker {
         self.clear_decode_state();
     }
     fn advance(&mut self, seq: u64) {
-        self.played_through = Some(seq);
+        self.retire_sequence(seq);
         self.next = seq.checked_add(1).filter(|n| *n != u64::MAX);
     }
     fn decode_next(&mut self) -> bool {
@@ -377,20 +391,30 @@ impl Mixer {
         self.push_or_discard(ssrc, seq, payload, None);
     }
 
+    /// Retire only the prefix of a proven continuous stream when an old
+    /// policy-stamped packet comes back after its personal cut. Unlike a
+    /// global output/loss boundary, fresh packets from other members (and
+    /// this member's strictly newer suffix) survive.
+    pub(crate) fn retire_delayed_packet(&mut self, ssrc: u32, seq: u64, payload: &[u8]) {
+        if payload.is_empty() || payload.len() > MAX_PACKET_BYTES || seq == u64::MAX { return; }
+        if let Some(speaker) = self.packet_speaker(ssrc) { speaker.retire_delayed(seq); }
+    }
+
+    fn packet_speaker(&mut self, ssrc: u32) -> Option<&mut Speaker> {
+        if !self.speakers.contains_key(&ssrc) {
+            if self.speakers.len() >= MAX_SPEAKERS { return None; }
+            self.speakers.insert(ssrc, Speaker::new(self.gains.get(&ssrc).copied().unwrap_or(1.0)));
+        }
+        self.speakers.get_mut(&ssrc)
+    }
+
     fn push_or_discard(&mut self, ssrc: u32, seq: u64, payload: &[u8], arrived: Option<Instant>) {
         if payload.is_empty() || payload.len() > MAX_PACKET_BYTES || seq == u64::MAX {
             return;
         }
-        if !self.speakers.contains_key(&ssrc) {
-            if self.speakers.len() >= MAX_SPEAKERS {
-                return;
-            }
-            self.speakers
-                .insert(ssrc, Speaker::new(self.gains.get(&ssrc).copied().unwrap_or(1.0)));
-        }
-        if let Some(s) = self.speakers.get_mut(&ssrc) {
-            if let Some(at) = arrived
-                && !self.deaf && self.master > 0.0 && !self.muted.contains(&ssrc) && s.gain > 0.0
+        let audible = !self.deaf && self.master > 0.0 && !self.muted.contains(&ssrc);
+        if let Some(s) = self.packet_speaker(ssrc) {
+            if let Some(at) = arrived && audible && s.gain > 0.0
             {
                 s.push(seq, payload, at);
             } else {
@@ -554,6 +578,56 @@ mod tests {
         m.pull(&mut out);
         out
     }
+    #[test]
+    fn w52_delayed_person_cut_retires_only_its_prefix_and_tail() {
+        let p = packets(5);
+        let mut mix = Mixer::new(1.0);
+        let at = Instant::now();
+        // Real bounded queue plus a numeric already-decoded short tail.
+        let mut a = Speaker::new(1.0);
+        a.decoded.extend([0.4; FRAME / 2]);
+        a.played_through = Some(10);
+        a.next = Some(11);
+        a.last_audible_mix = Some(at);
+        for seq in [11, 12, 13, 14] { a.push(seq, &p[0], at); }
+        mix.speakers.insert(7, a);
+        let mut b = Speaker::new(1.0);
+        b.decoded.extend([0.125; FRAME]);
+        b.last_audible_mix = Some(at);
+        mix.speakers.insert(8, b);
+        mix.retire_delayed_packet(7, 12, &p[1]);
+        let a = &mix.speakers[&7];
+        assert_eq!(a.played_through, Some(12));
+        assert_eq!(a.queue.keys().copied().collect::<Vec<_>>(), [13, 14]);
+        assert!(a.decoded.is_empty() && a.decoder.is_none() && a.next.is_none());
+        assert!(a.last_audible_mix.is_none());
+        assert_eq!(mix.speakers[&8].decoded.len(), FRAME);
+        assert_eq!(mix.talking_at(at), [8]);
+        // Duplicate old receipt cannot retire a subsequently-confirmed tail.
+        mix.speakers.get_mut(&7).unwrap().decoded.extend([0.25; FRAME / 2]);
+        mix.speakers.get_mut(&7).unwrap().played_through = Some(13);
+        mix.retire_delayed_packet(7, 12, &p[0]);
+        assert_eq!(mix.speakers[&7].decoded.len(), FRAME / 2);
+        // Cut again; leave B's complete numeric frame untouched while A is
+        // idle, absent or muted for far longer than its PLC allowance.
+        mix.retire_delayed_packet(7, 14, &p[1]);
+        for tick in 0..(MAX_CONCEAL + 20) {
+            if tick != 0 { mix.speakers.get_mut(&8).unwrap().decoded.extend([0.125; FRAME]); }
+            let mut out = [0.0; FRAME];
+            mix.pull_at(&mut out, at + Duration::from_millis(u64::from(tick) * 20));
+            assert_eq!(out, [0.125; FRAME]);
+        }
+        mix.set_muted(7, true);
+        mix.push(7, 15, &p[0]);
+        mix.set_muted(7, false);
+        mix.push(7, 15, &p[0]); // exact muted receipt cannot return
+        assert!(mix.speakers[&7].queue.is_empty());
+        mix.retain(&[8]);
+        assert!(!mix.speakers.contains_key(&7));
+        mix.push(7, 1, &p[2]); // same numeric SSRC under new admitted incarnation
+        assert_eq!(mix.speakers[&7].queue.keys().copied().collect::<Vec<_>>(), [1]);
+    }
+
     #[test]
     fn w52_ptt_resume_keeps_first_real_packets_after_empty_queue_concealment() {
         let p = packets(4);
