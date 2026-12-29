@@ -66,21 +66,95 @@ pub fn library_of(install_dir: &Path) -> Option<PathBuf> {
     (named(common, "common") && named(steamapps, "steamapps")).then(|| steamapps.parent().map(Path::to_path_buf)).flatten()
 }
 
-/// Every item this account subscribes to for `app`.
+const SUBSCRIPTION_PAGE_SIZE: usize = 100;
+const SUBSCRIPTION_MAX_PAGES: u32 = 20;
+const SUBSCRIPTION_INCOMPLETE: &str = "Workshop subscription list is incomplete. Try again.";
+
+// Like FavoriteScan, a missing total, changing snapshot, inconsistent
+// reported offset, or unfinished short page is not authoritative. Unlike
+// a positive favorite lookup, sync needs the entire list in source order.
+#[derive(Default)]
+struct SubscriptionScan {
+    total: Option<u32>,
+    offset_base: Option<u32>,
+    ordered: Vec<u64>,
+    seen: HashSet<u64>,
+}
+impl SubscriptionScan {
+    fn page(&mut self, r: CPublishedFileGetUserFilesResponse) -> Result<bool, &'static str> {
+        let total = r.total.ok_or(SUBSCRIPTION_INCOMPLETE)?;
+        let got = r.publishedfiledetails.len();
+        let next = self.ordered.len().checked_add(got).ok_or(SUBSCRIPTION_INCOMPLETE)?;
+        let complete = next == total as usize;
+        if self.total.is_some_and(|old| old != total)
+            || got > SUBSCRIPTION_PAGE_SIZE || next > total as usize
+            || (!complete && got != SUBSCRIPTION_PAGE_SIZE)
+        {
+            return Err(SUBSCRIPTION_INCOMPLETE);
+        }
+        // GetUserFiles declares optional startindex, not a mandatory base.
+        // When it is supplied, require one consistent zero- or one-based
+        // offset relative to the actual already admitted rows.
+        let offset_base = if let Some(start) = r.startindex {
+            let base = start.checked_sub(self.ordered.len() as u32).ok_or(SUBSCRIPTION_INCOMPLETE)?;
+            if base > 1 || self.offset_base.is_some_and(|old| old != base) {
+                return Err(SUBSCRIPTION_INCOMPLETE);
+            }
+            Some(base)
+        } else {
+            self.offset_base
+        };
+        let mut new_ids = HashSet::with_capacity(got);
+        let mut order = Vec::with_capacity(got);
+        for detail in r.publishedfiledetails {
+            let id = detail.publishedfileid();
+            if id == 0 || self.seen.contains(&id) || !new_ids.insert(id) {
+                return Err(SUBSCRIPTION_INCOMPLETE);
+            }
+            order.push(id);
+        }
+        // Admit a whole valid page, never just its usable prefix.
+        self.total = Some(total);
+        self.offset_base = offset_base;
+        self.ordered.extend(order);
+        self.seen.extend(new_ids);
+        Ok(complete)
+    }
+}
+
+async fn subscribed_with<F, Fut>(mut fetch: F) -> Result<Vec<u64>, String>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<CPublishedFileGetUserFilesResponse, String>>,
+{
+    let mut scan = SubscriptionScan::default();
+    for page in 1..=SUBSCRIPTION_MAX_PAGES {
+        let r = fetch(page).await?;
+        if scan.page(r)? {
+            return Ok(scan.ordered);
+        }
+    }
+    // Even twenty valid full pages are only a prefix if the last reported
+    // total has not been reached. Never expose that prefix as a sync result.
+    Err(SUBSCRIPTION_INCOMPLETE.into())
+}
+
+/// Every item this account subscribes to for `app`, or a retryable error
+/// rather than an incomplete subscription snapshot.
 pub async fn subscribed(conn: &Connection, me: SteamId, app: AppId) -> Result<Vec<u64>, String> {
-    let mut ids = Vec::new();
-    for page in 1..=20 {
+    subscribed_with(|page| async move {
         let req = CPublishedFileGetUserFilesRequest {
             steamid: Some(me),
             appid: Some(app),
             page: Some(page),
-            numperpage: Some(100),
+            numperpage: Some(SUBSCRIPTION_PAGE_SIZE as u32),
             r#type: Some("mysubscriptions".into()),
             ids_only: Some(true),
             return_vote_data: Some(false),
+            cache_max_age_seconds: Some(0),
             ..Default::default()
         };
-        let r: CPublishedFileGetUserFilesResponse = conn.call("PublishedFile.GetUserFiles#1", &req).await.map_err(|e| {
+        conn.call::<_, CPublishedFileGetUserFilesResponse>("PublishedFile.GetUserFiles#1", &req).await.map_err(|e| {
             let diag = e.diagnostic();
             tracing::warn!(
                 app_id = app,
@@ -92,14 +166,8 @@ pub async fn subscribed(conn: &Connection, me: SteamId, app: AppId) -> Result<Ve
                 "workshop: PublishedFile.GetUserFiles failed"
             );
             e.to_string()
-        })?;
-        let got = r.publishedfiledetails.len();
-        ids.extend(r.publishedfiledetails.iter().map(|d| d.publishedfileid()));
-        if got < 100 || ids.len() as u32 >= r.total() {
-            break;
-        }
-    }
-    Ok(ids)
+        })
+    }).await
 }
 
 /// An exact Workshop detail visit, not a general grant to vote elsewhere.
@@ -3319,6 +3387,178 @@ pub(crate) mod workshop_preserve_fixture {
 mod tests {
     use super::*;
 
+    fn subscription_page(total: Option<u32>, startindex: Option<u32>, ids: &[u64]) -> CPublishedFileGetUserFilesResponse {
+        CPublishedFileGetUserFilesResponse {
+            total, startindex,
+            publishedfiledetails: ids.iter().map(|&id| PublishedFileDetails {
+                publishedfileid: Some(id), ..Default::default()
+            }).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn w52_subscription_scan_returns_complete_order_only() {
+        // Keep the server order rather than sorting by ID. A full first page
+        // followed by its exact final 50 is valid for all supported offsets.
+        let ids: Vec<u64> = (1..=150).rev().collect();
+        for offset in [Some(0), Some(1), None] {
+            let mut pages = Vec::new();
+            let result = subscribed_with(|page| {
+                pages.push(page);
+                let (from, until) = match page {
+                    1 => (0, 100),
+                    2 => (100, 150),
+                    _ => panic!("must stop on the exact total"),
+                };
+                std::future::ready(Ok(subscription_page(Some(150), offset.map(|base| base + from as u32), &ids[from..until])))
+            }).await.unwrap();
+            assert_eq!(pages, [1, 2]);
+            assert_eq!(result, ids);
+        }
+
+        // No previously admitted pages are returned after a later RPC failure.
+        let mut failed_pages = Vec::new();
+        let err = subscribed_with(|page| {
+            failed_pages.push(page);
+            std::future::ready(match page {
+                1 => Ok(subscription_page(Some(150), Some(0), &ids[..100])),
+                2 => Err("synthetic subscription page failure".into()),
+                _ => panic!("failed scan must stop"),
+            })
+        }).await.unwrap_err();
+        assert_eq!(err, "synthetic subscription page failure");
+        assert_eq!(failed_pages, [1, 2]);
+
+        // Zero only when explicitly known to be zero.
+        assert!(subscribed_with(|page| {
+            assert_eq!(page, 1);
+            std::future::ready(Ok(subscription_page(Some(0), Some(0), &[])))
+        }).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn w52_subscription_scan_rejects_incomplete_or_ambiguous_pages() {
+        let first: Vec<u64> = (1..=100).collect();
+        let short: Vec<u64> = (101..=150).collect();
+        for (total, start, ids) in [
+            (None, None, &[][..]),
+            (Some(150), Some(0), &first[..50]),
+            (Some(150), Some(0), &[][..]),
+            (Some(0), Some(0), &[1][..]),
+            (Some(1), Some(2), &[1][..]),
+            (Some(1), Some(0), &[0][..]),
+            (Some(2), Some(0), &[1,1][..]),
+            (Some(99), Some(0), &first[..]),
+            (Some(150), Some(0), &[1u64; 101][..]),
+        ] {
+            assert_eq!(SubscriptionScan::default().page(subscription_page(total, start, ids)), Err(SUBSCRIPTION_INCOMPLETE));
+        }
+        // Repeated pages, overlap, missing offset positions and changing totals
+        // never become a complete snapshot, even where lengths would fit.
+        for (total, start, ids) in [
+            (Some(200), Some(100), &first[..]),
+            (Some(200), Some(0), &first[..]),
+            (Some(150), Some(99), &short[..]),
+            (Some(150), Some(101), &short[..]),
+            (Some(151), Some(100), &short[..]),
+            (Some(150), Some(100), &short[..49]),
+            (Some(150), Some(100), &[][..]),
+            (Some(150), Some(100), &first[..50]),
+            (None, Some(100), &short[..]),
+        ] {
+            let initial_total = if total == Some(200) { 200 } else { 150 };
+            let mut scan = SubscriptionScan::default();
+            assert_eq!(scan.page(subscription_page(Some(initial_total), Some(0), &first)), Ok(false));
+            assert_eq!(scan.page(subscription_page(total, start, ids)), Err(SUBSCRIPTION_INCOMPLETE));
+            assert_eq!(scan.ordered, first); // rejection doesn't admit a prefix of the bad page
+        }
+        let mut scan = SubscriptionScan::default();
+        assert_eq!(scan.page(subscription_page(Some(150), None, &first)), Ok(false));
+        assert_eq!(scan.page(subscription_page(Some(150), Some(101), &short)), Ok(true));
+        // Missing IDs in an ids_only reply are zero, not valid subscription evidence.
+        let mut malformed = subscription_page(Some(1), Some(0), &[7]);
+        malformed.publishedfiledetails[0].publishedfileid = None;
+        assert_eq!(SubscriptionScan::default().page(malformed), Err(SUBSCRIPTION_INCOMPLETE));
+    }
+
+    #[tokio::test]
+    async fn w52_subscription_scan_twenty_page_cap_is_not_a_success_condition() {
+        for total in [2000, 2001] {
+            let mut requests = Vec::new();
+            let result = subscribed_with(|page| {
+                requests.push(page);
+                let offset = (page - 1) * SUBSCRIPTION_PAGE_SIZE as u32;
+                let ids: Vec<_> = (u64::from(offset) + 1..=u64::from(offset) + 100).collect();
+                std::future::ready(Ok(subscription_page(Some(total), Some(offset), &ids)))
+            }).await;
+            assert_eq!(requests, (1..=SUBSCRIPTION_MAX_PAGES).collect::<Vec<_>>());
+            if total == 2000 {
+                assert_eq!(result.unwrap(), (1..=2000u64).collect::<Vec<_>>());
+            } else {
+                assert_eq!(result.unwrap_err(), SUBSCRIPTION_INCOMPLETE);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn w52_subscription_scan_error_blocks_sync_and_a_fresh_retry_or_explicit_item_can_succeed() {
+        use workshop_preserve_fixture::{APP, Fixture, OTHER, OWNER};
+        let fixture = Fixture::new();
+        let detail_calls = std::cell::Cell::new(0);
+        let install_calls = std::cell::Cell::new(0);
+        let mut pages = Vec::new();
+        let partial = subscribed_with(|page| {
+            pages.push(page);
+            std::future::ready(Ok(subscription_page(Some(2), Some(0), &[OTHER])))
+        });
+        let err = sync_with_ops(
+            OWNER, APP, &fixture.library, Vec::new(), partial,
+            |_| {
+                detail_calls.set(detail_calls.get() + 1);
+                std::future::ready(Err("must not query details from an incomplete snapshot".into()))
+            },
+            |_, _| {
+                install_calls.set(install_calls.get() + 1);
+                std::future::ready(Err("must not install from an incomplete snapshot".into()))
+            },
+        ).await.unwrap_err();
+        assert_eq!(err, SUBSCRIPTION_INCOMPLETE);
+        assert_eq!(pages, [1]);
+        assert_eq!((detail_calls.get(), install_calls.get()), (0, 0));
+        fixture.assert_kept();
+
+        // A fresh user retry starts at page one and sees a genuine complete
+        // list. The other local item is not deleted even if absent from it.
+        let mut retry_pages = Vec::new();
+        let retry = subscribed_with(|page| {
+            retry_pages.push(page);
+            std::future::ready(Ok(subscription_page(Some(1), Some(0), &[OTHER])))
+        });
+        let details = |batch: Vec<u64>| {
+            assert_eq!(batch, [OTHER]);
+            std::future::ready(Ok(CPublishedFileGetDetailsResponse {
+                publishedfiledetails: vec![PublishedFileDetails {
+                    publishedfileid: Some(OTHER), result: Some(1), consumer_appid: Some(APP),
+                    hcontent_file: Some(18), time_updated: Some(7), ..Default::default()
+                }],
+            }))
+        };
+        let no_install = |_: PublishedFileDetails, _: PathBuf|
+            std::future::ready(Err::<u64, String>("identical manifest must not install".into()));
+        let report = sync_with_ops(OWNER, APP, &fixture.library, Vec::new(), retry, details, no_install).await.unwrap();
+        assert_eq!(retry_pages, [1]);
+        assert!(report.downloaded.is_empty() && report.failed.is_empty());
+        fixture.assert_kept();
+
+        // An explicit item does not need a subscription snapshot at all.
+        let unused = std::future::poll_fn(|_| -> std::task::Poll<Result<Vec<u64>, String>> {
+            panic!("explicit sync must not poll subscription pages")
+        });
+        let report = sync_with_ops(OWNER, APP, &fixture.library, vec![OTHER], unused, details, no_install).await.unwrap();
+        assert!(report.downloaded.is_empty() && report.failed.is_empty());
+        fixture.assert_kept();
+    }
 
     async fn sync_kept_workshop_fixture(remaining: &[u64], missing_details: bool) {
         use workshop_preserve_fixture::{APP, Fixture, OTHER, OWNER};
