@@ -184,6 +184,43 @@ impl HeaderBluetooth {
     }
 }
 
+/// Actual association and actual measured signal are separate. The legacy
+/// TopBarState strength field remains source-compatible with headless fixtures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderWifi {
+    Unknown,
+    Connecting,
+    Disconnected,
+    Connected(Option<u8>),
+}
+
+impl HeaderWifi {
+    fn from_observation(associated: Option<bool>, connecting: bool, strength: Option<u8>) -> Self {
+        match (associated, connecting) {
+            (Some(true), false) => Self::Connected(strength.filter(|n| (1..=4).contains(n))),
+            (Some(false), false) => Self::Disconnected,
+            (None, true) => Self::Connecting,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn from_strength(strength: Option<u8>) -> Self {
+        match strength {
+            Some(0) => Self::Disconnected,
+            Some(n @ 1..=4) => Self::Connected(Some(n)),
+            _ => Self::Unknown,
+        }
+    }
+
+    fn strength(self) -> Option<u8> {
+        match self {
+            Self::Disconnected => Some(0),
+            Self::Connected(strength) => strength,
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TopBarState<'a> {
     /// Normalized backdrop opacity `0.0..=1.0` (`0.0` transparent at Hero top; `1.0` = `rgba(0,0,0,0.5)`).
@@ -628,11 +665,18 @@ fn re5_header_layout_with_activity(
         *floor -= decoration_slack(i, *floor) * trim;
     }
     reason_floor -= reason_slack * trim;
-    let ideal = desired.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum::<f32>() + reason_desired;
-    let minimum = floors.iter().sum::<f32>() + reason_floor;
-    let compression = ((allocation_space - minimum) / (ideal - minimum).max(0.001)).clamp(0.0, 1.0);
+    let status_ideal = desired.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum::<f32>();
+    let status_minimum = floors.iter().sum::<f32>();
+    let minimum = status_minimum + reason_floor;
+    // An extended localized connection reason may take unused width, but may
+    // not shrink otherwise-fitting Wi-Fi, battery, clock or activity cells.
+    // Preserve the real reason's minimum and the same last-resort compression
+    // at extreme widths; the old stock geometry is unchanged with no reason.
+    let status_space = (allocation_space - reason_floor).max(0.0);
+    let compression = ((status_space - status_minimum) / (status_ideal - status_minimum).max(0.001)).clamp(0.0, 1.0);
     let reduced = (allocation_space / minimum.max(0.001)).min(1.0);
-    let reason_cell_width = (reason_floor + (reason_desired - reason_floor) * compression) * reduced;
+    let reason_extra = (status_space - status_ideal).max(0.0).min(reason_desired - reason_floor);
+    let reason_cell_width = (reason_floor + reason_extra) * reduced;
     let cells: [f32; 16] = std::array::from_fn(|i| {
         if !shown[i] { return 0.0; }
         (floors[i] + (desired[i] - floors[i]) * compression) * reduced
@@ -717,6 +761,48 @@ fn re5_header_layout_with_activity(
                 }
                 assert!(normal.live.unwrap().cloud_sync.is_none() && normal.live.unwrap().recording_save.is_none());
             }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w50_long_offline_reason_yields_extra_width_before_real_status_cells() {
+        let flags = Re5Indicators { controller:true, download:true, settings:true, support:true,
+            bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true };
+        for scale in [1.0, 1.25, 1.5] {
+            let screen = Rect::from_min_size(pos2(17.0,5.0), vec2(1000.0*scale,720.0));
+            let activity = Re5Activity { cloud_sync:true, recording_save:true, clock_ink_width:Some(105.0*scale) };
+            let normal = re5_header_layout_with_activity(screen,scale,Re5Left::Icon,flags,true,None,activity);
+            let offline = re5_header_layout_with_activity(screen,scale,Re5Left::Icon,flags,true,Some(600.0*scale),activity);
+            let old = normal.live.unwrap();
+            let new = offline.live.unwrap();
+            assert_eq!(offline.status_unit,normal.status_unit);
+            assert_eq!(offline.wifi_rect,normal.wifi_rect);
+            assert_eq!(offline.battery_rect,normal.battery_rect);
+            assert_eq!(offline.clock_rect,normal.clock_rect);
+            assert_eq!(offline.download_rect,normal.download_rect);
+            assert_eq!(offline.bell_rect,normal.bell_rect);
+            assert_eq!(offline.recording_rect,normal.recording_rect);
+            assert_eq!(new.cloud_sync,old.cloud_sync);
+            assert_eq!(new.recording_save,old.recording_save);
+            assert_eq!(new.avatar_hit,old.avatar_hit);
+            let reason = new.reason.expect("real non-online status retains its own cell");
+            assert!(reason.is_positive() && reason.width() < 320.0*scale);
+            assert!(offline.search_rect.right() <= reason.left() + 0.01);
+            for cell in [Some(offline.wifi_rect),offline.battery_rect,Some(offline.clock_rect),
+                offline.download_rect,Some(offline.bell_rect),offline.recording_rect,new.cloud_sync,new.recording_save,new.avatar_hit]
+                .into_iter().flatten()
+            {
+                assert!(cell.is_positive() && offline.bar_rect.contains_rect(cell));
+                assert!(!cell.intersect(reason).is_positive());
+            }
+            let narrow = Rect::from_min_size(pos2(17.0,5.0),vec2(420.0,720.0));
+            let short = re5_header_layout_with_activity(narrow,scale,Re5Left::Icon,flags,true,Some(80.0*scale),activity);
+            let long = re5_header_layout_with_activity(narrow,scale,Re5Left::Icon,flags,true,Some(600.0*scale),activity);
+            assert_eq!(long.battery_rect,short.battery_rect);
+            assert_eq!(long.clock_rect,short.clock_rect);
+            assert!(long.battery_rect.unwrap().is_positive());
+            assert!(long.live.unwrap().reason.unwrap().is_positive());
         }
     }
 
@@ -1048,6 +1134,17 @@ fn paint_top_bar_with_home_marks(
     appearance: impl Into<ChromeAppearance>,
     home_marks: Option<(HomeTopMarks, bool)>,
 ) {
+    paint_top_bar_with_radio(p, layout, state, appearance, home_marks, HeaderWifi::from_strength(state.wifi_strength));
+}
+
+fn paint_top_bar_with_radio(
+    p: &Painter,
+    layout: &TopBarLayout,
+    state: &TopBarState<'_>,
+    appearance: impl Into<ChromeAppearance>,
+    home_marks: Option<(HomeTopMarks, bool)>,
+    wifi: HeaderWifi,
+) {
     let appearance = appearance.into();
     let odin = appearance.page;
     if !primitives::rect_is_finite(layout.bar_rect) {
@@ -1208,7 +1305,7 @@ fn paint_top_bar_with_home_marks(
 
     // 7. Wi-Fi quarter-circle fan signal icon (unconditionally single SteamOS engine).
     if layout.wifi_rect.is_positive() {
-        paint_status_wifi(&p.with_clip_rect(layout.wifi_rect), layout.wifi_rect, state.wifi_strength, s);
+        paint_header_wifi(&p.with_clip_rect(layout.wifi_rect), layout.wifi_rect, wifi, s);
     }
 
     // 8. Optional Host Battery (25.5×22 CSS SVG, 0 wattage / 0 % text).
@@ -1760,6 +1857,27 @@ fn paint_bluetooth_icon(p: &Painter, rect: Rect, s: f32, ink: Color32) {
 
 fn paint_status_wifi(p: &Painter, rect: Rect, signal: Option<u8>, s: f32) {
     paint_odin_wifi_icon(p, rect, signal, s);
+}
+
+fn paint_header_wifi(p: &Painter, rect: Rect, wifi: HeaderWifi, s: f32) {
+    paint_status_wifi(p, rect, wifi.strength(), s);
+    if !matches!(wifi, HeaderWifi::Connected(None) | HeaderWifi::Connecting) || !rect.is_positive() {
+        return;
+    }
+    // The dim fan means signal strength is unknown. A separate compact
+    // check indicates confirmed association without claiming even one bar;
+    // an open ring indicates a real connecting observation, never success.
+    let unit = s.min(rect.width() / 30.0).min(rect.height() / 24.0);
+    if !unit.is_finite() || unit <= 0.0 { return; }
+    let center = rect.center() + vec2(10.0 * unit, 4.0 * unit);
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let stroke = Stroke::new((1.25 * unit).max(0.7), SpPalette::HIGH_EMPHASIS);
+    if wifi == HeaderWifi::Connecting {
+        p.circle_stroke(center, 2.8 * unit, Stroke::new(stroke.width, SpPalette::FIELD_LABEL));
+    } else {
+        p.line_segment([center + vec2(-2.5, 0.0) * unit, center + vec2(-0.7, 1.8) * unit], stroke);
+        p.line_segment([center + vec2(-0.7, 1.8) * unit, center + vec2(2.8, -2.1) * unit], stroke);
+    }
 }
 
 fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
