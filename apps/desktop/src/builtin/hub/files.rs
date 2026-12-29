@@ -1758,7 +1758,7 @@ mod tests {
             let draw = |events: Vec<egui::Event>, time: f64| {
                 let mut rows = Vec::new();
                 let mut hit = None;
-                let out = ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     events,
                     time: Some(time),
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 1000.0))),
@@ -1774,6 +1774,8 @@ mod tests {
                         hit = guide_tile(ui, &theme, &mut io, &guide, width);
                     });
                 });
+                // No renderer in this fixture; keep shapes for assertions.
+                out.textures_delta.clear();
                 (out, rows, hit)
             };
             let _ = draw(Vec::new(), 0.0);
