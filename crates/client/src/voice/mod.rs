@@ -2909,19 +2909,12 @@ impl Runner {
             // replacement has the same node name. Otherwise publish samples loss.
             Input::Engine(voice::EngineEvent::NoSpeakers(_))
                 if self.with_live_output(call, |_, _| ()).is_some() => return,
-            Input::Engine(voice::EngineEvent::NoMic(_)) => {
-                if self.clear_input_capture(machine) {
-                    voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
-                }
-                if machine.microphone_authorized() {
-                    // V7 emits NoMic both for a device failure and for loss
-                    // of a granted connection. Reset consent on this scope.
-                    self.capture.revoke(|scope| scope == call);
-                    self.capture_ticket = None;
-                    let mute = machine.handle_session(call.session, Input::Op(VoiceOp::SetMuted(true)));
-                    self.actions(mute, machine);
-                }
-            }
+            // A live scoped capture failure carries InputCaptureContext and
+            // was handled above. Bare NoMic also follows a failed input
+            // preference probe or MediaLost, and has no capture revision.
+            // Preserve the tagged device receipt and MediaLost revocation
+            // instead of turning this notice into a current microphone fault.
+            Input::Engine(voice::EngineEvent::NoMic(_)) => return,
             _ => {}
         }
         let actions = machine.handle_call(call, input);
@@ -3356,6 +3349,97 @@ mod tests {
         let runner = Runner::new(tx, sink, Arc::new(AtomicU64::new(epoch)),
             Arc::new(CaptureControl::default()));
         (runner, rx, seen)
+    }
+
+    #[test]
+    fn w52_failed_input_preference_does_not_fault_the_current_microphone() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, _rx, _seen) = offline_friend_runner(session.epoch);
+        let (mut machine, call) = w52_synthetic_voice_room(session);
+        let old_selection = Some("saved-input".to_owned());
+        let selection = Some("unavailable-input".to_owned());
+        machine.settings.input = old_selection.clone();
+        machine.settings.readback.session = Some(session);
+        let ticket = VoiceSettingsTicket {
+            session, call: Some(call), request: 7, revision: machine.settings.readback.revision,
+        };
+        let change = VoiceSettingsChange::Input(selection.clone());
+        runner.edits.devices.insert(SettingsField::Input, (ticket, change));
+        machine.settings.readback.input_device.pending = Some((ticket, selection.clone()));
+
+        // The worker emits this unversioned warning before its tagged probe receipt.
+        let reason = "Synthetic selected route no longer exists".to_owned();
+        runner.deliver(&mut machine, call, Input::Engine(voice::EngineEvent::NoMic(reason.clone())));
+        runner.deliver(&mut machine, call, Input::Engine(voice::EngineEvent::InputDeviceApplied {
+            request: ticket.request, selection, result: Err(reason),
+        }));
+
+        assert_eq!(machine.settings.input, old_selection);
+        assert!(machine.state().call.unwrap().mic_problem.is_none());
+        assert!(machine.settings.readback.input_device.pending.is_none());
+        let receipt = machine.settings.readback.input_device.receipt.as_ref().unwrap();
+        assert_eq!(receipt.ticket, ticket);
+        assert_eq!(receipt.outcome, VoiceSettingsOutcome::Unavailable);
+    }
+
+    #[test]
+    fn w52_recovered_voice_only_accepts_the_fresh_scoped_capture_fault() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, _rx, _seen) = offline_friend_runner(session.epoch);
+        let (mut machine, call) = w52_synthetic_voice_room(session);
+        *runner.capture.current.lock().unwrap() = Some((call, Weak::new()));
+        runner.engine_setup = 1;
+        let old_revision = runner.capture.ticket();
+        runner.capture_ticket = Some((call, old_revision));
+        machine.grant_microphone(call);
+
+        runner.deliver(&mut machine, call, Input::Engine(voice::EngineEvent::MediaLost));
+        assert!(machine.muted() && !machine.microphone_authorized());
+        assert_eq!(machine.state().call.unwrap().phase, CallPhase::Reconnecting);
+        runner.deliver(&mut machine, call, Input::Engine(voice::EngineEvent::MediaBack));
+        assert_eq!(machine.state().call.unwrap().phase, CallPhase::InCall);
+        assert!(machine.muted() && !machine.microphone_authorized());
+
+        let revision = runner.capture.ticket();
+        assert_ne!(old_revision, revision);
+        runner.capture_ticket = Some((call, revision));
+        machine.grant_microphone(call);
+        let context = InputCaptureContext {
+            call: Runner::pad_call(call), setup: runner.engine_setup,
+            settings_revision: runner.edits.capture_settings_revision(), capture_revision: revision,
+        };
+        runner.deliver(&mut machine, call, Input::Engine(voice::EngineEvent::InputCaptureFault {
+            context: InputCaptureContext { capture_revision: old_revision, ..context },
+            reason: "Old grant".into(),
+        }));
+        runner.deliver(&mut machine, call, Input::Engine(voice::EngineEvent::NoMic("Unstamped probe".into())));
+        assert!(machine.microphone_authorized() && !machine.muted());
+        assert_eq!(runner.capture_ticket, Some((call, revision)));
+        assert!(machine.state().call.unwrap().mic_problem.is_none());
+
+        runner.deliver(&mut machine, call, Input::Engine(voice::EngineEvent::InputCaptureFault {
+            context, reason: "Current grant".into(),
+        }));
+        assert!(machine.muted() && !machine.microphone_authorized());
+        assert_eq!(runner.capture_ticket, None);
+        assert_eq!(machine.state().call.unwrap().mic_problem.as_deref(), Some("Current grant"));
+    }
+
+    // Pure reducer fixture: none of its actions start real network or audio.
+    fn w52_synthetic_voice_room(session: VoiceSessionScope) -> (Machine, VoiceCallScope) {
+        let mut machine = Machine::new(session.account, VoiceSettings::default());
+        machine.bind_session(session);
+        machine.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 3, room: 4 }));
+        let call = machine.call_scope().unwrap();
+        machine.handle_call(call, Input::Reply(Reply::Offer(Ok("synthetic".into()))));
+        machine.handle_call(call, Input::Engine(voice::EngineEvent::Connected));
+        machine.handle_call(call, Input::Notice(Notice::SessionConnected(Session {
+            ssrc: 9, client_ip: 1, client_port: 2, server_ip: 3, server_port: 4,
+        })));
+        machine.handle_call(call, Input::Reply(Reply::Joined(Ok(77))));
+        machine.handle_call(call, Input::Reply(Reply::Reported(Ok(()))));
+        assert_eq!(machine.state().call.unwrap().phase, CallPhase::InCall);
+        (machine, call)
     }
 
     #[test]
