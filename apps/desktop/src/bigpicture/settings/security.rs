@@ -104,7 +104,12 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
     let now = FamilyReceiptStamp::now();
     if f.app.demo || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
         bp.settings.family_readout.revoke();
-        return vec![Row::Info { label: t!("Family data").into(), value: t!("Unavailable").into() }];
+        let reason = if f.app.demo { t!("Unavailable in Demo mode") }
+            else { t!("Restricted by Family View PIN") };
+        return vec![
+            Row::Info { label: t!("Manage your Steam Family").into(), value: reason.into() },
+            Row::Info { label: t!("Family data").into(), value: reason.into() },
+        ];
     }
     let origin = SettingsOrigin::capture(bp);
     let account = family_action_session(&f.app.state)
@@ -112,9 +117,17 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
             && personal_scope(&f.app.state) == origin.scope);
     if account.is_none() {
         bp.settings.family_readout.revoke();
+        let reason = super::family_readout::family_unavailable_reason(&f.app.state);
+        return vec![
+            Row::Info { label: t!("Manage your Steam Family").into(), value: reason.into() },
+            Row::Info { label: t!("Family data").into(), value: reason.into() },
+        ];
     }
     if bp.in_game() {
-        return bp.settings.family_readout.rows(ctx, &f.app.state, now);
+        let mut rows = bp.settings.family_readout.rows(ctx, &f.app.state, now);
+        rows.insert(0, Row::Info { label: t!("Manage your Steam Family").into(),
+            value: t!("Available in the launcher").into() });
+        return rows;
     }
     if account.is_some() && bp.settings.family_readout.begin_refresh(&f.app.state, now, false) {
         f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
@@ -134,9 +147,6 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
                     bp.open(Page::Embedded("bp-family-management".into(), None), f.now);
                 } else { stale_security(f, ctx); }
             })));
-    } else {
-        rows.insert(0, Row::Info { label: t!("Manage your Steam Family").into(),
-            value: t!("Connect to Steam to manage your family.").into() });
     }
     if let Some(session) = account {
         if let Some(wait) = bp.settings.family_readout.manual_wait(session.0, now) {
@@ -448,6 +458,19 @@ fn family_pin_status(configured: bool, state: family_pin::PinLockState, now_secs
     }
 }
 
+/// This is a read-only explanation, not an expiry or an authentication
+/// grant. Desktop mode is an access gate, not an automatic relock trigger.
+fn family_relock_hint(witness: PinWitness, current_scope: bool) -> Option<String> {
+    if !current_scope || witness.mandatory || !witness.configured
+        || witness.state != family_pin::PinLockState::Unlocked {
+        return None;
+    }
+    let mut conditions = vec![t!("Lock Family View"), t!("Session or account changes")];
+    if witness.policy.lock_on_wake { conditions.push(t!("Lock on wake from sleep")); }
+    if witness.policy.lock_on_login { conditions.push(t!("Lock on startup / sign-in")); }
+    Some(conditions.join("; "))
+}
+
 pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
     family_pin_rows_at(bp, key_prefix, net_diag::current_unix_secs())
 }
@@ -481,6 +504,11 @@ fn family_pin_rows_at(bp: &mut BigPicture, key_prefix: &str, now_secs: Option<u6
         pin_status.push_str(&format!(" · {}", t!("Restricted by Family View PIN")));
     }
 
+    // Keep the existing status row and its stable identity: the native
+    // Security disclosure expects that one row, including when collapsed.
+    if let Some(hint) = family_relock_hint(witness, live && origin.scope.is_some()) {
+        pin_status.push_str(&format!("\n{}: {hint}", t!("Current session relocks on")));
+    }
     let mut rows = vec![Row::Info {
         label: t!("Family View PIN").into(),
         value: pin_status,
@@ -961,6 +989,35 @@ mod persistence_tests {
         policy.lock_on_wake = !policy.lock_on_wake;
         ctrl.set_policy(policy);
         assert!(!locked.current(&ctrl));
+    }
+
+    #[test]
+    fn family_relock_hint_is_bound_to_current_unlocked_session_and_policy() {
+        use family_pin::{LockScreenPolicy, PinLockState};
+        let mut witness = PinWitness {
+            configured: true, state: PinLockState::Unlocked,
+            policy: LockScreenPolicy { lock_on_wake: false, lock_on_login: false,
+                lock_on_desktop_switch: true, restrict_store_and_settings: true },
+            mandatory: false,
+        };
+        let base = [t!("Lock Family View"), t!("Session or account changes")].join("; ");
+        assert_eq!(family_relock_hint(witness, true), Some(base.clone()));
+        assert_eq!(family_relock_hint(witness, false), None);
+        witness.policy.lock_on_wake = true;
+        assert_eq!(family_relock_hint(witness, true), Some(format!("{base}; {}", t!("Lock on wake from sleep"))));
+        witness.policy.lock_on_login = true;
+        assert_eq!(family_relock_hint(witness, true), Some(format!("{base}; {}; {}",
+            t!("Lock on wake from sleep"), t!("Lock on startup / sign-in"))));
+        witness.mandatory = true;
+        assert_eq!(family_relock_hint(witness, true), None);
+        witness.mandatory = false;
+        for state in [PinLockState::Locked, PinLockState::CooldownUntil(500)] {
+            witness.state = state;
+            assert_eq!(family_relock_hint(witness, true), None);
+        }
+        witness.state = PinLockState::Unlocked;
+        witness.configured = false;
+        assert_eq!(family_relock_hint(witness, true), None);
     }
 
     #[test]
