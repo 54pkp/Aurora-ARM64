@@ -1167,36 +1167,46 @@ impl RoomReviewLayout {
         // A point of slack covers independent galley and row-position
         // rounding at fractional UI scales.
         let budget = (height - 1.0).max(0.0);
+        // Bare/recreated contexts may not have the theme's named faces yet.
+        // Measure and paint with an installed face, rather than sizing one
+        // synthetic missing-glyph box per character in an unregistered family.
+        let (heading_family, body_family) = ui.painter().fonts_mut(|fonts| {
+            let families = &fonts.definitions().families;
+            let resolve = |family| {
+                if families.get(&family).is_some_and(|faces| !faces.is_empty()) {
+                    family
+                } else {
+                    egui::FontFamily::Proportional
+                }
+            };
+            (resolve(w::font_bold(1.0).family), resolve(w::font_medium(1.0).family))
+        });
+        // Epaint rounds its wrap width and row positions independently.
+        let wrap_width = (width - 1.0).max(1.0);
         let mut s = scale;
         loop {
-            let measure = |rows| voice_wrapped_text(ui, channel, w::font_bold(24.0 * s), width, rows);
-            let disclosure = voice_wrapped_text(ui, description, w::font_medium(17.0 * s), width, usize::MAX);
-            let mut rows = 8;
-            let mut title = measure(rows);
-            let fits = |heading: &VoiceGalley, step| {
-                heading.size().x <= width && disclosure.size().x <= width
-                    && room_review_required_height(s, step, heading.size().y, disclosure.size().y) <= budget
+            let title = voice_wrapped_text(ui, channel,
+                egui::FontId::new(24.0 * s, heading_family.clone()), wrap_width, usize::MAX);
+            let body_font = egui::FontId::new(17.0 * s, body_family.clone());
+            let disclosure = voice_wrapped_text(ui, description, body_font.clone(), wrap_width, usize::MAX);
+            let fits = |step| {
+                !title.elided && !disclosure.elided
+                    && title.size().x <= width && disclosure.size().x <= width
+                    && room_review_required_height(s, step, title.size().y, disclosure.size().y) <= budget
             };
-            // Reduce spacing before font size, never by eliding an otherwise
-            // reachable channel or by shrinking the two action hit targets.
-            let step = [22.0, 12.0].into_iter()
-                .find(|&step| !title.elided && !disclosure.elided && fits(&title, step));
-            if let Some(text_step) = step {
-                let group = group.map(|label| voice_wrapped_text(ui, label, w::font_medium(17.0 * s), width, 1))
+            // Reduce spacing before font size, without ever trading away the
+            // channel, disclosure, or the two minimum-size action targets.
+            if let Some(text_step) = [22.0, 12.0, 9.0].into_iter().find(|&step| fits(step)) {
+                let group = group.map(|label| voice_wrapped_text(ui, label, body_font, wrap_width, 1))
                     .filter(|g| g.size().x <= width && room_review_required_height(
                         s, text_step, title.size().y, disclosure.size().y) + g.size().y + 3.0 * s <= budget);
                 return Self { scale: s, text_step, title, disclosure, group };
             }
             if s <= floor {
-                let text_step = 12.0;
-                // Only a physically unfit heading may elide, at the readable
-                // floor. The complete disclosure is still laid out, and the
-                // existing visibility gate denies clipped Apply input.
-                while rows > 1 && !fits(&title, text_step) {
-                    rows -= 1;
-                    title = measure(rows);
-                }
-                return Self { scale: s, text_step, title, disclosure, group: None };
+                // Extremely small clips keep the full scrollable review. The
+                // existing paint witness still rejects Apply unless the whole
+                // review and its action are both visible.
+                return Self { scale: s, text_step: 9.0, title, disclosure, group: None };
             }
             s = (s * 0.9).max(floor);
         }
@@ -3427,6 +3437,46 @@ mod tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_room_review_uses_real_faces_and_keeps_full_text_at_the_floor() {
+        let channel = "协作语音频道 – Workshop North / 2";
+        let disclosure = "以仅接听模式加入？麦克风保持关闭。 Your microphone stays off.";
+        for themed in [false, true] {
+            let ctx = egui::Context::default();
+            if themed { ui::install_fonts(&ctx); }
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let width = 199.25;
+                let height = 235.0;
+                for requested in [1.0, 1.42, 1.5] {
+                    let fitted = RoomReviewLayout::new(ui, width, height, requested,
+                        channel, disclosure, Some("Optional group"));
+                    let expected_heading = if themed { w::font_bold(1.0).family }
+                        else { egui::FontFamily::Proportional };
+                    let expected_body = if themed { w::font_medium(1.0).family }
+                        else { egui::FontFamily::Proportional };
+                    assert_eq!(fitted.title.job.sections[0].format.font_id.family, expected_heading);
+                    assert_eq!(fitted.disclosure.job.sections[0].format.font_id.family, expected_body);
+                    let needed = room_review_required_height(fitted.scale, fitted.text_step,
+                        fitted.title.size().y, fitted.disclosure.size().y);
+                    assert!(!fitted.title.elided && !fitted.disclosure.elided
+                        && fitted.title.size().x <= width && fitted.disclosure.size().x <= width
+                        && needed <= height);
+
+                    // This clip cannot contain two 44pt targets even without
+                    // any text, but the scrollable content is not truncated.
+                    let tiny = RoomReviewLayout::new(ui, width, 70.0, requested,
+                        channel, disclosure, Some("Optional group"));
+                    assert_eq!(tiny.title.text(), channel);
+                    assert_eq!(tiny.disclosure.text(), disclosure);
+                    assert!(!tiny.title.elided && !tiny.disclosure.elided && tiny.group.is_none());
+                    assert!(room_review_required_height(tiny.scale, tiny.text_step,
+                        tiny.title.size().y, tiny.disclosure.size().y) > 70.0);
+                }
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
