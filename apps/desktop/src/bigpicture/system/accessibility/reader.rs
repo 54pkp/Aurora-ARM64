@@ -4,15 +4,27 @@
 //! widget text, user content, input text, error text or account identity may
 //! be passed to `speak`. This service never logs or stores utterances on disk.
 //! Only the Linux production worker may launch the trusted local synthesizer.
-//! Unit tests exercise the mailbox/parameters only, never audio or processes.
+//! Unit tests exercise the scheduler with in-memory output, never audio or processes.
 
 use super::ReaderSettings;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 const MAX_LABEL_BYTES: usize = 512;
+// Coalesce when replacing pending/active speech; an idle first focus
+// is still ready immediately. Active speech is revoked at once.
+const FOCUS_SETTLE: Duration = Duration::from_millis(75);
+
+enum Work {
+    Probe(u64),
+    Speech(Utterance),
+    WaitUntil(Instant),
+    Idle,
+}
 
 struct Utterance {
     generation: u64,
+    ready_at: Instant,
     text: String,
     settings: ReaderSettings,
     language: i18n::Lang,
@@ -114,6 +126,10 @@ impl Mailbox {
     }
 
     fn offer(&mut self, text: &str) -> bool {
+        self.offer_at(text, Instant::now())
+    }
+
+    fn offer_at(&mut self, text: &str, now: Instant) -> bool {
         if !self.settings.enabled || self.settings.volume == 0 {
             return false;
         }
@@ -126,9 +142,11 @@ impl Mailbox {
         if text.is_empty() {
             return self.revoke_if_live();
         }
+        let replacing = self.pending.is_some() || self.active.is_some();
         self.retire();
         self.pending = Some(Utterance {
             generation: self.generation,
+            ready_at: if replacing { now + FOCUS_SETTLE } else { now },
             text: text.to_owned(),
             settings: self.settings,
             language: self.settings.language.resolve(self.language),
@@ -138,6 +156,36 @@ impl Mailbox {
 
     fn current(&self, generation: u64) -> bool {
         self.settings.enabled && self.settings.volume > 0 && self.generation == generation
+    }
+
+    fn next_work(&mut self, now: Instant, live_language: i18n::Lang) -> Work {
+        // Interface text can change before the next ROOT preference
+        // publication, independently of the manually selected voice.
+        if self.language != live_language {
+            self.revoke_if_live();
+            return Work::Idle;
+        }
+        if self.active.is_some() {
+            return Work::Idle;
+        }
+        if let Some(revision) = self.take_probe() {
+            return Work::Probe(revision);
+        }
+        if let Some(ready_at) = self.pending.as_ref().map(|job| job.ready_at) {
+            if ready_at > now {
+                return Work::WaitUntil(ready_at);
+            }
+        }
+        self.take_speech().map_or(Work::Idle, Work::Speech)
+    }
+
+    fn can_output(&self, generation: u64, live_language: i18n::Lang) -> bool {
+        self.active == Some(generation) && self.current(generation) && self.language == live_language
+    }
+
+    fn finish_output(&mut self, generation: u64, live_language: i18n::Lang, success: Option<bool>) {
+        let accounted = if self.can_output(generation, live_language) { success } else { None };
+        self.finish(generation, accounted);
     }
 
     fn take_speech(&mut self) -> Option<Utterance> {
@@ -290,8 +338,6 @@ mod linux {
     use std::os::fd::AsRawFd;
     use std::os::unix::{fs::PermissionsExt, process::CommandExt};
     use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::time::{Duration, Instant};
-
     // Never search PATH or execute a user-supplied path, shell, service or
     // network provider. Both binaries are distro-owned local tools.
     const SYNTHESIZERS: [(&str, bool); 2] = [
@@ -301,22 +347,30 @@ mod linux {
     const POLL: Duration = Duration::from_millis(20);
     const MAX_SPEECH: Duration = Duration::from_secs(20);
 
-    enum Work {
+    enum Ready {
         Probe(u64),
         Speech(Utterance),
     }
 
-    fn next(engine: &Engine) -> Work {
+    fn next(engine: &Engine) -> Ready {
         let mut state = engine.lock();
         loop {
-            if let Some(revision) = state.take_probe() {
-                return Work::Probe(revision);
+            match state.next_work(Instant::now(), i18n::language()) {
+                Work::Probe(revision) => return Ready::Probe(revision),
+                Work::Speech(job) => return Ready::Speech(job),
+                Work::WaitUntil(ready_at) => {
+                    // Re-evaluate after every notification (replacement or
+                    // revocation) rather than sleeping on an obsolete ticket.
+                    let delay = ready_at.saturating_duration_since(Instant::now());
+                    let (guard, _) = engine.changed.wait_timeout(state, delay)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+                Work::Idle => {
+                    // Idle (including disabled) does not poll.
+                    state = engine.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
             }
-            if let Some(job) = state.take_speech() {
-                return Work::Speech(job);
-            }
-            // Idle (including disabled) does not poll or wake periodically.
-            state = engine.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -330,13 +384,13 @@ mod linux {
     pub(super) fn run(engine: &'static Engine) {
         loop {
             match next(engine) {
-                Work::Probe(revision) => {
+                Ready::Probe(revision) => {
                     let available = available();
                     engine.lock().finish_probe(revision, available);
                 }
-                Work::Speech(job) => {
+                Ready::Speech(job) => {
                     let result = render(engine, &job);
-                    engine.lock().finish(job.generation, result);
+                    engine.lock().finish_output(job.generation, i18n::language(), result);
                 }
             }
         }
@@ -409,7 +463,7 @@ mod linux {
     }
 
     fn render(engine: &Engine, job: &Utterance) -> Option<bool> {
-        if !engine.lock().current(job.generation) {
+        if !engine.lock().can_output(job.generation, i18n::language()) {
             return None;
         }
         let mut active = match launch(job) {
@@ -421,8 +475,8 @@ mod linux {
             None => return Some(false),
         };
         // A single short nonblocking write, smaller than Linux PIPE_BUF.
-        // The lock only covers this bounded write and ticket check, never
-        // spawn, blocking pipe I/O, wait, or cleanup. Revocation before the
+        // The lock only covers the bounded handoff and ticket check, never
+        // spawn, blocking pipe I/O, wait, or child cleanup. Revocation before the
         // check prevents stale text entering the new child at all.
         let fd = stdin.as_raw_fd();
         if unsafe {
@@ -433,17 +487,19 @@ mod linux {
         }
         {
             let state = engine.lock();
-            if !state.current(job.generation) {
+            if !state.can_output(job.generation, i18n::language()) {
                 return None;
             }
             if !matches!(stdin.write(job.text.as_bytes()), Ok(n) if n == job.text.len()) {
                 return Some(false);
             }
+            // EOF is part of the short handoff. Do not let a revocation
+            // slip between this check/write and committing the input.
+            drop(stdin);
         }
-        drop(stdin);
         let deadline = Instant::now() + MAX_SPEECH;
         loop {
-            if !engine.lock().current(job.generation) {
+            if !engine.lock().can_output(job.generation, i18n::language()) {
                 return None; // OwnedChild cancels/reaps before next utterance.
             }
             match active.try_wait() {
@@ -453,7 +509,7 @@ mod linux {
                 Ok(None) => {}
             }
             let state = engine.lock();
-            if !state.current(job.generation) {
+            if !state.can_output(job.generation, i18n::language()) {
                 return None;
             }
             // Notifications wake immediately for replacement/revocation;
@@ -617,6 +673,150 @@ mod tests {
         assert!(state.configure(changed, i18n::Lang::English));
         assert!(state.reserve_worker_start());
         assert!(!state.reserve_worker_start()); // Still only one live worker.
+    }
+
+    use crate::bigpicture::focus::reader as focus;
+
+    #[derive(Default)]
+    struct FakeOutput(Vec<(String, i18n::Lang)>);
+
+    impl FakeOutput {
+        fn handoff(&mut self, state: &Mailbox, job: &Utterance, live: i18n::Lang) -> bool {
+            if !state.can_output(job.generation, live) {
+                return false;
+            }
+            self.0.push((job.text.clone(), job.language));
+            true
+        }
+    }
+
+    fn retained_focus(
+        ctx: &egui::Context, state: &mut Mailbox, now: Instant,
+        focus: Option<(focus::Scope, &'static str, &'static str)>,
+    ) {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            focus::begin(ctx, true);
+            let scope = focus.map(|(scope, _, _)| scope);
+            focus::begin_layer(ctx, scope);
+            let id = focus.map(|(_, name, text)| {
+                let id = egui::Id::new(name);
+                focus::offer_reader_label(ctx, id, true, text);
+                id
+            });
+            focus::select_with_scope(ctx, scope, id);
+            match focus::end(ctx, true) {
+                focus::Effect::Speak(label) => { assert!(state.offer_at(&label, now)); }
+                focus::Effect::Cancel => { state.revoke_if_live(); }
+                focus::Effect::None => {}
+            }
+        }).textures_delta.clear();
+    }
+
+    fn ready(state: &mut Mailbox, at: Instant, live: i18n::Lang) -> Utterance {
+        match state.next_work(at, live) {
+            Work::Speech(job) => job,
+            _ => panic!("a current focus must be ready"),
+        }
+    }
+
+    fn accept_probe(state: &mut Mailbox, at: Instant, live: i18n::Lang) {
+        let Work::Probe(revision) = state.next_work(at, live) else { panic!("expected probe") };
+        state.finish_probe(revision, true);
+    }
+
+    #[test]
+    fn w52_reader_latest_focus_preempts_active_output_and_coalesces_replacements() {
+        let ctx = egui::Context::default();
+        let mut state = Mailbox::default();
+        let mut output = FakeOutput::default();
+        let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
+        let menu = focus::Scope { layer: focus::Layer::Menu, ..page };
+        let start = Instant::now();
+        let en = i18n::Lang::English;
+        state.configure(on(), en);
+        accept_probe(&mut state, start, en);
+        retained_focus(&ctx, &mut state, start, Some((page, "first", "Public first")));
+        let old = ready(&mut state, start, en);
+        assert!(output.handoff(&state, &old, en));
+
+        for (ms, scope, id, text) in [
+            (5, page, "intermediate", "Public intermediate"),
+            (10, menu, "first-menu", "Public menu intermediate"),
+            (15, menu, "last-menu", "Public menu current"),
+        ] {
+            retained_focus(&ctx, &mut state, start + Duration::from_millis(ms), Some((scope, id, text)));
+            assert!(!state.can_output(old.generation, en));
+        }
+        let newest_ready = start + Duration::from_millis(15) + FOCUS_SETTLE;
+        assert!(matches!(state.next_work(newest_ready, en), Work::Idle));
+        state.finish_output(old.generation, en, Some(false)); // stopped/reaped
+        assert!(!state.failed);
+        assert!(matches!(
+            state.next_work(newest_ready - Duration::from_millis(1), en),
+            Work::WaitUntil(at) if at == newest_ready
+        ));
+        let latest = ready(&mut state, newest_ready, en);
+        assert!(output.handoff(&state, &latest, en));
+        state.finish_output(latest.generation, en, Some(true));
+        assert!(matches!(state.next_work(newest_ready, en), Work::Idle));
+        assert_eq!(output.0, [("Public first".to_owned(), en), ("Public menu current".to_owned(), en)]);
+    }
+
+    #[test]
+    fn w52_reader_cover_locale_and_disable_fence_handoff_and_backend_receipts() {
+        let ctx = egui::Context::default();
+        let mut state = Mailbox::default();
+        let mut output = FakeOutput::default();
+        let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
+        let new_session = focus::Scope { owner: 4, login: 5, ..page };
+        let start = Instant::now();
+        let en = i18n::Lang::English;
+        let fr = i18n::Lang::French;
+        let es = i18n::Lang::Spanish;
+        let manual = ReaderSettings { language: super::super::ReaderLanguage::Spanish, ..on() };
+        state.configure(manual, en);
+        accept_probe(&mut state, start, en);
+
+        retained_focus(&ctx, &mut state, start, Some((page, "old", "Public prior session")));
+        let preparing = ready(&mut state, start, en);
+        retained_focus(&ctx, &mut state, start, Some((page, "pending", "Public queued")));
+        retained_focus(&ctx, &mut state, start, None); // sensitive cover or owner left
+        assert!(!output.handoff(&state, &preparing, en));
+        state.finish_output(preparing.generation, en, Some(false));
+        assert!(!state.failed);
+        assert!(matches!(state.next_work(start + FOCUS_SETTLE, en), Work::Idle));
+
+        retained_focus(&ctx, &mut state, start, Some((new_session, "anchor", "Public action")));
+        let old_ui = ready(&mut state, start, en);
+        assert_eq!(old_ui.language, es);
+        // The interface switch may be seen before settings are republished,
+        // even though the preferred voice is still Spanish.
+        assert!(!output.handoff(&state, &old_ui, fr));
+        assert!(state.offer_at("Public stale locale", start));
+        state.finish_output(old_ui.generation, fr, Some(false));
+        assert!(!state.failed);
+        assert!(matches!(state.next_work(start + FOCUS_SETTLE, fr), Work::Idle));
+        assert!(state.pending.is_none());
+
+        state.configure(manual, fr);
+        accept_probe(&mut state, start, fr);
+        retained_focus(&ctx, &mut state, start, Some((new_session, "fresh", "Action publique")));
+        let denied = ready(&mut state, start, fr);
+        state.finish_output(denied.generation, fr, Some(false)); // fake permission error
+        assert!(state.failed);
+        retained_focus(&ctx, &mut state, start, Some((new_session, "allow", "Contrat public")));
+        let fresh = ready(&mut state, start, fr);
+        assert!(output.handoff(&state, &fresh, fr));
+        state.finish_output(fresh.generation, fr, Some(true));
+        assert!(!state.failed);
+        retained_focus(&ctx, &mut state, start, Some((new_session, "last", "Dernier controle")));
+        let disabled = ready(&mut state, start, fr);
+        state.configure(ReaderSettings::default(), fr);
+        assert!(!output.handoff(&state, &disabled, fr));
+        state.finish_output(disabled.generation, fr, Some(true));
+        assert!(matches!(state.next_work(start + FOCUS_SETTLE, fr), Work::Idle));
+        assert_eq!(output.0, [("Contrat public".to_owned(), es)]);
     }
 
     #[test]
