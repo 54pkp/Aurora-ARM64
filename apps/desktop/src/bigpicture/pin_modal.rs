@@ -555,6 +555,14 @@ impl PinLockModal {
         self.mandatory_release_frame = None;
     }
 
+    /// The host witnessed a real wake even if focus and frame numbers did
+    /// not change. Retire the old presentation without deciding lock policy.
+    pub(super) fn retire_entry_after_wake(&mut self) {
+        self.retire_entry();
+        self.opener = None;
+        self.opened_frame = None;
+    }
+
     fn replace_draft_scope(&mut self, current: PinDraftScope) -> bool {
         let changed = self.draft_scope.as_ref().is_some_and(|old| old != &current);
         self.draft_scope = Some(current);
@@ -841,6 +849,19 @@ impl PinLockModal {
         self.mandatory_input_fenced = true;
         self.mandatory_release_frame = None;
         self.reset_entry_focus();
+    }
+
+    // A generic IME/paste transaction belongs to a text surface, not this
+    // private keypad. Keep the existing attempt and verification rules, but
+    // retire the mixed action batch and any gesture already held on the card.
+    fn fence_foreign_text_batch(
+        &mut self, frame: u64, armed: bool, foreign_text: bool, primary_down: bool,
+    ) -> bool {
+        if !armed || !foreign_text {
+            return false;
+        }
+        self.fence_entry_after_action(frame, primary_down);
+        true
     }
 
     fn reset_entry_focus(&mut self) {
@@ -1481,8 +1502,11 @@ impl PinLockModal {
             ctx.request_repaint();
         }
         let mut armed = visible && !retired && frame_nr > opened_frame && ctx.current_pass_index() == 0;
-        let neutral = self.entry_neutral(frame_nr,
-            ctx.input(|i| i.keys_down.is_empty() && !i.pointer.any_down()));
+        let (keyboard, controls_up) = ctx.input(|i| (
+            PinKeyboardFrame::from_events(&i.events),
+            i.keys_down.is_empty() && !i.pointer.any_down(),
+        ));
+        let neutral = self.entry_neutral(frame_nr, controls_up && !keyboard.foreign_text);
         let (current_armed, released) = self.mandatory_frame_armed(frame_nr, armed, neutral);
         armed = current_armed;
         if released || frame_nr == opened_frame { ctx.request_repaint(); }
@@ -1530,7 +1554,7 @@ impl PinLockModal {
         let mut presses = std::mem::take(&mut self.pending_presses);
         let mandatory_quick_cancel = self.mandatory.is_some() && self.input_mode == PinInputMode::QuickPin
             && presses.iter().any(|(p, _)| matches!(p, Press::R3 | Press::Guide));
-        if armed && (mandatory_quick_cancel || pin_cancel_pressed(&presses, ctx.input(|i| i.key_pressed(egui::Key::Escape)))) {
+        if armed && (mandatory_quick_cancel || pin_cancel_pressed(&presses, keyboard.fresh_escape)) {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
             let outcome = self.back_batch(frame_nr, ctx.input(|i| i.pointer.primary_down()));
@@ -1564,6 +1588,15 @@ impl PinLockModal {
             bp.retire_pin_input();
             ctx.stop_dragging();
             self.keep_focus_visible(input_locked);
+            presses.clear();
+            armed = false;
+        }
+        // Explicit Back above remains available. No other PIN intent may
+        // share the batch with a delayed transaction from another text owner.
+        if self.fence_foreign_text_batch(frame_nr, armed, keyboard.foreign_text, primary_down) {
+            bp.retire_pin_input();
+            ctx.stop_dragging();
+            ctx.request_repaint();
             presses.clear();
             armed = false;
         }
@@ -2218,6 +2251,25 @@ fn steam_pin_focus_reviewed(steam: bool, press: Press, mode: PinInputMode, paint
 
 fn pin_cancel_pressed(presses: &[(Press, bool)], escape_pressed: bool) -> bool {
     escape_pressed || presses.iter().any(|(press, _)| matches!(press, Press::B))
+}
+
+#[derive(Default)]
+struct PinKeyboardFrame {
+    fresh_escape: bool,
+    foreign_text: bool,
+}
+
+impl PinKeyboardFrame {
+    fn from_events(events: &[egui::Event]) -> Self {
+        let mut frame = Self::default();
+        for event in events {
+            frame.fresh_escape |= pin_keyboard_key(event) == Some(egui::Key::Escape);
+            // Never inspect or retain the payload. Plain Text may accompany a
+            // normal direct number key; it is not itself a PIN input source.
+            frame.foreign_text |= matches!(event, egui::Event::Ime(_) | egui::Event::Paste(_));
+        }
+        frame
+    }
 }
 
 fn pin_keyboard_key(event: &egui::Event) -> Option<egui::Key> {
@@ -3135,6 +3187,43 @@ mod tests {
             false, &ctrl, 1,
         );
         assert_eq!(modal.entered_len(), 1, "unreviewed input can only erase");
+    }
+
+    #[test]
+    fn w52_pin_foreign_text_retires_mixed_input_until_neutral_without_spending_attempts() {
+        let ctrl = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 1);
+        assert!(modal.push_digit(2, &ctrl, 1)); // anonymous single-token fixture
+        let mut held_escape = w21_pin_key_event(egui::Key::Escape, true);
+        if let egui::Event::Key { repeat, .. } = &mut held_escape {
+            *repeat = true;
+        }
+        let raw = [
+            held_escape,
+            egui::Event::Ime(egui::ImeEvent::Commit("synthetic text".into())),
+            w21_pin_key_event(egui::Key::Num3, true),
+        ];
+        let keyboard = PinKeyboardFrame::from_events(&raw);
+        assert!(!keyboard.fresh_escape && keyboard.foreign_text);
+        assert!(PinKeyboardFrame::from_events(&[egui::Event::Paste("fixture".into())]).foreign_text);
+        assert!(PinKeyboardFrame::from_events(&[w21_pin_key_event(egui::Key::Escape, true)]).fresh_escape);
+        assert!(!PinKeyboardFrame::from_events(&[
+            w21_pin_key_event(egui::Key::Num3, true), egui::Event::Text("3".into()),
+        ]).foreign_text);
+
+        let attempts = ctrl.failed_attempts();
+        modal.pending_presses.push((Press::A, false));
+        assert!(modal.fence_foreign_text_batch(20, true, keyboard.foreign_text, true));
+        assert!(modal.pending_presses.is_empty() && modal.clear_batch.claimed(20));
+        assert_eq!(modal.entered_len(), 1);
+        assert_eq!(ctrl.failed_attempts(), attempts);
+        assert!(modal.clear_batch.blocks_pointer(21, false)); // stale pointer release
+        assert_eq!(modal.mandatory_frame_armed(21, true, false), (false, false));
+        assert_eq!(modal.mandatory_frame_armed(22, true, true), (false, true));
+        assert_eq!(modal.mandatory_frame_armed(22, true, true), (false, false));
+        assert_eq!(modal.mandatory_frame_armed(23, true, true), (true, false));
+        assert_eq!(modal.handle_back(), PinModalOutcome::Cancelled);
+        assert_eq!(modal.entered_len(), 0);
     }
 
     #[test]

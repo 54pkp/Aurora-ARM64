@@ -1975,12 +1975,23 @@ impl BigPicture {
             ctrl.tick(now_secs);
             ctrl.engage_mandatory(system::family_pin::MandatoryPinTrigger::Wake, self.pin_session_scope)
         });
+        if self.pin_modal.is_some() {
+            self.focus.current = None;
+            self.focus.by_pointer = false;
+        }
         if should_lock {
             self.pin_pending_toast = Some(t!("Lock on wake from sleep").to_owned());
             // Even an existing unlock, disable or setup modal is from the old wake.
             self.discard_pin_modal();
             self.retire_pin_input();
             self.ensure_mandatory_pin_prompt(now_secs);
+        } else if let Some(modal) = &mut self.pin_modal {
+            // Even without a new wake challenge there is a real input
+            // boundary. Keep any existing protection but not its old entry,
+            // retargeted focus or pre-resume gestures.
+            modal.retire_entry_after_wake();
+            self.pin_pending_toast = None;
+            self.retire_pin_input();
         }
         should_lock
     }
@@ -14569,6 +14580,51 @@ mod layout_tests {
         assert_eq!(other.scope.owner, 202);
         assert_eq!(bp.pin_controller_mut().verify_mandatory(relogin, &code, 114), PinVerifyOutcome::ChallengeRequired);
         assert!(bp.pin_modal_open() && bp.is_lock_screen_active());
+    }
+
+    #[test]
+    fn w52_pin_wake_retires_old_entry_even_without_a_new_wake_challenge() {
+        use pin_modal::{KeypadCell, PinModalPurpose};
+        use system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord, PinSessionScope};
+
+        for prior_login_challenge in [false, true] {
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.pin_session_scope = PinSessionScope::new(Some(101), 7);
+            if prior_login_challenge {
+                let code = PinCode::from_digits("1234").unwrap(); // synthetic, never verified
+                let record = PinLockRecord::with_salt(&code, "synthetic-w52-wake-fixture", LockScreenPolicy {
+                    lock_on_login: true, lock_on_wake: false, ..Default::default()
+                });
+                bp.pin_controller = Some(PinLockController::from_record(record));
+                assert!(bp.enforce_pin_on_login(100));
+            } else {
+                bp.pin_controller = Some(PinLockController::unconfigured());
+                bp.open_pin_modal(PinModalPurpose::ConfigureNew, 100);
+            }
+            let ctrl = bp.pin_controller.as_ref().unwrap();
+            let challenge = ctrl.mandatory_challenge();
+            assert_eq!(challenge.is_some(), prior_login_challenge);
+            let modal = bp.pin_modal.as_mut().unwrap();
+            assert!(modal.push_digit(2, ctrl, 100)); // synthetic entry
+            assert_eq!(modal.entered_len(), 1);
+            modal.feed_presses(&[(Press::A, false)], 20);
+            bp.queued.push(Press::A);
+            bp.pointer_hint = Some(Press::A);
+            bp.focus.current = Some(egui::Id::new("old synthetic opener"));
+            bp.focus.by_pointer = true;
+            bp.pin_input_boundary = false;
+
+            assert!(!bp.on_wake_from_sleep(101));
+            let ctrl = bp.pin_controller.as_ref().unwrap();
+            assert_eq!(ctrl.mandatory_challenge(), challenge);
+            assert_eq!(ctrl.failed_attempts(), 0);
+            let modal = bp.pin_modal.as_ref().unwrap();
+            assert_eq!(modal.mandatory_challenge(), challenge);
+            assert_eq!(modal.entered_len(), 0);
+            assert_eq!(modal.focused_cell(), KeypadCell::Digit(1));
+            assert!(bp.queued.is_empty() && bp.pointer_hint.is_none() && bp.pin_input_boundary);
+            assert!(bp.focus.current.is_none() && !bp.focus.by_pointer);
+        }
     }
 
     #[test]
