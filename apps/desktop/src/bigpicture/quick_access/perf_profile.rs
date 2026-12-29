@@ -1315,6 +1315,9 @@ fn probe_armada_telemetry_blocking(ticket: ArmadaReadTicket) -> Option<ArmadaSam
         String::from_utf8(out.stdout).ok()
     }
 
+    if !ticket.view.in_wake(super::current_wake_epoch()) {
+        return None;
+    }
     let read_at = Instant::now();
     let power_before = armada_provider("--system", armada_power::ARMADA_SERVICE);
     let cpu_before = armada_provider("--user", armada_power::STEAMOS_MANAGER_SERVICE);
@@ -1344,9 +1347,9 @@ fn probe_armada_telemetry_blocking(ticket: ArmadaReadTicket) -> Option<ArmadaSam
         telemetry.cpu_lavd = None;
         telemetry.download_leases = None;
     }
-    (telemetry != ArmadaPowerTelemetry::default()).then(|| ArmadaSample {
-        ticket, read_at, finished_at: Instant::now(), power, cpu, telemetry,
-    })
+    let finished_at = Instant::now();
+    (ticket.view.in_wake(super::current_wake_epoch()) && telemetry != ArmadaPowerTelemetry::default())
+        .then_some(ArmadaSample { ticket, read_at, finished_at, power, cpu, telemetry })
 }
 
 // ---- Independent managed Wayland/Vulkan admission and receipt presentation ----
@@ -2520,6 +2523,7 @@ pub(super) struct PresetDropdown {
     owner: Option<PresetOwner>,
     selection: Option<(PresetOwner, usize)>,
     expires_at: Option<Instant>,
+    wake: Option<u64>,
     focus: Focus,
     dir: Option<Dir>,
     confirm: bool,
@@ -2535,9 +2539,19 @@ impl PresetDropdown {
         self.owner = Some(owner);
     }
 
-    fn open_fresh(&mut self, owner: PresetOwner, checked: usize, expires_at: Instant) {
+    fn open_fresh(&mut self, owner: PresetOwner, checked: usize, expires_at: Instant, wake: u64) {
         self.open_for(owner, checked);
         self.expires_at = Some(expires_at);
+        self.wake = Some(wake);
+    }
+
+    // A modal can own complete frames that do not draw Panel::show.
+    fn retire_if_woke(&mut self, current_wake: u64) -> bool {
+        if self.wake.is_some_and(|issued| issued != current_wake) {
+            self.dismiss();
+            return true;
+        }
+        false
     }
 
     fn owned_pending(&self) -> bool {
@@ -2565,6 +2579,7 @@ impl PresetDropdown {
 
     pub(super) fn draw(&mut self, ui: &egui::Ui, screen: egui::Rect, scale: f32, presets: [&str; 3]) -> bool {
         let Some(checked) = self.checked else { return false; };
+        if self.retire_if_woke(super::current_wake_epoch()) { return true; }
         if let Some(deadline) = self.expires_at {
             let now = Instant::now();
             if now >= deadline {
@@ -2584,7 +2599,9 @@ impl PresetDropdown {
         let [eco, balanced, performance] = presets;
         let options = [eco, balanced, performance, t!("Cancel")];
         self.focus.begin(ui, self.dir.take(), std::mem::take(&mut self.confirm));
-        match sp_dropdown_overlay(ui, &mut self.focus, screen, "", &options, checked, scale) {
+        let outcome = sp_dropdown_overlay(ui, &mut self.focus, screen, "", &options, checked, scale);
+        if self.retire_if_woke(super::current_wake_epoch()) { return true; }
+        match outcome {
             SpDropdownOutcome::Open => false,
             outcome => {
                 let selection = match outcome {
@@ -2592,21 +2609,25 @@ impl PresetDropdown {
                     _ => None,
                 };
                 let deadline = self.expires_at;
+                let wake = self.wake;
                 self.dismiss();
                 self.selection = selection;
                 self.expires_at = selection.and(deadline);
+                self.wake = selection.and(wake);
                 true
             }
         }
     }
 
     fn take_selection(&mut self, owner: PresetOwner) -> Option<ArmadaPowerProfile> {
-        self.take_selection_at(owner, Instant::now())
+        self.take_selection_at(owner, Instant::now(), super::current_wake_epoch())
     }
 
-    fn take_selection_at(&mut self, owner: PresetOwner, now: Instant) -> Option<ArmadaPowerProfile> {
+    fn take_selection_at(&mut self, owner: PresetOwner, now: Instant, wake: u64) -> Option<ArmadaPowerProfile> {
+        if self.retire_if_woke(wake) { return None; }
         let (origin, index) = self.selection.take()?;
         let fresh = self.expires_at.take().is_none_or(|deadline| now < deadline);
+        self.wake = None;
         (origin == owner && fresh).then(|| ArmadaPowerProfile::ALL.get(index).copied()).flatten()
     }
 }
@@ -2735,6 +2756,13 @@ struct ArmadaView {
     owner: PresetOwner,
     login: u64,
     visit: Option<u64>,
+    wake: u64,
+}
+
+impl ArmadaView {
+    fn in_wake(self, current_wake: u64) -> bool {
+        self.wake == current_wake
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2823,6 +2851,31 @@ impl Drop for ArmadaWorkerGuard {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+struct ArmadaWriteFence {
+    wake: u64,
+    sequence: u64,
+    expires_at: Instant,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl ArmadaWriteFence {
+    fn permits(&self, receiver_open: bool, sequence: u64, now: Instant, wake: u64) -> bool {
+        receiver_open && sequence == self.sequence && now < self.expires_at && wake == self.wake
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn send_armada_preset_if_fresh<C>(
+    current: impl Fn() -> bool, provider_matches: impl FnOnce() -> bool,
+    prepare: impl FnOnce() -> Option<C>, submit: impl FnOnce(C) -> bool,
+) -> bool {
+    if !current() || !provider_matches() || !current() { return false; }
+    // Recheck immediately before starting the unchanged setter, even if
+    // validation or preparing the command crossed a wake or expiry.
+    prepare().is_some_and(|command| current() && submit(command))
+}
+
 #[derive(Default)]
 struct ArmadaReadback {
     view: Option<ArmadaView>,
@@ -2873,7 +2926,12 @@ impl ArmadaReadback {
     }
 
     fn current(&self, now: Instant) -> Option<&ArmadaSample> {
-        self.sample.as_ref().filter(|sample| self.view == Some(sample.ticket.view) && sample.fresh_at(now))
+        self.current_in_wake(now, super::current_wake_epoch())
+    }
+
+    fn current_in_wake(&self, now: Instant, wake: u64) -> Option<&ArmadaSample> {
+        self.sample.as_ref().filter(|sample| self.view == Some(sample.ticket.view)
+            && sample.ticket.view.in_wake(wake) && sample.fresh_at(now))
     }
 
     fn current_for(&self, owner: PresetOwner, now: Instant) -> Option<&ArmadaSample> {
@@ -2882,7 +2940,8 @@ impl ArmadaReadback {
 
     #[cfg(any(test, target_os = "linux"))]
     fn begin_probe(&mut self, now: Instant) -> Option<(ArmadaReadTicket, oneshot::Sender<Option<ArmadaSample>>)> {
-        if self.probe.is_some() || self.apply.is_some() || self.next_probe.is_some_and(|next| next > now)
+        if self.probe.is_some() || self.apply.is_some() || self.apply_busy.load(Ordering::Acquire)
+            || self.next_probe.is_some_and(|next| next > now)
             || self.current(now).is_some_and(|sample| now.saturating_duration_since(sample.read_at) < ARMADA_REFRESH)
         {
             return None;
@@ -2921,11 +2980,28 @@ impl ArmadaReadback {
         }
     }
 
+    fn retire_if_woke(&mut self, wake: u64) -> bool {
+        if self.view.is_some_and(|view| !view.in_wake(wake)) {
+            self.retire();
+            return true;
+        }
+        false
+    }
+
     fn poll(&mut self, clock: impl FnOnce() -> Instant) -> Option<(ArmadaPowerProfile, bool)> {
+        self.poll_with_wake(clock, super::current_wake_epoch)
+    }
+
+    fn poll_with_wake(
+        &mut self, clock: impl FnOnce() -> Instant, read_wake: impl Fn() -> u64,
+    ) -> Option<(ArmadaPowerProfile, bool)> {
         let probe_reply = self.probe.as_mut().map(|pending| pending.rx.try_recv());
         let apply_reply = self.apply.as_mut().map(|apply| apply.pending.rx.try_recv());
-        // Read the clock after try_recv, including a worker finishing this frame.
+        // Sample after try_recv: a worker may finish or the device may wake
+        // between binding the panel and receiving an otherwise valid reply.
         let now = clock();
+        let wake = read_wake();
+        if self.retire_if_woke(wake) { return None; }
         if let Some(result) = probe_reply {
             let pending = self.probe.take().expect("polled probe");
             let timed_out = now.saturating_duration_since(pending.ticket.issued) >= ARMADA_WORK_TIMEOUT;
@@ -2935,7 +3011,7 @@ impl ArmadaReadback {
                 _ => { self.accept(pending.ticket, None, now); }
             }
         }
-        if self.current(now).is_none() {
+        if self.current_in_wake(now, wake).is_none() {
             self.sample = None;
         }
         if let Some(result) = apply_reply {
@@ -2945,14 +3021,14 @@ impl ArmadaReadback {
             match result {
                 Ok(reply) if !timed_out => {
                     let accepted = self.accept(ticket, reply.sample, now);
-                    let matched = accepted && reply.ack && self.current(now).is_some_and(|sample|
+                    let matched = accepted && reply.ack && self.current_in_wake(now, wake).is_some_and(|sample|
                         sample.power.as_ref() == Some(&apply.provider) && sample.preset() == Some(apply.target));
-                    return Some((apply.target, matched));
+                    return (!self.retire_if_woke(read_wake())).then_some((apply.target, matched));
                 }
                 Err(oneshot::error::TryRecvError::Empty) if !timed_out => self.apply = Some(apply),
                 _ => {
                     self.accept(ticket, None, now);
-                    return Some((apply.target, false));
+                    return (!self.retire_if_woke(read_wake())).then_some((apply.target, false));
                 }
             }
         }
@@ -3694,6 +3770,9 @@ impl Panel {
         if let Some((target, confirmed)) = self.armada.poll(Instant::now) {
             self.armada_unconfirmed = (!confirmed).then_some(target);
         }
+        if self.armada.view.is_none_or(|view| !view.in_wake(super::current_wake_epoch())) {
+            self.armada_unconfirmed = None;
+        }
         if let Some(rx) = self.refresh_apply_pending.as_mut() {
             let receipt = match rx.try_recv() {
                 Ok(reply) => Some(reply),
@@ -3912,21 +3991,22 @@ impl Panel {
             let Some(worker) = ArmadaWorkerGuard::acquire(&self.armada.apply_busy) else { return; };
             let Some((request, tx)) = self.armada.begin_apply(profile, provider.clone(), now) else { return; };
             let seq = Arc::clone(&self.armada_write_seq);
-            let ticket = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            let fence = ArmadaWriteFence {
+                wake: request.view.wake,
+                sequence: seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1),
+                expires_at: consent_deadline,
+            };
             let lock = Arc::clone(&self.armada_write_lock);
             self.armada_unconfirmed = None;
             frame.app._rt.spawn_blocking(move || {
                 let ok = {
                     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let still_owned = || !tx.is_closed()
-                        && seq.load(Ordering::SeqCst) == ticket
-                        && Instant::now() < consent_deadline;
-                    still_owned()
-                        && armada_provider("--system", armada_power::ARMADA_SERVICE).as_ref() == Some(&provider)
-                        && still_owned()
-                        && build_armada_profile_command(profile).ok()
-                            .and_then(|cmd| cmd.to_std_command().ok())
-                            .and_then(|mut c| c.status().ok()).is_some_and(|s| s.success())
+                    send_armada_preset_if_fresh(
+                        || fence.permits(!tx.is_closed(), seq.load(Ordering::SeqCst), Instant::now(), super::current_wake_epoch()),
+                        || armada_provider("--system", armada_power::ARMADA_SERVICE).as_ref() == Some(&provider),
+                        || build_armada_profile_command(profile).ok().and_then(|cmd| cmd.to_std_command().ok()),
+                        |mut command| command.status().ok().is_some_and(|status| status.success()),
+                    )
                 };
                 // The setter result and same-provider measured target are
                 // independent evidence. Even on failure, measure for readout.
@@ -4188,10 +4268,13 @@ impl Panel {
         };
         let owner = self.armada_owner(state, active_app);
         let pending = self.preset_preview.take_selection(owner);
-        let usable_until = self.armada.current_for(owner, Instant::now())
-            .filter(|sample| sample.preset().is_some()).map(|sample| sample.read_at + ARMADA_VALID);
+        let usable = self.armada.current_for(owner, Instant::now())
+            .filter(|sample| sample.preset().is_some())
+            .map(|sample| (sample.ticket.view, sample.read_at + ARMADA_VALID));
         let applying = self.armada.apply.is_some() || self.armada.apply_busy.load(Ordering::Acquire);
-        let armada_capable = usable_until.is_some() && !demo && !applying;
+        let armada_capable = usable.is_some() && !demo && !applying;
+        let still_usable = || usable.is_some_and(|(view, deadline)|
+            Instant::now() < deadline && view.in_wake(super::current_wake_epoch()));
         let (armada_delta, open_dropdown) = if steam_skin && !armada_capable {
             let reason = if applying {
                 t!("Applying…")
@@ -4204,16 +4287,14 @@ impl Panel {
         } else {
             armada_power_choice(rows, step, displayed_armada.label(i18n::language()))
         };
-        if open_dropdown && armada_capable
-            && let Some(deadline) = usable_until
+        if open_dropdown && armada_capable && still_usable()
+            && let Some((view, deadline)) = usable
             && let Some(index) = ArmadaPowerProfile::ALL.iter().position(|p| *p == displayed_armada)
         {
-            self.preset_preview.open_fresh(owner, index, deadline);
+            self.preset_preview.open_fresh(owner, index, deadline, view.wake);
             rows.ui.ctx().request_repaint();
         }
-        let next = if steam_skin && armada_capable && rows.active && !scope_changed
-            && usable_until.is_some_and(|deadline| Instant::now() < deadline)
-        {
+        let next = if steam_skin && armada_capable && rows.active && !scope_changed && still_usable() {
             pending.or_else(|| (armada_delta != 0).then(|| {
                 stepped(&ArmadaPowerProfile::ALL, displayed_armada, armada_delta)
             }))
@@ -4222,7 +4303,7 @@ impl Panel {
         } else {
             None
         };
-        if let Some(next) = next {
+        if let Some(next) = next && (!steam_skin || still_usable()) {
             // Explicit selection of the currently observed preset may still
             // be a new persisted intent (for example previously inherited).
             let edited = store_armada_choice(&mut self.store, active_app, next);
@@ -4284,6 +4365,7 @@ impl Panel {
             owner: self.armada_owner(&f.app.state, active_app),
             login: f.app.state.launch_epoch,
             visit: native_perf_state(rows.ui.ctx()).drawer_visit,
+            wake: super::current_wake_epoch(),
         });
         if self.armada.bind_view(armada_view, rows.ui.ctx().cumulative_frame_nr(), self.preset_preview.owned_pending()) {
             self.gpu_target_picker.clear();
@@ -4592,7 +4674,9 @@ impl Panel {
             if steam_skin {
                 use super::super::steam_ui::qam::performance::{gpu_exact_notch, gpu_notch_target, gpu_hz_label};
                 let view_owner = self.armada_owner(&f.app.state, active_app);
-                let sample = self.armada.current_for(view_owner, Instant::now());
+                let gpu_wake = super::current_wake_epoch();
+                let sample = self.armada.current_for(view_owner, Instant::now())
+                    .filter(|sample| sample.ticket.view.in_wake(gpu_wake));
                 let profile_available = !isolated
                     && self.armada.apply.is_none()
                     && !self.armada.apply_busy.load(Ordering::Acquire)
@@ -4633,7 +4717,7 @@ impl Panel {
                         (sample.ticket.view, cap.generation.clone(), targets.to_vec()));
                     super::qam_perf_gpu_proof(rows.ui.ctx(), GpuEditProof {
                         capability: proof, configured, observed_manual: observed_gpu.filter(|(manual, _)| *manual),
-                        pending: false, preview: self.gpu_target_picker.preview,
+                        pending: false, preview: self.gpu_target_picker.preview, wake: gpu_wake,
                     });
                     let toggled = qa_toggle(rows, step, qa_id("perf-manual-gpu"), GPU_CLOCK_ICON,
                         t!("Manual GPU clock"), configured.is_some() || self.gpu_target_picker.armed());
@@ -4721,7 +4805,7 @@ impl Panel {
                         && armada_power::retry_gpu_target(f.app.state.steam_id, app, f.app.state.playing_revision, capability)
                     { self.armada.invalidate_probe(); }
                 } else if pending_gpu || configured.is_some() {
-                    release_only_gpu_rows(rows, step, &mut configured, pending_gpu);
+                    release_only_gpu_rows(rows, step, &mut configured, pending_gpu, gpu_wake);
                 } else {
                     let reason = if capability.is_none() { t!("GPU settings unavailable") }
                         else { t!("GPU write access unavailable") };
@@ -4756,6 +4840,12 @@ impl Panel {
                             else { t!("Stored auto-mode target (not the measured clock): {value}", value = value) });
                         rows.note(if manual { t!("GPU: manual") } else { t!("GPU: auto") });
                     }
+                }
+                if gpu_wake != super::current_wake_epoch() {
+                    // Even a clear must be an explicit gesture of this wake;
+                    // a fresh clear remains possible without provider proof.
+                    self.gpu_target_picker.clear();
+                    configured = original;
                 }
                 if original != configured {
                     // An explicit clear may release the old preference. A
@@ -6016,6 +6106,7 @@ impl<K: Clone + Eq> GpuTargetPicker<K> {
 // permit: the existing live readback and backend checks remain authoritative.
 #[derive(Clone, PartialEq)]
 pub(super) struct GpuEditProof {
+    wake: u64,
     capability: Option<(ArmadaView, armada_power::GpuGeneration, Vec<u16>)>,
     configured: Option<u16>,
     observed_manual: Option<(bool, u16)>,
@@ -6032,9 +6123,11 @@ impl GpuEditProof {
 // An unresolved Set forbids a new hardware target, not removal of a saved
 // game preference. Only the lease worker may restore its original pair after
 // observing the outstanding write; this row never issues a hardware command.
-fn release_only_gpu_rows(rows: &mut DrawerRows<'_>, step: Step, configured: &mut Option<u16>, pending: bool) {
+fn release_only_gpu_rows(
+    rows: &mut DrawerRows<'_>, step: Step, configured: &mut Option<u16>, pending: bool, wake: u64,
+) {
     super::qam_perf_gpu_proof(rows.ui.ctx(), GpuEditProof {
-        capability: None, configured: *configured, observed_manual: None, pending, preview: None,
+        capability: None, configured: *configured, observed_manual: None, pending, preview: None, wake,
     });
     if configured.is_some() {
         if qa_toggle(rows, step, qa_id("perf-manual-gpu"), GPU_CLOCK_ICON,
@@ -6079,7 +6172,7 @@ fn armada_fixture_sample(
 
 #[cfg(test)]
 fn armada_fixture_view(owner: PresetOwner) -> ArmadaView {
-    ArmadaView { owner, login: 1, visit: Some(1) }
+    ArmadaView { owner, login: 1, visit: Some(1), wake: super::current_wake_epoch() }
 }
 
 #[cfg(test)]
@@ -6288,22 +6381,168 @@ mod w22_armada_freshness_tests {
         let owner = view(42).owner;
         let deadline = now + ARMADA_VALID;
         let mut menu = PresetDropdown::default();
-        menu.open_fresh(owner, 1, deadline);
+        menu.open_fresh(owner, 1, deadline, 4);
         menu.selection = Some((owner, 2));
-        assert_eq!(menu.take_selection_at(owner, deadline), None);
-        menu.open_fresh(owner, 1, deadline);
+        assert_eq!(menu.take_selection_at(owner, deadline, 4), None);
+        menu.open_fresh(owner, 1, deadline, 4);
         menu.selection = Some((owner, 2));
-        assert_eq!(menu.take_selection_at(view(73).owner, now), None);
-        assert_eq!(menu.take_selection_at(owner, now), None);
-        menu.open_fresh(owner, 1, deadline);
+        assert_eq!(menu.take_selection_at(view(73).owner, now, 4), None);
+        assert_eq!(menu.take_selection_at(owner, now, 4), None);
+        menu.open_fresh(owner, 1, deadline, 4);
         menu.selection = Some((owner, 0));
         menu.dismiss();
-        assert_eq!(menu.take_selection_at(owner, now), None);
-        menu.open_fresh(owner, 1, deadline);
+        assert_eq!(menu.take_selection_at(owner, now, 4), None);
+        menu.open_fresh(owner, 1, deadline, 4);
         menu.selection = Some((owner, 0));
-        assert_eq!(menu.take_selection_at(owner, deadline - Duration::from_millis(1)),
+        assert_eq!(menu.take_selection_at(owner, deadline - Duration::from_millis(1), 4),
             Some(ArmadaPowerProfile::Eco));
-        assert_eq!(menu.take_selection_at(owner, now), None);
+        assert_eq!(menu.take_selection_at(owner, now, 4), None);
+    }
+
+    #[test]
+    fn w52_qam_wake_retires_received_sample_late_probe_and_gpu_draft_without_new_identity() {
+        let now = Instant::now();
+        let before = ArmadaView { wake: 17, ..view(42) };
+        let after = ArmadaView { wake: 18, ..before };
+        let mut read = ArmadaReadback::default();
+        read.bind_view(Some(before), 1, false);
+        let (issued, tx) = read.begin_probe(now).unwrap();
+        tx.send(Some(armada_fixture_sample(issued, now, now,
+            observed(ArmadaPowerProfile::Balanced, 11)))).unwrap();
+        assert_eq!(read.poll_with_wake(|| now, || 17), None);
+        assert!(read.current_in_wake(now, 17).is_some_and(|sample| sample.gpu_admits(616)));
+        assert!(read.current_in_wake(now, 18).is_none(), "no repaint needed to deny an old sample");
+
+        let cap = armada_power::GpuCapability::fixture(&[501, 616], 11, true);
+        let targets = cap.writable_targets().unwrap();
+        let old_proof = (before, cap.generation.clone());
+        let new_proof = (after, cap.generation.clone());
+        let mut draft = GpuTargetPicker::default();
+        draft.arm(&old_proof, targets, None);
+        draft.browse(1);
+        draft.retain(Some(&new_proof), targets);
+        assert!(!draft.armed());
+        assert_eq!(draft.confirm(Some(&new_proof), targets), None);
+        draft.arm(&new_proof, targets, None);
+        draft.browse(1);
+        assert_eq!(draft.confirm(Some(&new_proof), targets), Some(616));
+
+        let refresh = now + ARMADA_REFRESH;
+        let (old_probe, tx) = read.begin_probe(refresh).unwrap();
+        let woke_during_read = refresh + Duration::from_millis(2);
+        tx.send(Some(armada_fixture_sample(old_probe, refresh, woke_during_read,
+            observed(ArmadaPowerProfile::Performance, 11)))).unwrap();
+        // Same account, visit, provider, device, and all dates under TTL.
+        assert_eq!(read.poll_with_wake(|| woke_during_read, || 18), None);
+        assert!(read.current_in_wake(woke_during_read, 18).is_none());
+        assert!(read.bind_view(Some(after), 2, true), "modal ownership cannot retain old wake");
+        let (post_wake_probe, tx) = read.begin_probe(woke_during_read).unwrap();
+        tx.send(Some(armada_fixture_sample(post_wake_probe, woke_during_read, woke_during_read,
+            observed(ArmadaPowerProfile::Eco, 11)))).unwrap();
+        assert_eq!(read.poll_with_wake(|| woke_during_read, || 18), None);
+        assert_eq!(read.current_in_wake(woke_during_read, 18).and_then(ArmadaSample::preset),
+            Some(ArmadaPowerProfile::Eco));
+    }
+
+    #[test]
+    fn w52_qam_wake_dismisses_open_preset_and_drops_already_confirmed_selection() {
+        let now = Instant::now();
+        let owner = view(42).owner;
+        let deadline = now + ARMADA_VALID;
+        let mut menu = PresetDropdown::default();
+        menu.open_fresh(owner, 1, deadline, 20);
+        menu.input(Press::A);
+        assert!(menu.retire_if_woke(21));
+        assert!(!menu.is_open());
+        assert!(!menu.confirm);
+        assert!(menu.take_selection_at(owner, now, 21).is_none());
+
+        menu.open_fresh(owner, 1, deadline, 20);
+        // Simulates the modal returning a choice just before a confirmed wake.
+        menu.checked = None;
+        menu.selection = Some((owner, 2));
+        assert!(menu.take_selection_at(owner, now, 21).is_none());
+        assert!(menu.take_selection_at(owner, now, 20).is_none(), "one-shot retirement");
+
+        menu.open_fresh(owner, 1, deadline, 21);
+        assert!(!menu.retire_if_woke(21));
+        menu.checked = None;
+        menu.selection = Some((owner, 0));
+        assert_eq!(menu.take_selection_at(owner, now, 21), Some(ArmadaPowerProfile::Eco));
+        assert!(menu.take_selection_at(owner, now, 21).is_none());
+    }
+
+    #[test]
+    fn w52_qam_idle_preset_late_wake_deadline_or_replacement_never_sends() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        let fence = ArmadaWriteFence { wake: 5, sequence: 9, expires_at: start + ARMADA_VALID };
+        for case in 0..=8 {
+            let wake = Cell::new(if case == 1 { 6 } else { 5 });
+            let sequence = Cell::new(if case == 6 { 10 } else { 9 });
+            let now = Cell::new(start + Duration::from_millis(100));
+            let receiver_open = Cell::new(case != 7);
+            let sent = Cell::new(0);
+            let ok = send_armada_preset_if_fresh(
+                || fence.permits(receiver_open.get(), sequence.get(), now.get(), wake.get()),
+                || {
+                    if case == 2 { wake.set(6); }
+                    case != 5
+                },
+                || {
+                    if case == 3 { wake.set(6); }
+                    if case == 4 { now.set(fence.expires_at); }
+                    if case == 8 { receiver_open.set(false); }
+                    Some(ArmadaPowerProfile::Eco)
+                },
+                |target| {
+                    assert_eq!(target, ArmadaPowerProfile::Eco);
+                    sent.set(sent.get() + 1);
+                    true
+                },
+            );
+            assert_eq!((ok, sent.get()), if case == 0 { (true, 1) } else { (false, 0) }, "case {case}");
+        }
+    }
+
+    #[test]
+    fn w52_qam_wake_drops_started_write_receipt_but_does_not_double_dispatch_or_retry() {
+        use std::cell::Cell;
+        let at = Instant::now();
+        let resumed = at + Duration::from_millis(1);
+        let wake = Cell::new(30);
+        let calls = Cell::new(0);
+        let owner = PresetOwner { user: 7, active_app: None, running: None, revision: 2,
+            scope: ProfileScope::Global };
+        let before = ArmadaView { wake: 30, ..armada_fixture_view(owner) };
+        let after = ArmadaView { wake: 31, ..before };
+        let mut read = ArmadaReadback::default();
+        read.bind_view(Some(before), 1, false);
+        let target = ArmadaPowerProfile::Eco;
+        let busy = ArmadaWorkerGuard::acquire(&read.apply_busy).unwrap();
+        let (issued, tx) = read.begin_apply(target, armada_fixture_provider(1), at).unwrap();
+        let fence = ArmadaWriteFence { wake: 30, sequence: 1, expires_at: at + ARMADA_VALID };
+        let sent = send_armada_preset_if_fresh(
+            || fence.permits(!tx.is_closed(), 1, at, wake.get()), || true, || Some(target),
+            |_| { calls.set(calls.get() + 1); wake.set(31); true },
+        );
+        assert!(sent);
+        tx.send(ArmadaApplyReply { ack: true,
+            sample: Some(armada_fixture_sample(issued, at, resumed, observed(target, 11))),
+        }).unwrap();
+        assert_eq!(read.poll_with_wake(|| resumed, || wake.get()), None, "no old success or failure");
+        assert!(read.current_in_wake(resumed, 31).is_none());
+        read.bind_view(Some(after), 2, false);
+        assert!(ArmadaWorkerGuard::acquire(&read.apply_busy).is_none(), "a retired receiver is not a stopped worker");
+        assert!(read.begin_probe(resumed).is_none(), "do not use an overlapping read to reauthorize");
+        drop(busy);
+
+        let (probe, tx) = read.begin_probe(resumed).unwrap();
+        tx.send(Some(armada_fixture_sample(probe, resumed, resumed, observed(target, 11)))).unwrap();
+        assert_eq!(read.poll_with_wake(|| resumed, || wake.get()), None, "a new observation is not an apply receipt");
+        assert_eq!(read.current_in_wake(resumed, 31).and_then(ArmadaSample::preset), Some(target));
+        assert!(read.apply.is_none());
+        assert_eq!(calls.get(), 1, "wake and new telemetry never replay the setter");
     }
 
     #[test]
@@ -8762,7 +9001,8 @@ mod tests {
         let item = qa_id("perf-gpu-confirm-supported");
         let view = armada_fixture_view(PresetOwner { user: 7, active_app: Some(42), running: Some(42),
             revision: 1, scope: ProfileScope::PerGame(42) });
-        let frame = |generation: u64, candidate: u16, confirm: bool| {
+        let frame = |wake: u64, generation: u64, candidate: u16, confirm: bool| {
+            let view = ArmadaView { wake, ..view };
             let cap = armada_power::GpuCapability::fixture(&[501, 616], generation, true);
             let theme = ui::Theme::daylight();
             let mut focus = Focus::default();
@@ -8776,7 +9016,7 @@ mod tests {
                 qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(42), false, false);
                 super::super::qam_perf_gpu_proof(ui.ctx(), GpuEditProof {
                     capability: Some((view, cap.generation.clone(), vec![501,616])), configured: None, observed_manual: None,
-                    pending: false, preview: Some(candidate),
+                    pending: false, preview: Some(candidate), wake: view.wake,
                 });
                 let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
                     span: egui::Rangef::new(45.0, 470.0), y: 80.0, s: 1.0, active: true, place: Place::Page, open_style: true };
@@ -8786,11 +9026,12 @@ mod tests {
             out.textures_delta.clear();
             committed
         };
-        assert!(!frame(7, 501, false));
-        assert!(!frame(7, 616, true), "old candidate's A is not authority for the new one");
-        assert!(!frame(8, 616, true), "same value after hardware-generation replacement is a new review");
-        assert!(!frame(8, 616, false), "painting the candidate cannot submit it");
-        assert!(frame(8, 616, true), "a separate stable explicit confirm succeeds");
+        assert!(!frame(5, 7, 501, false));
+        assert!(!frame(5, 7, 616, true), "old candidate's A is not authority for the new one");
+        assert!(!frame(5, 8, 616, true), "same value after hardware-generation replacement is a new review");
+        assert!(!frame(6, 8, 616, true), "same value and device after wake still need a new paint");
+        assert!(!frame(6, 8, 616, false), "painting the candidate cannot submit it");
+        assert!(frame(6, 8, 616, true), "a separate stable explicit confirm succeeds");
     }
 
     #[test]
@@ -8846,7 +9087,7 @@ mod tests {
                 super::super::qam_perf_gpu_proof(ui.ctx(), GpuEditProof {
                     capability: Some((view, cap.generation.clone(), targets.to_vec())),
                     configured: Some(targets[0]), observed_manual: Some((true, targets[0])),
-                    pending: false, preview: None,
+                    pending: false, preview: None, wake: view.wake,
                 });
                 let mut rows = DrawerRows {
                     ui, theme: &theme, focus: &mut focus, clip: screen,
@@ -8915,7 +9156,8 @@ mod tests {
                     span: egui::Rangef::new(40.0, 560.0), y: 150.0, s: 1.5,
                     active, place: Place::Page, open_style: true,
                 };
-                release_only_gpu_rows(&mut rows, Step { item: Some(item), delta }, &mut selected, true);
+                release_only_gpu_rows(&mut rows, Step { item: Some(item), delta }, &mut selected, true,
+                    super::super::current_wake_epoch());
                 let _ = end_qam_perf_edits(ui.ctx());
             });
             out.textures_delta.clear();
