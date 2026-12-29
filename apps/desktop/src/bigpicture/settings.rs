@@ -513,6 +513,13 @@ pub struct SettingsState {
 }
 
 
+impl SettingsState {
+    /// Current logical section, independent of transient rail focus.
+    pub(super) fn is_section(&self, section: usize) -> bool {
+        self.section == section
+    }
+}
+
 pub(super) const GENERAL: usize = 0;
 pub(super) const DOWNLOADS: usize = 1;
 pub(super) const STORAGE: usize = 2;

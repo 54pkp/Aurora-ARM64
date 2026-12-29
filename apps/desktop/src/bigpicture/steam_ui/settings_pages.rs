@@ -3811,7 +3811,7 @@ mod row_renderer {
                             }
                             if let Some(response)=&hit.response {
                                 response.widget_info(||egui::WidgetInfo::labeled(
-                                    egui::WidgetType::TextEdit,allowed,&label));
+                                    egui::Role::TextInput,allowed,&label));
                             }
                             quick_chat_host::paint_field(&q,geometry,row_clip,&label,
                                 value.as_deref(),hit.focused,control_scale,field_label_font.clone());
