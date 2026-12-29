@@ -1883,11 +1883,16 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
     if model.can_view && quick_control(ui, focus, clip, view_layout_id(id), layout.inspect,
         t!("View Layout"), None, egui::Color32::from_rgb(26,159,255), false, true, s)
     { intent.get_or_insert(Action::ViewLayout); }
-    if model.can_edit && quick_control_visual(ui, focus, clip, overview_help_id(id),
-        overview_help_rect(&layout, top, s), t!("Controller help"), Some(t!("Controller help")),
-        egui::Color32::from_rgb(46,49,52), false, true, s,None,
-        Some(overview_paint::OverviewIcon::Help))
-    { intent.get_or_insert(Action::OpenOverviewHelp); }
+    if model.can_edit {
+        let help = overview_help_rect(&layout, top, s);
+        if quick_control_visual(ui, focus, clip, overview_help_id(id),
+            help, t!("Controller help"), Some(t!("Controller help")),
+            egui::Color32::from_rgb(46,49,52), false, true, s,None,
+            Some(overview_paint::OverviewIcon::Help))
+        { intent.get_or_insert(Action::OpenOverviewHelp); }
+        crate::shell::protect_visible_controller_top(ui.ctx(), crate::shell::ControllerNoticeTop::Help,
+            help.intersect(clip).intersect(ui.clip_rect()));
+    }
     for (action, id, rect, icon, label, kind, enabled) in [
         (Action::EditLayout, edit_layout_id(id), layout.edit, None, t!("Edit Layout"), SpButtonKind::Neutral, model.can_edit),
         (Action::ViewLayout, view_layout_id(id), layout.inspect, None, t!("View Layout"), SpButtonKind::Neutral, false),

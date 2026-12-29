@@ -1237,7 +1237,11 @@ pub(super) fn draw_selected(
             });
         if let Some(cap) = cap {
             let cap_h = (28.0*s).min(pill_h).max(1.0);
-            deck_key(p,Rect::from_min_size(pos2(x,y+(pill_h-cap_h)*0.5),vec2(cap_w,cap_h)),cap,s);
+            let cap_rect = Rect::from_min_size(pos2(x,y+(pill_h-cap_h)*0.5),vec2(cap_w,cap_h));
+            deck_key(p,cap_rect,cap,s);
+            let control = if next { crate::shell::ControllerNoticeTop::RightShoulder }
+                else { crate::shell::ControllerNoticeTop::LeftShoulder };
+            crate::shell::protect_visible_controller_top(ui.ctx(), control, cap_rect.intersect(clip));
         }
     }
     let armed = armed && !drag_owned;
