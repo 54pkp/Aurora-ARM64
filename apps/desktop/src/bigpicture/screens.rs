@@ -11,6 +11,7 @@ pub(super) mod library_search;
 mod library_search_entry;
 mod friends_voice;
 mod group_voice;
+pub(super) mod account_privacy;
 
 /// The physical B host and touch cancellation share the same scoped pending
 /// confirmation consumer. Never manufacture a receipt or issue a voice command.
@@ -100,6 +101,14 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 }
 
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
+    // A view that is no longer the real Steam Properties Privacy page never
+    // keeps its actor lease or pending confirmation for a later page visit.
+    if !matches!(bp.page(), Page::GameManage(_))
+        || bp.manage.property_tab != super::steam_ui::game_menus::GamePropertiesTab::Privacy
+        || !bp.is_steam_skin() || bp.in_game() || !bp.active || f.app.demo || f.app.exiting
+        || bp.is_lock_screen_active() || !f.app.state.online() {
+        bp.manage.account_privacy.enter(None, ui.ctx().cumulative_frame_nr());
+    }
     if !bp.stack.iter().any(|page| matches!(page, Page::DiscoveryQueue(_))) {
         let key = discovery_queue_anchor_key(ui.ctx());
         ui.ctx().data_mut(|data| data.remove::<DiscoveryQueueAnchors>(key));
@@ -10918,6 +10927,26 @@ pub(crate) fn apply_gear_menu_action(
             if !is_soundtrack_app(&f.app.state, &f.app.local, id) {
                 with_library(f.app, f.actions, |lib, _| lib.toggle_game_private(id));
                 bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+            }
+        }
+        GameGearAction::OpenAccountPrivacy(scope, origin) => {
+            let id = scope.app;
+            if origin != (bp.page_focus_epoch, bp.page_since.to_bits())
+                || !scope.current(&f.app.state) || !bp.is_steam_skin() || !bp.active || bp.in_game()
+                || f.app.demo || f.app.exiting || bp.is_lock_screen_active() || bp.pin_modal_open()
+                || bp.launch_dialog || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
+                || ui.ctx().will_discard() || !super::handoff::focused(ui.ctx()) {
+                return;
+            }
+            // The Gear watch is deliberately dropped when its menu closes.
+            // This opens a new Properties visit; a new explicit fresh read is
+            // required before an independently visible confirmation.
+            bp.open(Page::GameManage(id), f.now);
+            if bp.page() == Page::GameManage(id) {
+                bp.manage.account_privacy_destination = Some((scope.owner, scope.epoch, id,
+                    bp.page_since.to_bits(), bp.page_focus_epoch));
+                bp.focus.take_press();
+                bp.focus.pause_frame();
             }
         }
         GameGearAction::OpenControllerLayout(id) => {

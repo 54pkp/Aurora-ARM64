@@ -1001,6 +1001,8 @@ pub struct ManageState {
     #[cfg(target_os = "linux")]
     pub(crate) gap5_tools: Option<Gap5Tools>,
     pub(crate) property_tab: GamePropertiesTab,
+    pub(crate) account_privacy: super::screens::account_privacy::Panel,
+    pub(crate) account_privacy_destination: Option<(model::SteamId, u64, AppId, u64, u64)>,
 }
 
 impl ManageState {
@@ -1084,6 +1086,10 @@ impl ManageState {
             local::manage::UninstallReview::revoke)
     }
     pub(crate) fn clear_uninstall_review(&mut self) {
+        // Called by actual arrive/leave/account and soundtrack cleanup. The
+        // independent privacy actor lease likewise cannot survive departure.
+        self.account_privacy.retire();
+        self.account_privacy_destination = None;
         self.revoke_uninstall_grant();
         self.confirm_uninstall = false;
         self.gear_uninstall_request = None;
@@ -1135,6 +1141,7 @@ impl ManageState {
             busy,
         );
         if app_changed {
+            self.account_privacy.retire();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { self.review = None; self.next_focus = None; self.repair = None; }
             self.app_id = Some(app_id);
@@ -1198,6 +1205,17 @@ impl ManageState {
     /// (e.g. `BigPicture::back()`) stay on the Manage page instead of exiting
     /// with destructive flags left armed.
     pub(crate) fn cancel_inline_confirm(&mut self, focus: &mut Focus) -> bool {
+        // B cancels this explicit review without submitting anything. No
+        // pending owner lease survives Back out of the Privacy page.
+        if let Some(opener) = self.account_privacy.cancel_review() {
+            focus.take_press();
+            focus.pause_frame();
+            focus.current = Some(opener);
+            focus.by_pointer = false;
+            focus.moved = true;
+            return true;
+        }
+        self.account_privacy.retire();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.retire.as_ref().is_some_and(install::RetirePanel::committed) { return true; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

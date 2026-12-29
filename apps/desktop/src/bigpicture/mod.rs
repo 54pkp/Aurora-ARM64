@@ -11210,6 +11210,9 @@ impl BigPicture {
                 quick_access::show(self, ui, &mut f, drawer_screen, launcher_qam);
             }
         }
+        if modal_covers_drawers && let Some(gear) = self.game_gear_menu.as_mut() {
+            gear.retire_account_privacy();
+        }
         if !modal_covers_drawers && let Some(mut gear) = self.game_gear_menu.take() {
             let mut gear_model = screens::build_gear_menu_model(self, &mut f, gear.app_id);
             let keyboard = self.gap6_keyboard_hints(f.app.prefs.bigpicture_hints);
@@ -11237,6 +11240,7 @@ impl BigPicture {
                 );
             }
             gear.observe_login(f.app.state.steam_id, f.app.state.launch_epoch);
+            gear.sync_account_privacy(self, ui, &f, &gear_model);
             let (action, close) = steam_ui::game_menus::draw_gear_menu(
                 &mut gear,
                 ui,
@@ -11252,6 +11256,7 @@ impl BigPicture {
                 nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
             }
             if close {
+                gear.retire_account_privacy();
                 self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
                 ctx.request_repaint();
             } else {
