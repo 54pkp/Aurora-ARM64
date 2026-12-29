@@ -10657,22 +10657,22 @@ impl BigPicture {
         // Only the last painted owner can supply the final focused, fully
         // visible row. A later owner or sensitive modal retires old offers.
         use focus::reader::Layer as SpeechLayer;
-        let speech_focus = if speech_sensitive_at_start || modal_covers_drawers || osk_active || view_layout_transition
+        let (speech_scope, speech_focus) = if speech_sensitive_at_start || modal_covers_drawers || osk_active || view_layout_transition
             || private_beta_fenced || self.reader_sensitive_cover(&ctx)
             || !self.page_focus_frame_current(&painted_page, painted_focus_epoch)
         {
-            None
+            (None, None)
         } else if let Some(qam) = self.quick_access.as_ref() {
-            self.public_reader_scope(&ctx, f.app, SpeechLayer::Qam)
-                .zip(qam.active_focus().reader_visible_focus(&ctx))
+            (self.public_reader_scope(&ctx, f.app, SpeechLayer::Qam),
+                qam.active_focus().reader_visible_focus(&ctx))
         } else if let Some(menu) = self.menu.as_ref() {
-            self.public_reader_scope(&ctx, f.app, SpeechLayer::Menu)
-                .zip(menu.focus().reader_visible_focus(&ctx))
+            (self.public_reader_scope(&ctx, f.app, SpeechLayer::Menu),
+                menu.focus().reader_visible_focus(&ctx))
         } else {
-            self.public_reader_scope(&ctx, f.app, SpeechLayer::Page)
-                .zip(self.focus.reader_visible_focus(&ctx))
+            (self.public_reader_scope(&ctx, f.app, SpeechLayer::Page),
+                self.focus.reader_visible_focus(&ctx))
         };
-        focus::reader::select(&ctx, speech_focus);
+        focus::reader::select_with_scope(&ctx, speech_scope, speech_focus);
         if self.magnifier_active && lens_start.is_some()
             && !speech_sensitive_at_start && !modal_covers_drawers && !osk_active
             && !view_layout_transition && !private_beta_fenced

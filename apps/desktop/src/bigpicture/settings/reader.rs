@@ -538,7 +538,7 @@ mod tests{
             arb::begin_layer(&pass, Some(scope));
             publish_label_map(&pass, vec![(id, label.clone())]);
             arb::offer_accessibility(&pass, id, visible);
-            arb::select(&pass, Some((scope, id)));
+            arb::select_with_scope(&pass, Some(scope), Some(id));
             assert_eq!(arb::end(&pass, true), if visible { arb::Effect::Speak(label.clone()) } else { arb::Effect::None });
         }
     }
@@ -595,7 +595,7 @@ mod tests{
             focus_reader::begin_layer(&ctx, Some(scope));
             publish_label_map(&ctx, vec![entry]);
             focus_reader::offer_accessibility(&ctx, id, visible);
-            focus_reader::select(&ctx, Some((scope, id)));
+            focus_reader::select_with_scope(&ctx, Some(scope), Some(id));
             let expected = if !visible {
                 focus_reader::Effect::None
             } else if enabled {
