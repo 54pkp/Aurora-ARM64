@@ -2792,6 +2792,7 @@ fn home_activity_keeps_distinct_real_entities_without_fake_image_route() {
     assert_eq!(objects[1].target, HomeActivityTarget::Workshop(3, 7));
     assert_ne!(objects[2].focus_id, objects[3].focus_id);
     assert!(!objects[2].target.openable());
+    assert_eq!(HomeActivityTarget::Post.openable(), cfg!(all(target_os = "linux", target_arch = "aarch64")));
 }
 
 fn home_friends_activity(
@@ -3698,6 +3699,7 @@ fn apply_home_action(
                 .and_then(|row| row.objects.iter().find(|o| o.focus_id == object)).map(|o| o.target) else { return; };
             match target {
                 HomeActivityTarget::Game(id) => open_game(bp, f, id),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 HomeActivityTarget::Post => {
                     let Some(owner)=owner else{return;};
                     if bp.page()!=Page::Tab(Tab::Home)||f.app.demo||f.app.exiting||bp.in_game()
