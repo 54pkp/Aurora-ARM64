@@ -30,11 +30,13 @@ pub enum NotificationCategory {
     ControllerConnected,
     ControllerDisconnected,
     ControllerLowBattery,
+    /// A verified local replay/recording save; never a screenshot or a failed save.
+    RecordingSaved,
 }
 
 impl NotificationCategory {
     /// All supported notification categories in deterministic display order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::FriendOnline,
         Self::FriendInGame,
         Self::ChatMessage,
@@ -47,6 +49,7 @@ impl NotificationCategory {
         Self::ControllerConnected,
         Self::ControllerDisconnected,
         Self::ControllerLowBattery,
+        Self::RecordingSaved,
     ];
 
     /// Default per-category toast, sound, and in-game visibility rule matching Steam Game Mode.
@@ -63,6 +66,7 @@ impl NotificationCategory {
             | Self::GameInvite
             | Self::AchievementUnlocked
             | Self::ScreenshotSaved
+            | Self::RecordingSaved
             | Self::DownloadComplete
             | Self::LowBattery | Self::ControllerLowBattery => CategoryNotifRule {
                 show_toast: true,
@@ -148,7 +152,7 @@ impl PresentationChannel {
             Self::Popup | Self::Sound | Self::WhilePlaying => matches!(
                 category, FriendOnline | FriendInGame | ChatMessage | AchievementUnlocked
                     | DownloadComplete | ScreenshotSaved | ControllerConnected
-                    | ControllerDisconnected | ControllerLowBattery
+                    | ControllerDisconnected | ControllerLowBattery | RecordingSaved
             ),
         }
     }
@@ -590,7 +594,7 @@ impl NotificationPolicy {
     }
 
     // Changing the schedule does not rewrite any event rule, corner or
-    // redaction preference. The existing safety/screenshot exceptions remain.
+    // redaction preference. Safety and explicit save confirmations retain their exceptions.
     pub(crate) fn set_popup_schedule(&mut self, schedule: PopupSchedule) {
         self.do_not_disturb = schedule == PopupSchedule::Never;
         self.auto_dnd_in_game = schedule == PopupSchedule::OutsideGames;
@@ -639,7 +643,9 @@ impl NotificationPolicy {
         if self.effective_dnd(in_game) {
             return match category {
                 NotificationCategory::LowBattery => self.critical_battery_bypasses_dnd,
-                NotificationCategory::ScreenshotSaved => true,
+                // Explicit save confirmations stay eligible in quiet mode, but
+                // their own popup and while-playing choices still win above.
+                NotificationCategory::ScreenshotSaved | NotificationCategory::RecordingSaved => true,
                 _ => false,
             };
         }
@@ -653,6 +659,45 @@ impl NotificationPolicy {
         self.play_popup_sounds && rule.play_sound && (!in_game || rule.show_in_game)
             && !self.effective_dnd(in_game)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_recording_saved_legacy_policy_and_exact_owner_edits() {
+    use NotificationCategory::{RecordingSaved, ScreenshotSaved};
+    use PresentationChannel::{Popup, Sound, WhilePlaying};
+
+    let mut raw = serde_json::json!({
+        "play_popup_sounds": true,
+        "rules": {
+            "ScreenshotSaved": {"show_toast": false, "play_sound": true, "show_in_game": false}
+        }
+    });
+    let legacy = serde_json::from_value::<NotificationPolicy>(raw.clone()).unwrap();
+    let screenshot = raw["rules"]["ScreenshotSaved"].clone();
+    assert!(raw["rules"].get("RecordingSaved").is_none());
+    for channel in [Popup, Sound, WhilePlaying] {
+        assert_eq!(legacy.cell_value(RecordingSaved, channel), Some(true));
+    }
+
+    let mut policy = legacy;
+    for channel in [Popup, Sound, WhilePlaying] {
+        let edited = edit_latest(
+            &mut raw,
+            &policy,
+            &policy,
+            PolicyEdit::Cell(RecordingSaved, channel, false),
+        ).unwrap_or_else(|_| panic!("recording cell edit rejected: {channel:?}"));
+        assert_eq!(edited.cell_value(RecordingSaved, channel), Some(false));
+        assert_eq!(raw["rules"]["ScreenshotSaved"], screenshot);
+        let readback = serde_json::from_value::<NotificationPolicy>(raw.clone()).unwrap();
+        assert!(readback == edited);
+        assert_eq!(readback.rule_for(ScreenshotSaved), policy.rule_for(ScreenshotSaved));
+        policy = readback;
+    }
+    assert_eq!(raw["rules"]["RecordingSaved"], serde_json::json!({
+        "show_toast": false, "play_sound": false, "show_in_game": false
+    }));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
