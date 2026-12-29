@@ -7695,9 +7695,10 @@ mod tests {
                             entered_len: 0, focused_cell: KeypadCell::Cancel, locked_out: false,
                             feedback: None, error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck,
                         };
-                        let (events, _) = draw_pin_modal(ui, screen, scale, false, &spec,
+                        let (events, ready) = super::draw_pin_modal(ui, screen, scale, false, &spec,
                             PinHostEntrance { opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 0.0 });
                         assert_eq!(events, Default::default());
+                        assert!(!ready, "the first visible prompt frame is not a confirmed presentation");
                     });
                     out.textures_delta.clear();
                     let (prompt, clip) = out.shapes.iter().find_map(|shape| {
