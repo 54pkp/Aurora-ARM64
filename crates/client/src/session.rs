@@ -2168,6 +2168,7 @@ pub(super) struct Queued {
     social_order: Option<u64>,
     community_order: Option<u64>,
     voice_order: Option<u64>,
+    pub(super) voice_leave: Option<crate::voice::LeaveDelivery>,
     legacy_link: Option<LegacyLinkStamp>,
     pub(super) cloud_review: Option<std::sync::Arc<()>>,
     #[cfg(target_os = "linux")]
@@ -2525,12 +2526,24 @@ impl VoiceTransport {
         self.actor.as_ref().is_some_and(|(_, actor, _)| actor.route(name, packet, may_ring))
     }
 
-    fn dispatch(&self, command: Command, stamp: Option<u64>, owner: SteamId, live: bool, sink: &Sink) {
+    fn dispatch(&self, command: Command, stamp: Option<u64>, owner: SteamId, live: bool,
+        sink: &Sink, leave: Option<crate::voice::LeaveDelivery>) {
         if !voice_fresh(stamp, self.floor, owner) {
             return; // Old commands cannot even report errors into the new account.
         }
         if matches!(&command, Command::VoiceSessionScoped(scope, VoiceOp::Accept(ticket) | VoiceOp::Decline(ticket))
             if !self.current_invite(*scope, *ticket)) { return; }
+        // A tracked Leave has a private result channel. Do not broadcast
+        // an unscoped rejection into a later call or account.
+        if let Some(request) = leave {
+            if let Command::VoiceScoped(scope, VoiceOp::Leave) = command
+                && request.call == scope && voice_call_allowed(scope, owner, &VoiceOp::Leave)
+                && let Some((_, actor, _)) = self.actor.as_ref().filter(|_| live)
+            {
+                actor.op_scoped_with_leave(scope, VoiceOp::Leave, Some(request));
+            }
+            return;
+        }
         let Some((_, actor, groups)) = self.actor.as_ref().filter(|_| live) else {
             match command {
                 Command::Voice(op) => {
@@ -2599,6 +2612,33 @@ fn ui_w18_session_voice_projection_checks_original_invite_and_revoke() {
 mod j1_voice_routing_tests {
     use super::*;
     use model::voice::CallTarget;
+
+    #[test]
+    fn w52_leave_queue_and_session_refusals_are_private_and_scoped() {
+        use crate::voice::LeaveStatus;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = crate::Client {
+            tx: crate::ClientTx::Engine(tx, CloudInbox::default()),
+            transfer_origin: Default::default(), legacy_link_origin: Default::default(),
+            generations: Default::default(), voice_rooms: Default::default(),
+        };
+        let session = VoiceSessionScope { account: 7, epoch: 2 };
+        let call = VoiceCallScope { session, generation: 3, target: CallTarget::Room { group: 4, room: 5 } };
+        let sink: Sink = std::sync::Arc::new(|_| panic!("no unscoped leave diagnostics"));
+        let mut voice = VoiceTransport::new(&sink, Default::default());
+        assert!(client.try_leave_voice_call(VoiceCallScope { generation: 0, ..call }).is_none());
+        for stale in [false, true] {
+            let receipt = client.try_leave_voice_call(call).unwrap();
+            let item = rx.try_recv().unwrap();
+            assert!(matches!(&item.command, Command::VoiceScoped(scope, VoiceOp::Leave) if *scope == call));
+            assert_eq!(receipt.status_for(call), Some(LeaveStatus::Queued));
+            if stale { voice.retire(); }
+            voice.dispatch(item.command, item.voice_order, session.account, false, &sink, item.voice_leave);
+            assert_eq!(receipt.status_for(call), Some(LeaveStatus::Rejected));
+        }
+        drop(rx);
+        assert!(client.try_leave_voice_call(call).is_none());
+    }
 
     #[test]
     fn ui_w08_j1_voice_queue_precedes_new_transport_and_cannot_replay() {
@@ -2703,6 +2743,7 @@ impl Queued {
             transaction_review: None,
             social_order: crate::chat_delivery::stamp(&command),
             community_order: community_target(&command).is_some().then(community_order),
+            voice_leave: None,
             voice_order: matches!(&command, Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..)
                 | Command::VoiceRoomJoinScoped(_)).then(voice_order),
             command,
@@ -9314,6 +9355,7 @@ async fn online(
         let mut community_stamp = None;
         let mut legacy_link = None;
         let mut voice_stamp = None;
+        let mut voice_leave = None;
         // drop_connection / reconnected retire these sinks. Late HTTP or chat
         // replies cannot repopulate the next transport's private caches.
         let transport_events = st.profile_events.chat.clone();
@@ -9365,6 +9407,7 @@ async fn online(
                 community_stamp = item.community_order;
                 legacy_link = item.legacy_link;
                 voice_stamp = item.voice_order;
+                voice_leave = item.voice_leave;
                 cloud_review = item.cloud_review;
                 #[cfg(target_os = "linux")]
                 { issued = item.issued; join_scope = item.friend_join; }
@@ -9555,7 +9598,7 @@ async fn online(
                             continue;
                         }
                     }
-                    st.voice.dispatch(cmd, voice_stamp, st.me, live, sink);
+                    st.voice.dispatch(cmd, voice_stamp, st.me, live, sink, voice_leave);
                 }
                 Some(Command::SetPersonaState(s)) => {
                     st.persona_state = s;

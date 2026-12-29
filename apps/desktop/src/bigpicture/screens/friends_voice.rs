@@ -17,6 +17,7 @@ use model::{Relationship, SteamId};
 use model::voice::{AudioDevice, Call, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceInviteTicket, VoiceOp,
     VoiceRoomTicket, VoiceSessionScope, VoiceSettingsChange, VoiceSettingsOutcome, VoiceSettingsTicket};
 use client::{Command, State};
+use client::voice::{LeaveReceipt, LeaveStatus};
 use ui::widgets as w;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -341,6 +342,8 @@ struct VoiceRequests {
     session: Option<VoiceSessionScope>,
     admission: Option<AdmissionAwait>,
     leaving: Option<(VoiceCallScope, f64)>,
+    leave_receipt: Option<LeaveReceipt>,
+    leave_rejected: Option<VoiceCallScope>,
     declining: Vec<(VoiceInviteTicket, f64)>,
     ptt: Option<PttAwait>,
 }
@@ -358,9 +361,18 @@ impl VoiceRequests {
                 if state.voice_ended.is_none() { a.before_end = None; }
                 if state.voice_problem.is_none() { a.before_problem = None; }
             }
-            if self.leaving.is_some_and(|(scope, _)| call_slot_empty(state)
-                || call_scope(state).is_some_and(|current| current != scope)) {
-                self.leaving = None;
+            let current = call_scope(state);
+            let retired = |scope| call_slot_empty(state) || current.is_some_and(|now| now != scope);
+            if self.leave_rejected.is_some_and(retired) { self.leave_rejected = None; }
+            if let Some((scope, _)) = self.leaving {
+                if retired(scope) {
+                    self.leaving = None;
+                    self.leave_receipt = None;
+                } else if current == Some(scope)
+                    && let Some(status) = self.leave_receipt.as_ref().and_then(|r| r.status_for(scope))
+                {
+                    self.observe_leave(scope, status);
+                }
             }
             self.declining.retain(|(ticket, _)| current_invite(state, *ticket));
             if self.ptt.is_some_and(|pending| !pending.current(state) || pending.settled(state)) {
@@ -373,6 +385,23 @@ impl VoiceRequests {
             self.ptt = None;
         }
         *self != previous
+    }
+
+    fn submit_leave(&mut self, scope: VoiceCallScope, now: f64, receipt: Option<LeaveReceipt>) {
+        self.leaving = receipt.as_ref().map(|_| (scope, now));
+        self.leave_rejected = receipt.is_none().then_some(scope);
+        self.leave_receipt = receipt;
+    }
+
+    fn observe_leave(&mut self, scope: VoiceCallScope, status: LeaveStatus) {
+        // The receipt came from this attempt's private channel. A local
+        // completion or interrupted processing cannot authorize another
+        // Leave, redial, or microphone grant. Await normal State + Scope.
+        if status == LeaveStatus::Rejected && self.leaving.is_some_and(|(call, _)| call == scope) {
+            self.leaving = None;
+            self.leave_receipt = None;
+            self.leave_rejected = Some(scope);
+        }
     }
 
     fn ordinary_ready(&self) -> bool {
@@ -451,7 +480,11 @@ impl VoiceRequests {
             Command::VoiceSessionScoped(_, VoiceOp::Decline(ticket)) => {
                 if self.declining(*ticket).is_none() { self.declining.push((*ticket, now)); }
             }
-            Command::VoiceScoped(scope, VoiceOp::Leave) => self.leaving = Some((*scope, now)),
+            Command::VoiceScoped(scope, VoiceOp::Leave) => {
+                self.leave_rejected = None;
+                self.leave_receipt = None;
+                self.leaving = Some((*scope, now));
+            }
             Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings { ticket,
                 change: VoiceSettingsChange::PushToTalk(_) | VoiceSettingsChange::PushToTalkKey(_), .. }) =>
                 self.ptt = Some(PttAwait { ticket: *ticket, since: now }),
@@ -2020,7 +2053,7 @@ impl Controls {
                             _ => (admission?, None),
                         };
                         place.view.includes(target).then(||
-                            VoiceFeedback::new(place, target, call, &f.app.state, true))
+                            VoiceFeedback::new(place, target, call, &f.app.state, call.is_none()))
                     });
                     ui.ctx().data_mut(|d| d.insert_temp(dispatch_key, self.frame));
                     // Stop any old held PTT at the actual authorized dispatch,
@@ -2037,6 +2070,16 @@ impl Controls {
                     };
                     if revoke_ptt { crate::bigpicture::input::reset_voice_ptt(); }
                     match cmd {
+                        Command::VoiceScoped(scope, VoiceOp::Leave) => {
+                            let receipt = f.app.client.try_leave_voice_call(scope);
+                            requests.submit_leave(scope, f.now, receipt);
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(request_key, requests);
+                                if let Some(requested) = requested {
+                                    d.insert_temp(voice_id("call-feedback"), requested);
+                                }
+                            });
+                        }
                         Command::VoiceRoomJoinScoped(ticket) => {
                             // The final Client queue check compares the very
                             // same ticket; no fallback to bare JoinRoom.
@@ -2107,11 +2150,20 @@ fn render_call_safety(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel
     if panel.card(bp, ui, leave_id, t!("Leave voice chat"), None, leave_label, true, enabled && leaving.is_none()) {
         controls.choose(Intent::Scoped(scope, VoiceOp::Leave));
     }
+    if controls.requests.leave_rejected == Some(scope) {
+        panel.text(ui, t!("Voice request rejected. Check the current session and retry."), false);
+    }
     if let Some(label) = leave_label {
         panel.text(ui, label, false);
         if label == t!("Not confirmed") {
             panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
-        } else {
+        }
+        // A dropped command has no global event to wake this window. Keep
+        // checking its private result while the command is still queued.
+        if label != t!("Not confirmed") || controls.requests.leave_receipt.as_ref()
+            .is_some_and(|r| matches!(r.status_for(scope),
+                Some(LeaveStatus::Queued | LeaveStatus::Processing | LeaveStatus::Rejected)))
+        {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
     }
@@ -4779,6 +4831,39 @@ mod tests {
         assert!(requests.reconcile(&state));
         assert!(requests.ordinary_ready());
         assert!(route(&state, session, Intent::Confirmed(Confirm::JoinRoom(other)), |_| true).is_none());
+    }
+
+    #[test]
+    fn w52_group_leave_only_exact_rejection_reopens_manual_leave() {
+        let (mut state, session, call) = w17_state(w36_room());
+        w52_current_rooms(&mut state);
+        let mut requests = VoiceRequests::default();
+        requests.reconcile(&state);
+        requests.submit_leave(call, 1.0, None);
+        assert_eq!(requests.leave_rejected, Some(call));
+        assert!(requests.allows_intent(&Intent::Scoped(call, VoiceOp::Leave)));
+        assert_eq!(call_scope(&state), Some(call));
+
+        let replacement = VoiceCallScope { generation: call.generation + 1, ..call };
+        requests.note_other(&Command::VoiceScoped(call, VoiceOp::Leave), None, &state, 2.0);
+        requests.observe_leave(replacement, LeaveStatus::Rejected);
+        for status in [LeaveStatus::Queued, LeaveStatus::Processing,
+            LeaveStatus::Unconfirmed, LeaveStatus::ProcessedLocally] {
+            requests.observe_leave(call, status);
+            assert!(!requests.allows_intent(&Intent::Scoped(call, VoiceOp::Leave)));
+            assert!(!requests.ordinary_ready());
+            assert!(requests.allows_intent(&Intent::Scoped(call, VoiceOp::SetMuted(true))));
+        }
+        requests.observe_leave(call, LeaveStatus::Rejected);
+        assert!(requests.allows_intent(&Intent::Scoped(call, VoiceOp::Leave)));
+        assert_eq!(call_scope(&state), Some(call));
+        state.voice_call_scope = Some(replacement);
+        assert!(requests.reconcile(&state));
+        assert!(requests.leave_rejected.is_none());
+        requests.submit_leave(replacement, 3.0, None);
+        state.voice_session_scope = Some(VoiceSessionScope { epoch: session.epoch + 1, ..session });
+        assert!(requests.reconcile(&state));
+        assert!(requests.leave_rejected.is_none() && requests.leaving.is_none());
     }
 
     #[test]
