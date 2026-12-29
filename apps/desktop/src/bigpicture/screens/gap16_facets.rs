@@ -7,6 +7,30 @@ pub(crate) struct Extra {
 }
 
 impl Extra {
+    /// Restore an exact old identity, or the closest surviving identity from the
+    /// old presentation (following neighbor first on a tie). A new row occupying
+    /// the same ordinal is never a substitute, and a recovery is focus-only.
+    pub(crate) fn retained_neighbor<T: Copy + Eq + std::hash::Hash>(
+        previous: &[T], wanted: T, current: impl IntoIterator<Item = T>,
+    ) -> Option<T> {
+        let mut live = std::collections::HashSet::new();
+        let mut ambiguous = std::collections::HashSet::new();
+        for id in current {
+            if !live.insert(id) { ambiguous.insert(id); }
+        }
+        let present = |id: &T| live.contains(id) && !ambiguous.contains(id);
+        if present(&wanted) { return Some(wanted); }
+        let index = previous.iter().position(|&id| id == wanted)?;
+        if previous[index + 1..].contains(&wanted) { return None; }
+        for distance in 1..previous.len() {
+            for candidate in [previous.get(index + distance),
+                index.checked_sub(distance).and_then(|i| previous.get(i))].into_iter().flatten() {
+                if present(candidate) { return Some(*candidate); }
+            }
+        }
+        None
+    }
+
     pub fn count(&self) -> usize {
         // The host draft compares a set; duplicated receipts must not add
         // extra invisible checkboxes to the committed filter count.
@@ -41,6 +65,20 @@ impl Extra {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_retained_neighbor_large_reordered_empty_and_ambiguous_sets() {
+        let prior: Vec<_> = (1..=1000).collect();
+        let pick = |live: &[i32]| Extra::retained_neighbor(&prior, 500, live.iter().copied());
+        assert_eq!(pick(&[1001, 503, 499]), Some(499));
+        assert_eq!(pick(&[501, 1001, 499]), Some(501));
+        assert_eq!(pick(&[501, 500, 499]), Some(500));
+        assert_eq!(pick(&[500, 501, 500, 499]), Some(501));
+        assert_eq!(pick(&[501, 501, 499]), Some(499));
+        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&[1001, 1002]), None);
+        assert_eq!(Extra::retained_neighbor(&[1, 2, 2, 3], 2, [1, 3]), None);
+    }
+
     #[test]
     fn w196_gap16_category_language_use_catalog_and_compose() {
         let mut f = Extra::default();
