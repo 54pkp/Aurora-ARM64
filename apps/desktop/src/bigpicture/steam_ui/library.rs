@@ -582,7 +582,7 @@ fn root_collection_fallback(model: &LibraryModel) -> Id {
         collection_card_id(&card.key)
     } else if model.can_manage_local_collections {
         Id::unique("bp-steam-lib-manage-local-collections")
-    } else if model.active_filter_count > 0 {
+    } else if EmptyClearSelection::from_model(model).is_some() {
         Id::unique("bp-steam-lib-empty-clear-filters")
     } else {
         LibraryTab::Collections.id() // active tab remains present at zero count
@@ -593,7 +593,7 @@ fn root_collection_has_target(model: &LibraryModel, target: Id) -> bool {
     model.collections.iter().any(|card| model.filter_scope.is_some_and(|scope| card.key.owner() == scope.owner)
         && collection_card_id(&card.key) == target)
         || (model.can_manage_local_collections && target == Id::unique("bp-steam-lib-manage-local-collections"))
-        || (model.collections.is_empty() && model.active_filter_count > 0
+        || (model.collections.is_empty() && EmptyClearSelection::from_model(model).is_some()
             && target == Id::unique("bp-steam-lib-empty-clear-filters"))
         || target == LibraryTab::Collections.id()
 }
@@ -2395,14 +2395,20 @@ pub(crate) fn draw(
             painted_options_card(model, &bp.focus, ui.clip_rect()).map(LibraryAction::GameOptions)
         }
     } else { None };
-    let mut action = options.or(action);
-    if matches!(&action, Some(LibraryAction::ClearFilters)) && model.active_tab == LibraryTab::NonSteam {
-        // Clear only the committed shortcut scope, not the Steam facets or sort.
+    let mut action = choose_library_options(model.active_tab, action, options);
+    if matches!(&action, Some(LibraryAction::ClearFilters)) {
+        // Carry the actual host scope; Non-Steam clears only the committed
+        // shortcut scope, never the Steam facets or the shortcut sort.
         action = model.filter_scope.and_then(|scope| {
-            let expected = model.shortcut_view;
-            let next = ShortcutView { scope: ShortcutScope::All, ..expected };
-            (next != expected).then_some(LibraryAction::ScopedFilter { scope,
-                change: Box::new(LibraryAction::SetShortcutView { expected, revision: model.shortcut_revision, next }) })
+            let change = if model.active_tab == LibraryTab::NonSteam {
+                let expected = model.shortcut_view;
+                let next = ShortcutView { scope: ShortcutScope::All, ..expected };
+                if next == expected { return None; }
+                LibraryAction::SetShortcutView { expected, revision: model.shortcut_revision, next }
+            } else {
+                LibraryAction::ClearFilters
+            };
+            Some(LibraryAction::ScopedFilter { scope, change: Box::new(change) })
         });
     }
     if let Some(mut view) = w08
@@ -2445,6 +2451,19 @@ pub(crate) fn draw(
         ui.data_mut(|d| d.insert_temp(scroll_slot, memory));
     }
     (height, action)
+}
+
+// A concrete Non-Steam button that already accepted the actual input owns
+// this frame. Preserve the existing Start/F9 priority for other navigation.
+fn choose_library_options(tab: LibraryTab, action: Option<LibraryAction>,
+    options: Option<LibraryAction>) -> Option<LibraryAction>
+{
+    let native_button = tab == LibraryTab::NonSteam && matches!(action.as_ref(),
+        Some(LibraryAction::OpenShortcut { .. } | LibraryAction::StopShortcut { .. }
+            | LibraryAction::SetShortcutCover { .. } | LibraryAction::ClearShortcutCover { .. }
+            | LibraryAction::OpenImportShortcuts(_) | LibraryAction::LibraryOptions
+            | LibraryAction::ClearFilters));
+    if native_button { action.or(options) } else { options.or(action) }
 }
 
 // Guard activation even if another widget already consumed this frame's smooth delta.
@@ -2803,7 +2822,12 @@ fn draw_inner(
         ),
     };
 
-    if action.is_none() {
+    if action.is_none() || (model.active_tab == LibraryTab::NonSteam
+        && body_action.is_some()
+        && matches!(action.as_ref(), Some(LibraryAction::ToggleFilterDrawer | LibraryAction::OpenSort)))
+    {
+        // An explicit Non-Steam button beats a same-frame fallback X/Y intent.
+        // Actual shoulder/tab navigation still owns its own route.
         action = body_action;
     }
     if let Some(transition) = transition {
@@ -3196,6 +3220,27 @@ fn paint_remote_play_notice(
 struct CardPaintFrame {
     epoch: Option<(u64, Id)>,
     complete: std::collections::HashMap<Id, Rect>,
+    empty_clear: Option<EmptyClearSelection>,
+}
+
+// Stable logical focus IDs do not certify a changed filter. The exact
+// committed selection can change while the empty label and rectangle stay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EmptyClearSelection {
+    Steam(FilterDraft),
+    Shortcut(ShortcutView, u64),
+}
+
+impl EmptyClearSelection {
+    fn from_model(model: &LibraryModel) -> Option<Self> {
+        model.filter_scope.filter(|scope| scope.owner != 0)?;
+        if model.active_tab == LibraryTab::NonSteam {
+            (model.shortcut_view.active_count() > 0)
+                .then_some(Self::Shortcut(model.shortcut_view, model.shortcut_revision))
+        } else {
+            (model.active_filter_count > 0).then(|| Self::Steam(FilterDraft::from_model(model)))
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -3212,6 +3257,7 @@ impl CardPaintHistory {
         if self.current.epoch == epoch {
             // Multiple layout passes are still only one presentation frame.
             self.current.complete.clear();
+            self.current.empty_clear = None;
             return;
         }
         if self.current.epoch == frame.checked_sub(1).map(|before| (before, scope)) {
@@ -3352,6 +3398,28 @@ impl LibraryCardActivation {
             ui.ctx().request_repaint();
         }
         false
+    }
+
+    fn allow_empty_clear(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id,
+        rect: Rect, clip: Rect, hit: &Hit, selection: EmptyClearSelection) -> bool
+    {
+        let same = self.paint.previous.empty_clear.as_ref() == Some(&selection);
+        let discard = ui.ctx().will_discard();
+        if !same || discard {
+            // Retire the old paint/press even when the new filter has exactly
+            // the same count and rectangle. Do not carry its pointer capture.
+            self.paint.previous.complete.remove(&id);
+            if self.paint.pointer.is_some_and(|(old, _)| old == id) {
+                self.paint.pointer = None;
+            }
+        }
+        if discard {
+            self.paint.current.complete.remove(&id);
+            self.paint.current.empty_clear = None;
+            return false;
+        }
+        self.paint.current.empty_clear = Some(selection);
+        self.allow(bp, ui, id, rect, clip, hit) && same
     }
 
     fn finish(mut self, ui: &Ui) {
@@ -3787,7 +3855,10 @@ fn draw_capsule_grid(
         return if is_typed_collection(model) && !model.shortcuts.is_empty() {
             (top, None)
         } else {
-            draw_empty_state(bp, ui, left, top, width, clip, model, s)
+            let mut activation = LibraryCardActivation::begin(bp, ui, input, model, "empty-capsules", false);
+            let result = draw_empty_state(bp, ui, left, top, width, clip.intersect(input.view), model, s, &mut activation);
+            activation.finish(ui);
+            result
         };
     }
 
@@ -4854,7 +4925,7 @@ fn draw_collections_grid(
     }
 
     if model.collections.is_empty() {
-        let (bottom, empty_action) = draw_empty_state(bp, ui, left, y, width, clip, model, s);
+        let (bottom, empty_action) = draw_empty_state(bp, ui, left, y, width, clip.intersect(view), model, s, activation);
         return (bottom, action.or(empty_action));
     }
 
@@ -5493,8 +5564,8 @@ fn draw_non_steam_grid(
     if !in_heading { y = add_rect.bottom() + 16.0 * s; }
 
     if model.shortcuts.is_empty() {
+        let (bottom, empty_action) = draw_empty_state(bp, ui, left, y, width, body_clip, model, s, &mut activation);
         activation.finish(ui);
-        let (bottom, empty_action) = draw_empty_state(bp, ui, left, y, width, clip, model, s);
         return (bottom, action.or(empty_action));
     }
 
@@ -5810,6 +5881,7 @@ fn draw_empty_state(
     clip: Rect,
     model: &LibraryModel,
     s: f32,
+    activation: &mut LibraryCardActivation,
 ) -> (f32, Option<LibraryAction>) {
     let cx = left + width * 0.5;
     let icon_y = top + 96.0 * s;
@@ -5822,6 +5894,7 @@ fn draw_empty_state(
         SpPalette::GREYNEUTRAL_11,
     );
 
+    let clear_selection = EmptyClearSelection::from_model(model);
     let (title, subtitle) = if model.loading_library {
         (t!("Loading your library…"), "")
     } else if model.offline_library_empty {
@@ -5829,7 +5902,7 @@ fn draw_empty_state(
     } else if !model.search_query.trim().is_empty() {
         (t!("No matching games"), t!("Try clearing the search filter."))
     } else if model.active_filter_count > 0 {
-        (t!("No matching games"), t!("Clear filters"))
+        (t!("No matching games"), if clear_selection.is_some() { t!("Clear filters") } else { "" })
     } else if model.drilled_collection.is_some() {
         (t!("No games in this collection."), "")
     } else {
@@ -5859,17 +5932,19 @@ fn draw_empty_state(
 
     let mut action = None;
     let mut bottom = icon_y + 132.0 * s;
-    if model.active_filter_count > 0 {
+    if let Some(selection) = clear_selection {
         let label = t!("Clear filters");
         let btn_w = (paint::text_width(p, label, w::font_semibold(15.0 * s)) + 52.0 * s)
             .max(168.0 * s)
             .min(width);
         let btn_h = paint::row_height(44.0, s);
         let btn_rect = Rect::from_center_size(pos2(cx, icon_y + 132.0 * s), vec2(btn_w, btn_h));
+        let id = Id::unique("bp-steam-lib-empty-clear-filters");
+        let previous_focus = (bp.focus.current, bp.focus.by_pointer);
         let hit = primitives::sp_button(
             ui,
             &mut bp.focus,
-            Id::unique("bp-steam-lib-empty-clear-filters"),
+            id,
             btn_rect,
             clip,
             Some(icons::X),
@@ -5878,8 +5953,14 @@ fn draw_empty_state(
             None,
             s,
         );
-        if hit.activated {
+        if activation.allow_empty_clear(bp, ui, id, btn_rect, clip, &hit, selection) {
             action = Some(LibraryAction::ClearFilters);
+        } else if hit.response.as_ref().is_some_and(|r| r.clicked()) && previous_focus.0 != Some(id) {
+            // Generic Focus saw the raw click before its scoped receipt was
+            // checked. An old release must not steal another control's focus.
+            bp.focus.current = previous_focus.0;
+            bp.focus.by_pointer = previous_focus.1;
+            ui.ctx().request_repaint();
         }
         bottom = btn_rect.bottom() + 24.0 * s;
     }
@@ -10263,6 +10344,111 @@ mod tests {
         assert!(!frame(&mut bp, &model, "collections", painted, false, false, vec![tap(true)]));
         assert!(frame(&mut bp, &model, "collections", painted, false, false, vec![tap(false)]));
         assert!(!frame(&mut bp, &model, "collections", painted, false, false, vec![]));
+    }
+
+    #[test]
+    fn w52_empty_clear_requires_visible_same_filter_and_fresh_input() {
+        use egui::{Event, Modifiers, PointerButton};
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let view = Rect::from_min_max(pos2(20.0, 40.0), pos2(1260.0, 860.0));
+        let id = Id::unique("bp-steam-lib-empty-clear-filters");
+        for s in [1.0, 1.25, 1.5] {
+            for tab in [LibraryTab::AllGames, LibraryTab::Collections, LibraryTab::NonSteam] {
+                let ctx = egui::Context::default();
+                let mut bp = BigPicture::default();
+                let mut model = sample_model(tab);
+                model.games.clear(); model.collections.clear(); model.shortcuts.clear();
+                model.can_manage_local_collections = false;
+                model.active_filter_count = if tab == LibraryTab::NonSteam { 1 } else { 2 };
+                model.ready_only = true;
+                model.selected_tag = Some("Synthetic A".into());
+                model.shortcut_view = ShortcutView { scope: ShortcutScope::Added, sort: ShortcutSort::Recent };
+                if tab == LibraryTab::Collections {
+                    model.drilled_collection = Some((CollectionKey::AccountStatic {
+                        owner: 7, id: "synthetic".into(),
+                    }, "Synthetic collection".into()));
+                }
+                let frame = |bp: &mut BigPicture, model: &LibraryModel, top: f32,
+                             press: bool, events: Vec<Event>| {
+                    let mut action = None;
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events,
+                        ..Default::default() }, |ui| {
+                        ui.set_clip_rect(view);
+                        bp.focus.current = Some(id);
+                        bp.focus.begin(ui, None, press);
+                        let mut input = base_draw_input(view, &theme);
+                        input.scale = s;
+                        let mut gate = LibraryCardActivation::begin(bp, ui, &input, model, "fixture-empty", false);
+                        action = draw_empty_state(bp, ui, view.left(), top, view.width(), view,
+                            model, s, &mut gate).1;
+                        gate.finish(ui);
+                    }).textures_delta.clear();
+                    action
+                };
+                // Hidden and first visible A only reveal/settle, no dispatch.
+                assert_eq!(frame(&mut bp, &model, -600.0, true, vec![]), None);
+                bp.scroller("page").pos = 0.0;
+                bp.scroller("page").target = 0.0;
+                assert_eq!(frame(&mut bp, &model, view.top(), true, vec![]), None);
+                assert_eq!(frame(&mut bp, &model, view.top(), true, vec![]), Some(LibraryAction::ClearFilters));
+                let pos = bp.focus.focused().expect("actual clear button").0.center();
+                let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+                    pressed, modifiers: Modifiers::NONE };
+                assert_eq!(frame(&mut bp, &model, view.top(), false,
+                    vec![Event::PointerMoved(pos), button(true)]), None);
+                // Same physical row and same count, different actual filter.
+                if tab == LibraryTab::NonSteam {
+                    model.shortcut_view.scope = ShortcutScope::Importable;
+                    model.shortcut_revision += 1;
+                } else {
+                    model.selected_tag = Some("Synthetic B".into());
+                }
+                assert_eq!(frame(&mut bp, &model, view.top(), false, vec![button(false)]), None);
+                assert_eq!(frame(&mut bp, &model, view.top(), false, vec![button(true)]), None);
+                assert_eq!(frame(&mut bp, &model, view.top(), false, vec![button(false)]),
+                    Some(LibraryAction::ClearFilters));
+
+                model.filter_scope = None;
+                assert_eq!(frame(&mut bp, &model, view.top(), true, vec![]), None);
+                assert!(!bp.focus.exists(id), "no unscoped Clear action");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_nonsteam_empty_button_owns_input_over_fallback_shortcuts() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 860.0));
+        let mut bp = BigPicture::default();
+        let mut model = sample_model(LibraryTab::NonSteam);
+        model.shortcuts.clear();
+        model.active_filter_count = 1;
+        model.shortcut_view = ShortcutView { scope: ShortcutScope::Added, sort: ShortcutSort::Recent };
+        let clear = Id::unique("bp-steam-lib-empty-clear-filters");
+        let frame = |bp: &mut BigPicture, x, y, press| {
+            let mut action = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.current = Some(clear);
+                bp.focus.begin(ui, None, press);
+                let mut input = base_draw_input(view, &theme);
+                input.x = x; input.y = y;
+                action = draw_inner(bp, ui, input, &model).1;
+            }).textures_delta.clear();
+            action
+        };
+        assert_eq!(frame(&mut bp, false, false, false), None);
+        assert_eq!(frame(&mut bp, true, false, true), Some(LibraryAction::ClearFilters));
+        assert_eq!(frame(&mut bp, false, true, true), Some(LibraryAction::ClearFilters));
+        assert_eq!(frame(&mut bp, true, false, false), Some(LibraryAction::ToggleFilterDrawer));
+        assert_eq!(frame(&mut bp, false, true, false), Some(LibraryAction::OpenSort));
+        assert_eq!(choose_library_options(LibraryTab::NonSteam, Some(LibraryAction::ClearFilters),
+            Some(LibraryAction::LibraryOptions)), Some(LibraryAction::ClearFilters));
+        assert_eq!(choose_library_options(LibraryTab::NonSteam, None, Some(LibraryAction::LibraryOptions)),
+            Some(LibraryAction::LibraryOptions));
     }
 
     #[test]
