@@ -3940,7 +3940,8 @@ impl BigPicture {
             && !self.cloud_conflict.is_open() && !self.launch_dialog
             && self.menu.is_none() && self.quick_access.is_none()
             && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none()
-            && collections::close_account_create_keyboard(self) {
+            && (collections::close_account_create_keyboard(self)
+                || collections::close_hidden_readonly_detail(self)) {
             return;
         }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
