@@ -671,6 +671,15 @@ fn retire_target_evidence(endpoints: &mut Option<Vec<String>>, generation: &std:
     *endpoints = None;
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const TARGET_EVIDENCE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn target_evidence_fresh(observed: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    observed.and_then(|at| now.checked_duration_since(at))
+        .is_some_and(|age| age < TARGET_EVIDENCE_TTL)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod diagnostics {
     use super::*;
@@ -699,11 +708,27 @@ pub(crate) mod diagnostics {
     #[derive(Default)]
     struct Cache {
         sampled: Option<Instant>,
+        // Separate scheduling from proof age. A refresh may clear sampled;
+        // an in-flight check or its later ancillary reads cannot extend this.
+        target_observed: Option<Instant>,
         pending: bool,
         superseded: bool,
         endpoints: Option<Vec<String>>,
         wake_epoch: u64,
         status: Status,
+    }
+    impl Cache {
+        fn retire_targets(&mut self) {
+            retire_target_evidence(&mut self.endpoints, &TARGET_GENERATION);
+            self.target_observed = None;
+            self.status.targets = None;
+        }
+
+        fn expire_targets(&mut self, now: Instant) {
+            if !target_evidence_fresh(self.target_observed, now) {
+                self.retire_targets();
+            }
+        }
     }
     fn cache() -> &'static Mutex<Cache> {
         static C: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -758,19 +783,24 @@ pub(crate) mod diagnostics {
             c.wake_epoch = epoch;
             c.sampled = None;
             c.superseded = c.pending;
-            retire_target_evidence(&mut c.endpoints, &TARGET_GENERATION);
+            c.retire_targets();
             c.status = Status::default();
         }
+        // Also retire published targets while a successor is in flight.
+        c.expire_targets(Instant::now());
         // No bus, sysfs or service check on the frame thread.
         if !c.pending && c.sampled.is_none_or(|t| t.elapsed() >= INVENTORY_TTL) {
             c.pending = true;
             let ctx = ctx.clone();
             if std::thread::Builder::new().name("odin-diag-inventory".into()).spawn(move || {
+                // Bound this evidence from the start of the inventory read,
+                // not from worker delivery after other telemetry has completed.
+                let observed = Instant::now();
                 let (types, endpoints) = match live_targets() {
                     Some(live) => (Some(live.types), Some(live.endpoints)),
                     None => (None, None),
                 };
-                let status = Status { targets: types, sources: client::pads::odin_source_paths(),
+                let mut status = Status { targets: types, sources: client::pads::odin_source_paths(),
                     ssc: read(&["get-property", "org.freedesktop.systemd1",
                         "/org/freedesktop/systemd1/unit/armada_2dssc_2eservice", "org.freedesktop.systemd1.Unit", "ActiveState"])
                         .as_deref().and_then(scalar).map(|s| s == "active") };
@@ -781,19 +811,36 @@ pub(crate) mod diagnostics {
                     // was in flight. Its completion must not renew the TTL.
                     c.sampled = None;
                 } else {
+                    let finished = Instant::now();
+                    // The panel might not have painted during the gap. A
+                    // fresh result for the same names must still retire an
+                    // older observation that already crossed its deadline.
+                    c.expire_targets(finished);
+                    let endpoints = if target_evidence_fresh(Some(observed), finished) {
+                        endpoints
+                    } else {
+                        status.targets = None;
+                        None
+                    };
                     note_target_change(c.endpoints.as_deref(), endpoints.as_deref(), &TARGET_GENERATION);
+                    c.target_observed = endpoints.as_ref().map(|_| observed);
                     c.endpoints = endpoints;
                     c.status = status;
-                    c.sampled = Some(Instant::now());
+                    c.sampled = Some(finished);
                 }
                 drop(c);
                 ctx.request_repaint();
             }).is_err() {
                 c.pending = false;
                 c.sampled = Some(Instant::now());
-                retire_target_evidence(&mut c.endpoints, &TARGET_GENERATION);
+                c.retire_targets();
                 c.status = Status::default();
             }
+        }
+        // A visible panel wakes once at hard expiry even when the next
+        // worker is slow. No timer is requested for a retired proof.
+        if let Some(at) = c.target_observed {
+            ctx.request_repaint_after(TARGET_EVIDENCE_TTL.saturating_sub(at.elapsed()));
         }
         // Completion wakes the UI while in flight; never request an immediate
         // timer repeatedly for an already-expired, still-running probe.
@@ -806,7 +853,7 @@ pub(crate) mod diagnostics {
         let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
         c.sampled = None;
         c.superseded = c.pending;
-        retire_target_evidence(&mut c.endpoints, &TARGET_GENERATION);
+        c.retire_targets();
         c.status = Status::default();
     }
 
@@ -831,7 +878,7 @@ pub(crate) mod diagnostics {
         let original = {
             let c = cache().lock().unwrap_or_else(|e| e.into_inner());
             if c.wake_epoch != crate::odin_resume::recovery::global_wake_epoch() || c.pending
-                || c.sampled.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) { return false; }
+                || !target_evidence_fresh(c.target_observed, Instant::now()) { return false; }
             let Some(types) = c.status.targets.as_ref().filter(|v| xbox_trial_source(v)) else { return false; };
             types.clone()
         };
@@ -884,6 +931,22 @@ mod tests {
         note_target_change(Some(&ds5), None, &generation);
         note_target_change(None, None, &generation);
         assert_eq!(generation.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn w52_target_evidence_hard_expiry_uses_observation_not_delivery() {
+        use std::time::{Duration, Instant};
+        let observed = Instant::now();
+        let just_before = observed + Duration::from_millis(2999);
+        let limit = observed + Duration::from_secs(3);
+        assert!(!target_evidence_fresh(None, observed));
+        assert!(target_evidence_fresh(Some(observed), observed));
+        assert!(target_evidence_fresh(Some(observed), just_before));
+        assert!(!target_evidence_fresh(Some(observed), limit));
+        assert!(!target_evidence_fresh(Some(observed), limit + Duration::from_millis(1)));
+        assert!(!target_evidence_fresh(Some(limit), observed));
+        // A newly proven same-name endpoint can publish a new observation.
+        assert!(target_evidence_fresh(Some(limit), limit));
     }
 
     #[test]
