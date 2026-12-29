@@ -437,6 +437,23 @@ impl GameCancelTouch {
     }
 }
 
+// A lost pointer before its primary release (or a native Touch::Cancel)
+// cannot be repaired by a later projected click in the same input frame.
+fn game_cancel_touch_interrupted(events: &[egui::Event]) -> bool {
+    let mut released = false;
+    for event in events {
+        match event {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
+                released = true;
+            }
+            egui::Event::PointerGone if !released => return true,
+            egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(super) struct Editor {
     osk: OskState,
     cancel_touch: Option<GameCancelTouch>,
@@ -1511,7 +1528,11 @@ impl Editor {
                 pointer.button_clicked(egui::PointerButton::Primary), pointer.interact_pos())
         });
         let previous_touch = self.cancel_touch;
-        let captured_frame = game_layer && (self.cancel_touch_frame == Some(now)
+        let explicit_cancel = input.back || escape;
+        let interrupted_touch = game_layer
+            && (previous_touch.is_some() || self.cancel_touch_frame == Some(now))
+            && ui.input(|i| game_cancel_touch_interrupted(&i.raw.events));
+        let captured_frame = game_layer && (interrupted_touch || self.cancel_touch_frame == Some(now)
             || (previous_touch.is_some() && (down || released)));
         if captured_frame {
             input.rt = false;
@@ -1539,7 +1560,9 @@ impl Editor {
             rect: r.rect, screen, scale: overlay_s, pixels_per_point: ui.ctx().pixels_per_point(), steam_skin,
         });
         let mut cancel_owned_frame = captured_frame;
-        if game_layer {
+        if interrupted_touch {
+            self.cancel_touch = None;
+        } else if game_layer {
             if let Some(mut touch) = previous_touch {
                 if released {
                     // During an egui multi-pass release the shared OSK may
@@ -1573,7 +1596,10 @@ impl Editor {
             // Prefer real Cancel. If the touch dragged off, expired, or
             // released on a different cap, consume competing edits/RT but
             // keep the original draft. A fresh later RT remains eligible.
-            actions.retain(|a| matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape));
+            actions.retain(|a| {
+                (!interrupted_touch || explicit_cancel)
+                    && matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape)
+            });
         }
         if physical_typing && !cancel_owned_frame {
             if self.osk.physical_draft_frame(ui.ctx()) && actions.is_empty() {
@@ -2691,6 +2717,48 @@ mod tests {
         assert!(!touch.clicked(Some(cap), outside, false, true, true));
         touch.valid &= touch.still_on(Some(cap), outside);
         assert!(!touch.clicked(Some(cap), inside, false, true, true), "drag back never revives capture");
+    }
+
+    #[test]
+    fn w52_game_cancel_pointer_loss_precedes_projected_release() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+                theme: OskThemePreset::SteamDeckDefault,
+                key_hover_haptics: false,
+                ..Default::default()
+            });
+        });
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut ed = Editor::for_game_layer();
+        ed.change(Status::Active);
+        assert!(ed.apply_actions(&[osk::OverlayAction::Char('界')]));
+        ed.osk.instant_menus = true;
+        ed.osk.nav_sounds = false;
+        w07_g11_draw(&ctx, &mut ed, screen, 1.0, vec![]);
+        w07_g11_draw(&ctx, &mut ed, screen, 1.2, vec![]);
+        let cancel = ctx.read_response(Id::unique(("bp-osk-k", 4usize, 6usize))).unwrap().rect.center();
+        g11_frame_with_events(&ctx, &mut ed, screen, 1.4, vec![], g11_touch(cancel, true));
+        assert!(ed.cancel_touch.is_some());
+
+        let mut abort = vec![egui::Event::PointerGone];
+        abort.extend(g11_touch(cancel, false));
+        assert!(game_cancel_touch_interrupted(&abort));
+        g11_frame_with_events(&ctx, &mut ed, screen, 1.6, vec![Press::Rt], abort);
+        assert!(ed.cancel_touch.is_none());
+        assert!(!ed.closed && ed.take_submission().is_none());
+        assert_eq!(ed.draft, "界");
+
+        // A real release before normal pointer disappearance may still cancel.
+        g11_frame_with_events(&ctx, &mut ed, screen, 1.8, vec![], g11_touch(cancel, true));
+        let mut release = g11_touch(cancel, false);
+        release.push(egui::Event::PointerGone);
+        assert!(!game_cancel_touch_interrupted(&release));
+        g11_frame_with_events(&ctx, &mut ed, screen, 2.0, vec![Press::Rt], release);
+        assert!(ed.closed && ed.take_submission().is_none());
     }
 
     #[test]

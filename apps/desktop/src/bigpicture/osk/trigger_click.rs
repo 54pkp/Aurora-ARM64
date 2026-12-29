@@ -7,6 +7,7 @@ pub(super) struct TriggerClick {
     seen: [Option<(ViewportId, u64)>; 2],
     retired: [bool; 2],
     accepted: [bool; 2],
+    cancelled_batch: bool,
 }
 
 pub(super) fn valid_contact(finger: client::TouchpadFinger) -> bool {
@@ -16,6 +17,10 @@ pub(super) fn valid_contact(finger: client::TouchpadFinger) -> bool {
 
 impl TriggerClick {
     pub(super) fn observe(&mut self, pads: [client::TouchpadFinger; 2], accept: bool) {
+        // The producer clears both contacts on CancelTouchpads, before
+        // forwarding unlabelled trigger edges from the same input batch.
+        // That zeroed snapshot is not an ordinary, accepted lift.
+        self.cancelled_batch |= !accept && pads.iter().all(|finger| !finger.down && !finger.click);
         for (idx, finger) in pads.into_iter().enumerate() {
             if !finger.down && !finger.click { self.retired[idx] = false; }
             else if !accept { self.retired[idx] = true; }
@@ -38,14 +43,20 @@ impl TriggerClick {
         edges: [bool;2], pads: [client::TouchpadFinger;2]) -> ([bool;2],[bool;2]) {
         let mut defer = [false;2];
         let mut consume = [false;2];
+        // Drain the cancellation even on an idle frame. It does not
+        // disable a genuinely new standalone trigger on the next frame.
+        let cancelled = std::mem::take(&mut self.cancelled_batch);
         for idx in 0..2 {
             if !edges[idx] { continue; }
             let first = first_pass && self.seen[idx] != Some(frame);
             self.seen[idx] = Some(frame);
-            if !first || (self.retired[idx] && (pads[idx].down || pads[idx].click)) {
+            let claimed = pads[idx].down || pads[idx].click;
+            if !first || cancelled {
                 consume[idx] = true;
-            } else if self.accepted[idx] && valid_contact(pads[idx]) {
-                defer[idx] = true;
+            } else if claimed {
+                // A malformed or retired placement is not a cap or a
+                // standalone shortcut. In particular, do not submit.
+                defer[idx] = !self.retired[idx] && self.accepted[idx] && valid_contact(pads[idx]);
                 consume[idx] = true;
             }
         }
@@ -82,12 +93,50 @@ mod tests {
         gate.retire(contacts);
         gate.observe(contacts,true);
         assert_eq!(gate.plan(frame(2),true,[true;2],contacts), ([false;2],[true;2]));
-        gate.observe(Default::default(),false);
+        gate.observe(Default::default(),true);
         assert_eq!(gate.plan(frame(3),true,[true;2],Default::default()), ([false;2],[false;2]));
         gate.observe(contacts,true);
         assert_eq!(gate.plan(frame(4),true,[true,false],contacts), ([true,false],[true,false]));
         let invalid = client::TouchpadFinger { x:f32::NAN,..contact };
         assert!(!valid_contact(invalid));
+    }
+
+    #[test]
+    fn w52_cancelled_touchpad_batch_cannot_fall_through_to_shift_or_submit() {
+        let mut gate = TriggerClick::default();
+        let frame = |n| (ViewportId::ROOT, n);
+        let valid = client::TouchpadFinger { down: true, x: 0.5, y: 0.5, click: false };
+        let neutral = [client::TouchpadFinger::default(); 2];
+        let left = [valid, neutral[1]];
+        gate.observe(left, true);
+        assert_eq!(gate.plan(frame(1), true, [false; 2], left), ([false; 2], [false; 2]));
+
+        // The producer may cancel because the trigger belongs to a different
+        // pad. It emits no per-side trigger owner, so neither side may act.
+        gate.observe(neutral, false);
+        gate.observe(left, true); // A later sample in the same batch cannot revive it.
+        assert_eq!(gate.plan(frame(2), true, [true; 2], left), ([false; 2], [true; 2]));
+        assert_eq!(gate.plan(frame(2), false, [true; 2], left), ([false; 2], [true; 2]));
+        gate.observe(neutral, true); // An ordinary lift still admits standalone triggers.
+        assert_eq!(gate.plan(frame(3), true, [true; 2], neutral), ([false; 2], [false; 2]));
+
+        // Cancel can also arrive before any touch from a competing controller.
+        gate.observe(neutral, false);
+        assert_eq!(gate.plan(frame(4), true, [false, true], neutral), ([false; 2], [false, true]));
+        gate.observe(neutral, false);
+        let _ = gate.plan(frame(5), true, [false; 2], neutral);
+        assert_eq!(gate.plan(frame(6), true, [false, true], neutral), ([false; 2], [false; 2]));
+    }
+
+    #[test]
+    fn w52_invalid_active_contact_is_neither_a_cap_nor_a_shortcut() {
+        let mut gate = TriggerClick::default();
+        let invalid = client::TouchpadFinger { down: true, x: f32::NAN, y: 0.5, click: false };
+        let click_only = client::TouchpadFinger { down: false, x: 0.5, y: 0.5, click: true };
+        let contacts = [invalid, click_only];
+        gate.observe(contacts, true);
+        assert_eq!(gate.plan((ViewportId::ROOT, 1), true, [true; 2], contacts),
+            ([false; 2], [true; 2]));
     }
 
     #[test]
