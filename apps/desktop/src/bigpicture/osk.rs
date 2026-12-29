@@ -181,12 +181,16 @@ impl EmojiItem {
     fn id(self) -> Id {
         Id::unique(("bp-steam-osk-emoji-item", self.0))
     }
+
+    fn long_variant(self) -> Option<Self> {
+        (self.0 == "\u{1f44b}").then_some(EMOJI_WAVE)
+    }
 }
 
 // Locally authored Unicode subset, no account items or downloaded assets.
 // Keep joined items together for both atomic insertion and native caret edits.
 const EMOJI_HEART: EmojiItem = EmojiItem("❤️", "Heart");
-const EMOJI_WAVE: EmojiItem = EmojiItem("👋🏽", "Wave");
+const EMOJI_WAVE: EmojiItem = EmojiItem("\u{1f44b}\u{1f3fd}", "Mid wave");
 const EMOJI_DEV: EmojiItem = EmojiItem("👩‍💻", "Developer");
 const EMOJI_CN: EmojiItem = EmojiItem("🇨🇳", "China");
 const EMOJI_RAINBOW: EmojiItem = EmojiItem("🏳️‍🌈", "Rainbow flag");
@@ -200,6 +204,12 @@ const EMOJI_FACES: &[EmojiItem] = &[
     EmojiItem("🙃", "Upside down"), EmojiItem("🙄", "Eye roll"), EmojiItem("😮", "Surprise"),
     EmojiItem("🤗", "Hug"), EmojiItem("🤫", "Quiet"), EmojiItem("🙏", "Thanks"),
     EMOJI_WAVE, EMOJI_DEV,
+    // Same Unicode wave, distinct skin-tone modifiers. Keep the existing
+    // page-one order and recent identity; every variant is a complete item.
+    EmojiItem("\u{1f44b}\u{1f3fb}", "Light wave"),
+    EmojiItem("\u{1f44b}\u{1f3fc}", "Light-mid"),
+    EmojiItem("\u{1f44b}\u{1f3fe}", "Mid-dark"),
+    EmojiItem("\u{1f44b}\u{1f3ff}", "Dark wave"),
 ];
 
 fn emoji_catalog(category: usize) -> &'static [EmojiItem] {
@@ -4590,7 +4600,10 @@ fn draw_panel(
             if hit.focused {
                 focused_category = Some(idx);
             }
-            if hit.activated {
+            // Navigation touch is admitted only by its raw contact below;
+            // the generic retained egui click (or move+A) is not that lease.
+            let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+            if hit.activated && !clicked && state.focus.last_dir.is_none() {
                 op_triggered = Some((id, op));
             }
             if cap_scope.pointer_down(&panel_ui, id, tab_rect) {
@@ -4671,9 +4684,10 @@ fn draw_panel(
             let width = (slot.width() - gap_x).max(paint::MIN_HIT_TARGET_PX).min(slot.width());
             let rect = Rect::from_center_size(slot.center(), vec2(width, slot.height())).intersect(slot);
             if rect.is_positive() {
+                let variant = item.long_variant();
                 push_cap(
                     item.id(), rect, item.0, None, None, CapStyle::ExtraCharacter(Some(item.1)),
-                    KeyOp::EmojiItem(item), None, None,
+                    KeyOp::EmojiItem(item), variant.map(KeyOp::EmojiItem), variant.map(|v| v.1),
                 );
             }
         }
@@ -4776,8 +4790,9 @@ fn draw_panel(
             for (ci, rect) in rects.into_iter().enumerate() {
                 if extra_page == SteamExtraPage::Emoji {
                     if let Some(&item) = emoji_slice.get(ri * EMOJI_COLS + ci) {
+                        let variant = item.long_variant();
                         push_cap(item.id(), rect, item.0, None, None, CapStyle::ExtraCharacter(Some(item.1)),
-                            KeyOp::EmojiItem(item), None, None);
+                            KeyOp::EmojiItem(item), variant.map(KeyOp::EmojiItem), variant.map(|v| v.1));
                     }
                 } else {
                     let ch = STEAM_SYMBOL_KEYS[ri][ci];
@@ -5154,7 +5169,9 @@ fn draw_panel(
         pointer_down_cap = None;
         retired_hold = true;
     }
-    if state.confirm_hold.is_some_and(|h| !held_live(h.id)) {
+    if state.confirm_hold.is_some_and(|h| !held_live(h.id)
+        || (matches!(h.primary, KeyOp::EmojiItem(_))
+            && (input.dir.is_some() || state.focus.current != Some(h.id)))) {
         state.confirm_hold = None;
         // Do not erase an unrelated current A edge when its prior hold is
         // clipped. A release with no new edge has no current authority.
@@ -5328,7 +5345,7 @@ fn draw_panel(
     let stale_pointer = (pointer_scrolled && (pressed || down || released))
         || (state.ignore_pointer_release && (!pressed || ((game_layer || in_steam_extra) && released)));
     let retired_game_touch = game_layer && stale_pointer && (down || released);
-    let retired_extra_touch = in_steam_extra && stale_pointer && (down || released);
+    let mut retired_extra_touch = in_steam_extra && stale_pointer && (down || released);
     let retired_popup_touch = state.extended_release_fence && (down || released)
         && (!pressed || released);
     if state.extended_release_fence && (!down || (pressed && !released)) {
@@ -5355,29 +5372,71 @@ fn draw_panel(
         let cap = hits.next()?;
         hits.next().is_none().then_some((cap.id, cap.rect, cap.op))
     };
+    let prior_nav = state.emoji_pointer_nav;
+    let mut retired_nav = false;
     if !in_steam_extra || !panel_ui.is_enabled() || stale_pointer || popup_at_start
         || modifier_transition || pointer_scrolled || (pressed && released)
+        || (prior_nav.is_some() && (input.dir.is_some() || input.confirm))
     {
+        retired_nav = prior_nav.is_some() && (down || released);
         state.emoji_pointer_nav = None;
     } else if pressed {
-        state.emoji_pointer_nav = nav_hit().map(|(id, rect, _)| (id, rect));
+        let fresh_nav = nav_hit();
+        if let Some((id, rect, _)) = fresh_nav {
+            if emoji_contact_within(&panel_ui, rect, true) && prior_nav.is_none() {
+                state.emoji_pointer_nav = Some((id, rect));
+            } else {
+                state.emoji_pointer_nav = None;
+                retired_nav = true;
+            }
+        } else {
+            retired_nav = prior_nav.is_some();
+            state.emoji_pointer_nav = None;
+        }
     } else if released {
         let captured = state.emoji_pointer_nav.take();
         if let Some((id, rect, op)) = nav_hit()
-            && captured == Some((id, rect))
+            && captured == Some((id, rect)) && emoji_contact_within(&panel_ui, rect, false)
         {
             op_triggered = Some((id, op));
-        } else if op_triggered.is_some_and(|(_, op)|
-            matches!(op, KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_)))
-        {
-            op_triggered = None;
+        } else {
+            retired_nav = captured.is_some();
+            if op_triggered.is_some_and(|(_, op)| matches!(op, KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_))) {
+                op_triggered = None;
+            }
         }
     } else if down {
-        if nav_hit().map(|(id, rect, _)| (id, rect)) != state.emoji_pointer_nav {
+        if let Some((id, rect)) = prior_nav
+            && (nav_hit().map(|(id, rect, _)| (id, rect)) != Some((id, rect))
+                || !emoji_contact_within(&panel_ui, rect, false))
+        {
             state.emoji_pointer_nav = None;
+            retired_nav = true;
         }
     } else {
         state.emoji_pointer_nav = None;
+    }
+    // A retired rail/page gesture owns its release even if the new scale's
+    // rect or a different cap receives an egui response, or RT is concurrent.
+    if retired_nav {
+        state.ignore_pointer_release |= down;
+        retired_extra_touch = true;
+        pointer_down_cap = None;
+        op_triggered = None;
+    }
+    // Long-press emoji is an indivisible secondary item, not a drag-to-select
+    // edit. The existing held_live geometry check handles relayout; also
+    // retire a finger leaving its cap before the long-press threshold.
+    if state.pointer_hold.is_some_and(|hold| matches!(hold.primary, KeyOp::EmojiItem(_))
+        && caps.iter().find(|cap| cap.id == hold.id).is_none_or(|cap|
+            !emoji_contact_within(&panel_ui, cap.rect, false)
+                || (down && !panel_ui.rect_contains_pointer(cap.rect))))
+    {
+        state.pointer_hold = None;
+        state.ignore_pointer_release |= down;
+        retired_extra_touch |= down || released;
+        pointer_down_cap = None;
+        op_triggered = None;
     }
     // Mixed/retired pointer edges cannot activate even a retained nav response.
     if released && (stale_pointer || popup_at_start || modifier_transition || pointer_scrolled || pressed)
@@ -5787,13 +5846,14 @@ fn draw_panel(
                 );
                 p.rect_filled(bar, paint::radius(2.0), pill_accent);
             }
-            p.text(
-                pill.center(),
-                Align2::CENTER_CENTER,
-                sec_label,
-                w::font_bold((18.0 * s).clamp(13.0, 24.0)),
-                pill_text,
-            );
+            if let KeyOp::EmojiItem(item) = hold.secondary {
+                steam_osk::paint_emoji_label(&p, pill, item.0, item.1, s, pill_text);
+            } else {
+                p.text(
+                    pill.center(), Align2::CENTER_CENTER, sec_label,
+                    w::font_bold((18.0 * s).clamp(13.0, 24.0)), pill_text,
+                );
+            }
         }
     }
 
@@ -6317,6 +6377,34 @@ impl CapScope {
         super::steam_ui::primitives::visible_selection_pointer(
             ui, ui.id().with(id), rect, self.clip, active, primary, down_on)
     }
+}
+
+// Raw contact can leave and re-enter the same rectangle within one frame;
+// a final hover alone is not evidence of an uninterrupted gesture. Ignore
+// pre-press movement, but keep all post-press edges bound to the actual cap.
+fn emoji_contact_within(ui: &Ui, rect: Rect, fresh: bool) -> bool {
+    use egui::{Event, PointerButton};
+    ui.input(|i| {
+        let mut started = !fresh;
+        let mut ended = false;
+        for event in &i.raw.events {
+            match *event {
+                Event::PointerButton {pos,button:PointerButton::Primary,pressed:true,..} => {
+                    if started || !rect.contains(pos) { return false; }
+                    started = true;
+                }
+                Event::PointerButton {pos,button:PointerButton::Primary,pressed:false,..} => {
+                    if !started || ended || !rect.contains(pos) { return false; }
+                    ended = true;
+                }
+                Event::PointerMoved(pos) if started && !ended && !rect.contains(pos) => return false,
+                Event::PointerGone if started && !ended => return false,
+                Event::WindowFocused(false) => return false,
+                _ => {}
+            }
+        }
+        started
+    })
 }
 
 fn osk_pointer_scrolled(ui: &Ui) -> bool {
@@ -11175,6 +11263,127 @@ mod tests {
         assert_eq!((state.steam_emoji_category, state.steam_emoji_page), (6, 0));
         assert!(run(&mut state, 1.9, edge(old, false), OskInput { rt: true, ..idle() }).is_empty());
         assert!(state.steam_emoji_recent.is_empty());
+    }
+
+    #[test]
+    fn w52_emoji_nav_relayout_and_drag_retire_release_before_rt() {
+        let ctx=m5_steam_context();
+        let mut state=OskState {instant_menus:true,nav_sounds:false,..OskState::local_draft()};
+        state.set_steam_extra_page(SteamExtraPage::Emoji);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
+        let narrow=Rect::from_min_size(pos2(18.0,14.0),vec2(940.0,540.0));
+        let run=|state:&mut OskState, at:f64, view:Rect, scale:f32, events:Vec<egui::Event>, input:OskInput| {
+            let mut outer=Some(input);
+            let mut result=Vec::new();
+            ctx.run_ui(egui::RawInput{screen_rect:Some(view),time:Some(at),events,..Default::default()},|ui|{
+                if let Some(input)=outer.take() {
+                    result=draw_overlay(state,ui,&Theme::default(),scale,view,at,"Done",input);
+                }
+            }).textures_delta.clear();
+            result
+        };
+        let edge=|pos,pressed| vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+            pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+        }];
+        let idle=OskInput::default;
+        let rt=|| OskInput{rt:true,..idle()};
+        assert!(run(&mut state,1.0,screen,1.0,vec![],idle()).is_empty());
+        assert!(run(&mut state,1.1,screen,1.0,vec![],idle()).is_empty());
+        let original=ctx.read_response(emoji_category_id(5)).unwrap().interact_rect;
+        let pos=original.center();
+        assert!(run(&mut state,1.2,screen,1.0,edge(pos,true),idle()).is_empty());
+        assert!(state.emoji_pointer_nav.is_some());
+        assert!(run(&mut state,1.3,narrow,1.5,vec![],idle()).is_empty());
+        assert!(state.emoji_pointer_nav.is_none());
+        assert!(run(&mut state,1.4,narrow,1.5,edge(pos,false),rt()).is_empty());
+        assert_eq!(state.steam_emoji_category,0);
+        assert!(run(&mut state,1.5,narrow,1.5,vec![],idle()).is_empty());
+        let actual=ctx.read_response(emoji_category_id(5)).unwrap().interact_rect;
+        assert_ne!(original,actual);
+        let pos=actual.center();
+        assert!(run(&mut state,1.6,narrow,1.5,edge(pos,true),idle()).is_empty());
+        let mut events=vec![egui::Event::PointerMoved(pos2(narrow.left(),narrow.top()))];
+        events.extend(edge(pos,false));
+        assert!(run(&mut state,1.7,narrow,1.5,events,rt()).is_empty());
+        assert_eq!(state.steam_emoji_category,0);
+        assert!(run(&mut state,1.8,narrow,1.5,vec![],idle()).is_empty());
+        let pos=ctx.read_response(emoji_category_id(5)).unwrap().interact_rect.center();
+        assert!(run(&mut state,1.9,narrow,1.5,edge(pos,true),idle()).is_empty());
+        let mut release=edge(pos,false);
+        release.push(egui::Event::PointerGone); // ordinary touch ends after its release
+        assert!(run(&mut state,2.0,narrow,1.5,release,idle()).is_empty());
+        assert_eq!(state.steam_emoji_category,5);
+    }
+
+    #[test]
+    fn w52_wave_long_press_is_single_atomic_variant_for_controller_and_touch() {
+        let plain=EMOJI_FACES.iter().copied().find(|item| item.0=="\u{1f44b}").unwrap();
+        assert_eq!(plain.long_variant(),Some(EMOJI_WAVE));
+        let tones:Vec<_>=EMOJI_FACES.iter().copied().filter(|item| {
+            let mut chars=item.0.chars();
+            chars.next()==Some('\u{1f44b}') && chars.next().is_some_and(|ch| ('\u{1f3fb}'..='\u{1f3ff}').contains(&ch))
+                && chars.next().is_none()
+        }).collect();
+        assert_eq!(tones.len(),5);
+        assert_eq!(tones.iter().map(|item|item.id()).collect::<std::collections::HashSet<_>>().len(),5);
+        for item in tones {
+            let mut state=OskState::default();
+            let mut text=String::new();
+            state.set_emoji_learning(true);
+            state.sync_target(Id::unique("w52-emoji-synthetic-tone"), &text);
+            state.pending_emoji_edit=Some(PendingEmojiEdit{item,offset:0});
+            for ch in item.0.chars() {
+                apply_overlay_action(&mut state,&mut text,OverlayAction::Char(ch),Some(1),false);
+            }
+            assert!(text.is_empty() && state.steam_emoji_recent.is_empty());
+            state.pending_emoji_edit=Some(PendingEmojiEdit{item,offset:0});
+            for ch in item.0.chars() {
+                apply_overlay_action(&mut state,&mut text,OverlayAction::Char(ch),Some(2),false);
+            }
+            assert_eq!(text,item.0);
+            assert_eq!(state.steam_emoji_recent,[item]);
+            apply_overlay_action(&mut state,&mut text,OverlayAction::Backspace,None,false);
+            assert!(text.is_empty());
+        }
+        let ctx=m5_steam_context();
+        let mut state=OskState {instant_menus:true,nav_sounds:false,..OskState::local_draft()};
+        state.select_emoji_category(5);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
+        let run=|state:&mut OskState, at:f64, events:Vec<egui::Event>, input:OskInput| {
+            let mut outer=Some(input);
+            let mut result=Vec::new();
+            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(at),events,..Default::default()},|ui|{
+                if let Some(input)=outer.take() {
+                    result=draw_overlay(state,ui,&Theme::default(),1.0,screen,at,"Done",input);
+                }
+            }).textures_delta.clear();
+            result
+        };
+        let edge=|pos,pressed| vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+            pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+        }];
+        let idle=OskInput::default;
+        let expected:Vec<_>=EMOJI_WAVE.0.chars().map(OverlayAction::Char).collect();
+        assert!(run(&mut state,1.0,vec![],idle()).is_empty());
+        assert!(run(&mut state,1.1,vec![],idle()).is_empty());
+        assert!(state.focus.exists(plain.id()));
+        state.focus.current=Some(plain.id());
+        state.set_confirm_down(true);
+        assert!(run(&mut state,1.2,vec![],OskInput{confirm:true,..idle()}).is_empty());
+        assert_eq!(run(&mut state,1.7,vec![],idle()),expected);
+        state.set_confirm_down(false);
+        assert!(run(&mut state,1.8,vec![],idle()).is_empty());
+        assert!(run(&mut state,1.9,vec![],idle()).is_empty());
+        let pos=ctx.read_response(plain.id()).unwrap().interact_rect.center();
+        assert!(run(&mut state,2.0,edge(pos,true),idle()).is_empty());
+        assert!(run(&mut state,2.5,vec![],idle()).eq(&expected));
+        assert!(run(&mut state,2.6,edge(pos,false),idle()).is_empty());
+        assert!(run(&mut state,2.7,vec![],idle()).is_empty());
+        let pos=ctx.read_response(plain.id()).unwrap().interact_rect.center();
+        assert!(run(&mut state,2.8,edge(pos,true),idle()).is_empty());
+        assert!(run(&mut state,3.3,vec![egui::Event::PointerMoved(screen.left_top()),
+            egui::Event::PointerMoved(pos)],idle()).is_empty());
+        assert!(run(&mut state,3.4,edge(pos,false),OskInput{rt:true,..idle()}).is_empty());
     }
 
     #[test]
