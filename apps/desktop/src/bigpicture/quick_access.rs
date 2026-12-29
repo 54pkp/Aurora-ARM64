@@ -6876,6 +6876,7 @@ struct QamPerfEditFrame {
     color_rails: [Option<(Id, Rect, Rect)>; 2],
     gpu_proof: Option<perf_profile::GpuEditProof>,
     gpu_rail: Option<(Id, Rect, Rect)>,
+    half_rate_proof: Option<Id>,
 }
 
 #[derive(Clone, Default)]
@@ -6899,6 +6900,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
             number, owner, profile: None, viewport, input, rows: Vec::new(),
             fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
             color_revision: None, color_rails: [None; 2], gpu_proof: None, gpu_rail: None,
+            half_rate_proof: None,
         });
     });
 }
@@ -6923,8 +6925,28 @@ fn qam_perf_edit_profile(
                 frame.fps_pad_hold = None;
                 frame.gpu_proof = None;
                 frame.gpu_rail = None;
+                frame.half_rate_proof = None;
                 frame.profile = profile;
             }
+        }
+    });
+}
+
+fn is_half_rate_perf_edit(item: Id) -> bool {
+    item == qa_id("perf-profile-half-rate-shading")
+}
+
+/// Only the current half-rate selection supplies this native receipt key or
+/// independent future-only profile preference key. Do not let a held press
+/// or same-frame generation replacement reuse a visually identical switch.
+fn qam_perf_half_rate_proof(ctx: &egui::Context, proof: Option<Id>) {
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if let Some(frame) = &mut gate.current {
+            if frame.half_rate_proof != proof {
+                frame.rows.retain(|(item, _)| !is_half_rate_perf_edit(*item));
+            }
+            frame.half_rate_proof = proof;
         }
     });
 }
@@ -6982,7 +7004,9 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let full = enabled && field.is_finite() && field.is_positive() && clip.contains_rect(field);
         let is_color = item == qa_id("display-color-preset");
         let is_gpu = is_gpu_perf_edit(item);
+        let is_half_rate = is_half_rate_perf_edit(item);
         let eligible = full && frame.input.eligible && !discard
+            && (!is_half_rate || frame.half_rate_proof.is_some())
             && (!is_color || frame.color_revision.is_some())
             && (!is_gpu || frame.gpu_proof.as_ref().is_some_and(|proof|
                 item == qa_id("perf-manual-gpu") || proof.writable()));
@@ -6992,6 +7016,7 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
                 && before.viewport == frame.viewport && before.rows.contains(&(item, field))
                 && (!is_color || before.color_revision == frame.color_revision)
                 && (!is_gpu || before.gpu_proof == frame.gpu_proof)
+                && (!is_half_rate || before.half_rate_proof == frame.half_rate_proof)
         });
         if eligible {
             frame.rows.push((item, field));
@@ -7005,6 +7030,7 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let wake = eligible && !stable && (hit.focused || clicked || down);
         let owner = frame.owner.with((frame.profile, item));
         let owner = if is_color { owner.with(frame.color_revision) } else { owner };
+        let owner = if is_half_rate { owner.with(frame.half_rate_proof) } else { owner };
         Some((frame.number, owner, field, stable,
             frame.input.touch, wake, a, delta))
     })?;
@@ -7155,7 +7181,8 @@ fn qam_perf_fps_edit<T>(
 
 fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {
     qam_perf_row_edit(rows, step, item, rect, hit).unwrap_or_else(|| {
-        if is_steam_skin(rows.ui.ctx()) && (is_gpu_perf_edit(item) || item == qa_id("display-color-preset")) {
+        if is_steam_skin(rows.ui.ctx()) && (is_gpu_perf_edit(item) || is_half_rate_perf_edit(item)
+            || item == qa_id("display-color-preset")) {
             return 0; // no current scoped edit witness, no input authority
         }
         if rows.active && (hit.activated || rect.intersect(rows.clip).is_positive()) {
@@ -7243,6 +7270,66 @@ fn w26_qam_perf_edit_waits_for_stability_and_tracks_pointer_ownership() {
     assert_eq!(frame(3, game, false, true, false, 0, down()), 0);
     assert_eq!(frame(3, game, false, true, false, 0, up()), 2, "fresh same-row touch");
     assert_eq!(frame(3, game, false, true, false, 0, no_pointer()), 0);
+}
+
+#[test]
+fn w52_half_rate_qam_edit_requires_current_proof_on_advanced_return_and_touch_release() {
+    use client::perf_profile::ProfileScope;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|data| data.insert_temp(Id::unique("aurora_active_skin"),
+        super::steam_skin_switch::ActiveSkin::SteamGameMode));
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 220.0));
+    let item = qa_id("perf-profile-half-rate-shading");
+    let first = Some(Id::new("fixture-half-rate-current"));
+    let second = Some(Id::new("fixture-half-rate-reacquired"));
+    let frame = |scoped, proof, basic, a, events: Vec<Event>| {
+        let theme = Theme::daylight();
+        let mut focus = Focus::default();
+        let mut result = None;
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+            focus.current = Some(item);
+            focus.begin(ui, None, a);
+            if scoped {
+                begin_qam_perf_edits(ui.ctx(), Id::new("fixture-current-profile-visit"), bounds,
+                    QamPerfEditInput { eligible: true, focus: Some(item), a, touch: true, ..Default::default() });
+                qam_perf_edit_profile(ui.ctx(), ProfileScope::Global, basic, false);
+                qam_perf_half_rate_proof(ui.ctx(), proof);
+            }
+            let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(40.0, 300.0), y: 50.0, s: 1.5,
+                active: true, place: Place::Page, open_style: true };
+            if !basic {
+                result = qa_toggle(&mut rows, Step { item: Some(item), delta: 0 },
+                    item, icons::GRID, "Half-rate shading", false);
+            }
+            if scoped { let _ = end_qam_perf_edits(ui.ctx()); }
+        });
+        out.textures_delta.clear();
+        result
+    };
+    assert_eq!(frame(false, None, false, true, vec![]), None, "no generic edit fallback");
+    assert_eq!(frame(true, None, false, true, vec![]), None, "no proof");
+    assert_eq!(frame(true, first, false, true, vec![]), None, "new capability not settled");
+    assert_eq!(frame(true, first, false, false, vec![]), None);
+    assert_eq!(frame(true, first, false, true, vec![]), Some(true));
+    assert_eq!(frame(true, first, true, false, vec![]), None);
+    assert_eq!(frame(true, first, false, true, vec![]), None, "no old A on Advanced return");
+    assert_eq!(frame(true, first, false, false, vec![]), None);
+    assert_eq!(frame(true, first, false, true, vec![]), Some(true));
+
+    let pos = pos2(110.0, 80.0);
+    let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+        pressed, modifiers: Modifiers::NONE };
+    let down = || vec![Event::PointerMoved(pos), button(true)];
+    let up = || vec![button(false)];
+    assert_eq!(frame(true, first, false, false, down()), None);
+    assert_eq!(frame(true, second, false, false, up()), None, "release from revoked proof");
+    assert_eq!(frame(true, second, false, false, vec![]), None);
+    assert_eq!(frame(true, second, false, false, down()), None);
+    assert_eq!(frame(true, second, false, false, up()), Some(true), "real new scoped contact");
+    assert_eq!(frame(true, None, false, true, vec![]), None, "withdrawal");
 }
 
 fn stepped<T: Copy + PartialEq>(choices: &[T], value: T, delta: i32) -> T {
