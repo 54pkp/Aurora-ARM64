@@ -422,6 +422,9 @@ struct DisplayObservation {
     direct_scanout: Option<bool>,
     output_flip: Option<DrmOutputFlip>,
     dsi: Option<(DsiFrame, std::time::Instant)>,
+    /// Presence of an optional DSI contract in either bracket; malformed or
+    /// expired evidence cannot masquerade as a legacy no-mapping observation.
+    dsi_contract_seen: bool,
     game_series: Option<GameSeries>,
     live: Option<LivePresentation>,
 }
@@ -436,12 +439,15 @@ fn display_observation(data: &Value) -> Option<DisplayObservation> {
         None | Some(Value::Null) => None,
         Some(raw) => Some(LivePresentation::parse(raw)?),
     };
+    let dsi_contract_seen = mode.connector == "DSI-1" && out.get("aurora_drm_output_flip")
+        .and_then(|flip| flip.get("dsi_color")).is_some();
     Some(DisplayObservation {
         target: DisplayTarget { mode, node_id: out.get("id").and_then(Value::as_u64) },
         hdr: out.get("hdr").and_then(Value::as_bool),
         direct_scanout: None,
         output_flip: None,
         dsi: None,
+        dsi_contract_seen,
         game_series: None,
         live,
     })
@@ -449,8 +455,9 @@ fn display_observation(data: &Value) -> Option<DisplayObservation> {
 
 fn joined_display_observation(before: &Value, after: &Value) -> Option<DisplayObservation> {
     let first = display_observation(before)?;
-    let second = display_observation(after)?;
+    let mut second = display_observation(after)?;
     if first.target != second.target || first.hdr != second.hdr { return None; }
+    second.dsi_contract_seen |= first.dsi_contract_seen;
     match (first.live, second.live) {
         (None, None) => Some(second),
         (Some(a), Some(b)) if b.follows(a) => Some(second),
@@ -635,6 +642,23 @@ pub(crate) struct LiveDisplayFeedback {
     /// Read-only output evidence. Never use this as an application lease.
     pub output_flip: Option<DrmOutputFlip>,
     pub dsi_applied: Option<DsiAppliedMode>,
+    /// A formerly observed/currently advertised mapping is not confirmed.
+    pub dsi_mapping_unconfirmed: bool,
+}
+
+impl LiveDisplayFeedback {
+    pub(crate) fn color_observation(self) -> crate::bigpicture::color_pass::ColorOutputObservation {
+        use crate::bigpicture::color_pass::{ColorOutputObservation, OutputColorMapping};
+        let mapping = match self.dsi_applied {
+            Some(DsiAppliedMode::NativePq) => OutputColorMapping::NativePq,
+            Some(DsiAppliedMode::StandardPq) => OutputColorMapping::StandardPq,
+            Some(DsiAppliedMode::Auto) => OutputColorMapping::Auto,
+            None if self.dsi_mapping_unconfirmed => OutputColorMapping::Unconfirmed,
+            None => OutputColorMapping::Legacy,
+        };
+        ColorOutputObservation { managed: self.managed, hdr: self.hdr,
+            direct_scanout: self.direct_scanout, mapping }
+    }
 }
 
 #[derive(Default)]
@@ -824,8 +848,25 @@ impl FeedbackCache {
             .and(accepted.receipt.observation.direct_scanout);
         let output_flip = accepted.receipt.direct_expires.filter(|expires| now < *expires)
             .and(accepted.receipt.observation.output_flip);
-        let dsi_applied = accepted.receipt.observation.dsi.filter(|(_, expires)| now < *expires).map(|(f, _)| f.mode);
-        LiveDisplayFeedback { managed: true, hdr: accepted.receipt.observation.hdr, direct_scanout, output_flip, dsi_applied }
+        let observation = &accepted.receipt.observation;
+        let dsi_applied = observation.dsi.filter(|(_, expires)| now < *expires).map(|(f, _)| f.mode);
+        // Keep an old mapping watermark solely as a veto, never as a mode
+        // claim. The same DSI node may reconfigure or wake without changing
+        // its raw hdr flag. A new composed SDR flip, with neither bracket
+        // reporting this optional mapping, proves return to the legacy path.
+        let previous_dsi = self.last_dsi.as_ref().filter(|(old_scope, endpoint, old_target, _)|
+            old_scope.connection == scope.connection && endpoint == &accepted.receipt.connection
+            && observation.target.mode.connector == "DSI-1"
+            && old_target.mode.connector == observation.target.mode.connector
+            && (observation.target.node_id.is_none() || old_target.node_id == observation.target.node_id));
+        let composed_exit = !observation.dsi_contract_seen && observation.dsi.is_none()
+            && observation.hdr == Some(false) && direct_scanout == Some(false)
+            && previous_dsi.is_some_and(|(_, _, _, old)|
+                output_flip.is_some_and(|flip| flip.output_node == old.node && flip.present_ns > old.ns));
+        let dsi_mapping_unconfirmed = dsi_applied.is_none()
+            && (observation.dsi_contract_seen || observation.dsi.is_some() || previous_dsi.is_some() && !composed_exit);
+        LiveDisplayFeedback { managed: true, hdr: observation.hdr, direct_scanout, output_flip,
+            dsi_applied, dsi_mapping_unconfirmed }
     }
 
     // Nominal physical mode only. Unlike presentation/direct-scanout evidence,
@@ -913,7 +954,8 @@ impl ScopedDisplayReceipt {
 // the guard between the scoped plan and the actual color-pass paint.
 fn set_display_protection(sample: LiveDisplayFeedback) {
     use crate::bigpicture::color_pass;
-    color_pass::set_live_output_hdr_active(sample.hdr != Some(false));
+    color_pass::set_live_output_hdr_active(sample.hdr != Some(false)
+        || sample.color_observation().mapping.protects_sdr());
     color_pass::set_live_direct_scanout_active(sample.direct_scanout != Some(false));
 }
 
@@ -1556,6 +1598,84 @@ mod tests {
             let mut other = dual.clone(); other[0]["aurora_live_output"][k] = v;
             assert!(sample(&other, &other, at, at, 0).is_none(), "{k}");
         }
+    }
+
+    #[test]
+    fn w52_dsi_actual_mapping_protects_even_false_signal_and_releases_only_fresh_legacy() {
+        use crate::bigpicture::color_pass::OutputColorMapping;
+        let scope = fixture_scope(1, 77);
+        let now = std::time::Instant::now();
+        let at = 2_000_000_000u64;
+        let mapped = |token: &str, signal: bool| {
+            let mut output = live_fixture(500, 7, at, Some(true));
+            output[0]["hdr"] = json!(signal);
+            output[0]["aurora_drm_output_flip"] = json!({"version":1,"commit_seq":7,"present_ns":at,
+                "async":false,"dsi_color":{"version":1,"output_id":17,"activation":100,"mapping":token}});
+            output
+        };
+        let accept = |cache: &mut FeedbackCache, input: &Value, ns, time| {
+            let (observation, direct_expires) =
+                timed_display_observation(input, input, ns, ns, 0, time).unwrap();
+            let mut receipt = fixture_receipt(input, 22);
+            receipt.observation = observation;
+            receipt.direct_expires = direct_expires;
+            cache.next_due = Some(time);
+            let ticket = cache.begin(&scope, time).unwrap();
+            cache.finish(&ticket, time, Some(receipt));
+        };
+        for (token, signal, mapping) in [
+            ("native-pq", false, OutputColorMapping::NativePq),
+            ("auto", false, OutputColorMapping::Auto),
+            ("standard-pq", true, OutputColorMapping::StandardPq),
+        ] {
+            let mut cache = FeedbackCache::default();
+            let input = mapped(token, signal);
+            accept(&mut cache, &input, at, now);
+            let observation = cache.snapshot(&scope, now).color_observation();
+            assert_eq!(observation.hdr, Some(signal));
+            assert_eq!(observation.mapping, mapping);
+            assert!(observation.hdr_protected(false, false));
+            let expired = cache.snapshot(&scope, now + DISPLAY_PRESENT_TTL).color_observation();
+            assert_eq!(expired.hdr, Some(signal), "raw GET_OUTPUTS has its own freshness");
+            assert_eq!(expired.mapping, OutputColorMapping::Unconfirmed);
+            assert!(expired.hdr_protected(false, false));
+            let resumed = cache.snapshot(&fixture_scope(2, 77), now).color_observation();
+            assert_eq!(resumed.hdr, None);
+            assert!(!resumed.mapping.confirmed_hdr());
+            assert!(resumed.hdr_protected(false, false));
+        }
+        let mut cache = FeedbackCache::default();
+        let active = mapped("auto", false);
+        accept(&mut cache, &active, at, now);
+        // Dropping the optional mapping on the same physical flip is not a
+        // proof that the current mapping went back to ordinary SDR.
+        let mut absent = active.clone();
+        absent[0]["aurora_drm_output_flip"].as_object_mut().unwrap().remove("dsi_color");
+        let t = now + Duration::from_millis(1);
+        accept(&mut cache, &absent, at + 1, t);
+        assert_eq!(cache.snapshot(&scope, t).color_observation().mapping, OutputColorMapping::Unconfirmed);
+
+        let ns = at + 100_000_000;
+        let mut composed = live_fixture(500, 8, ns, Some(false));
+        composed[0]["aurora_drm_output_flip"] = json!({"version":1,"commit_seq":8,"present_ns":ns,"async":false});
+        let t = now + Duration::from_millis(100);
+        accept(&mut cache, &composed, ns, t);
+        let exit = cache.snapshot(&scope, t).color_observation();
+        assert_eq!(exit.mapping, OutputColorMapping::Legacy);
+        assert_eq!(exit.hdr, Some(false));
+        assert!(!exit.hdr_protected(false, false));
+        assert!(exit.hdr_protected(true, false), "independent protection still vetoes");
+
+        // A malformed advertised mapping is unknown even before any prior
+        // valid mapping has been accepted, not a legacy SDR authorization.
+        let mut invalid = mapped("unknown", false);
+        let mut cache = FeedbackCache::default();
+        accept(&mut cache, &invalid, at, now);
+        assert_eq!(cache.snapshot(&scope, now).color_observation().mapping, OutputColorMapping::Unconfirmed);
+        invalid[0]["aurora_drm_output_flip"].as_object_mut().unwrap().remove("dsi_color");
+        let mut legacy = FeedbackCache::default();
+        accept(&mut legacy, &invalid, at, now);
+        assert_eq!(legacy.snapshot(&scope, now).color_observation().mapping, OutputColorMapping::Legacy);
     }
 
     #[test]

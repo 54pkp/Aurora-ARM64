@@ -22,6 +22,7 @@ use super::system::accessibility::{
 };
 use egui::{Color32, CornerRadius, Id, LayerId, Order, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
+use i18n::t;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod advanced_night;
@@ -30,7 +31,8 @@ pub(crate) use advanced_night::{
     paint_root_color_pass, retire_root_night, with_advanced_night,
 };
 
-/// Process-wide live output HDR state reported by Sway `OutputSummary` (`hdr == Some(true)`).
+/// Process-wide protection latch, not a report of display signaling or a
+/// claim about currently applied mapping. Unknown managed output is protected.
 static LIVE_OUTPUT_HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Process-wide live fullscreen DRM direct-scanout state reported by compositor feedback.
 static LIVE_DIRECT_SCANOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -48,13 +50,13 @@ pub(crate) fn dsi_hdr_650_available(
         && output_hdr == Some(true) && matching_plane
 }
 
-/// Updates whether the active display output is currently scanning out HDR.
+/// Sets the serialized output protection veto (including unknown/mapped HDR).
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn set_live_output_hdr_active(active: bool) {
     LIVE_OUTPUT_HDR_ACTIVE.store(active, Ordering::Release);
 }
 
-/// Returns `true` when the active display output was reported as HDR.
+/// Returns the output protection veto, not evidence of an actual HDR mode.
 pub(crate) fn live_output_hdr_active() -> bool {
     LIVE_OUTPUT_HDR_ACTIVE.load(Ordering::Acquire)
 }
@@ -78,6 +80,74 @@ pub(crate) fn scoped_color_feedback_for_wake(
 ) -> Option<crate::odin_sway::feedback::LiveDisplayFeedback> {
     let receipt = crate::odin_sway::feedback::live_display_feedback(wake);
     (crate::odin_resume::recovery::global_wake_epoch() == wake).then_some(receipt)
+}
+
+/// Applied output mapping evidence is independent of the compositor's raw
+/// HDR image-description/signaling flag. Legacy has no applied DSI receipt;
+/// Unconfirmed means one is required but not currently proven.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OutputColorMapping {
+    #[default]
+    Legacy,
+    Unconfirmed,
+    NativePq,
+    StandardPq,
+    Auto,
+}
+
+impl OutputColorMapping {
+    pub(crate) fn protects_sdr(self) -> bool { self != Self::Legacy }
+
+    pub(crate) fn confirmed_hdr(self) -> bool {
+        matches!(self, Self::NativePq | Self::StandardPq | Self::Auto)
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::NativePq => format!("{} PQ", t!("Native")),
+            Self::StandardPq => "HDR10 (PQ)".to_owned(),
+            Self::Auto => format!("{} HDR", t!("Auto")),
+            Self::Legacy | Self::Unconfirmed => t!("Unknown").to_owned(),
+        }
+    }
+}
+
+/// Same accepted broker observation for the UI readout, plan and final paint.
+/// Keep raw `hdr` for signaling consumers; it is not a mapping or policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColorOutputObservation {
+    pub(crate) managed: bool,
+    pub(crate) hdr: Option<bool>,
+    pub(crate) direct_scanout: Option<bool>,
+    pub(crate) mapping: OutputColorMapping,
+}
+
+impl ColorOutputObservation {
+    pub(crate) fn hdr_protected(self, independent: bool, unmanaged_legacy: bool) -> bool {
+        independent || self.mapping.protects_sdr()
+            || if self.managed { self.hdr != Some(false) } else { unmanaged_legacy }
+    }
+
+    pub(crate) fn mapping_unconfirmed(self) -> bool {
+        self.mapping == OutputColorMapping::Unconfirmed
+            || self.managed && self.hdr.is_none() && !self.mapping.confirmed_hdr()
+    }
+
+    pub(crate) fn signaling_label(self) -> &'static str {
+        match self.hdr {
+            Some(true) => t!("HDR on"),
+            Some(false) => t!("SDR"),
+            None => t!("Unknown"),
+        }
+    }
+
+    pub(crate) fn signaling_readout(self) -> String {
+        format!("{} · {}", t!("HDR signaling"), self.signaling_label())
+    }
+
+    pub(crate) fn mapping_readout(self) -> String {
+        format!("{} · {}", t!("Applied color mapping"), self.mapping.label())
+    }
 }
 
 /// Stable parts of the broker's observed output readback. An output flip is
@@ -950,12 +1020,7 @@ mod tint_guard {
     ) -> Option<u8> {
         (!live_hdr && !direct_scanout && alpha != 0 && max != 0).then_some(alpha.min(max))
     }
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(super) struct ScopedOutput {
-        pub(super) managed: bool,
-        pub(super) hdr: Option<bool>,
-        pub(super) direct_scanout: Option<bool>,
-    }
+    pub(super) type ScopedOutput = super::ColorOutputObservation;
 
     pub(super) fn visible_alpha_for_output(
         alpha: u8,
@@ -968,7 +1033,7 @@ mod tint_guard {
         visible_alpha(
             alpha,
             max,
-            hdr_latched || (observation.managed && observation.hdr != Some(false)),
+            hdr_latched || observation.hdr_protected(false, false),
             direct_latched || (observation.managed && observation.direct_scanout != Some(false)),
         )
     }
@@ -997,11 +1062,7 @@ fn live_tier2_alpha(alpha: u8) -> Option<u8> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (wake, observation) = {
         let wake = crate::odin_resume::recovery::global_wake_epoch();
-        let observation = scoped_color_feedback_for_wake(wake).map(|sample| tint_guard::ScopedOutput {
-            managed: sample.managed,
-            hdr: sample.hdr,
-            direct_scanout: sample.direct_scanout,
-        });
+        let observation = scoped_color_feedback_for_wake(wake).map(|sample| sample.color_observation());
         (wake, observation)
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1094,11 +1155,7 @@ pub(super) mod native_drawer {
         pub(in crate::bigpicture) fn capture() -> Self {
             let wake = crate::odin_resume::recovery::global_wake_epoch();
             let sample = scoped_color_feedback_for_wake(wake);
-            let evidence = sample.map(|sample| tint_guard::ScopedOutput {
-                managed: sample.managed,
-                hdr: sample.hdr,
-                direct_scanout: sample.direct_scanout,
-            });
+            let evidence = sample.map(|sample| sample.color_observation());
             let output = sample.as_ref().and_then(color_output_identity);
             Self { wake, evidence, output }
         }
@@ -1409,6 +1466,7 @@ pub(super) mod native_drawer {
                 managed: true,
                 hdr: Some(false),
                 direct_scanout: Some(false),
+                ..Default::default()
             }
         }
 
@@ -1434,11 +1492,22 @@ pub(super) mod native_drawer {
                 evidence: Some(tint_guard::ScopedOutput { hdr: Some(true), ..known }),
                 ..sdr
             };
+            let mapped = |mapping| PaintOutput {
+                evidence: Some(tint_guard::ScopedOutput { mapping, ..known }), ..sdr
+            };
+            let native = mapped(OutputColorMapping::NativePq);
+            let auto = mapped(OutputColorMapping::Auto);
+            let unconfirmed = mapped(OutputColorMapping::Unconfirmed);
             let resumed = PaintOutput { wake: 8, ..sdr };
             let mut last = None;
             for (next, changed) in [
                 (Some(sdr), true),
                 (Some(sdr), false), // equivalent fresh broker evidence
+                (Some(native), true), // same output and raw false, mapping changed
+                (Some(native), false),
+                (Some(auto), true),
+                (Some(unconfirmed), true), // expired mapping retires the drawable
+                (Some(sdr), true), // actual composed exit permits fresh repaint
                 (Some(different_output), true), // equal SDR flags/wake, different output
                 (Some(new_activation), true), // same physical node after reactivation
                 (Some(no_output_identity), true),
@@ -1661,6 +1730,12 @@ pub(super) mod native_drawer {
                 ),
                 None
             );
+            for mapping in [OutputColorMapping::NativePq, OutputColorMapping::StandardPq,
+                OutputColorMapping::Auto, OutputColorMapping::Unconfirmed] {
+                assert_eq!(gate(true, Some(tint_guard::ScopedOutput { mapping, ..known }),
+                    false, false, false), None);
+            }
+            assert!(gate(true, Some(known), false, false, false).is_some());
             for mode in [Some(true), None] {
                 assert_eq!(
                     gate(
@@ -1989,8 +2064,8 @@ mod tests {
         let ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, alpha], .. } = plan else {
             panic!("expected SDR tint");
         };
-        let sdr = ScopedOutput { managed: true, hdr: Some(false), direct_scanout: Some(false) };
-        let expired = ScopedOutput { managed: true, hdr: None, direct_scanout: None };
+        let sdr = ScopedOutput { managed: true, hdr: Some(false), direct_scanout: Some(false), ..Default::default() };
+        let expired = ScopedOutput { managed: true, hdr: None, direct_scanout: None, ..Default::default() };
         let ctx = egui::Context::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 480.0));
         for (output, hdr_latched, direct_latched, expected) in [
@@ -1998,6 +2073,10 @@ mod tests {
             (Some(expired), false, false, None),
             (Some(ScopedOutput { direct_scanout: None, ..sdr }), false, false, None),
             (Some(ScopedOutput { hdr: Some(true), ..sdr }), false, false, None),
+            (Some(ScopedOutput { mapping: OutputColorMapping::NativePq, ..sdr }), false, false, None),
+            (Some(ScopedOutput { mapping: OutputColorMapping::Auto, ..sdr }), false, false, None),
+            (Some(ScopedOutput { hdr: Some(true), mapping: OutputColorMapping::StandardPq, ..sdr }), false, false, None),
+            (Some(ScopedOutput { mapping: OutputColorMapping::Unconfirmed, ..sdr }), false, false, None),
             (Some(ScopedOutput { direct_scanout: Some(true), ..sdr }), false, false, None),
             (None, false, false, None), // wake changed between plan and paint
             (Some(sdr), true, false, None), // native OUTPUT revoke still has veto
