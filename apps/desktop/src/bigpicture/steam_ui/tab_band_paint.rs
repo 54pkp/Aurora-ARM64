@@ -740,8 +740,8 @@ mod w37_tab_band_tests {
                 band.min + vec2(105.0, 9.0),
                 band.max - vec2(50.0, 0.0),
             );
-            let sample = |clip: Rect, active, focus| {
-                let mut hits = Vec::new();
+            let sample = |clip: Rect, active: usize, focus: usize| {
+                let mut hits: Vec<Rect> = Vec::new();
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                     ..Default::default() }, |ui| {
                     let painter = ui.painter().with_clip_rect(clip);

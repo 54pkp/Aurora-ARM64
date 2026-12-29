@@ -2556,6 +2556,7 @@ mod tests {
             ram_total_mib: Some(16384),
             vram_used_mib: None,
             vram_total_mib: None,
+            host_sensors: None,
             battery_percent: Some(f32::NAN),
             pack: PackReadout { terminal_watts: Some(-5.0), ..Default::default() },
             battery_eta_mins: None,
