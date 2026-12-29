@@ -6610,9 +6610,11 @@ fn restore_closed_bt_pair(
         if known != refresh && row.id() == known && bound.same_object(ticket)));
     let origin = if rows.len() == 1 { known } else { rows.clear(); refresh };
     let parked = Some(BtPresentedRow::Device(bound.ticket.clone()));
+    // Reading the frame number inside data_mut would re-enter the Context lock.
+    let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| d.insert_temp(key, BtPublication {
         visit: BtPresentedVisit { scope, rows },
-        frame: ctx.cumulative_frame_nr(),
+        frame,
         parked,
     }));
     bp.osk.reset_focus();
@@ -8622,17 +8624,28 @@ mod wave8_settings_tests {
             let return_from = if case == "moved" { Id::unique("another-bluetooth-row") } else { old.id() };
             restore_modal_origin(&mut bp, return_from);
 
+            let mut close_frame = None;
             let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, false);
+                close_frame = Some(ctx.cumulative_frame_nr());
                 assert_eq!(restore_closed_bt_pair(&mut bp, &ctx, &session, scope, false, at),
                     case != "moved");
             });
             output.textures_delta.clear();
+            let publication_key = Id::unique(("bp-bt-presented-root", scope.viewport));
+            let publication = ctx.data(|d| d.get_temp::<BtPublication>(publication_key));
             if case == "moved" {
                 assert_eq!(bp.focus.current, Some(return_from));
+                assert!(publication.is_none(), "user movement must not park an old ticket");
                 continue;
             }
             assert_eq!(bp.focus.current, Some(bt_forget_refresh_origin()));
+            let publication = publication.expect("pair close parks only the original row");
+            assert_eq!(Some(publication.frame), close_frame);
+            assert_eq!(publication.visit.scope, scope);
+            assert!(publication.visit.rows.is_empty());
+            assert!(matches!(publication.parked,
+                Some(BtPresentedRow::Device(ref ticket)) if ticket == &old));
             let mut waiting = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, false);
                 publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: vec![] }, true);
