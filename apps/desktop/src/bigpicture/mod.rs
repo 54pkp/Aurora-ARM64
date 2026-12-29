@@ -8448,6 +8448,10 @@ impl BigPicture {
         let restoring_running_controller=menu::sync_running_controller_return(self,app,&ctx,now);
         self.sync_voice_routes(&app.state, now);
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
+        if !app.demo {
+            let target = self.page().chat_target();
+            chat_drafts::fence_composer_input(self, &ctx, &app.state, app.qam_identity_epochs().0, target);
+        }
         self.poll_clock_sync(&ctx);
         let (reduced_motion, _, _) = {
             let acc = self.settings.ensure_accessibility_loaded();

@@ -339,6 +339,69 @@ struct ReaderView {
     online: bool,
 }
 
+// An input admission, not a history cursor. Keep only identities and a Boolean
+// IME retirement marker across an account bind; never retain candidate text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ComposerScope {
+    owner: SteamId,
+    target: Option<ChatTarget>,
+    login: u64,
+    epoch: u64,
+    visit: u64,
+    wake: u64,
+    viewport: egui::ViewportId,
+    online: bool,
+    focused: bool,
+}
+
+#[derive(Default)]
+struct ComposerInput {
+    scope: Option<ComposerScope>,
+    frame: Option<(egui::ViewportId, u64)>,
+    retired_ime: bool,
+}
+
+fn composer_wake_epoch() -> u64 {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    { crate::odin_resume::recovery::global_wake_epoch() }
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    { 0 }
+}
+
+pub(super) fn fence_composer_input(
+    bp: &mut super::BigPicture,
+    ctx: &egui::Context,
+    state: &client::State,
+    login: u64,
+    target: Option<ChatTarget>,
+) {
+    if !bp.is_steam_skin() || bp.in_game() {
+        return;
+    }
+    let target = target.filter(|_| state.steam_id != 0
+        && state.phase == client::state::Phase::LoggedIn && state.account != "demo");
+    let scope = ComposerScope {
+        owner: state.steam_id,
+        target,
+        login,
+        epoch: state.launch_epoch,
+        visit: bp.page_focus_epoch,
+        wake: composer_wake_epoch(),
+        viewport: ctx.viewport_id(),
+        online: state.online(),
+        focused: super::handoff::focused(ctx),
+    };
+    if bp.drafts.observe_composer_input(ctx, scope)
+        && target.is_some_and(|target| super::typing_target_id(bp, &super::Page::Chat(target))
+            == Some(egui::Id::unique(("bp-osk-chat", target))))
+    {
+        // Clear the uncommitted Pinyin word, not the committed draft, mark, or
+        // selection. The edit frame cannot be reinterpreted by overlay caps.
+        bp.osk.retire_for_physical_text();
+        bp.osk.reserve_physical_draft_frame(ctx);
+    }
+}
+
 // Same-frame editing hint only. Keep bounded scalar offsets, not an extra
 // copy of the draft, and never hand them to another reader or text revision.
 struct SanitizedCaret {
@@ -563,6 +626,7 @@ pub(super) struct Drafts {
     offline: bool,
     system_preedit: bool,
     reader: Option<ReaderView>,
+    composer_input: ComposerInput,
     reader_needs_paint: bool,
     retired_reader_frame: Option<u64>,
     reader_wait_for_neutral: bool,
@@ -592,7 +656,8 @@ impl Drafts {
             if owner == 0 {
                 let blocked_recovery = std::mem::take(&mut self.blocked_recovery);
                 let emoticon_input = self.emoticon_input.take();
-                *self = Self { blocked_recovery, emoticon_input, ..Self::default() };
+                let composer_input = std::mem::take(&mut self.composer_input);
+                *self = Self { blocked_recovery, emoticon_input, composer_input, ..Self::default() };
             }
             return false;
         }
@@ -613,8 +678,10 @@ impl Drafts {
             }
         };
         let emoticon_input = self.emoticon_input.take();
+        let mut composer_input = std::mem::take(&mut self.composer_input);
+        composer_input.retired_ime |= self.system_preedit;
         *self = Self {
-            owner, disk, blocked_recovery, recovery_unavailable, emoticon_input,
+            owner, disk, blocked_recovery, recovery_unavailable, emoticon_input, composer_input,
             ..Self::default()
         };
         switched
@@ -637,6 +704,87 @@ impl Drafts {
                 }
             }
         }
+    }
+
+    fn observe_composer_input(&mut self, ctx: &egui::Context, scope: ComposerScope) -> bool {
+        let old = self.composer_input.scope.replace(scope);
+        let frame = (scope.viewport, ctx.cumulative_frame_nr());
+        let changed = old.is_some_and(|old| old != scope
+            && (old.target.is_some() || scope.target.is_some()));
+        if changed {
+            self.composer_input.retired_ime |= self.system_preedit;
+            self.reader_needs_paint = true;
+            self.overlay_opener = None;
+            self.emoticon_search = Default::default();
+            self.quick_picker = None;
+            self.quick_undo = None;
+            self.sanitized_caret = None;
+            self.composer_input.frame = Some(frame);
+        }
+
+        let boundary = self.composer_input.frame == Some(frame);
+        let retired = scope.target.is_some() && self.composer_input.retired_ime;
+        if !boundary && !retired { return false; }
+        // The compositor may deliver the terminal event on a later frame,
+        // even after the draft object has been rebound. Retire that packet
+        // together with its text and confirmation, not just the painted box.
+        let late = ctx.input_mut(|input| {
+            let mut late = false;
+            input.events.retain(|event| {
+                let egui::Event::Ime(ime) = event else { return true; };
+                if !boundary && !late && !self.composer_input.retired_ime { return true; }
+                // An enabled lifecycle at the front of a settled packet
+                // explicitly starts the next IME session, including preedit
+                // delivered alongside it. A packet with any stale prefix
+                // stays quarantined even if it also contains a new lifecycle.
+                if !boundary && !late && matches!(ime, egui::ImeEvent::Enabled) {
+                    self.composer_input.retired_ime = false;
+                    return true;
+                }
+                late = true;
+                match ime {
+                    egui::ImeEvent::Preedit { text, .. } if !text.is_empty() => {
+                        self.composer_input.retired_ime = true;
+                    }
+                    egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
+                        self.composer_input.retired_ime = false;
+                    }
+                    // Only a fresh enabled lifecycle on a settled frame may
+                    // end retirement without an old terminal packet.
+                    egui::ImeEvent::Enabled if !boundary => {
+                        self.composer_input.retired_ime = false;
+                    }
+                    _ => {}
+                }
+                false
+            });
+            if boundary || late {
+                input.events.retain(|event| !matches!(event,
+                    egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy
+                    | egui::Event::Cut | egui::Event::Key {
+                        key: egui::Key::Enter | egui::Key::Space | egui::Key::Backspace
+                            | egui::Key::Delete | egui::Key::Home | egui::Key::End,
+                        ..
+                    }
+                ));
+            }
+            late
+        });
+        if !(boundary || late) { return false; }
+        self.system_preedit = false;
+        self.composer_input.frame = Some(frame);
+        self.wake = Some(ctx.clone());
+        self.cancel_confirmation();
+        ctx.request_repaint();
+        true
+    }
+
+    fn composer_edge_retired(&self) -> bool {
+        let input = &self.composer_input;
+        input.scope.is_some_and(|scope| scope.target.is_some()
+            && scope.wake != composer_wake_epoch())
+            || input.frame.zip(self.wake.as_ref()).is_some_and(|((viewport, frame), ctx)|
+                viewport == ctx.viewport_id() && frame == ctx.cumulative_frame_nr())
     }
 
     pub(super) fn observe_reader(
@@ -689,7 +837,8 @@ impl Drafts {
     }
 
     fn reader_edge_retired(&self) -> bool {
-        self.reader_needs_paint || self.reader_wait_for_neutral || self.retired_reader_frame.zip(self.wake.as_ref())
+        self.composer_edge_retired() || self.reader_needs_paint || self.reader_wait_for_neutral
+            || self.retired_reader_frame.zip(self.wake.as_ref())
             .is_some_and(|(frame, ctx)| frame == ctx.cumulative_frame_nr())
     }
 
@@ -971,6 +1120,7 @@ impl Drafts {
         self.owner != 0
             && self.target == Some(target)
             && self.reader.is_some_and(|view| view.target == target && view.owner == self.owner)
+            && !self.composer_edge_retired()
             && !self.reader_needs_paint
             && !self.reader_wait_for_neutral
             && self.retired_reader_frame != Some(frame)
@@ -1047,6 +1197,7 @@ impl Drafts {
         self.emoticon_search = Default::default();
         self.quick_picker = None;
         self.quick_undo = None;
+        self.composer_input.retired_ime |= self.system_preedit;
         self.system_preedit = false;
         if self.owner != 0 && self.target.is_some() && self.suspended.is_none() {
             // Measure the same prefix after normalization (e.g., CRLF becomes
@@ -1133,6 +1284,7 @@ impl Drafts {
         self.send_limit_reached = false;
         let _ = self.resume();
         self.reader_needs_paint |= self.reader.is_some();
+        self.composer_input.retired_ime |= self.system_preedit;
         self.system_preedit = false;
         self.checkpoint(true);
         let prior_seen = self.disk.as_ref().filter(|disk| !disk.read_failed).map(|disk| disk.seen.clone());
@@ -1751,6 +1903,112 @@ mod tests {
             assert!(d.take_send(1, target, true, false).is_none());
             assert!(d.system_preedit);
             assert_eq!(d.text, "\u{7532}\u{4e59}");
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_composer_suspend_room_and_login_retire_only_the_old_input() {
+        let ctx = egui::Context::default();
+        let mut d = Drafts::default();
+        let first = Group(3, 4);
+        let next = Group(3, 5);
+        d.bind(1);
+        d.select(Some(first));
+        d.text = "原草稿 🎮".into();
+        d.remember_caret(first, 2);
+        let mut scope = ComposerScope {
+            owner: 1, target: Some(first), login: 10, epoch: 3, visit: 2,
+            wake: composer_wake_epoch(), viewport: egui::ViewportId::ROOT,
+            online: true, focused: true,
+        };
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!d.observe_composer_input(ui.ctx(), scope));
+            d.system_preedit(true);
+        }).textures_delta.clear();
+
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        // A wake with the same login/room can retire the edit independently
+        // from the connected flag. The next batch is still not a fresh send.
+        scope.wake = scope.wake.wrapping_add(1);
+        ctx.run_ui(egui::RawInput { events: vec![enter.clone()], ..Default::default() }, |ui| {
+            assert!(d.observe_composer_input(ui.ctx(), scope));
+            assert!(ui.input(|i| i.events.is_empty()));
+            d.render_connected(first, true);
+            d.request(first);
+            assert!(d.pending.is_none() && d.composer_input.retired_ime);
+            assert_eq!((&*d.text, d.composer_caret(first)), ("原草稿 🎮", 2));
+        }).textures_delta.clear();
+
+        scope.target = Some(next);
+        scope.visit += 1;
+        scope.wake = composer_wake_epoch();
+        scope.online = false;
+        d.select(Some(next));
+        d.text = "另一频道".into();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(d.observe_composer_input(ui.ctx(), scope));
+            assert_eq!(d.text, "另一频道");
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput {
+            events: vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("迟到的旧组合".into())),
+                egui::Event::Text("旧组合尾巴".into()), enter,
+            ], ..Default::default()
+        }, |ui| {
+            assert!(d.observe_composer_input(ui.ctx(), scope));
+            assert!(ui.input(|i| i.events.is_empty()));
+            assert_eq!(d.text, "另一频道");
+            assert!(!d.composer_input.retired_ime);
+        }).textures_delta.clear();
+
+        scope.target = Some(first);
+        scope.visit += 1;
+        d.select(Some(first));
+        assert_eq!((&*d.text, d.composer_caret(first)), ("原草稿 🎮", 2));
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(d.observe_composer_input(ui.ctx(), scope));
+            d.system_preedit(true);
+        }).textures_delta.clear();
+        scope.owner = 0;
+        scope.target = None;
+        scope.login += 1;
+        d.bind(0);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(d.observe_composer_input(ui.ctx(), scope));
+        }).textures_delta.clear();
+
+        scope.owner = 2;
+        scope.target = Some(first);
+        scope.online = true;
+        scope.login += 1;
+        d.bind(2);
+        d.select(Some(first));
+        assert!(d.text.is_empty() && !d.has(next));
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(d.observe_composer_input(ui.ctx(), scope));
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Ime(egui::ImeEvent::Commit("前账号".into()))],
+            ..Default::default()
+        }, |ui| {
+            assert!(d.observe_composer_input(ui.ctx(), scope));
+            assert!(ui.input(|i| i.events.is_empty()));
+            assert!(d.text.is_empty() && d.pending.is_none());
+        }).textures_delta.clear();
+
+        let fresh = egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "xin".into(), active_range_chars: None,
+        });
+        ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Ime(egui::ImeEvent::Enabled), fresh],
+            ..Default::default()
+        }, |ui| {
+            assert!(!d.observe_composer_input(ui.ctx(), scope));
+            assert!(ui.input(|i| i.events.len() == 2));
+            assert!(d.text.is_empty() && d.pending.is_none());
         }).textures_delta.clear();
     }
 
