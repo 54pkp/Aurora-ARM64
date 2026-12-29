@@ -47,7 +47,8 @@ use std::time::{Duration, Instant};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const LOST_TIMEOUT: Duration = Duration::from_secs(15);
 const TALKING_LEVEL: f32 = 0.012;
-const TALKING_HOLD: u32 = 15;
+// 15 nominal 20 ms frames, even when no more callbacks are delivered.
+const TALKING_HOLD: Duration = Duration::from_millis(300);
 const QUEUE_FRAMES: usize = 2;
 // A bounded frame count is not a latency bound when the worker is stalled.
 // Match the native PipeWire continuity budget at this independent queue edge.
@@ -157,6 +158,9 @@ struct Gate {
     connected: bool,
     muted: bool,
     generation: u64,
+    // A mute or new PTT press retires media, not the explicit grant. An
+    // observed fault still owns that grant, but never a replacement grant.
+    consent_generation: u64,
     key: Option<String>,
     input: Option<String>,
     input_route: Option<DeviceRoute>,
@@ -167,7 +171,8 @@ struct Gate {
 impl Gate {
     fn new(config: &EngineConfig) -> Self {
         Self { stop: false, consent: false, pad_scope:None, joined: false, connected: false,
-            muted: config.muted, generation: 1, key: config.push_to_talk.clone(), input: config.input.clone(),
+            muted: config.muted, generation: 1, consent_generation: 0,
+            key: config.push_to_talk.clone(), input: config.input.clone(),
             input_route: None, input_checked: false, capture_context: None, live_capture: None }
     }
     fn cut(&mut self) {
@@ -581,6 +586,7 @@ impl Engine {
             gate.input_checked = false;
             gate.consent = true;
             gate.cut();
+            gate.consent_generation = gate.generation;
             self.shared.reset_key();
         }
     }
@@ -764,13 +770,15 @@ fn next_fresh_capture(frames: &Receiver<CapturedFrame>, now: PcmTime) -> Option<
 
 struct Capture {
     permit: Permit,
+    consent_generation: u64,
     // Drop stream first; the callback's only producer disappears before the queue.
     stream: Arc<InputStream>,
     frames: Receiver<CapturedFrame>,
     pinned_route: Option<DeviceRoute>,
     proof: Option<InputCaptureProof>,
 }
-fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&DeviceRoute>, shared: &Arc<Shared>, permit: Permit) -> Result<Capture, String> {
+fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&DeviceRoute>,
+    shared: &Arc<Shared>, permit: Permit, consent_generation: u64) -> Result<Capture, String> {
     let (tx, frames) = mpsc::sync_channel(QUEUE_FRAMES);
     let shared = Arc::clone(shared);
     let stream = backend.open_input_pinned(device, expected, Box::new(move |pcm| {
@@ -795,10 +803,12 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
         }
     }
     if let Some(error) = stream.failure() { return Err(error); }
-    Ok(Capture { permit, stream: Arc::new(Mutex::new(stream)), frames, pinned_route: expected.cloned(), proof: None })
+    Ok(Capture { permit, consent_generation, stream: Arc::new(Mutex::new(stream)),
+        frames, pinned_route: expected.cloned(), proof: None })
 }
 
-fn capture_fault(c: &Capture) -> Option<String> {
+fn capture_fault(gate: &Gate, c: &Capture) -> Option<String> {
+    if !gate.consent || gate.consent_generation != c.consent_generation { return None; }
     let stream = c.stream.lock().unwrap_or_else(|p| p.into_inner());
     stream.failure().or_else(||
         c.pinned_route.as_ref().filter(|p| stream.route().as_ref() != Some(*p))
@@ -1176,25 +1186,27 @@ struct AudioSender {
     base_time: u32,
     last_samples: Option<u64>,
     gain: f32,
-    talking: u32,
+    last_speech: Option<PcmTime>,
 }
 impl AudioSender {
     fn new(gain: f32, ssrc: u32) -> Self {
         Self { encoder: None, seq: (ssrc as u64 ^ std::process::id() as u64) & 0x3fff,
-            origin: Instant::now(), base_time: ssrc.rotate_left(13), last_samples: None, gain: finite_gain(gain), talking: 0 }
+            origin: Instant::now(), base_time: ssrc.rotate_left(13), last_samples: None,
+            gain: finite_gain(gain), last_speech: None }
     }
     fn begin(&mut self) -> Result<(), String> { self.encoder = Some(Encoder::new()?); Ok(()) }
-    fn clear(&mut self) { self.encoder = None; self.talking = 0; }
+    fn clear(&mut self) { self.encoder = None; self.last_speech = None; }
+    fn talking_at(&self, now: PcmTime) -> bool {
+        self.last_speech.is_some_and(|speech| !now.exceeds(speech, TALKING_HOLD))
+    }
     // Called only under the same gate+PTT lock as the transport's bounded step.
-    fn frame(&mut self, pcm: &[f32], transport: &mut dyn Transport) -> Result<(), String> {
+    fn frame(&mut self, frame: &CapturedFrame, transport: &mut dyn Transport) -> Result<(), String> {
         let mut out = [0f32; FRAME];
         let mut power = 0.0;
-        for (o,s) in out.iter_mut().zip(pcm) {
+        for (o, s) in out.iter_mut().zip(&frame.pcm) {
             *o = (*s * self.gain).clamp(-1.0,1.0);
             power += *o * *o;
         }
-        self.talking = if (power / FRAME as f32).sqrt() > TALKING_LEVEL { TALKING_HOLD }
-            else { self.talking.saturating_sub(1) };
         let mut packet = [0u8; 500];
         let Some(encoder) = self.encoder.as_mut() else { return Err("voice encoder not open".into()); };
         let n = encoder.encode(&out, &mut packet)?;
@@ -1209,6 +1221,11 @@ impl AudioSender {
         if n != 0 {
             transport.send_audio(self.seq, time, &packet[..n]);
             self.seq = self.seq.wrapping_add(1);
+            if (power / FRAME as f32).sqrt() > TALKING_LEVEL {
+                // A delayed but still fresh frame cannot extend the lamp
+                // as if it had just been captured on this transport poll.
+                self.last_speech = Some(frame.captured_at);
+            }
         }
         Ok(())
     }
@@ -1282,6 +1299,15 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         let mut capture_events = Vec::new();
         {
             let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
+            if gate.stop || shared.retired.load(Ordering::Acquire) { break 'worker; }
+            // Inspect the exact old pipe even if a key or mute edge already
+            // cut its media permit. Dropping it first would hide an observed
+            // wake/route fault and let the same grant reopen an identical pin.
+            if let Some(e) = capture.as_ref().and_then(|c| capture_fault(&gate, c)) {
+                mic_error = Some((gate.capture_context, e));
+                gate.revoke();
+                shared.reset_key();
+            }
             let permit = gate.current();
             if capture.as_ref().map(|c: &Capture| c.permit) != permit || transport_epoch.is_some_and(|e| Some(e) != permit) {
                 gate.live_capture = None;
@@ -1309,11 +1335,13 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     }
                 }
             }
-            if let Some(permit) = gate.current() && capture.is_none() {
+            if !shared.retired.load(Ordering::Acquire)
+                && let Some(permit) = gate.current() && capture.is_none() {
                 let result = if gate.capture_context.is_some() && gate.input_route.is_none() {
                     Err("No service-verified microphone route is available".into())
                 } else {
-                    sender.begin().and_then(|()| open_mic(backend.as_ref(), gate.input.as_deref(), gate.input_route.as_ref(), &shared, permit))
+                    sender.begin().and_then(|()| open_mic(backend.as_ref(), gate.input.as_deref(),
+                        gate.input_route.as_ref(), &shared, permit, gate.consent_generation))
                 };
                 match result {
                     Ok(mut stream) if !shared.retired.load(Ordering::Acquire) && gate.current() == Some(permit) => {
@@ -1357,15 +1385,6 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         }
                         sender.clear();
                     }
-                }
-            }
-            if let Some(e) = capture.as_ref().and_then(capture_fault) {
-                mic_error = Some((gate.capture_context, e));
-                gate.revoke(); shared.reset_key();
-                match clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut()) {
-                    Ok(Some(proof)) => capture_events.push(EngineEvent::InputCaptureClosed(proof)),
-                    Ok(None) => {}
-                    Err(e) => { failure = Some(e); break 'worker; }
                 }
             }
         }
@@ -1413,7 +1432,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     transport_epoch = None;
                 }
                 if let Some(c) = capture.as_ref() {
-                    if let Some(error) = capture_fault(c) {
+                    if let Some(error) = capture_fault(&gate, c) {
                         final_fault = Some(error);
                         return Ok(());
                     }
@@ -1421,13 +1440,14 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         && let Some(frame) = next_fresh_capture(&c.frames, PcmTime::now())
                     {
                         transport_epoch = permitted;
-                        sender.frame(&frame.pcm, transport.as_mut())?;
+                        sender.frame(&frame, transport.as_mut())?;
                     }
                 }
                 // Encoding may have raced native route retirement. The
                 // transport stages encoded bytes until step: purge instead
                 // of flushing this or any previously held packet on loss.
-                if transport_epoch.is_some() && let Some(error) = capture.as_ref().and_then(capture_fault) {
+                if transport_epoch.is_some()
+                    && let Some(error) = capture.as_ref().and_then(|c| capture_fault(&gate, c)) {
                     final_fault = Some(error);
                     return Ok(());
                 }
@@ -1532,7 +1552,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
             let Some(now) = shared.with_talking_generation(|generation, rx, permit| {
                 // The sender's talk hangover belongs to the permit of the
                 // frame that produced it, not a later mute/unmute or PTT press.
-                let me = sender.talking > 0 && permit.is_some() && permit == transport_epoch
+                let me = sender.talking_at(PcmTime::now()) && permit.is_some() && permit == transport_epoch
                     && (rx.scope.is_none() || generation.capture_live);
                 rx.talking_event(me, generation)
             }) else { continue; };
@@ -1641,10 +1661,12 @@ mod tests {
         release_old_output: AtomicBool,
         events: Mutex<Vec<LinkEvent>>,
         callbacks: Mutex<Vec<OnFrame>>,
+        input_lives: Mutex<Vec<Arc<AtomicBool>>>,
         pulls: Mutex<Vec<Pull>>,
         output_lives: Mutex<Vec<Arc<AtomicBool>>>,
         recover_output: bool,
         injection: Mutex<Option<(usize, ControlSender<()>)>>,
+        step_boundary: Mutex<Option<(ControlSender<()>, Receiver<()>)>>,
     }
     struct FakeRing {
         peer: std::sync::Weak<FakeState>,
@@ -1712,7 +1734,9 @@ mod tests {
             let mut route = self.resolve_input(id)?;
             let actual = self.0.input_actual_serial.load(Ordering::SeqCst);
             if let Some(route) = &mut route && actual != 0 { route.serial = actual; }
-            Ok(Box::new(FakeStream { state:self.0.clone(),input:true,route,live:None }))
+            let live = Arc::new(AtomicBool::new(true));
+            self.0.input_lives.lock().unwrap().push(live.clone());
+            Ok(Box::new(FakeStream { state:self.0.clone(),input:true,route,live:Some(live) }))
         }
         fn open_output(&self,id:Option<&str>,pull:Pull) -> Result<Box<dyn Stream>,String> {
             self.0.pulls.lock().unwrap().push(pull);
@@ -1770,6 +1794,11 @@ mod tests {
                 let cb = callbacks.get_mut(index).expect("fake capture callback");
                 cb(&frame);
                 let _ = ack.send(());
+            }
+            let boundary = self.0.step_boundary.lock().unwrap().take();
+            if let Some((paused, resume)) = boundary {
+                let _ = paused.send(());
+                let _ = resume.recv_timeout(Duration::from_secs(5));
             }
             // Never sleep while holding the engine's capture gate. Otherwise a
             // Windows scheduling quantum can starve its nonblocking callback.
@@ -1831,6 +1860,15 @@ mod tests {
         assert!(f.injection.lock().unwrap().replace((index, ack)).is_none());
         delivered.recv_timeout(Duration::from_secs(5)).expect("fake capture callback delivered");
     }
+    // Pause between polls without holding the gate or the global PTT state.
+    fn pause_voice_worker(f: &FakeState) -> ControlSender<()> {
+        let (ready, paused) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        assert!(f.step_boundary.lock().unwrap().replace((ready, resumed)).is_none());
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        resume
+    }
+
     fn pending_frame(f:&FakeState,index:usize) {
         f.hold.store(true,Ordering::SeqCst);
         inject(f, index);
@@ -2030,6 +2068,151 @@ mod tests {
         assert!(f.callbacks.lock().unwrap().is_empty());
         assert_eq!(f.writes.load(Ordering::SeqCst), 0);
         assert_eq!(f.wire.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn w52_voice_ptt_wake_fault_on_release_repress_retires_the_same_grant() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        for crossed_mute in [false, true] {
+            let context = proof_context(52);
+            let (e, f, events) = engine_bound(
+                EngineConfig { push_to_talk: Some("F20".into()), ..Default::default() },
+                Some(context.call),
+            );
+            f.input_serial.store(77, Ordering::SeqCst);
+            authorize_proof(&e, context);
+            ptt::set_key("F20", true);
+            let old = next_opened(&events);
+            let old_stamp = e.shared.with_talking_generation(|stamp, _, _| stamp).unwrap();
+            assert!(old_stamp.capture_live);
+            pending_frame(&f, 0);
+
+            // Model PipeWire observing a PCM wake gap with the same endpoint
+            // identity still resolvable. Both fresh key edges reach the worker
+            // before it can check or discard the old Capture.
+            let resume = pause_voice_worker(&f);
+            f.input_lives.lock().unwrap()[0].store(false, Ordering::SeqCst);
+            ptt::set_key("F20", false);
+            ptt::set_key("F20", true);
+            if crossed_mute {
+                // Cross both physical key edges with the synchronous mute barrier
+                // while the old stream is still owned by the worker.
+                std::thread::scope(|scope| {
+                    let muted = scope.spawn(|| e.set_muted(true));
+                    wait_for(|| e.shared.gate.lock().unwrap().muted);
+                    resume.send(()).unwrap();
+                    muted.join().unwrap();
+                });
+            } else {
+                resume.send(()).unwrap();
+            }
+            let mut closed = false;
+            loop {
+                match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    EngineEvent::InputCaptureOpened(_) => panic!("repress reopened a failed microphone under the old grant"),
+                    EngineEvent::InputCaptureClosed(proof) => {
+                        assert_eq!(proof, old);
+                        closed = true;
+                    }
+                    EngineEvent::InputCaptureFault { context: origin, .. } => {
+                        assert_eq!(origin, context);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(closed);
+            assert_eq!(f.opens.load(Ordering::SeqCst), 1);
+            assert_eq!(f.closes.load(Ordering::SeqCst), 1);
+            assert_eq!(f.queue.load(Ordering::SeqCst), 0);
+            assert!(f.purges.load(Ordering::SeqCst) > 0);
+            assert!(!e.input_capture_is_current(&old));
+            assert_eq!(e.with_current_talking(context.call, old_stamp, |_| ()), None);
+
+            // Neither quick mute/unmute nor another press grants the microphone.
+            e.set_muted(true);
+            e.set_muted(false);
+            ptt::set_key("F20", false);
+            ptt::set_key("F20", true);
+            e.barrier();
+            assert_eq!(f.opens.load(Ordering::SeqCst), 1);
+
+            // Re-select and explicitly grant a different endpoint. A held key
+            // must not inherit the old permit; the first fresh press must work.
+            f.input_serial.store(78, Ordering::SeqCst);
+            e.set_input_device_scoped(152, Some("replacement-mic".into()));
+            let renewed = InputCaptureContext { capture_revision: 53, ..context };
+            authorize_proof(&e, renewed);
+            e.barrier();
+            assert_eq!(f.opens.load(Ordering::SeqCst), 1);
+            ptt::set_key("F20", false);
+            ptt::set_key("F20", true);
+            let fresh = next_opened(&events);
+            assert_eq!(fresh.context, renewed);
+            assert_eq!(fresh.route.id, "replacement-mic");
+            assert_eq!(fresh.route.serial, 78);
+            assert_ne!(fresh.key_epoch, old.key_epoch);
+            assert!(e.input_capture_is_current(&fresh));
+            f.hold.store(false, Ordering::SeqCst);
+            inject(&f, 0);
+            e.barrier();
+            assert_eq!(f.wire.load(Ordering::SeqCst), 0, "old callback cannot use a new grant");
+            inject(&f, 1);
+            wait_for(|| f.wire.load(Ordering::SeqCst) == 1);
+        }
+    }
+
+    #[test]
+    fn w52_voice_ptt_wake_old_pipe_fault_cannot_clear_an_already_renewed_grant() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let old_context = proof_context(54);
+        let (e, f, events) = engine(EngineConfig {
+            push_to_talk: Some("F20".into()), ..Default::default()
+        });
+        f.input_serial.store(77, Ordering::SeqCst);
+        authorize_proof(&e, old_context);
+        ptt::set_key("F20", true);
+        let old = next_opened(&events);
+        pending_frame(&f, 0);
+
+        let resume = pause_voice_worker(&f);
+        f.input_lives.lock().unwrap()[0].store(false, Ordering::SeqCst);
+        let new_context = InputCaptureContext { capture_revision: 55, ..old_context };
+        authorize_proof(&e, new_context);
+        ptt::set_key("F20", false);
+        ptt::set_key("F20", true);
+        resume.send(()).unwrap();
+
+        let fresh = next_opened(&events);
+        assert_eq!(fresh.context, new_context);
+        assert_eq!(fresh.route, old.route);
+        assert_ne!(fresh.permission_generation, old.permission_generation);
+        assert!(!e.input_capture_is_current(&old));
+        assert!(e.input_capture_is_current(&fresh));
+        assert_eq!(f.queue.load(Ordering::SeqCst), 0);
+        f.hold.store(false, Ordering::SeqCst);
+        inject(&f, 1);
+        wait_for(|| f.wire.load(Ordering::SeqCst) == 1);
+    }
+
+    #[test]
+    fn w52_voice_ptt_wake_talking_expires_without_new_pcm() {
+        let mut transport = FakeTransport(Arc::new(FakeState::default()));
+        let mut sender = AudioSender::new(1.0, transport.ssrc());
+        sender.begin().unwrap();
+        let start = PcmTime::now();
+        let at = |delta| PcmTime { monotonic: start.monotonic + delta, wall: start.wall + delta };
+        let pcm = synthetic_speech(7).try_into().expect("one fixture frame");
+        let speech = CapturedFrame { captured_at: start, pcm };
+        sender.frame(&speech, &mut transport).unwrap();
+        assert!(sender.talking_at(start));
+        let quiet = CapturedFrame { captured_at: at(Duration::from_millis(20)), pcm: [0.0; FRAME] };
+        sender.frame(&quiet, &mut transport).unwrap();
+        assert!(sender.talking_at(at(TALKING_HOLD - Duration::from_millis(1))));
+        assert!(!sender.talking_at(at(TALKING_HOLD)));
+        assert!(!sender.talking_at(PcmTime { monotonic: start.monotonic, wall: start.wall + TALKING_HOLD }));
+        sender.clear();
+        assert!(!sender.talking_at(start));
     }
 
     #[test]
