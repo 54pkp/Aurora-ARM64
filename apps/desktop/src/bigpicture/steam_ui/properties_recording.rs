@@ -8,6 +8,7 @@
                 recording_property_replay_retention, RecordingPropertyPickerWitness,
                 try_recording_property_config, try_recording_property_snapshot,
                 recording_property_unknown, RecordingPropertyAvailability,
+                recording_property_presentation, RecordingPropertyPresentation,
                 try_recording_property_policy, RecordingPolicyWarmKey, poll_recording_policy_warm,
                 start_recording_policy_warm,
             };
@@ -30,6 +31,11 @@
                 .map(|owner|warm_key(owner,bp.page_focus_epoch,bp.stack.len())),frame,returned_to_opener);
             let snapshot = try_recording_property_snapshot(f.app);
             let manager_available = snapshot.is_some();
+            // A current initialized manager may have a known config even
+            // when the independent runtime/policy projection is unavailable.
+            // The existing nonblocking config read never starts the manager.
+            let master_mode = snapshot.as_ref().map(|(mode, _, _, _)| *mode)
+                .or_else(|| try_recording_property_config().map(|(mode, _)| mode));
             let (global_mode, buffer_minutes, ctl, backend_unavailable) = snapshot
                 .unwrap_or_else(|| (RecordingMode::Off, 0, recording_property_unknown(), None));
             use super::super::{GameRecordingPolicy, RecordingPolicyDropdown};
@@ -37,10 +43,12 @@
             let policy_known=observed_policy.is_some();
             let policy = observed_policy.unwrap_or(Err("Capture settings unavailable"));
             let property_available=manager_available && policy_known;
+            let presentation = recording_property_presentation(master_mode, manager_available, observed_policy);
+            let master_off = presentation == RecordingPropertyPresentation::MasterOff;
             // The saved choice is not capture permission or a running session.
             let preference = recording_preference_readout(global_mode, policy);
             let mode = preference.effective;
-            let title = if manager_available && global_mode==RecordingMode::Off {t!("Background recording")} else {t!("Recording mode")};
+            let title = if master_off {t!("Background recording")} else {t!("Recording mode")};
             let options = GameRecordingPolicy::OPTIONS.map(|choice| match choice {
                 GameRecordingPolicy::Inherit => t!("Use global settings"),
                 GameRecordingPolicy::Disabled => t!("Off"),
@@ -96,7 +104,8 @@
             let mode_code = |mode| match mode { RecordingMode::Off => 0u8, RecordingMode::Manual => 1, RecordingMode::Background => 2 };
             let policy_index = preference.selected;
             let identity = preference_scope.zip(policy_index).map(|(scope,index)| scope.with((mode_code(global_mode),index)));
-            let policy_ready = property_available && live_scope.is_some() && identity.is_some() && preference.editable;
+            let policy_ready = presentation == RecordingPropertyPresentation::GamePolicy
+                && property_available && live_scope.is_some() && identity.is_some() && preference.editable;
             let reset_recording_focus = |focus: &mut Focus, next: Option<Id>| {
                 focus.take_press();
                 focus.current = next;
@@ -247,7 +256,8 @@
                 reset_recording_focus(&mut bp.focus, view_clear.then_some(fallback));
             }
             // Global Off remains a master ceiling, not a write of per-game Off.
-            let mode_label = if !property_available || global_mode != RecordingMode::Off && policy.is_err() { t!("Unavailable") } else { match mode {
+            let mode_label = if master_off { t!("Off") }
+                else if presentation == RecordingPropertyPresentation::Unavailable { t!("Unavailable") } else { match mode {
                 RecordingMode::Off => t!("Off"),
                 RecordingMode::Manual => t!("Manual"),
                 RecordingMode::Background => t!("Background"),
@@ -261,12 +271,13 @@
             // Navigation is still available when the master is Off; it does
             // not grant capture. Require the same complete visible row.
             let settings_scope = (view_clear && clean_input).then(|| Id::new((
-                id, f.app.state.launch_epoch, bp.page_since.to_bits(), bp.page_focus_epoch,
-                ui.ctx().viewport_id(), identity, property_available.then(||mode_code(global_mode)), runtime_scope,
+                id, owner, f.app.state.launch_epoch, f.app.qam_identity_epochs().0,
+                bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id(),
+                identity, (master_mode.map(mode_code), property_available), runtime_scope,
                 ui_locale, snap.language.as_str(),
             )));
-            let reason = if !property_available { t!("Capture settings unavailable") }
-                else if global_mode == RecordingMode::Off { t!("Enable recording in Settings first") }
+            let reason = if master_off { t!("Enable recording in Settings first") }
+                else if !property_available { t!("Capture settings unavailable") }
                 else if policy.is_err() { t!("Capture settings unavailable") }
                 else if mode == RecordingMode::Off { t!("Recording off") }
                 else if ctl.app_id == Some(id) && ctl.mode != mode { t!("Recording state changed") }
@@ -288,11 +299,10 @@
             {
                 t!("Changing recording mode ends the current authorization.")
             } else { t!("Capture settings") };
+            let status_text = if master_off { t!("Game recording is disabled for all games.") } else { reason };
             let rec_act = if odin_body {
                 let heading = t!("Game Recording");
                 let manage_label = t!("Manage Game Recording");
-                let master_off = property_available && global_mode == RecordingMode::Off;
-                let status_text = if master_off { t!("Game recording is disabled for all games.") } else { reason };
                 let hint = if master_off {
                     Some(reason)
                 } else if runtime_current {
@@ -364,7 +374,7 @@
                 y += row_h;
                 guarded_complete_property_row(ui,&mut bp.focus,settings_id,r,clip,settings_scope,|ui,focus|
                     primitives::sp_row_action(ui, focus, settings_id, r, clip,
-                        t!("Game Recording"), Some(reason),
+                        t!("Game Recording"), Some(status_text),
                         Some(t!("Manage Game Recording")), false, s).activated)
             };
             if rec_act && recording_property_input_pass(ui.ctx()) {
@@ -385,7 +395,8 @@
                 }
                 return (y - top + 36.0 * s).max(orig_view.height());
             }
-            let policy_value = if !property_available { t!("Unavailable") } else if global_mode == RecordingMode::Off { t!("Disabled") } else {
+            let policy_value = if master_off { t!("Disabled") }
+                else if presentation == RecordingPropertyPresentation::Unavailable { t!("Unavailable") } else {
                 policy_index.map(|idx| options[idx]).unwrap_or(t!("Unavailable"))
             };
             // Keep the normal right-hand well, but measure narrow/large-text
@@ -398,9 +409,10 @@
                 let inner = (width - 2.0 * pad).max(1.0);
                 let title_font = w::font(SpTypography::FIELD_LABEL * s);
                 let cue_font = w::font(SpTypography::FIELD_DESC * s);
-                let cue = if !property_available { t!("Capture settings unavailable") } else if policy_ready { policy_cue } else if global_mode == RecordingMode::Off {
-                    t!("This game will not be recorded.")
-                } else if policy.is_err() {
+                let cue = if master_off { t!("This game will not be recorded.") }
+                else if !property_available { t!("Capture settings unavailable") }
+                else if policy_ready { policy_cue }
+                else if policy.is_err() {
                     t!("Capture settings unavailable")
                 } else { t!("Unavailable") };
                 let value_w = paint::text_width(p, policy_value, title_font.clone());
@@ -549,12 +561,16 @@
 
             // An explicit saved choice remains visible under master Off,
             // independent of the effective-disabled dropdown and capture grant.
-            let mode_detail = if global_mode == RecordingMode::Off {
+            let mode_detail = if master_off {
                 match policy {
                     Ok(GameRecordingPolicy::Inherit) => None,
                     Ok(_) => policy_index.map(|idx| (t!("Saved recording preference"), options[idx])),
                     Err(_) => Some((t!("Saved recording preference"), t!("Unavailable"))),
                 }
+            } else if master_mode.is_none() {
+                // No current master observation: the default Off placeholder
+                // says nothing about the independent saved preference.
+                None
             } else {
                 Some((mode_label, reason))
             };
