@@ -11,6 +11,10 @@ use std::sync::Arc;
 #[derive(Clone, PartialEq)]
 pub(crate) enum View {
     Games(Arc<[(AppId, String)]>),
+    // A friend feed occurrence is not a news gid or a Workshop file.
+    // Store only its opaque event identity and visit scope; never keep
+    // an obsolete private text snapshot when the scoped feed is retired.
+    Feed {event:Id,origin:Id,launch:u64,login:u64,language:&'static str},
     Headlines(AppId),
     // Freeze the selected text once. A late cache replacement must not
     // replace the article under the reader or cause a reparse per frame.
@@ -28,9 +32,14 @@ impl View {
     pub(crate) fn key(&self) -> String {
         match self {
             Self::Games(_) => "games".into(),
+            Self::Feed {event,..} => format!("feed/{event:?}"),
             Self::Headlines(app) => format!("list/{app}"),
             Self::Article { app, gid, .. } => format!("post/{app}/{gid}"),
         }
+    }
+
+    pub(super) fn feed(event:Id,origin:Id,launch:u64,login:u64,language:&'static str)->Self{
+        Self::Feed{event,origin,launch,login,language}
     }
 
     fn article(app: AppId, gid: u64, news: &News, login: u64, news_scope: u64, language: &str) -> Self {
@@ -580,7 +589,141 @@ pub(super) fn article_column(view: Rect, pad: f32, scale: f32) -> Option<Rect> {
     Some(Rect::from_min_max(pos2(left, view.top()), pos2(right, view.bottom())))
 }
 
+// Public Steam CDN image URLs from the current Post only. Use the existing
+// cache-only loader: never navigate, fetch a URL, or read unrelated assets.
+fn feed_cached_image(raw:&str)->Option<String>{
+    let u=crate::links::validate_http_url(raw)?;
+    if u.scheme()!="https"||!u.username().is_empty()||u.password().is_some()||u.port().is_some()
+        ||u.query().is_some()||u.fragment().is_some()||u.path()=="/"
+        ||!matches!(u.host_str(),Some("steamuserimages-a.akamaihd.net"|"images.steamusercontent.com"
+            |"cdn.akamai.steamstatic.com"|"clan.akamai.steamstatic.com"
+            |"shared.akamai.steamstatic.com"|"shared.fastly.steamstatic.com"|"shared.cloudflare.steamstatic.com")){
+        return None;
+    }
+    Some(format!("{}{}",crate::image_cache::CACHED_ART_PREFIX,raw))
+}
+fn feed_plain_text(raw:&str)->String{
+    let limited=bounded(raw,32*1024);
+    let mut text:String=limited.chars().filter(|&c|{
+        (!c.is_control()||matches!(c,'\n'|'\t'))&&!matches!(c,'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+    }).collect();
+    if limited.len()<raw.len(){text.push('…');}
+    text
+}
+fn feed_read_stop(bp:&mut BigPicture,ui:&Ui,id:Id,rect:Rect){
+    if !rect.is_positive()||!rect.is_finite(){return;}
+    if bp.focus.current==Some(id){bp.focus.take_press();}
+    // Same real reading-focus mechanism as the detail timeline. No pointer
+    // hit, no A action, no pretend link. Generic page focus reveals the row.
+    if bp.focus.item(ui,id,rect,Rect::NOTHING,super::super::focus::Place::Page).focused{
+        bp.focus.hide_ring();
+    }
+}
+fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,event:Id,origin:Id,
+    launch:u64,login:u64,language:&str)->f32{
+    let active=bp.active&&ui.is_enabled()&&ui.is_visible()
+        &&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard()
+        &&bp.menu.is_none()&&bp.quick_access.is_none()&&!bp.launch_dialog
+        &&super::super::handoff::focused(ui.ctx());
+    let current=if !f.app.demo&&!f.app.exiting&&!bp.in_game()&&f.app.state.playing.is_none()
+        &&super::super::identity::viewer(&f.app.state)==Some(owner)
+        &&login!=0&&login==f.app.qam_identity_epochs().0&&language==i18n::language().steam_name(){
+        super::current_home_shared_post(&f.app.state,owner,launch,language,event)
+    }else{None};
+    let Some(post)=current else{
+        // Revoke the reader and its input before exposing the original Home.
+        // A deleted row may not be replaced by a neighboring ordinal.
+        bp.focus.take_press();
+        if active {
+            bp.back(f.now);
+            bp.focus.current=None;
+            bp.preferred=None;
+            bp.focus.pause_frame();
+            ui.ctx().request_repaint();
+        }
+        return paint::wrapped(ui.painter(),pos2(f.view.left()+f.pad,top+20.0*f.s),t!("Unavailable"),
+            w::font(22.0*f.s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),usize::MAX).bottom()-top;
+    };
+    if let Some(wake)=f.app.state.hub.home_activity_wake(owner,language){
+        ui.ctx().request_repaint_after(wake);
+    }
+    super::paint_steam_viewport_bg(ui,f,top);
+    let Some(column)=article_column(f.view,f.pad,f.s)else{return 0.0;};
+    let s=f.s;let width=column.width();let left=column.left();
+    let painter=ui.painter().with_clip_rect(ui.clip_rect().intersect(column));
+    let scope=Id::new(("friend-feed-reader",owner,event,origin,launch,login,language,bp.page_focus_epoch,ui.ctx().viewport_id()));
+    let mut flow=ArticleFlow::new(scope,ui.ctx().cumulative_frame_nr());
+    let mut y=top+20.0*s;
+    let action=post.action.trim();let title=post.title.trim();let text=post.text.trim();
+    let header=if title.is_empty(){if action.is_empty(){t!("Activity")}else{action}}else{title};
+    let heading=feed_plain_text(header);
+    let mut sections:Vec<(&str,String,egui::FontId,Color32)>=vec![("title",heading,w::font_bold(30.0*s),SpPalette::HIGH_EMPHASIS)];
+    if !action.is_empty()&&action!=header{sections.push(("action",feed_plain_text(action),w::font(18.0*s),SpPalette::GREYNEUTRAL_12));}
+    if !text.is_empty()&&text!=header&&text!=action{sections.push(("body",feed_plain_text(text),w::font(22.0*s),SpPalette::HIGH_EMPHASIS));}
+    if let Some(comments)=std::num::NonZeroU32::new(post.comments){
+        sections.push(("comments",format!("{}: {comments}",t!("Comments")),w::font(17.0*s),SpPalette::GREYNEUTRAL_12));
+    }
+    let mut first=None;
+    for (label,text,font,ink) in sections{
+        if text.trim().is_empty(){continue;}
+        let galley=reader_galley(&painter,&text,font,ink,width);
+        flow.text(scope.with(label),y-top,galley.clone());
+        painter.galley(pos2(left,y),galley.clone(),ink);
+        let step=(f.view.height()*0.45).max(48.0*s);
+        let mut at=0.0;let mut n=0usize;
+        while at<galley.size().y{
+            let h=(galley.size().y-at).min(step);
+            let id=scope.with((label,n));
+            first.get_or_insert(id);
+            feed_read_stop(bp,ui,id,Rect::from_min_size(pos2(left,y+at),vec2(width,h)));
+            at+=h;n+=1;
+        }
+        y+=galley.size().y+16.0*s;
+    }
+    let mut seen=std::collections::HashSet::new();
+    for (i,raw) in post.images.iter().enumerate().filter(|(_,raw)|!raw.trim().is_empty()).take(32){
+        if !seen.insert(raw){continue;}
+        let id=scope.with(("image",i));
+        let start=y;
+        if let Some(uri)=feed_cached_image(raw){
+            // Only a visible current image can initiate the cache-only read.
+            let rect=Rect::from_min_size(pos2(left,y),vec2(width,(width*0.42).min(360.0*s)));
+            if active&&rect.intersects(painter.clip_rect()){
+                y=super::news_image(ui,&f.t,s,left,y,width,&uri,true);
+            }else{y=rect.bottom()+26.0*s;}
+        }else{
+            let g=reader_galley(&painter,t!("Image unavailable"),w::font(17.0*s),SpPalette::GREYNEUTRAL_12,width);
+            painter.galley(pos2(left,y),g.clone(),SpPalette::GREYNEUTRAL_12);
+            y+=g.size().y+16.0*s;
+        }
+        flow.extent(id,start-top,y-top);
+        first.get_or_insert(id);
+        feed_read_stop(bp,ui,id,Rect::from_min_max(pos2(left,start),pos2(left+width,y)));
+    }
+    if let Some(id)=first {bp.preferred=Some(id);}
+    flow.apply(bp,ui.ctx(),Id::new("friend-feed-reader-flow"),active);
+    (y-top+36.0*s).max(f.view.height())
+}
+
+#[cfg(test)]
+#[test]
+fn w52_friend_feed_reader_images_never_request_external_or_tokenized_urls(){
+    assert_eq!(feed_cached_image("https://images.steamusercontent.com/ugc/synthetic"),
+        Some("aurora-cached-art:https://images.steamusercontent.com/ugc/synthetic".into()));
+    for url in ["http://images.steamusercontent.com/ugc/a","https://example.invalid/a",
+        "https://images.steamusercontent.com.evil.invalid/a","https://user@images.steamusercontent.com/a",
+        "https://images.steamusercontent.com/a?token=synthetic","https://images.steamusercontent.com/a#hash"]{
+        assert!(feed_cached_image(url).is_none(),"{url}");
+    }
+    assert_eq!(feed_plain_text("one\nsecond\u{202e}"),"one\nsecond");
+    let huge="字".repeat(15000);
+    assert!(feed_plain_text(&huge).ends_with('…'));
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, view: View) -> f32 {
+    if let View::Feed{event,origin,launch,login,language}=&view{
+        return feed_page(bp,ui,f,top,owner,*event,*origin,*launch,*login,language);
+    }
     if f.app.demo || f.app.exiting || bp.in_game() || f.app.state.playing.is_some()
         || super::super::identity::viewer(&f.app.state) != Some(owner)
     {
@@ -606,7 +749,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let active_app = match &view {
         View::Headlines(app) => Some(*app),
         View::Article { app, .. } => Some(*app),
-        View::Games(_) => None,
+        View::Games(_) | View::Feed {..} => None,
     };
     session.sync_active_app(owner, active_app);
 
