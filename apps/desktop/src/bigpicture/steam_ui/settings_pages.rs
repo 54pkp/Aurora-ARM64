@@ -776,10 +776,38 @@ fn layout_rail_rows_with_gaps(
 fn row_key(row: &Row) -> Option<&str> {
     match row {
         Row::Toggle { key, .. } | Row::Choice { key, .. } | Row::Button { key, .. } => Some(key),
-        Row::Info { .. } | Row::StorageTabs { .. } | Row::StorageBar { .. } | Row::ColorPreview { .. } => None,
+        Row::Info { .. } | Row::DownloadReadout { .. } | Row::StorageTabs { .. } | Row::StorageBar { .. } | Row::ColorPreview { .. } => None,
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         Row::SystemGroupHeading { .. } => None,
     }
+}
+
+// An old geometric direction cannot choose a replacement app when the
+// current queue projection reorders, filters, or removes its former row.
+// Some(None) means return to the actual Downloads rail, never an index.
+fn download_readout_correction(
+    prior: &[egui::Id], current: &[egui::Id], selected: Option<egui::Id>,
+) -> Option<Option<egui::Id>> {
+    let selected = selected.filter(|id| prior.contains(id))?;
+    (prior != current).then(|| current.contains(&selected).then_some(selected))
+}
+
+#[test]
+fn w50_queue_focus_reorder_remove_and_owner_replacement_never_use_an_index() {
+    let app = |owner, login_epoch, app| host::DownloadReadoutKey { owner, login_epoch, app }.focus_id();
+    let a = app(5, 17, 41);
+    let b = app(5, 17, 42);
+    let replacement = app(6, 17, 41);
+    let next_login = app(5, 18, 41);
+    let prior = [a,b];
+    assert_eq!(download_readout_correction(&prior, &[b,a], Some(a)), Some(Some(a)));
+    assert_eq!(download_readout_correction(&prior, &[b], Some(a)), Some(None));
+    assert_eq!(download_readout_correction(&prior, &[replacement,b], Some(a)), Some(None));
+    assert_eq!(download_readout_correction(&prior, &[next_login], Some(a)), Some(None));
+    assert_eq!(download_readout_correction(&prior, &[], Some(a)), Some(None));
+    assert_eq!(download_readout_correction(&prior, &prior, Some(a)), None);
+    // An existing settings control or an explicit rail return is untouched.
+    assert_eq!(download_readout_correction(&prior, &[b], Some(egui::Id::new("rail"))), None);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3084,6 +3112,56 @@ mod row_renderer {
                         );
                         // The next live field starts directly at the group's lower edge.
                         y = r.bottom();
+                    }
+                    Row::DownloadReadout { identity, label, value } => {
+                        // Both skin/layout paths use the same actual app/owner identity
+                        // and a single measured rectangle for drawing, focus and reveal.
+                        let id = identity.focus_id();
+                        let reference = gap_style.filter(|_| gap8_downloads);
+                        let status_s = if calibrated { row_scale } else { s };
+                        let (inset, vertical, gap, minimum) = if let Some(style) = reference {
+                            (34.0 * style.unit, 22.0 * style.unit, 5.0 * style.unit, 120.0 * style.unit)
+                        } else if steam_skin {
+                            (steam_skin_settings::settings_field_inset(width, status_s),
+                             10.0 * status_s, 4.0 * status_s,
+                             (46.0 * status_s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX))
+                        } else {
+                            (16.0 * s, 10.0 * s, 4.0 * s, 76.0 * s)
+                        };
+                        let layout = gap1a::QueueReadoutLayout::measure(&q, pos2(x,y), width, &label, &value,
+                            field_label_font.clone(), field_note_font.clone(), inset, vertical, gap, minimum);
+                        let r = layout.rect;
+                        let bounds = (id, r.top() - row_top, r.bottom() - row_top);
+                        let row_idx = rendered_rows.len();
+                        rendered_rows.push(bounds);
+                        first_row.get_or_insert(bounds);
+                        let hit = body_input.focus_item(&mut bp.focus, &child, id, r, row_clip);
+                        let p = q.with_clip_rect(q.clip_rect().intersect(row_clip));
+                        let (ink, dim) = if let Some(style) = reference {
+                            p.rect_filled(r, paint::radius(5.0 * style.unit),
+                                if hit.focused { Color32::from_rgb(60,64,70) } else { Color32::from_rgb(35,38,46) });
+                            if hit.focused {
+                                p.rect_stroke(r, paint::radius(5.0 * style.unit),
+                                    egui::Stroke::new(2.0 * style.unit, Color32::from_gray(180)), egui::StrokeKind::Inside);
+                            }
+                            (if hit.focused { Color32::WHITE } else { Color32::from_rgb(220,222,223) },
+                             Color32::from_rgb(159,169,180))
+                        } else if steam_skin {
+                            steam_skin_settings::paint_settings_field_card(&p, r, hit.focused, status_s);
+                            (if hit.focused { SpPalette::HIGH_EMPHASIS } else { steam_skin_settings::COLOR_SETTING_LABEL },
+                             steam_skin_settings::COLOR_SETTING_SECONDARY)
+                        } else {
+                            p.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
+                            if hit.focused { bp.focus.ring_around_clipped(r, 14.0 * s, row_clip); }
+                            (f.t.text, f.t.text_dim)
+                        };
+                        layout.paint(&p, ink, dim);
+                        if hit.focused {
+                            bp.settings.last_row_index = Some(row_idx);
+                            reveal = Some(bounds);
+                        }
+                        // Read-only: registering a row never creates an Act.
+                        y = r.bottom() + row_gap;
                     }
                     Row::Info { label, value } => {
                         if steam_skin && steam_launcher && section==SYSTEM && label==t!("Software Updates")
@@ -5722,6 +5800,41 @@ mod columns {
             let gap18_inventory = reference.is_some() && controller_inventory && bp.settings.input_test.is_none();
             let gap18_advanced = gap18_inventory && bp.settings.gap18_advanced_parent.is_some();
             let list_rows = if gap18_inventory { gap18_inventory::project(list_rows, gap18_advanced) } else { list_rows };
+            // A prior queue app can survive reordered rows and both renderer
+            // layouts, but a removed or different-login app cannot transfer
+            // its old directional/confirm edge to a replacement.
+            let mut queue_focus_retargeted = false;
+            if bp.settings.section == DOWNLOADS && steam_skin && steam_launcher
+                && !mixed_section && !skin_overlay
+            {
+                let next = list_rows.iter().filter_map(|row| match row {
+                    Row::DownloadReadout { identity, .. } => Some(identity.focus_id()),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                let prior = &bp.settings.download_readout_rows;
+                let current = bp.focus.current;
+                let in_body = current.is_some_and(|id| !is_nav(Some(id)) && !is_tab(Some(id))
+                    && !crate::bigpicture::is_bar_id(id));
+                let selected = was.filter(|id| prior.contains(id)).or(current);
+                if column_move == SettingsColumnMove::Stay && in_body
+                    && let Some(target) = super::download_readout_correction(prior, &next, selected)
+                {
+                    queue_focus_retargeted = true;
+                    bp.focus.take_press();
+                    bp.settings.last_row_index = None;
+                    bp.settings.rows_paused = None;
+                    bp.settings.pending_step = None;
+                    if let Some(id) = target {
+                        bp.focus.redirect_direction(id);
+                        bp.settings.last_focus = Some(id);
+                    } else {
+                        focus_current_section_rail(bp);
+                    }
+                }
+                bp.settings.download_readout_rows = next;
+            } else if bp.settings.section != DOWNLOADS || !steam_skin || !steam_launcher {
+                bp.settings.download_readout_rows.clear();
+            }
             // Resolve the projected Controller roster before stale previous
             // geometry or a cached row index can admit a same-frame action.
             let mut controller_focus=None;
@@ -5894,10 +6007,10 @@ mod columns {
             let body_input = dropdowns::W21BodyInput {
                 native: steam_skin,
                 active: !mixed_section && !skin_overlay && ui.is_enabled()
-                    && !controller_block_input && !storage_block_input
+                    && !controller_block_input && !storage_block_input && !queue_focus_retargeted
                     && matches!(bp.page(), Page::Settings) && crate::bigpicture::handoff::focused(ctx),
                 scrolling,
-                direction: if storage_block_input { None } else { dir },
+                direction: if storage_block_input || queue_focus_retargeted { None } else { dir },
                 clip: area.intersect(ui.clip_rect()),
                 reveal: std::cell::Cell::new(None),
             };
@@ -5908,7 +6021,7 @@ mod columns {
                     reference: body_reference, gap_style, gap_group, gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
                     gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
-                    dir: if storage_block_input { None } else { dir },
+                    dir: if storage_block_input || queue_focus_retargeted { None } else { dir },
                 }.render(bp, ui, f, list_rows, &body_input);
             if steam_skin {
                 bp.settings.pending_step = None;
@@ -5983,7 +6096,7 @@ mod columns {
             // Leading info rows can fill the entire viewport. Reveal the first
             // actionable row before stepping the scroller, including on A / Right.
             let mut entry = first_row.filter(|_| (enter_rows || into_rows)
-                && !controller_retargeted && !storage_retargeted && !storage_block_input);
+                && !controller_retargeted && !storage_retargeted && !storage_block_input && !queue_focus_retargeted);
             // User explicitly entered Notifications' body. A previously
             // focused real account cell is restored only for this login and
             // when current rows actually contain it; never submit on return.
@@ -6027,13 +6140,13 @@ mod columns {
                 bp.settings.last_row_index = rendered_rows.iter().position(|(row,_,_)|*row==id);
             }
             let activated_row = picked.is_some() || picked_step.is_some();
-            let manual = !storage_block_input
+            let manual = !storage_block_input && !queue_focus_retargeted
                 && (wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer);
             let reveal = Self::follow_row(
                 &mut bp.settings.rows_paused,
                 entry.or(reveal),
                 entry.is_none() && !activated_row && reveal_only.is_none() && manual,
-                entry.is_some() || storage_retargeted
+                entry.is_some() || storage_retargeted || queue_focus_retargeted
                     || (dir.is_some() && !controller_block_input && !storage_block_input)
                     || activated_row || reveal_only.is_some(),
             );
@@ -6271,6 +6384,7 @@ mod page_session {
             self.reset_themes_navigation();
             self.last_focus = None;
             self.last_row_index = None;
+            self.download_readout_rows.clear();
             self.root_row_ids.clear();
             self.root_rendered = false;
             self.nav_paused = None;
