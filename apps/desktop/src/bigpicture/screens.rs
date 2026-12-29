@@ -3224,8 +3224,50 @@ fn home_carousel_action(f: &mut Frame, id: AppId, running: bool, soundtrack: boo
             return Some(MainAction::Update);
         }
     }
-    if f.app.state.cloud_syncing.contains(&id) { return Some(MainAction::Syncing); }
-    Some(MainAction::Play)
+    Some(home_carousel_idle_action(&f.app.state, id))
+}
+
+fn home_carousel_idle_action(state: &client::State, id: AppId) -> MainAction {
+    if crate::builtin::library::shows_current_cloud_sync(state, id) {
+        MainAction::Syncing
+    } else {
+        MainAction::Play
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_home_carousel_idle_caption_tracks_only_current_cloud_work() {
+    use client::{Event, Link, State};
+
+    let mut state = State::default();
+    let app_id = 42;
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&Event::CloudSyncing { app_id });
+    assert!(state.cloud_syncing.contains(&app_id));
+    assert_eq!(home_carousel_idle_action(&state, app_id), MainAction::Play);
+
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+    state.apply(&Event::CloudSyncing { app_id });
+    assert_eq!(home_carousel_idle_action(&state, app_id), MainAction::Syncing);
+    assert_eq!(home_carousel_idle_action(&state, app_id + 1), MainAction::Play);
+    state.apply(&Event::CloudReport {
+        report: model::CloudReport {
+            app_id,
+            finished: 10,
+            errors: vec![(String::new(), "Cloud read failed.".into())],
+            ..Default::default()
+        },
+        held_launch: None,
+    });
+    assert_eq!(home_carousel_idle_action(&state, app_id), MainAction::Play);
+
+    state.apply(&Event::CloudSyncing { app_id });
+    assert_eq!(home_carousel_idle_action(&state, app_id), MainAction::Syncing);
+    state.apply(&Event::LoggedIn { steam_id: 8, account: "other-fixture".into() });
+    state.apply(&Event::Link(Link::Online));
+    assert_eq!(home_carousel_idle_action(&state, app_id), MainAction::Play);
 }
 
 fn home_carousel_status(action: Option<MainAction>, last_played: u64) -> String {
