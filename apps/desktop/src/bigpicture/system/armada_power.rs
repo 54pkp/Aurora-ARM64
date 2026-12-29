@@ -4504,7 +4504,7 @@ mod tests {
             crate::builtin::with_language(active, || {
                 for (profile, key, en, zh) in [
                     (ArmadaPowerProfile::Eco, "Eco", "Eco", "节能"),
-                    (ArmadaPowerProfile::Balanced, "Balanced|power_profile", "Balanced", "平衡"),
+                    (ArmadaPowerProfile::Balanced, "Balanced|power_profile", "Balanced", "均衡"),
                     (ArmadaPowerProfile::Performance, "Performance", "Performance", "性能"),
                 ] {
                     assert_eq!(profile.label_en(), en);
