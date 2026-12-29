@@ -5,6 +5,7 @@ use super::{BigPicture, Frame, Page, paint};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use super::compact_row;
 use crate::bigpicture::{Dir, Press, focus::Place, handoff, steam_ui::primitives};
+use crate::bigpicture::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use crate::odin_resume::{Input, InputStamp};
 use client::pads::templates::{ControllerTemplateId, InputBinding, InputSource};
 use egui::{Context, Id, Rect, Ui, pos2, vec2};
@@ -328,6 +329,79 @@ fn preview_lines(template: ControllerTemplateId, game: AppId) -> Vec<String> {
     lines
 }
 
+// The shared action row is intentionally single-line. Keep it for normal
+// widths, but let the read-only catalog's real long names grow the registered
+// card at high scale instead of ellipsizing the selected layout identity.
+fn template_option(
+    bp: &mut BigPicture, ui: &Ui, id: Id, left: f32, top: f32, width: f32,
+    hit_clip: Rect, title: &str, note: Option<&str>, s: f32,
+) -> (Rect, bool) {
+    let p = ui.painter();
+    let pad = (14.0 * s).min(width * 0.18);
+    let icon = p.layout_no_wrap(icons::CONTROLLER.to_owned(),
+        w::font(SpTypography::ACTIVITY_META * s), SpPalette::GREYNEUTRAL_11);
+    let icon_w = icon.size().x.min((width - 2.0 * pad).max(0.0) * 0.45);
+    let gap = (12.0 * s).min(width * 0.12);
+    let label_w = (width - 2.0 * pad - icon_w - gap).max(1.0);
+    let wrap = |label: &str, font, ink| {
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, label_w);
+        job.wrap.overflow_character = None;
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    };
+    let title_g = wrap(title, w::font_medium(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL);
+    let note_g = note.filter(|note| !note.is_empty()).map(|note|
+        wrap(note, w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_11));
+    let line_gap = if note_g.is_some() { 2.0 * s } else { 0.0 };
+    let content_h = title_g.size().y + line_gap + note_g.as_ref().map_or(0.0, |g| g.size().y);
+    let normal_h = (53.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    if title_g.rows.len() <= 1 && note_g.as_ref().is_none_or(|g| g.rows.len() <= 1)
+        && content_h <= normal_h
+    {
+        let rect = Rect::from_min_size(pos2(left, top), vec2(width, normal_h));
+        let hit = primitives::sp_row_action(ui, &mut bp.focus, id, rect, hit_clip,
+            title, note, Some(icons::CONTROLLER), false, s);
+        return (rect, hit.activated);
+    }
+    let h = normal_h.max(content_h + 14.0 * s);
+    let rect = Rect::from_min_size(pos2(left, top), vec2(width, h));
+    let mut hit = bp.focus.item(ui, id, rect, hit_clip, Place::Page);
+    if let Some(response) = hit.response.take() {
+        let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let row_p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let radius = paint::radius(SpMetrics::RADIUS_SM * s);
+    if hit.focused {
+        bp.focus.hide_ring();
+        row_p.rect_filled(rect, radius, SpPalette::GREYNEUTRAL_8);
+        if ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)) {
+            row_p.rect_stroke(rect, radius, egui::Stroke::new((2.0*s).max(1.5), SpPalette::FOCUS_BG),
+                egui::StrokeKind::Inside);
+        }
+    } else if hit.glow.is_finite() && hit.glow > 0.01 {
+        row_p.rect_filled(rect, radius, SpPalette::GREYNEUTRAL_8.gamma_multiply(hit.glow.clamp(0.0,1.0)*0.45));
+    }
+    row_p.line_segment([rect.left_bottom(),rect.right_bottom()],
+        egui::Stroke::new((1.0*s).max(1.0),SpPalette::FIELD_SEPARATOR));
+    paint::qa_record_control(&row_p, rect, title);
+    let title_ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+    let note_ink = if hit.focused { SpPalette::HIGH_EMPHASIS.gamma_multiply(0.85) } else { SpPalette::GREYNEUTRAL_11 };
+    let label_x = left + pad;
+    let y = top + (h-content_h)*0.5;
+    let labels = row_p.with_clip_rect(Rect::from_min_max(pos2(label_x,top),
+        pos2(label_x+label_w,rect.bottom())));
+    let title_g = wrap(title,w::font_medium(SpTypography::FIELD_LABEL*s),title_ink);
+    paint::line_galley(&labels,pos2(label_x,y),egui::Align2::LEFT_TOP,title,title_g.clone(),title_ink);
+    if let Some(note) = note.filter(|note| !note.is_empty()) {
+        let g = wrap(note,w::font(SpTypography::FIELD_DESC*s),note_ink);
+        paint::line_galley(&labels,pos2(label_x,y+title_g.size().y+line_gap),egui::Align2::LEFT_TOP,note,g,note_ink);
+    }
+    let icon_p = row_p.with_clip_rect(Rect::from_min_max(pos2(rect.right()-pad-icon_w,top),pos2(rect.right()-pad,rect.bottom())));
+    paint::line_galley(&icon_p,pos2(rect.right()-pad,rect.center().y),egui::Align2::RIGHT_CENTER,
+        icons::CONTROLLER,icon,note_ink);
+    (rect, hit.activated)
+}
+
 fn draw(
     bp: &mut BigPicture, ui: &Ui, origin: Option<&Origin>, view: Rect,
     left: f32, top: f32, width: f32, scale: f32, text_color: egui::Color32,
@@ -370,11 +444,10 @@ fn draw(
             // "Official Game Default" is a policy placeholder, not a
             // downloaded or verified layout. Do not mark it as installed.
             let note = (option == ControllerTemplateId::OfficialGameDefault).then(|| t!("Unavailable"));
-            let rect = row(y);
-            let hit = primitives::sp_row_action(ui, &mut bp.focus, template_id(game, option), rect,
-                hit_clip, title, note, Some(icons::CONTROLLER), false, s);
-            y += stepped;
-            if armed && hit.activated && hit_clip.contains_rect(rect) && picked.is_none() {
+            let (rect, activated) = template_option(bp,ui,template_id(game,option),left,y,width,
+                hit_clip,title,note,s);
+            y = rect.bottom() + 6.0*s;
+            if armed && activated && hit_clip.contains_rect(rect) && picked.is_none() {
                 picked = Some(Intent::Preview(option));
             }
         },
@@ -410,6 +483,39 @@ mod tests {
     use crate::bigpicture::settings::apply_live_skin_with_path;
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
     use egui::{Pos2, RawInput, Shape};
+
+    #[test]
+    fn w50_template_long_name_wraps_full_card_at_150_percent_without_rebinding() {
+        let ctx = Context::default();
+        let current = origin(54321);
+        let mut bp = virtual_controller(&ctx,current.game);
+        let title = format!("{} last", "Fixture 界 controller name ".repeat(6));
+        let row_id = template_id(current.game,ControllerTemplateId::NintendoFaceLayout);
+        let next_id = template_id(current.game,ControllerTemplateId::OfficialGameDefault);
+        let mut first=Rect::NOTHING;
+        let mut second=Rect::NOTHING;
+        let shapes = frame(&ctx,|ui| {
+            bp.focus.begin(ui,None,false);
+            let clip=Rect::from_min_size(pos2(24.0,0.0),vec2(320.0,720.0)).intersect(ui.clip_rect());
+            let (r,activated)=template_option(&mut bp,ui,row_id,clip.left(),8.0,clip.width(),clip,&title,None,1.5);
+            assert!(!activated && bp.focus.exists(row_id));
+            first=r;
+            let (r,activated)=template_option(&mut bp,ui,next_id,clip.left(),first.bottom()+9.0,clip.width(),clip,
+                "Official fixture",Some("Unavailable"),1.5);
+            assert!(!activated && bp.focus.exists(next_id));
+            second=r;
+        });
+        assert!(first.height()>53.0*1.5);
+        assert!(first.bottom()<second.top() && first.right()<=344.0);
+        let text=shapes.iter().find_map(|shape|match &shape.shape {
+            Shape::Text(text) if text.galley.text()==title => Some(text),
+            _ => None,
+        }).expect("complete measured name, not ellipsis");
+        assert!(text.galley.rows.len()>1 && text.pos.y>=first.top());
+        assert!(text.pos.y+text.galley.size().y<=first.bottom()+0.5
+            && text.pos.x+text.galley.size().x<=first.right()+0.5);
+        assert!(!is_open(&bp));
+    }
 
     #[test]
     fn preview_column_handles_narrow_clips_and_fully_hidden_rows() {
