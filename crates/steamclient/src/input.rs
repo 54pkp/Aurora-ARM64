@@ -1807,7 +1807,7 @@ mod tests {
             assert_eq!(seat_got,seat);
             assert_eq!(serial,11);
             assert_eq!(until,t+Duration::from_millis(45));
-            assert_eq!(map.0.get(&Control::A),Some(&vec![Output::Pad(B)]));
+            assert_eq!(map.0.get(&Control::A),Some(&vec![Output::Pad(Control::B)]));
             true
         };
         s.cursor_finish(&first,Some(cursor_test_policy(11,true,45)),t+Duration::from_millis(5),
@@ -1854,7 +1854,7 @@ mod tests {
         assert_eq!(fresh.query.connection,6);
         let mut cleared=0;
         s.cursor_finish(&fresh,Some(cursor_test_policy(2,false,45)),t+Duration::from_millis(40),
-            &mut ||panic!("valid"),|_,_,_,map|{assert_eq!(map.0.get(&Control::A),Some(&vec![Output::Pad(Y)]));true});
+            &mut ||panic!("valid"),|_,_,_,map|{assert_eq!(map.0.get(&Control::A),Some(&vec![Output::Pad(Control::Y)]));true});
         // The helper is the exact one invoked BEFORE update_actions writes
         // its normal mapping, with a synthetic clear sink in this test.
         s.cursor_manual_for(pad_handle(0,next),&mut ||cleared+=1);
