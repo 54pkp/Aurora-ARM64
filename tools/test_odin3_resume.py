@@ -698,12 +698,29 @@ def _write_resume_policy_fixture(system_src: Path, system_dst: Path) -> None:
         "/// Resolution and refresh rate mode for a display.",
         "/// Per-connector saved display mode, scaling, and preferred PipeWire audio sink.",
     )
+    # Compile the real GET_OUTPUTS reader and its exact return type. The
+    # fixture has no live session and must never execute a compositor tool.
+    dock += _policy_span(
+        system_src / "dock_profile.rs",
+        '#[cfg(target_os="linux")]\npub(super) fn sway_outputs()',
+        '#[cfg(target_os="linux")]\nfn sway_cmd(',
+    )
     dock_adapter = r"""
 use serde::{Deserialize, Serialize};
 pub(crate) fn is_external_connector_name(name: &str) -> bool {
     name.starts_with("DP-") || name.starts_with("HDMI-")
 }
 pub(crate) fn live_dock_session() -> bool { false }
+#[cfg(target_os = "linux")]
+fn run_command_output(_: &str, _: tokio::process::Command) -> Result<String, String> {
+    panic!("resume probe must not run compositor commands")
+}
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn resume_probe_has_no_live_outputs() {
+    let read: fn() -> Result<serde_json::Value, String> = sway_outputs;
+    assert!(read().is_err());
+}
 """
     (system_dst / "dock_profile.rs").write_text(dock_adapter + dock, encoding="utf-8")
 
