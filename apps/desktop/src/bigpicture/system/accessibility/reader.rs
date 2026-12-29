@@ -469,6 +469,67 @@ fn ensure_worker(engine: &'static Engine) {
     }
 }
 
+// Both probe and launch use the same fixed distributor-owned candidates.
+// The pure policy is also built in test binaries on unsupported platforms;
+// only the Linux worker supplies filesystem metadata and a real spawn.
+#[cfg(any(target_os = "linux", test))]
+const SYNTHESIZERS: [(&str, bool); 2] = [
+    ("/usr/bin/espeak-ng", false),
+    ("/usr/bin/espeak", true),
+];
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CandidateEvidence {
+    Eligible,
+    Ineligible,
+    Unknown,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn candidate_evidence(metadata: Result<(bool, u32), std::io::ErrorKind>) -> CandidateEvidence {
+    match metadata {
+        Ok((true, mode)) if mode & 0o111 != 0 => CandidateEvidence::Eligible,
+        Ok(_) | Err(std::io::ErrorKind::NotFound) => CandidateEvidence::Ineligible,
+        // A metadata failure other than absence is not proof of a bad
+        // file. Do not silently bypass a potentially valid first program.
+        Err(_) => CandidateEvidence::Unknown,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn fixed_available(mut probe: impl FnMut(&'static str) -> CandidateEvidence) -> bool {
+    SYNTHESIZERS.iter().any(|&(path, _)| probe(path) == CandidateEvidence::Eligible)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn launch_fixed<T>(
+    job: &Utterance,
+    mut probe: impl FnMut(&'static str) -> CandidateEvidence,
+    mut live: impl FnMut() -> bool,
+    mut spawn: impl FnMut(&'static str, SpeechParams) -> std::io::Result<T>,
+) -> std::io::Result<Option<T>> {
+    for (exe, classic) in SYNTHESIZERS {
+        if !live() { return Ok(None); }
+        if probe(exe) == CandidateEvidence::Ineligible { continue; }
+        // Metadata may have taken time or focus/locale/wake may have
+        // changed. Recheck just before each attempt, never hold the state
+        // mutex over filesystem or process I/O.
+        if !live() { return Ok(None); }
+        let params = speech_params(job.settings, job.language, classic);
+        match spawn(exe, params) {
+            Ok(child) => return Ok(Some(child)),
+            // Keep the existing absent-program/loader fallback. A genuinely
+            // eligible or unproven program reporting PermissionDenied or
+            // any other error is a real failure, not permission to skip it.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    if !live() { return Ok(None); }
+    Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+}
+
 // Keep the production backend type-checked by Linux test builds; tests
 // cannot reach its launch path because publication/speak are gated above.
 #[cfg(target_os = "linux")]
@@ -480,10 +541,6 @@ mod linux {
     use std::process::{Child, Command, ExitStatus, Stdio};
     // Never search PATH or execute a user-supplied path, shell, service or
     // network provider. Both binaries are distro-owned local tools.
-    const SYNTHESIZERS: [(&str, bool); 2] = [
-        ("/usr/bin/espeak-ng", false),
-        ("/usr/bin/espeak", true),
-    ];
     const POLL: Duration = Duration::from_millis(20);
     const MAX_SPEECH: Duration = Duration::from_secs(20);
 
@@ -514,11 +571,14 @@ mod linux {
         }
     }
 
+    fn probe_candidate(path: &'static str) -> CandidateEvidence {
+        candidate_evidence(std::fs::metadata(path)
+            .map(|m| (m.is_file(), m.permissions().mode()))
+            .map_err(|error| error.kind()))
+    }
+
     fn available() -> bool {
-        SYNTHESIZERS.iter().any(|(path, _)| {
-            std::fs::metadata(path)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        fixed_available(probe_candidate)
     }
 
     pub(super) fn run(engine: &'static Engine) {
@@ -568,10 +628,11 @@ mod linux {
         }
     }
 
-    fn launch(job: &Utterance) -> io::Result<OwnedChild> {
+    fn launch(engine: &Engine, job: &Utterance) -> io::Result<Option<OwnedChild>> {
         let parent = unsafe { libc::getpid() };
-        for (exe, classic) in SYNTHESIZERS {
-            let p = speech_params(job.settings, job.language, classic);
+        launch_fixed(job, probe_candidate,
+            || engine.lock().can_output(job.generation, i18n::language()),
+            |exe, p| {
             let mut command = Command::new(exe);
             command.args(["--stdin", "-b", "1", "-a"])
                 .arg(p.amplitude.to_string())
@@ -601,21 +662,17 @@ mod linux {
                     Ok(())
                 });
             }
-            match command.spawn() {
-                Ok(child) => return Ok(OwnedChild { child, reaped: false }),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(io::Error::from(io::ErrorKind::NotFound))
+            command.spawn().map(|child| OwnedChild { child, reaped: false })
+        })
     }
 
     fn render(engine: &Engine, job: &Utterance) -> (Option<bool>, bool) {
         if !engine.lock().can_output(job.generation, i18n::language()) {
             return (None, true); // no child was launched
         }
-        let mut active = match launch(job) {
-            Ok(child) => child,
+        let mut active = match launch(engine, job) {
+            Ok(Some(child)) => child,
+            Ok(None) => return (None, true), // canceled before any child existed
             Err(_) => return (Some(false), true),
         };
         let result = render_owned(engine, job, &mut active);
@@ -680,6 +737,119 @@ mod tests {
 
     fn on() -> ReaderSettings {
         ReaderSettings { enabled: true, ..Default::default() }
+    }
+
+    #[test]
+    fn w52_reader_probe_and_launch_skip_only_proven_bad_first_candidate() {
+        use std::io::{Error, ErrorKind};
+        let zh = i18n::Lang::SimplifiedChinese;
+        let mut mailbox = Mailbox::default();
+        mailbox.configure(on(), zh);
+        mailbox.offer("Public synthetic label");
+        let job = mailbox.take_speech().unwrap();
+        assert_eq!(job.language, zh);
+        for first in [candidate_evidence(Ok((false, 0o755))),
+            candidate_evidence(Ok((true, 0o644))), candidate_evidence(Err(ErrorKind::NotFound))]
+        {
+            assert_eq!(first, CandidateEvidence::Ineligible);
+            let probe = |path| if path == "/usr/bin/espeak-ng" { first }
+                else { candidate_evidence(Ok((true, 0o755))) };
+            assert!(fixed_available(probe));
+            let mut calls = Vec::new();
+            let result = launch_fixed(&job, probe, || mailbox.can_output(job.generation, zh),
+                |path, params| { calls.push((path, params)); Ok(17_u32) }).unwrap();
+            assert_eq!(result, Some(17));
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "/usr/bin/espeak");
+            assert_eq!(calls[0].1.voice, "zh");
+        }
+        let probe = |path| if path == "/usr/bin/espeak-ng" { candidate_evidence(Ok((false, 0o755))) }
+            else { candidate_evidence(Ok((true, 0o600))) };
+        assert!(!fixed_available(probe));
+        let missing = launch_fixed::<()>(&job, probe, || true, |_, _| panic!("no candidate should launch"));
+        assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
+
+        // Keep actual eligible first-program PermissionDenied, and do not
+        // treat an unknown metadata result as proof of ineligibility.
+        for first in [candidate_evidence(Ok((true, 0o755))), candidate_evidence(Err(ErrorKind::PermissionDenied))] {
+            let probe = |path| if path == "/usr/bin/espeak-ng" { first } else { CandidateEvidence::Eligible };
+            assert!(fixed_available(probe));
+            let mut calls = Vec::new();
+            let denied = launch_fixed::<()>(&job, probe, || true, |path, params| {
+                calls.push((path, params));
+                Err(Error::from(ErrorKind::PermissionDenied))
+            });
+            assert_eq!(denied.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "/usr/bin/espeak-ng");
+            assert_eq!(calls[0].1.voice, "cmn");
+        }
+
+        // A valid first success never opens a second child.
+        let mut attempts = Vec::new();
+        let first = launch_fixed(&job, |_| CandidateEvidence::Eligible, || true, |path, params| {
+            attempts.push((path, params.voice));
+            Ok(1_u32)
+        }).unwrap();
+        assert_eq!(first, Some(1));
+        assert_eq!(attempts, [("/usr/bin/espeak-ng", "cmn")]);
+
+        // The original actual spawn NotFound (e.g. vanished fixed file)
+        // still allows the known second candidate, exactly once each.
+        let mut attempts = Vec::new();
+        let result = launch_fixed(&job, |_| CandidateEvidence::Eligible, || true, |path, params| {
+            attempts.push((path, params.voice));
+            if path == "/usr/bin/espeak-ng" { Err(Error::from(ErrorKind::NotFound)) }
+            else { Ok(1_u32) }
+        }).unwrap();
+        assert_eq!(result, Some(1));
+        assert_eq!(attempts, [("/usr/bin/espeak-ng", "cmn"), ("/usr/bin/espeak", "zh")]);
+    }
+
+    #[test]
+    fn w52_reader_fixed_fallback_rechecks_retired_ticket_before_any_next_spawn() {
+        use std::cell::RefCell;
+        use std::io::{Error, ErrorKind};
+        let zh = i18n::Lang::SimplifiedChinese;
+        for revoke_during_probe in [true, false] {
+            let now = Instant::now();
+            let mut initial = Mailbox::default();
+            initial.configure(on(), zh);
+            initial.offer_at("Public old label", now);
+            let old = initial.take_speech().unwrap();
+            let mailbox = RefCell::new(initial);
+            let mut probes = Vec::new();
+            let mut spawned = Vec::new();
+            let out = launch_fixed::<()>(&old, |path| {
+                probes.push(path);
+                if revoke_during_probe {
+                    mailbox.borrow_mut().offer_at("Public newer label", now);
+                }
+                CandidateEvidence::Eligible
+            }, || mailbox.borrow().can_output(old.generation, zh), |path, _| {
+                spawned.push(path);
+                mailbox.borrow_mut().offer_at("Public newer label", now);
+                Err(Error::from(ErrorKind::NotFound))
+            }).unwrap();
+            assert!(out.is_none());
+            assert_eq!(probes, ["/usr/bin/espeak-ng"]);
+            if revoke_during_probe { assert!(spawned.is_empty()); }
+            else { assert_eq!(spawned, ["/usr/bin/espeak-ng"]); }
+            let mut state = mailbox.borrow_mut();
+            assert!(!state.can_output(old.generation, zh));
+            assert!(state.take_speech().is_none(), "old active slot must first retire");
+            state.finish_drained(old.generation, zh, None, true);
+            assert!(!state.failed);
+            assert_eq!(state.take_speech().unwrap().text, "Public newer label");
+        }
+        let mut state = Mailbox::default();
+        state.configure(on(), zh);
+        state.offer("Public old canceled");
+        let old = state.take_speech().unwrap();
+        state.revoke_if_live();
+        let out = launch_fixed::<()>(&old, |_| panic!("revoked before probe"),
+            || state.can_output(old.generation, zh), |_, _| panic!("revoked before spawn")).unwrap();
+        assert!(out.is_none());
     }
 
     #[test]
