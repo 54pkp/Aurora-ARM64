@@ -731,6 +731,38 @@ def _snapshot_fields(block: str, *fields: str) -> str:
     return header + " {\n" + "\n".join(selected) + "\n}\n"
 
 
+def _resume_guardian_boundary(desktop_src: Path) -> str:
+    # The complete production panel_refresh.rs (including the process-wide
+    # resolution lease and its writer guards) is compiled in the probe. Only
+    # the compositor-facing poll crosses into odin_sway::output_mode: it needs
+    # the real guardian client lock, update and IPC submission. They do not
+    # exist in this no-device crate. Never invent a successful readback, release
+    # the lease, or return a fabricated conflict status.
+    source = desktop_src / "odin_sway" / "output_mode" / "internal.rs"
+    signature = "pub(crate) fn refresh_conflict() -> bool {"
+    if source.read_text(encoding="utf-8").splitlines().count(signature) != 1:
+        raise ValueError("resume probe guardian boundary signature changed")
+    return r'''
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod odin_sway {
+    pub(crate) mod output_mode {
+        pub(crate) mod internal {
+            __RESUME_GUARDIAN_SIGNATURE__
+                panic!("resume probe must not contact the output guardian");
+            }
+
+            #[cfg(test)]
+            #[test]
+            #[should_panic(expected = "resume probe must not contact the output guardian")]
+            fn refresh_conflict_without_guardian_fails_closed() {
+                let _ = refresh_conflict();
+            }
+        }
+    }
+}
+'''.replace("__RESUME_GUARDIAN_SIGNATURE__", signature, 1)
+
+
 def _resume_probe_source(desktop_src: Path) -> str:
     # display_ergonomics exercises crate-root QA persistence, including
     # directory/file identity and fail-closed permission checks. Compile
@@ -750,7 +782,10 @@ def _resume_probe_source(desktop_src: Path) -> str:
         "controls", "brightness_percent",
     )
     status = "\n".join("        " + line for line in status.rstrip().splitlines())
-    return PROBE.replace("__RESUME_SYSTEM_STATUS__", status, 1) + "\n" + qa_persistence
+    return (
+        PROBE.replace("__RESUME_SYSTEM_STATUS__", status, 1)
+        + "\n" + qa_persistence + "\n" + _resume_guardian_boundary(desktop_src)
+    )
 
 
 def _write_resume_snapshot_fixture(system_src: Path, system_dst: Path) -> None:
