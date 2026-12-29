@@ -2323,6 +2323,13 @@ fn w183_settings_use_real_product_review_and_readonly_cloud_status() {
     ensure_library_product_row(&mut base_rows);
     assert_eq!(base_rows.len(), 1);
     assert!(matches!(controller_cloud_row(), Row::Info { .. }));
+    for pane in [HubPane::Overview, HubPane::Quick, HubPane::Help, HubPane::Layout] {
+        let rows = hub_rows(HubProfile::SteamOs, pane, Default::default(), &Default::default());
+        let count = rows.iter().filter(|row| matches!(row, Row::Info {label, value}
+            if label == t!("Controller layout cloud sync")
+                && value == t!("Local layouts only; upload and restore are not supported."))).count();
+        assert_eq!(count, usize::from(pane == HubPane::Layout));
+    }
     assert!(matches!(hidden_manager_row(7, true), Row::Button { key, .. } if key == "manage-hidden-games"));
     assert!(matches!(hidden_manager_row(0, true), Row::Info { .. }));
     assert!(matches!(hidden_manager_row(7, false), Row::Info { .. }));

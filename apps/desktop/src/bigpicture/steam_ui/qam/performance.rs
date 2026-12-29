@@ -1051,8 +1051,8 @@ fn inline_readout(available: f32, label: f32, value: f32, scale: f32) -> bool {
     label + value + 12.0 * scale <= available
 }
 
-fn preset_preview_scale(screen: Rect, scale: f32) -> Option<f32> {
-    if !primitives::rect_is_finite(screen) {
+pub(crate) fn preset_dropdown_scale(screen: Rect, scale: f32) -> Option<f32> {
+    if !primitives::rect_is_finite(screen) || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
     // Match the shared picker's header + list padding and 85% height
@@ -1103,7 +1103,7 @@ impl PresetPreview {
 
     pub(crate) fn draw(&mut self, ui: &Ui, screen: Rect, scale: f32, presets: [&str; 3]) -> bool {
         let Some(checked) = self.checked else { return false; };
-        let Some(scale) = preset_preview_scale(screen, scale) else {
+        let Some(scale) = preset_dropdown_scale(screen, scale) else {
             self.dismiss();
             return true;
         };
@@ -1570,7 +1570,7 @@ mod tests {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 180.0));
-        assert!(preset_preview_scale(screen, 3.0).is_some_and(|s| s < 3.0));
+        assert!(preset_dropdown_scale(screen, 3.0).is_some_and(|s| s < 3.0));
         let mut menu = PresetPreview::default();
         menu.open(1);
         let frame = |menu: &mut PresetPreview, screen, input| {
