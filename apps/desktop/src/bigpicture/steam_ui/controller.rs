@@ -841,7 +841,14 @@ fn overview_button(
             SpPalette::GREYNEUTRAL_11, (rect.width() - 16.0 * s).max(1.0));
         return false;
     }
-    let hit = primitives::sp_button(ui, focus, id, rect, clip, icon, label, kind, None, s);
+    let vector_gear=kind==SpButtonKind::IconSquare && icon==Some(icons::GEAR);
+    let hit = primitives::sp_button(ui, focus, id, rect, clip,
+        if vector_gear{None}else{icon}, label, kind, None, s);
+    if vector_gear {
+        let p=ui.painter().with_clip_rect(clip);
+        let ink=if hit.focused{SpPalette::FOCUS_INK}else{overview_paint::QUICK_CARD_INK};
+        overview_paint::paint_overview_icon(&p,rect,s,overview_paint::OverviewIcon::Gear,ink,SpPalette::ICON_BTN_BG);
+    }
     if kind == SpButtonKind::IconSquare && let Some(response) = hit.response {
         response.on_hover_text(t!("Controller settings"));
     }
@@ -965,6 +972,15 @@ fn quick_control_guarded(
     label: &str, tooltip: Option<&str>, fill: egui::Color32, pill: bool, enabled: bool, s: f32,
     proof: Option<Id>,
 ) -> bool {
+    quick_control_visual(ui,focus,clip,id,rect,label,tooltip,fill,pill,enabled,s,proof,None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quick_control_visual(
+    ui: &Ui, focus: &mut Focus, clip: Rect, id: Id, rect: Rect,
+    label: &str, tooltip: Option<&str>, fill: egui::Color32, pill: bool, enabled: bool, s: f32,
+    proof: Option<Id>, icon: Option<overview_paint::OverviewIcon>,
+) -> bool {
     if !rect.is_positive() { return false; }
     let visible = rect.intersect(clip);
     let hit = (enabled && ui.is_enabled())
@@ -973,10 +989,15 @@ fn quick_control_guarded(
     let p = ui.painter().with_clip_rect(visible);
     if enabled { paint::qa_record_control(&p, visible, tooltip.unwrap_or(label)); }
     p.rect_filled(rect, paint::radius(if pill { rect.height() / 2.0 } else { 2.0 * s }), fill);
-    let ink = if enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 };
+    let ink = if !enabled { SpPalette::GREYNEUTRAL_11 }
+        else if fill==egui::Color32::from_rgb(26,159,255) || (pill && fill!=egui::Color32::TRANSPARENT) {
+            SpPalette::HIGH_EMPHASIS
+        }else{overview_paint::QUICK_CARD_INK};
     let font = if pill { w::font_bold(12.0 * s) } else { w::font(16.0 * s) };
     let text_w=(rect.width()-12.0*s).max(1.0);
-    if !label.contains('\n') && paint::text_width(&p,label,font.clone())<=text_w {
+    if let Some(icon)=icon {
+        overview_paint::paint_overview_icon(&p,rect,s,icon,ink,fill);
+    }else if !label.contains('\n') && paint::text_width(&p,label,font.clone())<=text_w {
         paint::line(&p,rect.center(),Align2::CENTER_CENTER,label,font,ink,text_w);
     }else{
         let bounds=Rect::from_center_size(rect.center(),vec2(text_w,rect.height()));
@@ -1373,9 +1394,9 @@ fn draw_overview_quick(
     left: f32, width: f32, mut y: f32, s: f32, intent: &mut Option<ControllerOverviewAction>,
 ) -> f32 {
     use ControllerOverviewAction as Action;
-    let (cols, gap, _, toggle_h, card_h) = quick_geometry(width, s);
+    let (cols, gap, _, _, card_h) = quick_geometry(width, s);
     let p = ui.painter().with_clip_rect(clip);
-    let bg = egui::Color32::from_rgb(35, 38, 46);
+    let bg = overview_paint::QUICK_CARD_SURFACE;
     let field = egui::Color32::from_rgb(66, 69, 76);
     let right = left + width;
     if quick.action_sets.is_empty() {
@@ -1408,7 +1429,9 @@ fn draw_overview_quick(
     y += 12.0 * s;
 
     // The switch is the persisted per-game preference, not a hardware status.
-    let toggle = Rect::from_min_size(pos2(left, y), vec2(width, toggle_h));
+    let label=t!("Enable Extended Buttons");
+    let toggle_layout=overview_paint::extended_card_layout(&p,left,y,width,s,label);
+    let toggle=toggle_layout.card;
     let visible = toggle.intersect(clip);
     let toggle_id = overview_extended_buttons_id(model.app_id);
     if !quick.extended_buttons_enabled && focus.current.is_some_and(|current|
@@ -1420,26 +1443,33 @@ fn draw_overview_quick(
         focus.current = Some(toggle_id);
         focus.moved = true;
     }
-    // Reuse the actual production ToggleMotion renderer; draw the
-    // persisted value only, and keep the control inert while clipped.
-    let label = t!("Enable Extended Buttons");
-    if model.can_edit && ui.is_enabled() {
-        let hit = primitives::sp_row_toggle(ui, focus, toggle_id, toggle, clip,
-            label, None, quick.extended_buttons_enabled, s);
-        if visible.contains_rect(toggle) && ui.clip_rect().contains_rect(toggle)
-            && hit.activated && !focus.moved {
-            intent.get_or_insert(Action::ToggleExtendedButtons(quick.extended_buttons_enabled));
+    // Keep the original focus ID and exact card admission; the production
+    // ToggleMotion state still follows the confirmed preference, not an
+    // optimistic click. Only the surface differs from flat properties rows.
+    let actionable=model.can_edit&&ui.is_enabled();
+    let (focused,glow,activated,thumb,rail)=if actionable{
+        let hit_rect=Rect::from_center_size(toggle.center(),vec2(
+            toggle.width().max(paint::MIN_HIT_TARGET_PX),toggle.height().max(paint::MIN_HIT_TARGET_PX)));
+        let hit=focus.item(ui,toggle_id,hit_rect,clip,Place::Page);
+        let moving=ui.opacity()>=0.99&&toggle_layout.track.intersect(visible).intersect(ui.clip_rect()).is_positive();
+        let (thumb,rail)=primitives::toggle_motion_sample(ui.ctx(),toggle_id,quick.extended_buttons_enabled,moving);
+        if hit.focused {focus.hide_ring();}
+        if let Some(response)=hit.response{
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-    } else {
-        let p_toggle = p.with_clip_rect(visible);
-        p_toggle.rect_filled(toggle, paint::radius(2.0 * s), bg);
-        let track = primitives::toggle_track_rect(toggle.shrink(12.0 * s), s);
-        primitives::sp_toggle(&p_toggle, track, quick.extended_buttons_enabled, false,
-            if quick.extended_buttons_enabled { 1.0 } else { 0.0 }, s);
-        paint::line(&p_toggle, pos2(left + 12.0 * s, toggle.center().y), Align2::LEFT_CENTER,
-            label, w::font(16.0 * s), SpPalette::GREYNEUTRAL_11, (track.left() - left - 22.0 * s).max(1.0));
+        (hit.focused,hit.glow,hit.activated,thumb,rail)
+    }else{
+        let endpoint=if quick.extended_buttons_enabled{1.0}else{0.0};
+        (false,0.0,false,endpoint,endpoint)
+    };
+    let high_contrast=ui.ctx().data(|d|d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+    overview_paint::paint_extended_card(&p,&toggle_layout,label,quick.extended_buttons_enabled,
+        actionable,focused,glow,high_contrast,thumb,rail,s);
+    if actionable && visible.contains_rect(toggle) && ui.clip_rect().contains_rect(toggle)
+        && activated && !focus.moved {
+        intent.get_or_insert(Action::ToggleExtendedButtons(quick.extended_buttons_enabled));
     }
-    y += toggle_h + gap;
+    y += toggle.height()+gap;
 
     if quick.extended_buttons_enabled {
         let card_w = (width - gap * (cols - 1) as f32) / cols as f32;
@@ -1449,7 +1479,6 @@ fn draw_overview_quick(
             let x = left + (slot % cols) as f32 * (card_w + gap);
             let row_y = y + (slot / cols) as f32 * (rear_h + gap);
             let card = Rect::from_min_size(pos2(x, row_y), vec2(card_w, rear_card_h));
-            p.rect_filled(card, paint::radius(2.0 * s), bg);
             let side = (40.0 * s).max(paint::MIN_HIT_TARGET_PX);
             let gear_width = if inline_gear { side } else { 0.0 };
             let gear = if inline_gear {
@@ -1458,6 +1487,7 @@ fn draw_overview_quick(
             } else {
                 Rect::from_min_size(pos2(x+inset, card.bottom()+gap), vec2((card_w-2.0*inset).max(0.0), side))
             };
+            p.rect_filled(card.union(gear),paint::radius(2.0*s),bg);
             let key = Rect::from_min_max(pos2(x+key_l,card.center().y-key_h/2.0),
                 pos2(x+key_r,card.center().y+key_h/2.0));
             if show_tag {
@@ -1474,16 +1504,16 @@ fn draw_overview_quick(
                 binding_label, Some(label), field, false,
                 model.can_edit && key.width() >= paint::MIN_HIT_TARGET_PX, s)
             { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Binding)); }
-            if gear.width() >= paint::MIN_HIT_TARGET_PX && quick_control(ui, focus, clip,
+            if gear.width() >= paint::MIN_HIT_TARGET_PX && quick_control_visual(ui, focus, clip,
                 overview_paddle_id(model.app_id, slot, true), gear,
-                if inline_gear { icons::GEAR } else { t!("Edit binding") },
-                Some(t!("Edit binding")), field, false, model.can_edit, s)
+                t!("Edit binding"),Some(t!("Edit binding")), field, false, model.can_edit,s,None,
+                Some(overview_paint::OverviewIcon::Gear))
             { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Gear)); }
         }
         y += (4 / cols) as f32 * (rear_h + gap);
         let label=r5_sub_label(quick);
         let sub=r5_sub_geometry(&p,left,y,card_w,card_h,gap,s,label);
-        p.rect_filled(sub.card,paint::radius(2.0*s),bg);
+        p.rect_filled(sub.card.union(sub.gear),paint::radius(2.0*s),bg);
         if let Some(arrow)=sub.arrow {
             let tip=pos2(arrow.right(),arrow.center().y+4.0*s);
             let stroke=egui::Stroke::new(2.0*s,SpPalette::GREYNEUTRAL_11);
@@ -1504,8 +1534,9 @@ fn draw_overview_quick(
             enabled&&sub.sub.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof)) {
             intent.get_or_insert(Action::OpenPaddle(3,PaddleSource::Subcommand));
         }
-        if quick_control_guarded(ui,focus,clip,overview_r5_commands_id(model.app_id),sub.gear,
-            icons::GEAR,Some(t!("Edit binding")),field,false,enabled&&sub.gear.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof)) {
+        if quick_control_visual(ui,focus,clip,overview_r5_commands_id(model.app_id),sub.gear,
+            t!("Edit binding"),Some(t!("Edit binding")),field,false,enabled&&sub.gear.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof),
+            Some(overview_paint::OverviewIcon::Gear)) {
             intent.get_or_insert(Action::OpenPaddle(3,PaddleSource::Commands));
         }
         y += sub.height + gap;
@@ -1634,7 +1665,9 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
         overview_paint::action_set_layout(&p, &labels, quick_left, quick_width, s, quick_geometry(quick_width, s).2)
     });
     let actual_quick_h = if let Some((quick, sets)) = model.quick.as_ref().zip(sets.as_ref()) {
-        let (cols, gap, _, toggle_h, card_h) = quick_geometry(quick_width, s);
+        let (cols, gap, _, _, card_h) = quick_geometry(quick_width, s);
+        let toggle_h=overview_paint::extended_card_layout(&p,quick_left,0.0,quick_width,s,
+            t!("Enable Extended Buttons")).card.height();
         let card_w = (quick_width - gap * (cols - 1) as f32) / cols as f32;
         let (_,_,rear_card_h,_)=measured_rear_grid(&p,card_w,card_h,gap,s,&quick.rear_bindings);
         let rear_h = if quick.extended_buttons_enabled {
@@ -1663,11 +1696,11 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     );
     let saved_summary_h = summary_measure.paint_rows(&p.with_clip_rect(Rect::NOTHING), &saved_rows);
     let quick_heading=if model.quick.is_some(){t!("Quick Settings by Action Set")}else{t!("Quick Settings")};
-    let heading_galley=overview_paint::controller_label_galley(&p,quick_heading,w::font_semibold(16.0*s),
+    let heading_galley=overview_paint::controller_label_galley(&p,quick_heading,w::font_medium(16.0*s),
         SpPalette::HIGH_EMPHASIS,quick_width,Align2::LEFT_TOP);
-    let quick_heading_h=(34.0*s).max(heading_galley.size().y+10.0*s);
+    let quick_heading_h=(42.0*s).max(heading_galley.size().y+18.0*s);
     let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32
-        + target_h + saved_summary_h + actual_quick_h + quick_heading_h-34.0*s;
+        + target_h + saved_summary_h + actual_quick_h + quick_heading_h-33.0*s;
     overview_paint::paint_overview_shell(
         &p, view, top, &layout, bottom_layout_h, s, t!("Current Button Layout"),
     );
@@ -1680,9 +1713,10 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     if model.can_view && quick_control(ui, focus, clip, view_layout_id(id), layout.inspect,
         t!("View Layout"), None, egui::Color32::from_rgb(26,159,255), false, true, s)
     { intent.get_or_insert(Action::ViewLayout); }
-    if model.can_edit && quick_control(ui, focus, clip, overview_help_id(id),
-        overview_help_rect(&layout, top, s), "?", Some(t!("Controller help")),
-        egui::Color32::from_rgb(46,49,52), false, true, s)
+    if model.can_edit && quick_control_visual(ui, focus, clip, overview_help_id(id),
+        overview_help_rect(&layout, top, s), t!("Controller help"), Some(t!("Controller help")),
+        egui::Color32::from_rgb(46,49,52), false, true, s,None,
+        Some(overview_paint::OverviewIcon::Help))
     { intent.get_or_insert(Action::OpenOverviewHelp); }
     for (action, id, rect, icon, label, kind, enabled) in [
         (Action::EditLayout, edit_layout_id(id), layout.edit, None, t!("Edit Layout"), SpButtonKind::Neutral, model.can_edit),
@@ -1695,7 +1729,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
         }
     }
 
-    let mut y = top + layout.top_h + 14.0 * s;
+    let mut y = top + layout.top_h + 15.0 * s;
     p.galley(pos2(quick_left,y),heading_galley,SpPalette::HIGH_EMPHASIS);
     y += quick_heading_h;
     if let Some((quick, sets)) = model.quick.as_ref().zip(sets.as_ref()) {
