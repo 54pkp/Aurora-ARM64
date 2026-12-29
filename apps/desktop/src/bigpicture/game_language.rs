@@ -62,6 +62,8 @@ pub(crate) struct Update {
     target: Option<client::download::odin::Target>,
     scope: PreferenceScope,
     id: AppId,
+    // Private preference as presented, independently of the canonical depot token.
+    preference: String,
     language: String,
     library: PathBuf,
     install_dir: PathBuf,
@@ -119,6 +121,7 @@ impl Update {
             target: None,
             scope,
             id: game.app_id,
+            preference: chosen.to_owned(),
             language: canonical,
             library: game.library.clone(),
             install_dir: game.install_dir.clone(),
@@ -133,6 +136,26 @@ impl Update {
         })
     }
 
+    fn matches_preference(&self, scope: PreferenceScope, saved: &str) -> bool {
+        self.scope == scope && self.preference == saved
+    }
+
+    fn matches_installation(&self, game: &InstalledGame) -> bool {
+        game.app_id == self.id && game.library == self.library && game.install_dir == self.install_dir
+    }
+
+    // Match the offered token and release against the original catalog, not
+    // against the UI locale, a legacy cached option, or another installed copy.
+    fn matches_catalog(&self, app: &OwnedApp) -> bool {
+        app.app_id == self.id && !app.is_dlc()
+            && local::is_valid_folder_name(&app.install_dir)
+            && self.install_dir == self.library.join("steamapps/common").join(&app.install_dir)
+            && app.branches.iter().any(|b|
+                !b.password && b.name == self.branch && b.build_id == self.target_build)
+            && client::game_language::content_target(app, &self.platform, &self.branch, &self.language)
+                .as_ref() == Some(&self.target_depots)
+    }
+
     // A review is not a download capability. Revalidate the exact account and
     // mounted installation at the only point that constructs an Install command.
     fn can_download(&self, online: bool, scope: Option<PreferenceScope>, current: Option<&Self>) -> bool {
@@ -144,7 +167,7 @@ impl Update {
             self.scope, &self.language, &self.library, &self.install_dir,
             &self.branch, self.installed_build, self.target_build,
             &self.previous, &self.depots, &self.platform, &self.target_depots,
-        )).with((&self.source.mounted,&self.source.platform,&self.source.depots))
+        )).with((&self.preference,&self.source.mounted,&self.source.platform,&self.source.depots))
     }
 
     fn request(&self, root: &std::path::Path) -> client::download::InstallRequest {
@@ -332,14 +355,14 @@ fn next_update(bp: &BigPicture, f: &Frame, id: AppId, language: &str, busy: bool
         return None;
     }
     let scope = preference_scope(f, id)?;
-    // The actor may have received the request before the queue is visible.
-    // Replacing that receipt would retire the first request's live binding.
-    // This check also runs on the fresh plan read at final confirmation.
-    if active_language_phase(scope).is_some() {
-        return None;
-    }
     let game = bp.installation(f.app, id)?;
     let app = catalog_language_title(&f.app.state, id)?;
+    // Guard a real live request before it appears in Downloads, but not a
+    // receipt for a different observed preference/copy/eligible catalog.
+    let catalog = f.app.state.has_current_catalog_license(id).then_some(app);
+    if active_language_phase(scope, language, catalog, Some(game)).is_some() {
+        return None;
+    }
     Update::plan(app, game, language, &bp.manage, scope)
 }
 
@@ -347,11 +370,18 @@ fn language_request_active(phase: ContentPhase) -> bool {
     matches!(phase, ContentPhase::Submitted | ContentPhase::Accepted)
 }
 
-fn active_language_phase(scope: PreferenceScope) -> Option<ContentPhase> {
+fn active_language_phase(
+    scope: PreferenceScope, saved: &str, catalog: Option<&OwnedApp>, copy: Option<&InstalledGame>,
+) -> Option<ContentPhase> {
     LANGUAGE_RECEIPT.with_borrow(|slot| {
-        slot.get(&scope)
-            .map(|view| view.signal.phase())
-            .filter(|phase| language_request_active(*phase))
+        let view = slot.get(&scope)?;
+        let update = &view.update;
+        // Unknown is not contradictory evidence. Keep real work protected
+        // until its status or the specific changed input can be established.
+        (update.matches_preference(scope, saved)
+            && catalog.is_none_or(|app| update.matches_catalog(app))
+            && copy.is_none_or(|game| update.matches_installation(game)))
+            .then(|| view.signal.phase()).filter(|phase| language_request_active(*phase))
     })
 }
 
@@ -429,13 +459,14 @@ pub(super) fn preference_scope(f: &Frame<'_>, id: AppId) -> Option<PreferenceSco
 
 pub(super) fn save_preference(
     f: &mut Frame<'_>, scope: PreferenceScope, displayed: &str, chosen: &str,
+    installation: Option<&InstalledGame>,
 ) -> bool {
     let expected = displayed.to_owned();
-    let result = if preference_scope(f, scope.app) != Some(scope)
-        || catalog_language_title(&f.app.state, scope.app).is_none()
-    {
+    let app = catalog_language_title(&f.app.state, scope.app);
+    let catalog = app.filter(|_| f.app.state.has_current_catalog_license(scope.app));
+    let result = if preference_scope(f, scope.app) != Some(scope) || app.is_none() {
         PropertyCommit::Stale
-    } else if let Some(phase) = active_language_phase(scope) {
+    } else if let Some(phase) = active_language_phase(scope, displayed, catalog, installation) {
         // Both properties entry points use this commit path. The frozen
         // request can already be active before Downloads shows a row.
         let notice = if phase == ContentPhase::Submitted {
@@ -538,6 +569,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         (lib.game_manage_snapshot(id).language,
             language_hold(cx.state, id, lib.is_app_busy(cx, id), lib.launch_dialog_pending()))
     });
+    let has_saved_readback = snapshot.is_some();
     let (saved, busy, hold) = snapshot.map_or((String::new(), true, None), |(saved, hold)| {
         (saved, hold.is_some(), hold)
     });
@@ -571,11 +603,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     // The empty follow-game choice is an intentional sentinel, not a UI locale.
     let current = client::game_language::canonical_token(&saved).unwrap_or_else(|| saved.clone());
     let current_in_options = options.contains(&current);
-    let job = language_progress(bp, f, ui, id, &current);
-    let busy = busy || preference_scope(f, id).and_then(active_language_phase).is_some();
-    let update = next_update(bp, f, id, &current, busy);
     let visit = Id::unique(("language-list", f.app.state.steam_id, f.app.state.launch_epoch,
         id, bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id()));
+    let job = language_progress(bp, f, ui, id, has_saved_readback.then_some(saved.as_str()), visit);
+    let current_catalog = owned.filter(|_| f.app.state.has_current_catalog_license(id));
+    let busy = busy || preference_scope(f, id).and_then(|scope|
+        active_language_phase(scope, &saved, current_catalog, installed)).is_some();
+    let update = next_update(bp, f, id, &saved, busy);
     let clip = ui.clip_rect();
     let geometry = (left.to_bits(), width.to_bits(), s.to_bits(),
         clip.left().to_bits(), clip.top().to_bits(), clip.right().to_bits(), clip.bottom().to_bits());
@@ -712,7 +746,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             && let Some(scope) = preference
         {
             consumed = true;
-            save_preference(f, scope, &saved, code);
+            let copy = bp.installation(f.app, id).cloned();
+            save_preference(f, scope, &saved, code, copy.as_ref());
             ui.ctx().request_repaint();
         }
         y += row_h + (8.0 * s).max(6.0);
@@ -800,7 +835,7 @@ fn current_review(bp: &mut BigPicture, f: &mut Frame, review: &Update, apply: bo
         (lib.game_manage_snapshot(id).language,
             language_hold(cx.state, id, lib.is_app_busy(cx, id), lib.launch_dialog_pending()))
     }).ok_or(Changed)?;
-    if client::game_language::canonical_token(&choice).as_deref() != Some(review.language.as_str()) {
+    if !review.matches_preference(review.scope, &choice) {
         return Err(Changed);
     }
     if let Some(hold) = hold {
@@ -868,7 +903,7 @@ struct LanguageView {
     update: Update,
     signal: client::game_language::PendingContent,
     shown: ContentPhase,
-    accepted_mount: bool,
+    accepted_mount: AcceptedReadback,
     submitted_at: std::time::Instant,
 }
 
@@ -920,16 +955,52 @@ fn old_language_outcomes(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReceiptVisibility { Hidden, Current, Retire }
 
-fn receipt_visibility(current_license: bool, intact: bool) -> ReceiptVisibility {
+fn receipt_visibility(
+    current_license: bool, preference: Option<bool>, installation: Option<bool>, catalog: Option<bool>,
+) -> ReceiptVisibility {
+    // A missing read is not a different value. In particular an offline
+    // cache is not the current license/catalogue and cannot retire a job.
     if !current_license {
-        // Offline and the subsequent catalogue refresh both lack a current
-        // licence. Hide the same-login receipt until revalidated; the actor
-        // owns authorisation and cancellation, not this page's paint pass.
         ReceiptVisibility::Hidden
-    } else if intact {
+    } else if [preference, installation, catalog].contains(&Some(false)) {
+        ReceiptVisibility::Retire
+    } else if [preference, installation, catalog].into_iter().all(|same| same == Some(true)) {
         ReceiptVisibility::Current
     } else {
-        ReceiptVisibility::Retire
+        ReceiptVisibility::Hidden
+    }
+}
+
+const LANGUAGE_RECEIPT_POLL: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[derive(Default)]
+struct AcceptedReadback {
+    sample: Option<(Id, std::time::Instant)>,
+    current: bool,
+    announced: bool,
+}
+
+impl AcceptedReadback {
+    fn hide(&mut self) {
+        self.sample = None;
+        self.current = false;
+    }
+
+    fn observe(
+        &mut self, visit: Id, now: std::time::Instant, read_mount: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.sample.is_none_or(|(old, at)|
+            old != visit || now.saturating_duration_since(at) >= LANGUAGE_RECEIPT_POLL)
+        {
+            self.sample = Some((visit, now));
+            self.current = read_mount();
+        }
+        if self.current && !self.announced {
+            self.announced = true;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -948,7 +1019,9 @@ struct LanguageProgress {
     toast: Option<&'static str>,
 }
 
-fn language_progress(bp: &BigPicture, f: &Frame<'_>, ui: &Ui, app: AppId, selected: &str) -> LanguageProgress {
+fn language_progress(
+    bp: &BigPicture, f: &Frame<'_>, ui: &Ui, app: AppId, saved: Option<&str>, visit: Id,
+) -> LanguageProgress {
     use ContentPhase::*;
     LANGUAGE_RECEIPT.with_borrow_mut(|slot| {
         let scope = preference_scope(f, app);
@@ -957,14 +1030,15 @@ fn language_progress(bp: &BigPicture, f: &Frame<'_>, ui: &Ui, app: AppId, select
         let Some(view) = slot.get_mut(&scope) else { return LanguageProgress::default() };
         let u = &view.update;
         let current_license = f.app.state.has_current_catalog_license(app);
-        let intact = current_license && u.scope == scope
-            && u.language == selected && bp.installation(f.app, app).is_some_and(|g|
-                g.app_id == app && g.library == u.library && g.install_dir == u.install_dir)
-            && f.app.state.apps.as_ref().and_then(|a| a.get(&app)).is_some_and(|a|
-                a.branches.iter().any(|b| !b.password && b.name == u.branch && b.build_id == u.target_build)
-                    && client::game_language::content_target(a, &u.platform, &u.branch, &u.language).as_ref() == Some(&u.target_depots));
-        match receipt_visibility(current_license, intact) {
-            ReceiptVisibility::Hidden => return LanguageProgress::default(),
+        let preference = saved.map(|saved| u.matches_preference(scope, saved));
+        let installation = bp.installation(f.app, app).map(|g| u.matches_installation(g));
+        let catalog = current_license.then(|| catalog_language_title(&f.app.state, app))
+            .flatten().map(|a| u.matches_catalog(a));
+        match receipt_visibility(current_license, preference, installation, catalog) {
+            ReceiptVisibility::Hidden => {
+                view.accepted_mount.hide();
+                return LanguageProgress::default();
+            }
             ReceiptVisibility::Retire => {
                 view.signal.retire();
                 slot.remove(&scope);
@@ -974,21 +1048,21 @@ fn language_progress(bp: &BigPicture, f: &Frame<'_>, ui: &Ui, app: AppId, select
         }
         let phase = view.signal.phase();
         if language_request_active(phase) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+            ui.ctx().request_repaint_after(LANGUAGE_RECEIPT_POLL);
         }
         let changed = phase != view.shown;
-        if changed && phase == Accepted {
-            view.accepted_mount = view.signal.current_mount(false);
-        }
-        let status = language_phase_status(phase, view.accepted_mount);
-        if !changed {
+        let signal = &view.signal;
+        let first_confirmed_acceptance = phase == Accepted
+            && view.accepted_mount.observe(visit, std::time::Instant::now(), || signal.current_mount(false));
+        let status = language_phase_status(phase, view.accepted_mount.current);
+        if !changed && !first_confirmed_acceptance {
             return LanguageProgress { status, toast: None };
         }
         view.shown = phase;
         // A terminal actor receipt alone never makes an installation label.
         let toast = match phase {
             Submitted => Some(t!("Download requested")),
-            Accepted if view.accepted_mount => Some(t!("Added to downloads")),
+            Accepted if first_confirmed_acceptance => Some(t!("Added to downloads")),
             Accepted | Cancelled => None, // Downloads already presents normal cancellation
             Rejected => Some(t!("The game or its installation has changed. Return to the game and try again.")),
             Failed => Some(t!("Download failed")),
@@ -1020,7 +1094,7 @@ fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Op
             update: update.clone(),
             signal,
             shown: ContentPhase::Submitted,
-            accepted_mount: false,
+            accepted_mount: AcceptedReadback::default(),
             submitted_at: std::time::Instant::now(),
         }));
         true
@@ -1457,7 +1531,8 @@ mod tests {
         Update {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: None,
-            scope: test_scope(11), id: 42, language: "german".into(), library: PathBuf::from("card-a"),
+            scope: test_scope(11), id: 42, preference: "german".into(),
+            language: "german".into(), library: PathBuf::from("card-a"),
             install_dir: PathBuf::from("card-a/steamapps/common/Original"), branch: "public".into(),
             installed_build: 1, target_build: 2, previous: None, depots: vec![(7, 9)],
             platform:"linux".into(),target_depots:vec![(7,10)],
@@ -1575,10 +1650,96 @@ mod tests {
         assert!(current.same_login(PreferenceScope { app: 43, ..current }));
         assert!(!current.same_login(PreferenceScope { login: 6, ..current }));
         assert!(!current.same_login(test_scope(12)));
-        assert_eq!(receipt_visibility(false, false), ReceiptVisibility::Hidden);
-        assert_eq!(receipt_visibility(false, true), ReceiptVisibility::Hidden);
-        assert_eq!(receipt_visibility(true, false), ReceiptVisibility::Retire);
-        assert_eq!(receipt_visibility(true, true), ReceiptVisibility::Current);
+        use ReceiptVisibility::{Current, Hidden, Retire};
+        let yes = Some(true);
+        let no = Some(false);
+        assert_eq!(receipt_visibility(false, yes, no, no), Hidden);
+        assert_eq!(receipt_visibility(true, None, yes, yes), Hidden);
+        assert_eq!(receipt_visibility(true, yes, None, yes), Hidden);
+        assert_eq!(receipt_visibility(true, yes, yes, None), Hidden);
+        assert_eq!(receipt_visibility(true, yes, no, yes), Retire);
+        assert_eq!(receipt_visibility(true, yes, yes, no), Retire);
+        assert_eq!(receipt_visibility(false, no, yes, yes), Hidden);
+        assert_eq!(receipt_visibility(true, no, yes, yes), Retire);
+        assert_eq!(receipt_visibility(true, yes, yes, yes), Current);
+    }
+
+    #[test]
+    fn w52_language_receipt_keeps_raw_preference_and_selected_copy_separate() {
+        let update = Update {
+            preference: "de-DE".into(),
+            ..reviewed_language_update()
+        };
+        let mut copy = InstalledGame {
+            app_id: update.id,
+            name: "Synthetic".into(),
+            library: update.library.clone(),
+            install_dir: update.install_dir.clone(),
+            size_on_disk: 1,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        };
+        assert!(update.matches_preference(update.scope, "de-DE"));
+        assert!(!update.matches_preference(update.scope, "german"));
+        assert!(!update.matches_preference(update.scope, ""));
+        assert!(!update.matches_preference(PreferenceScope { login: 6, ..update.scope }, "de-DE"));
+        assert!(!update.matches_preference(PreferenceScope { app: 43, ..update.scope }, "de-DE"));
+        assert_ne!(update.presentation_id(Id::new("lang")),
+            reviewed_language_update().presentation_id(Id::new("lang")));
+        assert!(update.matches_installation(&copy));
+        copy.install_dir = PathBuf::from("card-b/steamapps/common/Replacement");
+        assert!(!update.matches_installation(&copy));
+    }
+
+    #[test]
+    fn w52_language_receipt_rejects_retired_catalog_option_or_release() {
+        let update = reviewed_language_update();
+        let mut app = OwnedApp {
+            app_id: 42,
+            install_dir: "Original".into(),
+            supported_languages: vec!["english".into(), "german".into()],
+            branches: vec![model::Branch { name: "public".into(), build_id: 2, ..Default::default() }],
+            depots: vec![model::DepotInfo {
+                id: 7,
+                os: "linux".into(),
+                language: "german".into(),
+                manifests: vec![("public".into(), 10, 1)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(update.matches_catalog(&app));
+        app.supported_languages = vec!["english".into()];
+        assert!(!update.matches_catalog(&app));
+        app.supported_languages.push("german".into());
+        app.branches[0].build_id += 1;
+        assert!(!update.matches_catalog(&app));
+        app.branches[0].build_id -= 1;
+        app.install_dir = "Different".into();
+        assert!(!update.matches_catalog(&app));
+    }
+
+    #[test]
+    fn w52_language_accepted_readback_recovers_without_reannouncing_or_carryover() {
+        use std::time::{Duration, Instant};
+        let first = Id::new("first-language-visit");
+        let return_visit = Id::new("reopened-language-visit");
+        let now = Instant::now();
+        let mut readback = AcceptedReadback::default();
+        assert!(!readback.observe(first, now, || false));
+        assert!(!readback.current);
+        assert!(!readback.observe(first, now + Duration::from_millis(1),
+            || panic!("no second mount read in the same poll interval")));
+        assert!(readback.observe(first, now + LANGUAGE_RECEIPT_POLL, || true));
+        assert!(readback.current);
+        assert!(!readback.observe(return_visit, now + LANGUAGE_RECEIPT_POLL, || false));
+        assert!(!readback.current);
+        readback.hide();
+        assert!(!readback.observe(return_visit, now + LANGUAGE_RECEIPT_POLL, || true));
+        assert!(readback.current);
     }
 
     #[test]
