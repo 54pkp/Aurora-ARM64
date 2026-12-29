@@ -456,18 +456,282 @@ fn gyro_mapping_rows_for(cfg:GyroConfig,save_failed:bool)->Vec<Row>{
     },None)
 }
 
+const SENSITIVITY: [(f32, &str); 11] = [
+    (0.1, "0.1×"), (0.25, "0.25×"), (0.5, "0.5×"), (0.75, "0.75×"),
+    (1.0, "1.0×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2.0×"),
+    (3.0, "3.0×"), (4.0, "4.0×"), (5.0, "5.0×"),
+];
+const DEADZONE: [(f32, &str); 11] = [
+    (0.0, "0 °/s"), (0.5, "0.5 °/s"), (1.0, "1 °/s"), (2.0, "2 °/s"),
+    (3.0, "3 °/s"), (5.0, "5 °/s"), (8.0, "8 °/s"), (12.0, "12 °/s"),
+    (20.0, "20 °/s"), (30.0, "30 °/s"), (45.0, "45 °/s"),
+];
+
+// The managed reader has no SDL handle. Its generation is the only device
+// identity; neither a model string nor a separate test's offset is a grant.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) mod odin_game {
+    use super::*;
+    use super::super::{Frame, act, toggle_enabled, Action};
+    type Game = (u64, u64, u32, u64);
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    struct Scope {
+        game: Game,
+        generation: u64,
+        epochs: (u64, u64),
+        wake: u64,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct Editor {
+        scope: Scope,
+        config: GyroConfig,
+        armed: bool,
+    }
+
+    fn supported_button(mask: u16) -> bool {
+        mask == 0 || activation_buttons().iter().any(|&(name, value)| value == mask
+            && matches!(name, "A" | "B" | "X" | "Y" | "L1" | "R1"))
+    }
+
+    fn buttons() -> Vec<(u16, &'static str)> {
+        gyro_activation_button_choices().into_iter().filter(|(mask, _)| supported_button(*mask)).collect()
+    }
+
+    const MODES: [GyroActivation; 4] = [
+        GyroActivation::AlwaysOn, GyroActivation::LeftTriggerPull,
+        GyroActivation::RightTriggerPull, GyroActivation::ButtonHold,
+    ];
+
+    fn seed(config: GyroConfig) -> GyroConfig {
+        let mut config = config.clamped();
+        config.behavior = GyroBehavior::AsMouse;
+        if !MODES.contains(&config.activation) {
+            // An unavailable physical trigger must never become Always On.
+            config.activation = GyroActivation::ButtonHold;
+            config.activation_button_mask = 0;
+        }
+        if !supported_button(config.activation_button_mask) {
+            config.activation_button_mask = 0;
+        }
+        config
+    }
+
+    fn valid(config: GyroConfig) -> bool {
+        config == seed(config) && (config.activation != GyroActivation::ButtonHold
+            || config.activation_button_mask != 0)
+    }
+
+    // Keep a custom value between its two real neighbours. A first left/right
+    // press must not jump to the start of the list or skip the nearest preset.
+    fn numeric_options(values: &[(f32, &str)], current: f32, unit: &str) -> Vec<(f32, String)> {
+        let mut options = values.iter().map(|&(value, label)| (value, label.to_owned())).collect::<Vec<_>>();
+        let index = options.partition_point(|(value, _)| *value < current);
+        if options.get(index).is_none_or(|(v, _)| *v != current) {
+            options.insert(index, (current, format!("{current}{unit}")));
+        }
+        options
+    }
+
+    fn draft_id() -> Id { Id::new("odin-game-gyro-draft") }
+
+    #[derive(Debug, PartialEq)]
+    enum Intent { StoreDraft, Disable, Enable(GyroConfig) }
+
+    impl Editor {
+        fn read(ctx: &Context, scope: Scope, live: Option<GyroConfig>,
+            defaults: impl FnOnce() -> GyroConfig) -> Self {
+            // A remembered draft can never arm output, including after a client revocation.
+            let config = live.or_else(|| ctx.data(|data| data.get_temp::<Self>(draft_id()))
+                .filter(|old| old.scope == scope).map(|old| old.config))
+                .unwrap_or_else(|| seed(defaults()));
+            Self { scope, config, armed: live.is_some() }
+        }
+
+        fn key(self, field: &str) -> String {
+            format!("ctrl-odin-gyro-{field}-{:x}", Id::new(self.scope).value())
+        }
+
+        fn intent(self, edit: Option<GyroConfig>) -> Intent {
+            match (self.armed, edit) {
+                (false, Some(_)) => Intent::StoreDraft,
+                (true, None) => Intent::Disable,
+                (true, Some(config)) if !valid(config) => Intent::Disable,
+                (_, config) => Intent::Enable(config.unwrap_or(self.config)),
+            }
+        }
+
+        fn choice<T: 'static + Copy + PartialEq, S: Into<String>>(
+            self, field: &str, label: &str, current: T, shown: String,
+            options: Vec<(T, S)>, apply: fn(&mut GyroConfig, T),
+        ) -> Row {
+            let selected = options.iter().position(|&(v, _)| v == current);
+            let armed = self.armed;
+            let (values, entries): (Vec<T>, Vec<(String, String)>) = options.into_iter().enumerate()
+                .map(|(i, (value, name))| (value, (format!("{field}-{armed}-{i}"), name.into()))).unzip();
+            choice(self.key(field), label, "", shown, selected == Some(0),
+                selected == Some(values.len() - 1),
+                keyed_menu_step(entries, selected, move |bp, f, ctx, change| {
+                    let index = match change {
+                        ChoiceChange::Pick(i) => i,
+                        ChoiceChange::Step(_) => change.index(values.len(), selected.unwrap_or(0)),
+                    };
+                    if let Some(&next) = values.get(index) && next != current {
+                        let mut config = self.config;
+                        apply(&mut config, next);
+                        self.dispatch(bp, f, ctx, Some(config));
+                    }
+                }))
+        }
+
+        fn rows(self, available: bool) -> Vec<Row> {
+            let cfg = self.config;
+            let note = if !available { t!("Input unavailable") }
+                else if !valid(cfg) { t!("No activation button is assigned.") }
+                else { t!("Only for this game session. Mouse input requires the game to be in the foreground.") };
+            let mut rows = vec![
+                toggle_enabled(self.key(if self.armed { "disable" } else { "enable" }), t!("Odin gyro as mouse"), note,
+                    self.armed, self.armed || (available && valid(cfg)),
+                    act(move |bp, f, ctx| self.dispatch(bp, f, ctx, None))),
+                self.choice("activation", t!("Gyro activation"), cfg.activation,
+                    gyro_activation_name(cfg.activation).to_owned(),
+                    MODES.into_iter().map(|m| (m, gyro_activation_name(m))).collect(),
+                    |cfg, mode| cfg.activation = mode),
+            ];
+            if cfg.activation == GyroActivation::ButtonHold {
+                let opts = buttons();
+                let label = opts[gyro_activation_button_index(&opts, cfg.activation_button_mask)].1;
+                rows.push(self.choice("button", t!("Button Hold"), cfg.activation_button_mask,
+                    label.to_owned(), opts, |cfg, mask| cfg.activation_button_mask = mask));
+            }
+            rows.push(self.choice("gain", t!("Gyro sensitivity"), cfg.sensitivity,
+                format!("{}×", cfg.sensitivity), numeric_options(&SENSITIVITY, cfg.sensitivity, "×"), |cfg, v| cfg.sensitivity = v));
+            rows.push(self.choice("deadzone", t!("Gyro deadzone"), cfg.deadzone_deg_s,
+                format!("{} °/s", cfg.deadzone_deg_s), numeric_options(&DEADZONE, cfg.deadzone_deg_s, " °/s"), |cfg, v| cfg.deadzone_deg_s = v));
+            rows
+        }
+
+        fn dispatch(self, bp: &mut BigPicture, f: &mut Frame, ctx: &Context, edit: Option<GyroConfig>) {
+            use client::pads::{gyro_config, odin_gyro_game_available, odin_gyro_game_disable,
+                odin_gyro_game_enable, odin_gyro_game_enabled};
+            ctx.request_repaint();
+            if !crate::bigpicture::handoff::focused(ctx) || ctx.will_discard()
+                || bp.menu.is_some() || bp.quick_access.is_some() || bp.osk_open()
+                || bp.pin_modal_open() || bp.is_lock_screen_active()
+                || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
+                || bp.launch_dialog || bp.guide_chord_sheet
+                || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+                || scope(bp, f, ctx) != Some(self.scope) { return; }
+            let Scope { generation, game, .. } = self.scope;
+            let now = odin_gyro_game_enabled(generation, game);
+            if Self::read(ctx, self.scope, now, gyro_config) != self { return; }
+            let config = edit.unwrap_or(self.config);
+            match self.intent(edit) {
+                Intent::StoreDraft => {}
+                Intent::Disable => odin_gyro_game_disable(),
+                Intent::Enable(cfg) => {
+                    if !valid(cfg) || !odin_gyro_game_available(generation, game)
+                        || !odin_gyro_game_enable(generation, game, cfg)
+                        || odin_gyro_game_enabled(generation, game) != Some(cfg)
+                    {
+                        f.actions.push(Action::Toast(t!("Odin gyro could not be enabled for this game.").into()));
+                        return;
+                    }
+                }
+            }
+            // A spontaneous revocation retires the old widget. Only an
+            // explicit toggle moves focus to its verified inverse.
+            if edit.is_none() && odin_gyro_game_enabled(generation, game).is_some() != self.armed {
+                let key = self.key(if self.armed { "enable" } else { "disable" });
+                super::super::controller::focus_device_detail(bp, &key, None);
+            }
+            ctx.data_mut(|data| data.insert_temp(draft_id(), Self { config, armed: false, ..self }));
+        }
+    }
+
+    fn scope(bp: &BigPicture, f: &Frame, ctx: &Context) -> Option<Scope> {
+        if !client::STANDALONE_ARM || !bp.active || bp.page() != Page::Settings
+            || bp.settings.section != CONTROLLER || !bp.is_steam_skin()
+            || f.app.state.launching.is_some() { return None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::bigpicture::quick_access::ManagedHudSession::current(f.app, bp.playback)?;
+        let cfg = client::controller_settings();
+        if !cfg.families.generic || !cfg.calibration.gyro_enabled { return None; }
+        let state = &f.app.state;
+        let id = state.playing.filter(|&id| id != 0 && bp.playback == Playback::Steam(id))?;
+        ctx.request_repaint_after(Duration::from_millis(150));
+        let _ = client::pads::odin_gyro_status();
+        let generation = client::pads::odin_gyro_generation().filter(|g| *g != 0)?;
+        Some(Scope { game: (state.steam_id, state.launch_epoch, id, state.playing_revision),
+            generation, epochs: f.app.qam_identity_epochs(), wake: super::super::system::current_wake_epoch() })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(in crate::bigpicture::settings) fn insert(bp: &BigPicture, f: &Frame, ctx: &Context, rows: &mut Vec<Row>) {
+        let Some(scope) = scope(bp, f, ctx) else { return; };
+        let live = client::pads::odin_gyro_game_enabled(scope.generation, scope.game);
+        let available = client::pads::odin_gyro_game_available(scope.generation, scope.game);
+        let editor = Editor::read(ctx, scope, live, client::pads::gyro_config);
+        let Some(at) = rows.iter().position(|row| matches!(row, Row::Choice { key, .. } if key == "ctrl-gyro-sens"))
+            else { return; };
+        // Replace only this route's legacy global sensor gain. The managed
+        // mouse uses GyroConfig's multiplier, not PadCalibration's.
+        rows.splice(at..=at, editor.rows(available));
+    }
+
+    #[test]
+    fn w52_odin_game_gyro_draft_is_not_a_grant_and_cannot_cross_connections_or_launches() {
+        let ctx = Context::default();
+        let scope = Scope { game: (1, 2, 3, 4), generation: 5, epochs: (6, 7), wake: 8 };
+        let defaults = GyroConfig { behavior: GyroBehavior::AsRightStick, activation: GyroActivation::StickTouch,
+            ..Default::default() };
+        let editor = Editor::read(&ctx, scope, None, || defaults);
+        assert_eq!(editor.config.behavior, GyroBehavior::AsMouse);
+        assert_eq!(editor.config.activation, GyroActivation::ButtonHold);
+        assert!(!valid(editor.config));
+        assert!(matches!(editor.rows(true)[0], Row::Toggle { enabled: false, on: false, .. }));
+        let edited = GyroConfig { activation_button_mask: 0x100, sensitivity: 1.1,
+            deadzone_deg_s: 4.0, ..editor.config };
+        assert_eq!(editor.intent(Some(edited)), Intent::StoreDraft);
+        assert!(valid(edited));
+        let live = Editor::read(&ctx, scope, Some(edited), || panic!("live wins"));
+        assert_eq!(live.intent(None), Intent::Disable);
+        assert_eq!(live.intent(Some(editor.config)), Intent::Disable);
+        assert!(matches!(live.rows(false)[0], Row::Toggle { enabled: true, on: true, .. }));
+        ctx.data_mut(|d| d.insert_temp(draft_id(), live));
+        let revoked = Editor::read(&ctx, scope, None, || panic!("keep tuning only"));
+        assert!(!revoked.armed);
+        assert_eq!(revoked.intent(None), Intent::Enable(edited));
+        assert!(matches!(revoked.rows(false)[0], Row::Toggle { enabled: false, on: false, .. }));
+        for other in [
+            Scope { generation: 9, ..scope }, Scope { game: (1, 2, 3, 10), ..scope },
+            Scope { game: (11, 2, 3, 4), ..scope }, Scope { epochs: (6, 12), ..scope },
+            Scope { wake: 13, ..scope },
+        ] {
+            let next = Editor::read(&ctx, other, None, || defaults);
+            assert_eq!(next.config, editor.config);
+            assert_ne!(next.key("activation"), live.key("activation"));
+        }
+        let rows = live.rows(true);
+        for (row, count) in rows[1..].iter().zip([4, 7, 12, 12]) {
+            let Row::Choice { step, .. } = row else { panic!("expected a selector") };
+            let menu = step.menu.as_ref().unwrap();
+            assert_eq!(menu.entries.len(), count);
+            assert!(menu.selected.is_some());
+        }
+        assert_eq!(rows.len(), 5);
+        let gain = numeric_options(&SENSITIVITY, edited.sensitivity, "×");
+        assert_eq!([gain[4].0, gain[5].0, gain[6].0], [1.0, 1.1, 1.25]);
+        for mask in [0, 1, 0x10, 0x40, 0x300, 0xffff] {
+            assert!(!valid(GyroConfig { activation_button_mask: mask, ..edited }));
+        }
+        assert!(!valid(GyroConfig { activation: GyroActivation::BackPaddle, ..edited }));
+    }
+}
+
 fn gyro_mapping_rows_for_capabilities(cfg: GyroConfig, save_failed: bool,
     caps:GyroActivationCapabilities,receipt:Option<GyroActivationReceipt>) -> Vec<Row> {
-    const SENSITIVITY: [(f32, &str); 11] = [
-        (0.1, "0.1×"), (0.25, "0.25×"), (0.5, "0.5×"), (0.75, "0.75×"),
-        (1.0, "1.0×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2.0×"),
-        (3.0, "3.0×"), (4.0, "4.0×"), (5.0, "5.0×"),
-    ];
-    const DEADZONE: [(f32, &str); 11] = [
-        (0.0, "0 °/s"), (0.5, "0.5 °/s"), (1.0, "1 °/s"), (2.0, "2 °/s"),
-        (3.0, "3 °/s"), (5.0, "5 °/s"), (8.0, "8 °/s"), (12.0, "12 °/s"),
-        (20.0, "20 °/s"), (30.0, "30 °/s"), (45.0, "45 °/s"),
-    ];
     // Do not display a desired value optimistically. Render the active
     // configuration returned by gyro_config(), with the actual error state.
     let cfg = cfg.clamped();

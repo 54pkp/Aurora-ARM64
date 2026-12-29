@@ -5,6 +5,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use std::time::{Duration, Instant};
+
 use egui::Id;
 use model::AppId;
 
@@ -257,6 +259,16 @@ fn parse_observed_pulse_streams(raw: &str) -> Vec<AppAudioStream> {
 }
 
 impl Binding {
+    fn steam_launch(&self) -> Option<SteamLaunch> {
+        SteamLaunch::for_track(self.owner?, self.kind.steam_game()?, self.receipt)
+    }
+
+    fn current_launch_verified(&self) -> bool {
+        self.kind.steam_game().is_none()
+            || (cfg!(test) && self.owner.is_none())
+            || self.steam_launch().is_some_and(SteamLaunch::verified)
+    }
+
     fn row_key(&self) -> String {
         format!(
             "app-volume:{:?}:{:?}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{}:{}:{}:{}",
@@ -465,6 +477,9 @@ impl Intent {
             return None;
         }
         let stream = self.binding.verified_stream(latest)?;
+        if !self.binding.current_launch_verified() {
+            return None;
+        }
         match self.change {
             TrackChange::Volume(_) if stream.observed_pulse_volume().is_none() => None,
             TrackChange::Mute { was, .. }
@@ -696,7 +711,9 @@ pub(in crate::bigpicture) fn execute_pulse(
         }
     };
     let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
-    if !live() || command(&cmd.program, &args).is_none() || !live() {
+    if !live() || !intent.binding.current_launch_verified() || !live()
+        || command(&cmd.program, &args).is_none() || !live()
+    {
         return false;
     }
     let Some(observed) = sample(intent, &mut command) else { return false };
@@ -704,7 +721,7 @@ pub(in crate::bigpicture) fn execute_pulse(
         return false;
     };
     let after_gains = observed.gains.get(id);
-    live() && match change {
+    live() && intent.binding.current_launch_verified() && live() && match change {
         TrackChange::Volume(_) => after_gains == expected_gains.as_ref()
             && after.observed_pulse_mute() == prior_mute,
         TrackChange::Mute { set, .. } => after.observed_pulse_mute() == Some(set)
@@ -715,6 +732,74 @@ pub(in crate::bigpicture) fn execute_pulse(
 type AppProcess = (AppId, u32, u64);
 type TrackNode = (u32, u64); // Pulse-server incarnation, PipeWire node serial.
 type ProcessBirth = (u32, u64); // Process ID and kernel start ticks.
+
+/// Identity proposed by the Pulse track, never authority by itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SteamLaunch {
+    scope: AudioScope,
+    app: AppId,
+    process: ProcessBirth,
+}
+
+impl SteamLaunch {
+    fn for_track(scope: AudioScope, app: AppId, receipt: PulseStreamReceipt) -> Option<Self> {
+        if scope.account == 0 || scope.login == 0 || scope.playing_revision == 0
+            || app == 0 || scope.playing != Some(app) || receipt.game != Some(app)
+        {
+            return None;
+        }
+        Some(Self { scope, app, process: receipt.secure_process()? })
+    }
+
+    fn verified(self) -> bool {
+        #[cfg(test)]
+        {
+            SYNTHETIC_LAUNCH.with(|launch| launch.get() == Some(self))
+        }
+        #[cfg(not(test))]
+        {
+            // Consume only presence: the existing API authenticates the
+            // launcher's active ticket and walks the actual process lineage
+            // with kernel birth checks. Graphics policy values are irrelevant.
+            let (pid, birth) = self.process;
+            client::managed_render_policy(
+                self.scope.account, self.scope.login, self.app, self.scope.playing_revision,
+                pid, birth,
+            ).is_some()
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SYNTHETIC_LAUNCH: std::cell::Cell<Option<SteamLaunch>> = const { std::cell::Cell::new(None) };
+}
+
+const STEAM_LAUNCH_DISPLAY_FRESH: Duration = Duration::from_millis(200);
+
+/// Bounded paint-only cache. Intent admission and the worker always verify
+/// live, independently of this snapshot and its last visible row.
+#[derive(Default)]
+struct SteamLaunchReadback(Option<(SteamLaunch, Instant, bool)>);
+
+impl SteamLaunchReadback {
+    fn permits(&mut self, binding: &Binding, now: Instant) -> bool {
+        let Some(launch) = binding.steam_launch() else {
+            self.0 = None;
+            return cfg!(test) && binding.owner.is_none();
+        };
+        if let Some((shown, sampled_at, verified)) = self.0
+            && shown == launch
+            && now.checked_duration_since(sampled_at)
+                .is_some_and(|age| age < STEAM_LAUNCH_DISPLAY_FRESH)
+        {
+            return verified;
+        }
+        let verified = launch.verified();
+        self.0 = Some((launch, now, verified));
+        verified
+    }
+}
 
 /// A stale Pulse node does not acquire the identity of a newly recycled PID.
 /// Keep this observation across row retirement and background/foreground changes.
@@ -767,27 +852,35 @@ impl GameProcesses {
         Some((r.game?,pid,birth))
     }
 
-    // Scope retirement is an observation, not an effect of obtaining a
-    // selected/usable track. Empty, ambiguous and unavailable frames must
-    // still retire the previous launch's already observed processes.
-    fn observe(&mut self,latest:Publication<'_>) {
-        let Some(scope)=latest.owner else{return};
-        if self.scope!=Some(scope) {
+    // Empty, ambiguous and unavailable frames must still retire previously
+    // verified processes. Raw Pulse candidates do not belong to the old
+    // launch and must not poison the next launch's retirement history.
+    fn observe(&mut self, latest: Publication<'_>) {
+        let Some(scope) = latest.owner else { return };
+        if self.scope != Some(scope) {
             for process in std::mem::take(&mut self.live) {
-                if !self.retired.contains(&process) {self.retired.push_back(process);}
+                if !self.retired.contains(&process) {
+                    self.retired.push_back(process);
+                }
             }
-            self.scope=Some(scope);
+            self.scope = Some(scope);
         }
-        if latest.backend!=StreamBackend::ObservedPulseSinkInput||self.retired.len()>1024{return;}
-        let current=latest.streams.iter().filter_map(|s|s.pulse_receipt.and_then(Self::key));
-        self.live.extend(current.filter(|p|Some(p.0)==scope.playing&&!self.retired.contains(p)));
     }
 
-    fn permits(&mut self,binding:&Binding,latest:Publication<'_>)->bool {
+    // Call only after confirming the launch independently of Pulse.
+    fn permits(&mut self, binding: &Binding, latest: Publication<'_>) -> bool {
         self.observe(latest);
-        if self.retired.len()>1024{return false;}
-        Self::key(binding.receipt).is_some_and(|process| !self.retired.contains(&process))
-            || (cfg!(test)&&latest.owner.is_none())
+        if self.retired.len() > 1024 {
+            return false;
+        }
+        let Some(process) = Self::key(binding.receipt) else {
+            return cfg!(test) && latest.owner.is_none();
+        };
+        if self.retired.contains(&process) {
+            return false;
+        }
+        self.live.insert(process);
+        true
     }
 }
 
@@ -795,6 +888,7 @@ impl GameProcesses {
 pub(super) struct Gate {
     displayed: Option<Binding>,
     game_processes: GameProcesses,
+    steam_launch_readback: SteamLaunchReadback,
     track_births: TrackBirths,
     pointer_owner: bool,
     gain_pointer_pos: Option<egui::Pos2>,
@@ -903,10 +997,12 @@ impl Gate {
         self.track_births.observe(latest);
         let bindings: Option<Vec<_>> = tracks.iter().map(|stream|
             select_bound(kind.clone(), latest, stream)).collect();
+        let now = Instant::now();
         let Some(bindings) = bindings.filter(|bindings| bindings.iter().all(|binding|
             self.track_births.permits(binding)
                 && (!matches!(&kind, BindingKind::Steam(_))
-                    || self.game_processes.permits(binding, latest))))
+                    || (self.steam_launch_readback.permits(binding, now)
+                        && self.game_processes.permits(binding, latest)))))
         else {
             self.clear_group();
             level(rows, step, "app-volume-unknown", super::icons::SPEAKER_HIGH,
@@ -1024,6 +1120,7 @@ impl Gate {
         let latest = latest.filter(|p| p.backend.is_pulse());
         let grouped = latest.and_then(|p| steam_cohort(game, p)).is_some();
         if !grouped && latest.and_then(|p| display(scope, p)).is_none() {
+            self.steam_launch_readback.0 = None;
             if let Some(latest) = latest {
                 self.track_births.observe(latest);
             }
@@ -1099,6 +1196,7 @@ impl Gate {
         pending: bool,
     ) -> Option<Intent> {
         let Some(latest) = latest else {
+            self.steam_launch_readback.0 = None;
             self.reset();
             return None;
         };
@@ -1112,11 +1210,13 @@ impl Gate {
         }
         self.clear_group();
         let Some(stream) = display(playing, latest) else {
+            self.steam_launch_readback.0 = None;
             self.reset();
             return None;
         };
         let presentation = select(playing, latest)
             .filter(|binding| self.track_births.permits(binding))
+            .filter(|binding| self.steam_launch_readback.permits(binding, Instant::now()))
             .filter(|binding| self.game_processes.permits(binding, latest));
         // A retired or unverified dedicated process must not retain even a
         // read-only percentage or stale name. General mixer rows remain
@@ -2907,8 +3007,104 @@ mod tests {
         Publication { owner: Some(w15_owner()), streams, backend: StreamBackend::ObservedPulseSinkInput }
     }
 
+    struct SyntheticLaunch(Option<SteamLaunch>);
+
+    impl SyntheticLaunch {
+        fn new(launch: SteamLaunch) -> Self {
+            Self(SYNTHETIC_LAUNCH.with(|slot| slot.replace(Some(launch))))
+        }
+    }
+
+    impl Drop for SyntheticLaunch {
+        fn drop(&mut self) {
+            SYNTHETIC_LAUNCH.with(|slot| slot.set(self.0));
+        }
+    }
+
+    fn w52_observed_launch() -> SteamLaunch {
+        SteamLaunch { scope: w15_owner(), app: 42, process: (19, 732) }
+    }
+
+    #[test]
+    fn w52_dedicated_volume_requires_current_native_launch_and_rechecks_at_write() {
+        let raw = w37_secure_game_track(41, 74, 19, 38);
+        let streams = w33_observed(&raw);
+        let latest = w37_live_game(&streams);
+        let binding = select(Some(42), latest).expect("exact Pulse track, not a launch proof");
+        let intent = Intent {
+            binding: binding.clone(), visit: Arc::new(AtomicBool::new(true)),
+            owner_lease: None, visible_lease: None, change: TrackChange::Volume(45),
+        };
+        let now = Instant::now();
+        let mut readback = SteamLaunchReadback::default();
+        assert!(!readback.permits(&binding, now));
+        assert!(intent.authorize(latest).is_none());
+        assert!(select_stream(None, latest, &streams[0]).is_some(),
+            "explicit mixer inventory does not need a Steam launch ticket");
+
+        let proven = w52_observed_launch();
+        for unproven in [
+            SteamLaunch { process: (19, 731), ..proven }, // same PID, old process
+            SteamLaunch { process: (20, 732), ..proven },
+            SteamLaunch { scope: AudioScope { playing_revision: 9, ..proven.scope }, ..proven },
+            SteamLaunch { scope: AudioScope { login: 6, ..proven.scope }, ..proven },
+        ] {
+            let _witness = SyntheticLaunch::new(unproven);
+            assert!(intent.authorize(latest).is_none());
+        }
+        let witness = SyntheticLaunch::new(proven);
+        let fresh_at = now + STEAM_LAUNCH_DISPLAY_FRESH;
+        assert!(readback.permits(&binding, fresh_at));
+        assert_eq!(intent.authorize(latest), Some(("41", TrackChange::Volume(45))));
+
+        // Even a still warm presentation can never authorize a retired
+        // launch. Simulate revocation while the worker refreshes Pulse.
+        let mut witness = Some(witness);
+        let mut sink_lists = 0;
+        assert!(!execute_pulse(&intent, 100, || true, |tool, args| match (tool, args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sink-inputs"]) => {
+                sink_lists += 1;
+                if sink_lists == 2 { drop(witness.take()); }
+                Some(raw.clone())
+            }
+            ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+            ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+            _ => panic!("retired launch must not execute {tool} {args:?}"),
+        }));
+        assert_eq!(sink_lists, 2);
+        assert!(witness.is_none());
+        assert!(intent.authorize(latest).is_none());
+        assert!(!readback.permits(&binding, fresh_at + STEAM_LAUNCH_DISPLAY_FRESH));
+    }
+
+    #[test]
+    fn w52_unproven_early_track_is_not_retired_into_its_real_launch() {
+        let raw = w37_secure_game_track(41, 74, 19, 38);
+        let streams = w33_observed(&raw);
+        let old = w37_live_game(&streams);
+        let next_scope = AudioScope { playing_revision: 9, ..w15_owner() };
+        let next = Publication { owner: Some(next_scope), ..old };
+        let old_id = select(Some(42), old).unwrap().row_id();
+        let next_id = select(Some(42), next).unwrap().row_id();
+        let mut gate = Gate::default();
+        let mut focus = Focus::default();
+        let ctx = egui::Context::default();
+        focus.current = Some(old_id);
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), old, 1, vec![]).is_none());
+        assert!(gate.current_track().is_none());
+        let _witness = SyntheticLaunch::new(SteamLaunch { scope: next_scope, ..w52_observed_launch() });
+        focus.current = Some(next_id);
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), next, 0, vec![]).is_none());
+        focus.current = Some(next_id);
+        let sent = draw(&ctx, &mut focus, &mut gate, Some(42), next, 1, vec![])
+            .expect("the new generation independently confirms the early Pulse track");
+        assert_eq!(sent.authorize(next), Some(("41", TrackChange::Volume(43))));
+    }
+
     #[test]
     fn w37_same_secure_game_birth_multiple_tracks_are_independent_and_focus_is_stable() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
         let one = w37_secure_game_track(41, 74, 19, 38);
         let two = w37_secure_game_track(42, 75, 19, 21);
         let streams = w33_observed(&format!("{two}{one}"));
@@ -2974,6 +3170,7 @@ mod tests {
 
     #[test]
     fn w42_failed_dedicated_child_receipt_only_ends_that_tracks_held_drag() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
         let one = w37_secure_game_track(41, 74, 19, 38);
         let two = w37_secure_game_track(42, 75, 19, 21);
         let streams = w33_observed(&format!("{one}{two}"));
@@ -3022,6 +3219,7 @@ mod tests {
 
     #[test]
     fn w37_cohort_requires_same_secure_birth_and_never_ignores_ambiguous_competitor() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
         let one = w37_secure_game_track(41, 74, 19, 38);
         let two = w37_secure_game_track(42, 75, 19, 21);
         let good = w33_observed(&format!("{one}{two}"));
@@ -3163,6 +3361,7 @@ mod tests {
 
     #[test]
     fn w52_empty_exit_retires_dedicated_game_readout_and_held_lease() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
         let raw=w37_secure_game_track(41,74,19,38).replace("Twin","Synthetic-current-track");
         let streams=w33_observed(&raw);
         let initial=w37_live_game(&streams);

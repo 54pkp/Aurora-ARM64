@@ -43,12 +43,10 @@ impl Scope {
         (self.owner, self.epoch)
     }
 
-    fn key(self, catalog: Id, control: &str) -> String {
-        // Including the immutable current catalog in the registered ID keeps
-        // old pointer/controller geometry from being transferred to replacements.
+    fn key(self, witness: Id, control: &str) -> String {
         format!(
             "startup-movie-{:016x}-{control}",
-            Id::new((self, catalog)).value()
+            Id::new((self, witness)).value()
         )
     }
 
@@ -110,6 +108,18 @@ struct OwnedRow {
     playable: Option<MovieIdentity>,
     // Changing the exact admitted thumbnail also retires prior row geometry.
     thumbnail: Option<String>,
+}
+
+impl OwnedRow {
+    fn key(&self, scope: Scope, verb: &str) -> String {
+        // Restore focus to the exact same card after the cover. A refresh of
+        // another entry may shift rows but must not move this focus by index.
+        // A replaced/missing resource, thumbnail, or view still retires the ID.
+        scope.key(
+            Id::new(("startup-movie-row", self)),
+            &format!("{verb}-{}", self.id),
+        )
+    }
 }
 
 fn playable_identity(item: &ProfileItemChoice) -> Option<MovieIdentity> {
@@ -426,10 +436,12 @@ fn append_movie_cards(
     catalog: &Catalog,
 ) {
     let mode = observed.launch_mode(current, catalog.available);
+    // Card focus has a per-row witness; callbacks still recheck the complete
+    // catalog stamp and the existing selection before accepting a stale action.
     for row in &catalog.rows {
         if let Some(item) = &row.playable {
             out.push(row_button(
-                scope.key(stamp, &format!("select-{}", row.id)),
+                row.key(scope, "select"),
                 icons::PLAY,
                 row.name.clone(),
                 mode == LaunchMode::Fixed(row.id),
@@ -440,7 +452,7 @@ fn append_movie_cards(
             if current.id == row.id {
                 let item = item.clone();
                 out.push(row_button(
-                    scope.key(stamp, &format!("preview-{}", item.id)),
+                    row.key(scope, "preview"),
                     icons::EYE,
                     t!("Preview startup movie").into(),
                     false,
@@ -475,7 +487,7 @@ fn append_movie_cards(
             // settings pass paints this as a passive, non-focusable card.
             // It never becomes a playable choice or a download receipt.
             out.push(row_button(
-                scope.key(stamp, &format!("unavailable-{}", row.id)),
+                row.key(scope, "unavailable"),
                 icons::PLAY,
                 row.name.clone(),
                 false,
@@ -697,17 +709,62 @@ mod tests {
             }).collect::<Vec<_>>()
         };
         let stamp = catalog.stamp();
-        assert_eq!(keys(&catalog), vec![
-            (scope.key(stamp, "select-9"), true),
-            (scope.key(stamp, "preview-9"), false),
-            (scope.key(stamp, "select-10"), false),
+        let old_rows = keys(&catalog);
+        assert_eq!(old_rows, vec![
+            (catalog.rows[0].key(scope, "select"), true),
+            (catalog.rows[0].key(scope, "preview"), false),
+            (catalog.rows[1].key(scope, "select"), false),
         ]);
         catalog.rows[0].playable = None;
         assert_ne!(catalog.stamp(), stamp);
-        assert_eq!(keys(&catalog), vec![
-            (scope.key(catalog.stamp(), "unavailable-9"), false),
-            (scope.key(catalog.stamp(), "select-10"), false),
+        let new_rows = keys(&catalog);
+        assert_eq!(new_rows, vec![
+            (catalog.rows[0].key(scope, "unavailable"), false),
+            (catalog.rows[1].key(scope, "select"), false),
         ]);
+        assert_ne!(new_rows[0].0, old_rows[0].0);
+        assert!(!new_rows.iter().any(|(key, _)| key == &old_rows[1].0));
+        assert_eq!(new_rows[1], old_rows[2]);
+    }
+
+    #[test]
+    fn w52_home_startup_keeps_preview_focus_across_unrelated_catalog_refresh() {
+        let scope = Scope { owner: 11, epoch: 1, visit: 5, since: 0 };
+        let saved = Selection { owner: 11, id: 9, ..Selection::default() };
+        let rows = |catalog: &Catalog, scope: Scope, saved: Selection| {
+            let mut out = Vec::new();
+            append_movie_cards(&mut out, scope, catalog.stamp(), saved,
+                saved.effective(scope.owner, catalog), catalog);
+            out.into_iter().map(|row| match row {
+                Row::Button { key, checked, .. } => (key, checked),
+                _ => panic!("unexpected movie row"),
+            }).collect::<Vec<_>>()
+        };
+        let original = synthetic_catalog();
+        let before = rows(&original, scope, saved);
+        let mut refreshed = original.clone();
+        let mut lower = refreshed.rows[0].clone();
+        lower.id = 7;
+        lower.playable.as_mut().unwrap().id = 7;
+        refreshed.rows.insert(0, lower);
+        assert_ne!(original.stamp(), refreshed.stamp());
+        let shifted = rows(&refreshed, scope, saved);
+        assert_eq!(&shifted[1..], before.as_slice());
+        assert!(!shifted[0].1, "a preceding card must not inherit the check");
+        let switched = saved.next(scope.owner, &refreshed,
+            &Change::Choose(refreshed.identity(7).cloned())).unwrap();
+        assert_eq!(rows(&refreshed, scope, switched), vec![
+            (refreshed.rows[0].key(scope, "select"), true),
+            (refreshed.rows[0].key(scope, "preview"), false),
+            (refreshed.rows[1].key(scope, "select"), false),
+        ]);
+
+        let replacement = refreshed.rows[1].playable.as_mut().unwrap();
+        replacement.url = "https://fixture.invalid/replaced.mp4".into();
+        let replaced = rows(&refreshed, scope, saved);
+        assert_ne!(replaced[1].0, before[0].0);
+        assert_ne!(replaced[2].0, before[1].0);
+        assert_ne!(rows(&original, Scope { visit: 6, ..scope }, saved)[1].0, before[1].0);
     }
 
     #[test]
@@ -755,8 +812,8 @@ mod tests {
             _ => panic!("unexpected movie row"),
         }).collect::<Vec<_>>();
         assert_eq!(keys, [
-            (scope.key(stamp, "select-9"), false),
-            (scope.key(stamp, "preview-9"), false),
+            (catalog.rows[0].key(scope, "select"), false),
+            (catalog.rows[0].key(scope, "preview"), false),
         ]);
     }
 
@@ -886,6 +943,7 @@ mod tests {
         let current = synthetic_catalog();
         let stamp = current.stamp();
         assert_ne!(first.key(stamp, "select-9"), next.key(stamp, "select-9"));
+        assert_ne!(current.rows[0].key(first, "select"), current.rows[0].key(next, "select"));
         assert_ne!(
             first.key(stamp, "select-9"),
             first.key(catalog.stamp(), "select-9")
@@ -894,8 +952,10 @@ mod tests {
             first.key(stamp, "preview-9"),
             first.key(current.stamp(), "preview-9")
         );
+        let original_row_key = current.rows[0].key(first, "select");
         let mut changed_art = current;
         changed_art.rows[0].thumbnail = Some("changed thumbnail".into());
         assert_ne!(first.key(stamp, "select-9"), first.key(changed_art.stamp(), "select-9"));
+        assert_ne!(original_row_key, changed_art.rows[0].key(first, "select"));
     }
 }

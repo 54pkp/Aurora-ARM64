@@ -1,7 +1,8 @@
 //! Read-only Odin telemetry. No service, account or wireless profile identifiers.
 use super::SystemStatus;
 use super::super::perf_hud_layout::{
-    ExternalInput, ODIN_HOST_TEMP_MAX_C, ODIN_HOST_TEMP_MIN_C, PackReadout, instant_supply_mw,
+    ExternalInput, HudSensorReadout, ODIN_HOST_TEMP_MAX_C, ODIN_HOST_TEMP_MIN_C, PackReadout,
+    instant_supply_mw,
 };
 use i18n::t;
 use std::io::Read;
@@ -981,6 +982,31 @@ impl HostTemperatureSample {
 
 static HOST_TEMPERATURES: Mutex<Option<HostTemperatureSample>> = Mutex::new(None);
 
+const HOST_HUD_SENSOR_MAX_AGE: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct HostHudSensorSample {
+    stamp: HostReadStamp,
+    readout: HudSensorReadout,
+}
+
+impl HostHudSensorSample {
+    fn at(self, now: Instant, wake_epoch: u64) -> Option<(HudSensorReadout, Duration)> {
+        let age = self.stamp.age(now, wake_epoch, HOST_HUD_SENSOR_MAX_AGE)?;
+        let remaining = HOST_HUD_SENSOR_MAX_AGE.checked_sub(age).filter(|left| !left.is_zero())?;
+        Some((self.readout, remaining))
+    }
+}
+
+static HOST_HUD_SENSORS: Mutex<Option<HostHudSensorSample>> = Mutex::new(None);
+
+fn single_hud_tachometer(samples: &[u32], candidates: usize, complete: bool) -> Option<u32> {
+    match (samples, candidates, complete) {
+        ([rpm], 1, true) => Some(*rpm),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum OdinThermalDomain {
     Cpu,
@@ -1251,6 +1277,12 @@ impl SystemStatus {
             .unwrap_or_default()
     }
 
+    /// Copy only the current physical worker receipt, without I/O or waiting.
+    pub(crate) fn cached_hud_sensors() -> Option<(HudSensorReadout, Duration)> {
+        HOST_HUD_SENSORS.try_lock().ok().and_then(|cached| *cached)
+            .and_then(|sample| sample.at(Instant::now(), crate::odin_resume::recovery::global_wake_epoch()))
+    }
+
     /// Strict window; never bridge a reset, duplicate timestamp or suspend gap.
     /// Share W09.01's actual nearest-rank and millisecond rounding implementation.
     pub(crate) fn joined_interval_stats(times: &[u64]) -> Option<crate::odin_kwin::FrameTimePercentiles> {
@@ -1271,6 +1303,7 @@ fn update_host_load() {
         || crate::odin_sway::drm_probe::virtual_session() {
         HOST_LOAD.lock().unwrap_or_else(|error| error.into_inner()).clear();
         *HOST_TEMPERATURES.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        *HOST_HUD_SENSORS.lock().unwrap_or_else(|error| error.into_inner()) = None;
         return;
     }
     let line = |path: &str| -> Option<String> {
@@ -1305,6 +1338,23 @@ fn update_host_load() {
         HOST_TEMPERATURE_MAX_AGE,
     ) {
         *temperatures = Some(HostTemperatureSample { stamp, celsius });
+    }
+    drop(temperatures);
+
+    // Reuse the bounded read-only tachometer source in this existing physical
+    // worker. An unsuccessful/ambiguous read replaces the old receipt too.
+    let stamp = HostReadStamp::begin();
+    let fan = super::hardware_info::fan_sensor_readback();
+    let readout = HudSensorReadout {
+        fan_rpm: single_hud_tachometer(&fan.rpms, fan.candidates, fan.complete),
+        gpu_clock_hz: super::armada_power::measured_hud_gpu_clock_hz(),
+    };
+    let mut cached = HOST_HUD_SENSORS.lock().unwrap_or_else(|error| error.into_inner());
+    let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
+    if stamp.can_publish(cached.as_ref().map(|last| last.stamp),
+        Instant::now(), wake_epoch, HOST_HUD_SENSOR_MAX_AGE)
+    {
+        *cached = Some(HostHudSensorSample { stamp, readout });
     }
 }
 

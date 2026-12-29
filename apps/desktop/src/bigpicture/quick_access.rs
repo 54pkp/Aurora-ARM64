@@ -1388,8 +1388,15 @@ fn finish_qam_popup_change(ctx: &egui::Context, bp: &BigPicture, f: &mut Frame<'
     ctx.request_repaint();
 }
 
+// Keep the same eligibility at cache rebuild, projection and dispatch.
+fn qam_friend_persona(state: &client::State, id: SteamId) -> Option<&model::Persona> {
+    if id == 0 || state.friends.get(&id) != Some(&model::Relationship::Friend) { return None; }
+    state.personas.get(&id).filter(|p| friend_is_online(p) || friend_unread(state, id) > 0)
+}
+
 #[derive(Default)]
 struct FriendRowsCache {
+    legacy_owner_epoch: Option<(SteamId, u64)>,
     fingerprint: u64,
     initialized: bool,
     ids: Vec<SteamId>,
@@ -1398,39 +1405,21 @@ struct FriendRowsCache {
 impl FriendRowsCache {
     fn sync(&mut self, state: &client::State) -> &[SteamId] {
         let mut hasher = DefaultHasher::new();
-        let mut online_count = 0usize;
-        for (&id, rel) in &state.friends {
-            if *rel != model::Relationship::Friend {
-                continue;
-            }
-            if let Some(p) = state.personas.get(&id)
-                && friend_is_online(p)
-            {
-                online_count += 1;
-                id.hash(&mut hasher);
-                (p.state as u8).hash(&mut hasher);
-                p.in_game().hash(&mut hasher);
-                p.game_app_id.hash(&mut hasher);
-                p.game_name.hash(&mut hasher);
-                friend_unread(state, id).hash(&mut hasher);
-            }
+        let mut count = 0usize;
+        for &id in state.friends.keys() {
+            let Some(persona) = qam_friend_persona(state, id) else { continue };
+            count += 1;
+            id.hash(&mut hasher);
+            persona.in_game().hash(&mut hasher);
+            friend_unread(state, id).hash(&mut hasher);
         }
-        online_count.hash(&mut hasher);
+        count.hash(&mut hasher);
         let fp = hasher.finish();
         if !self.initialized || self.fingerprint != fp {
             self.fingerprint = fp;
             self.initialized = true;
             self.ids.clear();
-            for (&id, rel) in &state.friends {
-                if *rel != model::Relationship::Friend {
-                    continue;
-                }
-                if let Some(p) = state.personas.get(&id)
-                    && friend_is_online(p)
-                {
-                    self.ids.push(id);
-                }
-            }
+            self.ids.extend(state.friends.keys().copied().filter(|&id| qam_friend_persona(state, id).is_some()));
             self.ids.sort_by_key(|&id| {
                 let in_game = state.personas.get(&id).is_some_and(|p| p.in_game());
                 (Reverse(in_game), Reverse(friend_unread(state, id)), id)
@@ -13029,20 +13018,17 @@ enum QamFriendDestination {
 /// The skin exposes navigation intent only. Recheck identity and an existing
 /// friend before asking the live host to open the exact original destination.
 fn qam_friend_destination(
-    projected_actor: SteamId,
+    owner_epoch: (SteamId, u64),
     state: &client::State,
     intent: super::steam_ui::qam::activity::ActivityAction,
 ) -> Option<QamFriendDestination> {
     use super::steam_ui::qam::activity::ActivityAction;
-    if state.steam_id != projected_actor {
+    if (state.steam_id, state.launch_epoch) != owner_epoch {
         return None;
     }
     match intent {
         ActivityAction::OpenFriendsPage => Some(QamFriendDestination::FriendsPage),
-        ActivityAction::OpenChat(id)
-            if state.friends.get(&id) == Some(&model::Relationship::Friend)
-                && state.personas.contains_key(&id) =>
-        {
+        ActivityAction::OpenChat(id) if qam_friend_persona(state, id).is_some() => {
             Some(QamFriendDestination::FriendChat(id))
         }
         _ => None,
@@ -13058,18 +13044,16 @@ fn steam_friend_rows(
 ) -> bool {
     use super::steam_ui::qam::activity::{self, FriendRowItem, FriendsModel};
     let state = &f.app.state;
-    let actor = state.steam_id;
     let prefs = &f.app.prefs;
     let model = FriendsModel {
+        owner_epoch: (state.steam_id, state.launch_epoch),
         compact: prefs.qam_friends_compact,
         friends: cache.sync(state).iter().filter_map(|&steam_id| {
-            let is_friend = state.friends.get(&steam_id) == Some(&model::Relationship::Friend);
-            if !is_friend { return None; }
-            let persona = state.personas.get(&steam_id)?;
+            let persona = qam_friend_persona(state, steam_id)?;
             Some(FriendRowItem {
                 steam_id,
                 display_name: super::steam_skin_views::friend_display_name(
-                    persona, is_friend, prefs.friends_nickname_parens,
+                    persona, true, prefs.friends_nickname_parens,
                 ),
                 status_text: crate::shell::status_text(state, persona),
                 status_color: crate::shell::status_color(rows.theme, persona),
@@ -13092,7 +13076,7 @@ fn steam_friend_rows(
         },
     );
     rows.y = y;
-    match intent.and_then(|intent| qam_friend_destination(actor, &f.app.state, intent)) {
+    match intent.and_then(|intent| qam_friend_destination(model.owner_epoch, &f.app.state, intent)) {
         Some(QamFriendDestination::FriendsPage) => {
             play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             bp.switch_tab(Tab::Friends, f.now, true);
@@ -13116,16 +13100,24 @@ fn m4_friends_host_routes_current_fixture_and_rejects_stale_friend_or_account() 
     let friend_id = 76561197965000020;
     let removed_id = 76561197965000030;
     state.steam_id = account;
+    state.launch_epoch = 9;
+    let owner_epoch = (account, state.launch_epoch);
     state.friends.insert(friend_id, model::Relationship::Friend);
     state.personas.insert(friend_id, model::Persona { steam_id: friend_id, state: PersonaState::Online, ..Default::default() });
     state.personas.insert(removed_id, model::Persona { steam_id: removed_id, state: PersonaState::Online, ..Default::default() });
     state.unread.insert(friend_id, 3);
-    assert_eq!(qam_friend_destination(account, &state, ActivityAction::OpenFriendsPage), Some(QamFriendDestination::FriendsPage));
-    assert_eq!(qam_friend_destination(account, &state, ActivityAction::OpenChat(friend_id)), Some(QamFriendDestination::FriendChat(friend_id)));
-    assert_eq!(qam_friend_destination(account, &state, ActivityAction::OpenChat(removed_id)), None);
-    assert_eq!(qam_friend_destination(account+1, &state, ActivityAction::OpenChat(friend_id)), None);
+    assert_eq!(qam_friend_destination(owner_epoch, &state, ActivityAction::OpenFriendsPage), Some(QamFriendDestination::FriendsPage));
+    assert_eq!(qam_friend_destination(owner_epoch, &state, ActivityAction::OpenChat(friend_id)), Some(QamFriendDestination::FriendChat(friend_id)));
+    assert_eq!(qam_friend_destination(owner_epoch, &state, ActivityAction::OpenChat(removed_id)), None);
+    assert_eq!(qam_friend_destination((account+1, 9), &state, ActivityAction::OpenChat(friend_id)), None);
+    state.launch_epoch += 1;
+    assert_eq!(qam_friend_destination(owner_epoch, &state, ActivityAction::OpenChat(friend_id)), None);
+    state.launch_epoch -= 1;
+    state.personas.get_mut(&friend_id).unwrap().state = PersonaState::Offline;
+    assert_eq!(qam_friend_destination(owner_epoch, &state, ActivityAction::OpenChat(friend_id)),
+        Some(QamFriendDestination::FriendChat(friend_id)));
     state.friends.remove(&friend_id);
-    assert_eq!(qam_friend_destination(account, &state, ActivityAction::OpenChat(friend_id)), None);
+    assert_eq!(qam_friend_destination(owner_epoch, &state, ActivityAction::OpenChat(friend_id)), None);
     assert_eq!(state.unread.get(&friend_id), Some(&3), "mapping an intent never alters unread state");
 }
 
@@ -13138,6 +13130,16 @@ fn friend_rows(
 ) -> bool {
     if is_steam_skin(rows.ui.ctx()) {
         return steam_friend_rows(rows, bp, f, cache, gap12);
+    }
+    let scope = (f.app.state.steam_id, f.app.state.launch_epoch);
+    if rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
+        && cache.legacy_owner_epoch.replace(scope).is_some_and(|old| old != scope)
+    {
+        rows.focus.take_press();
+        rows.focus.retire_drawer_pointer_for_repaint();
+        if rows.focus.current.is_some_and(|current| cache.ids.iter().any(|&id| current == Id::unique(("bp-qa-friend", id)))) {
+            rows.focus.redirect_direction(qa_id("friends-page"));
+        }
     }
     if qa_button(rows, qa_id("friends-page"), icons::USERS, t!("Friends"), icons::CARET_RIGHT, false) {
         play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
@@ -14600,6 +14602,43 @@ fn friend_rows_cache_sorts_in_game_and_unread_without_rebuilding_on_unchanged_st
     state.unread.insert(online_id, 3);
     let _ = cache.sync(&state);
     assert_ne!(cache.fingerprint, fp1);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_qam_offline_unread_uses_real_personas_and_preserves_rail_overflow() {
+    use super::steam_ui::qam::activity::ActivityAction;
+    let mut state = client::State::default();
+    let mut cache = FriendRowsCache::default();
+    state.steam_id = 100;
+    state.launch_epoch = 5;
+    for id in 1..=23 {
+        state.friends.insert(id, model::Relationship::Friend);
+        if id != 23 {
+            state.personas.insert(id, model::Persona {
+                steam_id: id, state: if id <= 20 { PersonaState::Online } else { PersonaState::Offline },
+                ..Default::default()
+            });
+        }
+    }
+    state.unread.insert(23, 7); // Unknown persona still contributes to the real badge.
+    state.unread.insert(24, 8); // Not a friend.
+    assert_eq!(cache.sync(&state), &(1..=20).collect::<Vec<SteamId>>());
+    state.unread.insert(21, 3);
+    state.unread.insert(22, 4);
+    let rows = cache.sync(&state);
+    assert_eq!(rows.len(), 20);
+    assert_eq!(&rows[..2], &[22, 21]);
+    assert_eq!(&rows[2..], &(1..=18).collect::<Vec<SteamId>>());
+    assert_eq!(steam_rail_badges(&state).1, 14);
+    assert_eq!(qam_friend_destination((100,5), &state, ActivityAction::OpenChat(23)), None);
+    assert_eq!(qam_friend_destination((100,5), &state, ActivityAction::OpenFriendsPage),
+        Some(QamFriendDestination::FriendsPage));
+    state.unread.insert(21, 0);
+    state.unread.remove(&22);
+    assert_eq!(cache.sync(&state), &(1..=20).collect::<Vec<SteamId>>());
+    assert_eq!(qam_friend_destination((100,5), &state, ActivityAction::OpenChat(21)), None);
+    assert_eq!(steam_rail_badges(&state).1, 7);
 }
 
 #[cfg(test)]

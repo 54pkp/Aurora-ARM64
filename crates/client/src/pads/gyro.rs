@@ -858,6 +858,8 @@ pub(super) enum MotionClock {
     Sdl,
     SdlDevice,
     Evdev(u64),
+    /// Host readiness, scoped to a verified Deck generation. Never a hardware stamp.
+    OdinHost(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -978,7 +980,7 @@ impl FreshSdlRates {
         let lane = match sample.clock {
             MotionClock::Sdl => 0,
             MotionClock::SdlDevice => 1,
-            MotionClock::Evdev(_) => return false,
+            MotionClock::Evdev(_) | MotionClock::OdinHost(_) => return false,
         };
         if sample.ns == 0 {
             // Neither the device nor the SDL event stamped this sample.

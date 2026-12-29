@@ -33,12 +33,14 @@ fn theme_title() -> &'static str {
 pub(super) trait PickerValue: Copy + Default + Eq + 'static {
     const OPTIONS: &'static [Self];
     const CHECK_LEAF_FOCUS: bool = false;
+    const RETIRE_POINTER_ON_MOVE: bool = false;
     fn title() -> &'static str;
     fn label(self, lang: i18n::Lang) -> &'static str;
 }
 
 impl PickerValue for OskPositionMode {
     const OPTIONS: &'static [Self] = &Self::ALL;
+    const RETIRE_POINTER_ON_MOVE: bool = true;
     fn title() -> &'static str {
         title()
     }
@@ -105,6 +107,7 @@ pub(super) struct KeyboardDropdown<T> {
     closed_in_frame: Option<u64>,
     focus: Focus,
     geometry: super::dropdowns::SettingsPickerGeometry,
+    mixed_pointer_frame: Option<u64>,
 }
 
 impl<T: PickerValue> KeyboardDropdown<T> {
@@ -136,6 +139,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         self.opening_context = None;
         self.focus = Focus::default();
         self.geometry = Default::default();
+        self.mixed_pointer_frame = None;
         ctx.request_repaint();
         true
     }
@@ -213,7 +217,23 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         let moved_in_batch = raw_move || dir.is_some();
         let pointer = super::dropdowns::picker_pointer_active(ui);
         let (reflow, retired_pointer) = self.geometry.observe_surface(ctx, screen, scale, None, pointer);
-        let dir = dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
+        let frame = ctx.cumulative_frame_nr();
+        if T::RETIRE_POINTER_ON_MOVE && pointer && (moved_in_batch || self.mixed_pointer_frame.is_some()) {
+            self.mixed_pointer_frame = Some(frame);
+        } else if !pointer && self.mixed_pointer_frame != Some(frame) {
+            self.mixed_pointer_frame = None;
+        }
+        // A Move while the position picker owns a touch makes the whole
+        // gesture ambiguous, including a later release over a row or scrim.
+        // Don't re-arm on a discarded pass with no copy of the contact event.
+        let mixed_pointer = self.mixed_pointer_frame.is_some();
+        if mixed_pointer && ui.input(|input| !input.pointer.primary_down()) {
+            // Give the released contact a distinct neutral observation even
+            // when the host is otherwise idle and the modal did not close.
+            ctx.request_repaint();
+        }
+        let retired_pointer = retired_pointer || mixed_pointer;
+        let dir = dir.filter(|dir| !pointer && !reflow && !mixed_pointer && matches!(dir, Dir::Up | Dir::Down));
         self.focus.begin_drawer(ui, dir, confirm && !pointer && !moved_in_batch
             && !reflow && !retired_pointer, |_| false, false);
         if reflow {
@@ -234,8 +254,8 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         ) {
             SpDropdownOutcome::Open => PickerOutcome::Open,
             SpDropdownOutcome::Cancelled if pointer && (reflow || retired_pointer) => {
-                // An outside release from the old display is not a fresh Back.
-                // Escape, lost focus and unavailable surfaces were handled above.
+                // A retired outside release is not a fresh Back. Explicit
+                // Escape and unavailable surfaces are handled above.
                 self.focus.current = prior_focus;
                 self.focus.by_pointer = false;
                 ctx.request_repaint();
@@ -346,6 +366,205 @@ pub(super) mod tests {
                 self.prefs.sanitize();
                 self.writes += 1;
                 self.publish(ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_position_retires_mixed_touch_until_a_fresh_gesture_at_all_ui_scales() {
+        use super::super::dropdowns::{
+            capture_settings_dropdown, resolve_osk_position_dropdown, try_open_osk_position_row,
+        };
+        use super::super::super::Press;
+        use super::super::super::osk_prefs::OskInputLanguage;
+
+        for scale in [0.85, 1.0, 1.42, 1.5] {
+            for (scrim, move_phase) in [(false, 0), (false, 1), (true, 1), (true, 2)] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(KEYBOARD, 0.0);
+                apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.settings.osk_prefs_loaded = true;
+                let original = OskPreferences {
+                    theme: OskThemePreset::NightShift,
+                    scale_pct: 115,
+                    opacity_pct: 83,
+                    trackpad_sensitivity_pct: 127,
+                    key_hover_haptics: false,
+                    trigger_clicks: false,
+                    enabled_languages: vec![
+                        OskInputLanguage::RuRu,
+                        OskInputLanguage::ZhCnPinyin,
+                        OskInputLanguage::EnUsQwerty,
+                    ],
+                    ..Default::default()
+                };
+                bp.settings.osk_prefs = original.clone();
+                bp.scroller("rows").pos = 27.0;
+                bp.scroller("rows").target = 53.0;
+                super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
+
+                let mut writes = Vec::<OskPreferences>::new();
+                let drive = |bp: &mut BigPicture, writes: &mut Vec<OskPreferences>,
+                                 opening, events, mut presses| {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        focused: true, screen_rect: Some(screen()), events, ..Default::default()
+                    }, |ui| {
+                        if opening {
+                            assert!(try_open_osk_position_row(bp, &ctx, ROW_KEY, true, true));
+                        }
+                        let input = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                        assert!(input.blocks_background && presses.is_empty());
+                        bp.focus.pause_frame();
+                        resolve_osk_position_dropdown(bp, ui, screen(), scale, &input, |prefs| {
+                            writes.push(prefs.clone());
+                        });
+                    });
+                    out.textures_delta.clear();
+                };
+                drive(&mut bp, &mut writes, true, vec![], vec![]);
+                drive(&mut bp, &mut writes, false, vec![], vec![]);
+                let target = OskPositionMode::DockTop;
+                let id = |mode| Id::unique(("sp-dropdown-opt", title(), index(mode)));
+                let target_pos = ctx.read_response(id(target)).expect("visible position row").interact_rect.center();
+                let pos = if scrim { Pos2::new(8.0, 8.0) } else { target_pos };
+                let touch = |pos, contact, pressed| vec![
+                    Event::Touch {
+                        device_id: egui::TouchDeviceId(1),
+                        id: egui::TouchId(contact),
+                        phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                        pos, force: None,
+                    },
+                    Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                ];
+                let pad = |phase| if phase == move_phase {
+                    // A horizontal Move is filtered from navigation, but still
+                    // conveys the switch of input source during this contact.
+                    vec![(Press::Move(Dir::Left), false)]
+                } else { vec![] };
+                drive(&mut bp, &mut writes, false, touch(pos, 1, true), pad(0));
+                drive(&mut bp, &mut writes, false, vec![], pad(1));
+                drive(&mut bp, &mut writes, false, touch(pos, 1, false), pad(2));
+                assert!(writes.is_empty(), "retired release must not save: {scale}, {scrim}, {move_phase}");
+                assert!(bp.settings.osk_position_dropdown.is_open(), "retired scrim is not Back");
+                assert_eq!(bp.settings.osk_prefs, original);
+                assert_eq!(bp.settings.osk_position_dropdown.focus.current, Some(id(original.position)));
+
+                drive(&mut bp, &mut writes, false, vec![], vec![]);
+                drive(&mut bp, &mut writes, false, touch(target_pos, 2, true), vec![]);
+                assert!(writes.is_empty(), "fresh press is not a release");
+                drive(&mut bp, &mut writes, false, touch(target_pos, 2, false), vec![]);
+                let expected = OskPreferences { position: target, ..original };
+                assert_eq!(writes, [expected.clone()]);
+                assert_eq!(bp.settings.osk_prefs, expected);
+                assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(expected));
+                assert!(!bp.settings.osk_position_dropdown.is_open());
+                assert_eq!(bp.page(), Page::Settings);
+                assert_eq!(bp.focus.current, Some(root_focus_id()));
+                assert_eq!(bp.scroller("rows").pos, 27.0);
+                assert_eq!(bp.scroller("rows").target, 53.0);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_position_compact_scroll_clamps_to_both_edges_at_all_ui_scales() {
+        let viewport = Rect::from_min_size(Pos2::new(65.0, 180.0), vec2(360.0, 178.0));
+        let live = OskPositionMode::AutoAvoidFocus;
+        let id = |mode| Id::unique(("sp-dropdown-opt", title(), index(mode)));
+        for scale in [0.85, 1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
+            let mut picker = PositionDropdown::default();
+            open_virtual_picker(&ctx, &mut picker, live);
+            let drive = |picker: &mut PositionDropdown, events, confirm| {
+                run_picker(&ctx, events, |ui| {
+                    picker.draw(ui, viewport, scale, live, i18n::language(), None, confirm)
+                })
+            };
+            assert_eq!(drive(&mut picker, vec![], false), Outcome::Open);
+            let first = ctx.read_response(id(live)).expect("first row is visible").interact_rect;
+            let (surface, effective) = super::super::dropdowns::settings_compat_picker_surface(
+                viewport, screen(), scale,
+            ).expect("compact surface fits one complete tap target");
+            let card_half = surface.height() * 0.85 * 0.5;
+            let list_top = surface.center().y - card_half + 56.0 * effective;
+            let list_bottom = surface.center().y + card_half - 8.0 * effective;
+            assert!((first.top() - list_top).abs() < 0.02);
+            let wheel = |dy| vec![
+                Event::PointerMoved(first.center()),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            assert_eq!(drive(&mut picker, wheel(-1_000.0), true), Outcome::Open);
+            let last = ctx.read_response(id(OskPositionMode::DockTop))
+                .expect("last row revealed").interact_rect;
+            assert!(viewport.contains_rect(last) && last.height() >= super::super::super::paint::MIN_HIT_TARGET_PX - 0.01);
+            assert!((last.bottom() - list_bottom).abs() < 0.02);
+            assert_eq!(drive(&mut picker, wheel(1_000.0), true), Outcome::Open);
+            let first_again = ctx.read_response(id(live)).expect("first row revealed").interact_rect;
+            assert_eq!(first_again, first);
+            assert!(picker.cancel_from_host());
+        }
+    }
+
+    #[test]
+    fn w52_position_pref_selects_the_actual_dock_and_auto_avoids_the_field_at_all_ui_scales() {
+        use super::super::super::osk::painted_keyboard_rect;
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut bp = BigPicture::default();
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        let screen = Rect::from_min_size(Pos2::new(20.0, 16.0), vec2(1240.0, 730.0));
+        for scale in [0.85, 1.0, 1.42, 1.5] {
+            for (position, field_top, dock_top) in [
+                (OskPositionMode::AutoAvoidFocus, true, false),
+                (OskPositionMode::AutoAvoidFocus, false, true),
+                (OskPositionMode::DockTop, true, true),
+                (OskPositionMode::DockBottom, false, false),
+            ] {
+                let mut sink = FixtureSink::default();
+                sink.prefs.position = position;
+                sink.prefs.scale_pct = 115;
+                sink.publish(&ctx);
+                let mut osk = OskState::default();
+                osk.instant_menus = true;
+                osk.hover_haptics = false;
+                osk.nav_sounds = false;
+                let y = if field_top { screen.top() + 20.0 } else { screen.bottom() - 62.0 };
+                let field = Rect::from_min_size(Pos2::new(screen.center().x - 110.0, y), vec2(220.0, 42.0));
+                osk.field_rect = Some(field);
+                let mut drive = |now| {
+                    let mut painted = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        focused: true, screen_rect: Some(screen), time: Some(now), ..Default::default()
+                    }, |ui| {
+                        let actions = draw_overlay(
+                            &mut osk, ui, &Theme::default(), scale, screen, now, "Search", OskInput::default(),
+                        );
+                        assert!(actions.is_empty(), "no input delivered to the synthetic field");
+                        painted = painted_keyboard_rect(&ctx);
+                    });
+                    out.textures_delta.clear();
+                    painted
+                };
+                // egui may spend an Area's first pass sizing it offscreen.
+                let _sizing = drive(2.0);
+                let panel = drive(2.3).expect("actual rendered keyboard reserves its panel");
+                assert!(panel.is_positive() && screen.contains_rect(panel));
+                let edge_distance = if dock_top { panel.top() - screen.top() }
+                    else { screen.bottom() - panel.bottom() };
+                assert!(edge_distance.abs() < 1.0, "{position:?} at {scale}: panel should touch the selected edge");
+                assert_eq!(panel.intersects(field), position != OskPositionMode::AutoAvoidFocus);
+                assert!(osk.rendered_key_bounds().is_some_and(|caps| panel.contains_rect(caps)));
             }
         }
     }

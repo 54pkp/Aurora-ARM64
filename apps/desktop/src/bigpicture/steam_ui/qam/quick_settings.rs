@@ -420,21 +420,21 @@ struct LevelStepTarget {
 }
 
 #[derive(Clone, Copy)]
-struct LevelStepFrame {
+struct QuickTargetFrame<T> {
     frame: u64,
-    painted: Option<LevelStepTarget>,
-    prior: Option<Option<LevelStepTarget>>,
+    painted: Option<T>,
+    prior: Option<Option<T>>,
 }
 
-// D-pad stepping is routed using the previous draw's logical focus ID.
-// Refresh that ID for traversal, but never apply its step to a replacement
-// endpoint or newly displaced rail in this paint. A missing intervening
-// draw explicitly retires the previous paint; it is not a first observation.
-// Keep the check stable across multiple passes of the same egui frame.
-fn observe_level_step(ui: &Ui, id: Id, frame: u64, painted: Option<LevelStepTarget>) -> bool {
-    let key = ui.id().with("qam-quick-level-step").with(id);
-    ui.ctx().data_mut(|data| {
-        let prior = data.get_temp::<LevelStepFrame>(key).and_then(|old| {
+// Egui routes a new click against the previously registered widget; D-pad
+// stepping likewise starts from the previous logical ID. Carry across only
+// the target from the immediately preceding frame, never a missing paint.
+// Preserve that comparison during repeated egui passes of this frame.
+fn observe_target<T: Copy + Send + Sync + 'static>(
+    ctx: &egui::Context, key: Id, frame: u64, painted: Option<T>,
+) -> Option<Option<T>> {
+    ctx.data_mut(|data| {
+        let prior = data.get_temp::<QuickTargetFrame<T>>(key).and_then(|old| {
             if old.frame == frame {
                 old.prior
             } else {
@@ -445,9 +445,16 @@ fn observe_level_step(ui: &Ui, id: Id, frame: u64, painted: Option<LevelStepTarg
                 })
             }
         });
-        data.insert_temp(key, LevelStepFrame { frame, painted, prior });
-        prior.is_none_or(|previous| previous == painted)
+        data.insert_temp(key, QuickTargetFrame { frame, painted, prior });
+        prior
     })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct QuickToggleTarget {
+    scope: Option<QuickSettingsDragScope>,
+    face: Rect,
+    readback: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -771,7 +778,6 @@ pub(crate) fn begin_row_reveal_pass(ctx: &egui::Context, scroll_pos: f32, manual
     }));
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn current_row_reveal_pass(ctx: &egui::Context) -> Option<RowRevealPass> {
     // The helper's viewport_id() acquires the Context lock. Compute scope
     // and pass before the data read, just as begin_row_reveal_pass does.
@@ -905,12 +911,15 @@ fn prepare_row_reveal(
             && [p.press_origin(), p.interact_pos()].into_iter().flatten().any(|pos| clip.contains(pos));
         (i.time, moved || contact)
     });
+    let dir = focus.last_dir;
+    // Focus has already given a fresh directional command precedence over
+    // the pointer. Retire a pending reveal for touch/mouse takeover only
+    // when no new direction owns this frame. Manual scroll still wins.
     if place != Place::Page || !clip.is_positive() || !clip.is_finite()
-        || paint.manual || pointer_took_over || ctx.will_discard()
+        || paint.manual || (dir.is_none() && pointer_took_over) || ctx.will_discard()
     {
         return None;
     }
-    let dir = focus.last_dir;
     if matches!(dir, Some(Dir::Left | Dir::Right)) { return None; }
     let previous = pending.filter(|p| p.scope == scope && p.live(frame, now));
     if pending.is_some() && previous.is_none() { return None; }
@@ -1020,6 +1029,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         group.iter().map(|text| quick_reason_galley(ui.painter(), span, s, text)).collect());
     let layout = QuickRowsLayout::with_notes(content_pane, span, start_y, s, model, availability, reason_notes);
     let drag_scope = drag.scope.filter(|_| active && !ui.ctx().will_discard());
+    let manual_scroll = current_row_reveal_pass(ui.ctx()).is_some_and(|pass| pass.manual);
     let nav = prepare_row_reveal(ui, focus, &layout, drag_scope, place, content_pane, viewport, clip, s);
     if let Some(nav) = &nav {
         // Discard the rail's tentative jump to the next already-visible item.
@@ -1030,7 +1040,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let _ = focus.take_press();
     }
     let landing = nav.as_ref().filter(|nav| nav.ready).map(|nav| nav.target);
-    let step_delta = if nav.is_some() { 0 } else { step_delta };
+    let step_delta = if nav.is_some() || manual_scroll { 0 } else { step_delta };
     let mut intent = None;
 
     let section = |index: usize, title: &str| {
@@ -1072,7 +1082,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let previous = data.get_temp::<QamLevelDrag>(drag_key);
         data.remove::<QamLevelDrag>(drag_key);
         previous.filter(|ticket| {
-            Some(ticket.scope) == drag_scope && pointer_down && !pointer_pressed
+            Some(ticket.scope) == drag_scope && pointer_down && !pointer_pressed && !manual_scroll
                 && ticket.frame.checked_add(1) == Some(frame)
         })
     });
@@ -1108,8 +1118,22 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         if interactive && writable {
             focus.mark_steppable(id);
         }
+        let measured = pct.map(|pct| pct.min(100));
+        let frac = measured.map_or(f32::NAN, |p| f32::from(p) / 100.0);
+        let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
+        let painter = ui.painter().with_clip_rect(border_clip);
+        let motion = interactive.then_some(primitives::SpSliderFocus { id, animate: writable });
+        let was_focused = focus.current == Some(id);
+        let registered_scale = primitives::slider_handle_scale(&painter, rect, was_focused, motion);
+        // Keep the row for painting/reveal, but the rail is the input surface.
+        // The moving thumb can extend past the stock rectangular track hit band.
+        let control = real_geometry.pointer_bounds(frac, registered_scale).intersect(rect);
         let hit = if interactive {
-            Some(focus.item(ui, id, rect, visible.intersect(clip), place))
+            if control.is_positive() {
+                Some(focus.item(ui, id, control, visible.intersect(clip), place))
+            } else {
+                Some(focus.item(ui, id, rect, Rect::NOTHING, place))
+            }
         } else if let Some(hold) = pending_touch_focus {
             // Keep the focused reading location across a touch release while
             // Busy, but do not register a pointer response or steppable rail.
@@ -1122,12 +1146,9 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         if focused {
             focus.hide_ring();
         }
-        let measured = pct.map(|pct| pct.min(100));
-        let frac = measured.map_or(f32::NAN, |p| f32::from(p) / 100.0);
-        let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
-        let painter = ui.painter().with_clip_rect(border_clip);
-        let knob_scale = primitives::slider_handle_scale(&painter, rect, focused,
-            interactive.then_some(primitives::SpSliderFocus { id, animate: writable }));
+        let knob_scale = if focused == was_focused { registered_scale } else {
+            primitives::slider_handle_scale(&painter, rect, focused, motion)
+        };
         let geometry = panel_paint::paint_qam_slider_row_at_scale(
             &painter,
             rect,
@@ -1146,7 +1167,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         } else {
             None
         };
-        let step_matches = observe_level_step(ui, id, frame, step_target);
+        let prior_step = observe_target(ui.ctx(), ui.id().with("qam-quick-level-step").with(id), frame, step_target);
+        let step_matches = prior_step.is_none_or(|previous| previous == step_target);
         if !interactive { return None; }
         let pct = measured?;
         // Publish only after the real rail was drawn; a partially painted
@@ -1164,14 +1186,15 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             ctx.data_mut(|d| d.insert_temp(id, proof));
         }
         let contains = |pos| rect.contains(pos) && geometry.contains(pos, frac, knob_scale);
-        let inside = ui.rect_contains_pointer(rect) && pointer_pos.is_some_and(contains);
+        let inside = ui.rect_contains_pointer(control) && pointer_pos.is_some_and(contains);
         let response = hit.as_ref().and_then(|h| h.response.as_ref());
         let prior = may_continue.take_if(|p| p.row == id).filter(|ticket| {
             Some(ticket.endpoint) == endpoint && ticket.geometry == geometry
                 && ticket.volume_mute == volume_mute && writable && response.is_some()
         });
         let contact = ui.input(|i| drag_contact(&i.events, prior.map(|p| p.contact), pointer_pressed, contains));
-        let began = inside && writable && pointer_pressed
+        let began = inside && writable && pointer_pressed && !manual_scroll
+            && step_target.is_some() && prior_step == Some(step_target)
             && pointer_origin.is_none_or(contains)
             && response.is_some_and(|r| r.is_pointer_button_down_on() || (!pointer_down && r.clicked_by(egui::PointerButton::Primary)));
         let mut pointer_changed = false;
@@ -1221,27 +1244,38 @@ pub(crate) fn draw_scoped_quick_settings_sections(
      -> Option<bool> {
         // Stable logical row/surface identity, independent of scroll Y and label.
         let motion_id = ui.id().with(row_id(QUICK_ROWS[index]));
+        type ToggleMotionOwner = (u64, Option<QuickSettingsDragScope>);
         let motion_lease = motion_id.with("qam-toggle-observed-owner");
         let press_key = motion_id.with("qam-quick-toggle-press");
         let previous = take_quick_toggle_press(ui.ctx(), press_key);
         let Some(QuickRow { id, rect, enabled }) = layout.rows[index] else {
-            ui.ctx().data_mut(|data| data.remove::<u64>(motion_lease));
+            ui.ctx().data_mut(|data| data.remove::<ToggleMotionOwner>(motion_lease));
             return None;
         };
         let Some(visible) = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom) else {
-            ui.ctx().data_mut(|data| data.remove::<u64>(motion_lease));
+            ui.ctx().data_mut(|data| data.remove::<ToggleMotionOwner>(motion_lease));
             return None;
         };
         let reason = toggle_reason(on, disabled_reason);
-        let interactive = active && enabled && reason.is_none() && on.is_some()
+        let face = panel_paint::qam_toggle_pill(rect, span, s);
+        let interactive = active && enabled && reason.is_none() && face.is_positive()
             && visible.contains_rect(rect) && clip.contains_rect(rect);
         if interactive && landing == Some(id) { focus.redirect_direction(id); }
-        let previous = previous.filter(|press| interactive
+        let painted = on.filter(|_| interactive).map(|readback| QuickToggleTarget {
+            scope: drag_scope, face, readback,
+        });
+        let prior_target = observe_target(ui.ctx(), motion_id.with("qam-quick-toggle-painted"), frame, painted);
+        let pointer_live = drag_scope.is_some() && !manual_scroll && painted.is_some() && prior_target == Some(painted);
+        let previous = previous.filter(|press| pointer_live
             && (press.frame == frame || press.frame.checked_add(1) == Some(frame))
-            && press.scope == drag_scope && press.rect == rect && Some(press.readback) == on);
-        let contains = |pos| rect.contains(pos);
+            && press.scope == drag_scope && press.rect == face && Some(press.readback) == on);
+        let contains = |pos| face.contains(pos);
         let (contact, release_matches) = ui.input(|i| {
-            let contact = if !interactive {
+            let contact = if !pointer_live || i.events.iter().any(|event| match event {
+                egui::Event::WindowFocused(false) => true,
+                egui::Event::Touch { phase: egui::TouchPhase::Move, pos, .. } => !contains(*pos),
+                _ => false,
+            }) {
                 None
             } else if pointer_pressed {
                 // Touch End may carry PointerGone after its final button-up
@@ -1256,12 +1290,12 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 drag_contact(&i.events, previous.map(|press| press.contact), false, contains)
             };
             let ok = pointer_released
-                && contact.is_some_and(|contact| toggle_release_matches(&i.events, contact, rect));
+                && contact.is_some_and(|contact| toggle_release_matches(&i.events, contact, face));
             (contact, ok)
         });
         let hit_clip = if pointer_released && !release_matches { Rect::NOTHING }
             else { visible.intersect(clip) };
-        let hit = interactive.then(|| focus.item(ui, id, rect, hit_clip, place));
+        let hit = interactive.then(|| focus.item(ui, id, face, hit_clip, place));
         if pointer_down && pointer_pos.is_some_and(contains)
             && let (Some(readback), Some(contact)) = (on, contact)
             && (previous.is_some() && !pointer_pressed
@@ -1269,7 +1303,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                     .is_some_and(|response| response.is_pointer_button_down_on()))
         {
             ui.ctx().data_mut(|data| data.insert_temp(press_key, QuickTogglePress {
-                scope: drag_scope, rect, readback, contact, frame,
+                scope: drag_scope, rect: face, readback, contact, frame,
             }));
         }
         let focused = hit.as_ref().is_some_and(|h| h.focused);
@@ -1291,31 +1325,26 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && !paint::is_reduced_motion_ctx(ui.ctx())
             && super::super::super::handoff::focused(ui.ctx());
         let continuing = ui.ctx().data_mut(|data| {
-            let last = data.get_temp::<u64>(motion_lease);
-            if motion_live { data.insert_temp(motion_lease, frame); }
-            else { data.remove::<u64>(motion_lease); }
-            last.is_some_and(|last| frame >= last && frame.saturating_sub(last) <= 1)
+            let last = data.get_temp::<ToggleMotionOwner>(motion_lease);
+            if motion_live { data.insert_temp(motion_lease, (frame, drag_scope)); }
+            else { data.remove::<ToggleMotionOwner>(motion_lease); }
+            last.is_some_and(|(last, owner)|
+                owner == drag_scope && frame >= last && frame.saturating_sub(last) <= 1)
         });
         if let Some(on) = on {
             let sample = primitives::toggle_motion_sample(ui.ctx(), motion_id, on, motion_live && continuing);
             panel_paint::paint_qam_toggle_row_sampled(
                 &painter, rect, span, icon, title, on, focused, true, s, Some(sample),
             );
-        } else if icon == QamRowIcon::NightMode {
-            // Preserve the official night-mode control shape without painting
-            // either endpoint. The provider reason is measured separately.
+        } else {
+            // An unobserved managed switch keeps its shape and icon without
+            // claiming On or Off. The provider's disabled reason is separate.
             panel_paint::paint_qam_toggle_row_unavailable(
                 &painter, rect, span, icon, title, true, s,
             );
-        } else {
-            // An unobserved radio/scale state does not have an Off (or On) thumb.
-            let label_cell = Rect::from_min_max(
-                egui::pos2(span.min, rect.top()), egui::pos2(span.max, rect.bottom()),
-            );
-            super::super::chrome::paint_cell_label(&painter, label_cell, title,
-                w::font_medium(15.0 * s), SteamSkinPalette::steam_deck_dark().text_primary);
         }
-        on.filter(|_| active && hit.is_some_and(|h| h.activated)).map(|on| !on)
+        on.filter(|_| active && !manual_scroll && prior_target.is_none_or(|previous| previous == painted)
+            && hit.is_some_and(|h| h.activated)).map(|on| !on)
     };
 
     // 1. 亮度
@@ -1933,7 +1962,7 @@ mod tests {
         let pane = h.viewport;
         let blocked = QuickRowsLayout::new(pane, egui::Rangef::new(pane.left(), pane.right()),
             pane.top(), h.scale, &h.model, h.availability).rows[6].expect("disabled row remains");
-        assert_eq!(blocked.rect, row);
+        assert!(blocked.rect.contains_rect(row), "painted disabled row keeps its checkbox face");
         assert!(!blocked.enabled);
         assert_eq!(h.frame_with_events(0.0, None, false, false, tap(1, false)).2, None);
         assert!(!h.focus.exists(night));
@@ -2054,19 +2083,75 @@ mod tests {
                     events
                 };
                 assert_eq!(h.frame_with_events(0.0, None, false, false, tap(1, old_row.center(), true)).2, None);
-                for scrolled_css in [2.0, 5.0, 9.0, 12.0] {
+                for scrolled_css in [2.0, 5.0, 8.0, 10.0] {
                     assert_eq!(h.frame(scrolled_css, None, false, true).2, None);
                 }
                 let current_row = h.focus.focused().unwrap().0;
                 assert_ne!(old_row, current_row);
                 assert!(h.viewport.contains_rect(current_row));
-                assert!(current_row.contains(old_row.center()), "an end-point containment check alone would still authorize this stale tap");
-                assert_eq!(h.frame_with_events(12.0, None, false, false, tap(1, old_row.center(), false)).2, None);
-                assert_eq!(h.frame(12.0, None, false, false).2, None);
-                assert_eq!(h.frame_with_events(12.0, None, false, false, tap(2, current_row.center(), true)).2, None);
-                assert_eq!(h.frame_with_events(12.0, None, false, false, tap(2, current_row.center(), false)).2,
+                assert!(current_row.contains(old_row.center()), "a stale tap can still overlap the new checkbox face");
+                assert_eq!(h.frame_with_events(10.0, None, false, false, tap(1, old_row.center(), false)).2, None);
+                assert_eq!(h.frame(10.0, None, false, false).2, None);
+                assert_eq!(h.frame_with_events(10.0, None, false, false, tap(2, current_row.center(), true)).2, None);
+                assert_eq!(h.frame_with_events(10.0, None, false, false, tap(2, current_row.center(), false)).2,
                     Some(QuickSettingsSectionIntent::ToggleNightMode));
             }
+        }
+    }
+
+    #[test]
+    fn w52_qam_radio_requires_the_painted_face_current_visit_and_readback() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let radio = row_id("system-bluetooth");
+        for scale in [1.42 * 0.85, 1.42_f32, 1.42 * 1.25, 1.42 * 1.50] {
+            let mut h = RevealHarness::new(true, 500.0, 440.0);
+            h.scale = scale;
+            h.viewport.max.y = h.viewport.top() + 500.0 * scale;
+            h.availability.bluetooth_disabled = None;
+            h.focus.current = Some(radio);
+            assert_eq!(h.frame(0.0, None, false, false).2, None);
+            let face = h.focus.focused().unwrap().0;
+            let at = face.center();
+            let label = egui::pos2(h.viewport.left() + 30.0 * scale, at.y);
+            assert!(!face.contains(label));
+            let pointer = |pos, pressed| Event::PointerButton {
+                pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+            };
+            let touch = |id, pos, phase| Event::Touch {
+                device_id: TouchDeviceId(1), id: TouchId(id), pos, phase, force: None,
+            };
+            let start = |id, pos| vec![touch(id, pos, TouchPhase::Start),
+                Event::PointerMoved(pos), pointer(pos, true)];
+            let end = |id, pos| vec![touch(id, pos, TouchPhase::End),
+                pointer(pos, false), Event::PointerGone];
+
+            assert_eq!(h.frame_with_events(0.0, None, false, false, start(1, label)).2, None);
+            assert_eq!(h.frame_with_events(0.0, None, false, false, end(1, label)).2, None);
+            h.frame(0.0, None, false, false);
+
+            assert_eq!(h.frame_with_events(0.0, None, false, false, start(2, at)).2, None);
+            let mut release = vec![touch(2, label, TouchPhase::Move)];
+            release.extend(end(2, at));
+            assert_eq!(h.frame_with_events(0.0, None, false, false, release).2, None,
+                "a touch that left the face is not a tap, even if its projected release is inside");
+            h.frame(0.0, None, false, false);
+
+            assert_eq!(h.frame_with_events(0.0, None, false, false, start(3, at)).2, None);
+            h.model.bluetooth_enabled = Some(true);
+            assert_eq!(h.frame_with_events(0.0, None, false, false, end(3, at)).2, None,
+                "an intervening confirmed readback invalidates the previous touch");
+            h.frame(0.0, None, false, false);
+
+            h.visit += 1;
+            let tap = vec![Event::PointerMoved(at), pointer(at, true), pointer(at, false)];
+            assert_eq!(h.frame_with_events(0.0, None, false, false, tap).2, None,
+                "a batched click from the preceding visit cannot hit the new owner");
+            h.frame(0.0, None, false, false);
+
+            assert_eq!(h.frame_with_events(0.0, None, false, false, start(4, at)).2, None);
+            assert_eq!(h.frame_with_events(0.0, None, false, false, end(4, at)).2,
+                Some(QuickSettingsSectionIntent::ToggleBluetooth(false)));
+            assert_eq!(h.frame(0.0, None, false, false).2, None);
         }
     }
 
@@ -2157,7 +2242,7 @@ mod tests {
 
     #[test]
     fn w41_qam_auto_scale_reaches_bottom_after_full_visible_landing() {
-        for scale in [1.42_f32, 1.42 * 1.25, 1.42 * 1.50] {
+        for scale in [1.42 * 0.85, 1.42_f32, 1.42 * 1.25, 1.42 * 1.50] {
             let mut h = RevealHarness::new(true, 261.05, 440.0);
             h.scale = scale;
             h.viewport.max.y = h.viewport.top() + 261.05 * scale;
@@ -2169,8 +2254,12 @@ mod tests {
             assert!(h.focus.exists(night));
             assert!(!h.focus.exists(auto));
 
-            let (offer, settled, intent) = h.frame(185.0, Some(Dir::Down), true, false);
-            let (id, last_row) = offer.expect("last logical row is offered rather than skipped");
+            let pointer = h.viewport.min + vec2(4.0, 4.0);
+            assert_eq!(h.frame_with_events(185.0, None, false, false,
+                vec![egui::Event::PointerMoved(pointer)]).2, None);
+            let (offer, settled, intent) = h.frame_with_events(185.0, Some(Dir::Down), true, false,
+                vec![egui::Event::PointerMoved(pointer + vec2(8.0, 0.0))]);
+            let (id, last_row) = offer.expect("hover motion cannot skip the last controller row");
             assert_eq!((id, settled, intent), (auto, false, None));
             let bottom_css = last_row.bottom() / scale - 261.05;
             assert_eq!(h.frame(bottom_css - 6.0, None, true, false).0.map(|(id, _)| id), Some(auto));

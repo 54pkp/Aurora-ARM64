@@ -62,6 +62,11 @@ use voice::engine::{InputCaptureContext, InputCaptureProof, TalkingGeneration};
 const RING_TIMEOUT: Duration = Duration::from_secs(300);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+const VOICE_TRANSPORT_LOST: &str = "The connection to Steam was lost";
+
+fn voice_transport_live(conn: &Connection, scope: VoiceSessionScope) -> bool {
+    !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == scope.account
+}
 const MAX_INVITES: usize = 8;
 const MAX_SUPERSEDED: usize = 64;
 // Voice is re-created for each authenticated CM transport by J1.
@@ -1433,6 +1438,7 @@ impl Runner {
     {
         let tx = self.tx.clone();
         let Some(conn) = self.conn.clone() else {
+            let _ = tx.send(Msg::ForCall(scope, Input::Reply(done(Err(VOICE_TRANSPORT_LOST.into())))));
             return;
         };
         let epoch = self.epoch.clone();
@@ -1442,17 +1448,22 @@ impl Runner {
         tokio::spawn(async move {
             if epoch.load(Ordering::Acquire) != scope.session.epoch
                 || generation.load(Ordering::Acquire) != scope.generation
-                || !conn.is_logged_on()
-                || matches!(scope.target, CallTarget::Room { group, room }
-                    if !room_lease.is_some_and(|(g, r, lease)| g == group && r == room
-                        && groups.as_ref().and_then(|registry| registry.voice_room_lease(g, r)) == Some(lease)))
             {
                 return;
             }
-            let result = conn
-                .call::<_, Resp>(method, &req)
-                .await
-                .map_err(|e| e.to_string());
+            // An unsent request of the still-current call needs a terminal
+            // reply too. Report follows transport setup, so its missing reply
+            // can't be repaired by the setup timer once the engine is up.
+            let result = if !voice_transport_live(&conn, scope.session) {
+                Err(VOICE_TRANSPORT_LOST.into())
+            } else if matches!(scope.target, CallTarget::Room { group, room }
+                if !room_lease.is_some_and(|(g, r, lease)| g == group && r == room
+                    && groups.as_ref().and_then(|registry| registry.voice_room_lease(g, r)) == Some(lease)))
+            {
+                Err("The voice room authorization changed before the request".into())
+            } else {
+                conn.call::<_, Resp>(method, &req).await.map_err(|e| e.to_string())
+            };
             let _ = tx.send(Msg::ForCall(scope, Input::Reply(done(result))));
         });
     }
@@ -2809,6 +2820,17 @@ impl Runner {
         if !self.is_current(machine, call.session) || machine.call_scope() != Some(call) {
             return;
         }
+        // A successful setup/report reply queued just before the connection
+        // closed is not evidence of a live call when the actor consumes it.
+        if matches!(&input, Input::Reply(Reply::Offer(Ok(_)) | Reply::Reported(Ok(()))))
+            && !self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, call.session))
+        {
+            input = Input::Reply(match input {
+                Input::Reply(Reply::Offer(_)) => Reply::Offer(Err(VOICE_TRANSPORT_LOST.into())),
+                Input::Reply(Reply::Reported(_)) => Reply::Reported(Err(VOICE_TRANSPORT_LOST.into())),
+                _ => unreachable!(),
+            });
+        }
         // Match the reducer's actual outstanding receipt, not merely its call
         // generation, before mutating the actor's account-notice identity.
         let chat_receipt = match &input {
@@ -3440,6 +3462,95 @@ mod tests {
         machine.handle_call(call, Input::Reply(Reply::Reported(Ok(()))));
         assert_eq!(machine.state().call.unwrap().phase, CallPhase::InCall);
         (machine, call)
+    }
+
+    // Drive the real reducer up to the Report stage; discard setup actions
+    // so the fixture cannot contact Steam or open an audio device.
+    fn voice_awaiting_report(machine: &mut Machine, target: CallTarget, chat: u64) -> (VoiceCallScope, Session) {
+        let owner = machine.session_scope().unwrap();
+        let op = match target {
+            CallTarget::Room { group, room } => VoiceOp::JoinRoom { group, room },
+            CallTarget::Friend(peer) => VoiceOp::CallFriend(peer),
+        };
+        machine.handle_session(owner, Input::Op(op));
+        let call = machine.call_scope().unwrap();
+        let transport = Session { ssrc: 9, client_ip: 1, client_port: 2, server_ip: 3, server_port: 4 };
+        machine.handle_call(call, Input::Reply(Reply::Offer(Ok("synthetic".into()))));
+        machine.handle_call(call, Input::Engine(voice::EngineEvent::Connected));
+        machine.handle_call(call, Input::Notice(Notice::SessionConnected(transport)));
+        let actions = match target {
+            CallTarget::Room { .. } => machine.handle_call(call, Input::Reply(Reply::Joined(Ok(chat)))),
+            CallTarget::Friend(peer) => {
+                machine.handle_call(call, Input::Reply(Reply::Requested(Ok(chat))));
+                machine.handle_session(owner, Input::Notice(Notice::CallResponse {
+                    voice_chat: chat, from: peer, accepted: true,
+                }))
+            }
+        };
+        assert!(actions.contains(&Action::Report { voice_chat: chat, session: transport }));
+        assert_eq!(machine.state().call.unwrap().phase, CallPhase::Connecting);
+        (call, transport)
+    }
+
+    #[test]
+    fn w52_unsent_voice_report_finishes_connecting_for_room_and_friend() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        for target in [CallTarget::Room { group: 3, room: 4 }, CallTarget::Friend(9)] {
+            let (mut runner, mut rx, seen) = offline_friend_runner(session.epoch);
+            let mut machine = Machine::new(session.account, VoiceSettings::default());
+            machine.bind_session(session);
+            let (call, transport) = voice_awaiting_report(&mut machine, target, 77);
+
+            runner.report(call, 77, transport);
+            let Msg::ForCall(origin, input @ Input::Reply(Reply::Reported(Err(_)))) =
+                rx.try_recv().expect("the unsent production Report must settle locally")
+            else { panic!("expected exactly one scoped Report failure"); };
+            assert_eq!(origin, call);
+            runner.deliver(&mut machine, origin, input);
+            assert!(machine.state().call.is_none());
+            assert!(machine.muted() && !machine.microphone_authorized());
+            assert!(matches!(seen.lock().unwrap().as_slice(), [
+                Event::Voice(VoiceEvent::Ended(CallEnd::Failed(reason)))
+            ] if reason == VOICE_TRANSPORT_LOST));
+            assert!(rx.try_recv().is_err(), "no retry or probe was enqueued");
+        }
+    }
+
+    #[test]
+    fn w52_delayed_voice_report_cannot_finish_a_rejoined_room_or_replacement_account() {
+        let owner = VoiceSessionScope { account: 1, epoch: 2 };
+        let replacement = VoiceSessionScope { account: 8, epoch: 3 };
+        let target = CallTarget::Room { group: 3, room: 4 };
+        let (mut runner, mut rx, seen) = offline_friend_runner(owner.epoch);
+        let mut machine = Machine::new(owner.account, VoiceSettings::default());
+        machine.bind_session(owner);
+        let (first, transport) = voice_awaiting_report(&mut machine, target, 77);
+        runner.report(first, 77, transport);
+        let Msg::ForCall(origin, delayed_failure) = rx.try_recv().unwrap() else { panic!("expected Report failure"); };
+
+        machine.handle_session(owner, Input::Op(VoiceOp::Leave));
+        let (rejoined, _) = voice_awaiting_report(&mut machine, target, 78);
+        assert_ne!(first, rejoined);
+        runner.deliver(&mut machine, origin, delayed_failure);
+        runner.deliver(&mut machine, first, Input::Reply(Reply::Reported(Ok(()))));
+        assert_eq!(machine.call_scope(), Some(rejoined));
+        assert_eq!(machine.state().call.unwrap().phase, CallPhase::Connecting);
+
+        runner.epoch.store(replacement.epoch, Ordering::Release);
+        machine.bind_session(replacement);
+        let (current, _) = voice_awaiting_report(&mut machine, target, 79);
+        runner.deliver(&mut machine, rejoined, Input::Reply(Reply::Reported(Ok(()))));
+        assert_eq!(machine.call_scope(), Some(current));
+        assert!(seen.lock().unwrap().is_empty(), "old reports cannot publish a result");
+        // An exact success that was queued before the transport disappeared
+        // must still not publish InCall after disconnection.
+        runner.deliver(&mut machine, current, Input::Reply(Reply::Reported(Ok(()))));
+        assert!(machine.state().call.is_none());
+        assert!(machine.muted() && !machine.microphone_authorized());
+        assert!(matches!(seen.lock().unwrap().as_slice(), [
+            Event::Voice(VoiceEvent::Ended(CallEnd::Failed(reason)))
+        ] if reason == VOICE_TRANSPORT_LOST));
+        assert!(rx.try_recv().is_err(), "stale success cannot enqueue a new call");
     }
 
     #[test]

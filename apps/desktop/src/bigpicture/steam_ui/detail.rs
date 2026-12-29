@@ -2652,7 +2652,12 @@ fn draw_inner_observed(
     let play_id = detail_play_id(model.app_id);
     let enabled = family_available && match remedy {
         Some(_) => scope.is_some() || fixture,
-        None => scope.is_some_and(|scope| scope.actionable) || fixture,
+        // A current running AppID can outlive its local copy. The library
+        // fallback may then admit Downloads or Store, but this particular
+        // face says "Playing now", not that other action. Stop is separate.
+        None => (model.is_soundtrack || !matches!(model.primary_cta,
+            PrimaryCtaKind::Running { can_resume: false }))
+            && (scope.is_some_and(|scope| scope.actionable) || fixture),
     } && !gear_owns_input && ui.is_enabled() && (fixture || input.secondary_scope.is_some());
     let binding = scope.zip(input.secondary_scope).map(|(scope, view_scope)| private_ui_id((
         scope.key, view_scope, match remedy {
@@ -9308,6 +9313,137 @@ mod tests {
         assert_eq!(glass.value(1.0),1.0);
         let reverse=StickyGlass { from:1.0,target:false,..glass };
         assert_eq!(reverse.value(0.210),0.0);
+    }
+
+    #[test]
+    fn w52_detail_playing_status_retires_the_fallback_primary_not_stop() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let mut bp = BigPicture::default();
+        let mut model = sample_game_model(DetailTab::GameInfo);
+        model.primary_cta = PrimaryCtaKind::Running { can_resume: false };
+        model.cloud_status = "无法同步云存档".into();
+        model.cloud_requires_attention = true;
+        let play = detail_play_id(model.app_id);
+        let gear = detail_gear_id(model.app_id);
+        let stop = detail_stop_id(model.app_id);
+        bp.focus.current = Some(play);
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+            |ui| {
+                ui.set_clip_rect(view);
+                bp.recording_fresh_a = true;
+                bp.focus.begin(ui, None, true);
+                let (_, intent) = draw_inner(&mut bp, ui, DetailDrawInput {
+                    view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                    interface_high_contrast: Some(false), steam_launcher: true,
+                    standard_text_scale: false, steam_art: None, store_shots: Vec::new(),
+                    social: None, share: None, family: None,
+                    // The fixture supplies an otherwise admissible primary.
+                    // Assert on renderer intents only, never dispatch any command.
+                    primary_scope: None, secondary_scope: Some(Id::new(("w52-running", model.app_id))),
+                }, &model);
+                assert_eq!(intent, None, "an old A is neither a transfer nor a fresh Gear press");
+                assert!(!bp.focus.exists(play), "a running status has no live primary target");
+                assert!(bp.focus.exists(stop), "the separate Stop target remains present");
+                assert_eq!(bp.focus.current, Some(gear));
+                assert!(!bp.focus.take_press());
+            },
+        );
+        out.textures_delta.clear();
+        let status = t!("Playing now").to_uppercase();
+        assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape|
+            matches!(shape, Shape::Text(text) if text.galley.job.text == status)));
+    }
+
+    #[test]
+    fn w52_detail_transfer_phase_and_cloud_recovery_follow_the_current_app() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 240.0));
+        let rect = Rect::from_min_size(pos2(20.0, 90.0), vec2(142.0, 72.0));
+        let command = t!("View Downloads");
+        let paused_phase = "已暂停游戏更新";
+        let verify_phase = "正在校验游戏安装文件完整性并检查暂存内容";
+        let failed = "无法同步云存档";
+        for tab in DetailTab::ALL {
+            let mut model = sample_game_model(tab);
+            model.app_id = 41;
+            model.cloud_status = failed.into();
+            model.cloud_requires_attention = true;
+            model.primary_cta = PrimaryCtaKind::Downloading {
+                progress: 0.63, label: format!("{command} · {paused_phase} 63%"),
+            };
+            let mut verifying = model.clone();
+            verifying.app_id = 42;
+            verifying.cloud_status.clear();
+            verifying.cloud_syncing = true;
+            verifying.primary_cta = PrimaryCtaKind::Downloading {
+                progress: 0.27, label: format!("{command} · {verify_phase} 27%"),
+            };
+            let mut recovered = verifying.clone();
+            recovered.primary_cta = PrimaryCtaKind::Play;
+            recovered.cloud_syncing = false;
+            recovered.cloud_requires_attention = false;
+            recovered.cloud_status = "已同步".into();
+            let old_id = detail_play_id(model.app_id);
+            let syncing = i18n::steam_loc_or("#LaunchApp_Action_SynchronizingCloud", t!("Syncing…"));
+            for (model, transfer, expected_fact) in [
+                (&model, Some((paused_phase, "63%", 0.63)), Some(failed)),
+                (&verifying, Some((verify_phase, "27%", 0.27)), Some(syncing.as_str())),
+                (&recovered, None, None),
+            ] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                    |ui| {
+                        let style = DetailPaintStyle { native_rail: true,
+                            ..DetailPaintStyle::for_frame(ui, 1.5, None) };
+                        let id = detail_play_id(model.app_id);
+                        let mut focus = super::super::super::focus::Focus::default();
+                        focus.current = Some(id);
+                        focus.begin(ui, None, false);
+                        let prepared = detail_paint_model(ui, model, screen, style, true,
+                            focus.current, false, None);
+                        assert_eq!(prepared.cta.3, transfer.map(|(_, _, fraction)| fraction));
+                        assert_eq!(detail_transfer_copy(model),
+                            transfer.map(|(phase, _, _)| (command, phase)));
+                        let cloud = prepared.facts.iter().find(|fact| fact.cloud);
+                        assert_eq!(cloud.map(|fact| fact.value.as_str()), expected_fact);
+                        assert!(cloud.is_none_or(|fact| fact.progress.is_none()));
+                        let hit = paint_model_cta(ui, &mut focus, id, rect, screen, model, style, &prepared.cta);
+                        assert!(hit.focused && !hit.activated);
+                        if model.app_id == 42 {
+                            assert!(!focus.exists(old_id));
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+                let mut numbers = Vec::new();
+                let mut phases = Vec::new();
+                for shape in &out.shapes {
+                    if let Shape::Text(text) = &shape.shape {
+                        let label = text.galley.job.text.as_str();
+                        if matches!(label, "63%" | "27%") {
+                            assert!(rect.contains_rect(shape.clip_rect));
+                            assert!(!text.galley.elided, "the measured suffix must remain readable");
+                            numbers.push(label);
+                        }
+                        if label == paused_phase || label == verify_phase {
+                            assert!(rect.contains_rect(shape.clip_rect), "long phase must not spill");
+                            phases.push(label);
+                        }
+                    }
+                }
+                assert_eq!(phases, transfer.map(|(phase, _, _)| phase).into_iter().collect::<Vec<_>>());
+                assert_eq!(numbers, transfer.map(|(_, number, _)| number).into_iter().collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]

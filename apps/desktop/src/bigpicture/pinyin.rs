@@ -207,6 +207,8 @@ pub(super) struct Pinyin {
     cached_len: u8,
     cached_rows: [Option<&'static str>; MAX_KEY],
     page: usize,
+    // Local semantic revision, no spelling or private text enters gesture identity.
+    revision:u64,
 }
 
 impl Default for Pinyin {
@@ -220,6 +222,7 @@ impl Default for Pinyin {
             cached_len: 0,
             cached_rows: [None; MAX_KEY],
             page: 0,
+            revision:1,
         }
     }
 }
@@ -261,6 +264,10 @@ impl Pinyin {
         self.page = spelling.page.min(self.page_count().saturating_sub(1));
     }
 
+    pub(super) fn revision(&self)->u64 {self.revision}
+
+    fn changed(&mut self){self.revision=self.revision.wrapping_add(1);}
+
     pub(super) fn preedit(&self) -> &str {
         &self.raw
     }
@@ -274,6 +281,7 @@ impl Pinyin {
     }
 
     pub(super) fn clear(&mut self) {
+        if !self.raw.is_empty()||!self.words.is_empty()||self.page!=0 {self.changed();}
         self.raw.clear();
         self.words.clear();
         self.consumed.clear();
@@ -330,6 +338,7 @@ impl Pinyin {
             return false;
         }
         self.page = next;
+        self.changed();
         true
     }
 
@@ -339,6 +348,7 @@ impl Pinyin {
             return false;
         }
         self.page = (self.page - 1).min(count - 1);
+        self.changed();
         true
     }
 
@@ -362,6 +372,7 @@ impl Pinyin {
     }
 
     fn refresh(&mut self) {
+        self.changed();
         self.page = 0;
         self.words.clear();
         self.consumed.clear();
@@ -609,6 +620,37 @@ mod tests {
             assert_eq!(ime.commit(0), Some("游戏"));
             assert_eq!(ime.commit(0), None);
         }
+    }
+
+    #[test]
+    fn w52_candidate_revision_retires_equal_spelling_and_page_after_aba() {
+        let mut ime=compose("shi");
+        let first=ime.revision();
+        let words=ime.candidates().to_vec();
+        assert!(ime.next_page());
+        assert_ne!(ime.revision(),first);
+        assert!(ime.prev_page());
+        assert_eq!(ime.candidates(),words.as_slice());
+        assert_ne!(ime.revision(),first);
+        let page=ime.revision();
+        assert!(!ime.prev_page());
+        assert_eq!(ime.revision(),page);
+        let saved=ime.spelling().unwrap();
+        assert!(ime.push('a')&&ime.backspace());
+        assert_eq!(ime.preedit(),"shi");
+        assert_ne!(ime.revision(),page);
+        let edited=ime.revision();
+        ime.restore(saved);
+        assert_eq!(ime.candidates(),words.as_slice());
+        assert_ne!(ime.revision(),edited);
+        let restored=ime.revision();
+        ime.clear();
+        for c in "shi".chars(){assert!(ime.push(c));}
+        assert_eq!(ime.candidates(),words.as_slice());
+        assert_ne!(ime.revision(),restored);
+        let before_commit=ime.revision();
+        assert!(ime.commit(0).is_some());
+        assert_ne!(ime.revision(),before_commit);
     }
 
     #[test]

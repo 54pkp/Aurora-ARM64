@@ -482,7 +482,7 @@ fn storage_media_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId)->f32 
     for (slot,entry) in entries.iter().skip(first).take(capacity).enumerate() {
         let col=slot%columns;let row=slot/columns;
         let rect=Rect::from_min_size(pos2(body.left()+col as f32*(width+gap),body.top()+row as f32*(height+gap)),vec2(width,height));
-        let card_id=Id::unique(("storage-media-card",visit.epoch,&entry.key.path,entry.key.stamp.0,entry.key.stamp.1));
+        let card_id=super::private_ui_id(("storage-media-card",visit.epoch,&entry.key.path,entry.key.stamp));
         let hit=bp.focus.item(ui,card_id,rect,body.intersect(ui.clip_rect()),Place::Page);
         if hit.activated&&!bp.focus.moved {visit.selected=Some(entry.key.clone());}
         if slot==0 {bp.preferred=Some(card_id);}
@@ -748,16 +748,25 @@ struct Album {
     selected_id: Option<FileIdentity>,
 }
 
+// This module runs on Linux. ctime is inode status-change time, not creation
+// time; keep sorting by mtime but invalidate even if a writer restores it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct FileStamp(u64, u64, u64, i64, i64);
+struct FileStamp(u64, u64, u64, i64, i64, (i64, i64));
+
+impl FileStamp {
+    fn read(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(),
+            (meta.ctime(), meta.ctime_nsec()))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileIdentity(u64, u64);
 
 fn stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
-    use std::os::unix::fs::MetadataExt;
     (meta.is_file() && meta.len() > 0 && meta.len() <= 64 << 20)
-        .then(|| FileStamp(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+        .then(|| FileStamp::read(meta))
 }
 
 fn identity(meta: &std::fs::Metadata) -> Option<FileIdentity> {
@@ -1205,12 +1214,10 @@ fn default_clip_thumb_cache_dir() -> Option<PathBuf> {
     recording::default_recordings_dir().map(|p| p.join(".thumbnails"))
 }
 
-/// Deterministic, path-safe cache filename keyed by `(dev, ino, len, mtime, mtime_nsec)`.
+/// Older five-component thumbnails cannot prove which edit they represent.
 fn clip_thumbnail_cache_key(stamp: FileStamp) -> String {
-    format!(
-        "thumb_{}_{}_{}_{}_{}.jpg",
-        stamp.0, stamp.1, stamp.2, stamp.3, stamp.4
-    )
+    let FileStamp(dev, ino, len, mtime, mtime_ns, changed) = stamp;
+    local::media_manager::recording_thumbnail_cache_key(dev, ino, len, (mtime, mtime_ns), changed)
 }
 
 /// Validate `cache_dir` (no `..`, no symlinks) and return the safe thumbnail file path.
@@ -1320,7 +1327,8 @@ fn extract_or_load_clip_thumbnail(
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&thumb_path)
         .ok()?;
-    Screenshots::decode_file(thumb_file, Some((640, 360))).ok()
+    let image = Screenshots::decode_file(thumb_file, Some((640, 360))).ok()?;
+    still_current().then_some(image)
 }
 
 #[cfg(test)]
@@ -1612,7 +1620,11 @@ fn decode_entry_checked(
     let Some(file_stamp) = stamp(&meta) else {
         return (id, Err(ShotError::Corrupt));
     };
-    match Screenshots::decode_file(file, Some((1920, 1200))) {
+    let decoded = Screenshots::decode_file(file, Some((1920, 1200)));
+    if std::fs::symlink_metadata(&path).ok().and_then(|m| stamp(&m)) != Some(file_stamp) {
+        return (None, Err(ShotError::Missing));
+    }
+    match decoded {
         Ok(image) => (id, Ok((Some(image), file_stamp, None))),
         Err(_) => (id, Err(ShotError::Corrupt)),
     }
@@ -1620,9 +1632,8 @@ fn decode_entry_checked(
 
 fn entry_stamp(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> Option<FileStamp> {
     if is_clip_file(Path::new(name)) {
-        use std::os::unix::fs::MetadataExt;
         (meta.is_file() && meta.len() > 0)
-            .then(|| FileStamp(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+            .then(|| FileStamp::read(meta))
     } else {
         stamp(meta)
     }
@@ -3783,7 +3794,9 @@ fn try_steam_shot_thumbnail(
         .open(&path).ok()?;
     let meta = thumb.metadata().ok()?;
     let expected = stamp(&meta)?;
-    if identity(&meta) == identity(original) || meta.modified().ok()? < original.modified().ok()? {
+    if identity(&meta) == identity(original) || meta.modified().ok()? < original.modified().ok()?
+        || expected.5 < FileStamp::read(original).5
+    {
         return None;
     }
     // The bounded, format-sniffing decoder normalizes JPEG CMYK/RGB/grayscale and
@@ -3820,14 +3833,27 @@ fn decode_card_thumb(dir: &File, key: &CardThumbKey) -> CardThumbResult {
     Ok(image)
 }
 
+struct PendingCardThumb {
+    // A superseded request keeps its worker slot until the sender finishes.
+    key: Option<CardThumbKey>,
+    receiver: oneshot::Receiver<CardThumbResult>,
+    retry_failure: bool,
+}
+
 #[derive(Default)]
 struct CardThumbCache {
     window_capacity: usize,
     ready: std::collections::VecDeque<(CardThumbKey, Result<egui::TextureHandle, CardThumbError>)>,
-    pending: Vec<(CardThumbKey, oneshot::Receiver<CardThumbResult>)>,
+    pending: Vec<PendingCardThumb>,
 }
 
 impl CardThumbCache {
+    fn after_scan(&mut self) {
+        // A rescan retries earlier failures, including replies still in flight.
+        self.ready.retain(|(_, image)| image.is_ok());
+        for pending in &mut self.pending { pending.retry_failure = true; }
+    }
+
     fn set_visible_budget(&mut self, window: usize) {
         self.window_capacity = window.clamp(CARD_THUMB_CAPACITY, CARD_THUMB_CAPACITY * 2);
         while self.ready.len() > self.window_capacity { self.ready.pop_front(); }
@@ -3835,18 +3861,20 @@ impl CardThumbCache {
 
     fn poll(&mut self, ctx: &egui::Context) {
         for i in (0..self.pending.len()).rev() {
-            let result = match self.pending[i].1.try_recv() {
+            let result = match self.pending[i].receiver.try_recv() {
                 Ok(value) => value,
                 Err(oneshot::error::TryRecvError::Empty) => continue,
                 Err(oneshot::error::TryRecvError::Closed) => Err(CardThumbError::Unreadable),
             };
-            let (key, _) = self.pending.swap_remove(i);
+            let pending = self.pending.swap_remove(i);
+            let Some(key) = pending.key else { continue; };
             let result = result.and_then(|im| {
                 if im.size.contains(&0) {
                     return Err(CardThumbError::Corrupt);
                 }
                 Ok(ctx.load_texture("local-media-thumb", im, egui::TextureOptions::LINEAR))
             });
+            if pending.retry_failure && result.is_err() { continue; }
             if self.ready.len() >= self.window_capacity.max(CARD_THUMB_CAPACITY) { self.ready.pop_front(); }
             self.ready.push_back((key, result));
         }
@@ -3862,9 +3890,15 @@ impl CardThumbCache {
             self.ready.push_back(entry);
             return out;
         }
-        if self.pending.len() < CARD_THUMB_WORKERS && !self.pending.iter().any(|(k, _)| k == key) {
-            let (tx, rx) = oneshot::channel();
-            self.pending.push((key.clone(), rx));
+        self.ready.retain(|(old, _)| old.path != key.path);
+        for pending in &mut self.pending {
+            if pending.key.as_ref().is_some_and(|old| old.path == key.path && old.stamp != key.stamp) {
+                pending.key = None;
+            }
+        }
+        if self.pending.len() < CARD_THUMB_WORKERS && !self.pending.iter().any(|job| job.key.as_ref() == Some(key)) {
+            let (tx, receiver) = oneshot::channel();
+            self.pending.push(PendingCardThumb { key: Some(key.clone()), receiver, retry_failure: false });
             start(tx);
         }
         CardThumb::Pending
@@ -4023,7 +4057,7 @@ fn steam_tile_id(index: usize) -> Id {
 }
 
 fn local_media_focus_id(path: &Path, stamp: FileStamp) -> Id {
-    Id::unique(("media-steam-local-asset", path, stamp))
+    super::private_ui_id(("media-steam-local-asset", path, stamp))
 }
 
 fn steam_overlay_row_id(overlay: SteamMediaOverlay, index: usize) -> Id {
@@ -5341,7 +5375,7 @@ impl Gallery {
                     self.failed = false;
                     self.page_paint = None;
                     // A new scan may restore access to an unchanged file. Keep real, matching textures.
-                    self.card_thumbs.ready.retain(|(_, image)| image.is_ok());
+                    self.card_thumbs.after_scan();
                     self.album = Some(album);
                     match image {
                         Some(Ok(Some(im))) => {
@@ -8534,8 +8568,8 @@ mod tests {
     fn w36_media_return_resolves_exact_asset_then_nearest_distinct_verified_row(){
         use super::*;
         let old=PathBuf::from("/synthetic/original.mp4");
-        let stamp=FileStamp(1,2,100,3,4);
-        let other=FileStamp(1,3,100,3,4);
+        let stamp=FileStamp(1,2,100,3,4, (0, 0));
+        let other=FileStamp(1,3,100,3,4, (0, 0));
         let neighbour=PathBuf::from("/synthetic/neighbor.mp4");
         assert_eq!(media_asset_return_index(&old,stamp,5,[
             (1,old.clone(),stamp),(5,neighbour.clone(),other)]),Some(1));
@@ -8812,7 +8846,7 @@ mod tests {
         let mut album = Album {
             dir: None, path: PathBuf::new(), game_shots: Vec::new(), recordings_dir: None,
             recordings_path: None, names: vec!["old".into(), "card".into()],
-            thumb_stamps: vec![None, Some(FileStamp(1, 2, 3, 4, 5))], modified: Vec::new(),
+            thumb_stamps: vec![None, Some(FileStamp(1, 2, 3, 4, 5, (0, 0)))], modified: Vec::new(),
             sizes: Vec::new(), durations: Vec::new(), sources: vec![EntrySource::Primary; 2],
             at: 1, label: String::new(), inspected: None, selected_id: None,
         };
@@ -8820,7 +8854,7 @@ mod tests {
         album.names.swap(0, 1);
         album.thumb_stamps.swap(0, 1);
         assert_eq!(origin.find(&album), Some(0));
-        album.thumb_stamps[0] = Some(FileStamp(1, 9, 3, 4, 5));
+        album.thumb_stamps[0] = Some(FileStamp(1, 9, 3, 4, 5, (0, 0)));
         assert_eq!(origin.find(&album), None);
     }
 
@@ -8842,9 +8876,9 @@ mod tests {
     fn w50_media_gallery_rejects_stale_selection_and_deleted_path_even_with_same_inode() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
-        let a = FileStamp(1, 2, 1, 4, 5);
-        let edited = FileStamp(1, 2, 9, 6, 7);
-        let b = FileStamp(1, 3, 1, 4, 5);
+        let a = FileStamp(1, 2, 1, 4, 5, (0, 0));
+        let edited = FileStamp(1, 2, 9, 6, 7, (0, 0));
+        let b = FileStamp(1, 3, 1, 4, 5, (0, 0));
         let mut album = w44_option_album(temp.path(), [a, b]);
         let original = MediaD01Origin::capture(&album, 0).unwrap();
         let original_path = album.entry_path(0).unwrap();
@@ -8862,6 +8896,17 @@ mod tests {
         album.thumb_stamps.swap(0, 1);
         assert_eq!(original.requested_index(&album), Some(1));
         assert_eq!(anchor.resolve(&album), Some(1));
+        // Same path and inode after the reorder, but a different generation.
+        let rewritten = FileStamp(1, 2, 1, 4, 5, (0, 1));
+        let previous_focus = album.tile_focus_id(1);
+        album.thumb_stamps[1] = Some(rewritten);
+        assert_ne!(previous_focus, album.tile_focus_id(1));
+        assert!(!same_reviewed_media_stamp(Some(a), Some(rewritten)));
+        assert_eq!(original.requested_index(&album), None);
+        assert_eq!(anchor.resolve(&album), Some(0));
+        let (image, prepared) = album.load_gallery_selection(Some(&original));
+        assert!(matches!(image, Some(Err(ShotError::Missing))) && !prepared);
+        assert!(album.inspected.is_none() && album.selected_id.is_none());
         album.thumb_stamps[1] = Some(edited);
         assert_eq!(original.requested_index(&album), None);
         assert_eq!(anchor.resolve(&album), Some(0));
@@ -8889,8 +8934,8 @@ mod tests {
     fn w50_media_fullscreen_back_rescans_original_focus_offset_and_consumes_old_input() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
-        let a = FileStamp(1, 2, 1, 4, 5);
-        let b = FileStamp(1, 3, 1, 4, 5);
+        let a = FileStamp(1, 2, 1, 4, 5, (0, 0));
+        let b = FileStamp(1, 3, 1, 4, 5, (0, 0));
         let mut gallery = Gallery {
             album: Some(w44_option_album(temp.path(), [a, b])),
             scope: Some((7, 42, temp.path().to_path_buf())),
@@ -8954,8 +8999,8 @@ mod tests {
     fn w44_options_owns_clicked_version_not_preceding_selection_and_back_follows_it() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
-        let a = FileStamp(1, 2, 1, 4, 5);
-        let b = FileStamp(1, 3, 1, 4, 5);
+        let a = FileStamp(1, 2, 1, 4, 5, (0, 0));
+        let b = FileStamp(1, 3, 1, 4, 5, (0, 0));
         let mut gallery = Gallery { album: Some(w44_option_album(temp.path(), [a, b])), ..Default::default() };
         let mut focus = crate::bigpicture::focus::Focus::default();
         let scope = MediaD01Scope { owner: 1, login: 2, visit: 3, online: true, game: 42 };
@@ -8998,7 +9043,7 @@ mod tests {
         std::fs::write(&path, b"synthetic no media payload").unwrap();
         std::fs::write(&next, b"synthetic no media payload").unwrap();
         let b = entry_stamp(std::ffi::OsStr::new("b.mp4"), &std::fs::symlink_metadata(&path).unwrap()).unwrap();
-        let mut album = w44_option_album(temp.path(), [FileStamp(1, 1, 1, 1, 1), b]);
+        let mut album = w44_option_album(temp.path(), [FileStamp(1, 1, 1, 1, 1, (0, 0)), b]);
         let witness = MediaD01Origin::capture(&album, 1).unwrap();
         // Same name and byte length, a different inode; the snapshot still says B.
         std::fs::rename(&next, &path).unwrap();
@@ -9383,11 +9428,52 @@ mod tests {
     }
 
     #[test]
+    fn w52_gallery_same_inode_rewrite_retires_late_frames_and_retries_failures_on_scan() {
+        let ctx = egui::Context::default();
+        let mut cache = CardThumbCache::default();
+        let key = |ns| CardThumbKey {
+            path: PathBuf::from("/fixtures/clip.mp4"),
+            stamp: FileStamp(1, 2, 1024, 10, 11, (12, ns)),
+        };
+        let (old, new, edited) = (key(1), key(2), key(3));
+        let frame = |color| Ok(egui::ColorImage::filled([1, 1], color));
+        let mut late = None;
+        assert_eq!(cache.get_or_request(&old, |tx| late = Some(tx)), CardThumb::Pending);
+        assert_eq!(cache.get_or_request(&new, |tx| tx.send(frame(Color32::BLUE)).unwrap()), CardThumb::Pending);
+        assert_eq!(cache.pending.len(), CARD_THUMB_WORKERS);
+        cache.poll(&ctx);
+        let fresh = cache.get_or_request(&new, |_| panic!("unexpected second decode"));
+        assert!(fresh.texture().is_some());
+        late.unwrap().send(frame(Color32::RED)).unwrap();
+        cache.poll(&ctx);
+        assert_eq!(cache.ready.len(), 1);
+        assert_eq!(cache.get_or_request(&new, |_| panic!()), fresh);
+
+        // A result failing just after a rescan cannot poison that scan.
+        let mut failed = None;
+        assert_eq!(cache.get_or_request(&edited, |tx| failed = Some(tx)), CardThumb::Pending);
+        assert!(cache.ready.is_empty());
+        cache.after_scan();
+        failed.unwrap().send(Err(CardThumbError::Unreadable)).unwrap();
+        cache.poll(&ctx);
+        assert!(cache.ready.is_empty());
+        assert_eq!(cache.get_or_request(&edited, |tx| tx.send(Err(CardThumbError::Corrupt)).unwrap()),
+            CardThumb::Pending);
+        cache.poll(&ctx);
+        assert_eq!(cache.get_or_request(&edited, |_| panic!("busy retry")), CardThumb::Failed(CardThumbError::Corrupt));
+        cache.after_scan();
+        assert_eq!(cache.get_or_request(&edited, |tx| tx.send(frame(Color32::BLUE)).unwrap()), CardThumb::Pending);
+        cache.poll(&ctx);
+        cache.after_scan();
+        assert!(cache.get_or_request(&edited, |_| panic!()).texture().is_some());
+    }
+
+    #[test]
     fn media_card_work_and_retained_textures_are_bounded() {
         let ctx = egui::Context::default();
         let mut cache = CardThumbCache::default();
         let key = |i| CardThumbKey { path: PathBuf::from(format!("/fixtures/{i}.png")),
-            stamp: FileStamp(1, i, 1, 0, 0) };
+            stamp: FileStamp(1, i, 1, 0, 0, (0, 0)) };
         let mut jobs = Vec::new();
         for i in 0..30 {
             assert_eq!(cache.get_or_request(&key(i), |tx| jobs.push(tx)), CardThumb::Pending);
@@ -9852,7 +9938,7 @@ mod tests {
     #[test]
     fn w27_confirmation_ticket_keeps_scope_source_kind_and_file_identity() {
         let id = FileIdentity(1, 42);
-        let stamp = FileStamp(1, 42, 100, 1, 0);
+        let stamp = FileStamp(1, 42, 100, 1, 0, (0, 0));
         let name = std::ffi::OsStr::new("same-name.mp4");
         let recording = ConfirmEntry { source: EntrySource::Recordings, media: MediaKind::Clip,
             app: 730, root: "/fixture/recordings".into() };
@@ -9873,7 +9959,7 @@ mod tests {
                 ConfirmEntry { app: 440, ..recording.clone() },
             ] { assert!(!matches(0, 7, &altered, id, stamp)); }
             assert!(!matches(0, 7, &recording, FileIdentity(1, 43), stamp));
-            assert!(!matches(0, 7, &recording, id, FileStamp(1, 42, 101, 2, 0)));
+            assert!(!matches(0, 7, &recording, id, FileStamp(1, 42, 101, 2, 0, (0, 0))));
             assert!(!ticket.matches_target(7, 0, true, Some(&recording), Some(name), Some(id), Some(stamp)));
             assert_ne!(ConfirmState::copy_for(kind, MediaKind::Clip).0, ConfirmState::copy_for(kind, MediaKind::Screenshot).0);
             for success in [false, true] {
@@ -9919,7 +10005,7 @@ mod tests {
         let mut bp = BigPicture::default();
         let mut gallery = Gallery::default();
         let fid = FileIdentity(1, 42);
-        let fstamp = FileStamp(1, 42, 1024, 10, 0);
+        let fstamp = FileStamp(1, 42, 1024, 10, 0, (0, 0));
 
         // Delete is refused for shared legacy screenshots or missing file identity.
         assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, true, confirm_fixture_entry(10), "a.png".into(), "a.png".into(), None, Some(fid), Some(fstamp), control_id(3)).is_none());
@@ -10018,7 +10104,7 @@ mod tests {
         let mut bp = BigPicture::default();
         let mut gallery = Gallery::default();
         let fid = FileIdentity(1, 77);
-        let fstamp = FileStamp(1, 77, 2048, 20, 0);
+        let fstamp = FileStamp(1, 77, 2048, 20, 0, (0, 0));
 
         // Nothing open -> returns false.
         assert!(!gallery.dismiss_active_dialog_or_fullscreen());
@@ -10218,7 +10304,7 @@ mod tests {
 
         // Shared legacy source remains strictly read-only: delete confirmation is refused.
         let fid = FileIdentity(1, 123);
-        let fstamp = FileStamp(1, 123, 13, 0, 0);
+        let fstamp = FileStamp(1, 123, 13, 0, 0, (0, 0));
         assert!(
             ConfirmState::open(
                 ConfirmKind::Delete,
@@ -10355,8 +10441,8 @@ mod tests {
         assert_eq!((old.cols, next.cols), (4, 2));
         let original = PathBuf::from("one/same.mp4");
         let other = PathBuf::from("two/same.mp4");
-        let stamp = FileStamp(1, 2, 3, 4, 5);
-        let replacement = FileStamp(1, 12, 3, 4, 5);
+        let stamp = FileStamp(1, 2, 3, 4, 5, (0, 0));
+        let replacement = FileStamp(1, 12, 3, 4, 5, (0, 0));
         let index = media_asset_return_index(&original, stamp, 21, [
             (21, other.clone(), stamp), (32, original.clone(), stamp),
         ]).unwrap();
@@ -11072,8 +11158,8 @@ mod tests {
         assert!(ClipTrimRangeMs::checked(9_000, 10_000, 9_000).is_none());
         let a = PathBuf::from("synthetic/a/replay.mp4");
         let b = PathBuf::from("synthetic/b/replay.mp4");
-        let original = FileStamp(1, 2, 8, 4, 5);
-        let replaced = FileStamp(1, 3, 8, 4, 5);
+        let original = FileStamp(1, 2, 8, 4, 5, (0, 0));
+        let replaced = FileStamp(1, 3, 8, 4, 5, (0, 0));
         assert_eq!(media_asset_return_index(&a, original, 0, [
             (0, b.clone(), original), (1, a.clone(), original)
         ]), Some(1));
@@ -11171,7 +11257,7 @@ mod tests {
             login: 3,
             visit: 4,
             path: source,
-            stamp: FileStamp(1, 2, 3, 4, 5),
+            stamp: FileStamp(1, 2, 3, 4, 5, (0, 0)),
             index: 0,
             offset: 17.0,
             anchor_fraction: None,
@@ -11668,18 +11754,29 @@ mod tests {
 
     #[test]
     fn clip_thumbnail_cache_key_and_path_safety() {
-        let s1 = FileStamp(10, 200, 4096, 1_700_000_000, 123);
-        let s2 = FileStamp(10, 200, 4096, 1_700_000_001, 123);
+        let s1 = FileStamp(10, 200, 4096, 1_700_000_000, 123, (0, 0));
+        let s2 = FileStamp(10, 200, 4096, 1_700_000_001, 123, (0, 0));
+        let seconds = FileStamp(10, 200, 4096, 1_700_000_000, 123, (1, 0));
+        let nanos = FileStamp(10, 200, 4096, 1_700_000_000, 123, (0, 1));
+        assert_ne!(clip_thumbnail_cache_key(s1), clip_thumbnail_cache_key(seconds));
+        assert_ne!(clip_thumbnail_cache_key(s1), clip_thumbnail_cache_key(nanos));
         assert_ne!(clip_thumbnail_cache_key(s1), clip_thumbnail_cache_key(s2));
         assert_eq!(
             clip_thumbnail_cache_key(s1),
-            "thumb_10_200_4096_1700000000_123.jpg"
+            "thumb_10_200_4096_1700000000_123_0_0.jpg"
         );
 
         let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("synthetic.mp4");
+        std::fs::write(&file, b"synthetic").unwrap();
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let current = entry_stamp(file.file_name().unwrap(), &meta).unwrap();
+        assert_eq!(current.5, (meta.ctime(), meta.ctime_nsec()));
+        assert_eq!(stamp(&meta), Some(current));
         let cache_dir = tmp.path().join("clip-thumbs");
         let p = clip_thumbnail_cache_path(&cache_dir, s1).unwrap();
-        assert_eq!(p, cache_dir.join("thumb_10_200_4096_1700000000_123.jpg"));
+        assert_eq!(p, cache_dir.join("thumb_10_200_4096_1700000000_123_0_0.jpg"));
 
         // Relative and traversal paths rejected.
         assert!(clip_thumbnail_cache_path(Path::new("relative/cache"), s1).is_none());

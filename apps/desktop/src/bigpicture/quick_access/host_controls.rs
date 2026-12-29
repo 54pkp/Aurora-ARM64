@@ -804,6 +804,10 @@ impl Panel {
                 backend, owner, streams: &control.app_streams,
             }))
             .flatten();
+        // A transport reconnect invalidates the native play observation.
+        // Do not invalidate the separate microphone/general mixer scope.
+        let publication = publication.filter(|_| !matches!(view, GameVolumeView::Steam(_))
+            || !matches!(&f.app.state.link, client::Link::Reconnecting { .. }));
         let pending = control.pending_mixer;
         let ctx = rows.ui.ctx().clone();
         // Invalidate a held gesture before this frame can consume it, but
@@ -1476,6 +1480,8 @@ impl Panel {
                 && failed.take_failure(sys) {
                 self.app_volume.cancel_receipt_gesture(&failed.target);
             }
+            let publication = publication.filter(|_| f.app.state.playing.is_none()
+                || !matches!(&f.app.state.link, client::Link::Reconnecting { .. }));
             let intent = self.app_volume.draw(
                 rows, step, f.app.state.playing, publication, owner.is_some(), controls.pending_mixer,
             );

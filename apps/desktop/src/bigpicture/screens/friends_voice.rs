@@ -172,14 +172,25 @@ struct RoomJoinRejection {
 }
 
 impl RoomJoinRejection {
-    // Local queue refusal/expired consent is not an actor reply. Explain it
-    // only in the originating visit during this or the next real frame; it
-    // never attaches to a replacement room lease or later call.
-    fn visible(self, place: FeedbackPlace, state: &State, pending: bool) -> bool {
-        place.follows(self.place) && self.ticket.identifies(place.session)
-            && place.view.includes(self.ticket.target())
-            && session_scope(state) == Some(place.session)
-            && call_slot_empty(state) && !pending
+    // A queue refusal is evidence only for the exact submitted lease.
+    // A review just retired by a lease change may explain the change for
+    // this frame, but it cannot report rejection on a replacement row.
+    fn visible(self, place: FeedbackPlace, state: &State, pending: bool,
+        live_room: impl FnOnce(VoiceRoomTicket) -> bool) -> Option<super::group_voice::JoinNotice> {
+        use super::group_voice::JoinNotice;
+        if !place.follows(self.place) || !self.ticket.identifies(place.session)
+            || !place.view.includes(self.ticket.target())
+            || session_scope(state) != Some(place.session)
+            || !call_slot_empty(state) || pending {
+            return None;
+        }
+        if live_room(self.ticket) {
+            Some(JoinNotice::Rejected)
+        } else if place.frame == self.place.frame {
+            Some(JoinNotice::RoomChanged)
+        } else {
+            None
+        }
     }
 }
 
@@ -575,6 +586,14 @@ impl MicrophoneReadiness {
     }
 }
 
+fn call_device_change_pending(state: &State, scope: VoiceCallScope, input: bool) -> bool {
+    let readback = &state.voice_settings.readback;
+    readback.session == Some(scope.session)
+        && readback.device(input).pending.as_ref().is_some_and(|(ticket, _)| {
+            ticket.session == scope.session && ticket.call == Some(scope)
+        })
+}
+
 fn microphone_readiness(state: &State, selected: VoiceCallScope) -> Option<MicrophoneReadiness> {
     let call = state.voice.call.as_ref()?;
     if !may_grant(selected.session, session_scope(state), selected, call_scope(state), call.phase, call.muted)
@@ -584,6 +603,12 @@ fn microphone_readiness(state: &State, selected: VoiceCallScope) -> Option<Micro
     let settings = &state.voice_settings;
     if !client::voice::ptt_config_valid(settings) {
         return Some(MicrophoneReadiness::UnsupportedKey);
+    }
+    // An accepted input change revokes capture before the actor publishes its
+    // pending Settings snapshot. The independent mute/capture update can lag.
+    // Do not let that older capture revision arm the review during the switch.
+    if call_device_change_pending(state, selected, true) {
+        return Some(MicrophoneReadiness::WaitingForCapture);
     }
     // State/Scope may arrive before the independent Settings event. This is
     // the actor's revision, not evidence of a device opening or failing.
@@ -598,6 +623,7 @@ fn microphone_permission_current(state: &State, scope: VoiceCallScope) -> bool {
     call_scope(state) == Some(scope) && target_allowed(state, scope.target)
         && state.voice.call.as_ref().is_some_and(|call| call.phase == CallPhase::InCall && !call.muted)
         && state.voice_settings.readback.session == Some(scope.session)
+        && !call_device_change_pending(state, scope, true)
         // Zero is a valid initial capture revision; this is permission, not
         // a verified live microphone stream.
         && state.voice_settings.readback.capture.is_some_and(|(owner, _)| owner == scope)
@@ -2333,8 +2359,7 @@ fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> 
     // The actor may retain the old route for rollback. A current in-flight
     // switch, even System default -> System default, is not proof that
     // this direction is active on the newly opened route.
-    if device.pending.as_ref().is_some_and(|(ticket, _)|
-        ticket.session == scope.session && ticket.call == Some(scope)) {
+    if call_device_change_pending(state, scope, input) {
         return false;
     }
     let selected = if input { &settings.input } else { &settings.output };
@@ -2947,13 +2972,18 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     }
     // Never echo backend free-form errors; they may contain private details.
     let feedback = voice_id("room-join-rejected");
-    let local_rejected = controls.feedback_place().is_some_and(|place|
+    let local_notice = controls.feedback_place().and_then(|place|
         ui.ctx().data(|d| d.get_temp::<RoomJoinRejection>(feedback))
-            .is_some_and(|rejection| rejection.visible(place, state,
-                controls.pending.is_some() || controls.requests.admission.is_some())));
-    if !local_rejected {
+            .and_then(|rejection| rejection.visible(place, state,
+                controls.pending.is_some() || controls.requests.admission.is_some(),
+                |ticket| current_room_ticket(state, &f.app.client, ticket))));
+    let local_rejected = matches!(local_notice, Some(super::group_voice::JoinNotice::Rejected));
+    if local_notice.is_none() {
         ui.ctx().data_mut(|d| d.remove::<RoomJoinRejection>(feedback));
     } else {
+        if let Some(notice @ super::group_voice::JoinNotice::RoomChanged) = local_notice {
+            panel.text(ui, notice.label(), false);
+        }
         ui.ctx().request_repaint();
     }
     let call_feedback = voice_id("call-feedback");
@@ -4448,6 +4478,68 @@ mod tests {
     }
 
     #[test]
+    fn w52_voice_input_switch_retires_old_grant_before_muted_state_arrives() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, call, view) = w40_mic_state(target);
+            let ticket = VoiceSettingsTicket { session, call: Some(call), revision: 5, request: 2 };
+            let own = model::voice::Participant { steam_id: session.account, talking: true,
+                ..Default::default() };
+            let peer = model::voice::Participant { steam_id: 9, stream_revision: 4, talking: true,
+                ..Default::default() };
+            let label = |s: &State, p: &model::voice::Participant| {
+                participant_label(s, call, s.voice.call.as_ref().unwrap(), p)
+            };
+            state.voice.call.as_mut().unwrap().muted = false;
+            state.voice_settings.readback.capture = Some((call, 7));
+            state.voice_settings.readback.input_device.verified_route = Some((call, "a".into()));
+            state.voice_settings.readback.output_device.verified_route = Some((call, "a".into()));
+            assert!(microphone_permission_current(&state, call));
+            assert_eq!(label(&state, &own), t!("Talking"));
+            assert_eq!(label(&state, &peer), t!("Talking"));
+
+            // Speaker selection cannot invalidate local microphone permission.
+            state.voice_settings.readback.output_device.pending = Some((ticket, None));
+            assert!(microphone_permission_current(&state, call));
+            assert_eq!(label(&state, &own), t!("Talking"));
+            state.voice_settings.readback.output_device.pending = None;
+
+            // Actor-issued input pending precedes its independent muted State
+            // and new capture revision. It isn't an active input grant.
+            state.voice_settings.readback.input_device.verified_route = None;
+            state.voice_settings.readback.input_device.pending = Some((ticket, None));
+            assert!(!microphone_permission_current(&state, call));
+            assert_eq!(label(&state, &own), t!("In voice chat"));
+            assert_eq!(label(&state, &peer), t!("Talking"));
+
+            state.voice.call.as_mut().unwrap().muted = true;
+            let old = Confirm::Microphone(call, 7);
+            assert_eq!(microphone_readiness(&state, call), Some(MicrophoneReadiness::WaitingForCapture));
+            assert!(!confirm_allowed(&state, old, |_| false));
+            assert!(route_visible(&state, view, session, Intent::Confirmed(old), |_| false).is_none());
+            for action in [VoiceOp::Leave, VoiceOp::SetMuted(true)] {
+                assert!(route_visible(&state, view, session, Intent::Scoped(call, action), |_| false).is_some());
+            }
+
+            state.voice_settings.readback.input_device.pending = None;
+            state.voice_settings.readback.capture = Some((call, 8));
+            assert!(!microphone_permission_current(&state, call));
+            assert!(!confirm_allowed(&state, old, |_| false));
+            assert!(confirm_allowed(&state, Confirm::Microphone(call, 8), |_| false));
+
+            // A rejoin to the same friend/room cannot borrow the old capture
+            // proof, nor can an old pending ticket block the new call.
+            let replacement = VoiceCallScope { generation: call.generation + 1, ..call };
+            state.voice_call_scope = Some(replacement);
+            state.voice_settings.readback.input_device.pending = Some((ticket, None));
+            assert_eq!(microphone_readiness(&state, replacement), Some(MicrophoneReadiness::WaitingForCapture));
+            state.voice_settings.readback.capture = Some((replacement, 0));
+            assert_eq!(microphone_readiness(&state, replacement), Some(MicrophoneReadiness::Ready(0)));
+            assert!(!microphone_permission_current(&state, replacement));
+            assert!(route_visible(&state, view, session, Intent::Confirmed(old), |_| false).is_none());
+        }
+    }
+
+    #[test]
     fn ui_w40_microphone_refresh_needs_a_new_gesture_after_paint() {
         use egui::TouchPhase::{End, Start};
         let (mut state, session, scope, view) = w40_mic_state(w36_room());
@@ -5325,16 +5417,35 @@ mod tests {
         assert!(marker.is_some());
         assert!(end.is_none() && !rejected);
         assert_eq!(request_label(100.0,1.0),t!("Not confirmed"));
+        use super::super::group_voice::JoinNotice;
         let local=RoomJoinRejection {place,ticket};
-        assert!(local.visible(later,&state,false));
-        assert!(!local.visible(later,&state,true));
-        assert!(!local.visible(FeedbackPlace{frame:place.frame+2,..place},&state,false));
-        assert!(!local.visible(FeedbackPlace{visit:place.visit+1,..place},&state,false));
-        assert!(!local.visible(FeedbackPlace{view:View::Group(23),..place},&state,false));
+        let notice = |snapshot: &State, latest: Option<VoiceRoomTicket>, at, pending| {
+            local.visible(at, snapshot, pending, |expected|
+                latest == Some(expected) && target_allowed(snapshot, expected.target()))
+        };
+        assert_eq!(notice(&state, Some(ticket), later, false), Some(JoinNotice::Rejected));
+        assert_eq!(notice(&state, Some(ticket), later, true), None);
+        assert_eq!(notice(&state, Some(ticket), FeedbackPlace{frame:place.frame+2,..place}, false), None);
+        assert_eq!(notice(&state, Some(ticket), FeedbackPlace{visit:place.visit+1,..place}, false), None);
+        assert_eq!(notice(&state, Some(ticket), FeedbackPlace{view:View::Group(23),..place}, false), None);
+        for replacement in [None, Some(next_ticket), Some(VoiceRoomTicket{lease:5,..ticket})] {
+            assert_eq!(notice(&state, replacement, place, false), Some(JoinNotice::RoomChanged));
+            assert_eq!(notice(&state, replacement, later, false), None);
+        }
+        // Permissions can be revoked in the published roster before the
+        // client retires the old lease. Neither half alone proves current.
+        let original = state.chat_groups.get_mut(&ticket.group).unwrap().rooms.iter_mut()
+            .find(|room| room.id == ticket.room).unwrap();
+        original.voice_allowed = false;
+        assert_eq!(notice(&state, Some(ticket), place, false), Some(JoinNotice::RoomChanged));
+        assert_eq!(notice(&state, Some(ticket), later, false), None);
+        state.link = client::Link::Offline;
+        assert_eq!(notice(&state, Some(ticket), place, false), None);
+        state.link = client::Link::Online;
         state.voice_session_scope=Some(VoiceSessionScope{epoch:session.epoch+1,..session});
         assert!(requests.reconcile(&state));
         assert!(requests.ordinary_ready());
-        assert!(!local.visible(later,&state,false));
+        assert_eq!(notice(&state, Some(ticket), later, false), None);
     }
 
     #[test]

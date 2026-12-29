@@ -623,6 +623,9 @@ pub struct HubView {
     user_game_search: String,
     reader_slots: HashMap<u8, (ReaderTicket, std::time::Instant, ReaderLoad)>,
     native_guide: Option<FileEntry>,
+    // An accepted article opening gets a fresh scroll state, not a saved
+    // section target or kinetic scroll from an earlier opening of that item.
+    native_guide_scroll_reset: Option<(ReaderVisit, u64, SteamId)>,
     media_pages: HashMap<(AppId, FileKind), u32>,
     media_receipts: HashMap<FileKind, (ReaderTicket, hub::PublicMediaPage)>,
     native_media: Option<MediaSelection>,
@@ -644,6 +647,7 @@ impl HubView {
             self.stack.clear();
             self.native_returns.clear();
             self.native_guide = None;
+            self.native_guide_scroll_reset = None;
             self.native_media = None;
             self.media_receipts.clear();
             self.media_pages.clear();
@@ -862,9 +866,11 @@ impl HubView {
                 };
                 if self.current() != Some(&view) && allows(&view) {
                     // Commit the chosen file record and its derived route together.
+                    let reset = selected.as_ref().map(|entry| (visit, entry.id, entry.creator));
                     let previous = std::mem::replace(&mut self.native_guide, selected);
                     self.native_returns.push((choice.hit.anchor, previous));
                     self.open(view, false);
+                    self.native_guide_scroll_reset = reset;
                     self.native_media = None;
                     self.media_receipts.clear();
                     self.reader_slots.clear();
@@ -948,6 +954,7 @@ impl HubView {
         let (anchor, previous) = self.native_returns.pop()?;
         self.stack.pop();
         self.native_guide = previous;
+        self.native_guide_scroll_reset = None;
         self.media_receipts.clear();
         self.reader_slots.clear();
         self.scroll_to = None;
@@ -999,6 +1006,30 @@ impl HubView {
         }
     }
 
+    fn reader_scroll_area(&mut self, ui: &Ui, view: &View, visit: Option<ReaderVisit>) -> egui::ScrollArea {
+        let salt = if let Some(selected) = &self.native_media {
+            format!("hub-media-detail-{view:?}-{}-{:?}", selected.entry.id, selected.entry.kind)
+        } else {
+            match forum::page_key(view) {
+                Some(key) => format!("hub-scroll-{view:?}-{}", self.pages.get(&key).copied().unwrap_or(1)),
+                None => format!("hub-scroll-{view:?}"),
+            }
+        };
+        if self.native_media.is_none()
+            && ui.is_visible() && !ui.ctx().will_discard()
+            && let (Some(visit), View::Item(id), Some(entry)) = (visit, view, self.native_guide.as_ref())
+            && entry.app_id == visit.app && entry.id == *id
+            && self.native_guide_scroll_reset == Some((visit, *id, entry.creator))
+        {
+            // Match ScrollArea's persistent ID. Setting just the offset would
+            // leave its pending scroll target and inertia intact on re-entry.
+            let id = ui.make_persistent_id(egui::IdSalt::new(&salt));
+            egui::scroll_area::State::default().store(ui.ctx(), id);
+            self.native_guide_scroll_reset = None;
+        }
+        egui::ScrollArea::vertical().id_salt(&salt).auto_shrink([false, false])
+    }
+
     /// Draw the current view, filling `ui`.
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, io: &mut Io) {
         let language = i18n::language().steam_name();
@@ -1027,15 +1058,7 @@ impl HubView {
             });
             ui.add_space(2.0);
         }
-        let salt = if let Some(selected) = &self.native_media {
-            format!("hub-media-detail-{view:?}-{}-{:?}", selected.entry.id, selected.entry.kind)
-        } else {
-            match forum::page_key(&view) {
-                Some(key) => format!("hub-scroll-{view:?}-{}", self.pages.get(&key).copied().unwrap_or(1)),
-                None => format!("hub-scroll-{view:?}"),
-            }
-        };
-        egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
+        self.reader_scroll_area(ui, &view, io.reader_visit).show(ui, |ui| {
             let dy = std::mem::take(&mut io.reader_scroll);
             if dy.is_finite() && dy != 0.0 && ui.is_enabled() && ui.is_visible() {
                 ui.scroll_with_delta(egui::vec2(0.0, dy));
@@ -1560,6 +1583,68 @@ mod tests {
             assert!(hub.native_guide.is_none());
             assert_eq!(hub.reader_back(), None);
         }
+    }
+
+    #[test]
+    fn w52_guide_reopen_retires_section_scroll_without_resetting_list_or_live_article() {
+        let visit = ReaderVisit { app: 42, generation: 10, token: 3 };
+        let list = View::Guides(visit.app);
+        let guide = View::Item(1001);
+        let opener = egui::Id::new("synthetic-guide-card");
+        let mut hub = HubView::default();
+        hub.open(list.clone(), true);
+        let ctx = egui::Context::default();
+
+        let draw = |hub: &mut HubView, view: &View, time: f64, seed: Option<f32>, jump: bool| {
+            let mut offset = f32::NAN;
+            let mut output = ctx.run_ui(egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(660.0, 370.0))),
+                ..Default::default()
+            }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut scroll = hub.reader_scroll_area(ui, view, Some(visit));
+                    if let Some(y) = seed {
+                        scroll = scroll.vertical_scroll_offset(y);
+                    }
+                    let result = scroll.show(ui, |ui| {
+                        ui.allocate_space(egui::vec2(100.0, 900.0));
+                        let (_, target) = ui.allocate_exact_size(egui::vec2(100.0, 32.0), egui::Sense::hover());
+                        if jump {
+                            target.scroll_to_me(Some(egui::Align::TOP));
+                        }
+                        ui.allocate_space(egui::vec2(100.0, 850.0));
+                    });
+                    offset = result.state.clamped_offset().y;
+                });
+            });
+            output.textures_delta.clear();
+            offset
+        };
+        let open = |hub: &mut HubView, attempt| {
+            let ticket = guide_fixture(visit.app, visit.generation, attempt);
+            hub.reader_slots.insert(0, (ticket.clone(), std::time::Instant::now(), ReaderLoad::Observed));
+            let choice = mock_choice(visit, ticket, 1001, ReaderSource::Confirm, opener);
+            assert!(hub.apply_reader_choice(visit, choice, |_| true).retire_requests);
+            assert_eq!(hub.current(), Some(&guide));
+        };
+
+        assert!(draw(&mut hub, &list, 0.0, Some(95.0), false) > 90.0);
+        open(&mut hub, 1);
+        assert_eq!(draw(&mut hub, &guide, 0.1, None, false), 0.0);
+        assert!(draw(&mut hub, &guide, 0.2, Some(280.0), false) > 275.0);
+        // Ordinary passes retain the current article's anchor.
+        assert!(draw(&mut hub, &guide, 0.3, None, true) > 275.0);
+
+        assert_eq!(hub.reader_back(), Some(Some(opener)));
+        assert!(draw(&mut hub, &list, 0.4, None, false) > 90.0);
+        open(&mut hub, 2);
+        // The same file and scroll ID were used, but the old (deep) section
+        // animation must not resume after the file is opened a second time.
+        assert_eq!(draw(&mut hub, &guide, 0.5, None, false), 0.0);
+        assert_eq!(draw(&mut hub, &guide, 1.0, None, false), 0.0);
+        assert!(draw(&mut hub, &guide, 1.1, Some(110.0), false) > 105.0);
+        assert!(draw(&mut hub, &guide, 1.2, None, false) > 105.0);
     }
 
     #[test]

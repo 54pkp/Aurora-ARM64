@@ -1,5 +1,7 @@
 //! Read-only evidence for the Odin 3 managed Deck target without a native
 //! SDL gamepad handle. Never a controller, calibration ticket or output lease.
+pub(super) mod game;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OdinGyroStatus {
     /// A managed route was identified but could not be verified or read.
@@ -120,6 +122,7 @@ mod evidence {
         changed: Option<Instant>,
         event: Option<[i16; 3]>,
         single: bool,
+        pub(super) game_trigger: Option<crate::pads::gyro::GyroTriggerState>,
         gravity: Option<[f32; 3]>,
         window_start: Option<Instant>,
     }
@@ -140,6 +143,25 @@ mod evidence {
             start: Instant,
             calibrating: bool,
         ) -> Option<(OdinGyroStatus, Instant)> {
+            self.drain_mode(input, start, calibrating, None)
+        }
+
+        pub(super) fn drain_game(
+            &mut self,
+            input: &mut impl std::io::Read,
+            start: Instant,
+            config: crate::pads::gyro::GyroConfig,
+        ) -> Option<(OdinGyroStatus, Instant)> {
+            self.drain_mode(input, start, false, Some(config))
+        }
+
+        fn drain_mode(
+            &mut self,
+            input: &mut impl std::io::Read,
+            start: Instant,
+            calibrating: bool,
+            game: Option<crate::pads::gyro::GyroConfig>,
+        ) -> Option<(OdinGyroStatus, Instant)> {
             use std::io::ErrorKind;
             // The previous complete drain bounds the age conservatively.
             // Drop the initial queue and any backlog after a scheduling stall.
@@ -151,7 +173,9 @@ mod evidence {
             if since.is_none() {
                 *self = Self::default();
             }
-            // Never parse controls. Only explicit zero estimation needs the
+            // Only the active game lease can select a control gate.
+            self.game_trigger = None;
+            // Only explicit zero estimation needs the
             // gravity triple in the same report, only until observation.
             self.gravity = None;
             self.event = None;
@@ -159,6 +183,12 @@ mod evidence {
             for count in 0..128 {
                 match input.read(&mut bytes) {
                     Ok(64) if bytes[..4] == [1, 0, 9, 64] => {
+                        if count == 0
+                            && since.is_some()
+                            && let Some(c) = game
+                        {
+                            self.game_trigger = super::game::gate(c, &bytes[..64]);
+                        }
                         if calibrating && count == 0 && since.is_some() {
                             // InputPlumber v0.83.0 drivers/steam_deck/{hid_report,mod}.rs:
                             // signed +/-2g, 16384 LSB/g; target stores X, -Z, Y.
@@ -177,9 +207,13 @@ mod evidence {
                         // Readiness timestamps cannot be assigned to each
                         // member of a backlog. Require exactly one packet.
                         self.single = count == 1;
+                        if self.previous.is_none_or(|(_, raw)| raw == [0; 3]) {
+                            self.game_trigger = None;
+                        }
                         if !self.single {
                             self.event = None;
                             self.gravity = None;
+                            self.game_trigger = None;
                         }
                         self.window_start = since;
                         self.drained = Some(start);
@@ -735,6 +769,7 @@ pub(super) mod managed {
         has_gravity: bool,
         reports: Reports,
         stream: Option<Arc<Mutex<Stream>>>,
+        lane: super::game::Lane,
     }
 
     impl Reader {
@@ -771,6 +806,7 @@ pub(super) mod managed {
                 proven,
                 has_gravity,
                 stream: None,
+                lane: Default::default(),
                 reports: Reports::default(),
             })
         }
@@ -855,7 +891,7 @@ pub(super) mod managed {
             Some((OdinGyroStatus::Waiting, deadline))
         }
 
-        fn sample(&mut self) -> Option<(OdinGyroStatus, Instant)> {
+        fn sample(&mut self, armed: bool, ui: bool) -> Option<(OdinGyroStatus, Instant)> {
             if !self.current() {
                 return None;
             }
@@ -864,9 +900,28 @@ pub(super) mod managed {
                 && generation == self.generation
                 && at.elapsed() < GYRO_REPORT_MAX_AGE
             {
+                if armed {
+                    super::game::pause();
+                }
                 return self.activity_test(at + GYRO_REPORT_MAX_AGE);
             }
             self.stop_test();
+            if armed {
+                let raw = &self.raw;
+                let expires = self.proven + LEASE;
+                let status = self.lane.poll(self.generation, &mut self.file, || {
+                    Instant::now() < expires && Self::readable(raw)
+                })?;
+                if status.is_some() || !ui {
+                    // Never carry a passive sequence baseline across a game drain.
+                    self.reports = Reports::default();
+                    let now = Instant::now();
+                    let value = status.map_or(OdinGyroStatus::Waiting, |(v, _)| v);
+                    return Some((value, expires.min(now + GYRO_REPORT_MAX_AGE)));
+                }
+            } else {
+                self.lane = Default::default();
+            }
             let (value, at) = self.reports.drain(&mut self.file, Instant::now())?;
             // Bound the displayed receipt by both the sample age and the
             // original owner lease, including when the reader stalls.
@@ -877,6 +932,7 @@ pub(super) mod managed {
 
     impl Drop for Reader {
         fn drop(&mut self) {
+            super::game::roster(None);
             self.stop_test();
         }
     }
@@ -892,15 +948,28 @@ pub(super) mod managed {
         checked: Option<Instant>,
         pending: Option<mpsc::Receiver<Proof>>,
         identified: bool,
+        armed: bool,
         reader: Option<Reader>,
     }
 
     impl Monitor {
-        pub(crate) fn tick(&mut self, enabled: bool) {
-            if !enabled
-                || !DEMAND
+        pub(crate) fn playing(&self) -> bool {
+            self.armed
+        }
+
+        pub(crate) fn tick(&mut self, ui_on: bool, eligible: bool, enabled: bool) {
+            let ui = ui_on
+                && DEMAND
                     .lock()
-                    .is_ok_and(|d| d.is_some_and(|t| t.elapsed() < Duration::from_millis(500)))
+                    .is_ok_and(|d| d.is_some_and(|t| t.elapsed() < Duration::from_millis(500)));
+            self.armed = super::game::roster(
+                self.reader
+                    .as_ref()
+                    .filter(|_| enabled && eligible)
+                    .map(|r| r.generation),
+            );
+            if !enabled
+                || (!ui && !self.armed)
                 || std::env::var_os("AURORA_ODIN_SESSION").as_deref()
                     != Some(std::ffi::OsStr::new("1"))
             {
@@ -964,7 +1033,10 @@ pub(super) mod managed {
                     self.reader = None;
                 }
             }
-            let observation = self.reader.as_mut().and_then(Reader::sample);
+            let observation = self
+                .reader
+                .as_mut()
+                .and_then(|reader| reader.sample(self.armed, ui));
             if observation.is_none() {
                 self.reader = None;
             }
@@ -990,6 +1062,7 @@ pub(super) mod managed {
                 return;
             }
             self.identified = false;
+            self.armed = false;
             self.reader = None;
             self.pending = None;
             self.checked = None;
@@ -1006,6 +1079,53 @@ mod tests {
     };
     use crate::pads::GYRO_REPORT_MAX_AGE;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn w52_odin_game_gate_only_consumes_one_real_selected_channel() {
+        super::game::motion::checks::check_gate();
+    }
+
+    #[test]
+    fn w52_odin_game_relative_uses_actual_gate_units_and_new_scope_anchor() {
+        super::game::motion::checks::check_relative();
+    }
+
+    #[test]
+    fn w52_odin_game_no_gate_from_backlog_neutral_or_another_mode() {
+        use crate::pads::gyro::{GyroActivation, GyroBehavior, GyroConfig};
+        let config = GyroConfig {
+            behavior: GyroBehavior::AsMouse,
+            activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000,
+            ..Default::default()
+        };
+        let mut reports = Reports::default();
+        let at = Instant::now();
+        let packet = |seq, axes| {
+            let mut p = frame(seq, axes);
+            p[8] = 128;
+            p
+        };
+        reports
+            .drain(&mut Feed::one(packet(1, [1; 3])), at)
+            .unwrap();
+        reports
+            .drain_game(&mut Feed::one(packet(2, [2; 3])), at, config)
+            .unwrap();
+        assert!(reports.game_trigger.unwrap().button_hold);
+        reports
+            .drain_game(&mut Feed::one(packet(3, [0; 3])), at, config)
+            .unwrap();
+        assert!(reports.game_trigger.is_none());
+        let mut batch = Feed::one(packet(4, [4; 3]));
+        batch.0.push_back(packet(5, [5; 3]));
+        reports.drain_game(&mut batch, at, config).unwrap();
+        assert!(reports.game_trigger.is_none());
+        reports
+            .drain(&mut Feed::one(packet(6, [6; 3])), at)
+            .unwrap();
+        assert!(reports.game_trigger.is_none());
+    }
 
     fn frame(seq: u32, axes: [i16; 3]) -> [u8; 64] {
         let mut b = [0; 64];
