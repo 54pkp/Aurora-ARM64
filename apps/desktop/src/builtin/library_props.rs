@@ -7,6 +7,7 @@ use egui::{Align, Layout, Margin, Sense, Ui, vec2};
 use extensions::{Action, Ctx};
 use i18n::t;
 use model::{AppId, InstalledGame, OwnedApp, art};
+use crate::local_art::{ChangeError, ChangeReceipt, ChangeWrite};
 use std::sync::{Arc, Mutex};
 use store::events::WorkshopItem as RemoteItem;
 use ui::{Theme, icons, widgets as w};
@@ -333,26 +334,28 @@ pub fn logo(app: AppId) -> String {
     custom_art(app, "logo").unwrap_or_else(|| art::logo(app))
 }
 
-pub(crate) fn choose_custom_art(ctx: &egui::Context, app: AppId, kind: &'static str) {
+pub(crate) fn choose_custom_art(
+    ctx: &egui::Context, app: AppId, kind: &'static str,
+) -> Result<Option<ChangeReceipt>, ChangeError> {
     if app == 0 || custom_art_kind_id(kind).is_none() {
-        return;
+        return Err(ChangeError::Unavailable);
     }
     let Some(src) = rfd::FileDialog::new()
         .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
         .pick_file()
     else {
-        return;
+        return Ok(None);
     };
-    crate::local_art::change(ctx, app, kind, move || {
-        let _ = install_custom_art(&src, app, kind);
-    });
+    crate::local_art::change(ctx, app, kind, move || install_custom_art(&src, app, kind)).map(Some)
 }
 
-pub(crate) fn clear_custom_art(ctx: &egui::Context, app: AppId, kind: &'static str) {
+pub(crate) fn clear_custom_art(
+    ctx: &egui::Context, app: AppId, kind: &'static str,
+) -> Result<ChangeReceipt, ChangeError> {
     if app == 0 || custom_art_kind_id(kind).is_none() {
-        return;
+        return Err(ChangeError::Unavailable);
     }
-    crate::local_art::change(ctx, app, kind, move || reset_custom_art(app, kind));
+    crate::local_art::change(ctx, app, kind, move || reset_custom_art(app, kind))
 }
 
 /// Use the exact current State readout, including the paired quota RPC's
@@ -1676,11 +1679,11 @@ impl Library {
                         ui.add(egui::Label::new(w::text(body, 12.5, t.text_dim)).wrap());
                         ui.horizontal(|ui| {
                             if w::button(ui, t, Some(icons::IMAGE), t!("Change"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                choose_custom_art(ui.ctx(), app, kind);
+                                let _ = choose_custom_art(ui.ctx(), app, kind);
                             }
                             let has_custom = custom_art(app, kind).is_some();
                             if ui.add_enabled_ui(has_custom, |ui| w::button(ui, t, None, t!("Reset"), w::Kind::Ghost, w::Size::Sm)).inner.clicked() {
-                                clear_custom_art(ui.ctx(), app, kind);
+                                let _ = clear_custom_art(ui.ctx(), app, kind);
                             }
                         });
                     });
@@ -1703,85 +1706,172 @@ fn section(ui: &mut Ui, t: &Theme, title: &str, body: &str, add: impl FnOnce(&mu
     ui.add_space(8.0);
 }
 
-const MAX_CUSTOM_ART_BYTES: u64 = 16 * 1024 * 1024;
+const CUSTOM_ART_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+const MAX_CUSTOM_ART_ALLOC: u64 = 256 * 1024 * 1024;
 static CUSTOM_ART_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
 
-fn allowed_art_ext_from_magic(header: &[u8]) -> Option<&'static str> {
-    if header.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("png")
-    } else if header.starts_with(b"\xff\xd8\xff") {
-        Some("jpg")
-    } else if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
-        Some("webp")
-    } else {
-        None
+fn art_format(extension: &str) -> Option<(image::ImageFormat, &'static str)> {
+    match extension {
+        "png" => Some((image::ImageFormat::Png, "png")),
+        "jpeg" | "jpg" => Some((image::ImageFormat::Jpeg, "jpg")),
+        "webp" => Some((image::ImageFormat::WebP, "webp")),
+        _ => None,
     }
 }
 
-fn ensure_real_custom_art_dir(app: AppId) -> Result<std::path::PathBuf, String> {
-    let base = client::store::config_dir().join("custom-art");
-    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
-    let base_meta = std::fs::symlink_metadata(&base).map_err(|e| e.to_string())?;
-    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
-        return Err("custom-art directory is not a real directory".into());
+fn complete_image_envelope(bytes: &[u8], format: image::ImageFormat) -> bool {
+    match format {
+        // Do not publish a raster whose decoded first rows happen to succeed
+        // on an incomplete stream. The full decode still verifies the pixels.
+        image::ImageFormat::Png => bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82"),
+        image::ImageFormat::Jpeg => bytes.ends_with(b"\xff\xd9"),
+        image::ImageFormat::WebP => bytes.get(4..8).and_then(|size| {
+            Some(u32::from_le_bytes(size.try_into().ok()?))
+        }).is_some_and(|len| u64::from(len) + 8 == bytes.len() as u64),
+        _ => false,
     }
+}
+
+fn validate_custom_art(bytes: &[u8], extension: &str) -> Result<&'static str, ChangeError> {
+    use crate::local_art::{MAX_BYTES, MAX_SIDE, bounded_dimensions};
+    use std::io::Cursor;
+
+    let (expected, canonical) = art_format(extension).ok_or(ChangeError::InvalidImage)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES
+        || !complete_image_envelope(bytes, expected)
+    {
+        return Err(ChangeError::InvalidImage);
+    }
+    let reader = || {
+        let mut reader = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format().map_err(|_| ChangeError::InvalidImage)?;
+        if reader.format() != Some(expected) {
+            return Err(ChangeError::InvalidImage);
+        }
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_SIDE);
+        limits.max_image_height = Some(MAX_SIDE);
+        limits.max_alloc = Some(MAX_CUSTOM_ART_ALLOC);
+        reader.limits(limits);
+        Ok(reader)
+    };
+    let (width, height) = reader()?.into_dimensions().map_err(|_| ChangeError::InvalidImage)?;
+    if !bounded_dimensions(width, height) {
+        return Err(ChangeError::InvalidImage);
+    }
+    let decoded = reader()?.decode().map_err(|_| ChangeError::InvalidImage)?;
+    if (decoded.width(), decoded.height()) != (width, height) {
+        return Err(ChangeError::InvalidImage);
+    }
+    Ok(canonical)
+}
+
+fn validated_custom_art_write(
+    bytes: Vec<u8>, extension: &str,
+    write: impl FnOnce(&'static str, &[u8]) -> Result<bool, ChangeError>,
+) -> Result<ChangeWrite, ChangeError> {
+    let ext = validate_custom_art(&bytes, extension)?;
+    let alternates_removed = write(ext, &bytes)?;
+    Ok(ChangeWrite::Imported { ext, bytes, alternates_removed })
+}
+
+fn real_art_dir(path: &std::path::Path) -> Result<bool, ChangeError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !local::is_symlink_or_reparse(&meta) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(ChangeError::Storage),
+    }
+}
+
+fn ensure_real_custom_art_dir(app: AppId) -> Result<std::path::PathBuf, ChangeError> {
+    let base = client::store::config_dir().join("custom-art");
     let dir = base.join(app.to_string());
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let dir_meta = std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Err("custom-art app directory is not a real directory".into());
+    for path in [&base, &dir] {
+        if !real_art_dir(path)? {
+            std::fs::create_dir_all(path).map_err(|_| ChangeError::Storage)?;
+            if !real_art_dir(path)? {
+                return Err(ChangeError::Storage);
+            }
+        }
     }
     Ok(dir)
 }
 
-fn reset_custom_art(app: AppId, kind: &str) {
-    if !matches!(kind, "capsule" | "hero" | "logo") {
-        return;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VariantClear {
+    Absent,
+    Removed,
+    Retained,
+    Reappeared,
+}
+
+impl VariantClear {
+    fn confirmed_absent(self) -> bool {
+        matches!(self, Self::Absent | Self::Removed)
     }
-    let _guard = CUSTOM_ART_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = client::store::config_dir().join("custom-art").join(app.to_string());
-    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-        return;
-    }
-    for ext in ["png", "jpg", "jpeg", "webp"] {
-        let p = dir.join(format!("{kind}.{ext}"));
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
-            let _ = std::fs::remove_file(p);
-        }
+
+    fn changed(self) -> bool {
+        matches!(self, Self::Removed | Self::Reappeared)
     }
 }
 
-/// Validate and copy a user-selected custom art image into Aurora's config
-/// directory: allowlists image extension & magic bytes, refuses symlinks and
-/// files larger than 16 MiB, stages via exclusive unique temp files, serializes
-/// against concurrent Change/Reset, and preserves old art until rename succeeds.
-fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(), String> {
-    use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+fn remove_custom_art_variant(path: &std::path::Path) -> VariantClear {
+    use std::io::ErrorKind::NotFound;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == NotFound => return VariantClear::Absent,
+        Ok(meta) if meta.is_file() && !local::is_symlink_or_reparse(&meta) => {}
+        _ => return VariantClear::Retained,
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == NotFound => VariantClear::Absent,
+        Err(_) => VariantClear::Retained,
+        Ok(()) => match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == NotFound => VariantClear::Removed,
+            _ => VariantClear::Reappeared,
+        },
+    }
+}
 
-    if !matches!(kind, "capsule" | "hero" | "logo") {
-        return Err("invalid custom art kind".into());
+fn reset_custom_art_variants(
+    mut remove: impl FnMut(&str) -> VariantClear,
+) -> Result<ChangeWrite, ChangeError> {
+    let (mut clear, mut changed) = (true, false);
+    for ext in CUSTOM_ART_EXTENSIONS {
+        let result = remove(ext);
+        clear &= result.confirmed_absent();
+        changed |= result.changed();
     }
-    let ext = src
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
-        .ok_or_else(|| "unsupported custom art extension".to_string())?;
-    let pre = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-    if pre.file_type().is_symlink() || !pre.is_file() {
-        return Err("custom art source must be a regular file".into());
+    if clear {
+        Ok(ChangeWrite::Reset)
+    } else if changed {
+        Ok(ChangeWrite::Partial)
+    } else {
+        Err(ChangeError::Storage)
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (pre.file_attributes() & 0x0400) != 0 {
-            return Err("custom art source must not be a reparse point".into());
-        }
+}
+
+fn reset_custom_art(app: AppId, kind: &str) -> Result<ChangeWrite, ChangeError> {
+    if app == 0 || custom_art_kind_id(kind).is_none() {
+        return Err(ChangeError::Unavailable);
     }
-    if pre.len() > MAX_CUSTOM_ART_BYTES {
-        return Err("custom art exceeds 16 MiB limit".into());
+    let _guard = CUSTOM_ART_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = client::store::config_dir().join("custom-art");
+    let dir = base.join(app.to_string());
+    if !real_art_dir(&base)? || !real_art_dir(&dir)? {
+        return Ok(ChangeWrite::Reset);
+    }
+    reset_custom_art_variants(|ext| remove_custom_art_variant(&dir.join(format!("{kind}.{ext}"))))
+}
+
+fn read_selected_custom_art(src: &std::path::Path) -> Result<Vec<u8>, ChangeError> {
+    use crate::local_art::MAX_BYTES;
+    use std::io::Read;
+    let pre = std::fs::symlink_metadata(src).map_err(|_| ChangeError::Source)?;
+    if !pre.is_file() || local::is_symlink_or_reparse(&pre) {
+        return Err(ChangeError::Source);
+    }
+    if pre.len() > MAX_BYTES {
+        return Err(ChangeError::InvalidImage);
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -1793,22 +1883,49 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(0x0020_0000);
+        opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let file = opts.open(src).map_err(|e| e.to_string())?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > MAX_CUSTOM_ART_BYTES {
-        return Err("custom art must be a regular file <= 16 MiB".into());
+    let file = opts.open(src).map_err(|_| ChangeError::Source)?;
+    let meta = file.metadata().map_err(|_| ChangeError::Source)?;
+    if !meta.is_file() || local::is_symlink_or_reparse(&meta) {
+        return Err(ChangeError::Source);
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_CUSTOM_ART_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_CUSTOM_ART_BYTES {
-        return Err("custom art exceeds 16 MiB limit".into());
+    if meta.len() > MAX_BYTES {
+        return Err(ChangeError::InvalidImage);
     }
-    let magic_ext = allowed_art_ext_from_magic(&bytes).ok_or_else(|| "custom art must be a valid PNG, JPEG, or WebP image".to_string())?;
-    let canonical_ext = if ext == "jpeg" && magic_ext == "jpg" { "jpg" } else { magic_ext };
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| ChangeError::Source)?;
+    let after = file.metadata().map_err(|_| ChangeError::Source)?;
+    if bytes.len() as u64 != meta.len() || after.len() != meta.len()
+        || after.modified().ok() != meta.modified().ok()
+    {
+        return Err(ChangeError::Source);
+    }
+    Ok(bytes)
+}
+
+fn install_custom_art(
+    src: &std::path::Path, app: AppId, kind: &str,
+) -> Result<ChangeWrite, ChangeError> {
+    if app == 0 || custom_art_kind_id(kind).is_none() {
+        return Err(ChangeError::Unavailable);
+    }
+    let ext = src.extension().and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase()).filter(|e| art_format(e).is_some())
+        .ok_or(ChangeError::InvalidImage)?;
+    // A single bounded file snapshot feeds both the decoder and the write.
+    // Neither destination creation nor rename is reachable on invalid pixels.
+    validated_custom_art_write(read_selected_custom_art(src)?, &ext, |ext, bytes| {
+        stage_custom_art(app, kind, ext, bytes)
+    })
+}
+
+fn stage_custom_art(
+    app: AppId, kind: &str, canonical_ext: &'static str, bytes: &[u8],
+) -> Result<bool, ChangeError> {
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     let _guard = CUSTOM_ART_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = ensure_real_custom_art_dir(app)?;
@@ -1818,39 +1935,134 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
         let candidate = dir.join(format!(".{kind}.{pid}.{seq}.tmp"));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.to_string()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(ChangeError::Storage),
         }
     };
-    if let Err(e) = out.write_all(&bytes) {
+    if out.write_all(bytes).is_err() {
         drop(out);
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
+        return Err(ChangeError::Storage);
     }
     drop(out);
 
     let final_path = dir.join(format!("{kind}.{canonical_ext}"));
-    if let Ok(m) = std::fs::symlink_metadata(&final_path) {
-        if m.file_type().is_symlink() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("refusing to overwrite symlinked custom art file".into());
-        }
-    }
-    if let Err(e) = std::fs::rename(&tmp, &final_path) {
+    let can_replace = match std::fs::symlink_metadata(&final_path) {
+        Ok(meta) => meta.is_file() && !local::is_symlink_or_reparse(&meta),
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    };
+    if !can_replace || std::fs::rename(&tmp, &final_path).is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
+        return Err(ChangeError::Storage);
     }
-    // Only remove previous alternate extensions after the new file is safely in place.
-    for old_ext in ["png", "jpg", "jpeg", "webp"] {
-        if old_ext == canonical_ext {
-            continue;
+
+    // Keep the existing variant set and only clean it after the atomic rename.
+    // A failed cleanup is not a successful receipt.
+    let mut alternates_removed = true;
+    for ext in CUSTOM_ART_EXTENSIONS.into_iter().filter(|ext| *ext != canonical_ext) {
+        alternates_removed &=
+            remove_custom_art_variant(&dir.join(format!("{kind}.{ext}"))).confirmed_absent();
+    }
+    Ok(alternates_removed)
+}
+
+#[cfg(test)]
+mod w52_custom_art_write_tests {
+    use super::*;
+
+    fn encoded(format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3).write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    fn png_with_size(width: u32, height: u32) -> Vec<u8> {
+        let mut png = encoded(image::ImageFormat::Png);
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        let mut crc = 0xffff_ffff_u32;
+        for byte in &png[12..29] {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 == 1 { 0xedb8_8320 } else { 0 };
+            }
         }
-        let p = dir.join(format!("{kind}.{old_ext}"));
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
-            let _ = std::fs::remove_file(p);
+        png[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn w52_custom_art_supported_formats_write_the_exact_decoded_bytes() {
+        for (format, extension, expected) in [
+            (image::ImageFormat::Png, "png", "png"),
+            (image::ImageFormat::Jpeg, "jpeg", "jpg"),
+            (image::ImageFormat::WebP, "webp", "webp"),
+        ] {
+            let input = encoded(format);
+            let mut staged = Vec::new();
+            let actual = validated_custom_art_write(input.clone(), extension, |ext, bytes| {
+                assert_eq!(ext, expected);
+                staged.extend_from_slice(bytes);
+                Ok(true)
+            }).unwrap();
+            assert_eq!(staged, input);
+            assert!(matches!(actual, ChangeWrite::Imported { ext, bytes, alternates_removed: true }
+                if ext == expected && bytes == input));
         }
     }
-    Ok(())
+
+    #[test]
+    fn w52_custom_art_invalid_inputs_never_replace_the_fake_previous_artwork() {
+        let good = encoded(image::ImageFormat::Png);
+        let previous = good.clone();
+        let mut corrupt = good.clone();
+        let idat = corrupt.windows(4).position(|w| w == b"IDAT").unwrap();
+        corrupt[idat + 4..idat + 7].fill(0);
+        let truncated = good[..good.len() - 3].to_vec();
+        let mut previous_after = previous.clone();
+        for (bytes, ext) in [
+            (good.clone(), "webp"),
+            (good[..8].to_vec(), "png"),
+            (truncated, "png"),
+            (corrupt, "png"),
+            (png_with_size(8193, 2), "png"),
+            (png_with_size(8192, 8192), "png"),
+        ] {
+            let result = validated_custom_art_write(bytes, ext, |_, selected| {
+                previous_after = selected.to_vec();
+                Ok(true)
+            });
+            assert!(matches!(result, Err(ChangeError::InvalidImage)));
+            assert_eq!(previous_after, previous);
+        }
+    }
+
+    #[test]
+    fn w52_custom_art_failed_atomic_stage_and_partial_cleanup_are_distinct() {
+        let bytes = encoded(image::ImageFormat::Png);
+        let failed = validated_custom_art_write(bytes.clone(), "png", |_, _| Err(ChangeError::Storage));
+        assert!(matches!(failed, Err(ChangeError::Storage)));
+        let partial = validated_custom_art_write(bytes, "png", |_, _| Ok(false));
+        assert!(matches!(partial, Ok(ChangeWrite::Imported { alternates_removed: false, .. })));
+    }
+
+    #[test]
+    fn w52_custom_art_reset_only_checks_legacy_variants_and_reports_failures() {
+        let mut visited = Vec::new();
+        let partial = reset_custom_art_variants(|ext| {
+            visited.push(ext.to_owned());
+            match ext {
+                "png" => VariantClear::Removed,
+                "jpeg" => VariantClear::Retained,
+                _ => VariantClear::Absent,
+            }
+        });
+        assert_eq!(visited, CUSTOM_ART_EXTENSIONS.map(str::to_owned));
+        assert!(matches!(partial, Ok(ChangeWrite::Partial)));
+        assert!(matches!(reset_custom_art_variants(|_| VariantClear::Retained), Err(ChangeError::Storage)));
+        assert!(matches!(reset_custom_art_variants(|_| VariantClear::Reappeared), Ok(ChangeWrite::Partial)));
+        assert!(matches!(reset_custom_art_variants(|_| VariantClear::Absent), Ok(ChangeWrite::Reset)));
+    }
 }
 
 #[cfg(test)]
