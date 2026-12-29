@@ -848,6 +848,17 @@ fn launcher_display_group(row: &Row, scope: host::display::LauncherOutputScope) 
     }
 }
 
+// Display owns the Auto switch. An Auto draft or restored Auto preference
+// has no manual control, but its genuine Save/Cancel actions remain in order.
+fn project_display_view_slider(rows: &mut Vec<Row>, current: Option<egui::Id>) -> Option<egui::Id> {
+    let auto = rows.iter().any(|row| matches!(row, Row::Toggle { key, on: true, .. }
+        if key == "disp-auto-ui-scale"));
+    if !auto { return None; }
+    rows.retain(|r| row_key(r) != Some("gen-scale"));
+    let manual = egui::Id::unique(("bp-set-row", host::DISPLAY, "gen-scale"));
+    (current == Some(manual)).then(|| egui::Id::unique(("bp-set-row", host::DISPLAY, "disp-auto-ui-scale")))
+}
+
 fn group_launcher_display_image_scale(rows: &mut [Row]) {
     // The existing image switch edits the docked output; keep it with the
     // output-mode pair instead of between the launcher auto and manual scales.
@@ -925,6 +936,23 @@ mod tests {
 
     fn keys(rows: &[Row]) -> Vec<&str> {
         rows.iter().filter_map(row_key).collect()
+    }
+
+    #[test]
+    fn w51_auto_hides_only_the_manual_slider_and_retargets_its_retired_focus() {
+        let manual = egui::Id::unique(("bp-set-row", host::DISPLAY, "gen-scale"));
+        let auto = egui::Id::unique(("bp-set-row", host::DISPLAY, "disp-auto-ui-scale"));
+        for enabled in [false, true] {
+            let mut rows = vec![
+                host::toggle_enabled("disp-auto-ui-scale", "", "", enabled, true, host::act(|_,_,_| {})),
+                button("disp-acc-text-scale"), button("gen-scale"), button("disp-scale-save"), button("disp-scale-cancel"),
+            ];
+            assert_eq!(project_display_view_slider(&mut rows, Some(manual)), enabled.then_some(auto));
+            assert_eq!(project_display_view_slider(&mut rows, Some(auto)), None);
+            assert_eq!(keys(&rows).contains(&"gen-scale"), !enabled);
+            rows.retain(|r| row_key(r) != Some("gen-scale"));
+            assert_eq!(keys(&rows), ["disp-auto-ui-scale", "disp-acc-text-scale", "disp-scale-save", "disp-scale-cancel"]);
+        }
     }
 
     #[test]
@@ -3989,8 +4017,19 @@ mod row_renderer {
                             key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step,
                         };
                         let (next_y, next_step) = dropdowns::draw_choice(bp, f, &child, y, appearance, entry,
-                            field_height, body_input, |bp, key, rect| register_row(bp, &child, &mut rendered_rows,
-                                &mut first_row, &mut reveal, key, rect, qa_title.unwrap_or("")));
+                            field_height, body_input, |bp, key, rect| {
+                                let row = register_row(bp, &child, &mut rendered_rows,
+                                    &mut first_row, &mut reveal, key, rect, qa_title.unwrap_or(""));
+                                if steam_skin && steam_launcher && section == DISPLAY && key == "gen-scale" && row.1.focused {
+                                    let (track, _) = dropdowns::settings_wide_slider_track(rect, WideSliderKind::ViewScale, control_scale);
+                                    if let Some(target) = body_input.display_reveal_target(rect, Some(track))
+                                        && let Some((a, b)) = SettingsPageLayout::display_scale_reveal_span(target, area, row_clip, pos)
+                                    {
+                                        reveal = Some((row.0, a, b));
+                                    }
+                                }
+                                row
+                            });
                         y = next_y;
                         if next_step.is_some() { picked_step = next_step; }
                     }
@@ -5857,6 +5896,15 @@ mod columns {
             } else {
                 let mut root = rows(bp, f, ui.ctx(), steam_skin, gap2_system);
                 if display_pane {
+                    if let Some(target) = super::project_display_view_slider(&mut root, bp.focus.current.or(bp.settings.last_focus)) {
+                        // Expiry, Back and Cancel may have just restored a now-hidden owner.
+                        bp.focus.take_press();
+                        bp.focus.redirect_direction(target);
+                        bp.settings.last_focus = Some(target);
+                        bp.settings.last_row_index = None;
+                        bp.settings.rows_paused = None;
+                        bp.settings.pending_step = None;
+                    }
                     gap4_display_order(&mut root);
                     super::group_launcher_display_image_scale(&mut root);
                 }
@@ -6111,7 +6159,8 @@ mod columns {
             if let Some((id, target)) = reveal_only {
                 let pos = bp.scroller("rows").pos;
                 let origin = if header_scrolls { area.top() } else { rows_top } - pos;
-                let (a, b) = if display_pane && id == Id::unique(("bp-set-row", DISPLAY, "disp-auto-ui-scale")) {
+                let (a, b) = if display_pane && ["disp-auto-ui-scale", "gen-scale"].into_iter()
+                    .any(|key| id == Id::unique(("bp-set-row", DISPLAY, key))) {
                     Self::display_scale_reveal_span(target, area, body_input.clip, pos)
                 } else {
                     None
