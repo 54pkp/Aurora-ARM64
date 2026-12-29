@@ -1464,6 +1464,8 @@ struct Drawer {
     hud_timer: super::level_hud::LayerHudTimer,
     hud_wake: Option<Instant>,
     last_notice_state: Option<(NativeToastSignature, super::system::notif_rules::ToastCorner, Option<u8>)>,
+    replay_notice_pending: Option<Option<NativeReplayNotice>>,
+    replay_notice_visible: Option<NativeReplayNotice>,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
     native_decky_input: input::NativeDeckyInputDrain,
@@ -1796,6 +1798,9 @@ impl Drawer {
     fn close(&mut self, submission: Option<game_keyboard::Submission>) -> Option<game_keyboard::SteamworksTextReply> {
         if self.trace { eprintln!("aurora-layer-step: close"); }
         self.qa_qam.clear();
+        self.replay_notice_pending = None;
+        self.replay_notice_visible = None;
+        self.sheet.media.retire_native_replay();
         self.osk_after_close = None;
         self.drawer_opened_at = None;
         self.dirty = false;
@@ -1981,6 +1986,8 @@ impl Drawer {
             hud_timer: Default::default(),
             hud_wake: None,
             last_notice_state: None,
+            replay_notice_pending: None,
+            replay_notice_visible: None,
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
             unbridged_presses: Vec::new(),
@@ -2128,11 +2135,16 @@ impl Drawer {
                     // Readback may already have arrived before Configure; reset damage
                     // so the first drawable frame always samples the shared monitor.
                     self.size = Some(size);
+                    self.replay_notice_pending = None;
+                    self.replay_notice_visible = None;
+                    self.sheet.media.retire_native_replay();
                     self.damage.reset();
                     self.dirty = true;
                 }
                 Ok(Message::Redraw) => {
                     self.qa_qam.redraw(); // The worker did not present that candidate.
+                    self.replay_notice_pending = None;
+                    self.replay_notice_visible = None;
                     self.damage.retry_rejected(&mut self.slot, &mut self.dirty);
                 }
                 Ok(Message::Ready) => {
@@ -2149,6 +2161,12 @@ impl Drawer {
                     }
                     // Configure supplies an initial Ready with no pending QAM frame.
                     self.qa_qam.ready(qa_state::LayerEpoch::of(&app.state));
+                    // Mirror the existing layer's actual Ready boundary. An
+                    // unsubmitted/passive/failed candidate cannot arm a row.
+                    if let Some(visible) = self.replay_notice_pending.take() {
+                        self.dirty |= self.replay_notice_visible != visible;
+                        self.replay_notice_visible = visible;
+                    }
                 }
                 Ok(Message::NotInserted) => self.resolve_commit(false),
                 Ok(Message::CommitSent) => self.resolve_commit(true),
@@ -2388,6 +2406,18 @@ impl Drawer {
         let drawer_focus = self.keyboard_focus == Some(true)
             || self.navigation.as_ref().is_some_and(odin_layer::Navigation::granted)
             || self.bridge_capture.as_ref().is_some_and(CaptureEpoch::is_live);
+        let replay_view = (sound_front && drawer_focus && !root.recording_drawer_blocked()
+            && root.game_gear_menu.is_none() && root.library_filter_drawer.is_none()
+            && !root.chat_emoticon_picker
+            && self.native_battery_input_owner(owner, root.playback))
+            .then(|| crate::app::NativeReplayView {
+                instance: self.native_instance, input_epoch: self.input_epoch,
+                owner: app.state.steam_id, login: app.qam_identity_epochs().0,
+                launch_epoch: app.state.launch_epoch, app: app.state.playing.unwrap_or(0),
+                session: app.state.playing_revision,
+            }).filter(|view| view.matches(app));
+        let visible_replay = self.replay_notice_visible.filter(|notice| Some(notice.view) == replay_view);
+        let mut replay_notice_candidate = None;
         let bp = &mut *self.sheet;
         bp.chat_input_blocked = self.keyboard_focus == Some(false);
         std::mem::swap(&mut bp.system, &mut root.system);
@@ -2413,6 +2443,8 @@ impl Drawer {
         let mut out = ctx.run_ui(raw, |ui| {
             transitioned = false;
             qa_candidate = None;
+            replay_notice_candidate = None;
+            clear_native_replay_gate(ui.ctx());
             sync_drawer_skin_and_decky_prefs(
                 bp,
                 ui.ctx(),
@@ -2465,6 +2497,9 @@ impl Drawer {
                 return;
             }
             if bp.surface == PictureSurface::Pages {
+                if let Some(view) = replay_view.filter(|_| native_replay_uncovered(bp)) {
+                    publish_native_replay_gate(ui.ctx(), view, None, notice_now, true);
+                }
                 // The normal page frame acquires its own same-pass policy.
                 // A drawer that lost authority must never lend it its old one.
                 let _mute = (!sound_front || !drawer_focus)
@@ -2678,6 +2713,17 @@ impl Drawer {
                 qa.set_native_web_body_shield(shielded || self.native_decky_input.blocked());
                 let qa_labels = (bp.playback != Playback::Idle && qa_qam_frontmost(bp, self.keyboard_focus))
                     .then(|| qa_state::LayerLabels::begin(ui.ctx(), bp)).flatten();
+                if let Some(view) = replay_view.filter(|_| native_replay_uncovered(bp))
+                    && !self.native_decky_input.blocked() && !shielded
+                    && qa_qam_frontmost(bp, self.keyboard_focus)
+                    && let Some(notice) = visible_replay
+                    && let Some(elapsed) = notice_elapsed(f64::from_bits(notice.until_bits), notice_now)
+                    && (merged_rm || (300..NOTICE_MS - 300).contains(&elapsed))
+                    && frame.app.native_replay_navigation(notice_now).is_some_and(|p|
+                        p.key == notice.key && p.until.to_bits() == notice.until_bits)
+                {
+                    publish_native_replay_gate(ui.ctx(), view, Some(notice.key), notice_now, false);
+                }
                 let paint = quick_access::show_with_native_paint(bp, ui, &mut frame, screen);
                 if bp.quick_access.as_mut().is_some_and(quick_access::QuickAccess::take_native_decky_returned) {
                     self.native_decky_input.arm(shield_now);
@@ -2778,8 +2824,16 @@ impl Drawer {
                     // The current QAM paint witness reserves exactly its own
                     // footer strip; no legacy 56px minimum on this path.
                     let footer = if bp.menu.is_none() && qam_footer.is_some() { footer } else { footer.max(56.0) };
-                    paint_ingame_toasts_scoped(ui, notice_screen, &notices, &app.prefs.theme,
+                    let painted = paint_ingame_toasts_scoped(ui, notice_screen, &notices, &app.prefs.theme,
                         app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
+                    if let Some(view) = replay_view.filter(|_| native_replay_uncovered(bp))
+                        && qa_qam_frontmost(bp, self.keyboard_focus)
+                        && let Some((key, until_bits, rect)) = painted
+                        && app.native_replay_navigation(notice_now).is_some_and(|p|
+                            p.key == key && p.until.to_bits() == until_bits)
+                    {
+                        replay_notice_candidate = Some(NativeReplayNotice { view, key, until_bits, rect });
+                    }
                 }
             } else if was_open || self.drawer_opened_at.is_some() {
                 // Also retire a drawer opened and closed in the same input batch.
@@ -2908,6 +2962,9 @@ impl Drawer {
         // callback is only scheduled by the layer worker on submission.
         let idle = out.viewport_output.get(&ViewportId::ROOT)
             .is_none_or(|vp| vp.repaint_delay >= Duration::from_millis(40));
+        // Identical public text can denote a different save. Require this
+        // candidate's own submission/Ready, not another card's old pixels.
+        if self.replay_notice_visible != replay_notice_candidate { self.damage.reset(); }
         let scene = self.damage.prepare_sized(primitives, ppp, [w, h], &out.textures_delta, probe_label, idle);
         if probe && idle {
             let causes = ctx.repaint_causes();
@@ -2917,6 +2974,7 @@ impl Drawer {
         let Some(primitives) = scene else {
             // A native plugin can report different focus without new pixels.
             self.qa_qam.unchanged(self.mapped, qa_candidate);
+            if self.replay_notice_visible != replay_notice_candidate { self.replay_notice_visible = None; }
             // Nothing was presented; this is still the old real slot.
             repaint.change(|s| s.finish_frame(Instant::now(), repaint_delay, true));
             return true;
@@ -2949,12 +3007,77 @@ impl Drawer {
             // will consume it once, or arm the remaining future interval.
             repaint.change(|s| s.finish_frame(Instant::now(), repaint_delay, false));
             self.qa_qam.submitted(qa_candidate);
+            self.replay_notice_pending = Some(replay_notice_candidate);
             if self.trace {
                 eprintln!("aurora-layer-step: sent_frame");
             }
         }
         true
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NativeReplayNotice {
+    view: crate::app::NativeReplayView,
+    key: crate::app::ReplayFeedbackKey,
+    until_bits: u64,
+    rect: Rect,
+}
+
+#[derive(Clone, Copy)]
+struct NativeReplayGate {
+    view: crate::app::NativeReplayView,
+    notice: Option<crate::app::ReplayFeedbackKey>,
+    notice_now: f64,
+    frame: u64,
+    pass: u64,
+    viewport: ViewportId,
+    page: bool,
+}
+
+fn native_replay_gate_id() -> egui::Id { egui::Id::unique("native-reviewed-replay-destination") }
+
+fn clear_native_replay_gate(ctx: &Context) {
+    ctx.data_mut(|data| data.remove::<NativeReplayGate>(native_replay_gate_id()));
+}
+
+fn publish_native_replay_gate(ctx: &Context, view: crate::app::NativeReplayView,
+    notice: Option<crate::app::ReplayFeedbackKey>, notice_now: f64, page: bool) {
+    if ctx.will_discard() || ctx.current_pass_index() != 0 { return; }
+    ctx.data_mut(|data| data.insert_temp(native_replay_gate_id(), NativeReplayGate {
+        view, notice, notice_now, frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
+        viewport: ctx.viewport_id(), page,
+    }));
+}
+
+fn native_replay_uncovered(bp: &BigPicture) -> bool {
+    bp.active && !bp.chat_input_blocked && !bp.recording_drawer_blocked()
+        && bp.menu.is_none() && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+        && !bp.chat_emoticon_picker
+}
+
+fn native_replay_gate(ctx: &Context, bp: &BigPicture, app: &SteamApp) -> Option<NativeReplayGate> {
+    let gate = ctx.data(|data| data.get_temp::<NativeReplayGate>(native_replay_gate_id()))?;
+    (gate.frame == ctx.cumulative_frame_nr() && gate.pass == ctx.cumulative_pass_nr()
+        && gate.viewport == ctx.viewport_id() && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && native_replay_uncovered(bp) && gate.view.matches(app)
+        && bp.playback == Playback::Steam(gate.view.app)).then_some(gate)
+}
+
+pub(super) fn native_replay_offer(ctx: &Context, bp: &BigPicture, app: &SteamApp)
+    -> Option<(crate::app::NativeReplayView, crate::app::ReplayFeedbackKey, f64)> {
+    let gate = native_replay_gate(ctx, bp, app)?;
+    let key = gate.notice?;
+    (!gate.page && bp.surface == PictureSurface::Drawer
+        && bp.focus_arbitrator.active_layer() == super::focus_arbitrator::ForegroundLayer::RightQam
+        && app.native_replay_navigation(gate.notice_now).is_some_and(|proof| proof.key == key))
+        .then_some((gate.view, key, gate.notice_now))
+}
+
+pub(super) fn native_replay_page_current(ctx: &Context, bp: &BigPicture, app: &SteamApp,
+    expected: crate::app::NativeReplayView) -> bool {
+    native_replay_gate(ctx, bp, app).is_some_and(|gate|
+        gate.page && gate.view == expected && bp.surface == PictureSurface::Pages)
 }
 
 fn qa_qam_frontmost(bp: &BigPicture, keyboard_focus: Option<bool>) -> bool {
@@ -3880,7 +4003,7 @@ impl ToastOverlay {
                     .filter(|draw| draw.sequence != 0);
             }
             if app.overlay.ingame.is_none() {
-                paint_ingame_toasts_scoped(ui, screen, &toasts, t, hide_chat, 0.0, corner, occupied, critical_rect, steam, reduced);
+                let _ = paint_ingame_toasts_scoped(ui, screen, &toasts, t, hide_chat, 0.0, corner, occupied, critical_rect, steam, reduced);
             }
             if hud_active {
                 use super::steam_skin_switch::ActiveSkin;
@@ -5379,7 +5502,7 @@ fn paint_ingame_toasts_refs(
 ) {
     let steam = menu::is_steam_skin(ui.ctx());
     let reduced = reduced || super::paint::is_reduced_motion_ctx(ui.ctx());
-    paint_ingame_toasts_scoped(ui, screen, toasts, t, hide_chat_previews, footer, corner, occupied, None, steam, reduced);
+    let _ = paint_ingame_toasts_scoped(ui, screen, toasts, t, hide_chat_previews, footer, corner, occupied, None, steam, reduced);
 }
 
 #[derive(Clone, Copy)]
@@ -5424,10 +5547,10 @@ fn paint_ingame_toasts_scoped(
     ui: &egui::Ui, screen: Rect, toasts: &[(&crate::app::Toast,u32)], t: &ui::Theme,
     hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
     occupied: Option<Rect>, critical: Option<Rect>, steam: bool, reduced: bool,
-) {
+) -> Option<(crate::app::ReplayFeedbackKey, u64, Rect)> {
     use super::system::notif_rules::ToastCorner;
     if toasts.is_empty() || screen.width() < 220.0 || screen.height() < 120.0 {
-        return;
+        return None;
     }
     let card_w = 340.0_f32.min(screen.width() - 40.0);
     let left_x = if matches!(corner, ToastCorner::TopLeft | ToastCorner::BottomLeft) {
@@ -5440,10 +5563,11 @@ fn paint_ingame_toasts_scoped(
         occupied, critical, super::osk::painted_keyboard_rect(ui.ctx()),
     ]);
     if hi - lo < 46.0 {
-        return;
+        return None;
     }
     let clip = Rect::from_min_max(egui::pos2(screen.left(), lo), egui::pos2(screen.right(), hi)).intersect(ui.clip_rect());
-    if !clip.is_positive() { return; }
+    if !clip.is_positive() { return None; }
+    let mut visible_replay = None;
     let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
     let pad_left = 22.0;
     let pad_right = 16.0;
@@ -5468,7 +5592,7 @@ fn paint_ingame_toasts_scoped(
         }
     }).collect();
 
-    for (i, (&(_, elapsed), layout)) in toasts.iter().zip(&layouts).enumerate() {
+    for (i, (&(toast, elapsed), layout)) in toasts.iter().zip(&layouts).enumerate() {
         let Some((dx, alpha, delay)) = native_notice_pose(ui.ctx(), elapsed, anchor, steam, reduced) else { continue };
         ui.ctx().request_repaint_after(delay);
         let available = if from_top { hi - cursor_y } else { cursor_y - lo };
@@ -5519,12 +5643,62 @@ fn paint_ingame_toasts_scoped(
             let body_pos = egui::pos2(card_rect.left() + pad_left, title_pos.y + title_h + 4.0);
             text_painter.galley(body_pos, body_galley.clone(), visuals.body);
         }
+        // A passive host may paint this too, but only Drawer consumes this
+        // proof following an actual submission/Ready. No input is registered.
+        if visible_replay.is_none() && steam && alpha >= 0.99 && clip.contains_rect(card_rect)
+            && (reduced || (300..NOTICE_MS - 300).contains(&elapsed))
+            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+            && let Some(key) = toast.replay_feedback_key()
+        {
+            visible_replay = Some((key, toast.until.to_bits(), card_rect));
+        }
     }
+    visible_replay
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_native_replay_notice_requires_fully_painted_settled_exact_card() {
+        use super::super::system::notif_rules::ToastCorner;
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(640.0, 420.0));
+        let key = crate::app::ReplayFeedbackKey::new(11, 22, 33, 44, 55);
+        let toast = crate::app::Toast::replay_feedback_for_test(key, "Synthetic recording saved",
+            "Synthetic public feedback", 10.0);
+        let ordinary = crate::app::Toast::feedback_for_test("Synthetic notice", "", 10.0);
+        for (item, elapsed, steam, reduced, expect) in [
+            (&toast, 80, true, false, false),
+            (&toast, 500, true, false, true),
+            (&toast, NOTICE_MS - 30, true, false, false),
+            (&ordinary, 500, true, true, false),
+            (&toast, 500, false, true, false),
+        ] {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                result = paint_ingame_toasts_scoped(ui, screen, &[(item, elapsed)], &theme,
+                    false, 0.0, ToastCorner::TopLeft, None, None, steam, reduced);
+            });
+            out.textures_delta.clear();
+            assert_eq!(result.is_some(), expect);
+            if let Some((presented_key, until, rect)) = result {
+                assert_eq!(presented_key, key);
+                assert_eq!(until, toast.until.to_bits());
+                assert!(screen.contains_rect(rect));
+            }
+        }
+        let mut clipped = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            clipped = paint_ingame_toasts_scoped(ui, screen, &[(&toast, 500)], &theme,
+                false, 400.0, ToastCorner::BottomLeft, None, None, true, true);
+        });
+        out.textures_delta.clear();
+        assert!(clipped.is_none(), "unpainted geometry cannot authorize native navigation");
+    }
 
     #[test]
     fn top_left_ingame_toasts_stack_down_without_overlapping() {
@@ -5605,7 +5779,7 @@ mod tests {
         for elapsed in [150, 4_850] {
             let moving = notices.iter().map(|t| (t, elapsed)).collect::<Vec<_>>();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                paint_ingame_toasts_scoped(ui, free, &moving, &t, true, 40.0,
+                let _ = paint_ingame_toasts_scoped(ui, free, &moving, &t, true, 40.0,
                     ToastCorner::TopRight, None, None, true, false);
             });
             out.textures_delta.clear(); // synthetic frame has no GPU consumer
@@ -5720,7 +5894,7 @@ mod tests {
                 let ctx = Context::default();
                 ui::install_fonts(&ctx);
                 let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                    paint_ingame_toasts_scoped(ui, screen, &[(&toast, 500)], &theme,
+                    let _ = paint_ingame_toasts_scoped(ui, screen, &[(&toast, 500)], &theme,
                         false, 0.0, ToastCorner::TopLeft, None, None, steam, true);
                 });
                 let (fill, border, title, body, accent, radius) = if steam {
