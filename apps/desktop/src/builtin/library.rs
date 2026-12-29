@@ -628,12 +628,21 @@ fn visible_release<'a>(branches: &'a [model::Branch], branch: &str) -> Option<&'
     (found.next().is_none() && b.build_id != 0 && (!client::STANDALONE_ARM || !b.password)).then_some(b)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn pending_change_facts(
+    id: AppId, held: bool, queued: bool, status: Option<&model::DownloadStatus>,
+    worker: Option<(AppId,u64)>,
+) -> bool {
+    held || queued || status.is_some_and(|d| d.verifying())
+        || (worker.is_some_and(|(app, _)| app == id)
+            && status.is_none_or(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)))
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn pending_change(state: &client::State, id: AppId) -> bool {
-    state.download_held(id) || state.download_queue.contains(&id)
-        || state.downloads.get(&id).is_some_and(|d| d.verifying())
-        || (state.held.worker().is_some_and(|(app, _)| app == id)
-            && state.downloads.get(&id).is_none_or(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)))
+    // Identical admission predicate; shared pure facts enable an offline
+    // worker-before-first-tick regression without creating a download.
+    pending_change_facts(id, state.download_held(id), state.download_queue.contains(&id),
+        state.downloads.get(&id), state.held.worker())
 }
 
 fn game_download_preferences(language: &str, branch: &str, installed: Option<&InstalledGame>, app: Option<&model::OwnedApp>) -> (String, String) {
@@ -2051,6 +2060,12 @@ pub(crate) enum MainAction {
     Busy { fraction: f32, verifying: bool, paused: bool },
     /// Download is on hold (paused / paused-failed) or failed in Downloads.
     DownloadIssue { paused: bool, failed: bool },
+    /// Detail-only navigation: an app-level pending operation blocks another
+    /// Update, but does not attest to a specific installation or progress.
+    ViewPendingDownloads,
+    /// Detail-only readout of scoped independent integrity work. Never a
+    /// download, copy percentage, launch, or cancellation action.
+    IntegrityVerification,
     /// Not owned: only the store page.
     StorePage,
 }
@@ -2314,6 +2329,53 @@ pub(crate) fn download_action_for_copy(
     status
         .filter(|d| d.phase == DownloadPhase::Failed && !is_cancelled_download_error(d.error.as_deref()))
         .map(|d| MainAction::DownloadIssue { paused: d.paused, failed: true })
+}
+
+/// Keep app admission separate from the copy-specific transfer view. This
+/// is only a presentation fallback for an Update that the existing native
+/// pending_change gate will reject; it never manufactures a queued copy.
+pub(crate) fn detail_pending_update(
+    state: &client::State, id: AppId, copy: Option<&InstalledGame>, action: MainAction,
+) -> MainAction {
+    if action != MainAction::Update || id == 0 || copy.is_none_or(|copy| copy.app_id != id)
+        || state.launch_epoch == 0 || crate::offline_ui::session_owner(state).is_none()
+        || download_action_for_copy(state, id, copy).is_some()
+    {
+        return action;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let pending = pending_change(state, id);
+    // Windows unit tests exercise the portable queue/phase part of the
+    // native predicate without synthesizing the ARM-only held worker.
+    #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+    let pending = pending_change_facts(id, false, state.download_queue.contains(&id),
+        state.downloads.get(&id), None);
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    let pending = false;
+    if pending { MainAction::ViewPendingDownloads } else { action }
+}
+
+/// A matching terminal receipt is still identity evidence for a subsequent
+/// Play press. Retain its worker/active bit in the detail presentation stamp.
+pub(crate) fn detail_integrity_stamp(state: &client::State, id: AppId) -> Option<(u64, bool)> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let owner = crate::offline_ui::session_owner(state)?;
+        if id == 0 || owner == 0 || state.launch_epoch == 0 { return None; }
+        let snapshot = state.integrity_verifies.get(&id)?;
+        (snapshot.ticket.app_id() == id && snapshot.ticket.matches_context(owner, state.launch_epoch))
+            .then(|| (snapshot.ticket.worker(), snapshot.phase.active()))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (state, id); None }
+}
+
+fn project_detail_integrity_action(action: MainAction, installed: bool, current_active: bool) -> MainAction {
+    if installed && current_active && matches!(action, MainAction::Play | MainAction::Update | MainAction::ViewPendingDownloads) {
+        MainAction::IntegrityVerification
+    } else {
+        action
+    }
 }
 
 /// The primary controls only show a cloud wait for an authenticated, current
@@ -9538,6 +9600,23 @@ impl Library {
         }).collect()
     }
 
+    /// The detail/gear surfaces need app-level busy evidence even when the
+    /// selected copy has no matching progress tick. Ordinary library and
+    /// Ready projections, and the actual launcher/installer gates, are unchanged.
+    pub(crate) fn detail_action_for_copy(&mut self, ctx: &Ctx, id: AppId, copy: Option<&InstalledGame>) -> MainAction {
+        let action = self.action_for_copy(ctx, id, copy);
+        let action = detail_pending_update(ctx.state, id, copy, action);
+        let installed = id != 0 && copy.is_some_and(|copy| copy.app_id == id)
+            && !is_soundtrack_app(ctx, id);
+        let current_active = detail_integrity_stamp(ctx.state, id).is_some_and(|(_, active)| active);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let current_active = current_active || self.pending_integrity_verify.get(&id).is_some_and(|request|
+            request.app_id() == id && ctx.state.launch_epoch != 0
+                && crate::offline_ui::session_owner(ctx.state) == Some(request.owner())
+                && request.matches_context(ctx.state.steam_id, ctx.state.launch_epoch));
+        project_detail_integrity_action(action, installed, current_active)
+    }
+
     /// Play, stop, update or change download state from Big Picture / Decky `RunGame`.
     pub(crate) fn run_main_action(&mut self, ctx: &mut Ctx, id: AppId) {
         let installed = ctx.local.games.iter().find(|g| g.app_id == id).cloned();
@@ -12390,6 +12469,73 @@ mod themed_library_tests {
         state.steam_id = 0;
         assert!(download_status_for_copy(&state, id, Some(&a)).is_none());
         assert!(commands.try_recv().is_err(), "presentation must not send commands");
+    }
+
+    #[test]
+    fn w52_detail_pending_update_remains_unattributed_until_current_copy_tick() {
+        let id = 420;
+        let fixture = |root: &str| InstalledGame {
+            app_id: id, name: "Fixture".into(), library: root.into(),
+            install_dir: std::path::Path::new(root).join("steamapps/common/Fixture"),
+            size_on_disk: 100, last_updated: None, last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::UpdateRequired,
+        };
+        let a = fixture("/fixture/a");
+        let b = fixture("/fixture/b");
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7; state.launch_epoch = 13;
+        state.account = "fixture".into();
+        let idle = MainAction::Update;
+        let neutral = MainAction::ViewPendingDownloads;
+        assert_eq!(detail_pending_update(&state,id,Some(&a),idle), idle);
+        state.download_queue.push(id);
+        for copy in [&a,&b] {
+            assert_eq!(download_action_for_copy(&state,id,Some(copy)), None);
+            assert_eq!(detail_pending_update(&state,id,Some(copy),idle), neutral);
+        }
+        assert_eq!(detail_pending_update(&state,id+1,Some(&a),idle), idle);
+        assert_eq!(detail_pending_update(&state,id,None,idle), idle);
+        state.downloads.insert(id, model::DownloadStatus {
+            app_id:id, phase:model::DownloadPhase::Verifying,
+            install_dir:Some(a.install_dir.clone()), ..Default::default()
+        });
+        assert!(matches!(download_action_for_copy(&state,id,Some(&a)),Some(MainAction::Busy { verifying:true,.. })));
+        assert_eq!(detail_pending_update(&state,id,Some(&a),idle),idle);
+        assert_eq!(detail_pending_update(&state,id,Some(&b),idle),neutral);
+        state.download_queue.clear();
+        state.downloads.get_mut(&id).unwrap().phase=model::DownloadPhase::Done;
+        assert_eq!(detail_pending_update(&state,id,Some(&b),idle),idle);
+        // Dequeue before first real tick, including a retained terminal tick.
+        assert!(pending_change_facts(id,false,false,None,Some((id,11))));
+        assert!(pending_change_facts(id,false,false,state.downloads.get(&id),Some((id,11))));
+        assert!(!pending_change_facts(id,false,false,None,Some((id+1,11))));
+        assert!(!pending_change_facts(id,false,false,None,None));
+        assert!(!pending_change_facts(id,false,false,state.downloads.get(&id),None));
+        state.download_queue.push(id);
+        state.steam_id=0;
+        assert_eq!(detail_pending_update(&state,id,Some(&b),idle),idle);
+    }
+
+    #[test]
+    fn w52_detail_integrity_is_independent_read_only_and_running_has_priority() {
+        use MainAction::*;
+        for action in [Play, Update, ViewPendingDownloads] {
+            assert_eq!(project_detail_integrity_action(action,true,true), IntegrityVerification);
+            assert_eq!(project_detail_integrity_action(action,true,false), action);
+            assert_eq!(project_detail_integrity_action(action,false,true), action);
+        }
+        let progress = Busy { fraction:0.5, verifying:true, paused:false };
+        for action in [Running, Preparing, progress, Queued, DownloadIssue {paused:true,failed:true}, Install, StorePage] {
+            assert_eq!(project_detail_integrity_action(action,true,true),action);
+        }
+        use client::{IntegrityVerifyPhase as Phase, IntegrityVerifyOutcome as Outcome};
+        for (phase, expected) in [(Phase::Running, IntegrityVerification),
+            (Phase::CancelRequested, IntegrityVerification), (Phase::Terminal(Outcome::Cancelled), Play)]
+        {
+            assert_eq!(project_detail_integrity_action(Play,true,phase.active()),expected);
+        }
+        assert_eq!(detail_integrity_stamp(&client::State::default(),42),None);
     }
 
     #[test]

@@ -1586,6 +1586,10 @@ fn launch_action_id(
         base.with("waiting-launch")
     } else if target == GameButton::Normal && action == MainAction::Play {
         base.with("play")
+    } else if target == GameButton::Normal && action == MainAction::ViewPendingDownloads {
+        base.with("view-pending-downloads")
+    } else if target == GameButton::Normal && action == MainAction::IntegrityVerification {
+        base.with("independent-integrity")
     } else {
         base
     }
@@ -1683,6 +1687,8 @@ fn main_button(a: MainAction, target: GameButton, waiting_for_steam: bool) -> (S
             };
             (label.into(), icons::DOWNLOAD, Kind::Secondary, None)
         }
+        MainAction::ViewPendingDownloads => (t!("View Downloads").into(), icons::DOWNLOAD, Kind::Secondary, None),
+        MainAction::IntegrityVerification => (t!("File integrity verification").into(), icons::CLOCK, Kind::Muted, None),
         MainAction::StorePage => (t!("Store page").into(), icons::STORE, Kind::Primary, None),
     }
 }
@@ -1709,7 +1715,8 @@ fn reconcile_detail_download_action(
 ) -> MainAction {
     match action {
         MainAction::Install | MainAction::Update | MainAction::StorePage =>
-            crate::builtin::library::download_action_for_copy(state, id, copy).unwrap_or(action),
+            crate::builtin::library::download_action_for_copy(state, id, copy)
+                .unwrap_or_else(|| crate::builtin::library::detail_pending_update(state, id, copy, action)),
         _ => action,
     }
 }
@@ -10205,7 +10212,7 @@ pub(crate) fn build_game_detail_model(
         PrimaryCtaKind::Status { label: t!("Unavailable").into(), icon: icons::INFO }
     } else {
         let action = with_library(f.app, f.actions, |lib, cx| {
-            lib.action_for_copy(cx, id, installed.as_ref())
+            lib.detail_action_for_copy(cx, id, installed.as_ref())
         })
         .unwrap_or(MainAction::StorePage);
         let action = reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref());
@@ -10530,6 +10537,16 @@ fn detail_cancel_scope(
     None
 }
 
+// This exact sub-key changes when the CTA changes, and when an independent
+// verification finishes between paints of the same Play-labelled button.
+fn detail_operation_receipt(action: MainAction, worker: Option<(AppId,u64)>, integrity: Option<(u64,bool)>) -> Id {
+    Id::new((std::mem::discriminant(&action), worker, integrity))
+}
+
+fn detail_primary_release_matches(receipt: Option<Id>, current: Id, actionable: bool) -> bool {
+    actionable && receipt == Some(current)
+}
+
 pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId) -> DetailPrimaryScope {
     let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
     let copy = if soundtrack {
@@ -10540,7 +10557,7 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     let action = if soundtrack {
         MainAction::StorePage
     } else {
-        with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, copy.as_ref()))
+        with_library(f.app, f.actions, |lib, cx| lib.detail_action_for_copy(cx, id, copy.as_ref()))
             .unwrap_or(MainAction::StorePage)
     };
     let action = reconcile_detail_download_action(action, &f.app.state, id, copy.as_ref());
@@ -10575,7 +10592,8 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
             || (!preparing && match action {
                 MainAction::Play | MainAction::Install | MainAction::Update => licensed,
                 MainAction::StorePage | MainAction::Queued | MainAction::Busy { .. }
-                | MainAction::DownloadIssue { .. } => true,
+                | MainAction::DownloadIssue { .. } | MainAction::ViewPendingDownloads => true,
+                MainAction::IntegrityVerification => false,
                 _ => false,
             }));
     let download = download_status_for_copy(state, id, copy.as_ref()).map(|d|
@@ -10584,6 +10602,13 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     let worker = download.as_ref().and(state.held.worker()).filter(|(app, _)| *app == id);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let worker: Option<(AppId, u64)> = None;
+    // App-level worker is scope evidence only, not a selected-copy job.
+    // A terminal independent verify still changes the old Play receipt.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let pending_worker = state.held.worker().filter(|(app, _)| *app == id);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let pending_worker: Option<(AppId, u64)> = None;
+    let integrity = crate::builtin::library::detail_integrity_stamp(state, id);
     let key = Id::unique((
         ("bp-detail-primary", id, owner, state.steam_id, state.account.as_str(),
             std::mem::discriminant(&state.phase), state.online(), f.app.demo, login_epoch, state.launch_epoch),
@@ -10594,7 +10619,8 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
             licensed, soundtrack, std::mem::discriminant(&action), action_flags,
             std::mem::discriminant(&target), cancel, shared_job),
         (download, worker, native_job, state.download_queue.contains(&id),
-            cancel_scope.map(client::LaunchScope::turn_key)),
+            cancel_scope.map(client::LaunchScope::turn_key),
+            detail_operation_receipt(action,pending_worker,integrity)),
     ));
     DetailPrimaryScope { key, actionable: allowed, cancel_scope }
 }
@@ -10773,7 +10799,8 @@ pub(crate) fn apply_game_detail_action(
     let original_cancel = if matches!(action, GameDetailAction::PrimaryCta | GameDetailAction::OpenStorePage) {
         let receipt = super::steam_ui::detail::take_primary_release(ui);
         let current = detail_primary_scope(bp, f, id);
-        if receipt != Some(current.key) || (action == GameDetailAction::PrimaryCta && !current.actionable) {
+        if !detail_primary_release_matches(receipt,current.key,
+            action != GameDetailAction::PrimaryCta || current.actionable) {
             return;
         }
         current.cancel_scope
@@ -10814,7 +10841,7 @@ fn dispatch_game_detail_action(
             }
             if detail_copy_unavailable(bp, id, installed.as_ref()) { return; }
             let main_act = with_library(f.app, f.actions, |lib, cx| {
-                lib.action_for_copy(cx, id, installed.as_ref())
+                lib.detail_action_for_copy(cx, id, installed.as_ref())
             })
             .unwrap_or(MainAction::StorePage);
             let main_act = reconcile_detail_download_action(main_act, &f.app.state, id, installed.as_ref());
@@ -10847,6 +10874,14 @@ fn dispatch_game_detail_action(
                 bp.leave(ui.ctx());
             } else if target == GameButton::CurrentGameMenu {
                 bp.open_menu(f.now);
+            } else if main_act == MainAction::ViewPendingDownloads {
+                // This is the general Downloads destination, not a claim on
+                // any copy's hero row, pause, resume, cancel, or install.
+                open_detail_downloads(bp, ui, f, id, None);
+            } else if main_act == MainAction::IntegrityVerification {
+                // Independent verification is presented below the detail; its
+                // controls own their own receipt. No launch or download route.
+                return;
             } else if matches!(
                 main_act,
                 MainAction::DownloadIssue { .. } | MainAction::Busy { .. } | MainAction::Queued
@@ -11011,7 +11046,8 @@ fn gear_host_state(
     if launching == Some(id) || action == Some(MainAction::Preparing) { return S::Launching; }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if action == Some(MainAction::Finishing) { return S::Downloading; }
-    if matches!(action, Some(MainAction::Busy { .. } | MainAction::Queued | MainAction::DownloadIssue { .. })) {
+    if matches!(action, Some(MainAction::Busy { .. } | MainAction::Queued | MainAction::DownloadIssue { .. }
+        | MainAction::ViewPendingDownloads)) {
         return S::Downloading;
     }
     if has_copy { S::Installed } else { S::Absent }
@@ -11040,7 +11076,7 @@ fn gear_host_model(
     use super::steam_ui::game_menus::{GearHostModel, GearHostReceipt, GearHostState};
     let copy = copy.filter(|copy| copy.app_id == id);
     let library = with_library(f.app, f.actions, |lib, cx| (
-        lib.action_for_copy(cx, id, copy), lib.is_app_busy(cx, id), lib.launch_dialog_pending(),
+        lib.detail_action_for_copy(cx, id, copy), lib.is_app_busy(cx, id), lib.launch_dialog_pending(),
     ));
     let action = library.map(|(action, _, _)| reconcile_detail_download_action(action, &f.app.state, id, copy));
     let state = &f.app.state;
@@ -11382,7 +11418,14 @@ pub(crate) fn apply_gear_menu_action(
             match action {
                 A::Play | A::Install | A::Update => dispatch_game_detail_action(bp, ui, f, id,
                     super::steam_ui::detail::GameDetailAction::PrimaryCta, None),
-                A::Downloads => open_detail_downloads(bp, ui, f, id, copy.as_ref()),
+                A::Downloads => {
+                    // Re-use the live scoped action, not the previously
+                    // painted copy, to distinguish the neutral entry.
+                    let neutral = with_library(f.app, f.actions, |lib,cx|
+                        lib.detail_action_for_copy(cx,id,copy.as_ref()) == MainAction::ViewPendingDownloads)
+                        .unwrap_or(false);
+                    open_detail_downloads(bp, ui, f, id, if neutral { None } else { copy.as_ref() });
+                },
                 A::Resume => bp.leave(ui.ctx()),
                 A::RunningDetails => bp.open(Page::Game(id), f.now),
                 A::CancelLaunch => {
@@ -12009,7 +12052,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let action = if copy_unavailable {
         MainAction::StorePage
     } else {
-        let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref()))
+        let action = with_library(f.app, f.actions, |lib, cx| lib.detail_action_for_copy(cx, id, installed.as_ref()))
             .unwrap_or(MainAction::StorePage);
         reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref())
     };
@@ -12042,7 +12085,8 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     } else { main_id };
     bp.preferred = Some(main_id);
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
-    if main.activated && !copy_unavailable && (!preparing || cancel_launch) {
+    if main.activated && !copy_unavailable && (!preparing || cancel_launch)
+        && (action != MainAction::IntegrityVerification || target != GameButton::Normal) {
         if shared_job {
             open_detail_downloads(bp, ui, f, id, installed.as_ref());
             return y - top + 100.0 * s;
@@ -12058,6 +12102,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             bp.leave(ui.ctx());
         } else if target == GameButton::CurrentGameMenu {
             bp.open_menu(f.now);
+        } else if action == MainAction::ViewPendingDownloads {
+            open_detail_downloads(bp, ui, f, id, None);
+            return y - top + 100.0 * s;
         } else if matches!(action, MainAction::DownloadIssue { .. }) {
             open_detail_downloads(bp, ui, f, id, installed.as_ref());
             return y - top + 100.0 * s;
@@ -30000,6 +30047,55 @@ mod steam_skin_screens_tests {
             );
             assert!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)).is_some());
         }
+    }
+
+    #[test]
+    fn w52_detail_app_pending_and_integrity_faces_have_distinct_fresh_receipts() {
+        use crate::bigpicture::steam_ui::game_menus::{GearHostAction as A, GearHostState as S};
+        let pending = MainAction::ViewPendingDownloads;
+        let verifying = MainAction::IntegrityVerification;
+        let (label, icon, _, progress) = detail_transfer_button(pending, GameButton::Normal, None, false);
+        assert_eq!(label, t!("View Downloads"));
+        assert_eq!(icon, icons::DOWNLOAD);
+        assert_eq!(progress, None);
+        assert_eq!(detail_download_issue_subtitle(pending), None);
+        let (label, icon, _, progress) = detail_transfer_button(verifying, GameButton::Normal, None, false);
+        assert_eq!(label, t!("File integrity verification"));
+        assert_eq!(icon, icons::CLOCK);
+        assert_eq!(progress, None);
+        assert_eq!(detail_download_issue_subtitle(verifying), None);
+        assert_eq!(gear_host_state(42,true,false,None,None,Some(pending)),S::Downloading);
+        assert_eq!(gear_host_primary(S::Downloading,false,Some(pending),false,false),Some(A::Downloads));
+        assert_eq!(gear_host_state(42,true,false,None,None,Some(verifying)),S::Installed);
+        assert_eq!(gear_host_primary(S::Installed,true,Some(verifying),false,false),None);
+        assert_eq!(game_button(true,Some(42),42,verifying),GameButton::Resume);
+        assert_eq!(gear_host_state(42,true,false,Some(42),None,Some(verifying)),S::Running);
+        let base = Id::new("detail-fixture");
+        let old = launch_action_id(base, MainAction::Update, GameButton::Normal, None);
+        let view = launch_action_id(base, pending, GameButton::Normal, None);
+        let verify = launch_action_id(base, verifying, GameButton::Normal, None);
+        let play = launch_action_id(base, MainAction::Play, GameButton::Normal, None);
+        assert_ne!(old,view);
+        assert_ne!(verify,view);
+        assert_ne!(verify,play);
+        assert_ne!(old,play);
+        // Exercise the same release comparator the real controller/touch
+        // dispatch calls, including same label before/after terminal verify.
+        let update = detail_operation_receipt(MainAction::Update,None,None);
+        let first = detail_operation_receipt(pending,None,None);
+        let worker = detail_operation_receipt(pending,Some((42,11)),None);
+        let verify_active = detail_operation_receipt(verifying,None,Some((12,true)));
+        let old_play = detail_operation_receipt(MainAction::Play,None,None);
+        let new_play = detail_operation_receipt(MainAction::Play,None,Some((12,false)));
+        assert!(!detail_primary_release_matches(Some(update),first,true));
+        assert!(!detail_primary_release_matches(Some(first),worker,true));
+        assert!(detail_primary_release_matches(Some(worker),worker,true));
+        assert!(!detail_primary_release_matches(Some(old_play),verify_active,false));
+        assert!(!detail_primary_release_matches(Some(verify_active),verify_active,false));
+        assert!(!detail_primary_release_matches(Some(verify_active),new_play,true));
+        assert!(!detail_primary_release_matches(Some(old_play),new_play,true));
+        assert!(detail_primary_release_matches(Some(new_play),new_play,true));
+        assert!(!detail_primary_release_matches(None,new_play,true));
     }
 
     #[test]
