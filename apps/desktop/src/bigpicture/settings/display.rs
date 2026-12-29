@@ -612,8 +612,19 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             out.push(automatic_image_row(&plan, f, ctx));
         }
     }
+    // The launcher projection must use actual active outputs, not the saved
+    // dock plan or an unavailable external-mode placeholder.
+    let (launcher_scope, mode_visible) = if steam_skin && !bp.in_game() {
+        current_launcher_output_scope(ctx, current_mode.as_ref(), f.app.demo)
+    } else {
+        (LauncherOutputScope::Unknown, true)
+    };
+    let dock_visible = launcher_scope == LauncherOutputScope::External && mode_visible
+        && current_mode.as_ref().is_some_and(|mode| mode.connector == plan.connector_id)
+        && matches!(&plan.mode_state, dock_profile::DockMode::Docked { connector_id }
+            if connector_id == &plan.connector_id && dock_profile::is_external_connector_name(connector_id));
     if let Some(mode) = current_mode {
-        let editable = steam_skin && !f.app.demo && !f.app.exiting && listed_dropdown_root(bp)
+        let editable = steam_skin && mode_visible && !f.app.demo && !f.app.exiting && listed_dropdown_root(bp)
             && crate::bigpicture::handoff::focused(ctx) && !display_mode_preview_pending(bp);
         let saved_view = display_mode_saved_snapshot(bp,&mode);
         out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution, &saved_view, editable));
@@ -633,8 +644,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             overview.push(responsive_ui_row(bp, f, ctx));
             let mut text_rows = accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, true, Some(ctx));
             let scale = text_rows.remove(0);
+            publish_launcher_output_scope(ctx, launcher_scope);
             let mut rows = steam_launcher_display_rows(overview, scale, bp.settings.display_color_expanded,
-                !bp.settings.display_hdr_protected(), displayed, vib_idx, temp_idx, night_temp_idx);
+                !bp.settings.display_hdr_protected(), displayed, vib_idx, temp_idx, night_temp_idx,
+                launcher_scope, dock_visible);
             if let Some(index) = rows.iter().position(|row| matches!(row, Row::Choice {key, ..} if key == "disp-acc-text-scale")) {
                 rows.insert(index + 1, super::account::view_scale_row(bp, f, Some(ctx)));
                 rows.splice(index + 2..index + 2, scale_preview_actions(bp, ctx));
@@ -956,10 +969,93 @@ fn responsive_ui_row(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Row {
         }))
 }
 
-/// Project the launcher-only Display inventory. Keep the existing effects and
-/// saved values; unavailable capabilities retain an explicit scoped reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LauncherOutputScope {
+    InternalOnly,
+    External,
+    Unknown,
+}
+
+fn launcher_output_scope_key(ctx: &egui::Context) -> Id {
+    Id::unique(("launcher-display-output-scope", ctx.viewport_id()))
+}
+
+fn publish_launcher_output_scope(ctx: &egui::Context, scope: LauncherOutputScope) {
+    let key = launcher_output_scope_key(ctx);
+    let stamp = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+    ctx.data_mut(|data| data.insert_temp(key, (stamp, scope)));
+}
+
+pub(super) fn launcher_output_scope(ctx: &egui::Context) -> LauncherOutputScope {
+    let key = launcher_output_scope_key(ctx);
+    let stamp = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+    ctx.data(|data| data.get_temp::<((u64, u64), LauncherOutputScope)>(key))
+        .filter(|(observed, _)| *observed == stamp)
+        .map(|(_, scope)| scope)
+        .unwrap_or(LauncherOutputScope::Unknown)
+}
+
+fn observed_external_mode(mode: &dock_profile::ModeSnapshot) -> bool {
+    mode.generation != 0 && dock_profile::is_external_connector_name(&mode.connector)
+        && mode.phase != dock_profile::ModePhase::Unavailable
+        && mode.current.is_some_and(|m| valid_exact_output_mode(m) && mode.modes.contains(&m))
+}
+
+/// Visibility proof only: no new settings backend, authorization, or writes.
+/// The existing output sampler yields only active outputs. Use its fresh
+/// observation if available; otherwise only a valid managed external mode
+/// is positive external evidence. Absence/ambiguity is not "internal only".
+#[cfg(any(test, target_os = "linux"))]
+fn classify_launcher_output(cache: Option<&OutputCache>, mode: Option<&dock_profile::ModeSnapshot>,
+    now: Instant, wake: u64, readback_after: Option<Instant>) -> (LauncherOutputScope, bool) {
+    let native = mode.filter(|mode| observed_external_mode(mode));
+    if let Some(cache) = cache.filter(|cache| cache.last_completed_observation(now, wake, readback_after).is_some()
+        && !cache.outputs.is_empty())
+    {
+        let mut external = cache.outputs.iter().filter(|out| dock_profile::is_external_connector_name(&out.id.0));
+        if external.next().is_some() {
+            let matches_mode = native.is_some_and(|native| {
+                let mut matches = cache.outputs.iter().filter(|out| out.id.0 == native.connector);
+                matches.next().is_some_and(|out| native.current.is_some_and(|mode|
+                    out.mode == Some((mode.width, mode.height, mode.mhz))))
+                    && matches.next().is_none()
+            });
+            return (LauncherOutputScope::External, matches_mode);
+        }
+        let mut internal = cache.outputs.iter().filter(|out| out.id.0 == dock_profile::HANDHELD_CONNECTOR);
+        if internal.next().is_some_and(|out| out.mode.is_some()) && internal.next().is_none()
+            && native.is_none()
+        {
+            return (LauncherOutputScope::InternalOnly, false);
+        }
+        return (LauncherOutputScope::Unknown, false);
+    }
+    if native.is_some() { (LauncherOutputScope::External, true) }
+    else { (LauncherOutputScope::Unknown, false) }
+}
+
+fn current_launcher_output_scope(ctx: &egui::Context, mode: Option<&dock_profile::ModeSnapshot>, demo: bool)
+    -> (LauncherOutputScope, bool)
+{
+    if demo { return (LauncherOutputScope::Unknown, false); }
+    #[cfg(target_os = "linux")]
+    {
+        if dock_profile::live_dock_session() {
+            let cache = ctx.data(|data| data.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
+            let (_, readback_after) = panel_change_snapshot();
+            return classify_launcher_output(cache.as_ref(), mode, Instant::now(), current_wake_epoch(), readback_after);
+        }
+    }
+    let _ = (ctx, mode);
+    (LauncherOutputScope::Unknown, false)
+}
+
+/// Project the launcher-only Display inventory. Real external controls are
+/// conditional on actual active output evidence; the common view preferences
+/// and game cap stay reachable regardless of physical mode availability.
 fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_editable: bool,
-    displayed: DisplayColorPersist, vib_idx: usize, temp_idx: usize, night_temp_idx: usize) -> Vec<Row> {
+    displayed: DisplayColorPersist, vib_idx: usize, temp_idx: usize, night_temp_idx: usize,
+    scope: LauncherOutputScope, dock_visible: bool) -> Vec<Row> {
     let mut brightness = Vec::new();
     let mut resolution = Vec::new();
     let mut night = Vec::new();
@@ -1016,8 +1112,16 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
             Row::Toggle { key, .. } if key == "disp-adaptive-brightness" => adaptive_brightness = Some(row),
             Row::Toggle { key, .. } if key == "disp-auto-ui-scale" => auto_ui = Some(row),
             Row::Toggle { key, .. } if key == "disp-auto-image-scale" => auto_image = Some(row),
-            Row::Toggle { key, .. } if key == "disp-auto-resolution" => resolution.push(row),
-            Row::Choice { key, .. } if matches!(key.as_str(), "disp-resolution" | "disp-max-game-resolution") => resolution.push(row),
+            Row::Toggle { key, .. } if key == "disp-auto-resolution" => {
+                if scope == LauncherOutputScope::External { resolution.push(row); }
+            }
+            Row::Choice { key, .. } if key == "disp-resolution" => {
+                if scope == LauncherOutputScope::External { resolution.push(row); }
+            }
+            Row::Choice { key, .. } if key == "disp-max-game-resolution" => resolution.push(row),
+            Row::Choice { key, .. } if key == "disp-dock-scaling" => {
+                if dock_visible { advanced.push(row); }
+            }
             // The managed physical readback is a separate selector even while automatic is active.
             Row::Info { label, value } if label == t!("Resolution") && value == t!("Automatic") => {},
             Row::Toggle { key, note, enabled, .. } if key.starts_with("disp-night-") => {
@@ -1058,12 +1162,14 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
         "disp-auto-ui-scale", t!("Automatically Scale User Interface"),
         unsupported, false, false, act(|_, _, _| {}),
     )));
-    // There is no managed independent internal image-margin operation.
-    // The existing external image policy is separate from the UI/text scale
-    // rows, and even without a live sample its scope must remain explicit.
-    brightness.push(auto_image.unwrap_or_else(|| unavailable_image_scale_row(
-        t!("External display scale not confirmed"),
-    )));
+    // A disconnected external control is not a built-in image operation.
+    // When an external output is positively active, retain the exact existing
+    // image row/action (or its scoped, genuinely unavailable readback).
+    if scope == LauncherOutputScope::External {
+        brightness.push(auto_image.unwrap_or_else(|| unavailable_image_scale_row(
+            t!("External display scale not confirmed"),
+        )));
+    }
     brightness.push(scale);
     night.sort_by_key(|row| match row {
         Row::Toggle { key, .. } if key == "disp-night-use-schedule" => 0,
@@ -1146,7 +1252,8 @@ mod w06_display_controls_tests {
             fixture_choice("disp-night-temp"),
             hdr_readout(color_pass::HdrColorGuard::HDR_ACTIVE, Some(true)),
         ];
-        let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false, DisplayColorPersist::default(), 5, 7, 2);
+        let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false, DisplayColorPersist::default(), 5, 7, 2,
+            LauncherOutputScope::External, true);
         assert!(matches!(&rows[0], Row::Choice {
             key, label, value, note, at_start: true, at_end: true, slider_fraction: None,
             wide_slider: Some(WideSlider { kind: WideSliderKind::Brightness, enabled: false, .. }), ..
@@ -1169,9 +1276,41 @@ mod w06_display_controls_tests {
     }
 
     #[test]
+    fn w50_launcher_display_hides_only_disconnected_external_controls() {
+        for scope in [LauncherOutputScope::InternalOnly, LauncherOutputScope::Unknown, LauncherOutputScope::External] {
+            let rows = vec![
+                unavailable_brightness_row(t!("Backlight unavailable")),
+                fixture_choice("disp-refresh-rate"),
+                toggle("disp-auto-resolution", "resolution", "help", true, act(|_,_,_| {})),
+                fixture_choice("disp-resolution"),
+                fixture_choice("disp-max-game-resolution"),
+                toggle("disp-auto-ui-scale", "ui scale", "", true, act(|_,_,_| {})),
+                unavailable_image_scale_row(t!("External display scale not confirmed")),
+                fixture_choice("disp-dock-scaling"),
+                toggle("disp-night-mode", "Night", "", false, act(|_,_,_| {})),
+            ];
+            let external = scope == LauncherOutputScope::External;
+            let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, true,
+                DisplayColorPersist::default(), 5, 7, 2, scope, external);
+            let keys: Vec<_> = rows.iter().filter_map(|row| match row {
+                Row::Choice { key, .. } | Row::Toggle { key, .. } | Row::Button { key, .. } => Some(key.as_str()),
+                _ => None,
+            }).collect();
+            let cap = keys.iter().position(|key| *key == "disp-max-game-resolution").unwrap();
+            assert_eq!(keys[cap + 1], "disp-auto-ui-scale");
+            assert_eq!(keys[cap + if external {3} else {2}], "disp-acc-text-scale");
+            for key in ["disp-auto-resolution", "disp-resolution", "disp-auto-image-scale", "disp-dock-scaling"] {
+                assert_eq!(keys.iter().filter(|value| **value == key).count(), usize::from(external));
+            }
+            assert!(rows.iter().any(|row| matches!(row, Row::Toggle { key, on: true, enabled: true, .. } if key == "disp-auto-ui-scale")));
+        }
+    }
+
+    #[test]
     fn w06_display_controls_color_and_temperature_are_real_ranges() {
         let rows = steam_launcher_display_rows(vec![fixture_choice("disp-vibrancy"), fixture_choice("disp-color-temp")],
-            fixture_choice("disp-acc-text-scale"), true, true, DisplayColorPersist::default(), 5, 7, 2);
+            fixture_choice("disp-acc-text-scale"), true, true, DisplayColorPersist::default(), 5, 7, 2,
+            LauncherOutputScope::Unknown, false);
         for (key_expected, expected_steps) in [("disp-vibrancy", DISPLAY_VIBRANCY_STEPS.len()),
                 ("disp-color-temp", color_pass::DISPLAY_TEMP_STEPS_K.len())] {
             assert!(rows.iter().any(|r| matches!(r, Row::Choice { key, wide_slider: Some(WideSlider { steps, enabled: true, .. }), .. }
@@ -2323,6 +2462,31 @@ mod w43_image_scale_scope_tests {
         receipt.requested = Some(plan.clone());
         receipt.detail = format!("{}: confirmed", plan.connector_id);
         receipt
+    }
+
+    #[test]
+    fn w50_active_output_projection_requires_actual_fresh_output_evidence() {
+        use LauncherOutputScope::*;
+        let now = Instant::now();
+        let internal = fixture_cache(now, "DSI-1");
+        let external = fixture_cache(now, "DP-1");
+        let snap = ModeSnapshot { generation: 7, connector: "DP-1".into(),
+            current: Some(OutputMode {width:3840,height:2160,mhz:60000}),
+            modes: vec![OutputMode {width:3840,height:2160,mhz:60000}],
+            automatic: true, ticket: None, phase: ModePhase::Idle, remaining_ms: 0, detail: String::new() };
+        assert_eq!(classify_launcher_output(Some(&internal),None,now,12,None), (InternalOnly,false));
+        assert_eq!(classify_launcher_output(Some(&internal),Some(&snap),now,12,None), (Unknown,false));
+        assert_eq!(classify_launcher_output(Some(&external),Some(&snap),now,12,None), (External,true));
+        assert_eq!(classify_launcher_output(Some(&external),None,now,12,None), (External,false));
+        let mut wrong = snap.clone(); wrong.connector = "HDMI-A-1".into();
+        assert_eq!(classify_launcher_output(Some(&external),Some(&wrong),now,12,None), (External,false));
+        let mut old_mode = external.clone(); old_mode.outputs[0].mode = Some((1920,1080,60000));
+        assert_eq!(classify_launcher_output(Some(&old_mode),Some(&snap),now,12,None), (External,false));
+        assert_eq!(classify_launcher_output(Some(&internal),None,now,13,None), (Unknown,false));
+        assert_eq!(classify_launcher_output(Some(&internal),None,now + Duration::from_secs(7),12,None), (Unknown,false));
+        assert_eq!(classify_launcher_output(None,Some(&snap),now,12,None), (External,true));
+        let mut duplicate = external.clone(); duplicate.outputs.extend(external.outputs.clone());
+        assert_eq!(classify_launcher_output(Some(&duplicate),Some(&snap),now,12,None), (External,false));
     }
 
     #[test]
