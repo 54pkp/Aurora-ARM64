@@ -29,6 +29,13 @@ pub(crate) struct BackdropBlur {
 impl BackdropBlur {
     pub(crate) fn sigma_points(self) -> f32 { self.sigma_points }
 
+    /// Admission for native callbacks without constructing Gaussian weights
+    /// in the UI pass. The renderer still validates its actual mapping.
+    pub(crate) fn supports_ppp(self, ppp: f32) -> bool {
+        let limit = if self.launcher_qam { MAX_RADIUS } else { BASE_RADIUS };
+        BlurKernel::validated_sigma(self.sigma_points, ppp, limit).is_some()
+    }
+
     pub(crate) fn kernel(self, pixels_per_point: f32) -> Option<BlurKernel> {
         let sigma_points = self.sigma_points();
         let mut kernel = if self.launcher_qam {
@@ -294,7 +301,7 @@ impl BlurKernel {
         Self::with_radius_limit(sigma_points, ppp, MAX_RADIUS, true)
     }
 
-    fn with_radius_limit(sigma_points: f32, ppp: f32, limit: usize, preserve_destination_alpha: bool) -> Option<Self> {
+    fn validated_sigma(sigma_points: f32, ppp: f32, limit: usize) -> Option<f32> {
         let sigma = sigma_points * ppp;
         if !sigma.is_finite()
             || !ppp.is_finite()
@@ -304,6 +311,11 @@ impl BlurKernel {
         {
             return None;
         }
+        Some(sigma)
+    }
+
+    fn with_radius_limit(sigma_points: f32, ppp: f32, limit: usize, preserve_destination_alpha: bool) -> Option<Self> {
+        let sigma = Self::validated_sigma(sigma_points, ppp, limit)?;
         let radius = (3.0 * sigma).ceil() as usize;
         let mut weights = [0.0; MAX_RADIUS + 1];
         for (i, w) in weights.iter_mut().take(radius + 1).enumerate() {
