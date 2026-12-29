@@ -1952,11 +1952,10 @@ fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> 
 fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
     person: &model::voice::Participant) -> &'static str {
     let own = person.steam_id == state.steam_id;
-    // A remote speaker's own mute/deafen signal and the local preference
-    // are different facts; the per-person setting row continues to display
-    // local playback mute separately, never as their remote mic status.
-    if if own { call.deaf } else { person.deaf } { t!("Sound off") }
-    else if if own { call.muted } else { person.muted || person.no_mic } { t!("Muted") }
+    // Listening and emitting audio are independent. Remote playback mute
+    // is a local preference; it never becomes the remote microphone state.
+    if if own { call.muted } else { person.muted } { t!("Muted") }
+    else if !own && person.no_mic { t!("Microphone unavailable") }
     else if call.phase == CallPhase::InCall && person.talking
         && if own { call.mic_problem.is_none() && activity_route_current(state, scope, true) }
         else { person.stream_revision != 0 && !call.deaf && call.speaker_problem.is_none()
@@ -1965,6 +1964,12 @@ fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
             && sane_volume(state.voice_settings.volume_of(person.steam_id)) > 0.0
             && activity_route_current(state, scope, false) } { t!("Talking") }
     else { t!("In voice chat") }
+}
+
+fn participant_sound_status(state: &State, call: &Call,
+    person: &model::voice::Participant) -> Option<&'static str> {
+    let sound_off = if person.steam_id == state.steam_id { call.deaf } else { person.deaf };
+    sound_off.then(|| t!("Sound off"))
 }
 
 fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel,
@@ -2022,7 +2027,8 @@ fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Pane
         let own = id == state.steam_id;
         let name = if own { t!("You").to_string() } else { state.persona(id).display_name() };
         let status = participant_label(state, scope, call, person);
-        panel.card(bp, ui, voice_id((scope, id, "participant-readout")), &name, Some(status), None,
+        let sound = participant_sound_status(state, call, person);
+        panel.card(bp, ui, voice_id((scope, id, "participant-readout")), &name, Some(status), sound,
             false, false);
         if own || !live { continue; }
         let stream_revision = person.stream_revision;
@@ -2040,7 +2046,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Pane
         }));
         if let Some(press) = panel.settings_row(bp, ui, key.with("mute"),
             if muted { t!("Unmute for me") } else { t!("Mute for me") },
-            None, Some(if muted { t!("Muted") } else { t!("On") }), ready, press) {
+            None, muted.then(|| t!("Muted")), ready, press) {
             controls.choose(Intent::Settings(press));
         }
         if stream_revision == 0 { panel.text(ui, t!("Waiting for this participant’s audio stream."), false); }
@@ -3026,7 +3032,9 @@ mod tests {
             state.voice_settings.output_volume = 1.0;
             state.voice.call.as_mut().unwrap().deaf = true;
             assert_eq!(label(&state, next, &remote), t!("In voice chat"));
-            assert_eq!(label(&state, next, &own), t!("Sound off"));
+            assert_eq!(label(&state, next, &own), t!("Talking"));
+            assert_eq!(participant_sound_status(&state, state.voice.call.as_ref().unwrap(), &own),
+                Some(t!("Sound off")));
             state.voice.call.as_mut().unwrap().deaf = false;
             state.voice.call.as_mut().unwrap().speaker_problem = Some("fixture".into());
             assert_eq!(label(&state, next, &remote), t!("In voice chat"));
@@ -3043,6 +3051,69 @@ mod tests {
             });
             assert_eq!(label(&state, next, &remote), t!("In voice chat"));
             assert_eq!(label(&state, next, &own), t!("In voice chat"));
+        }
+    }
+
+    #[test]
+    fn w52_voice_participant_status_columns_do_not_overlap() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for width in [254.0, 684.0] {
+                    let card = VoiceCardLayout::new(ui, width, 480.0, scale,
+                        "FixtureLongParticipantName_01234567890123456789",
+                        Some(t!("Talking")), Some(t!("Sound off")));
+                    let detail = card.detail.as_ref().unwrap();
+                    let sound = card.value.as_ref().unwrap();
+                    assert!(!detail.elided && !sound.elided);
+                    let bounds = [
+                        Rect::from_min_size(pos2(card.title_pos.x, card.title_pos.y), card.title.size()),
+                        Rect::from_min_size(pos2(card.detail_pos.x, card.detail_pos.y), detail.size()),
+                        Rect::from_min_size(pos2(card.value_pos.x, card.value_pos.y), sound.size()),
+                    ];
+                    let card_bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, card.height));
+                    assert!(bounds.iter().all(|r| card_bounds.contains_rect(*r)));
+                    for (i, field) in bounds.iter().enumerate() {
+                        assert!(bounds[i + 1..].iter().all(|other| !field.intersects(*other)));
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_voice_listening_and_microphone_readouts_are_independent() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, scope) = w17_state(target);
+            let own = model::voice::Participant { steam_id: session.account, talking: true,
+                ..Default::default() };
+            let mut remote = model::voice::Participant { steam_id: 9, stream_revision: 4,
+                talking: true, deaf: true, ..Default::default() };
+            state.voice_settings.readback.capture = Some((scope, 8));
+            state.voice_settings.readback.input_device.verified_route = Some((scope, "a".into()));
+            state.voice_settings.readback.output_device.verified_route = Some((scope, "a".into()));
+            state.voice.call.as_mut().unwrap().muted = false;
+            let shown = |s: &State, p: &model::voice::Participant| {
+                let call = s.voice.call.as_ref().unwrap();
+                (participant_label(s, scope, call, p), participant_sound_status(s, call, p))
+            };
+            // The remote has turned off their own speakers; we can still hear them.
+            assert_eq!(shown(&state, &remote), (t!("Talking"), Some(t!("Sound off"))));
+            remote.muted = true;
+            assert_eq!(shown(&state, &remote), (t!("Muted"), Some(t!("Sound off"))));
+            remote.muted = false;
+            remote.no_mic = true;
+            assert_eq!(shown(&state, &remote), (t!("Microphone unavailable"), Some(t!("Sound off"))));
+            remote.no_mic = false;
+            state.voice.call.as_mut().unwrap().deaf = true;
+            assert_eq!(shown(&state, &remote), (t!("In voice chat"), Some(t!("Sound off"))));
+            assert_eq!(shown(&state, &own), (t!("Talking"), Some(t!("Sound off"))));
+            state.voice.call.as_mut().unwrap().muted = true;
+            assert_eq!(shown(&state, &own), (t!("Muted"), Some(t!("Sound off"))));
+            state.voice.call.as_mut().unwrap().muted = false;
+            state.voice_settings.readback.capture = None;
+            assert_eq!(shown(&state, &own), (t!("In voice chat"), Some(t!("Sound off"))));
         }
     }
 
