@@ -6302,7 +6302,7 @@ struct LibrarySortRow {
     achievements: Option<(u32,u32)>,
     item: super::steam_ui::library::LibraryCapsuleItem,
     playtime_mins: u32,
-    size_bytes: u64,
+    sort_now: Option<u64>,
 }
 
 impl LibrarySortRow {
@@ -6310,13 +6310,14 @@ impl LibrarySortRow {
         library_search::LibrarySortKey {
             app_id: self.item.app_id,
             title: &self.item.title,
-            last_played: self.item.last_played_unix.unwrap_or(0),
+            last_played: library_search::validated_past_timestamp(self.item.last_played_unix, self.sort_now).unwrap_or(0),
             playtime_mins: self.playtime_mins,
-            size_bytes: self.size_bytes,
+            size: self.item.size_fact,
             release_date: self.meta.release.unwrap_or(0),
             review_score: self.meta.review_percent,
             metacritic: self.meta.metacritic,
-            acquired: self.meta.acquired,
+            acquired: library_search::validated_past_timestamp(self.item.acquired_unix, self.sort_now)
+                .and_then(|ts| u32::try_from(ts).ok()),
             friends: self.friends,
             achievements: self.achievements,
         }
@@ -6368,7 +6369,7 @@ fn order_steam_library_rows(
             rows,
             |row| {
                 let item = &row.item;
-                (item.app_id, item.title.as_str(), item.installed, item.last_played_unix.unwrap_or(0))
+                (item.app_id, item.title.as_str(), item.installed, row.sort_key().last_played)
             },
             |id| aliases.and_then(|a| a.get(&id)).map(Vec::as_slice).unwrap_or_default(),
         );
@@ -6396,10 +6397,11 @@ mod w22_library_search_sort {
                 app_id, focus_id: Id::unique(("bp-lib", app_id)), title, installed,
                 update_pending: false, running: false, soundtrack: false,
                 last_played_unix: (recent != 0).then_some(recent), never_played: recent == 0,
+                size_fact: library_search::LibrarySizeFact::from_observation(installed, None), acquired_unix: None,
                 full_controller: false, deck_badge: CapsuleDeckBadge::None,
             },
             meta: model::LibrarySortMetadata { release, review_percent: review, ..Default::default() },
-            friends: None, achievements: None, playtime_mins: 0, size_bytes: 0,
+            friends: None, achievements: None, playtime_mins: 0, sort_now: Some(u64::MAX),
         }
     }
 
@@ -7031,6 +7033,7 @@ struct SteamLibraryInputs {
     ready_apps: std::collections::BTreeSet<AppId>,
     shortcut_view: super::steam_ui::library::ShortcutView,
     shortcut_revision: u64,
+    sort_now: Option<u64>,
 }
 
 fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibraryInputs {
@@ -7051,7 +7054,8 @@ fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLib
     let ready_apps=if steam_filter.ready_only && super::steam_ui::library::uses_steam_facets(bp.steam_library_tab) {
         actual_ready_apps(bp,f,&folders)
     }else{Default::default()};
-    SteamLibraryInputs { folders,sources,draw_deck_badges,steam_filter,explicit_search_sort,ready_apps,shortcut_view,shortcut_revision }
+    let sort_now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs());
+    SteamLibraryInputs { folders,sources,draw_deck_badges,steam_filter,explicit_search_sort,ready_apps,shortcut_view,shortcut_revision,sort_now }
 }
 
 fn shortcut_revision(f:&Frame,sources:&SteamLibrarySources)->u64 {
@@ -7183,11 +7187,23 @@ pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
     let inputs = steam_library_inputs(bp, ui, f);
     let fp = steam_library_fingerprint(bp, f, &inputs, collect_languages);
     let key = Id::unique(("steam-library-model", bp.in_game(), collect_languages));
-    if let Some(model) = ui.ctx().data(|d| d.get_temp::<LibraryModelCache>(key)).and_then(|c| c.matching(fp)) {
+    let sort_now = inputs.sort_now;
+    let clock_key = key.with("sort-clock");
+    let cached = ui.ctx().data(|d| {
+        let clock = d.get_temp::<library_search::SortClockWindow>(clock_key)?;
+        if !clock.matches(sort_now) { return None; }
+        d.get_temp::<LibraryModelCache>(key)?.matching(fp)
+    });
+    if let Some(model) = cached {
         return model;
     }
     let model = std::sync::Arc::new(build_steam_library_projection(bp, ui, f, collect_languages, inputs));
-    ui.ctx().data_mut(|d| d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone() }));
+    let clock = library_search::SortClockWindow::new(sort_now,
+        model.games.iter().flat_map(|item| [item.last_played_unix, item.acquired_unix]).flatten());
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone() });
+        d.insert_temp(clock_key, clock);
+    });
     model
 }
 
@@ -7466,7 +7482,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     use std::collections::{BTreeSet, HashMap};
 
     let owner = f.app.state.steam_id;
-    let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, explicit_search_sort, sources,ready_apps,shortcut_view,shortcut_revision } = inputs;
+    let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, explicit_search_sort, sources,ready_apps,shortcut_view,shortcut_revision,sort_now } = inputs;
     let installed_map = folders.ready.get();
     let SteamLibrarySources { favorites, hidden, collections: steam_collections, imported,
         discovered, shortcut_rows, shortcut_stops, shortcut_history, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
@@ -7679,7 +7695,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         if filtered_collection_root && game { eligible_collection_members.insert(e.app_id); }
         if !in_tab { continue; }
         let minutes = played.minutes.unwrap_or(0).min(u64::from(u32::MAX)) as u32;
-        let size_bytes = valid.map_or(0, |g| g.size_on_disk);
+        let size_fact = library_search::LibrarySizeFact::from_observation(installed_local, valid.map(|g| g.size_on_disk));
         let deck = e.owned.map_or(0, |o| o.deck);
         let update_pending = matches!(
             local_copy.map(|g| g.state),
@@ -7698,6 +7714,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 running: f.app.state.playing == Some(e.app_id),
                 soundtrack,
                 last_played_unix: played.last,
+                acquired_unix: e.owned.and_then(|o| o.library_sort.acquired).map(u64::from),
+                size_fact,
                 never_played: played.never,
                 full_controller: game && e.owned.is_some_and(|o| o.categories.contains(&28)),
                 deck_badge: if soundtrack || !draw_deck_badges {
@@ -7707,7 +7725,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 },
             },
             playtime_mins: minutes,
-            size_bytes,
+            sort_now,
         });
     }
 
@@ -27331,12 +27349,14 @@ mod steam_skin_screens_tests {
                 running: false,
                 soundtrack: false,
                 last_played_unix: None,
+                acquired_unix: None,
+                size_fact: Default::default(),
                 never_played: false,
                 deck_badge: steam_capsule_deck_badge(deck),
                 full_controller: false,
             },
             playtime_mins: 0,
-            size_bytes: 0,
+            sort_now: Some(u64::MAX),
         };
 
         for mode in [ReleaseDate, ReviewScore] {

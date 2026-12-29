@@ -210,6 +210,8 @@ pub(crate) struct LibraryCapsuleItem {
     pub soundtrack: bool,
     /// Already scoped to the selected account by the Library model builder.
     pub last_played_unix: Option<u64>,
+    pub acquired_unix: Option<u64>,
+    pub size_fact: super::super::screens::library_search::LibrarySizeFact,
     /// True only for confirmed zero playtime, never for missing account history.
     pub never_played: bool,
     pub deck_badge: CapsuleDeckBadge,
@@ -4187,6 +4189,10 @@ fn draw_capsule_grid(
     let today = calendar.map(|(day, _)| day);
     let date_h = recent_date_strip_height(metrics.card_w, metrics.row_gap);
     let timestamp = |idx: usize| recent_card_timestamp(model.games[idx].last_played_unix, recent_now);
+    let metric_mode = (model.explicit_search_sort.is_some() || model.search_query.trim().is_empty()).then(|| model.current_sort())
+        .filter(|mode| matches!(mode, LibrarySortMode::Size | LibrarySortMode::AddedDate));
+    let metric_caption = |idx: usize| metric_mode.and_then(|mode|
+        library_metric_caption(&model.games[idx], mode, input.wall_unix));
 
     // Focus::end assigns the default after this grid paints. On that first frame do not
     // decorate the combined cover-and-caption hit box; the next frame draws the cover rim.
@@ -4286,7 +4292,8 @@ fn draw_capsule_grid(
         };
         Rect::from_min_size(pos2(left + x, top + y), card_size)
     };
-    let tile = |index: usize| recent_tile_target(card(index), date_h, timestamp(index).is_some());
+    let tile = |index: usize| recent_tile_target(card(index), date_h,
+        metric_mode.is_some() || timestamp(index).is_some());
     // Keep the saved identity while physical scrolling or its tail owns the
     // offset. An off-screen returned card reveals only after motion settles.
     let (recovering, manual_owner) = if interactive {
@@ -4479,7 +4486,9 @@ fn draw_capsule_grid(
                     focused: false, rim: None, badges: badges.standard,
                     date: None, reserve_date_strip: false,
                 }, None, badges.demo, false);
-            if let Some(unix) = timestamp(item_idx) {
+            if let Some(text) = metric_caption(item_idx) {
+                paint_library_metric_strip(ui.painter(), shown, date_h, &text, false, s);
+            } else if let Some(unix) = timestamp(item_idx) {
                 if let Some(unit) = measured {
                     let date = format_recent_card_date(unix, today);
                     gallery_paint::paint_recent_date_strip(ui.painter(), shown, false, unit, Some(&date));
@@ -4579,6 +4588,10 @@ fn draw_capsule_grid(
                         reference.is_some() && quiet_portrait_edge && ui.is_enabled());
                 }
             }
+            if let Some(text) = metric_caption(item_idx) {
+                // Keep the metric within this row's existing caption budget.
+                paint_library_metric_strip(ui.painter(), shown, date_h, &text, true, s);
+            }
             if ready_material.is_none() {
                 // Fallback, accessibility and unsettled focus retain the ordinary ring.
                 paint_cover_focus(ui.painter(), painted, clip, s,
@@ -4664,8 +4677,7 @@ fn recent_tile_target(cover: Rect, height: f32, has_date: bool) -> Rect {
 }
 
 fn recent_card_timestamp(last: Option<u64>, now: Option<u64>) -> Option<u64> {
-    let now = now?;
-    last.filter(|&ts| ts != 0 && ts <= now)
+    super::super::screens::library_search::validated_past_timestamp(last, now)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4774,6 +4786,35 @@ fn format_recent_card_date(unix: u64, today: Option<RecentCalendarDay>) -> std::
     }
     let RecentCalendarDay { year, month, day } = played;
     format_recent_calendar_date(i64::from(year), u32::from(month), u32::from(day), year != today.year).into()
+}
+
+fn library_metric_caption(item: &LibraryCapsuleItem, mode: LibrarySortMode,
+    now: Option<u64>) -> Option<std::borrow::Cow<'static, str>>
+{
+    use super::super::screens::library_search::LibrarySizeFact;
+    Some(match mode {
+        LibrarySortMode::Size => match item.size_fact {
+            LibrarySizeFact::Known(bytes) => ui::bytes(bytes).into(),
+            LibrarySizeFact::InstalledUnknown => t!("Unknown").into(),
+            LibrarySizeFact::NotInstalled => t!("Not installed").into(),
+        },
+        LibrarySortMode::AddedDate => match recent_card_timestamp(item.acquired_unix, now) {
+            Some(unix) => format_recent_card_date(unix, None),
+            None => t!("Unknown").into(),
+        },
+        _ => return None,
+    })
+}
+
+fn paint_library_metric_strip(p: &Painter, cover: Rect, height: f32,
+    text: &str, focused: bool, s: f32)
+{
+    let rect = recent_date_strip_rect(cover, height);
+    let clip = rect.intersect(p.clip_rect());
+    if clip.is_positive() {
+        super::library_material_paint::paint_recent_date_face(
+            &p.with_clip_rect(clip), rect, s, focused, Some(text));
+    }
 }
 
 fn paint_recent_date_strip(
@@ -9548,6 +9589,7 @@ mod tests {
                 title: titles.get(idx).map_or_else(|| long_title.clone(), |title| (*title).to_owned()),
                 installed: false, update_pending: false, running: false, soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::None,
                 full_controller: false,
@@ -9847,6 +9889,7 @@ mod tests {
                 title: format!("Anonymous multirow game {idx}"),
                 installed: false, update_pending: false, running: false, soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::None,
                 full_controller: false,
@@ -10495,6 +10538,7 @@ mod tests {
                 running: true,
                 soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::Verified,
                 full_controller: false,
@@ -10508,6 +10552,7 @@ mod tests {
                 running: false,
                 soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::Playable,
                 full_controller: false,
@@ -10521,6 +10566,7 @@ mod tests {
                 running: false,
                 soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::Unsupported,
                 full_controller: false,
@@ -10534,6 +10580,7 @@ mod tests {
                 running: false,
                 soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::None,
                 full_controller: false,
@@ -12120,6 +12167,7 @@ mod tests {
             model.games = (0..59u32).map(|i| LibraryCapsuleItem {
                 app_id: 9000+i, focus_id: Id::new(("w196-fixture",i)),
                 title: format!("item {i}"), soundtrack: album, installed: !album,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None, never_played: true, ..proto.clone()
             }).collect();
             model.sort_mode = LibrarySortMode::Recent;
@@ -15729,6 +15777,7 @@ mod tests {
             running: false,
             soundtrack: true,
             never_played: false,
+            acquired_unix: None, size_fact: Default::default(),
             last_played_unix: None,            deck_badge: CapsuleDeckBadge::None,
             full_controller: false,
         }];
@@ -15784,6 +15833,7 @@ mod tests {
                 update_pending: false,
                 running: false,
                 soundtrack: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 never_played: false,
                 deck_badge: CapsuleDeckBadge::Verified,
@@ -15797,6 +15847,7 @@ mod tests {
                 update_pending: false,
                 running: false,
                 soundtrack: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 never_played: false,
                 deck_badge: CapsuleDeckBadge::Verified,
@@ -16022,4 +16073,29 @@ fn w50_focus_raster_reuses_exact_source_across_scale_without_readmitting_stale_j
     cache.bind(other_owner);
     assert!(!cache.accepts(owner, key, &source));
     assert!(cache.take_reusable_source(source_key, &source).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_library_size_added_caption_uses_same_verified_facts() {
+    use super::super::screens::library_search::LibrarySizeFact;
+    let mut item = LibraryCapsuleItem {
+        app_id: 8_752_001, focus_id: Id::new("w52-metric-caption"), title: "Synthetic".into(),
+        installed: true, update_pending: false, running: false, soundtrack: false,
+        never_played: false, last_played_unix: Some(88), acquired_unix: Some(100),
+        size_fact: LibrarySizeFact::Known(4096), full_controller: false, deck_badge: CapsuleDeckBadge::None,
+    };
+    assert_eq!(library_metric_caption(&item, LibrarySortMode::Size, Some(150)).as_deref(),
+        Some(ui::bytes(4096).as_str()));
+    assert_eq!(library_metric_caption(&item, LibrarySortMode::AddedDate, Some(150)),
+        Some(format_recent_card_date(100, None)));
+    assert_eq!(library_metric_caption(&item, LibrarySortMode::AddedDate, Some(99)).as_deref(),
+        Some(t!("Unknown")));
+    item.size_fact = LibrarySizeFact::InstalledUnknown;
+    assert_eq!(library_metric_caption(&item, LibrarySortMode::Size, Some(150)).as_deref(),
+        Some(t!("Unknown")));
+    item.size_fact = LibrarySizeFact::NotInstalled;
+    assert_eq!(library_metric_caption(&item, LibrarySortMode::Size, Some(150)).as_deref(),
+        Some(t!("Not installed")));
+    assert!(library_metric_caption(&item, LibrarySortMode::Recent, Some(150)).is_none());
 }
