@@ -557,6 +557,7 @@ impl ArticleFlow {
         let to=self.blocks.iter().find(|b|b.id==from.id)?;
         let offset=scroll-from.start;
         let target=match (&from.galley,&to.galley) {
+            (Some(a),Some(b)) if Arc::ptr_eq(a, b) => to.start + offset,
             (Some(a),Some(b)) if a.job.text==b.job.text=>{
                 let mut index=0usize;
                 let mut anchor=None;
@@ -581,14 +582,43 @@ impl ArticleFlow {
         };
         (target.is_finite()).then_some(target-scroll)
     }
+    fn reflow_scroll(&self, old: &Self, pos: f32, target: f32) -> Option<(f32, f32)> {
+        if !pos.is_finite() || !target.is_finite() {
+            return None;
+        }
+        let shift = self.delta(old, pos).filter(|d| d.abs() > 0.5).unwrap_or(0.0);
+        // A queued page/drag scroll can target a different paragraph than the
+        // current one. The reflow between them need not be the same (e.g. a
+        // resized inline image). Map both coordinates against the drawn flow.
+        let goal_shift = (target != pos).then(|| self.delta(old, target)).flatten();
+        if shift == 0.0 && goal_shift.is_none_or(|d| d.abs() <= 0.5) {
+            return None;
+        }
+        let next_pos = (pos + shift).max(0.0);
+        let next_target = if target == pos {
+            next_pos
+        } else if target <= 0.0 {
+            0.0
+        } else {
+            let mapped = (target + goal_shift.unwrap_or(shift)).max(0.0);
+            if (target > pos && mapped < next_pos) || (target < pos && mapped > next_pos) {
+                // Reordered blocks cannot turn a pending scroll around.
+                (target + shift).max(0.0)
+            } else {
+                mapped
+            }
+        };
+        Some((next_pos, next_target))
+    }
+
     pub(super) fn apply(self,bp:&mut BigPicture,ctx:&egui::Context,key:Id,active:bool){
         if !active || ctx.current_pass_index()!=0 || ctx.will_discard(){return;}
         let previous=ctx.data(|d|d.get_temp::<Self>(key));
         if let Some(old)=previous.as_ref() {
             let scroll=bp.scroller("page");
-            if let Some(delta)=self.delta(old,scroll.pos).filter(|d|d.abs()>0.5){
-                scroll.pos=(scroll.pos+delta).max(0.0);
-                scroll.target=(scroll.target+delta).max(0.0);
+            if let Some((pos, target)) = self.reflow_scroll(old, scroll.pos, scroll.target) {
+                scroll.pos = pos;
+                scroll.target = target;
                 ctx.request_repaint();
             }
         }
@@ -1697,6 +1727,7 @@ mod tests {
             new.text(body,150.0,narrow);
             let delta = new.delta(&old,anchor).expect("same article character is retained");
             assert!(delta > 50.0);
+            assert_eq!(new.reflow_scroll(&old, 0.0, anchor), Some((0.0, anchor + delta)));
             let wrong = ArticleFlow::new(scope.with("other"),2);
             assert_eq!(wrong.delta(&old,anchor),None);
             let mut changed = ArticleFlow::new(scope,3);
@@ -1740,6 +1771,51 @@ mod tests {
         let mut other_visit = resized.clone();
         other_visit.scope = scope.with("another-visit");
         assert_eq!(other_visit.delta(&old, 120.0), None);
+    }
+
+    #[test]
+    fn w52_news_reflow_maps_in_flight_scroll_endpoints_independently() {
+        let scope = Id::new("article-in-flight-scroll");
+        let headline = scope.with("headline");
+        let image = scope.with("inline-reserved-image");
+        let paragraph = scope.with("paragraph-after-image");
+        let mut old = ArticleFlow::new(scope, 40);
+        old.extent(headline, 40.0, 140.0);
+        old.extent(image, 150.0, 275.0);
+        old.extent(paragraph, 290.0, 480.0);
+
+        // A larger scale changes the geometry of the space between the
+        // current viewport and the queued scroll destination.
+        let mut resized = ArticleFlow::new(scope, 41);
+        resized.extent(headline, 60.0, 170.0);
+        resized.extent(image, 190.0, 395.0);
+        resized.extent(paragraph, 410.0, 690.0);
+        assert_eq!(resized.reflow_scroll(&old, 80.0, 345.0), Some((100.0, 465.0)));
+        assert_eq!(resized.reflow_scroll(&old, 345.0, 80.0), Some((465.0, 100.0)));
+        assert_eq!(resized.reflow_scroll(&old, 0.0, 345.0), Some((0.0, 465.0)));
+        assert_eq!(resized.reflow_scroll(&old, 80.0, 0.0), Some((100.0, 0.0)));
+        assert_eq!(resized.reflow_scroll(&old, 80.0, 80.0), Some((100.0, 100.0)));
+
+        // No corrective scroll or wake when the image loads into its
+        // reserved box without moving the reading layout.
+        let mut decoded = old.clone();
+        decoded.frame = 41;
+        assert_eq!(decoded.reflow_scroll(&old, 80.0, 345.0), None);
+
+        let mut other = resized.clone();
+        other.scope = scope.with("another-visit");
+        assert_eq!(other.reflow_scroll(&old, 80.0, 345.0), None);
+        assert_eq!(old.reflow_scroll(&old, 80.0, 345.0), None);
+        assert_eq!(resized.reflow_scroll(&old, f32::NAN, 345.0), None);
+
+        // A removed/reordered destination has no valid semantic transfer.
+        // An otherwise valid visible anchor retains the old pixel intent.
+        let mut changed = ArticleFlow::new(scope, 41);
+        changed.extent(headline, 200.0, 320.0);
+        changed.extent(scope.with("replacement"), 410.0, 690.0);
+        assert_eq!(changed.reflow_scroll(&old, 80.0, 345.0), Some((240.0, 505.0)));
+        changed.extent(paragraph, 20.0, 170.0);
+        assert_eq!(changed.reflow_scroll(&old, 80.0, 345.0), Some((240.0, 505.0)));
     }
 
     #[test]

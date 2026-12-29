@@ -52,19 +52,22 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         let Some(frame) = frame else {
             return disclose_warning(summary(t!("Unknown")), warning, false, state.online());
         };
-        let sampled = exact_worker_readback(&frame, state.steam_id, state.launch_epoch);
+        let mode = if !frame.queue_published && mode == SnapshotMode::Ready && state.online() {
+            SnapshotMode::CatalogPending
+        } else { mode };
+        let sampled = current_worker_readback(&frame, state.steam_id, state.launch_epoch, mode, |job| {
+            downloads.native_throughput(state, job).and_then(|view| view.rates)
+        });
         let worker = frame.worker.map(|(id, _)| WorkerView {
             id,
             sampled_this_job: sampled.is_some(),
             pause: PauseHint::from_snapshot(held.paused_for_game(id),
                 held.paused.as_ref().is_some_and(|(app, _)| *app == id)),
         });
-        let mode = if !frame.queue_published && mode == SnapshotMode::Ready && state.online() {
-            SnapshotMode::CatalogPending
-        } else { mode };
+        let show_bits = downloads.tv_settings().show_bits;
         let rows = project_with_receipt(state, &held_rows, worker, mode, &frame.upcoming, |id| {
             frame.last_result.is_some_and(|r| r.app == id)
-        }, |bytes| downloads.tv_rate(bytes), sampled);
+        }, |bytes| observed_wire_rate(bytes, show_bits, |n| downloads.tv_rate(n)), sampled);
         disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -83,6 +86,51 @@ fn exact_worker_readback(
     (app != 0 && job != 0 && owner != 0 && epoch != 0
         && (current.app, current.job, current.owner, current.login_epoch) == (app, job, owner, epoch))
         .then_some(current.metrics)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn current_worker_readback(
+    frame: &crate::builtin::downloads::NativeQueueFrame,
+    owner: model::SteamId,
+    epoch: u64,
+    mode: SnapshotMode,
+    fresh_rates: impl FnOnce(&crate::builtin::downloads::NativeTransfer) -> Option<(u64, u64)>,
+) -> Option<TransferReadback> {
+    let mut sample = exact_worker_readback(frame, owner, epoch)?;
+    let expected = (sample.network_bps, sample.disk_bps);
+    // Same-job cached amounts and a pause reason remain useful after the
+    // graph's last real tick expires or the worker has not yet republished
+    // after resume. Do not mistake its retained speed window for live I/O.
+    let rates = if mode == SnapshotMode::Ready && expected != (0, 0)
+        && !matches!(sample.phase, TransferActivity::Paused(_))
+    {
+        frame.current.as_ref().and_then(fresh_rates)
+    } else {
+        None
+    };
+    if rates != Some(expected) {
+        sample.network_bps = 0;
+        sample.disk_bps = 0;
+        sample.eta_seconds = None;
+    }
+    Some(sample)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn observed_wire_rate(
+    bytes_per_sec: u64,
+    show_bits: bool,
+    regular: impl FnOnce(u64) -> String,
+) -> String {
+    // Same lower-unit boundary as the native download capsule. A positive
+    // measured transfer must not be displayed as rounded zero Mbps.
+    if show_bits && (1..=6_250).contains(&bytes_per_sec) {
+        let bits = bytes_per_sec * 8;
+        if bits >= 1000 { format!("{:.1} Kbps", bits as f64 / 1000.0) }
+        else { format!("{bits} bps") }
+    } else {
+        regular(bytes_per_sec)
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -440,6 +488,8 @@ fn format_observation(
         Paused(reason) => pause_label(reason).to_owned(),
         Offline => t!("Offline").to_owned(),
         Downloading | DiskWrite | DiskReuse | Waiting if !ready => t!("Unknown").to_owned(),
+        Downloading if observed.network_bps == 0 => t!("Unknown").to_owned(),
+        DiskWrite if observed.disk_bps == 0 => t!("Unknown").to_owned(),
         Downloading => t!("Downloading").to_owned(),
         DiskWrite => t!("Writing to disk").to_owned(),
         DiskReuse => t!("Verified and reused locally: {size}", size = ui::bytes(observed.reused_bytes)),
@@ -1035,6 +1085,58 @@ mod tests {
             app: 42, job: 11, metrics: transfer_readback(&status, true, None), ..worker
         });
         assert_eq!(exact_worker_readback(&frame, 7, 12).unwrap().network_bps, 27);
+    }
+
+    #[test]
+    fn w52_settings_rates_require_fresh_current_worker_after_pause_and_keep_exact_amounts() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        let status = DownloadStatus {
+            app_id: 41, phase: Phase::Downloading, downloaded: 30, download_total: 100,
+            disk_done: 20, disk_total: 100, speed: 123, disk_speed: 77, ..Default::default()
+        };
+        let active = transfer_readback(&status, true, None);
+        let worker = NativeTransfer {
+            owner: 7, login_epoch: 12, app: 41, job: 9, metrics: active,
+            cancellable: true, pausable: true, resumable: false,
+        };
+        let mut frame = NativeQueueFrame { worker: Some((41, 9)), current: Some(worker),
+            upcoming: vec![], queue_published: true, catalog_ready: true, last_result: None };
+        let ready = SnapshotMode::Ready;
+        for witness in [None, Some((123, 76)), Some((0, 0))] {
+            let projected = current_worker_readback(&frame, 7, 12, ready, |_| witness).unwrap();
+            assert_eq!((projected.network_bps, projected.disk_bps, projected.eta_seconds), (0, 0, None));
+            assert_eq!((projected.network, projected.disk), (active.network, active.disk));
+            let value = format_observation(&status, projected, ready, &|_| panic!("stale wire rate"));
+            assert_eq!(value.lines().next(), Some(t!("Unknown")));
+            assert!(value.contains("30%") && value.contains("20%"));
+        }
+        assert_eq!(current_worker_readback(&frame, 7, 12, ready, |job| {
+            assert_eq!((job.owner, job.login_epoch, job.app, job.job), (7, 12, 41, 9));
+            Some((123, 77))
+        }), Some(active));
+        let pending = current_worker_readback(&frame, 7, 12, SnapshotMode::CatalogPending,
+            |_| panic!("pending catalog rate")).unwrap();
+        assert_eq!((pending.network_bps, pending.disk_bps, pending.eta_seconds), (0, 0, None));
+        for (owner, epoch) in [(8, 12), (7, 13)] {
+            assert!(current_worker_readback(&frame, owner, epoch, ready, |_| panic!("old login rate")).is_none());
+        }
+        frame.worker = Some((41, 10));
+        assert!(current_worker_readback(&frame, 7, 12, ready, |_| panic!("old job rate")).is_none());
+        frame.worker = Some((41, 9));
+        let paused = transfer_readback(&status, true, Some(TransferPause::Gameplay));
+        frame.current = Some(NativeTransfer { metrics: paused, ..worker });
+        assert_eq!(current_worker_readback(&frame, 7, 12, ready, |_| panic!("paused rate sample")), Some(paused));
+    }
+
+    #[test]
+    fn w52_settings_positive_slow_wire_never_rounds_to_zero_mbps() {
+        let ordinary = |bps| format!("ordinary:{bps}");
+        for (bytes, bits) in [(1, "8 bps"), (124, "992 bps"), (125, "1.0 Kbps"), (6250, "50.0 Kbps")] {
+            assert_eq!(observed_wire_rate(bytes, true, ordinary), bits);
+            assert_eq!(observed_wire_rate(bytes, false, ordinary), ordinary(bytes));
+        }
+        assert_eq!(observed_wire_rate(6251, true, ordinary), ordinary(6251));
+        assert_eq!(observed_wire_rate(u64::MAX, true, ordinary), ordinary(u64::MAX));
     }
 
     #[test]

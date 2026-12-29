@@ -1132,6 +1132,32 @@ fn voice_review_fit_scale(ui: &Ui, width: f32, height: f32, scale: f32,
     }
 }
 
+// Measure the invitation as one block. An oversized identity may elide,
+// but should not consume the space needed for either decision. Use the
+// full aperture so scrolling does not change the hit geometry.
+fn voice_invite_heading(ui: &Ui, width: f32, view_height: f32, scale: f32,
+    name: &str, answer: &str, decline: &str) -> (VoiceGalley, f32) {
+    let floor = scale.min(0.75);
+    let mut s = scale;
+    loop {
+        let controls = VoiceCardLayout::new(ui, width, view_height, s, answer, None, None).height
+            + VoiceCardLayout::new(ui, width, view_height, s, decline, None, None).height;
+        // Heading inset, one phase/status line and the two card row gaps.
+        let reserved = controls + (22.0 + 17.0 + 22.0 + 10.0) * s;
+        let measure = |rows| voice_wrapped_text(ui, name, w::font_bold(24.0 * s), width, rows);
+        let mut rows = 8;
+        let mut heading = measure(rows);
+        while rows > 1 && heading.size().y + reserved > view_height {
+            rows -= 1;
+            heading = measure(rows);
+        }
+        if heading.size().y + reserved <= view_height || s <= floor {
+            return (heading, s);
+        }
+        s = (s * 0.9).max(floor);
+    }
+}
+
 struct VoiceCardLayout {
     title: VoiceGalley,
     detail: Option<VoiceGalley>,
@@ -1424,6 +1450,10 @@ impl Panel {
         let color = if heading { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 };
         let font = if heading { w::font_bold(size * self.scale) } else { w::font_medium(size * self.scale) };
         let galley = voice_wrapped_text(ui, label, font, self.width, 8);
+        self.stage_galley(ui, galley, color);
+    }
+
+    fn stage_galley(&mut self, ui: &Ui, galley: VoiceGalley, color: egui::Color32) {
         let y = self.y + 7.0 * self.scale;
         self.y += galley.size().y + 22.0 * self.scale;
         ui.painter().with_clip_rect(self.clip).galley(pos2(self.left, y), galley, color);
@@ -2217,8 +2247,16 @@ fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> 
     if call_scope(state) != Some(scope) || readback.session != Some(scope.session) {
         return false;
     }
+    let device = readback.device(input);
+    // The actor may retain the old route for rollback. A current in-flight
+    // switch, even System default -> System default, is not proof that
+    // this direction is active on the newly opened route.
+    if device.pending.as_ref().is_some_and(|(ticket, _)|
+        ticket.session == scope.session && ticket.call == Some(scope)) {
+        return false;
+    }
     let selected = if input { &settings.input } else { &settings.output };
-    readback.device(input).verified_route.as_ref().is_some_and(|(owner, id)| {
+    device.verified_route.as_ref().is_some_and(|(owner, id)| {
         *owner == scope && !id.is_empty()
             && selected.as_deref().is_none_or(|id_selected| id_selected == id.as_str())
             && (!input || readback.capture.is_some_and(|(call, revision)|
@@ -2451,7 +2489,8 @@ fn device_route_feedback<'a>(state: &State, session: VoiceSessionScope, input: b
         .filter(|(scope, id)| scoped && Some(*scope) == call && !id.is_empty()
             && selection_available && !problem
             && current_call.is_some_and(|c| c.phase == CallPhase::InCall
-                && (!input || (!c.muted && settings.readback.capture.is_some_and(|(s, _)| s == *scope))))
+                && (!input || (!c.muted && settings.readback.capture.is_some_and(|(s, revision)|
+                    s == *scope && revision != 0))))
             && selected.as_ref().is_none_or(|selected| selected == id))
         .and_then(|(_, id)| options.iter().find_map(|(key, label)|
             (key.as_deref() == Some(id.as_str())).then_some(label.as_str())));
@@ -2947,7 +2986,13 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 let id = ticket.peer;
                 if !incoming.insert(id) { continue; }
                 let armed = armed_tickets.contains(&ticket);
-                panel.stage_text(ui, &state.persona(id).display_name(), true);
+                let answer = t!("Answer");
+                let decline = t!("Decline");
+                let scale = panel.scale;
+                let (heading, invite_scale) = voice_invite_heading(ui, panel.width,
+                    panel.clip.height(), scale, &state.persona(id).display_name(), answer, decline);
+                panel.scale = invite_scale;
+                panel.stage_galley(ui, heading, SpPalette::HIGH_EMPHASIS);
                 let decline_since = controls.requests.declining(ticket);
                 let answering = visible_admission.filter(|a| a.action == Confirm::Accept(ticket));
                 if let Some(since) = decline_since {
@@ -2962,13 +3007,14 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                     panel.text(ui, t!("Calling you…"), false);
                 }
                 let answer_id = voice_id((ticket, "accept"));
-                if panel.card(bp, ui, answer_id, t!("Answer"), None, None, false, armed && call_slot_empty(state) && controls.requests.allows_confirm(Confirm::Accept(ticket))) {
+                if panel.card(bp, ui, answer_id, answer, None, None, false, armed && call_slot_empty(state) && controls.requests.allows_confirm(Confirm::Accept(ticket))) {
                     controls.activate(bp, answer_id, Confirm::Accept(ticket));
                 }
-                if panel.card(bp, ui, voice_id((ticket, "decline")), t!("Decline"),
+                if panel.card(bp, ui, voice_id((ticket, "decline")), decline,
                     None, None, true, armed && controls.requests.allows_intent(&Intent::Decline(ticket))) {
                     controls.choose(Intent::Decline(ticket));
                 }
+                panel.scale = scale;
             }
             // If the compatibility list arrived without a ticket, retain the
             // visible caller, but never authorize a bare friend-ID action.
@@ -3067,6 +3113,31 @@ mod tests {
         }
         assert!(DevicePickerLayout::new(
             Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0)), 1.5, 27).is_none());
+    }
+
+    #[test]
+    fn w52_voice_long_caller_keeps_both_decisions_in_the_invite_aperture() {
+        let ctx = egui::Context::default();
+        let name = "SyntheticLongCallerIdentity".repeat(24);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let width = 254.0;
+            for (identity, height) in [(name.as_str(), 220.0), (name.as_str(), 350.0), ("Ada", 480.0)] {
+                let (heading, s) = voice_invite_heading(ui, width, height, 1.5,
+                    identity, "Answer", "Decline");
+                let answer = VoiceCardLayout::new(ui, width, height, s, "Answer", None, None);
+                let decline = VoiceCardLayout::new(ui, width, height, s, "Decline", None, None);
+                assert!(answer.height >= paint::MIN_HIT_TARGET_PX && decline.height >= paint::MIN_HIT_TARGET_PX);
+                assert!(!answer.title.elided && !decline.title.elided);
+                assert!(heading.size().y + answer.height + decline.height + 71.0 * s <= height);
+                if identity == "Ada" {
+                    assert!(!heading.elided);
+                    assert_eq!(s, 1.5);
+                } else {
+                    assert!(heading.elided);
+                }
+            }
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -4534,6 +4605,53 @@ mod tests {
         state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
         assert_eq!(device_route_feedback(&state, session, false, &options).status,
             DeviceRouteStatus::SelectedUnverified);
+    }
+
+    #[test]
+    fn w52_voice_default_reopen_never_borrows_the_previous_direction_proof() {
+        let (mut state, session, call) = w17_state(CallTarget::Friend(9));
+        let own = model::voice::Participant { steam_id: session.account, talking: true,
+            ..Default::default() };
+        let peer = model::voice::Participant { steam_id: 9, stream_revision: 4, talking: true,
+            ..Default::default() };
+        let label = |s: &State, person: &model::voice::Participant|
+            participant_label(s, call, s.voice.call.as_ref().unwrap(), person);
+        let inputs = devices(&state.voice_devices.as_ref().unwrap().0);
+        let outputs = devices(&state.voice_devices.as_ref().unwrap().1);
+        state.voice.call.as_mut().unwrap().muted = false;
+        state.voice_settings.output = None;
+        state.voice_settings.readback.capture = Some((call, 7));
+        state.voice_settings.readback.input_device.verified_route = Some((call, "a".into()));
+        state.voice_settings.readback.output_device.verified_route = Some((call, "a".into()));
+        assert_eq!(label(&state, &own), t!("Talking"));
+        assert_eq!(label(&state, &peer), t!("Talking"));
+
+        let ticket = VoiceSettingsTicket { session, call: Some(call), revision: 5, request: 2 };
+        let previous = VoiceSettingsTicket {
+            call: Some(VoiceCallScope { generation: call.generation - 1, ..call }), ..ticket
+        };
+        state.voice_settings.readback.output_device.pending = Some((previous, None));
+        assert_eq!(label(&state, &peer), t!("Talking"), "stale request must not hide a live route");
+        state.voice_settings.readback.output_device.pending = Some((ticket, None));
+        assert!(matches!(device_route_feedback(&state, session, false, &outputs).status,
+            DeviceRouteStatus::Pending(_)));
+        assert_eq!(label(&state, &peer), t!("In voice chat"));
+        assert_eq!(label(&state, &own), t!("Talking"), "speaker proof is independent of capture");
+
+        state.voice_settings.readback.output_device.verified_route = None;
+        state.voice_settings.readback.output_device.pending = None;
+        assert_eq!(label(&state, &peer), t!("In voice chat"));
+        state.voice_settings.readback.output_device.verified_route = Some((call, "b".into()));
+        assert_eq!(label(&state, &peer), t!("Talking"));
+        state.voice_settings.readback.capture = Some((call, 0));
+        assert_eq!(label(&state, &own), t!("In voice chat"));
+        assert_eq!(device_route_feedback(&state, session, true, &inputs).status,
+            DeviceRouteStatus::SelectedUnverified);
+        assert_eq!(label(&state, &peer), t!("Talking"), "capture loss is independent of playback");
+        state.voice_settings.readback.capture = Some((call, 8));
+        assert!(matches!(device_route_feedback(&state, session, true, &inputs).status,
+            DeviceRouteStatus::Confirmed(_)));
+        assert_eq!(label(&state, &own), t!("Talking"));
     }
 
     #[test]

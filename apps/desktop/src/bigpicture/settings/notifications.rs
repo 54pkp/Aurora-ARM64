@@ -910,6 +910,133 @@ fn persisted_notif_rows(
     ]
 }
 
+// These are real locally editable categories, not account delivery targets
+// or per-game profiles. Keep option identity independent of translated text.
+const NOTIFICATION_PREVIEW_EVENTS: [(EventCategory, &str, fn() -> &'static str); 7] = [
+    (EventCategory::AchievementUnlocked, "achievement", || t!("Achievement unlocked")),
+    (EventCategory::ControllerLowBattery, "controller-low-battery", || t!("Controller battery low")),
+    (EventCategory::DownloadComplete, "download", || t!("Download complete")),
+    (EventCategory::ScreenshotSaved, "screenshot", || t!("Screenshot saved")),
+    (EventCategory::ChatMessage, "chat", || t!("New chat messages")),
+    (EventCategory::FriendOnline, "friend-online", || t!("Friend online")),
+    (EventCategory::FriendInGame, "friend-ingame", || t!("Friend game start")),
+];
+
+fn notification_rule_preview(
+    policy: Option<&notif_rules::NotificationPolicy>, category: EventCategory, in_game: bool,
+) -> &'static str {
+    let Some(policy) = policy else { return t!("Unavailable"); };
+    match (policy.allows_category(category, in_game), policy.allows_sound(category, in_game)) {
+        (true, true) => t!("Pop-ups and sound"),
+        (true, false) => t!("Pop-ups only"),
+        (false, true) => t!("Sound only"),
+        (false, false) => t!("Off"),
+    }
+}
+
+fn notification_preview_selection(ctx: &egui::Context) -> (Id, usize) {
+    let id = Id::new(("notif-preview-category", ctx.viewport_id()));
+    let index = ctx.data(|data| data.get_temp::<usize>(id))
+        .filter(|&i| i < NOTIFICATION_PREVIEW_EVENTS.len()).unwrap_or(0);
+    (id, index)
+}
+
+fn notification_playing_choices(key: &str) -> [(String, String); 2] {
+    [
+        (format!("{key}:off"), t!("Off").into()),
+        (format!("{key}:on"), t!("On").into()),
+    ]
+}
+
+fn notification_playing_target(
+    category: EventCategory, selected: EventCategory, on: bool, change: ChoiceChange,
+) -> Option<notif_rules::PolicyEdit> {
+    let target = change.item(&[false, true], on);
+    (category == selected && target != on)
+        .then_some(notif_rules::PolicyEdit::Cell(category, Channel::WhilePlaying, target))
+}
+
+fn notification_playing_override_row(
+    ctx: &egui::Context, observation: Option<&notif_rules::PolicyObservation>,
+) -> Row {
+    let (_, selected) = notification_preview_selection(ctx);
+    let (category, category_key, _) = NOTIFICATION_PREVIEW_EVENTS[selected];
+    let current = observation.and_then(|receipt| receipt.policy.cell_value(category, Channel::WhilePlaying));
+    let step = match (current, observation.cloned()) {
+        (Some(on), Some(receipt)) => keyed_menu_step(
+            notification_playing_choices(category_key), Some(usize::from(on)),
+            move |bp, f, ctx, change| {
+                let selected = NOTIFICATION_PREVIEW_EVENTS[notification_preview_selection(ctx).1].0;
+                if let Some(edit) = notification_playing_target(category, selected, on, change) {
+                    f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy, Some(&receipt), edit, ctx));
+                }
+            },
+        ),
+        _ => step_act(|_, _, _, _| {}),
+    };
+    choice(
+        "notif-preview-playing", t!("Allow this category while playing"),
+        if current.is_some() { t!("The pop-up and quiet-mode settings still apply.") }
+        else { t!("Notifications unavailable") },
+        current.map_or(t!("Unavailable"), |on| if on { t!("On") } else { t!("Off") }).into(),
+        current != Some(true), current != Some(false), step,
+    )
+}
+
+fn notification_preview_rows(
+    ctx: &egui::Context,
+    policy: Option<&notif_rules::NotificationPolicy>,
+    shared_hide: bool,
+) -> Vec<Row> {
+    let (state, selected) = notification_preview_selection(ctx);
+    let (category, _, label) = NOTIFICATION_PREVIEW_EVENTS[selected];
+    let available = policy.is_some();
+    let step = if available {
+        keyed_menu_step(
+            NOTIFICATION_PREVIEW_EVENTS.iter().map(|&(_, key, name)| (key.to_owned(), name().to_owned())),
+            Some(selected),
+            move |_, _, ctx, change| {
+                // This is view-only state. Cancel never runs a ChoiceEffect,
+                // and no selection can write preferences or dispatch a toast.
+                let next = change.index(NOTIFICATION_PREVIEW_EVENTS.len(), selected);
+                ctx.data_mut(|data| data.insert_temp(state, next));
+                ctx.request_repaint();
+            },
+        )
+    } else {
+        step_act(|_, _, _, _| {})
+    };
+    let mut rows = vec![
+        choice(
+            "notif-preview-category", t!("Notification preview"),
+            if available {
+                t!("Local rules only. Shared and account settings may also apply.")
+            } else {
+                t!("Notifications unavailable")
+            },
+            label().to_owned(), !available || selected == 0,
+            !available || selected + 1 == NOTIFICATION_PREVIEW_EVENTS.len(), step,
+        ),
+    ];
+    for (label, in_game) in [(t!("Outside games"), false), (t!("While playing"), true)] {
+        rows.push(Row::Info {
+            label: label.into(),
+            value: notification_rule_preview(policy, category, in_game).into(),
+        });
+    }
+    if category == EventCategory::ChatMessage {
+        rows.push(Row::Info {
+            label: t!("Chat previews").into(),
+            value: match policy {
+                Some(policy) if shared_hide || policy.hide_chat_previews => t!("Hidden"),
+                Some(_) => t!("Visible"),
+                None => t!("Unavailable"),
+            }.into(),
+        });
+    }
+    rows
+}
+
 /// Settings and Quick Access share these live flags. Each Settings action
 /// must apply the value its row offered, never invert a newer readback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1037,6 +1164,11 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
     }
     let policy = &bp.settings.notif_policy;
     rows.push(local_chat_preview_privacy_row(policy, observation.as_ref(), flags.hide_chat_previews));
+    if bp.is_steam_skin() {
+        rows.extend(notification_preview_rows(ctx, observation.as_ref().map(|receipt| &receipt.policy),
+            flags.hide_chat_previews));
+        rows.push(notification_playing_override_row(ctx, observation.as_ref()));
+    }
     rows.push(Row::Button {
         key: "notif-open-inbox".into(),
         icon: icons::BELL,
@@ -1926,6 +2058,71 @@ mod notif_persist_tests {
             .map(|(key, _, _)| key).collect::<Vec<_>>(), keys);
         assert!(policy.toggle_cell(EventCategory::DownloadComplete, Channel::Popup));
         assert!(read_sound(&local_notification_event_rows(&policy)).2);
+    }
+
+    #[test]
+    fn w52_notification_preview_keeps_category_identity_and_shows_confirmed_local_rules_only() {
+        let ctx = egui::Context::default();
+        let state = Id::new(("notif-preview-category", ctx.viewport_id()));
+        let mut policy = notif_rules::NotificationPolicy::default();
+        let category = EventCategory::DownloadComplete;
+        assert!(policy.toggle_cell(category, Channel::Popup));
+        policy.set_popup_schedule(PopupSchedule::OutsideGames);
+        assert_eq!(notification_rule_preview(Some(&policy), category, false), t!("Sound only"));
+        assert_eq!(notification_rule_preview(Some(&policy), category, true), t!("Off"));
+        policy.play_popup_sounds = false;
+        assert_eq!(notification_rule_preview(Some(&policy), category, false), t!("Off"));
+
+        let chat = NOTIFICATION_PREVIEW_EVENTS.iter().position(|entry| entry.0 == EventCategory::ChatMessage).unwrap();
+        ctx.data_mut(|data| data.insert_temp(state, chat));
+        let before = policy.clone();
+        let mut rows = notification_preview_rows(&ctx, Some(&policy), true);
+        assert!(matches!(&rows[0], Row::Choice { key, step, .. }
+            if key == "notif-preview-category" && step.menu.as_ref().is_some_and(|menu|
+                menu.selected == Some(chat) && menu.entries[chat].0 == "chat")));
+        assert!(matches!(&rows[3], Row::Info { value, .. } if value == t!("Hidden")));
+        // Route the real parent selector, then cancel with the same close
+        // path used by B/Escape. The reviewed row and selection are retained.
+        let Row::Choice { key, label, value, step, .. } = rows.remove(0) else {
+            panic!("category preview must be a choice");
+        };
+        let origin = Id::unique(("bp-set-row", NOTIFICATIONS, key.as_str()));
+        let mut picker = ListedDropdown::default();
+        picker.route_row(&ctx, ListedChoiceOrigin {
+            section: NOTIFICATIONS, row: origin, title: label, value,
+            options: step.menu.clone().expect("verified category menu"),
+        }, step, true);
+        assert!(picker.is_open());
+        assert_eq!(picker.close(&ctx), Some((NOTIFICATIONS, origin)));
+        assert_eq!(notification_preview_selection(&ctx).1, chat);
+        let unavailable = notification_preview_rows(&ctx, None, true);
+        assert!(matches!(&unavailable[0], Row::Choice { key, at_start: true, at_end: true, step, .. }
+            if key == "notif-preview-category" && step.menu.is_none()));
+        assert!(unavailable[1..].iter().all(|row|
+            matches!(row, Row::Info { value, .. } if value == t!("Unavailable"))));
+        // Losing a receipt disables the picker, not its origin or viewed
+        // category. A new receipt restores that exact selected event.
+        let recovered = notification_preview_rows(&ctx, Some(&policy), false);
+        assert!(matches!(&recovered[0], Row::Choice { step, .. } if step.menu.as_ref()
+            .is_some_and(|menu| menu.selected == Some(chat) && menu.entries[chat].0 == "chat")));
+        assert!(matches!(&recovered[3], Row::Info { value, .. } if value == t!("Visible")));
+        assert_eq!(policy, before);
+    }
+
+    #[test]
+    fn w52_notification_override_binds_while_playing_to_the_reviewed_category() {
+        assert_ne!(notification_playing_choices("download"), notification_playing_choices("chat"));
+        let download = EventCategory::DownloadComplete;
+        let chat = EventCategory::ChatMessage;
+        let enable = notification_playing_target(download, download, false, ChoiceChange::Pick(1));
+        assert!(matches!(enable, Some(notif_rules::PolicyEdit::Cell(
+            EventCategory::DownloadComplete, Channel::WhilePlaying, true))));
+        assert!(notification_playing_target(download, chat, false, ChoiceChange::Pick(1)).is_none());
+        assert!(notification_playing_target(download, download, false, ChoiceChange::Pick(0)).is_none());
+        assert!(notification_playing_target(download, download, false, ChoiceChange::Pick(9)).is_none());
+        let missing = notification_playing_override_row(&egui::Context::default(), None);
+        assert!(matches!(missing, Row::Choice { key, value, at_start: true, at_end: true, step, .. }
+            if key == "notif-preview-playing" && value == t!("Unavailable") && step.menu.is_none()));
     }
 
     #[test]
