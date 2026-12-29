@@ -9,9 +9,9 @@ use ui::widgets as w;
 const LIMIT: usize = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Choice { Edit, PrepareReply, PrepareRating(bool), Confirm, Cancel }
+pub(in crate::bigpicture) enum Choice { Edit, PrepareReply, PrepareRating(bool), Confirm, Cancel }
 
-pub(super) struct Editor {
+pub(in crate::bigpicture) struct Editor {
     keyboard: osk::OskState,
     input: Option<(u64, osk::OskInput)>,
     opened: u64,
@@ -19,29 +19,29 @@ pub(super) struct Editor {
 }
 
 #[derive(Default)]
-pub(super) struct Actions {
-    pub(super) availability: (Option<bool>, Option<FriendThreadRating>),
-    pub(super) draft: String,
-    pub(super) editor: Option<Editor>,
-    pub(super) offer: Option<FriendThreadActionOffer>,
-    pub(super) pending: Option<FriendThreadActionPending>,
-    pub(super) sending: bool,
-    pub(super) feedback: Option<&'static str>,
+pub(in crate::bigpicture) struct Actions {
+    pub(in crate::bigpicture) availability: (Option<bool>, Option<FriendThreadRating>),
+    pub(in crate::bigpicture) draft: String,
+    pub(in crate::bigpicture) editor: Option<Editor>,
+    pub(in crate::bigpicture) offer: Option<FriendThreadActionOffer>,
+    pub(in crate::bigpicture) pending: Option<FriendThreadActionPending>,
+    pub(in crate::bigpicture) sending: bool,
+    pub(in crate::bigpicture) feedback: Option<&'static str>,
     revision: u64,
     return_tag: Option<&'static str>,
 }
 
-fn valid_reply(text: &str) -> bool {
+pub(in crate::bigpicture) fn valid_reply(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= 4000 && text.chars().count() <= LIMIT
         && text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\t'))
 }
 
 impl Actions {
-    pub(super) fn advance(&mut self) { self.revision = self.revision.saturating_add(1); }
-    pub(super) fn engaged(&self) -> bool {
+    pub(in crate::bigpicture) fn advance(&mut self) { self.revision = self.revision.saturating_add(1); }
+    pub(in crate::bigpicture) fn engaged(&self) -> bool {
         self.editor.is_some() || self.pending.is_some() || self.offer.is_some() || !self.draft.is_empty()
     }
-    pub(super) fn cancel(&mut self) {
+    pub(in crate::bigpicture) fn cancel(&mut self) {
         let uncertain = self.sending;
         self.editor = None;
         self.pending = None;
@@ -52,11 +52,11 @@ impl Actions {
         if uncertain { self.availability=(None,None); }
         self.advance();
     }
-    pub(super) fn focus(&self,scope: Id) -> Id { scope.with(("thread-action-card", self.return_tag.unwrap_or("reply"))) }
-    pub(super) fn set_return(&mut self, choice:Choice) {
+    pub(in crate::bigpicture) fn focus(&self,scope: Id) -> Id { scope.with(("thread-action-card", self.return_tag.unwrap_or("reply"))) }
+    pub(in crate::bigpicture) fn set_return(&mut self, choice:Choice) {
         self.return_tag=Some(if matches!(choice,Choice::PrepareRating(_)) {"rating"} else {"reply"});
     }
-    pub(super) fn open_editor(&mut self, ctx: &Context, scope: Id) {
+    pub(in crate::bigpicture) fn open_editor(&mut self, ctx: &Context, scope: Id) {
         self.advance();
         let mut keyboard = osk::OskState::local_draft();
         let target = scope.with(("thread-local-reply", self.revision));
@@ -64,7 +64,7 @@ impl Actions {
         keyboard.discard_presses();
         self.editor = Some(Editor { keyboard, input: None, opened: ctx.cumulative_frame_nr(), target });
     }
-    pub(super) fn route_editor(&mut self, ctx: &Context, presses: &mut Vec<(Press, bool)>) {
+    pub(in crate::bigpicture) fn route_editor(&mut self, ctx: &Context, presses: &mut Vec<(Press, bool)>) {
         let Some(editor) = self.editor.as_mut() else { return; };
         let mut input = osk::OskInput::default();
         // Ambiguous batches cannot type/finish on the same release.
@@ -75,7 +75,7 @@ impl Actions {
         presses.clear();
         editor.input = Some((ctx.cumulative_frame_nr(), input));
     }
-    pub(super) fn draw_editor(&mut self, bp: &mut BigPicture, ui: &Ui, f: &Frame, scope: Id) {
+    pub(in crate::bigpicture) fn draw_editor(&mut self, bp: &mut BigPicture, ui: &Ui, f: &Frame, scope: Id) {
         let Some(ed) = self.editor.as_mut() else { return; };
         let ctx = ui.ctx();
         let frame = ctx.cumulative_frame_nr();
@@ -174,37 +174,90 @@ fn button(bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,scope:Id,rev:u64,tag:&'sta
     (rect.bottom()+8.0*s,activated)
 }
 
+/// The native Home reader uses the very same complete-geometry, revision,
+/// adjacent actual paint and fresh controller/touch witness as the card.
+pub(in crate::bigpicture) fn home_reader_control(ui:&Ui,scope:Id,revision:u64,id:Id,rect:Rect,bounds:Rect,
+    hit:&crate::bigpicture::focus::Hit,active:bool,controller:bool)->bool
+{
+    super::observe_detail_gesture(ui,("home-status-reader-control",id),Some(scope.with((id,revision))),
+        rect,bounds,hit,active,controller)
+}
+
 // Pure presentation; the caller decides if the actual current visit may
 // prepare/confirm. No Home storage, shared editor or network action.
-pub(super) fn draw(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,author:&str,status:&str,
-    left:f32,width:f32,mut y:f32,bounds:Rect,active:bool)->(f32,Option<Choice>)
+pub(in crate::bigpicture) fn draw(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,author:&str,status:&str,
+    left:f32,width:f32,y:f32,bounds:Rect,active:bool)->(f32,Option<Choice>)
+{
+    draw_inner(actions,bp,ui,f,scope,author,status,left,width,y,bounds,active,false)
+}
+
+/// Home's longer reviewed content has non-action reading stops, so a pad can
+/// inspect every viewport-sized segment before reaching the confirm row.
+pub(in crate::bigpicture) fn draw_home(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,author:&str,status:&str,
+    left:f32,width:f32,y:f32,bounds:Rect,active:bool)->(f32,Option<Choice>)
+{
+    draw_inner(actions,bp,ui,f,scope,author,status,left,width,y,bounds,active,true)
+}
+
+fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,author:&str,status:&str,
+    left:f32,width:f32,mut y:f32,bounds:Rect,active:bool,home_stops:bool)->(f32,Option<Choice>)
 {
     let p=ui.painter().with_clip_rect(bounds);
     let s=f.s;
     let mut choice=None;
-    let text=|y:f32, value:&str| paint::wrapped(&p,pos2(left,y),value,w::font(18.0*s),Color32::WHITE,width,usize::MAX).bottom()+8.0*s;
-    if let Some(feedback)=actions.feedback { y=text(y,&i18n::tr_dyn(feedback)); }
+    let mut text_slot=0u32;
+    let mut text=|bp:&mut BigPicture,y:f32, value:&str| {
+        let area=if home_stops {
+            // Literal Home review/draft text is private even when it happens
+            // to equal a QA control label. Do not register it with QA paint.
+            let job=egui::text::LayoutJob::simple(value.to_owned(),w::font(18.0*s),Color32::WHITE,width.max(1.0));
+            let galley=p.layout_job(job);
+            let rect=Rect::from_min_size(pos2(left,y),galley.size());
+            p.galley(rect.min,galley,Color32::WHITE);
+            rect
+        } else {
+            paint::wrapped(&p,pos2(left,y),value,w::font(18.0*s),Color32::WHITE,width,usize::MAX)
+        };
+        if home_stops && area.is_finite() && area.is_positive() {
+            let step=(bounds.height()*0.45).max(24.0*s);
+            if area.height()>step && step.is_finite() && step>0.0 {
+                let mut at=0.0;
+                let mut part=0u32;
+                while at<area.height() {
+                    let h=(area.height()-at).min(step);
+                    let rect=Rect::from_min_size(pos2(left,y+at),vec2(width,h));
+                    let id=scope.with(("home-thread-reading-stop",actions.revision,text_slot,part));
+                    if bp.focus.current==Some(id){bp.focus.take_press();}
+                    if bp.focus.item(ui,id,rect,Rect::NOTHING,Place::Page).focused {bp.focus.hide_ring();}
+                    at+=h; part+=1;
+                }
+            }
+        }
+        text_slot+=1;
+        area.bottom()+8.0*s
+    };
+    if let Some(feedback)=actions.feedback { y=text(bp,y,&i18n::tr_dyn(feedback)); }
     let mut row=|bp:&mut BigPicture,y:f32,tag,label:&str,enabled,c| {
         let (bottom,accepted)=button(bp,ui,s,f.t.text_dim,scope,actions.revision,tag,label,left,y,width,bounds,active&&enabled);
         if accepted && choice.is_none() {choice=Some(c);}
         bottom
     };
     if let Some(offer)=actions.offer.as_ref() {
-        y=text(y,author);
-        y=text(y,status);
+        y=text(bp,y,author);
+        y=text(bp,y,status);
         match offer.intent() {
-            FriendThreadIntent::Reply(reply)=>{y=text(y,t!("Reply")); y=text(y,reply);}
-            FriendThreadIntent::SetUpvoted(v)=>{ let label=if *v {t!("Like").to_owned()} else {i18n::tr_dyn("Remove like")}; y=text(y,&label); }
+            FriendThreadIntent::Reply(reply)=>{y=text(bp,y,t!("Reply")); y=text(bp,y,reply);}
+            FriendThreadIntent::SetUpvoted(v)=>{ let label=if *v {t!("Like").to_owned()} else {i18n::tr_dyn("Remove like")}; y=text(bp,y,&label); }
         }
-        if let Some(rating)=offer.rating() { y=text(y,&format!("{}: {}",t!("Likes"),rating.upvotes)); }
+        if let Some(rating)=offer.rating() { y=text(bp,y,&format!("{}: {}",t!("Likes"),rating.upvotes)); }
         y=row(bp,y,"confirm",t!("Confirm"),offer.is_live(),Choice::Confirm);
         y=row(bp,y,"cancel",t!("Cancel"),true,Choice::Cancel);
     } else if actions.pending.is_some() {
-        y=text(y,&i18n::tr_dyn(if actions.sending {"Waiting for confirmation"} else {"Checking thread"}));
+        y=text(bp,y,&i18n::tr_dyn(if actions.sending {"Waiting for confirmation"} else {"Checking thread"}));
         y=row(bp,y,"cancel",t!("Cancel"),true,Choice::Cancel);
     } else {
         let (can_post,rating)=actions.availability;
-        if !actions.draft.is_empty() { y=text(y,&actions.draft); }
+        if !actions.draft.is_empty() { y=text(bp,y,&actions.draft); }
         y=row(bp,y,"reply",t!("Reply"),can_post==Some(true),Choice::Edit);
         if !actions.draft.is_empty() {
             y=row(bp,y,"prepare",&i18n::tr_dyn("Review reply"),can_post==Some(true)&&valid_reply(&actions.draft),Choice::PrepareReply);
@@ -213,8 +266,8 @@ pub(super) fn draw(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,
         if let Some(rating)=rating {
             let label=format!("{} · {}",if rating.upvoted {i18n::tr_dyn("Remove like")} else {t!("Like").into()},rating.upvotes);
             y=row(bp,y,"rating",&label,true,Choice::PrepareRating(!rating.upvoted));
-        } else { y=text(y,&format!("{}: {}",t!("Likes"),t!("Unavailable"))); }
-        if can_post!=Some(true) { y=text(y,&format!("{}: {}",t!("Reply"),t!("Unavailable"))); }
+        } else { y=text(bp,y,&format!("{}: {}",t!("Likes"),t!("Unavailable"))); }
+        if can_post!=Some(true) { y=text(bp,y,&format!("{}: {}",t!("Reply"),t!("Unavailable"))); }
     }
     (y+12.0*s,choice)
 }
@@ -290,6 +343,76 @@ fn w52_detail_thread_confirm_requires_new_full_painted_revision_at_all_scales() 
                 assert!(bottom>=80.0+48.0*scale);
                 assert_eq!(accepted,expected);
                 bp.focus.end(&[id],id);
+            });
+            out.textures_delta.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_home_thread_confirm_touch_rejects_replaced_read_and_disabled_review_at_all_scales() {
+    use egui::{Pos2,RawInput};
+    for scale in [1.0,1.42,1.5] {
+        let ctx=Context::default(); ui::install_fonts(&ctx);
+        let scope=Id::new(("synthetic-home-confirm",7u64,42u32,3u64));
+        let id=scope.with(("thread-action-card","confirm"));
+        let view=Rect::from_min_size(Pos2::ZERO,vec2(640.0,360.0));
+        let point=pos2(100.0,110.0);
+        let click=|pressed|egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,
+            pressed,modifiers:egui::Modifiers::NONE};
+        let mut bp=BigPicture::default();
+        for (revision,events,enabled,expected) in [
+            (1,vec![],true,false),
+            (1,vec![egui::Event::PointerMoved(point),click(true)],true,false),
+            (2,vec![click(false)],true,false), // replaced read, old release
+            (2,vec![click(true)],true,false),
+            (2,vec![click(false)],false,false), // expired/unavailable review
+            (3,vec![],true,false),
+            (3,vec![click(true)],true,false),
+            (3,vec![click(false)],true,true),
+            (4,vec![],true,false), // consumed review cannot replay
+        ] {
+            let mut out=ctx.run_ui(RawInput{screen_rect:Some(view),focused:true,events,..Default::default()},|ui|{
+                bp.focus.current=Some(id); bp.recording_fresh_a=false;
+                bp.focus.begin(ui,None,false);
+                let (bottom,accepted)=button(&mut bp,ui,scale,Color32::GRAY,scope,revision,"confirm",
+                    "Synthetic confirmation · 确认 · длинный текст",24.0,80.0,250.0,view,enabled);
+                assert!(bottom>=80.0+48.0*scale);
+                assert_eq!(accepted,expected);
+                bp.focus.end(&[id],id);
+            });
+            out.textures_delta.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_home_thread_confirm_needs_fresh_empty_repeat_and_new_painted_revision() {
+    use egui::{Pos2,RawInput};
+    for scale in [1.0,1.42,1.5] {
+        let ctx=Context::default(); ui::install_fonts(&ctx);
+        let scope=Id::new(("synthetic-home-pad-confirm",7u64,42u32,3u64));
+        let id=scope.with(("thread-action-card","confirm"));
+        let view=Rect::from_min_size(Pos2::ZERO,vec2(640.0,360.0));
+        let clipped=Rect::from_min_max(view.min,pos2(640.0,90.0));
+        let mut bp=BigPicture::default();
+        for (rev,fresh,clip,allowed,expected) in [
+            (1,true,view,true,false),(1,true,view,true,true),
+            (2,true,view,true,false),(2,false,view,true,false),
+            (2,true,view,true,true),(3,true,clipped,true,false),
+            (3,true,view,true,false),(3,true,view,false,false),
+            (3,true,view,true,false),(3,true,view,true,true),
+        ] {
+            let mut out=ctx.run_ui(RawInput{screen_rect:Some(view),focused:true,..Default::default()},|ui|{
+                ui.set_clip_rect(clip);
+                bp.focus.current=Some(id); bp.focus.by_pointer=false; bp.recording_fresh_a=fresh;
+                bp.focus.begin(ui,None,fresh);
+                let (bottom,accepted)=button(&mut bp,ui,scale,Color32::GRAY,scope,rev,"confirm",
+                    "Synthetic confirmation · 确认 · длинный текст",24.0,80.0,250.0,clip,allowed);
+                assert!(bottom>=80.0+48.0*scale);
+                assert_eq!(accepted,expected); bp.focus.end(&[id],id);
             });
             out.textures_delta.clear();
         }
