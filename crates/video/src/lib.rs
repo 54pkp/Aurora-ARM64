@@ -211,6 +211,9 @@ pub(crate) struct St {
     /// presentation interval. Cleared on every decode restart; metadata
     /// duration or a drained worker alone cannot establish playback EOF.
     pub local_frame_end: Option<f64>,
+    /// Ordinary local seek bound from this verified image's sample table.
+    /// Survives epochs within the same Shared, never witnesses decoded EOF.
+    local_seek_end: Option<f64>,
 
     pub audio: Audio,
     pub audio_eos: bool,
@@ -230,6 +233,10 @@ pub(crate) struct St {
 }
 
 impl St {
+    fn ordinary_local_target(&self, requested: f64) -> Option<f64> {
+        local_seek_target(requested, self.local_seek_end.unwrap_or(self.duration))
+    }
+
     /// Start over from `t`: workers drop what they have and seek.
     pub fn restart(&mut self, t: f64) {
         self.epoch += 1;
@@ -369,6 +376,7 @@ impl Player {
             has_frame: false,
             video_eos: false,
             local_frame_end: None,
+            local_seek_end: None,
             audio: Audio::Pending,
             audio_eos: false,
             clock: 0.0,
@@ -716,15 +724,16 @@ impl Player {
     pub fn seek(&mut self, t: f64) {
         let selection = self.sh.local.as_ref().and_then(|c| c.selection_bounds());
         let local = self.sh.local.is_some();
+        // Serialize the seek with publication of the verified sample table.
+        let mut st = self.sh.lock();
         let t = if let Some(bounds) = selection {
             let Some(target) = bounds.target_seconds(t) else { return; };
             target
         } else if local {
-            let Some(target) = local_seek_target(t,self.duration()) else { return; };
+            let Some(target) = st.ordinary_local_target(t) else { return; };
             target
         } else { t };
         tracing::debug!("video: seek to {t:.2}");
-        let mut st = self.sh.lock();
         st.restart(t);
         if local { st.target = t; st.clock = t; }
         self.sh.epoch.store(st.epoch, Ordering::Relaxed);
@@ -1451,6 +1460,7 @@ mod tests {
             has_frame: false,
             video_eos: false,
             local_frame_end: None,
+            local_seek_end: None,
             audio: Audio::Pending,
             audio_eos: false,
             clock: 0.0,
