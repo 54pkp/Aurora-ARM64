@@ -15,10 +15,63 @@ pub(in crate::bigpicture) fn recording_property_presentation_scope(
     scope.with((ui_locale, game_language))
 }
 
+/// Re-derive the same presentation key before applying an action. The raw
+/// account/visit key and the localized key are deliberately different.
+pub(in crate::bigpicture) fn recording_property_presentation_is_current(
+    shown: Option<Id>,
+    live: Option<Id>,
+    ui_locale: &str,
+    game_language: &str,
+) -> bool {
+    shown.is_some()
+        && shown == live.map(|scope| recording_property_presentation_scope(scope, ui_locale, game_language))
+}
+
 pub(in crate::bigpicture) fn recording_property_stack(
     label: f32, description: f32, value: f32, label_lane: f32, value_lane: f32,
 ) -> bool {
     label > label_lane || description > label_lane || value > value_lane
+}
+
+/// Instructions and failure reasons must fit the actual native card.
+pub(in crate::bigpicture) struct RecordingPropertyInfoLayout {
+    pub label: std::sync::Arc<egui::Galley>,
+    pub value: std::sync::Arc<egui::Galley>,
+    pub stacked: bool,
+    pub pad: f32,
+    pub line_gap: f32,
+    pub height: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn recording_property_info_layout(
+    painter: &egui::Painter,
+    label: &str,
+    value: &str,
+    label_font: egui::FontId,
+    value_font: egui::FontId,
+    width: f32,
+    minimum_height: f32,
+    scale: f32,
+) -> RecordingPropertyInfoLayout {
+    use super::property_input::recording_wrapped_galley;
+    let pad = (12.0 * scale).min(width * 0.08);
+    let inner = (width - 2.0 * pad).max(1.0);
+    let label_width = painter.layout_no_wrap(label.to_owned(), label_font.clone(), egui::Color32::WHITE).size().x;
+    let value_width = painter.layout_no_wrap(value.to_owned(), value_font.clone(), egui::Color32::WHITE).size().x;
+    let value_lane = value_width.min(inner * 0.55).max(1.0);
+    let label_lane = (inner - value_lane - 12.0 * scale).max(1.0);
+    let stacked = recording_property_stack(label_width, 0.0, value_width, label_lane, value_lane);
+    let label = recording_wrapped_galley(painter, label, label_font, if stacked { inner } else { label_lane });
+    let value = recording_wrapped_galley(painter, value, value_font, if stacked { inner } else { value_lane });
+    let line_gap = 4.0 * scale;
+    let content = if stacked {
+        label.size().y + line_gap + value.size().y
+    } else {
+        label.size().y.max(value.size().y)
+    };
+    let height = minimum_height.max(content + 20.0 * scale);
+    RecordingPropertyInfoLayout { label, value, stacked, pad, line_gap, height }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -143,12 +196,64 @@ mod tests {
     }
 
     #[test]
+    fn w50_recording_runtime_accepts_only_the_same_localized_live_scope() {
+        use super::{recording_property_presentation_scope as scope,
+            recording_property_presentation_is_current as current};
+        let raw = Id::new((42u32, 101u64, 7u64, 8u64));
+        let shown = Some(scope(raw, "en", "english"));
+        // The old Save/Discard/Revoke path compared the raw Id to this
+        // derived Id, so even a current same-session action always failed.
+        assert_ne!(Some(raw), shown);
+        assert!(current(shown, Some(raw), "en", "english"));
+
+        for stale in [
+            Id::new((43u32, 101u64, 7u64, 8u64)), // different app
+            Id::new((42u32, 102u64, 7u64, 8u64)), // different owner
+            Id::new((42u32, 101u64, 9u64, 8u64)), // new login
+            Id::new((42u32, 101u64, 7u64, 9u64)), // new visit
+        ] {
+            assert!(!current(shown, Some(stale), "en", "english"));
+        }
+        assert!(!current(shown, Some(raw), "fr", "english"));
+        assert!(!current(shown, Some(raw), "en", "french"));
+        assert!(!current(shown, None, "en", "english"));
+        assert!(!current(None, None, "en", "english"));
+        assert!(!current(None, Some(raw), "en", "english"));
+    }
+
+    #[test]
     fn w48_recording_stacks_when_any_localized_lane_overflows() {
         use super::recording_property_stack as stack;
         assert!(!stack(70.0, 140.0, 86.0, 148.0, 90.0));
         assert!(stack(149.0, 140.0, 86.0, 148.0, 90.0));
         assert!(stack(70.0, 190.0, 86.0, 148.0, 90.0));
         assert!(stack(70.0, 140.0, 91.0, 148.0, 90.0));
+    }
+
+    #[test]
+    fn w50_recording_recent_clip_instruction_remains_readable_at_100_to_150_percent() {
+        use super::recording_property_info_layout as layout;
+        let ctx = egui::Context::default();
+        let long = "Return to the game and press Guide + Select to save a clip. ".repeat(3);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            for scale in [1.0, 1.25, 1.5] {
+                let label_font = egui::FontId::proportional(16.0 * scale);
+                let value_font = egui::FontId::proportional(12.0 * scale);
+                let short = layout(painter, "Mode", "Off", label_font.clone(),
+                    value_font.clone(), 1000.0, 64.0 * scale, scale);
+                assert!(!short.stacked);
+                assert_eq!(short.height, 64.0 * scale);
+                let info = layout(painter, "Save recent clip", &long, label_font,
+                    value_font, 280.0, 64.0 * scale, scale);
+                assert!(info.stacked);
+                assert!(!info.label.elided && !info.value.elided);
+                assert_eq!(info.value.job.text, long);
+                assert!(info.height + 0.01 >= info.label.size().y + info.value.size().y
+                    + info.line_gap + 20.0 * scale);
+                assert!(info.value.size().x <= 280.0 - 2.0 * info.pad + 1.0);
+            }
+        }).textures_delta.clear();
     }
 
     #[test]
