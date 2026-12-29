@@ -1596,10 +1596,26 @@ mod tests {
 
     #[test]
     fn w34_long_dns_uses_native_t_and_paints_to_the_end_of_its_focused_row() {
-        let dns: Vec<_> = (1..=8).map(|i| format!("2001:db8:ffff:abcf:1234:5678:9abc:{i:04x}")).collect();
-        let value = dns.join(", ");
+        // The Wi-Fi readout parses the addresses and displays canonical IPv6,
+        // not the original spelling. Non-sorted input also detects reordering.
+        let dns: Vec<_> = [8_u16, 1, 6, 2, 5, 3, 7, 4]
+            .into_iter()
+            .map(|i| format!("2001:0DB8:FFFF:ABCF:1234:5678:9ABC:{i:04X}"))
+            .collect();
+        let value = [
+            "2001:db8:ffff:abcf:1234:5678:9abc:8",
+            "2001:db8:ffff:abcf:1234:5678:9abc:1",
+            "2001:db8:ffff:abcf:1234:5678:9abc:6",
+            "2001:db8:ffff:abcf:1234:5678:9abc:2",
+            "2001:db8:ffff:abcf:1234:5678:9abc:5",
+            "2001:db8:ffff:abcf:1234:5678:9abc:3",
+            "2001:db8:ffff:abcf:1234:5678:9abc:7",
+            "2001:db8:ffff:abcf:1234:5678:9abc:4",
+        ].join(", ");
         let cached = fixture(&dns);
-        assert_eq!(project(&cached)[4].value, value);
+        let [_, _, _, _, readout, _] = project(&cached);
+        assert_eq!(readout.key, "dns");
+        assert_eq!(readout.value, value, "full canonical DNS list in receipt order");
         check_long_cached_readout(info_id("dns"), &route_label(t!("Wi-Fi"), "DNS"), &value, 3, |ui, focus, pane, span, origin, s| {
             let body = draw(ui, focus, pane, span, origin, s, true, Place::Page, &cached);
             assert_eq!(body.action, None);
