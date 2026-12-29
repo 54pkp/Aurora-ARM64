@@ -772,6 +772,10 @@ jobs:
               budget=6m
               timeout -k 15s "$budget" cargo test --locked "$@" --format pretty --color never | tee "$result" || rc=$?
             else
+              if [[ "$suite" == aurora ]]; then
+                # The complete native desktop suite already took 221s when green.
+                budget=10m
+              fi
               LD_LIBRARY_PATH="$PWD/target/debug/deps:$PWD/target/debug:$rustlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
                 timeout -k 15s "$budget" python3 -I -B tools/odin3-test-target.py "$artifacts" "$suite" "$@" | tee "$result" || rc=$?
             fi
