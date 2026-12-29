@@ -804,6 +804,14 @@ impl NativeFailureOrigin {
             && self.scope.app_id != 0 && self.scope.app_id == app_id
             && self.instance == instance
     }
+    fn current(self, popup: &LaunchPopup, state: &client::State) -> bool {
+        state.phase == client::state::Phase::LoggedIn
+            && self.same_card(state.steam_id, state.launch_epoch, popup.app_id, popup.instance)
+            && state.launch_scope == Some(self.scope)
+            && matches!(state.launch_outcome, Some(client::LaunchOutcome::Failed(_)))
+            && state.playing_revision == self.playing_revision
+    }
+
     fn other_game_started(self, state: &client::State, app_id: AppId, instance: u64, started: AppId) -> bool {
         state.phase == client::state::Phase::LoggedIn
             && self.same_card(state.steam_id, state.launch_epoch, app_id, instance)
@@ -866,12 +874,62 @@ impl ReviewFailureOrigin {
     }
 }
 
+fn native_failure_owner_current(popup: &LaunchPopup, state: &client::State) -> bool {
+    // A pending retry has its own ticket and terminal owner. Do not close
+    // its waiting card merely because the previous failed turn was retired.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if popup.copy_pending.is_some() {
+        return true;
+    }
+    popup.review_failure.is_some()
+        || popup.native_failure.is_none_or(|origin| origin.current(popup, state))
+}
+
+fn retire_stale_ordinary_failure(slot: &mut Option<LaunchPopup>, state: &client::State) -> bool {
+    let stale = slot.as_ref().is_some_and(|p| matches!(p.stage, Stage::Failed { .. })
+        && !native_failure_owner_current(p, state));
+    if stale { *slot = None; }
+    stale
+}
+
 fn failure_action_owner(
     popup: &LaunchPopup, state: &client::State, app_id: AppId, instance: u64,
     origin: Option<ReviewFailureOrigin>,
 ) -> bool {
     popup.instance == instance && popup.app_id == app_id && matches!(popup.stage, Stage::Failed { .. })
         && popup.review_failure == origin && origin.is_none_or(|review| review.current(popup, state))
+        && native_failure_owner_current(popup, state)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FailureDestination { GameDetails, Compatibility }
+
+// Only fixed, current reasons can choose a recovery destination. For an
+// ambiguous target/library failure, prefer Details over changing a tool.
+// Unknown exit evidence never becomes a specific crash or dependency fault.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn ordinary_failure_destination(outcome: Option<&client::LaunchOutcome>) -> Option<FailureDestination> {
+    let Some(client::LaunchOutcome::Failed(reason)) = outcome else { return None };
+    match reason.as_str() {
+        "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."
+        | "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."
+        | "The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool."
+        => Some(FailureDestination::Compatibility),
+        NATIVE_GAME_FILE
+        | "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry."
+        | "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility."
+        | "Offline" | "Game launch could not be verified."
+        => Some(FailureDestination::GameDetails),
+        _ if exact_launch_dependency_copy(reason, false, true).is_some() =>
+            Some(FailureDestination::GameDetails),
+        _ => None,
+    }
+}
+
+fn failure_close_destination(destination: Option<FailureDestination>, passive_dismiss: bool, ordinary_steam: bool) -> Option<FailureDestination> {
+    // Back/Escape/outside dismissal keep the earlier surface and its focus.
+    // Only an explicit navigation button opens a new page.
+    if ordinary_steam && passive_dismiss { None } else { destination }
 }
 
 fn retire_stale_review_failure(slot: &mut Option<LaunchPopup>, state: &client::State) -> bool {
@@ -2023,6 +2081,14 @@ struct FailureKeys {
     scroll: Option<(i8, bool)>,
 }
 
+impl FailureKeys {
+    fn suppress_confirmation_while_reading(&mut self) {
+        self.reading_gesture = true;
+        self.accept = false;
+        self.direction = 0;
+    }
+}
+
 fn failure_keys(ctx: &egui::Context, owned: bool, steam: bool, pad: (i8, bool, i8), dismiss: bool) -> FailureKeys {
     ctx.input_mut(|i| {
         let mut out = FailureKeys {
@@ -2062,8 +2128,7 @@ fn failure_keys(ctx: &egui::Context, owned: bool, steam: bool, pad: (i8, bool, i
             if out.reading_gesture {
                 // Reading and a queued confirmation/direction may arrive in
                 // one batch. Keep the selected footer action unchanged.
-                out.accept = false;
-                out.direction = 0;
+                out.suppress_confirmation_while_reading();
             }
         }
         out
@@ -2509,7 +2574,9 @@ fn exact_family_recheck_offer(app: &SteamApp, app_id: AppId) -> Option<client::f
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     settle_copy_admission(app, ctx.input(|i| i.time), None);
-    if retire_stale_review_failure(&mut app.launch_popup, &app.state) {
+    if retire_stale_review_failure(&mut app.launch_popup, &app.state)
+        || retire_stale_ordinary_failure(&mut app.launch_popup, &app.state)
+    {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if crate::bigpicture::is_steam_skin_ctx(ctx) && native_launch_surface_owned(app, ctx) {
             // The root routed this frame to the retiring modal, not to a
@@ -2593,12 +2660,29 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     // The live provider may no longer offer the selected copy; return to
     // its real Detail surface for the current family/copy choices. Only an
     // attempted but unsent retry displays Request not queued.
+    let ordinary_steam = client::STANDALONE_ARM && steam_skin
+        && review_origin.is_none_or(|origin| origin.kind != ReviewFailureKind::Cloud);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let return_details = waiting || !prefix_blocked && (not_queued || family_block.is_some() || !retryable
-        && app.launch_popup.as_ref().is_some_and(|p| p.copy_origin.is_some()));
+    let destination = if waiting {
+        Some(FailureDestination::GameDetails)
+    } else if prefix_blocked {
+        None
+    } else {
+        let ordinary_recovery = (ordinary_steam && family_block.is_none()
+            && app.launch_popup.as_ref().is_some_and(|p| p.native_failure.is_some_and(|origin|
+                origin.current(p, &app.state))))
+            .then(|| ordinary_failure_destination(app.state.launch_outcome.as_ref())).flatten();
+        ordinary_recovery.or_else(|| (not_queued || family_block.is_some() || !retryable
+            && app.launch_popup.as_ref().is_some_and(|p| p.copy_origin.is_some()))
+            .then_some(FailureDestination::GameDetails))
+    };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let return_details = not_queued;
-    let close_label = if return_details { t!("Game details") } else { t!("Close") };
+    let destination = not_queued.then_some(FailureDestination::GameDetails);
+    let close_label = match destination {
+        Some(FailureDestination::GameDetails) => t!("Game details"),
+        Some(FailureDestination::Compatibility) => t!("Compatibility"),
+        None => t!("Close"),
+    };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let verify_offer = if steam_skin && !waiting && !prefix_blocked {
         exact_verify_offer(app, ctx, app_id)
@@ -2646,7 +2730,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let mut failure = app.launch_popup.as_ref().expect("checked failure popup").failure_focus;
     let frame = ctx.cumulative_frame_nr();
     let modal_id = egui::Id::unique(("bp-launch-failure", app_id, instance));
-    let action = if steam_skin {
+    let (action, passive_dismiss) = if steam_skin {
         if screen.is_finite() && screen.is_positive() && s.is_finite() && s > 0.0 {
             let pal = SteamModalPalette::steam_deck();
             let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
@@ -2668,7 +2752,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits(),
             ];
             let identity = visit.with((
-                retryable, close_label, prefix_blocked, secondary, verify_generation, recheck_generation,
+                retryable, (close_label, destination), prefix_blocked, secondary, verify_generation, recheck_generation,
                 rect_key(screen), rect_key(layout.card), s.to_bits(), css_s.to_bits(),
                 (layout.pad.to_bits(), layout.footer_h.to_bits(), layout.gap.to_bits()),
             ));
@@ -2682,13 +2766,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 |ui, shown, ready, owner| {
                     // No keyboard/focus navigation is taken from another modal,
                     // the hidden sizing pass, or a later pass of this frame.
-                    let keys = failure_keys(ctx, owner, true, pad, dismiss);
-                    let previous = failure.selected;
-                    let continuous = if client::STANDALONE_ARM { failure.steam_read_input_continuous(frame, owner) } else { owner };
-                    let back = if continuous {
-                        failure.step_secondary(frame, offered_retry, offered_secondary, keys.direction, false, keys.back)
-                    } else { None };
-                    let selected = failure.selected;
+                    let mut keys = failure_keys(ctx, owner, true, pad, dismiss);
                     let inner = shown.shrink(layout.pad);
                     let footer = egui::Rect::from_min_max(
                         pos2(inner.left(), (inner.bottom() - layout.footer_h).max(inner.top())),
@@ -2697,6 +2775,21 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                     let body = egui::Rect::from_min_max(
                         inner.min, pos2(inner.right(), (footer.top() - layout.gap).max(inner.top())),
                     );
+                    // Wheel/trackpad reading can share a frame with A or a
+                    // touch release just like the keyboard/pad reader. Sample
+                    // it before ScrollArea consumes the delta.
+                    if ordinary_steam && ready && owner && body.is_positive() && ctx.input(|i|
+                        i.smooth_scroll_delta.y != 0.0
+                            && i.pointer.hover_pos().is_some_and(|pos| body.contains(pos)))
+                    {
+                        keys.suppress_confirmation_while_reading();
+                    }
+                    let previous = failure.selected;
+                    let continuous = if client::STANDALONE_ARM { failure.steam_read_input_continuous(frame, owner) } else { owner };
+                    let back = if continuous {
+                        failure.step_secondary(frame, offered_retry, offered_secondary, keys.direction, false, keys.back)
+                    } else { None };
+                    let selected = failure.selected;
                     if body.is_positive() {
                         let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body)
                             .layout(Layout::top_down(Align::Min)));
@@ -2790,14 +2883,15 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             );
             if moved && owner && topmost { nav_sound::play_with_policy(Cue::FocusMove, policy); }
             if !owner || !topmost {
-                None
+                (None, false)
             } else if armed {
                 let keyboard = (keys.direction == 0 && keys.scroll.is_none()
                     && buttons.selected_visible && keys.accept).then_some(failure.selected);
-                merge_failure_actions(back, merge_failure_actions(
-                    outside.then_some(FailureAction::Close), merge_failure_actions(keyboard, buttons.clicked)))
+                (merge_failure_actions(back, merge_failure_actions(
+                    outside.then_some(FailureAction::Close), merge_failure_actions(keyboard, buttons.clicked))),
+                    back.is_some() || outside)
             } else {
-                back
+                (back, back.is_some())
             }
         } else {
             failure.geometry = None;
@@ -2806,7 +2900,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             let _ = failure.steam_confirm_allowed(
                 frame, false, keys.down, keys.released, pointer_down, pointer_released,
             );
-            None
+            (None, false)
         }
     } else {
         let keys = failure_keys(ctx, focused, false, pad, dismiss);
@@ -2848,8 +2942,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             });
             clicked
         });
-        if focused && modal.should_close() { Some(FailureAction::Close) }
-        else { merge_failure_actions(action, modal.inner) }
+        (if focused && modal.should_close() { Some(FailureAction::Close) }
+        else { merge_failure_actions(action, modal.inner) }, false)
     };
     let Some(popup) = app.launch_popup.as_mut().filter(|p|
         failure_action_owner(p, &app.state, app_id, instance, review_origin)) else { return };
@@ -2947,8 +3041,14 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         }
         FailureAction::Close => {
             app.launch_popup = None;
-            if return_details {
-                app.bigpicture.open(crate::bigpicture::Page::Game(app_id), ctx.input(|i| i.time));
+            let now = ctx.input(|i| i.time);
+            match failure_close_destination(destination, passive_dismiss, ordinary_steam) {
+                Some(FailureDestination::GameDetails) => app.bigpicture.open(crate::bigpicture::Page::Game(app_id), now),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(FailureDestination::Compatibility) => app.bigpicture.open(crate::bigpicture::Page::Compatibility(app_id), now),
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                Some(FailureDestination::Compatibility) => {},
+                None => {},
             }
             nav_sound::play_with_policy(Cue::Back, policy);
         }
@@ -4393,6 +4493,74 @@ mod tests {
     }
 
     #[test]
+    fn w52_ordinary_native_failure_never_borrows_a_new_turn_or_playing_revision() {
+        use client::{LaunchOutcome, LaunchPhase, LaunchScope};
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 2;
+        let scope = LaunchScope {
+            owner: 7, login_epoch: 2, app_id: 42, turn: 3, phase: LaunchPhase::Spawn,
+        };
+        state.launch_scope = Some(scope);
+        state.playing_revision = 1;
+        state.launch_outcome = Some(LaunchOutcome::Failed(NATIVE_GAME_FILE.into()));
+        for variant in 0..3 {
+            let mut popup = LaunchPopup::new(42, "Synthetic game".into(), 1.0);
+            popup.stage = Stage::Failed { message: "Safe fixture".into(), preformatted: true };
+            popup.native_failure = Some(NativeFailureOrigin {
+                scope, instance: popup.instance, playing_revision: 1, missing_executable: true,
+            });
+            let instance = popup.instance;
+            let mut slot = Some(popup);
+            assert!(failure_action_owner(slot.as_ref().unwrap(), &state, 42, instance, None));
+            assert!(!retire_stale_ordinary_failure(&mut slot, &state));
+            match variant {
+                0 => state.launch_scope = Some(LaunchScope { turn: 4, ..scope }),
+                1 => state.playing_revision = 2,
+                _ => state.launch_epoch = 3,
+            }
+            assert!(!failure_action_owner(slot.as_ref().unwrap(), &state, 42, instance, None));
+            assert!(retire_stale_ordinary_failure(&mut slot, &state));
+            assert!(slot.is_none());
+            state.launch_scope = Some(scope);
+            state.playing_revision = 1;
+            state.launch_epoch = 2;
+        }
+    }
+
+    #[test]
+    fn w52_ordinary_failure_back_is_not_the_details_button_and_only_exact_reasons_offer_it() {
+        use client::LaunchOutcome;
+        for reason in [
+            NATIVE_GAME_FILE,
+            "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry.",
+            "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility.",
+            "Offline",
+            "Game launch could not be verified.",
+        ] {
+            let exact = LaunchOutcome::Failed(reason.into());
+            assert_eq!(ordinary_failure_destination(Some(&exact)), Some(FailureDestination::GameDetails));
+            let private_synthetic = LaunchOutcome::Failed(format!("{reason} synthetic private diagnostic"));
+            assert_eq!(ordinary_failure_destination(Some(&private_synthetic)), None);
+            assert_eq!(ordinary_failure_destination(Some(&LaunchOutcome::CloudFailed(reason.into()))), None);
+        }
+        let stale_tool = LaunchOutcome::Failed("The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool.".into());
+        assert_eq!(ordinary_failure_destination(Some(&stale_tool)), Some(FailureDestination::Compatibility));
+        assert_eq!(ordinary_failure_destination(None), None);
+        for target in [FailureDestination::GameDetails, FailureDestination::Compatibility] {
+            assert_eq!(failure_close_destination(Some(target), true, true), None);
+            assert_eq!(failure_close_destination(Some(target), false, true), Some(target));
+        }
+        assert_eq!(failure_close_destination(None, false, true), None);
+        let details = Some(FailureDestination::GameDetails);
+        assert_eq!(failure_close_destination(details, true, false), details); // unchanged cloud/other surface
+        let mut keys = FailureKeys { accept: true, direction: -1, back: true, ..Default::default() };
+        keys.suppress_confirmation_while_reading();
+        assert!(keys.reading_gesture && keys.back && !keys.accept && keys.direction == 0);
+    }
+
+    #[test]
     fn w52_cloud_failure_review_expires_after_a_real_playing_change_with_same_receipt() {
         use client::{Event, LaunchOutcome, LaunchPhase, LaunchScope};
         for started in [42, 99] {
@@ -5774,7 +5942,9 @@ mod tests {
         let pal = SteamModalPalette::steam_deck();
         let long = "Synthetic recovery guidance with no live game or account. ".repeat(32);
         let label = "Return to the selected game's details and review recovery steps";
-        for (size, scale) in [(vec2(1280.0, 720.0), 1.0), (vec2(460.0, 500.0), 1.5)] {
+        for (size, scale) in [
+            (vec2(1280.0, 720.0), 1.0), (vec2(460.0, 500.0), 1.42), (vec2(460.0, 500.0), 1.5),
+        ] {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
                 let width = (screen.width() - 64.0 * scale).max(1.0).min(540.0 * scale);
