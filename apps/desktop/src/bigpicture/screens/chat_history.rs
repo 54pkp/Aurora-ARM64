@@ -1145,6 +1145,11 @@ pub(super) fn header(
     let scope = reader_scope(state.steam_id, login, state.launch_epoch, target);
     let visit_scope = visit_scope(bp, f, target);
     bind_draft_view(bp, state);
+    if !f.app.demo {
+        // A navigation performed during the paint pass is also an input
+        // boundary; never carry the old native IME packet into this visit.
+        super::super::chat_drafts::fence_composer_input(bp, ui.ctx(), state, login, Some(target));
+    }
     if opened {
         enter_draft_target(bp, target);
         super::chat_invites::returned_to_history(bp, ui, scope, target);
