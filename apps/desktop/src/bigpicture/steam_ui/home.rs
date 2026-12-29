@@ -421,6 +421,51 @@ fn home_news_retry_id(live: &HomeNewsLive) -> Id {
 fn home_news_retry_available(live: &HomeNewsLive) -> bool {
     live.scope_valid && live.online && live.failed && live.exhausted
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeNewsPhase {
+    Loading,
+    Empty,
+    Ready,
+    Offline,
+    OfflineCache,
+    Failed,
+    Unavailable,
+}
+
+impl HomeNewsPhase {
+    fn observe(live: Option<&HomeNewsLive>, has_articles: bool, loading: bool) -> Self {
+        if let Some(live) = live {
+            if !live.online {
+                return if has_articles && live.scope_valid { Self::OfflineCache } else { Self::Offline };
+            }
+            if live.failed && live.scope_valid {
+                return Self::Failed;
+            }
+            if !live.scope_valid {
+                return if live.pending { Self::Loading } else { Self::Unavailable };
+            }
+            if !has_articles && live.pending {
+                return Self::Loading;
+            }
+        }
+        if has_articles { Self::Ready }
+        else if loading { Self::Loading }
+        else { Self::Empty }
+    }
+
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Loading => Some(t!("Loading…")),
+            Self::Empty => Some(t!("No news yet")),
+            Self::Ready => None,
+            Self::Offline => Some(t!("Offline")),
+            Self::OfflineCache => Some(t!("Offline. Showing cached news only.")),
+            Self::Failed => Some(t!("Couldn't load news")),
+            Self::Unavailable => Some(t!("Unavailable")),
+        }
+    }
+}
+
 fn home_news_retry_request_id() -> Id { Id::unique("bp-home-news-retry-request") }
 fn home_news_live(ctx: &egui::Context) -> Option<HomeNewsLive> {
     ctx.data(|d| d.get_temp(home_news_live_id()))
@@ -460,8 +505,8 @@ fn home_news_focus_uses_gid_not_reordered_index() {
 
 fn observed_news_focus(ctx: &egui::Context, model: &HomeModel, id: Id) -> bool {
     let live = home_news_live(ctx);
-    model.show_whats_new && (model.news.is_empty()
-        && live.as_ref().is_some_and(|v| home_news_retry_available(v) && id == home_news_retry_id(v))
+    model.show_whats_new && (live.as_ref().is_some_and(|v|
+        home_news_retry_available(v) && id == home_news_retry_id(v))
         || model.news.iter().any(|card| news_card_id(live.as_ref(), card) == id))
 }
 
@@ -470,8 +515,7 @@ fn sync_news_focus(bp: &mut BigPicture, ctx: &egui::Context, model: &HomeModel, 
     let mut ids = if model.show_whats_new {
         model.news.iter().map(|card| news_card_id(live, card)).collect::<Vec<_>>()
     } else { Vec::new() };
-    if model.show_whats_new && model.news.is_empty()
-        && let Some(v) = live.filter(|v| home_news_retry_available(v))
+    if model.show_whats_new && let Some(v) = live.filter(|v| home_news_retry_available(v))
     {
         ids.push(home_news_retry_id(v));
     }
@@ -644,6 +688,8 @@ impl HomeRailInput {
 enum HomeOpenTarget {
     Recent(AppId),
     LibraryTail,
+    NewsStory,
+    NewsRetry,
     RefreshActivity(SteamId, &'static str),
     Activity(Option<SteamId>, SteamId),
     ActivityObject(Option<SteamId>, Id, Id),
@@ -1159,31 +1205,63 @@ fn recents_touch_id() -> Id {
     Id::unique("steam-home-carousel-touch")
 }
 
-fn paint_news_status(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32,
-    clip: Rect, live: &HomeNewsLive, scale: f32) -> f32
-{
-    let s = scale.max(0.5);
-    let label = if !live.online { t!("Offline") } else { t!("Unavailable") };
-    let rect = Rect::from_min_size(pos2(left, top), vec2(width, 48.0 * s));
-    let p = ui.painter().with_clip_rect(clip);
-    paint::line(&p, pos2(left, top + 24.0 * s), Align2::LEFT_CENTER, label,
-        w::font(16.0 * s), SpPalette::LABEL_SUBTEXT, width * 0.6);
-    if home_news_retry_available(live) {
-        let button = Rect::from_min_size(pos2(left + width * 0.65, top), vec2((width * 0.35).min(150.0 * s), rect.height()));
-        let (dragged, _) = news_gesture(ui, "retry", button.intersect(clip), s);
-        let hit = bp.focus.item(ui, home_news_retry_id(live), button, if dragged { Rect::NOTHING } else { clip }, Place::Page);
-        p.rect_filled(button, primitives::corner_radius(SpMetrics::RADIUS_SM * s),
-            if hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
-        paint::line(&p, button.center(), Align2::CENTER_CENTER, t!("Retry"),
-            w::font(16.0 * s), SpPalette::FIELD_LABEL, button.width());
-        if ui.is_enabled() && hit.activated {
-            ui.ctx().data_mut(|d| d.insert_temp(home_news_retry_request_id(), true));
+// Preserve ordinary rail reveal and drag, but an asynchronous story must
+// have been visible in the same settled geometry before its press can open.
+fn witnessed_news_story(
+    bp: &BigPicture, ui: &Ui, id: Id, rect: Rect, clip: Rect, settled: bool,
+) -> bool {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let clip = clip.intersect(ui.clip_rect());
+    let still = settled && ui.is_enabled() && ui.is_visible()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && rect.is_finite() && clip.is_finite() && rect.intersect(clip).is_positive();
+    let controller = bp.focus.controller_press_on(id);
+    let direction = bp.focus.last_dir.is_some();
+    let key = home_open_state_id(ui);
+    ui.ctx().data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<HomeOpenState>(key);
+        if state.frame != Some(frame) {
+            return false;
         }
-    } else if live.online && (live.pending || live.failed && !live.exhausted) {
-        paint::line(&p, pos2(rect.right(), rect.center().y), Align2::RIGHT_CENTER, t!("Loading…"),
-            w::font(14.0 * s), SpPalette::LABEL_SUBTEXT, width * 0.35);
+        let previous = state.present(HomePresented { id, target: HomeOpenTarget::NewsStory, rect, clip }, still);
+        previous && !direction && (!controller || state.fresh_confirm)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_news_status(
+    bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
+    phase: HomeNewsPhase, live: Option<&HomeNewsLive>, scale: f32,
+) -> f32 {
+    let Some(label) = phase.label() else { return 0.0; };
+    let s = scale.max(0.5);
+    let p = ui.painter().with_clip_rect(clip);
+    let retry = live.filter(|v| phase == HomeNewsPhase::Failed && home_news_retry_available(v));
+    let beside = retry.is_some() && width >= 360.0 * s;
+    let button_w = width.min(150.0 * s);
+    let label_w = if beside { width - button_w - 12.0 * s } else { width };
+    let mut job = egui::text::LayoutJob::simple(
+        label.to_owned(), w::font(16.0 * s), SpPalette::LABEL_SUBTEXT, (label_w - 8.0 * s).max(1.0),
+    );
+    job.wrap.break_anywhere = true;
+    let label = p.layout_job(job);
+    let label_h = (label.size().y + 12.0 * s).max(48.0 * s);
+    p.galley(pos2(left + 4.0 * s, top + (label_h - label.size().y) * 0.5), label, SpPalette::LABEL_SUBTEXT);
+    let Some(live) = retry else { return label_h; };
+    let button_top = if beside { top } else { top + label_h };
+    let button_left = if beside { left + width - button_w } else { left };
+    let button = Rect::from_min_size(pos2(button_left, button_top), vec2(button_w, 48.0 * s));
+    let (dragged, _) = news_gesture(ui, "retry", button.intersect(clip), s);
+    let retry = home_open_item(bp, ui, home_news_retry_id(live), HomeOpenTarget::NewsRetry,
+        button, clip, dragged, dragged, dragged, false);
+    p.rect_filled(button, primitives::corner_radius(SpMetrics::RADIUS_SM * s),
+        if retry.hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
+    paint::line(&p, button.center(), Align2::CENTER_CENTER, t!("Retry"),
+        w::font(16.0 * s), SpPalette::FIELD_LABEL, button.width());
+    if retry.open {
+        ui.ctx().data_mut(|d| d.insert_temp(home_news_retry_request_id(), true));
     }
-    rect.height()
+    if beside { label_h } else { label_h + button.height() }
 }
 
 const NEWS_UPDATES: &str = "home-news-updates";
@@ -1652,6 +1730,7 @@ pub(crate) fn draw(
         if let Some(session)=friend_session {d.insert_temp(friend_session_id,session);}
         else {d.remove::<FriendReaderSession>(friend_session_id);}
     });
+    let friend_online = f.app.state.online();
     let result = draw_inner_with_open_scope(
         bp,
         ui,
@@ -1680,6 +1759,7 @@ pub(crate) fn draw(
         f.x || f.y || f.lt || f.rt || f.stick_scroll != 0.0,
         (!f.app.demo).then_some((f.app.state.steam_id, f.app.state.launch_epoch)),
         fresh_confirm,
+        friend_online,
     );
     let retry = ui.ctx().data_mut(|d| {
         d.remove::<HomeNewsLive>(home_news_live_id());
@@ -1725,7 +1805,7 @@ fn draw_inner_calibrated(
     other_pad_input: bool,
 ) -> (f32, Option<HomeAction>) {
     draw_inner_with_open_scope(bp, ui, input, model, backdrop, news_unit, portrait_art,
-        calibrated_css, card_compat, other_pad_input, None, true)
+        calibrated_css, card_compat, other_pad_input, None, true, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1742,6 +1822,7 @@ fn draw_inner_with_open_scope(
     other_pad_input: bool,
     account: Option<(SteamId, u64)>,
     fresh_confirm: bool,
+    friend_online: bool,
 ) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
@@ -3319,7 +3400,7 @@ fn draw_lower_tabs(
         ),
         HomeTab::Friends => draw_home_friends(
             bp, ui, content_left, panel_top, content_w, feed_clip, model,
-            cal_css, portrait_art, input.reduced_motion, s, view,
+            cal_css, portrait_art, input.reduced_motion, s, view, friend_online,
         ),
         HomeTab::Recommended => {
             let entry = Rect::from_min_size(
@@ -4467,33 +4548,30 @@ fn draw_whats_new_panel(
     let cr = if odin { CornerRadius::ZERO } else { primitives::corner_radius(SpMetrics::RADIUS_SM * s) };
 
     let live = home_news_live(ui.ctx());
+    let phase = HomeNewsPhase::observe(live.as_ref(), !model.news.is_empty(), model.news_loading);
     if model.news.is_empty() {
-        if let Some(live) = live.as_ref()
-            && (live.failed || !live.scope_valid && !live.pending || !live.online && model.news_loading)
-        {
-            return (paint_news_status(bp, ui, left, top, width, clip, live, s), None);
-        }
-        if model.news_loading || live.as_ref().is_some_and(|v| v.pending) {
+        if phase == HomeNewsPhase::Loading {
+            let p = ui.painter().with_clip_rect(clip);
             for i in 0..4 {
                 let x = left + i as f32 * (card_w + gap);
-                if x > left + width {
+                if x >= left + width {
                     break;
                 }
                 let r = Rect::from_min_size(pos2(x, top), vec2(card_w, card_h));
-                paint_art_placeholder(ui.painter(), r, cr);
-                ui.painter().rect_stroke(
-                    r,
-                    cr,
-                    Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.4)),
-                    StrokeKind::Inside,
-                );
+                paint_art_placeholder(&p, r, cr);
+                p.rect_stroke(r, cr,
+                    Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.4)), StrokeKind::Inside);
             }
-            return (card_h, None);
+            paint::line(&p, pos2(left + 10.0 * s, top + 12.0 * s), Align2::LEFT_TOP, t!("Loading…"),
+                w::font(16.0 * s), SpPalette::LABEL_SUBTEXT, (card_w - 20.0 * s).max(1.0));
+            return (date_h + card_h, None);
         }
-        return (
-            paint_lower_empty_notice(ui.painter(), left, top, width, t!("Nothing here yet"), s),
-            None,
-        );
+        if phase == HomeNewsPhase::Empty {
+            let height = paint_lower_empty_notice(&ui.painter().with_clip_rect(clip),
+                left, top, width, t!("No news yet"), s);
+            return (date_h + height, None);
+        }
+        return (date_h + paint_news_status(bp, ui, left, top, width, clip, phase, live.as_ref(), s), None);
     }
 
     let footer = if odin && cr == CornerRadius::ZERO {
@@ -4509,13 +4587,15 @@ fn draw_whats_new_panel(
         let local_x = i as f32 * (card_w + gap);
         let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, top), vec2(card_w, card_h));
         let id = news_card_id(live.as_ref(), item);
+        let witnessed = witnessed_news_story(bp, ui, id, rect, input.clip, !input.manual && !input.moving);
         let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
         if odin && let Some(r) = &hit.response {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title));
         }
-        if open && action.is_none()
+        if open && witnessed && action.is_none()
             && let Some(gid) = live.as_ref().and_then(|observation| verified_news_gid(observation, item))
         {
+            bp.focus.current = Some(id);
             super::super::screens::record_home_news_intent(ui.ctx(), item.app_id, item.post_index, gid);
             action = Some(HomeAction::OpenNews(item.app_id, item.post_index));
         }
@@ -4671,16 +4751,19 @@ fn draw_whats_new_panel(
     }
 
     input.finish(bp, ui, content_w);
-    let error_h = live.as_ref().filter(|v| v.failed || !v.online && model.news_loading).map_or(0.0, |v|
-        paint_news_status(bp, ui, left, top + card_h + 8.0 * s, width, clip, v, s) + 8.0 * s);
-    (card_h + date_h + error_h, action)
+    let notice_h = match phase {
+        HomeNewsPhase::Failed | HomeNewsPhase::OfflineCache => 8.0 * s
+            + paint_news_status(bp, ui, left, top + card_h + 8.0 * s, width, clip, phase, live.as_ref(), s),
+        _ => 0.0,
+    };
+    (card_h + date_h + notice_h, action)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_home_friends(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect, model: &HomeModel,
     css: Option<f32>, portrait_art: Option<gap15::PortraitArt<'_>>, reduced_motion: bool, s: f32,
-    view: Rect,
+    view: Rect, online: bool,
 ) -> (f32, Option<HomeAction>) {
     let scale = css.unwrap_or(s);
     let (favorites_h, favorite_action) =
@@ -4699,7 +4782,7 @@ fn draw_home_friends(
     };
     let (activity_h, activity_action) = draw_home_friend_activity(
         bp, ui, left, live_top + live_h, width, clip, &model.friend_activity, model.friend_owner, scale,
-        clip.intersect(view),
+        clip.intersect(view), online,
     );
     (favorites_h + live_h + activity_h, favorite_action.or(live_action).or(activity_action))
 }
@@ -4780,7 +4863,7 @@ fn home_activity_card_text(
     let mut lines = Vec::with_capacity(6);
     let mut y = 9.0 * s;
     for (text, font, ink, max_rows) in [
-        (meta, w::font(12.0 * s), SpPalette::FIELD_LABEL, 1),
+        (meta, w::font(12.0 * s), SpPalette::FIELD_LABEL, 2),
         (&row.action, w::font(16.0 * s), Color32::WHITE, 1),
         (&row.title, w::font_medium(16.0 * s), Color32::WHITE, 2),
         (&row.body, w::font(15.0 * s), Color32::WHITE, 3),
@@ -4803,7 +4886,7 @@ fn home_activity_card_text(
         };
         let mut job = egui::text::LayoutJob::simple(summary, font, ink, text_w);
         job.wrap.max_rows = max_rows;
-        job.wrap.break_anywhere = max_rows == 1 || max_rows == usize::MAX;
+        job.wrap.break_anywhere = max_rows != 3;
         job.wrap.overflow_character = Some('…');
         let galley = p.layout_job(job);
         let offset = vec2(inset, y);
@@ -4813,10 +4896,23 @@ fn home_activity_card_text(
     ((y + 10.0 * s).max(62.0 * s), lines)
 }
 
+fn friend_activity_notice(activity: &HomeFriendActivity, online: bool) -> Option<&'static str> {
+    match activity {
+        // The upstream withholds the feed both offline and without a valid
+        // session. Use the actual link, never restore a retained foreign row.
+        HomeFriendActivity::Offline if online => Some(t!("Unavailable")),
+        HomeFriendActivity::Offline => Some(t!("Offline")),
+        HomeFriendActivity::Loading => Some(t!("Loading…")),
+        HomeFriendActivity::Unavailable => Some(t!("Could not load activity.")),
+        HomeFriendActivity::Ready(rows) if rows.is_empty() => Some(t!("No recent activity")),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_home_friend_activity(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
-    activity: &HomeFriendActivity, owner: Option<SteamId>, s: f32, hit_clip: Rect,
+    activity: &HomeFriendActivity, owner: Option<SteamId>, s: f32, hit_clip: Rect, online: bool,
 ) -> (f32, Option<HomeAction>) {
     // Preserve the exact reader origin while a live feed briefly loads.
     // Retire on manual navigation, revoked scope or a missing/ambiguous row.
@@ -4909,14 +5005,7 @@ fn draw_home_friend_activity(
         if checked.open { action = Some(HomeAction::RefreshFriendActivity(owner, language)); }
         y += button.height() + 8.0*s;
     }
-    let note = match activity {
-        HomeFriendActivity::Offline => Some(t!("Offline")),
-        HomeFriendActivity::Loading => Some(t!("Loading…")),
-        HomeFriendActivity::Unavailable => Some(t!("Unavailable")),
-        HomeFriendActivity::Ready(rows) if rows.is_empty() => Some(t!("No recent activity")),
-        _ => None,
-    };
-    if let Some(note) = note {
+    if let Some(note) = friend_activity_notice(activity, online) {
         return (y-top + paint_lower_empty_notice(&p, left, y, width, note, s), action);
     }
     let HomeFriendActivity::Ready(rows) = activity else { return (0.0, None) };
@@ -5783,7 +5872,7 @@ mod tests {
                 (_, action) = draw_inner_with_open_scope(bp, ui, HomeDrawInput {
                     view, top, scale: 1.42, now, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
-                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh);
+                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh, false);
                 bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
             });
             out.textures_delta.clear();
@@ -5992,7 +6081,7 @@ mod tests {
                         bp.focus.begin(ui, None, false);
                         begin_home_open_frame(&bp, ui, view, HomeTab::Friends, None, s, false, true);
                         let (_, action) = draw_home_friend_activity(
-                            &mut bp, ui, 10.0, 10.0, width, view, &activity, Some(owner), s, view,
+                            &mut bp, ui, 10.0, 10.0, width, view, &activity, Some(owner), s, view, true,
                         );
                         assert_eq!(action, None);
                         bp.focus.end(&[], HomeTab::Friends.id());
@@ -6097,7 +6186,7 @@ mod tests {
                             .then_some(HomeAction::OpenDiscoveryQueue)
                     } else {
                         draw_home_friend_activity(bp, ui, 20.0, top, 620.0, view,
-                            &activity, Some(owner), 1.0, view).1
+                            &activity, Some(owner), 1.0, view, true).1
                     };
                     assert_eq!(bp.focus.current, Some(id));
                 }).textures_delta.clear();
@@ -6394,6 +6483,153 @@ mod tests {
     }
 
     #[test]
+    fn w52_home_reader_phase_preserves_partial_retry_and_distinguishes_offline_cache() {
+        let ctx = egui::Context::default();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let mut live = w25_news_fixture(&mut model);
+        use HomeNewsPhase::*;
+        assert_eq!(HomeNewsPhase::observe(Some(&live), true, false), Ready);
+        assert_eq!(HomeNewsPhase::observe(Some(&live), false, false), Empty);
+        live.pending = true;
+        assert_eq!(HomeNewsPhase::observe(Some(&live), false, false), Loading);
+        live.online = false;
+        assert_eq!(HomeNewsPhase::observe(Some(&live), false, true), Offline);
+        assert_eq!(HomeNewsPhase::observe(Some(&live), true, true), OfflineCache);
+        assert!(!home_news_retry_available(&live));
+        live.online = true;
+        live.pending = false;
+        live.scope_valid = false;
+        assert_eq!(HomeNewsPhase::observe(Some(&live), false, true), Unavailable);
+        live.scope_valid = true;
+        live.failed = true;
+        live.exhausted = true;
+        assert_eq!(HomeNewsPhase::observe(Some(&live), true, false), Failed);
+        assert!(home_news_retry_available(&live));
+
+        // With a verified article already visible, focus and painting must
+        // still agree about the independently failed source's current Retry.
+        let retry = home_news_retry_id(&live);
+        ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
+        assert!(observed_news_focus(&ctx, &model, retry));
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 690.0));
+        let rail = NewsRail::calibrated(34.0, 265.0, 1.0);
+        let draw = |bp: &mut BigPicture, press| {
+            let mut activated = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                bp.focus.current = Some(retry);
+                bp.focus.begin(ui, None, press);
+                begin_home_open_frame(bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.5, false, press);
+                let (_, article) = draw_whats_new_panel(rail, bp, ui, 60.0, view, &model, true, 1.5);
+                assert!(article.is_none(), "the Retry press is not an article press");
+                activated = ui.ctx().data_mut(|d| d.remove_temp::<bool>(home_news_retry_request_id())).unwrap_or(false);
+            });
+            out.textures_delta.clear();
+            assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape|
+                matches!(shape, Shape::Text(text) if text.galley.job.text == t!("Couldn't load news"))));
+            activated
+        };
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Home;
+        sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+        assert!(!draw(&mut bp, true), "first Retry paint cannot inherit a press");
+        assert!(!draw(&mut bp, false));
+        assert!(draw(&mut bp, true), "the drawn live Retry still works with a real cached card");
+        live.online = false;
+        ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
+        assert!(!observed_news_focus(&ctx, &model, retry));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+            sync_news_focus(&mut bp, ui.ctx(), &model, Some(&live));
+            assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+            assert!(!bp.focus.take_press(), "retired Retry cannot open content");
+            begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.5, false, true);
+            assert!(draw_whats_new_panel(rail, &mut bp, ui, 60.0, view, &model, true, 1.5).1.is_none());
+        });
+        out.textures_delta.clear();
+        assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape|
+            matches!(shape, Shape::Text(text) if text.galley.job.text == t!("Offline. Showing cached news only."))));
+    }
+
+    #[test]
+    fn w52_home_reader_arriving_article_needs_same_painted_target_and_fresh_input() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(850.0, 650.0));
+        let rail = NewsRail::calibrated(32.0, 420.0, 1.0);
+        let mut ready = sample_home_model(HomeTab::WhatsNew);
+        let live = w25_news_fixture(&mut ready);
+        let id = news_card_id(Some(&live), &ready.news[0]);
+        let expected = HomeAction::OpenNews(ready.news[0].app_id, ready.news[0].post_index);
+        let mut loading = ready.clone();
+        loading.news.clear();
+        loading.news_loading = true;
+        let draw = |bp: &mut BigPicture, model: &HomeModel, observation: HomeNewsLive, focused, press, fresh| {
+            let mut action = None;
+            ctx.data_mut(|d| d.insert_temp(home_news_live_id(), observation));
+            ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                bp.focus.current = Some(focused);
+                bp.focus.begin(ui, None, press);
+                begin_home_open_frame(bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.5, false, fresh);
+                (_, action) = draw_whats_new_panel(rail, bp, ui, 60.0, view, model, true, 1.5);
+            }).textures_delta.clear();
+            action
+        };
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Home;
+        let waiting = HomeNewsLive { pending: true, articles: vec![], ..live.clone() };
+        assert_eq!(draw(&mut bp, &loading, waiting, id, true, true), None);
+        assert_eq!(draw(&mut bp, &ready, live.clone(), id, true, true), None, "arrival has no previously painted target");
+        assert_eq!(draw(&mut bp, &ready, live.clone(), id, true, false), None, "a held edge is not a fresh confirmation");
+        assert_eq!(draw(&mut bp, &ready, live.clone(), id, false, false), None);
+        assert_eq!(draw(&mut bp, &ready, live, id, true, true), Some(expected));
+        ready.news[0].gid = "new-fixture-at-same-place".into();
+        let new_live = w25_news_fixture(&mut ready);
+        let new_id = news_card_id(Some(&new_live), &ready.news[0]);
+        assert_ne!(new_id, id);
+        assert_eq!(draw(&mut bp, &ready, new_live, new_id, true, true), None);
+    }
+
+    #[test]
+    fn w52_home_reader_friend_status_and_scaled_date_keep_their_own_layout() {
+        assert_eq!(friend_activity_notice(&HomeFriendActivity::Offline, false), Some(t!("Offline")));
+        assert_eq!(friend_activity_notice(&HomeFriendActivity::Offline, true), Some(t!("Unavailable")));
+        assert_eq!(friend_activity_notice(&HomeFriendActivity::Loading, true), Some(t!("Loading…")));
+        assert_eq!(friend_activity_notice(&HomeFriendActivity::Unavailable, true), Some(t!("Could not load activity.")));
+        assert_eq!(friend_activity_notice(&HomeFriendActivity::Ready(vec![]), true), Some(t!("No recent activity")));
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let row = HomeFriendActivityRow {
+            focus_id: Id::unique("home-reader-scaled-fixture"),
+            author: 17,
+            date: "December 29".into(),
+            name: "本地 Fixture".into(),
+            action: String::new(),
+            title: "无空格长标题ModernLongWord".repeat(12),
+            body: String::new(),
+            comments: None,
+            likes: None,
+            objects: vec![],
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let meta = format!("{} · {}", row.date, row.name);
+            for s in [1.25, 1.5] {
+                let width = 170.0;
+                let (height, lines) = home_activity_card_text(ui.painter(), &row, &meta, width, s);
+                let [time, title] = lines.as_slice() else { panic!("separate date and title"); };
+                assert_eq!(time.galley.text(), &meta);
+                assert!(!time.galley.elided, "scaled date/author stays readable");
+                assert!(time.galley.rows.len() <= 2 && title.galley.rows.len() <= 2);
+                assert!(time.offset.y + time.galley.size().y < title.offset.y);
+                assert!(title.offset.y + title.galley.size().y < height);
+                assert!(time.offset.x * 2.0 + time.galley.size().x <= width + 1.0);
+                assert!(title.offset.x * 2.0 + title.galley.size().x <= width + 1.0);
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn w25_home_rail_pad_reveals_horizontal_edge_then_requires_fresh_a() {
         let ctx = egui::Context::default();
         paint::set_reduced_motion_ctx(&ctx, true);
@@ -6508,6 +6744,7 @@ mod tests {
             let mut action = None;
             ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, press);
+                begin_home_open_frame(bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.0, false, press);
                 (_, action) = draw_whats_new_panel(rail, bp, ui, 60.0, view, model, true, 1.0);
             }).textures_delta.clear();
             action
@@ -10252,11 +10489,14 @@ mod tests {
             let bands = banded.then(|| gap16::NewsBands::fit(1920.0, 1.0).unwrap());
             let rail = NewsRail::layout(54.0, 1812.0, 1.5, odin.then_some(view), bands);
             let mut action = None;
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let mut render = |press| ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 bp.focus.current = focused.then_some(id);
-                bp.focus.begin(ui, None, focused);
+                bp.focus.begin(ui, None, press);
+                begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.5, false, press);
                 (_, action) = draw_whats_new_panel(rail, &mut bp, ui, 100.0, view, &model, true, 1.5);
             });
+            render(false).textures_delta.clear();
+            let mut out = render(focused);
             out.textures_delta.clear();
             assert_eq!(action, focused.then_some(HomeAction::OpenNews(post.app_id, 9)));
             let shapes = flatten_clipped_shapes(&out.shapes);
@@ -11571,7 +11811,7 @@ mod tests {
                         } else {
                             begin_home_open_frame(bp, ui, bounds, HomeTab::Friends, None, 1.0, false, true);
                             draw_home_friend_activity(bp, ui, 10.0, 10.0, 780.0, bounds,
-                                &activity, Some(author), 1.0, bounds)
+                                &activity, Some(author), 1.0, bounds, true)
                         };
                         action = action.or(next);
                         bp.focus.end(&[], HomeTab::Friends.id());
