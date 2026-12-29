@@ -271,7 +271,14 @@ impl ReceivePolicy {
     }
 
     // Called while holding the confirmed output gate, in the same lock order
-    // as speaker_pull. A healthy handoff never crosses a no-output edge.
+    // as speaker_pull. A healthy handoff never crosses a no-output edge,
+    // but a successful replacement is still a new PCM presentation epoch.
+    fn activate_output(&mut self) {
+        self.mix.clear_received_audio();
+        self.output_ready = true;
+        self.bump_version();
+    }
+
     fn set_output_ready(&mut self, ready: bool) {
         if self.output_ready != ready {
             self.mix.clear_received_audio();
@@ -401,6 +408,20 @@ impl Shared {
                 capture_live,
             }, &rx, permit))
         })
+    }
+
+    // Preserve the speaker callback's output -> receive lock order. A cut
+    // synchronously invalidates PCM already returned by the old Pull, not
+    // just the mixer queue. No backend calls that can open, block or join.
+    fn revise_receive<R>(&self, edit: impl FnOnce(&mut ReceivePolicy) -> R) -> R {
+        let output = self.output.lock().unwrap_or_else(|p| p.into_inner());
+        let mut rx = self.receive.lock().unwrap_or_else(|p| p.into_inner());
+        let before = rx.version;
+        let result = edit(&mut rx);
+        if rx.version != before || before == u64::MAX {
+            if let Some(active) = &output.active { active.retirement.discard_pcm(); }
+        }
+        result
     }
 
     fn retire(&self) {
@@ -597,33 +618,36 @@ impl Engine {
     /// Synchronous authority cut; device destruction/worker join may finish later.
     pub fn retire_call(&self) { self.shared.retire(); }
 
-    pub fn set_deaf(&self, deaf: bool) { self.shared.receive.lock().unwrap_or_else(|p| p.into_inner()).set_deaf(deaf); }
-    pub fn set_output_gain(&self, gain: f32) { self.shared.receive.lock().unwrap_or_else(|p| p.into_inner()).set_master(finite_gain(gain)); }
+    pub fn set_deaf(&self, deaf: bool) { self.shared.revise_receive(|rx| rx.set_deaf(deaf)); }
+    pub fn set_output_gain(&self, gain: f32) { self.shared.revise_receive(|rx| rx.set_master(finite_gain(gain))); }
     pub fn set_input_gain(&self, gain: f32) { let _ = self.control.send(Control::InputGain(finite_gain(gain))); }
 
     pub fn set_receive_members(&self, call: ptt::PadCall, members: Vec<ReceiveMember>) -> bool {
-        let mut rx = self.shared.receive.lock().unwrap_or_else(|p| p.into_inner());
-        if self.shared.retired.load(Ordering::Acquire) || !call.valid() || rx.scope != Some(call) { return false; }
-        rx.replace(members);
-        true
+        self.shared.revise_receive(|rx| {
+            if self.shared.retired.load(Ordering::Acquire) || !call.valid() || rx.scope != Some(call) { return false; }
+            rx.replace(members);
+            true
+        })
     }
     // Compatibility for unscoped engines. Bare SSRCs can never change an
     // authenticated actor's receive snapshot.
     pub fn set_speakers(&self, list: Vec<u32>) {
-        let mut rx = self.shared.receive.lock().unwrap_or_else(|p| p.into_inner());
-        if rx.scope.is_some() || self.shared.retired.load(Ordering::Acquire) { return; }
-        let mut ids = list; ids.sort_unstable(); ids.dedup();
-        let members = ids.into_iter().filter(|id| *id != 0).map(|ssrc|
-            rx.members.iter().find(|m| m.ssrc == ssrc).copied().unwrap_or(ReceiveMember {
-                who: u64::from(ssrc), revision: 1, ssrc, gain: 1.0, muted: false,
-            })).collect();
-        rx.replace(members);
+        self.shared.revise_receive(|rx| {
+            if rx.scope.is_some() || self.shared.retired.load(Ordering::Acquire) { return; }
+            let mut ids = list; ids.sort_unstable(); ids.dedup();
+            let members = ids.into_iter().filter(|id| *id != 0).map(|ssrc|
+                rx.members.iter().find(|m| m.ssrc == ssrc).copied().unwrap_or(ReceiveMember {
+                    who: u64::from(ssrc), revision: 1, ssrc, gain: 1.0, muted: false,
+                })).collect();
+            rx.replace(members);
+        });
     }
     fn edit_legacy_member(&self, ssrc: u32, edit: impl FnOnce(&mut ReceiveMember)) {
-        let mut rx = self.shared.receive.lock().unwrap_or_else(|p| p.into_inner());
-        if rx.scope.is_some() || self.shared.retired.load(Ordering::Acquire) { return; }
-        let mut next = rx.members.clone();
-        if let Some(m) = next.iter_mut().find(|m| m.ssrc == ssrc) { edit(m); rx.replace(next); }
+        self.shared.revise_receive(|rx| {
+            if rx.scope.is_some() || self.shared.retired.load(Ordering::Acquire) { return; }
+            let mut next = rx.members.clone();
+            if let Some(m) = next.iter_mut().find(|m| m.ssrc == ssrc) { edit(m); rx.replace(next); }
+        });
     }
     pub fn set_person_gain(&self, ssrc: u32, gain: f32) { self.edit_legacy_member(ssrc, |m| m.gain = gain); }
     pub fn set_person_muted(&self, ssrc: u32, muted: bool) { self.edit_legacy_member(ssrc, |m| m.muted = muted); }
@@ -664,7 +688,10 @@ impl Engine {
         if !output.media_online || output.stopped || self.shared.retired.load(Ordering::Acquire) {
             return None;
         }
-        output.active.as_ref().map(|active| accept(active.request, &active.route))
+        // PipeWire can retire its Signal while the worker is still busy
+        // checking another device. A cached route cannot attest that pipe.
+        output.active.as_ref().filter(|active| active.retirement.is_live())
+            .map(|active| accept(active.request, &active.route))
     }
 
     pub fn set_output_device(&self, device: Option<String>) { self.select_output(None, device); }
@@ -778,7 +805,8 @@ impl OutputGate {
         true
     }
     fn activate(&mut self,generation:u64,request:Option<u64>,route:DeviceRoute,retirement:OutputRetirement)->bool{
-        if self.stopped || self.latest_request!=generation || self.active_generation()==Some(generation){
+        if self.stopped || self.latest_request!=generation || self.active_generation()==Some(generation)
+            || !retirement.is_live() {
             return false;
         }
         // Seal the outgoing pipe before the replacement can consume a frame.
@@ -818,7 +846,8 @@ fn speaker_pull(shared: Arc<Shared>, generation: u64) -> Pull {
         out.fill(0.0);
         let Ok(output) = shared.output.try_lock() else { return; };
         if shared.retired.load(Ordering::Acquire) || !output.media_online
-            || output.active_generation() != Some(generation) {
+            || !output.active.as_ref().is_some_and(|active|
+                active.generation == generation && active.retirement.is_live()) {
             return;
         }
         // Lock remains held through pull: a stale or silent candidate cannot
@@ -953,7 +982,10 @@ impl OutputSwitch {
                     request.report(Err("speaker selection superseded".into()),on_event);
                     return;
                 }
-                shared.receive.lock().unwrap_or_else(|p| p.into_inner()).set_output_ready(true);
+                // A valid replacement owns a new receiving epoch even when
+                // the previous output remained healthy during the proposal.
+                // Clear queued/predictor PCM, preserving stream replay floors.
+                shared.receive.lock().unwrap_or_else(|p| p.into_inner()).activate_output();
                 let old = self.active.replace(candidate);
                 drop(gate);
                 self.unavailable_reported = false;
@@ -1302,8 +1334,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         if receive_cut {
             // Clear before processing *any* audio in the mixed boundary
             // batch, even if Back would otherwise make a later event live.
-            shared.receive.lock().unwrap_or_else(|p| p.into_inner())
-                .discard_boundary_batch(receive_version, &events);
+            shared.revise_receive(|rx| rx.discard_boundary_batch(receive_version, &events));
         }
         for e in events.drain(..) {
             match e {
@@ -1481,7 +1512,9 @@ mod tests {
         fn output_retirement(&self)->Option<OutputRetirement>{
             if self.input{return None;}
             let live=self.live.as_ref()?.clone();
-            Some(OutputRetirement::new(move||live.store(false,Ordering::Release)))
+            let observed=live.clone();
+            Some(OutputRetirement::with_frame_control(
+                move||live.store(false,Ordering::Release), move||observed.load(Ordering::Acquire), ||{}))
         }
     }
     impl Drop for FakeStream {
@@ -2131,6 +2164,52 @@ mod tests {
     }
 
     #[test]
+    fn w51_healthy_speaker_handoff_retires_old_audio_and_keeps_replay_floor() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, f, events) = engine(EngineConfig { output: Some("speaker-A".into()), ..Default::default() });
+        wait_for(|| w17_active(&e) == Some(0));
+        e.set_speakers(vec![937]);
+        let packet = w40_numeric_packet();
+        let old_version = {
+            let mut rx = e.shared.receive.lock().unwrap();
+            let v = rx.version;
+            for seq in 1..9 { assert!(rx.receive(v, 937, seq, &packet)); }
+            v
+        };
+        // Leave that real synthetic decoder/queue data pending on a healthy
+        // route. A new successfully confirmed endpoint must not inherit it.
+        e.set_output_device_scoped(74, Some("speaker-B".into()));
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::OutputDeviceApplied { request: 74, result: Ok(Some(route)), .. } => {
+                    assert_eq!(route.id, "speaker-B");
+                    break;
+                }
+                EngineEvent::OutputDeviceApplied { request: 74, .. } => panic!("candidate failed"),
+                _ => {}
+            }
+        }
+        assert_eq!(w17_active(&e), Some(1));
+        assert_eq!(w17_sample_output(&f, 0), [0.0; FRAME]);
+        assert_eq!(w17_sample_output(&f, 1), [0.0; FRAME]);
+        {
+            let mut rx = e.shared.receive.lock().unwrap();
+            let now = rx.version;
+            assert_ne!(old_version, now);
+            assert!(!rx.receive(old_version, 937, 9, &packet));
+            // Replays under the new policy retain the same authenticated
+            // sequence floor, so they cannot recreate the discarded frame.
+            for seq in 1..9 { rx.receive(now, 937, seq, &packet); }
+            let mut out = [1.0; FRAME];
+            rx.mix.pull(&mut out);
+            assert_eq!(out, [0.0; FRAME]);
+            for seq in 9..17 { assert!(rx.receive(now, 937, seq, &packet)); }
+        }
+        wait_for(|| rms(&w17_sample_output(&f, 1)) > 0.001);
+        assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn w17_denied_candidate_keeps_audible_a_and_never_drains_its_mixer() {
         let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let (e, f, events) = engine(EngineConfig { output: Some("speaker-A".into()), ..Default::default() });
@@ -2522,6 +2601,57 @@ mod tests {
         assert_eq!(gate.active_generation(),None);
         gate.latest_request=3;
         assert!(!gate.activate(3,None,fake_output_route(),hw));
+    }
+
+    #[test]
+    fn w51_output_readback_and_policy_cut_use_exact_live_handle_even_without_worker_poll() {
+        let config = EngineConfig::default();
+        let shared = Arc::new(Shared {
+            gate: Mutex::new(Gate::new(&config)),
+            receive: Mutex::new(ReceivePolicy { scope: None, version: 0, members: Vec::new(),
+                output_ready: false, mix: Mixer::new(1.0) }),
+            output: Mutex::new(OutputGate::default()),
+            retired: AtomicBool::new(false), life: Mutex::new(()),
+        });
+        let live = Arc::new(AtomicBool::new(true));
+        let observed = live.clone();
+        let retiring = live.clone();
+        let cuts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = cuts.clone();
+        let handle = OutputRetirement::with_frame_control(
+            move || retiring.store(false, Ordering::Release),
+            move || observed.load(Ordering::Acquire),
+            move || { counted.fetch_add(1, Ordering::AcqRel); },
+        );
+        {
+            let mut gate = shared.output.lock().unwrap();
+            gate.media_online = true;
+            assert!(gate.activate(0, None, fake_output_route(), handle));
+            shared.receive.lock().unwrap().activate_output();
+        }
+        let (control, _controls) = mpsc::channel();
+        let e = Engine { shared: shared.clone(), control, transitions: Mutex::new(()), thread: None };
+        // No worker/device is running; a cached route is all that would
+        // previously have been visible after an asynchronous backend loss.
+        assert!(e.with_active_output(|_, _| ()).is_some());
+        e.set_deaf(true);
+        assert_eq!(cuts.load(Ordering::Acquire), 1);
+        e.set_deaf(true);
+        assert_eq!(cuts.load(Ordering::Acquire), 1);
+        e.set_deaf(false);
+        e.set_output_gain(0.0);
+        assert_eq!(cuts.load(Ordering::Acquire), 3);
+        e.set_output_gain(1.0);
+        e.set_speakers(vec![7]);
+        e.set_person_muted(7, true);
+        assert_eq!(cuts.load(Ordering::Acquire), 6);
+        live.store(false, Ordering::Release);
+        assert_eq!(shared.output.lock().unwrap().active_generation(), Some(0));
+        assert!(e.with_active_output(|_, _| ()).is_none());
+        let mut out = [1.0; FRAME];
+        let mut pull = speaker_pull(shared.clone(), 0);
+        pull(&mut out);
+        assert_eq!(out, [0.0; FRAME]);
     }
 
     #[test]

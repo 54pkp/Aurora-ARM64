@@ -78,15 +78,53 @@ pub(crate) fn output_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     }
 }
 
+struct OutputControl {
+    retired: AtomicBool,
+    retire: Box<dyn Fn() + Send + Sync>,
+    live: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    discard_pcm: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
 /// Cloneable, exact-stream output retirement. The callback must be
 /// nonblocking, idempotent, and close that stream's future write admission
 /// synchronously. It must not join, reopen, flush, or inspect devices. Already
 /// admitted I/O/hardware-buffered bytes are not promised erased.
 #[derive(Clone)]
-pub struct OutputRetirement(Arc<dyn Fn() + Send + Sync>);
+pub struct OutputRetirement(Arc<OutputControl>);
 impl OutputRetirement {
-    pub fn new(retire:impl Fn()+Send+Sync+'static)->Self{Self(Arc::new(retire))}
-    pub fn retire(&self){(self.0)();}
+    pub fn new(retire: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(OutputControl {
+            retired: AtomicBool::new(false), retire: Box::new(retire),
+            live: None, discard_pcm: None,
+        }))
+    }
+
+    /// Exact backend liveness and an atomic boundary over PCM already pulled
+    /// but not yet written. Neither callback performs device I/O or waits.
+    pub(crate) fn with_frame_control(
+        retire: impl Fn() + Send + Sync + 'static,
+        live: impl Fn() -> bool + Send + Sync + 'static,
+        discard_pcm: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(OutputControl {
+            retired: AtomicBool::new(false), retire: Box::new(retire),
+            live: Some(Box::new(live)), discard_pcm: Some(Box::new(discard_pcm)),
+        }))
+    }
+
+    pub fn retire(&self) {
+        if !self.0.retired.swap(true, Ordering::AcqRel) { (self.0.retire)(); }
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        !self.0.retired.load(Ordering::Acquire)
+            && self.0.live.as_ref().is_none_or(|live| live())
+            && !self.0.retired.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn discard_pcm(&self) {
+        if self.is_live() && let Some(discard) = &self.0.discard_pcm { discard(); }
+    }
 }
 
 /// A running playback/capture stream; dropping it stops it.

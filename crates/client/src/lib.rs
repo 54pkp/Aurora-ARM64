@@ -631,6 +631,17 @@ impl StopReviewTicket {
     }
 }
 
+/// Readback of ordinary game exit. Closing means a real actor admission,
+/// never merely that a UI command was queued. GameStopped alone ends play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameExitStatus {
+    Available,
+    Unavailable,
+    Closing,
+    Rejected,
+    Failed,
+}
+
 /// One explicit group action on the authenticated actor, not a cache event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupOp { Resolve, Join, CreateGroup, InviteFriend, CreateVoiceChannel }
@@ -2426,6 +2437,8 @@ pub enum Event {
     StopReviewReady { ticket: StopReviewTicket },
     /// The exact reviewed run was retired or its one use was consumed.
     StopReviewRevoked { ticket: StopReviewTicket },
+    /// Exact, single-use actor receipt; not a GameStopped event.
+    StopReviewOutcome { ticket: StopReviewTicket, status: GameExitStatus },
     /// The `STEAMINRUST_IPC` value for a game started by hand ([`Command::AttachGame`]).
     GameAttached { app_id: AppId, env: String },
     /// A game asked for Steam's overlay (see `ipc::protocol::Request::Overlay`
