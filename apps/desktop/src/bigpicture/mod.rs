@@ -4313,7 +4313,8 @@ impl BigPicture {
             return;
         }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        if screens::controller_view::handle_direct_back(self)
+        if screens::controller_device_menu::handle_direct_back(self)
+            || screens::controller_view::handle_direct_back(self)
             || screens::controller_templates_preview::handle_direct_back(self)
         {
             return;
@@ -11080,7 +11081,9 @@ impl BigPicture {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         let view_layout_frame = {
             let foreground = !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog;
-            screens::controller_view::capture(self, &ctx, &mut presses, foreground)
+            let gear_foreground=foreground && !self.guide_chord_sheet && !self.launch_modal_owns_input();
+            screens::controller_device_menu::capture(self,&ctx,app,&mut presses,gear_foreground)
+                || screens::controller_view::capture(self, &ctx, &mut presses, foreground)
                 || screens::controller_templates_preview::capture(self, &ctx, &mut presses, foreground)
         };
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
@@ -12168,7 +12171,8 @@ impl BigPicture {
         }
 
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        let view_layout_live = screens::controller_view::is_open(self)
+        let view_layout_live = screens::controller_device_menu::is_open(self)
+            || screens::controller_view::is_open(self)
             || screens::controller_templates_preview::is_open(self);
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_live = false;
