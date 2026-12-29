@@ -544,9 +544,11 @@ pub(super) struct Host {
     started_at: Instant,
     startup_timeout: Duration,
     last_telemetry: Value,
-    last_telemetry_at: Instant,
+    last_telemetry_at: Instant, // Poll cadence, distinct from successful publication.
+    telemetry_retry_at: Option<Instant>,
+    telemetry_attempt_frame: Option<u64>,
     last_playback_appid: Option<u32>,
-    catalog_key: Option<(crate::bigpicture::Playback, u64, usize, usize)>,
+    catalog_key: Option<TelemetryCatalogKey>,
     last_catalog_at: Instant,
     probe_changed: Option<bool>,
     editor: WebInput,
@@ -564,6 +566,7 @@ pub(super) struct Host {
 // stalled bundle load or loader handshake never leaves the view stuck forever.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const TELEMETRY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const TELEMETRY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 // Refresh unversioned hardware/catalog facts occasionally without building the
 // library on every telemetry tick; launch and install changes bypass the wait.
 const CATALOG_RECHECK: Duration = Duration::from_secs(15);
@@ -572,10 +575,12 @@ fn telemetry_catalog_due<T: PartialEq>(prev: Option<&T>, current: &T, age: Durat
     prev != Some(current) || age >= CATALOG_RECHECK
 }
 
+type TelemetryCatalogKey = (crate::bigpicture::Playback, u64, usize, usize);
+
 fn telemetry_catalog_key(
     f: &Frame<'_>,
     playback: crate::bigpicture::Playback,
-) -> (crate::bigpicture::Playback, u64, usize, usize) {
+) -> TelemetryCatalogKey {
     (
         playback,
         f.app.state.playing_revision,
@@ -1056,6 +1061,8 @@ impl Host {
             startup_timeout: STARTUP_TIMEOUT,
             last_telemetry: initial_telemetry,
             last_telemetry_at: now,
+            telemetry_retry_at: None,
+            telemetry_attempt_frame: None,
             last_playback_appid: initial_playback_appid,
             catalog_key: initial_catalog_key,
             last_catalog_at: now,
@@ -1121,6 +1128,8 @@ impl Host {
         self.events.close();
         while self.events.try_recv().is_ok() {}
         self.pending_notices.clear();
+        self.telemetry_retry_at = None;
+        self.telemetry_attempt_frame = None;
         self.launch_options.retire();
         self.launch_options.rx.close();
         self.ui_actions.close();
@@ -2078,53 +2087,121 @@ impl Host {
         Some(texture)
     }
 
-    fn sync_live_telemetry(&mut self, f: &mut Frame<'_>) {
-        if self.fixture || self.failure.is_some() || self.image.is_none() || self.actions.is_none() {
-            return;
+    fn begin_telemetry_poll(&mut self, now: Instant, frame: u64, changed: bool) -> bool {
+        if self.fixture || self.paused || self.failure.is_some() || self.image.is_none()
+            || self.actions.is_none() || self.events.is_closed()
+            || self.telemetry_attempt_frame == Some(frame)
+        {
+            return false;
         }
-        let now = Instant::now();
-        let current_playing = f.app.state.playing.filter(|&id| id != 0);
-        let changed = current_playing != self.last_playback_appid || self.catalog_key.is_some_and(|(_, rev, n, _)|
-            rev != f.app.state.playing_revision || n != f.app.local.installations.len());
-        if !changed && now.duration_since(self.last_telemetry_at) < TELEMETRY_REFRESH_INTERVAL {
-            return;
+        if let Some(retry) = self.telemetry_retry_at {
+            if now < retry {
+                return false;
+            }
+        } else if !changed && now.saturating_duration_since(self.last_telemetry_at) < TELEMETRY_REFRESH_INTERVAL {
+            return false;
         }
+
+        self.telemetry_attempt_frame = Some(frame);
+        // The renderer consumes these notices in order in update(). Observe a
+        // queued close/failure before retrying, without chasing new notices.
+        for _ in 0..self.events.len() {
+            let Ok(notice) = self.events.try_recv() else { break };
+            self.pending_notices.push_back(notice);
+        }
+        if self.pending_notices.iter().any(|n| matches!(n, Notice::Back | Notice::Failure(_))) {
+            return false;
+        }
+
         self.last_telemetry_at = now;
-        let playback = super::context::live_playback(f);
-        let key = telemetry_catalog_key(f, playback);
-        if !telemetry_catalog_due(self.catalog_key.as_ref(), &key, now.duration_since(self.last_catalog_at)) {
-            // These are the same allowlisted projections used by the full
-            // snapshot. Downloads and network remain live without visible_catalog.
-            let (downloads, paused) = super::context::downloads_snapshot(&f.app.state);
-            let mut diff = serde_json::Map::new();
-            for (k, value) in [
-                ("downloads", downloads), ("downloadsPaused", Value::Bool(paused)),
-                ("networkState", super::context::network_state_snapshot(&f.app.state.link)),
-                ("audioState", super::context::audio_state_snapshot(&f.app.prefs)),
-                ("settings", super::context::settings_snapshot(&f.app.prefs)),
-            ] {
-                if self.last_telemetry.get(k) != Some(&value) {
-                    self.last_telemetry[k] = value.clone();
-                    diff.insert(k.to_owned(), value);
-                }
+        true
+    }
+
+    fn offer_telemetry_update(&mut self, now: Instant, diff: serde_json::Map<String, Value>) -> bool {
+        if self.page_best_effort("update", Value::Object(diff)) {
+            self.telemetry_retry_at = None;
+            true
+        } else {
+            // Full is transient. Retain only the deadline, never a payload. A
+            // retry samples the current game and all relevant live fields again.
+            if self.actions.is_some() {
+                self.telemetry_retry_at = Some(now + TELEMETRY_RETRY_INTERVAL);
+                self.ctx.request_repaint_after(TELEMETRY_RETRY_INTERVAL);
             }
-            if let Some((battery, _)) = super::context::peek_cached_sysfs_telemetry()
-                && self.last_telemetry.get("batteryState") != Some(&battery)
-            {
-                self.last_telemetry["batteryState"] = battery.clone();
-                diff.insert("batteryState".to_owned(), battery);
+            false
+        }
+    }
+
+    fn sync_telemetry_delta(
+        &mut self,
+        now: Instant,
+        fields: impl IntoIterator<Item = (&'static str, Value)>,
+    ) {
+        let diff: serde_json::Map<_, _> = fields
+            .into_iter()
+            .filter(|(key, value)| self.last_telemetry.get(*key) != Some(value))
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect();
+        if diff.is_empty() {
+            self.telemetry_retry_at = None;
+        } else if self.offer_telemetry_update(now, diff.clone()) {
+            for (key, value) in diff {
+                self.last_telemetry[key] = value;
             }
-            if !diff.is_empty() { self.page_best_effort("update", Value::Object(diff)); }
-            return;
+        }
+    }
+
+    fn sync_telemetry_catalog(
+        &mut self,
+        now: Instant,
+        current_playing: Option<u32>,
+        key: TelemetryCatalogKey,
+        next: Value,
+    ) {
+        if let Some(diff) = super::context::telemetry_diff(&self.last_telemetry, &next) {
+            if !self.offer_telemetry_update(now, diff) {
+                return;
+            }
+            self.last_telemetry = next;
+        } else {
+            // The recheck found nothing new to publish. Record its validity
+            // without replacing the last published snapshot.
+            self.telemetry_retry_at = None;
         }
         self.catalog_key = Some(key);
         self.last_catalog_at = now;
-        let next = super::context::live_telemetry_snapshot(f, playback);
-        if let Some(diff) = super::context::telemetry_diff(&self.last_telemetry, &next) {
-            self.page_best_effort("update", Value::Object(diff));
-        }
-        self.last_telemetry = next;
         self.last_playback_appid = current_playing;
+    }
+
+    fn sync_live_telemetry(&mut self, f: &mut Frame<'_>) {
+        let now = Instant::now();
+        let current_playing = f.app.state.playing.filter(|&id| id != 0);
+        let changed = current_playing != self.last_playback_appid
+            || self.catalog_key.is_some_and(|(_, rev, n, _)| {
+                rev != f.app.state.playing_revision || n != f.app.local.installations.len()
+            });
+        if !self.begin_telemetry_poll(now, self.ctx.cumulative_frame_nr(), changed) {
+            return;
+        }
+        let playback = super::context::live_playback(f);
+        let key = telemetry_catalog_key(f, playback);
+        if telemetry_catalog_due(self.catalog_key.as_ref(), &key, now.saturating_duration_since(self.last_catalog_at)) {
+            let next = super::context::live_telemetry_snapshot(f, playback);
+            self.sync_telemetry_catalog(now, current_playing, key, next);
+        } else {
+            // These are the same allowlisted projections used by the full
+            // snapshot. Downloads and network remain live without visible_catalog.
+            let (downloads, paused) = super::context::downloads_snapshot(&f.app.state);
+            let battery = super::context::peek_cached_sysfs_telemetry()
+                .map(|(battery, _)| ("batteryState", battery));
+            self.sync_telemetry_delta(now, [
+                ("downloads", downloads),
+                ("downloadsPaused", Value::Bool(paused)),
+                ("networkState", super::context::network_state_snapshot(&f.app.state.link)),
+                ("audioState", super::context::audio_state_snapshot(&f.app.prefs)),
+                ("settings", super::context::settings_snapshot(&f.app.prefs)),
+            ].into_iter().chain(battery));
+        }
     }
 
     pub(super) fn prepare_show(&mut self, ctx: &egui::Context, plugin: &Plugin) -> Option<Navigation> {
@@ -2595,6 +2672,8 @@ mod tests {
             startup_timeout: STARTUP_TIMEOUT,
             last_telemetry: Value::Null,
             last_telemetry_at: Instant::now(),
+            telemetry_retry_at: None,
+            telemetry_attempt_frame: None,
             last_playback_appid: None,
             catalog_key: None,
             last_catalog_at: Instant::now(),
@@ -2610,6 +2689,180 @@ mod tests {
             loopback_view: None,
         };
         (host, sender, input)
+    }
+
+    fn telemetry_host() -> (Host, mpsc::Sender<Notice>, mpsc::Receiver<Action>) {
+        let (mut host, events, actions) = harness();
+        host.fixture = false;
+        host.image = Some(host.ctx.load_texture(
+            "fixture-telemetry",
+            ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 255]),
+            TextureOptions::LINEAR,
+        ));
+        (host, events, actions)
+    }
+
+    fn fill_telemetry_queue(host: &mut Host) {
+        // The tiny in-memory harness has no renderer, service, or device.
+        for index in 0..8 {
+            host.page("fixture-input", json!(index));
+        }
+        assert!(host.failure.is_none());
+    }
+
+    fn drain_telemetry_fixture_input(actions: &mut mpsc::Receiver<Action>, count: u32) {
+        for index in 0..count {
+            let Ok(Action::Page(msg)) = actions.try_recv() else { panic!("missing fixture input") };
+            assert_eq!(msg, json!({"action":"fixture-input", "data":index}));
+        }
+    }
+
+    fn take_telemetry_update(actions: &mut mpsc::Receiver<Action>) -> Value {
+        let Ok(Action::Page(msg)) = actions.try_recv() else { panic!("missing telemetry update") };
+        assert_eq!(msg["action"], "update");
+        msg["data"].clone()
+    }
+
+    #[test]
+    fn w52_decky_live_delta_recovers_unchanged_snapshot_only_once() {
+        let (mut host, _events, mut actions) = telemetry_host();
+        let baseline = json!({"audioState":{"volume":10}, "batteryState":{"percent":76}});
+        let snapshot = || [
+            ("audioState", json!({"volume":21})),
+            ("batteryState", json!({"percent":72})),
+        ];
+        host.last_telemetry = baseline.clone();
+        let catalog_at = host.last_catalog_at;
+        let now = host.last_telemetry_at + TELEMETRY_REFRESH_INTERVAL;
+        fill_telemetry_queue(&mut host);
+        assert!(host.begin_telemetry_poll(now, 11, false));
+        host.sync_telemetry_delta(now, snapshot());
+        let retry = now + TELEMETRY_RETRY_INTERVAL;
+        assert_eq!(host.telemetry_retry_at, Some(retry));
+        assert_eq!(host.last_telemetry, baseline);
+        assert_eq!(host.last_catalog_at, catalog_at);
+        assert!(!host.begin_telemetry_poll(now, 11, true));
+        assert!(!host.begin_telemetry_poll(retry - Duration::from_millis(1), 12, true));
+        assert!(!host.begin_telemetry_poll(retry, 11, true));
+        drain_telemetry_fixture_input(&mut actions, 8);
+        assert!(actions.try_recv().is_err());
+
+        assert!(host.begin_telemetry_poll(retry, 13, false));
+        host.sync_telemetry_delta(retry, snapshot());
+        let update = take_telemetry_update(&mut actions);
+        assert_eq!(update, json!({"audioState":{"volume":21}, "batteryState":{"percent":72}}));
+        assert_eq!(host.last_telemetry, update);
+        assert_eq!(host.telemetry_retry_at, None);
+        assert!(!host.begin_telemetry_poll(retry, 13, true));
+        assert!(!host.begin_telemetry_poll(retry, 14, false));
+        let next = retry + TELEMETRY_REFRESH_INTERVAL;
+        assert!(host.begin_telemetry_poll(next, 15, false));
+        host.sync_telemetry_delta(next, snapshot());
+        assert!(actions.try_recv().is_err());
+    }
+
+    fn telemetry_game(app: u32, volume: u32, battery: u32) -> Value {
+        json!({
+            "readOnly": true,
+            "game": {"appid": app, "display_name": format!("Fixture {app}"), "app_type": super::super::context::GAME},
+            "runtime": {"running":true},
+            "audioState": {"volume": volume},
+            "batteryState": {"percent": battery},
+        })
+    }
+
+    #[test]
+    fn w52_decky_live_interleaved_delta_catalog_only_publishes_latest_game() {
+        use crate::bigpicture::Playback;
+        let (mut host, _events, mut actions) = telemetry_host();
+        let base = telemetry_game(10, 10, 76);
+        let base_key = (Playback::Steam(10), 1, 2, 3);
+        let base_catalog_at = host.last_catalog_at;
+        host.last_telemetry = base.clone();
+        host.catalog_key = Some(base_key);
+        host.last_playback_appid = Some(10);
+        let now = host.last_telemetry_at + TELEMETRY_REFRESH_INTERVAL;
+        fill_telemetry_queue(&mut host);
+        assert!(host.begin_telemetry_poll(now, 1, false));
+        host.sync_telemetry_delta(now, [("audioState", json!({"volume":20}))]);
+
+        // A switch during backpressure cannot defeat the cooldown or overtake
+        // the input queue. Its eventual rejected full snapshot is not saved.
+        let first_retry = now + TELEMETRY_RETRY_INTERVAL;
+        assert!(!host.begin_telemetry_poll(now + Duration::from_millis(30), 2, true));
+        assert!(host.begin_telemetry_poll(first_retry, 3, true));
+        host.sync_telemetry_catalog(first_retry, Some(20), (Playback::Steam(20), 2, 2, 3),
+            telemetry_game(20, 30, 73));
+        assert_eq!(host.last_telemetry, base);
+        assert_eq!(host.catalog_key, Some(base_key));
+        assert_eq!(host.last_catalog_at, base_catalog_at);
+        assert_eq!(host.last_playback_appid, Some(10));
+
+        drain_telemetry_fixture_input(&mut actions, 8);
+        assert!(actions.try_recv().is_err());
+        let recovered = first_retry + TELEMETRY_RETRY_INTERVAL;
+        let actual = telemetry_game(30, 41, 69);
+        let actual_key = (Playback::Steam(30), 3, 2, 3);
+        assert!(host.begin_telemetry_poll(recovered, 4, true));
+        host.sync_telemetry_catalog(recovered, Some(30), actual_key, actual.clone());
+        let update = take_telemetry_update(&mut actions);
+        assert_eq!(update["game"]["appid"], 30);
+        assert_eq!(update["MainRunningApp"]["appid"], 30);
+        assert_eq!(update["RunningApps"][0]["appid"], 30);
+        assert_eq!(update["pluginGameContext"]["target"]["appid"], 30);
+        assert_eq!(update["audioState"], json!({"volume":41}));
+        assert_eq!(update["batteryState"], json!({"percent":69}));
+        assert_eq!(host.last_telemetry, actual);
+        assert_eq!(host.catalog_key, Some(actual_key));
+        assert_eq!(host.last_catalog_at, recovered);
+        assert_eq!(host.last_playback_appid, Some(30));
+        assert_eq!(host.telemetry_retry_at, None);
+
+        // A TTL-driven full recheck of the same data needs no publication.
+        let later = recovered + CATALOG_RECHECK;
+        assert!(host.begin_telemetry_poll(later, 5, false));
+        host.sync_telemetry_catalog(later, Some(30), actual_key, actual.clone());
+        assert_eq!(host.last_catalog_at, later);
+        assert_eq!(host.last_telemetry, actual);
+        assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn w52_decky_live_retry_does_not_cross_retired_or_replaced_page() {
+        let (mut old, events, mut old_actions) = telemetry_host();
+        let start = old.last_telemetry_at + TELEMETRY_REFRESH_INTERVAL;
+        old.last_telemetry = json!({"audioState":{"volume":10}});
+        fill_telemetry_queue(&mut old);
+        assert!(old.begin_telemetry_poll(start, 1, false));
+        old.sync_telemetry_delta(start, [("audioState", json!({"volume":20}))]);
+        drain_telemetry_fixture_input(&mut old_actions, 8);
+        assert!(events.try_send(Notice::Back).is_ok());
+        let retry = start + TELEMETRY_RETRY_INTERVAL;
+        assert!(!old.begin_telemetry_poll(retry, 2, true));
+        assert!(old_actions.try_recv().is_err());
+        assert!(matches!(old.update(&old.ctx.clone()), Some(Navigation::Back)));
+        assert!(old.telemetry_retry_at.is_none());
+        assert!(!old.begin_telemetry_poll(retry, 3, true));
+        assert!(old_actions.try_recv().is_err());
+
+        let (mut replacement, _events, mut new_actions) = telemetry_host();
+        replacement.last_telemetry = json!({"audioState":{"volume":40}});
+        assert!(replacement.telemetry_retry_at.is_none());
+        let now = replacement.last_telemetry_at + TELEMETRY_REFRESH_INTERVAL;
+        assert!(replacement.begin_telemetry_poll(now, 3, false));
+        replacement.sync_telemetry_delta(now, [("audioState", json!({"volume":41}))]);
+        assert_eq!(take_telemetry_update(&mut new_actions), json!({"audioState":{"volume":41}}));
+        assert!(new_actions.try_recv().is_err());
+
+        // A disconnected renderer takes the existing teardown path, not Full.
+        drop(new_actions);
+        let next = now + TELEMETRY_REFRESH_INTERVAL;
+        assert!(replacement.begin_telemetry_poll(next, 4, false));
+        replacement.sync_telemetry_delta(next, [("audioState", json!({"volume":42}))]);
+        assert!(replacement.failure.is_some());
+        assert!(replacement.telemetry_retry_at.is_none());
+        assert_eq!(replacement.last_telemetry, json!({"audioState":{"volume":41}}));
+        assert!(!replacement.begin_telemetry_poll(next + TELEMETRY_RETRY_INTERVAL, 5, true));
     }
 
     fn p08_test_panel(ctx: &egui::Context) -> (super::super::Panel, mpsc::Sender<Notice>, mpsc::Receiver<Action>) {
