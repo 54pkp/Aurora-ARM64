@@ -2972,21 +2972,55 @@ fn step_volume(value: f32, direction: f32) -> f32 {
 // System default and the real, deduplicated current provider list only.
 // A disconnected selection remains readable but is never a writable option.
 fn devices(entries: &[AudioDevice]) -> Vec<(Option<String>, String)> {
-    let mut out = vec![(None, t!("System default").to_string())];
-    let mut counts = std::collections::HashMap::new();
+    device_options(entries, t!("System default"), t!("Audio device"), t!("Current selection unavailable"))
+}
+
+fn device_options(entries: &[AudioDevice], default: &str, unnamed: &str, unavailable: &str)
+    -> Vec<(Option<String>, String)>
+{
+    use std::collections::{HashMap, HashSet};
+
+    let mut out = vec![(None, default.to_owned())];
+    let mut counts = HashMap::new();
     for entry in entries { *counts.entry(&entry.id).or_insert(0usize) += 1; }
+    // Keep the existing ambiguity rule, not first-row wins. Normalize the
+    // visible name before grouping: blank/whitespace-only names share the
+    // localized fallback, including a real device with that literal name.
+    let normalize = |name: &str| name.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut unique: Vec<_> = entries.iter().filter(|entry| !entry.id.is_empty()
-        && counts.get(&entry.id) == Some(&1)).collect();
-    // Stable ordinals distinguish equal names without exposing backend IDs.
-    unique.sort_by(|a,b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        && counts.get(&entry.id) == Some(&1))
+        .map(|entry| {
+            let name = normalize(&entry.name);
+            let label = if name.is_empty() { normalize(unnamed) } else { name };
+            (entry, label)
+        }).collect();
+    // IDs determine stable order among identical display names only. They
+    // are never used in display text, and provider ordering is irrelevant.
+    unique.sort_by(|(a, a_label), (b, b_label)| (a_label, &a.id).cmp(&(b_label, &b.id)));
+
+    // Reserve all real, normalized names before assigning any ordinal.
+    // A second "Mic" must not take the literal third device "Mic (1)".
+    // Also reserve the real default and unavailable readback sentinels.
+    let reserved: HashSet<&str> = unique.iter().map(|(_, label)| label.as_str()).collect();
+    let mut used = HashSet::from([normalize(default), normalize(unavailable)]);
     let mut start = 0;
     while start < unique.len() {
-        let name = &unique[start].name;
-        let end = start + unique[start..].iter().take_while(|entry| &entry.name == name).count();
-        let label = if name.is_empty() { t!("Audio device") } else { name.as_str() };
-        for (index, entry) in unique[start..end].iter().enumerate() {
-            out.push((Some(entry.id.clone()), if end - start > 1 { format!("{label} ({})", index + 1) }
-                else { label.to_string() }));
+        let label = &unique[start].1;
+        let end = start + unique[start..].iter().take_while(|(_, name)| name == label).count();
+        let mut ordinal = 1usize;
+        for (entry, name) in &unique[start..end] {
+            let display = if end - start == 1 && used.insert(name.clone()) {
+                name.clone()
+            } else {
+                loop {
+                    let candidate = format!("{name} ({ordinal})");
+                    ordinal += 1;
+                    if !reserved.contains(candidate.as_str()) && used.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                }
+            };
+            out.push((Some(entry.id.clone()), display));
         }
         start = end;
     }
@@ -5819,6 +5853,103 @@ mod tests {
         assert!(!picker.same_visit(view, Some(newer), 2, 5));
         assert!(!fresh.current(&state) && !fresh.can_apply(5, &state));
         assert!(route(&state, session, pick("replacement", 6), |_| false).is_none());
+    }
+
+    fn label_fixture(default: &str, unnamed: &str, unavailable: &str) -> Vec<AudioDevice> {
+        [
+            ("opaque-a", "Mic".to_owned()),
+            ("opaque-b", "  Mic  ".to_owned()),
+            ("opaque-c", "Mic (1)".to_owned()),
+            ("opaque-d", "Mic (2)".to_owned()),
+            ("opaque-default", default.to_owned()),
+            ("opaque-default-literal", format!("{default} (1)")),
+            ("opaque-blank", String::new()),
+            ("opaque-space", " \t\n\u{2003} ".to_owned()),
+            ("opaque-unnamed", unnamed.to_owned()),
+            ("opaque-unnamed-literal", format!("{unnamed} (1)")),
+            ("opaque-unavailable", unavailable.to_owned()),
+            ("opaque-other", "Office   speaker".to_owned()),
+            ("duplicate-id", "Mic".to_owned()),
+            ("duplicate-id", "Other".to_owned()),
+            ("", "Invalid".to_owned()),
+        ].into_iter().map(|(id, name)| AudioDevice { id: id.into(), name }).collect()
+    }
+
+    #[test]
+    fn w52_voice_device_options_reserve_default_and_all_literal_ordinals() {
+        for (default, unnamed, unavailable) in [
+            ("System default", "Audio device", "Current selection unavailable"),
+            ("系统默认", "音频设备", "当前选项不可用"),
+        ] {
+            let mut list = label_fixture(default, unnamed, unavailable);
+            let options = device_options(&list, default, unnamed, unavailable);
+            assert_eq!(options[0], (None, default.to_owned()));
+            assert_eq!(options.len(), 13, "12 exactly unique, nonempty provider IDs + default");
+            let label = |id: &str| options.iter().find(|(key, _)| key.as_deref() == Some(id))
+                .map(|(_, label)| label.as_str()).unwrap();
+            assert_eq!(label("opaque-a"), "Mic (3)");
+            assert_eq!(label("opaque-b"), "Mic (4)");
+            assert_eq!(label("opaque-c"), "Mic (1)");
+            assert_eq!(label("opaque-d"), "Mic (2)");
+            assert_eq!(label("opaque-default"), format!("{default} (2)"));
+            assert_eq!(label("opaque-default-literal"), format!("{default} (1)"));
+            assert_eq!(label("opaque-blank"), format!("{unnamed} (2)"));
+            assert_eq!(label("opaque-space"), format!("{unnamed} (3)"));
+            assert_eq!(label("opaque-unnamed"), format!("{unnamed} (4)"));
+            assert_eq!(label("opaque-unnamed-literal"), format!("{unnamed} (1)"));
+            assert_eq!(label("opaque-unavailable"), format!("{unavailable} (1)"));
+            assert_eq!(label("opaque-other"), "Office speaker");
+            let mut seen = std::collections::HashSet::new();
+            assert!(options.iter().all(|(id, label)| !label.trim().is_empty()
+                && !label.contains("opaque-") && !label.contains("duplicate-id")
+                && seen.insert(label) && id.as_deref() != Some("duplicate-id") && id.as_deref() != Some("")));
+            list.reverse();
+            assert_eq!(device_options(&list, default, unnamed, unavailable), options);
+        }
+    }
+
+    #[test]
+    fn w52_voice_device_collision_labels_match_picker_pending_and_confirmed_readback() {
+        let (mut state, session, call) = w17_state(CallTarget::Friend(9));
+        let list = label_fixture(t!("System default"), t!("Audio device"), t!("Current selection unavailable"));
+        state.voice_devices = Some((list.clone(), list));
+        let options = devices(&state.voice_devices.as_ref().unwrap().0);
+        let picker_options = devices(&state.voice_devices.as_ref().unwrap().1);
+        assert_eq!(picker_options, options);
+        state.voice.call.as_mut().unwrap().muted = false;
+        state.voice_settings.readback.capture = Some((call, 8));
+        let selected = Some("opaque-b".into());
+        state.voice_settings.input = selected.clone();
+        state.voice_settings.readback.input_device.verified_route = Some((call, "opaque-b".into()));
+        let confirmed = device_route_feedback(&state, session, true, &options);
+        let selected_label = device_label(&picker_options, &selected);
+        assert_eq!(selected_label, "Mic (4)");
+        assert_eq!(confirmed.selection, selected_label);
+        assert_eq!(confirmed.status, DeviceRouteStatus::Confirmed(selected_label));
+        let target = Some("opaque-c".into());
+        state.voice_settings.readback.input_device.pending = Some((
+            VoiceSettingsTicket { session, call: Some(call), revision: 5, request: 2 }, target.clone()));
+        assert_eq!(device_route_feedback(&state, session, true, &options).status,
+            DeviceRouteStatus::Pending(device_label(&picker_options, &target)));
+        assert_eq!(device_label(&picker_options, &target), "Mic (1)");
+        state.voice_settings.readback.input_device.pending = None;
+        state.voice_settings.output = None;
+        state.voice_settings.readback.output_device.verified_route = Some((call, "opaque-default".into()));
+        let output = device_route_feedback(&state, session, false, &options);
+        assert_eq!(output.selection, t!("System default"));
+        let physical = device_label(&picker_options, &Some("opaque-default".into()));
+        assert_ne!(physical, output.selection);
+        assert_eq!(output.status, DeviceRouteStatus::Confirmed(physical));
+
+        let duplicate = Some("duplicate-id".into());
+        state.voice_settings.input = duplicate.clone();
+        state.voice_settings.readback.input_device.verified_route = Some((call, "duplicate-id".into()));
+        let feedback = device_route_feedback(&state, session, true, &options);
+        assert!(!feedback.selection_available);
+        assert_eq!(feedback.selection, t!("Current selection unavailable"));
+        assert_eq!(feedback.status, DeviceRouteStatus::SelectedUnverified);
+        assert!(route(&state, session, Intent::Device { input: true, selected: duplicate,
+            inventory: 5, call: Some(call) }, |_| false).is_none());
     }
 
     #[test]
