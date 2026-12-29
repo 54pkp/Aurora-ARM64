@@ -1070,6 +1070,7 @@ pub(crate) enum LauncherAchievementControl {
 struct LauncherAchievementVisit {
     scope:LauncherAchievementScope, visible:Vec<(LauncherAchievementControl,Rect)>,
     focused:Option<LauncherAchievementControl>, painted:Option<u64>, input_frame:u64,
+    scroll: f32,
     enabled:bool, confirm:Option<(LauncherAchievementControl,Rect)>,
     contact:Option<(LauncherAchievementControl,Rect)>, compare_open:bool, editing:bool, cancel_search:bool,
 }
@@ -1101,6 +1102,26 @@ fn launcher_achievement_direction(controls:&[(LauncherAchievementControl,Rect)],
 fn launcher_achievement_confirm(visit:&LauncherAchievementVisit,control:LauncherAchievementControl,rect:Rect)->bool{
     visit.confirm==Some((control,rect)) && visit.focused==Some(control)
 }
+
+impl LauncherAchievementVisit {
+    fn navigate(&mut self, dir: Dir, scale: f32) -> Option<nav_sound::Cue> {
+        if let Some(next) = launcher_achievement_direction(&self.visible, self.focused, dir) {
+            if self.focused != Some(next) {
+                self.focused = Some(next);
+                return Some(nav_sound::Cue::FocusMove);
+            }
+        } else if matches!(dir, Dir::Up | Dir::Down) {
+            self.scroll = if dir == Dir::Up { 120.0 * scale } else { -120.0 * scale };
+        }
+        None
+    }
+
+    fn take_scroll(&mut self, allowed: bool, frame: u64) -> Option<f32> {
+        let delta = std::mem::take(&mut self.scroll);
+        (allowed && self.enabled && frame == self.input_frame && delta.is_finite() && delta != 0.0)
+            .then_some(delta)
+    }
+}
 pub(crate) fn launcher_achievement_input(ui:&Ui,state:&client::State,app:AppId,friend:Option<SteamId>)
     ->Option<LauncherAchievementInput>{
     let ctx=ui.ctx();let key=launcher_achievement_key(ctx,"frame");
@@ -1109,6 +1130,11 @@ pub(crate) fn launcher_achievement_input(ui:&Ui,state:&client::State,app:AppId,f
         && f.visit.scope.friend==friend && f.visit.scope.identity_current(state)
         && ui.is_enabled() && ui.is_visible() && ctx.current_pass_index()==0 && !ctx.will_discard();
     f.seen=f.allowed;
+    // This callback runs inside the hub's actual list. An unscoped wheel
+    // injected next frame could move a different page and warp the pointer.
+    if let Some(delta) = f.visit.take_scroll(f.allowed, ctx.cumulative_frame_nr()) {
+        ui.scroll_with_delta(vec2(0.0, delta));
+    }
     let input=LauncherAchievementInput{allowed:f.allowed,compare_open:f.allowed&&f.visit.compare_open,
         cancel_search:f.allowed&&f.visit.cancel_search};
     ctx.data_mut(|d|d.insert_temp(key,f));
@@ -1197,12 +1223,39 @@ fn w52_launcher_achievement_route_scope_and_old_hit_are_exact(){
     let a=Rect::from_min_size(pos2(10.0,20.0),vec2(50.0,40.0));
     let b=a.translate(vec2(70.0,0.0));
     let v=LauncherAchievementVisit{scope:LauncherAchievementScope{owner:1,login:2,app:42,friend:None,visit:8,online:true},
-        visible:vec![(Search,a),(Tab(true),b)],focused:Some(Search),painted:Some(10),input_frame:11,
+        visible:vec![(Search,a),(Tab(true),b)],focused:Some(Search),painted:Some(10),input_frame:11,scroll:0.0,
         enabled:true,confirm:Some((Search,a)),contact:None,compare_open:false,editing:false,cancel_search:false};
     assert!(launcher_achievement_confirm(&v,Search,a));
     assert!(!launcher_achievement_confirm(&v,Search,b));
     assert!(!launcher_achievement_confirm(&v,Tab(true),a));
     assert_eq!(launcher_achievement_direction(&v.visible,v.focused,Dir::Right),Some(Tab(true)));
+}
+
+#[test]
+fn w52_launcher_achievement_moves_before_scrolling_and_never_defers_the_edge() {
+    use LauncherAchievementControl::{Search, Row};
+    let row = Row(Id::new("synthetic-achievement"));
+    let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(80.0, 30.0));
+    let mut visit = LauncherAchievementVisit {
+        scope: LauncherAchievementScope { owner: 1, login: 2, app: 42, friend: None, visit: 3, online: true },
+        visible: vec![(Search, rect), (row, rect.translate(vec2(0.0, 60.0)))],
+        focused: Some(Search), painted: Some(7), input_frame: 8, scroll: 0.0,
+        enabled: true, confirm: None, contact: None, compare_open: false, editing: false, cancel_search: false,
+    };
+    assert!(visit.navigate(Dir::Down, 1.5).is_some());
+    assert_eq!(visit.focused, Some(row));
+    assert_eq!(visit.take_scroll(true, 8), None);
+    assert!(visit.navigate(Dir::Down, 1.5).is_none());
+    assert_eq!(visit.take_scroll(true, 8), Some(-180.0));
+    assert_eq!(visit.take_scroll(true, 8), None);
+    for (allowed, frame) in [(false, 8), (true, 9)] {
+        assert!(visit.navigate(Dir::Down, 1.0).is_none());
+        assert_eq!(visit.take_scroll(allowed, frame), None);
+        assert_eq!(visit.take_scroll(true, 8), None);
+    }
+    assert!(visit.navigate(Dir::Up, 1.0).is_some());
+    assert_eq!(visit.focused, Some(Search));
+    assert!(visit.confirm.is_none());
 }
 
 #[derive(Default)]
@@ -7973,8 +8026,8 @@ impl BigPicture {
         }
         let mut v=old.filter(|v|v.scope==scope)
             .unwrap_or(LauncherAchievementVisit{scope,visible:vec![],focused:None,painted:None,
-                input_frame:0,enabled:false,confirm:None,contact:None,compare_open:false,editing:false,cancel_search:false});
-        v.confirm=None;v.cancel_search=false;v.input_frame=frame;
+                input_frame:0,scroll:0.0,enabled:false,confirm:None,contact:None,compare_open:false,editing:false,cancel_search:false});
+        v.confirm=None;v.cancel_search=false;v.input_frame=frame;v.scroll=0.0;
         v.enabled=!covered && self.launcher_achievement_edit.is_none() && handoff::focused(ctx)
             && ctx.current_pass_index()==0 && !ctx.will_discard() && !self.chat_input_blocked
             && !self.is_lock_screen_active() && app.overlay.ingame.is_none();
@@ -7999,12 +8052,10 @@ impl BigPicture {
                 else {ctx.data_mut(|d|{d.remove::<LauncherAchievementVisit>(key);});
                     presses.clear();self.back(now);ctx.request_repaint();return Some(nav_sound::Cue::Back);}
             }else if let [Press::Move(dir)]=edges.as_slice(){
-                if let Some(next)=launcher_achievement_direction(&v.visible,v.focused,*dir){
-                    if v.focused!=Some(next){v.focused=Some(next);cue=Some(nav_sound::Cue::FocusMove);}
-                }else if matches!(dir,Dir::Up|Dir::Down){self.wheel+=if *dir==Dir::Up{120.0*scale}else{-120.0*scale};}
+                cue = v.navigate(*dir, scale);
             }else if edges.as_slice()==[Press::A] || (edges.as_slice()==[Press::ToggleOsk] && v.focused==Some(LauncherAchievementControl::Search)){
                 v.confirm=v.visible.iter().find(|(c,_)|Some(*c)==v.focused).copied();
-            }else if let [Press::Scroll(delta)]=edges.as_slice(){self.wheel-=*delta as f32*110.0*scale;}
+            }else if let [Press::Scroll(delta)]=edges.as_slice(){v.scroll = -(*delta as f32) * 110.0 * scale;}
         }
         if !edges.is_empty(){ctx.request_repaint();}
         ctx.data_mut(|d|d.insert_temp(key,v));cue
@@ -8342,11 +8393,13 @@ impl BigPicture {
         let collection_keyboard = collections::account_create_keyboard_open(self);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let collection_keyboard = false;
+        let shortcut_keyboard = shortcuts::property_keyboard(self, app, &ctx);
+        let local_keyboard = collection_keyboard || shortcut_keyboard.is_some();
         // Controller B is already a button edge. Physical Esc repeats must
         // not become subsequent Back edges, even after the tray is gone.
         let escape_hold = Id::unique("bp-chat-escape-hold");
         let was_escape_held = ctx.data(|d| d.get_temp::<bool>(escape_hold)).unwrap_or(false);
-        if native_chat_back || collection_page || was_escape_held {
+        if native_chat_back || collection_page || shortcut_keyboard.is_some() || was_escape_held {
             let held = ctx.input_mut(|i| {
                 i.events.retain(|e| !Self::is_chat_escape_repeat(e));
                 i.key_down(egui::Key::Escape)
@@ -8394,11 +8447,15 @@ impl BigPicture {
                 || status_typing || achievement_typing)
                 && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
-        self.osk.configure_launcher_pinyin(
-            launcher_pinyin_search_field(&page, self.library_search_open, status_typing, typing) || (typing&&achievement_typing),
-            activate_open || pin_open || private_beta_fenced,
-            i18n::language() == i18n::Lang::SimplifiedChinese,
-        );
+        let chinese_ui = i18n::language() == i18n::Lang::SimplifiedChinese;
+        if shortcut_keyboard.is_some() && !activate_open && !pin_open && !private_beta_fenced {
+            self.osk.configure_private_field_pinyin(true, chinese_ui);
+        } else {
+            self.osk.configure_launcher_pinyin(
+                launcher_pinyin_search_field(&page, self.library_search_open, status_typing, typing) || (typing&&achievement_typing),
+                activate_open || pin_open || private_beta_fenced, chinese_ui,
+            );
+        }
         let osk_active = !private_beta_fenced && self.osk_open()
             && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog;
         // MT01 transforms paint, not its live hit rectangles. Fence input
@@ -8406,7 +8463,7 @@ impl BigPicture {
         // reduce-motion changed before the next paint. A pointer/key gesture
         // which began under that pose stays retired through its release.
         let top_input_owner = !private_beta_fenced && self.is_steam_skin() && !self.in_game()
-            && !drawer_open && !osk_active && !collection_keyboard && !conflict_open && !activate_open && !pin_open
+            && !drawer_open && !osk_active && !local_keyboard && !conflict_open && !activate_open && !pin_open
             && !self.launch_dialog && !self.guide_chord_sheet && self.shortcut_picker.is_none();
         let top_unsettled = top_input_owner && self.top_level_motion.input_unsettled(
             self.page_focus_epoch, now - self.page_since, !reduced_motion && top_level_route(&page),
@@ -8459,14 +8516,19 @@ impl BigPicture {
         };
         let owns_launch_edit = !activate_open && launch_edit_scope.is_some();
         while typing && (!(owns_launch_edit || status_typing || achievement_typing) || handoff::focused(&ctx))
-            && (activate_open || !chat || self.drafts.accepts_editor_input(&app.state))
+            && (activate_open || !matches!(page, Page::Chat(target)
+                if !self.drafts.accepts_editor_input_for(&app.state, target)))
             && let Some(id) = typing_target_id(self, &page)
             && let Some((osk, field)) = split_osk_field(self, &page)
         {
             osk.sync_target(id, field);
-            let (edited, tab) = osk::edit_physical_segment(
-                osk, field, &ctx, osk_active || !field_focused, false, !activate_open, !activate_open && page == Page::ProfileEdit,
-            );
+            let (edited, tab) = match page {
+                Page::Chat(target) if !activate_open && id == Id::unique(("bp-osk-chat", target)) =>
+                    osk::edit_chat_physical(osk, field, &ctx, osk_active || !field_focused, target),
+                _ => osk::edit_physical_segment(
+                    osk, field, &ctx, osk_active || !field_focused, false, !activate_open, !activate_open && page == Page::ProfileEdit,
+                ),
+            };
             if edited {
                 if owns_launch_edit || status_typing || achievement_typing {
                     // The signed OSK helper fences the same-frame RT/Enter and
@@ -8524,7 +8586,7 @@ impl BigPicture {
             && !self.is_lock_screen_active() && !self.guide_chord_sheet
             && !quick_chat_owned && !settings::quick_chat_host::private_surface(self,&ctx)
             && !private_beta_fenced && !private_beta_owned && !family_owns_input
-            && !embedded_typing && !typing && !collection_keyboard && !self.osk_open()
+            && !embedded_typing && !typing && !local_keyboard && !self.osk_open()
             && !restoring_running_controller && menu_web_normal)
             .then(|| crate::app::ScreenshotUiScope::current(&app.state)).flatten();
         let menu_edit_scope = menu_owner.filter(|_| !drawer_open && page == Page::Settings
@@ -8588,11 +8650,11 @@ impl BigPicture {
                     p
                 }
                 quick_access::web_input_guard::KeyboardRouteMode::Normal => {
-                    self.drain_pad_and_keys(&ctx, typing || collection_keyboard || private_beta_owned || quick_chat_owned)
+                    self.drain_pad_and_keys(&ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned)
                 }
             };
             #[cfg(not(target_os = "linux"))]
-            let presses = self.drain_pad_and_keys(&ctx, typing || collection_keyboard || private_beta_owned || quick_chat_owned);
+            let presses = self.drain_pad_and_keys(&ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned);
             presses
         };
         if let Some(shortcut)=menu_shortcut {
@@ -8831,6 +8893,14 @@ impl BigPicture {
             ),
         );
         let had_user_input = !presses.is_empty();
+        if let Some(owner) = shortcut_keyboard
+            && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open
+            && !self.launch_dialog && !self.launch_modal_owns_input() && !self.guide_chord_sheet
+            && self.shortcut_picker.is_none() && !private_beta_fenced && !menu_fenced
+            && self.page_focus_frame_current(&page, input_page_epoch)
+        {
+            shortcuts::route_property_keyboard(&ctx, owner, &mut presses);
+        }
         // Consume one chord per batch, including when the left menu owns
         // navigation. Closing the lens never depends on a still-public page.
         if presses.iter().any(|(key, _)| *key == Press::ToggleMagnifier) {
