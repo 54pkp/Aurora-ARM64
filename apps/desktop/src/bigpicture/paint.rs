@@ -195,6 +195,7 @@ pub(super) fn qa_allow_game_title(title: Option<&str>) {
 /// Only static UI vocabulary can be published as a control. Never record arbitrary
 /// row notes/values, user-selected names, chat text or a path component.
 const CONTROL: &[&str] = &[
+    "Basic View", "Advanced View",
     "Switch to Desktop", "Change Account", "Exit Big Picture", "Exit Big Picture Mode",
     "Quit Aurora", "Return to game", "Resume game", "Exit game", "Stop game", "Lock",
     "System Power", "System power", "Shut down", "Sign out of account", "Sign out", "Exit anyway",
@@ -402,12 +403,16 @@ pub(super) fn qa_lookup_catalog(rect:Rect)->Option<u32> {
 
 /// One line of text, cut with "…" to fit `max_width`. Returns its rect.
 pub fn line(p: &Painter, pos: Pos2, align: Align2, text: &str, font: FontId, color: Color32, max_width: f32) -> Rect {
+    let galley = layout_line(p, text, font, color, max_width);
+    line_galley(p, pos, align, text, galley, color)
+}
+
+pub(super) fn layout_line(p: &Painter, text: &str, font: FontId, color: Color32, max_width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = LayoutJob::simple(text.to_string(), font, color, max_width.max(1.0));
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
-    line_galley(p, pos, align, text, galley, color)
+    p.layout_job(job)
 }
 
 /// Paint an already laid-out line, retaining the standard redacted QA record.
@@ -1460,6 +1465,8 @@ mod w28_control_tests {
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
                 for (key, zh) in [
+                    ("Basic View", "基础视图"),
+                    ("Advanced View", "高级视图"),
                     ("Automatically Scale User Interface", "自动缩放用户界面"),
                     ("Save scale", "保存缩放设置"),
                     ("UI Scale", "UI \u{6bd4}\u{4f8b}"),
