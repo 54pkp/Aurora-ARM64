@@ -183,12 +183,17 @@ diff --git a/sway/game_input.c b/sway/game_input.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/game_input.c
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,527 @@
 +// Private managed-game IMU relative input. No cursor movement or global device.
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
 +#endif
 +#include <limits.h>
++#include <json.h>
++#include <sys/socket.h>
++#include <wlr/types/wlr_cursor_shape_v1.h>
++#include "sway/input/cursor.h"
++#include "sway/input/text_input_popup.h"
 +#include <poll.h>
 +#include <stdint.h>
 +#include <stdio.h>
@@ -229,6 +234,9 @@ new file mode 100644
 +	struct wl_event_source *expiry;
 +	uint64_t seen_us;
 +	uint32_t epoch, seq, app;
++	// Origin of the last accepted game request in this live lease. Zero is
++	// unknown, never a request to hide. No effect on relative input.
++	unsigned cursor_source;
 +	pid_t owner, game;
 +	int owner_fd, game_fd;
 +	char instance[INSTANCE_MAX + 1];
@@ -394,6 +402,108 @@ new file mode 100644
 +	return now && in->seen_us && now >= in->seen_us &&
 +		now - in->seen_us < LEASE_US;
 +}
++// A request identifies a seat-client and an enter serial, not the target
++// wl_surface. wlroots 0.20.2 does not expose that enter serial on the seat.
++// Observe only outgoing wl_pointer enter/leave; never inspect coordinates,
++// input text, buffers or other messages. Keep no history. The surface ID is
++// compared only within this exact client/seat and cleared on leave/next enter.
++static void cursor_enter(void *data, enum wl_protocol_logger_type direction,
++		const struct wl_protocol_logger_message *msg) {
++	(void)data;
++	if (direction != WL_PROTOCOL_LOGGER_EVENT ||
++			strcmp(wl_resource_get_class(msg->resource), "wl_pointer") ||
++			(strcmp(msg->message->name, "enter") && strcmp(msg->message->name, "leave")))
++		return;
++	struct wlr_seat_client *sc = wlr_seat_client_from_pointer_resource(msg->resource);
++	struct sway_seat *seat = sc ? sc->seat->data : NULL;
++	if (!seat || !seat->cursor) return;
++	struct sway_cursor *cursor = seat->cursor;
++	odin_game_cursor_forget(seat);
++	cursor->odin_enter_serial = 0;
++	cursor->odin_enter_surface = 0;
++	if (strcmp(msg->message->name, "enter") || msg->arguments_count != 4 ||
++			!msg->arguments[0].u || !msg->arguments[1].o) return;
++	struct wl_resource *surface = (struct wl_resource *)msg->arguments[1].o;
++	if (wl_resource_get_client(surface) != sc->client) return;
++	cursor->odin_enter_surface = wl_resource_get_id(surface);
++	cursor->odin_enter_serial = msg->arguments[0].u;
++}
++
++void odin_game_cursor_forget(struct sway_seat *seat) {
++	if (active && active->seat == seat) active->cursor_source = 0;
++}
++
++static bool ime_visible(struct sway_seat *seat) {
++	if (seat->im_relay.input_method && seat->im_relay.input_method->keyboard_grab)
++		return true;
++	struct sway_input_popup *p;
++	wl_list_for_each(p, &seat->im_relay.input_popups, link) {
++		if (p->popup_surface->surface->mapped) return true;
++	}
++	return false;
++}
++
++static bool cursor_owner(struct sway_seat *seat, struct wlr_seat_client *sc, uint32_t serial) {
++	struct game_input *in = active;
++	if (!in || seat != in->seat || !sc || !serial || !in->epoch || !seat->cursor ||
++			!(seat->wlr_seat->capabilities & WL_SEAT_CAPABILITY_POINTER) ||
++			seat->cursor->hidden || ime_visible(seat) || !fresh(in, clock_us()) || !eligible(in))
++		return false;
++	struct wlr_seat *ws = seat->wlr_seat;
++	struct wl_resource *game = in->surface->resource;
++	return ws == sc->seat && ws->pointer_state.focused_client == sc &&
++		ws->keyboard_state.focused_client == sc && wl_resource_get_client(game) == sc->client &&
++		seat->cursor->odin_enter_serial == serial &&
++		seat->cursor->odin_enter_surface == wl_resource_get_id(game) &&
++		seat->cursor->image_client == sc->client;
++}
++
++void odin_game_cursor_surface(struct sway_seat *seat,
++		const struct wlr_seat_pointer_request_set_cursor_event *event) {
++	if (cursor_owner(seat, event->seat_client, event->serial) &&
++			(!event->surface || wl_resource_get_client(event->surface->resource) == event->seat_client->client) &&
++			seat->cursor->image_surface == event->surface)
++		active->cursor_source = event->surface ? 1 : 3;
++}
++
++void odin_game_cursor_shape(struct sway_seat *seat,
++		const struct wlr_cursor_shape_manager_v1_request_set_shape_event *event) {
++	if (event->device_type == WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER &&
++			cursor_owner(seat, event->seat_client, event->serial) && seat->cursor->image)
++		active->cursor_source = 2;
++}
++
++// Optional read-only GET_SEATS supplement. Only the very same process that
++// owns the authenticated Wayland lease receives it. No new IPC command,
++// global, motion grant, device discovery, or input protocol version.
++void odin_game_cursor_describe(struct sway_seat *seat, int fd, struct json_object *json) {
++	struct game_input *in = active;
++	struct ucred cred;
++	socklen_t len = sizeof(cred);
++	if (!in || in->seat != seat || !in->epoch || !json ||
++			getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) ||
++			len != sizeof(cred) || cred.uid != geteuid() || cred.pid != in->owner ||
++			!fresh(in, clock_us()) || !eligible(in) || exact_pointer(in) != in->pointer) return;
++	struct sway_cursor *cursor = seat->cursor;
++	unsigned source = in->cursor_source;
++	if (!cursor || ime_visible(seat) || cursor->hidden ||
++			cursor->image_client != wl_resource_get_client(in->surface->resource) ||
++			(source == 1 && (!cursor->image_surface || !wlr_surface_has_buffer(cursor->image_surface))) ||
++			(source == 2 && !cursor->image) ||
++			(source == 3 && (cursor->image || cursor->image_surface))) source = 0;
++	struct json_object *o = json_object_new_object();
++	if (!o) return;
++	json_object_object_add(o, "version", json_object_new_int(1));
++	json_object_object_add(o, "epoch", json_object_new_int64(in->epoch));
++	json_object_object_add(o, "surface", json_object_new_int64(in->epoch));
++	json_object_object_add(o, "seat", json_object_new_int64(in->epoch));
++	json_object_object_add(o, "serial", json_object_new_int64(serial_counter));
++	json_object_object_add(o, "app", json_object_new_int64(in->app));
++	json_object_object_add(o, "instance", json_object_new_string(in->instance));
++	json_object_object_add(o, "source", json_object_new_int(source));
++	json_object_object_add(json, "aurora_game_cursor", o);
++}
++
 +static void close_pins(struct game_input *in) {
 +	if (in->owner_fd >= 0) close(in->owner_fd);
 +	if (in->game_fd >= 0) close(in->game_fd);
@@ -406,6 +516,7 @@ new file mode 100644
 +	in->epoch = 0;
 +	in->seq = 0;
 +	in->seen_us = 0;
++	in->cursor_source = 0;
 +	if (active == in) active = NULL;
 +	if (in->expiry) {
 +		wl_event_source_remove(in->expiry);
@@ -594,21 +705,155 @@ new file mode 100644
 +}
 +void odin_game_input_init(struct wl_display *display) {
 +	const char *enable = getenv("WLR_ODIN_MENU_NAV");
-+	if (enable && !strcmp(enable, "1"))
++	if (enable && !strcmp(enable, "1")) {
++		// Failure disables only cursor evidence: no matching enter can be seen.
++		wl_display_add_protocol_logger(display, cursor_enter, NULL);
 +		wl_global_create(display, &aurora_game_input_v1_interface, 1, NULL, bind_input);
++	}
 +}
 diff --git a/include/sway/game_input.h b/include/sway/game_input.h
 new file mode 100644
 --- /dev/null
 +++ b/include/sway/game_input.h
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,20 @@
 +#ifndef SWAY_GAME_INPUT_H
 +#define SWAY_GAME_INPUT_H
 +#include <stdbool.h>
 +struct wl_global;
 +struct wl_display;
++struct sway_seat;
++struct wlr_seat_pointer_request_set_cursor_event;
++struct wlr_cursor_shape_manager_v1_request_set_shape_event;
++struct json_object;
++void odin_game_cursor_forget(struct sway_seat *seat);
++void odin_game_cursor_surface(struct sway_seat *seat,
++		const struct wlr_seat_pointer_request_set_cursor_event *event);
++void odin_game_cursor_shape(struct sway_seat *seat,
++		const struct wlr_cursor_shape_manager_v1_request_set_shape_event *event);
++void odin_game_cursor_describe(struct sway_seat *seat, int fd, struct json_object *json);
 +bool odin_game_input_global(const struct wl_global *global);
 +void odin_game_input_init(struct wl_display *display);
 +void odin_game_input_revalidate(void);
 +void odin_game_input_revoke(void);
 +#endif
+diff --git a/include/sway/input/cursor.h b/include/sway/input/cursor.h
+--- a/include/sway/input/cursor.h
++++ b/include/sway/input/cursor.h
+@@ -26,6 +26,7 @@
+ 	struct wl_list tablets;
+ 	struct wl_list tablet_pads;
+ 
++	uint32_t odin_enter_surface, odin_enter_serial; // scoped wl_pointer.enter witness only
+ 	const char *image;
+ 	struct wl_client *image_client;
+ 	struct wlr_surface *image_surface;
+diff --git a/sway/input/cursor.c b/sway/input/cursor.c
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -32,7 +32,7 @@
+ #include "sway/tree/view.h"
+ #include "sway/tree/workspace.h"
+ #include "wlr-layer-shell-unstable-v1-protocol.h"
+-
++#include "sway/game_input.h"
+ /**
+  * Returns the node at the cursor's position. If there is a surface at that
+  * location, it is stored in **surface (it may not be a view).
+@@ -174,8 +174,8 @@
+ 		cursor_set_image(cursor, "default", NULL);
+ 	}
+ }
+-
+ static void cursor_hide(struct sway_cursor *cursor) {
++	odin_game_cursor_forget(cursor->seat);
+ 	wlr_cursor_unset_image(cursor->cursor);
+ 	cursor->hidden = true;
+ 	wlr_seat_pointer_notify_clear_focus(cursor->seat->wlr_seat);
+@@ -934,9 +934,9 @@
+ 		sway_log(SWAY_DEBUG, "denying request to set cursor from unfocused client");
+ 		return;
+ 	}
+-
+ 	cursor_set_image_surface(cursor, event->surface, event->hotspot_x,
+ 			event->hotspot_y, focused_client);
++	odin_game_cursor_surface(cursor->seat, event);
+ }
+ 
+ static void handle_pointer_hold_begin(struct wl_listener *listener, void *data) {
+@@ -1051,7 +1051,7 @@
+ 	if (!(cursor->seat->wlr_seat->capabilities & WL_SEAT_CAPABILITY_POINTER)) {
+ 		return;
+ 	}
+-
++	odin_game_cursor_forget(cursor->seat);
+ 	const char *current_image = cursor->image;
+ 	set_image_surface(cursor, NULL);
+ 	cursor->image = image;
+@@ -1075,7 +1075,7 @@
+ 	if (!(cursor->seat->wlr_seat->capabilities & WL_SEAT_CAPABILITY_POINTER)) {
+ 		return;
+ 	}
+-
++	odin_game_cursor_forget(cursor->seat);
+ 	set_image_surface(cursor, surface);
+ 	cursor->image = NULL;
+ 	cursor->hotspot_x = hotspot_x;
+@@ -1482,6 +1482,6 @@
+ 		sway_log(SWAY_DEBUG, "denying request to set cursor from unfocused client");
+ 		return;
+ 	}
+-
+ 	cursor_set_image(seat->cursor, wlr_cursor_shape_v1_name(event->shape), focused_client);
+-}
++	odin_game_cursor_shape(seat, event);
++}
+diff --git a/sway/ipc-server.c b/sway/ipc-server.c
+--- a/sway/ipc-server.c
++++ b/sway/ipc-server.c
+@@ -30,7 +30,7 @@
+ #include "list.h"
+ #include "log.h"
+ #include "util.h"
+-
++#include "sway/game_input.h"
+ static int ipc_socket = -1;
+ static struct wl_event_source *ipc_event_source =  NULL;
+ static struct sockaddr_un *ipc_sockaddr = NULL;
+@@ -802,7 +802,9 @@
+ 		json_object *seats = json_object_new_array();
+ 		struct sway_seat *seat = NULL;
+ 		wl_list_for_each(seat, &server.input->seats, link) {
+-			json_object_array_add(seats, ipc_json_describe_seat(seat));
++			json_object *entry = ipc_json_describe_seat(seat);
++			odin_game_cursor_describe(seat, client->fd, entry);
++			json_object_array_add(seats, entry);
+ 		}
+ 		const char *json_string = json_object_to_json_string(seats);
+ 		ipc_send_reply(client, payload_type, json_string,
+diff --git a/sway/input/text_input.c b/sway/input/text_input.c
+--- a/sway/input/text_input.c
++++ b/sway/input/text_input.c
+@@ -8,6 +8,7 @@
+ #include "sway/output.h"
+ #include "sway/input/text_input.h"
+ #include "sway/input/text_input_popup.h"
++#include "sway/game_input.h"
+ #include "sway/layers.h"
+ #include "sway/server.h"
+ #include <wlr/types/wlr_session_lock_v1.h>
+@@ -79,6 +80,7 @@
+ static void handle_im_grab_keyboard(struct wl_listener *listener, void *data) {
+ 	struct sway_input_method_relay *relay = wl_container_of(listener, relay,
+ 		input_method_grab_keyboard);
++	odin_game_cursor_forget(relay->seat);
+ 	struct wlr_input_method_keyboard_grab_v2 *keyboard_grab = data;
+ 
+ 	// send modifier state to grab
+@@ -482,6 +484,7 @@
+ static void handle_im_popup_surface_map(struct wl_listener *listener, void *data) {
+ 	struct sway_input_popup *popup =
+ 		wl_container_of(listener, popup, popup_surface_map);
++	odin_game_cursor_forget(popup->relay->seat);
+ 	struct sway_text_input *text_input = relay_get_focused_text_input(popup->relay);
+ 	if (text_input != NULL) {
+ 		input_popup_set_focus(popup, text_input->input->focused_surface);
