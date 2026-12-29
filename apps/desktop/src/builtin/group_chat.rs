@@ -214,6 +214,8 @@ impl GroupAttachments {
 
 pub struct GroupUiState {
     pub chat_id: Option<ChatRoomId>,
+    // Last actual painted visit, independent of the history fetch cache.
+    history_visit: Option<(Option<(GroupChatId, ChatRoomId)>, u64)>,
     view_owner: Option<SteamId>,
     view_login: Option<u64>,
     input: super::community::ChatInputs<(GroupChatId, ChatRoomId)>,
@@ -232,6 +234,7 @@ impl Default for GroupUiState {
     fn default() -> Self {
         Self {
             chat_id: None,
+            history_visit: None,
             view_owner: None,
             view_login: None,
             input: Default::default(),
@@ -266,6 +269,18 @@ impl GroupUiState {
         }
         self.bind_view_owner(state.steam_id);
         self.view_login = Some(state.launch_epoch);
+    }
+
+    fn observe_history_view(&mut self, state: &State, room: Option<(GroupChatId, ChatRoomId)>, frame: u64) {
+        if let Some(revisit) = self.history_transition(room, frame) {
+            client::chat_groups::observe_history_navigation(state.steam_id, state.launch_epoch, room, revisit);
+        }
+    }
+
+    fn history_transition(&mut self, room: Option<(GroupChatId, ChatRoomId)>, frame: u64) -> Option<bool> {
+        let prior = self.history_visit.replace((room, frame));
+        let gap = prior.is_some_and(|(_, last)| last != frame && last.checked_add(1) != Some(frame));
+        (gap || prior.map(|(target, _)| target) != Some(room)).then_some(gap)
     }
 
     fn bind_member_filter(&mut self, owner: SteamId, group: GroupChatId) {
@@ -573,6 +588,7 @@ pub fn group_view(
     ui_state.bind_view(state);
     let frame = ui.ctx().cumulative_frame_nr();
     let Some(g) = current_group(state, group_id).cloned() else {
+        ui_state.observe_history_view(state, None, frame);
         ui_state.attachments.observe(None, frame);
         super::chat_render::observe_group_preview(ui.ctx(), None);
         w::empty(ui, t, icons::USERS_THREE, t!("Group chat closed"), t!("Pick a friend or group chat from the list."));
@@ -588,6 +604,7 @@ pub fn group_view(
     let selected = selected_text_room(&g, ui_state.chat_id);
     ui_state.chat_id = selected;
     let Some(active_chat_id) = selected else {
+        ui_state.observe_history_view(state, None, frame);
         ui_state.attachments.observe(None, frame);
         super::chat_render::observe_group_preview(ui.ctx(), None);
         // A voice-only group is informational. Do not bind a text draft,
@@ -607,6 +624,8 @@ pub fn group_view(
     // Channel strip.
     channel_bar(ui, t, state, &g, active_chat_id,
         group_online(state) && perms.can_create_rename_delete_channel, ui_state, client);
+    let painted = ui_state.chat_id.filter(|_| perms.can_view_history && group_online(state)).map(|id| (group_id, id));
+    ui_state.observe_history_view(state, painted, frame);
     if ui_state.chat_id != Some(active_chat_id) {
         // Selection changed earlier in this same UI pass. Do not paint or
         // dispatch from the old composer. The next pass selects its own draft.
@@ -1909,6 +1928,22 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_cached_room_switch_reports_one_local_visit_and_keeps_fetch_cache() {
+        let mut view = super::GroupUiState::default();
+        let a = (8, 9);
+        let b = (8, 10);
+        let at = std::time::Instant::now();
+        view.loaded_channels.insert(a, at);
+        view.loaded_channels.insert(b, at);
+        assert_eq!(view.history_transition(Some(a), 1), Some(false));
+        assert_eq!(view.history_transition(Some(a), 2), None);
+        assert_eq!(view.history_transition(Some(b), 2), Some(false));
+        assert_eq!(view.history_transition(Some(a), 3), Some(false));
+        assert_eq!(view.history_transition(Some(a), 8), Some(true));
+        assert_eq!(view.loaded_channels.get(&a), Some(&at));
+        assert_eq!(view.loaded_channels.get(&b), Some(&at));
+    }
     use super::*;
 
     struct NoSend;

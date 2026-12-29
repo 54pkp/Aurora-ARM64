@@ -222,6 +222,9 @@ pub struct State {
     pub typing: HashMap<SteamId, u64>,
     /// Joined Steam group chats keyed by `chat_group_id`.
     pub chat_groups: BTreeMap<GroupChatId, ChatGroup>,
+    /// Raw authoritative room inventory, distinct from merged display metadata.
+    #[doc(hidden)]
+    pub group_text_roster: BTreeMap<GroupChatId, std::collections::BTreeSet<ChatRoomId>>,
     /// Group chat channel histories by `(chat_group_id, chat_id)`.
     pub group_messages: crate::read_cache::ReadCache<(GroupChatId, ChatRoomId), Vec<GroupMessage>, 128>,
     /// Whether older history pages exist for `(chat_group_id, chat_id)`.
@@ -358,6 +361,21 @@ fn now() -> u64 {
 }
 
 impl State {
+    fn retain_room_pages(&mut self, keep: impl Fn(&(GroupChatId, ChatRoomId)) -> bool) {
+        self.group_messages.retain(|key, _| keep(key));
+        self.group_more_history.retain(|key, _| keep(key));
+        self.group_history_frontiers.retain(|key, _| keep(key));
+    }
+
+    fn prune_group_pages(&mut self, group: GroupChatId) {
+        // The presentation merge may retain cosmetic metadata; it is not a
+        // grant to recreate a removed room or history after permission loss.
+        let allowed: std::collections::BTreeSet<_> = self.chat_groups.get(&group).into_iter()
+            .flat_map(crate::chat_groups::readable_text_rooms)
+            .filter(|room| self.group_text_roster.get(&group).is_some_and(|raw| raw.contains(room))).collect();
+        self.retain_room_pages(|(g, room)| *g != group || allowed.contains(room));
+    }
+
     /// The current login's confirmed inventory (emoticons, stickers), as bare names.
     /// No reply, a failed read or a retired login is unknown, not an empty inventory.
     pub fn owned_osk_assets(&self) -> Option<(&[String], &[String])> {
@@ -472,6 +490,7 @@ impl State {
         self.unread.clear();
         self.typing.clear();
         self.chat_groups.clear();
+        self.group_text_roster.clear();
         self.group_messages.clear();
         self.group_more_history.clear();
         self.group_history_frontiers.clear();
@@ -1629,6 +1648,20 @@ impl State {
                 }
             }
             Event::ChatGroups(list) => {
+                // A complete authoritative list can remove a room or rotate a
+                // membership without a separate ChatGroupRemoved event.
+                // Evaluate the source rows, not merge_group's cosmetic fallback.
+                self.group_text_roster.clear();
+                let mut seen = std::collections::BTreeSet::new();
+                for g in list {
+                    if !seen.insert(g.id) { self.group_text_roster.remove(&g.id); continue; }
+                    self.group_text_roster.insert(g.id, crate::chat_groups::unique_text_rooms(&g.rooms));
+                }
+                let candidates: std::collections::BTreeSet<_> = list.iter().filter(|g|
+                    self.group_text_roster.contains_key(&g.id) &&
+                    self.chat_groups.get(&g.id).is_some_and(|old| old.time_joined == g.time_joined))
+                    .flat_map(|g| crate::chat_groups::readable_text_rooms(g).into_iter().map(move |room| (g.id, room))).collect();
+                self.retain_room_pages(|key| candidates.contains(key));
                 let mut next = BTreeMap::new();
                 for g in list {
                     let mut merged = g.clone();
@@ -1644,10 +1677,17 @@ impl State {
                 if let Some(prev) = self.chat_groups.get(&g.id) {
                     merge_group(&mut merged, prev, false);
                 }
+                if g.time_joined != 0 && self.chat_groups.get(&g.id).is_some_and(|old| old.time_joined != g.time_joined) {
+                    self.retain_room_pages(|(gid, _)| *gid != g.id);
+                    self.group_text_roster.remove(&g.id); // wait for authenticated GetMy, not a preview
+                } else if g.full_loaded && let Some(rooms) = self.group_text_roster.get_mut(&g.id) {
+                    *rooms = crate::chat_groups::unique_text_rooms(&g.rooms);
+                }
                 self.chat_groups.insert(g.id, merged);
+                self.prune_group_pages(g.id);
             }
             Event::GroupHeaderUpdated(g) => {
-                let entry = self.chat_groups.entry(g.id).or_insert_with(|| ChatGroup { id: g.id, ..Default::default() });
+                let Some(entry) = self.chat_groups.get_mut(&g.id) else { return };
                 entry.name = g.name.clone();
                 entry.tagline = g.tagline.clone();
                 entry.avatar_url = g.avatar_url.clone();
@@ -1665,9 +1705,10 @@ impl State {
                 if !g.role_actions.is_empty() {
                     entry.role_actions = g.role_actions.clone();
                 }
+                self.prune_group_pages(g.id);
             }
             Event::GroupMembersUpdated { group_id, members, total, virtualized } => {
-                let entry = self.chat_groups.entry(*group_id).or_insert_with(|| ChatGroup { id: *group_id, ..Default::default() });
+                let Some(entry) = self.chat_groups.get_mut(group_id) else { return };
                 if *virtualized {
                     // Virtualized view updates can arrive as incremental deltas; merge by account_id
                     // instead of replacing the whole list with a 1-member delta.
@@ -1691,6 +1732,7 @@ impl State {
             }
             Event::ChatGroupRemoved(id) => {
                 self.chat_groups.remove(id);
+                self.group_text_roster.remove(id);
                 self.group_invite_links.remove(id);
                 self.group_bans.remove(id);
                 self.group_member_search.remove(id);
@@ -1701,6 +1743,11 @@ impl State {
             Event::GroupJoined(_) => {}
             Event::GroupHistory { group_id, chat_id, prepend, more, messages } => {
                 let room = (*group_id, *chat_id);
+                if !self.group_text_roster.get(group_id).is_some_and(|raw| raw.contains(chat_id))
+                    || !self.chat_groups.get(group_id).is_some_and(|g| crate::chat_groups::confirmed_room_history(g, *chat_id))
+                    || messages.iter().any(|m| (m.group_id, m.chat_id) != room) {
+                    return;
+                }
                 if !self.group_messages.contains_key(&room) {
                     self.group_more_history.remove(&room);
                     self.group_history_frontiers.remove(&room);
@@ -1734,6 +1781,14 @@ impl State {
                 }
             }
             Event::GroupMessage(m) => {
+                // Live delivery does not require history-read permission (a
+                // chat-only role can post). Never recreate a departed room or
+                // import a pre-rejoin live notification from its old identity.
+                if !self.group_text_roster.get(&m.group_id).is_some_and(|raw| raw.contains(&m.chat_id))
+                    || !self.chat_groups.get(&m.group_id).is_some_and(|g| m.chat_id != 0
+                    && g.rooms.iter().filter(|r| r.id == m.chat_id).count() == 1
+                    && g.channel(m.chat_id).is_some_and(|r| !r.voice_allowed)
+                    && (g.time_joined == 0 || m.time >= u64::from(g.time_joined))) { return; }
                 let chat = self.group_messages.get_or_default((m.group_id, m.chat_id));
                 // Both history merges and live inserts keep the room in server order.
                 let key = (m.time, m.ordinal);
@@ -1843,6 +1898,7 @@ impl State {
                     if matches!(change, 2 | 3 | 10) {
                         if member.steam_id == self.steam_id {
                             self.chat_groups.remove(group_id);
+                            self.group_text_roster.remove(group_id);
                         } else {
                             let before = g.members.len();
                             g.members.retain(|m| m.steam_id != member.steam_id);
@@ -1880,8 +1936,12 @@ impl State {
                         }
                     }
                 }
+                if member.steam_id == self.steam_id { self.prune_group_pages(*group_id); }
             }
             Event::GroupRoomsChanged { group_id, default_chat_id, rooms } => {
+                if let Some(raw) = self.group_text_roster.get_mut(group_id) {
+                    *raw = crate::chat_groups::unique_text_rooms(rooms);
+                }
                 if let Some(g) = self.chat_groups.get_mut(group_id) {
                     let old = std::mem::take(&mut g.rooms);
                     g.rooms = rooms
@@ -1903,6 +1963,7 @@ impl State {
                     }
                     g.active_voice_member_count = g.rooms.iter().map(|r| r.members_in_voice.len() as u32).sum();
                 }
+                self.prune_group_pages(*group_id);
             }
             Event::GroupInviteResolved { key, result } => {
                 self.group_invite_previews.insert(key.clone(), result.clone());
@@ -4528,12 +4589,64 @@ mod group_tests {
         assert_eq!(s.chat_groups[&9].active_member_count, 0);
     }
 
+    fn joined_history_room(id: GroupChatId, room: ChatRoomId, joined: u32) -> ChatGroup {
+        ChatGroup { id, my_rank: 20, time_joined: joined, default_role_id: 7,
+            role_actions: vec![model::ChatRoleActions { role_id: 7, can_view_history: true, ..Default::default() }],
+            rooms: vec![ChatRoomChannel { id: room, ..Default::default() }], ..Default::default() }
+    }
+
+    #[test]
+    fn w52_deleted_room_or_permission_loss_never_recreates_cached_pages() {
+        let mut s = State { steam_id: 11, ..Default::default() };
+        let row = |time| GroupMessage { group_id: 8, chat_id: 9, from: 12, time, ordinal: 1,
+            text: "synthetic".into(), invite: None, group_invite: None, deleted: false,
+            server_msg: None, reactions: vec![], mentioned_me: false, media: vec![] };
+        let page = |time| Event::GroupHistory { group_id: 8, chat_id: 9, prepend: false,
+            more: true, messages: vec![row(time)] };
+        let empty = |s: &State| s.group_messages.get(&(8, 9)).is_none()
+            && !s.group_history_frontiers.contains_key(&(8, 9)) && !s.group_more_history.contains_key(&(8, 9));
+        let g = joined_history_room(8, 9, 10);
+        s.apply(&Event::ChatGroups(vec![g.clone()]));
+        s.apply(&page(9)); // real history may legitimately predate this join
+        assert_eq!(s.group_messages.get(&(8, 9)).unwrap().len(), 1);
+        s.apply(&Event::GroupRoomsChanged { group_id: 8, default_chat_id: 0, rooms: vec![] });
+        s.apply(&page(11));
+        s.apply(&Event::GroupMessage(row(11)));
+        assert!(empty(&s));
+        // An empty authoritative snapshot cannot get the old room back from
+        // the presentation merge's fallback to previous display metadata.
+        s.apply(&Event::ChatGroups(vec![g.clone()]));
+        let mut gone = g.clone();
+        gone.rooms.clear();
+        s.apply(&Event::ChatGroups(vec![gone]));
+        s.apply(&page(11));
+        assert!(empty(&s));
+        s.apply(&Event::ChatGroupRemoved(8));
+        s.apply(&Event::GroupHeaderUpdated(g.clone()));
+        s.apply(&page(12));
+        assert!(!s.chat_groups.contains_key(&8) && empty(&s));
+        let next = joined_history_room(8, 9, 20);
+        s.apply(&Event::ChatGroups(vec![next.clone()]));
+        s.apply(&Event::GroupMessage(row(12))); // old live message after rejoin
+        assert!(empty(&s));
+        s.apply(&Event::GroupMessage(row(21)));
+        s.apply(&page(22));
+        assert_eq!(s.group_messages.get(&(8, 9)).unwrap().len(), 2);
+        let mut denied = next;
+        denied.role_actions[0].can_chat = true;
+        denied.role_actions[0].can_view_history = false;
+        s.apply(&Event::GroupHeaderUpdated(denied));
+        s.apply(&page(23));
+        assert!(empty(&s));
+    }
+
     #[test]
     fn reconnect_preserves_chat_but_changed_identity_evicts_it() {
         let mut s = State::default();
         let login = |id| Event::LoggedIn { steam_id: id, account: String::new() };
         s.apply(&Event::Link(crate::Link::Offline));
         s.apply(&login(11));
+        s.apply(&Event::ChatGroups(vec![joined_history_room(8, 9, 1)]));
         assert_eq!(s.link, crate::Link::Offline);
         s.apply(&Event::Message(model::ChatMessage {
             friend: 12, from: 12, time: 1, text: "sample".into(),
@@ -4570,6 +4683,7 @@ mod group_tests {
     #[test]
     fn w40_recent_room_pages_do_not_replace_older_pages_or_local_deliveries() {
         let mut s = State { steam_id: 11, ..Default::default() };
+        s.apply(&Event::ChatGroups(vec![joined_history_room(8, 9, 1)]));
         let message = |time, ordinal, from, text: &str| GroupMessage {
             group_id: 8, chat_id: 9, from, time, ordinal, text: text.into(),
             invite: None, group_invite: None, deleted: false, server_msg: None,
@@ -4661,10 +4775,7 @@ mod group_tests {
     fn group_replays_and_late_receipts_do_not_displace_newer_activity() {
         let mut s = State::default();
         s.steam_id = 1;
-        let group = ChatGroup {
-            id: 100, rooms: vec![ChatRoomChannel { id: 1, ..Default::default() }],
-            ..Default::default()
-        };
+        let group = joined_history_room(100, 1, 1);
         s.apply(&Event::ChatGroups(vec![group.clone()]));
         let message = |from, time, ordinal, text: &str| Event::GroupMessage(GroupMessage {
             group_id: 100, chat_id: 1, from, time, ordinal, text: text.into(), invite: None,
@@ -4701,6 +4812,7 @@ mod group_tests {
     #[test]
     fn zero_ordinal_repeats_keep_distinct_seconds_and_payloads() {
         let mut s = State::default();
+        s.apply(&Event::ChatGroups(vec![joined_history_room(100, 1, 1)]));
         for (time, ordinal, text) in [(20, 0, "a"), (20, 0, "a"), (21, 0, "a"), (21, 0, "b"), (21, 1, "b")] {
             s.apply(&Event::GroupMessage(GroupMessage {
                 group_id: 100, chat_id: 1, from: 2, time, ordinal, text: text.into(), invite: None,
@@ -4716,6 +4828,7 @@ mod group_tests {
         for order in [[(10, 0), (14, 3)], [(14, 3), (10, 0)]] {
             let mut s = State::default();
             s.steam_id = 1;
+            s.apply(&Event::ChatGroups(vec![joined_history_room(100, 1, 1)]));
             for (time, ordinal) in order.into_iter().chain([(19, 0)]) {
                 s.apply(&Event::GroupMessage(GroupMessage {
                     group_id: 100, chat_id: 1, from: 1, time, ordinal, text: "echo".into(),
