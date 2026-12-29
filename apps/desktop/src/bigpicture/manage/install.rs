@@ -8,6 +8,7 @@ use local::odin_storage::{Space, StorageError};
 use model::DownloadPhase;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 const INSTALL_MIN_SAFETY_MARGIN: u64 = 64 * 1024 * 1024;
 const INSTALL_MAX_SAFETY_MARGIN: u64 = 512 * 1024 * 1024;
@@ -125,6 +126,48 @@ fn estimated_install_bytes(app: Option<&model::OwnedApp>, platform: &str) -> u64
                 .fold(0_u64, u64::saturating_add)
         })
         .unwrap_or(0)
+}
+
+/// The host header and location rows must use the same current depot estimate,
+/// exact selected volume approval and strict safety margin. No filesystem
+/// access here: the only capacity evidence is the current Picker batch.
+pub(crate) struct InstallLocationReadout {
+    pub estimated_bytes: u64,
+    pub required_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+    pub ready: bool,
+    pub issue: Option<String>,
+}
+
+pub(crate) fn install_location_readout(
+    app: Option<&model::OwnedApp>, platform: &str, picker: &Picker,
+    chosen: &Path, incomplete: bool,
+) -> InstallLocationReadout {
+    let estimated_bytes = estimated_install_bytes(app, platform);
+    let mut readout = InstallLocationReadout {
+        estimated_bytes, required_bytes: install_required_bytes(estimated_bytes).ok(),
+        available_bytes: None, ready: false, issue: None,
+    };
+    if chosen.as_os_str().is_empty() {
+        readout.issue = Some(t!("Choose an install location").to_string());
+    } else if incomplete {
+        readout.issue = Some(t!("Scan incomplete").to_string());
+    } else if let Some(rows) = picker.rows.get() {
+        if let Some((path, probe)) = rows.iter().find(|(path, _)| path == chosen) {
+            readout.available_bytes = probe.as_ref().ok().map(|(_, space)| space.available);
+            let (usable, status, awaiting_reselect) = install_display_status(
+                false, probe, estimated_bytes, true, picker.marks_selected(chosen, path, probe));
+            readout.ready = usable && !awaiting_reselect;
+            if !readout.ready {
+                readout.issue = Some(status);
+            }
+        } else {
+            readout.issue = Some(t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.").to_string());
+        }
+    } else {
+        readout.issue = Some(t!("Checking storage…").to_string());
+    }
+    readout
 }
 
 fn library_storage_breakdown(
@@ -264,6 +307,7 @@ struct Seen {
     frame: u64,
     first: u64,
     batch: Weak<Results>,
+    presented: Option<Id>,
 }
 
 impl Seen {
@@ -275,6 +319,41 @@ impl Seen {
             && (old.frame..=old.frame.saturating_add(1)).contains(&self.frame)
         {
             self.first = old.first;
+            self.presented = old.presented;
+        }
+    }
+}
+
+// A Picker result cell is immutable. The visible modal uses the existing
+// asynchronous refresh route, not a second worker or synchronous disk call.
+// A new batch/visit gets a new review; an old cell cannot renew its own age.
+const INSTALL_PROBE_INTERVAL: Duration = Duration::from_secs(8);
+
+#[derive(Clone)]
+struct InstallProbeAge {
+    visit: InstallVisit,
+    batch: Weak<Results>,
+    settled_at: Option<Instant>,
+    needs_refresh: bool,
+}
+
+impl InstallProbeAge {
+    fn observe(old: Option<Self>, visit: InstallVisit, batch: &Arc<Results>, now: Instant) -> Self {
+        let witness = Arc::downgrade(batch);
+        let settled = batch.get().is_some();
+        if let Some(mut old) = old.filter(|old| old.batch.ptr_eq(&witness)) {
+            old.needs_refresh |= old.visit != visit;
+            old.visit = visit;
+            if settled { old.settled_at.get_or_insert(now); }
+            return old;
+        }
+        Self { visit, batch: witness, settled_at: settled.then_some(now), needs_refresh: false }
+    }
+
+    fn remaining(&self, now: Instant) -> Duration {
+        if self.needs_refresh { Duration::ZERO } else {
+            self.settled_at.map_or(INSTALL_PROBE_INTERVAL, |at|
+                INSTALL_PROBE_INTERVAL.saturating_sub(now.saturating_duration_since(at)))
         }
     }
 }
@@ -313,6 +392,7 @@ struct Detail {
     status: String,
     media: Option<String>,
     usable: bool,
+    chosen: bool,
 }
 
 #[derive(Default)]
@@ -338,6 +418,7 @@ impl Details {
             status: status.to_owned(),
             media: media.clone(),
             usable,
+            chosen,
         };
         if focused {
             self.focused = Some(make());
@@ -627,24 +708,49 @@ pub(crate) fn locations(
         .filter(|(app, ..)| *app == id)
         .map_or("windows", |(_, _, _, os)| *os);
     let app = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
-    let estimated_bytes = estimated_install_bytes(app, platform);
+    let probe_age_key = Id::unique(("bp-install-probe-age", ui.ctx().viewport_id()));
+    if owner_view && first_pass {
+        let now = Instant::now();
+        let age = ui.ctx().data_mut(|data| {
+            let age = InstallProbeAge::observe(data.get_temp(probe_age_key), visit, &picker.rows, now);
+            let remaining = age.remaining(now);
+            data.insert_temp(probe_age_key, age);
+            remaining
+        });
+        if active && ui.is_visible() && ui.clip_rect().intersect(f.view).is_positive()
+            && picker.rows.get().is_some()
+        {
+            if age.is_zero() {
+                if let Some(choice) = bp.install.as_mut().filter(|choice| choice.0 == id && choice.1.as_path() == chosen) {
+                    picker.refresh(ui, owner, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                ui.ctx().request_repaint_after(age);
+            }
+        }
+    }
+    let selected_readout = install_location_readout(app, platform, picker, chosen,
+        f.app.local.incomplete_scans.contains(chosen));
+    let estimated_bytes = selected_readout.estimated_bytes;
     let review = (f.app.state.launch_epoch, bp.page_focus_epoch, platform, estimated_bytes);
     let rows = picker.rows.clone();
     let ready = rows.get();
     let frame = ui.ctx().cumulative_frame_nr();
-    let first = ui.ctx().data_mut(|data| {
-        let key = Id::unique("bp-install-shown");
+    let seen_key = Id::unique(("bp-install-shown", ui.ctx().viewport_id()));
+    let (first, previously_presented) = ui.ctx().data_mut(|data| {
         if ready.is_none() || !active {
-            data.remove::<Seen>(key);
-            return frame;
+            data.remove::<Seen>(seen_key);
+            return (frame, None);
         }
-        let mut now = Seen { owner, app: id, review, frame, first: frame, batch: Arc::downgrade(&rows) };
-        if let Some(old) = data.get_temp::<Seen>(key) {
+        let mut now = Seen { owner, app: id, review, frame, first: frame,
+            batch: Arc::downgrade(&rows), presented: None };
+        if let Some(old) = data.get_temp::<Seen>(seen_key) {
             now.follow(&old);
         }
-        let first = now.first;
-        data.insert_temp(key, now);
-        first
+        let result = (now.first, now.presented);
+        data.insert_temp(seen_key, now);
+        result
     });
     let shown = frame != first;
     let had_choice = !chosen.as_os_str().is_empty();
@@ -652,6 +758,7 @@ pub(crate) fn locations(
     let mut changed = false;
     let mut details = Details::default();
     let mut steam_detail = None;
+    let mut presented_now = None;
     let caller_scale = if steam_skin {
         super::super::screens::steam_views_scale(bp, ui, f)
     } else {
@@ -671,11 +778,7 @@ pub(crate) fn locations(
         // Even the same card returning at the same path must be picked again.
         let listed = entries.iter().find(|(path, _)| path == chosen);
         if let Some((_, path, ..)) = bp.install.as_mut() && path.as_path() == chosen {
-            let usable = listed.is_some_and(|(path, probe)| {
-                !f.app.local.incomplete_scans.contains(path)
-                    && probe.as_ref().is_ok_and(|(_, space)| preflight_space(*space, estimated_bytes).is_ok())
-            });
-            withdraw_unavailable_approval(picker, path, listed.map(|(_, probe)| probe), usable);
+            withdraw_unavailable_approval(picker, path, listed.map(|(_, probe)| probe), selected_readout.ready);
         }
         if steam_skin && active && !shown && !bp.focus.moved && !bp.focus.by_pointer
             && bp.focus.current == Some(refresh)
@@ -806,6 +909,7 @@ pub(crate) fn locations(
                     }
                     changed = true;
                 }
+                let mut review_visible = selected && install_row_fully_visible(row_rect, clip);
                 *y += row_h + row_gap;
                 if let Some(galley) = spill {
                     use super::super::steam_skin::SpPalette;
@@ -813,8 +917,13 @@ pub(crate) fn locations(
                     let x = left + (zoo::CONTEXT_MENU_PAD_CSS + 28.0) * ms;
                     let p = ui.painter().with_clip_rect(clip);
                     let ink = if usable { SpPalette::GREYNEUTRAL_12 } else { SpPalette::AMBER };
-                    *y = paint::line_galley(&p, pos2(x, *y), Align2::LEFT_TOP,
-                        &status, galley, ink).bottom() + row_gap;
+                    let status_rect = paint::line_galley(&p, pos2(x, *y), Align2::LEFT_TOP,
+                        &status, galley, ink);
+                    review_visible &= install_row_fully_visible(status_rect, clip);
+                    *y = status_rect.bottom() + row_gap;
+                }
+                if review_visible {
+                    presented_now = Some(key);
                 }
             }
             if entries.is_empty() {
@@ -831,7 +940,11 @@ pub(crate) fn locations(
                 // no longer returns this mount. Recheck stays the focus fallback.
                 let title = chosen.display().to_string();
                 let status = t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.");
-                let stack = if steam_skin { install_status_stack(ui.painter(), row_width, ms, status) } else { None };
+                let mut stack = if steam_skin { install_status_stack(ui.painter(), row_width, ms, status) } else { None };
+                let spill = if steam_skin && !install_stack_in_row(
+                    install_status_row_height(steam_row_h, ms, stack.as_deref()), list_budget, outer_scroll) {
+                    stack.take()
+                } else { None };
                 let height = if steam_skin { install_status_row_height(steam_row_h, ms, stack.as_deref()) } else { (62.0 * s).max(44.0) };
                 let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
                 let rect = Rect::from_min_size(pos2(left, *y), vec2(row_width, height));
@@ -845,8 +958,20 @@ pub(crate) fn locations(
                 };
                 // A settled missing result is not "Checking storage..." and
                 // cannot substitute the first attached drive's details.
-                details.observe(&title, status, None, false, true, hit.focused);
+                let visible = install_row_fully_visible(rect, clip);
+                if steam_skin && !visible && hit.focused && !bp.focus.by_pointer
+                    && (bp.focus.last_dir.is_some() || !shown || hit.activated)
+                {
+                    ui.scroll_to_rect(rect, None);
+                }
+                details.observe(&title, status, None, false, true, hit.focused && visible);
                 *y += height + row_gap;
+                if let Some(galley) = spill {
+                    let x = left + (super::super::steam_ui::modals::zoo::CONTEXT_MENU_PAD_CSS + 28.0) * ms;
+                    let p = ui.painter().with_clip_rect(clip);
+                    *y = paint::line_galley(&p, pos2(x, *y), Align2::LEFT_TOP,
+                        status, galley, super::super::steam_skin::SpPalette::AMBER).bottom() + row_gap;
+                }
             }
             if steam_skin && recovery_needed && input_active && shown && !changed {
                 let compact_s = if outer_scroll { s.min(f.view.height() / 58.0) } else { s };
@@ -948,6 +1073,16 @@ pub(crate) fn locations(
             let top_font = w::font_semibold(14.0 * ms);
             let top_line = install_title_for_width(&p, &detail.title, top_font.clone(), text_w);
             let bottom_line = status_detail(detail.usable, &detail.status).unwrap_or_default();
+            // A complete visible selected summary can also witness the
+            // refreshed capacity when the user is at the action footer.
+            // Do not let a focused different/unapproved drive, clipped
+            // control or elided identity/reason stand in for the selection.
+            if detail.chosen && detail.usable && !bottom_line.is_empty()
+                && top_line == detail.title && install_row_fully_visible(summary_rect, clip)
+                && paint::text_width(&p, &bottom_line, w::font(13.0 * ms)) <= text_w
+            {
+                presented_now = targets.selected;
+            }
             let text_rect = Rect::from_min_max(
                 pos2(summary_rect.left() + pad_x, summary_rect.top()),
                 pos2(summary_rect.left() + pad_x + text_w, summary_rect.bottom()),
@@ -1031,8 +1166,24 @@ pub(crate) fn locations(
     if changed || (!shown && active && ready.is_some()) {
         ui.ctx().request_repaint();
     }
+    if active && first_pass && let Some(presented) = presented_now {
+        ui.ctx().data_mut(|data| {
+            if let Some(mut seen) = data.get_temp::<Seen>(seen_key)
+                && seen.owner == owner && seen.app == id && seen.review == review && seen.frame == frame
+                && seen.batch.ptr_eq(&Arc::downgrade(&rows))
+            {
+                seen.presented = Some(presented);
+                data.insert_temp(seen_key, seen);
+            }
+        });
+        if previously_presented != Some(presented) {
+            ui.ctx().request_repaint();
+        }
+    }
     let Some((app, path, shortcut, platform)) = &bp.install else { return Location::Review };
-    confirmation(targets.selected, input_active && shown && recheck.1 && !changed && *app == id && path == chosen, *shortcut, platform)
+    confirmation(targets.selected, input_active && shown && recheck.1 && !changed
+        && selected_readout.ready && targets.selected.is_some()
+        && targets.selected == previously_presented && *app == id && path == chosen, *shortcut, platform)
 }
 
 type CopyRows = Vec<(PathBuf,PathBuf)>;
@@ -1873,7 +2024,7 @@ mod tests {
         let a = Arc::new(Results::new());
         let b = Arc::new(Results::new());
         let seen = |owner, app, frame, rows| Seen {
-            owner, app, review: (4, 3, "windows", 0), frame, first: frame, batch: Arc::downgrade(rows),
+            owner, app, review: (4, 3, "windows", 0), frame, first: frame, batch: Arc::downgrade(rows), presented: None,
         };
         let old = seen(7, 42, 10, &a);
         let mut same = seen(7, 42, 11, &a);
@@ -1890,7 +2041,7 @@ mod tests {
         let batch = Arc::new(Results::new());
         let old = Seen {
             owner: 7, app: 42, review: (1, 4, "windows", 0),
-            frame: 10, first: 9, batch: Arc::downgrade(&batch),
+            frame: 10, first: 9, batch: Arc::downgrade(&batch), presented: None,
         };
         for review in [(1, 4, "windows", 1), (1, 5, "windows", 0),
                        (2, 4, "windows", 0), (1, 4, "linux", 0)] {
@@ -1911,6 +2062,109 @@ mod tests {
             preflight_space(free, estimated_install_bytes(Some(&app), "windows")),
             Err(StorageError::Insufficient { .. })
         ));
+    }
+
+    #[test]
+    fn w51_install_readout_tracks_current_estimate_capacity_and_remount_without_approval() {
+        let root = Path::new("/synthetic/library");
+        let probe = |mount, available| -> Probe {
+            Ok((serde_json::from_value(serde_json::json!({
+                "root": root, "canonical": root, "boot": "fixture", "mount": mount,
+                "unique_mount": mount, "mount_point": root, "device": 1,
+                "root_inode": 2, "apps_inode": 3, "apps_device": 1
+            })).unwrap(), Space { available, allocation_unit: 4096 }))
+        };
+        let mut picker = Picker::default();
+        let mut chosen = PathBuf::new();
+        let initial = probe(2, 128 << 20);
+        picker.select(&mut chosen, root, &initial);
+        picker.rows.set(vec![(root.to_owned(), initial)]).unwrap();
+        let mut app = model::OwnedApp::default();
+        let first = install_location_readout(Some(&app), "windows", &picker, &chosen, false);
+        assert!(first.ready && first.issue.is_none());
+        assert_eq!(first.estimated_bytes, 0);
+        assert_eq!(first.required_bytes, Some(INSTALL_MIN_SAFETY_MARGIN));
+        assert_eq!(first.available_bytes, Some(128 << 20));
+        app.depots.push(model::DepotInfo {
+            os: "windows".to_owned(), manifests: vec![("public".to_owned(), 1, 96 << 20)],
+            ..Default::default()
+        });
+        let need = install_required_bytes(96 << 20).unwrap();
+        let enlarged = install_location_readout(Some(&app), "windows", &picker, &chosen, false);
+        assert!(!enlarged.ready && enlarged.issue.is_some());
+        assert_eq!(enlarged.required_bytes, Some(need));
+        assert_eq!(enlarged.available_bytes, Some(128 << 20));
+
+        // Same proven volume may refresh its exact bytes. One byte short
+        // is unavailable; a known shortfall revokes the old approval even if
+        // a newer observation on that same physical volume recovers.
+        let short = probe(2, need - 1);
+        picker.rows = Arc::new(Results::new());
+        picker.rows.set(vec![(root.to_owned(), short.clone())]).unwrap();
+        let shortfall = install_location_readout(Some(&app), "windows", &picker, &chosen, false);
+        assert!(!shortfall.ready && shortfall.issue.is_some());
+        assert_eq!(shortfall.available_bytes, Some(need - 1));
+        withdraw_unavailable_approval(&mut picker, &mut chosen, Some(&short), shortfall.ready);
+        let exact = probe(2, need);
+        picker.rows = Arc::new(Results::new());
+        picker.rows.set(vec![(root.to_owned(), exact.clone())]).unwrap();
+        assert!(!install_location_readout(Some(&app), "windows", &picker, &chosen, false).ready);
+        picker.select(&mut chosen, root, &exact);
+        assert!(install_location_readout(Some(&app), "windows", &picker, &chosen, false).ready);
+        let replacement = probe(3, need * 2);
+        picker.rows = Arc::new(Results::new());
+        picker.rows.set(vec![(root.to_owned(), replacement)]).unwrap();
+        let changed = install_location_readout(Some(&app), "windows", &picker, &chosen, false);
+        assert!(!changed.ready && changed.issue.is_some());
+        assert_eq!(changed.available_bytes, Some(need * 2));
+        let incomplete = install_location_readout(Some(&app), "windows", &picker, &chosen, true);
+        assert!(!incomplete.ready && incomplete.available_bytes.is_none());
+    }
+
+    #[test]
+    fn w51_install_probe_age_is_bounded_per_result_cell_and_never_rearms_old_visit() {
+        let at = Instant::now();
+        let visit = (7, 8, 9, 42);
+        let batch = Arc::new(Results::new());
+        let pending = InstallProbeAge::observe(None, visit, &batch, at);
+        assert!(pending.settled_at.is_none());
+        // An outstanding slow read does not cause a second request.
+        assert_eq!(pending.remaining(at + INSTALL_PROBE_INTERVAL * 2), INSTALL_PROBE_INTERVAL);
+        batch.set(Vec::new()).unwrap();
+        let settled_at = at + INSTALL_PROBE_INTERVAL * 2;
+        let ready = InstallProbeAge::observe(Some(pending), visit, &batch, settled_at);
+        assert_eq!(ready.remaining(settled_at), INSTALL_PROBE_INTERVAL);
+        let tick = InstallProbeAge::observe(Some(ready), visit, &batch,
+            settled_at + Duration::from_secs(1));
+        assert_eq!(tick.remaining(settled_at + INSTALL_PROBE_INTERVAL), Duration::ZERO);
+        let revisited = InstallProbeAge::observe(Some(tick), (7,8,10,42), &batch, settled_at);
+        assert_eq!(revisited.remaining(settled_at), Duration::ZERO);
+        let other = Arc::new(Results::new());
+        let fresh = InstallProbeAge::observe(Some(revisited), (7,8,10,42), &other, settled_at);
+        assert!(fresh.settled_at.is_none() && !fresh.needs_refresh);
+    }
+
+    #[test]
+    fn w51_install_review_requires_presented_exact_target_after_batch_or_estimate_change() {
+        let batch = Arc::new(Results::new());
+        let replacement = Arc::new(Results::new());
+        let chosen = Id::unique("synthetic-current-volume");
+        let old = Seen { owner: 7, app: 42, review: (11,12,"windows",64),
+            frame: 10, first: 9, batch: Arc::downgrade(&batch), presented: Some(chosen) };
+        let fresh = |b: &Arc<Results>, review| Seen { owner: 7, app: 42, review,
+            frame: 11, first: 11, batch: Arc::downgrade(b), presented: None };
+        let mut same = fresh(&batch, old.review);
+        same.follow(&old);
+        assert_eq!(same.presented, Some(chosen));
+        assert_eq!(same.first, old.first);
+        for mut current in [fresh(&replacement, old.review),
+            fresh(&batch, (11,12,"windows",128)), fresh(&batch, (11,13,"windows",64))]
+        {
+            current.follow(&old);
+            assert_eq!(current.presented, None);
+            assert_eq!(current.first, current.frame);
+            assert_eq!(confirmation(Some(chosen), current.presented == Some(chosen), false, "windows"), Location::Review);
+        }
     }
 
     #[test]
