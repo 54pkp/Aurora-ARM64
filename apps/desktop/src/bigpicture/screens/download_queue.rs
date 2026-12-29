@@ -10,6 +10,12 @@ use client::download::held::{CancelTarget as Target, Queue as HeldQueue};
 use client::download::{TransferActivity, TransferPause, TransferReadback};
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[path = "../download_rate.rs"]
+mod download_rate;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) use self::download_rate::{observed_wire_rate, qualify_transfer_rates};
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use crate::builtin::downloads::{DownloadSettings, NativeTransfer, PreferenceRequest};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use client::download::{LocalClockTime, ScheduleWindow, ThrottlePolicy};
@@ -62,25 +68,6 @@ fn confirmed_throttle_bytes(
         }
     }
     Some(bytes_per_sec)
-}
-
-/// A positive measured rate or published cap must not round to zero Mbps.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) fn observed_wire_rate(
-    bytes_per_sec: u64,
-    show_bits: bool,
-    regular: impl FnOnce(u64) -> String,
-) -> String {
-    if show_bits && (1..=6_250).contains(&bytes_per_sec) {
-        let bits = bytes_per_sec * 8;
-        if bits >= 1000 {
-            format!("{:.1} Kbps", bits as f64 / 1000.0)
-        } else {
-            format!("{bits} bps")
-        }
-    } else {
-        regular(bytes_per_sec)
-    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -547,23 +534,6 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
     let eta = (net > 0 && status.download_total > status.downloaded)
         .then(|| (status.download_total - status.downloaded).div_ceil(net));
     render_transfer_metrics(done, total, net, disk, eta, state)
-}
-
-/// Retain admitted counters and the worker phase independently of the live
-/// rate window. The provider qualified owner, login, app and job before
-/// returning rates; a cached raw status cannot prove instantaneous I/O.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) fn qualify_transfer_rates(
-    mut sample: TransferReadback, fresh_rates: Option<(u64, u64)>,
-) -> TransferReadback {
-    if matches!(sample.phase, TransferActivity::Paused(_))
-        || fresh_rates != Some((sample.network_bps, sample.disk_bps))
-    {
-        sample.network_bps = 0;
-        sample.disk_bps = 0;
-        sample.eta_seconds = None;
-    }
-    sample
 }
 
 fn reviewed_transfer_metrics(
