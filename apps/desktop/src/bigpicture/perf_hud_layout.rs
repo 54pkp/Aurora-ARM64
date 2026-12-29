@@ -526,9 +526,10 @@ impl PerfHudSnapshot {
     }
 
     pub(crate) fn sanitized_frametime_ms(&self) -> Option<f32> {
-        self.frametime_ms
-            .filter(|v| valid_frametime(*v))
-            .or_else(|| self.frametime_history.latest())
+        // The scalar is the current receipt; the ring is historical. A
+        // producer that retires only the current observation must not silently
+        // turn a previous sample into the current FT.
+        self.frametime_ms.filter(|v| valid_frametime(*v))
     }
 }
 
@@ -602,6 +603,7 @@ pub(crate) struct PerfHudLayout {
     pub scale: f32,
     pub font_size: f32,
     row_height: f32,
+    text_factor: f32,
     bar_plot_below: bool,
 }
 
@@ -763,9 +765,16 @@ fn format_battery_full(snapshot: &PerfHudSnapshot, pack: PackReadout, locale: Hu
     format!("{} ({})", format_battery_compact(snapshot, pack), format_eta(snapshot.battery_eta_mins, locale))
 }
 
-fn anchor_corner_rect(viewport: Rect, size: egui::Vec2, margin: f32, corner: HudCorner) -> Rect {
+fn hud_safe_viewport(viewport: Rect, margin: f32) -> Rect {
     let mx = margin.min((viewport.width() - 1.0).max(0.0) * 0.5);
     let my = margin.min((viewport.height() - 1.0).max(0.0) * 0.5);
+    viewport.shrink2(vec2(mx, my))
+}
+
+fn anchor_corner_rect(viewport: Rect, size: egui::Vec2, margin: f32, corner: HudCorner) -> Rect {
+    let safe = hud_safe_viewport(viewport, margin);
+    let mx = safe.left() - viewport.left();
+    let my = safe.top() - viewport.top();
     let w = size.x.min(viewport.width() - 2.0 * mx);
     let h = size.y.min(viewport.height() - 2.0 * my);
     let x = match corner {
@@ -786,8 +795,8 @@ fn inset_hud_panel(panel: Rect, padding: egui::Vec2) -> Rect {
     ))
 }
 
-fn vertical_sparkline(content: Rect, rows: usize, scale: f32, target_height: f32) -> Option<Rect> {
-    let text_height = rows as f32 * (22.0 * scale).round();
+fn vertical_sparkline(content: Rect, rows: usize, scale: f32, text_factor: f32, target_height: f32) -> Option<Rect> {
+    let text_height = rows as f32 * (22.0 * scale * text_factor).round();
     let graph_height = (content.height() - text_height - (6.0 * scale).round()).min(target_height);
     (content.width() >= 24.0 && graph_height >= 8.0).then(|| {
         Rect::from_min_max(pos2(content.left(), content.bottom() - graph_height), content.max)
@@ -961,7 +970,7 @@ fn layout_with_pack(
             let height = (2.0 * pad_y + rows.len() as f32 * row_h + spark_gap + spark_h).round();
             let panel = anchor_corner_rect(viewport, vec2(width, height), margin, corner);
             let content = inset_hud_panel(panel, vec2(pad_x, pad_y));
-            let spark_rect = vertical_sparkline(content, rows.len(), scale, spark_h);
+            let spark_rect = vertical_sparkline(content, rows.len(), scale, 1.0, spark_h);
             (rows, panel, content, spark_rect)
         }
         PerfOverlayLevel::FullVertical => {
@@ -1016,7 +1025,7 @@ fn layout_with_pack(
             let height = (2.0 * pad_y + rows.len() as f32 * row_h + spark_gap + spark_h).round();
             let panel = anchor_corner_rect(viewport, vec2(width, height), margin, corner);
             let content = inset_hud_panel(panel, vec2(pad_x, pad_y));
-            let spark_rect = vertical_sparkline(content, rows.len(), scale, spark_h);
+            let spark_rect = vertical_sparkline(content, rows.len(), scale, 1.0, spark_h);
             (rows, panel, content, spark_rect)
         }
     };
@@ -1031,6 +1040,7 @@ fn layout_with_pack(
         scale,
         font_size: font_size * (row_height / row_h),
         row_height,
+        text_factor: 1.0,
         bar_plot_below: false,
     })
 }
@@ -1160,6 +1170,10 @@ fn avoid_native_notice_bounds(layout: &mut PerfHudLayout, viewport: Rect, occupi
     let panel = layout.panel_rect;
     if clear(panel) { return; }
     let size = panel.size();
+    // Preserve the original safe inset when moving for a same-pass notice.
+    // Otherwise clamping to the raw viewport can put text against a bezel.
+    let margin = (14.0 * layout.scale).round().min(viewport.width().min(viewport.height()) * 0.25);
+    let safe = hud_safe_viewport(viewport, margin);
     let mut xs = [panel.left(); 5];
     let mut ys = [panel.top(); 5];
     for (i, rect) in blocked.iter().enumerate() {
@@ -1174,13 +1188,13 @@ fn avoid_native_notice_bounds(layout: &mut PerfHudLayout, viewport: Rect, occupi
     for x in xs {
         for y in ys {
             let min = pos2(
-                x.clamp(viewport.left(), (viewport.right() - size.x).max(viewport.left())),
-                y.clamp(viewport.top(), (viewport.bottom() - size.y).max(viewport.top())),
+                x.clamp(safe.left(), (safe.right() - size.x).max(safe.left())),
+                y.clamp(safe.top(), (safe.bottom() - size.y).max(safe.top())),
             );
             let delta = min - panel.min;
             let candidate = panel.translate(delta);
             let distance = delta.length_sq();
-            if viewport.contains_rect(candidate) && clear(candidate)
+            if safe.expand(0.001).contains_rect(candidate) && clear(candidate)
                 && best.is_none_or(|(old, _)| distance < old)
             {
                 best = Some((distance, delta));
@@ -1297,6 +1311,10 @@ fn paint_perf_hud_with_observation(
         level, snapshot, live.map(|(pack, _)| pack).unwrap_or(snapshot.pack),
         viewport, corner, locale, rates, estimate,
     )?;
+    // A genuine same-pass Steam chrome text setting is accessible to this
+    // painter. The isolated native game context has no such stamp: fall back
+    // to its own configured viewport rather than borrowing ROOT's old setting.
+    apply_hud_text_factor(&mut layout, viewport, corner, crate::shell::steam_notice_text_factor(ctx));
     reflow_hud_rows(ctx, &mut layout, viewport, corner);
     if let Some(scope) = native {
         avoid_native_notice_bounds(&mut layout, viewport, scope.reserved);
@@ -1339,6 +1357,42 @@ fn hud_text_rect(layout: &PerfHudLayout) -> Rect {
     text
 }
 
+fn apply_hud_text_factor(layout: &mut PerfHudLayout, viewport: Rect, corner: HudCorner, factor: f32) {
+    if !factor.is_finite() || factor <= 1.0 { return; }
+    let factor = factor.clamp(1.0, 1.5);
+    let scale = layout.scale;
+    let bar = layout.level == PerfOverlayLevel::HorizontalBar;
+    let margin = (14.0 * scale).round().min(viewport.width().min(viewport.height()) * 0.25);
+    let padding = layout.content_rect.min - layout.panel_rect.min;
+    let prior_plot = layout.sparkline_rect;
+    let row_h = (22.0 * scale * factor).round();
+    let extra = (row_h - (22.0 * scale).round()) * layout.rows.len() as f32;
+    layout.panel_rect = anchor_corner_rect(viewport, layout.panel_rect.size() + vec2(0.0, extra),
+        margin, if bar { HudCorner::TopLeft } else { corner });
+    layout.content_rect = inset_hud_panel(layout.panel_rect, padding);
+    layout.sparkline_rect = prior_plot.and_then(|plot| {
+        let content = layout.content_rect;
+        if bar {
+            let width = plot.width().min(content.width() * 0.22);
+            (width >= 32.0 && content.height() >= 8.0)
+                .then(|| Rect::from_min_max(pos2(content.right() - width, content.top()), content.max))
+        } else {
+            vertical_sparkline(content, layout.rows.len(), scale, factor, plot.height())
+        }
+    });
+    layout.text_factor = factor;
+    layout.font_size *= factor;
+    layout.row_height = row_h.min(hud_text_rect(layout).height() / layout.rows.len().max(1) as f32);
+}
+
+// The advance rectangle alone may exclude visible overhang in a localized
+// font. Use the exact same ink extent in reflow, allocation and painting.
+fn hud_galley_bounds(g: &egui::Galley) -> Rect {
+    if g.mesh_bounds.is_finite() && g.mesh_bounds.is_positive() {
+        g.rect.union(g.mesh_bounds)
+    } else { g.rect }
+}
+
 /// Wrap whole readings, not their glyphs or units. Normal-width geometry
 /// remains unchanged; narrow viewports grow only by the necessary rows.
 fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Rect, corner: HudCorner) {
@@ -1359,7 +1413,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
     // widest metric so fitting rows need no second measurement or rebuild.
     let (widest, longest_row) = ctx.fonts_mut(|fonts| {
         let mut width = |text: &str, color| {
-            fonts.layout_no_wrap(text.to_owned(), font.clone(), color).size().x
+            hud_galley_bounds(&fonts.layout_no_wrap(text.to_owned(), font.clone(), color)).width()
         };
         let separator = if bar { width("|", HUD_SEPARATOR_COLOR) } else { 0.0 };
         let mut widest = 0.0_f32;
@@ -1391,7 +1445,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
         layout.content_rect = inset_hud_panel(layout.panel_rect, padding);
         if had_plot {
             layout.sparkline_rect = vertical_sparkline(layout.content_rect,
-                layout.rows.len(), scale, target_height);
+                layout.rows.len(), scale, layout.text_factor, target_height);
         }
     }
 
@@ -1403,7 +1457,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
     let old_rows = layout.rows.len();
     ctx.fonts_mut(|fonts| {
         let mut width = |text: &str, color| {
-            fonts.layout_no_wrap(text.to_owned(), font.clone(), color).size().x
+            hud_galley_bounds(&fonts.layout_no_wrap(text.to_owned(), font.clone(), color)).width()
         };
         // Match the painter's cached galley keys rather than laying out every
         // string again in an unrelated measurement color.
@@ -1434,7 +1488,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
     if layout.rows.len() == old_rows && !layout.bar_plot_below {
         return;
     }
-    let row_h = (22.0 * scale).round();
+    let row_h = (22.0 * scale * layout.text_factor).round();
     let extra = (layout.rows.len() - old_rows) as f32 * row_h;
     let plot_extra = if layout.bar_plot_below { target_height + (6.0 * scale).round() } else { 0.0 };
     layout.panel_rect = anchor_corner_rect(viewport, layout.panel_rect.size() + vec2(0.0, extra + plot_extra),
@@ -1446,7 +1500,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
         PerfOverlayLevel::HorizontalBar if layout.bar_plot_below => {
             // On a genuinely short viewport the readings take priority;
             // retain a below-row plot only when the full rows still fit.
-            vertical_sparkline(content, layout.rows.len(), scale, target_height)
+            vertical_sparkline(content, layout.rows.len(), scale, layout.text_factor, target_height)
         }
         PerfOverlayLevel::HorizontalBar => layout.sparkline_rect.and_then(|_| {
             let width = (128.0 * scale).min((content.width() * 0.22).max(0.0));
@@ -1454,7 +1508,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
                 Rect::from_min_max(pos2(content.right() - width, content.top()), content.max))
         }),
         PerfOverlayLevel::DetailVertical | PerfOverlayLevel::FullVertical if had_plot => {
-            vertical_sparkline(content, layout.rows.len(), scale, target_height)
+            vertical_sparkline(content, layout.rows.len(), scale, layout.text_factor, target_height)
         }
         PerfOverlayLevel::DetailVertical | PerfOverlayLevel::FullVertical => None,
     };
@@ -1472,7 +1526,8 @@ fn ellipsize_hud_text(
 }
 
 fn paint_hud_galley(p: &egui::Painter, x: f32, y: f32, g: std::sync::Arc<egui::Galley>, color: Color32) {
-    p.galley(pos2(x, y - g.size().y * 0.5) - g.rect.min.to_vec2(), g, color);
+    let ink = hud_galley_bounds(&g);
+    p.galley(pos2(x, y - ink.height() * 0.5) - ink.min.to_vec2(), g, color);
 }
 
 fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHudSnapshot) {
@@ -1506,7 +1561,7 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
             let mut group_gap = group_gap;
             let room = (text.width() - 2.0).max(0.0);
             for _ in 0..4 {
-                let measure = |text: &str, color| clipped.layout_no_wrap(text.to_owned(), font.clone(), color).size().x;
+                let measure = |text: &str, color| hud_galley_bounds(&clipped.layout_no_wrap(text.to_owned(), font.clone(), color)).width();
                 let separator_w = if bar { measure("|", sep_color) } else { 0.0 };
                 let needed = row.segments.iter().map(|seg| {
                     let label_w = if seg.label.is_empty() { 0.0 } else { measure(&seg.label, label_color) + label_gap };
@@ -1527,10 +1582,10 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                 if i > 0 {
                     if let Some(g) = &separator {
                         x += group_gap * 0.5;
-                        if x + g.size().x <= text.right() && g.size().y <= row_h {
+                        if x + hud_galley_bounds(g).width() <= text.right() && hud_galley_bounds(g).height() <= row_h {
                             paint_hud_galley(&clipped, x, cy, g.clone(), sep_color);
                         }
-                        x += g.size().x + group_gap * 0.5;
+                        x += hud_galley_bounds(g).width() + group_gap * 0.5;
                     } else {
                         x += group_gap;
                     }
@@ -1545,33 +1600,32 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                 let text_label = (seg.text_value && !seg.label.is_empty())
                     .then(|| clipped.layout_no_wrap(seg.label.clone(), font.clone(), label_color));
                 let value_room = text_label.as_ref().map_or(room, |label| {
-                    (room - label.size().x - label_gap).max(0.0)
+                    (room - hud_galley_bounds(label).width() - label_gap).max(0.0)
                 });
                 if value_room <= 0.0 {
                     continue;
                 }
                 let mut value = clipped.layout_no_wrap(seg.value.clone(), font.clone(), color);
-                if value.size().x > value_room || value.size().y > row_h {
-                    // A clipped number could claim a different measurement.
-                    // Free-text rows may keep a prefix; numeric readings may not.
-                    value = if seg.text_value {
-                        ellipsize_hud_text(&clipped, &seg.value, &font, color, value_room)
-                    } else {
-                        clipped.layout_no_wrap("…".to_owned(), font.clone(), color)
-                    };
+                if hud_galley_bounds(&value).width() > value_room || hud_galley_bounds(&value).height() > row_h {
+                    // Geometry is not missing telemetry. Free text may elide,
+                    // but an impossible numeric fit must omit the entire
+                    // metric rather than substitute a fake unknown/partial value.
+                    if !seg.text_value { continue; }
+                    value = ellipsize_hud_text(&clipped, &seg.value, &font, color, value_room);
                 }
-                if value.size().x > value_room || value.size().y > row_h {
+                let value_ink = hud_galley_bounds(&value);
+                if value_ink.width() > value_room || value_ink.height() > row_h {
                     continue;
                 }
-                let label_room = (room - value.size().x - label_gap).max(0.0);
+                let label_room = (room - value_ink.width() - label_gap).max(0.0);
                 let label = if let Some(label) = text_label {
-                    (label.size().y <= row_h).then_some(label)
+                    (hud_galley_bounds(&label).height() <= row_h).then_some(label)
                 } else if label_room > 0.0 {
                     let mut label = clipped.layout_no_wrap(seg.label.clone(), font.clone(), label_color);
-                    if label.size().x > label_room {
+                    if hud_galley_bounds(&label).width() > label_room {
                         label = ellipsize_hud_text(&clipped, &seg.label, &font, label_color, label_room);
                     }
-                    (label.size().x <= label_room && label.size().y <= row_h).then_some(label)
+                    (hud_galley_bounds(&label).width() <= label_room && hud_galley_bounds(&label).height() <= row_h).then_some(label)
                 } else {
                     None
                 };
@@ -1580,11 +1634,11 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                     continue;
                 }
                 if let Some(label) = label {
-                    let label_w = label.size().x;
+                    let label_w = hud_galley_bounds(&label).width();
                     paint_hud_galley(&clipped, x, cy, label, label_color);
                     x += label_w + label_gap;
                 }
-                let width = value.size().x;
+                let width = value_ink.width();
                 let value_x = if !bar && row.segments.len() == 1 {
                     text.right() - width
                 } else {
@@ -2614,6 +2668,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_current_interval_loss_preserves_history_without_relabeling_old_sample() {
+        let mut snap=PerfHudSnapshot::default();
+        snap.native_fps=Some(120.0);
+        snap.push_frametime(8.3);
+        assert_eq!(snap.sanitized_frametime_ms(),Some(8.3));
+        for current in [None,Some(f32::NAN),Some(60_000.0)] {
+            snap.frametime_ms=current;
+            assert_eq!(snap.sanitized_frametime_ms(),None);
+            let layout=compute_perf_hud_layout(PerfOverlayLevel::FullVertical,&snap,
+                viewport_1080p(),HudCorner::TopLeft,HudLocale::En).unwrap();
+            let text=flat_text(&layout);
+            assert!(text.contains("Native FPS 120") && text.contains("FT --"));
+            assert!(text.contains("FT Range 8.3/8.3/8.3 ms"));
+            assert!(layout.sparkline_rect.is_some());
+        }
+        assert_eq!(snap.frametime_history.latest(),Some(8.3));
+        assert_eq!(snap.frametime_history.len(),1);
+    }
+
+    #[test]
+    fn w52_relocated_scaled_hud_respects_real_safe_margin_and_ink() {
+        let ctx=egui::Context::default();
+        let viewport=Rect::from_min_size(pos2(21.25,14.5),vec2(900.0,620.0));
+        let mut snap=sample_snapshot(); snap.native_fps=Some(120.0);
+        let mut raw=egui::RawInput{screen_rect:Some(viewport),..Default::default()};
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(1.5);
+        let mut out=ctx.run_ui(raw,|ui| {
+            let vp=ui.ctx().content_rect().intersect(ui.clip_rect());
+            let original=compute_perf_hud_layout(PerfOverlayLevel::FullVertical,&snap,vp,
+                HudCorner::TopLeft,HudLocale::En).unwrap();
+            let mut expected=original.clone();
+            apply_hud_text_factor(&mut expected,vp,HudCorner::TopLeft,1.5);
+            assert!(expected.font_size>original.font_size && expected.panel_rect.height()>original.panel_rect.height());
+            let footer=Rect::from_min_max(pos2(vp.left(),vp.bottom()-20.0),vp.max);
+            crate::shell::set_steam_chrome_footprint(ui.ctx(),footer,1.5,None,false);
+            let blocking=Rect::from_min_size(vp.min,vec2(260.0,200.0));
+            let draw=with_native_passive_hud_paint(ui,Some(blocking),None,|| {
+                paint_perf_hud_with_observation(ui.ctx(),PerfOverlayLevel::FullVertical,&snap,
+                    HudCorner::TopLeft,HudLocale::En,None,false).unwrap()
+            });
+            let safe=hud_safe_viewport(vp,(14.0*draw.scale).round().min(vp.width().min(vp.height())*0.25));
+            assert_eq!(draw.text_factor,1.5);
+            assert!(safe.expand(0.001).contains_rect(draw.panel_rect));
+            assert!(!draw.panel_rect.intersect(blocking).is_positive());
+            assert!(draw.panel_rect.contains_rect(draw.content_rect));
+        });
+        let texts:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape {
+            Shape::Text(t)=>{
+                assert!(shape.clip_rect.expand(0.51).contains_rect(t.visual_bounding_rect()));
+                Some(t.galley.text())
+            },_=>None
+        }).collect();
+        assert!(texts.contains(&"120"));
+        out.textures_delta.clear();
     }
 
     #[test]
