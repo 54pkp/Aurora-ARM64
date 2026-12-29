@@ -150,7 +150,12 @@ pub(super) fn paint_portrait(
     // Standard mip-1 box-filtered minification when downscaling >= 2:1 (e.g.
     // 600x900 `capsule_2x` into a 244x366 physical cell): 3x3 multi-tap mesh
     // eliminates >2x Nyquist aliasing identically in live GPU and CPU renders.
-    if !focused && dpr.is_finite() && dpr > 0.0 {
+    // The nine taps are independent source-over draws, not one filtered
+    // layer. During a resident-cover handoff, applying the fading painter
+    // opacity to each tap overweights the incoming cover and varies its
+    // coverage where shifted taps enter or leave the clipped card edge.
+    // Use one linear-filtered quad until the incoming layer is opaque.
+    if !focused && p.opacity() == 1.0 && dpr.is_finite() && dpr > 0.0 {
         let src_w = size.x * uv.width();
         let src_h = size.y * uv.height();
         let dst_w = raster.width() * dpr;
@@ -422,6 +427,51 @@ mod tests {
                 _ => None,
             }).expect("portrait mesh");
             assert_eq!(mesh.vertices.len(), expected_verts);
+        }
+    }
+
+    #[test]
+    fn w52_measured_portrait_handoff_applies_fade_once_at_scrolled_edges() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0));
+        let clip = Rect::from_min_max(pos2(44.0, 80.0), pos2(198.0, 271.0));
+        let card = Rect::from_min_size(pos2(20.3, 38.6), vec2(172.0, 258.0));
+        let id = egui::TextureId::User(452);
+        let texture = egui::load::SizedTexture::new(id, vec2(600.0, 900.0));
+
+        for dpr in [1.0, 1.25, 1.42, 1.5] {
+            for opacity in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        let mut ink = ui.painter().with_clip_rect(clip);
+                        ink.multiply_opacity(opacity);
+                        assert!(paint_resting_portrait(&ink, card, texture, dpr));
+                    },
+                );
+                out.textures_delta.clear();
+                let mut layers = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id == id => Some((shape, mesh)),
+                    _ => None,
+                });
+                if opacity == 0.0 {
+                    assert!(layers.next().is_none(), "invisible ready art must not paint");
+                    continue;
+                }
+                let (shape, mesh) = layers.next().expect("visible ready portrait");
+                assert!(layers.next().is_none());
+                assert!(clip.contains_rect(shape.clip_rect));
+                if opacity == 1.0 {
+                    assert_eq!(mesh.vertices.len(), 36, "keep stable opaque mip filtering");
+                } else {
+                    assert_eq!(mesh.vertices.len(), 4, "the incoming cover must blend only once");
+                    let raster = snap_resting_raster(card, dpr);
+                    let alpha = (255.0_f32 * opacity).round() as u8;
+                    assert!(mesh.vertices.iter().all(|v|
+                        raster.contains(v.pos) && v.color.a().abs_diff(alpha) <= 1
+                    ));
+                }
+            }
         }
     }
 }

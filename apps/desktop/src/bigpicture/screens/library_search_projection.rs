@@ -123,12 +123,15 @@ impl Owner {
         self.account != 0 && !self.demo && !self.online
     }
 
-    // Connectivity and Store restriction change response authority, not
-    // the user's chosen category. A different account, locale or region
-    // is still a different view; a relogin retires owner in sync_session.
-    fn same_category_owner(&self, other: &Self) -> bool {
-        self.account == other.account && self.demo == other.demo
-            && self.language == other.language && self.country == other.country
+    // Connectivity, Store restriction and the first known country change
+    // response authority, not the user's chosen category. A relogin is
+    // retired by sync_session. Losing or replacing a known country is still
+    // a different view, as is changing the account, demo mode or language.
+    fn keeps_category_for(&self, next: &Self) -> bool {
+        self.account == next.account
+            && self.demo == next.demo
+            && self.language == next.language
+            && (self.country == next.country || self.country.is_none())
     }
 }
 
@@ -189,7 +192,7 @@ impl Visit {
         let changed = owner_changed || self.query != query || self.edit_epoch != edit_epoch
             || (arrival_changed && !back);
         let category_owner_changed = self.owner.as_ref().is_none_or(|prior|
-            !prior.same_category_owner(&owner));
+            !prior.keeps_category_for(&owner));
         if category_owner_changed || (arrival_changed && !back) {
             self.scope = Scope::All;
         }
@@ -887,6 +890,57 @@ mod tests {
         }
         assert!(!Owner { account: 0, online: false, ..online.clone() }.current_offline());
         assert!(!Owner { demo: true, online: false, ..online }.current_offline());
+    }
+
+    #[test]
+    fn w52_late_store_country_keeps_selected_category_but_retires_old_search() {
+        let ready = owner(7, "schinese");
+        let waiting = Owner { country: None, ..ready.clone() };
+        let session = (7, 19);
+        let query = "\u{661f}\u{6cb3}\u{ff1a}xing";
+        for scope in [Scope::All, Scope::Library, Scope::Friends, Scope::Store] {
+            let mut visit = Visit::default();
+            visit.sync_session(session);
+            visit.sync(waiting.clone(), query, 1, 1, false);
+            visit.scope = scope;
+
+            // The live Store adapter has been polled, but is waiting for a
+            // country; local Library/Friends results can already exist.
+            assert_eq!(visit.store_poll(&waiting, session, query, 1, query, false), Some(true));
+            visit.update_store_response(true, &Projection::<()>::Loading, None);
+            visit.set_source_count(Source::Library, Some(1));
+            let old_store = visit.key(Source::Store, 42);
+            let old_library = visit.key(Source::Library, 42);
+            let old_focus = match scope {
+                Scope::Store => None,
+                Scope::Friends => Some(FocusAnchor::Friend {
+                    key: visit.friend_key(42).unwrap(), slot: 0,
+                }),
+                _ => Some(FocusAnchor::Row(old_library)),
+            };
+            if let Some(anchor) = old_focus {
+                visit.remember_focus(anchor);
+                assert_eq!(visit.focus_anchor(), old_focus);
+            }
+
+            assert_eq!(visit.sync(ready.clone(), query, 1, 1, false), (true, false));
+            assert_eq!(visit.scope, scope);
+            assert_ne!(visit.key(Source::Store, 42), old_store);
+            assert_ne!(visit.key(Source::Library, 42), old_library);
+            assert!(!visit.current(old_store, &ready, query, 1));
+            assert!(!visit.current(old_library, &ready, query, 1));
+            assert!(visit.focus_anchor().is_none());
+            assert!(visit.pill_count(Scope::Library).is_none());
+            assert!(visit.pill_count(Scope::Store).is_none());
+            assert!(visit.fresh_store_slot());
+            assert_eq!(visit.store_poll(&waiting, session, query, 1, query, false), None);
+            assert_eq!(visit.store_poll(&ready, session, query, 1, query, true), None);
+            assert_eq!(visit.store_poll(&ready, session, query, 1, query, false), Some(true));
+
+            let replacement = Owner { country: Some("de".into()), ..ready.clone() };
+            assert_eq!(visit.sync(replacement, query, 1, 1, false), (true, false));
+            assert_eq!(visit.scope, Scope::All, "replacing a known region is still a new view");
+        }
     }
 
     #[test]

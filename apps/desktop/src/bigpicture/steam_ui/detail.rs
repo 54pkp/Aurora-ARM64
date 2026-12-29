@@ -43,6 +43,7 @@ pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
 use super::detail_body_paint::{
     detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_golden, detail_hero_layout_scoped,
     detail_reference_scale, paint_detail_activity_date_header,
+    detail_news_label_layout, detail_news_visible_hit, detail_news_wrapped_galley, paint_detail_news_label_row,
     paint_detail_activity_event_surface, paint_detail_canvas, paint_detail_hero_veil,
     paint_detail_icon_face, paint_detail_installed_play_face, paint_detail_logo,
     paint_detail_playbar_background, DetailPlayBarSurface,
@@ -4869,6 +4870,20 @@ fn retire_news_press_above_tail(
     }
 }
 
+// A News action has a stable source/GID-derived focus ID. Continue to
+// register offscreen page geometry for reveal, but a fresh action requires
+// the same current full hit and consecutive paint/contact witness.
+fn detail_news_hit(bp: &mut BigPicture, ui: &Ui, app: AppId, id: Id, rect: Rect, clip: Rect,
+    navigation: DetailNavView) -> (super::super::focus::Hit, bool) {
+    let visible = navigation.interactive && navigation.tab_scope.is_some()
+        && detail_news_visible_hit(rect,clip.intersect(ui.clip_rect()));
+    let controller = detail_secondary_controller(bp,id);
+    let binding = Id::new(("detail-news-current",app,bp.page_focus_epoch,navigation.tab_scope,id));
+    let hit = bp.focus.item(ui,id,rect,if visible {clip}else{Rect::NOTHING},super::super::focus::Place::Page);
+    let opened = observe_detail_gesture(ui,("detail-news-current",id),Some(binding),rect,clip,&hit,visible,controller);
+    (hit,opened)
+}
+
 #[cfg(test)]
 fn draw_activity_tab(
     bp: &mut BigPicture,
@@ -4883,7 +4898,7 @@ fn draw_activity_tab(
     allow_generic_empty: bool,
 ) -> (f32, Option<GameDetailAction>) {
     draw_activity_tab_observed(bp, ui, area, clip, model, s, gap2, stock_friends_heading,
-        social, share, allow_generic_empty, DetailNavView::default(), &mut None)
+        social, share, allow_generic_empty, DetailNavView { interactive: true, tab_scope: Some(Id::new("fixture-news-tab")), ..Default::default() }, &mut None)
 }
 
 fn draw_activity_tab_observed(
@@ -5020,36 +5035,39 @@ fn draw_activity_tab_observed(
     let news_link = |bp: &mut BigPicture, y| {
         let id = Id::unique(("bp-steam-detail-activity-news", model.app_id));
         if stock_friends_heading {
-            let rect=Rect::from_min_size(pos2(left+(width-244.0*s).max(0.0),y),vec2(width.min(244.0*s),row_h));
+            let label=i18n::steam_loc_or("#AppActivity_ViewLatestNews","View Latest News");
+            let button_w=width.min(244.0*s);
+            let galley=detail_news_wrapped_galley(ui.painter(),&label,w::font(14.0*s),button_w);
+            let h=row_h.max(galley.size().y+4.0*s);
+            let rect=Rect::from_min_size(pos2(left+(width-button_w).max(0.0),y),vec2(button_w,h));
             retire_news_press_above_tail(bp, id, rect, clip, has_read_tail);
-            let hit=bp.focus.item(ui,id,rect,clip,super::super::focus::Place::Page);
+            let (hit,opened)=detail_news_hit(bp,ui,model.app_id,id,rect,clip,navigation);
             if rect.intersects(clip) {
                 let p=ui.painter().with_clip_rect(clip.intersect(rect));
-                paint::line(&p,rect.right_center(),Align2::RIGHT_CENTER,&i18n::steam_loc_or("#AppActivity_ViewLatestNews","View Latest News"),
-                    w::font(14.0*s),SpPalette::HIGH_EMPHASIS,rect.width());
+                p.galley(pos2(rect.right()-galley.size().x,rect.center().y-galley.size().y*0.5),
+                    galley,SpPalette::HIGH_EMPHASIS);
+                if hit.focused {
+                    p.rect_stroke(rect,CornerRadius::ZERO,Stroke::new((1.5*s).max(1.0),SpPalette::FOCUS_BG),StrokeKind::Inside);
+                }
             }
-            return hit.activated;
+            return (h,opened);
         }
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         retire_news_press_above_tail(bp, id, rect, clip, has_read_tail);
-        primitives::sp_row_action(
-            ui,
-            &mut bp.focus,
-            id,
-            rect,
-            clip,
-            t!("News"),
-            None,
-            Some(t!("Open")),
-            false,
-            s,
-        ).activated
+        let visible=navigation.interactive && navigation.tab_scope.is_some() && detail_news_visible_hit(rect,clip.intersect(ui.clip_rect()));
+        let controller=detail_secondary_controller(bp,id);
+        let hit=primitives::sp_row_action(ui,&mut bp.focus,id,rect,clip,
+            t!("News"),None,Some(t!("Open")),false,s);
+        let binding=Id::new(("detail-news-current",model.app_id,bp.page_focus_epoch,navigation.tab_scope,id));
+        let opened=observe_detail_gesture(ui,("detail-news-current",id),Some(binding),rect,clip,&hit,visible,controller);
+        (row_h,opened)
     };
     if model.has_community_news_page && demo_unit.is_none() {
-        if news_link(bp, y) && action.is_none() {
+        let (height,opened)=news_link(bp,y);
+        if opened && action.is_none() {
             action = Some(GameDetailAction::OpenCommunityNews);
         }
-        y += row_h + if stock_friends_heading { 10.0 * s } else { 0.0 };
+        y += height + if stock_friends_heading { 10.0 * s } else { 0.0 };
     }
 
     let mut previous_news = None;
@@ -5103,79 +5121,96 @@ fn draw_activity_tab_observed(
         if let (Some(news_idx), Some(news_focus)) = (item.open_news_index, item.news_focus_id(model.app_id, idx)) {
             if gap2 && let Some(url) = item.image.as_deref().filter(|url| !url.is_empty()) {
                 let card_w = (width * (2.0 / 3.0)).min(620.0 * s);
-                let h = card_w * (9.0 / 16.0) + if sub.is_some() { 54.0 } else { 36.0 } * s;
-                let r = Rect::from_min_size(pos2(left, y), vec2(card_w, h));
-                retire_news_press_above_tail(bp, news_focus, r, clip, has_read_tail);
-                if gap2_card(bp, ui, r, clip, news_focus,
-                    &item.title, sub, icons::IMAGE, Some(url), s) && action.is_none() {
-                    action = Some(GameDetailAction::OpenNewsPost(news_idx));
+                let art_h = card_w * (9.0 / 16.0);
+                let footer = if sub.is_some() {54.0*s}else{36.0*s};
+                let h = art_h + footer;
+                let text_w=(card_w-20.0*s).max(1.0);
+                let long = item.title.contains('\n')
+                    || paint::text_width(ui.painter(),&item.title,w::font_semibold(16.0*s))>text_w
+                    || sub.is_some_and(|text|text.contains('\n')||paint::text_width(ui.painter(),text,w::font(13.0*s))>text_w)
+                    || h > clip.height();
+                if long {
+                    // Preserve the same publisher art as passive paint and
+                    // expose a measured headline/Open target independent of
+                    // an image or title taller than the reading viewport.
+                    let art=Rect::from_min_size(pos2(left,y),vec2(card_w,art_h));
+                    if art.intersects(clip) {
+                        let p=ui.painter().with_clip_rect(clip.intersect(art));
+                        p.rect_filled(art,primitives::corner_radius(2.0*s),Color32::from_rgb(27,33,40));
+                        if !w::paint_cover(ui,art,url,primitives::corner_radius(2.0*s)) {
+                            p.text(art.center(),Align2::CENTER_CENTER,icons::IMAGE,w::font(32.0*s),SpPalette::GREYNEUTRAL_11);
+                        }
+                    }
+                    let title=if let Some(sub)=sub {format!("{}\n{sub}",item.title)}else{item.title.clone()};
+                    let row=detail_news_label_layout(ui.painter(),Rect::from_min_size(art.left_bottom(),vec2(card_w,row_h)),
+                        &title,t!("Open"),s);
+                    if let Some(reading)=row.reading {
+                        for (i,r) in detail_read_slices(reading,s).enumerate() {
+                            passive_detail_read_stop(bp,ui,news_focus.with(("headline-read",i)),r);
+                        }
+                    }
+                    retire_news_press_above_tail(bp,news_focus,row.action,clip,has_read_tail);
+                    let (hit,opened)=detail_news_hit(bp,ui,model.app_id,news_focus,row.action,clip,navigation);
+                    paint_detail_news_label_row(ui.painter(),&row,clip,hit.focused,hit.glow);
+                    if opened && action.is_none(){action=Some(GameDetailAction::OpenNewsPost(news_idx));}
+                    y=row.card.bottom()+10.0*s;
+                } else {
+                    let r=Rect::from_min_size(pos2(left,y),vec2(card_w,h));
+                    retire_news_press_above_tail(bp,news_focus,r,clip,has_read_tail);
+                    let visible=navigation.interactive&&navigation.tab_scope.is_some()&&detail_news_visible_hit(r,clip.intersect(ui.clip_rect()));
+                    let controller=detail_secondary_controller(bp,news_focus);
+                    let hit=gap2_card_hit(bp,ui,r,clip,news_focus,&item.title,sub,icons::IMAGE,Some(url),s);
+                    let binding=Id::new(("detail-news-current",model.app_id,bp.page_focus_epoch,navigation.tab_scope,news_focus));
+                    if observe_detail_gesture(ui,("detail-news-current",news_focus),Some(binding),r,clip,&hit,visible,controller)
+                        && action.is_none(){action=Some(GameDetailAction::OpenNewsPost(news_idx));}
+                    y+=h+10.0*s;
                 }
-                y += h + 10.0 * s;
                 continue;
             }
             if stock_friends_heading {
-                let card_h = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
-                let card_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
-                retire_news_press_above_tail(bp, news_focus, card_rect, clip, has_read_tail);
-                let hit = bp.focus.item(
-                    ui,
-                    news_focus,
-                    card_rect,
-                    clip,
-                    super::super::focus::Place::Page,
-                );
-                if hit.focused {
-                    bp.focus.hide_ring();
+                let card_h=(44.0*s).max(paint::MIN_HIT_TARGET_PX);
+                let row=detail_news_label_layout(ui.painter(),Rect::from_min_size(pos2(left,y),vec2(width,card_h)),
+                    &item.title,t!("Open"),s);
+                if let Some(reading)=row.reading {
+                    for (i,r) in detail_read_slices(reading,s).enumerate() {
+                        passive_detail_read_stop(bp,ui,news_focus.with(("headline-read",i)),r);
+                    }
                 }
-                if card_rect.intersects(clip) {
-                    let p = ui.painter().with_clip_rect(clip.intersect(card_rect));
-                    let ink = paint_detail_activity_event_surface(&p, card_rect, hit.focused, hit.glow);
-                    let pad = 12.0 * s;
-                    let open_w = paint::text_width(&p, t!("Open"), w::font(SpTypography::ACTIVITY_META * s)) + 16.0 * s;
-                    paint::line(
-                        &p,
-                        pos2(card_rect.left() + pad, card_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        &item.title,
-                        w::font(15.0 * s),
-                        ink,
-                        (card_rect.width() - pad * 2.0 - open_w).max(1.0),
-                    );
-                    paint::line(
-                        &p,
-                        pos2(card_rect.right() - pad, card_rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        t!("Open"),
-                        w::font(SpTypography::ACTIVITY_META * s),
-                        if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_11 },
-                        open_w,
-                    );
-                }
-                if hit.activated && action.is_none() {
-                    action = Some(GameDetailAction::OpenNewsPost(news_idx));
-                }
-                y += card_h + 12.0 * s;
+                retire_news_press_above_tail(bp,news_focus,row.action,clip,has_read_tail);
+                let (hit,opened)=detail_news_hit(bp,ui,model.app_id,news_focus,row.action,clip,navigation);
+                if hit.focused {bp.focus.hide_ring();}
+                paint_detail_news_label_row(ui.painter(),&row,clip,hit.focused,hit.glow);
+                if opened && action.is_none(){action=Some(GameDetailAction::OpenNewsPost(news_idx));}
+                y=row.card.bottom()+12.0*s;
                 continue;
             }
             let h = if sub.is_some() { sub_row_h } else { row_h };
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, h));
             retire_news_press_above_tail(bp, news_focus, rect, clip, has_read_tail);
-            let hit = primitives::sp_row_action(
-                ui,
-                &mut bp.focus,
-                news_focus,
-                rect,
-                clip,
-                &item.title,
-                sub,
-                Some(t!("Open")),
-                false,
-                s,
-            );
-            if hit.activated && action.is_none() {
-                action = Some(GameDetailAction::OpenNewsPost(news_idx));
+            let title=if let Some(sub)=sub{format!("{}\n{sub}",item.title)}else{item.title.clone()};
+            let measured=detail_news_label_layout(ui.painter(),rect,&title,t!("Open"),s);
+            if measured.reading.is_some() && (item.title.contains('\n')
+                || paint::text_width(ui.painter(),&item.title,w::font(15.0*s))>width-60.0*s
+                || sub.is_some_and(|text|paint::text_width(ui.painter(),text,w::font(13.0*s))>width-60.0*s)) {
+                if let Some(reading)=measured.reading {
+                    for (i,r) in detail_read_slices(reading,s).enumerate() {
+                        passive_detail_read_stop(bp,ui,news_focus.with(("headline-read",i)),r);
+                    }
+                }
+                let (hit,opened)=detail_news_hit(bp,ui,model.app_id,news_focus,measured.action,clip,navigation);
+                paint_detail_news_label_row(ui.painter(),&measured,clip,hit.focused,hit.glow);
+                if opened && action.is_none(){action=Some(GameDetailAction::OpenNewsPost(news_idx));}
+                y=measured.card.bottom();
+            } else {
+                let visible=navigation.interactive&&navigation.tab_scope.is_some()&&detail_news_visible_hit(rect,clip.intersect(ui.clip_rect()));
+                let controller=detail_secondary_controller(bp,news_focus);
+                let hit=primitives::sp_row_action(ui,&mut bp.focus,news_focus,rect,
+                    clip,&item.title,sub,Some(t!("Open")),false,s);
+                let binding=Id::new(("detail-news-current",model.app_id,bp.page_focus_epoch,navigation.tab_scope,news_focus));
+                if observe_detail_gesture(ui,("detail-news-current",news_focus),Some(binding),rect,clip,&hit,visible,controller)
+                    && action.is_none(){action=Some(GameDetailAction::OpenNewsPost(news_idx));}
+                y+=h;
             }
-            y += h;
         } else if stock_friends_heading {
             let card_h = if intent.is_some() { (44.0 * s).max(paint::MIN_HIT_TARGET_PX) } else { 44.0 * s };
             let card_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
@@ -5261,10 +5296,11 @@ fn draw_activity_tab_observed(
     }
 
     if model.has_community_news_page && demo_unit.is_some() {
-        if news_link(bp, y) && action.is_none() {
-            action = Some(GameDetailAction::OpenCommunityNews);
+        let (height,opened)=news_link(bp,y);
+        if opened && action.is_none() {
+            action=Some(GameDetailAction::OpenCommunityNews);
         }
-        y += row_h;
+        y+=height;
     }
 
     if allow_generic_empty && model.activities.is_empty()
@@ -7491,7 +7527,7 @@ mod tests {
     }
 
     #[test]
-    fn a_late_offscreen_activity_still_has_a_focus_target_and_action() {
+    fn a_late_offscreen_activity_keeps_focus_without_opening_until_visible() {
         let ctx = egui::Context::default();
         let view = Rect::from_min_size(Pos2::ZERO,vec2(1280.0,800.0));
         let mut model = sample_game_model(DetailTab::Activity);
@@ -7506,10 +7542,47 @@ mod tests {
             bp.focus.current = Some(id);
             bp.focus.begin(ui,None,true);
             let (_,action) = draw_activity_tab(&mut bp,ui,view.translate(vec2(0.,900.)),view,&model,1.,true,false, None, None, true);
-            assert_eq!(action,Some(GameDetailAction::OpenNewsPost(13)));
+            assert_eq!(action,None);
             assert!(bp.focus.focused().is_some_and(|(r,_)| !r.intersects(view)));
         });
         frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_news_visible_current_target_requires_fresh_confirm() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(Pos2::ZERO,vec2(960.0,740.0));
+        let area = Rect::from_min_size(pos2(50.0,120.0),vec2(860.0,1.0));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.friends_playing.clear();
+        model.full_game = None;
+        model.has_community_news_page = false;
+        let id=Id::new("w52-current-public-news");
+        model.activities=vec![DetailActivityItem { title:"Synthetic local headline".into(),
+            subtitle:String::new(),open_news_index:Some(13),news_focus:Some(id),event_time:None,image:None }];
+        let mut bp=BigPicture::default();
+        let draw=|bp:&mut BigPicture,area:Rect,clip:Rect,press:bool| {
+            let mut result=None;
+            let mut frame=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui| {
+                bp.focus.current=Some(id);
+                bp.focus.begin(ui,None,press);
+                bp.recording_fresh_a=press;
+                result=draw_activity_tab(bp,ui,area,clip,&model,1.0,false,true,None,None,true).1;
+                assert_eq!(bp.focus.current,Some(id));
+            });
+            frame.textures_delta.clear();
+            result
+        };
+        assert_eq!(draw(&mut bp,area.translate(vec2(0.0,900.0)),view,true),None);
+        assert_eq!(draw(&mut bp,area,view,true),None);
+        assert_eq!(draw(&mut bp,area,view,false),None);
+        assert_eq!(draw(&mut bp,area,view,true),Some(GameDetailAction::OpenNewsPost(13)));
+        assert_eq!(draw(&mut bp,area.translate(vec2(0.0,8.0)),view,true),None);
+        bp.page_focus_epoch=bp.page_focus_epoch.wrapping_add(1);
+        assert_eq!(draw(&mut bp,area,view,true),None);
+        assert_eq!(draw(&mut bp,area,view,false),None);
+        assert_eq!(draw(&mut bp,area,view,true),Some(GameDetailAction::OpenNewsPost(13)));
     }
 
     #[test]
@@ -7534,7 +7607,12 @@ mod tests {
                     bp.focus.current = Some(id);
                     bp.focus.begin(ui, None, true);
                     let (_, action) = draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, group_demo_posts, false, None, None, true);
-                    assert_eq!(action.as_ref(), Some(&expected));
+                    // Demo-specific full-game card remains its separate legacy route.
+                    if group_demo_posts && matches!(expected,GameDetailAction::OpenNewsPost(_)) {
+                        assert_eq!(action.as_ref(),Some(&expected));
+                    } else {
+                        assert_eq!(action,None);
+                    }
                     position = bp.focus.focused().map(|(rect, _)| rect);
                 });
                 frame.textures_delta.clear();
@@ -7592,7 +7670,7 @@ mod tests {
                     else { draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, true, false, None, None, true).1 };
             });
             out.textures_delta.clear();
-            assert_eq!(result, Some(wanted));
+            assert_eq!(result, if community {Some(wanted)} else {None});
         }
     }
 

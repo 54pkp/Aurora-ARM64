@@ -351,6 +351,12 @@ impl RailDraft {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OrdinarySeek {
+    position: f64,
+    pause_before_seek: bool,
+}
+
 #[derive(Clone, Copy)]
 struct RailRange {
     position: f64,
@@ -382,6 +388,15 @@ impl RailRange {
 
     fn shifted(self, base: f64, seconds: f64) -> f64 {
         (base + seconds).clamp(0.0, self.duration)
+    }
+
+    fn seek_request(self, requested: f64, status: video::Status) -> Option<OrdinarySeek> {
+        requested.is_finite().then(|| OrdinarySeek {
+            position: self.seek_position(requested),
+            // Natural EOF stops the clock without setting Player's paused flag.
+            // Positioning after the displayed Play action is not a Play action.
+            pause_before_seek: status == video::Status::Ended,
+        })
     }
 
     fn seek_position(self, requested: f64) -> f64 {
@@ -961,8 +976,7 @@ impl Session {
                     ButtonIntent::SkipBack | ButtonIntent::SkipForward => {
                         if let Some(timeline) = timeline {
                             let delta = if intent == ButtonIntent::SkipBack { -5.0 } else { 5.0 };
-                            self.resume_anchor = timeline.seek_position(timeline.shifted(timeline.position, delta));
-                            self.player.seek(self.resume_anchor);
+                            self.position_ordinary(timeline, timeline.shifted(timeline.position, delta));
                         }
                     }
                     ButtonIntent::Mute { was_muted } => self.player.set_muted(!was_muted),
@@ -970,9 +984,8 @@ impl Session {
                 }
             }
             PlaybackAction::Seek(position) => {
-                if let Some(timeline) = timeline.filter(|_| position.is_finite()) {
-                    self.resume_anchor = timeline.seek_position(position);
-                    self.player.seek(self.resume_anchor);
+                if let Some(timeline) = timeline {
+                    self.position_ordinary(timeline, position);
                 }
             }
             PlaybackAction::Volume(volume) if self.player.has_audio() => {
@@ -981,6 +994,13 @@ impl Session {
             PlaybackAction::Back => self.close(),
             _ => {}
         }
+    }
+
+    fn position_ordinary(&mut self, timeline: RailRange, requested: f64) {
+        let Some(seek) = timeline.seek_request(requested, self.player.status()) else { return; };
+        if seek.pause_before_seek { self.player.pause(); }
+        self.resume_anchor = seek.position;
+        self.player.seek(self.resume_anchor);
     }
 
     fn selection_rewind(&mut self) {
@@ -2005,6 +2025,26 @@ mod tests{
         assert_eq!(actual.pointer_target(axis, axis.left()), Some(0.0));
         assert_eq!(actual.pointer_target(axis, axis.center().x), Some(duration * 0.5));
         assert_eq!(actual.pointer_target(axis, axis.right()), Some(duration));
+    }
+
+    #[test]
+    fn w52_seek_after_eof_is_positioning_not_implicit_replay() {
+        use video::Status::{Ended, Paused, Playing};
+        let end = 7.25;
+        let rail = RailRange::from_presented(7.24, end, Some(end)).unwrap();
+        let skip = rail.shifted(rail.position, -5.0);
+        for requested in [skip, 3.75, end] {
+            let ended = rail.seek_request(requested, Ended).unwrap();
+            assert!(ended.pause_before_seek);
+            assert_eq!(ended.position, rail.seek_position(requested));
+            for status in [Paused, Playing] {
+                assert_eq!(rail.seek_request(requested, status).unwrap(),
+                    OrdinarySeek { position: ended.position, pause_before_seek: false });
+            }
+        }
+        assert!(rail.seek_request(f64::NAN, Ended).is_none());
+        assert_eq!(ButtonIntent::transport(false, true), ButtonIntent::Replay);
+        assert_eq!(ButtonIntent::transport(true, false), ButtonIntent::Play);
     }
 
     #[test]

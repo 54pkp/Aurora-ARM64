@@ -349,6 +349,8 @@ pub(crate) struct ControllerQuickSummary {
     /// Current same-frame scoped edit/explicit selection qualification, not a
     /// live sample or calibration receipt.
     pub gyro_proof: Option<Id>,
+    /// Authorizes only the handheld motion preview, never a pad mapping.
+    pub odin_test: Option<Id>,
     pub action_sets: Vec<ActionSetPill>,
     pub active_action_set: Option<usize>,
     pub saved_layout: Option<ControllerSavedLayout>,
@@ -395,6 +397,7 @@ pub(crate) enum ControllerOverviewAction {
     ToggleExtendedButtons(bool), // expected saved value
     OpenPaddle(usize, PaddleSource),
     OpenOverviewGyro(Id),
+    OpenOdinMotionTest(Id),
     ReviewAxis { field:ControllerAxisField, proof:Id, proposed:Option<u16> },
 }
 
@@ -493,6 +496,10 @@ pub(crate) fn overview_help_id(app_id: AppId) -> Id {
 
 pub(crate) fn overview_gyro_id(app_id: AppId) -> Id {
     quick_id(app_id, "gyro")
+}
+
+pub(crate) fn odin_test_id(app_id: AppId) -> Id {
+    quick_id(app_id, "odin-motion-test")
 }
 
 pub(crate) fn overview_axis_id(app_id:AppId,field:ControllerAxisField)->Id{
@@ -1143,6 +1150,14 @@ fn gyro_overview_witness_id(ui:&Ui,app:AppId)->Id{
 }
 pub(crate) fn take_overview_gyro_witness(ui:&Ui,app:AppId,choice:Rect,proof:Id)->bool{
     let key=gyro_overview_witness_id(ui,app);
+    take_motion_witness(ui,key,choice,proof)
+}
+
+pub(crate) fn take_odin_test_witness(ui:&Ui,app:AppId,choice:Rect,proof:Id)->bool{
+    take_motion_witness(ui,odin_test_id(app).with(ui.ctx().viewport_id()),choice,proof)
+}
+
+fn take_motion_witness(ui:&Ui,key:Id,choice:Rect,proof:Id)->bool{
     let seen=ui.ctx().data_mut(|d|{
         let old=d.get_temp::<GyroOverviewWitness>(key);d.remove::<GyroOverviewWitness>(key);old
     });
@@ -1613,6 +1628,18 @@ fn draw_overview_quick(
              marker + vec2(0.0,4.0 * s)], SpPalette::GREYNEUTRAL_11, egui::Stroke::NONE,
     ));
     y += card_h + 16.0 * s;
+    if let Some(proof) = quick.odin_test {
+        let id = odin_test_id(model.app_id);
+        let row = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
+        if quick_control_guarded(ui, focus, clip, id, row, t!("Test Odin gyro"), None,
+            field, false, model.can_edit, s, Some(proof)) && axis_review_input_live(ui) {
+            let witness = GyroOverviewWitness { frame: ui.ctx().cumulative_frame_nr(), choice: row, proof };
+            let key = id.with(ui.ctx().viewport_id());
+            ui.ctx().data_mut(|d| d.insert_temp(key, witness));
+            intent.get_or_insert(Action::OpenOdinMotionTest(proof));
+        }
+        y += card_h + gap;
+    }
     if let Some(axes)=quick.axes{
         for field in ControllerAxisField::ALL {
             if let Some(next)=draw_overview_axis(ui,focus,clip,model.app_id,field,axes,left,width,y,s,model.can_edit){
@@ -1713,6 +1740,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
         } else { 0.0 };
         sets.height + action_set_reason_galley(&p,quick,quick_width,s).map_or(0.0,|g|g.size().y+8.0*s)
             + 12.0 * s + toggle_h + gap + rear_h + card_h + 16.0 * s
+            + if quick.odin_test.is_some() { card_h + gap } else { 0.0 }
             + quick.axes.map_or(0.0,|_|overview_paint::overview_axes_height(s)
                 + overview_axis_note(&p,quick_width,s).size().y+8.0*s)
     } else { 0.0 };
@@ -2096,7 +2124,7 @@ mod tests {
             can_open_calibration:false,rumble_enabled:false,
             quick:Some(ControllerQuickSummary{extended_buttons_enabled:false,
                 rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
-                action_set_reason:Some(t!("Read only")),gyro_mode:t!("Input unavailable"),gyro_proof:None,
+                action_set_reason:Some(t!("Read only")),gyro_mode:t!("Input unavailable"),gyro_proof:None, odin_test:None,
                 action_sets:vec![ActionSetPill{proof:None,label:"Verified source set".into()}],
                 active_action_set:None,saved_layout:None,axes:None}),
         };
@@ -2146,7 +2174,7 @@ mod tests {
                 can_open_calibration:false,rumble_enabled:false,
                 quick:Some(ControllerQuickSummary{extended_buttons_enabled:false,
                     rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
-                    action_set_reason:Some(t!("No source layout")),gyro_mode:t!("Checking…"),gyro_proof:None,
+                    action_set_reason:Some(t!("No source layout")),gyro_mode:t!("Checking…"),gyro_proof:None, odin_test:None,
                     action_sets:vec![],active_action_set:None,saved_layout:None,axes:None}),
             };
             let id=overview_action_set_id(fixture.app_id,None);
@@ -2200,7 +2228,7 @@ mod tests {
                 extended_buttons_enabled: true,
                 rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                 r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
-                gyro_mode: "Off", gyro_proof: None, action_sets: test_action_sets(), active_action_set: Some(1), saved_layout: None, axes: None,
+                gyro_mode: "Off", gyro_proof: None, odin_test: None, action_sets: test_action_sets(), active_action_set: Some(1), saved_layout: None, axes: None,
             }),
         };
         for (point, expected) in [
@@ -2296,7 +2324,7 @@ mod tests {
             observed:None,layout_name:"Fixture",can_edit:true,can_view:true,can_open_input:false,can_open_calibration:false,
             rumble_enabled:false,quick:Some(ControllerQuickSummary{
                 extended_buttons_enabled:false,rear_bindings:["A","B","X","Y"].map(str::to_owned),
-                r5_subcommand:None,r5_sub_proof:None,action_set_reason:None,gyro_mode:"Off",gyro_proof:None,
+                r5_subcommand:None,r5_sub_proof:None,action_set_reason:None,gyro_mode:"Off",gyro_proof:None, odin_test:None,
                 action_sets:test_action_sets(),active_action_set:Some(0),saved_layout:None,axes:None,
             }),
         };
@@ -2383,7 +2411,7 @@ mod tests {
             app_id:42,game_title:"Synthetic game",steam_input_preference:ControllerInputPreference::Enabled,
             virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,observed:None,
             layout_name:&long,can_edit:true,can_view:true,can_open_input:false,can_open_calibration:false,rumble_enabled:false,
-            quick:Some(ControllerQuickSummary{extended_buttons_enabled:true,rear_bindings:chords.clone(),gyro_mode:"Off",gyro_proof:None,
+            quick:Some(ControllerQuickSummary{extended_buttons_enabled:true,rear_bindings:chords.clone(),gyro_mode:"Off",gyro_proof:None, odin_test:None,
                  r5_subcommand:Some(chords[3].clone()),r5_sub_proof:Some(Id::new("long-sub-proof")),action_set_reason:None,
                  action_sets:names.iter().zip(proofs).map(|(label,proof)|ActionSetPill{proof:Some(proof),label:label.clone()}).collect(),
                 active_action_set:Some(1),saved_layout:None,axes:None}),
@@ -2441,7 +2469,7 @@ mod tests {
             can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
             quick: Some(ControllerQuickSummary { extended_buttons_enabled: true, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                 r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
-                gyro_mode: "Off", gyro_proof: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None, }),
+                gyro_mode: "Off", gyro_proof: None, odin_test: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None, }),
         };
         for (target, expected) in [
             (overview_paddle_id(42, 2, false), Some(Action::OpenPaddle(2, PaddleSource::Binding))),
@@ -2497,7 +2525,7 @@ mod tests {
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
                     extended_buttons_enabled: true, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
-                    gyro_mode: "Off", gyro_proof: None, action_sets: test_action_sets(),
+                    gyro_mode: "Off", gyro_proof: None, odin_test: None, action_sets: test_action_sets(),
                     active_action_set: Some(0), saved_layout: None, axes: None,
                 }),
             };
@@ -2562,7 +2590,7 @@ mod tests {
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
                     extended_buttons_enabled: enabled, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
                     r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
-                gyro_mode: "Off", gyro_proof: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None,
+                gyro_mode: "Off", gyro_proof: None, odin_test: None, action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None,
                 }),
             };
             let ctx = egui::Context::default();

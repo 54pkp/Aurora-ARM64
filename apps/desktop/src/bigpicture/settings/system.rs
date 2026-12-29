@@ -3277,6 +3277,29 @@ fn resumed_bluetooth_focus(origin: &BtPresentedRow, rows: &[BtPresentedRow]) -> 
     matches.next().is_none().then_some(id)
 }
 
+// A direct polling refresh can change Connect to Disconnect (or back)
+// without ever publishing the intermediate empty/waiting frame. Use the same
+// originated object, not its title or row index. This returns a focus ID only;
+// the freshly drawn row still has its own ticket and input checks.
+fn refreshed_bluetooth_device_focus(
+    current: Id,
+    old: &[BtPresentedRow],
+    rows: &[BtPresentedRow],
+) -> Option<Id> {
+    let mut origins = old.iter().filter(|row| row.id() == current);
+    let BtPresentedRow::Device(origin) = origins.next()? else { return None; };
+    if origins.next().is_some() { return None; }
+    let mut candidates = rows.iter().filter_map(|row| match row {
+        BtPresentedRow::Device(ticket) if ticket.target.mac == origin.target.mac => Some(ticket),
+        _ => None,
+    });
+    let target = candidates.next()?;
+    (candidates.next().is_none() && target.observed_at > origin.observed_at
+        && target.controller == origin.controller && origin.target.same_object(&target.target)
+        && target.target.paired == origin.target.paired
+        && target.target.connected != origin.target.connected).then(|| target.id())
+}
+
 fn publish_bluetooth_rows(bp: &mut BigPicture, ctx: &egui::Context, visit: BtPresentedVisit, waiting: bool) {
     let key = Id::unique(("bp-bt-presented-root", ctx.viewport_id()));
     let frame = ctx.cumulative_frame_nr();
@@ -3303,6 +3326,8 @@ fn publish_bluetooth_rows(bp: &mut BigPicture, ctx: &egui::Context, visit: BtPre
             } else if waiting {
                 let mut origins = old.rows.iter().filter(|r| r.id() == current && !matches!(r, BtPresentedRow::Scan(_)));
                 parked = origins.next().filter(|_| origins.next().is_none()).cloned();
+            } else {
+                resumed = refreshed_bluetooth_device_focus(current, &old.rows, &visit.rows);
             }
         }
         let remap = |id| bluetooth_focus_destination(id, old, &visit);
@@ -3691,6 +3716,69 @@ mod w25_bt_forget_tests {
             // A later publication must not resurrect a discarded return.
             paint(&mut bp, BtPresentedVisit { scope, rows: vec![refreshed.clone()] }, false, None, false);
             assert_eq!(bp.focus.current, Some(expected), "{case}");
+        }
+    }
+
+    #[test]
+    fn w52_bluetooth_direct_refresh_restores_only_fresh_same_address_without_input() {
+        const MAC: &str = "AA:BB:CC:DD:EE:FF";
+        let at = Instant::now();
+        let next = at + Duration::from_millis(1);
+        let previous = BtRowTicket::capture(&fixture(at), MAC, at).unwrap();
+        let original = BtPresentedRow::Device(previous.clone());
+        let mut sample = fixture(next);
+        sample.devices[0].connected = false;
+        sample.witnesses[0].connected = false;
+        let new = BtRowTicket::capture(&sample, MAC, next).unwrap();
+        assert_ne!(original.id(), new.id());
+        assert!(!previous.matches(Some(&(next, sample.clone())), next, BT_FORGET_TTL));
+        assert!(new.matches(Some(&(next, sample)), next, BT_FORGET_TTL));
+
+        let mut neighbor = new.clone();
+        neighbor.target.mac = "AA:BB:CC:DD:EE:00".into();
+        neighbor.target.path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_00".into();
+        let scope = RadioSettingsVisit { page_epoch: 1, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        for case in ["same", "gone", "duplicate", "replacement", "old_sample", "pairing",
+                     "controller", "login", "direction", "press", "unfocused", "gap"] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            restore_modal_origin(&mut bp, original.id());
+            let paint = |bp: &mut BigPicture, visit: BtPresentedVisit, dir, press, focused| {
+                let mut output = ctx.run_ui(egui::RawInput { focused, ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, dir, press);
+                    publish_bluetooth_rows(bp, &ctx, visit.clone(), false);
+                });
+                output.textures_delta.clear();
+            };
+            paint(&mut bp, BtPresentedVisit { scope, rows: vec![original.clone()] }, None, false, true);
+            if case == "gap" {
+                let mut output = ctx.run_ui(Default::default(), |_| {});
+                output.textures_delta.clear();
+            }
+
+            let mut result = BtPresentedVisit { scope, rows: vec![BtPresentedRow::Device(neighbor.clone())] };
+            let mut candidate = new.clone();
+            match case {
+                "duplicate" | "replacement" => candidate.target.owner.push('9'),
+                "old_sample" => candidate.observed_at = at,
+                "pairing" => candidate.target.paired = false,
+                "controller" => candidate.controller = Some((9, "hci0".into())),
+                "login" => result.scope.login_epoch += 1,
+                _ => {}
+            }
+            if case != "gone" {
+                result.rows.push(BtPresentedRow::Device(candidate));
+            }
+            if case == "duplicate" {
+                result.rows.push(BtPresentedRow::Device(new.clone()));
+            }
+            paint(&mut bp, result, (case == "direction").then_some(Dir::Down),
+                  case == "press", case != "unfocused");
+            let expected = if case == "same" { new.id() } else { bt_forget_refresh_origin() };
+            assert_eq!(bp.focus.current, Some(expected), "{case}");
+            assert_eq!(bp.settings.last_focus, Some(expected), "{case}");
+            assert!(!bp.focus.controller_press_on(expected), "{case}");
         }
     }
 
@@ -7194,13 +7282,14 @@ pub(super) fn draw_cached_network_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>,
 ) {
-    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, snapshot, None, None);
+    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, snapshot, None, None, None);
 }
 
 fn draw_cached_network_details_with_ipv6(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>, ipv6: Option<network_details::CachedIpv6>,
     ethernet: Option<&crate::bigpicture::system::net_diag::EthernetReadback>,
+    wifi_rate_kbps: Option<u64>,
 ) {
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
@@ -7223,7 +7312,7 @@ fn draw_cached_network_details_with_ipv6(
     let pos = bp.scroller("network-details").pos;
     let origin = body.top() - pos;
     let body_result = network_details::draw_with_ipv6(ui, &mut bp.focus, body,
-        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot, ipv6, ethernet);
+        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot, ipv6, ethernet, wifi_rate_kbps);
     if body_result.action == Some(network_details::DetailsAction::Back) {
         if close_network_details(bp) {
             ui.ctx().request_repaint();
@@ -7308,7 +7397,9 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
         } else {
             None
         };
-        draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &snapshot, Some(ipv6), ethernet.as_ref());
+        let wifi_rate_kbps = readback.and_then(|group| group.link_rate_kbps);
+        draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &snapshot,
+            Some(ipv6), ethernet.as_ref(), wifi_rate_kbps);
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &network_details::CachedNetwork {
@@ -7342,9 +7433,11 @@ mod w41_network_settings_tests {
             },
             ap: Some(net_diag::WifiBroadcast { ssid: "Fixture Broadcast".into(), signal: Some(23) }),
             ipv6: net_diag::WifiIpv6Readback::default(),
+            link_rate_kbps: Some(866_700),
         };
         let (ready, group) = scoped_default_network(Wifi::Connected, false, Some(&sample));
         let signal = group.unwrap().ap.as_ref().unwrap().signal;
+        assert_eq!(group.unwrap().link_rate_kbps, Some(866_700));
         assert_eq!(ready.ssid, Some("Fixture Broadcast"));
         assert_eq!(ready.ipv4, Some("192.0.2.34/24"));
         assert!(scoped_wifi_status(ready.link, ready.ssid, signal).contains("Fixture Broadcast (23%)"));

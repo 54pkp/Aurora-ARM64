@@ -1468,14 +1468,22 @@ mod paint {
         color: Color32,
         max_width: f32,
     ) -> Rect {
-        let mut job = LayoutJob::simple(text.to_owned(), font, color, max_width.max(1.0));
+        let galley = layout_line(p, text, font, color, max_width);
+        line_galley(p, pos, align, text, galley, color)
+    }
+
+    pub(super) fn layout_line(
+        p: &Painter,
+        text: &str,
+        font: FontId,
+        color: Color32,
+        max_width: f32,
+    ) -> std::sync::Arc<egui::Galley> {
+        let mut job = LayoutJob::simple(text.to_string(), font, color, max_width.max(1.0));
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('\u{2026}');
-        let galley = p.layout_job(job);
-        let rect = align.anchor_size(pos, galley.size());
-        p.galley(rect.min, galley, color);
-        rect
+        job.wrap.overflow_character = Some('…');
+        p.layout_job(job)
     }
 
     pub fn line_galley(
@@ -1487,7 +1495,8 @@ mod paint {
         color: Color32,
     ) -> Rect {
         let rect = align.anchor_size(pos, galley.size());
-        p.galley(rect.min, galley, color);
+        let origin = rect.min - galley.rect.min.to_vec2();
+        p.galley(origin, galley, color);
         rect
     }
 }

@@ -6053,6 +6053,7 @@ mod w41_scoped_wifi_publication_tests {
                     address: Some(("2001:db8::8".parse().unwrap(), 64)),
                     gateway: Some("fe80::1".parse().unwrap()),
                 },
+                link_rate_kbps: Some(866_700),
             },
             NetworkObservation { generation: 1, at: now },
         ));
@@ -6060,6 +6061,7 @@ mod w41_scoped_wifi_publication_tests {
         let group = ready.controls.scoped_wifi_readback().expect("fresh grouped receipt");
         assert_eq!(group.ap.as_ref().unwrap().signal, Some(0));
         assert!(group.ipv6.address.is_some());
+        assert_eq!(group.link_rate_kbps, Some(866_700));
         assert!(state.cached_at(now + WIFI_DETAIL_VALID).controls.scoped_wifi_readback().is_none());
         state.queued.wifi = Some(WifiRequest::DisconnectActive);
         assert!(state.cached_at(now).controls.scoped_wifi_readback().is_none());

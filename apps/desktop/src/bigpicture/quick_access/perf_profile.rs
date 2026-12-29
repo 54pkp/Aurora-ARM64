@@ -24,6 +24,8 @@ use super::super::system::panel_refresh::{
     self, OdinRefreshRate, PanelRefreshError, PanelRefreshReceipt, PanelRefreshRequest,
     PanelRefreshScope,
 };
+use super::framegen_status::{PipelineIntent, PipelinePreferenceScope, current_pipeline_preference,
+    game_pipeline_intent, publish_pipeline_preference};
 use super::{
     DrawerRows, Frame, Step, game_name, paint, qa_button, qa_caption, qa_choice, qa_id, qa_tile,
     qa_notch_slider, qa_perf_reset, qa_steam_perf_notches, qa_steam_perf_preset, qa_toggle, stepped,
@@ -179,6 +181,55 @@ fn valid_refresh_mhz(mhz: u32) -> bool {
     (20_000..=360_000).contains(&mhz)
 }
 
+/// The raw value lives only for the current draw. Scaling and plugin
+/// diagnostics also need options which are not represented in PipelineIntent.
+pub(super) struct LaunchPreference {
+    options: Option<String>,
+    saved: Option<PipelineIntent>,
+}
+
+fn refresh_launch_preference(
+    ctx: &egui::Context, scope: Option<PipelinePreferenceScope>, options: Option<String>, now: Instant,
+) -> LaunchPreference {
+    // An edit (including clearing a setting) need not change the running
+    // launch's revision. Revalidate the in-memory value even inside the TTL.
+    let intent = options.as_deref().map(game_pipeline_intent);
+    publish_pipeline_preference(ctx, scope, intent, now);
+    let saved = match scope {
+        Some(key) => current_pipeline_preference(ctx, key, now).and_then(|receipt| receipt.intent),
+        None => intent, // Idle detail preview only, never published as a live launch.
+    };
+    LaunchPreference { options, saved }
+}
+
+pub(super) fn launch_preference(
+    rows: &DrawerRows<'_>, bp: &super::super::BigPicture, f: &mut Frame<'_>, app: Option<AppId>,
+) -> LaunchPreference {
+    use super::super::Playback;
+    let ctx = rows.ui.ctx();
+    let state = &f.app.state;
+    let eligible = rows.active && rows.ui.is_visible() && rows.clip.intersect(rows.ui.clip_rect()).is_positive()
+        && bp.active && !bp.chat_input_blocked && super::super::handoff::focused(ctx)
+        && super::native_qam_uncovered(bp, ctx) && !ctx.will_discard()
+        && !f.app.demo && !f.app.exiting && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
+        && state.phase == client::state::Phase::LoggedIn && state.account != "demo"
+        && state.steam_id != 0 && state.launch_epoch != 0 && state.launching.is_none();
+    let app = app.filter(|&id| eligible && id != 0);
+    let scope = app.filter(|&id| bp.playback == Playback::Steam(id) && state.playing == Some(id)
+        && bp.in_game_normal_play()).and_then(|id| {
+            PipelinePreferenceScope::new(state.steam_id, state.launch_epoch, id, state.playing_revision,
+                ctx.viewport_id(), super::super::qam_visible_configure_generation(ctx, true)?)
+        });
+    // A detail page can preview scaling and conflicts for an idle game.
+    // Never borrow its Steam options for a shortcut or mixed playback.
+    #[cfg(target_os = "linux")]
+    let options = app.filter(|_| scope.is_some() || (bp.playback == Playback::Idle && state.playing.is_none()))
+        .and_then(|id| super::decky::performance_launch_options(f, id));
+    #[cfg(not(target_os = "linux"))]
+    let options = None;
+    refresh_launch_preference(ctx, scope, options, Instant::now())
+}
+
 fn timing_notices(
     app: Option<AppId>, revision: u64, effect: super::framegen_status::ConfiguredPipeline,
     profile: PerformanceProfile, sample: super::framegen_status::TimingSample,
@@ -204,7 +255,9 @@ fn timing_notices(
 
 fn render_timing_notices(rows: &mut DrawerRows<'_>, notices: (bool, Option<(u32,u8,u32)>)) {
     if notices.0 {
-        rows.note(t!("Scanout was observed with a frame-generation or upscale configuration. This does not prove generated frames reached the panel."));
+        // Direct presentation is the only observation here. A saved effect
+        // is neither an active layer nor evidence of generated frames.
+        rows.note(&format!("{}: {}", t!("Direct scanout"), t!("Observed")));
     }
     if let Some((cap, multiplier, hz)) = notices.1 {
         rows.note(&t!("A {cap} FPS input cap at {multiplier}x would exceed {hz} Hz. Profile and refresh settings were not changed.",
@@ -324,6 +377,32 @@ fn layout_conflict_banner(
     best
 }
 
+/// The performance pane has a compact mode. Keep the original list intact
+/// for Decky and its management page, which have no advanced view.
+#[cfg(any(test, target_os = "linux"))]
+fn performance_notices(mut notices: Vec<PluginConflictNotice>, advanced: bool,
+    app: Option<AppId>) -> Vec<PluginConflictNotice> {
+    use client::perf_profile::PluginConflictSeverity::{Info, Warning};
+    use PluginConflictKind::*;
+    // The same two inventory names can generate both an unconfirmed pair
+    // and a more specific profile overlap. Never collapse an explicit warning.
+    if let Some(pair) = notices.iter().position(|n| n.kind == DualFrameGen && n.severity == Info)
+        && notices.iter().any(|n| n.kind == FrameGenVsAuroraPerf && n.plugins == notices[pair].plugins)
+    {
+        notices.remove(pair);
+    }
+    if !advanced {
+        notices.retain(|notice| match notice.kind {
+            MangoHudContradiction => true,
+            DualFrameGen | FrameGenVsAuroraPerf | NpuReadOnlyInvariant => notice.severity == Warning,
+            // The no-app probe includes tweaks for unrelated games. A plugin
+            // name alone also gets Warning even without an effective override.
+            PowerProfileOverlap => app.is_some_and(|id| id != 0) && notice.armada_tweaks_active,
+        });
+    }
+    notices
+}
+
 /// Render compact, non-focusable (D-pad safe) read-only conflict & coexistence
 /// callout cards in QAM (`QAM -> Performance`, `QAM -> Decky`, `Manage plugins`).
 #[cfg(target_os = "linux")]
@@ -437,23 +516,27 @@ fn remember_fps_rail_edit(ctx: &egui::Context, selected: FpsLimit) {
     });
 }
 
-fn fps_rail_step_base_current(ctx: &egui::Context, selected: u32) -> bool {
+// None is a first/unrelated paint, not a change to an already owned value.
+// Some(false) retires the existing relative-input lease even on a frame
+// without a directional repeat; otherwise a held key/pad can cross the change.
+fn fps_rail_step_base_current(ctx: &egui::Context, selected: u32) -> Option<bool> {
     ctx.data(|data| {
-        let Some(gate) = data.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())
-            else { return false; };
-        let (Some(before), Some(frame)) = (gate.previous, gate.current) else { return false; };
+        let gate = data.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())?;
+        let (before, frame) = (gate.previous?, gate.current?);
+        if before.number.checked_add(1) != Some(frame.number)
+            || before.owner != frame.owner || before.profile != frame.profile {
+            return None;
+        }
         // Compare against what this drawer actually painted. A successful
         // edit of that rail can explain the next value, but an external or
         // late change must settle before a relative step can use it.
-        before.number.checked_add(1) == Some(frame.number)
-            && before.owner == frame.owner && before.profile == frame.profile
-            && before.fps.is_some_and(|paint| {
-                paint.selected == selected
-                    || data.get_temp::<FpsRailEditEcho>(fps_rail_edit_echo_id()).is_some_and(|echo| {
-                        echo.frame == before.number && echo.owner == before.owner
-                            && echo.selected == selected
-                    })
-            })
+        before.fps.map(|paint| {
+            paint.selected == selected
+                || data.get_temp::<FpsRailEditEcho>(fps_rail_edit_echo_id()).is_some_and(|echo| {
+                    echo.frame == before.number && echo.owner == before.owner
+                        && echo.selected == selected
+                })
+        })
     })
 }
 
@@ -531,8 +614,8 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
     );
     if !interactive || !visible.is_positive() { return None; }
     let paint = super::QamPerfFpsPaint { item, bar, visible, selected: current };
-    let stale_relative_step = step.for_item(item, false) != 0
-        && !fps_rail_step_base_current(rows.ui.ctx(), current);
+    let base = fps_rail_step_base_current(rows.ui.ctx(), current);
+    let stale_relative_step = step.for_item(item, false) != 0 && base != Some(true);
     let step = if stale_relative_step { Step { delta: 0, ..step } } else { step };
     let edit = super::qam_perf_fps_edit(rows, step, paint, focused, |edit| {
         let next = match edit {
@@ -546,8 +629,10 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
         let center = (next.as_u32()?.checked_sub(min)? as f32) / (max - min) as f32;
         Some((next, center))
     });
-    if stale_relative_step {
-        // An external readback change retires either relative-input lease.
+    if stale_relative_step || base == Some(false) {
+        // Retire both relative-input leases on the actual change frame, not
+        // merely its next repeat. Keep first paint registration without a
+        // step, so a new rail still admits a fresh controller/keyboard edge.
         let ctx = rows.ui.ctx();
         ctx.data_mut(|data| {
             let gate = data.get_temp_mut_or_default::<super::QamPerfEditGate>(super::qam_perf_edit_key());
@@ -3550,6 +3635,7 @@ impl Panel {
         playing: Option<AppId>,
         step: Step,
         shortcut_hud: Option<super::super::ShortcutHudObservation>,
+        launch: &LaunchPreference,
     ) {
         let steam_skin = super::is_steam_skin(rows.ui.ctx());
         let isolated = f.app.demo || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
@@ -4175,16 +4261,7 @@ impl Panel {
                 changed |= self.store.update_active(active_app, |p| p.sharpness = next);
             }
             let selected_filter = self.store.active_profile(active_app).scaling_filter;
-            // Use same-app cached options only; absence is not proof.
-            #[cfg(target_os = "linux")]
-            let saved_options = active_app.and_then(|app| rows.ui.ctx().data(|d|
-                d.get_temp::<(Option<AppId>, Option<String>)>(egui::Id::unique(ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
-                    .and_then(|(id, value)| (id == Some(app)).then_some(value).flatten())));
-            #[cfg(not(target_os = "linux"))]
-            let saved_options: Option<String> = None;
-            let launch_options = saved_options.as_deref().or_else(|| active_app
-                .and_then(|app| f.app.local.steam_launch_options.get(&app).map(String::as_str)));
-            for note in scaling_launch_notes(selected_filter, launch_options) {
+            for note in scaling_launch_notes(selected_filter, launch) {
                 rows.note(&note);
             }
 
@@ -4427,28 +4504,18 @@ impl Panel {
         #[cfg(target_os = "linux")]
         if !isolated {
             let decky_names = super::decky::cached_active_plugin_names();
-            let saved = active_app.and_then(|app| rows.ui.ctx().data(|d| {
-                d.get_temp::<(Option<AppId>, Option<String>)>(egui::Id::unique(ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
-                    .and_then(|(cached_app, opts)| (cached_app == Some(app)).then_some(opts))
-                    .flatten()
-            }));
-            let options = saved.as_deref().or_else(|| active_app
-                .and_then(|app| f.app.local.steam_launch_options.get(&app).map(String::as_str)));
-            let notices = self.conflict_notices(final_profile, options, &decky_names);
+            let options = launch.options.as_deref();
+            let notices = performance_notices(
+                self.conflict_notices(final_profile, options, &decky_names), show_advanced, active_app,
+            );
             render_conflict_banners(rows, &notices);
         }
-        if !isolated && let Some(app) = f.app.state.playing.filter(|id| Some(*id) == active_app) {
-            #[cfg(target_os = "linux")]
-            let saved = rows.ui.ctx().data(|d| d.get_temp::<(Option<AppId>, Option<String>)>(
-                egui::Id::unique(ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
-                .and_then(|(id, value)| (id == Some(app)).then_some(value).flatten()));
-            #[cfg(not(target_os = "linux"))]
-            let saved: Option<String> = None;
-            let raw = saved.as_deref().or_else(|| f.app.local.steam_launch_options.get(&app).map(String::as_str)).unwrap_or("");
-            let effect = super::framegen_status::configured_pipeline(raw);
+        if !isolated && let Some(app) = f.app.state.playing.filter(|id| Some(*id) == active_app)
+            && let Some(intent) = launch.saved {
+            let effect = intent.configured();
             if effect != super::framegen_status::ConfiguredPipeline::None {
                 if !show_advanced {
-                    rows.note(&pipeline_request_note(raw));
+                    rows.note(&pipeline_request_note(intent));
                 }
                 if let Some(sample) = rows.ui.ctx().data(|d| {
                     d.get_temp::<super::framegen_status::TimingSample>(egui::Id::unique(
@@ -4522,8 +4589,8 @@ impl Panel {
                 ));
             }
         }
-        rows.separator();
         if show_advanced {
+            rows.separator();
             mark_steam_advanced_tail(rows);
         }
     }
@@ -4560,21 +4627,20 @@ fn w38_hud_save_requires_the_current_writer_revision_and_exact_profile() {
     assert!(!edit.failed());
 }
 
-fn pipeline_request_note(raw: &str) -> String {
-    let intent = super::framegen_status::game_pipeline_intent(raw);
-    format!("{}: {}", t!("Per-game pipeline request"), intent.label())
+fn pipeline_request_note(intent: PipelineIntent) -> String {
+    format!("{}: {}", t!("Per-game pipeline request"), intent.saved_label())
 }
 
-fn scaling_launch_notes(filter: ScalingFilter, options: Option<&str>) -> Vec<String> {
+fn scaling_launch_notes(filter: ScalingFilter, launch: &LaunchPreference) -> Vec<String> {
     use client::perf_profile::{ScalingLaunchRoute as Route, scaling_launch_route_for_options};
-    let route = scaling_launch_route_for_options(filter, options);
+    let route = scaling_launch_route_for_options(filter, launch.options.as_deref());
     let mut notes = Vec::new();
     match route {
         Route::NearestUnavailable => notes.push(format!("{} · {}: {}",
             t!("Scaling filter"), primary_filter_label(filter), t!("Unavailable"))),
         Route::FrameGeneration => {
-            if let Some(raw) = options {
-                notes.push(pipeline_request_note(raw));
+            if let Some(intent) = launch.saved {
+                notes.push(pipeline_request_note(intent));
             }
         }
         Route::ExternalScaler => notes.push(format!("{} · {}: {}",
@@ -8510,6 +8576,14 @@ mod tests {
         assert_eq!(frame(1, game, false, FpsLimit::Fps90, 1, vec![key(true, true)], true),
             Some(FpsLimit::Fps120), "a confirmed own step still allows same-rail repeats");
 
+        // The external value can arrive between repeats, while the physical
+        // key is held but no new event/step is delivered in this frame.
+        assert_eq!(frame(1, game, false, FpsLimit::Fps45, 0, vec![], false), None);
+        assert_eq!(frame(1, game, false, FpsLimit::Fps45, 1, vec![key(true, true)], false), None,
+            "a silent value change must retire the old held-key lease");
+        assert_eq!(frame(1, game, false, FpsLimit::Fps45, 0, vec![key(false, false)], false), None);
+        assert_eq!(frame(1, game, false, FpsLimit::Fps45, 1, vec![key(true, false)], true), Some(FpsLimit::Fps60));
+
         assert_eq!(frame(2, other, true, f, 0, vec![key(true, true)], false), None);
         assert_eq!(frame(2, other, false, f, 1, vec![key(true, true)], false), None);
         assert_eq!(frame(2, other, false, f, 1, vec![key(true, true)], false), None);
@@ -8571,6 +8645,15 @@ mod tests {
         assert_eq!(draw(101, false, true, forty, 1, true, vec![]), Some(forty_five));
         pad(&right, true);
         assert_eq!(draw(101, false, true, forty_five, 1, true, vec![]), Some(FpsLimit::Fps60));
+        assert_eq!(draw(101, false, true, forty, 0, false, vec![]), None);
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), None,
+            "a value change between pad repeats cannot renew the old physical hold");
+        // Re-establish a real current rail receipt and fresh physical edge.
+        assert_eq!(draw(101, false, true, forty, 0, false, vec![]), None);
+        pad(&neutral, false);
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), Some(forty_five));
         pad(&right, true);
         assert_eq!(draw(101, false, true, forty, 1, true, vec![]), None,
             "a late external readback must retire the held gesture");
@@ -8865,20 +8948,22 @@ mod tests {
 
     #[test]
     fn w24_scaling_notes_distinguish_pixel_integer_and_fsr_without_runtime_receipt() {
-        let pixel = scaling_launch_notes(ScalingFilter::Nearest, None);
+        let ctx = egui::Context::default();
+        let preview = |options: Option<&str>| refresh_launch_preference(&ctx, None, options.map(str::to_owned), Instant::now());
+        let pixel = scaling_launch_notes(ScalingFilter::Nearest, &preview(None));
         assert!(pixel.iter().any(|s| s.contains(primary_filter_label(ScalingFilter::Nearest))
             && s.contains(t!("Unavailable"))));
         assert!(!pixel.iter().any(|s| s.contains(t!("Integer scaling filter"))));
-        let integer = scaling_launch_notes(ScalingFilter::Integer, None);
+        let integer = scaling_launch_notes(ScalingFilter::Integer, &preview(None));
         assert!(integer.iter().any(|s| s.contains(t!("Integer scaling filter"))));
         for filter in [ScalingFilter::Linear, ScalingFilter::Nearest, ScalingFilter::Integer] {
-            assert!(scaling_launch_notes(filter, None).iter()
+            assert!(scaling_launch_notes(filter, &preview(None)).iter()
                 .any(|s| s.contains(t!("Sharpness")) && s.contains(t!("Unavailable"))));
         }
-        let fsr = scaling_launch_notes(ScalingFilter::Fsr, None);
+        let fsr = scaling_launch_notes(ScalingFilter::Fsr, &preview(None));
         assert!(fsr.iter().any(|s| s == t!("FSR is a launch filter; native sharpening is unavailable.")));
         for options in ["WINE_FULLSCREEN_FSR=0 %command%", "lsfg-vk %command%"] {
-            let deferred = scaling_launch_notes(ScalingFilter::Fsr, Some(options));
+            let deferred = scaling_launch_notes(ScalingFilter::Fsr, &preview(Some(options)));
             assert!(deferred.iter().any(|s| s.contains(t!("Sharpness")) && s.contains(t!("Unavailable"))));
             assert!(!deferred.iter().any(|s| s == t!("Applies the next time this game starts.")));
         }
@@ -9562,7 +9647,9 @@ mod tests {
             });
             out.textures_delta.clear();
         }
-        let request = scaling_launch_notes(ScalingFilter::Fsr, Some("ENABLE_LSFG_VK=1 %command%"));
+        let launch = refresh_launch_preference(&egui::Context::default(), None,
+            Some("ENABLE_LSFG_VK=1 %command%".into()), Instant::now());
+        let request = scaling_launch_notes(ScalingFilter::Fsr, &launch);
         assert!(request.iter().any(|note| note.starts_with(t!("Per-game pipeline request"))));
         assert!(request.iter().all(|note| !note.contains(t!("Not measured"))));
     }
@@ -9609,6 +9696,87 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert_eq!((notices[0].kind, notices[0].severity), (PluginConflictKind::FrameGenVsAuroraPerf, Info));
         assert!(panel.conflict_notices(profile, None, &["Other plugin".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn w52_performance_launch_preferences_replace_edits_and_retire_unavailable_sources() {
+        let ctx = egui::Context::default();
+        let key = |owner, epoch, app, rev, generation|
+            PipelinePreferenceScope::new(owner, epoch, app, rev, ctx.viewport_id(), generation).unwrap();
+        let scope = key(7, 8, 42, 9, 10);
+        let now = Instant::now();
+        let read = |scope, raw: Option<&str>| refresh_launch_preference(&ctx, scope, raw.map(str::to_owned), now);
+        let first = read(Some(scope), Some("ENABLE_LSFG_VK=1 LSFG_MULTIPLIER=3 %command%"));
+        let note = pipeline_request_note(first.saved.unwrap());
+        assert!(note.contains("3x") && note.contains(t!("Saved for the next launch")));
+        let edited = read(Some(scope), Some("ENABLE_LSFG_VK=1 LSFG_MULTIPLIER=2 %command%"));
+        assert_eq!(edited.saved.unwrap().configured(),
+            super::super::framegen_status::ConfiguredPipeline::FrameGeneration(Some(2)));
+        assert_eq!(current_pipeline_preference(&ctx, scope, now).unwrap().intent, edited.saved);
+        assert_eq!(read(Some(scope), Some("")).saved, Some(PipelineIntent::default()));
+        assert!(read(Some(scope), None).saved.is_none());
+        assert!(current_pipeline_preference(&ctx, scope, now).unwrap().intent.is_none());
+        for other in [key(1,8,42,9,10), key(7,2,42,9,10), key(7,8,43,9,10),
+            key(7,8,42,11,10), key(7,8,42,9,12)] {
+            read(Some(scope), Some("ENABLE_LSFG_VK=1 %command%"));
+            assert!(read(Some(other), None).saved.is_none());
+            assert!(current_pipeline_preference(&ctx, scope, now).is_none());
+        }
+        read(Some(scope), Some("ENABLE_LSFG_VK=1 %command%"));
+        let idle = read(None, Some("WINE_FULLSCREEN_FSR=0 MANGOHUD=0 %command%"));
+        assert!(current_pipeline_preference(&ctx, scope, now).is_none());
+        assert!(scaling_launch_notes(ScalingFilter::Fsr, &idle).iter().any(|n| n.contains(t!("Launch options"))));
+        let conflicts = client::perf_profile::evaluate_plugin_overlaps(&client::perf_profile::PluginOverlapInput {
+            active_plugins: &[], launch_options: idle.options.as_deref(), env: None,
+            profile: PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() },
+            armada_tweaks_active: false,
+        });
+        assert!(conflicts.iter().any(|n| n.kind == PluginConflictKind::MangoHudContradiction));
+    }
+
+    #[test]
+    fn w52_performance_basic_hides_inventory_and_keeps_current_conflicts() {
+        use client::perf_profile::{evaluate_plugin_overlaps, PluginOverlapInput, PluginConflictSeverity::Warning};
+        use PluginConflictKind::*;
+        let plugins = ["LSFG-VK + SGSR".into(), "Vela".into(), "Armada Control".into(), "Odin3 NPU Power".into()];
+        let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
+        let overlaps = |options: Option<&str>, tweaks| evaluate_plugin_overlaps(&PluginOverlapInput {
+            active_plugins: &plugins, launch_options: options, env: None, profile, armada_tweaks_active: tweaks,
+        });
+        let kinds = |notices: &[PluginConflictNotice]| notices.iter().map(|n| n.kind).collect::<Vec<_>>();
+        let inventory = overlaps(None, false);
+        assert_eq!(kinds(&inventory), [DualFrameGen, FrameGenVsAuroraPerf, PowerProfileOverlap, NpuReadOnlyInvariant]);
+        assert!(performance_notices(inventory.clone(), false, None).is_empty());
+        assert!(performance_notices(inventory.clone(), false, Some(42)).is_empty());
+        let advanced = performance_notices(inventory.clone(), true, None);
+        assert_eq!(kinds(&advanced), [FrameGenVsAuroraPerf, PowerProfileOverlap, NpuReadOnlyInvariant]);
+        assert_eq!(advanced[0].plugins, inventory[0].plugins);
+        assert!(format_conflict_notice(&advanced[2]).contains("/run/vela-npu/power/"));
+        // A global probe may reflect a different title. Keep a real scoped
+        // override visible and clear it when the current evidence disappears.
+        assert!(performance_notices(overlaps(None, true), false, None).is_empty());
+        let current = performance_notices(overlaps(Some("MANGOHUD=0 vela-launch %command%"), true), false, Some(42));
+        assert_eq!(kinds(&current), [FrameGenVsAuroraPerf, PowerProfileOverlap, MangoHudContradiction]);
+        assert!(current.iter().all(|n| n.severity == Warning));
+        let both = performance_notices(overlaps(Some("ENABLE_LSFG_VK=1 vela-launch %command%"), false), false, Some(42));
+        assert_eq!(kinds(&both), [DualFrameGen, FrameGenVsAuroraPerf]);
+        assert!(both.iter().all(|n| n.severity == Warning));
+        assert!(performance_notices(inventory, false, Some(42)).is_empty());
+    }
+
+    #[test]
+    fn w52_basic_and_advanced_keep_current_refresh_fault_until_scope_changes() {
+        let mut panel = Panel::default();
+        let view = RefreshEditView { app: Some(42), scope: ProfileScope::Global, visit: Some(2) };
+        panel.observe_refresh_edit_view(view);
+        panel.refresh_reply_view = Some(view);
+        panel.accept_refresh_reply(Err(PanelRefreshError::ApplyFailed("fixture")));
+        for basic in [true, false, true] {
+            panel.steam_basic_view = basic;
+            assert!(matches!(panel.visible_refresh_error(), Some(PanelRefreshError::ApplyFailed("fixture"))));
+        }
+        panel.observe_refresh_edit_view(RefreshEditView { visit: Some(3), ..view });
+        assert!(panel.visible_refresh_error().is_none());
     }
 
     #[test]

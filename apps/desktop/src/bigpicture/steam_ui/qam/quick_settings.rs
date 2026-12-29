@@ -605,8 +605,29 @@ fn radio_reason_for_display(reason: Option<&str>) -> Option<&str> {
     })
 }
 
-fn quick_reason_notes(model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability) -> [Vec<String>; 2] {
+fn quick_level_reasons(
+    model: &QuickSettingsSectionsModel,
+    availability: QuickSettingsAvailability,
+) -> [Option<&'static str>; 3] {
     [
+        availability.brightness_disabled.or_else(|| {
+            if model.brightness_pct.is_none() { Some(t!("Backlight unavailable")) }
+            else if !model.can_set_brightness { Some(t!("Read-only")) } else { None }
+        }),
+        if model.volume_pct.is_none() { Some(t!("Unknown")) }
+        else if !model.can_set_volume { Some(t!("Read-only")) } else { None },
+        model.microphone_pct.and(availability.microphone_disabled),
+    ]
+}
+
+fn quick_reason_notes(
+    model: &QuickSettingsSectionsModel,
+    availability: QuickSettingsAvailability,
+    [brightness, volume, microphone]: [Option<&'static str>; 3],
+) -> [Vec<String>; 4] {
+    [
+        grouped_toggle_reasons([(t!("Brightness"), brightness)]),
+        grouped_toggle_reasons([(t!("Volume"), volume), (t!("Microphone"), microphone)]),
         grouped_toggle_reasons([
             (t!("Airplane mode"), radio_reason_for_display(toggle_reason(
                 model.airplane_mode, availability.airplane_disabled))),
@@ -643,13 +664,13 @@ impl QuickRowsLayout {
     #[cfg(test)]
     fn new(pane: Rect, span: egui::Rangef, y: f32, s: f32,
         model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability) -> Self {
-        Self::with_notes(pane, span, y, s, model, availability, [Vec::new(), Vec::new()])
+        Self::with_notes(pane, span, y, s, model, availability, std::array::from_fn(|_| Vec::new()))
     }
 
     fn with_notes(
         pane: Rect, span: egui::Rangef, mut y: f32, s: f32,
         model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
-        reason_notes: [Vec<std::sync::Arc<egui::Galley>>; 2],
+        reason_notes: [Vec<std::sync::Arc<egui::Galley>>; 4],
     ) -> Self {
         let enabled = [
             model.brightness_pct.is_some(), model.volume_pct.is_some(), model.microphone_pct.is_some(),
@@ -662,7 +683,9 @@ impl QuickRowsLayout {
         let mut headers = [Rect::NOTHING; 4];
         let mut rows = [None; 8];
         let mut notes = Vec::new();
-        for (section, range) in [0..1, 1..3, 3..7, 7..8].into_iter().enumerate() {
+        for (section, (range, group)) in [0..1, 1..3, 3..7, 7..8]
+            .into_iter().zip(reason_notes).enumerate()
+        {
             let header = Rect::from_min_max(
                 egui::pos2(span.min, y),
                 egui::pos2(span.max, y + panel_paint::SECTION_HEADER_HEIGHT_CSS * s),
@@ -681,8 +704,7 @@ impl QuickRowsLayout {
                 y = rect.bottom();
             }
             let next_stock_section = y + panel_paint::SECTION_GAP_CSS * s;
-            let group = section.checked_sub(2).and_then(|i| reason_notes.get(i));
-            if let Some(group) = group.filter(|group| !group.is_empty()) {
+            if !group.is_empty() {
                 // A single short reason fits between stock groups. At high
                 // zoom or in a narrow pane reserve the complete measured
                 // text, without hiding it or overlapping the next header.
@@ -690,7 +712,7 @@ impl QuickRowsLayout {
                 for galley in group {
                     let rect = Rect::from_min_size(egui::pos2(span.min, y),
                         egui::vec2(span.span().max(1.0), galley.size().y.max(s)));
-                    notes.push((rect, galley.clone()));
+                    notes.push((rect, galley));
                     y = rect.bottom() + 3.0 * s;
                 }
             }
@@ -993,7 +1015,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         Rect::NOTHING
     };
     let ui_clip = ui.clip_rect();
-    let reason_notes = quick_reason_notes(model, availability).map(|group|
+    let level_reasons = quick_level_reasons(model, availability);
+    let reason_notes = quick_reason_notes(model, availability, level_reasons).map(|group|
         group.iter().map(|text| quick_reason_galley(ui.painter(), span, s, text)).collect());
     let layout = QuickRowsLayout::with_notes(content_pane, span, start_y, s, model, availability, reason_notes);
     let drag_scope = drag.scope.filter(|_| active && !ui.ctx().will_discard());
@@ -1296,33 +1319,24 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     };
 
     // 1. 亮度
-    let reason = availability.brightness_disabled.or_else(|| {
-        if model.brightness_pct.is_none() { Some(t!("Backlight unavailable")) }
-        else if !model.can_set_brightness { Some(t!("Read-only")) } else { None }
-    });
-    let heading = reason.map(|why| format!("{} \u{00b7} {why}", t!("Brightness")));
-    section(0, heading.as_deref().unwrap_or(t!("Brightness")));
+    // Keep the stock section headings, even when a capability is unavailable.
+    // Readback reasons are measured in the shared scroll body, not ellipsized
+    // into the single-line header, and never gain a hit rect.
+    section(0, t!("Brightness"));
     if let Some(next) = draw_slider(
         0,
         focus,
         QamRowIcon::BrightnessSun,
         model.brightness_pct,
         5,
-        model.can_set_brightness && reason.is_none(),
+        model.can_set_brightness && level_reasons[0].is_none(),
         drag.brightness,
     ) {
         intent = Some(Intent::SetBrightness(next));
     }
 
     // 2. 音频 (音量 + 可选麦克风)
-    let mut audio_heading = t!("Audio").to_owned();
-    if model.volume_pct.is_none() {
-        audio_heading.push_str(&format!(" · {}: {}", t!("Volume"), t!("Unknown")));
-    }
-    if model.microphone_pct.is_some() && let Some(reason) = availability.microphone_disabled {
-        audio_heading.push_str(&format!(" · {}: {reason}", t!("Microphone")));
-    }
-    section(1, &audio_heading);
+    section(1, t!("Audio"));
     let vol_icon = if model.volume_muted {
         QamRowIcon::VolumeMuted
     } else {
@@ -1426,8 +1440,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         intent = Some(Intent::ToggleAutoScaleUi);
     }
 
-    // Reasons are full-width and measured independently of the switch
-    // column, including the shared SSH protection reason. Paint through the
+    // Reasons are measured independently of controls, including shared
+    // safety reasons and unavailable readback. Paint through the
     // same scroll/ancestor clip; a long note can be scrolled, never ellipsized.
     for (rect, galley) in &layout.notes {
         let visible = rect.intersect(viewport).intersect(ui_clip);
@@ -1826,7 +1840,7 @@ mod tests {
                     assert!(galley.size().x <= span.span() + 1.0);
                     let default = QuickRowsLayout::new(pane, span, 0.0, s, &model, availability);
                     let layout = QuickRowsLayout::with_notes(pane, span, 0.0, s, &model, availability,
-                        [vec![galley.clone()], Vec::new()]);
+                        [vec![], vec![], vec![galley.clone()], vec![]]);
                     assert_eq!(layout.notes.len(), 1);
                     assert!((layout.notes[0].0.height() - galley.size().y.max(s)).abs() < 0.01);
                     for i in 3..7 {
@@ -1978,7 +1992,8 @@ mod tests {
                 let unknown = QuickRowsLayout::new(pane, span, pane.top(), h.scale, &h.model, h.availability);
                 let row = unknown.rows[6].expect("unknown retains its geometry");
                 assert!(!row.enabled);
-                assert!(quick_reason_notes(&h.model, h.availability)[0].iter().any(|note| note.contains("Unknown")));
+                assert!(quick_reason_notes(&h.model, h.availability, [None; 3])[2]
+                    .iter().any(|note| note.contains("Unknown")));
 
                 // Recover before release: a previous unobserved contact does
                 // not become a new command, even at the same physical point.
@@ -2181,7 +2196,7 @@ mod tests {
         h.availability.wifi_disabled = Some(long);
         h.availability.bluetooth_disabled = None;
         h.availability.auto_scale_disabled = None;
-        let [radio_notes, scale_notes] = quick_reason_notes(&h.model, h.availability);
+        let [_, _, radio_notes, scale_notes] = quick_reason_notes(&h.model, h.availability, [None; 3]);
         assert_eq!(radio_notes, vec![format!("{} / {}: {short}", t!("Airplane mode"), t!("Wi-Fi"))]);
         assert!(scale_notes.is_empty());
 
@@ -2196,7 +2211,7 @@ mod tests {
                 let galley = quick_reason_galley(ui.painter(), span, scale, &radio_notes[0]);
                 let stock = QuickRowsLayout::new(pane, span, pane.top(), scale, &h.model, h.availability);
                 let warned = QuickRowsLayout::with_notes(pane, span, pane.top(), scale,
-                    &h.model, h.availability, [vec![galley.clone()], vec![]]);
+                    &h.model, h.availability, [vec![], vec![], vec![galley.clone()], vec![]]);
                 assert_eq!(galley.text(), radio_notes[0]);
                 assert!(!warned.rows[3].unwrap().enabled && !warned.rows[4].unwrap().enabled);
                 assert_eq!(warned.rows[4].unwrap().rect, stock.rows[4].unwrap().rect);
@@ -2355,6 +2370,64 @@ mod tests {
         let (disabled, step) = sample(0.34, "brightness", false, 1);
         assert_eq!(disabled, rest);
         assert!(step.is_none());
+    }
+
+    #[test]
+    fn w52_qam_level_reasons_wrap_in_the_scroll_body_without_gaining_input() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let long = "Aucun accès au rétroéclairage · 回复尚未确认，请稍后重试";
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let pane = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(114.0 * s, 650.0 * s));
+            let model = QuickSettingsSectionsModel {
+                brightness_pct: None, can_set_brightness: true,
+                volume_pct: Some(50), volume_muted: false, can_set_volume: false,
+                microphone_pct: Some(60), airplane_mode: Some(false),
+                wifi_enabled: Some(false), bluetooth_enabled: Some(false),
+                night_mode: Some(false), auto_scale_ui: Some(false),
+            };
+            let avail = QuickSettingsAvailability {
+                brightness_disabled: Some(long), microphone_disabled: Some(t!("Read-only")),
+                ..Default::default()
+            };
+            let reasons = quick_level_reasons(&model, avail);
+            let [brightness, audio, _, _] = quick_reason_notes(&model, avail, reasons);
+            assert_eq!(brightness, vec![format!("{}: {long}", t!("Brightness"))]);
+            assert_eq!(audio, vec![format!("{} / {}: {}", t!("Volume"), t!("Microphone"), t!("Read-only"))]);
+
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let span = panel_paint::qam_content_span(pane, s);
+                let layout = QuickRowsLayout::with_notes(
+                    pane, span, pane.top(), s, &model, avail,
+                    quick_reason_notes(&model, avail, reasons).map(|notes| notes.iter()
+                        .map(|note| quick_reason_galley(ui.painter(), span, s, note)).collect()),
+                );
+                let (light_rect, light) = &layout.notes[0];
+                let (audio_rect, audio_reason) = &layout.notes[1];
+                assert_eq!(light.text(), brightness[0]);
+                assert_eq!(audio_reason.text(), audio[0]);
+                assert!(light.rows.len() > 1);
+                assert!(light_rect.top() >= layout.rows[0].unwrap().rect.bottom());
+                assert!(light_rect.bottom() <= layout.headers[1].top());
+                assert!(audio_rect.top() >= layout.rows[2].unwrap().rect.bottom());
+                assert!(audio_rect.bottom() <= layout.headers[2].top());
+
+                let volume = row_id("volume");
+                let mut focus = Focus::default();
+                focus.current = Some(volume);
+                focus.begin(ui, None, true);
+                let (_, intent) = draw_quick_settings_sections_with_availability(
+                    ui, &mut focus, Some(volume), -1, pane, pane, pane.top(), s, true,
+                    false, Place::Page, &model, avail,
+                );
+                assert!(focus.exists(volume) && !focus.was_steppable(volume));
+                assert!(!focus.exists(row_id("brightness")) && intent.is_none());
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == brightness[0])));
+        }
     }
 
     #[test]

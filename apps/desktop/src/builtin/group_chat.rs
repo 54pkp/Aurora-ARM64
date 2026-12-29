@@ -215,6 +215,7 @@ impl GroupAttachments {
 pub struct GroupUiState {
     pub chat_id: Option<ChatRoomId>,
     view_owner: Option<SteamId>,
+    view_login: Option<u64>,
     input: super::community::ChatInputs<(GroupChatId, ChatRoomId)>,
     attachments: GroupAttachments,
     pub show_members: bool,
@@ -232,6 +233,7 @@ impl Default for GroupUiState {
         Self {
             chat_id: None,
             view_owner: None,
+            view_login: None,
             input: Default::default(),
             attachments: GroupAttachments::default(),
             show_members: true,
@@ -254,6 +256,16 @@ impl GroupUiState {
             *self = Self::default();
         }
         self.view_owner = Some(owner);
+    }
+
+    fn bind_view(&mut self, state: &State) {
+        // A new login under the same account is a new authority too.
+        // Only a reconnect that retains the epoch may keep its draft.
+        if self.view_login.is_some_and(|old| old != state.launch_epoch) {
+            *self = Self::default();
+        }
+        self.bind_view_owner(state.steam_id);
+        self.view_login = Some(state.launch_epoch);
     }
 
     fn bind_member_filter(&mut self, owner: SteamId, group: GroupChatId) {
@@ -291,9 +303,73 @@ pub(crate) fn voice_summary(group: &ChatGroup) -> Option<String> {
             t!("{n} in voice", n = group.active_voice_member_count), t!("Read-only")))
 }
 
+fn unique_room(group: &ChatGroup, room: ChatRoomId) -> Option<&model::ChatRoomChannel> {
+    if room == 0 { return None; }
+    let mut matching = group.rooms.iter().filter(|r| r.id == room);
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
 fn selected_text_room(group: &ChatGroup, requested: Option<ChatRoomId>) -> Option<ChatRoomId> {
     requested.into_iter().chain([group.default_chat_id]).chain(group.rooms.iter().map(|r| r.id))
-        .find(|id| *id != 0 && group.channel(*id).is_some_and(|c| !c.voice_allowed))
+        .find(|id| unique_room(group, *id).is_some_and(|c| !c.voice_allowed))
+}
+
+fn session_ready(state: &State) -> bool {
+    state.launch_epoch != 0 && crate::offline_ui::session_owner(state) == Some(state.steam_id)
+        && state.steam_id != 0
+}
+
+fn current_group(state: &State, id: GroupChatId) -> Option<&ChatGroup> {
+    state.chat_groups.get(&id).filter(|g| session_ready(state) && id != 0 && g.id == id && g.my_rank != 99)
+}
+
+fn group_permissions(state: &State, group: &ChatGroup) -> model::ChatRoleActions {
+    // Rank 99 is explicitly denied by the real invite authority; it is
+    // not an owner rank. The current room model has no separate private ACL.
+    if !session_ready(state) || group.id == 0 || group.my_rank == 99 {
+        return model::ChatRoleActions::default();
+    }
+    group.effective_permissions(steam_id_to_account(state.steam_id))
+}
+
+fn widget_scope(ui: &Ui, state: &State, group: GroupChatId, room: ChatRoomId) -> super::chat_render::GroupPreviewScope {
+    super::chat_render::GroupPreviewScope {
+        owner: state.steam_id, login: state.launch_epoch, group, room, viewport: ui.ctx().viewport_id(),
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct MessageWidgetKey {
+    from: SteamId,
+    time: u64,
+    ordinal: u32,
+    text: u64,
+    media: Vec<(u8, u64, Option<u64>, bool)>,
+    game_invite: Option<(model::AppId, u64)>,
+    group_invite: Option<u64>,
+}
+impl std::fmt::Debug for MessageWidgetKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MessageWidgetKey(REDACTED)")
+    }
+}
+
+fn message_widget_id(parent: egui::Id, m: &GroupMessage) -> egui::Id {
+    use super::chat_render::invite_tag;
+    let key = MessageWidgetKey {
+        from: m.from, time: m.time, ordinal: m.ordinal, text: invite_tag(&m.text),
+        media: m.media.iter().map(|v| (v.kind as u8, invite_tag(&v.url),
+            v.label.as_deref().map(invite_tag), v.trusted)).collect(),
+        game_invite: m.invite.as_ref().map(|i| (i.app_id, invite_tag(&i.connect))),
+        group_invite: m.group_invite.as_ref().map(|i| invite_tag(&i.key())),
+    };
+    parent.with(key)
+}
+
+fn same_message_group(previous: Option<(SteamId, u64)>, m: &GroupMessage) -> bool {
+    previous.is_some_and(|(from, time)| from == m.from
+        && m.time.checked_sub(time).is_some_and(|gap| gap <= 300))
 }
 
 /// Group avatar or colored initials square.
@@ -329,11 +405,16 @@ pub fn group_list_section(
     client: &impl Sender,
     actions: &mut Vec<Action>,
 ) -> Option<GroupChatId> {
-    ui_state.bind_view_owner(state.steam_id);
+    ui_state.bind_view(state);
+    if !session_ready(state) {
+        ui.label(w::text(t!("Chat unavailable"), 12.0, t.text_dim));
+        return None;
+    }
     let q = filter.trim().to_lowercase();
     let groups: Vec<(&ChatGroup, String)> = state
         .group_list()
         .into_iter()
+        .filter(|g| current_group(state, g.id).is_some_and(|found| std::ptr::eq(found, *g)))
         .map(|g| (g, state.group_display_name(g)))
         .filter(|(_, name)| q.is_empty() || name.to_lowercase().contains(&q))
         .collect();
@@ -356,11 +437,13 @@ pub fn group_list_section(
     }
 
     let mut clicked = None;
-    egui::ScrollArea::vertical().id_salt(ui.next_auto_id()).max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt(("gc-list", widget_scope(ui, state, 0, 0))).max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
         for (g, name) in groups {
             let is_selected = selected == Some(g.id);
             let unread = g.unread_count();
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 48.0));
+            let id = ui.id().with(("gc-group-row", widget_scope(ui, state, g.id, 0)));
+            let resp = ui.interact(rect, id, Sense::click());
             let pointer_in = ui.rect_contains_pointer(rect) || resp.context_menu_opened();
             let hover = ui.ctx().animate_bool_with_time(resp.id, pointer_in, 0.1);
             if is_selected {
@@ -396,14 +479,14 @@ pub fn group_list_section(
                     actions.push(Action::OpenGroupChat { group_id: g_clone.id, chat_id: None });
                     ui.close();
                 }
-                if g_clone.effective_permissions(steam_id_to_account(state.steam_id)).can_invite {
+                if group_permissions(state, &g_clone).can_invite {
                     if ui.button(format!("{}  {}", icons::USER_PLUS, t!("Invite friends…"))).clicked() {
                         ui_state.modal = Some(GroupModal::InviteFriends { group_id: g_clone.id, chat_id: None, filter: String::new() });
                         ui.close();
                     }
                 }
                 let mute_label = if g_clone.unread_muted { t!("Unmute notifications") } else { t!("Mute notifications") };
-                if ui.button(format!("{}  {mute_label}", icons::BELL)).clicked() {
+                if ui.add_enabled(group_online(state), egui::Button::new(format!("{}  {mute_label}", icons::BELL))).clicked() {
                     client.send(Command::SetGroupNotificationPrefs {
                         group_id: g_clone.id,
                         unread_muted: !g_clone.unread_muted,
@@ -431,16 +514,18 @@ pub fn group_list_section(
 
 /// Header action buttons for an open group chat (Save ad-hoc, Invite, Members toggle, Settings menu).
 pub fn header_actions(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, g: &ChatGroup, ui_state: &mut GroupUiState, compact: bool) {
-    ui_state.bind_view_owner(state.steam_id);
-    let perms = g.effective_permissions(steam_id_to_account(state.steam_id));
+    ui_state.bind_view(state);
+    if current_group(state, g.id).is_none() { return; }
+    let perms = group_permissions(state, g);
     let name = state.group_display_name(g);
-    let r = w::icon_button(ui, t, icons::GEAR, t!("Group settings"), false, 0);
+    let r = ui.push_id(("gc-header", widget_scope(ui, state, g.id, 0)), |ui|
+        w::icon_button(ui, t, icons::GEAR, t!("Group settings"), false, 0)).inner;
     egui::Popup::menu(&r).show(|ui| {
         if w::menu_item(ui, t, icons::GEAR, t!("Group settings & links…")).clicked() {
             ui_state.open_settings(g);
         }
         let mute_label = if g.unread_muted { t!("Unmute notifications") } else { t!("Mute notifications") };
-        if w::menu_item(ui, t, icons::BELL, mute_label).clicked() {
+        if ui.add_enabled_ui(group_online(state), |ui| w::menu_item(ui, t, icons::BELL, mute_label)).inner.clicked() {
             client.send(Command::SetGroupNotificationPrefs {
                 group_id: g.id,
                 unread_muted: !g.unread_muted,
@@ -457,13 +542,16 @@ pub fn header_actions(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sende
             ui_state.modal = Some(GroupModal::ConfirmLeave { group_id: g.id, name: name.clone() });
         }
     });
-    if !compact && w::icon_button(ui, t, icons::USERS, t!("Toggle member list"), ui_state.show_members, 0).clicked() {
+    if !compact && ui.push_id(("gc-members", widget_scope(ui, state, g.id, 0)), |ui|
+        w::icon_button(ui, t, icons::USERS, t!("Toggle member list"), ui_state.show_members, 0)).inner.clicked() {
         ui_state.show_members = !ui_state.show_members;
     }
-    if perms.can_invite && w::icon_button(ui, t, icons::USER_PLUS, t!("Invite friends"), false, 0).clicked() {
+    if perms.can_invite && ui.push_id(("gc-invite", widget_scope(ui, state, g.id, 0)), |ui|
+        w::icon_button(ui, t, icons::USER_PLUS, t!("Invite friends"), false, 0)).inner.clicked() {
         ui_state.modal = Some(GroupModal::InviteFriends { group_id: g.id, chat_id: ui_state.chat_id, filter: String::new() });
     }
-    if !g.is_saved() && w::button(ui, t, None, t!("Save group"), w::Kind::Secondary, w::Size::Sm).clicked() {
+    if !g.is_saved() && ui.push_id(("gc-save", widget_scope(ui, state, g.id, 0)), |ui|
+        w::button(ui, t, None, t!("Save group"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
         ui_state.open_settings(g);
     }
 }
@@ -482,15 +570,16 @@ pub fn group_view(
     in_overlay: bool,
     height: f32,
 ) {
-    ui_state.bind_view_owner(state.steam_id);
+    ui_state.bind_view(state);
     let frame = ui.ctx().cumulative_frame_nr();
-    let Some(g) = state.chat_groups.get(&group_id).cloned() else {
+    let Some(g) = current_group(state, group_id).cloned() else {
         ui_state.attachments.observe(None, frame);
+        super::chat_render::observe_group_preview(ui.ctx(), None);
         w::empty(ui, t, icons::USERS_THREE, t!("Group chat closed"), t!("Pick a friend or group chat from the list."));
         return;
     };
     // Missing room data used to send OpenChatGroup every draw.
-    if state.online() && ui_state.loaded_groups.get(&group_id).is_none_or(|at| {
+    if group_online(state) && ui_state.loaded_groups.get(&group_id).is_none_or(|at| {
         !g.full_loaded && g.members.is_empty() && at.elapsed() >= std::time::Duration::from_secs(15)
     }) {
         ui_state.loaded_groups.insert(group_id, std::time::Instant::now());
@@ -500,6 +589,7 @@ pub fn group_view(
     ui_state.chat_id = selected;
     let Some(active_chat_id) = selected else {
         ui_state.attachments.observe(None, frame);
+        super::chat_render::observe_group_preview(ui.ctx(), None);
         // A voice-only group is informational. Do not bind a text draft,
         // request history, or construct a composer for a voice destination.
         if let Some(summary) = voice_summary(&g) {
@@ -507,32 +597,40 @@ pub fn group_view(
         } else {
             ui.label(w::text(t!("Chat unavailable"), 14.0, t.text_dim));
         }
-        channel_bar(ui, t, &g, 0, false, ui_state, client);
+        channel_bar(ui, t, state, &g, 0, false, ui_state, client);
         return;
     };
 
-    let perms = g.effective_permissions(steam_id_to_account(state.steam_id));
+    let perms = group_permissions(state, &g);
     let total_h = height.max(80.0);
     let top_y = ui.cursor().top();
     // Channel strip.
-    channel_bar(ui, t, &g, active_chat_id, perms.can_create_rename_delete_channel, ui_state, client);
+    channel_bar(ui, t, state, &g, active_chat_id,
+        group_online(state) && perms.can_create_rename_delete_channel, ui_state, client);
     if ui_state.chat_id != Some(active_chat_id) {
         // Selection changed earlier in this same UI pass. Do not paint or
         // dispatch from the old composer. The next pass selects its own draft.
         ui_state.attachments.observe(None, frame);
+        super::chat_render::observe_group_preview(ui.ctx(), None);
         ui.ctx().request_repaint();
         return;
     }
+    // History and posting are separate real group role grants. Do not
+    // request or reveal cached history when only chat permission survives.
+    let media_visit = super::chat_render::observe_group_preview(ui.ctx(),
+        perms.can_view_history.then(|| widget_scope(ui, state, group_id, active_chat_id)));
     let scope = perms.can_chat.then(|| AttachmentScope::current(state, group_id, active_chat_id, ui.ctx().viewport_id())).flatten();
     ui_state.attachments.observe(scope, frame);
     let channel = (group_id, active_chat_id);
-    if state.online() && active_chat_id != 0
+    if group_online(state) && perms.can_view_history && active_chat_id != 0
         && (ui_state.loaded_channels.get(&channel).is_none_or(|at| {
             state.group_messages.get(&channel).is_none() && at.elapsed() > std::time::Duration::from_secs(15)
         }))
     {
         ui_state.loaded_channels.insert(channel, std::time::Instant::now());
         client.send(Command::LoadGroupHistory { group_id, chat_id: active_chat_id, before: None });
+    } else if !perms.can_view_history {
+        ui_state.loaded_channels.remove(&channel);
     }
     ui.add_space(4.0);
     ui.separator();
@@ -550,7 +648,7 @@ pub fn group_view(
         ui.allocate_ui_with_layout(vec2(feed_w, body_h), Layout::top_down(Align::Min), |ui| {
             ui.set_min_height(body_h);
             ui.set_max_height(body_h);
-            message_feed(ui, t, state, client, &g, active_chat_id, &perms, ui_state, actions, body_h, in_overlay);
+            message_feed(ui, t, state, client, &g, active_chat_id, &perms, ui_state, actions, body_h, in_overlay, media_visit);
         });
         if show_members {
             ui.add_space(6.0);
@@ -568,6 +666,7 @@ pub fn group_view(
 fn channel_bar(
     ui: &mut Ui,
     t: &Theme,
+    state: &State,
     g: &ChatGroup,
     active_chat_id: ChatRoomId,
     can_manage: bool,
@@ -576,16 +675,18 @@ fn channel_bar(
 ) -> f32 {
     let mut rooms = g.rooms.clone();
     rooms.sort_by_key(|r| (r.voice_allowed, r.sort_order, r.id));
-    let r = egui::ScrollArea::horizontal().id_salt(("gc-ch", g.id)).show(ui, |ui| {
+    let r = egui::ScrollArea::horizontal().id_salt(("gc-ch", widget_scope(ui, state, g.id, 0))).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for ch in &rooms {
+                if unique_room(g, ch.id).is_none() { continue; }
                 let ch_name = if ch.name.trim().is_empty() { "General" } else { ch.name.as_str() };
                 if !ch.voice_allowed {
                     let selected = ch.id == active_chat_id;
                     let unread = ch.unread_badge();
                     let label = if unread > 0 { format!("# {ch_name} ({unread})") } else { format!("# {ch_name}") };
-                    let resp = w::chip(ui, t, &label, selected);
+                    let resp = ui.push_id(("gc-room", widget_scope(ui, state, g.id, ch.id)), |ui|
+                        w::chip(ui, t, &label, selected)).inner;
                     if resp.clicked() {
                         ui_state.chat_id = Some(ch.id);
                     }
@@ -598,7 +699,8 @@ fn channel_bar(
                                 ui_state.modal = Some(GroupModal::RenameChannel { group_id: gid, chat_id: cid, name: cname.clone() });
                                 ui.close();
                             }
-                            if rooms.iter().filter(|r| !r.voice_allowed).count() > 1 && ui.button(w::text(t!("Delete channel"), 13.5, t.danger)).clicked() {
+                            if rooms.iter().filter(|r| !r.voice_allowed && unique_room(g, r.id).is_some()).count() > 1
+                                && ui.button(w::text(t!("Delete channel"), 13.5, t.danger)).clicked() {
                                 client.send(Command::DeleteChatChannel { group_id: gid, chat_id: cid });
                                 ui.close();
                             }
@@ -635,11 +737,17 @@ fn message_feed(
     actions: &mut Vec<Action>,
     height: f32,
     in_overlay: bool,
+    media_visit: Option<super::chat_render::GroupPreviewVisit>,
 ) {
-    let empty = Vec::new();
-    let history = state.group_messages.get(&(g.id, chat_id));
-    let msgs = history.unwrap_or(&empty);
-    let composer_id = ui.scope_id().with(("gc-composer", state.steam_id, g.id, chat_id));
+    let history = perms.can_view_history.then(|| state.group_messages.get(&(g.id, chat_id))).flatten();
+    let msgs: Vec<_> = history.into_iter().flatten()
+        .filter(|m| m.group_id == g.id && m.chat_id == chat_id).collect();
+    let mut counts = HashMap::<(u64, u32), usize>::new();
+    for m in &msgs {
+        if m.ordinal != 0 { *counts.entry((m.time, m.ordinal)).or_default() += 1; }
+    }
+    let scope = widget_scope(ui, state, g.id, chat_id);
+    let composer_id = ui.scope_id().with(("gc-composer", scope));
     let composer_h = ui.data(|d| d.get_temp::<f32>(composer_id)).unwrap_or(46.0);
     let gap = 8.0;
     let spacing = ui.spacing().item_spacing.y;
@@ -649,16 +757,18 @@ fn message_feed(
         ui.set_min_height(list_h);
         ui.set_max_height(list_h);
         let feed = egui::ScrollArea::vertical()
-            .id_salt(("gc-msgs", state.steam_id, g.id, chat_id))
+            .id_salt(("gc-msgs", scope))
             .max_height(list_h)
             .min_scrolled_height(list_h)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                if state.online() && ui_state.chat_id == Some(chat_id)
+                if group_online(state) && perms.can_view_history && ui_state.chat_id == Some(chat_id)
                     && state.group_more_history.get(&(g.id, chat_id)) == Some(&true)
                 {
-                    if let Some(oldest) = msgs.first() {
+                    if let Some(oldest) = msgs.iter().find(|m|
+                        m.ordinal != 0 && m.time <= u64::from(u32::MAX)
+                            && counts.get(&(m.time, m.ordinal)) == Some(&1)) {
                         ui.horizontal(|ui| {
                             if ui.link(w::text(t!("Load older messages"), 12.5, t.accent)).clicked() {
                                 client.send(Command::LoadGroupHistory {
@@ -671,12 +781,20 @@ fn message_feed(
                         ui.add_space(4.0);
                     }
                 }
-                if msgs.is_empty() {
+                if !perms.can_view_history {
+                    ui.label(w::text(t!("Chat unavailable"), 13.0, t.text_dim));
+                } else if msgs.is_empty() {
                     let (title, hint) = empty_feed_labels(state.link, history.is_some());
                     w::empty(ui, t, icons::CHAT, title, hint);
                 }
                 let mut last: Option<(SteamId, u64)> = None;
-                for m in msgs {
+                for m in &msgs {
+                    // A duplicated confirmed wire key cannot identify one
+                    // mutable message. Do not borrow another row's controls.
+                    if m.ordinal != 0 && counts.get(&(m.time, m.ordinal)) != Some(&1) {
+                        last = None;
+                        continue;
+                    }
                     if m.deleted {
                         ui.add_space(4.0);
                         ui.label(w::text(t!("(message deleted)"), 12.5, t.text_faint).italics());
@@ -692,7 +810,8 @@ fn message_feed(
                     if m.text.is_empty() && m.media.is_empty() && m.invite.is_none() && m.group_invite.is_none() {
                         continue;
                     }
-                    let new_group = last.is_none_or(|(from, time)| from != m.from || m.time.saturating_sub(time) > 300);
+                    let new_group = !same_message_group(last, m);
+                    let message_id = message_widget_id(ui.id().with(scope).with(media_visit), m);
                     if new_group {
                         ui.add_space(10.0);
                         let p = state.persona(m.from);
@@ -710,11 +829,13 @@ fn message_feed(
                             t.text
                         };
                         chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
-                            group_message_body(ui, t, state, client, g, chat_id, perms, m, ui_state, actions);
+                            ui.push_id(message_id, |ui| group_message_body(ui, t, state, client, g, chat_id,
+                                perms, m, ui_state, actions, media_visit, message_id));
                         });
                     } else {
                         chat_message_continuation(ui, |ui| {
-                            group_message_body(ui, t, state, client, g, chat_id, perms, m, ui_state, actions);
+                            ui.push_id(message_id, |ui| group_message_body(ui, t, state, client, g, chat_id,
+                                perms, m, ui_state, actions, media_visit, message_id));
                         });
                     }
                     last = Some((m.from, m.time));
@@ -722,12 +843,14 @@ fn message_feed(
             });
         // mark_group_read acknowledges the channel summary as well as the local tail.
         let visible = feed.inner_rect.intersect(ui.clip_rect());
-        if group_online(state) && ui_state.chat_id == Some(chat_id)
+        if group_online(state) && perms.can_view_history && ui_state.chat_id == Some(chat_id)
             && ui.is_rect_visible(visible)
             && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true))
             && let Some(ch) = g.channel(chat_id)
             && ch.has_unread()
             && let Some(last) = msgs.last()
+            && last.ordinal != 0 && counts.get(&(last.time, last.ordinal)) == Some(&1)
+            && last.time <= u64::from(u32::MAX)
             && last.group_id == g.id && last.chat_id == chat_id
             && group_tail_readable(last.time, ch.time_last_message,
                 feed.content_size.y - feed.state.clamped_offset().y - (visible.bottom() - feed.inner_rect.top()))
@@ -769,7 +892,7 @@ fn message_feed(
                         .add_enabled(
                             !attachment_was_open,
                             egui::TextEdit::singleline(input)
-                                .id_salt(("room-input", state.steam_id, g.id, chat_id))
+                                .id_salt(("room-input", scope))
                                 .hint_text(w::text(hint, 14.0, t.text_faint))
                                 .font(w::font(14.5))
                                 .frame(egui::Frame::NONE)
@@ -918,14 +1041,20 @@ fn group_message_body(
     m: &GroupMessage,
     _ui_state: &mut GroupUiState,
     actions: &mut Vec<Action>,
+    media_visit: Option<super::chat_render::GroupPreviewVisit>,
+    message_id: egui::Id,
 ) {
-    let can_delete = m.from == state.steam_id || perms.can_kick;
+    let current_wire = group_online(state) && session_ready(state) && perms.can_view_history
+        && m.group_id == g.id && m.chat_id == chat_id && m.ordinal > 0
+        && m.time <= u64::from(u32::MAX);
+    let can_react = current_wire && perms.can_chat;
+    let can_delete = current_wire && (m.from == state.steam_id || perms.can_kick);
     let prose = m.invite.as_ref().and_then(|_| super::chat_render::replace_game_links(&m.text, ""));
     let display = prose.as_deref().map(str::trim).unwrap_or(&m.text);
     let populate_menu = |ui: &mut Ui| {
         ui.horizontal(|ui| {
             for emoji in QUICK_REACTIONS {
-                if ui.small_button(*emoji).clicked() {
+                if can_react && ui.small_button(*emoji).clicked() {
                     let already = m.reactions.iter().any(|r| r.reaction == *emoji && r.reacted);
                     client.send(Command::UpdateGroupReaction {
                         group_id: g.id,
@@ -941,7 +1070,7 @@ fn group_message_body(
             }
         });
         super::chat_render::context_menu_items(ui, t, &m.text, &m.media);
-        if can_delete && m.ordinal > 0 && ui.button(w::text(format!("{}  {}", icons::TRASH, t!("Delete message")), 13.5, t.danger)).clicked() {
+        if can_delete && ui.button(w::text(format!("{}  {}", icons::TRASH, t!("Delete message")), 13.5, t.danger)).clicked() {
             client.send(Command::DeleteGroupMessages { group_id: g.id, chat_id, messages: vec![(m.time as u32, m.ordinal)] });
             ui.close();
         }
@@ -955,7 +1084,11 @@ fn group_message_body(
             if !display.is_empty() {
                 text_resp = Some(super::chat_render::render_message_text(ui, t, display, &m.media, t.text));
             }
-            super::chat_render::render_media(ui, t, &m.text, &m.media);
+            // A pending local row has no server ordinal. Retain its text,
+            // but never assign durable group image consent to that draft.
+            if let Some(visit) = media_visit.filter(|_| m.ordinal != 0) {
+                super::chat_render::render_group_media(ui, t, &m.text, &m.media, visit, message_id);
+            }
             if let Some(inv) = &m.invite {
                 let mut join = None;
                 game_invite_card(ui, t, state, m.from, m.time, inv, m.from == state.steam_id, &mut join);
@@ -976,7 +1109,9 @@ fn group_message_body(
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                     for rx in &m.reactions {
                         let label = format!("{} {}", rx.reaction, rx.count);
-                        if w::chip(ui, t, &label, rx.reacted).clicked() {
+                        let hit = ui.push_id((rx.reaction_type, super::chat_render::invite_tag(&rx.reaction), rx.reacted), |ui|
+                            ui.add_enabled_ui(can_react, |ui| w::chip(ui, t, &label, rx.reacted)).inner).inner;
+                        if can_react && hit.clicked() {
                             client.send(Command::UpdateGroupReaction {
                                 group_id: g.id,
                                 chat_id,
@@ -1320,7 +1455,7 @@ fn invite_group(state: &State, id: GroupChatId, room: Option<ChatRoomId>) -> Opt
     if group.id != id || id == 0 || !group.effective_permissions(steam_id_to_account(state.steam_id)).can_invite {
         return None;
     }
-    if room.is_some_and(|room| room == 0 || group.channel(room).is_none_or(|ch| ch.voice_allowed)) {
+    if room.is_some_and(|room| unique_room(group, room).is_none_or(|ch| ch.voice_allowed)) {
         return None;
     }
     Some(group)
@@ -1337,6 +1472,43 @@ fn group_modal_interrupted(events: &[egui::Event]) -> bool {
 
 fn group_online(state: &State) -> bool {
     state.online() && state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn
+}
+
+fn modal_target(modal: &GroupModal) -> (u8, GroupChatId, u64) {
+    match modal {
+        GroupModal::CreateGroup { .. } => (0, 0, 0),
+        GroupModal::JoinByLink { .. } => (1, 0, 0),
+        GroupModal::InviteFriends { group_id, chat_id, .. } => (2, *group_id, chat_id.unwrap_or(0)),
+        GroupModal::GroupSettings { group_id, .. } => (3, *group_id, 0),
+        GroupModal::CreateChannel { group_id, .. } => (4, *group_id, 0),
+        GroupModal::RenameChannel { group_id, chat_id, .. } => (5, *group_id, *chat_id),
+        GroupModal::ConfirmLeave { group_id, .. } => (6, *group_id, 0),
+        GroupModal::ConfirmKick { group_id, steam_id, .. } => (7, *group_id, *steam_id),
+        GroupModal::ConfirmBan { group_id, steam_id, .. } => (8, *group_id, *steam_id),
+    }
+}
+
+fn modal_target_current(state: &State, modal: &GroupModal) -> bool {
+    let (kind, group, _) = modal_target(modal);
+    if kind <= 1 { return session_ready(state); }
+    let Some(g) = current_group(state, group) else { return false };
+    let perms = group_permissions(state, g);
+    match modal {
+        GroupModal::InviteFriends { chat_id, .. } => perms.can_invite
+            && chat_id.is_none_or(|room| unique_room(g, room).is_some_and(|r| !r.voice_allowed)),
+        GroupModal::CreateChannel { .. } => perms.can_create_rename_delete_channel,
+        GroupModal::RenameChannel { chat_id, .. } => perms.can_create_rename_delete_channel
+            && unique_room(g, *chat_id).is_some_and(|r| !r.voice_allowed),
+        GroupModal::ConfirmKick { steam_id, .. } | GroupModal::ConfirmBan { steam_id, .. } => {
+            let mut members = g.members.iter().filter(|m| m.steam_id == *steam_id);
+            *steam_id != 0 && *steam_id != state.steam_id
+                && members.next().is_some_and(|m| m.state == 2 && g.my_rank > m.rank)
+                && members.next().is_none()
+                && if kind == 7 { perms.can_kick } else { perms.can_ban }
+        }
+        GroupModal::GroupSettings { .. } | GroupModal::ConfirmLeave { .. } => true,
+        _ => false,
+    }
 }
 
 /// Render every target, but dispatch at most one unban per interaction.
@@ -1358,14 +1530,24 @@ fn unban_rows(
 
 /// Group chat modals (Create, Join by link, Invite friends, Settings/Links/Bans, Channels, Confirmations).
 pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sender, ui_state: &mut GroupUiState) {
-    ui_state.bind_view_owner(state.steam_id);
+    ui_state.bind_view(state);
     let Some(mut modal) = ui_state.modal.clone() else { return };
+    if !modal_target_current(state, &modal) {
+        // A departed group, revoked role, deleted channel or old login
+        // must not lend the pending dialog a new target.
+        ui_state.modal = None;
+        return;
+    }
+    let (kind, group, target) = modal_target(&modal);
+    let scope = super::chat_render::GroupPreviewScope {
+        owner: state.steam_id, login: state.launch_epoch, group, room: target, viewport: ctx.viewport_id(),
+    };
     let mut close = false;
     let width = (ctx.content_rect().width() - 64.0).clamp(260.0, 460.0);
 
     // Decide before TextEdit consumes keys or a button sends a command.
     let interrupted = ctx.input(|i| group_modal_interrupted(&i.events));
-    let response = ui::widgets::modal(ctx, egui::Id::unique("group-chat-modal")).show(ctx, |ui| {
+    let response = ui::widgets::modal(ctx, egui::Id::unique(("group-chat-modal", kind, scope))).show(ctx, |ui| {
         if interrupted {
             ui.disable();
         }
@@ -1514,7 +1696,7 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                     *links_requested = true;
                     client.send(Command::LoadGroupInviteLinks { group_id: *group_id });
                 }
-                if perms.can_ban && !*bans_requested {
+                if online && perms.can_ban && !*bans_requested {
                     *bans_requested = true;
                     client.send(Command::LoadGroupBanList { group_id: *group_id });
                 }
@@ -1531,7 +1713,7 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                 w::check(ui, t, unread_muted, t!("Mute unread notifications"));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if w::button(ui, t, None, t!("Save"), w::Kind::Primary, w::Size::Sm).clicked() {
+                    if ui.add_enabled_ui(online, |ui| w::button(ui, t, None, t!("Save"), w::Kind::Primary, w::Size::Sm)).inner.clicked() {
                         let trimmed = name.trim();
                         if !trimmed.is_empty() && trimmed != g.name {
                             if !g.is_saved() {
@@ -1621,7 +1803,7 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                             .id_salt(("group-bans", state.steam_id, *group_id))
                             .max_height(180.0)
                             .show(ui, |ui| {
-                                unban_rows(perms.can_ban, *group_id, bans.iter().map(|b| b.steam_id), client, |target| {
+                                unban_rows(online && perms.can_ban, *group_id, bans.iter().map(|b| b.steam_id), client, |target| {
                                     let bp = state.persona(target);
                                     let label = if bp.name.is_empty() { target.to_string() } else { bp.display_name() };
                                     ui.push_id(("group-ban", state.steam_id, *group_id, target), |ui| {
@@ -1645,7 +1827,7 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                 w::check(ui, t, allow_voice, t!("Voice channel"));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let ok = !name.trim().is_empty();
+                    let ok = group_online(state) && !name.trim().is_empty();
                     if ui.add_enabled_ui(ok, |ui| w::button(ui, t, None, t!("Create"), w::Kind::Primary, w::Size::Sm)).inner.clicked() {
                         client.send(Command::CreateChatChannel { group_id: *group_id, name: name.trim().to_string(), allow_voice: *allow_voice });
                         close = true;
@@ -1662,7 +1844,7 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                 w::autofocus(&r, true);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let ok = !name.trim().is_empty();
+                    let ok = group_online(state) && !name.trim().is_empty();
                     if ui.add_enabled_ui(ok, |ui| w::button(ui, t, None, t!("Save"), w::Kind::Primary, w::Size::Sm)).inner.clicked() {
                         client.send(Command::RenameChatChannel { group_id: *group_id, chat_id: *chat_id, name: name.trim().to_string() });
                         close = true;
@@ -1676,7 +1858,7 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                 ui.add(egui::Label::new(w::text_bold(t!("Leave {name}?", name = name), 17.0, t.text)).wrap());
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if w::button(ui, t, None, t!("Leave group"), w::Kind::Danger, w::Size::Sm).clicked() {
+                    if ui.add_enabled_ui(group_online(state), |ui| w::button(ui, t, None, t!("Leave group"), w::Kind::Danger, w::Size::Sm)).inner.clicked() {
                         client.send(Command::LeaveChatGroup { group_id: *group_id });
                         close = true;
                     }
@@ -1689,7 +1871,7 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                 ui.add(egui::Label::new(w::text_bold(t!("Kick {name} from this group?", name = name), 17.0, t.text)).wrap());
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if w::button(ui, t, None, t!("Kick"), w::Kind::Danger, w::Size::Sm).clicked() {
+                    if ui.add_enabled_ui(group_online(state), |ui| w::button(ui, t, None, t!("Kick"), w::Kind::Danger, w::Size::Sm)).inner.clicked() {
                         client.send(Command::KickGroupMember { group_id: *group_id, steam_id: *steam_id, expiration_secs: 300 });
                         close = true;
                     }
@@ -1702,7 +1884,7 @@ pub fn modals(ctx: &egui::Context, t: &Theme, state: &State, client: &impl Sende
                 ui.add(egui::Label::new(w::text_bold(t!("Ban {name} from this group?", name = name), 17.0, t.text)).wrap());
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if w::button(ui, t, None, t!("Ban"), w::Kind::Danger, w::Size::Sm).clicked() {
+                    if ui.add_enabled_ui(group_online(state), |ui| w::button(ui, t, None, t!("Ban"), w::Kind::Danger, w::Size::Sm)).inner.clicked() {
                         client.send(Command::BanGroupMember { group_id: *group_id, steam_id: *steam_id, ban: true });
                         close = true;
                     }
@@ -1777,6 +1959,108 @@ mod tests {
                 if key.contains("{n}") { assert_eq!(translation.matches("{n}").count(), 1); }
             }
         }
+    }
+
+    fn access_state(history: bool, chat: bool) -> State {
+        let mut state = State::default();
+        state.steam_id = 76561197960265729;
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 9;
+        state.link = client::Link::Online;
+        state.chat_groups.insert(42, ChatGroup {
+            id: 42, full_loaded: true, default_chat_id: 2, my_rank: 20,
+            my_role_ids: vec![1], role_actions: vec![model::ChatRoleActions {
+                role_id: 1, can_chat: chat, can_view_history: history, ..Default::default()
+            }],
+            rooms: vec![model::ChatRoomChannel { id: 2, time_last_message: 2,
+                unread: 1, ..Default::default() }],
+            ..Default::default()
+        });
+        state
+    }
+
+    #[test]
+    fn w52_access_chat_denied_history_never_loads_or_acknowledges_cached_room() {
+        let mut state = access_state(false, true);
+        let message = GroupMessage {
+            group_id: 42, chat_id: 2, from: 76561197960265730, text: "synthetic hidden history".into(),
+            time: 2, ordinal: 1, invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        };
+        state.group_messages.insert((42, 2), vec![message]);
+        state.group_more_history.insert((42, 2), true);
+        let perms = group_permissions(&state, state.chat_groups.get(&42).unwrap());
+        assert!(perms.can_chat && !perms.can_view_history);
+        let ctx = egui::Context::default();
+        let t = Theme::default();
+        let client = BanRecorder::default();
+        let mut view = GroupUiState { show_members: false, ..Default::default() };
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            group_view(ui, &t, &state, &client, 42, &mut view, &mut actions, true, 300.);
+        });
+        out.textures_delta.clear();
+        assert!(view.loaded_channels.is_empty());
+        assert!(!client.0.borrow().iter().any(|c| matches!(c, Command::LoadGroupHistory { .. })));
+        assert!(!actions.iter().any(|a| matches!(a, Action::MarkGroupRead { .. })));
+        // Chat and history are not equivalent. Upon an actual history
+        // grant the normal history path is reachable, using the fake sender.
+        state.chat_groups.get_mut(&42).unwrap().role_actions[0].can_view_history = true;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            group_view(ui, &t, &state, &client, 42, &mut view, &mut actions, true, 300.);
+        });
+        out.textures_delta.clear();
+        assert!(view.loaded_channels.contains_key(&(42, 2)));
+        assert!(client.0.borrow().iter().any(|c| matches!(c, Command::LoadGroupHistory { group_id: 42, chat_id: 2, .. })));
+    }
+
+    #[test]
+    fn w52_access_chat_same_owner_new_login_and_revoked_room_or_role_retire_old_actions() {
+        let mut state = access_state(true, true);
+        let mut view = GroupUiState::default();
+        view.bind_view(&state);
+        view.input.select(state.steam_id, (42, 2)).push_str("synthetic draft");
+        view.open_join_link();
+        view.bind_view(&state);
+        assert!(view.modal.is_some());
+        assert_eq!(view.input.select(state.steam_id, (42, 2)).as_str(), "synthetic draft");
+        state.launch_epoch += 1;
+        view.bind_view(&state);
+        assert!(view.modal.is_none());
+        assert!(view.input.select(state.steam_id, (42, 2)).is_empty());
+
+        let leave = GroupModal::ConfirmLeave { group_id: 42, name: "Fixture".into() };
+        assert!(modal_target_current(&state, &leave));
+        let rename = GroupModal::RenameChannel { group_id: 42, chat_id: 2, name: "Fixture".into() };
+        assert!(!modal_target_current(&state, &rename));
+        state.chat_groups.get_mut(&42).unwrap().role_actions[0].can_create_rename_delete_channel = true;
+        assert!(modal_target_current(&state, &rename));
+        let group = state.chat_groups.get_mut(&42).unwrap();
+        group.rooms.push(model::ChatRoomChannel { id: 2, voice_allowed: true, ..Default::default() });
+        assert_eq!(selected_text_room(group, Some(2)), None);
+        assert!(!modal_target_current(&state, &rename));
+        state.chat_groups.remove(&42);
+        assert!(!modal_target_current(&state, &leave));
+    }
+
+    #[test]
+    fn w52_access_chat_message_identity_uses_source_not_position_and_never_groups_backwards() {
+        let mut m = GroupMessage {
+            group_id: 42, chat_id: 2, from: 11, text: "synthetic".into(), time: 500, ordinal: 3,
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        };
+        let parent = egui::Id::new("fixture-room");
+        let id = message_widget_id(parent, &m);
+        assert!(!same_message_group(Some((11, 501)), &m));
+        assert!(same_message_group(Some((11, 200)), &m));
+        assert!(!same_message_group(Some((11, 199)), &m));
+        assert!(!same_message_group(Some((12, 500)), &m));
+        m.text.push_str(" changed");
+        assert_ne!(message_widget_id(parent, &m), id);
+        m.text = "synthetic".into();
+        m.ordinal = 4;
+        assert_ne!(message_widget_id(parent, &m), id);
     }
 
     #[test]
@@ -1973,6 +2257,8 @@ mod tests {
         let me = 76561197960265729;
         let friend = 76561197960265730;
         state.steam_id = me;
+        state.launch_epoch = 1;
+        state.phase = client::state::Phase::LoggedIn;
         state.apply(&client::Event::ChatGroups(vec![ChatGroup {
             id: 42,
             name: "Co-op Squad".into(),

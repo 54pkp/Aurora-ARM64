@@ -351,6 +351,28 @@ fn saved_return_owner(pending: &mut Option<u64>, available: impl Iterator<Item =
     Some(owner)
 }
 
+// The Back/Offline control may itself take focus before activation. Keep
+// the last uniquely rendered tile only within this picker and viewport.
+fn saved_anchor_key(ctx: &egui::Context) -> Id {
+    Id::new(("bp-login-saved-picker-anchor", ctx.viewport_id()))
+}
+
+fn saved_anchor_owner(
+    owners: impl Iterator<Item = u64> + Clone,
+    current: Option<Id>,
+    offline: bool,
+    previous: Option<u64>,
+) -> Option<u64> {
+    let focused = owners.clone().find(|&id| current == Some(saved_tile_id(Some(id), offline)));
+    let mut pending = focused.or(previous);
+    saved_return_owner(&mut pending, owners, false)
+}
+
+fn clear_saved_anchor(ctx: &egui::Context) {
+    let key = saved_anchor_key(ctx);
+    ctx.data_mut(|d| d.remove::<u64>(key));
+}
+
 // Reserve space for one complete owner tile, including its account name and
 // removal warning. Navigation and painting must agree about column count.
 fn saved_layout(width: f32, height: f32, requested: f32, error: bool) -> (f32, bool) {
@@ -585,6 +607,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     });
     if leave_bp {
         clear_recovery_paint(&ctx);
+        clear_saved_anchor(&ctx);
         bp.leave(&ctx);
         ctx.request_repaint();
         return;
@@ -596,6 +619,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     poll_sign_in_deadline(bp, app, &ctx);
     if app.login.cancelling {
         clear_recovery_paint(&ctx);
+        clear_saved_anchor(&ctx);
         // Retire queued buttons with this page, not with the next account.
         let _ = bp.drain_pad_and_keys(&ctx, false);
         bp.focus.pause_frame();
@@ -680,6 +704,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         app.login.bp_osk_open = false;
     }
     if screen_kind != LoginScreen::Saved {
+        clear_saved_anchor(&ctx);
         app.login.bp_forget_confirm = None;
     } else if let Some((_, _, expires)) = app.login.bp_forget_confirm {
         if now >= expires {
@@ -783,6 +808,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     // Under SteamGameMode (`SteamHeaderGroup::Hidden`), Exit Big Picture lives in `.BasicFooter` (`Start`).
     if steam_skin && !app.login.bp_osk_open && presses.iter().any(|(p, _)| *p == Press::Start) {
         clear_recovery_paint(&ctx);
+        clear_saved_anchor(&ctx);
         nav_sound::play_with_policy(Cue::Back, nav_sounds);
         bp.leave(&ctx);
         ctx.request_repaint();
@@ -826,9 +852,11 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                     nav_sound::play_with_policy(Cue::Back, nav_sounds);
                 } else if app.login.offline_picker() {
                     nav_sound::play_with_policy(Cue::Back, nav_sounds);
-                    app.login.saved_focus = app.saved.iter()
-                        .find(|a| bp.focus.current == Some(saved_tile_id(Some(a.steam_id), true)))
-                        .map(|a| a.steam_id);
+                    let key = saved_anchor_key(&ctx);
+                    let previous = ctx.data(|d| d.get_temp(key));
+                    app.login.saved_focus = saved_anchor_owner(
+                        app.saved.iter().map(|account| account.steam_id), bp.focus.current, true, previous,
+                    );
                     app.login.toggle_offline();
                     app.state.last_error = None;
                     ctx.request_repaint();
@@ -1037,6 +1065,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     if !steam_skin {
         let bar = Rect::from_min_size(screen.min, vec2(screen.width(), top_h));
         if header_bar(bp, ui, &t, s, bar, pad) {
+            clear_saved_anchor(&ctx);
             nav_sound::play_with_policy(Cue::Back, nav_sounds);
             bp.leave(&ctx);
             ctx.request_repaint();
@@ -2240,7 +2269,7 @@ fn splash_action_layout(
     cancel_w: f32,
 ) -> (Option<Rect>, Rect) {
     let btn_h = 52.0 * s;
-    let max_w = (view.width() - 2.0 * pad).max(180.0 * s);
+    let max_w = (view.width() - 2.0 * pad).max(1.0);
     let Some(off_w) = offline_w else {
         let cw = cancel_w.min(max_w);
         return (None, Rect::from_min_size(pos2(view.center().x - cw * 0.5, y), vec2(cw, btn_h)));
@@ -2258,6 +2287,73 @@ fn splash_action_layout(
         let off_r = Rect::from_min_size(pos2(left, y), vec2(w, btn_h));
         let cancel_r = Rect::from_min_size(pos2(left, off_r.bottom() + 12.0 * s), vec2(w, btn_h));
         (Some(off_r), cancel_r)
+    }
+}
+
+struct SplashLayout {
+    scale: f32,
+    top: f32,
+    title: std::sync::Arc<egui::Galley>,
+    title_y: f32,
+    notice: Option<(std::sync::Arc<egui::Galley>, f32)>,
+    bar: Rect,
+    offline: Option<Rect>,
+    cancel: Rect,
+}
+
+fn splash_layout(
+    p: &egui::Painter,
+    view: Rect,
+    pad: f32,
+    requested: f32,
+    has_avatar: bool,
+    title: &str,
+    notice: Option<&str>,
+    offline_width: Option<f32>,
+    cancel_width: f32,
+    ink: &LoginInk,
+) -> SplashLayout {
+    let width = (view.width() - 2.0 * pad).max(1.0);
+    let height = view.height().max(1.0);
+    let mut scale = requested
+        .min(width / offline_width.unwrap_or(0.0).max(cancel_width))
+        .min(height / 282.0);
+    let cx = view.center().x;
+    loop {
+        let wrap = |text: &str, font, color, max_rows| {
+            let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width);
+            job.wrap.break_anywhere = true;
+            job.wrap.max_rows = max_rows;
+            job.wrap.overflow_character = Some('…');
+            p.layout_job(job)
+        };
+        let title_y = if has_avatar { 118.0 } else { 108.0 } * scale;
+        let heading = wrap(title, w::font_bold(28.0 * scale), ink.text, 2);
+        let title_bottom = title_y + heading.size().y;
+        let notice_y = title_bottom + 6.0 * scale;
+        let wrapped_notice = notice.map(|label| wrap(label, w::font(15.0 * scale), ink.faint, 3));
+        let copy_bottom = wrapped_notice.as_ref().map_or(title_bottom, |g| notice_y + g.size().y);
+        let bar_y = (title_y + 50.0 * scale).max(copy_bottom + 10.0 * scale);
+        let (offline, cancel) = splash_action_layout(
+            view, pad, scale, bar_y + 38.0 * scale,
+            offline_width.map(|width| width * scale), cancel_width * scale,
+        );
+        let used = cancel.bottom() + 24.0 * scale;
+        if used <= height || scale <= 0.01 {
+            let top = view.center().y - cancel.bottom() * 0.5;
+            let offset = vec2(0.0, top);
+            let bar_w = width.min(420.0 * scale);
+            return SplashLayout {
+                scale, top, title: heading, title_y: top + title_y,
+                notice: wrapped_notice.map(|g| (g, top + notice_y)),
+                bar: Rect::from_min_size(pos2(cx - bar_w * 0.5, top + bar_y), vec2(bar_w, 8.0 * scale)),
+                offline: offline.map(|r| r.translate(offset)),
+                cancel: cancel.translate(offset),
+            };
+        }
+        // Use measured text and the actual stacked row count to fit the
+        // whole block. No fixed strip is shared by the title and the notice.
+        scale *= (height / used).min(0.97);
     }
 }
 
@@ -2280,21 +2376,17 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, scope: RecoveryS
     let can_offline = scope.2;
     let name = who.map(|acc| if acc.persona_name.is_empty() { acc.account_name.as_str() } else { acc.persona_name.as_str() });
     let title = splash_heading(name, f.app.login.loading_offline, f.app.state.phase == Phase::Connecting);
-    // Avatar, label, progress bar and action row occupy at most 258 points (322 if stacked).
-    let raw_s = f.s.min(f.view.height().max(1.0) / 282.0);
-    let offline_nat = can_offline.then(|| paint::pill_width(ui, true, t!("Start in offline mode"), raw_s).max(220.0 * raw_s));
-    let cancel_nat = paint::pill_width(ui, false, t!("Cancel"), raw_s).max(180.0 * raw_s);
-    let max_w = (f.view.width() - 2.0 * f.pad).max(180.0 * raw_s);
-    let stacked = offline_nat.is_some_and(|ow| ow + 16.0 * raw_s + cancel_nat > max_w);
-    let needed_h = if stacked { 346.0 } else { 282.0 };
-    f.s = f.s.min(f.view.height().max(1.0) / needed_h);
-    let s = f.s;
+    let notice = f.app.login.recovery_notice.map(crate::login::RecoveryNotice::label);
+    let offline_width = can_offline.then(|| (paint::pill_width(ui, true, t!("Start in offline mode"), f.s) / f.s).max(220.0));
+    let cancel_width = (paint::pill_width(ui, false, t!("Cancel"), f.s) / f.s).max(180.0);
     let p = ui.painter().clone();
-    let cy = f.view.center().y;
-    let mut y = cy - (if stacked { 161.0 } else { 129.0 }) * s;
-
     let steam_skin = bp.is_steam_skin();
     let ink = LoginInk::new(steam_skin, &f.t);
+    let layout = splash_layout(&p, f.view, f.pad, f.s, who.is_some(), &title, notice,
+        offline_width, cancel_width, &ink);
+    f.s = layout.scale;
+    let s = f.s;
+    let y = layout.top;
     match &who {
         Some(acc) => {
             let av_r = Rect::from_center_size(pos2(f.view.center().x, y + 48.0 * s), vec2(96.0 * s, 96.0 * s));
@@ -2310,21 +2402,21 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, scope: RecoveryS
                 }
                 p.circle_stroke(av_r.center(), 50.0 * s, Stroke::new(2.5 * s, f.t.accent));
             }
-            y += 118.0 * s;
-            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &title, w::font_bold(28.0 * s), ink.text, f.view.width() - 2.0 * f.pad);
         }
         None => {
             let lr = Rect::from_center_size(pos2(f.view.center().x, y + 42.0 * s), vec2(84.0 * s, 84.0 * s));
             let mut logo_ui = ui.new_child(egui::UiBuilder::new().max_rect(lr));
             w::logo(&mut logo_ui, &f.t, 84.0 * s);
-            y += 108.0 * s;
-            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &title, w::font_bold(28.0 * s), ink.text, f.view.width() - 2.0 * f.pad);
         }
     }
-    y += 50.0 * s;
-
-    let bar_w = (f.view.width() - 2.0 * f.pad).min(420.0 * s);
-    let bar_r = Rect::from_min_size(pos2(f.view.center().x - bar_w * 0.5, y), vec2(bar_w, 8.0 * s));
+    paint::line_galley(&p, pos2(f.view.center().x, layout.title_y), Align2::CENTER_TOP,
+        &title, layout.title, ink.text);
+    if let (Some(label), Some((galley, y))) = (notice, layout.notice) {
+        paint::line_galley(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP,
+            label, galley, ink.faint);
+    }
+    let bar_r = layout.bar;
+    let bar_w = bar_r.width();
     if steam_skin {
         let phase = if f.app.prefs.bigpicture_instant_menus {
             0.5
@@ -2349,11 +2441,7 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, scope: RecoveryS
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
     }
-    y += 38.0 * s;
-
-    let offline_w = can_offline.then(|| paint::pill_width(ui, true, t!("Start in offline mode"), s).max(220.0 * s));
-    let cancel_w = paint::pill_width(ui, false, t!("Cancel"), s).max(180.0 * s);
-    let (offline_r, cancel_r) = splash_action_layout(f.view, f.pad, s, y, offline_w, cancel_w);
+    let (offline_r, cancel_r) = (layout.offline, layout.cancel);
     let scoped_offline = splash_offline_id().with(scope);
     let scoped_cancel = splash_cancel_id().with(scope);
     let clip = ui.clip_rect().intersect(f.view);
@@ -2374,14 +2462,40 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, scope: RecoveryS
         }
         ui.ctx().request_repaint();
     }
-    if let Some(notice) = f.app.login.recovery_notice {
-        let font = w::font(15.0 * s);
-        let width = f.view.width() - 2.0 * f.pad;
-        paint::line(&p, pos2(f.view.center().x, bar_r.top() - 7.0 * s), Align2::CENTER_BOTTOM,
-            notice.label(), font, ink.faint, width);
-    }
-
     Some(preferred_splash_id(scope))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_splash_wraps_notice_above_reachable_actions() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let title = "Offline mode · A long synthetic display name with unbroken_chars";
+    let notice = "Connexion hors ligne indisponible pour ce compte. 请检查本地缓存后重试。";
+    for (width, height, scale) in [(960.0, 500.0, 1.0), (480.0, 400.0, 1.25),
+        (420.0, 372.0, 1.42), (375.0, 342.0, 1.5)] {
+        let view = Rect::from_min_size(pos2(6.0, 15.0), vec2(width, height));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let ink = LoginInk::new(true, &Theme::default());
+            for offline_width in [Some(280.0), None] {
+                let layout = splash_layout(ui.painter(), view, 20.0, scale, true, title,
+                    Some(notice), offline_width, 180.0, &ink);
+                let (reason, reason_y) = layout.notice.as_ref().unwrap();
+                assert_eq!(reason.job.text, notice);
+                assert!(!reason.elided);
+                assert!(layout.title_y + layout.title.size().y < *reason_y);
+                assert!(*reason_y + reason.size().y < layout.bar.top());
+                assert!(layout.bar.bottom() < layout.cancel.top());
+                assert!(view.contains_rect(layout.bar) && view.contains_rect(layout.cancel));
+                if let Some(offline) = layout.offline {
+                    assert!(view.contains_rect(offline));
+                    assert!(layout.bar.bottom() < offline.top());
+                    assert!(!offline.intersects(layout.cancel));
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
 }
 
 #[cfg(test)]
@@ -2421,6 +2535,8 @@ fn w52_recovery_without_an_owner_has_only_the_back_focus_target() {
 
 fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, press: bool, reason: Option<&str>) -> Option<Id> {
     let initial_focus = bp.focus.current;
+    let anchor_key = saved_anchor_key(ui.ctx());
+    let previous_anchor = ui.ctx().data(|d| d.get_temp(anchor_key));
     let s = f.s;
     let steam_skin = bp.is_steam_skin();
     let ink = LoginInk::new(steam_skin, &f.t);
@@ -2668,6 +2784,18 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
         y += tile.y + gap;
     }
 
+    let owners = accounts.iter().map(|account| account.steam_id);
+    let prior_anchor = saved_anchor_owner(owners.clone(), initial_focus, offline, previous_anchor);
+    let anchor = saved_anchor_owner(owners, bp.focus.current, offline, prior_anchor);
+    if super::handoff::focused(ui.ctx()) && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard() {
+        ui.ctx().data_mut(|d| {
+            if let Some(owner) = anchor {
+                d.insert_temp(anchor_key, owner);
+            } else {
+                d.remove::<u64>(anchor_key);
+            }
+        });
+    }
     if paged {
         // Never dispatch a simultaneous A/X against the newly exposed row.
         return bp.focus.current;
@@ -2700,9 +2828,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
     }
 
     if toggle || (!offline && f.y && f.app.login.bp_forget_confirm.is_none()) {
-        f.app.login.saved_focus = accounts.iter()
-            .find(|a| bp.focus.current == Some(saved_tile_id(Some(a.steam_id), offline)))
-            .map(|a| a.steam_id);
+        f.app.login.saved_focus = anchor;
         f.app.login.toggle_offline();
         f.app.state.last_error = None;
         ui.ctx().request_repaint();
@@ -2714,6 +2840,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
             .as_ref()
             .is_some_and(|(a, id, expires)| a == &account && *id == owner && f.now < *expires);
         if confirmed {
+            clear_saved_anchor(ui.ctx());
             crate::login::forget_saved_account(f.app, &account, owner);
             retire_picker_draft(&mut f.app.login);
             retire_login_ui(bp, f.app);
@@ -2723,16 +2850,39 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
         }
     } else if let Some(SavedPick::Login(account, owner)) = pick {
         if crate::login::queue_saved_pick(f.app, account, owner) {
+            clear_saved_anchor(ui.ctx());
             retire_picker_draft(&mut f.app.login);
             retire_login_ui(bp, f.app);
         }
         ui.ctx().request_repaint();
     } else if matches!(pick, Some(SavedPick::Add)) {
+        clear_saved_anchor(ui.ctx());
         f.app.login.open_add_account();
         retire_login_ui(bp, f.app);
     }
 
     (count > 0).then(|| saved_tile_id(accounts.get(first_row * per_row).map(|a| a.steam_id), offline)).or(Some(toggle_id))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_saved_back_and_pointer_toggle_restore_the_exact_visible_owner() {
+    let online_owner = saved_tile_id(Some(42), false);
+    let offline_back = Id::unique(("bp-login-offline", true));
+    let anchor = saved_anchor_owner([7, 42, 8].into_iter(), Some(online_owner), false, None);
+    assert_eq!(anchor, Some(42));
+    let returned = saved_anchor_owner([7, 8, 42].into_iter(), Some(offline_back), true, anchor);
+    assert_eq!(returned, Some(42));
+    let new_focus = saved_tile_id(Some(8), true);
+    assert_eq!(saved_anchor_owner([7, 8, 42].into_iter(), Some(new_focus), true, anchor), Some(8));
+    for owners in [[7, 8, 9], [42, 7, 42]] {
+        assert_eq!(saved_anchor_owner(owners.into_iter(), Some(offline_back), true, anchor), None);
+    }
+    // The restored identity is last after the refresh and can’t remain on
+    // the prior page when the visible-column budget falls to one.
+    let columns = saved_columns(320.0, 1.5);
+    assert_eq!(columns, 1);
+    assert_eq!(saved_first_row(0, Some(2 / columns), 3, 1), 2);
 }
 
 #[cfg(test)]

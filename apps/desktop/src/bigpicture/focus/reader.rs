@@ -47,21 +47,45 @@ impl Offers {
 }
 
 #[derive(Clone)]
-struct Pass { stamp: Stamp, enabled: bool, scope: Option<Scope>, offers: Offers, final_label: Option<Utterance> }
+struct Pass {
+    stamp: Stamp,
+    enabled: bool,
+    scope: Option<Scope>,
+    offers: Offers,
+    final_label: Option<Utterance>,
+    empty_selection: bool,
+}
+
+#[derive(Clone)]
+struct Pickup {
+    gap_frame: u64,
+    previous: Utterance,
+}
+
 #[derive(Clone, Default)]
-struct Arbiter { pass: Option<Pass>, last: Option<Utterance>, completed: Option<Stamp> }
+struct Arbiter {
+    pass: Option<Pass>,
+    last: Option<Utterance>,
+    // Dedupe only: this witness can never supply the next utterance.
+    pickup: Option<Pickup>,
+    completed: Option<Stamp>,
+}
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) enum Effect { None, Cancel, Speak(String) }
 
 impl Arbiter {
     fn begin(&mut self, stamp: Stamp, enabled: bool) {
-        self.pass = Some(Pass { stamp, enabled, scope: None, offers: Offers::default(), final_label: None });
+        self.pass = Some(Pass {
+            stamp, enabled, scope: None, offers: Offers::default(), final_label: None,
+            empty_selection: false,
+        });
     }
     fn layer(&mut self, stamp: Stamp, scope: Option<Scope>) {
         if let Some(pass) = self.pass.as_mut().filter(|p| p.stamp == stamp) {
             pass.scope = scope.filter(|_| pass.enabled);
             pass.offers = Offers::default();
             pass.final_label = None;
+            pass.empty_selection = false;
         }
     }
     fn offer(&mut self, stamp: Stamp, id: Id, focused: bool, label: &str) {
@@ -71,6 +95,7 @@ impl Arbiter {
     }
     fn select(&mut self, stamp: Stamp, actual: Option<(Scope, Id)>) {
         if let Some(pass) = self.pass.as_mut().filter(|p| p.stamp == stamp) {
+            pass.empty_selection = actual.is_none();
             pass.final_label = actual.filter(|(scope, _)| pass.enabled && pass.scope == Some(*scope))
                 .and_then(|(scope, id)| pass.offers.choose(scope, id));
         }
@@ -84,18 +109,38 @@ impl Arbiter {
             return Effect::None;
         }
         if self.completed == Some(stamp) { return Effect::None }
-        self.completed = Some(stamp);
-        let next = self.pass.take().filter(|p| p.stamp == stamp && p.enabled && focused)
-            .and_then(|p| p.final_label);
-        if self.last == next { return Effect::None }
-        self.last = next;
-        match self.last.as_ref() {
-            Some(label) => Effect::Speak(label.label.clone()),
-            None => Effect::Cancel,
+        let previous = self.completed.replace(stamp);
+        let mut pass = self.pass.take().filter(|p| p.stamp == stamp && p.enabled);
+        let pickup = self.pickup.take();
+        if let Some(next) = pass.as_mut().and_then(|p| p.final_label.take()) {
+            let repeated = self.last.as_ref() == Some(&next)
+                || pickup.is_some_and(|p| {
+                    p.gap_frame.checked_add(1) == Some(stamp.frame) && p.previous == next
+                });
+            let effect = if repeated { Effect::None } else { Effect::Speak(next.label.clone()) };
+            self.last = Some(next);
+            return effect;
         }
+
+        let Some(last) = self.last.take() else { return Effect::None };
+        // A same-owner retained pass can have no fully visible focus while
+        // layout catches up. Cancel speech now, but remember the exact prior
+        // public scope/row/text across one such frame. Missing or mismatched
+        // ownership, an unselected pass, or any offered target is not proof
+        // of this narrow pickup opportunity.
+        if previous.is_some_and(|p| p.frame.checked_add(1) == Some(stamp.frame))
+            && pass.is_some_and(|p| {
+                p.empty_selection && p.scope == Some(last.scope)
+                    && p.offers.rows.is_empty() && !p.offers.ambiguous
+            })
+        {
+            self.pickup = Some(Pickup { gap_frame: stamp.frame, previous: last });
+        }
+        Effect::Cancel
     }
     fn retire(&mut self) -> Effect {
         self.pass = None;
+        self.pickup = None;
         if self.last.take().is_some() { Effect::Cancel } else { Effect::None }
     }
 }
@@ -176,6 +221,125 @@ mod tests {
     fn paint(a: &mut Arbiter, t: Stamp, s: Scope, id: Id, text: &str, enabled: bool) {
         a.begin(t, enabled); a.layer(t, Some(s)); a.offer(t, id, true, text); a.select(t, Some((s,id)));
     }
+    fn ui_frame(
+        ctx: &Context, owner: Option<Scope>, offered: Option<(Id, &str)>,
+        current: Option<(Scope, Id)>,
+    ) -> Effect {
+        let mut effect = Effect::None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            begin(ctx, true);
+            begin_layer(ctx, owner);
+            if let Some((id, label)) = offered {
+                offer_reader_label(ctx, id, true, label);
+            }
+            select(ctx, current);
+            effect = end(ctx, true);
+        }).textures_delta.clear();
+        effect
+    }
+
+    #[test]
+    fn w52_reader_pickup_same_visible_target_only_keeps_the_prior_announcement() {
+        let ctx = Context::default();
+        let page = scope(Layer::Page);
+        let row = Id::new("w52-public-text-size-fixture");
+        let first = "UI Text Scale 120%";
+        let changed = "UI Text Scale 130%";
+        let visible = |scope, id, label| {
+            ui_frame(&ctx, Some(scope), Some((id, label)), Some((scope, id)))
+        };
+        let clipped = |scope| ui_frame(&ctx, Some(scope), None, None);
+
+        assert_eq!(visible(page, row, first), Effect::Speak(first.into()));
+        assert_eq!(clipped(page), Effect::Cancel);
+        assert_eq!(visible(page, row, first), Effect::None);
+        assert_eq!(visible(page, row, first), Effect::None);
+
+        assert_eq!(clipped(page), Effect::Cancel);
+        assert_eq!(visible(page, row, changed), Effect::Speak(changed.into()));
+
+        let other_row = Id::new("w52-public-other-row");
+        assert_eq!(clipped(page), Effect::Cancel);
+        assert_eq!(visible(page, other_row, changed), Effect::Speak(changed.into()));
+
+        let revisit = Scope { visit: page.visit + 1, ..page };
+        assert_eq!(clipped(page), Effect::Cancel);
+        assert_eq!(visible(revisit, other_row, changed), Effect::Speak(changed.into()));
+
+        let menu = Scope { layer: Layer::Menu, ..revisit };
+        assert_eq!(clipped(menu), Effect::Cancel);
+        assert_eq!(visible(revisit, other_row, changed), Effect::Speak(changed.into()));
+        assert_eq!(visible(menu, other_row, changed), Effect::Speak(changed.into()));
+        assert_eq!(visible(menu, other_row, changed), Effect::None);
+    }
+
+    #[test]
+    fn w52_reader_pickup_is_bounded_and_never_supplies_stale_speech() {
+        let page = scope(Layer::Page);
+        let id = Id::new("w52-public-scale-fixture");
+        let label = "Public scale";
+
+        // A late cover that masks a visible offer, a known different focus,
+        // duplicate ambiguity, and a pass with no final selection all keep
+        // cancellation fail-closed and cannot carry a pickup witness.
+        for fenced in ["covered", "different", "ambiguous", "unselected", "no-scope", "disabled"] {
+            let mut a = Arbiter::default();
+            paint(&mut a, stamp(1,1), page, id, label, true);
+            assert_eq!(a.end(stamp(1,1), true, true), Effect::Speak(label.into()));
+            let gap = stamp(2,2);
+            a.begin(gap, fenced != "disabled");
+            a.layer(gap, (fenced != "no-scope").then_some(page));
+            match fenced {
+                "covered" | "ambiguous" => {
+                    a.offer(gap, id, true, label);
+                    if fenced == "ambiguous" { a.offer(gap, id, true, "Different public label"); }
+                    a.select(gap, None);
+                }
+                "different" => a.select(gap, Some((page, Id::new("different target")))),
+                "unselected" => {}
+                _ => a.select(gap, None),
+            }
+            assert_eq!(a.end(gap, true, true), Effect::Cancel, "{fenced}");
+            assert!(a.pickup.is_none(), "{fenced}");
+            paint(&mut a, stamp(3,3), page, id, label, true);
+            assert_eq!(a.end(stamp(3,3), true, true), Effect::Speak(label.into()), "{fenced}");
+        }
+
+        for lost in ["second-gap", "skipped-frame", "retire", "lost-window", "changed-login", "changed-owner"] {
+            let mut a = Arbiter::default();
+            paint(&mut a, stamp(1,1), page, id, label, true);
+            assert_eq!(a.end(stamp(1,1), true, true), Effect::Speak(label.into()));
+            let gap = stamp(2,2);
+            a.begin(gap, true);
+            a.layer(gap, Some(page));
+            a.select(gap, None);
+            assert_eq!(a.end(gap, true, true), Effect::Cancel);
+            let mut next = stamp(3,3);
+            let mut owner = page;
+            match lost {
+                "second-gap" => {
+                    a.begin(next, true);
+                    a.layer(next, Some(page));
+                    a.select(next, None);
+                    assert_eq!(a.end(next, true, true), Effect::None);
+                    next = stamp(4,4);
+                }
+                "skipped-frame" => next = stamp(4,4),
+                "retire" => assert_eq!(a.retire(), Effect::None),
+                "lost-window" => {
+                    assert_eq!(a.end(next, false, false), Effect::None);
+                    next = stamp(3,4);
+                }
+                "changed-login" => owner.login += 1,
+                "changed-owner" => owner.owner += 1,
+                _ => unreachable!(),
+            }
+            paint(&mut a, next, owner, id, label, true);
+            assert_eq!(a.end(next, true, true), Effect::Speak(label.into()), "{lost}");
+        }
+    }
+
     #[test]
     fn w50_reader_retained_dedupe_layout_discard_and_value_change() {
         let mut a = Arbiter::default(); let id = Id::new("fixture"); let s = scope(Layer::Page);

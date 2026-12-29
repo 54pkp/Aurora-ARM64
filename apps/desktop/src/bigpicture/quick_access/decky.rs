@@ -105,6 +105,32 @@ pub(super) fn dedicated_session() -> bool {
     *ENABLED.get_or_init(|| cfg!(target_arch = "aarch64") && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1"))
 }
 
+/// The performance page uses the same owner-bound in-memory book and
+/// sanitizer. Do not expose Library or a disk-backed fallback to the drawer.
+pub(super) fn performance_launch_options(f: &mut Frame<'_>, app: model::AppId) -> Option<String> {
+    context::read_launch_options(f, Some(app))
+}
+
+// Management only consumes the app ID. Preserve its tuple type without
+// retaining any launch command in the UI context.
+fn publish_management_app(ctx: &egui::Context, app: Option<model::AppId>) {
+    ctx.data_mut(|d| d.insert_temp(
+        Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY), (app, None::<String>),
+    ));
+}
+
+#[test]
+fn w52_management_fallback_retains_only_the_app() {
+    let ctx = egui::Context::default();
+    let key = Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY);
+    ctx.data_mut(|d| d.insert_temp(key, (Some(42_u32), Some(String::from("old")))));
+    for app in [Some(42), Some(43), None] {
+        publish_management_app(&ctx, app);
+        let cached = ctx.data(|d| d.get_temp::<(Option<model::AppId>, Option<String>)>(key));
+        assert_eq!(cached, Some((app, None)));
+    }
+}
+
 fn isolated_probe() -> bool {
     static ISOLATED: OnceLock<bool> = OnceLock::new();
     *ISOLATED.get_or_init(|| std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1"))
@@ -954,8 +980,29 @@ impl Panel {
         )).unwrap_or_else(|| self.aux.perf_store.active_profile(active_app));
         // Profile equality is its content revision: unrelated repaint ticks are not.
         let key = (active_app, self.snapshot_rev, active_profile, current.2, current.3);
-        if self.overlap_key != Some(key) {
+        use super::framegen_status::{PipelinePreferenceScope, current_pipeline_preference,
+            game_pipeline_intent, publish_pipeline_preference};
+        let preference_now = Instant::now();
+        let preference_scope = if rows.active && context_ready && !self.fixture && !f.app.demo
+            && !f.app.exiting && !isolated_probe() && current.3 && !rows.ui.ctx().will_discard() {
+            match target {
+                crate::bigpicture::Playback::Steam(app) if f.app.state.playing == Some(app)
+                    && f.app.state.launching.is_none() =>
+                    super::super::qam_visible_configure_generation(rows.ui.ctx(), true).and_then(|configure|
+                        PipelinePreferenceScope::new(f.app.state.steam_id,f.app.state.launch_epoch,
+                            app,f.app.state.playing_revision,rows.ui.ctx().viewport_id(),configure)),
+                _ => None,
+            }
+        } else { None };
+        let preference_refresh = preference_scope.is_some_and(|scope|
+            current_pipeline_preference(rows.ui.ctx(),scope,preference_now).is_none());
+        if preference_scope.is_none() {
+            publish_pipeline_preference(rows.ui.ctx(),None,None,preference_now);
+        }
+        if self.overlap_key != Some(key) || preference_refresh {
             let options = context::read_launch_options(f, active_app);
+            publish_pipeline_preference(rows.ui.ctx(),preference_scope,
+                options.as_deref().map(game_pipeline_intent),preference_now);
             let snap = self.snapshot.as_ref()?;
             self.overlap_notices = if !snap.local.unavailable && !self.fixture {
                 let plugins = collect_active_plugin_names(&snap.local, snap.runtime.is_ok());
@@ -964,9 +1011,7 @@ impl Panel {
                     armada_tweaks_active: self.aux.armada_tweaks_active,
                 })
             } else { Vec::new() };
-            rows.ui.ctx().data_mut(|d| d.insert_temp(
-                Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY), (active_app, options),
-            ));
+            publish_management_app(rows.ui.ctx(), active_app);
             self.overlap_key = Some(key);
         }
         let snapshot = self.snapshot.as_ref()?;

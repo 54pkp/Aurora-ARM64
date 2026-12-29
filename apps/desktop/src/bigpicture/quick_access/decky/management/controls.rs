@@ -577,6 +577,7 @@ pub(super) fn list(
 
 fn plugin_list(rows: &mut DrawerRows<'_>, catalog: &Catalog, filter: &SearchTerms) -> Option<Intent> {
     let mut shown = false;
+    let mut ambiguous = false;
     for (index, entry) in catalog.entries().iter().enumerate() {
         let data = catalog.facts(entry);
         if !filter.matches([entry.name.as_str()].into_iter().chain(entry.version.as_deref()).chain(data.author)) {
@@ -603,7 +604,15 @@ fn plugin_list(rows: &mut DrawerRows<'_>, catalog: &Catalog, filter: &SearchTerm
         } else {
             status(entry)
         };
-        if summary(rows, selected_id(entry), icon, &entry.name, row_status, &data.summary(), true) {
+        let id = selected_id(entry);
+        let unique = unique_row(catalog.entries(), id);
+        ambiguous |= !unique;
+        let was_active = rows.active;
+        rows.active &= unique;
+        let activated = summary(rows, if unique { id } else { id.with(("ambiguous-loader", index)) },
+            icon, &entry.name, row_status, &data.summary(), true);
+        rows.active = was_active;
+        if activated && unique {
             return Some(Intent::Select(Selection::Loader(index)));
         }
     }
@@ -617,20 +626,30 @@ fn plugin_list(rows: &mut DrawerRows<'_>, catalog: &Catalog, filter: &SearchTerm
         }
         shown = true;
         let read_only = staging::is_npu_locked(&plugin.name);
-        if summary(
+        let id = local_id(plugin);
+        let unique = catalog.local.plugins.iter().filter(|p| local_id(p) == id).count() == 1;
+        ambiguous |= !unique;
+        let was_active = rows.active;
+        rows.active &= unique;
+        let activated = summary(
             rows,
-            local_id(plugin),
+            if unique { id } else { id.with(("ambiguous-local", i)) },
             if read_only { icons::LOCK } else { icons::PUZZLE },
             &plugin.name,
             if read_only { t!("Read-only") } else { t!("Not listed by Loader") },
             &data.summary(),
             true,
-        ) {
+        );
+        rows.active = was_active;
+        if activated && unique {
             return Some(Intent::Select(Selection::Local(i)));
         }
     }
     if !shown && !filter.is_empty() {
         rows.note(t!("No results"));
+    }
+    if ambiguous {
+        rows.note(t!("The plugin or its settings could not be verified. Refresh the list."));
     }
     None
 }
@@ -1167,6 +1186,17 @@ pub(super) fn validate_rollback_target(
 }
 
 impl Catalog {
+    pub(super) fn visible_row_id(&self, id: Id, filter: &SearchTerms) -> Option<Id> {
+        // A refresh may retain the manifest but replace author/filter fields.
+        // Verify the actually visible current row, not yesterday's focus ID.
+        let mut rows = (0..self.entries().len()).map(Selection::Loader)
+            .chain((0..self.local.plugins.len()).map(Selection::Local))
+            .filter(|selected| selected.id(self) == Some(id))
+            .filter_map(|selected| self.visible_plugin_row(selected, filter));
+        let first = rows.next()?;
+        rows.next().is_none().then_some(first)
+    }
+
     pub(super) fn visible_plugin_row(&self, selected: Selection, filter: &SearchTerms) -> Option<Id> {
         match selected {
             Selection::Loader(i) => {

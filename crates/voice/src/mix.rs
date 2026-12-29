@@ -52,8 +52,10 @@ struct Speaker {
     decoder: Option<Decoder>,
     queue: BTreeMap<u64, QueuedPacket>,
     last_mix: Option<Instant>,
+    // Playout estimate. On an empty queue PLC can run ahead of the sender.
     next: Option<u64>,
-    // Survives idle; reject late replay, not merely next-cursor duplicates.
+    // Only observed packets and gaps confirmed by a later packet are final.
+    // Keep this floor across idle, mute and other cuts to reject late replay.
     played_through: Option<u64>,
     decoded: VecDeque<f32>,
     concealed: u32,
@@ -124,7 +126,6 @@ impl Speaker {
             || p.len() > MAX_PACKET_BYTES
             || seq == u64::MAX
             || self.played_through.is_some_and(|last| seq <= last)
-            || self.next.is_some_and(|n| seq < n)
             || self.queue.contains_key(&seq)
         {
             return;
@@ -184,9 +185,18 @@ impl Speaker {
         };
         // Bound both contiguous loss and a hostile or long sequence jump.
         if let Some(&first) = self.queue.keys().next() {
+            // PTT release sends no packets and consumes no sequence numbers.
+            // Only speculative empty-queue PLC can be ahead of an admitted
+            // packet. Resolve it at pull time so a reordered pair stays intact.
+            next = next.min(first);
             if first > next
                 && (first - next > u64::from(MAX_CONCEAL) || self.concealed >= MAX_CONCEAL)
             {
+                // A predictor reset clears decoded PCM. Finish this speaker's
+                // valid short tail now and start the new segment next tick.
+                if !self.decoded.is_empty() {
+                    return false;
+                }
                 self.played_through = first.checked_sub(1);
                 if !self.reset_decoder() {
                     return false;
@@ -203,6 +213,7 @@ impl Speaker {
             return false;
         };
         let mut pcm = [0f32; MAX_DECODED];
+        let confirmed = !self.queue.is_empty();
         let n = if let Some(packet) = self.queue.remove(&next) {
             self.concealed = 0;
             decoder.decode(&packet.payload, &mut pcm)
@@ -213,7 +224,13 @@ impl Speaker {
                 None => decoder.conceal(&mut pcm),
             }
         };
-        self.advance(next);
+        if confirmed {
+            // Includes FEC/PLC for a known gap. Never accept its late original.
+            self.advance(next);
+        } else {
+            // Speculation advances playout only. MAX is a reserved sequence.
+            self.next = Some(next.saturating_add(1).min(u64::MAX - 1));
+        }
         match n {
             Ok(n) if n > 0 && n <= MAX_DECODED => {
                 self.decoded.extend(&pcm[..n]);
@@ -228,7 +245,6 @@ impl Speaker {
     }
     fn mix_into(&mut self, out: &mut [f32]) {
         // A malformed or short packet cannot cause unbounded callback work.
-        let mut short_tail = false;
         for _ in 0..MAX_QUEUE {
             if self.decoded.len() >= FRAME {
                 break;
@@ -237,8 +253,7 @@ impl Speaker {
             // queue here does not prove the next sequence is lost: a whole
             // PLC frame would advance its cursor early and spill into the
             // next tick. Leave the cursor and predictor for the next pull.
-            if !self.decoded.is_empty() && self.queue.is_empty() && self.next.is_some() {
-                short_tail = true;
+            if !self.decoded.is_empty() && (self.queue.is_empty() || self.next.is_none()) {
                 break;
             }
             if !self.decode_next() {
@@ -246,10 +261,8 @@ impl Speaker {
             }
         }
         let samples = self.decoded.len().min(FRAME);
-        if samples < FRAME && !short_tail {
-            if self.next.is_none() {
-                self.decoded.clear();
-            }
+        let short_tail = samples < FRAME;
+        if samples == 0 {
             self.talking = self.talking.saturating_sub(1);
             return;
         }
@@ -452,6 +465,102 @@ mod tests {
         m.pull(&mut out);
         out
     }
+    #[test]
+    fn w52_ptt_resume_keeps_first_real_packets_after_empty_queue_concealment() {
+        let p = packets(4);
+        for pause in [1, MAX_CONCEAL, MAX_CONCEAL + 1, MAX_CONCEAL + TALKING_HOLD] {
+            let mut m = Mixer::new(1.0);
+            m.push(7, 10, &p[0]);
+            m.push(7, 11, &p[1]);
+            pull(&mut m);
+            pull(&mut m);
+            for _ in 0..pause {
+                pull(&mut m);
+            }
+            assert_eq!(m.speakers[&7].played_through, Some(11));
+            m.push(7, 11, &p[1]);
+            m.push(7, 13, &p[3]);
+            m.push(7, 12, &p[2]);
+            assert_eq!(m.speakers[&7].queue.len(), 2);
+            for seq in [12, 13] {
+                assert!(rms(&pull(&mut m)) > 0.0);
+                assert_eq!(m.speakers[&7].played_through, Some(seq));
+                assert_eq!(m.speakers[&7].concealed, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_speculation_at_sequence_limit_keeps_the_last_usable_short_packet() {
+        let [first, short, second] = short_opus_sequence();
+        let mut m = Mixer::new(1.0);
+        m.push(7, u64::MAX - 3, &first);
+        m.push(7, u64::MAX - 2, &second);
+        pull(&mut m);
+        pull(&mut m);
+        for _ in 0..MAX_CONCEAL {
+            pull(&mut m);
+        }
+        assert_eq!(m.speakers[&7].next, Some(u64::MAX - 1));
+        assert_eq!(m.speakers[&7].played_through, Some(u64::MAX - 2));
+        m.push(7, u64::MAX, &first);
+        m.push(7, u64::MAX - 1, &short);
+        let last = pull(&mut m);
+        assert!(rms(&last[..FRAME / 2]) > 0.0);
+        assert_eq!(last[FRAME / 2..], [0.0; FRAME / 2]);
+        assert_eq!(m.speakers[&7].played_through, Some(u64::MAX - 1));
+        assert_eq!(m.speakers[&7].next, None);
+        m.push(7, u64::MAX - 1, &short);
+        assert!(m.speakers[&7].queue.is_empty());
+        assert_eq!(pull(&mut m), [0.0; FRAME]);
+    }
+
+    #[test]
+    fn w52_empty_plc_counts_once_when_later_packets_confirm_a_gap() {
+        let p = packets(5);
+        let mut m = Mixer::new(1.0);
+        m.push(7, 10, &p[0]);
+        m.push(7, 11, &p[1]);
+        pull(&mut m);
+        pull(&mut m);
+        pull(&mut m); // speculative 12
+        m.push(7, 14, &p[4]);
+        pull(&mut m); // recover 13 from 14, not a second 12
+        assert_eq!(m.speakers[&7].played_through, Some(13));
+        assert_eq!(m.speakers[&7].concealed, 2);
+        m.push(7, 12, &p[2]);
+        m.push(7, 13, &p[3]);
+        assert_eq!(m.speakers[&7].queue.len(), 1);
+        pull(&mut m);
+        assert_eq!(m.speakers[&7].played_through, Some(14));
+    }
+
+    #[test]
+    fn w52_short_pcm_precedes_discontinuous_restart_or_damaged_packet() {
+        let [first, short, restart] = short_opus_sequence();
+        for damaged in [false, true] {
+            let mut m = Mixer::new(1.0);
+            let mut reference = Mixer::new(1.0);
+            for mix in [&mut m, &mut reference] {
+                mix.push(7, 9, &first);
+                mix.push(7, 10, &short);
+                pull(mix);
+                mix.speakers.insert(8, Speaker::new(1.0));
+                mix.speakers.get_mut(&8).unwrap().decoded.extend([0.125; FRAME]);
+            }
+            if damaged {
+                m.push(7, 11, &[0x03]); // Opus code 3 requires a frame count byte
+            }
+            m.push(7, 1000, &restart);
+            let tail = pull(&mut reference);
+            assert!(tail[..FRAME / 2].iter().any(|&v| v != 0.125));
+            assert_eq!(pull(&mut m), tail);
+            assert!(m.speakers[&7].queue.contains_key(&1000));
+            assert!(rms(&pull(&mut m)) > 0.0);
+            assert_eq!(m.speakers[&7].played_through, Some(1000));
+        }
+    }
+
     #[test]
     fn w52_lone_prebuffer_expires_even_with_regular_pulls_and_duplicate_arrivals() {
         let p = packets(3);

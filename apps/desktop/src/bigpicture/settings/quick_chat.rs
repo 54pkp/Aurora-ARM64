@@ -329,14 +329,60 @@ pub(in crate::bigpicture) fn keyboard_input(bp: &mut BigPicture, f: &Frame, ctx:
     Some(nav)
 }
 
+fn edit_physical_draft(
+    state: &mut osk::OskState, text: &mut String, ctx: &egui::Context, chinese_ui: bool,
+) {
+    // The shared editor drains accepted events. Count only that receipt:
+    // a Pinyin correction can change candidates without changing text.
+    let events = ctx.input(|input| input.events.len());
+    osk::edit_template_search_physical(state, text, ctx, chinese_ui);
+    if ctx.input(|input| input.events.len()) < events {
+        // Preserve the existing OSK Cancel path but retire competing Save
+        // and other soft presses before they can compose or publish.
+        state.reserve_physical_draft_frame(ctx);
+    }
+}
+
+fn apply_draft_actions(
+    state: &mut osk::OskState, text: &mut String, ctx: &egui::Context,
+    actions: Vec<osk::OverlayAction>,
+) -> bool {
+    let mut edited = state.physical_draft_frame(ctx);
+    for action in actions {
+        if matches!(action, osk::OverlayAction::Copy | osk::OverlayAction::Cut |
+            osk::OverlayAction::Paste | osk::OverlayAction::Tab |
+            osk::OverlayAction::BackTab | osk::OverlayAction::FunctionKey(_)) { continue; }
+        let outcome = osk::apply_overlay_action(state, text, action, None, false);
+        edited |= outcome.changed;
+        if outcome.submitted {
+            // The visible draft must get its own fresh Save. In particular
+            // a clear must not reset the slot using a competing old press.
+            return !edited;
+        }
+    }
+    false
+}
+
 fn valid_phrase(text: &str) -> bool {
     text.len() <= MAX_BYTES && text.chars().count() <= MAX_CHARS
         && !text.chars().any(|ch| ch.is_control() || matches!(ch,
             '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
-fn new_keyboard() -> Arc<Mutex<osk::OskState>> {
-    Arc::new(Mutex::new(osk::OskState::local_draft()))
+/// Reject the whole edit, but keep the exact local caret, selection and OSK
+/// navigation state. Replacing OskState here reopens at the wrong end of a
+/// long multilingual phrase and loses the control the user just touched.
+fn reject_invalid_edit(
+    state: &mut osk::OskState, text: &mut String, prior: &str, cursor: (usize, bool),
+) -> bool {
+    if valid_phrase(text) { return false; }
+    prior.clone_into(text);
+    // Cancel candidate/confirmation state and any pending pointer release.
+    // A rejected edit must never become the next frame's Save or Emoji Recent.
+    state.retire_for_physical_text();
+    state.clear_emoji_recent();
+    (state.caret, state.selected_all) = cursor;
+    true
 }
 
 fn save_draft(view: &Visit, draft: &Draft) -> std::io::Result<()> {
@@ -432,12 +478,13 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     let prior = draft.text.clone();
     state.configure_private_field_pinyin(true, i18n::language() == i18n::Lang::SimplifiedChinese);
     state.sync_target(field_id(draft.slot), &draft.text);
+    let prior_cursor = (state.caret, state.selected_all);
     let can_input = !preedit_back_draining && view.pass.frame > draft.opened_frame
         && draft.preedit_back_frame != Some(view.pass.frame)
         && !ctx.will_discard() && ctx.current_pass_index() == 0;
     // Local composition without external clipboard or chat assets.
     if can_input {
-        osk::edit_template_search_physical(&mut state, &mut draft.text, ctx,
+        edit_physical_draft(&mut state, &mut draft.text, ctx,
             i18n::language() == i18n::Lang::SimplifiedChinese);
     }
     // Reserve the same live context geometry the actual OSK will use,
@@ -460,13 +507,7 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     let mut submit = false;
     if can_input {
-        for action in actions {
-            if matches!(action, osk::OverlayAction::Copy | osk::OverlayAction::Cut |
-                osk::OverlayAction::Paste | osk::OverlayAction::Tab |
-                osk::OverlayAction::BackTab | osk::OverlayAction::FunctionKey(_)) { continue; }
-            let outcome = osk::apply_overlay_action(&mut state, &mut draft.text, action, None, false);
-            if outcome.submitted { submit = true; break; }
-        }
+        submit = apply_draft_actions(&mut state, &mut draft.text, ctx, actions);
     } else {
         draft.text = prior.clone();
         // Render-only/discarded passes cannot leave a press or deferred
@@ -478,20 +519,14 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     // Entire attempted edit is rejected rather than truncating a Unicode
     // sequence or accepting a prefix. Do not submit it in the same frame.
-    if !valid_phrase(&draft.text) {
-        draft.text = prior.clone();
+    if reject_invalid_edit(&mut state, &mut draft.text, &prior, prior_cursor) {
         draft.failed = true;
         submit = false;
-        drop(state);
-        draft.keyboard = new_keyboard();
-        paint_draft_card(ui, f, screen, keyboard, top, draft.slot, &draft.text,
-            draft.text.chars().count(), false);
-    } else {
-        let caret = state.caret;
-        let selected_all = state.selected_all;
-        drop(state);
-        paint_draft_card(ui, f, screen, keyboard, top, draft.slot, &draft.text, caret, selected_all);
+        state.reserve_physical_draft_frame(ctx);
     }
+    let (caret, selected_all) = (state.caret, state.selected_all);
+    drop(state);
+    paint_draft_card(ui, f, screen, keyboard, top, draft.slot, &draft.text, caret, selected_all);
     if submit {
         // Recheck the actual live owner and pass after the local edit. The
         // PREFS CAS also revalidates the private version witness and returns
@@ -545,6 +580,92 @@ mod tests {
         assert!(!valid_phrase(&"a".repeat(257)));
         for invalid in ["a\nb", "a\u{0085}", "a\u{2028}b", "a\u{202e}b", "a\u{2066}b"] {
             assert!(!valid_phrase(invalid));
+        }
+    }
+
+    #[test]
+    fn w52_quick_chat_physical_input_reserves_save_even_during_preedit() {
+        for composing in [false, true] {
+            let ctx = egui::Context::default();
+            let mut state = osk::OskState::local_draft();
+            let mut text = "草稿".to_owned();
+            state.sync_target(field_id(0), &text);
+            state.configure_private_field_pinyin(true, composing);
+            let event = if composing {
+                let mut spelling = crate::bigpicture::pinyin::Pinyin::default();
+                for ch in "ni".chars() { spelling.push(ch); }
+                state.retry_rejected_word(spelling.spelling(), &[osk::OverlayAction::Char('拟')]);
+                assert!(state.composing());
+                egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: Some(egui::Key::Backspace),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }
+            } else {
+                egui::Event::Text("n".into())
+            };
+            let mut frame = ctx.run_ui(egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            }, |ui| {
+                edit_physical_draft(&mut state, &mut text, ui.ctx(), composing);
+                assert!(state.physical_draft_frame(ui.ctx()));
+                assert_eq!(state.composing(), composing);
+                assert_eq!(text.as_str(), if composing { "草稿" } else { "草稿n" });
+                assert!(!apply_draft_actions(&mut state, &mut text, ui.ctx(),
+                    vec![osk::OverlayAction::Submit]));
+            });
+            frame.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_quick_chat_clear_requires_fresh_save_after_edit() {
+        use osk::OverlayAction::{ForwardDelete, SelectAll, Submit};
+        let ctx = egui::Context::default();
+        let mut state = osk::OskState::local_draft();
+        let mut text = "合成草稿".to_owned();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            state.sync_target(field_id(0), &text);
+            assert!(!apply_draft_actions(&mut state, &mut text, ui.ctx(),
+                vec![SelectAll, ForwardDelete, Submit]));
+            assert!(text.is_empty());
+        });
+        frame.textures_delta.clear();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(apply_draft_actions(&mut state, &mut text, ui.ctx(), vec![Submit]));
+        });
+        frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_quick_chat_rejected_mixed_script_edit_keeps_caret_and_selection() {
+        use osk::OverlayAction::{Char, Submit};
+        let ctx = egui::Context::default();
+        let slot = field_id(6);
+        let key = Id::unique("synthetic-emoji-key");
+        let prefix = "合成👩\u{200d}💻 e\u{301} العربية";
+        let before = format!("{prefix}{}", "x".repeat(MAX_CHARS - prefix.chars().count()));
+        assert!(valid_phrase(&before));
+        let mut state = osk::OskState::local_draft();
+        let mut text = before.clone();
+        state.sync_target(slot, &text);
+        state.focus.current = Some(key);
+
+        for (cursor, rejected) in [((5, false), '🙂'), ((MAX_CHARS, true), '\u{202e}')] {
+            (state.caret, state.selected_all) = cursor;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(!apply_draft_actions(&mut state, &mut text, ui.ctx(), vec![Char(rejected), Submit]));
+                assert!(!valid_phrase(&text));
+                assert!(reject_invalid_edit(&mut state, &mut text, &before, cursor));
+                state.sync_target(slot, &text);
+                assert_eq!(text, before);
+                assert_eq!((state.caret, state.selected_all), cursor);
+                assert_eq!(state.focus.current, Some(key));
+            });
+            output.textures_delta.clear();
         }
     }
 

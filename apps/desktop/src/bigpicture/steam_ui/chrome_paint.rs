@@ -557,7 +557,9 @@ struct Re5Indicators {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Re5Cells {
-    left: Re5Left, controller: Option<Rect>, settings: Option<Rect>,
+    left: Re5Left,
+    nominal_unit: f32,
+    controller: Option<Rect>, settings: Option<Rect>,
     support: Option<Rect>, chat: Option<Rect>, party: Option<Rect>, avatar_hit: Option<Rect>, battery_text: bool,
     reason: Option<Rect>, cloud_sync: Option<Rect>, recording_save: Option<Rect>,
 }
@@ -594,6 +596,16 @@ fn re5_header_layout_with_reason(
     re5_header_layout_with_activity(screen, scale, left, flags, battery_text, reason_width, Re5Activity::default())
 }
 
+const RE5_RECORDING_LANE: usize = 7;
+const RE5_BLUETOOTH_LANE: usize = 9;
+const RE5_CLOCK_LANE: usize = 12;
+const RE5_AVATAR_LANE: usize = 13;
+const RE5_AVATAR_SIDE: f32 = 32.0;
+
+fn re5_header_nominal_unit(scale: f32, bar_height: f32) -> f32 {
+    primitives::sanitize_scale(scale).min(bar_height / RE5_AVATAR_SIDE)
+}
+
 fn re5_header_layout_with_activity(
     screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicators, battery_text: bool,
     reason_width: Option<f32>, activity: Re5Activity,
@@ -615,7 +627,7 @@ fn re5_header_layout_with_activity(
         true, flags.battery, true, flags.avatar, activity.cloud_sync, activity.recording_save];
     let actionable = [true, false, true, true, false, true, false, false, true, false,
         true, true, false, true, false, false];
-    let nominal = s.min(bar.height()/32.0);
+    let nominal = re5_header_nominal_unit(s, bar.height());
     let margin = (20.0 * nominal).min(bar.width() * 0.08);
     let space = (bar.width() - margin).max(0.0);
     let mut desired = widths.map(|w| w * nominal);
@@ -623,7 +635,8 @@ fn re5_header_layout_with_activity(
     // localized clock gets space for its measured ink and both insets before
     // the smallest status cells or text need compression. Bound extreme input.
     if let Some(measured) = activity.clock_ink_width.filter(|w| w.is_finite() && *w > 0.0) {
-        desired[12] = desired[12].max((measured + 20.0 * nominal).min(240.0 * nominal));
+        let clock = &mut desired[RE5_CLOCK_LANE];
+        *clock = clock.max((measured + 20.0 * nominal).min(240.0 * nominal));
     }
     // Real connection text participates in the same allocator as every
     // badge. With no actual message the old geometry remains unchanged.
@@ -642,7 +655,9 @@ fn re5_header_layout_with_activity(
     let mut floors: [f32; 16] = std::array::from_fn(|i| {
         if !shown[i] { return 0.0; }
         desired[i].min(match i {
-            12 => 48.0, // clock, including a localized day-period suffix
+            RE5_CLOCK_LANE => 48.0, // clock, including a localized day-period suffix
+            RE5_RECORDING_LANE => (16.0 * nominal).max(12.0),
+            RE5_BLUETOOTH_LANE => (18.0 * nominal).max(12.0),
             11 if battery_text => 48.0,
             _ if actionable[i] => 32.0,
             _ => 12.0,
@@ -656,7 +671,13 @@ fn re5_header_layout_with_activity(
     // last resort; do not overlap, invent or drop a live cell.
     let reason_slack = (reason_floor - 26.0).max(0.0);
     let decoration_slack = |i: usize, floor: f32| {
-        if i != 12 && !actionable[i] { (floor - 8.0).max(0.0) } else { 0.0 }
+        if i == RE5_CLOCK_LANE || actionable[i] { return 0.0; }
+        let ink_floor = match i {
+            RE5_RECORDING_LANE => (12.0 * nominal).max(8.0),
+            RE5_BLUETOOTH_LANE => (14.0 * nominal).max(8.0),
+            _ => 8.0,
+        };
+        (floor - ink_floor).max(0.0)
     };
     let slack = floors.iter().enumerate().map(|(i, &f)| decoration_slack(i, f)).sum::<f32>()
         + reason_slack;
@@ -668,27 +689,45 @@ fn re5_header_layout_with_activity(
     let status_ideal = desired.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum::<f32>();
     let status_minimum = floors.iter().sum::<f32>();
     let minimum = status_minimum + reason_floor;
+    // The trailing gutter is not a control. Once the passive cells have
+    // given up their padding, reclaim only the missing width from that
+    // gutter before reducing every hit and its ink together. Keep the
+    // inset at the outer edge and the clock/avatar gap inside its cell.
+    let reclaimed = (minimum - allocation_space).max(0.0).min((margin - 4.0).max(0.0));
+    let margin = margin - reclaimed;
+    let allocation_space = allocation_space + reclaimed;
     // An extended localized connection reason may take unused width, but may
     // not shrink otherwise-fitting Wi-Fi, battery, clock or activity cells.
     // Preserve the real reason's minimum and the same last-resort compression
     // at extreme widths; the old stock geometry is unchanged with no reason.
     let status_space = (allocation_space - reason_floor).max(0.0);
-    // A measured long clock gets the first portion of genuine surplus;
-    // clickable and passive floors remain untouched. At stock width the
-    // final widths are exactly the old ideal widths. Never reduce an
-    // otherwise fitting cluster for the connection reason (W50 contract).
-    let surplus = (status_space-status_minimum).max(0.0);
-    let long_clock = activity.clock_ink_width.filter(|w| w.is_finite() && *w + 20.0*nominal > 86.0*nominal);
-    let clock_extra = long_clock.map_or(0.0, |w|
-        ((w*0.65 + 12.0*nominal).min(desired[12])-floors[12]).max(0.0)).min(surplus);
-    let compression = ((surplus-clock_extra) / (status_ideal-status_minimum-clock_extra).max(0.001))
-        .clamp(0.0,1.0);
+    // Protect the trailing reading and square together, after every live
+    // cell's floor is allocated. A very long clock can still use normal
+    // surplus but cannot reserve all remaining width ahead of other cells.
+    // Uncompressed geometry and the connection-reason precedence stay stock.
+    let surplus = (status_space - status_minimum).max(0.0);
+    let clock_need = (desired[RE5_CLOCK_LANE].min(128.0 * nominal) - floors[RE5_CLOCK_LANE]).max(0.0);
+    let avatar_need = if flags.avatar {
+        (desired[RE5_AVATAR_LANE] - floors[RE5_AVATAR_LANE]).max(0.0)
+    } else { 0.0 };
+    let trailing_need = clock_need + avatar_need;
+    let trailing_fit = (surplus / trailing_need.max(0.001)).min(1.0);
+    let trailing_budget = trailing_need * trailing_fit;
+    let compression = if status_space >= status_ideal { 1.0 } else {
+        ((surplus - trailing_budget) / (status_ideal - status_minimum - trailing_budget).max(0.001))
+            .clamp(0.0, 1.0)
+    };
     let reduced = (allocation_space / minimum.max(0.001)).min(1.0);
     let reason_extra = (status_space - status_ideal).max(0.0).min(reason_desired - reason_floor);
     let reason_cell_width = (reason_floor + reason_extra) * reduced;
     let cells: [f32; 16] = std::array::from_fn(|i| {
         if !shown[i] { return 0.0; }
-        let priority = if i == 12 { clock_extra } else { 0.0 };
+        if compression == 1.0 { return desired[i] * reduced; }
+        let priority = match i {
+            RE5_CLOCK_LANE => clock_need * trailing_fit,
+            RE5_AVATAR_LANE => avatar_need * trailing_fit,
+            _ => 0.0,
+        };
         (floors[i] + priority + (desired[i] - floors[i] - priority) * compression) * reduced
     });
     let css = nominal.min(cells[10] / widths[10]);
@@ -699,17 +738,20 @@ fn re5_header_layout_with_activity(
         x = (x - cells[i]).max(bar.left());
         Some(Rect::from_min_max(pos2(x, bar.top()), pos2(right, bar.bottom())))
     };
-    let avatar_hit = cell(13);
+    let avatar_hit = cell(RE5_AVATAR_LANE);
     out.avatar_rect = avatar_hit.map(|r| {
-        let side = (32.0 * css).min(r.width()).min(r.height());
+        // The clock/avatar gap belongs to this cell. Leave some separation
+        // even when the portrait cannot use its nominal side length.
+        let gap = (4.0 * nominal).min(r.width() / 8.0);
+        let side = (RE5_AVATAR_SIDE * nominal).min(r.width() - gap).min(r.height());
         Rect::from_center_size(pos2(r.right() - side * 0.5, bar.center().y), vec2(side, side))
     }).unwrap_or(Rect::NOTHING);
-    out.clock_rect = cell(12).unwrap();
+    out.clock_rect = cell(RE5_CLOCK_LANE).unwrap();
     out.battery_rect = cell(11);
     out.wifi_rect = cell(10).unwrap();
-    out.bt_rect = cell(9);
+    out.bt_rect = cell(RE5_BLUETOOTH_LANE);
     let party = cell(8);
-    out.recording_rect = cell(7);
+    out.recording_rect = cell(RE5_RECORDING_LANE);
     let recording_save = cell(15);
     let chat = cell(6);
     out.bell_rect = cell(5).unwrap_or(Rect::NOTHING);
@@ -737,8 +779,8 @@ fn re5_header_layout_with_activity(
         _ => Rect::from_min_max(bar.min, pos2(x.min(bar.left()+1069.5*css).max(bar.left()),bar.bottom())),
     };
     out.status_unit = css;
-    out.live = Some(Re5Cells { left, controller, settings, support, chat, party, avatar_hit, battery_text, reason,
-        cloud_sync, recording_save });
+    out.live = Some(Re5Cells { left, nominal_unit: nominal, controller, settings, support, chat, party,
+        avatar_hit, battery_text, reason, cloud_sync, recording_save });
     out
 }
 
@@ -1173,6 +1215,7 @@ fn paint_top_bar_with_radio_and_full(
         return;
     }
     let s = layout.status_unit;
+    let native_unit = layout.live.map_or(s, |live| live.nominal_unit);
     // This route is encoded only for uncovered Settings. Older snapshot
     // callers supplied a generic opaque flag before native chrome unified.
     let opaque = state.opaque && odin != Some(PageChrome::Settings);
@@ -1254,7 +1297,7 @@ fn paint_top_bar_with_radio_and_full(
         }
         if let Some(r) = live.settings.filter(|r| r.is_positive()) {
             let p = p.with_clip_rect(r);
-            let s = s.min(r.width().min(r.height()) / 22.0);
+            let s = native_unit.min(r.width().min(r.height()) / 22.0);
             paint_solid_top_gear(&p, r.center(), s, SpPalette::HIGH_EMPHASIS);
             p.circle_filled(r.center()+vec2(7.0,-7.0)*s, 2.5*s, SpPalette::BATTERY_LOW_YELLOW);
         }
@@ -1299,14 +1342,14 @@ fn paint_top_bar_with_radio_and_full(
     // 4. The unread marker stays within the same cell as its bell and hit.
     if state.unread_notifications > 0 && layout.bell_rect.is_positive() {
         paint_bell_cell(&p.with_clip_rect(layout.bell_rect), layout.bell_rect,
-            state.unread_notifications, state.bell_focused, s);
+            state.unread_notifications, state.bell_focused, native_unit);
     }
 
     // 5. Optional Game Recording indicator.
     if state.recording.is_visible()
         && let Some(rec_rect) = layout.recording_rect.filter(|r| r.is_positive())
     {
-        paint_recording_indicator(&p.with_clip_rect(rec_rect), rec_rect, s, state.recording);
+        paint_recording_indicator(&p.with_clip_rect(rec_rect), rec_rect, native_unit, state.recording);
     }
 
     // 6. Optional Bluetooth indicator.
@@ -1316,18 +1359,18 @@ fn paint_top_bar_with_radio_and_full(
     {
         let icon = Rect::from_center_size(
             bt_rect.center(),
-            vec2((16.0 * s).min(bt_rect.width()), (20.0 * s).min(bt_rect.height())),
+            vec2((16.0 * native_unit).min(bt_rect.width()), (20.0 * native_unit).min(bt_rect.height())),
         );
         let ink = match state.bluetooth {
             HeaderBluetooth::Connected => SpPalette::HIGH_EMPHASIS,
             _ => SpPalette::FIELD_LABEL,
         };
-        paint_bluetooth_icon(&p.with_clip_rect(bt_rect), icon, s, ink);
+        paint_bluetooth_icon(&p.with_clip_rect(bt_rect), icon, native_unit, ink);
     }
 
     // 7. Wi-Fi quarter-circle fan signal icon (unconditionally single SteamOS engine).
     if layout.wifi_rect.is_positive() {
-        paint_header_wifi(&p.with_clip_rect(layout.wifi_rect), layout.wifi_rect, wifi, s);
+        paint_header_wifi(&p.with_clip_rect(layout.wifi_rect), layout.wifi_rect, wifi, native_unit);
     }
 
     // 8. Optional Host Battery (25.5×22 CSS SVG, 0 wattage / 0 % text).
@@ -1348,12 +1391,13 @@ fn paint_top_bar_with_radio_and_full(
         }
     }
 
-    // 9. Clock (unconditionally 16 CSS px Medium inside 86 CSS px cell).
+    // 9. Clock: start at the measured font size; only its own visible
+    // ink cell, not the width of the Wi-Fi slot, can force a reduction.
     if layout.clock_rect.is_positive() && !state.clock_text.is_empty() {
         let cell = layout.clock_rect;
-        let pad_x = (10.0 * home_css_unit(s)).min(cell.width() * 0.18);
+        let pad_x = (10.0 * home_css_unit(native_unit)).min(cell.width() * 0.18);
         let inner = cell.shrink2(vec2(pad_x, 0.0));
-        let font = w::font_medium(16.0 * if layout.live.is_some() { s } else { home_css_unit(s) });
+        let font = w::font_medium(16.0 * if layout.live.is_some() { native_unit } else { home_css_unit(s) });
         paint_complete_header_text(p, inner, state.clock_text, font, SpPalette::HIGH_EMPHASIS, false);
     }
 
@@ -1366,8 +1410,12 @@ fn paint_top_bar_with_radio_and_full(
             p.rect_filled(focus_cell, r_sm, SpPalette::FOCUS_BG);
         }
         if !state.skip_avatar_fill {
-            let ink_rect = top_avatar_ink_rect(layout.avatar_rect, s);
-            paint_avatar_fallback(p, ink_rect, state.avatar_initials, s);
+            let (ink_rect, ink_unit) = if layout.live.is_some() {
+                (layout.avatar_rect, layout.avatar_rect.width() / RE5_AVATAR_SIDE)
+            } else {
+                (top_avatar_ink_rect(layout.avatar_rect, s), s)
+            };
+            paint_avatar_fallback(p, ink_rect, state.avatar_initials, ink_unit);
             paint_top_avatar_presence(p, ink_rect, layout.bar_rect, state.presence);
         }
     }
@@ -3460,19 +3508,33 @@ fn steam_search_placeholder_uses_css_style_at_every_scale() {
 #[cfg(test)]
 #[test]
 fn w11_dense_header_keeps_geometry_and_battery_text_separate() {
-    let screen = Rect::from_min_size(pos2(13.0, 4.0), vec2(366.0, 280.0));
     let flags = Re5Indicators { controller: true, download: true, settings: true, support: true,
         bell: true, chat: true, recording: true, party: true, bluetooth: true, battery: true, avatar: true };
-    let l = re5_header_layout_with_battery_text(screen, 1.42, Re5Left::Icon, flags, true);
-    let c = l.live.unwrap();
-    let targets = [l.search_rect, l.download_rect.unwrap(), c.settings.unwrap(), l.bell_rect,
-        c.party.unwrap(), l.wifi_rect, l.battery_rect.unwrap(), l.avatar_rect];
-    assert!(c.battery_text);
-    assert!(targets.iter().all(|r| r.is_positive() && l.bar_rect.contains_rect(*r)));
-    assert!(targets.windows(2).all(|rs| rs[0].right() <= rs[1].left()));
-    assert!(targets[..7].iter().all(|r| r.width() >= 30.0));
-    assert!(c.avatar_hit.unwrap().width() >= 30.0);
-    let absent = re5_header_layout_with_battery_text(screen, 1.42, Re5Left::Icon,
-        Re5Indicators { battery: false, ..flags }, true);
-    assert!(absent.battery_rect.is_none() && !absent.live.unwrap().battery_text);
+    for (width, scale) in [(366.0, 1.42), (366.0, 0.85), (366.0, 1.0), (366.0, 1.25),
+        (366.0, 1.5), (420.0, 2.0), (720.0, 1.5)] {
+        let screen = Rect::from_min_size(pos2(13.0, 4.0), vec2(width, 280.0));
+        let l = re5_header_layout_with_battery_text(screen, scale, Re5Left::Icon, flags, true);
+        let c = l.live.unwrap();
+        let avatar = c.avatar_hit.unwrap();
+        let targets = [l.search_rect, l.download_rect.unwrap(), c.settings.unwrap(), l.bell_rect,
+            c.party.unwrap(), l.wifi_rect, l.battery_rect.unwrap(), l.avatar_rect];
+        assert!(c.battery_text);
+        assert!(targets.iter().all(|r| r.is_positive() && l.bar_rect.contains_rect(*r)));
+        assert!(targets.windows(2).all(|rs| rs[0].right() <= rs[1].left()));
+        assert!(targets[..7].iter().all(|r| r.width() >= 30.0),
+            "width={width} scale={scale} targets={targets:?}");
+        assert!(avatar.width() >= 30.0, "width={width} scale={scale} hit={avatar:?}");
+        assert!(avatar.expand(0.001).contains_rect(l.avatar_rect));
+        assert!(l.avatar_rect.left() > l.clock_rect.right());
+        let cells = [l.search_rect, c.controller.unwrap(), l.download_rect.unwrap(), c.settings.unwrap(),
+            c.support.unwrap(), l.bell_rect, c.chat.unwrap(), l.recording_rect.unwrap(), c.party.unwrap(),
+            l.bt_rect.unwrap(), l.wifi_rect, l.battery_rect.unwrap(), l.clock_rect, avatar];
+        assert!(cells.iter().all(|&r| r.is_positive() && header_clipped_cell(r, l.bar_rect) == Some(r)),
+            "clipped owner at width={width} scale={scale}: {cells:?}");
+        assert!(cells.windows(2).all(|rs| rs[0].right() <= rs[1].left()),
+            "overlap at width={width} scale={scale}: {cells:?}");
+        let absent = re5_header_layout_with_battery_text(screen, scale, Re5Left::Icon,
+            Re5Indicators { battery: false, ..flags }, true);
+        assert!(absent.battery_rect.is_none() && !absent.live.unwrap().battery_text);
+    }
 }

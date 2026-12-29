@@ -195,3 +195,138 @@ fn w52_activity_action_keeps_source_order_around_the_game_tile() {
     assert_eq!(p.text, "Separate body");
     assert_eq!(p.comment_count(), Some(2));
 }
+
+fn w52_news_fixture_day(when: &str, blocks: &str) -> String {
+    format!(r#"<div data-x="day" class="blotter_day visible">
+        <div class="blotter_day_header_date">{when}</div>{blocks}</div>"#)
+}
+
+fn w52_news_fixture_status(id: Option<u64>, body: &str, count: u32) -> String {
+    // These are synthetic resource-shaped strings, never opened.
+    let own = id.map(|id| format!(r#"<a href="https://steamcommunity.com/profiles/76561197960265740/status/{id}">View all {count} comments</a>"#))
+        .unwrap_or_else(|| format!("View all {count} comments"));
+    format!(r#"<div data-appid="42" class="blotter_block visible">
+        <div class="blotter_userstatus">
+          <div class="blotter_author_block"><a data-miniprofile="12">Fixture</a> posted a status</div>
+          <div class="blotter_userstatus_content">{body}</div>
+          <div class="blotter_comment_thread"><div class="blotter_viewallcomments_container">{own}</div></div>
+        </div></div>"#)
+}
+
+fn w52_news_fixture_page(html: &str, cursor: &str) -> super::Feed {
+    parse_activity(&serde_json::json!({
+        "success": true, "blotter_html": html, "next_request": cursor,
+    }).to_string()).unwrap()
+}
+
+#[test]
+fn w52_news_badge_status_record_source_not_body_quote_or_same_title() {
+    let same = r#"相同消息 <a href="https://steamcommunity.com/profiles/76561197960265740/status/999">quoted record</a>"#;
+    let first = w52_news_fixture_status(Some(100), same, 0);
+    let duplicate = w52_news_fixture_status(Some(100), same, 7);
+    let second = w52_news_fixture_status(Some(101), same, 3);
+    let unknown = w52_news_fixture_status(None, same, 0);
+    let day = w52_news_fixture_day("12月29日", &format!("{first}{duplicate}{second}{unknown}{unknown}"));
+    let posts = w52_news_fixture_page(&day, "?start=90").posts;
+    assert_eq!(posts.len(), 4, "exact duplicate only; unknown rows remain distinct");
+    assert!(posts[0].url.ends_with("/status/100") && posts[1].url.ends_with("/status/101"));
+    assert_eq!(posts[0].app_id, 42, "outer attribute before class is actual metadata");
+    assert_eq!(posts[0].when, "12月29日");
+    assert_eq!(posts[0].time, 0, "localized date is not a guessed timestamp");
+    assert_eq!(posts[0].text, posts[1].text);
+    assert_ne!(posts[0].activity_record_identity(), posts[1].activity_record_identity());
+    assert!(posts[0].activity_record_identity().is_some());
+    assert!(posts[2..].iter().all(|p| p.url.is_empty() && p.activity_record_identity().is_none()));
+    assert_eq!(posts[0].comment_count(), Some(0), "first source receipt, not later duplicate positive");
+    // Real different date context is retained even for the same linked record.
+    let older = w52_news_fixture_day("12月28日", &first);
+    let both = w52_news_fixture_page(&format!("{day}{older}"), "?start=80");
+    assert_eq!(both.posts.len(), 5);
+    assert_ne!(both.posts[0].activity_record_identity(), both.posts[4].activity_record_identity());
+}
+
+#[test]
+fn w52_news_badge_community_dedup_preserves_distinct_ids_exact_zero_and_source_order() {
+    let card = |id: u64, count: u32| format!(r#"<div data-publishedfileid="{id}" class="other apphub_Card ugc"
+        data-modal-content-url="https://steamcommunity.com/sharedfiles/filedetails/?id={id}">
+        <div class="apphub_CardContentTitle">Identical title</div>
+        <div class="apphub_CardCommentCount">{count}</div></div>"#);
+    let unknown = r#"<div class="apphub_Card" data-modal-content-url="https://example.invalid/post">
+        <div class="apphub_CardContentTitle">Identical title</div></div>"#;
+    let false_marker = r#"<div data-class="apphub_Card" data-modal-content-url="https://example.invalid/not-card">
+        <div class="apphub_CardContentTitle">Not a source card</div></div>"#;
+    let posts = parse_explore(&format!("{false_marker}{}{}{}{unknown}{unknown}", card(42, 0), card(41, 2), card(42, 9)));
+    assert_eq!(posts.len(), 4);
+    assert_eq!((posts[0].file_id, posts[1].file_id), (42, 41));
+    assert_eq!((posts[0].comment_count(), posts[1].comment_count()), (Some(0), Some(2)));
+    assert!(posts[0].community_record_identity().is_some());
+    assert_ne!(posts[0].community_record_identity(), posts[1].community_record_identity());
+    assert!(posts[2..].iter().all(|p| p.community_record_identity().is_none()));
+
+    let mut actual = posts[0].clone();
+    let key = actual.community_record_identity();
+    actual.title = "Changed display title".into();
+    actual.text = "Different preview".into();
+    actual.url.push_str("&l=chinese");
+    // Shared-file details can replace the initially guessed display kind,
+    // title, author and creation time. The exact resource does not change.
+    super::fill_from_details(&mut actual, 76561197960265740, 5, "Ignored", 123);
+    assert_eq!(actual.community_record_identity(), key);
+    assert!(actual.activity_record_identity().is_none(),
+        "a shared-file resource alone is not an observed activity-event ID");
+    for invalid in [
+        "https://steamcommunity.com/sharedfiles/filedetails/?id=42&id=41",
+        "https://steamcommunity.com/sharedfiles/filedetails/?id=41",
+        "https://steamcommunity.com.example.invalid/sharedfiles/filedetails/?id=42",
+        "https://steamcommunity.com/app/42",
+        "https://steamcommunity.com/sharedfiles/filedetails/?id=0",
+    ] {
+        actual.url = invalid.into();
+        assert!(actual.community_record_identity().is_none(), "{invalid}");
+    }
+}
+
+#[test]
+fn w52_news_badge_ambiguous_cursor_and_long_unicode_body_without_fake_time() {
+    for cursor in ["?start=90&start=90", "?start=90&start=80", "?start=invalid&start=80", "?start=0"] {
+        assert_eq!(w52_news_fixture_page("", cursor).next, 0, "{cursor}");
+    }
+    assert_eq!(w52_news_fixture_page("", "?timestart=99&amp;start=90#start=5").next, 90);
+    assert_eq!(super::older_cursor(90, 90), 0);
+    assert_eq!(super::older_cursor(90, 89), 89);
+    let prefix = "长\u{1f642}é".repeat(1600);
+    let body = format!("<p>{prefix}</p>{}<p>尾部</p>", "<br>".repeat(400));
+    let post = status_post("", &body, "");
+    assert!(post.text.starts_with(&prefix) && post.text.ends_with("尾部"));
+    assert!(!post.text.contains("\n\n\n"));
+    assert_eq!(post.time, 0);
+    assert!(post.activity_record_identity().is_none());
+}
+
+#[test]
+fn w52_news_badge_current_scope_new_record_survives_old_reply_and_repeat_keys() {
+    use crate::hub::{Cache, Request, Response};
+    let new = w52_news_fixture_status(Some(200), "Same title", 0);
+    let older = w52_news_fixture_status(Some(199), "Same title", 1);
+    let make = |blocks: &str| w52_news_fixture_page(&w52_news_fixture_day("29 déc.", blocks), "?start=80");
+    let mut cache = Cache::default();
+    cache.activate_home_activity(41, 3, true);
+    let Some(Request::ScopedHomeActivity(old)) = cache.begin_home_activity(41, 3, "french", false)
+        else { panic!("old synthetic ticket") };
+    cache.invalidate_home_activity();
+    let Some(Request::ScopedHomeActivity(current)) = cache.begin_home_activity(41, 3, "french", false)
+        else { panic!("current synthetic ticket") };
+    let current_page = make(&format!("{new}{older}{older}"));
+    let keys: Vec<_> = current_page.posts.iter().map(|p| p.activity_record_identity().unwrap()).collect();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+    // This exact repeated older resource in its same source context is a
+    // usable key for an authorized pagination consumer, not a badge receipt.
+    assert_eq!(make(&older).posts[0].activity_record_identity().as_ref(), Some(&keys[1]));
+    cache.apply(&Response::ScopedHomeActivity { ticket: current, result: Ok(current_page) });
+    cache.apply(&Response::ScopedHomeActivity { ticket: old, result: Ok(make(&older)) });
+    let observed = &cache.home_activity(41, "french").unwrap().as_ref().unwrap().posts;
+    assert_eq!(observed.len(), 2);
+    assert_eq!(observed[0].activity_record_identity().as_ref(), Some(&keys[0]));
+    assert_eq!(observed[0].comment_count(), Some(0));
+}

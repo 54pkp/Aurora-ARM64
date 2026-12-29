@@ -1908,22 +1908,64 @@ pub(crate) fn paint_editor_page_title(
     help_focused: bool,
 ) {
     let s = layout.scale;
-    let max_w = if show_help_button {
-        (layout.help_btn_rect.left() - layout.title_rect.left() - 12.0 * s).max(1.0)
+    let max_x = if show_help_button {
+        layout.help_btn_rect.left() - 12.0 * s
     } else {
-        layout.title_rect.width()
+        layout.title_rect.right()
     };
-    let bounds=Rect::from_min_size(layout.title_rect.min,vec2(max_w,layout.title_rect.height()));
-    let title_p=p.with_clip_rect(p.clip_rect().intersect(bounds));
-    paint::line(
-        &title_p,
-        layout.title_rect.left_center() - vec2(0.0, 2.0 * s),
-        Align2::LEFT_CENTER,
-        title,
-        w::font_bold(22.0 * s),
-        SpPalette::HIGH_EMPHASIS,
-        max_w,
-    );
+    let bounds = Rect::from_min_max(layout.title_rect.min, pos2(max_x, layout.title_rect.bottom()));
+    if bounds.is_positive() && !title.is_empty() {
+        // A wrapped title can use the existing gap before the first row,
+        // with a small clear margin. No control moves to make room.
+        let compact_bounds = Rect::from_min_max(
+            bounds.min, pos2(bounds.right(), layout.first_content_y() - 2.0 * s),
+        );
+        let ink = SpPalette::HIGH_EMPHASIS;
+        // An unregistered named family produces synthetic boxes in epaint.
+        // Measure and paint with the same available face at every size.
+        let bold = w::font_bold(22.0 * s);
+        let (has_bold, has_proportional) = p.ctx().fonts(|fonts| {
+            let families = &fonts.definitions().families;
+            let installed = |family: &egui::FontFamily| families.get(family).is_some_and(|faces| !faces.is_empty());
+            (installed(&bold.family), installed(&egui::FontFamily::Proportional))
+        });
+        let title_font = |css: f32| if has_bold { w::font_bold(css * s) } else { w::font(css * s) };
+        let regular = paint::layout_line(p, title, title_font(22.0), ink, bounds.width());
+        let mut compact = None;
+        if regular.elided {
+            // Reuse the existing title lane and preserve the help hit target
+            // and first row's position. Prefer a full two-line title to a
+            // single-line ellipsis when a longer translation fits.
+            // Without either face, epaint advances a pixel-rounded box even
+            // for spaces and punctuation. Only this case gets two more tries
+            // after the normal type scale fails. Keep the same hit/clip bounds.
+            let sizes: &[f32] = if has_bold || has_proportional {
+                &[18.0, 16.0, 14.0, 12.0]
+            } else {
+                &[18.0, 16.0, 14.0, 12.0, 11.0, 10.0]
+            };
+            for &font_css in sizes {
+                let mut job = LayoutJob::simple(title.to_owned(), title_font(font_css), ink, bounds.width());
+                job.wrap.break_anywhere = true;
+                job.wrap.max_rows = 2;
+                job.wrap.overflow_character = Some('…');
+                let galley = p.layout_job(job);
+                if galley.size().y <= compact_bounds.height() && galley.size().x <= bounds.width() + 0.5 {
+                    if !galley.elided {
+                        compact = Some(galley);
+                        break;
+                    }
+                    if compact.is_none() { compact = Some(galley); }
+                }
+            }
+        }
+        let (text_bounds, anchor, galley) = match compact {
+            Some(galley) => (compact_bounds, compact_bounds.left_center(), galley),
+            None => (bounds, bounds.left_center() - vec2(0.0, 2.0 * s), regular),
+        };
+        let title_p = p.with_clip_rect(p.clip_rect().intersect(text_bounds));
+        paint::line_galley(&title_p, anchor, Align2::LEFT_CENTER, title, galley, ink);
+    }
     if show_help_button {
         let state = if help_focused {
             ControlVisualState::Focused
@@ -2204,18 +2246,45 @@ pub(crate) fn paint_inline_action_row(
     controls
 }
 
-// Measure the actual label width available before the gear. The production
-// ActionSets caller expands the same card and advances its scroll extent;
-// no synthetic set or changed index enters the measurement.
-pub(crate) fn actionset_card_height(p:&Painter,card:Rect,scale:f32,label:&str)->f32{
-    let s=primitives::sanitize_scale(scale);
-    let controls=BindingRowControlLayout::compute(card,s);
-    let left=card.left()+(EDITOR_CARD_PAD_CSS+20.0+10.0)*s;
-    let width=(controls.gear_btn.left()-10.0*s-left).max(1.0);
-    let mut job=LayoutJob::simple(label.to_owned(),w::font(16.0*s),SpPalette::FIELD_LABEL,width);
-    job.wrap.break_anywhere=true;
-    let g=p.layout_job(job);
-    card.height().max(g.size().y+8.0*s+1.0)
+// The official wide row keeps its 12+20+10 CSS icon lane. On an
+// unusually narrow pane the label takes precedence over the decorative
+// icon; measurement and paint use the same remaining lane and gear.
+fn actionset_label_layout(card: Rect, s: f32, gear: Rect) -> (Option<Rect>, Rect) {
+    let pad = (EDITOR_CARD_PAD_CSS * s).min(card.width().max(0.0) * 0.15);
+    let left = card.left() + pad;
+    let available = (gear.left() - left).max(0.0);
+    let right = gear.left() - (10.0 * s).min(available * 0.18);
+    let show_icon = right - left >= 60.0 * s;
+    let icon = show_icon.then(|| Rect::from_min_size(
+        pos2(left, card.center().y - 10.0 * s), vec2(20.0 * s, 20.0 * s)));
+    let text_left = icon.map_or(left, |r| r.right() + 10.0 * s);
+    let text = Rect::from_min_max(pos2(text_left, card.top() + 4.0 * s),
+        pos2(right.max(text_left), card.bottom() - 4.0 * s));
+    (icon, text)
+}
+
+fn actionset_label_galley(p: &Painter, label: &str, s: f32, ink: Color32, width: f32)
+    -> std::sync::Arc<egui::Galley> {
+    let mut job = LayoutJob::simple(label.to_owned(), w::font(16.0 * s), ink, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    p.layout_job(job)
+}
+
+// Measure actual translated label alternatives for one real source. A
+// runtime observation or saved-set change must not move its gear/contact.
+pub(crate) fn actionset_card_height_variants(p: &Painter, card: Rect, scale: f32, labels: &[&str]) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let controls = BindingRowControlLayout::compute(card, s);
+    let (_, text) = actionset_label_layout(card, s, controls.gear_btn);
+    if text.width() <= 0.0 { return card.height(); }
+    labels.iter().map(|label| actionset_label_galley(p, label, s, SpPalette::FIELD_LABEL, text.width()).size().y + 8.0 * s + 1.0)
+        .fold(card.height(), f32::max)
+}
+
+pub(crate) fn actionset_card_height(p: &Painter, card: Rect, scale: f32, label: &str) -> f32 {
+    actionset_card_height_variants(p, card, scale, &[label])
 }
 
 /// Paint an Action Set card row (`1007 × 64 CSS`, left ActionSets icon + label + right-aligned
@@ -2233,33 +2302,20 @@ pub(crate) fn paint_actionset_row_card(
     let card_bg = if row_focused { CARD_FOCUSED_BG } else { CARD_IDLE_BG };
     p.rect_filled(controls.card, primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s), card_bg);
 
-    let pad = EDITOR_CARD_PAD_CSS * s;
-    let icon_side = 20.0 * s;
-    let icon_rect = Rect::from_min_size(
-        pos2(card.left() + pad, card.center().y - icon_side * 0.5),
-        vec2(icon_side, icon_side),
-    );
+    let (icon_rect, label_bounds) = actionset_label_layout(card, s, controls.gear_btn);
     let label_ink = if row_focused {
         SpPalette::HIGH_EMPHASIS
     } else {
         SpPalette::FIELD_LABEL
     };
-    paint_rail_tab_icon(
-        p,
-        icon_rect,
-        ConfiguratorNavTab::ActionSets,
-        label_ink,
-        paint::GlyphFamily::SteamDeck,
-        s,
-    );
-    let label_bounds=Rect::from_min_max(pos2(icon_rect.right()+10.0*s,card.top()+4.0*s),
-        pos2(controls.gear_btn.left()-10.0*s,card.bottom()-4.0*s));
+    if let Some(icon_rect) = icon_rect {
+        paint_rail_tab_icon(p, icon_rect, ConfiguratorNavTab::ActionSets,
+            label_ink, paint::GlyphFamily::SteamDeck, s);
+    }
     if label_bounds.is_positive(){
         let bounded=p.with_clip_rect(p.clip_rect().intersect(label_bounds));
         let font=w::font(16.0*s);
-        let mut job=LayoutJob::simple(set_label.to_owned(),font.clone(),label_ink,label_bounds.width());
-        job.wrap.break_anywhere=true;
-        let galley=p.layout_job(job);
+        let galley=actionset_label_galley(&bounded,set_label,s,label_ink,label_bounds.width());
         if galley.rows.len()>1 && galley.size().y<=label_bounds.height(){
             paint::line_galley(&bounded,label_bounds.left_center(),Align2::LEFT_CENTER,set_label,galley,label_ink);
         }else{
@@ -2713,6 +2769,86 @@ pub(crate) fn paint_choose_config_page_in_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_editor_title_uses_a_measured_second_line_before_the_help_hit_target() {
+        check_editor_title(egui::Context::default(), egui::FontFamily::Proportional);
+    }
+
+    #[test]
+    fn w52_editor_title_keeps_the_installed_bold_face_in_the_same_compact_lane() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let family = w::font_bold(22.0).family;
+        fonts.font_data.insert("inter-bold".into(), egui::FontData::from_static(
+            include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Bold.ttf"),
+        ).into());
+        fonts.families.insert(family.clone(), vec!["inter-bold".into()]);
+        ctx.set_fonts(fonts);
+        check_editor_title(ctx, family);
+    }
+
+    #[test]
+    fn w52_editor_title_empty_fonts_keep_punctuation_and_both_lines_inside_the_lane() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        for title in [
+            "Erweitert: Aktionssatzverwaltung",
+            "Дополнительно: настройка кнопок",
+            "控制器设置：动作集、按键与虚拟菜单的高级配置",
+        ] {
+            check_editor_title_text(&ctx, egui::FontFamily::Proportional, title);
+        }
+    }
+
+    fn check_editor_title(ctx: egui::Context, family: egui::FontFamily) {
+        check_editor_title_text(&ctx, family, "Erweitert: Aktionssatzverwaltung");
+    }
+
+    fn check_editor_title_text(ctx: &egui::Context, family: egui::FontFamily, title: &str) {
+        for s in [0.85, 1.0, 1.15, 1.25, 1.30, 1.42, 1.5] {
+            // Keep the same compact CSS title lane at each paint scale, and
+            // offset the content origin as the scrolled host does.
+            let view = Rect::from_min_size(pos2(21.0, -13.0), vec2(400.0, 480.0) * s);
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), view.max + vec2(10.0, 10.0));
+            let layout = EditorShellLayout::compute(view, s);
+            let width = layout.help_btn_rect.left() - 12.0 * s - layout.title_rect.left();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert!(paint::layout_line(ui.painter(), title, w::font_bold(22.0*s),
+                    SpPalette::HIGH_EMPHASIS, width).elided);
+                let actual = egui::FontId::new(22.0 * s, family.clone());
+                assert!(paint::layout_line(ui.painter(), title, actual, SpPalette::HIGH_EMPHASIS, width).elided);
+                paint_editor_page_title(ui.painter(), &layout, title, true, true);
+            });
+            out.textures_delta.clear();
+            let (text, clip) = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == title => Some((t, s.clip_rect)),
+                _ => None,
+            }).expect("compact action set title");
+            let font = &text.galley.job.sections[0].format.font_id;
+            let details = || {
+                let rows: Vec<_> = text.galley.rows.iter().map(|row| {
+                    let advances: Vec<_> = row.glyphs.iter().map(|g| (g.chr, g.pos.x, g.advance_width)).collect();
+                    (row.text(), row.rect(), advances)
+                }).collect();
+                format!("title={title:?} scale={s} width={width} pos={:?} clip={clip:?} help={:?} first_y={} font={font:?} rows={rows:?}",
+                    text.pos, layout.help_btn_rect, layout.first_content_y())
+            };
+            assert_eq!(text.galley.job.sections[0].format.font_id.family, family, "{}", details());
+            assert_eq!(text.galley.rows.len(), 2, "{}", details());
+            assert!(!text.galley.elided, "{}", details());
+            assert!(clip.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())), "{}", details());
+            assert!(clip.right() < layout.help_btn_rect.left(), "{}", details());
+            assert!(clip.bottom() < layout.first_content_y(), "{}", details());
+            let installed = ctx.fonts(|fonts| fonts.definitions().families.get(&family).is_some_and(|faces| !faces.is_empty()));
+            let floor = if installed { 12.0 } else { 10.0 };
+            assert!(font.size >= floor * s, "{}", details());
+            if !installed {
+                let painted: String = text.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|g| g.chr)).collect();
+                assert_eq!(painted, title, "{}", details());
+            }
+        }
+    }
 
     #[test]
     fn w51_compact_editor_reserves_caption_lane_and_uses_exact_control_hit_rects() {
@@ -3347,6 +3483,37 @@ mod tests {
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
             if t.galley.text()==chord && !t.galley.elided)));
+    }
+
+    #[test]
+    fn w52_action_set_status_envelope_keeps_gear_and_long_label_in_same_card() {
+        let ctx = egui::Context::default();
+        let name = "SyntheticActionSet".repeat(8);
+        let active = format!("Current active runtime action set: {name}");
+        let saved = format!("Saved: {name}");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                for width in [1007.0 * s, 180.0, 118.0] {
+                    let base = Rect::from_min_size(pos2(2.0, 3.0), vec2(width, 64.0 * s));
+                    let h = actionset_card_height_variants(ui.painter(), base, s, &[&name, &active, &saved]);
+                    assert!(h >= actionset_card_height(ui.painter(), base, s, &active));
+                    assert!(h >= actionset_card_height(ui.painter(), base, s, &saved));
+                    let card = Rect::from_min_size(base.min, vec2(width, h));
+                    let geometry = BindingRowControlLayout::compute(card, s);
+                    let (_, lane) = actionset_label_layout(card, s, geometry.gear_btn);
+                    assert!(lane.is_positive() && card.contains_rect(lane));
+                    assert!(lane.right() <= geometry.gear_btn.left());
+                    for label in [&name, &active, &saved] {
+                        let g = actionset_label_galley(ui.painter(), label, s, Color32::WHITE, lane.width());
+                        assert_eq!(g.text(), label.as_str());
+                        assert!(!g.elided && g.size().y <= lane.height());
+                        let painted = paint_actionset_row_card(ui.painter(), card, s, true, label, ControlVisualState::Focused);
+                        assert_eq!(painted.gear_btn, geometry.gear_btn);
+                    }
+                }
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

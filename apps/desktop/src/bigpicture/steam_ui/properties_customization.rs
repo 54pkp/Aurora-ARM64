@@ -226,6 +226,13 @@ impl Editor {
         shown.ready && !shown.wait_pointer_up
     }
 
+    fn move_caret(&mut self, ui: &Ui, painter: &egui::Painter, inner: Rect, s: f32, ink: Color32, at: egui::Pos2) {
+        let caret = osk::library_launcher_caret_at(
+            painter, inner, &self.draft, w::font(16.0 * s), ink, self.keyboard.caret, at,
+        );
+        self.keyboard.apply_launcher_caret(ui.ctx(), caret);
+    }
+
     fn current(&self, scope: Binding, viewport: egui::ViewportId, frame: u64) -> bool {
         self.scope == scope
             && self.viewport == viewport
@@ -407,6 +414,17 @@ pub(super) struct Painted {
     pub y: f32,
     pub available: bool,
     pub blocks_art: bool,
+}
+
+// The editor paints the glyphs using a horizontally scrolled galley. A
+// tap may resolve against it only when the same whole field was visible
+// and not covered by the currently painted keyboard.
+fn editor_caret_area(inner: Rect, clip: Rect, keyboard: Option<Rect>) -> bool {
+    inner.width() >= 4.0
+        && inner.height() >= 4.0
+        && complete_row_clip(inner, clip)
+        && keyboard.is_some_and(|r| r.is_finite() && r.is_positive()
+            && !r.intersect(inner).is_positive())
 }
 
 fn failure(f: &mut Frame<'_>) {
@@ -618,6 +636,7 @@ pub(super) fn draw(
             && base.as_ref() == Some(&ed.base);
         let (dir, confirm) = take_private_beta_edges(&ctx, Some(ed.scope));
         let enter = take_enter(&ctx);
+        let mut caret_idle = false;
         if armed {
             let before = ed.draft.clone();
             let was_composing = ed.keyboard.composing();
@@ -657,6 +676,7 @@ pub(super) fn draw(
                         .max_rect(bounds),
                 );
                 overlay.set_clip_rect(bounds);
+                let had_popup = ed.keyboard.has_extended_popup();
                 let actions = osk::draw_overlay(
                     &mut ed.keyboard,
                     &overlay,
@@ -671,6 +691,10 @@ pub(super) fn draw(
                         ..Default::default()
                     },
                 );
+                caret_idle = actions.is_empty()
+                    && !physical_changed && !was_composing && !ed.keyboard.composing()
+                    && !had_popup && !ed.keyboard.has_extended_popup()
+                    && !enter && !confirm && dir.is_none();
                 let explicit_single = actions.len() == 1;
                 let before_overlay = ed.draft.clone();
                 for action in actions {
@@ -730,6 +754,27 @@ pub(super) fn draw(
                 );
                 ed.keyboard.discard_presses();
             }
+        }
+        let tap = field_id(ed.scope).with("sort-name-caret");
+        let keyboard = osk::painted_keyboard_rect(&ctx);
+        let caret_scope = (armed && caret_idle && !close && !apply
+            && editor_caret_area(inner, painter.clip_rect(), keyboard))
+            .then(|| Id::new((ed.scope, ed.opened, viewport, geometry, &ed.draft,
+                ed.keyboard.caret, ed.keyboard.selected_all, ctx.pixels_per_point().to_bits())));
+        // Keep a pointer-only text hit distinct from the editor opener. The
+        // existing complete-row gate clears a press on resize/scroll/owner
+        // changes and prevents a release from the opening frame being replayed.
+        let gesture = begin_complete_property_row(ui, &mut bp.focus, tap, inner, clip, caret_scope);
+        let at = caret_scope.and_then(|_| {
+            let hit = ui.interact(inner, tap, egui::Sense::CLICK)
+                .on_hover_cursor(egui::CursorIcon::Text);
+            hit.clicked_by(egui::PointerButton::Primary)
+                .then(|| hit.interact_pointer_pos()).flatten()
+        });
+        if gesture.accept(ui, tap, at.is_some())
+            && let Some(at) = at.filter(|at| inner.contains(*at))
+        {
+            ed.move_caret(ui, &painter, inner, s, f.t.text, at);
         }
         if ed.invalid && !close && !apply {
             // A rejected edit leaves the prior draft intact. No writer ran.
@@ -943,6 +988,36 @@ mod tests {
                         + l.title.size().y + 3.0 * scale + l.note.size().y;
                     assert!(note_end <= l.field.left() || copy_bottom <= l.field.top());
                 }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_sort_name_caret_uses_the_visible_scrolled_text() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [1.0, 1.25, 1.5] {
+                let clip = Rect::from_min_size(pos2(20.0, 24.0), vec2(410.0, 250.0));
+                let l = layout(ui, 20.0, 26.0, 320.0, s, 44.0,
+                    "Custom Sort Name", "Use this name when sorting games.");
+                let field = l.field.shrink2(vec2(8.0 * s, 4.0 * s));
+                let dock = Rect::from_min_size(pos2(20.0, 250.0), vec2(410.0, 230.0));
+                assert!(editor_caret_area(field, clip, Some(dock)));
+                assert!(!editor_caret_area(field, clip, None));
+                assert!(!editor_caret_area(field, clip, Some(field.translate(vec2(0.0, 2.0)))));
+                assert!(!editor_caret_area(field, field.shrink(1.0), Some(dock)));
+
+                let name = "Synthetic Game Title ".repeat(6);
+                let mut ed = Editor::new((7, 3, 42, 1, 0),
+                    Baseline { name: Some(name.clone()), revision: 2 }, 1, egui::ViewportId::ROOT);
+                let len = name.chars().count();
+                assert_eq!(ed.keyboard.caret, len);
+                ed.keyboard.selected_all = true;
+                ed.move_caret(ui, ui.painter(), field, s, Color32::WHITE, field.left_center());
+                assert!((1..len).contains(&ed.keyboard.caret));
+                assert!(!ed.keyboard.selected_all);
+                assert_eq!(ed.draft, name);
             }
         });
         output.textures_delta.clear();

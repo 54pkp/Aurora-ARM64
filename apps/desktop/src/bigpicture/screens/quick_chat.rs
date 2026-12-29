@@ -72,6 +72,18 @@ fn picked_slot(current: Option<Id>, id: Id, activated: bool, stable: bool) -> bo
     stable && activated && current == Some(id)
 }
 
+/// A native touch need not produce an egui primary-button response. Only an
+/// already witnessed VisibleTap release can substitute, and never when the
+/// same contact also has a primary-button projection in this pass.
+fn unprojected_touch(released: Option<Id>, events: &[egui::Event]) -> Option<Id> {
+    use egui::{Event, PointerButton, TouchPhase};
+    released.filter(|_| {
+        events.iter().any(|event| matches!(event, Event::Touch { phase: TouchPhase::End, .. }))
+            && !events.iter().any(|event| matches!(event,
+                Event::PointerButton { button: PointerButton::Primary, .. }))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     bp: &mut BigPicture, ui: &mut Ui, f: &Frame, target: ChatTarget, set: &QuickSet,
@@ -130,13 +142,27 @@ pub(super) fn draw(
     let mut tap = if stable { prior.map_or_else(VisibleTap::default, |previous| previous.tap) }
         else { VisibleTap::default() };
     let released = if stable { tap.release(ui, &targets) } else { None };
+    let native_release = ctx.input(|input| unprojected_touch(released, &input.raw.events));
+    if native_release.is_some() {
+        let _ = bp.focus.take_press();
+    }
+    let mut native_target = None;
     let registered = controls.into_iter().map(|(index, rect, label, enabled)| {
         let id = slot_id(target, index);
         let hit = bp.focus.item(ui, id, rect, bounds, Place::Page);
+        if enabled && native_release == Some(id)
+            && hit.response.as_ref().is_some_and(|response| response.enabled())
+        {
+            native_target = Some(id);
+        }
         (index, id, rect, label, enabled, current_popup_activation(&hit, id, released))
     }).collect::<Vec<_>>();
     // A later hovered slot can change logical focus during registration.
-    // Paint and accept only the final owner, never two per-widget snapshots.
+    // A native-only touch owns its exact live widget; otherwise keep the
+    // final ordinary focus. Neither route can activate a second slot.
+    if let Some(id) = native_target {
+        bp.focus.redirect_direction(id);
+    }
     let current = bp.focus.current;
     let mut selected = None;
     for (index, id, rect, label, enabled, activated) in registered {
@@ -159,7 +185,7 @@ pub(super) fn draw(
         paint::line(&p, pos2(left + indent, rect.center().y), Align2::LEFT_CENTER,
             label, w::font_semibold(15.0 * f.s), if enabled { fg } else { fg.gamma_multiply(0.48) },
             (rect.right() - left - indent - 8.0 * f.s).max(1.0));
-        if picked_slot(current, id, activated && enabled, stable) {
+        if picked_slot(current, id, enabled && (activated || native_target == Some(id)), stable) {
             selected = Some(index);
         }
     }
@@ -203,6 +229,49 @@ mod tests {
         assert!(!picked_slot(Some(first), first, false, true));
         assert!(!picked_slot(Some(first), first, true, false));
         assert!(picked_slot(Some(first), first, true, true));
+    }
+
+    #[test]
+    fn w52_quick_chat_unprojected_touch_targets_only_the_matching_slot() {
+        use egui::{Event, TouchPhase};
+        let ctx = egui::Context::default();
+        let target = ChatTarget::Friend(101);
+        let first = slot_id(target, 0);
+        let second = slot_id(target, 1);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 300.0));
+        let a = Rect::from_min_size(pos2(20.0, 30.0), vec2(150.0, 48.0));
+        let b = a.translate(vec2(160.0, 0.0));
+        let targets = [(first, a), (second, b)];
+        let touch = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos, force: None,
+        };
+        let mut tap = VisibleTap::default();
+        for (event, expected) in [
+            (touch(TouchPhase::Start, b.center()), None),
+            (touch(TouchPhase::End, a.center()), None),
+            (touch(TouchPhase::Start, b.center()), None),
+            (touch(TouchPhase::End, b.center()), Some(second)),
+        ] {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events: vec![event], ..Default::default()
+            }, |ui| {
+                let released = tap.release(ui, &targets);
+                let exact = ui.input(|input| unprojected_touch(released, &input.raw.events));
+                assert_eq!(exact, expected);
+                if let Some(id) = exact {
+                    assert!(picked_slot(Some(id), second, true, true));
+                    assert!(!picked_slot(Some(id), first, true, true));
+                    assert!(!picked_slot(Some(id), second, true, false));
+                }
+            });
+            output.textures_delta.clear();
+        }
+        let native_end = touch(TouchPhase::End, b.center());
+        let projected_end = Event::PointerButton {
+            pos: b.center(), button: egui::PointerButton::Primary, pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(unprojected_touch(Some(second), &[native_end, projected_end]).is_none());
     }
 
     #[test]

@@ -1051,7 +1051,17 @@ pub(super) struct SettingsPickerGeometry {
 }
 
 impl SettingsPickerGeometry {
-    pub(super) fn observe(
+    // A display handoff can preserve the logical bounds while changing the
+    // physical touch map. Use the same fence for listed and Keyboard sheets.
+    pub(super) fn observe_surface(
+        &mut self, ctx: &egui::Context, viewport: Rect, scale: f32, unit: Option<f32>, pointer: bool,
+    ) -> (bool, bool) {
+        self.observe_layout(ctx.cumulative_frame_nr(), viewport, scale, unit,
+            Some(ListedPickerAppearance::current(ctx)), pointer)
+    }
+
+    #[cfg(test)]
+    fn observe(
         &mut self, frame: u64, viewport: Rect, scale: f32, unit: Option<f32>, pointer: bool,
     ) -> (bool, bool) {
         self.observe_layout(frame, viewport, scale, unit, None, pointer)
@@ -1194,10 +1204,7 @@ impl ListedDropdown {
         let unit = menu.map(|_| gap4_unit.unwrap_or_else(||
             crate::bigpicture::steam_ui::gap5_picker::adaptive_unit(screen, s)));
         let pointer = picker_pointer_active(ui);
-        let appearance = ListedPickerAppearance::current(ctx);
-        let (reflow, retired_pointer) = self.geometry.observe_layout(
-            frame, screen, s, unit, Some(appearance), pointer,
-        );
+        let (reflow, retired_pointer) = self.geometry.observe_surface(ctx, screen, s, unit, pointer);
         let moved_in_batch = input.raw_move || input.dir.is_some();
         let dir = input.dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
         self.focus.begin_drawer(ui, dir, input.confirm && !pointer && !moved_in_batch
@@ -1914,6 +1921,13 @@ fn audio_route_face_galley(p: &Painter, bounds: Rect, value: &str, full: Option<
     measure(value,1)
 }
 
+fn settings_dropdown_value_font(p: &Painter, s: f32) -> egui::FontId {
+    use crate::bigpicture::steam_ui::settings_paint;
+
+    let pct = settings_paint::settings_text_scale_pct(p.ctx());
+    settings_paint::with_text_scale(w::font(16.0 * s), settings_paint::text_scale_factor(pct))
+}
+
 pub(super) fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focused: bool, s: f32) {
     paint_settings_dropdown_box_impl(p,rect,value,focused,s,false,None,false);
 }
@@ -1945,17 +1959,79 @@ fn paint_settings_dropdown_box_impl(p: &egui::Painter, rect: Rect, value: &str,
     let left = rect.left() + inset;
     if right > left {
         let bounds = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
-        let text_p = p.with_clip_rect(bounds);
+        let text_p = p.with_clip_rect(bounds.intersect(p.clip_rect()));
+        // Apply the current Settings pass's text scale to the measured ink,
+        // not to the selector face or caret. Both layouts can elide the value
+        // inside the actual face while retaining the full readback upstream.
+        let font = settings_dropdown_value_font(&text_p, s);
         if audio_route {
-            let galley = audio_route_face_galley(&text_p,bounds,value,full,w::font(16.0*s),ink);
-            text_p.galley(pos2(left,rect.center().y-galley.size().y*0.5),galley,ink);
+            let galley = audio_route_face_galley(&text_p, bounds, value, full, font, ink);
+            text_p.galley(pos2(left, rect.center().y - galley.size().y * 0.5), galley, ink);
         } else {
-            paint::line(&text_p, pos2(left, rect.center().y), Align2::LEFT_CENTER,
-                value, w::font(16.0 * s), ink, bounds.width());
+            paint::line(
+                &text_p, pos2(left, rect.center().y), Align2::LEFT_CENTER,
+                value, font, ink, bounds.width(),
+            );
         }
     }
     if half > 0.0 {
         p.add(egui::Shape::convex_polygon(glyph.to_vec(), ink, egui::Stroke::NONE));
+    }
+}
+
+#[test]
+fn w52_closed_selector_values_use_settings_text_scale_and_keep_the_caret_clear() {
+    use crate::bigpicture::steam_ui::settings_paint;
+
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
+    let full = "HDMI Speakers";
+    let long = "Display unavailable on the current external monitor";
+    for (s, native, preview) in [
+        (1.0, 100, None),
+        (1.0, 150, None),
+        (1.5, 100, None),
+        (1.5, 150, None),
+        (1.42, 100, Some(150)),
+    ] {
+        let audio = Rect::from_min_size(pos2(30.0, 30.0), vec2(250.0 * s, 40.0 * s));
+        let refresh = Rect::from_min_size(pos2(30.0, 120.0), vec2(160.0 * s, 32.0 * s));
+        let unavailable = Rect::from_min_size(pos2(30.0, 210.0), vec2(104.0 * s, 40.0 * s));
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                settings_paint::publish_native_text_scale(ui.ctx(), native);
+                settings_paint::publish_settings_text_preview(ui.ctx(), preview);
+                let p = ui.painter();
+                paint_settings_dropdown_box_impl(p, audio, "Speakers", true, s, true, Some(full), false);
+                paint_settings_dropdown_box(p, refresh, "120 Hz", false, s);
+                let mut faded = p.clone();
+                faded.multiply_opacity(0.45);
+                paint_settings_dropdown_box(&faded, unavailable, long, false, s);
+            },
+        );
+        out.textures_delta.clear();
+
+        let expected_size = 16.0 * s * (f32::from(preview.unwrap_or(native)) / 100.0);
+        for (face, value, elided) in [(audio, full, false), (refresh, "120 Hz", false), (unavailable, long, true)] {
+            let caret = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Path(p) if s.clip_rect == face && p.closed && p.points.len() == 3 => Some(p),
+                _ => None,
+            }).expect("existing selector disclosure triangle");
+            let (clip, text) = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == value => Some((s.clip_rect, t)),
+                _ => None,
+            }).expect("real value (or the full audio value on focus)");
+            assert!(face.contains_rect(clip) && clip.right() < caret.points[0].x);
+            assert_eq!(text.galley.elided, elided);
+            assert_eq!(text.galley.rows.len(), 1);
+            assert!(!text.galley.job.sections.is_empty());
+            assert!(text.galley.job.sections.iter().all(|section|
+                (section.format.font_id.size - expected_size).abs() < 0.01));
+            let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+            assert!(ink.is_positive() && clip.expand(0.5).contains_rect(ink));
+        }
     }
 }
 
@@ -2782,7 +2858,7 @@ fn night_time_pair(p: &egui::Painter, origin: egui::Pos2, width: f32, u: f32,
     let inner = (width - pad * 2.0).max(1.0);
     let separator = p.layout_no_wrap(between.into(), font.clone(), ink);
     let gap = (separator.size().x + 32.0 * u).min(inner * 0.28);
-    let clock = paint::text_width(p, "00:00", w::font(16.0 * u));
+    let clock = paint::text_width(p, "00:00", settings_dropdown_value_font(p, u));
     let ideal = (101.0 * u).max(clock + 54.0 * u);
     let field_w = ideal.min((inner - gap) * 0.5);
     let unit = u * (field_w / ideal).min(1.0);
@@ -2826,6 +2902,62 @@ fn w52_night_time_pair_is_one_band_with_disjoint_faces_at_every_scale() {
             }
         }
     }).textures_delta.clear();
+}
+
+#[test]
+fn w52_night_time_faces_fit_scaled_clock_values_without_joining_the_two_carets() {
+    use crate::bigpicture::steam_ui::settings_paint;
+
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0));
+    for (u, width, room_for_nominal_size) in [
+        (1.0, 700.0, true),
+        (1.5, 1050.0, true),
+        (1.5, 240.0, false),
+    ] {
+        let mut faces = [Rect::NOTHING; 2];
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                let p = ui.painter();
+                let pair = || night_time_pair(
+                    p, pos2(20.0, 30.0), width, u, &w::font(16.0 * u),
+                    "Automatically enable between", "to",
+                );
+                settings_paint::publish_native_text_scale(ui.ctx(), 100);
+                let baseline = pair();
+                settings_paint::publish_native_text_scale(ui.ctx(), 150);
+                let scaled = pair();
+                faces = scaled.fields;
+                assert!(faces[0].right() < faces[1].left());
+                assert!(faces.iter().all(|face| scaled.band.contains_rect(*face)));
+                if room_for_nominal_size {
+                    assert!(faces[0].width() > baseline.fields[0].width());
+                    assert_eq!(scaled.unit, u);
+                }
+                paint_settings_dropdown_box_impl(p, faces[0], "00:00", false, scaled.unit, false, None, true);
+                paint_settings_dropdown_box(p, faces[1], "07:45", true, scaled.unit);
+            },
+        );
+        out.textures_delta.clear();
+
+        for (face, value) in faces.into_iter().zip(["00:00", "07:45"]) {
+            let caret = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Path(p) if s.clip_rect == face && p.points.len() == 3 => Some(p),
+                _ => None,
+            }).expect("one caret in each time field");
+            let (clip, text) = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == value => Some((s.clip_rect, t)),
+                _ => None,
+            }).expect("clock value");
+            assert!(face.contains_rect(clip) && clip.right() < caret.points[0].x);
+            if room_for_nominal_size {
+                assert!(!text.galley.elided, "{value} gets the measured time column");
+                assert!((text.galley.job.sections[0].format.font_id.size - 24.0 * u).abs() < 0.01);
+            }
+        }
+    }
 }
 
 #[test]
@@ -3129,7 +3261,12 @@ pub(super) fn draw_choice(
     };
     let dropdown_layout = dropdown.then(|| {
         let ink = if settings_dropdown_uses_compact_column(&key) {
-            let measure = |v: &str| paint::text_width(q, v, w::font(16.0 * s));
+            let font = if section == DISPLAY {
+                settings_dropdown_value_font(q, primitives::sanitize_scale(s))
+            } else {
+                w::font(16.0 * s)
+            };
+            let measure = |v: &str| paint::text_width(q, v, font.clone());
             let visible = measure(&value);
             // Fit to the available options, not just to the current
             // choice, so selecting another option doesn't reflow it.

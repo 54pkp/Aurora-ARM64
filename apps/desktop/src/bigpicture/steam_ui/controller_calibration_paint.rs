@@ -516,19 +516,32 @@ pub(crate) fn paint_stick_deadzone_gauge(
 // when it fits; narrow boxes may wrap and only then reduce the font.
 fn paint_cal_text_box(p:&Painter, rect:Rect, align:Align2, text:&str, font:egui::FontId, ink:Color32) {
     if !rect.is_finite() || !rect.is_positive() || text.is_empty(){return;}
-    let shape=|size| {
+    let shape=|size, max_rows| {
         let mut job=LayoutJob::simple(text.to_owned(),egui::FontId::new(size,font.family.clone()),ink,rect.width());
         job.halign=align.x();
         job.wrap.break_anywhere=true;
+        job.wrap.max_rows=max_rows;
+        job.wrap.overflow_character=Some('…');
         p.layout_job(job)
     };
+    let fits=|g:&egui::Galley| g.size().y<=rect.height() && g.size().x<=rect.width()+0.5;
     let mut size=font.size;
-    let mut galley=shape(size);
+    let mut galley=shape(size,usize::MAX);
     for _ in 0..4 {
-        if galley.size().y<=rect.height() && galley.size().x<=rect.width()+0.5 {break;}
+        if fits(&galley) {break;}
         let ratio=(rect.height()/galley.size().y.max(1.0)).min(rect.width()/galley.size().x.max(1.0));
-        size=(size*ratio.sqrt()*0.96).max(font.size*0.65);
-        galley=shape(size);
+        let next=(size*ratio.sqrt()*0.96).max(font.size*0.65);
+        if next>=size {break;}
+        size=next;
+        galley=shape(size,usize::MAX);
+    }
+    if !fits(&galley) {
+        // Lay out only complete rows. Clipping a taller galley could
+        // hide its first rows or leave a partial last row with no cue.
+        let rows=galley.rows.iter().take_while(|row| row.max_y()-galley.rect.top()<=rect.height()).count();
+        if rows==0 {return;}
+        galley=shape(size,rows);
+        if !fits(&galley) {return;}
     }
     // Anchor explicitly to each side of the same measured box.
     let at=pos2(match align.x(){egui::Align::Min=>rect.left(),egui::Align::Center=>rect.center().x,egui::Align::Max=>rect.right()},
@@ -1199,6 +1212,27 @@ mod tests {
                 if t.galley.text() == "Deadzone heading")).expect("painted heading");
             assert!(!title.clip_rect.intersects(badge));
             assert!(card.contains_rect(title.clip_rect));
+        }
+    }
+
+    #[test]
+    fn w52_slider_instruction_ends_on_a_visible_whole_line_when_wrapping_overflows() {
+        let ctx = egui::Context::default();
+        let instruction = "Adjust the deadzone, then save. Back discards unsaved changes. ".repeat(24);
+        for scale in [0.85, 1.0, 1.5] {
+            let view = Rect::from_min_size(pos2(17.0, 11.0), vec2(480.0, 960.0));
+            let card = CalibrationPageLayout::compute(view, scale).slider_card;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                paint_calibration_slider_card(ui.painter(), card, scale, "Left Joystick Deadzone",
+                    &instruction, 16384, 4915, CALIBRATION_SLIDER_MAX_RAW, true);
+            });
+            out.textures_delta.clear();
+            let (text, clip) = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == instruction.as_str() => Some((t, s.clip_rect)),
+                _ => None,
+            }).expect("bounded slider instruction");
+            assert!(text.galley.elided && text.galley.rows.len() > 1);
+            assert!(clip.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
         }
     }
 

@@ -464,6 +464,39 @@ mod tests {
         assert!(route.pending(t + ROOT_TTL).is_none());
     }
 
+    #[test]
+    fn w52_busy_shortcut_is_consumed_and_old_completion_cannot_cancel_new_launch() {
+        let t = Instant::now();
+        let later = t + Duration::from_millis(10);
+        let mut route = Route::default();
+        route.publish(Some(identity()), t);
+        assert!(route.request(t));
+        let original = route.pending(t).unwrap();
+        assert!(route.begin(original, scope(), t));
+
+        let held_edge = route.stamp(later).unwrap();
+        assert!(!route.admit(held_edge, later));
+        route.finish(original);
+        assert!(!route.admit(held_edge, later));
+        assert!(route.request(later)); // a new physical edge, not a replay
+        let pending = route.pending(later).unwrap();
+        assert!(route.begin(pending, scope(), later));
+
+        let restarted = Identity {
+            revision: identity().revision + 1,
+            game_instance: identity().game_instance + 1,
+            ..identity()
+        };
+        let restarted_scope = RecordingScope { session: restarted.revision, ..scope() };
+        route.publish(Some(restarted), later);
+        assert!(!route.allowed(pending, &scope(), later));
+        assert!(route.request(later));
+        let next = route.pending(later).unwrap();
+        assert!(route.begin(next, restarted_scope.clone(), later));
+        route.finish(pending);
+        assert!(route.allowed(next, &restarted_scope, later));
+    }
+
     fn public_identity() -> Identity { Identity { include_ui:true, ..identity() } }
     fn proof() -> PublicProof {
         PublicProof {

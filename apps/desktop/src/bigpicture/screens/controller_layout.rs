@@ -1,4 +1,5 @@
-//! Local, per-game layout chooser. No controller discovery, downloads or live commands.
+//! Per-game layout chooser and controller overview. The optional handheld
+//! motion preview consumes UI observations only and never drives game input.
 mod gap10_press;
 #[path = "gap11_r5.rs"]
 mod gap11;
@@ -685,6 +686,24 @@ impl ActionSetContext {
         )))
     }
 
+    // Focus-only return key: preserve exact source/copy/device/login and
+    // unique set identity, but not the write proof's mutable preference and
+    // selection revisions. It is never accepted by apply/review admission.
+    fn action_set_focus_key(&self, visit: Visit, index: usize) -> Option<Id> {
+        let identity = self.identity(index)?;
+        let install = self.install.as_ref()?;
+        let endpoint = self.endpoint.as_ref()?;
+        action_set_return_key(visit, self.actor_login, self.ui_login, &self.root,
+            &format!("{install:?}"), &format!("{endpoint:?}"), identity)
+    }
+
+    fn action_set_focus_proof(&self, visit: Visit, anchor: Id) -> Option<Id> {
+        let mut matches = (0..self.sets.len()).filter(|&i| self.action_set_focus_key(visit, i) == Some(anchor));
+        let index = matches.next()?;
+        if matches.next().is_some() { return None; }
+        self.overview_set_proof(visit, index)
+    }
+
     fn overview_set_label(&self, index: usize) -> Option<String> {
         let set = self.sets.get(index)?;
         let name = summary_caption(&set.name);
@@ -1011,6 +1030,80 @@ impl DisplayState {
 struct DisplayEntry{key:DisplayKey,state:DisplayState,at:std::time::Instant}
 #[derive(Clone,Default)]
 struct DisplayLane { running:Option<(DisplayKey,DisplayResult)>, cached:Option<DisplayEntry> }
+
+// Rechecking an empty disk result, repainting, editing a preference, or
+// returning to the first pad after a device change must not poll the actor.
+#[derive(Clone, Default)]
+struct AutoInspections(Vec<DisplayKey>);
+impl AutoInspections {
+    fn claim(&mut self, key: &DisplayKey) -> bool {
+        if key.choice != BindingChoice::Auto || key.auto_source.is_some()
+            || key.actor_login == 0 || key.ui_login == 0 { return false; }
+        self.0.retain(|old| old.visit == key.visit && old.actor_login == key.actor_login
+            && old.ui_login == key.ui_login);
+        if self.0.len() >= 16 || self.0.iter().any(|old| old.root == key.root && old.copy == key.copy
+            && old.selected == key.selected && old.endpoint == key.endpoint && old.roster == key.roster)
+        { return false; }
+        self.0.push(key.clone());
+        true
+    }
+}
+
+fn inspect_missing_auto(bp: &BigPicture, ui: &Ui, f: &Frame, scope: Visit,
+    saved: &BindingChoice, snapshot: &client::DetectionSnapshot) {
+    if *saved != BindingChoice::Auto || snapshot.controllers.is_empty()
+        || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+        || !overview_interactive(bp, ui, f, scope.game) || overview_busy(f, scope.game)
+    { return; }
+    let Some(key) = display_key(bp, f, scope, saved, bp.settings.layout.native_endpoint.as_ref())
+        else { return; };
+    let Some(copy) = &key.copy else { return; };
+    if key.root.as_os_str().is_empty() || (key.selected.is_some() && key.selected != key.endpoint)
+        || !bp.installation(f.app, scope.game).is_some_and(|g|
+            g.state == model::InstallState::Installed && g.install_dir == copy.path)
+        || snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>().as_ref()
+            != Some(&key.roster)
+    { return; }
+    let claimed = ui.ctx().data_mut(|d| {
+        d.get_temp::<DisplayLane>(Id::unique("w33-controller-display-lane"))
+            .and_then(|lane| lane.cached)
+            .is_some_and(|entry| entry.key == key && matches!(entry.state, DisplayState::Missing))
+            && d.get_temp_mut_or_default::<AutoInspections>(Id::unique("native-auto-inspections")).claim(&key)
+    });
+    if claimed && let Some(request) = crate::builtin::settings_controller::next_inspection_request(
+        model::account_id(scope.owner), scope.game)
+    {
+        // Only the actor's scoped publication can warm the normal display read.
+        f.app.client.send(client::Command::InspectInputConfig { key: request, install_dir: copy.path.clone() });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn w52_missing_auto_inspection_is_once_per_visit_login_and_installation_domain() {
+    let mut seen = AutoInspections::default();
+    let mut key = DisplayKey { visit: Visit { owner: 1, game: 2, opened: 3 }, actor_login: 4,
+        ui_login: 5, preferences: 6, revision: 7, root: PathBuf::from("root-a"), copy: None,
+        choice: BindingChoice::Auto, selected: None, endpoint: None, roster: vec![], auto_source: None };
+    assert!(seen.claim(&key));
+    key.preferences += 1;
+    assert!(!seen.claim(&key));
+    let pad = CalDevice { id: "fixture-pad".into(), name: "Fixture".into(), backend: "SDL3",
+        vendor: 1, product: 2, slot: Some(0), transport: client::ConnectionKind::Unknown, key: "fixture".into() };
+    assert!(seen.claim(&DisplayKey { roster: vec![pad], ..key.clone() }));
+    assert!(!seen.claim(&DisplayKey { choice: BindingChoice::Workshop(7), ..key.clone() }));
+    assert!(seen.claim(&DisplayKey { root: PathBuf::from("root-b"), ..key.clone() }));
+    assert!(!seen.claim(&key));
+    key.visit.opened += 1;
+    assert!(seen.claim(&key));
+    key.actor_login += 1;
+    assert!(seen.claim(&key));
+    key.ui_login += 1;
+    assert!(seen.claim(&key));
+    key.visit.opened += 1;
+    key.auto_source = Some((2, 1, 4, "verified".into()));
+    assert!(!seen.claim(&key));
+}
 fn displayed_rear_identity(
     bp: &BigPicture, ui: &Ui, f: &Frame, scope: Visit, saved: &BindingChoice,
     selected: Option<&NativeEndpoint>, cfg: &GameControllerConfig,
@@ -1209,6 +1302,19 @@ fn w33_display_scope_changes_never_share_warm_result(){
     assert_eq!(DisplayState::Missing.retry_after(),Some(std::time::Duration::from_secs(10)));
     assert_eq!(DisplayState::Failed.retry_after(),DisplayState::Missing.retry_after());
     assert!(DisplayState::Checking.retry_after().is_none());
+}
+
+fn action_set_return_key(visit: Visit, actor_login: u64, ui_login: u64, root: &Path,
+    install: &str, endpoint: &str, mut identity: serde_json::Value) -> Option<Id> {
+    if visit.owner == 0 || visit.game == 0 || actor_login == 0 || ui_login == 0
+        || install.is_empty() || endpoint.is_empty() || identity.get("device").is_none()
+        || identity.get("set").and_then(|v| v.as_str()).is_none_or(str::is_empty)
+        || identity.get("layout_sha256").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
+        return None;
+    }
+    identity.as_object_mut()?.remove("index");
+    Some(Id::unique(("bp-action-set-focus-return", (visit.owner, visit.game, visit.opened),
+        actor_login, ui_login, root, install, endpoint, identity.to_string())))
 }
 
 fn action_index_for_overview(ctx: &ActionSetContext, visit: Visit, proof: Id) -> Option<usize> {
@@ -2932,6 +3038,7 @@ enum View {
     OverviewHelp,
     OverviewPaddle(usize, bool),
     OverviewGyro,
+    OdinMotion,
     ConfigChoice,
     Preview,
     Confirm,
@@ -3298,6 +3405,7 @@ pub(in crate::bigpicture) struct Picker {
     gap10_input: gap10_press::SheetInput,
     gap11: gap11::Demo,
     gyro_from_overview: bool,
+    odin_motion: Option<OdinMotion>,
     overview_r5: bool,
     restore_gyro_focus: bool,
     // Restore the exact R5 field/gear on return from this epoch-scoped editor.
@@ -3318,6 +3426,9 @@ pub(in crate::bigpicture) struct Picker {
     gyro_editor_paint:Option<GyroEditorPaint>,
     gyro_native_endpoint:Option<NativeEndpoint>,
     config_return:Option<ReviewOrigin>,
+    // (overview origin, optional exact non-authorizing source anchor).
+    // None anchor deliberately resolves to the safe rail/chooser.
+    action_set_focus_return: Option<(bool, Option<Id>)>,
     private_set_edit: Option<PrivateSetEdit>,
     private_set_return: Option<PrivateSetOperation>,
     private_set_status: Option<&'static str>,
@@ -3864,6 +3975,8 @@ impl Picker {
     }
 
     fn switch(&mut self, view: View) {
+        if view != View::OdinMotion { self.odin_motion = None; }
+        self.action_set_focus_return = None;
         if matches!(view, View::R5(_)) {
             if self.rear_scope().is_some() {
                 self.r5_editor_transition = true;
@@ -3980,6 +4093,7 @@ impl Picker {
             self.epoch = self.epoch.wrapping_add(1);
         }
         self.config_return = None;
+        self.action_set_focus_return = None;
         self.key_return = None;
     }
 
@@ -4017,6 +4131,7 @@ impl Picker {
 
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
         if self.r5_editor_transition || self.r5_editor_return.is_some() || self.return_template_opener.is_some()
+            || (self.action_set_focus_return.is_some() && (self.return_to_entry || self.displayed != Some(self.epoch)))
             || (self.private_set_return == Some(PrivateSetOperation::LegacyStartup)
                 && self.displayed != Some(self.epoch)) {
             // A retired view has not painted its return yet. Consume duplicate Back.
@@ -4041,7 +4156,18 @@ impl Picker {
             return true;
         }
         if self.view==View::ConfigChoice {
-            let origin=self.config_review.take().map(|r|r.origin);
+            let review=self.config_review.take();
+            let origin=review.as_ref().map(|r|r.origin);
+            let action_return=review.as_ref().and_then(|r| {
+                let (overview, proof)=match r.origin {
+                    ReviewOrigin::OverviewActionSet(proof)=>(true,proof),
+                    ReviewOrigin::EditorActionSetGear(proof)=>(false,proof),
+                    _=>return None,
+                };
+                let anchor=r.sets.as_ref().and_then(|ctx| action_index_for_overview(ctx,r.scope,proof)
+                    .and_then(|index| ctx.action_set_focus_key(r.scope,index)));
+                Some((overview,anchor))
+            });
             if matches!(origin, Some(ReviewOrigin::OverviewAxis(_) | ReviewOrigin::OverviewActionSet(_))) {
                 self.return_to_entry=true;
                 self.switch(View::Closed);
@@ -4049,6 +4175,7 @@ impl Picker {
                 self.config_return=origin;
                 self.switch(View::Browse);
             }
+            self.action_set_focus_return=action_return;
             return true;
         }
         if let View::KeyBinding(key, gear) = self.view {
@@ -4106,7 +4233,7 @@ impl Picker {
             self.switch(if self.gyro_from_overview { View::Closed } else { View::Browse });
             return true;
         }
-        if matches!(self.view, View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro) {
+        if matches!(self.view, View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::OdinMotion) {
             self.return_to_entry = true;
             self.switch(View::Closed);
             return true;
@@ -5965,6 +6092,14 @@ fn draw_steam_configurator_editor(
             y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Action Sets"));
             let display=display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref());
             let action_sets=display.ready();
+            if let Some((false,anchor))=picker.action_set_focus_return.take() {
+                let proof=anchor.and_then(|anchor| action_sets.and_then(|ctx| ctx.action_set_focus_proof(scope,anchor)));
+                let target=proof.map(|proof| ReviewOrigin::EditorActionSetGear(proof).id(scope,epoch))
+                    .unwrap_or_else(|| Id::unique(("bp-steam-cfg-rail",scope.owner,id,scope.opened,epoch,tab_idx)));
+                picker.config_return=None;
+                bp.focus.take_press();
+                restore_template_focus(bp,target);
+            }
             let action_reason=display.action_set_reason(cfg);
             if f.app.state.playing == Some(scope.game) && action_sets.as_ref()
                 .is_some_and(|ctx| ctx.endpoint.is_some() && ctx.selected(cfg).is_some()) {
@@ -5978,7 +6113,11 @@ fn draw_steam_configurator_editor(
                 let name = ctx.editor_set_label(cfg, idx);
                 let gear = ctx.overview_set_proof(scope, idx).map(ReviewOrigin::EditorActionSetGear);
                 let base=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
-                let row_h=cfg_paint::actionset_card_height(&body_painter,base,cs,&name);
+                let plain=ctx.overview_set_label(idx).unwrap_or_else(|| t!("Unknown").into());
+                let active=format!("{}: {plain}",t!("Active"));
+                let saved_label=format!("{}: {plain}",t!("Saved"));
+                let row_h=cfg_paint::actionset_card_height_variants(
+                    &body_painter,base,cs,&[&name,&plain,&active,&saved_label]);
                 let card=Rect::from_min_size(base.min,vec2(base.width(),row_h));
                 let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
                 let hit = gear.map(|origin| bp.focus.item(
@@ -7021,24 +7160,67 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
     use super::super::steam_ui::controller::ControllerQuickSummary;
     let cfg = controller_config(id).rear_display(id, None);
     let rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&cfg)).to_owned());
-    ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None,
+    ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None, odin_test:None,
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
         r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(t!("Unavailable")),
         axes:client::STANDALONE_ARM.then(||ControllerQuickAxes::blocked(t!("Unavailable"))),
     }
 }
 
+// The per-game R5 timeline predates scoped action sets. Its editor does
+// not need a document, but a missing scoped bank must never fall through.
+fn local_r5_source(display: &DisplayState, saved: &BindingChoice, cfg: &GameControllerConfig) -> bool {
+    *saved == BindingChoice::Auto && (matches!(display, DisplayState::Missing)
+        || display.ready().is_some_and(|ctx| ctx.browse_default))
+        && cfg.extended_buttons_enabled && cfg.rear_program_groups.is_empty()
+        && cfg.rear_programs.r5.is_none() && cfg.action_set_scope.is_none()
+        && cfg.active_action_set == 0 && cfg.action_set_history.is_empty() && !cfg.action_set_only
+        && RearKey::R5.program_supported(cfg)
+}
+
+#[test]
+fn w52_local_r5_requires_unscoped_auto_without_failed_or_pending_source() {
+    let mut cfg = GameControllerConfig::default();
+    let allowed = |cfg: &GameControllerConfig| local_r5_source(&DisplayState::Missing, &BindingChoice::Auto, cfg);
+    assert!(allowed(&cfg));
+    assert!(!local_r5_source(&DisplayState::Checking, &BindingChoice::Auto, &cfg));
+    assert!(!local_r5_source(&DisplayState::Failed, &BindingChoice::Auto, &cfg));
+    assert!(!local_r5_source(&DisplayState::Missing, &BindingChoice::Workshop(1), &cfg));
+    cfg.r5_program = Some(R5Program { main: R5Button::Y, sub: R5Button::A, ..Default::default() });
+    assert!(allowed(&cfg));
+    assert_eq!(RearKey::R5.effective(&cfg.rear_display(42, None)).sub, R5Button::A);
+    cfg.action_set_scope = Some(serde_json::json!({"index":0}));
+    assert!(!allowed(&cfg));
+    cfg.action_set_history.push(cfg.action_set_scope.take().unwrap());
+    assert!(!allowed(&cfg));
+    cfg.action_set_history.clear();
+    cfg.extended_buttons_enabled = false;
+    assert!(!allowed(&cfg));
+}
+
 /// Explicit owner/document/device-bound overview. The old unscoped caller
 /// truthfully renders Browse Action Sets without fabricated names. The page
 /// owner should call this overload where its authenticated Frame is available.
 pub(super) fn overview_summary_scoped(
-    bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId, observed:Option<&client::DetectionSnapshot>,
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, observed:Option<&client::DetectionSnapshot>,
 ) -> super::super::steam_ui::controller::ControllerQuickSummary {
+    let returning=if !bp.settings.layout.return_to_entry
+        && bp.settings.layout.view==View::Closed
+        && matches!(bp.settings.layout.action_set_focus_return,Some((true,_))) {
+        let pending=bp.settings.layout.action_set_focus_return.take();
+        // Another actual return owner wins; never resurrect this anchor on
+        // a later, unrelated visit.
+        if bp.preferred==Some(super::super::steam_ui::controller::choose_layout_id(id)) {pending}
+        else {None}
+    } else { None };
     let mut out = overview_summary(id);
     if let Some(scope) = visit(bp, f, id) {
         let saved = client::app_binding(id);
         let cfg = controller_config(id);
         let display=display_context(bp,ui,f,scope,&saved,bp.settings.layout.native_endpoint.as_ref());
+        if matches!(&display, DisplayState::Missing) && let Some(snapshot) = observed {
+            inspect_missing_auto(bp, ui, f, scope, &saved, snapshot);
+        }
         out.action_set_reason = display.action_set_reason(&cfg);
         if client::STANDALONE_ARM{
             let endpoint=selected_endpoint(&client::poll_controllers(),bp.settings.layout.native_endpoint.as_ref());
@@ -7046,16 +7228,18 @@ pub(super) fn overview_summary_scoped(
                 axis_quick_presentation(&display,scope,&saved,&controller_config(id),endpoint.as_ref(),overview_busy(f,id))
             }else{ControllerQuickAxes::blocked(t!("Read only"))});
         }
-        if let Some(ctx) = display.ready() {
-            let selected = ctx.selected(&cfg);
-            let rear_identity = ctx.rear_identity(id, &cfg);
+        let local_r5 = local_r5_source(&display, &saved, &cfg);
+        if local_r5 || display.ready().is_some() {
+            let rear_identity = display.ready().and_then(|ctx| ctx.rear_identity(id, &cfg));
             let rear_cfg = cfg.rear_display(id, rear_identity.as_ref());
             out.rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&rear_cfg)).to_owned());
-            if !ctx.browse_default && overview_interactive(bp,ui,f,id) && (rear_identity.is_some() || cfg.rear_program_groups.is_empty())
+            if (local_r5 || display.ready().is_some_and(|ctx| !ctx.browse_default))
+                && overview_interactive(bp,ui,f,id) && (rear_identity.is_some() || cfg.rear_program_groups.is_empty())
                 && RearKey::R5.program_supported(&rear_cfg) {
                 let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
                 if let Some(editor) = R5EditorScope::capture(scope, catalog_login(f), wake,
                     &client::poll_controllers(), bp.settings.layout.native_endpoint.as_ref())
+                    .filter(|editor| !local_r5 || (!editor.devices.is_empty() && !overview_busy(f, id)))
                     .filter(|editor| editor.choice == saved && editor.action == (cfg.active_action_set, cfg.action_set_scope.clone())) {
                     let program = RearKey::R5.effective(&rear_cfg);
                     out.r5_sub_proof = overview_rear_proof(&editor, program);
@@ -7065,9 +7249,21 @@ pub(super) fn overview_summary_scoped(
                     }
                 }
             }
+        }
+        if let Some(ctx) = display.ready() {
+            if let Some((true,Some(anchor)))=returning {
+                if let Some(proof)=ctx.action_set_focus_proof(scope,anchor) {
+                    restore_template_focus(bp,
+                        super::super::steam_ui::controller::overview_action_set_id(id,Some(proof)));
+                }
+            }
+            let selected = ctx.selected(&cfg);
             for i in 0..ctx.sets.len() {
                 if !ctx.presentable(i) { continue; }
                 if let Some(label) = ctx.overview_set_label(i) {
+                    let label = if ctx.browse_default {
+                        format!("{} · {label}", t!("Official Game Default"))
+                    } else { label };
                     let proof = ctx.overview_set_proof(scope, i);
                     if proof.is_some() && selected == Some(i) {
                         out.active_action_set = Some(out.action_sets.len());
@@ -7090,8 +7286,211 @@ pub(super) fn overview_summary_scoped(
     }
     if client::STANDALONE_ARM {
         (out.gyro_mode,out.gyro_proof)=gyro_overview_presentation(bp,ui,f,id,observed);
+        if out.gyro_proof.is_none() && let Some(snapshot) = observed {
+            out.odin_test = odin_motion_ticket(bp, ui, f, id, snapshot).map(|(proof, _)| proof);
+        }
+        if out.odin_test.is_none() && bp.preferred == Some(crate::bigpicture::steam_ui::controller::odin_test_id(id)) {
+            bp.preferred = Some(crate::bigpicture::steam_ui::controller::choose_layout_id(id));
+        }
     }
     out
+}
+
+fn odin_motion_surface(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId) -> bool {
+    client::STANDALONE_ARM && !bp.in_game() && overview_interactive(bp, ui, f, id)
+        && ui.is_visible() && ui.opacity() >= 0.99 && !bp.pin_modal_open() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && f.app.state.playing.is_none() && f.app.state.launching.is_none() && !overview_busy(f, id)
+}
+
+fn odin_motion_ticket(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId,
+    snapshot: &client::DetectionSnapshot) -> Option<(Id, u64)> {
+    use client::pads::GyroOverview as G;
+    let scope = visit(bp, f, id)?;
+    let login = catalog_login(f);
+    if !odin_motion_surface(bp, ui, f, id) || login.0 == 0 || login.1 == 0
+        || !matches!(client::pads::gyro_overview(snapshot, bp.settings.layout.gyro_native_endpoint.as_ref()),
+            G::Missing | G::SensorOnly | G::NoSensor) { return None; }
+    let generation = client::pads::odin_gyro_generation().filter(|g| *g != 0)?;
+    let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
+    Some((Id::unique(("odin-local-motion", scope.owner, id, scope.opened, login,
+        format!("{wake:?}"), generation)), generation))
+}
+
+use client::pads::{OdinGyroCalibration as OdinBias, OdinGyroCalibrationAction as BiasAction};
+
+// Calibration belongs to the client reader, never a layout or device setting.
+// Distinct IDs keep a held touch on Cancel from becoming Recalibrate on completion.
+fn bias_control(state: OdinBias) -> (BiasAction, &'static str, &'static str) {
+    match state {
+        OdinBias::Idle => (BiasAction::Start, "start", t!("Calibrate")),
+        OdinBias::Applied { .. } => (BiasAction::Start, "again", t!("Recalibrate")),
+        _ => (BiasAction::Cancel, "cancel", t!("Cancel")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MotionChoice {
+    Stay,
+    Close,
+    Bias(BiasAction),
+}
+
+// Preview angular velocity directly. A host receipt cannot measure angle or
+// supply a device clock. Only the reader can qualify a test-local offset.
+struct OdinMotion {
+    generation: u64,
+    login: (u64, u64),
+    opened: std::time::Instant,
+    last_event: u64,
+    bias: Option<OdinBias>,
+    frame: Option<u64>,
+    rates: Option<[f32; 3]>,
+    release: fn(u64),
+}
+
+impl Drop for OdinMotion {
+    fn drop(&mut self) { (self.release)(self.generation); }
+}
+
+impl OdinMotion {
+    fn new(generation: u64, login: (u64, u64), release: fn(u64)) -> Self {
+        Self { generation, login, opened: std::time::Instant::now(), last_event: 0,
+            bias: None, frame: None, rates: None, release }
+    }
+
+    fn inspect_bias(&mut self, state: Option<OdinBias>) -> bool {
+        // Never pair a pre-transition rate with a newly applied/cleared offset.
+        let previous = self.bias;
+        self.bias = state;
+        if previous.map(|v| bias_control(v).1) != state.map(|v| bias_control(v).1) {
+            self.rates = None;
+            return false;
+        }
+        true
+    }
+
+    fn refresh(&mut self, frame: u64, login: (u64, u64), generation: impl Fn() -> Option<u64>,
+        sample: impl FnOnce() -> Option<client::pads::OdinGyroSample>) -> bool {
+        if login != self.login || self.generation == 0 || generation() != Some(self.generation) {
+            self.rates = None;
+            return false;
+        }
+        if self.frame == Some(frame) { return true; }
+        self.frame = Some(frame);
+        self.rates = None;
+        let Some(sample) = sample() else { return true; };
+        if sample.generation != self.generation || generation() != Some(self.generation) { return false; }
+        if sample.host_event_ns > self.last_event && sample.received_at >= self.opened
+            && std::time::Instant::now().checked_duration_since(sample.received_at)
+                .is_some_and(|age| age < client::pads::GYRO_REPORT_MAX_AGE)
+            && sample.degrees_per_second.iter().all(|v| v.is_finite())
+        {
+            self.last_event = sample.host_event_ns;
+            self.rates = Some(sample.degrees_per_second);
+        }
+        true
+    }
+}
+
+fn motion_target([x, y, z]: [f32; 3]) -> (egui::Vec2, egui::Vec2) {
+    let offset = vec2((y / 90.0).tanh(), -(x / 90.0).tanh());
+    let (sin, cos) = (z / 90.0).atan().sin_cos();
+    (offset / offset.length().max(1.0), vec2(cos, sin))
+}
+
+fn draw_odin_motion(ui: &Ui, focus: &mut crate::bigpicture::focus::Focus, screen: Rect,
+    scale: f32, close_id: Id, ready: bool, rates: Option<[f32; 3]>,
+    bias: Option<OdinBias>) -> MotionChoice {
+    use crate::bigpicture::{steam_skin::SpPalette as P, steam_ui::primitives::{self, SpButtonKind}};
+    let s = scale.min(screen.width() / 640.0).min(screen.height() / 500.0);
+    if !s.is_finite() || s <= 0.0 { return MotionChoice::Close; }
+    let card = Rect::from_center_size(screen.center(), vec2(604.0, 468.0) * s);
+    let chrome = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(t!("Test Odin gyro")), s);
+    let inner = chrome.content_rect.shrink(16.0 * s);
+    let close = Rect::from_min_max(pos2(inner.left(), inner.bottom() - (46.0 * s).max(paint::MIN_HIT_TARGET_PX)), inner.max);
+    let p = ui.painter().with_clip_rect(inner);
+    let still = t!("Lay the handheld flat and still. Calibration only lasts for this test.");
+    let moving = t!("Turn the handheld to move the target. This local test uses host timing and does not change game controls.");
+    let primary = bias.map(bias_control);
+    let sampling = matches!(primary, Some((BiasAction::Cancel, ..)));
+    let hint = paint::wrapped(&p, inner.min, if sampling { still } else { moving },
+        w::font(16.0 * s), P::HIGH_EMPHASIS, inner.width(), 4);
+    let status = match bias {
+        None => None,
+        Some(OdinBias::Idle) => Some(still.to_owned()),
+        Some(OdinBias::Waiting) => Some(t!("Waiting for steady samples…").to_owned()),
+        Some(OdinBias::Moving) => Some(t!("Motion detected. Keep the handheld still.").to_owned()),
+        Some(OdinBias::Sampling { collected, target }) =>
+            Some(t!("Calibrating {collected}/{target}", collected = collected, target = target)),
+        Some(OdinBias::Applied { offset_deg_s: [x, y, z] }) =>
+            Some(format!("{}   X {x:+.2}   Y {y:+.2}   Z {z:+.2}   °/s", t!("Test offset"))),
+    };
+    let status_top = close.top() - if status.is_some() { 58.0 * s } else { 0.0 };
+    let field = Rect::from_min_max(pos2(inner.left(), hint.bottom() + 12.0 * s),
+        pos2(inner.right(), status_top - 44.0 * s));
+    if field.height() < 48.0 * s || inner.width() < paint::MIN_HIT_TARGET_PX * 3.0 + 20.0 * s {
+        return MotionChoice::Close;
+    }
+    if let Some(status) = status {
+        paint::wrapped(&p, pos2(inner.left(), status_top), &status,
+            w::font(16.0 * s), P::HIGH_EMPHASIS, inner.width(), 2);
+    }
+    p.rect_filled(field, paint::radius(4.0 * s), P::GREYNEUTRAL_6);
+    let center = field.center();
+    let radius = field.height().min(field.width()) * 0.46;
+    let grid = egui::Stroke::new(s, P::GREYNEUTRAL_11);
+    for r in [0.5, 1.0] { p.circle_stroke(center, radius * r, grid); }
+    for axis in [vec2(radius, 0.0), vec2(0.0, radius)] {
+        p.line_segment([center - axis, center + axis], grid);
+    }
+    let label = if let Some(rates) = rates {
+        let (offset, tilt) = motion_target(rates);
+        let dot = center + offset * (radius - 20.0 * s).max(0.0);
+        let wing = tilt * (16.0 * s);
+        p.line_segment([dot - wing, dot + wing], egui::Stroke::new(3.0 * s, P::FOCUS_BG));
+        p.circle_filled(dot, 7.0 * s, egui::Color32::from_rgb(26, 159, 255));
+        p.circle_stroke(dot, 7.0 * s, egui::Stroke::new(2.0 * s, P::HIGH_EMPHASIS));
+        let [x, y, z] = rates;
+        format!("X {x:+.1}     Y {y:+.1}     Z {z:+.1}   °/s")
+    } else { t!("No live gyro sample").to_owned() };
+    paint::line(&p, pos2(center.x, field.bottom() + 21.0 * s), egui::Align2::CENTER_CENTER,
+        &label, w::font(17.0 * s), P::HIGH_EMPHASIS, inner.width());
+    let primary_id = primary.map(|(_, key, _)| close_id.with(key));
+    let reset = matches!(bias, Some(OdinBias::Applied { .. })).then(|| close_id.with("reset"));
+    if focus.current.is_none() || (focus.current != primary_id && focus.current != reset
+        && focus.current != Some(close_id)) {
+        // Keep the primary action under the D-pad across Start/Cancel/Apply.
+        // An entry from the overview always lands on the safe Close button.
+        let primary_was_focused = ["start", "again", "cancel"].into_iter()
+            .any(|key| focus.current == Some(close_id.with(key)));
+        focus.current = Some(if primary_was_focused { primary_id.unwrap_or(close_id) } else { close_id });
+    }
+    let mut action = MotionChoice::Stay;
+    let mut end = close;
+    if let Some((command, key, caption)) = primary {
+        let gap = 10.0 * s;
+        let third = (close.width() - gap * 2.0) / 3.0;
+        end.min.x = close.right() - third;
+        let mut start = close;
+        start.max.x = if reset.is_some() { close.left() + third } else { end.left() - gap };
+        if primitives::sp_button(ui, focus, close_id.with(key), start, screen, None, caption,
+            SpButtonKind::Neutral, None, s).activated && ready {
+            action = MotionChoice::Bias(command);
+        }
+        if let Some(id) = reset {
+            let middle = start.translate(vec2(third + gap, 0.0));
+            if primitives::sp_button(ui, focus, id, middle, screen, None, t!("Reset"),
+                SpButtonKind::Neutral, None, s).activated && ready {
+                action = MotionChoice::Bias(BiasAction::Clear);
+            }
+        }
+    }
+    let hit = primitives::sp_button(ui, focus, close_id, end, screen,
+        None, t!("Close"), SpButtonKind::Neutral, None, s);
+    if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) || (ready && hit.activated) {
+        MotionChoice::Close
+    } else { action }
 }
 
 fn gyro_overview_state_label(status:&client::pads::GyroOverview,empty:bool)->&'static str{
@@ -7104,6 +7503,21 @@ fn gyro_overview_state_label(status:&client::pads::GyroOverview,empty:bool)->&'s
         G::SelectDevice=>t!("Select controller"),
         G::Stale=>t!("Controller selection expired"),
         G::Ready(_)=>t!("Source layout unavailable"),
+    }
+}
+
+// The managed target can report changing axes without a sensor timestamp.
+// It is independent of the connected pad list and never supplies an editor ID.
+fn managed_gyro_hint(status: &client::pads::GyroOverview,
+    read: impl FnOnce() -> Option<client::pads::OdinGyroStatus>) -> Option<&'static str> {
+    use client::pads::{GyroOverview as G, OdinGyroStatus as O};
+    match status {
+        G::Ready(_) | G::SelectDevice | G::Stale => None,
+        G::Missing | G::NoSensor | G::SensorOnly => match read()? {
+            O::Waiting => Some(t!("Odin · Waiting for motion")),
+            O::Reporting => Some(t!("Odin motion · No sample clock")),
+            O::Unavailable => Some(t!("Odin · Read unavailable")),
+        },
     }
 }
 
@@ -7128,6 +7542,19 @@ fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     let label=gyro_overview_state_label(&status,snapshot.controllers.is_empty());
     let Some(scope)=visit(bp,f,id)else{return (label,None);};
     if !overview_interactive(bp,ui,f,id)||overview_busy(f,id){return (t!("Read only"),None);}
+    if ui.is_visible() && ui.opacity() > 0.0 && !bp.pin_modal_open() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && let Some(hint) = managed_gyro_hint(&status, || {
+            // The inventory cache can sleep for 3 s. Renew the 500 ms demand
+            // while awaiting discovery, and re-read short-lived motion evidence.
+            let state = client::pads::odin_gyro_status();
+            let ms = if state.is_some() { 100 } else { 300 };
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(ms));
+            state
+        })
+    {
+        return (hint, None);
+    }
     let login=catalog_login(f);
     let wake=ui.ctx().data(|d|d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
     let saved=client::app_binding(id);
@@ -7505,7 +7932,19 @@ pub(super) fn overview_control(
         open_from_overview(bp,ui,f,id,opener,Some(ControllerBindingSection::Gyro),false);
         return;
     }
+    let mut motion = None;
     let (view, opener, r5, rear_anchor) = match action {
+        Action::OpenOdinMotionTest(proof) => {
+            let opener = controller::odin_test_id(id);
+            let Some((card, Place::Page)) = bp.focus.focused() else { return; };
+            if bp.focus.current != Some(opener) || !f.view.contains_rect(card)
+                || !controller::take_odin_test_witness(ui, id, card, proof) { return; }
+            let Some((now, generation)) = odin_motion_ticket(bp, ui, f, id, &client::poll_controllers())
+                else { return; };
+            if proof != now { return; }
+            motion = Some(OdinMotion::new(generation, catalog_login(f), client::pads::odin_gyro_end_test));
+            (View::OdinMotion, opener, false, None)
+        }
         Action::OpenOverviewHelp => (View::OverviewHelp, controller::overview_help_id(id), false, None),
         Action::OpenOverviewGyro(_) => (View::OverviewGyro, controller::overview_gyro_id(id), false, None),
         Action::OpenPaddle(slot, source) => {
@@ -7540,6 +7979,7 @@ pub(super) fn overview_control(
     picker.overview_opener = Some(opener);
     picker.rear_anchor = rear_anchor;
     picker.overview_r5 = r5;
+    picker.odin_motion = motion;
     picker.r5_save_failed = false;
     picker.switch(view);
     // Avoid delivering the activation that opened the sheet to a choice row.
@@ -7560,6 +8000,11 @@ pub(super) fn prepare_overview_return(bp: &mut BigPicture, ui: &Ui, id: AppId) {
     use super::super::steam_ui::controller::choose_layout_id;
     if interactive(bp, ui) && std::mem::take(&mut bp.settings.layout.return_to_entry) {
         let mut opener = bp.settings.layout.overview_opener.take().unwrap_or_else(|| choose_layout_id(id));
+        if matches!(bp.settings.layout.action_set_focus_return,Some((true,_))) {
+            // The current overview summary can replace this safe choice with
+            // a freshly proven same-source pill, never the captured write ID.
+            opener=choose_layout_id(id);
+        }
         if let Some(anchor) = bp.settings.layout.rear_anchor.take() {
             let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
             let roster = device_roster();
@@ -7839,7 +8284,50 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         chooser_evidence(bp, ui, f, &mut picker, scope, &saved)
     } else { ChooserEvidence::default() };
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
-    let config_return = picker.config_return.take().map(|origin| origin.id(scope, epoch));
+    if picker.view == View::OdinMotion {
+        // The roster refresh above already keeps the UI reader active.
+        // No sample demand survives a closed, interrupted or replaced picker.
+        let screen = f.view.intersect(ui.clip_rect());
+        let live = !devices_changed && screen.is_positive() && odin_motion_surface(bp, ui, f, id)
+            && picker.odin_motion.as_mut().is_some_and(|test| test.refresh(input_frame, login,
+                client::pads::odin_gyro_generation, client::pads::odin_gyro_sample));
+        let mut close = !live;
+        if live && let Some(test) = picker.odin_motion.as_mut() {
+            let state = client::pads::odin_gyro_calibration(test.generation, BiasAction::Inspect);
+            let stable = test.inspect_bias(state);
+            match draw_odin_motion(ui, &mut bp.focus, screen, s, key(0), ready && stable, test.rates, state) {
+                MotionChoice::Stay => {}
+                MotionChoice::Close => close = true,
+                MotionChoice::Bias(command) => {
+                    // No optimistic state. Re-read the generation-bound result on the next frame.
+                    close = client::pads::odin_gyro_calibration(test.generation, command).is_none();
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if close {
+            if !live { picker.overview_opener = None; }
+            picker.back();
+            bp.focus.take_press();
+            bp.focus.moved = true;
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        bp.settings.layout = picker;
+        return Some(f.view.height());
+    }
+    // The Action Sets renderer will resolve its return against the already
+    // admitted current display snapshot; do not spend the obsolete write ID.
+    let action_tab=picker.steam_nav_tab.unwrap_or_else(|| nav_tab_for_section(picker.steam_section))
+        == cfg_paint::ConfiguratorNavTab::ActionSets;
+    let pending_action_return=matches!(picker.action_set_focus_return,Some((false,_)));
+    let config_return = if pending_action_return && action_tab { None }
+        else if pending_action_return {
+            picker.action_set_focus_return=None;
+            picker.config_return=None;
+            None
+        } else { picker.config_return.take().map(|origin| origin.id(scope, epoch)) };
     if let Some(target) = config_return { restore_template_focus(bp, target); }
     if picker.view == View::PrivateActionSetEdit {
         use crate::bigpicture::osk;
@@ -10225,7 +10713,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 } // Placeholder has no verified bindings, flags or save action.
             }
             View::Closed | View::Calibration | View::GyroCalibration | View::Verified | View::GyroIntro | View::GyroChoices
-            | View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::Gap4RightPad(_) | View::ConfigChoice => {}
+            | View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::OdinMotion | View::Gap4RightPad(_) | View::ConfigChoice => {}
         }
     }
     // The visible Back row, like B, must retire a queued verification before
@@ -11579,6 +12067,32 @@ mod tests {
     }
 
     #[test]
+    fn w52_action_set_return_key_is_focus_only_and_rejects_changed_source() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let root = Path::new("synthetic-root");
+        let identity = serde_json::json!({"device":{"id":"synthetic","generation":9},"layout_sha256":"synthetic-digest",
+            "set":"ExactKey","index":2});
+        let key = |visit,login,install,endpoint,id| action_set_return_key(visit,login,11,root,install,endpoint,id);
+        let anchor=key(visit,10,"copy-one","device-generation-nine",identity.clone()).unwrap();
+        let mut reordered=identity.clone();
+        reordered["index"]=serde_json::json!(0);
+        assert_eq!(key(visit,10,"copy-one","device-generation-nine",reordered),Some(anchor));
+        assert_ne!(key(visit,10,"copy-two","device-generation-nine",identity.clone()),Some(anchor));
+        assert_ne!(key(visit,10,"copy-one","device-generation-ten",identity.clone()),Some(anchor));
+        assert_ne!(key(visit,12,"copy-one","device-generation-nine",identity.clone()),Some(anchor));
+        assert_ne!(key(Visit{owner:8,..visit},10,"copy-one","device-generation-nine",identity.clone()),Some(anchor));
+        let mut changed=identity.clone();
+        changed["set"]=serde_json::json!("other");
+        assert_ne!(key(visit,10,"copy-one","device-generation-nine",changed),Some(anchor));
+        let mut changed=identity.clone();
+        changed["layout_sha256"]=serde_json::json!("other-digest");
+        assert_ne!(key(visit,10,"copy-one","device-generation-nine",changed),Some(anchor));
+        let mut missing=identity;
+        missing.as_object_mut().unwrap().remove("device");
+        assert_eq!(key(visit,10,"copy-one","device-generation-nine",missing),None);
+    }
+
+    #[test]
     fn w48_changed_action_set_source_never_reuses_old_gear_id() {
         let visit = Visit { owner: 7, game: 42, opened: 3 };
         let before = ReviewOrigin::EditorActionSetGear(Id::unique("old source"));
@@ -12642,6 +13156,235 @@ mod w25_native_card_tests {
         }),..Default::default()};
         assert!(picker.back());
         assert_eq!(picker.config_return.unwrap().id(visit,10),origin.id(visit,10));
+    }
+
+    #[test]
+    fn w52_motion_test_orders_host_receipts_and_releases_only_its_generation() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static RELEASED: AtomicU64 = AtomicU64::new(0);
+        let login = (3, 5);
+        let mut test = OdinMotion::new(7, login, |g| RELEASED.store(g, Relaxed));
+        let sample = client::pads::OdinGyroSample { generation: 7, host_event_ns: 123,
+            received_at: std::time::Instant::now(), degrees_per_second: [40.0, -60.0, 20.0] };
+        assert!(test.refresh(1, login, || Some(7), || Some(sample)));
+        assert_eq!(test.rates, Some(sample.degrees_per_second));
+        assert!(test.refresh(1, login, || Some(7), || panic!("same frame must not consume twice")));
+        for (frame, value) in [
+            (2, Some(sample)), (3, None),
+            (4, Some(client::pads::OdinGyroSample { host_event_ns: 122, ..sample })),
+            (5, Some(client::pads::OdinGyroSample { host_event_ns: 124, degrees_per_second: [f32::NAN;3], ..sample })),
+            (6, Some(client::pads::OdinGyroSample { host_event_ns: 125,
+                received_at: sample.received_at + std::time::Duration::from_secs(60), ..sample })),
+        ] {
+            assert!(test.refresh(frame, login, || Some(7), || value));
+            assert!(test.rates.is_none());
+        }
+        assert_eq!(test.last_event, 123);
+        assert!(!test.refresh(7, login, || Some(7), || Some(client::pads::OdinGyroSample { generation: 8, ..sample })));
+        assert!(!test.refresh(8, (3,6), || Some(7), || panic!("new login")));
+        assert!(!test.refresh(9, login, || None, || panic!("disconnected")));
+        assert!(!test.refresh(10, login, || Some(8), || panic!("reconnected")));
+        let opener = crate::bigpicture::steam_ui::controller::odin_test_id(42);
+        let mut picker = Picker { view: View::OdinMotion, odin_motion: Some(test),
+            overview_opener: Some(opener), ..Default::default() };
+        assert!(picker.back() && picker.view == View::Closed && picker.return_to_entry);
+        assert!(picker.odin_motion.is_none());
+        assert_eq!(picker.overview_opener, Some(opener));
+        assert_eq!(RELEASED.load(Relaxed), 7);
+        let (position, tilt) = motion_target(sample.degrees_per_second);
+        assert!(position.x < 0.0 && position.y < 0.0 && tilt.y > 0.0);
+        assert!(motion_target([5000.0;3]).0.length() <= 1.001);
+    }
+
+    #[test]
+    fn w52_motion_preview_consumes_entry_press_and_closes_by_pad_or_pointer() {
+        use crate::bigpicture::focus::Focus;
+        let close = Id::new("motion-test-close");
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let mut focus = Focus::default();
+            let mut target = None;
+            for frame in 0..4 {
+                let mut events = Vec::new();
+                if frame >= 2 {
+                    let pos = target.unwrap();
+                    events.push(egui::Event::PointerMoved(pos));
+                    events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                        pressed: frame == 2, modifiers: egui::Modifiers::NONE });
+                }
+                let mut dismissed = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), events,
+                    focused: true, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, frame < 2);
+                    dismissed |= draw_odin_motion(ui, &mut focus, view, s, close, frame != 0,
+                        (frame < 2).then_some([40.0, -60.0, 20.0]), None) == MotionChoice::Close;
+                });
+                out.textures_delta.clear();
+                assert_eq!(dismissed, frame == 1 || frame == 3);
+                let rect = ctx.read_response(close).unwrap().rect;
+                assert!(view.contains_rect(rect));
+                target = Some(rect.center());
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if !t.galley.elided && t.galley.text() == if frame < 2 {
+                        "X +40.0     Y -60.0     Z +20.0   °/s"
+                    } else { t!("No live gyro sample") })));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_odin_test_calibration_requires_a_fresh_action_at_each_boundary() {
+        use crate::bigpicture::focus::{Dir, Focus};
+        let close = Id::new("motion-bias-close");
+        let applied = OdinBias::Applied { offset_deg_s: [0.12, -0.24, 0.33] };
+        let progress = OdinBias::Sampling { collected: 7, target: 12 };
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for s in [0.85, 1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut motion = OdinMotion::new(4, (1, 1), |_| {});
+            let mut frame = |state: OdinBias, dir: Option<Dir>, press: bool,
+                             touch: Option<(Id, bool)>| {
+                let mut events = Vec::new();
+                if let Some((id, pressed)) = touch {
+                    let pos = ctx.read_response(id).unwrap().rect.center();
+                    events.push(egui::Event::PointerMoved(pos));
+                    events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                        pressed, modifiers: egui::Modifiers::NONE });
+                }
+                motion.rates = Some([1.0; 3]);
+                let stable = motion.inspect_bias(Some(state));
+                assert_eq!(motion.rates.is_some(), stable);
+                let mut result = MotionChoice::Stay;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), events,
+                    focused: true, ..Default::default() }, |ui| {
+                    focus.begin(ui, dir, press);
+                    let ready = stable && !focus.moved;
+                    let choice = draw_odin_motion(ui, &mut focus, view, s, close, ready,
+                        motion.rates, Some(state));
+                    if choice != MotionChoice::Stay { result = choice; }
+                });
+                out.textures_delta.clear();
+                let primary = ctx.read_response(close.with(bias_control(state).1)).unwrap().rect;
+                let end = ctx.read_response(close).unwrap().rect;
+                assert!(view.contains_rect(primary) && view.contains_rect(end) && primary.right() < end.left());
+                assert!(primary.height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+                if matches!(state, OdinBias::Waiting | OdinBias::Moving | OdinBias::Sampling { .. }) {
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if !t.galley.elided && t.galley.text() == t!("Lay the handheld flat and still. Calibration only lasts for this test."))));
+                }
+                if state == applied {
+                    let reset = ctx.read_response(close.with("reset")).unwrap().rect;
+                    assert!(primary.right() < reset.left() && reset.right() < end.left());
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if !t.galley.elided && t.galley.text().contains("X +0.12   Y -0.24   Z +0.33"))));
+                }
+                result
+            };
+            use MotionChoice::{Stay, Bias};
+            assert_eq!(frame(OdinBias::Idle, None, true, None), Stay);
+            assert_eq!(frame(OdinBias::Idle, Some(Dir::Left), false, None), Stay);
+            assert_eq!(frame(OdinBias::Idle, None, true, None), Bias(BiasAction::Start));
+            assert_eq!(frame(OdinBias::Waiting, None, true, None), Stay);
+            assert_eq!(frame(OdinBias::Moving, None, true, None), Bias(BiasAction::Cancel));
+            assert_eq!(frame(OdinBias::Idle, None, false, None), Stay);
+            let tap = |key: &'static str, down| Some((close.with(key), down));
+            assert_eq!(frame(OdinBias::Idle, None, false, tap("start", true)), Stay);
+            assert_eq!(frame(OdinBias::Idle, None, false, tap("start", false)), Bias(BiasAction::Start));
+            assert_eq!(frame(progress, None, false, None), Stay);
+            assert_eq!(frame(progress, None, false, tap("cancel", true)), Stay);
+            assert_eq!(frame(applied, None, false, tap("cancel", false)), Stay);
+            assert_eq!(frame(applied, None, false, tap("again", true)), Stay);
+            assert_eq!(frame(applied, None, false, tap("again", false)), Bias(BiasAction::Start));
+            assert_eq!(frame(progress, None, false, None), Stay);
+            assert_eq!(frame(progress, None, false, tap("cancel", true)), Stay);
+            assert_eq!(frame(progress, None, false, tap("cancel", false)), Bias(BiasAction::Cancel));
+            assert_eq!(frame(applied, None, true, None), Stay);
+            assert_eq!(frame(applied, Some(Dir::Right), false, None), Stay);
+            assert_eq!(frame(applied, None, true, None), Bias(BiasAction::Clear));
+        }
+    }
+
+    #[test]
+    fn w52_managed_gyro_status_never_replaces_chooser_or_creates_edit_identity() {
+        use client::pads::{GyroOverview as G, OdinGyroStatus as O};
+        for status in [G::SelectDevice, G::Stale] {
+            assert_eq!(managed_gyro_hint(&status, || panic!("chooser owns this row")), None);
+        }
+        for status in [G::Missing, G::NoSensor, G::SensorOnly] {
+            assert_eq!(managed_gyro_hint(&status, || None), None);
+            for (state, text) in [
+                (O::Waiting, t!("Odin · Waiting for motion")),
+                (O::Reporting, t!("Odin motion · No sample clock")),
+                (O::Unavailable, t!("Odin · Read unavailable")),
+            ] {
+                assert_eq!(managed_gyro_hint(&status, || Some(state)), Some(text));
+                assert_eq!(gyro_chooser_identity(&status, vec!["fixture".into()]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_managed_gyro_dropdown_is_readable_and_inert_at_four_scales() {
+        use crate::bigpicture::{focus::Focus, steam_ui::controller as c};
+        use client::pads::{GyroOverview as G, OdinGyroStatus as O};
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1800.0));
+        let opener = c::overview_gyro_id(42);
+        for state in [O::Waiting, O::Reporting, O::Unavailable] {
+            let label = managed_gyro_hint(&G::NoSensor, || Some(state)).unwrap();
+            let mut model = c::ControllerOverviewModel {
+                app_id: 42, game_title: "Fixture", steam_input_preference: c::ControllerInputPreference::Enabled,
+                virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+                device_preset_label: None, observed: None, layout_name: "Auto", can_edit: true,
+                can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
+                quick: Some(c::ControllerQuickSummary {
+                    extended_buttons_enabled: false, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
+                    r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
+                    gyro_mode: label, gyro_proof: None, odin_test: None, action_sets: vec![], active_action_set: None,
+                    saved_layout: None, axes: None,
+                }),
+            };
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let mut focus = Focus::default();
+                let mut action = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+                    ..Default::default() }, |ui| {
+                    focus.current = Some(opener);
+                    focus.begin(ui, None, true);
+                    action = c::draw_controller_overview_mode(ui, &mut focus, view, 0.0, scale, &model, None).1;
+                });
+                out.textures_delta.clear();
+                assert!(action.is_none() && ctx.read_response(opener).is_none());
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == label && !t.galley.elided)), "{label} at {scale}");
+            }
+            if state == O::Unavailable {
+                assert!(ctx.read_response(c::odin_test_id(42)).is_none());
+                continue;
+            }
+            let old = Id::new("motion-generation-1");
+            let new = Id::new("motion-generation-2");
+            let mut focus = Focus::default();
+            for (proof, press, expected) in [
+                (old, false, None), (new, true, None), (new, false, None),
+                (new, true, Some(c::ControllerOverviewAction::OpenOdinMotionTest(new))),
+            ] {
+                model.quick.as_mut().unwrap().odin_test = Some(proof);
+                let mut action = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+                    ..Default::default() }, |ui| {
+                    focus.current = Some(c::odin_test_id(42));
+                    focus.begin(ui, None, press);
+                    let intent = c::draw_controller_overview_mode(ui, &mut focus, view, 0.0, 1.0, &model, None).1;
+                    if ui.ctx().current_pass_index() == 0 { action = intent; }
+                });
+                out.textures_delta.clear();
+                assert_eq!(action, expected);
+                assert!(ctx.read_response(opener).is_none());
+            }
+        }
     }
 
     #[test]

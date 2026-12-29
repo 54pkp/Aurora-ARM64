@@ -262,7 +262,7 @@ pub struct FocusRectSpring {
     start: Option<Rect>,
     current: Option<Rect>,
     target: Option<Rect>,
-    elapsed: f32,
+    elapsed: f64,
     animating: bool,
 }
 
@@ -408,12 +408,16 @@ impl FocusRectSpring {
         if dt == 0.0 {
             return self.current;
         }
-        self.elapsed += dt;
-        let duration = self.preset.duration_secs();
-        if duration <= 0.0 || self.elapsed >= duration {
+        self.elapsed += f64::from(dt);
+        let duration = f64::from(self.preset.duration_secs());
+        // Each step originates as f32, so allow only input rounding at the
+        // terminal boundary. A nominal 140 ms jittered cadence must not
+        // hold the drawer's focus repaint for a whole extra present.
+        let input_roundoff = duration * f64::from(f32::EPSILON);
+        if duration <= 0.0 || self.elapsed >= duration - input_roundoff {
             self.snap_to(target);
         } else {
-            let t = (self.elapsed / duration).clamp(0.0, 1.0);
+            let t = (self.elapsed / duration).clamp(0.0, 1.0) as f32;
             let eased = self.preset.ease(t);
             let next = lerp_rect(start, target, eased);
             if !rect_is_finite(next) {
@@ -784,6 +788,37 @@ mod tests {
                 assert!(!spring.is_animating(), "retarget must not restart the clock");
                 assert_eq!(spring.advance(dt, false), Some(latest));
             }
+        }
+    }
+
+    #[test]
+    fn w52_motion_open_focus_reversal_and_jittered_terminal_do_not_add_a_present() {
+        // Sixteen alternating near-120 Hz frames plus 8 ms give precisely
+        // 140 ms nominal; f32 accumulation ends at 139.999986 ms.
+        let cadence = [0.0079_f32, 0.0086].repeat(8);
+        for scale in [1.0, 1.25, 1.5] {
+            let a = Rect::from_min_size(pos2(20.0, 40.0), vec2(120.0, 60.0));
+            let b = Rect::from_min_size(pos2(260.0 * scale, 40.0), a.size());
+            let latest = a.translate(vec2(0.02 / scale, 0.0));
+            let mut spring = FocusRectSpring::new();
+            spring.set_target(a, false);
+            spring.set_target(b, false);
+            let interrupted = spring.advance(0.034, false).unwrap();
+            assert!(interrupted.min.x > a.min.x && interrupted.min.x < b.min.x);
+
+            spring.set_target(a, false);
+            assert_eq!(spring.advance(0.0, false), Some(interrupted));
+            for &dt in &cadence {
+                spring.advance(dt, false);
+                assert!(spring.is_animating());
+            }
+            spring.set_target(latest, false);
+            // A real microsecond remaining is not a rounding artifact.
+            spring.advance(0.007999, false);
+            assert!(spring.is_animating());
+            assert_eq!(spring.advance(0.000001, false), Some(latest));
+            assert!(!spring.is_animating());
+            assert_eq!(spring.advance(0.008, false), Some(latest));
         }
     }
 

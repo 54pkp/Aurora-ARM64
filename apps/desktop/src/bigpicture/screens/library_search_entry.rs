@@ -590,8 +590,15 @@ fn tab_focus_id(tab: SearchTab) -> Id {
 /// A shoulder edge owns this frame's tab action; an old pill cannot consume
 /// A and override the destination.
 fn begin_shoulder_tab(
-    bp: &mut BigPicture, tab: SearchTab, tabs: &[SearchTab], lb: bool, rb: bool,
+    bp: &mut BigPicture, ui: &Ui, tab: SearchTab, tabs: &[SearchTab], lb: bool, rb: bool,
 ) -> Option<SearchTab> {
+    // A shoulder bypasses the painted pill receipt: enforce the same
+    // physical input pass and foreground before taking or retargeting A.
+    if !ui.is_visible() || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+        || !crate::bigpicture::handoff::focused(ui.ctx())
+    {
+        return None;
+    }
     let next = tab.shoulder(lb, rb, tabs)?;
     if next == tab {
         return None;
@@ -1139,6 +1146,31 @@ fn counted_store_projection(
     let rows = store_projection(response.map(|result| result.map(|page| page.items)),
         |item| item.app_id, shown);
     (rows, total)
+}
+
+// A Store answer can retire or change during a horizontal tab animation
+// without changing the submitted text or the owned-library visibility proof.
+// Fence outgoing paint by the current capped, visible Store projection. This
+// reads the already-polled result and never issues another request.
+fn store_motion_witness<T>(
+    rows: Option<&Projection<Vec<T>>>, total: Option<usize>, app_id: impl Fn(&T) -> AppId,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut stamp = std::collections::hash_map::DefaultHasher::new();
+    total.hash(&mut stamp);
+    if let Some(rows) = rows {
+        std::mem::discriminant(rows).hash(&mut stamp);
+        if let Projection::Partial(_, status) = rows {
+            matches!(status, PartialStatus::Loading).hash(&mut stamp);
+        }
+        if let Projection::Ready(items) | Projection::Partial(items, _) = rows {
+            items.len().hash(&mut stamp);
+            for item in items {
+                app_id(item).hash(&mut stamp);
+            }
+        }
+    }
+    stamp.finish()
 }
 
 fn search_friends(state: &client::State, raw_query: &str) -> Vec<FriendSearchHit> {
@@ -2122,7 +2154,7 @@ impl Entry {
             .map(|v| qa_tools::ScopeStamp::new(self.owner.clone(), v.clone(), bp.page_focus_epoch,
                 bp.page_since.to_bits(), epoch, self.visit.key(Source::Library, qa_tools::TARGET).generation));
         let shoulder_tab = if browse && self.accepts_inputs() {
-            begin_shoulder_tab(bp, self.ext.tab, tabs, f.lb, f.rb)
+            begin_shoulder_tab(bp, ui, self.ext.tab, tabs, f.lb, f.rb)
         } else {
             None
         };
@@ -2184,7 +2216,9 @@ impl Entry {
         let scope = uncovered.then(|| Id::new(("mt14-search", self.owner.account, search_session(f),
             self.owner.language, self.owner.country.as_deref(), self.owner.online, self.owner.demo,
             self.owner.store_allowed, bp.page_since.to_bits(), epoch, &query,
-            visibility.as_ref().map(|v| (v.owner, v.revision)))));
+            (visibility.as_ref().map(|v| (v.owner, v.revision)),
+                self.visit.key(Source::Store, 0),
+                store_motion_witness(store_rows.as_ref(), self.visit.pill_count(Scope::Store), |item| item.app_id)))));
         let interrupt = bp.focus.moved
             || bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
             || content_transition::pointer_or_key(ui.ctx())
@@ -3480,7 +3514,7 @@ mod tests {
                 let rect = Rect::from_min_size(ui.min_rect().min, vec2(20.0, 20.0));
                 let next_rect = rect.translate(vec2(30.0, 0.0));
                 bp.focus.begin(ui, None, true);
-                let next = begin_shoulder_tab(&mut bp, tab, tabs, lb, rb).unwrap();
+                let next = begin_shoulder_tab(&mut bp, ui, tab, tabs, lb, rb).unwrap();
                 assert_eq!(next, expected);
                 assert!(!bp.focus.item(ui, tab_focus_id(tab), rect, rect, Place::Page).activated);
                 let next_id = tab_focus_id(next);
@@ -3491,6 +3525,65 @@ mod tests {
                 assert_eq!(bp.preferred, Some(next_id));
             }).textures_delta.clear();
             tab = expected;
+        }
+    }
+
+    #[test]
+    fn w52_search_shoulder_never_switches_on_discard_replay_or_focus_loss() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let current = SearchTab::All;
+        bp.focus.current = Some(tab_focus_id(current));
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let mut passes = 0;
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            passes += 1;
+            if ui.ctx().current_pass_index() == 0 {
+                ui.ctx().request_discard("search tab synthetic reflow");
+            }
+            assert_eq!(begin_shoulder_tab(&mut bp, ui, current, &SearchTab::ALL, false, true), None);
+            assert_eq!(bp.focus.current, Some(tab_focus_id(current)));
+        }).textures_delta.clear();
+        assert_eq!(passes, 2);
+        ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
+            assert_eq!(begin_shoulder_tab(&mut bp, ui, current, &SearchTab::ALL, false, true), None);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            assert_eq!(begin_shoulder_tab(&mut bp, ui, current, &SearchTab::ALL, false, true),
+                Some(SearchTab::Library));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_search_tab_motion_retires_changed_store_answer_even_at_equal_count() {
+        let id = |id: &u32| *id;
+        let ready = Projection::Ready(vec![11, 22]);
+        let first = store_motion_witness(Some(&ready), Some(22), id);
+        assert_eq!(first, store_motion_witness(Some(&Projection::Ready(vec![11, 22])), Some(22), id));
+        assert_ne!(first, store_motion_witness(Some(&Projection::Ready(vec![11, 33])), Some(22), id));
+        assert_ne!(first, store_motion_witness(Some(&Projection::Ready(vec![22, 11])), Some(22), id));
+        assert_ne!(first, store_motion_witness(Some(&Projection::Ready(vec![11, 22])), Some(18), id));
+        assert_ne!(first, store_motion_witness(Some(&Projection::Unavailable), None, id));
+        assert_ne!(store_motion_witness(None, None, id),
+            store_motion_witness(Some(&Projection::Empty), Some(0), id));
+
+        let ctx = egui::Context::default();
+        let key = Id::new("w52-search-store-motion-test");
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let retired = store_motion_witness(Some(&Projection::Unavailable), None, id);
+        for (now, tab, switch, witness, has_motion) in [
+            (1.0, SearchTab::All, Some((SearchTab::Store as u32, 1.0)), first, true),
+            (1.03, SearchTab::Store, None, first, true),
+            (1.05, SearchTab::Store, None, retired, false),
+        ] {
+            let frame = egui::RawInput { screen_rect: Some(area), time: Some(now), ..Default::default() };
+            ctx.run_ui(frame, |ui| {
+                let (motion, _) = BodyPaint::begin(ui, key, Some(Id::new(witness)), None,
+                    area, area, now, tab as u32, switch, false);
+                assert_eq!(motion.is_some(), has_motion);
+                ui.painter().rect_filled(area.shrink(30.0), 0.0, Color32::GREEN);
+                if let Some(motion) = motion { motion.finish(ui, false); }
+            }).textures_delta.clear();
         }
     }
 

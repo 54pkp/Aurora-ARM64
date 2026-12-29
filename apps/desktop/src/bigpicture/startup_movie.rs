@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use egui::{Context, Id, Rect, Ui};
 use model::ProfileItemChoice;
 use crate::app::SteamApp;
+use super::input::Press;
 
 const LOAD_LIMIT: Duration = Duration::from_secs(4);
 const PLAY_LIMIT: Duration = Duration::from_secs(60);
@@ -159,13 +160,27 @@ impl Attempt {
     }
 
     fn remaining(&self, elapsed: Duration) -> Duration {
-        let limit = if self.player.as_ref().is_some_and(playback::Movie::has_frame) {
+        let limit = if self.player.as_ref().is_some_and(playback::Movie::has_presented_frame) {
             PLAY_LIMIT
         } else {
             LOAD_LIMIT
         };
         limit.saturating_sub(elapsed)
     }
+}
+
+/// Movie input never reaches Home. The existing launcher level owner alone
+/// handles real volume keys; skip and all other presses remain cover-owned.
+pub(super) fn route_cover_presses(presses: &[(Press, bool)], mut apply_volume: impl FnMut(Press)) -> bool {
+    let mut skip = false;
+    for &(press, _) in presses {
+        match press {
+            Press::VolumeStep(_) | Press::VolumeMute => apply_volume(press),
+            Press::B | Press::Guide | Press::QuickAccess => skip = true,
+            _ => {}
+        }
+    }
+    skip
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -307,7 +322,7 @@ impl Runtime {
         let Some(attempt)=self.active.take() else {return FrameResult::Pass;};
         if fallback && attempt.cause.preview() {return FrameResult::PreviewFailed;}
         // Never restart the logo after a visible movie has already run.
-        if fallback && !attempt.player.as_ref().is_some_and(|p|p.has_frame()) {
+        if fallback && !attempt.player.as_ref().is_some_and(playback::Movie::has_presented_frame) {
             self.suppress_legacy=false;
             FrameResult::RestartIntro
         } else {
@@ -323,7 +338,7 @@ impl Runtime {
         let cover = playback::Cover::layout(ui, screen, scale);
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
             if let Some(cover) = cover {
-                cover.paint(scale, attempt.player.as_ref());
+                cover.paint(scale, attempt.player.as_ref().and_then(playback::Movie::texture));
             }
             return FrameResult::Covered;
         }
@@ -371,13 +386,18 @@ impl Runtime {
                 _=>{}
             }
         }
-        if let Some(cover) = cover {
-            cover.paint(scale, a.player.as_ref());
+        let now = Instant::now();
+        if let Some(cover) = cover
+            && cover.paint(scale, a.player.as_ref().and_then(playback::Movie::texture))
+            && let Some(player) = a.player.as_mut()
+        {
+            player.record_painted_frame(now);
         }
-        // Catalog receipts and capability probes wake ROOT on arrival.
-        // Player::poll already owns playback cadence; only the hard deadline
-        // needs an extra wake if none of those producers can make progress.
-        ctx.request_repaint_after_for(a.remaining(a.at.elapsed()), egui::ViewportId::ROOT);
+        // A retained frame is not liveness. If the player stops requesting
+        // paint (e.g. paused), wake once at the earlier watchdog deadline.
+        let hard = a.remaining(now.saturating_duration_since(a.at));
+        let wake = a.player.as_ref().and_then(|p| p.stall_remaining(now)).map_or(hard, |stall| hard.min(stall));
+        ctx.request_repaint_after_for(wake, egui::ViewportId::ROOT);
         FrameResult::Covered
     }
 }
@@ -501,6 +521,32 @@ mod tests {
             suppress_legacy: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn w52_start_intro_routes_only_volume_and_preserves_skip() {
+        let at = Instant::now();
+        let mut routed = Vec::new();
+        let skip = route_cover_presses(
+            &[
+                (Press::VolumeStep(-1), false),
+                (Press::A, true),
+                (Press::BrightnessStep(1), false),
+                (Press::B, true),
+                (Press::VolumeMute, false),
+            ],
+            |press| routed.push(press),
+        );
+        assert!(skip);
+        assert_eq!(routed, [Press::VolumeStep(-1), Press::VolumeMute]);
+
+        let mut runtime = synthetic_launch(at, false);
+        assert_eq!(runtime.finish_if_due(skip, at + LOAD_LIMIT), Some(FrameResult::Completed));
+        assert_eq!(runtime.finish_if_due(false, at + LOAD_LIMIT), None);
+        assert!(!runtime.legacy_intro());
+
+        assert!(!route_cover_presses(&[(Press::VolumeStep(1), false)], |press| routed.push(press)));
+        assert_eq!(routed.last(), Some(&Press::VolumeStep(1)));
     }
 
     #[test]

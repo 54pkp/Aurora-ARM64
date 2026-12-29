@@ -167,6 +167,40 @@ impl RootOrder {
     }
 }
 
+/// Borrow this frame's already localized PICS records. Never put an
+/// account-dependent title into the volume scan or a copy's action key.
+#[derive(Clone, Copy, Default)]
+pub(super) struct VolumeTitles<'a>(Option<&'a BTreeMap<AppId, model::OwnedApp>>);
+
+impl<'a> VolumeTitles<'a> {
+    pub(super) fn current(state: &'a client::State, steam: bool) -> Self {
+        if !steam || state.launch_epoch == 0 || crate::offline_ui::session_owner(state).is_none() {
+            return Self::default();
+        }
+        Self(state.apps.as_ref())
+    }
+
+    pub(super) fn apply(self, id: AppId, title: &mut String) {
+        if id == 0 || model::art::is_shortcut_app_id(id) { return; }
+        let Some(app) = self.0.and_then(|apps| apps.get(&id)).filter(|app| app.app_id == id) else {
+            return;
+        };
+        let name = app.name.trim();
+        if !matches!(app.kind.as_str(), "game" | "demo" | "application" | "tool" | "music" | "video" | "dlc")
+            || !super::super::screens::library_search::usable_title(name)
+            || app.name.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        {
+            return;
+        }
+        if name != title.as_str() { name.clone_into(title); }
+    }
+
+    pub(super) fn sort(self, games: &mut [super::storage_details::GameLine], order: RootOrder) {
+        for game in games.iter_mut() { self.apply(game.app_id, &mut game.name); }
+        sort_volume_games(games, order);
+    }
+}
+
 pub(super) fn sort_volume_games(games: &mut [super::storage_details::GameLine], order: RootOrder) {
     match order {
         RootOrder::Name => games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.app_id)),
@@ -315,6 +349,55 @@ mod tests {
         let rows = [stale, current];
         let apps = project(&rows);
         assert_eq!((apps[0].copy_count, apps[0].base_bytes), (2, 125));
+    }
+
+    #[test]
+    fn w52_storage_titles_follow_live_pics_before_sort_without_rewriting_the_copy() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 1;
+        let named = |id, name: &str| model::OwnedApp {
+            app_id: id, name: name.into(), kind: "game".into(), ..Default::default()
+        };
+        let shortcut = 0x8000_0009;
+        state.apps = Some(BTreeMap::from([
+            (11, named(11, " 合成标题 ")), (12, named(12, "Alpha")),
+            (13, named(13, "Unknown")), (14, named(99, "Other")),
+            (15, named(15, "Spoof\u{202e}7")), (16, named(16, " ")),
+            (17, model::OwnedApp { kind: "shortcut".into(), ..named(17, "Catalog") }),
+            (shortcut, named(shortcut, "Catalog")), (0, named(0, "Zero")),
+        ]));
+        let volume = entry("/fixture/drive", vec![copy(11, 34, "A"), copy(12, 20, "B")], []);
+        let titles = VolumeTitles::current(&state, true);
+        for mut games in [first_volume_games(&volume), detail_games(&volume).0] {
+            titles.sort(&mut games, RootOrder::Name);
+            assert_eq!((games[0].app_id, games[0].name.as_str(), games[0].bytes), (12, "Alpha", 20));
+            assert_eq!((games[1].app_id, games[1].name.as_str(), games[1].bytes), (11, "合成标题", 34));
+            titles.sort(&mut games, RootOrder::Largest);
+            assert_eq!(games[0].app_id, 11);
+        }
+        assert_eq!(unambiguous_copy(&volume, 11).unwrap().name, "A");
+        for id in [0, 13, 14, 15, 16, 17, 18, shortcut] {
+            let mut name = String::from("My custom name");
+            titles.apply(id, &mut name);
+            assert_eq!(name, "My custom name");
+        }
+        let mut name = String::from("Manifest");
+        VolumeTitles::current(&state, false).apply(11, &mut name);
+        assert_eq!(name, "Manifest");
+        state.apps.as_mut().unwrap().insert(11, named(11, "Alpha"));
+        let mut same_name = detail_games(&volume).0;
+        same_name.reverse();
+        VolumeTitles::current(&state, true).sort(&mut same_name, RootOrder::Name);
+        assert_eq!(same_name.iter().map(|g| g.app_id).collect::<Vec<_>>(), [11, 12]);
+        state.launch_epoch = 0;
+        VolumeTitles::current(&state, true).apply(11, &mut name);
+        assert_eq!(name, "Manifest");
+        state.launch_epoch = 2;
+        state.steam_id = 0;
+        VolumeTitles::current(&state, true).apply(11, &mut name);
+        assert_eq!(name, "Manifest");
     }
 
     #[test]

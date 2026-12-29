@@ -2238,6 +2238,35 @@ mod w34_picker_write_tests {
     }
 }
 
+fn cover_breadcrumb_galley(
+    painter: &egui::Painter,
+    path: &Path,
+    width: f32,
+    scale: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let layout = |text: &str| {
+        let mut job = zoo::ZooTypeStyle::BodySmall.layout_job(text, width, scale);
+        job.wrap.break_anywhere = true;
+        painter.layout_job(job)
+    };
+    let full = layout(&path.to_string_lossy());
+    if !full.elided {
+        return full;
+    }
+    // A long common prefix can hide which folder the picker is in. Keep the
+    // actual leaf, plus its immediate parent if both fit. This is paint only.
+    let Some(leaf) = path.file_name() else { return full };
+    let leaf = leaf.to_string_lossy();
+    let sep = std::path::MAIN_SEPARATOR;
+    if let Some(parent) = path.parent().and_then(Path::file_name) {
+        let compact = layout(&format!("…{sep}{}{sep}{leaf}", parent.to_string_lossy()));
+        if !compact.elided {
+            return compact;
+        }
+    }
+    layout(&format!("…{sep}{leaf}"))
+}
+
 fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut picker: Picker) -> f32 {
     let mut browser = picker.cover_browser.take().expect("cover browser is open");
     let s = f.s;
@@ -2340,27 +2369,24 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
     }
 
     y += if steam_skin { btn_h + 16.0 * s } else { 88.0 * s };
-    let path_str = browser.current_dir.to_string_lossy().into_owned();
-    if !path_str.is_empty() {
+    if !browser.current_dir.as_os_str().is_empty() {
         if steam_skin {
             let path_card = Rect::from_min_size(pos2(left, y), vec2(width, 34.0 * s));
             zoo::paint_field_card(ui.painter(), path_card, false, s);
-            zoo::paint_zoo_line(
-                ui.painter(),
-                pos2(path_card.left() + zoo::CARD_PAD_CSS * s, path_card.center().y),
-                egui::Align2::LEFT_CENTER,
-                &path_str,
-                zoo::ZooTypeStyle::BodySmall,
-                (path_card.width() - zoo::CARD_PAD_CSS * 2.0 * s).max(1.0),
-                s,
-            );
+            let inner = path_card.shrink2(vec2(zoo::CARD_PAD_CSS * s, 0.0));
+            let painter = ui.painter().with_clip_rect(inner);
+            let galley = cover_breadcrumb_galley(&painter, &browser.current_dir, inner.width(), s);
+            let at = pos2(inner.left(), inner.center().y);
+            let text = egui::Align2::LEFT_CENTER.anchor_size(at, galley.size());
+            painter.galley(text.min - galley.rect.min.to_vec2(), galley,
+                zoo::ZooTypeStyle::BodySmall.spec().color);
             y = path_card.bottom() + 10.0 * s;
         } else {
             paint::line(
                 ui.painter(),
                 pos2(left, y + 14.0 * s),
                 egui::Align2::LEFT_CENTER,
-                &path_str,
+                &browser.current_dir.to_string_lossy(),
                 ui::widgets::font_medium(18.0 * s),
                 f.t.text_dim,
                 width,
@@ -3745,7 +3771,7 @@ mod property_keyboard_tests {
             assert!(!field.matches(&page, visit, Some(who), login, launch));
         }
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |_| {
+        ctx.run_ui(Default::default(), |_| {
             for other in [PropertyKeyboard { slot: 3, ..owner() }, PropertyKeyboard { opened: 13, ..owner() }] {
                 let mut edges = vec![(Press::B, false)];
                 route_property_keyboard(&ctx, owner(), &mut edges);
@@ -3753,7 +3779,7 @@ mod property_keyboard_tests {
                 assert!(take_property_input(&ctx, &other).is_none());
                 assert!(take_property_input(&ctx, &field).is_none());
             }
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -3782,7 +3808,7 @@ mod property_keyboard_tests {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let _ = ctx.run_ui(raw, |ui| {
+            ctx.run_ui(raw, |ui| {
                 if ctx.current_pass_index() != 0 { return; }
                 let mut edges = if escape { vec![] } else {
                     vec![(Press::A, false), (Press::B, false), (Press::Rt, false)]
@@ -3805,7 +3831,7 @@ mod property_keyboard_tests {
                 }
                 assert!(!state.composing());
                 assert_eq!(draft, "fixture");
-            });
+            }).textures_delta.clear();
         }
     }
 }
@@ -4112,6 +4138,8 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     };
     let mut x = left;
     let mut action = None;
+    let mut cover_control = None;
+    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
     let mut add = |bp: &mut BigPicture, label: &str, icon: &str, name: &'static str, kind: Kind| {
         let wanted = paint::pill_width(ui, true, label, s);
         if x > left && x + wanted > left + width { x = left; y += 76.0 * s; }
@@ -4120,13 +4148,16 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
         let at = pos2(x, y);
         let (rect, hit) = button(bp, ui, f, id, at, 0.0, Some(icon), label, kind, None);
         x = rect.right() + 12.0 * s;
+        let hit_rect = shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx()));
+        if name == "cover" {
+            cover_control = Some((id, hit_rect));
+        }
         let activated = if name != "back" {
             let stamp = ShortcutLiveStamp {
                 visit: visit.clone(), page_epoch: bp.page_focus_epoch, stage, action: name, control: id,
                 online: f.app.state.online(), target: target.clone(), name: row.name.clone(),
                 cover: row.custom_cover.clone(),
-                rect: shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx())),
-                clip: f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect()),
+                rect: hit_rect, clip,
             };
             let live = shortcut_action_scope_open(bp, ui, f, &visit, stage);
             visible_shortcut_action(bp, ui, stamp, &hit, controller_before, settled, live)
@@ -4195,7 +4226,10 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
                         bp.focus.pause_frame();
                     }
                 }
-                "clear" if !fresh.running && fresh.custom_cover.is_some() => clear_shortcut_cover(bp, ui, f, fresh.key),
+                "clear" if !fresh.running && fresh.custom_cover.is_some() => {
+                    let receipt = commit_shortcut_cover_clear(f, fresh.key);
+                    focus_after_manage_cover_clear(bp, ui, cover_control, clip, receipt);
+                }
                 _ => {}
             }
         }
@@ -4418,19 +4452,39 @@ pub(crate) fn open_cover_browser(
 
 /// Clear a custom cover from an imported non-Steam shortcut row.
 pub(crate) fn clear_shortcut_cover(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Id) {
-    let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) else { return };
-    with_library(f.app, f.actions, |lib, ctx| {
-        if active_shortcut_count(lib, ctx.state, owner).is_none() { return; }
+    if commit_shortcut_cover_clear(f, key).is_some() {
+        // This entry is invoked from the Library: its card still exists on clear.
+        bp.focus.current = Some(key);
+        ui.ctx().request_repaint();
+    }
+}
+
+fn commit_shortcut_cover_clear(f: &mut Frame, key: Id) -> Option<bool> {
+    let owner = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo)?;
+    Some(with_library(f.app, f.actions, |lib, ctx| {
+        if active_shortcut_count(lib, ctx.state, owner).is_none() { return false; }
         match apply_cover_update(lib, key, None) {
-            Ok(_) => ctx.toast(t!("Custom cover cleared.")),
+            Ok(_) => {
+                ctx.toast(t!("Custom cover cleared."));
+                true
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to clear shortcut custom cover");
                 ctx.toast(crate::builtin::library::format_generic_io_error(err));
+                false
             }
         }
-    });
-    bp.focus.current = Some(key);
-    ui.ctx().request_repaint();
+    }).unwrap_or(false))
+}
+
+fn focus_after_manage_cover_clear(
+    bp: &mut BigPicture, ui: &Ui, cover: Option<(Id, Rect)>, clip: Rect, receipt: Option<bool>,
+) {
+    // A failed clear leaves the Clear control in this view. On success it
+    // disappears; the adjacent cover action is registered for this same visit.
+    if let (Some((id, rect)), Some(true)) = (cover, receipt) {
+        reveal_picker_control(bp, ui, id, rect, clip);
+    }
 }
 
 pub(super) fn games(
@@ -5431,6 +5485,65 @@ mod tests {
             assert!(long_shape.galley.size().x <= width + 1.0);
             assert!(clip.min.x >= inner.min.x && clip.max.x <= inner.max.x);
             assert!(!text("Short").1.galley.elided);
+        }
+    }
+
+    #[test]
+    fn w52_shortcut_manage_clear_reveals_its_surviving_control_only_on_success() {
+        let visit = ShortcutVisit {
+            owner: 7, key: Id::new("library fixture"), nonce: 11, login: 3, launch_epoch: 4,
+        };
+        let clear = visit.detail_control("manage", "clear");
+        let cover = visit.detail_control("manage", "cover");
+        let back = visit.detail_control("manage", "back");
+        let ctx = egui::Context::default();
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let clip = Rect::from_min_size(pos2(0.0, 110.0), vec2(300.0, 230.0));
+            let cover_rect = shortcut_button_hit_rect(pos2(20.0, 52.0), 132.0 * scale, scale, true);
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(clear);
+            bp.scroller("page").pos = 110.0;
+            bp.scroller("page").target = 110.0;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                for failure in [None, Some(false)] {
+                    focus_after_manage_cover_clear(&mut bp, ui, Some((cover, cover_rect)), clip, failure);
+                    assert_eq!(bp.focus.current, Some(clear));
+                    assert_eq!(bp.scroller("page").target, 110.0);
+                }
+                focus_after_manage_cover_clear(&mut bp, ui, Some((cover, cover_rect)), clip, Some(true));
+                assert_eq!(bp.focus.current, Some(cover));
+                assert!(bp.scroller("page").target < 110.0, "wrapped previous row is revealed");
+                // Only the surviving Manage controls exist on the next paint.
+                bp.focus.begin(ui, None, false);
+                bp.focus.item(ui, back, cover_rect.translate(vec2(0.0, -50.0)), clip, super::super::focus::Place::Page);
+                bp.focus.item(ui, cover, cover_rect, clip, super::super::focus::Place::Page);
+                assert!(!bp.focus.end(&[back], back));
+                assert_eq!(bp.focus.current, Some(cover));
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_shortcut_cover_breadcrumb_keeps_the_folder_tail_at_narrow_scales() {
+        let ctx = egui::Context::default();
+        let parent = PathBuf::from("Fixture").join("SharedLongDirectorySegment".repeat(8)).join("Images");
+        let paths = [parent.join("cover-a"), parent.join("cover-b"), PathBuf::from("Fixtures").join("Short")];
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let width = 220.0 - (scale - 1.0) * 90.0;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                for (path, tail) in paths.iter().zip(["cover-a", "cover-b", "Short"]) {
+                    let galley = cover_breadcrumb_galley(ui.painter(), path, width, scale);
+                    assert!(galley.job.text.ends_with(tail));
+                    assert!(galley.size().x <= width + 1.0);
+                    assert_eq!(galley.rows.len(), 1);
+                    assert!(!galley.elided);
+                    if tail == "Short" {
+                        assert_eq!(galley.job.text, path.to_string_lossy());
+                    } else {
+                        assert!(galley.job.text.starts_with('…'));
+                    }
+                }
+            }).textures_delta.clear();
         }
     }
 

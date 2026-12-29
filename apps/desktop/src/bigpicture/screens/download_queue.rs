@@ -536,8 +536,15 @@ fn reviewed_transfer_metrics(
     // An unknown wire denominator is not permission to substitute the
     // known disk percentage. In particular the admitted sample may be
     // Downloading with actual wire work before its final size is measured.
-    let wire_axis = sample.network.total.is_some() || sample.network.done > 0
-        || sample.phase == TransferActivity::Downloading;
+    // A transfer can keep a valid wire count while the same job checks or
+    // writes files. In those stages, that count is history, not local progress.
+    let local_phase = matches!(
+        sample.phase,
+        TransferActivity::Checking | TransferActivity::LocalVerify | TransferActivity::DiskWrite
+            | TransferActivity::DiskReuse | TransferActivity::Finishing
+    );
+    let has_wire = sample.network.total.is_some() || sample.network.done > 0;
+    let wire_axis = !local_phase && (has_wire || sample.phase == TransferActivity::Downloading);
     let (axis, amount) = if wire_axis {
         (t!("Network"), sample.network)
     } else {
@@ -965,7 +972,9 @@ pub(super) fn settle_cancel_focus(bp:&mut BigPicture,ui:&Ui,f:&Frame,top:f32,sca
     if ui.ctx().current_pass_index()!=0 || ui.ctx().will_discard(){return false;}
     let key=cancel_focus_key(ui);
     let Some(ticket)=ui.ctx().data(|d|d.get_temp::<CancelFocus>(key))else{return false;};
-    let manual=ui.input(|i|super::re5_download_scroll_active(i)||i.pointer.primary_down()
+    // Analog scrolling is carried on Frame, not egui's pointer/scroll events.
+    // A late cancel acknowledgement must not pull the user's view back.
+    let manual=f.stick_scroll != 0.0 || ui.input(|i|super::re5_download_scroll_active(i)||i.pointer.primary_down()
         ||i.pointer.primary_pressed()||i.pointer.primary_released()
         ||i.events.iter().any(|event|matches!(event,egui::Event::Touch{..})));
     let state=&f.app.state;
@@ -1701,6 +1710,55 @@ mod tests {
             QueueVisualState::Active, Some("retired-wire"));
         assert!(disk_only.bytes_line.starts_with(t!("Disk")) && disk_only.bytes_line.contains("20%"));
         assert!(!disk_only.rate_eta_line.contains("retired-wire"));
+    }
+
+    #[test]
+    fn w52_cancel_review_uses_disk_progress_during_the_same_jobs_local_work() {
+        let mut raw = DownloadStatus {
+            app_id: 42, phase: Phase::Downloading, downloaded: 90, download_total: 100,
+            disk_done: 25, disk_total: 200, speed: 10, disk_speed: 5, ..Default::default()
+        };
+        let readback = client::download::transfer_readback;
+        let wire = reviewed_transfer_metrics(
+            readback(&raw, true, None), QueueVisualState::Active, Some("wire-live"),
+        );
+        assert!(wire.bytes_line.starts_with(t!("Network")) && wire.bytes_line.contains("90%"));
+        assert!(wire.rate_eta_line.contains("wire-live"));
+
+        raw.phase = Phase::Checking;
+        let check = readback(&raw, true, None);
+        assert_eq!(check.phase, TransferActivity::Checking);
+        let check = reviewed_transfer_metrics(check, QueueVisualState::Active, Some("wire-old"));
+        assert_eq!(check.bytes_line, format!("{} {}", t!("Disk"), ui::bytes(25)));
+        assert!(!check.known_total && check.fraction == 0.0);
+        assert_eq!(check.rate_eta_line, transfer_rate_eta_line(0, 5, None, None));
+
+        raw.phase = Phase::Downloading;
+        raw.speed = 0;
+        let write = readback(&raw, true, None);
+        assert_eq!(write.phase, TransferActivity::DiskWrite);
+        let write = reviewed_transfer_metrics(write, QueueVisualState::Active, Some("wire-old"));
+        assert!(write.bytes_line.starts_with(t!("Disk")) && write.bytes_line.contains("12%"));
+        assert!(write.known_total && write.fraction == 0.125);
+        assert_eq!(write.rate_eta_line, check.rate_eta_line);
+
+        raw.phase = Phase::Finishing;
+        raw.disk_done = 0;
+        raw.disk_total = 0;
+        raw.disk_speed = 0;
+        let finishing = reviewed_transfer_metrics(
+            readback(&raw, true, None), QueueVisualState::Active, Some("wire-old"),
+        );
+        assert!(!finishing.known_total && finishing.bytes_line.is_empty());
+        assert!(finishing.rate_eta_line.is_empty());
+
+        raw.phase = Phase::Downloading;
+        raw.speed = 10;
+        let paused = reviewed_transfer_metrics(
+            readback(&raw, true, Some(TransferPause::Storage)), QueueVisualState::Paused, Some("wire-old"),
+        );
+        assert_eq!(paused.bytes_line, wire.bytes_line);
+        assert!(paused.rate_eta_line.is_empty());
     }
 
     #[test]

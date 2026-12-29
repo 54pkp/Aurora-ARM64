@@ -1720,7 +1720,7 @@ fn device_sort_tier(dev: &BluetoothDeviceInfo) -> u8 {
     }
 }
 
-/// Compares two Bluetooth devices in Game Mode priority order:
+/// Compares devices for the existing quick-connect candidate order:
 /// 1. Connected devices first
 /// 2. Paired (not connected) devices second
 /// 3. Discoverable / unpaired devices third
@@ -1732,6 +1732,22 @@ pub fn cmp_devices_for_game_mode(a: &BluetoothDeviceInfo, b: &BluetoothDeviceInf
         .cmp(&device_sort_tier(b))
         .then_with(|| b.rssi.cmp(&a.rssi))
         .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        .then_with(|| a.mac.cmp(&b.mac))
+}
+
+/// The Settings page has two list groups: paired/connected and nearby.
+/// Keep positions within each group independent of changing RSSI and of a
+/// paired device's link toggling. Names are display order only; canonical
+/// MACs break same-name ties, and do not replace object witnesses.
+#[cfg(any(test, target_os = "linux"))]
+fn cmp_devices_for_settings(a: &BluetoothDeviceInfo, b: &BluetoothDeviceInfo) -> Ordering {
+    let nearby = |device: &BluetoothDeviceInfo| !(device.paired || device.connected);
+    nearby(a)
+        .cmp(&nearby(b))
+        .then_with(|| {
+            a.name.bytes().map(|byte| byte.to_ascii_lowercase())
+                .cmp(b.name.bytes().map(|byte| byte.to_ascii_lowercase()))
+        })
         .then_with(|| a.mac.cmp(&b.mac))
 }
 
@@ -1801,14 +1817,16 @@ pub(crate) mod native {
 
     pub(crate) async fn snapshot(name: &str) -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>), String> {
         let bus = Connection::system().await.map_err(|e| e.to_string())?;
-        let (adapter, devices, _) = bound_snapshot(&bus, name).await?;
+        let (adapter, mut devices, _) = observe_inventory(&bus, name, None).await?;
+        devices.sort_by(cmp_devices_for_game_mode);
         Ok((adapter, devices))
     }
 
     pub(crate) async fn bound_snapshot(bus: &Connection, name: &str)
         -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>, Vec<BtDeviceWitness>), String>
     {
-        let (adapter, devices, observations) = observe_inventory(bus, name, None).await?;
+        let (adapter, mut devices, observations) = observe_inventory(bus, name, None).await?;
+        devices.sort_by(cmp_devices_for_settings);
         Ok((adapter, devices, observations.witnesses))
     }
 
@@ -1871,7 +1889,6 @@ pub(crate) mod native {
             devices.push(BluetoothDeviceInfo { mac: mac.to_ascii_uppercase(), name, kind, paired, connected,
                 rssi: p.get("RSSI").and_then(|v| i16::try_from(v).ok()), battery_pct });
         }
-        devices.sort_by(cmp_devices_for_game_mode);
         if bluez_owner(bus).await.ok().as_ref().map(|current| current.as_str()) != Some(owner.as_str()) {
             return Err("Bluetooth daemon changed during observation".into());
         }
@@ -2491,6 +2508,53 @@ mod tests {
         assert_eq!(devs[0].name, "ActivePad");
         assert_eq!(devs[1].name, "PairedWeak");
         assert_eq!(devs[2].name, "Nearby");
+    }
+
+    #[test]
+    fn w52_bluetooth_settings_order_does_not_follow_signal_or_paired_reconnect() {
+        let first = "02:00:00:00:00:0A";
+        let second = "02:00:00:00:00:0B";
+        let nearby_a = "02:00:00:00:00:0C";
+        let nearby_b = "02:00:00:00:00:0D";
+        let mut devices = parse_bluetoothctl_devices(
+            "Device 02:00:00:00:00:0D Aardvark\n\
+             Device 02:00:00:00:00:0B same name\n\
+             Device 02:00:00:00:00:0C Aardvark\n\
+             Device 02:00:00:00:00:0A Same Name\n\
+             [NEW] Device 02:00:00:00:00:0a Same Name\n\
+             [CHG] Device 02:00:00:00:00:0A Paired: yes\n\
+             [CHG] Device 02:00:00:00:00:0B Paired: yes\n",
+        );
+        assert_eq!(devices.len(), 4);
+        let expected = [first, second, nearby_a, nearby_b];
+        for (connected, signals) in [
+            (false, [Some(-83), Some(-39), None, Some(-42)]),
+            (true, [Some(-33), Some(-90), Some(-49), None]),
+            (false, [None, Some(-35), Some(-40), Some(-74)]),
+        ] {
+            devices.reverse();
+            for device in &mut devices {
+                let index = expected.iter().position(|mac| *mac == device.mac.as_str()).unwrap();
+                device.rssi = signals[index];
+                device.connected = device.mac == second && connected;
+            }
+            devices.sort_by(cmp_devices_for_settings);
+            assert_eq!(
+                devices.iter().map(|device| device.mac.as_str()).collect::<Vec<_>>(),
+                expected,
+            );
+            assert_eq!(devices[1].connected, connected);
+            assert_eq!(devices[0].rssi, signals[0]);
+        }
+
+        // The separate quick-connect consumer still takes the strongest
+        // paired, disconnected candidate and never targets by its label.
+        devices.sort_by(cmp_devices_for_game_mode);
+        assert_eq!(
+            devices.iter().find(|device| device.paired && !device.connected)
+                .map(|device| device.mac.as_str()),
+            Some(second),
+        );
     }
 
     #[test]

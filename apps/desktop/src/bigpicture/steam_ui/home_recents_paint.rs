@@ -203,33 +203,76 @@ pub(crate) fn paint_home_captured_caption_shared(
     playtime_subtitle: Option<&str>,
     alpha: f32,
 ) {
-    if !css.is_finite() || css <= 0.0 || alpha <= 0.01 || max_width <= 1.0 {
+    if !css.is_finite()
+        || css <= 0.0
+        || !alpha.is_finite()
+        || alpha <= 0.01
+        || !card_origin_x.is_finite()
+        || !card_bottom_y.is_finite()
+        || !max_width.is_finite()
+        || max_width <= 1.0
+    {
         return;
     }
     let title_x = card_origin_x + 3.0 * css;
     let title_y = card_bottom_y + 6.0 * css;
-    paint::line(
-        p,
-        pos2(title_x, title_y),
-        Align2::LEFT_TOP,
-        title,
-        w::font_bold(18.0 * css),
-        SpPalette::HIGH_EMPHASIS.gamma_multiply(alpha),
-        max_width,
-    );
-    if let Some(sub) = playtime_subtitle.filter(|s| !s.is_empty()) {
-        let meta_y = card_bottom_y + 26.5 * css;
+    let meta_y = card_bottom_y + 26.5 * css;
+    let subtitle = playtime_subtitle.filter(|s| !s.is_empty());
+    let bounds = p.clip_rect();
+    let clip = bounds.intersect(Rect::from_min_max(
+        pos2(title_x, bounds.top()),
+        pos2(title_x + max_width, bounds.bottom()),
+    ));
+    if !clip.is_positive() {
+        return;
+    }
+
+    // The status row retains its own paint space even when a long title
+    // contains an oversized fallback glyph. Clipping during a slide never
+    // changes either line's layout width or position.
+    let title_clip = if subtitle.is_some() {
+        Rect::from_min_max(clip.min, pos2(clip.right(), clip.bottom().min(meta_y)))
+    } else {
+        clip
+    };
+    if title_clip.is_positive() {
+        paint::line(
+            &p.with_clip_rect(title_clip),
+            pos2(title_x, title_y),
+            Align2::LEFT_TOP,
+            title,
+            w::font_bold(18.0 * css),
+            SpPalette::HIGH_EMPHASIS.gamma_multiply(alpha),
+            max_width,
+        );
+    }
+    if let Some(sub) = subtitle {
+        let meta_clip =
+            Rect::from_min_max(pos2(clip.left(), clip.top().max(meta_y)), clip.max);
+        if !meta_clip.is_positive() {
+            return;
+        }
+        let meta = p.with_clip_rect(meta_clip);
         home_scene_paint::paint_home_play_triangle(
-            p,
+            &meta,
             pos2(title_x, card_bottom_y + 32.0 * css),
             css,
             SpPalette::PLAY_GREEN.gamma_multiply(alpha),
         );
         let text_x = title_x + 15.5 * css;
-        let text_w = (max_width - 15.5 * css).max(1.0);
-        let ink = SpPalette::LABEL_SUBTEXT.gamma_multiply(alpha);
-        let galley = p.layout_job(home_calibrated_subtitle_job(sub.to_owned(), text_w, css, ink));
-        p.galley(pos2(text_x, meta_y), galley, ink);
+        let text_w = max_width - 15.5 * css;
+        if text_w > 1.0 {
+            let text_clip = Rect::from_min_max(
+                pos2(meta_clip.left().max(text_x), meta_clip.top()),
+                meta_clip.max,
+            );
+            if text_clip.is_positive() {
+                let ink = SpPalette::LABEL_SUBTEXT.gamma_multiply(alpha);
+                let galley =
+                    meta.layout_job(home_calibrated_subtitle_job(sub.to_owned(), text_w, css, ink));
+                meta.with_clip_rect(text_clip).galley(pos2(text_x, meta_y), galley, ink);
+            }
+        }
     }
 }
 
@@ -531,6 +574,11 @@ fn paint_home_capsule_placeholder(p: &Painter, shown: Rect, title: &str, s: f32)
 }
 
 fn paint_home_library_tail(p: &Painter, shown: Rect, focused: bool, s: f32, label: &str) {
+    let visible = shown.intersect(p.clip_rect());
+    if !primitives::rect_is_finite(shown) || !visible.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(visible);
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
 
     // Base fill + `313deg` diagonal `#333333ab -> #555555ab` gradient (`mod 20566`).
@@ -543,7 +591,7 @@ fn paint_home_library_tail(p: &Painter, shown: Rect, focused: bool, s: f32, labe
     mesh.colored_vertex(shown.left_bottom(), mid);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
-    p.with_clip_rect(shown.intersect(p.clip_rect())).add(mesh);
+    p.add(mesh);
 
     let border_col = if focused {
         SpPalette::HIGH_EMPHASIS.gamma_multiply(0.35)
@@ -564,20 +612,41 @@ fn paint_home_library_tail(p: &Painter, shown: Rect, focused: bool, s: f32, labe
         w::font(28.0 * s),
         fg,
     );
-    let pad = 14.0 * s;
-    let max_w = (shown.width() - pad * 2.0).max(1.0);
-    let galley = {
-        let mut job =
-            egui::text::LayoutJob::simple(label.to_string(), w::font_semibold(14.0 * s), fg, max_w);
-        job.wrap.max_rows = 3;
-        job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('…');
-        p.layout_job(job)
-    };
-    let text_pos = Align2::CENTER_TOP
-        .anchor_size(pos2(shown.center().x, shown.center().y + 8.0 * s), galley.size())
-        .min;
-    p.with_clip_rect(shown.intersect(p.clip_rect())).galley(text_pos, galley, fg);
+    let label_top = shown.center().y + 8.0 * s;
+    let text_bounds = Rect::from_min_max(
+        pos2(shown.left() + 14.0 * s, label_top),
+        pos2(shown.right() - 14.0 * s, shown.bottom() - 4.0 * s),
+    );
+    if !text_bounds.is_positive() || label.is_empty() {
+        return;
+    }
+    let text_clip = visible.intersect(text_bounds);
+    if !text_clip.is_positive() {
+        return;
+    }
+
+    // At the compact portrait minimum, three translated lines do not
+    // always fit under the fixed Library icon. Elide the lowest line that
+    // fits the full card; the scrolling viewport only scissors the result.
+    let mut job = egui::text::LayoutJob::simple(
+        label.to_owned(),
+        w::font_semibold(14.0 * s),
+        fg,
+        text_bounds.width(),
+    );
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    for max_rows in (1..=3).rev() {
+        job.wrap.max_rows = max_rows;
+        let galley = p.layout_job(job.clone());
+        if galley.size().y <= text_bounds.height() {
+            let text_pos = Align2::CENTER_TOP
+                .anchor_size(text_bounds.center_top(), galley.size())
+                .min;
+            p.with_clip_rect(text_clip).galley(text_pos, galley, fg);
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -620,6 +689,88 @@ mod home_recents_paint_tests {
             assert_eq!(full.galley.job.text, clipped.galley.job.text);
             assert_eq!(full.galley.rows.len(), 1);
         }
+    }
+
+    #[test]
+    fn home_compact_library_tail_elides_before_the_card_edge_without_scroll_reflow() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(460.0, 300.0));
+        let card = Rect::from_min_size(pos2(100.0, 58.0), vec2(96.0, 144.0));
+        let partial = Rect::from_min_max(pos2(142.0, 0.0), screen.max);
+        let label = "View all of these games in your Steam Library";
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let p = ui.painter().with_clip_rect(screen);
+                paint_home_library_tail(&p, card, true, 1.5, label);
+                paint_home_library_tail(&p.with_clip_rect(partial), card, true, 1.5, label);
+            },
+        );
+        frame.textures_delta.clear();
+        let labels: Vec<_> = frame.shapes.iter().filter_map(|shape| {
+            match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some((shape.clip_rect, t)),
+                _ => None,
+            }
+        }).collect();
+        assert_eq!(labels.len(), 2);
+        let (full_clip, full) = labels[0];
+        let (partial_clip, clipped) = labels[1];
+        assert_eq!(partial_clip, full_clip.intersect(partial));
+        assert_ne!(partial_clip, full_clip);
+        assert_eq!(full.pos, clipped.pos);
+        assert_eq!(full.galley.size(), clipped.galley.size());
+        assert!((1..3).contains(&full.galley.rows.len()));
+        assert!(full.pos.y + full.galley.size().y <= card.bottom() - 6.0);
+        assert!(card.contains_rect(full_clip));
+    }
+
+    #[test]
+    fn home_sliding_long_title_and_play_status_stay_in_their_own_rows() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(460.0, 300.0));
+        let partial = Rect::from_min_max(pos2(105.0, 0.0), screen.max);
+        let title = "An intentionally long mixed-script title 長いゲームのタイトル";
+        let status = "Ready to play";
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let p = ui.painter().with_clip_rect(screen);
+                for p in [&p, &p.with_clip_rect(partial)] {
+                    paint_home_captured_caption_shared(
+                        p, 90.0, 128.0, 122.0, 1.0, title, Some(status), 0.45,
+                    );
+                }
+            },
+        );
+        frame.textures_delta.clear();
+        let texts: Vec<_> = frame.shapes.iter().filter_map(|shape| {
+            match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == title || t.galley.job.text == status =>
+                    Some((shape.clip_rect, t)),
+                _ => None,
+            }
+        }).collect();
+        assert_eq!(texts.len(), 4);
+        for i in 0..2 {
+            let (before, a) = texts[i];
+            let (after, b) = texts[i + 2];
+            assert_eq!(a.galley.job.text, b.galley.job.text);
+            assert_eq!(a.pos, b.pos);
+            assert_eq!(a.galley.size(), b.galley.size());
+            assert_eq!(a.galley.rows.len(), 1);
+            assert_eq!(after, before.intersect(partial));
+        }
+        assert_eq!(texts[0].0.bottom(), 154.5);
+        assert_eq!(texts[1].0.top(), 154.5);
+        assert_eq!(texts[0].1.galley.job.text, title);
+        assert_eq!(texts[1].1.galley.job.text, status);
     }
 
     #[test]

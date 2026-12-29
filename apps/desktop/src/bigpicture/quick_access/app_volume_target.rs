@@ -176,9 +176,13 @@ impl StreamBackend {
 // Never offer a launcher/system stream as a substitute for a running game.
 // An unnamed or transient same-game contender still makes the game shortcut
 // ambiguous: this differs from choosing a specific row in the full mixer.
+fn game_candidate(stream:&AppAudioStream,game:AppId)->bool {
+    stream.app_id==Some(game)||stream.pulse_receipt.is_some_and(|r|r.game==Some(game))
+}
+
 fn display(playing: Option<AppId>, latest: Publication<'_>) -> Option<&AppAudioStream> {
     let game = playing.filter(|id| *id != 0)?;
-    let mut candidates = latest.streams.iter().filter(|s| s.app_id == Some(game));
+    let mut candidates = latest.streams.iter().filter(|s|game_candidate(s,game));
     candidates.next().filter(|s| has_label(s) && !transient_source(s) && candidates.next().is_none())
 }
 
@@ -225,7 +229,7 @@ fn steam_cohort(game: AppId, latest: Publication<'_>) -> Option<Vec<&AppAudioStr
     {
         return None;
     }
-    let candidates: Vec<_> = latest.streams.iter().filter(|s| s.app_id == Some(game)).collect();
+    let candidates: Vec<_> = latest.streams.iter().filter(|s|game_candidate(s,game)).collect();
     if candidates.iter().any(|s| !s.pulse_receipt.is_some_and(|r| r.game == Some(game))) {
         return None;
     }
@@ -282,10 +286,11 @@ impl Binding {
             || latest.owner != self.owner
             || (self.owner.is_none() && !cfg!(test))
             || self.owner.is_some_and(|owner| {
-                owner.account == 0
+                owner.account == 0 || owner.login == 0
                     || self.receipt.track_owner.is_none()
                     || self.receipt.process_pid.is_none()
-                    || self.kind.steam_game().is_some_and(|game| owner.playing != Some(game))
+                    || self.kind.steam_game().is_some_and(|game| owner.playing != Some(game)
+                        || self.receipt.secure_process().is_none())
             })
         {
             return None;
@@ -598,6 +603,17 @@ fn sample_pulse_tracks(
         }
         sample = latest;
     }
+    // A numeric sink can be recycled while we inspect the input/process.
+    // Do not carry the first sink's serial across the second inventory or
+    // passive process probe unless the resulting route is still the same.
+    if sample.streams.iter().any(|row|row.pulse_receipt.is_some_and(|r|r.track_owner.is_some())) {
+        let final_sinks=command("pactl", &["list","sinks"]).as_deref().map(sink_serials).unwrap_or_default();
+        for receipt in sample.streams.iter_mut().filter_map(|s|s.pulse_receipt.as_mut()) {
+            if receipt.track_owner.is_some_and(|owner|final_sinks.get(&receipt.sink)!=Some(&owner.sink_serial)) {
+                receipt.track_owner=None;
+            }
+        }
+    }
     if command("pactl", &["info"]).as_deref().and_then(server_cookie) != Some(cookie) {
         for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
             receipt.track_owner = None;
@@ -746,29 +762,32 @@ struct GameProcesses {
 }
 
 impl GameProcesses {
-    fn permits(&mut self, binding: &Binding, latest: Publication<'_>) -> bool {
-        fn key(r: PulseStreamReceipt) -> Option<AppProcess> {
-            Some((r.game?, r.process_pid?, r.track_owner?.process_start))
-        }
-        if self.scope != latest.owner {
+    fn key(r:PulseStreamReceipt)->Option<AppProcess> {
+        let (pid,birth)=r.secure_process()?;
+        Some((r.game?,pid,birth))
+    }
+
+    // Scope retirement is an observation, not an effect of obtaining a
+    // selected/usable track. Empty, ambiguous and unavailable frames must
+    // still retire the previous launch's already observed processes.
+    fn observe(&mut self,latest:Publication<'_>) {
+        let Some(scope)=latest.owner else{return};
+        if self.scope!=Some(scope) {
             for process in std::mem::take(&mut self.live) {
-                if !self.retired.contains(&process) {
-                    self.retired.push_back(process);
-                }
+                if !self.retired.contains(&process) {self.retired.push_back(process);}
             }
-            self.scope = latest.owner;
+            self.scope=Some(scope);
         }
-        // A failed or partial scrape cannot rehabilitate a retired process.
-        // The bounded guard fails closed on overflow rather than evicting
-        // history and unexpectedly permitting an old process.
-        if self.retired.len() > 1024 {
-            return false;
-        }
-        let current = latest.streams.iter().filter_map(|s| s.pulse_receipt.and_then(key));
-        self.live.extend(current.filter(|p| Some(p.0) == binding.kind.steam_game()
-            && !self.retired.contains(p)));
-        key(binding.receipt).is_some_and(|process| !self.retired.contains(&process))
-            || (cfg!(test) && latest.owner.is_none())
+        if latest.backend!=StreamBackend::ObservedPulseSinkInput||self.retired.len()>1024{return;}
+        let current=latest.streams.iter().filter_map(|s|s.pulse_receipt.and_then(Self::key));
+        self.live.extend(current.filter(|p|Some(p.0)==scope.playing&&!self.retired.contains(p)));
+    }
+
+    fn permits(&mut self,binding:&Binding,latest:Publication<'_>)->bool {
+        self.observe(latest);
+        if self.retired.len()>1024{return false;}
+        Self::key(binding.receipt).is_some_and(|process| !self.retired.contains(&process))
+            || (cfg!(test)&&latest.owner.is_none())
     }
 }
 
@@ -1001,6 +1020,7 @@ impl Gate {
         pending: bool,
     ) -> Option<Intent> {
         let scope = Some(game);
+        if let Some(latest)=latest {self.game_processes.observe(latest);}
         let latest = latest.filter(|p| p.backend.is_pulse());
         let grouped = latest.and_then(|p| steam_cohort(game, p)).is_some();
         if !grouped && latest.and_then(|p| display(scope, p)).is_none() {
@@ -1013,15 +1033,7 @@ impl Gate {
             rows.note(super::t!("Cannot read audio output."));
             return None;
         }
-        let result = self.draw(rows, step, scope, latest, usable, pending);
-        // The host owns actionable feedback for an exact request/track.
-        // Its global mixer budget can also be busy for an unrelated row.
-        if !grouped && latest.and_then(|p| select(scope, p))
-            .is_none_or(|binding| !self.track_births.permits(&binding))
-        {
-            rows.note(super::t!("Unavailable"));
-        }
-        result
+        self.draw(rows, step, scope, latest, usable, pending)
     }
 
     /// Same dedicated row for a uniquely owned local shortcut, including
@@ -1036,6 +1048,7 @@ impl Gate {
         pending: bool,
     ) -> Option<Intent> {
         if let Some(latest) = latest {
+            self.game_processes.observe(latest);
             self.track_births.observe(latest);
         }
         if let Some((authority, latest)) = authority.zip(latest) {
@@ -1063,14 +1076,15 @@ impl Gate {
         let name = format!("{} · {}", super::t!("Per-app volume"), stream.app_name);
         // Only a receipt for this exact row may be described as applying by
         // the host. An unrelated pending operation merely blocks input.
-        let permitted = self.track_births.permits(&binding);
-        let presentation = permitted.then_some(binding);
-        let result = self.draw_stream(rows, step, stream, latest.backend, &name, presentation,
-            usable, "app-volume-readonly:shortcut", pending, false);
-        if !permitted {
+        if !self.track_births.permits(&binding) {
+            self.reset();
+            level(rows,step,"shortcut-volume-unknown",super::icons::SPEAKER_HIGH,
+                super::t!("Per-app volume"),None,0,false);
             rows.note(super::t!("Unavailable"));
+            return None;
         }
-        result
+        self.draw_stream(rows,step,stream,latest.backend,&name,Some(binding),
+            usable,"app-volume-readonly:shortcut",pending,false)
     }
 
     /// Reuse exactly the existing `level` widget (not a second focus/slider
@@ -1088,6 +1102,7 @@ impl Gate {
             self.reset();
             return None;
         };
+        self.game_processes.observe(latest);
         self.track_births.observe(latest);
         if let Some(game) = playing
             && let Some(tracks) = steam_cohort(game, latest)
@@ -1103,6 +1118,16 @@ impl Gate {
         let presentation = select(playing, latest)
             .filter(|binding| self.track_births.permits(binding))
             .filter(|binding| self.game_processes.permits(binding, latest));
+        // A retired or unverified dedicated process must not retain even a
+        // read-only percentage or stale name. General mixer rows remain
+        // independently readable through their own explicit inventory.
+        let Some(presentation)=presentation else {
+            self.reset();
+            level(rows,step,"app-volume-unknown",super::icons::SPEAKER_HIGH,
+                super::t!("Per-app volume"),None,0,false);
+            rows.note(super::t!("Unavailable"));
+            return None;
+        };
         let name = if has_label(stream) {
             format!(
                 "{} \u{00b7} {}",
@@ -1112,8 +1137,8 @@ impl Gate {
         } else {
             super::t!("Per-app volume").to_owned()
         };
-        self.draw_stream(rows, step, stream, latest.backend, &name, presentation,
-            usable, "app-volume-readonly:game", pending, false)
+        self.draw_stream(rows,step,stream,latest.backend,&name,Some(presentation),
+            usable,"app-volume-readonly:game",pending,false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2521,7 +2546,11 @@ mod tests {
             assert_eq!(active_tracks(latest).len(), 1, "unknown remains readable inventory");
             assert_eq!(streams[0].observed_pulse_volume(), gain);
             assert_eq!(streams[0].observed_pulse_mute(), mute);
-            assert_eq!(select(Some(42), latest).is_some(), gain.is_some());
+            // A self-reported process remains a mixer inventory row, but
+            // only a secure server PID can admit the dedicated game control.
+            assert!(select(Some(42),latest).is_none());
+            let secure = w33_observed(&format!("{}\t\tpipewire.sec.pid = \"19\"\n", raw.as_str()));
+            assert_eq!(select(Some(42),w37_live_game(&secure)).is_some(),gain.is_some());
             let chosen = select_stream(None, latest, &streams[0]);
             assert_eq!(chosen.is_some(), gain.is_some() || mute.is_some());
             if gain.is_none() && mute.is_none() {
@@ -2730,6 +2759,44 @@ mod tests {
             assert_eq!((result, writes), (accepted, expected_writes));
             assert_eq!((lists, probes), if expected_writes == 0 { (2, 2) } else { (4, 4) });
         }
+    }
+
+    #[test]
+    fn w52_route_serial_reuse_between_lists_never_authorizes_old_gain() {
+        let raw=w37_secure_game_track(41,74,19,38);
+        let intent=w15_intent(&raw,TrackChange::Volume(45));
+        for final_sink in [None,Some(W15_SINK.replace("500","501")),
+            Some(format!("{W15_SINK}{W15_SINK}"))] {
+            let (mut sink_reads,mut writes)=(0,0);
+            let result=execute_pulse(&intent,80,||true,|tool,args|match(tool,args) {
+                ("pactl",["info"])=>Some(W15_INFO.into()),
+                ("pactl",["list","sink-inputs"])=>Some(raw.clone()),
+                ("pactl",["list","sinks"])=>{
+                    sink_reads+=1;
+                    if sink_reads==1 {Some(W15_SINK.into())}else{final_sink.clone()}
+                },
+                ("/usr/bin/cat",["/proc/19/stat"])=>Some(w15_start(19,732)),
+                ("pactl",["set-sink-input-volume",..])=>{writes+=1;None},
+                _=>panic!("unexpected synthetic command"),
+            });
+            assert!(!result);
+            assert_eq!((sink_reads,writes),(2,0));
+        }
+        let mut sink_reads=0;
+        let rows=observe_pulse_tracks(&mut |tool,args|match(tool,args) {
+            ("pactl",["info"])=>Some(W15_INFO.into()),
+            ("pactl",["list","sink-inputs"])=>Some(raw.clone()),
+            ("pactl",["list","sinks"])=>{
+                sink_reads+=1;
+                Some(if sink_reads==1{W15_SINK.to_owned()}else{W15_SINK.replace("500","501")})
+            },
+            ("/usr/bin/cat",["/proc/19/stat"])=>Some(w15_start(19,732)),
+            _=>panic!("unexpected synthetic command"),
+        },None).unwrap();
+        assert_eq!(sink_reads,2);
+        assert_eq!(rows[0].observed_pulse_volume(),Some(38)); // still general inventory
+        assert!(rows[0].pulse_receipt.unwrap().track_owner.is_none());
+        assert!(select(Some(42),w37_live_game(&rows)).is_none());
     }
 
     #[test]
@@ -3028,7 +3095,7 @@ mod tests {
             observe_pulse_tracks(&mut |tool, args| match (tool, args) {
                 ("pactl", ["info"]) => Some(W15_INFO.into()),
                 ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
-                ("pactl", ["list", "sink-inputs"]) => Some(w15_stream(41, serial, 19, Some(38), "no")),
+                ("pactl", ["list", "sink-inputs"]) => Some(w37_secure_game_track(41,serial,19,38)),
                 ("/usr/bin/cat", ["/proc/19/stat"]) => {
                     let stat = w15_start(19, ticks);
                     Some(if exited { stat.replace(") S ", ") Z ") } else { stat })
@@ -3075,7 +3142,7 @@ mod tests {
 
     #[test]
     fn w15_game_relaunch_never_inherits_the_old_live_process() {
-        let raw = w15_stream(41, 74, 19, Some(38), "no");
+        let raw = w37_secure_game_track(41,74,19,38);
         let intent = w15_intent(&raw, TrackChange::Volume(45));
         let mut streams = parse_observed_pulse_streams(&raw);
         streams[0].pulse_receipt = Some(intent.binding.receipt);
@@ -3093,6 +3160,48 @@ mod tests {
         assert!(gate.permits(&select(Some(42), fresh).unwrap(), fresh));
     }
 
+
+    #[test]
+    fn w52_empty_exit_retires_dedicated_game_readout_and_held_lease() {
+        let raw=w37_secure_game_track(41,74,19,38).replace("Twin","Synthetic-current-track");
+        let streams=w33_observed(&raw);
+        let initial=w37_live_game(&streams);
+        let id=select(Some(42),initial).unwrap().row_id();
+        let ctx=egui::Context::default();
+        let theme=Theme::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(800.0,600.0));
+        let mut focus=Focus::default();
+        let mut gate=Gate::default();
+        fn contains_label(shape:&egui::Shape)->bool {
+            match shape {
+                egui::Shape::Text(text)=>text.galley.text().contains("Synthetic-current-track"),
+                egui::Shape::Vec(shapes)=>shapes.iter().any(contains_label),
+                _=>false,
+            }
+        }
+        let mut paint=|scope:Publication<'_>,game,delta| {
+            let mut intent=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui| {
+                focus.current=Some(id);
+                focus.begin(ui,None,false);
+                let mut rows=DrawerRows{ui,theme:&theme,focus:&mut focus,clip:screen,
+                    span:Rangef::new(160.0,620.0),y:90.0,s:1.0,active:true,place:Place::Page,open_style:true};
+                intent=gate.draw(&mut rows,Step{item:Some(id),delta},game,Some(scope),true,false);
+            });
+            out.textures_delta.clear();
+            (intent,out.shapes.iter().any(|shape|contains_label(&shape.shape)))
+        };
+        assert_eq!(paint(initial,Some(42),0).1,true);
+        let sent=paint(initial,Some(42),1).0.expect("fresh visible pad intent");
+        let empty=Publication{owner:Some(AudioScope{playing:None,playing_revision:9,..w15_owner()}),
+            streams:&[],backend:StreamBackend::ObservedPulseSinkInput};
+        assert!(paint(empty,None,1).0.is_none());
+        assert!(!sent.active());
+        let relaunched=Publication{owner:Some(AudioScope{playing_revision:10,..w15_owner()}),..initial};
+        let (stale,stale_label)=paint(relaunched,Some(42),1);
+        assert!(stale.is_none()&&!stale_label);
+        assert!(gate.current_track().is_none());
+    }
 
     fn w33_owner() -> AudioScope {
         AudioScope { account: 17, login: 5, playing: None, playing_revision: 8 }

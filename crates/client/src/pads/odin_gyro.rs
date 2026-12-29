@@ -1,0 +1,1349 @@
+//! Read-only evidence for the Odin 3 managed Deck target without a native
+//! SDL gamepad handle. Never a controller, calibration ticket or output lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OdinGyroStatus {
+    /// A managed route was identified but could not be verified or read.
+    Unavailable,
+    /// Bound and readable, waiting for distinct gyro data.
+    Waiting,
+    /// Recent consecutive reports contained changing gyro fields.
+    Reporting,
+}
+
+/// Session-local zero-rate estimate for the activity display only. No
+/// hardware timing, persistent calibration or game binding is granted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OdinGyroCalibration {
+    Idle,
+    /// Still awaiting fresh, changing gyro and gravity observations.
+    Waiting,
+    /// A movement interrupted the stationary interval.
+    Moving,
+    Sampling {
+        collected: usize,
+        target: usize,
+    },
+    Applied {
+        offset_deg_s: [f32; 3],
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OdinGyroCalibrationAction {
+    Inspect,
+    Start,
+    Cancel,
+    Clear,
+}
+
+/// Does not start a reader or renew consent. Use alongside odin_gyro_sample.
+/// Cancel leaves the last completed estimate intact. Clear discards it.
+pub fn odin_gyro_calibration(
+    generation: u64,
+    action: OdinGyroCalibrationAction,
+) -> Option<OdinGyroCalibration> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return managed::calibration(generation, action);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = (generation, action);
+        None
+    }
+}
+
+/// A single changed rate report for the explicitly selected activity test.
+/// Axes are the Deck protocol's X/Y/Z, not calibrated handset orientation.
+/// host_event_ns is CLOCK_MONOTONIC at read readiness, never an IMU clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OdinGyroSample {
+    pub generation: u64,
+    /// Corrected only by an estimate completed in this activity test.
+    pub degrees_per_second: [f32; 3],
+    pub received_at: std::time::Instant,
+    pub host_event_ns: u64,
+}
+
+/// Current verified reader generation, without requesting collection.
+pub fn odin_gyro_generation() -> Option<u64> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return managed::generation();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    None
+}
+
+/// Withdraw this reader's test demand without affecting a replacement.
+pub fn odin_gyro_end_test(generation: u64) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    managed::end_test(generation);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = generation;
+}
+
+/// Call only while the user-selected motion test is visible. Takes a report
+/// at most once, never returns a cached value as a new event. Does not grant
+/// a calibration, binding, controller identity or game-output capability.
+pub fn odin_gyro_sample() -> Option<OdinGyroSample> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return managed::sample();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    None
+}
+
+/// Request status from the existing UI reader only. No I/O on the caller,
+/// no reader startup and no data collection for a passive launcher alone.
+/// Refresh while the status is visible. Demand expires after 500 ms.
+pub fn odin_gyro_status() -> Option<OdinGyroStatus> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return managed::status();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    None
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod evidence {
+    use super::{
+        OdinGyroCalibration as State, OdinGyroCalibrationAction as Action, OdinGyroSample,
+        OdinGyroStatus,
+    };
+    use crate::pads::GYRO_REPORT_MAX_AGE;
+    use crate::pads::gyro::{CalibrationSampleOutcome, GyroCalibrator};
+    use std::time::Duration;
+    use std::time::Instant;
+
+    // InputPlumber v0.83.0 drivers/steam_deck/hid_report.rs and
+    // input/target/steam_deck.rs:poll(). The counter is incremented by
+    // the transport, independently of IMU delivery. It is NOT a clock.
+    #[derive(Default)]
+    pub(super) struct Reports {
+        drained: Option<Instant>,
+        previous: Option<(u32, [i16; 3])>,
+        changed: Option<Instant>,
+        event: Option<[i16; 3]>,
+        single: bool,
+        gravity: Option<[f32; 3]>,
+        window_start: Option<Instant>,
+    }
+
+    impl Reports {
+        // Caller retires the entire reader on any protocol, I/O or backlog failure.
+        pub(super) fn drain(
+            &mut self,
+            input: &mut impl std::io::Read,
+            start: Instant,
+        ) -> Option<(OdinGyroStatus, Instant)> {
+            self.drain_for_test(input, start, false)
+        }
+
+        pub(super) fn drain_for_test(
+            &mut self,
+            input: &mut impl std::io::Read,
+            start: Instant,
+            calibrating: bool,
+        ) -> Option<(OdinGyroStatus, Instant)> {
+            use std::io::ErrorKind;
+            // The previous complete drain bounds the age conservatively.
+            // Drop the initial queue and any backlog after a scheduling stall.
+            let since = self.drained.filter(|at| {
+                start
+                    .checked_duration_since(*at)
+                    .is_some_and(|age| age < GYRO_REPORT_MAX_AGE)
+            });
+            if since.is_none() {
+                *self = Self::default();
+            }
+            // Never parse controls. Only explicit zero estimation needs the
+            // gravity triple in the same report, only until observation.
+            self.gravity = None;
+            self.event = None;
+            let mut bytes = [0; 65];
+            for count in 0..128 {
+                match input.read(&mut bytes) {
+                    Ok(64) if bytes[..4] == [1, 0, 9, 64] => {
+                        if calibrating && count == 0 && since.is_some() {
+                            // InputPlumber v0.83.0 drivers/steam_deck/{hid_report,mod}.rs:
+                            // signed +/-2g, 16384 LSB/g; target stores X, -Z, Y.
+                            let [x, neg_z, y] = [24usize, 26, 28].map(|i| {
+                                f32::from(i16::from_le_bytes([bytes[i], bytes[i + 1]])) / 16384.
+                            });
+                            self.gravity = Some([x, y, -neg_z]);
+                        }
+                        if let Some(at) = since
+                            && !self.accept(&bytes[..64], at)
+                        {
+                            return None;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        // Readiness timestamps cannot be assigned to each
+                        // member of a backlog. Require exactly one packet.
+                        self.single = count == 1;
+                        if !self.single {
+                            self.event = None;
+                            self.gravity = None;
+                        }
+                        self.window_start = since;
+                        self.drained = Some(start);
+                        return Some(self.status(start));
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        }
+
+        pub(super) fn quiet(&mut self, wait_started: Instant) {
+            self.drained = Some(wait_started);
+        }
+
+        pub(super) fn accept(&mut self, bytes: &[u8], since: Instant) -> bool {
+            if bytes.len() != 64 || bytes[..4] != [1, 0, 9, 64] {
+                *self = Self::default();
+                return false;
+            }
+            let seq = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            let axes = [30usize, 32, 34].map(|i| i16::from_le_bytes([bytes[i], bytes[i + 1]]));
+            if let Some((last, prior)) = self.previous.replace((seq, axes)) {
+                if last.wrapping_add(1) != seq {
+                    *self = Self::default();
+                    return false;
+                }
+                // Do not treat a device reset to neutral or a constant
+                // placeholder report as proof of ongoing motion input.
+                if axes != prior && axes != [0; 3] && prior != [0; 3] {
+                    self.changed = Some(since);
+                    self.event = Some(axes);
+                }
+            }
+            true
+        }
+
+        pub(super) fn status(&self, now: Instant) -> (OdinGyroStatus, Instant) {
+            if let Some(at) = self.changed
+                && now
+                    .checked_duration_since(at)
+                    .is_some_and(|age| age < GYRO_REPORT_MAX_AGE)
+            {
+                return (OdinGyroStatus::Reporting, at);
+            }
+            (OdinGyroStatus::Waiting, now)
+        }
+    }
+
+    // InputPlumber v0.83.0 drivers/steam_deck/mod.rs and
+    // input/target/steam_deck.rs encode x, -z, y as pitch, yaw, roll.
+    // Widen before negation so i16::MIN maps to +2000 without overflow.
+    fn degrees([pitch, yaw, roll]: [i16; 3]) -> [f32; 3] {
+        [f32::from(pitch), f32::from(roll), -f32::from(yaw)].map(|v| v * (2000.0 / 32768.0))
+    }
+
+    struct Window {
+        first_rate: [f32; 3],
+        first_g: [f32; 3],
+        last_g: [f32; 3],
+        last_at: Instant,
+    }
+
+    struct Estimate {
+        meter: GyroCalibrator,
+        state: State,
+        started: Option<Instant>,
+        window: Option<Window>,
+    }
+
+    impl Default for Estimate {
+        fn default() -> Self {
+            Self {
+                meter: GyroCalibrator::new(true),
+                state: State::Idle,
+                started: None,
+                window: None,
+            }
+        }
+    }
+
+    fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+        (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+    }
+
+    impl Estimate {
+        fn interrupt(&mut self, state: State) {
+            self.window = None;
+            self.meter.cancel();
+            self.state = state;
+        }
+
+        fn expire(&mut self, now: Instant) {
+            if self
+                .window
+                .as_ref()
+                .is_some_and(|w| now.saturating_duration_since(w.last_at) >= GYRO_REPORT_MAX_AGE)
+            {
+                self.interrupt(State::Waiting);
+            }
+        }
+
+        // Feed the existing calibrator only a continuous quiet interval.
+        // Keep checking every packet for motion, including those arriving
+        // faster than the estimation cadence. Never count held values.
+        fn observe(&mut self, reports: &mut Reports, since: Instant, ready: Instant) {
+            let Some(started) = self.started else { return };
+            self.expire(ready);
+            let Some(g) = reports
+                .gravity
+                .take()
+                .filter(|_| since >= started && reports.single)
+            else {
+                self.interrupt(State::Waiting);
+                return;
+            };
+            let Some((_, raw)) = reports
+                .previous
+                .filter(|(_, r)| *r != [0; 3] && g != [0.; 3])
+            else {
+                self.interrupt(State::Waiting);
+                return;
+            };
+            let rate = degrees(raw);
+            // Conservative display-only acceptance: near 1 g, low angular
+            // speed and bounded excursions from the initial resting pose.
+            if (distance(g, [0.; 3]) - 1.).abs() > 0.05
+                || distance(rate, [0.; 3]) > 1.5
+                || self.window.as_ref().is_some_and(|w| {
+                    distance(w.first_rate, rate) > 0.5 || distance(w.first_g, g) > 0.02
+                })
+            {
+                self.interrupt(State::Moving);
+                return;
+            }
+            if reports.event.is_none() {
+                return;
+            }
+            let Some(window) = self.window.as_mut() else {
+                if self.meter.start().is_ok() {
+                    self.window = Some(Window {
+                        first_rate: rate,
+                        first_g: g,
+                        last_g: g,
+                        last_at: ready,
+                    });
+                }
+                return;
+            };
+            // 120 distinct observations spaced >= 16 ms (~2s minimum).
+            // A changing gyro alone cannot prove an active gravity channel.
+            if window.last_g == g
+                || ready.saturating_duration_since(window.last_at) < Duration::from_millis(16)
+            {
+                return;
+            }
+            window.last_g = g;
+            window.last_at = ready;
+            match self.meter.push_sample(rate) {
+                Ok(CalibrationSampleOutcome::Accepted { collected, target }) => {
+                    self.state = State::Sampling { collected, target }
+                }
+                Ok(CalibrationSampleOutcome::Completed(bias)) => {
+                    self.state = State::Applied {
+                        offset_deg_s: bias.offset_deg_s,
+                    };
+                    self.started = None;
+                    self.window = None;
+                }
+                _ => self.interrupt(State::Moving),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct HostEvents {
+        estimate: Estimate,
+        generation: Option<u64>,
+        last: Option<(Instant, u64)>,
+        sample: Option<(OdinGyroSample, Instant)>,
+    }
+
+    impl HostEvents {
+        pub(super) fn calibrating(&self) -> bool {
+            self.estimate.started.is_some()
+        }
+
+        pub(super) fn control(&mut self, action: Action, now: Instant) -> State {
+            let e = &mut self.estimate;
+            e.expire(now);
+            match action {
+                Action::Start if e.started.is_none() => {
+                    e.started = Some(now);
+                    e.interrupt(State::Waiting);
+                }
+                Action::Cancel if e.started.is_some() => {
+                    let bias = e.meter.bias();
+                    e.started = None;
+                    e.interrupt(if bias.calibrated {
+                        State::Applied {
+                            offset_deg_s: bias.offset_deg_s,
+                        }
+                    } else {
+                        State::Idle
+                    });
+                }
+                Action::Clear => {
+                    *e = Estimate::default();
+                    self.sample = None;
+                }
+                _ => {}
+            }
+            e.state
+        }
+
+        pub(super) fn observe(
+            &mut self,
+            reports: &mut Reports,
+            generation: u64,
+            ready: Instant,
+            ns: u64,
+            drained_at: Instant,
+        ) -> bool {
+            let Some(since) = reports.window_start else {
+                *self = Self::default();
+                return false;
+            };
+            if generation == 0
+                || self.generation.is_some_and(|old| old != generation)
+                || ns == 0
+                || self.last.is_some_and(|(at, stamp)| {
+                    // Poll timeouts can bound readiness, never bridge a lost stream.
+                    ready <= at
+                        || ns <= stamp
+                        || ready.saturating_duration_since(at) >= GYRO_REPORT_MAX_AGE
+                })
+                || ready
+                    .checked_duration_since(since)
+                    .is_none_or(|age| age > Duration::from_millis(20))
+                || drained_at
+                    .checked_duration_since(ready)
+                    .is_none_or(|age| age > Duration::from_millis(20))
+            {
+                *self = Self::default();
+                return false;
+            }
+            self.generation = Some(generation);
+            self.last = Some((ready, ns));
+            self.estimate.observe(reports, since, ready);
+            // Discard any unconsumed observation on a backlog or neutral
+            // transition. Identical forwarded frames never renew it.
+            if !reports.single || reports.previous.is_none_or(|(_, axes)| axes == [0; 3]) {
+                self.sample = None;
+            } else if let Some(raw) = reports.event.take() {
+                self.sample = Some((
+                    OdinGyroSample {
+                        generation,
+                        degrees_per_second: self.estimate.meter.bias().apply(degrees(raw)),
+                        received_at: ready,
+                        host_event_ns: ns,
+                    },
+                    since,
+                ));
+            }
+            true
+        }
+
+        pub(super) fn take(&mut self, generation: u64, now: Instant) -> Option<OdinGyroSample> {
+            let (event, since) = self.sample.take()?;
+            (event.generation == generation
+                && event.received_at <= now
+                && now
+                    .checked_duration_since(since)
+                    .is_some_and(|age| age < GYRO_REPORT_MAX_AGE))
+            .then_some(event)
+        }
+    }
+
+    pub(super) fn matched_sources(paths: &str, pads: &str, buttons: &str) -> bool {
+        let mut fields = paths.split_ascii_whitespace();
+        if fields.next() != Some("as") || fields.next() != Some("3") {
+            return false;
+        }
+        let Some(mut paths) = fields
+            .map(|p| p.strip_prefix('"')?.strip_suffix('"'))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let mut expected = [pads, buttons, "/dev/fastrpc-adsp-secure"];
+        expected.sort_unstable();
+        paths.sort_unstable();
+        paths == expected && pads != buttons
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) mod managed {
+    use super::{
+        OdinGyroSample, OdinGyroStatus,
+        evidence::{HostEvents, Reports, matched_sources},
+    };
+    use crate::pads::{
+        GYRO_REPORT_MAX_AGE,
+        deck_uhid_identity::{DeckHidraw, DeckTarget, deck_target_with, numbered},
+        platform::{inputplumber_read, named_platform_event, probe_deck_hidraw},
+    };
+    use std::{
+        fs::{self, File},
+        os::fd::AsRawFd,
+        os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        path::Path,
+        sync::{
+            Arc, Mutex, Weak,
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+        time::{Duration, Instant},
+    };
+
+    const RECHECK: Duration = Duration::from_millis(900);
+    const LEASE: Duration = Duration::from_millis(1800);
+    static DEMAND: Mutex<Option<Instant>> = Mutex::new(None);
+    static OBSERVED: Mutex<Option<(OdinGyroStatus, Instant, Option<u64>)>> = Mutex::new(None);
+
+    pub(super) fn status() -> Option<OdinGyroStatus> {
+        *DEMAND.try_lock().ok()? = Some(Instant::now());
+        let (value, expires, _) = (*OBSERVED.try_lock().ok()?)?;
+        (Instant::now() < expires).then_some(value)
+    }
+
+    pub(super) fn generation() -> Option<u64> {
+        let (value, expires, generation) = (*OBSERVED.lock().ok()?)?;
+        generation.filter(|_| value != OdinGyroStatus::Unavailable && Instant::now() < expires)
+    }
+
+    fn publish(value: Option<(OdinGyroStatus, Instant, Option<u64>)>) {
+        if let Ok(mut observed) = OBSERVED.lock() {
+            *observed = value;
+        }
+    }
+
+    fn unique_raw() -> Option<DeckHidraw> {
+        let mut found = None;
+        for entry in fs::read_dir("/sys/devices/virtual/misc/uhid").ok()? {
+            let entry = entry.ok()?;
+            if !crate::pads::deck_uhid_identity::deck_uhid_parent_name(entry.file_name().to_str()?)
+            {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let first = fs::read_dir(entry.path().join("hidraw"))
+                .ok()?
+                .next()?
+                .ok()?;
+            if !numbered(first.file_name().to_str()?, "hidraw") {
+                return None;
+            }
+            found = Some(probe_deck_hidraw(
+                &Path::new("/dev").join(first.file_name()),
+            )?);
+        }
+        found
+    }
+
+    fn prove(target: DeckTarget) -> Option<(DeckHidraw, DeckTarget, bool)> {
+        let raw = unique_raw()?;
+        let property = |key| {
+            inputplumber_read(&[
+                "get-property",
+                &target.owner,
+                "/org/shadowblip/InputPlumber/CompositeDevice0",
+                "org.shadowblip.Input.CompositeDevice",
+                key,
+            ])
+        };
+        let node = |name| {
+            named_platform_event(Path::new("/sys/class/input"), Path::new("/dev/input"), name)
+        };
+        let buttons = node("gpio-keys-paddles")?.0;
+        let pad = node("AYN Odin3 Gamepad")?.0;
+        let paths = property("SourceDevicePaths")?;
+        let caps = property("Capabilities")?;
+        let has_gravity = caps
+            .split_ascii_whitespace()
+            .any(|p| p == "\"Accelerometer:Center\"");
+        if !matched_sources(&paths, pad.to_str()?, buttons.to_str()?)
+            || !caps
+                .split_ascii_whitespace()
+                .any(|p| p == "\"Gyroscope:Center\"")
+            || property("SourceDevicePaths")?.trim() != paths.trim()
+            || inputplumber_read(&[
+                "call",
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetNameOwner",
+                "s",
+                "org.shadowblip.InputPlumber",
+            ])?
+            .trim()
+                != format!("s \"{}\"", target.owner)
+            || unique_raw()? != raw
+        {
+            return None;
+        }
+        Some((raw, target, has_gravity))
+    }
+
+    static TEST_REQUEST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    static STREAM: Mutex<Option<Weak<Mutex<Stream>>>> = Mutex::new(None);
+
+    pub(super) fn sample() -> Option<OdinGyroSample> {
+        let now = Instant::now();
+        *DEMAND.try_lock().ok()? = Some(now);
+        let expected = generation()?;
+        let prior = TEST_REQUEST.try_lock().ok()?.replace((expected, now));
+        if !prior.is_some_and(|(g, last)| {
+            g == expected && now.saturating_duration_since(last) < GYRO_REPORT_MAX_AGE
+        }) {
+            return None;
+        }
+        let shared = STREAM.try_lock().ok()?.as_ref()?.upgrade()?;
+        let mut stream = shared.try_lock().ok()?;
+        let generation = stream.generation;
+        if generation == expected && stream.active(now) {
+            stream.events.take(generation, now)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn calibration(
+        expected: u64,
+        action: super::OdinGyroCalibrationAction,
+    ) -> Option<super::OdinGyroCalibration> {
+        let shared = STREAM.lock().ok()?.as_ref()?.upgrade()?;
+        let mut stream = shared.lock().ok()?;
+        if expected != stream.generation
+            || generation()? != expected
+            || !stream.has_gravity
+            || !stream.active(Instant::now())
+        {
+            return None;
+        }
+        Some(stream.events.control(action, Instant::now()))
+    }
+
+    pub(super) fn end_test(generation: u64) {
+        if let Ok(mut request) = TEST_REQUEST.lock()
+            && request.is_some_and(|(id, _)| id == generation)
+        {
+            *request = None;
+        }
+        let shared = STREAM.lock().ok().and_then(|slot| slot.as_ref()?.upgrade());
+        if let Some(shared) = shared
+            && let Ok(mut stream) = shared.lock()
+            && stream.generation == generation
+        {
+            stream.stop();
+        }
+    }
+
+    struct Stream {
+        generation: u64,
+        deadline: Instant,
+        has_gravity: bool,
+        events: HostEvents,
+        status: (OdinGyroStatus, Instant),
+        stopped: bool,
+    }
+
+    impl Stream {
+        fn active(&self, now: Instant) -> bool {
+            !self.stopped
+                && self.deadline > now
+                && TEST_REQUEST.lock().is_ok_and(|request| {
+                    request.is_some_and(|(generation, at)| {
+                        generation == self.generation && at.elapsed() < GYRO_REPORT_MAX_AGE
+                    })
+                })
+        }
+
+        fn stop(&mut self) {
+            self.stopped = true;
+            self.events = HostEvents::default();
+        }
+    }
+
+    fn run_events(mut file: File, raw: &DeckHidraw, shared: &Mutex<Stream>) -> Option<()> {
+        let mut reports = Reports::default();
+        {
+            let state = shared.lock().ok()?;
+            if !state.active(Instant::now()) || !Reader::readable(raw) {
+                return None;
+            }
+            // Discard everything predating selection and establish EAGAIN.
+            reports.drain(&mut file, Instant::now())?;
+        }
+        loop {
+            let mut fd = libc::pollfd {
+                fd: file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Only this worker waits. The existing host reader never blocks
+            // on HID arrival. No collection while the test is not selected.
+            let wait_started = Instant::now();
+            // SAFETY: a single initialized pollfd, borrowed only for the
+            // syscall. EINTR is not an empty-queue proof.
+            let n = unsafe { libc::poll(&mut fd, 1, 8) };
+            let ready = Instant::now();
+            let ns = crate::pads::platform::motion_monotonic_ns()?;
+            let mut state = shared.lock().ok()?;
+            if !state.active(Instant::now()) || !Reader::readable(raw) {
+                return None;
+            }
+            if n == 0 {
+                // A poll timeout proves no report was ready at the start
+                // of this wait, but is never itself a sensor observation.
+                reports.quiet(wait_started);
+                state.status = reports.status(ready);
+                continue;
+            }
+            if n != 1 || fd.revents != libc::POLLIN {
+                return None;
+            }
+            let status = reports.drain_for_test(&mut file, ready, state.events.calibrating())?;
+            let after = Instant::now();
+            if !state.active(after) || !Reader::readable(raw) {
+                return None;
+            }
+            let generation = state.generation;
+            if !state
+                .events
+                .observe(&mut reports, generation, ready, ns, after)
+            {
+                // Never rebase or replay a stalled delivery. A new reader must qualify.
+                return None;
+            }
+            state.status = status;
+        }
+    }
+
+    struct Reader {
+        generation: u64,
+        raw: DeckHidraw,
+        target: DeckTarget,
+        file: File,
+        proven: Instant,
+        has_gravity: bool,
+        reports: Reports,
+        stream: Option<Arc<Mutex<Stream>>>,
+    }
+
+    impl Reader {
+        fn open(
+            raw: DeckHidraw,
+            target: DeckTarget,
+            proven: Instant,
+            has_gravity: bool,
+        ) -> Option<Self> {
+            if proven.elapsed() >= LEASE || probe_deck_hidraw(&raw.device)? != raw {
+                return None;
+            }
+            let file = File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(&raw.device)
+                .ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.file_type().is_char_device()
+                || (meta.dev(), meta.ino(), meta.rdev()) != raw.node_key
+                || probe_deck_hidraw(&raw.device)? != raw
+            {
+                return None;
+            }
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let generation = NEXT
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .ok()?;
+            Some(Self {
+                generation,
+                raw,
+                target,
+                file,
+                proven,
+                has_gravity,
+                stream: None,
+                reports: Reports::default(),
+            })
+        }
+
+        fn current(&self) -> bool {
+            self.proven.elapsed() < LEASE && Self::readable(&self.raw)
+        }
+
+        fn readable(raw: &DeckHidraw) -> bool {
+            use std::os::unix::ffi::OsStrExt;
+            let Ok(path) = std::ffi::CString::new(raw.device.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: path is NUL-terminated, borrowed only for this call.
+            if unsafe {
+                libc::faccessat(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    libc::R_OK,
+                    libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return false;
+            }
+            let Ok(meta) = fs::symlink_metadata(&raw.device) else {
+                return false;
+            };
+            meta.file_type().is_char_device()
+                && (meta.dev(), meta.ino(), meta.rdev()) == raw.node_key
+        }
+
+        fn stop_test(&mut self) {
+            if let Some(shared) = self.stream.take() {
+                if let Ok(mut stream) = shared.lock() {
+                    stream.stop();
+                }
+                // No reads from the shared file description can race this
+                // handoff. Passive status must drain again before reporting.
+                self.reports = Reports::default();
+            }
+        }
+
+        fn activity_test(&mut self, until: Instant) -> Option<(OdinGyroStatus, Instant)> {
+            let now = Instant::now();
+            if now >= until {
+                return None;
+            }
+            // The worker separately checks user demand on every wake.
+            let deadline = (self.proven + LEASE).min(now + GYRO_REPORT_MAX_AGE);
+            if let Some(shared) = &self.stream {
+                let mut current = shared.lock().ok()?;
+                if !current.active(Instant::now()) {
+                    return None;
+                }
+                current.deadline = deadline;
+                let (value, at) = current.status;
+                return Some((value, (at + GYRO_REPORT_MAX_AGE).min(deadline)));
+            }
+            let file = self.file.try_clone().ok()?;
+            let raw = self.raw.clone();
+            let shared = Arc::new(Mutex::new(Stream {
+                generation: self.generation,
+                deadline,
+                has_gravity: self.has_gravity,
+                events: HostEvents::default(),
+                status: (OdinGyroStatus::Waiting, now),
+                stopped: false,
+            }));
+            let worker = shared.clone();
+            std::thread::Builder::new()
+                .name("odin-gyro-events".into())
+                .spawn(move || {
+                    run_events(file, &raw, &worker);
+                    if let Ok(mut state) = worker.lock() {
+                        state.stop();
+                    }
+                })
+                .ok()?;
+            *STREAM.lock().ok()? = Some(Arc::downgrade(&shared));
+            self.stream = Some(shared);
+            Some((OdinGyroStatus::Waiting, deadline))
+        }
+
+        fn sample(&mut self) -> Option<(OdinGyroStatus, Instant)> {
+            if !self.current() {
+                return None;
+            }
+            let request = *TEST_REQUEST.lock().ok()?;
+            if let Some((generation, at)) = request
+                && generation == self.generation
+                && at.elapsed() < GYRO_REPORT_MAX_AGE
+            {
+                return self.activity_test(at + GYRO_REPORT_MAX_AGE);
+            }
+            self.stop_test();
+            let (value, at) = self.reports.drain(&mut self.file, Instant::now())?;
+            // Bound the displayed receipt by both the sample age and the
+            // original owner lease, including when the reader stalls.
+            self.current()
+                .then_some((value, (at + GYRO_REPORT_MAX_AGE).min(self.proven + LEASE)))
+        }
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            self.stop_test();
+        }
+    }
+
+    enum Proof {
+        Absent,
+        Failed,
+        Verified(DeckHidraw, DeckTarget, bool),
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Monitor {
+        checked: Option<Instant>,
+        pending: Option<mpsc::Receiver<Proof>>,
+        identified: bool,
+        reader: Option<Reader>,
+    }
+
+    impl Monitor {
+        pub(crate) fn tick(&mut self, enabled: bool) {
+            if !enabled
+                || !DEMAND
+                    .lock()
+                    .is_ok_and(|d| d.is_some_and(|t| t.elapsed() < Duration::from_millis(500)))
+                || std::env::var_os("AURORA_ODIN_SESSION").as_deref()
+                    != Some(std::ffi::OsStr::new("1"))
+            {
+                self.reset();
+                return;
+            }
+            if let Some(rx) = &self.pending {
+                match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    result => {
+                        self.pending = None;
+                        self.reader = match (result, self.checked) {
+                            (Ok(Proof::Verified(raw, target, has_gravity)), Some(at))
+                                if at.elapsed() < LEASE =>
+                            {
+                                self.identified = true;
+                                if let Some(mut reader) = self.reader.take()
+                                    && reader.raw == raw
+                                    && reader.target == target
+                                    && reader.has_gravity == has_gravity
+                                    && reader.current()
+                                {
+                                    reader.proven = at;
+                                    Some(reader)
+                                } else {
+                                    Reader::open(raw, target, at, has_gravity)
+                                }
+                            }
+                            (Ok(Proof::Absent), _) => {
+                                self.identified = false;
+                                None
+                            }
+                            _ => {
+                                self.identified = true;
+                                None
+                            }
+                        };
+                    }
+                }
+            }
+            if self.pending.is_none() && self.checked.is_none_or(|t| t.elapsed() >= RECHECK) {
+                self.checked = Some(Instant::now());
+                let (tx, rx) = mpsc::channel();
+                if std::thread::Builder::new()
+                    .name("odin-gyro-proof".into())
+                    .spawn(move || {
+                        let proof = match deck_target_with(inputplumber_read) {
+                            Some(target) => {
+                                prove(target).map_or(Proof::Failed, |(raw, target, has_gravity)| {
+                                    Proof::Verified(raw, target, has_gravity)
+                                })
+                            }
+                            None => Proof::Absent,
+                        };
+                        let _ = tx.send(proof);
+                    })
+                    .is_ok()
+                {
+                    self.pending = Some(rx);
+                } else {
+                    self.reader = None;
+                }
+            }
+            let observation = self.reader.as_mut().and_then(Reader::sample);
+            if observation.is_none() {
+                self.reader = None;
+            }
+            publish(
+                observation
+                    .map(|(value, expires)| {
+                        (value, expires, self.reader.as_ref().map(|r| r.generation))
+                    })
+                    .or_else(|| {
+                        self.identified.then(|| {
+                            (
+                                OdinGyroStatus::Unavailable,
+                                Instant::now() + GYRO_REPORT_MAX_AGE,
+                                None,
+                            )
+                        })
+                    }),
+            );
+        }
+
+        pub(crate) fn reset(&mut self) {
+            if self.checked.is_none() {
+                return;
+            }
+            self.identified = false;
+            self.reader = None;
+            self.pending = None;
+            self.checked = None;
+            publish(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        OdinGyroStatus::*,
+        evidence::{Reports, matched_sources},
+    };
+    use crate::pads::GYRO_REPORT_MAX_AGE;
+    use std::time::{Duration, Instant};
+
+    fn frame(seq: u32, axes: [i16; 3]) -> [u8; 64] {
+        let mut b = [0; 64];
+        b[..4].copy_from_slice(&[1, 0, 9, 64]);
+        b[4..8].copy_from_slice(&seq.to_le_bytes());
+        for (i, v) in axes.iter().enumerate() {
+            b[30 + 2 * i..32 + 2 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    struct Trial {
+        events: super::evidence::HostEvents,
+        reports: Reports,
+        now: Instant,
+        seq: u32,
+    }
+
+    impl Trial {
+        fn new() -> Self {
+            let now = Instant::now();
+            let mut reports = Reports::default();
+            reports
+                .drain(&mut Feed::one(frame(0, [1; 3])), now)
+                .unwrap();
+            reports
+                .drain(&mut Feed::one(frame(1, [1; 3])), now)
+                .unwrap();
+            Self {
+                events: Default::default(),
+                reports,
+                now,
+                seq: 1,
+            }
+        }
+
+        fn action(
+            &mut self,
+            action: super::OdinGyroCalibrationAction,
+        ) -> super::OdinGyroCalibration {
+            self.events.control(action, self.now)
+        }
+
+        fn next(&mut self, gyro: [i16; 3], gravity: [i16; 3], millis: u64) {
+            self.now += Duration::from_millis(millis);
+            self.seq += 1;
+            let mut packet = frame(self.seq, gyro);
+            for (index, axis) in gravity.into_iter().enumerate() {
+                packet[24 + index * 2..26 + index * 2].copy_from_slice(&axis.to_le_bytes());
+            }
+            self.reports
+                .drain_for_test(&mut Feed::one(packet), self.now, self.events.calibrating())
+                .unwrap();
+            assert!(self.events.observe(
+                &mut self.reports,
+                7,
+                self.now,
+                u64::from(self.seq),
+                self.now
+            ));
+        }
+
+        fn rest(&mut self, n: u32, ms: u64) {
+            for _ in 0..n {
+                let delta = if self.seq % 2 == 0 { 1 } else { -1 };
+                self.next([3 + delta, 4, 5], [delta, 0, 16384], ms);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_odin_gyro_estimate_applies_only_to_this_test_and_cancels_safely() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*};
+        let mut t = Trial::new();
+        t.rest(130, 16);
+        assert_eq!(t.action(Inspect), Idle);
+        assert_eq!(t.action(Start), Waiting);
+        t.rest(120, 16);
+        assert_eq!(
+            t.action(Inspect),
+            Sampling {
+                collected: 119,
+                target: 120
+            }
+        );
+        t.rest(1, 16);
+        let scale = 2000.0 / 32768.;
+        let applied = Applied {
+            offset_deg_s: [3. * scale, 5. * scale, -4. * scale],
+        };
+        assert_eq!(t.action(Inspect), applied);
+        assert!(!t.events.calibrating());
+        assert_eq!(t.action(Cancel), applied);
+        t.next([3, 4, 5], [0; 3], 16);
+        assert_eq!(t.events.take(7, t.now).unwrap().degrees_per_second, [0.; 3]);
+        assert_eq!(t.action(Start), Waiting);
+        t.rest(5, 16);
+        assert_eq!(t.action(Cancel), applied);
+        assert_eq!(t.action(Clear), Idle);
+        assert!(t.events.take(7, t.now).is_none());
+        t.next([3, 4, 5], [0; 3], 16);
+        assert_eq!(
+            t.events.take(7, t.now).unwrap().degrees_per_second,
+            [3. * scale, 5. * scale, -4. * scale]
+        );
+    }
+
+    #[test]
+    fn w52_odin_gyro_estimate_rejects_stale_gravity_motion_and_transport_bursts() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*};
+        let mut t = Trial::new();
+        t.action(Start);
+        for i in 0..150 {
+            t.next([i % 2 + 1, 4, 5], [0, 0, 16384], 16);
+        }
+        assert_eq!(t.action(Inspect), Waiting);
+        t.next([2, 4, 5], [0; 3], 16);
+        assert_eq!(t.action(Inspect), Waiting);
+        t.rest(121, 1);
+        assert!(matches!(
+            t.action(Inspect),
+            Sampling {
+                collected: 1..=7,
+                ..
+            }
+        ));
+        t.next([4, 4, 5], [0, 16384, 0], 1);
+        assert_eq!(t.action(Inspect), Moving);
+        t.rest(12, 16);
+        t.next([90, 4, 5], [0, 0, 16384], 1);
+        assert_eq!(t.action(Inspect), Moving);
+        t.rest(10, 16);
+        assert!(matches!(t.action(Inspect), Sampling { .. }));
+        assert_eq!(
+            t.events.control(Inspect, t.now + GYRO_REPORT_MAX_AGE),
+            Waiting
+        );
+        assert_eq!(t.action(Cancel), Idle);
+    }
+
+    #[test]
+    fn w52_odin_gyro_estimate_fails_closed_on_reader_replacement_or_invalid_time() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*};
+        for (generation, ns) in [(8, 500), (7, 0)] {
+            let mut t = Trial::new();
+            t.action(Start);
+            t.rest(121, 16);
+            assert!(matches!(t.action(Inspect), Applied { .. }));
+            let next = t.now + Duration::from_millis(1);
+            assert!(!t.events.observe(&mut t.reports, generation, next, ns, next));
+            assert_eq!(t.action(Inspect), Idle);
+            assert!(t.events.take(7, next).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_odin_gyro_host_event_inverts_deck_protocol_and_is_single_use() {
+        let at = Instant::now();
+        let mut events = super::evidence::HostEvents::default();
+        let mut reports = Reports::default();
+        let mut baseline = Feed::one(frame(10, [1; 3]));
+        reports.drain(&mut baseline, at).unwrap();
+        reports
+            .drain(&mut Feed::one(frame(11, [1; 3])), at)
+            .unwrap();
+        let ready = at + Duration::from_millis(2);
+        reports
+            .drain(&mut Feed::one(frame(12, [16384, i16::MIN, -8192])), ready)
+            .unwrap();
+        assert!(events.observe(&mut reports, 4, ready, 4321, ready));
+        let sample = events.take(4, ready).unwrap();
+        assert_eq!(sample.degrees_per_second, [1000., -500., 2000.]);
+        assert_eq!((sample.host_event_ns, sample.received_at), (4321, ready));
+        assert!(events.take(4, ready).is_none());
+        let next = ready + Duration::from_millis(2);
+        reports
+            .drain(&mut Feed::one(frame(13, [16384, i16::MIN, -8192])), next)
+            .unwrap();
+        assert!(events.observe(&mut reports, 4, next, 4322, next));
+        assert!(events.take(4, next).is_none(), "counter-only repeat");
+    }
+
+    struct Feed(std::collections::VecDeque<[u8; 64]>);
+    impl Feed {
+        fn one(bytes: [u8; 64]) -> Self {
+            Self([bytes].into())
+        }
+    }
+    impl std::io::Read for Feed {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let Some(bytes) = self.0.pop_front() else {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            };
+            out[..64].copy_from_slice(&bytes);
+            Ok(64)
+        }
+    }
+
+    #[test]
+    fn w52_odin_gyro_host_time_rejects_invalid_batches_and_wrong_lease() {
+        let at = Instant::now();
+        for case in 0..10 {
+            let mut events = super::evidence::HostEvents::default();
+            let mut reports = Reports::default();
+            reports.drain(&mut Feed::one(frame(8, [1; 3])), at).unwrap();
+            reports.drain(&mut Feed::one(frame(9, [1; 3])), at).unwrap();
+            let first = at + Duration::from_millis(1);
+            assert!(events.observe(&mut reports, 7, first, 1234, first));
+            let ready = match case {
+                0 => first,
+                1 => first + Duration::from_millis(21),
+                9 => {
+                    // Repeated empty polls cannot refresh the last real delivery.
+                    let resumed = first + GYRO_REPORT_MAX_AGE;
+                    reports.quiet(resumed - Duration::from_millis(1));
+                    resumed
+                }
+                _ => first + Duration::from_millis(2),
+            };
+            let drained = if case == 2 {
+                ready + Duration::from_millis(21)
+            } else {
+                ready
+            };
+            let ns = match case {
+                3 => 0,
+                4 => 1234,
+                5 => 1233,
+                _ => 1235,
+            };
+            let mut feed = Feed::one(frame(10, [2; 3]));
+            if case == 6 {
+                feed.0.push_back(frame(11, [3; 3]));
+            }
+            reports.drain(&mut feed, ready).unwrap();
+            assert_eq!(
+                events.observe(&mut reports, 7, ready, ns, drained),
+                (6..=8).contains(&case)
+            );
+            let read = if case == 8 {
+                ready + GYRO_REPORT_MAX_AGE
+            } else {
+                ready
+            };
+            assert!(events.take(if case == 7 { 8 } else { 7 }, read).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_odin_gyro_initial_queue_stalls_and_failed_drains_never_qualify() {
+        struct Feed(u32, std::io::ErrorKind);
+        impl std::io::Read for Feed {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(self.1.into());
+                }
+                self.0 -= 1;
+                out[..64].copy_from_slice(&frame(500 - self.0, [1, self.0 as i16, 0]));
+                Ok(64)
+            }
+        }
+        let batch = || Feed(2, std::io::ErrorKind::WouldBlock);
+        let mut r = Reports::default();
+        let now = Instant::now();
+        assert_eq!(r.drain(&mut batch(), now).unwrap().0, Waiting);
+        assert_eq!(r.drain(&mut batch(), now).unwrap().0, Reporting);
+        let stalled = now + GYRO_REPORT_MAX_AGE;
+        assert_eq!(r.drain(&mut batch(), stalled).unwrap().0, Waiting);
+        assert!(
+            r.drain(&mut Feed(0, std::io::ErrorKind::PermissionDenied), stalled)
+                .is_none()
+        );
+        assert!(
+            Reports::default()
+                .drain(&mut Feed(128, std::io::ErrorKind::WouldBlock), now)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn w52_odin_gyro_changes_require_axes_not_transport_or_controls() {
+        let mut r = Reports::default();
+        let now = Instant::now();
+        let mut bytes = frame(1, [0; 3]);
+        assert!(r.accept(&bytes, now));
+        for i in 2..=8 {
+            bytes = frame(i, [0; 3]);
+            bytes[8..30].fill(i as u8);
+            bytes[36..].fill(i as u8);
+            assert!(r.accept(&bytes, now));
+        }
+        assert_eq!(r.status(now).0, Waiting);
+        assert!(r.accept(&frame(9, [1, 0, 0]), now));
+        assert!(r.accept(&frame(10, [1, 0, 0]), now));
+        assert_eq!(r.status(now).0, Waiting);
+        assert!(r.accept(&frame(11, [1, 0, -1]), now));
+        assert_eq!(r.status(now).0, Reporting);
+        let later = now + GYRO_REPORT_MAX_AGE - Duration::from_millis(1);
+        assert!(r.accept(&frame(12, [1, 0, -1]), later));
+        assert_eq!(r.status(later), (Reporting, now));
+        assert_eq!(r.status(now + GYRO_REPORT_MAX_AGE).0, Waiting);
+        assert!(r.accept(&frame(13, [0; 3]), later));
+        assert_eq!(r.status(now + GYRO_REPORT_MAX_AGE).0, Waiting);
+    }
+
+    #[test]
+    fn w52_odin_gyro_wrap_replay_gap_and_shape_fences() {
+        let now = Instant::now();
+        for bad in [0, 2, u32::MAX] {
+            let mut r = Reports::default();
+            assert!(r.accept(&frame(u32::MAX, [0, 1, 0]), now));
+            assert!(r.accept(&frame(0, [0, -1, 0]), now));
+            assert_eq!(r.status(now).0, Reporting);
+            assert!(!r.accept(&frame(bad, [1; 3]), now));
+            assert_eq!(r.status(now).0, Waiting);
+            assert!(r.accept(&frame(1, [1; 3]), now));
+            assert_eq!(r.status(now).0, Waiting);
+        }
+        let mut r = Reports::default();
+        let mut bytes = frame(1, [1; 3]);
+        assert!(!r.accept(&bytes[..63], now));
+        assert!(!r.accept(&[0; 65], now));
+        for index in 0..4 {
+            bytes[index] ^= 1;
+            assert!(!r.accept(&bytes, now));
+            bytes[index] ^= 1;
+        }
+    }
+
+    #[test]
+    fn w52_odin_gyro_sources_reject_virtual_xbox_and_malformed_inventory() {
+        let ok = r#"as 3 "/dev/input/event3" "/dev/fastrpc-adsp-secure" "/dev/input/event5""#;
+        let matches = |s: &str| matched_sources(s, "/dev/input/event5", "/dev/input/event3");
+        assert!(matches(ok));
+        assert!(!matches(&ok.replace("event5", "event12")));
+        assert!(!matches(&ok.replace("event3", "event5")));
+        assert!(!matches(&ok.replace("adsp", "cdsp")));
+        assert!(!matches(&ok.replace("as 3", "as 4")));
+        assert!(!matches(&format!("{ok} unquoted")));
+    }
+}

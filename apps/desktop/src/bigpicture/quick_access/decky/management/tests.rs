@@ -339,6 +339,143 @@ fn w52_manual_order_confirmation_restores_exact_visible_plugin_and_rejects_stale
     }
 }
 
+
+fn w52_plugin_focus_catalog() -> Catalog {
+    use super::super::inventory::Plugin;
+    let names = ["Alpha", "LongPluginName Same Review", "Gamma"];
+    let entries = names.iter().map(|&name| manage::Entry {
+        name: name.into(), version: Some("1.0".into()), hidden: false, disabled: false,
+    }).collect();
+    let plugins = names.iter().map(|&name| Plugin {
+        name: name.into(), version: Some("1.0".into()), api_version: Some(1),
+        root: false, status: Status::Loaded, loaded_version: Some("1.0".into()),
+    }).collect();
+    Catalog::new(Inventory { plugins, ..Default::default() },
+        manage::Snapshot::test_snapshot("v3.3.1", entries, false), None, &[])
+}
+
+#[test]
+fn w52_plugin_focus_current_filtered_row_excludes_duplicate_or_retired_identity() {
+    let mut catalog = w52_plugin_focus_catalog();
+    let id = Selection::Loader(1).id(&catalog).unwrap();
+    let filter = controls::PluginSearch::fixture("longplugin same").filter();
+    assert_eq!(catalog.visible_row_id(id, &filter), Some(id));
+    catalog.entries.swap(0, 1);
+    assert_eq!(catalog.visible_row_id(id, &filter), Some(id));
+    assert_eq!(catalog.visible_row_id(id, &controls::PluginSearch::fixture("Gamma").filter()), None);
+    catalog.entries.push(catalog.entries[0].clone());
+    assert_eq!(catalog.visible_row_id(id, &filter), None);
+    catalog.entries.pop();
+    catalog.entries[0].version = Some("2.0".into());
+    assert_eq!(catalog.visible_row_id(id, &filter), None);
+}
+
+#[test]
+fn w52_plugin_focus_uninstall_return_stale_ordinal_and_renderer_retirement() {
+    let mut page = Management::default();
+    let mut section = SectionState::default();
+    page.open(&mut section);
+    page.catalog = Some(w52_plugin_focus_catalog());
+    page.notice = Notice::Ready;
+    page.catalog_search = controls::PluginSearch::fixture("longplugin");
+    let selected = Selection::Loader(1);
+    let id = selected.id(page.catalog.as_ref().unwrap()).unwrap();
+    page.selected = Some(selected);
+    section.focus.current = Some(id);
+    section.scroll.pos = 153.0;
+    page.remember_list(&mut section);
+    section.focus.current = Some(id.with("uninstall"));
+    section.scroll.pos = 71.0;
+    page.uninstall_return_pending = true;
+    page.remember_list(&mut section);
+    assert!(page.uninstall_origin_current());
+    page.catalog.as_mut().unwrap().entries.swap(0, 1);
+    assert!(!page.uninstall_origin_current());
+    assert!(page.back(&mut section));
+    assert!(page.selected.is_none() && page.uninstall_origin.is_none());
+    assert_eq!(section.focus.current, Some(id));
+    assert_eq!(section.scroll.pos, 153.0);
+    let selected = Selection::Loader(0);
+    page.selected = Some(selected);
+    page.remember_list(&mut section);
+    section.focus.current = Some(id.with("uninstall"));
+    page.uninstall_return_pending = true;
+    page.remember_list(&mut section);
+    page.blur();
+    assert!(page.uninstall_origin.is_none() && !page.uninstall_return_pending);
+    assert!(page.selected.is_none() && page.catalog.is_none());
+    page.close();
+    page.open(&mut section);
+    assert_eq!(section.focus.current, Some(qa_id(BACK)));
+    assert!(page.selected.is_none() && page.uninstall_origin.is_none());
+}
+
+#[tokio::test]
+async fn w52_plugin_focus_uninstall_preview_back_and_visible_cancel_keep_exact_origin_and_no_write() {
+    for review in [false, true] {
+        let fixture = D0411Fixture::new("W52 Synthetic Uninstall Focus", D0411Reply::Import);
+        let before = fixture.prewrite_evidence();
+        let ctx = d0411_ui_context();
+        let backend = StageBackend::Isolated(Some(fixture.clone()));
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.grants.sync_owner(Some(D0411_OWNER));
+        let local = Inventory::scan_at(fixture.home.path());
+        let entries = local.plugins.iter().map(|p| manage::Entry {
+            name: p.name.clone(), version: p.version.clone(), hidden: false, disabled: false,
+        }).collect();
+        page.catalog = Some(Catalog::new(local,
+            manage::Snapshot::test_snapshot("v3.3.1", entries, false),
+            Some(fixture.lifecycle().load_state().unwrap()), &[]));
+        page.notice = Notice::Ready;
+        let catalog = page.catalog.as_ref().unwrap();
+        let index = catalog.entries().iter().position(|e| e.name == fixture.name).unwrap();
+        let selected = Selection::Loader(index);
+        let row = selected.id(catalog).unwrap();
+        let name = catalog.uninstall_target(selected).unwrap();
+        page.selected = Some(selected);
+        section.focus.current = Some(row);
+        section.scroll.pos = 113.0;
+        page.remember_list(&mut section);
+        let action = row.with("uninstall");
+        section.focus.current = Some(action);
+        section.scroll.pos = 62.0;
+        section.scroll.target = 77.0;
+        section.focus.by_pointer = true;
+        section.steam_manual_row = Some(action);
+        page.launch_stage_uninstall_with_backend(&tokio::runtime::Handle::current(),
+            ctx.clone(), name, backend.clone());
+        assert!(page.has_unconfirmed_stage() && page.uninstall_return_pending);
+        // Same transition as Panel::navigate before verification/review draws.
+        page.remember_list(&mut section);
+        assert!(page.uninstall_origin_current() && page.uninstall_origin.is_some());
+        d0411_wait_preview_reply(&page).await;
+        if review {
+            assert_eq!(d0411_collect(&mut page, ctx.cumulative_frame_nr()).await, CANCEL);
+            page.remember_list(&mut section);
+            let mut focus = crate::bigpicture::focus::Focus::default();
+            focus.current = Some(qa_id(CANCEL));
+            assert!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, true, backend.clone()).is_none());
+            assert!(page.stage_review.is_some());
+            assert!(matches!(d0411_draw_stage_route(&mut page, &ctx, &mut focus, false, backend.clone()),
+                Some(Navigation::Back)));
+        }
+        assert!(page.back(&mut section));
+        assert!(page.stage_pending.is_none() && page.stage_review.is_none() &&
+            page.uninstall_origin.is_none() && !page.uninstall_return_pending);
+        assert_eq!(page.selected, Some(selected));
+        assert_eq!(section.focus.current, Some(action));
+        assert_eq!(section.scroll.pos, 62.0);
+        assert_eq!(section.scroll.target, 62.0);
+        assert!(!section.focus.by_pointer && section.steam_manual_row.is_none());
+        assert_eq!(fixture.prewrite_evidence(), before);
+        assert!(page.back(&mut section));
+        assert_eq!(section.focus.current, Some(row));
+        assert_eq!(section.scroll.pos, 113.0);
+    }
+}
+
 #[test]
 fn decky_plugin_order_persists_in_aurora_prefs_and_merges_new_plugins_at_end() {
     use super::super::inventory::{Plugin, apply_saved_order, reorder_saved_order};

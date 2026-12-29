@@ -3013,6 +3013,7 @@ struct PropertiesDropdownSession {
     opened_frame: u64,
     input: PropertiesDropdownInput,
     preference_key: Option<Id>,
+    back: Option<PropertiesPickerReturn>,
     // Resolution's real extra supported modes share the same owner/visit
     // ticket. Entering/leaving the sub-list never performs a save.
     resolution_more: bool,
@@ -3032,7 +3033,8 @@ impl PropertiesDropdownSession {
             && (kind != PropertiesDropdownKind::Resolution || cfg!(target_os = "linux")))
             .then_some(Self {
                 scope, kind, last_frame: frame, opened_frame: frame,
-                input: PropertiesDropdownInput::default(), preference_key: None, resolution_more: false,
+                input: PropertiesDropdownInput::default(), preference_key: None, back: None,
+                resolution_more: false,
             })
     }
 
@@ -3563,7 +3565,7 @@ fn restore_properties_scroll(bp: &mut BigPicture, offset: f32) {
 
 // The overlay paints only its own options. The host calls Focus::end before the
 // actual parent rows return, so assigning the opener on that pass is not enough.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PropertiesPickerReturn {
     scope: PropertiesDropdownScope,
     login: u64,
@@ -3574,12 +3576,28 @@ struct PropertiesPickerReturn {
 }
 
 impl PropertiesPickerReturn {
+    fn capture(
+        bp: &BigPicture, ctx: &egui::Context, scope: PropertiesDropdownScope, login: u64, opener: Id,
+    ) -> Self {
+        Self {
+            scope, login, focus_epoch: bp.page_focus_epoch, viewport: ctx.viewport_id(),
+            closed_frame: ctx.cumulative_frame_nr(), opener,
+        }
+    }
+
+    fn current_parent(
+        self, scope: Option<PropertiesDropdownScope>, focus_epoch: u64,
+        viewport: egui::ViewportId, frame: u64,
+    ) -> bool {
+        Some(self.scope) == scope && self.focus_epoch == focus_epoch && self.viewport == viewport
+            && performance_contiguous(self.closed_frame, frame)
+    }
+
     fn current(
         self, scope: Option<PropertiesDropdownScope>, login: u64, focus_epoch: u64,
         viewport: egui::ViewportId, frame: u64,
     ) -> bool {
-        Some(self.scope) == scope && self.login == login && self.focus_epoch == focus_epoch
-            && self.viewport == viewport && performance_contiguous(self.closed_frame, frame)
+        self.login == login && self.current_parent(scope, focus_epoch, viewport, frame)
     }
 }
 
@@ -3592,10 +3610,7 @@ fn queue_properties_picker_return(
     login: u64, opener: Id,
 ) {
     let key = properties_picker_return_key(ctx);
-    let pending = PropertiesPickerReturn {
-        scope, login, focus_epoch: bp.page_focus_epoch, viewport: ctx.viewport_id(),
-        closed_frame: ctx.cumulative_frame_nr(), opener,
-    };
+    let pending = PropertiesPickerReturn::capture(bp, ctx, scope, login, opener);
     ctx.data_mut(|d| d.insert_temp(key, pending));
     // Do not let the old option rectangles become the parent scroll/focus
     // geometry. No surrogate row is registered on this closing frame.
@@ -3648,27 +3663,171 @@ pub(crate) fn dismiss_properties_dropdown_on_back(
 ) -> bool {
     dismiss_device_preferences_escape(bp, ctx, viewer)
         || dismiss_ordinary_properties_dropdown_on_back(bp, ctx, viewer)
+        || dismiss_compat_picker_on_back(bp, ctx, viewer)
+}
+
+fn properties_back_scope(bp: &BigPicture, viewer: Option<model::SteamId>) -> Option<PropertiesDropdownScope> {
+    let (Page::GameManage(app), Some(owner)) = (bp.page(), viewer) else { return None };
+    (app != 0 && owner != 0 && !bp.in_game() && bp.menu.is_none() && bp.quick_access.is_none()
+        && bp.game_gear_menu.is_none() && !bp.launch_dialog && !bp.osk_open()
+        && bp.manage.launch.is_none() && !bp.manage.confirm_uninstall
+        && bp.manage.cleanup_plan.is_none() && bp.manage.beta_preview.is_none() && bp.manage.dlc_plan.is_none())
+        .then_some(PropertiesDropdownScope {
+            owner, app, visit: bp.page_since.to_bits(), tab: bp.manage.property_tab,
+        })
+}
+
+fn return_properties_picker_on_back(
+    bp: &mut BigPicture, ctx: &egui::Context, back: PropertiesPickerReturn,
+) {
+    // The live parent will recheck this original login and viewport before it
+    // restores the actual opener. Until then, neither the old opener nor its
+    // overlay geometry may feed focus into a new visit.
+    queue_properties_picker_return(bp, ctx, back.scope, back.login, back.opener);
+    bp.focus.current = Some(back.scope.tab.id());
 }
 
 fn dismiss_ordinary_properties_dropdown_on_back(
     bp: &mut BigPicture, ctx: &egui::Context, viewer: Option<model::SteamId>,
 ) -> bool {
-    let (Page::GameManage(app), Some(owner)) = (bp.page(), viewer) else { return false };
-    let scope = PropertiesDropdownScope { owner, app, visit: bp.page_since.to_bits(), tab: bp.manage.property_tab };
+    let scope = properties_back_scope(bp, viewer);
     let frame = ctx.cumulative_frame_nr();
     let sheet = ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(properties_dropdown_key()));
-    let Some(sheet) = sheet.filter(|sheet| sheet.current(Some(scope), frame)) else { return false };
-    if let Some((_, offset)) = property_parent_scroll(ctx, scope) {
-        restore_properties_scroll(bp, offset);
-    }
+    let Some(sheet) = sheet.filter(|sheet| sheet.current(scope, frame)) else { return false };
+    let Some(back) = sheet.back.map(|old| PropertiesPickerReturn {
+        closed_frame: sheet.last_frame, ..old
+    }).filter(|old| old.current_parent(scope, bp.page_focus_epoch, ctx.viewport_id(), frame))
+        else { return false };
     retire_properties_dropdown(ctx);
-    bp.focus.take_press();
-    bp.focus.set_first_page_entry(false);
-    bp.focus.current = Some(sheet.kind.origin(app));
-    bp.focus.by_pointer = false;
-    bp.focus.moved = true;
-    ctx.request_repaint();
+    return_properties_picker_on_back(bp, ctx, back);
     true
+}
+
+#[derive(Clone, Copy)]
+struct GeneralFoldBack {
+    origin: PropertiesPickerReturn,
+    expansion: Id,
+    file_controls: Id,
+}
+
+fn general_fold_back_key(ctx: &egui::Context) -> Id {
+    Id::unique(("general-fold-back", ctx.viewport_id()))
+}
+
+fn general_fold_expansion_key(ctx: &egui::Context, row: Id, login: u64, visit: (u64, u64)) -> Id {
+    row.with(("expanded", ctx.viewport_id(), login, visit))
+}
+
+fn dismiss_general_fold_on_back(
+    bp: &mut BigPicture, ctx: &egui::Context, viewer: Option<model::SteamId>,
+) -> bool {
+    let Some(scope) = properties_back_scope(bp, viewer).filter(|scope| {
+        scope.tab == GamePropertiesTab::General && bp.is_steam_skin()
+            && super::super::handoff::focused(ctx)
+    }) else { return false; };
+    let key = general_fold_back_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let back = ctx.data_mut(|d| {
+        let back = d.get_temp::<GeneralFoldBack>(key)?;
+        d.remove::<GeneralFoldBack>(key);
+        if !back.origin.current_parent(Some(scope), bp.page_focus_epoch, ctx.viewport_id(), frame)
+            || d.get_temp::<bool>(back.expansion) != Some(true)
+        {
+            return None;
+        }
+        d.remove::<bool>(back.expansion);
+        d.remove::<bool>(back.file_controls);
+        d.remove::<u64>(back.file_controls.with("focus-refresh"));
+        Some(back.origin)
+    });
+    if let Some(origin) = back {
+        // The compact parent revalidates login/visit and restores the opener
+        // with no stale A, direction or pointer edge, then the host reveals it.
+        return_properties_picker_on_back(bp, ctx, origin);
+        true
+    } else {
+        false
+    }
+}
+
+#[test]
+fn w52_general_disclosure_back_is_one_shot_and_visit_bound() {
+    for wrong_visit in [false, true] {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.open(Page::GameManage(42), 1.0);
+        let scope = properties_back_scope(&bp, Some(7)).unwrap();
+        let row = Id::unique(("general-fold-advanced", 7, 42));
+        let visit = (bp.page_focus_epoch, bp.page_since.to_bits());
+        let expansion = general_fold_expansion_key(&ctx, row, 3, visit);
+        let file_controls = Id::new("w52-fixture-file-controls");
+        let key = general_fold_back_key(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let origin = PropertiesPickerReturn::capture(&bp, &ctx, scope, 3, row);
+            ctx.data_mut(|d| {
+                d.insert_temp(expansion, true);
+                d.insert_temp(file_controls, true);
+                d.insert_temp(key, GeneralFoldBack { origin, expansion, file_controls });
+            });
+            if wrong_visit { bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1); }
+            assert_eq!(consume_properties_physical_back(&mut bp, &ctx, Some(7)), !wrong_visit);
+            let returning = properties_picker_return_opener(&bp, &ctx, Some(scope), 3);
+            if wrong_visit {
+                assert!(returning.is_none());
+                assert_eq!(ctx.data(|d| d.get_temp::<bool>(expansion)), Some(true));
+                return;
+            }
+            assert_eq!(returning, Some(row));
+            assert_eq!(ctx.data(|d| d.get_temp::<bool>(expansion)), None);
+            assert_eq!(ctx.data(|d| d.get_temp::<bool>(file_controls)), None);
+            assert!(!consume_properties_physical_back(&mut bp, &ctx, Some(7)));
+            bp.focus.begin(ui, None, true);
+            restore_properties_picker_opener(&mut bp.focus, row);
+            assert_eq!(bp.focus.current, Some(row));
+            assert!(bp.focus.moved && !bp.focus.take_press());
+        });
+        out.textures_delta.clear();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn compat_picker_back_key(ctx: &egui::Context) -> Id {
+    Id::unique(("properties-compat-picker-back", ctx.viewport_id()))
+}
+
+#[cfg(target_os = "linux")]
+fn compat_picker_input_key(ctx: &egui::Context) -> Id {
+    Id::unique(("properties-compat-picker-input", ctx.viewport_id()))
+}
+
+#[cfg(target_os = "linux")]
+fn dismiss_compat_picker_on_back(
+    bp: &mut BigPicture, ctx: &egui::Context, viewer: Option<model::SteamId>,
+) -> bool {
+    if !matches!(bp.page(), Page::GameManage(_)) { return false; }
+    let Some(sheet) = bp.manage.gap5_tools.take() else { return false };
+    let scope = properties_back_scope(bp, viewer).filter(|s| {
+        s.tab == GamePropertiesTab::Compatibility && s.owner == sheet.owner && s.app == sheet.id
+    });
+    let back_key = compat_picker_back_key(ctx);
+    let input_key = compat_picker_input_key(ctx);
+    let back = ctx.data_mut(|d| {
+        d.remove::<(u64, PropertiesDropdownInput)>(input_key);
+        let pending = d.get_temp::<PropertiesPickerReturn>(back_key);
+        d.remove::<PropertiesPickerReturn>(back_key);
+        pending
+    });
+    let Some(back) = back.filter(|old| old.opener == Id::unique(("bp-manage-compat-tool", sheet.id))
+        && old.current_parent(scope, bp.page_focus_epoch, ctx.viewport_id(), ctx.cumulative_frame_nr()))
+        else { return false };
+    return_properties_picker_on_back(bp, ctx, back);
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn dismiss_compat_picker_on_back(_: &mut BigPicture, _: &egui::Context, _: Option<model::SteamId>) -> bool {
+    false
 }
 
 // This receipt holds only current editor identity and a weak close callback,
@@ -3992,7 +4151,8 @@ fn w15_installed_back_receipt_take_is_exact_once_and_missing_is_not_authority() 
 }
 
 /// Native B arbitration before page pop. Danger first, then the current text
-/// draft, then the strictly same-visit installed files child, then a choice.
+/// draft, then the strictly same-visit installed files child, then a choice,
+/// then the current General disclosure.
 pub(crate) fn consume_properties_physical_back(
     bp: &mut BigPicture, ctx: &egui::Context, owner: Option<model::SteamId>,
 ) -> bool {
@@ -4003,7 +4163,7 @@ pub(crate) fn consume_properties_physical_back(
         ctx.request_repaint();
         return true;
     }
-    if bp.manage.cancel_inline_confirm(&mut bp.focus) {
+    if dismiss_compat_picker_on_back(bp, ctx, owner) || bp.manage.cancel_inline_confirm(&mut bp.focus) {
         bp.focus.take_press();
         ctx.request_repaint();
         return true;
@@ -4034,6 +4194,7 @@ pub(crate) fn consume_properties_physical_back(
         return true;
     }
     dismiss_ordinary_properties_dropdown_on_back(bp, ctx, owner)
+        || dismiss_general_fold_on_back(bp, ctx, owner)
 }
 
 fn live_properties_dropdown_scope(
@@ -7105,7 +7266,9 @@ fn draw_properties_inner(
         bp.focus.set_first_page_entry(false);
     }
     #[cfg(target_os = "linux")]
-    let compat_input_key = Id::unique("properties-compat-picker-input");
+    let compat_input_key = compat_picker_input_key(ui.ctx());
+    #[cfg(target_os = "linux")]
+    let compat_back_key = compat_picker_back_key(ui.ctx());
     #[cfg(target_os = "linux")]
     if let Some(mut sheet) = bp.manage.gap5_tools.take() {
         let same_parent = compat_block.is_none() && compat_input_ready && sheet.id == id
@@ -7156,13 +7319,17 @@ fn draw_properties_inner(
                     &labels, sheet.initial_index, s,
                 )
             };
+            if matches!(outcome, SpDropdownOutcome::Open)
+                || (!sheet.armed && matches!(outcome, SpDropdownOutcome::Selected(_)))
+            {
+                let back = PropertiesPickerReturn::capture(bp, ui.ctx(), scope, f.app.state.launch_epoch, compat_opener);
+                ui.ctx().data_mut(|d| d.insert_temp(compat_back_key, back));
+                sheet.armed = true;
+                bp.manage.gap5_tools = Some(sheet);
+                return parent_extent;
+            }
+            ui.ctx().data_mut(|d| d.remove::<PropertiesPickerReturn>(compat_back_key));
             match outcome {
-                SpDropdownOutcome::Open => {
-                    sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return parent_extent;
-                }
-                SpDropdownOutcome::Selected(_) if !sheet.armed => {
-                    sheet.armed = true; bp.manage.gap5_tools = Some(sheet); return parent_extent;
-                }
                 SpDropdownOutcome::Selected(i) if i < sheet.options.len() && Some(i) != selected => {
                     // Re-check the displayed key, not just the row index, before any explicit save.
                     let choice = &sheet.options[i].0;
@@ -7191,7 +7358,10 @@ fn draw_properties_inner(
             queue_properties_picker_return(bp, ui.ctx(), scope, f.app.state.launch_epoch, compat_opener);
             return parent_extent;
         }
-        ui.ctx().data_mut(|d| d.remove::<(u64, PropertiesDropdownInput)>(compat_input_key));
+        ui.ctx().data_mut(|d| {
+            d.remove::<(u64, PropertiesDropdownInput)>(compat_input_key);
+            d.remove::<PropertiesPickerReturn>(compat_back_key);
+        });
         // A geometry change still retires the modal. Keep the initiating
         // field only if the native owner, visit and eligibility are intact.
         reflow_opener = same_parent.then_some(compat_opener);
@@ -7662,6 +7832,7 @@ fn draw_properties_inner(
         && !f.app.state.cloud_pending.contains(&id)
         && !f.app.state.cloud.get(&id).is_some_and(|r| !r.conflicts.is_empty());
     let advanced_key = Id::unique(("general-fold-advanced", f.app.state.steam_id, id));
+    let expansion_key = general_fold_expansion_key(ui.ctx(), advanced_key, f.app.state.launch_epoch, quota_visit);
     let edit_key = advanced_key.with("active-draft");
     if bp.manage.launch.is_none() { ui.ctx().data_mut(|d| d.remove::<bool>(edit_key)); }
     let own_draft = bp.manage.launch.is_some() && ui.ctx().data(|d| d.get_temp::<bool>(edit_key)).unwrap_or(false);
@@ -7670,7 +7841,7 @@ fn draw_properties_inner(
     let form = general_fold::Fold { left, top, width, s: unit };
     // The existing secondary action stays reachable after the official form.
     let enter_controls = bp.focus.take_first_page_entry();
-    let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
+    let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(expansion_key)).unwrap_or(false);
     let overlay_id = Id::unique(("bp-manage-overlay", id));
     let cloud_id = Id::unique(("bp-manage-cloud-toggle", id));
     // Keep the inline language and switches in the first fold. Down from its
@@ -7686,7 +7857,7 @@ fn draw_properties_inner(
         bp.focus.take_press();
         let unfolded_frame = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| {
-            d.insert_temp(advanced_key, true);
+            d.insert_temp(expansion_key, true);
             d.insert_temp(file_controls_key, true);
             d.insert_temp(file_controls_key.with("focus-refresh"), unfolded_frame);
         });
@@ -8766,21 +8937,45 @@ fn draw_properties_inner(
                 let bottom = if compact { form.rect(Band::Launch).bottom() } else { y };
                 let advanced_h = (32.0 * unit).max(paint::MIN_HIT_TARGET_PX);
                 let heading = Rect::from_min_size(pos2(left, bottom + 10.0 * unit), vec2(width, advanced_h));
-                if general_fold::advanced(ui, &mut bp.focus, clip, heading, advanced_key, expanded, unit) {
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(advanced_key, !expanded);
-                        d.insert_temp(file_controls_key, !expanded);
-                    });
+                let button = general_fold::advanced_rect(heading, unit);
+                let scope = live_properties_dropdown_scope(bp, ui, id, properties_owner, has_inline_confirm);
+                let activated = guarded_complete_property_row(
+                    ui, &mut bp.focus, advanced_key, button, clip,
+                    scope.map(|_| expansion_key.with(expanded)),
+                    |ui, focus| general_fold::advanced(ui, focus, clip, button, advanced_key, expanded, unit),
+                );
+                let opened = if activated { !expanded } else { expanded };
+                let back_key = general_fold_back_key(ui.ctx());
+                let previous = ui.ctx().data(|d| d.get_temp::<GeneralFoldBack>(back_key));
+                let opener = if activated && !expanded {
+                    Some(advanced_key)
+                } else if unfold_on_down {
+                    Some(unfold_from)
+                } else {
+                    previous.filter(|back| back.expansion == expansion_key).map(|back| back.origin.opener)
+                };
+                let back = if opened && let (Some(scope), Some(opener)) = (scope, opener) {
+                    let origin = PropertiesPickerReturn::capture(bp, ui.ctx(), scope, f.app.state.launch_epoch, opener);
+                    Some(GeneralFoldBack { origin, expansion: expansion_key, file_controls: file_controls_key })
+                } else { None };
+                ui.ctx().data_mut(|d| {
+                    if let Some(back) = back { d.insert_temp(back_key, back); }
+                    else { d.remove::<GeneralFoldBack>(back_key); }
+                    if activated {
+                        d.insert_temp(expansion_key, opened);
+                        d.insert_temp(file_controls_key, opened);
+                        d.remove::<u64>(file_controls_key.with("focus-refresh"));
+                    }
+                });
+                if activated {
                     bp.focus.take_press();
                     bp.focus.redirect_direction(overlay_id);
                     ui.ctx().request_repaint();
                 }
-                // Same actual right-aligned button geometry as general_fold::advanced.
-                let hit_width = (112.0 * unit).min(heading.width() * 0.32);
-                let button = Rect::from_center_size(
-                    pos2(heading.right() - hit_width * 0.5, heading.center().y), vec2(hit_width, advanced_h));
-                record_qa_focus_label(advanced_key, button, clip,
-                    bp.focus.current == Some(advanced_key), if expanded { t!("General") } else { t!("More options") });
+                if complete_row_clip(button, clip) {
+                    record_qa_focus_label(advanced_key, button, clip,
+                        bp.focus.current == Some(advanced_key), if expanded { t!("General") } else { t!("More options") });
+                }
                 if compact {
                     compact_extra_h = (heading.bottom() + 12.0 * unit - (form.top + form.height())).max(0.0);
                 } else { y = heading.bottom() + 12.0 * unit; }
@@ -8837,6 +9032,7 @@ fn draw_properties_inner(
                 y = next_y;
                 if outcome.open_tool_picker
                     && compat_input_ready
+                    && let Some(scope) = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm)
                     && let Some(app) = owned.as_ref()
                 {
                     refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
@@ -8844,6 +9040,8 @@ fn draw_properties_inner(
                         bp, f.app.state.steam_id, id, installed.as_ref(), app, show_all.unwrap_or(false),
                     );
                     sheet.properties_generation = compat_visit.generation;
+                    let back = PropertiesPickerReturn::capture(bp, ui.ctx(), scope, f.app.state.launch_epoch, opener);
+                    ui.ctx().data_mut(|d| d.insert_temp(compat_back_key, back));
                     bp.manage.gap5_tools = Some(sheet);
                     ui.ctx().request_repaint();
                 }
@@ -9608,7 +9806,11 @@ fn draw_properties_inner(
         if kind.requires_idle() && (!language_write_ready || !has_manage_snapshot) {
             return None;
         }
-        let mut sheet = PropertiesDropdownSession::new(live_scope?, kind, frame)?;
+        let scope = live_scope?;
+        let mut sheet = PropertiesDropdownSession::new(scope, kind, frame)?;
+        sheet.back = Some(PropertiesPickerReturn::capture(
+            bp, ui.ctx(), scope, f.app.state.launch_epoch, kind.origin(id),
+        ));
         if kind.requires_preference_key() {
             sheet.preference_key = Some(property_preference_key(
                 bp, ui, id, dropdown_owner, &f.app.state, has_inline_confirm,
@@ -10841,7 +11043,9 @@ mod tests {
             assert_eq!(overlay_on(self.app), before, "A on the rail must not toggle Overlay");
             if tab == GamePropertiesTab::General {
                 let advanced_key = Id::unique(("general-fold-advanced", self.app.state.steam_id, id));
-                let expanded = self.ctx.data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
+                let visit = (self.bp.page_focus_epoch, self.bp.page_since.to_bits());
+                let expansion = general_fold_expansion_key(self.ctx, advanced_key, self.app.state.launch_epoch, visit);
+                let expanded = self.ctx.data(|d| d.get_temp::<bool>(expansion)).unwrap_or(false);
                 assert_eq!(compact, installed && !expanded, "compact remains the initial form; navigating can unfold it");
                 let overlay = Id::unique(("bp-manage-overlay", id));
                 let advanced = Id::unique(("general-fold-advanced", self.app.state.steam_id, id));
@@ -11894,6 +12098,49 @@ mod tests {
         assert_eq!(view.update(Some(reload), true, false, false), (false, true));
         assert_eq!(view.update(None, false, true, false), (true, false));
         assert_eq!(view.update(Some(first), true, false, true), (true, false));
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn w52_compat_picker_back_owns_keyboard_and_pad_only_in_the_witnessed_visit() {
+        for keyboard in [false, true] {
+            for wrong_visit in [false, true] {
+                let ctx = egui::Context::default();
+                let mut bp = BigPicture::default();
+                bp.open(Page::GameManage(42), 1.0);
+                let tab = GamePropertiesTab::Compatibility;
+                bp.manage.property_tab = tab;
+                let scope = properties_back_scope(&bp, Some(7)).unwrap();
+                let opener = Id::unique(("bp-manage-compat-tool", 42_u32));
+                let row = Id::new("synthetic-old-compat-option");
+                let back = PropertiesPickerReturn::capture(&bp, &ctx, scope, 3, opener);
+                let key = compat_picker_back_key(&ctx);
+                ctx.data_mut(|d| d.insert_temp(key, back));
+                bp.manage.gap5_tools = Some(manage::Gap5Tools {
+                    owner: 7, id: 42, path: None, current: None, properties_generation: 1,
+                    initial_index: 0, options: vec![(None, "Automatic".into())], armed: true,
+                });
+                bp.focus.current = Some(row);
+                if wrong_visit { bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1); }
+                let consumed = if keyboard {
+                    dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(7))
+                } else {
+                    consume_properties_physical_back(&mut bp, &ctx, Some(7))
+                };
+                assert_eq!(consumed, !wrong_visit);
+                assert!(bp.manage.gap5_tools.is_none());
+                assert!(ctx.data(|d| d.get_temp::<PropertiesPickerReturn>(key)).is_none());
+                if wrong_visit {
+                    assert_ne!(bp.focus.current, Some(opener));
+                    assert_eq!(properties_picker_return_opener(&bp, &ctx, Some(scope), 3), None);
+                } else {
+                    assert_eq!(bp.page(), Page::GameManage(42));
+                    assert_eq!(bp.focus.current, Some(tab.id()));
+                    assert_eq!(properties_picker_return_opener(&bp, &ctx, Some(scope), 3), Some(opener));
+                    assert_eq!(properties_picker_return_opener(&bp, &ctx, Some(scope), 4), None);
+                }
+            }
+        }
     }
 
     #[test]
@@ -13027,6 +13274,7 @@ mod tests {
             let sheet = PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key, resolution_more: false,
+                back: Some(PropertiesPickerReturn::capture(&bp, &ctx, scope, 1, kind.origin(42))),
             };
             assert!(sheet.preference_current(preference_key));
             assert!(!sheet.preference_current(None));
@@ -13040,7 +13288,14 @@ mod tests {
             );
             assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(7)));
             assert!(matches!(bp.page(), Page::GameManage(42)));
+            assert_eq!(bp.focus.current, Some(kind.tab().id()), "the live parent verifies before restoring");
+            let opener = properties_picker_return_opener(&bp, &ctx, Some(scope), 1).unwrap();
+            restore_properties_picker_opener(&mut bp.focus, opener);
             assert_eq!(bp.focus.current, Some(kind.origin(42)));
+            assert!(!bp.focus.take_press());
+            assert_eq!(bp.focus.last_dir, None);
+            assert_eq!(properties_picker_return_opener(&bp, &ctx, Some(scope), 2), None,
+                "a new login must not inherit the closed picker");
             assert!(!dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(7)), "already dismissed");
         }
     }

@@ -3,7 +3,7 @@
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
                 recording_property_presentation_scope, recording_property_presentation_is_current,
                 recording_property_stack, recording_property_info_layout, recording_property_exit_focus,
-                recording_replay_instruction,
+                recording_replay_instruction, recording_property_input_pass,
                 recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
             };
             use super::super::settings::property_input::{
@@ -55,8 +55,11 @@
             };
             let (current, previous_identity) = ui.ctx().data(|d| (d.get_temp::<RecordingPolicyDropdown>(key),
                 d.get_temp::<Id>(identity_key)));
-            let mut dropdown = current.filter(|sheet| live_scope.is_some_and(|scope|
-                scope.owner == sheet.owner && scope.app == sheet.app_id && scope.visit == sheet.visit)
+            let input_unfenced = !focus_rebased && !retired_dropdown && !controller_handoff
+                && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
+            let mut dropdown = current.filter(|sheet| !controller_handoff
+                && live_scope.is_some_and(|scope|
+                    scope.owner == sheet.owner && scope.app == sheet.app_id && scope.visit == sheet.visit)
                 && frame.checked_sub(sheet.frame).is_some_and(|age| age <= 1) && policy == Ok(sheet.initial)
                 && policy_ready && identity == previous_identity);
             let picker_retired = current.is_some() && dropdown.is_none();
@@ -76,10 +79,25 @@
                 // Exclusive modal body; no other recording action can run.
                 let mut input = ui.ctx().data(|d| d.get_temp::<PropertiesDropdownInput>(input_key)).unwrap_or_default();
                 let selected = GameRecordingPolicy::OPTIONS.iter().position(|p| *p == sheet.initial).unwrap_or(0);
+                let before_paint = (bp.focus.current, bp.focus.by_pointer, bp.focus.moved);
+                let allow_picker_input = input_unfenced && recording_property_input_pass(ui.ctx());
+                if !allow_picker_input {
+                    bp.focus.take_press();
+                    input.block_activation(frame);
+                }
                 let outcome = show_properties_adaptive_picker(ui, &mut bp.focus, orig_view,
                     key.with(identity), super::gap5_geometry::Menu::Gyro,
                     &options, Some(selected), s, title, &mut input);
-                if outcome == SpDropdownOutcome::Open {
+                let retain_choice = !allow_picker_input || !recording_property_input_pass(ui.ctx());
+                if retain_choice {
+                    // The picker can still report outside dismissal or a
+                    // widget outcome while painting a throwaway layout.
+                    // Keep the real sheet and require a fresh press.
+                    input.block_activation(frame);
+                    bp.focus.take_press();
+                    (bp.focus.current, bp.focus.by_pointer, bp.focus.moved) = before_paint;
+                }
+                if retain_choice || outcome == SpDropdownOutcome::Open {
                     sheet.frame = frame;
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(key, sheet);
@@ -173,8 +191,7 @@
                 scope.with((launch, state_app, idle, unavailable, saving, ctl.manual_ticket,
                     review_eligible, ctl.reviewing, ctl.awaiting_return, ctl.review_elsewhere, ctl.can_revoke))
             });
-            let clean_input = !focus_rebased && !retired_dropdown && !picker_retired && !controller_handoff
-                && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
+            let clean_input = input_unfenced && !picker_retired && recording_property_input_pass(ui.ctx());
             let view_clear = property_view_clear(bp, ui, id, has_inline_confirm);
             let fallback = if policy_ready { policy_id } else { settings_id };
             if !policy_ready && bp.focus.current == Some(policy_id) {
@@ -299,7 +316,7 @@
                         t!("Game Recording"), Some(reason),
                         Some(t!("Manage Game Recording")), false, s).activated)
             };
-            if rec_act {
+            if rec_act && recording_property_input_pass(ui.ctx()) {
                 bp.open_settings_at(super::super::settings::GAME_RECORDING, f.now);
                 return (y - top + 36.0 * s).max(orig_view.height());
             }
@@ -399,7 +416,9 @@
                             Some(policy_cue),Some(policy_value),false,s).activated)
                 }
             };
-            if policy_act && let (Some(scope), Ok(initial), Some(identity)) = (live_scope, policy, identity) {
+            if policy_act && recording_property_input_pass(ui.ctx())
+                && let (Some(scope), Ok(initial), Some(identity)) = (live_scope, policy, identity)
+            {
                 // This activation opens a chooser only; no mode or capture write.
                 bp.focus.take_press();
                 ui.ctx().data_mut(|d| {
@@ -412,34 +431,52 @@
                 return (y - top + 36.0 * s).max(orig_view.height());
             }
 
-            // Keep short values inline; stack and fully wrap instructions and
-            // failures when the native page cannot fit their real text.
+            // Narrow native windows and large text can leave OdinWide.
+            // Preserve the classic inline face when it fits; measure long
+            // instructions and failure reasons in both presentations.
             let paint_recording_info = |ui: &Ui, top: f32, label: &str, value: &str| {
+                let (minimum_height, inset) = if odin_body {
+                    (card_detail_h, (12.0 * s).min(width * 0.08))
+                } else {
+                    (row_h, 14.0 * s)
+                };
                 let info = recording_property_info_layout(
                     ui.painter(), label, value, w::font(SpTypography::FIELD_LABEL * s),
-                    w::font(SpTypography::ACTIVITY_META * s), width, card_detail_h, s,
+                    w::font(SpTypography::ACTIVITY_META * s), width, minimum_height, s, inset,
                 );
+                if !odin_body && !info.stacked {
+                    let row = Rect::from_min_size(pos2(left, top), vec2(width, row_h));
+                    primitives::sp_row_info(ui.painter(), row, label, value, s);
+                    return row.bottom();
+                }
                 let row = Rect::from_min_size(pos2(left, top), vec2(width, info.height));
                 let visible = row.intersect(clip).intersect(ui.clip_rect());
                 if visible.is_positive() {
                     let p = ui.painter().with_clip_rect(visible);
-                    p.rect_filled(row, primitives::corner_radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
+                    let label_ink = if odin_body {
+                        p.rect_filled(row, primitives::corner_radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
+                        SpPalette::FIELD_LABEL
+                    } else {
+                        p.line_segment([row.left_bottom(), row.right_bottom()],
+                            Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
+                        SpPalette::GREYNEUTRAL_12
+                    };
                     if info.stacked {
                         let content_h = info.label.size().y + info.line_gap + info.value.size().y;
                         let text_top = row.center().y - content_h * 0.5;
                         let value_top = text_top + info.label.size().y + info.line_gap;
                         paint::line_galley(&p, pos2(row.left() + info.pad, text_top),
-                            Align2::LEFT_TOP, label, info.label, SpPalette::FIELD_LABEL);
+                            Align2::LEFT_TOP, label, info.label, label_ink);
                         paint::line_galley(&p, pos2(row.left() + info.pad, value_top),
                             Align2::LEFT_TOP, value, info.value, SpPalette::HIGH_EMPHASIS);
                     } else {
                         paint::line_galley(&p, pos2(row.left() + info.pad, row.center().y),
-                            Align2::LEFT_CENTER, label, info.label, SpPalette::FIELD_LABEL);
+                            Align2::LEFT_CENTER, label, info.label, label_ink);
                         paint::line_galley(&p, pos2(row.right() - info.pad, row.center().y),
                             Align2::RIGHT_CENTER, value, info.value, SpPalette::HIGH_EMPHASIS);
                     }
                 }
-                row.bottom() + card_gap
+                row.bottom() + if odin_body { card_gap } else { 0.0 }
             };
 
             // An explicit saved choice remains visible under master Off,
@@ -454,13 +491,7 @@
                 Some((mode_label, reason))
             };
             if let Some((label, detail)) = mode_detail {
-                if odin_body {
-                    y = paint_recording_info(ui, y, label, detail);
-                } else {
-                    primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        label, detail, s);
-                    y += row_h;
-                }
+                y = paint_recording_info(ui, y, label, detail);
             }
             let visit = bp.page_since.to_bits();
             // Review lifetime requires at least one real complete row of the
@@ -585,7 +616,7 @@
                     } else {
                         primitives::sp_row_action(ui, &mut bp.focus, row_id, r, clip, label, None, value, false, s).activated
                     };
-                    let accepted = authorization_ready && activated;
+                    let accepted = authorization_ready && activated && recording_property_input_pass(ui.ctx());
                     if activated && !accepted { ui.ctx().request_repaint(); }
                     match super::super::finish_property_recording_reveal(f.app, ui, witness, accepted) {
                         Ok(applied) => applied,
@@ -647,7 +678,7 @@
                         _ => None,
                     };
                     drop(runtime_row);
-                    if let Some(action)=action{
+                    if let Some(action) = action.filter(|_| recording_property_input_pass(ui.ctx())) {
                         let live=super::super::recording_controls(f.app,RecordingSurface::Settings);
                         let live_owner=super::super::signed_recording_owner(f.app);
                         let global_now=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().mode;
@@ -689,13 +720,7 @@
                 let instruction = recording_replay_instruction(ctl.app_id, mode, state, ctl.recent.as_ref())
                     .map(|(label, value)| (label, value.to_owned()));
                 for (label,value) in recent.into_iter().chain(instruction) {
-                    if odin_body {
-                        y = paint_recording_info(ui, y, label, &value);
-                    } else {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, rec_row_h));
-                        primitives::sp_row_info(ui.painter(), r, label, &value, s);
-                        y = r.bottom() + rec_row_gap;
-                    }
+                    y = paint_recording_info(ui, y, label, &value);
                 }
             }
 

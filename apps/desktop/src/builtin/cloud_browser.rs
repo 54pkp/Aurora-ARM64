@@ -39,6 +39,13 @@ pub(crate) struct Browser {
     pub open: bool,
     pub submitted: bool,
     pub selection: Option<Selection>,
+    selection_origin: Option<(egui::Id, egui::Id, u64)>,
+    return_focus: Option<(egui::Id, egui::Id, u64)>,
+    visible_row: Option<ListedFile>,
+    refresh_view: Option<RefreshView>,
+    restore_row: Option<usize>,
+    reviewed_row: Option<ListedFile>,
+    readback: Option<(String, Readback)>,
     frame: Option<u64>,
     focused: bool,
 }
@@ -61,6 +68,48 @@ struct ListedFile {
     time: u64,
 }
 
+impl ListedFile {
+    fn from_file(file: &model::CloudFile) -> Self {
+        Self { raw: file.raw.clone(), name: file.name.clone(), size: file.size, time: file.time }
+    }
+
+    fn matches(&self, file: &model::CloudFile) -> bool {
+        self.raw == file.raw && self.name == file.name && self.size == file.size && self.time == file.time
+    }
+
+    fn exact_index(&self, report: &model::CloudReport) -> Option<usize> {
+        report.files.iter().position(|file| self.matches(file))
+    }
+}
+
+/// Navigation only. It cannot carry a selection, focus or command across turns.
+struct RefreshView {
+    after_turn: u64,
+    anchor: Option<ListedFile>,
+    reviewed: Option<ListedFile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Readback {
+    Present,
+    Missing,
+    Unverified,
+}
+
+impl Readback {
+    fn from_report(row: &ListedFile, report: &model::CloudReport) -> Self {
+        if !report.conflicts.is_empty() || !report.errors.is_empty() {
+            return Self::Unverified;
+        }
+        match report.files.iter().find(|file| file.raw == row.raw) {
+            Some(file) if row.matches(file) && single_selectable(report, &row.raw) => Self::Present,
+            Some(_) => Self::Unverified, // same key, but a different or ambiguous version
+            None if report.files.iter().any(|file| file.name == row.name) => Self::Unverified,
+            None => Self::Missing,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct ListingSnapshot {
     app_id: u32,
@@ -68,10 +117,18 @@ struct ListingSnapshot {
     cloud_files: usize,
     conflicts_len: usize,
     files: Vec<ListedFile>,
+    ambiguous_display_names: std::collections::HashSet<String>,
 }
 
 impl ListingSnapshot {
     fn from_report(report: &model::CloudReport) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let mut ambiguous_display_names = std::collections::HashSet::new();
+        for file in &report.files {
+            if !seen.insert(file.name.as_str()) {
+                ambiguous_display_names.insert(file.name.clone());
+            }
+        }
         Self {
             app_id: report.app_id,
             finished: report.finished,
@@ -80,13 +137,9 @@ impl ListingSnapshot {
             files: report
                 .files
                 .iter()
-                .map(|f| ListedFile {
-                    raw: f.raw.clone(),
-                    name: f.name.clone(),
-                    size: f.size,
-                    time: f.time,
-                })
+                .map(ListedFile::from_file)
                 .collect(),
+            ambiguous_display_names,
         }
     }
 
@@ -104,7 +157,7 @@ impl ListingSnapshot {
                 .files
                 .iter()
                 .zip(&report.files)
-                .all(|(a, b)| a.raw == b.raw && a.name == b.name && a.size == b.size && a.time == b.time)
+                .all(|(a, b)| a.matches(b))
     }
 }
 
@@ -112,6 +165,35 @@ pub(crate) struct Selection {
     pub names: Vec<String>,
     pub label: String,
     pub frame: u64,
+}
+
+/// Different raw keys can normalize to the same displayed path. An
+/// individual operation cannot rely on a label that names two files.
+/// Do not normalize the command key or replace it with a different row.
+pub(super) fn single_selectable(report: &model::CloudReport, raw: &str) -> bool {
+    let mut matching = report.files.iter().filter(|file| file.raw == raw);
+    let Some(file) = matching.next() else { return false; };
+    !raw.is_empty() && !file.name.is_empty() && matching.next().is_none()
+        && report.files.iter().filter(|other| other.name == file.name).count() == 1
+}
+
+pub(super) fn file_row_id(scope: egui::Id, file: &model::CloudFile) -> egui::Id {
+    scope.with(("cloud-file", &file.raw, &file.name, file.size, file.time))
+}
+
+/// Give the actual auto-ID widgets an exact row root. A salted child scope
+/// alone still uses its parent's auto counter as part of the unique widget ID.
+pub(super) fn with_file_row<R>(
+    ui: &mut egui::Ui,
+    list: egui::Id,
+    file: &model::CloudFile,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    ui.scope_builder(egui::UiBuilder::new().scope_id(file_row_id(list, file)), contents)
+}
+
+fn same_turn(a: client::state::CloudReadoutStamp, b: client::state::CloudReadoutStamp) -> bool {
+    a.owner == b.owner && a.epoch == b.epoch && a.app_id == b.app_id && a.turn == b.turn
 }
 
 impl Browser {
@@ -123,8 +205,16 @@ impl Browser {
         if !self.scope.as_ref().is_some_and(|(o, a, d)| (*o, *a, d.as_os_str()) == (owner, app, dir.as_os_str())) {
             *self = Self { scope: Some((owner, app, dir.into())), ..Default::default() };
         }
-        if !focused || !self.open || self.frame.is_none_or(|last| frame < last || frame - last > 1) {
+        let interrupted = !focused || self.frame.is_none_or(|last| frame < last || frame - last > 1);
+        if interrupted {
+            self.clear_view();
+        }
+        if interrupted || !self.open {
             self.selection = None;
+            self.selection_origin = None;
+            self.return_focus = None;
+        } else if self.selection.is_none() {
+            self.selection_origin = None;
         }
         self.focused = focused;
         self.frame = Some(frame);
@@ -155,12 +245,86 @@ impl Browser {
             self.last_turn = state.cloud_pending_readout_stamp(app)
                 .or_else(|| state.cloud_readout_stamp(app))
                 .map_or(0, |stamp| stamp.turn);
+        } else {
+            // The applied State may have retired the listing/Check before
+            // the Properties event consumer receives another callback. Do not
+            // leave a previous dialog armed or an orphaned Check waiting when
+            // the actual current admission/readout is gone or replaced.
+            let stale = match self.phase {
+                Phase::Listed(_) => !state.cloud.get(&app).is_some_and(|report|
+                    self.listed_current(state, report)),
+                Phase::Checking => !self.checking_stamp.is_some_and(|began|
+                    state.cloud_pending_readout_stamp(app).is_some_and(|current|
+                        same_turn(began, current) && current.issue.is_none())),
+                _ => false,
+            };
+            if stale {
+                self.phase = Phase::Failed;
+                self.selection = None;
+                self.selection_origin = None;
+                self.return_focus = None;
+                self.checking_stamp = None;
+                self.listed_stamp = None;
+                self.clear_view();
+                self.open = false;
+                // A new explicit Check is still required. Never retry a
+                // delete or invent a completion on an unrelated readout.
+                self.submitted = false;
+            }
         }
     }
 
+    fn clear_view(&mut self) {
+        self.visible_row = None;
+        self.refresh_view = None;
+        self.restore_row = None;
+        self.reviewed_row = None;
+        self.readback = None;
+    }
+
+    pub(super) fn set_open(&mut self, open: bool) {
+        self.open = open;
+        self.selection = None;
+        self.selection_origin = None;
+        self.return_focus = None;
+        if !open {
+            self.clear_view();
+        }
+    }
+
+    pub(super) fn remember_visible_row(&mut self, file: &model::CloudFile) {
+        if self.open && self.focused && self.list_identity().is_some()
+            && !self.visible_row.as_ref().is_some_and(|row| row.matches(file))
+        {
+            self.visible_row = Some(ListedFile::from_file(file));
+        }
+    }
+
+    pub(super) fn refresh(&mut self, now: Instant) {
+        let restore = self.focused && self.open && (self.list_identity().is_some() || self.submitted);
+        let view = restore.then(|| RefreshView {
+            after_turn: self.last_turn,
+            anchor: self.visible_row.take(),
+            reviewed: self.reviewed_row.take(),
+        });
+        self.request(now);
+        self.refresh_view = view;
+    }
+
+    pub(super) fn take_refresh_row(&mut self) -> Option<usize> {
+        self.restore_row.take()
+    }
+
+    pub(super) fn readback(&self) -> Option<(&str, Readback)> {
+        self.readback.as_ref().map(|(name, result)| (name.as_str(), *result))
+    }
+
     pub fn request(&mut self, now: Instant) {
+        self.clear_view();
         self.checking_stamp=None;self.listed_stamp=None;
         self.selection = None;
+        self.selection_origin = None;
+        self.return_focus = None;
         self.open = false;
         self.submitted = false;
         self.phase = if self.scope.is_some() {
@@ -176,6 +340,7 @@ impl Browser {
         if let Phase::Sent(deadline) = self.phase {
             if deadline > now { return Some(deadline - now); }
             self.phase = Phase::Failed;
+            self.clear_view();
         }
         None
     }
@@ -183,10 +348,14 @@ impl Browser {
     pub fn started(&mut self, app: u32, now: Instant) {
         if !self.scope.as_ref().is_some_and(|s| s.1 == app) { return; }
         self.selection = None;
+        self.selection_origin = None;
+        self.return_focus = None;
         self.checking_stamp=None;self.listed_stamp=None;
-        self.phase = if matches!(self.phase, Phase::Sent(deadline) if now < deadline) {
-            Phase::Checking
-        } else { Phase::Idle };
+        let requested = matches!(self.phase, Phase::Sent(deadline) if now < deadline);
+        if !requested && !self.submitted {
+            self.clear_view();
+        }
+        self.phase = if requested { Phase::Checking } else { Phase::Idle };
     }
 
     /// The Library event consumer must pass the current applied State, not
@@ -222,14 +391,29 @@ impl Browser {
         if matches!(self.phase,Phase::Listed(_)) {
             if stamp.issue.is_none() {
                 self.listed_stamp=Some(stamp);
+                if let Some(view) = self.refresh_view.take().filter(|view| stamp.turn > view.after_turn) {
+                    self.open = true;
+                    self.restore_row = view.reviewed.as_ref().and_then(|row| row.exact_index(report))
+                        .or_else(|| view.anchor.as_ref().and_then(|row| row.exact_index(report)));
+                    self.readback = view.reviewed.map(|row| {
+                        let result = Readback::from_report(&row, report);
+                        (row.name, result)
+                    });
+                }
             } else {
                 self.phase=Phase::Failed;
             }
         }
+        self.refresh_view = None;
     }
+
     pub fn finished(&mut self, report: &model::CloudReport) {
         if !self.scope.as_ref().is_some_and(|s| s.1 == report.app_id) { return; }
         self.selection = None;
+        self.selection_origin = None;
+        self.return_focus = None;
+        self.restore_row = None;
+        self.readback = None;
         self.checking_stamp=None;self.listed_stamp=None;
         // Delete is followed by a Check. Surface a failed, conflicting, or changed
         // result through the normal retry UI instead of masking it with the submission hint.
@@ -238,6 +422,7 @@ impl Browser {
         {
             self.submitted = false;
             self.phase = Phase::Failed;
+            self.clear_view();
             return;
         }
         let mut names = std::collections::HashSet::new();
@@ -262,14 +447,84 @@ impl Browser {
     }
 
     pub fn listed_current(&self, state: &client::State, report: &model::CloudReport) -> bool {
-        self.listed(report) && self.listed_stamp.is_some_and(|stamp|
-            state.cloud_readout_stamp(report.app_id).is_some_and(|now|
-                now.owner == stamp.owner && now.epoch == stamp.epoch && now.app_id == stamp.app_id
-                && now.turn == stamp.turn && now.issue.is_none())
-            && state.cloud.get(&report.app_id).is_some_and(|r| same_report(r, report)))
+        crate::offline_ui::cloud_live(state)
+            && self.bound_epoch == Some(state.launch_epoch)
+            && self.scope.as_ref().is_some_and(|(owner, app, _)| *owner == state.steam_id && *app == report.app_id)
+            && self.listed(report) && self.listed_stamp.is_some_and(|stamp|
+                stamp.finished && stamp.issue.is_none()
+                && state.cloud_readout_stamp(report.app_id).is_some_and(|now|
+                    same_turn(now, stamp) && now.issue.is_none())
+                && state.cloud.get(&report.app_id).is_some_and(|r| same_report(r, report)))
+    }
+
+    // egui identities are local only: the scroll belongs to this account,
+    // login and exact installed copy; actionable rows additionally belong to
+    // this verified readout turn and exact original file metadata.
+    pub(super) fn scroll_identity(&self) -> Option<egui::Id> {
+        let (owner, app, dir) = self.scope.as_ref()?;
+        Some(egui::Id::new(("cloud-files", owner, self.bound_epoch?, app, dir)))
+    }
+
+    pub(super) fn list_identity(&self) -> Option<egui::Id> {
+        let stamp = self.listed_stamp?;
+        if !stamp.finished || stamp.issue.is_some() || self.bound_epoch != Some(stamp.epoch)
+            || self.last_turn != stamp.turn || !matches!(self.phase, Phase::Listed(_))
+            || !self.scope.as_ref().is_some_and(|s| s.0 == stamp.owner && s.1 == stamp.app_id)
+        { return None; }
+        Some(self.scroll_identity()?.with(("readout", stamp.turn)))
+    }
+
+    // Called only for already-admitted displayed rows; the cached duplicate
+    // names avoid scanning the full file list for every painted row. choose()
+    // and confirm() independently recheck exact identity on the actual action.
+    pub(super) fn displayed_row_selectable(&self, file: &model::CloudFile) -> bool {
+        !file.raw.is_empty() && !file.name.is_empty()
+            && matches!(&self.phase, Phase::Listed(snapshot)
+                if !snapshot.ambiguous_display_names.contains(&file.name))
+    }
+
+    pub(super) fn choose(&mut self, report: &model::CloudReport, pick: Selection, origin: egui::Id) -> bool {
+        if !self.open || !self.focused || self.frame != Some(pick.frame)
+            || self.selection.is_some() || !self.listed(report) || !report.conflicts.is_empty()
+            || !report.errors.is_empty() || pick.names.is_empty()
+        { return false; }
+        let exact = if let [raw] = pick.names.as_slice() { single_selectable(report, raw) }
+            else { report.files.iter().map(|f| &f.raw).eq(&pick.names) };
+        let Some(scope) = self.list_identity().filter(|_| exact) else { return false; };
+        self.selection_origin = Some((scope, origin, pick.frame));
+        self.return_focus = None;
+        self.selection = Some(pick);
+        true
+    }
+
+    pub(super) fn cancel_selection(&mut self, frame: u64) {
+        let pick = self.selection.take();
+        let origin = self.selection_origin.take();
+        self.return_focus = None;
+        if let (Some(pick), Some((scope, id, opened))) = (pick, origin)
+            && self.open && self.focused && pick.frame == opened
+            && self.list_identity() == Some(scope) && self.frame == Some(frame)
+        {
+            self.return_focus = Some((scope, id, frame));
+        }
+    }
+
+    pub(super) fn take_return_focus(&mut self, id: egui::Id, frame: u64) -> bool {
+        let Some((scope, origin, closed)) = self.return_focus else { return false; };
+        if self.list_identity() != Some(scope) || !self.open || !self.focused
+            || frame < closed || frame.saturating_sub(closed) > 1
+        {
+            self.return_focus = None;
+            return false;
+        }
+        if id != origin || frame == closed || self.frame != Some(frame) { return false; }
+        self.return_focus = None;
+        true
     }
 
     pub fn confirm(&mut self, report: &model::CloudReport, frame: u64) -> Option<Vec<String>> {
+        self.selection_origin = None;
+        self.return_focus = None;
         let pick = self.selection.take()?;
         let contiguous = self.frame.is_some_and(|last| frame >= last && frame - last <= 1);
         // An unpaired legacy list can be displayed, but cannot authorize
@@ -285,11 +540,19 @@ impl Browser {
             return None;
         }
         let matches = if let [raw] = pick.names.as_slice() {
-            report.files.iter().any(|file| file.raw == *raw)
+            single_selectable(report, raw)
         } else {
             report.files.iter().map(|f| &f.raw).eq(&pick.names)
         };
         if !matches { return None; }
+        // Keep only the reviewed row for a later explicit Check. The raw key
+        // returned to the existing command path remains entirely unchanged.
+        self.reviewed_row = if let [raw] = pick.names.as_slice() {
+            report.files.iter().find(|file| file.raw == *raw).map(ListedFile::from_file)
+        } else {
+            None
+        };
+        self.readback = None;
         self.phase = Phase::Idle;
         self.submitted = true;
         Some(pick.names)
@@ -469,6 +732,274 @@ mod tests {
         state.apply(&Event::LaunchEpoch { owner:1,epoch:3 });
         b.bind_current(&state,10,Path::new("/a"),4,true);
         assert!(!b.listed_current(&state,&report) && b.selection.is_none());
+    }
+
+    #[test]
+    fn w52_same_scope_lost_or_replaced_readout_retires_list_and_pending_confirmation() {
+        use client::{Event, Link, State, state::Phase as SessionPhase};
+        let mut state = State::default();
+        state.phase = SessionPhase::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 1;
+        state.account = "fixture".into();
+        state.launch_epoch = 2;
+        let mut b = Browser::default();
+        let now = Instant::now();
+        let report = sample();
+        b.bind_current(&state, 10, Path::new("/synthetic"), 1, true);
+        b.request(now);
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        b.started_scoped(&state, 10, now);
+        b.bind_current(&state, 10, Path::new("/synthetic"), 2, true);
+        assert!(matches!(b.phase, Phase::Checking));
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        b.finished_scoped(&state, &report);
+        b.bind_current(&state, 10, Path::new("/synthetic"), 3, true);
+        assert!(b.listed_current(&state, &report));
+        b.open = true;
+        b.selection = Some(Selection { names: vec![report.files[0].raw.clone()], label: "synthetic".into(), frame: 3 });
+
+        // A current live check started in State, but the old browser event
+        // was not seen. Same owner, app, install, login and contiguous frame
+        // must not retain the previous confirmation or current list.
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        b.bind_current(&state, 10, Path::new("/synthetic"), 4, true);
+        assert!(b.failed() && !b.open && b.selection.is_none());
+        assert!(!b.listed_current(&state, &report));
+        assert!(b.confirm(&report, 5).is_none());
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        b.finished_scoped(&state, &report);
+        assert!(b.failed(), "other turn completion cannot resurrect old list");
+
+        // Genuine new check, same account, then the pending readout retires
+        // without an admitted browser completion. Show retry rather than
+        // an unbounded checking phase; a late event cannot rearm it.
+        b.request(now);
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        b.started_scoped(&state, 10, now);
+        b.bind_current(&state, 10, Path::new("/synthetic"), 5, true);
+        assert!(matches!(b.phase, Phase::Checking));
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        b.bind_current(&state, 10, Path::new("/synthetic"), 6, true);
+        assert!(b.failed() && b.checking_stamp.is_none());
+        b.finished_scoped(&state, &report);
+        assert!(b.failed() && !b.listed_current(&state, &report));
+        b.request(now);
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        b.started_scoped(&state, 10, now);
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        b.finished_scoped(&state, &report);
+        assert!(b.listed_current(&state, &report));
+        let new_user = State::default();
+        b.bind_current(&new_user, 10, Path::new("/synthetic"), 7, true);
+        assert!(b.scope.is_none() && !b.open && !b.listed_current(&new_user, &report));
+    }
+
+    #[test]
+    fn w52_individual_command_refuses_identical_display_path_even_with_distinct_raw_keys() {
+        let mut report = sample();
+        report.files[1].raw = "prefix/one".into();
+        report.files[1].name = report.files[0].name.clone();
+        assert!(!single_selectable(&report, "prefix//one"));
+        assert!(!single_selectable(&report, "prefix/one"));
+        let now = Instant::now();
+        let mut b = Browser::default();
+        b.bind(1, 10, Path::new("/synthetic"), 4, true);
+        b.request(now);
+        b.start_with_stamp(stamp(1,1,false),now);
+        b.finish_with_stamp(stamp(1,1,true), &report);
+        assert!(b.listed(&report), "both genuine raw rows are still visible");
+        assert!(report.files.iter().all(|file| !b.displayed_row_selectable(file)));
+        b.open = true;
+        b.selection = Some(Selection { names: vec!["prefix//one".into()], label: "synthetic".into(), frame: 4 });
+        assert!(b.confirm(&report, 5).is_none());
+        assert!(b.selection.is_none() && !b.submitted && b.listed(&report));
+        // A deliberate all-file review names both exact original keys. No
+        // change to that existing full-set gate; never silently deduplicate.
+        b.selection = Some(Selection { names: report.files.iter().map(|file| file.raw.clone()).collect(),
+            label: "all synthetic".into(), frame: 5 });
+        b.bind(1, 10, Path::new("/synthetic"), 5, true);
+        assert_eq!(b.confirm(&report, 6).unwrap(), ["prefix//one", "prefix/one"]);
+
+        // Same basename at two different displayed paths is not ambiguous.
+        report.files[1].raw = "other/one".into();
+        report.files[1].name = "other/one".into();
+        assert!(single_selectable(&report, "prefix//one"));
+        assert!(single_selectable(&report, "other/one"));
+        assert!(!single_selectable(&report, "prefix/one"));
+    }
+
+    #[test]
+    fn w52_cloud_list_identity_and_cancel_focus_are_exact_and_single_use() {
+        let mut browser = selected();
+        browser.selection = None;
+        let report = sample();
+        let scope = browser.list_identity().unwrap();
+        let row = file_row_id(scope, &report.files[0]);
+        let other = file_row_id(scope, &report.files[1]);
+        assert_ne!(row, other);
+        let mut changed = report.files[0].clone();
+        changed.raw = "prefix/one".into();
+        assert_ne!(row, file_row_id(scope, &changed), "identical presentation is not identical raw path");
+        let mut changed = report.files[0].clone();
+        changed.time += 1;
+        assert_ne!(row, file_row_id(scope, &changed), "replaced version is not same control");
+        let scroll = browser.scroll_identity().unwrap();
+
+        // Exercise the production row scope and real button with the
+        // renderer's nested layouts and reorder, without a click or cloud command.
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let theme = ui::Theme::daylight();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(660.0, 400.0));
+        let mut ids = [egui::Id::NULL; 2];
+        for order in [[0, 1], [1, 0]] {
+            let mut next = [egui::Id::NULL; 2];
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                for i in order {
+                    with_file_row(ui, scope, &report.files[i], |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("synthetic");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_enabled_ui(true, |ui| {
+                                    let button = ui::widgets::icon_button_sized(ui, &theme, ui::icons::TRASH, "synthetic", false, 0, 22.0);
+                                    assert!(!button.clicked());
+                                    next[i] = button.id;
+                                });
+                            });
+                        });
+                    });
+                }
+            });
+            out.textures_delta.clear();
+            if order == [0, 1] { ids = next; } else { assert_eq!(ids, next); }
+        }
+        assert_ne!(ids[0], ids[1]);
+
+        assert!(browser.choose(&report, Selection { names: vec![report.files[0].raw.clone()],
+            label: "synthetic".into(), frame: 4 }, ids[0]));
+        browser.cancel_selection(4);
+        assert!(!browser.take_return_focus(ids[0], 4));
+        browser.bind(1, 10, Path::new("/a"), 5, true);
+        assert!(!browser.take_return_focus(ids[1], 5));
+        assert!(browser.take_return_focus(ids[0], 5));
+        assert!(!browser.take_return_focus(ids[0], 5));
+        assert_eq!(browser.scroll_identity(), Some(scroll));
+        assert!(browser.choose(&report, Selection { names: vec![report.files[0].raw.clone()],
+            label: "synthetic".into(), frame: 5 }, ids[0]));
+        browser.cancel_selection(5);
+        browser.started(10, Instant::now()); // replacement readout retires the origin
+        assert!(!browser.take_return_focus(ids[0], 6));
+        assert!(browser.selection.is_none());
+
+        let mut next = Browser::default();
+        let now = Instant::now();
+        next.bind(1, 10, Path::new("/a"), 6, true);
+        next.request(now);
+        next.start_with_stamp(stamp(2,1,false), now);
+        next.finish_with_stamp(stamp(2,1,true), &report);
+        assert_ne!(next.scroll_identity(), Some(scroll), "same AppID re-login has separate scroll/id");
+        assert_ne!(next.list_identity(), Some(scope));
+    }
+
+    #[test]
+    fn w52_refresh_returns_to_exact_visible_row_after_large_reorder() {
+        use client::{Event, Link, State, state::Phase as SessionPhase};
+        let mut state = State::default();
+        state.phase = SessionPhase::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 1;
+        state.account = "fixture".into();
+        state.launch_epoch = 2;
+        let now = Instant::now();
+        let dir = Path::new("/synthetic");
+        let mut browser = Browser::default();
+        let mut report = sample();
+        report.files = (0..800).map(|i| model::CloudFile {
+            raw: format!("prefix//存档/{i}/данные.sav"),
+            name: format!("prefix/存档/{i}/данные.sav"),
+            size: i,
+            ..Default::default()
+        }).collect();
+        report.cloud_files = report.files.len() as _;
+        browser.bind_current(&state, 10, dir, 1, true);
+        browser.request(now);
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        browser.started_scoped(&state, 10, now);
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        browser.finished_scoped(&state, &report);
+        assert!(browser.listed_current(&state, &report));
+        browser.set_open(true);
+        browser.remember_visible_row(&report.files[643]);
+        let origin = browser.list_identity().unwrap();
+        browser.refresh(now);
+        assert!(!browser.open && browser.selection.is_none() && browser.take_refresh_row().is_none());
+
+        // Cached prior completion cannot reopen this view. The fresh check
+        // moves the exact row, without carrying its old control identity.
+        browser.finished_scoped(&state, &report);
+        assert!(!browser.open && browser.readback().is_none());
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        browser.started_scoped(&state, 10, now);
+        report.files.rotate_left(500);
+        report.finished += 1;
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        browser.finished_scoped(&state, &report);
+        browser.bind_current(&state, 10, dir, 2, true);
+        assert!(browser.open && browser.listed_current(&state, &report));
+        assert_ne!(browser.list_identity(), Some(origin));
+        assert_eq!(browser.take_refresh_row(), Some(143));
+        assert_eq!(browser.take_refresh_row(), None);
+        assert!(browser.selection.is_none() && browser.readback().is_none());
+        assert!(browser.confirm(&report, 3).is_none());
+    }
+
+    #[test]
+    fn w52_post_delete_check_reads_back_the_exact_reviewed_path_without_rearming() {
+        use Readback::*;
+        let now = Instant::now();
+        for (change, expected, restore) in [
+            (0, Present, Some(1)), // reordered, identical exact file and version
+            (1, Missing, Some(0)), // exact row gone, survivor is a navigation anchor only
+            (2, Unverified, Some(0)), // exact raw gone, same display name now on another key
+            (3, Unverified, Some(0)), // original raw kept, metadata changed
+            (4, Unverified, Some(1)), // check reports an unresolved conflict
+        ] {
+            let mut browser = selected();
+            let report = sample();
+            browser.remember_visible_row(&report.files[1]);
+            assert_eq!(browser.confirm(&report, 5).unwrap(), ["prefix//one"]);
+            assert!(browser.submitted && browser.readback().is_none());
+            browser.refresh(now);
+            let mut fresh = report.clone();
+            fresh.finished += 1;
+            fresh.files.swap(0, 1);
+            match change {
+                1 => { fresh.files.pop(); fresh.cloud_files -= 1; }
+                2 => fresh.files[1].raw = fresh.files[1].name.clone(),
+                3 => fresh.files[1].time += 1,
+                4 => fresh.conflicts.push(Default::default()),
+                _ => {}
+            }
+            browser.start_with_stamp(stamp(1, 2, false), now);
+            browser.finish_with_stamp(stamp(1, 1, true), &report);
+            assert!(browser.readback().is_none());
+            browser.finish_with_stamp(stamp(1, 2, true), &fresh);
+            assert!(browser.open && browser.listed(&fresh));
+            assert_eq!(browser.readback(), Some(("prefix/one", expected)));
+            assert_eq!(browser.take_refresh_row(), restore);
+            assert!(browser.selection.is_none() && !browser.submitted);
+            assert!(browser.confirm(&fresh, 5).is_none(), "readback is not a command ticket");
+        }
+
+        let mut browser = selected();
+        let report = sample();
+        browser.remember_visible_row(&report.files[0]);
+        browser.refresh(now);
+        browser.bind(1, 10, Path::new("/a"), 5, false);
+        browser.start_with_stamp(stamp(1, 2, false), now);
+        browser.finish_with_stamp(stamp(1, 2, true), &report);
+        assert!(!browser.open && browser.take_refresh_row().is_none());
     }
 
     #[test]

@@ -2355,13 +2355,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         } else {
             re5_left(page, group, signed_in, false, None)
         };
-        let nominal = primitives::sanitize_scale(chrome_s).min(header_height(screen, chrome_s) / 32.0);
+        let nominal = re5_header_nominal_unit(chrome_s, header_height(screen, chrome_s));
         let clock_ink_width = (!clock_text.is_empty() && nominal.is_finite() && nominal > 0.0).then(||
             frame_ctx.fonts_mut(|fonts| {
                 let g = fonts.layout_no_wrap(clock_text.clone(), w::font_medium(16.0 * nominal), SpPalette::HIGH_EMPHASIS);
-                let logical = Rect::from_min_size(Pos2::ZERO, g.size());
-                let ink = if g.mesh_bounds.is_positive() { logical.union(g.mesh_bounds) } else { logical };
-                ink.width()
+                primitives::chrome_galley_bounds(&g).width()
             }));
         let mut l = re5_header_layout_with_activity(
             screen, chrome_s, left,
@@ -2909,7 +2907,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     if av_rect.is_positive() {
         let cr = CornerRadius::ZERO;
         if !avatar_url.as_deref().is_some_and(|url| w::paint_cover(ui, av_rect, url, cr)) {
-            paint_avatar_fallback(&p, av_rect, &initials, chrome_s);
+            paint_avatar_fallback(&p, av_rect, &initials, av_rect.width() / RE5_AVATAR_SIDE);
         }
         paint_avatar_presence_border(&p.with_clip_rect(paint_layout.bar_rect), av_rect, presence, paint_layout.status_unit, true);
     }
@@ -6747,6 +6745,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_field_clock_dense_keeps_readable_trailing_ink_and_sidebar_focus() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 520.0));
+        let scale = 1.5;
+        let clock = "11:59 PM";
+        let font = w::font_medium(16.0 * scale);
+        let mut observed = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let page = Page::Settings;
+            let group = SteamHeaderGroup::for_route(&page);
+            let left = re5_left(&page, group, true, false, None);
+            let flags = Re5Indicators { controller: true, download: true, settings: true, support: true,
+                bell: true, chat: true, recording: true, party: true, bluetooth: true, battery: true, avatar: true };
+            let clock_width = ui.ctx().fonts_mut(|fonts| {
+                let g = fonts.layout_no_wrap(clock.to_owned(), font.clone(), SpPalette::HIGH_EMPHASIS);
+                primitives::chrome_galley_bounds(&g).width()
+            });
+            let layout = re5_header_layout_with_activity(screen, scale, left, flags, true, Some(200.0),
+                Re5Activity { cloud_sync: true, recording_save: true, clock_ink_width: Some(clock_width) });
+            let live = layout.live.unwrap();
+            let ordered = [Some(layout.search_rect), live.reason, live.controller, layout.download_rect,
+                live.cloud_sync, live.settings, live.support, Some(layout.bell_rect), live.chat,
+                live.recording_save, layout.recording_rect, live.party, layout.bt_rect,
+                Some(layout.wifi_rect), layout.battery_rect, Some(layout.clock_rect), live.avatar_hit];
+            let ordered: Vec<_> = ordered.into_iter().flatten().collect();
+            assert_eq!(ordered.len(), 17);
+            assert!(ordered.iter().all(|r| r.is_positive() && layout.bar_rect.contains_rect(*r)));
+            assert!(ordered.windows(2).all(|p| p[0].right() <= p[1].left()));
+            assert!(layout.status_unit < scale, "fixture must actually compress adjacent status cells");
+            assert_eq!(layout.avatar_rect.size(), vec2(48.0, 48.0));
+            assert!(layout.avatar_rect.left() - layout.clock_rect.right() >= 6.0);
+
+            let sidebar_id = Id::unique("w52-fixture-sidebar");
+            let sidebar = Rect::from_min_size(pos2(2.0, layout.bar_rect.bottom() + 2.0), vec2(160.0, 32.0));
+            let mut focus = super::super::super::focus::Focus::default();
+            focus.begin(ui, None, false);
+            focus.current = Some(sidebar_id);
+            let hit = focus.item(ui, sidebar_id, sidebar, ui.clip_rect(), Place::Page);
+            assert!(hit.focused);
+            let search = visible_header_target(layout.search_rect, layout.bar_rect, ui.clip_rect()).unwrap();
+            assert!(!top_search_hit(&mut focus, ui, search, ui.clip_rect()).focused);
+            assert_eq!(focus.current, Some(sidebar_id));
+
+            let mut state = sample_top_state();
+            state.clock_text = clock;
+            state.bluetooth = HeaderBluetooth::Connected;
+            paint_top_bar_with_radio_and_full(ui.painter(), &layout, &state,
+                appearance_for_header_group(group, &page, false), None, HeaderWifi::Connected(None), false);
+            observed = Some(layout);
+        });
+        out.textures_delta.clear();
+        let layout = observed.unwrap();
+        let clock_shape = out.shapes.iter().find(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+            if t.galley.job.text == clock && layout.clock_rect.contains_rect(shape.clip_rect)))
+            .expect("whole real clock paints inside its own clipped lane");
+        let egui::Shape::Text(clock_shape) = &clock_shape.shape else { unreachable!() };
+        assert_eq!(clock_shape.galley.job.sections[0].format.font_id.size, font.size);
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+            if r.rect == layout.avatar_rect && r.fill == SpPalette::GREYNEUTRAL_7)));
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(r)
+            if r.fill == SpPalette::DESTRUCTIVE_RED && layout.recording_rect.unwrap().contains(r.center))));
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
+            if stroke.color == SpPalette::HIGH_EMPHASIS
+                && points.iter().all(|pt| layout.wifi_rect.contains(*pt)))));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::sync::Arc;
 type Scene = Arc<[ClippedPrimitive]>;
 
 const MAX_RETAINED_BYTES: usize = 2 * 1024 * 1024;
+const MAX_COMPARABLE_TEXTURE_FREES: usize = 16;
 
 // Match the native egui_glow scissor conversion: round in physical pixels,
 // then clamp to the *same configured framebuffer* as the renderer. A clip
@@ -65,7 +66,20 @@ pub(super) struct Damage {
     suppressed_frames: u64,
 }
 
-fn comparable(primitives: &[ClippedPrimitive]) -> bool {
+fn comparable(primitives: &[ClippedPrimitive], textures: &TexturesDelta) -> bool {
+    let freed = &textures.free;
+    // The painter draws before applying frees. It can keep this scene as a
+    // reference only if none of its textures disappear after painting.
+    // Bound the extra checks (including hash-table capacity), and don't
+    // reason about user textures.
+    let has_frees = !freed.is_empty();
+    if has_frees
+        && (freed.len() > MAX_COMPARABLE_TEXTURE_FREES
+            || freed.capacity() > 4 * MAX_COMPARABLE_TEXTURE_FREES
+            || freed.iter().any(|id| !matches!(id, egui::TextureId::Managed(_))))
+    {
+        return false;
+    }
     // This is only a cache for small UI meshes. Avoid pinning large page
     // buffers or retaining arbitrary renderer callbacks after painting.
     let mut bytes = std::mem::size_of_val(primitives);
@@ -73,6 +87,12 @@ fn comparable(primitives: &[ClippedPrimitive]) -> bool {
         let Primitive::Mesh(mesh) = &item.primitive else {
             return false;
         };
+        if has_frees
+            && (!matches!(mesh.texture_id, egui::TextureId::Managed(_))
+                || freed.contains(&mesh.texture_id))
+        {
+            return false;
+        }
         bytes = bytes
             .saturating_add(mesh.vertices.capacity() * size_of::<egui::epaint::Vertex>())
             .saturating_add(mesh.indices.capacity() * size_of::<u32>());
@@ -190,7 +210,7 @@ impl Damage {
             return None;
         }
         let retain_bounds =
-            bounds.filter(|_| valid_scale && textures.free.is_empty() && comparable(&primitives));
+            bounds.filter(|_| valid_scale && comparable(&primitives, textures));
         let scene: Scene = primitives.into();
         #[cfg(test)]
         { self.committed_frames = self.committed_frames.saturating_add(1); }
@@ -265,6 +285,87 @@ mod tests {
         assert!(d.prepare(cb.clone(), 1., &t, None, true).is_some());
         assert!(d.prepare(cb, 1., &t, None, true).is_some());
         assert!(d.last.is_none());
+    }
+
+    #[test]
+    fn w52_idle_scene_does_not_resubmit_after_unpainted_art_is_freed() {
+        let mut d = Damage::default();
+        let clean = TexturesDelta::default();
+        let mut frees = TexturesDelta::default();
+        let label = Some("library");
+        let viewed = |right: f32| {
+            let mut scene = square();
+            scene[0].clip_rect.max.x = right;
+            scene
+        };
+        assert!(d.prepare(viewed(32.0), 1.5, &clean, label, true).is_some());
+
+        // A scroll tail and expiry of an offscreen managed image share the
+        // submission. Its free must reach the painter even if the geometry
+        // doesn't change, but must not force another idle buffer afterwards.
+        frees.free(TextureId::Managed(42));
+        let submitted = d.prepare(viewed(31.0), 1.5, &frees, label, true).is_some();
+        frees.clear();
+        assert!(submitted);
+        assert!(d.prepare(viewed(31.0), 1.5, &clean, label, true).is_none());
+        frees.free(TextureId::Managed(43));
+        let submitted = d.prepare(viewed(31.0), 1.5, &frees, label, true).is_some();
+        frees.clear();
+        assert!(submitted);
+        assert!(d.prepare(viewed(31.0), 1.5, &clean, label, true).is_none());
+
+        // When the painter frees a referenced texture, the next identical
+        // mesh no longer draws it; clearing the old pixels needs a buffer.
+        frees.free(TextureId::default());
+        let submitted = d.prepare(viewed(31.0), 1.5, &frees, label, true).is_some();
+        frees.clear();
+        assert!(submitted);
+        assert!(d.prepare(viewed(31.0), 1.5, &clean, label, true).is_some());
+        assert!(d.prepare(viewed(30.0), 1.5, &clean, label, true).is_some());
+
+        // Still preserve active frames and the first retry after rejection.
+        assert!(d.prepare(viewed(30.0), 1.5, &clean, label, false).is_some());
+        let (mut slot, mut dirty) = (false, false);
+        d.retry_rejected(&mut slot, &mut dirty);
+        assert!(slot && dirty);
+        assert!(d.prepare(viewed(30.0), 1.5, &clean, label, true).is_some());
+        assert!(d.prepare(viewed(30.0), 1.5, &clean, label, true).is_none());
+    }
+
+    #[test]
+    fn w52_texture_free_retention_proof_is_bounded_and_managed_only() {
+        let scene = square();
+        let mut frees = TexturesDelta::default();
+        for id in 1..=MAX_COMPARABLE_TEXTURE_FREES as u64 {
+            frees.free(TextureId::Managed(id));
+        }
+        let bounded = comparable(&scene, &frees);
+        frees.free(TextureId::Managed(42));
+        let too_many = comparable(&scene, &frees);
+        frees.clear();
+        assert!(bounded && !too_many);
+
+        frees.free(TextureId::User(42));
+        let external_free = comparable(&scene, &frees);
+        frees.clear();
+        assert!(!external_free);
+
+        frees.free.reserve(128);
+        frees.free(TextureId::Managed(42));
+        let sparse_table = comparable(&scene, &frees);
+        frees.clear();
+        assert!(!sparse_table);
+        // Use a fresh small delta to isolate the external-mesh check.
+        let mut frees = TexturesDelta::default();
+        let mut externally_owned = scene;
+        let Primitive::Mesh(mesh) = &mut externally_owned[0].primitive else {
+            unreachable!()
+        };
+        mesh.texture_id = TextureId::User(7);
+        frees.free(TextureId::Managed(42));
+        let external_mesh = comparable(&externally_owned, &frees);
+        frees.clear();
+        assert!(!external_mesh);
     }
 
     #[test]
@@ -355,7 +456,7 @@ mod tests {
         for tick in 1..=3 {
             let invisible = frame(0.49, tick);
             assert!(empty_mesh_scissor(&invisible[1], ppp));
-            assert!(!comparable(&invisible));
+            assert!(!comparable(&invisible, &textures));
             assert!(damage.prepare(invisible, ppp, &textures, layer, true).is_none());
         }
         assert!(damage.last.is_some());

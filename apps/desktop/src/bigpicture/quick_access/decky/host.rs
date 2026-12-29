@@ -535,6 +535,8 @@ pub(super) struct Host {
     view_read_only: Arc<AtomicBool>, // Presentation only; never grants a capability.
     always_render: bool,
     paused: bool,
+    // Page-side hide must not be overtaken by resume when the queue is full.
+    hide_pending: bool,
     fixture: bool,
     language: String,
     plugin_name: String,
@@ -1045,6 +1047,7 @@ impl Host {
             read_only,
             always_render: false,
             paused: false,
+            hide_pending: false,
             fixture,
             language,
             plugin_name,
@@ -1139,6 +1142,7 @@ impl Host {
         self.bridge = None;
         self.always_render = false;
         self.paused = false;
+        self.hide_pending = false;
         self.gesture = None;
         self.gesture_origin = None;
         self.last_web_close = None;
@@ -1157,11 +1161,23 @@ impl Host {
         self.keys.clear();
         self.gesture = None;
         self.gesture_origin = None;
-        if !self.paused && self.failure.is_none() {
-            self.paused = true;
-            self.page_best_effort("visible", Value::Bool(false));
+        if self.failure.is_none() {
+            if !self.paused {
+                self.paused = true;
+                self.hide_pending = true;
+            }
+            let _ = self.queue_pending_hide();
         }
     }
+
+    fn queue_pending_hide(&mut self) -> bool {
+        if self.hide_pending && !self.page_best_effort("visible", Value::Bool(false)) {
+            return false;
+        }
+        self.hide_pending = false;
+        true
+    }
+
     pub(super) fn resume(&mut self) {
         if self.loopback_view.is_some() {
             return;
@@ -1173,8 +1189,15 @@ impl Host {
 
     fn resume_renderer(&mut self) {
         if self.paused && self.failure.is_none() {
-            self.paused = false;
-            self.page_best_effort("visible", Value::Bool(true));
+            // The page snapshots its original focus on hide, then restores it
+            // on show. Do not drop either edge or reopen native input before
+            // both are ordered in the renderer queue.
+            if self.queue_pending_hide() && self.page_best_effort("visible", Value::Bool(true)) {
+                self.paused = false;
+            } else if self.failure.is_none() {
+                // Only retry while an active view is trying to resume.
+                self.ctx.request_repaint_after(LOADING_STEP_INTERVAL);
+            }
         }
     }
     fn open_loopback_webview(&mut self, rt: tokio::runtime::Handle, target: LoopbackTarget, scale: f32) {
@@ -1348,6 +1371,11 @@ impl Host {
                 }
                 LoopbackInputResult::PassThrough => false,
             };
+        }
+        if self.paused {
+            // Keep system controls outside the plugin, but don't forward
+            // its queued button actions before the visibility handoff.
+            return key(p).is_some() || matches!(p, Press::Scroll(_));
         }
         // A new consent sheet or changed field can be in the inbox between
         // controller polling and this frame. Keep active WebInput presses
@@ -1610,7 +1638,7 @@ impl Host {
     }
 
     fn point(&mut self, rows: &DrawerRows<'_>, rect: Rect, cover: Option<Rect>) {
-        if !rows.active || self.editing() {
+        if !rows.active || self.paused || self.editing() {
             self.cancel_touch();
             return;
         }
@@ -2541,6 +2569,7 @@ mod tests {
             view_read_only: Arc::default(),
             always_render: false,
             paused: false,
+            hide_pending: false,
             fixture: true,
             language: "schinese".into(),
             plugin_name: String::new(),
@@ -4040,6 +4069,79 @@ mod tests {
         let Ok(Action::Page(v)) = input.try_recv() else { panic!("expected visible true") };
         assert_eq!(v, json!({"action": "visible", "data": true}));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn w52_decky_resume_retries_hide_then_show_before_fresh_input() {
+        use crate::bigpicture::focus::{Focus, Place};
+        use egui::{Event, PointerButton, RawInput};
+
+        let (mut host, _events, _) = harness();
+        let (tx, mut actions) = mpsc::channel(2);
+        host.actions = Some(tx);
+        let ctx = host.ctx.clone();
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 320.));
+        host.image = Some(ctx.load_texture(
+            "decky-resume-test",
+            ColorImage::filled([1, 1], Color32::WHITE),
+            TextureOptions::NEAREST,
+        ));
+        host.pointer = Some(touch::Contact::new([100, 100], rect));
+        for fixture in [1, 2] {
+            host.page("update", json!({"fixture": fixture}));
+        }
+        host.pause();
+        host.resume();
+        assert!(host.paused && host.hide_pending && host.failure.is_none());
+        assert!(host.pointer.is_none());
+        assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v["data"]["fixture"] == 1));
+
+        let button = |pressed| Event::PointerButton {
+            button: PointerButton::Primary,
+            pos: pos2(100., 100.),
+            pressed,
+            modifiers: Default::default(),
+        };
+        let paint = |host: &mut Host, events| {
+            ctx.run_ui(
+                RawInput { screen_rect: Some(rect), events, ..Default::default() },
+                |ui| host.point(
+                    &DrawerRows {
+                        ui, theme: &Theme::default(), focus: &mut Focus::default(),
+                        clip: rect, span: rect.x_range(), y: 0., s: 1.,
+                        active: true, place: Place::Page, open_style: true,
+                    },
+                    rect,
+                    None,
+                ),
+            ).textures_delta.clear();
+        };
+        // There is now room for an action, but not permission to feed the
+        // old/hidden plugin frame. Native system buttons still pass through.
+        paint(&mut host, vec![button(false)]);
+        paint(&mut host, vec![button(true)]);
+        assert!(host.input(Press::A) && !host.input(Press::QuickAccess));
+        assert!(host.pointer.is_none() && host.gesture.is_none());
+
+        host.resume();
+        assert!(host.paused && !host.hide_pending);
+        assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v["data"]["fixture"] == 2));
+        assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v == json!({"action":"visible","data":false})));
+        host.resume();
+        host.resume();
+        assert!(!host.paused && host.failure.is_none());
+        assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v == json!({"action":"visible","data":true})));
+        assert!(actions.try_recv().is_err());
+
+        paint(&mut host, vec![button(false)]);
+        assert!(actions.try_recv().is_err());
+        assert!(host.input(Press::A));
+        assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v == json!({"action":"key","data":"accept"})));
+        paint(&mut host, vec![button(true), button(false)]);
+        for kind in ["down", "up"] {
+            assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v["data"]["kind"] == kind));
+        }
+        assert!(actions.try_recv().is_err());
     }
 
     #[test]

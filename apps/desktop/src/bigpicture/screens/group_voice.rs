@@ -27,10 +27,33 @@ fn current_group(state: &State, group: u64) -> Option<&model::ChatGroup> {
     state.chat_groups.get(&group).filter(|g| g.id == group)
 }
 
+/// Voice names identify actions, not messages. Chat sanitization deliberately
+/// preserves line breaks for message bodies, but a run of blank lines in a
+/// name can consume a card or review's whole title budget before any identity
+/// appears. Allow the existing measured layout to wrap visible words instead.
+fn voice_identity(raw: &str) -> String {
+    let name = super::chat_history::sanitize_display_text(raw);
+    if name.trim() == name && !name.contains("  ")
+        && !name.chars().any(|ch| ch != ' ' && ch.is_whitespace())
+    {
+        return name;
+    }
+    let mut parts = name.split_whitespace();
+    let mut visible = String::with_capacity(name.len());
+    if let Some(first) = parts.next() {
+        visible.push_str(first);
+        for part in parts {
+            visible.push(' ');
+            visible.push_str(part);
+        }
+    }
+    visible
+}
+
 pub(super) fn current_group_display_name(state: &State, group: u64) -> Option<String> {
     let group = current_group(state, group)?;
-    let name = super::chat_history::sanitize_display_text(&state.group_display_name(group));
-    (!name.trim().is_empty()).then_some(name)
+    let name = voice_identity(&state.group_display_name(group));
+    (!name.is_empty()).then_some(name)
 }
 
 pub(super) fn rooms(state: &State, group: u64) -> Vec<Room> {
@@ -58,15 +81,12 @@ pub(super) fn has_unique_room(state: &State, group: u64, room: u64) -> bool {
 // blank/control-only server name previously produced an invisible target;
 // the fallback is presentation only, never a lease or selection key.
 pub(super) fn room_display_name(room: &model::ChatRoomChannel) -> String {
-    let name = super::chat_history::sanitize_display_text(&room.name);
-    if name.trim().is_empty() { i18n::t!("Voice channel").to_string() } else { name }
+    let name = voice_identity(&room.name);
+    if name.is_empty() { i18n::t!("Voice channel").to_string() } else { name }
 }
 
 fn visible_rooms(group: &model::ChatGroup) -> Vec<Room> {
-    let mut seen = std::collections::HashSet::new();
-    let mut ambiguous = std::collections::HashSet::new();
-    for ch in &group.rooms { if !seen.insert(ch.id) { ambiguous.insert(ch.id); } }
-    group.voice_channels().filter(|r| r.id != 0 && !ambiguous.contains(&r.id)).map(|room| Room {
+    crate::bigpicture::steam_ui::unique_group_voice_channels(group).map(|room| Room {
         id: room.id, name: room_display_name(room),
         members: member_count(&room.members_in_voice),
     }).collect()
@@ -168,6 +188,58 @@ mod tests {
         group.sort_rooms();
         assert_eq!(super::visible_rooms(&group).iter().map(|room| room.id).collect::<Vec<_>>(),
             vec![12, 8, 9]);
+    }
+
+    #[test]
+    fn w52_voice_identity_preserves_visible_names_and_exact_room_through_refresh() {
+        use model::{ChatGroup, ChatRoomChannel, voice::VoiceSessionScope};
+
+        let padding = "\r\n\t\u{2028} \u{200b}".repeat(12);
+        let group_label = "Multilingual household 音声 accès · Long synthetic name";
+        let room_label = "Studio 南門 · Étage supérieur";
+        let room = |id, sort_order, name, members_in_voice| ChatRoomChannel {
+            id, sort_order, name, members_in_voice, voice_allowed: true,
+            ..Default::default()
+        };
+        let mut state = client::State::default();
+        state.link = client::Link::Online;
+        state.steam_id = 7;
+        state.voice_session_scope = Some(VoiceSessionScope { account: 7, epoch: 3 });
+        state.chat_groups.insert(22, ChatGroup {
+            id: 22,
+            name: format!("{padding}Multilingual household\n音声\taccès · Long synthetic name"),
+            rooms: vec![
+                room(8, 0, format!("{padding}Studio\u{2029}南門 · Étage  supérieur"), vec![3, 3, 4]),
+                room(9, 1, room_label.into(), vec![5]),
+                room(10, 2, padding, Vec::new()),
+            ],
+            ..Default::default()
+        });
+
+        assert_eq!(super::current_group_display_name(&state, 22).as_deref(), Some(group_label));
+        let before = super::rooms(&state, 22);
+        assert_eq!(before[0].name, room_label);
+        assert_eq!(before[1].name, room_label);
+        assert_eq!(before[2].name, i18n::t!("Voice channel"));
+        assert_eq!(before.iter().map(|row| (row.id, row.members)).collect::<Vec<_>>(),
+            vec![(8, 2), (9, 1), (10, 0)]);
+        let selected = super::current_room(&state, 22, 8).unwrap();
+        assert_eq!(super::room_display_name(selected), before[0].name,
+            "the card and review use the same visible identity");
+
+        let group = state.chat_groups.get_mut(&22).unwrap();
+        let original = group.rooms.iter_mut().find(|row| row.id == 8).unwrap();
+        original.members_in_voice.retain(|&member| member != 4);
+        original.sort_order = 5;
+        group.sort_rooms();
+        let after = super::rooms(&state, 22);
+        assert_eq!(after.iter().map(|row| (row.id, row.members)).collect::<Vec<_>>(),
+            vec![(9, 1), (10, 0), (8, 1)]);
+        assert_eq!(super::current_room(&state, 22, 8).unwrap().id, 8);
+        assert!(super::current_room(&state, 23, 8).is_none());
+        state.link = client::Link::Offline;
+        assert!(super::rooms(&state, 22).is_empty());
+        assert!(super::current_group_display_name(&state, 22).is_none());
     }
 
     #[test]

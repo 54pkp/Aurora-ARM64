@@ -692,6 +692,14 @@ fn deck_key(p: &egui::Painter, rect: Rect, key: DeckKey, s: f32) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn lower_navigation_fixture_ids(scope: ReadOnlyVisit, selection: ViewSelection) -> (Id, Id) {
+    (
+        DiagramFocus::id(scope, selection, 3, 0, t!("Left Stick")),
+        DiagramFocus::id(scope, selection, 4, 0, t!("Gyro")),
+    )
+}
+
 /// Column height follows actual wrapped galleys; nothing can enter a
 /// neighbour lane. The complete focusable binding list below remains intact.
 fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s: f32,
@@ -737,10 +745,31 @@ fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s:
             (true, false) => (x + label_w, egui::Align2::RIGHT_CENTER),
             _ => (x + budget, egui::Align2::LEFT_CENTER),
         };
-        paint::line_galley(&clipped, pos2(label_x, y + height * 0.5), align, &row.text, text, ink);
+        let label_rect = paint::line_galley(
+            &clipped, pos2(label_x, y + height * 0.5), align, &row.text, text, ink,
+        );
         if let Some(key) = row.key {
             let cap_x = if align_right { x + width - cap } else { x };
-            deck_key(&clipped, Rect::from_min_size(pos2(cap_x, y + (height - cap) * 0.5), vec2(cap, cap)), key, s);
+            let key_rect = Rect::from_min_size(pos2(cap_x, y + (height - cap) * 0.5), vec2(cap, cap));
+            deck_key(&clipped, key_rect, key, s);
+            if matches!(key, DeckKey::Glyph(SteamGlyph::FaceX | SteamGlyph::FaceY))
+                && ui.is_visible() && ui.opacity() > 0.0 && paint::is_steam_skin_ctx(ui.ctx())
+            {
+                // The shell consumes paint from this viewport and pass, not
+                // focus registration: even an unresolved layout paints X/Y.
+                let visible = if focused {
+                    // DiagramFocus painted the entire background with the UI clip.
+                    row_rect.intersect(ui.clip_rect())
+                } else {
+                    [key_rect, label_rect].into_iter()
+                        .map(|bounds| bounds.intersect(clipped.clip_rect()))
+                        .filter(|bounds| bounds.is_finite() && bounds.is_positive())
+                        .fold(Rect::NOTHING, |span, bounds| span.union(bounds))
+                };
+                if visible.is_finite() && visible.is_positive() {
+                    crate::shell::protect_visible_controller_row(ui.ctx(), visible);
+                }
+            }
         }
         y += height + (5.0 * s).max(2.0);
     }
@@ -1488,6 +1517,78 @@ mod tests {
                     assert!(t.pos.x+t.galley.size().x<=shape.clip_rect.right()+1.0);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w52_view_only_toast_protects_painted_xy_and_retires_the_witness() {
+        let group = DocumentGroup {
+            title: "Synthetic".into(),
+            is_layer: Some(false),
+            bindings: [
+                (Control::A, "button_a", "W52-a-label"),
+                (Control::B, "button_b", "W52-b-label"),
+                (Control::X, "button_x", "W52-x-label"),
+                (Control::Y, "button_y", "W52-y-label"),
+            ].into_iter().map(|(control, input, label)| DocumentBinding {
+                source: "button_diamond".into(),
+                input: input.into(),
+                control: Some(control),
+                label: label.into(),
+            }).collect(),
+        };
+
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::unique("aurora_active_skin"),
+                    crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                );
+            });
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 1600.0));
+            let diagram = Rect::from_min_size(pos2(20.0, 20.0), vec2(1120.0, 350.0));
+            let frame = |clip: Rect, show_diagram: bool| {
+                let mut witness = None;
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(clip));
+                        if show_diagram {
+                            paint_handheld_diagram(ui, diagram, scale, Some(&group));
+                        }
+                        witness = crate::shell::painted_controller_notice_row(ui.ctx());
+                    },
+                );
+                output.textures_delta.clear();
+                (witness, std::mem::take(&mut output.shapes))
+            };
+            let (witness, shapes) = frame(screen, true);
+            let label = |needle: &str| {
+                shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).intersect(shape.clip_rect))
+                    }
+                    _ => None,
+                }).expect("the actual Face Buttons painter must draw the synthetic label")
+            };
+            let b = label("W52-b-label");
+            let x = label("W52-x-label");
+            let y = label("W52-y-label");
+            let painted = witness.expect("visible X/Y must publish same-pass paint");
+            assert!(painted.expand(0.5).contains_rect(x) && painted.expand(0.5).contains_rect(y));
+            assert!(!painted.intersects(b) && painted.right() <= x.right().max(y.right()) + 0.5);
+
+            let partial_clip = Rect::from_min_max(screen.min, pos2(screen.right(), x.center().y));
+            let partial = frame(partial_clip, true).0.expect("the visible fragment of X still matters");
+            assert!(partial_clip.contains_rect(partial) && partial.intersects(x) && !partial.intersects(y));
+            assert!((partial.bottom() - partial_clip.bottom()).abs() < 0.01);
+
+            let hidden = Rect::from_min_max(screen.min, pos2(screen.right(), painted.top() - 1.0));
+            assert!(frame(hidden, true).0.is_none(), "offscreen geometry is not a reservation");
+            assert!(frame(screen, true).0.is_some());
+            assert!(frame(screen, false).0.is_none(), "another pass without the page must be clear");
         }
     }
 

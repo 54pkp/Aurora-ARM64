@@ -249,6 +249,17 @@ impl NoticeRoster {
         self.service_available && self.can_mark_all && self.unread > 0
     }
 
+    fn unique_row(&self, id: u64) -> Option<&NoticeRowStamp> {
+        if id == 0 { return None; }
+        let mut matches = self.items.iter().filter(|row| row.id == id);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
+    fn same_event(&self, old: &NoticeRowStamp) -> Option<&NoticeRowStamp> {
+        self.unique_row(old.id).filter(|row| row.time == old.time && row.is_chat == old.is_chat)
+    }
+
     fn resolve_focus(&self, previous: &Self, current: Id) -> Option<Id> {
         // Count/readback may retire a real toolbar action without replacing
         // the roster. Prefer the still-existing preferences entry, never an
@@ -261,37 +272,58 @@ impl NoticeRoster {
             ("gifts", previous.summary_counts.1, self.summary_counts.1),
             ("confirmations", previous.summary_counts.2, self.summary_counts.2),
         ] {
-            if current == qa_id(key) && previous.service_available && old > 0
-                && (!self.service_available || new == 0)
-            {
-                return Some(qa_id("notification-preferences"));
+            if current == qa_id(key) && previous.service_available && old > 0 {
+                // A surviving summary can move between the lead toolbar and
+                // the timeline when another count retires. Reveal its real ID.
+                let same_owner = self.owner_epoch.is_some() && self.owner_epoch == previous.owner_epoch;
+                return Some(if same_owner && self.service_available && new > 0 { current }
+                    else { qa_id("notification-preferences") });
             }
         }
-        let old = previous.items.iter().find(|row| notice_id(row.id, row.index) == current)?;
-        // Do not preserve a logical identity across owners or a replaced
-        // notification with the same service ID (e.g. a new conversation event).
-        if self.owner_epoch.is_none() || self.owner_epoch != previous.owner_epoch
-            || old.id == 0 || previous.items.iter().filter(|n| n.id == old.id).take(2).count() != 1
+        let old_slot = previous.items.iter().position(|row| notice_id(row.id, row.index) == current)?;
+        let old = &previous.items[old_slot];
+        let settings = qa_id("notification-preferences");
+        // Readback must not transfer the previous card's focus to a new
+        // notification that happens to use the same service ID.
+        if !self.service_available || self.owner_epoch.is_none()
+            || self.owner_epoch != previous.owner_epoch || previous.unique_row(old.id).is_none()
         {
-            return Some(qa_id("notification-preferences"));
+            return Some(settings);
         }
-        let mut matches = self.items.iter().filter(|n| n.id == old.id);
-        let next = matches.next().filter(|n| self.service_available && n.time == old.time);
-        Some(match next.filter(|_| matches.next().is_none()) {
-            Some(n) => notice_id(n.id, n.index),
-            None => qa_id("notification-preferences"),
-        })
+        if let Some(row) = self.same_event(old) {
+            return Some(notice_id(row.id, row.index));
+        }
+        // Upon actual removal of an already-read row, stay in the timeline
+        // only when a neighbor from the previous reading order still exists.
+        // A replacement with the same ID, a newly arrived row, duplicate IDs
+        // or rows without a timestamp cannot stand in for that neighbor.
+        if old.read && self.items.iter().all(|row| row.id != old.id) {
+            let next = previous.items[old_slot + 1..].iter()
+                .chain(previous.items[..old_slot].iter().rev())
+                .filter(|row| row.time != 0 && previous.unique_row(row.id).is_some())
+                .find_map(|row| self.same_event(row));
+            if let Some(row) = next {
+                return Some(notice_id(row.id, row.index));
+            }
+        }
+        Some(settings)
     }
 }
 
 #[derive(Clone)]
 struct VisibleNoticeRoster {
     roster: NoticeRoster,
+    preferences_open: bool,
     retired_frame: Option<u64>,
 }
 
+fn notification_preference_child(id: Id) -> bool {
+    ["mark-all", "notification-toasts", "chat-toasts", "hide-chat-previews", "notifications-page"]
+        .into_iter().any(|key| qa_id(key) == id)
+}
+
 fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &NotificationsModel,
-    ordered: &[(Option<u64>, &NotificationRowItem)]) {
+    ordered: &[(Option<u64>, &NotificationRowItem)], preferences_open: bool) {
     if !active || !ui.is_visible() || !ui.is_enabled() { return; }
     let ctx = ui.ctx();
     let viewport = ctx.viewport_id();
@@ -302,21 +334,29 @@ fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &Notif
     let current = focus.current;
     let (retired, destination) = ctx.data_mut(|data| {
         let previous = data.get_temp::<VisibleNoticeRoster>(key);
-        let changed = previous.as_ref().is_some_and(|p| p.roster != roster);
+        let changed = previous.as_ref().is_some_and(|p| p.roster != roster
+            || p.preferences_open != preferences_open);
         let retired = changed || previous.as_ref().is_some_and(|p| p.retired_frame == Some(frame));
         // A new server refresh invalidates read gestures even if all painted
         // rows look alike; only a semantic reorder/owner change scrolls focus.
-        let layout_key = |n: &NoticeRowStamp| (n.id, n.index, n.time, n.day);
+        let layout_key = |n: &NoticeRowStamp| (n.id, n.index, n.time, n.day, n.is_chat);
         let reflow = previous.as_ref().is_some_and(|p|
             p.roster.items.iter().map(layout_key).ne(roster.items.iter().map(layout_key))
                 || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts
                 || p.roster.service_available != roster.service_available
-                || p.roster.mark_all_present() != roster.mark_all_present());
+                || p.roster.mark_all_present() != roster.mark_all_present()
+                || p.preferences_open != preferences_open);
         let destination = if reflow {
-            previous.as_ref().and_then(|p| current.and_then(|current| roster.resolve_focus(&p.roster, current)))
+            previous.as_ref().and_then(|p| current.and_then(|current| {
+                if p.preferences_open && !preferences_open && notification_preference_child(current) {
+                    Some(qa_id("notification-preferences"))
+                } else {
+                    roster.resolve_focus(&p.roster, current)
+                }
+            }))
         } else { None };
         if retired { data.remove::<NoticePress>(press_key); }
-        data.insert_temp(key, VisibleNoticeRoster { roster, retired_frame: retired.then_some(frame) });
+        data.insert_temp(key, VisibleNoticeRoster { roster, preferences_open, retired_frame: retired.then_some(frame) });
         (retired, destination)
     });
     if retired {
@@ -972,7 +1012,7 @@ pub(crate) fn draw_notifications(
     use NotificationSummaryKind as K;
 
     let ordered = order_notice_rows(&model.items, notice_local_day);
-    observe_notice_roster(ui, focus, active, model, &ordered);
+    observe_notice_roster(ui, focus, active, model, &ordered, preferences_open);
     let mut rows = Rows {
         ui,
         focus,
@@ -1049,7 +1089,10 @@ pub(crate) fn draw_notifications(
     }
 
     if model.items.is_empty() {
-        rows.note(t!("You're all caught up."));
+        // The service count remains authoritative even when this bounded
+        // snapshot has no cards yet. Do not contradict the real unread badge.
+        rows.note(if model.unread == 0 { t!("You're all caught up.") }
+            else { t!("Readback unavailable") });
     }
     // Turning privacy on takes effect with the next host projection. Do not
     // paint previously unredacted previews in the intervening frame.
@@ -1308,7 +1351,7 @@ mod tests {
     #[test]
     fn w51_notice_readback_retires_disappearing_mark_all_summary_and_service_row() {
         let mut model=w27_live_notice_fixture();
-        model.unread=1;model.can_mark_all=true;model.pending_friends=1;
+        model.unread=1;model.can_mark_all=true;model.pending_friends=1;model.pending_gifts=1;
         let old=NoticeRoster::from_model(&model,&order_notice_rows(&model.items,|_|None));
         let notice=notice_id(model.items[0].id,model.items[0].index);
         model.unread=0;model.can_mark_all=false;model.pending_friends=0;
@@ -1316,6 +1359,12 @@ mod tests {
         let preferences=Some(qa_id("notification-preferences"));
         assert_eq!(read.resolve_focus(&old,qa_id("mark-all")),preferences);
         assert_eq!(read.resolve_focus(&old,qa_id("friends")),preferences);
+        assert_eq!(read.resolve_focus(&old,qa_id("gifts")),Some(qa_id("gifts")),
+            "the surviving gifts summary moved into the lead row, retaining its real identity");
+        let mut other_owner=model.clone();
+        other_owner.owner_epoch=Some((9,2));
+        let other=NoticeRoster::from_model(&other_owner,&order_notice_rows(&other_owner.items,|_|None));
+        assert_eq!(other.resolve_focus(&old,qa_id("gifts")),preferences);
         assert_eq!(read.resolve_focus(&old,notice),Some(notice));
         model.service_available=false;
         let unavailable=NoticeRoster::from_model(&model,&order_notice_rows(&model.items,|_|None));
@@ -1504,6 +1553,65 @@ mod tests {
         let (action, unavailable, pictures) = notices_with_preferences(&model, qa_id("friends"), true, false);
         assert_eq!((action, pictures), (None, 0));
         assert!(unavailable.shapes.iter().any(|entry| has_text(&entry.shape, t!("Notifications unavailable"))));
+    }
+
+    #[test]
+    fn w52_qam_empty_snapshot_does_not_erase_real_unread_count() {
+        let mut model = fixture();
+        model.items.clear();
+        model.pending_gifts = 0;
+        model.pending_friends = 0;
+        model.confirmations = 0;
+        model.unread = 7;
+        let target = Id::new("w52-empty-timeline-fixture");
+        let (_, pending, pictures) = notices_with_preferences(&model, target, true, false);
+        assert_eq!(pictures, 0);
+        assert!(pending.shapes.iter().any(|entry| has_text(&entry.shape, &t!("{n} unread", n = 7))));
+        assert!(pending.shapes.iter().any(|entry| has_text(&entry.shape, t!("Readback unavailable"))));
+        assert!(!pending.shapes.iter().any(|entry| has_text(&entry.shape, t!("You're all caught up."))));
+        model.unread = 0;
+        let (_, settled, _) = notices_with_preferences(&model, target, true, false);
+        assert!(settled.shapes.iter().any(|entry| has_text(&entry.shape, t!("You're all caught up."))));
+        assert!(!settled.shapes.iter().any(|entry| has_text(&entry.shape, t!("Readback unavailable"))));
+    }
+
+    #[test]
+    fn w52_qam_notice_disclosure_collapse_revokes_hidden_child_and_old_press() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 1050.0));
+        let pane = Rect::from_min_max(pos2(550.0, 45.0), pos2(1180.0, 1000.0));
+        let span = Rangef::new(570.0, 1160.0);
+        let model = fixture();
+        let child = qa_id("hide-chat-previews");
+        let settings = qa_id("notification-preferences");
+        let mut focus = Focus::default();
+        focus.current = Some(child);
+        let draw = |focus: &mut Focus, open, confirm, seed_contact| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, confirm);
+                let action = draw_notifications(ui, focus, pane, span, 70.0, 1.0, true, Place::Page,
+                    &model, open, |_,_,_,_| {}).1;
+                let key = activity_press_key(ui, ActivityPressDomain::Notice);
+                if seed_contact {
+                    let rect = ui.ctx().read_response(child).expect("painted preference child").interact_rect;
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    ui.ctx().data_mut(|d| d.insert_temp(key, NoticePress { id: child, rect, frame, touch: None }));
+                }
+                let pending = ui.ctx().data(|d| d.get_temp::<NoticePress>(key)).map(|p| p.id);
+                result = Some((action, focus.current, pending));
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        assert_eq!(draw(&mut focus, true, false, true), (None, Some(child), Some(child)));
+        assert_eq!(draw(&mut focus, false, true, false), (None, Some(settings), None),
+            "collapse retires the child's held press and focuses the still-present disclosure");
+        assert_eq!(draw(&mut focus, false, false, false), (None, Some(settings), None));
+        assert_eq!(draw(&mut focus, false, true, false).0, Some(ActivityAction::ToggleNotificationPreferences),
+            "a fresh visible confirm remains available");
+        assert_eq!(draw(&mut focus, true, true, false).0, None, "re-expansion does not replay the prior edge");
     }
 
     #[test]
@@ -2102,7 +2210,7 @@ mod tests {
         ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
             observe_notice_roster(ui, &mut focus, true, &model,
-                &order_notice_rows(&model.items, notice_local_day));
+                &order_notice_rows(&model.items, notice_local_day), false);
             let notice_key = activity_press_key(ui, ActivityPressDomain::Notice);
             let friend_key = activity_press_key(ui, ActivityPressDomain::Friend);
             let frame = ui.ctx().cumulative_frame_nr();
@@ -2114,7 +2222,7 @@ mod tests {
             // the notice's identity and geometry do not change.
             model.refresh += 1;
             observe_notice_roster(ui, &mut focus, true, &model,
-                &order_notice_rows(&model.items, notice_local_day));
+                &order_notice_rows(&model.items, notice_local_day), false);
             assert!(ui.ctx().data(|d| d.get_temp::<NoticePress>(notice_key)).is_none());
             assert_eq!(ui.ctx().data(|d| d.get_temp::<NoticePress>(friend_key)).unwrap().id, friend);
             let retired = focus.item(ui, notice, rect, screen, Place::Page);
@@ -2158,6 +2266,109 @@ mod tests {
         let duplicate = [42u64, 42, 77];
         assert!(matching_notice(true, &duplicate, 42, 0, |n| *n).is_none());
         assert_eq!(matching_notice(true, &duplicate, 77, 2, |n| *n), Some(&77));
+    }
+
+    #[test]
+    fn w52_read_notice_removal_refocuses_a_survivor_without_replaying_input() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(650.0, 640.0));
+        let span = Rangef::new(72.0, 628.0);
+        let mut model = w27_live_notice_fixture();
+        let mut focus = Focus::default();
+        focus.current = Some(notice_id(42, 0));
+        model.items[0].time = 1_767_225_602;
+        model.items[0].read = true;
+        model.items[1].time = 1_767_225_601;
+        model.items[1].read = false;
+        model.items[0].preview_text = "same synthetic title".into();
+        model.items[1].preview_text = "same synthetic title".into();
+
+        let frame = |focus: &mut Focus, model: &NotificationsModel, press, events, time| {
+            let mut observed = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| {
+                    if observed.is_some() { return; }
+                    focus.begin(ui, None, press);
+                    let mut old_picture = None;
+                    let action = draw_notifications(ui, focus, pane, span, 80.0, 1.0, true, Place::Page,
+                        model, false, |_, id, _, rect| {
+                            if id == 42 { old_picture = Some(rect.center()); }
+                        }).1;
+                    let key = activity_press_key(ui, ActivityPressDomain::Notice);
+                    let receipt = ui.ctx().data(|d| d.get_temp::<NoticePress>(key)).map(|p| (p.id, p.touch));
+                    observed = Some((action, old_picture, receipt));
+                },
+            );
+            output.textures_delta.clear();
+            observed.unwrap()
+        };
+        let (none, old_pos, initial_contact) = frame(&mut focus, &model, false, vec![], 1.0);
+        assert!(initial_contact.is_none());
+        assert_eq!(none, None);
+        let pos = old_pos.expect("the original read card is really drawn");
+        let touch = |pressed| vec![
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+                phase: if pressed { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
+        ];
+        assert_eq!(frame(&mut focus, &model, false, vec![Event::PointerMoved(pos)], 1.1).0, None);
+        let (action, _, held) = frame(&mut focus, &model, false, touch(true), 1.2);
+        assert_eq!(action, None);
+        assert_eq!(held, Some((notice_id(42, 0), Some((TouchDeviceId(1), TouchId(1))))));
+
+        let mut newcomer = model.items[0].clone();
+        newcomer.id = 99;
+        newcomer.read = false;
+        newcomer.is_chat = false;
+        model.items[0] = newcomer; // different source occupies the very same display slot
+        model.refresh += 1;
+        let (action, _, retired) = frame(&mut focus, &model, true, touch(false), 1.3);
+        assert_eq!(action, None);
+        assert!(retired.is_none());
+        assert_eq!(focus.current, Some(notice_id(77, 1)));
+        assert_eq!(frame(&mut focus, &model, true, vec![], 1.4).0,
+            Some(ActivityAction::OpenNotification { id: 77, index: 1 }));
+
+        // An ID and timestamp alone are not enough if its source class changed.
+        model.items[1].is_chat = true;
+        model.refresh += 1;
+        assert_eq!(frame(&mut focus, &model, true, vec![], 1.5).0, None);
+        assert_eq!(focus.current, Some(qa_id("notification-preferences")));
+    }
+
+    #[test]
+    fn w52_read_notice_removal_does_not_borrow_unverified_neighbors() {
+        let mut model = w27_live_notice_fixture();
+        model.items[0].read = true;
+        model.items[0].time = 20;
+        model.items[1].time = 10;
+        let roster = |model: &NotificationsModel|
+            NoticeRoster::from_model(model, &order_notice_rows(&model.items, |_| None));
+        let previous = roster(&model);
+        let current = notice_id(42, 0);
+        model.items.remove(0);
+        model.items[0].index = 0;
+        assert_eq!(roster(&model).resolve_focus(&previous, current), Some(notice_id(77, 0)));
+
+        let settings = Some(qa_id("notification-preferences"));
+        let mut other_owner = model.clone();
+        other_owner.owner_epoch = Some((2, 1));
+        assert_eq!(roster(&other_owner).resolve_focus(&previous, current), settings);
+        let mut duplicate = model.items[0].clone();
+        duplicate.index = 1;
+        model.items.push(duplicate);
+        assert_eq!(roster(&model).resolve_focus(&previous, current), settings);
+        model.items.pop();
+        model.items[0].id = 99;
+        assert_eq!(roster(&model).resolve_focus(&previous, current), settings);
+        model.items[0].id = 77;
+        model.items[0].time = 0;
+        assert_eq!(roster(&model).resolve_focus(&previous, current), settings);
     }
 
     #[test]

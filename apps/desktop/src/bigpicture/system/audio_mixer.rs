@@ -219,6 +219,16 @@ pub(crate) struct PulseTrackOwner {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl PulseStreamReceipt {
+    // A dedicated game target needs a server-supplied PID, not merely the
+    // client's self-reported application.process.id. The independently
+    // observed process birth and sink/server incarnation must be present.
+    pub(in crate::bigpicture) fn secure_process(self)->Option<(u32,u64)> {
+        let pid=self.secure_pid.filter(|pid|*pid>1)?;
+        let owner=self.track_owner?;
+        (self.process_pid==Some(pid)&&self.serial!=0&&owner.daemon_cookie!=0
+            && owner.process_start!=0&&owner.sink_serial!=0).then_some((pid,owner.process_start))
+    }
+
     pub(in crate::bigpicture) fn same_track(self, other: Self) -> bool {
         self.sink == other.sink
             && self.serial == other.serial

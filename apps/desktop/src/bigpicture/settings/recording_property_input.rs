@@ -73,9 +73,10 @@ pub(in crate::bigpicture) fn recording_property_info_layout(
     width: f32,
     minimum_height: f32,
     scale: f32,
+    inset: f32,
 ) -> RecordingPropertyInfoLayout {
     use super::property_input::recording_wrapped_galley;
-    let pad = (12.0 * scale).min(width * 0.08);
+    let pad = inset.clamp(0.0, (width - 1.0).max(0.0) * 0.5);
     let inner = (width - 2.0 * pad).max(1.0);
     let label_width = painter.layout_no_wrap(label.to_owned(), label_font.clone(), egui::Color32::WHITE).size().x;
     let value_width = painter.layout_no_wrap(value.to_owned(), value_font.clone(), egui::Color32::WHITE).size().x;
@@ -92,6 +93,12 @@ pub(in crate::bigpicture) fn recording_property_info_layout(
     };
     let height = minimum_height.max(content + 20.0 * scale);
     RecordingPropertyInfoLayout { label, value, stacked, pad, line_gap, height }
+}
+
+/// The recording properties must never route a press from a provisional
+/// pass or replay that frame's input during egui's layout rerun.
+pub(in crate::bigpicture) fn recording_property_input_pass(ctx: &egui::Context) -> bool {
+    ctx.current_pass_index() == 0 && !ctx.will_discard()
 }
 
 /// Focus returns only to the current live page. A revoked/unavailable
@@ -349,18 +356,47 @@ mod tests {
                 let label_font = egui::FontId::proportional(16.0 * scale);
                 let value_font = egui::FontId::proportional(12.0 * scale);
                 let short = layout(painter, "Mode", "Off", label_font.clone(),
-                    value_font.clone(), 1000.0, 64.0 * scale, scale);
+                    value_font.clone(), 1000.0, 64.0 * scale, scale, 12.0 * scale);
                 assert!(!short.stacked);
                 assert_eq!(short.height, 64.0 * scale);
-                let info = layout(painter, "Save recent clip", &long, label_font,
-                    value_font, 280.0, 64.0 * scale, scale);
-                assert!(info.stacked);
-                assert!(!info.label.elided && !info.value.elided);
-                assert_eq!(info.value.job.text, long);
-                assert!(info.height + 0.01 >= info.label.size().y + info.value.size().y
-                    + info.line_gap + 20.0 * scale);
-                assert!(info.value.size().x <= 280.0 - 2.0 * info.pad + 1.0);
+                let width = 280.0;
+                for inset in [(12.0 * scale).min(width * 0.08), 14.0 * scale] {
+                    let info = layout(painter, "Save recent clip", &long, label_font.clone(),
+                        value_font.clone(), width, 64.0 * scale, scale, inset);
+                    assert!(info.stacked);
+                    assert!(!info.label.elided && !info.value.elided);
+                    assert_eq!(info.value.job.text, long);
+                    assert_eq!(info.pad, inset);
+                    assert!(info.height + 0.01 >= info.label.size().y + info.value.size().y
+                        + info.line_gap + 20.0 * scale);
+                    assert!(info.value.size().x <= width - 2.0 * info.pad + 1.0);
+                }
             }
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_recording_properties_reject_discarded_and_replayed_input_passes() {
+        use super::recording_property_input_pass as accepts;
+        let ctx = egui::Context::default();
+        let mut passes = 0;
+        let mut accepted = 0;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() == 0 {
+                assert!(accepts(ctx));
+                ctx.request_discard("synthetic recording properties relayout");
+                assert!(ctx.will_discard());
+            }
+            if accepts(ctx) {
+                accepted += 1;
+            }
+            passes += 1;
+        }).textures_delta.clear();
+        assert_eq!((passes, accepted), (2, 0));
+
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(accepts(ui.ctx()), "new frame can accept fresh input");
         }).textures_delta.clear();
     }
 

@@ -1585,7 +1585,8 @@ fn publish_storage_first_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
 }
 
 fn publish_storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
-    entry: &StorageEntry, selected: &storage_details::ReadOnlyLibrarySelection, rows: &[Row])
+    entry: &StorageEntry, selected: &storage_details::ReadOnlyLibrarySelection, rows: &[Row],
+    titles: storage_top_apps::VolumeTitles<'_>)
 {
     if !bp.is_steam_skin() || f.app.demo || selected.volume().is_none() { return; }
     // Still the same Ready scan; first-screen readouts use a separate cache.
@@ -1595,7 +1596,8 @@ fn publish_storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     for row in rows {
         let Row::Button { act: Act::InspectStorageCopy(copy), .. } = row else { continue };
         if &copy.volume != selected { continue; }
-        if let Some(card) = storage_details::storage_copy_card(entry, copy, dates.get(&copy.app_id).copied()) {
+        if let Some(mut card) = storage_details::storage_copy_card(entry, copy, dates.get(&copy.app_id).copied()) {
+            titles.apply(copy.app_id, &mut card.title);
             cards.insert(copy.row_id(), card);
         }
     }
@@ -1904,7 +1906,8 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
         out.push(Row::Info { label: t!("Storage volume").into(),
             value: storage_details::volume_caption(&options[*index].1, &entries[*index]) });
     }
-    let cards = storage_details::append_first_observed_rows(out, ctx, selected, &entries[*index], bp.is_steam_skin());
+    let titles = storage_top_apps::VolumeTitles::current(&f.app.state, bp.is_steam_skin() && !f.app.demo);
+    let cards = storage_details::append_first_observed_rows(out, ctx, selected, &entries[*index], bp.is_steam_skin(), titles);
     publish_storage_first_cards(bp, f, ctx, &entries[*index], cards);
 }
 
@@ -1979,12 +1982,17 @@ fn append_storage_volume(
         storage_details::ReadOnlyLibrarySelection::from_volume,
     );
     let snapshot = storage_details::VolumeSnapshot::Ready { receipt, entries };
+    // One owner/mount receipt for both the bar and the actionable media rows.
+    let media = if retained.is_none() && bp.is_steam_skin() {
+        storage_media_rows(bp, f, ctx, &selected)
+    } else { Vec::new() };
+    let titles = storage_top_apps::VolumeTitles::current(&f.app.state, bp.is_steam_skin() && !f.app.demo);
     let valid = if retained.is_some() {
         storage_details::append_retained_rows(out, ctx, &selected, snapshot,
-            |copy| Act::InspectStorageCopy(copy.clone()))
+            |copy| Act::InspectStorageCopy(copy.clone()), titles)
     } else {
-        storage_details::append_observed_rows(out, ctx, &selected, snapshot,
-            |copy| Act::InspectStorageCopy(copy.clone()))
+        storage_details::append_measured_rows(out, ctx, &selected, snapshot, &media,
+            |copy| Act::InspectStorageCopy(copy.clone()), titles)
     };
     if !valid {
         if retained.is_some() { out.push(unavailable_install_drive(t!("Scanning…"), t!("Scanning…").into())); }
@@ -1993,13 +2001,13 @@ fn append_storage_volume(
     }
     let drive_label = entry.mount_summary.kind.label(locale);
     if bp.is_steam_skin() {
-        publish_storage_copy_cards(bp, f, ctx, entry, &selected, out);
+        publish_storage_copy_cards(bp, f, ctx, entry, &selected, out, titles);
         if retained.is_some() {
             for action in StorageMediaAction::BROWSE {
                 out.push(Row::Info { label: action.label().into(), value: t!("Scanning…").into() });
             }
         } else {
-            append_storage_media_rows(out, bp, f, ctx, &selected);
+            append_storage_media_rows(out, f, &selected, media);
         }
     }
     out.push(storage_details_entry_row_for(selected, entry, drive_label));
@@ -2108,6 +2116,11 @@ fn storage_media_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
             };
             let observed = if state == StorageMediaState::Ready { quantities.as_slice() } else { &[] };
             *row = storage_details::storage_media_row(row.action, observed, state == StorageMediaState::Ready, reason);
+            // For these two indexed kinds this specifically means that the
+            // directory is absent or on a different mount. Keep browse disabled.
+            if state == StorageMediaState::NoAuthorizedContent && kind != K::Background {
+                row.measured = Some((0, 0));
+            }
         }
     }
     rows.push(storage_details::storage_media_row(StorageMediaAction::RecordingSettings, &[],
@@ -2115,10 +2128,10 @@ fn storage_media_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     rows
 }
 
-fn append_storage_media_rows(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context,
-    selected: &storage_details::ReadOnlyLibrarySelection)
+fn append_storage_media_rows(out: &mut Vec<Row>, f: &Frame,
+    selected: &storage_details::ReadOnlyLibrarySelection, media: Vec<StorageMediaRow>)
 {
-    for row in storage_media_rows(bp, f, ctx, selected) {
+    for row in media {
         if row.enabled {
             let action = row.action;
             let selection = selected.clone();

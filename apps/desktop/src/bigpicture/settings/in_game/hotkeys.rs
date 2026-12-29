@@ -93,6 +93,21 @@ impl ConfirmationFence {
     }
 }
 
+// The capture reducer consumes keys and may return None for an ambiguous
+// batch or a same-value edit. Neither is evidence of a clean pointer confirm.
+fn capture_key_batch(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.events.iter().any(|event|
+        matches!(event, egui::Event::Key { pressed: true, .. })))
+}
+
+fn confirm_intent(edge: DraftEdge, pointer_confirm: bool, key_batch: bool, pointer_batch: bool) -> bool {
+    match edge {
+        DraftEdge::Cancel => false,
+        DraftEdge::Confirm => !pointer_confirm && !pointer_batch,
+        DraftEdge::None => pointer_confirm && pointer_batch && !key_batch,
+    }
+}
+
 fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current: Option<EditScope>) {
     if !menu_chords::retain_draft(ctx,current) { return; }
     let Some(mut draft) = menu_chords::draft(ctx) else { return; };
@@ -101,6 +116,10 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         menu_chords::store_draft(ctx,None);
         return;
     }
+    let admitted_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    // Keep only the fact of a competing key batch, never the input contents.
+    // Inspect before take_draft_edge consumes even rejected keys.
+    let key_batch = capture_key_batch(ctx);
     let edge = menu_chords::take_draft_edge(ctx,&mut draft);
     if edge == DraftEdge::Cancel {
         menu_chords::store_draft(ctx,None);
@@ -111,6 +130,9 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     // changed key and pointer Confirm, or pad A and a pointer reset/unbind,
     // can arrive in the same frame even though neither intended both actions.
     let shown = ConfirmationView::from_draft(&draft);
+    // A raw captured candidate may survive a late discarded paint as a
+    // draft only. Unreviewed pointer edits or confirmation never do.
+    let captured_draft = draft.clone();
     let (down, pointer_edge) = ctx.input(|i| (i.pointer.primary_down(),
         i.pointer.primary_pressed() || i.pointer.primary_released()));
     let pointer = down || pointer_edge;
@@ -137,8 +159,11 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
                 ui.colored_label(Color32::from_rgb(255,181,100), t!("Invalid shortcut"));
             }
             let edited = ui.horizontal_wrapped(|ui| {
-                let unbind = ui.button(t!("Unbind")).clicked();
-                let reset = ui.button(t!("Reset to default")).clicked();
+                let pointer_edit = admitted_pass && stable && !key_batch && edge != DraftEdge::Confirm;
+                let unbind = ui.add_enabled(pointer_edit, egui::Button::new(t!("Unbind")))
+                    .clicked_by(egui::PointerButton::Primary);
+                let reset = ui.add_enabled(pointer_edit, egui::Button::new(t!("Reset to default")))
+                    .clicked_by(egui::PointerButton::Primary);
                 match (unbind, reset) {
                     (true, false) => draft.update(None),
                     (false, true) => draft.reset(),
@@ -147,14 +172,21 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
                 unbind || reset
             }).inner;
             ui.add_space(12.0*scale);
-            let valid = stable && !edited && shown.pair.is_some();
+            let valid = admitted_pass && stable && !edited && shown.pair.is_some();
             ui.horizontal_wrapped(|ui| {
-                let confirm = ui.add_enabled(valid,egui::Button::new(t!("Confirm"))).clicked();
-                let cancel = ui.button(t!("Cancel")).clicked();
+                let confirm = ui.add_enabled(valid, egui::Button::new(t!("Confirm")))
+                    .clicked_by(egui::PointerButton::Primary);
+                let cancel = ui.add_enabled(admitted_pass, egui::Button::new(t!("Cancel"))).clicked();
                 (confirm,cancel,edited)
             }).inner
         });
     let (confirm,cancel,edited)=panel.inner;
+    if !admitted_pass { return; }
+    if ctx.will_discard() {
+        menu_chords::store_draft(ctx, Some(captured_draft));
+        ctx.request_repaint();
+        return;
+    }
     if edited { fence.edited(pointer); }
     ctx.data_mut(|d| d.insert_temp(witness_key, fence));
     // Paint a quiet frame after a retired release as well as after a key edit.
@@ -166,7 +198,8 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         ctx.request_repaint();
         return;
     }
-    if let Some(replacement) = shown.confirmed(&draft, stable, edited, confirm || edge == DraftEdge::Confirm) {
+    if let Some(replacement) = shown.confirmed(&draft, stable, edited,
+        confirm_intent(edge, confirm, key_batch, pointer)) {
         let current = Visit::current(bp,f,ctx).map(edit_scope);
         if current == Some(draft.scope)
             && ctx.current_pass_index() == 0 && !ctx.will_discard()
@@ -186,6 +219,7 @@ fn begin_row(key: &'static str, title: &'static str, visit: Option<Visit>, frame
     action_row(key, "", title, act(move |bp,f,ctx| {
         let Some(visit) = visit else { return };
         if shown.pending || menu_chords::modal_fenced(ctx)
+            || settings_dropdown_closed_this_frame(bp, ctx)
             || Visit::current(bp,f,ctx) != Some(visit) || !bp.w21_settings_body_confirm_scope()
             || bp.focus.current != Some(Id::unique(("bp-set-row",OVERLAY,key)))
             || ctx.cumulative_frame_nr() != frame || ctx.current_pass_index()!=0 || ctx.will_discard()
@@ -231,6 +265,58 @@ mod tests {
         assert!(ConfirmationView::from_draft(&draft).confirmed(&draft, true, false, true).is_none());
         draft.reset();
         assert_eq!(ConfirmationView::from_draft(&draft), initial);
+    }
+
+    #[test]
+    fn w52_hotkey_same_value_or_ambiguous_key_batch_cannot_confirm_by_pointer() {
+        let draft = synthetic_draft();
+        let shown = ConfirmationView::from_draft(&draft);
+        // A reducer can return None despite a competing captured key(s),
+        // including a retyped identical chord. No pointer action can use it.
+        assert!(shown.confirmed(&draft, true, false,
+            confirm_intent(DraftEdge::None, true, true, true)).is_none());
+        assert!(!confirm_intent(DraftEdge::None, true, false, false));
+        assert!(!confirm_intent(DraftEdge::Confirm, true, true, true));
+        assert!(!confirm_intent(DraftEdge::Confirm, false, false, true)); // pad A + held pointer
+        assert!(!confirm_intent(DraftEdge::Cancel, true, false, true));
+        assert!(shown.confirmed(&draft, true, false,
+            confirm_intent(DraftEdge::None, true, false, true)).is_some());
+        assert!(shown.confirmed(&draft, true, false,
+            confirm_intent(DraftEdge::Confirm, false, false, false)).is_some()); // pad
+        assert!(shown.confirmed(&draft, true, false,
+            confirm_intent(DraftEdge::Confirm, false, true, false)).is_some()); // bare Enter
+    }
+
+    #[test]
+    fn w52_hotkey_capture_reducer_same_chord_and_ambiguous_batch_keep_pointer_unadmitted() {
+        let key = |key, shift, ctrl| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers { shift, ctrl, command: ctrl, ..egui::Modifiers::NONE },
+        };
+        for events in [
+            vec![key(egui::Key::Tab, true, false)],
+            vec![key(egui::Key::Tab, true, false), key(egui::Key::Tab, true, true)],
+        ] {
+            let ctx = egui::Context::default();
+            let mut first = ctx.run_ui(egui::RawInput::default(), |_| {});
+            first.textures_delta.clear();
+            let mut output = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                let mut draft = synthetic_draft();
+                draft.frame = ctx.cumulative_frame_nr().saturating_sub(1);
+                let shown = ConfirmationView::from_draft(&draft);
+                let competing = capture_key_batch(ctx);
+                assert!(competing);
+                let edge = menu_chords::take_draft_edge(ctx, &mut draft);
+                assert_eq!(edge, DraftEdge::None);
+                assert_eq!(ConfirmationView::from_draft(&draft), shown);
+                assert!(!capture_key_batch(ctx)); // reducer consumed them
+                assert!(shown.confirmed(&draft, true, false,
+                    confirm_intent(edge, true, competing, true)).is_none());
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]

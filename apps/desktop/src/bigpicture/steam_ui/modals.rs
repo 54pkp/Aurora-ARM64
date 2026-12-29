@@ -143,37 +143,26 @@ pub(super) fn flat_context_shell_with_scrim(
     primitives::SpModalChrome { content_rect: card, dismissed_outside }
 }
 
-/// Paint wrapped text bounded to `max_rows` lines; returns occupied rect.
-fn paint_wrapped(
+/// Lay out a status note once so the scroll extent includes exactly what is painted.
+fn context_status_note(
     p: &Painter,
-    pos: Pos2,
     text: &str,
     font: FontId,
     color: Color32,
     max_width: f32,
-    max_rows: usize,
-) -> Rect {
+    system_review: bool,
+) -> Option<std::sync::Arc<egui::Galley>> {
     if text.is_empty() {
-        return Rect::from_min_size(pos, Vec2::ZERO);
+        return None;
+    }
+    if system_review {
+        // Do not truncate recovery instructions in the system review.
+        return Some(review_copy(p, max_width, text, font, color));
     }
     let mut job = LayoutJob::simple(text.to_owned(), font, color, max_width.max(1.0));
-    job.wrap.max_rows = max_rows.max(1);
+    job.wrap.max_rows = 4;
     job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
-    let rect = Rect::from_min_size(pos, galley.size());
-    p.galley(pos, galley, color);
-    rect
-}
-
-/// Measure wrapped text height without painting (layout estimation).
-fn wrapped_height(p: &Painter, text: &str, font: FontId, max_width: f32, max_rows: usize) -> f32 {
-    if text.is_empty() {
-        return 0.0;
-    }
-    let mut job = LayoutJob::simple(text.to_owned(), font, Color32::WHITE, max_width.max(1.0));
-    job.wrap.max_rows = max_rows.max(1);
-    job.wrap.overflow_character = Some('…');
-    p.layout_job(job).size().y
+    Some(p.layout_job(job))
 }
 
 /// Single-line text vertically centered at `cy`, left-aligned at `x`.
@@ -335,9 +324,14 @@ fn paint_power_row(
     active: bool,
     s: f32,
     flat_labels: bool,
+    require_full_hit: bool,
 ) -> bool {
     // A covered/translucent parent may retain its visual selection, but it owns no input row.
-    let hit = (active && row.enabled).then(|| focus.item(ui, row.id, rect, clip, Place::Page));
+    // Keep logical D-pad geometry, but a clipped system row must not handle
+    // pointer activation or turn a stale controller press into an intent.
+    let hit_visible = !require_full_hit || (rect.is_positive() && clip.intersect(ui.clip_rect()).contains_rect(rect));
+    let hit_clip = if hit_visible { clip } else { Rect::NOTHING };
+    let hit = (active && row.enabled).then(|| focus.item(ui, row.id, rect, hit_clip, Place::Page));
     let focused = hit.as_ref().is_some_and(|hit| hit.focused) || (!active && row.enabled && focus.current == Some(row.id));
     let strong = contrast_buttons(ui);
     let glow = hit.as_ref().map_or(0.0, |hit| hit.glow);
@@ -348,7 +342,7 @@ fn paint_power_row(
         resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     let p = ui.painter().with_clip_rect(clip);
-    if active && row.enabled {
+    if active && row.enabled && hit_visible {
         super::super::paint::qa_record_menu_control(&p, row.id, rect, &row.label);
     }
     if focused {
@@ -423,7 +417,7 @@ fn paint_power_row(
             SpPalette::FIELD_SEPARATOR,
         );
     }
-    active && hit.is_some_and(|hit| hit.activated)
+    active && hit_visible && hit.is_some_and(|hit| hit.activated)
 }
 
 /// Shared centered context-menu card painter for Power / SystemPower:
@@ -446,6 +440,7 @@ fn draw_context_menu_modal(
     rows: &[PowerModalRowSpec],
     default_id: Id,
     launcher_scale: Option<f32>,
+    system_review: bool,
 ) -> (Option<PowerModalItemAction>, bool) {
     let page_scale = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) || rows.is_empty() {
@@ -479,18 +474,39 @@ fn draw_context_menu_modal(
     let row_h = flat.map_or_else(|| modal_button_height(s), |list| list.row_h);
     let header_h = if external_title { 0.0 } else { 52.0 * s };
     let pad_y = if external_title { 0.0 } else { 8.0 * s };
+    let layout_bounds = if system_review { screen.intersect(ui.clip_rect()) } else { screen };
+    if system_review && !layout_bounds.is_positive() {
+        focus.take_press();
+        return (None, false);
+    }
     let note_font = w::font(SpTypography::ACTIVITY_META * s);
-    let card_w = flat.map_or_else(|| confirm_card_width(screen, s), |list| list.width);
+    let card_w = flat.map_or_else(|| confirm_card_width(layout_bounds, s), |list| list.width);
     let note_w = (card_w - 32.0 * s).max(1.0);
-    let notes_h: f32 = notes
-        .iter()
-        .map(|n| wrapped_height(ui.painter(), n, note_font.clone(), note_w, 4) + 8.0 * s)
+    let note_color = SpPalette::GREYNEUTRAL_12;
+    let note_layouts: Vec<_> = notes.iter().map(|note| {
+        context_status_note(ui.painter(), note, note_font.clone(), note_color, note_w, system_review)
+    }).collect();
+    let note_gap = 8.0 * s;
+    let notes_h: f32 = note_layouts.iter()
+        .map(|g| g.as_ref().map_or(0.0, |g| g.size().y) + note_gap)
         .sum();
     let group_gaps = rows.iter().take(rows.len().saturating_sub(1)).filter(|row| row.divider_after).count();
     let list_h = flat.map_or(row_h * rows.len() as f32, |list| list.body_height(rows.len(), group_gaps));
-    let content_h = pad_y * 2.0 + notes_h + list_h;
-    let card_h = header_h + content_h;
-    let card = flat.map_or_else(|| centered_card(screen, card_w, card_h, s), |list| list.centered(flat_bounds, card_h));
+    let total_content_h = pad_y * 2.0 + notes_h + list_h;
+    let card_h = header_h + total_content_h;
+    let card = flat.map_or_else(|| centered_card(layout_bounds, card_w, card_h, s), |list| list.centered(flat_bounds, card_h));
+    // Back is first in the system model. On overflow, keep it before
+    // the scrolling status/action body and keep the same D-pad order.
+    let pin_back = system_review && card_h > card.height() && rows[0].action == PowerModalItemAction::Back;
+    let header_h = if pin_back {
+        // When feasible, reserve a whole action row or a complete line of
+        // copy, rather than allowing the title to make every body row inert.
+        let body_min = row_h.max((SpTypography::ACTIVITY_META + 4.0) * s + pad_y * 2.0);
+        let available = (card.height() - row_h - body_min).max(0.0);
+        let fitting = header_h.min(available);
+        if fitting >= 18.0 * s { fitting } else { 0.0 }
+    } else { header_h };
+    let content_h = if pin_back { total_content_h - row_h } else { total_content_h };
 
     let chrome = if external_title {
         let high_contrast = ui.ctx().data(|d| {
@@ -510,7 +526,7 @@ fn draw_context_menu_modal(
     let p = ui.painter().with_clip_rect(screen);
     if external_title {
         paint_flat_context_caption(&p, card, card.center().x, title, s);
-    } else {
+    } else if header_h > 0.0 {
         paint_line(
             &p, card.left() + 16.0 * s, card.top() + header_h * 0.5, title,
             w::font_medium(18.0 * s), SpPalette::HIGH_EMPHASIS, (card.width() - 32.0 * s).max(1.0),
@@ -521,28 +537,40 @@ fn draw_context_menu_modal(
         );
     }
 
-    let viewport = Rect::from_min_max(pos2(card.left(), card.top() + header_h), card.max);
-    let clip = viewport.intersect(screen);
+    let pinned_top = card.top() + header_h;
+    let body_top = if pin_back { (pinned_top + row_h).min(card.bottom()) } else { pinned_top };
+    let viewport = Rect::from_min_max(pos2(card.left(), body_top), card.max);
+    let clip = viewport.intersect(layout_bounds);
     scroll.clamp(content_h, viewport.height());
     let drag_blocked = scroll.drawer_gesture(ui, focus, clip, active);
-    let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, viewport.height());
-    let mut y = viewport.top() - offset + pad_y;
-    for note in notes {
-        let rect = paint_wrapped(
-            &p.with_clip_rect(clip),
-            pos2(card.left() + 16.0 * s, y),
-            note,
-            note_font.clone(),
-            SpPalette::GREYNEUTRAL_12,
-            note_w,
-            4,
-        );
-        y += rect.height() + 8.0 * s;
+    let stick_scrolling = stick_delta.is_finite() && stick_delta != 0.0;
+    let reading = system_review && (drag_blocked || (content_h > viewport.height() && stick_scrolling));
+    if reading {
+        focus.take_press();
     }
+    let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, viewport.height());
     let mut action = None;
-    for (i, row) in rows.iter().enumerate() {
-        let rect = Rect::from_min_size(pos2(card.left(), y), vec2(card.width(), row_h));
-        if paint_power_row(ui, focus, clip, rect, row, active, s, external_title) {
+    if pin_back {
+        let back = &rows[0];
+        let rect = Rect::from_min_max(pos2(card.left(), pinned_top), pos2(card.right(), body_top));
+        if paint_power_row(ui, focus, card.intersect(layout_bounds), rect, back, active, s, false, true) {
+            action = Some(back.action);
+        }
+    }
+
+    let mut y = viewport.top() - offset + pad_y;
+    let notes_painter = p.with_clip_rect(clip);
+    for galley in note_layouts {
+        if let Some(galley) = galley {
+            let note_h = galley.size().y;
+            notes_painter.galley(pos2(card.left() + 16.0 * s, y), galley, note_color);
+            y += note_h;
+        }
+        y += note_gap;
+    }
+    for (i, row) in rows.iter().enumerate().skip(usize::from(pin_back)) {
+        let rect = Rect::from_min_max(pos2(card.left(), y), pos2(card.right(), y + row_h));
+        if paint_power_row(ui, focus, clip, rect, row, active, s, external_title, system_review) {
             action = Some(row.action);
         }
         y += row_h;
@@ -565,16 +593,17 @@ fn draw_context_menu_modal(
     }
     // The in-game card can overflow just like the launcher card at high zoom.
     // Let D-pad focus reveal its row; a manual stick gesture still takes precedence.
-    if active && content_h > viewport.height() {
+    let pinned_focused = pin_back && focus.current == Some(rows[0].id);
+    if active && !pinned_focused && content_h > viewport.height() {
         let before = scroll.target;
-        scroll.follow_drawer(focus, viewport, drag_blocked || (stick_delta.is_finite() && stick_delta != 0.0));
+        scroll.follow_drawer(focus, viewport, drag_blocked || stick_scrolling);
         scroll.clamp(content_h, viewport.height());
         if (before - scroll.target).abs() > 0.01 {
             ui.ctx().request_repaint();
         }
     }
     let dismissed = active && !drag_blocked && chrome.dismissed_outside;
-    (if dismissed { None } else { action }, dismissed)
+    (if dismissed || reading { None } else { action }, dismissed)
 }
 
 
@@ -636,6 +665,7 @@ pub(crate) fn draw_power_modal_for_client(
         &rows,
         default,
         launcher_scale,
+        false,
     );
     // Cancel dismisses the launcher popup; it never becomes a host/review intent.
     if action == Some(PowerModalItemAction::Back) { (None, true) } else { (action, dismissed) }
@@ -701,6 +731,7 @@ pub(crate) fn draw_system_power_modal(
         &rows,
         default_id,
         None,
+        true,
     )
 }
 
@@ -5219,7 +5250,7 @@ mod tests {
                 let mut f = Focus::default();
                 f.current = Some(row.id);
                 f.begin(ui, None, false);
-                assert!(!paint_power_row(ui, &mut f, rect, rect, row, true, 1.0, false));
+                assert!(!paint_power_row(ui, &mut f, rect, rect, row, true, 1.0, false, false));
                 assert_eq!(f.current, Some(row.id));
                 assert_eq!(paint::qa_menu_label(row.id, rect).as_deref(), Some(row.label.as_str()));
             }
@@ -5245,7 +5276,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
             focus.current = Some(row.id);
             focus.begin(ui, None, true);
-            assert!(!paint_power_row(ui, &mut focus, view, row_rect, &row, true, 1.0, true));
+            assert!(!paint_power_row(ui, &mut focus, view, row_rect, &row, true, 1.0, true, false));
             assert!(!focus.exists(row.id));
         });
         out.textures_delta.clear();
@@ -6510,6 +6541,76 @@ mod tests {
             confirm_icon: None,
             confirm_label: "Restart".into(),
             destructive: true,
+        }
+    }
+
+    #[test]
+    fn w52_system_power_retains_full_recovery_copy_and_a_live_back() {
+        let note = format!(
+            "The recovery request is not confirmed.\n{}\n{}\nDo not repeat the request.",
+            "Read this recovery detail, then keep reading. ".repeat(45),
+            "fixture-recovery-token_".repeat(16),
+        );
+        let back_id = menu_id("back");
+        let restart_id = power_row_id(PowerAction::Restart);
+        let model = SystemPowerModalModel {
+            available_actions: vec![(
+                restart_id, icons::REFRESH, "Restart".into(), true, PowerAction::Restart,
+            )],
+            pending_focus_id: None,
+            notes: vec![note.clone()],
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 380.0));
+        let clip = Rect::from_min_size(pos2(16.0, 10.0), vec2(360.0, 330.0));
+        for scale in [0.85, 1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut fixed_back = None;
+            for (frame, (target, press, delta, expected)) in [
+                (None, false, 0.0, None),
+                (Some(restart_id), true, 0.0, None), // clipped A must be consumed
+                (Some(back_id), true, 20_000.0, None), // A while reading
+                (Some(back_id), false, 0.0, None), // no replay after scrolling
+                (Some(restart_id), true, 0.0, Some(PowerModalItemAction::ConfirmSystem(PowerAction::Restart))),
+                (Some(back_id), true, 0.0, Some(PowerModalItemAction::Back)),
+            ].into_iter().enumerate() {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(clip);
+                    focus.current = target;
+                    focus.begin_drawer(ui, None, press, |_| false, false);
+                    let (action, outside) = draw_system_power_modal(
+                        ui, &mut focus, &mut scroll, screen, scale, 1.0, delta, true, &model,
+                    );
+                    assert_eq!(focus.current, target.or(Some(back_id)));
+                    assert_eq!(action, expected, "frame {frame} at {scale}");
+                    assert!(!outside && !focus.take_press());
+                    let back = ui.ctx().read_response(back_id).expect("live Back");
+                    assert!(clip.contains_rect(back.rect));
+                    assert!(back.interact_rect.contains_rect(back.rect));
+                    assert_eq!(*fixed_back.get_or_insert(back.rect), back.rect);
+                });
+                out.textures_delta.clear();
+                let (text, body) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.as_str() == note.as_str() =>
+                        Some((t, shape.clip_rect)),
+                    _ => None,
+                }).expect("system diagnostic should be painted as complete copy");
+                let ink = text.galley.rect.translate(text.pos.to_vec2());
+                assert!(!text.galley.elided && text.galley.rows.len() > 4);
+                assert!(body.is_positive() && body.top() >= fixed_back.unwrap().bottom());
+                assert!(ink.left() >= body.left() && ink.right() <= body.right() + 1.0);
+                if frame < 2 {
+                    assert!(ink.bottom() > body.bottom());
+                } else {
+                    assert!(scroll.pos > 0.0 && ink.bottom() <= body.bottom() + 1.0);
+                    assert!(ink.bottom() > body.top() + SpTypography::ACTIVITY_META * scale,
+                        "last recovery line is reachable at {scale}");
+                }
+            }
         }
     }
 

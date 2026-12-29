@@ -607,6 +607,40 @@ fn keeping_the_current_layout_only_retires_the_displayed_request() {
     assert!(!page.keep_game_layout(1, key));
 }
 
+// The actor accepts only increasing inspection requests across *both*
+// surfaces. Query/download IDs are independent and stay page-local.
+pub(crate) fn next_inspection_request(account: u32, app_id: model::AppId) -> Option<LayoutRequest> {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    allocate_inspection_request(&LAST, account, app_id)
+}
+
+fn allocate_inspection_request(last: &std::sync::atomic::AtomicU64, account: u32, app_id: model::AppId)
+    -> Option<LayoutRequest>
+{
+    use std::sync::atomic::Ordering::Relaxed;
+    if account == 0 || app_id == 0 { return None; }
+    let previous = last.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()?;
+    Some(LayoutRequest { account, app_id, request_id: previous + 1 })
+}
+
+#[test]
+fn w52_interleaved_native_and_desktop_inspections_never_share_a_reply() {
+    let older = next_inspection_request(1, 7).unwrap();
+    let native = next_inspection_request(1, 7).unwrap();
+    let desktop = next_inspection_request(1, 7).unwrap();
+    assert!(older.request_id < native.request_id && native.request_id < desktop.request_id);
+    let mut page = ControllerPage { inspect_req: Some(desktop), inspector_loading: true, ..Default::default() };
+    for key in [older, native] {
+        page.on_event(&client::Event::InputConfigInspected { key, report: Default::default() });
+        assert_eq!(page.inspect_req, Some(desktop));
+        assert!(page.inspector_loading);
+    }
+    let last = std::sync::atomic::AtomicU64::new(u64::MAX - 1);
+    assert!(allocate_inspection_request(&last, 0, 7).is_none());
+    assert_eq!(allocate_inspection_request(&last, 1, 7).unwrap().request_id, u64::MAX);
+    assert!(allocate_inspection_request(&last, 1, 7).is_none());
+}
+
 #[test]
 fn inspection_is_single_use_and_matches_the_previewed_choice() {
     let mut page = ControllerPage::default();
@@ -2162,8 +2196,9 @@ impl ControllerPage {
         )));
         self.inspected_app = Some(app_id);
         self.inspected_choice = Some(choice.clone());
-        if ctx.state.phase == client::state::Phase::LoggedIn && ctx.state.link == client::Link::Online {
-            let key = self.next_request(account, app_id);
+        if ctx.state.phase == client::state::Phase::LoggedIn && ctx.state.link == client::Link::Online
+            && let Some(key) = next_inspection_request(account, app_id)
+        {
             self.inspect_req = Some(key);
             self.inspector_loading = true;
             ctx.send(Command::InspectInputConfig { key, install_dir: install_dir.clone() });

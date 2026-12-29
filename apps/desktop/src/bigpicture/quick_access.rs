@@ -3,7 +3,7 @@
 use super::focus::{Dir, Focus, Hit, Place, Scroller};
 use super::input::{self, Press, QamFpsPadHold, QamFpsPadTick};
 use super::menu::{
-    DrawerRows, active_downloads, avatar, clipped_child, drawer_panel, drawer_position, friend_is_online, friend_unread,
+    DrawerOpen, DrawerRows, active_downloads, avatar, clipped_child, drawer_panel, friend_is_online, friend_unread,
     game_name, paint_vertical_scroll_fades, running_game, scroll_body, scroll_body_with_follow,
 };
 use super::nav_sound::{self, Cue};
@@ -2343,7 +2343,9 @@ pub struct QuickAccess {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     qam_output: QamOutputUi,
     opened: f64,
+    slide: DrawerOpen,
     closing: Option<f64>,
+    reopening_input: bool,
     pending: PendingInput,
     // Block the return frame, including pointer clicks on the underlying list.
     protect_decky: bool,
@@ -2464,7 +2466,9 @@ impl QuickAccess {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             qam_output: QamOutputUi::default(),
             opened: now,
+            slide: DrawerOpen::new(now),
             closing: None,
+            reopening_input: false,
             pending: PendingInput::default(),
             protect_decky: false,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2480,7 +2484,39 @@ impl QuickAccess {
     }
 
     fn position(&self, now: f64, instant: bool) -> Option<(f32, bool)> {
-        drawer_position(now, self.opened, self.closing, OPEN_SECS, instant)
+        self.slide.position(now, self.closing, OPEN_SECS, instant)
+    }
+
+    pub(super) fn is_closing(&self) -> bool {
+        self.closing.is_some()
+    }
+
+    pub(super) fn open_to(&mut self, section: Section, now: f64) {
+        self.select(section);
+        self.reverse_close(now);
+    }
+
+    fn reverse_close(&mut self, now: f64) {
+        let Some(closed_at) = self.closing.take() else { return };
+        self.slide = self.slide.reverse_close(now, closed_at, OPEN_SECS);
+        self.visit = self.visit.wrapping_add(1).max(1);
+        self.pending = PendingInput { block_activate: true, ..Default::default() };
+        self.pending_sound = Some(Cue::Confirm);
+        self.reopening_input = true;
+        if self.steam_mode {
+            self.body_input_gate.selected(self.active_steam_tab());
+        }
+    }
+
+    fn fence_reopen_paint(&mut self, ctx: &egui::Context) -> bool {
+        let fenced = self.reopening_input;
+        if fenced && !ctx.will_discard() && ctx.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
+            // A held press or its release belongs to the retiring presentation.
+            // Even with instant menus the first new draw is not interactive.
+            self.reopening_input = false;
+            ctx.request_repaint();
+        }
+        fenced
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3164,7 +3200,15 @@ impl QuickAccess {
     }
 
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) {
+        if self.reopening_input {
+            return;
+        }
         if self.closing.is_some() {
+            if presses.iter().any(|&(press, _)| press == Press::QuickAccess) {
+                // Native input delivers edges separately. Do not forward an
+                // accompanying B or confirm to this re-opened tab or the game.
+                self.reverse_close(now);
+            }
             return;
         }
         // Do not deliver an independent-looking suffix to the parent after
@@ -3834,6 +3878,67 @@ fn qam_wake_delay(animating: bool, poll_pending: bool) -> Option<Duration> {
 
 fn qam_close_settle_delay(retired_this_frame: bool, layer: bool) -> Option<Duration> {
     (retired_this_frame && !layer).then_some(Duration::from_millis(16))
+}
+
+#[test]
+fn w52_qam_reversal_preserves_native_tab_and_fences_old_input() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let mut drawer = QuickAccess::new(1.0, Section::Notifications);
+    drawer.steam_mode = true;
+    let row = qa_id("w52-qam-notification");
+    drawer.active_focus_mut().current = Some(row);
+    let visit = drawer.visit;
+    drawer.close(2.0);
+    let now = 2.0 + f64::from(OPEN_SECS) * 0.23;
+    let (before, animating) = drawer.position(now, false).unwrap();
+    assert!(animating && (0.0..1.0).contains(&before));
+
+    drawer.input(&[(Press::B, false)], now);
+    assert!(drawer.is_closing(), "native Back alone cannot reopen");
+    drawer.input(&[(Press::QuickAccess, false)], now);
+    assert!(!drawer.is_closing());
+    assert_eq!(drawer.position(now, false), Some((before, true)));
+    assert_eq!(drawer.position(now, true), Some((1.0, false)));
+    assert_eq!(drawer.section, Section::Notifications);
+    assert_eq!(drawer.active_focus().current, Some(row));
+    assert_ne!(drawer.visit, visit, "closing input receipts cannot be replayed");
+    for ppp in [1.0, 1.25, 1.5] {
+        for native in [false, true] {
+            let after = drawer.position(now, false).unwrap().0;
+            let layout = |extent| rail::compute_calibrated_qam_layout(screen, 1.0, ppp, 100, false, extent, native).0;
+            assert_eq!(layout(before).panel_rect, layout(after).panel_rect);
+        }
+    }
+
+    let point = pos2(20.0, 20.0);
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    for (i, events) in [
+        vec![egui::Event::PointerMoved(point), pointer(true)],
+        vec![pointer(false)],
+        vec![],
+    ].into_iter().enumerate() {
+        drawer.input(&[(Press::B, false), (Press::A, false), (Press::Move(Dir::Down), false)], now);
+        assert!(!drawer.is_closing() && !drawer.pending.press && drawer.pending.dir.is_none());
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            assert!(drawer.fence_reopen_paint(ui.ctx()), "held, released, and first neutral frames are fenced");
+        });
+        out.textures_delta.clear(); // Input fixture only; no texture renderer.
+        assert_eq!(drawer.reopening_input, i < 2);
+    }
+    let again = now + f64::from(OPEN_SECS) * 0.2;
+    assert!(drawer.position(again, false).unwrap().0 > before);
+    drawer.input(&[(Press::B, false)], again);
+    assert!(drawer.is_closing(), "a fresh Back owns the drawer after the neutral paint");
+    assert_eq!(drawer.position(again, true), None, "instant close has no tail");
+    let next = again + f64::from(OPEN_SECS) * 0.1;
+    let interrupted = drawer.position(next, false).unwrap().0;
+    drawer.open_to(Section::System, next);
+    assert_eq!(drawer.section, Section::System, "explicit launcher opens still select their requested tab");
+    assert_eq!(drawer.position(next, false), Some((interrupted, true)));
+    assert_eq!(drawer.position(next + 1.0, false), Some((1.0, false)));
 }
 
 #[test]
@@ -4750,7 +4855,8 @@ fn show_with_geometry(
     let native_web_body_shield = drawer_surface && drawer.native_web_body_shield;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_web_body_shield = false;
-    if outside && !preset_owns_frame && !native_web_body_shield
+    let reopening = drawer.fence_reopen_paint(ui.ctx());
+    if outside && !reopening && !preset_owns_frame && !native_web_body_shield
         && drawer.dismiss_outside(now, focused, editing)
     {
         if let Some(cue) = drawer.pending_sound.take() {
@@ -4759,7 +4865,7 @@ fn show_with_geometry(
         ui.ctx().request_repaint();
     }
     let active = focused && !std::mem::take(&mut drawer.protect_decky) && !editing
-        && drawer.closing.is_none() && !preset_owns_frame && !drawer.pending.help_back
+        && drawer.closing.is_none() && !reopening && !preset_owns_frame && !drawer.pending.help_back
         && !native_web_body_shield;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = if !drawer.help_active && drawer.section == Section::System {
@@ -5257,6 +5363,7 @@ fn show_with_geometry(
                 let perf_app = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
                     perf_profile_app_for_playback(playing, &bp.page(), bp.playback)
                 } else { perf_profile_app(playing, &bp.page()) };
+                let launch = perf_profile::launch_preference(&rows, bp, f, perf_app);
                 // A visible QAM covers the actual game: an old presented
                 // receipt cannot remain a current success under that cover.
                 let shortcut_hud = bp.managed_shortcut_hud_observation(f.app,
@@ -5317,7 +5424,7 @@ fn show_with_geometry(
                     let profile = &mut drawer.perf_profile;
                     drawer.perf_status.show(&mut rows, bp, f, live, |rows| {
                         if early_profile {
-                            profile.show(rows, f, perf_app, step, shortcut_hud);
+                            profile.show(rows, f, perf_app, step, shortcut_hud, &launch);
                         }
                         !early_profile || profile.diagnostics_open()
                     });
@@ -5338,7 +5445,7 @@ fn show_with_geometry(
                     );
                 }
                 if !early_profile {
-                    drawer.perf_profile.show(&mut rows, f, perf_app, step, shortcut_hud);
+                    drawer.perf_profile.show(&mut rows, f, perf_app, step, shortcut_hud, &launch);
                 }
                 let close_performance = if steam_skin && drawer.perf_profile.steam_basic_view() {
                     false
@@ -6664,6 +6771,8 @@ struct QamPerfEditFrame {
     fps_pad_scope: Option<Id>,
     fps_pad_hold: Option<QamFpsPadHold>,
     color_revision: Option<u64>,
+    // Two independent color rails, not just their clipped grab rectangles.
+    color_rails: [Option<(Id, Rect, Rect)>; 2],
     gpu_proof: Option<perf_profile::GpuEditProof>,
     gpu_rail: Option<(Id, Rect, Rect)>,
 }
@@ -6688,7 +6797,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
             fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
-            color_revision: None, gpu_proof: None, gpu_rail: None,
+            color_revision: None, color_rails: [None; 2], gpu_proof: None, gpu_rail: None,
         });
     });
 }
@@ -6945,8 +7054,8 @@ fn qam_perf_fps_edit<T>(
 
 fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {
     qam_perf_row_edit(rows, step, item, rect, hit).unwrap_or_else(|| {
-        if is_steam_skin(rows.ui.ctx()) && is_gpu_perf_edit(item) {
-            return 0; // no current managed GPU proof, no input authority
+        if is_steam_skin(rows.ui.ctx()) && (is_gpu_perf_edit(item) || item == qa_id("display-color-preset")) {
+            return 0; // no current scoped edit witness, no input authority
         }
         if rows.active && (hit.activated || rect.intersect(rows.clip).is_positive()) {
             step.for_item(item, hit.activated)
@@ -7688,7 +7797,8 @@ fn qam_scoped_notch_rail_edit(
             let same_proof = color_revision.map_or_else(
                 || before.gpu_proof == frame.gpu_proof
                     && before.gpu_rail == Some((item, bar, visible)),
-                |revision| before.color_revision == Some(revision),
+                |revision| before.color_revision == Some(revision)
+                    && before.color_rails.contains(&Some((item, bar, visible))),
             );
             before.number.checked_add(1) == Some(frame.number)
                 && before.owner == frame.owner && before.profile == frame.profile
@@ -7698,6 +7808,11 @@ fn qam_scoped_notch_rail_edit(
         if eligible {
             frame.rows.push((item, grab));
             if color_revision.is_none() { frame.gpu_rail = Some((item, bar, visible)); }
+            else if let Some(slot) = frame.color_rails.iter_mut()
+                .find(|slot| slot.is_none() || slot.is_some_and(|(id, _, _)| id == item))
+            {
+                *slot = Some((item, bar, visible));
+            }
         }
         let delta = if focused && frame.input.focus == Some(item) {
             step.for_item(item, frame.input.a)
@@ -7772,6 +7887,106 @@ fn w40_qam_color_rail_requires_current_press_and_unchanged_readback_revision() {
     assert_eq!(run(8, vec![button(false)]), None, "one surface changed the global receipt during this gesture");
     assert_eq!(run(8, vec![button(true)]), None);
     assert_eq!(run(8, vec![button(false)]), Some(3), "a fresh owned gesture still controls the rail");
+}
+
+#[test]
+fn w52_qam_color_rail_retires_changed_geometry_even_if_clipped_grab_matches() {
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let theme = Theme::daylight();
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 180.0));
+    let old_bar = Rect::from_min_max(pos2(70.0, 75.0), pos2(280.0, 85.0));
+    let new_bar = Rect::from_min_max(pos2(90.0, 75.0), pos2(300.0, 85.0));
+    let visible = Rect::from_min_max(pos2(100.0, 60.0), pos2(260.0, 100.0));
+    let p = pos2(214.0, 80.0);
+    let item = qa_id("display-color-vibrancy");
+    let second = qa_id("display-color-temperature");
+    assert_eq!(old_bar.expand2(vec2(12.0, 15.0)).intersect(visible),
+        new_bar.expand2(vec2(12.0, 15.0)).intersect(visible));
+    let run = |bar, eligible, events: Vec<Event>| {
+        let mut focus = Focus::default();
+        let mut result = None;
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+            begin_qam_perf_edits(ui.ctx(), Id::new("w52-color-layout"), bounds,
+                QamPerfEditInput { eligible, focus: Some(item), touch: eligible, ..Default::default() });
+            ui.ctx().data_mut(|data| {
+                data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key())
+                    .current.as_mut().unwrap().color_revision = eligible.then_some(17);
+            });
+            let rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(100.0, 260.0), y: 60.0, s: 1.0,
+                active: true, place: Place::Page, open_style: true,
+            };
+            result = qam_color_rail_edit(&rows, Step { item: None, delta: 0 }, item, visible, bar,
+                true, 17, 5, 1);
+            // The other painted color rail has its own witness, not a shared
+            // last-row slot that would overwrite the first one.
+            let second_bar = bar.translate(vec2(0.0, 60.0));
+            let second_visible = visible.translate(vec2(0.0, 60.0));
+            assert_eq!(qam_color_rail_edit(&rows, Step { item: None, delta: 0 }, second,
+                second_visible, second_bar, false, 17, 5, 1), None);
+            let _ = end_qam_perf_edits(ui.ctx());
+        });
+        out.textures_delta.clear();
+        result
+    };
+    let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary,
+        pressed, modifiers: Modifiers::NONE };
+    assert_eq!(run(old_bar, true, vec![Event::PointerMoved(p)]), None);
+    assert_eq!(run(old_bar, true, vec![button(true)]), None);
+    assert_eq!(run(new_bar, true, vec![button(false)]), None,
+        "same clipped grab and revision cannot grant the old press a new notch mapping");
+    assert_eq!(run(new_bar, true, vec![button(true)]), None);
+    assert_eq!(run(new_bar, true, vec![button(false)]), Some(2), "fresh settled contact is still editable");
+    assert_eq!(run(new_bar, true, vec![button(true)]), None);
+    assert_eq!(run(new_bar, false, vec![]), None, "Back/quick switch revokes the uncommitted gesture");
+    assert_eq!(run(new_bar, true, vec![button(false)]), None);
+}
+
+#[test]
+fn w52_qam_color_preset_requires_current_readback_and_stable_focus() {
+    use egui::RawInput;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|data| data.insert_temp(Id::unique("aurora_active_skin"),
+        super::steam_skin_switch::ActiveSkin::SteamGameMode));
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 180.0));
+    let item = qa_id("display-color-preset");
+    let run = |scoped: bool, revision: Option<u64>, owner: u64, delta: i32| {
+        let theme = Theme::daylight();
+        let mut focus = Focus::default();
+        let mut result = 0;
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+            focus.current = Some(item);
+            focus.begin(ui, None, false);
+            if scoped {
+                begin_qam_perf_edits(ui.ctx(), Id::new(("w52-color-preset", owner)), bounds,
+                    QamPerfEditInput { eligible: true, focus: Some(item), ..Default::default() });
+                ui.ctx().data_mut(|d| {
+                    d.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key())
+                        .current.as_mut().unwrap().color_revision = revision;
+                });
+            }
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(40.0, 280.0), y: 50.0, s: 1.5,
+                active: true, place: Place::Page, open_style: true,
+            };
+            result = qa_choice(&mut rows, Step { item: Some(item), delta }, item,
+                icons::PALETTE, "Profile", "Custom");
+            if scoped { let _ = end_qam_perf_edits(ui.ctx()); }
+        });
+        out.textures_delta.clear();
+        result
+    };
+    assert_eq!(run(false, Some(7), 1, 1), 0, "generic value-step cannot bypass a missing color gate");
+    assert_eq!(run(true, None, 1, 1), 0, "unknown/blocked readback is not a write witness");
+    assert_eq!(run(true, Some(7), 1, 0), 0);
+    assert_eq!(run(true, Some(7), 1, 1), 1, "settled current color profile remains editable");
+    assert_eq!(run(true, Some(7), 2, 1), 0, "quick switch requires new owner paint");
+    assert_eq!(run(true, Some(8), 2, 1), 0, "stale readback revision cannot step");
+    assert_eq!(run(true, Some(8), 2, 1), 1);
 }
 
 fn toggle_value(on: bool) -> &'static str {

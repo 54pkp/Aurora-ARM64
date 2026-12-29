@@ -434,7 +434,11 @@ impl Library {
         let builder = egui::ViewportBuilder::default().with_title(&name).with_inner_size([860.0, 620.0]).with_min_inner_size([700.0, 480.0]);
         let mut close = false;
         ui.ctx().show_viewport_immediate(egui::ViewportId::from_hash_of(("props", app_id)), builder, |ui, _| {
-            if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+            // An active cloud confirmation owns Escape. Closing the parent
+            // would discard the verified list instead of returning to its row.
+            let cloud_confirm = self.props.as_ref().is_some_and(|p|
+                p.tab == PropTab::General && p.browser.selection.is_some());
+            if ui.input(|i| i.viewport().close_requested() || (!cloud_confirm && i.key_pressed(egui::Key::Escape))) {
                 close = true;
                 return;
             }
@@ -635,7 +639,7 @@ impl Library {
 
     /// File management uses the native check, never a browser or a sync.
     fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, dir: &std::path::Path) {
-        use super::cloud_browser::{Selection, file_size_label};
+        use super::cloud_browser::{Readback, Selection, file_size_label, with_file_row};
         let state = ctx.state;
         let report = Self::current_cloud_property_report(state, app, state.cloud.get(&app));
         let live = crate::offline_ui::cloud_live(state);
@@ -654,7 +658,8 @@ impl Library {
             return;
         }
         let frame = ui.ctx().cumulative_frame_nr();
-        let focused = ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused));
+        let focused = ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused)
+            && i.viewport().minimized != Some(true));
         browser.bind_current(state, app, dir, frame, focused);
         let now = std::time::Instant::now();
         if let Some(wait) = browser.waiting(now) {
@@ -670,10 +675,12 @@ impl Library {
             return;
         }
         ui.add_space(8.0);
-        let refresh = w::button(ui, t, Some(icons::REFRESH), t!("Refresh cloud files"), w::Kind::Ghost, w::Size::Sm).clicked();
+        let refresh = ui.add_enabled_ui(focused, |ui| {
+            w::button(ui, t, Some(icons::REFRESH), t!("Refresh cloud files"), w::Kind::Ghost, w::Size::Sm).clicked()
+        }).inner;
         if auto || refresh {
             self.cloud_checked.insert(app);
-            browser.request(now);
+            if refresh { browser.refresh(now); } else { browser.request(now); }
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
             ctx.send(Command::CloudSync { app_id: app, install_dir: dir.to_path_buf(), mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
             return;
@@ -691,6 +698,24 @@ impl Library {
             ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
             return;
         };
+        let (Some(scroll_scope), Some(list_scope)) = (browser.scroll_identity(), browser.list_identity()) else {
+            browser.selection = None;
+            ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
+            return;
+        };
+        if let Some((path, result)) = browser.readback() {
+            // A count for this exact reviewed path, not a claim that a
+            // deletion was acknowledged. Conflicts and replacements stay unknown.
+            let result = match result {
+                Readback::Present => t!("Files in the cloud ({n})", n = 1),
+                Readback::Missing => t!("Files in the cloud ({n})", n = 0),
+                Readback::Unverified => t!("Not verified").to_string(),
+            };
+            w::panel(t).show(ui, |ui| {
+                Self::cloud_path_detail(ui, t, list_scope.with("deletion-readback"), path);
+                ui.label(w::text_medium(result, 12.5, t.text_dim));
+            });
+        }
         if r.files.is_empty() {
             ui.label(w::text(t!("No files in Steam Cloud."), 12.5, t.text_dim));
             return;
@@ -701,50 +726,86 @@ impl Library {
         ui.horizontal(|ui| {
             let label = t!("Files in the cloud ({n})", n = r.files.len());
             if w::button(ui, t, Some(if open { icons::CARET_DOWN } else { icons::CARET_RIGHT }), &label, w::Kind::Ghost, w::Size::Sm).clicked() {
-                browser.open = !open;
-                browser.selection = None;
+                browser.set_open(!open);
             }
             if browser.open {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(can_delete, |ui| {
-                        if w::button(ui, t, Some(icons::TRASH), t!("Delete all"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                            let names = r.files.iter().map(|f| f.raw.clone()).collect();
-                            browser.selection = Some(Selection { names, label: t!("all {n} files", n = r.files.len()).to_string(), frame });
-                        }
+                    ui.push_id(list_scope.with("all-files"), |ui| {
+                        ui.add_enabled_ui(can_delete, |ui| {
+                            let response = w::button(ui, t, Some(icons::TRASH), t!("Delete all"), w::Kind::Ghost, w::Size::Sm);
+                            if response.enabled() && browser.take_return_focus(response.id, frame) {
+                                response.request_focus();
+                            }
+                            if response.clicked() {
+                                let names = r.files.iter().map(|f| f.raw.clone()).collect();
+                                browser.choose(r, Selection { names, label: t!("all {n} files", n = r.files.len()).to_string(), frame }, response.id);
+                            }
+                        });
                     });
                 });
             }
         });
         if !browser.open { return; }
         ui.label(w::text(t!("Individual file downloads are unavailable. Deleting a cloud file keeps the local copy."), 12.5, t.text_dim));
+        let restore_row = browser.take_refresh_row();
         w::panel(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().id_salt(("cloud_files", state.steam_id, app)).max_height(260.0).show(ui, |ui| {
-                for f in &r.files {
-                    ui.horizontal(|ui| {
-                        ui.label(w::text(icons::NOTE, 13.0, t.text_faint));
-                        let when = if Self::cloud_time_is_known(f.time, now_unix_secs()) { ui::ago(f.time) } else { "—".into() };
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_enabled_ui(can_delete, |ui| {
-                                if w::icon_button_sized(ui, t, icons::TRASH, &t!("Delete from Steam Cloud"), false, 0, 22.0).clicked() {
-                                    browser.selection = Some(Selection { names: vec![f.raw.clone()], label: f.name.clone(), frame });
-                                }
+            egui::ScrollArea::vertical().id_salt(scroll_scope).max_height(260.0).show(ui, |ui| {
+                let mut first_visible = None;
+                for (index, f) in r.files.iter().enumerate() {
+                    let row = with_file_row(ui, list_scope, f, |ui| {
+                        let unambiguous = browser.displayed_row_selectable(f);
+                        ui.horizontal(|ui| {
+                            ui.label(w::text(icons::NOTE, 13.0, t.text_faint));
+                            let when = if Self::cloud_time_is_known(f.time, now_unix_secs()) { ui::ago(f.time) } else { "—".into() };
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_enabled_ui(can_delete && unambiguous, |ui| {
+                                    let response = w::icon_button_sized(ui, t, icons::TRASH, &t!("Delete from Steam Cloud"), false, 0, 22.0);
+                                    if response.enabled() && browser.take_return_focus(response.id, frame) {
+                                        response.request_focus();
+                                        if !ui.clip_rect().contains_rect(response.rect) {
+                                            response.scroll_to_me(Some(Align::Center));
+                                        }
+                                    }
+                                    if response.clicked() {
+                                        browser.choose(r, Selection { names: vec![f.raw.clone()], label: f.name.clone(), frame }, response.id);
+                                    }
+                                    if !unambiguous { let _ = response.on_disabled_hover_text(t!("Ambiguous cloud path")); }
+                                });
+                                ui.label(w::text(when, 12.0, t.text_faint));
+                                ui.label(w::text(file_size_label(f), 12.0, t.text_dim));
+                                ui.add(egui::Label::new(w::text(&f.name, 12.5, t.text)).truncate())
+                                    .on_hover_ui(|ui| {
+                                        ui.set_max_width(420.0);
+                                        Self::cloud_path_detail(ui, t, list_scope.with("row-tooltip"), &f.name);
+                                    });
                             });
-                            ui.label(w::text(when, 12.0, t.text_faint));
-                            ui.label(w::text(file_size_label(f), 12.0, t.text_dim));
-                            ui.add(egui::Label::new(w::text(&f.name, 12.5, t.text)).truncate()).on_hover_text(&f.name);
                         });
-                    });
+                        if !unambiguous {
+                            ui.label(w::text(t!("Ambiguous cloud path"), 11.5, t.away));
+                        }
+                    }).response;
+                    if restore_row == Some(index) {
+                        // Navigation only; never focus a destructive control on refresh.
+                        row.scroll_to_me(Some(Align::Min));
+                    }
+                    if first_visible.is_none() && ui.clip_rect().intersects(row.rect) {
+                        first_visible = Some(f);
+                    }
+                }
+                if restore_row.is_none() && let Some(file) = first_visible {
+                    browser.remember_visible_row(file);
                 }
             });
         });
         let Some(pick) = &browser.selection else { return };
         let mut cancel = false;
         let mut confirm = false;
-        let modal = w::modal(ui.ctx(), egui::Id::unique(("cloud_delete", state.steam_id, app, pick.frame))).show(ui.ctx(), |ui| {
+        let modal = w::modal(ui.ctx(), list_scope.with(("cloud_delete", pick.frame))).show(ui.ctx(), |ui| {
             ui.set_width(440.0);
             ui.label(w::text(icons::TRASH, 28.0, t.danger));
-            ui.label(w::text_bold(t!("Delete {what} from Steam Cloud?", what = &pick.label), 18.0, t.text));
+            ui.label(w::text_bold(t!("Delete from Steam Cloud"), 18.0, t.text));
+            Self::cloud_path_detail(ui, t, list_scope.with(("review-path", pick.frame)), &pick.label);
             ui.add_space(4.0);
             ui.add(egui::Label::new(w::text(t!("Your other PCs won't get it any more. The copy on this PC stays, and Aurora won't upload it again."), 13.0, t.text_dim)).wrap());
             ui.add_space(12.0);
@@ -756,10 +817,20 @@ impl Library {
             });
         });
         if cancel || modal.should_close() {
-            browser.selection = None;
+            browser.cancel_selection(frame);
+            ui.ctx().request_repaint();
         } else if confirm && can_delete && let Some(names) = browser.confirm(r, frame) {
             ctx.send(Command::CloudDelete { app_id: app, install_dir: dir.to_path_buf(), names });
         }
+    }
+
+    // Keep the exact path fully readable without letting its length push
+    // confirmation controls off screen. It is not part of a localized sentence.
+    fn cloud_path_detail(ui: &mut Ui, t: &Theme, id: egui::Id, path: &str) -> egui::Rect {
+        egui::ScrollArea::vertical().id_salt(id).max_height(104.0)
+            .auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(egui::Label::new(w::text(path, 13.0, t.text)).wrap());
+            }).inner_rect
     }
 
     // Property windows belong to a single app. Never use this display cache to plan a download.
@@ -1844,6 +1915,28 @@ mod cloud_quota_tests {
         assert_eq!(Library::cloud_property_notice(true,true,true,Some(&r),100).as_deref(),Some(t!("Syncing…")));
         state.apply(&Event::Link(Link::Offline));
         assert!(Library::current_cloud_property_report(&state,APP,state.cloud.get(&APP)).is_none());
+    }
+
+    #[test]
+    fn w52_multilingual_long_cloud_path_does_not_cover_confirmation_controls() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let theme = ui::Theme::daylight();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(488.0, 280.0));
+        let path = format!("fixture/{}{}", "保存/данные/sauvegarde/".repeat(160), "a".repeat(260));
+        for title in ["Delete from Steam Cloud", "从 Steam 云中删除", "Удалить из Steam Cloud"] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_width(440.0);
+                ui.label(ui::widgets::text_bold(title, 18.0, theme.text));
+                let path_rect = super::Library::cloud_path_detail(ui, &theme, egui::Id::new(title), &path);
+                let back = ui.button("Cancel");
+                assert!(path_rect.height() > 0.0 && path_rect.height() <= 105.0);
+                assert!(back.rect.top() >= path_rect.bottom() && screen.contains_rect(back.rect));
+                assert!(!back.clicked());
+            });
+            assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

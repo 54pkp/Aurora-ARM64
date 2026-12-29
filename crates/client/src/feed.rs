@@ -90,7 +90,97 @@ pub struct Post {
     pub more: u32,
 }
 
+/// Identity of an observed feed record, not its mutable title, text or counters.
+/// Activity keys include observed event context; community cards identify the
+/// actual linked resource. Unknown/ambiguous identities deliberately have no key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RecordIdentity {
+    resource: String,
+    app: model::AppId,
+    actor: SteamId,
+    when: String,
+    action: String,
+}
+
+fn positive_id(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    value.parse::<u64>().ok().filter(|id| *id != 0)
+}
+
 impl Post {
+    // Only resource-shaped links emitted by the parsed source. Generic app
+    // links and arbitrary images are not record identities.
+    fn record_resource(&self) -> Option<String> {
+        let url = reqwest::Url::parse(&self.url).ok()?;
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+            || url.port().is_some() {
+            return None;
+        }
+        let parts: Vec<_> = url.path().trim_end_matches('/').split('/').skip(1).collect();
+        let app_matches = |part: &str| positive_id(part)
+            .is_some_and(|id| self.app_id == 0 || id == u64::from(self.app_id));
+        let community = url.host_str() == Some("steamcommunity.com");
+        let store = url.host_str() == Some("store.steampowered.com");
+        let resource = match (self.kind, parts.as_slice()) {
+            (PostKind::Status, ["profiles", owner, "status", id]) if community
+                && positive_id(owner).is_some_and(|n| self.author == 0 || self.author == n)
+                && positive_id(id).is_some() => format!("status/profile/{owner}/{id}"),
+            (PostKind::Status, ["id", owner, "status", id]) if community
+                && !owner.is_empty() && positive_id(id).is_some() => format!("status/id/{owner}/{id}"),
+            (PostKind::Review, ["profiles", owner, "recommended", app]) if community
+                && positive_id(owner).is_some_and(|n| self.author == 0 || self.author == n)
+                && app_matches(app) => format!("review/profile/{owner}/{app}"),
+            (PostKind::Review, ["id", owner, "recommended", app]) if community
+                && !owner.is_empty() && app_matches(app) => format!("review/id/{owner}/{app}"),
+            (PostKind::Announcement, ["news", "app", app, "view", id]) if store
+                && app_matches(app) && positive_id(id).is_some() => format!("news/{app}/{id}"),
+            (PostKind::Announcement, ["ogg", app, "announcements", "detail", id]) if community
+                && app_matches(app) && positive_id(id).is_some() => format!("announcement/ogg/{app}/{id}"),
+            (PostKind::Announcement, ["games", group, "announcements", "detail", id]) if community
+                && !group.is_empty() && positive_id(id).is_some() => format!("announcement/games/{group}/{id}"),
+            (PostKind::Discussion, ["app", app, "discussions", forum, id]) if community
+                && app_matches(app) && forum.parse::<u64>().is_ok()
+                && positive_id(id).is_some() => format!("discussion/{app}/{forum}/{id}"),
+            (PostKind::Screenshot | PostKind::Artwork | PostKind::Video | PostKind::Workshop | PostKind::Guide,
+                ["sharedfiles", "filedetails"]) if community => {
+                let mut ids = url.query_pairs().filter(|(key, _)| key == "id");
+                let (_, value) = ids.next()?;
+                let id = positive_id(&value)?;
+                if ids.next().is_some() || (self.file_id != 0 && self.file_id != id) {
+                    return None;
+                }
+                format!("sharedfile/{id}")
+            }
+            _ => return None,
+        };
+        Some(resource)
+    }
+
+    /// Stable dedup witness for a page or older pages from the same authorized
+    /// activity scope. The date is source text, never interpreted as a guessed
+    /// Unix timestamp. A resource alone is not proof of the same friend event.
+    pub fn activity_record_identity(&self) -> Option<RecordIdentity> {
+        // A shared file/review/discussion identifies the linked resource,
+        // not necessarily the friend event. The source has no separate event
+        // ID for those; two same-day actions can be genuine distinct records.
+        if !matches!(self.kind, PostKind::Status | PostKind::Announcement) {
+            return None;
+        }
+        Some(RecordIdentity {
+            resource: self.record_resource()?, app: self.app_id,
+            actor: self.author, when: self.when.clone(), action: self.action.clone(),
+        })
+    }
+
+    /// Stable resource witness for community cards. No title or image-only
+    /// fallback, and no claim that unrelated feed scopes represent one visit.
+    pub fn community_record_identity(&self) -> Option<RecordIdentity> {
+        Some(RecordIdentity {
+            resource: self.record_resource()?, app: self.app_id, actor: 0,
+            when: String::new(), action: String::new(),
+        })
+    }
+
     /// Exact comment count when available. Legacy producers with a nonzero
     /// count remain readable; their default zero is not proof of no comments.
     pub fn comment_count(&self) -> Option<u32> {

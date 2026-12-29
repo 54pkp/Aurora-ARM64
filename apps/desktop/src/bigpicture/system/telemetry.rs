@@ -897,20 +897,54 @@ fn sample_age(now: Instant, started: Instant, limit: Duration) -> Option<Duratio
     now.checked_duration_since(started).filter(|age| *age <= limit)
 }
 
+// Instant on this host need not include suspended time. Keep the source
+// observation and CPU delta baseline scoped to the existing wake generation.
+#[derive(Clone, Copy)]
+struct HostReadStamp {
+    started: Instant,
+    wake_epoch: u64,
+}
+
+impl HostReadStamp {
+    #[cfg(not(test))]
+    fn begin() -> Self {
+        let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
+        Self { started: Instant::now(), wake_epoch }
+    }
+
+    fn age(self, now: Instant, wake_epoch: u64, limit: Duration) -> Option<Duration> {
+        if self.wake_epoch != wake_epoch {
+            return None;
+        }
+        sample_age(now, self.started, limit)
+    }
+
+    fn can_publish(
+        self,
+        previous: Option<Self>,
+        now: Instant,
+        wake_epoch: u64,
+        limit: Duration,
+    ) -> bool {
+        self.age(now, wake_epoch, limit).is_some()
+            && previous.is_none_or(|last| last.wake_epoch != wake_epoch || last.started < self.started)
+    }
+}
+
 #[derive(Default)]
 struct HostLoad {
-    last: Option<Instant>,
+    last: Option<HostReadStamp>,
     ticks: Option<[u64; 8]>,
     percent: (Option<f64>, Option<f64>),
 }
 
 impl HostLoad {
-    fn update(&mut self, now: Instant, cpu: Option<[u64; 8]>, gpu: Option<f64>) {
-        let fresh = self.last.and_then(|t| sample_age(now, t, HOST_LOAD_MAX_AGE))
-            .is_some_and(|d| !d.is_zero());
+    fn update(&mut self, stamp: HostReadStamp, cpu: Option<[u64; 8]>, gpu: Option<f64>) {
+        let fresh = self.last.and_then(|last| last.age(stamp.started, stamp.wake_epoch, HOST_LOAD_MAX_AGE))
+            .is_some_and(|age| !age.is_zero());
         let load = self.ticks.zip(cpu).filter(|_| fresh).and_then(|(a, b)| cpu_load(a, b));
         self.ticks = cpu;
-        self.last = Some(now);
+        self.last = Some(stamp);
         self.percent = (load, gpu.and_then(bounded_percent));
     }
 
@@ -918,8 +952,8 @@ impl HostLoad {
         *self = Self::default();
     }
 
-    fn at(&self, now: Instant) -> (Option<f64>, Option<f64>) {
-        self.last.and_then(|started| sample_age(now, started, HOST_LOAD_MAX_AGE))
+    fn at(&self, now: Instant, wake_epoch: u64) -> (Option<f64>, Option<f64>) {
+        self.last.and_then(|stamp| stamp.age(now, wake_epoch, HOST_LOAD_MAX_AGE))
             .map(|_| self.percent).unwrap_or_default()
     }
 }
@@ -931,13 +965,13 @@ type HostTemperaturePair = (Option<f32>, Option<f32>);
 
 #[derive(Clone, Copy)]
 struct HostTemperatureSample {
-    started: Instant,
+    stamp: HostReadStamp,
     celsius: HostTemperaturePair,
 }
 
 impl HostTemperatureSample {
-    fn for_hud(self, now: Instant, managed_visible: bool) -> HostTemperaturePair {
-        if managed_visible && sample_age(now, self.started, HOST_TEMPERATURE_MAX_AGE).is_some() {
+    fn for_hud(self, now: Instant, wake_epoch: u64, managed_visible: bool) -> HostTemperaturePair {
+        if managed_visible && self.stamp.age(now, wake_epoch, HOST_TEMPERATURE_MAX_AGE).is_some() {
             self.celsius
         } else {
             (None, None)
@@ -1174,20 +1208,26 @@ mod host_temperature_tests {
     #[test]
     fn w35_host_temperature_new_source_expires_and_leaving_game_hides_both() {
         let start = Instant::now();
-        let old = HostTemperatureSample { started: start, celsius: (Some(61.0), Some(72.0)) };
-        assert_eq!(old.for_hud(start, true), (Some(61.0), Some(72.0)));
-        assert_eq!(old.for_hud(start, false), (None, None));
-        assert_eq!(old.for_hud(start + HOST_TEMPERATURE_MAX_AGE, true), old.celsius);
+        let old = HostTemperatureSample {
+            stamp: HostReadStamp { started: start, wake_epoch: 0 },
+            celsius: (Some(61.0), Some(72.0)),
+        };
+        assert_eq!(old.for_hud(start, 0, true), (Some(61.0), Some(72.0)));
+        assert_eq!(old.for_hud(start, 0, false), (None, None));
+        assert_eq!(old.for_hud(start + HOST_TEMPERATURE_MAX_AGE, 0, true), old.celsius);
         let next = start + Duration::from_secs(15);
         // A new scan replaces the whole sample. Unreadable CPU cannot borrow
         // the preceding scan's 61 C; GPU comes from the new typed source.
         let mut scan = OdinThermalReadings::default();
         scan.record("gpuss-1", Some(&TSENS1), Some("65000"));
-        let replacement = HostTemperatureSample { started: next, celsius: scan.celsius() };
-        assert_eq!(replacement.for_hud(next, true), (None, Some(65.0)));
-        assert_eq!(replacement.for_hud(start, true), (None, None));
-        assert_eq!(replacement.for_hud(next + HOST_TEMPERATURE_MAX_AGE + Duration::from_nanos(1), true), (None, None));
-        assert_eq!(replacement.for_hud(next, false), (None, None));
+        let replacement = HostTemperatureSample {
+            stamp: HostReadStamp { started: next, wake_epoch: 0 },
+            celsius: scan.celsius(),
+        };
+        assert_eq!(replacement.for_hud(next, 0, true), (None, Some(65.0)));
+        assert_eq!(replacement.for_hud(start, 0, true), (None, None));
+        assert_eq!(replacement.for_hud(next + HOST_TEMPERATURE_MAX_AGE + Duration::from_nanos(1), 0, true), (None, None));
+        assert_eq!(replacement.for_hud(next, 0, false), (None, None));
     }
 }
 
@@ -1199,13 +1239,16 @@ impl SystemStatus {
             return (None, None);
         }
         HOST_TEMPERATURES.try_lock().ok().and_then(|cached| *cached)
-            .map(|sample| sample.for_hud(now, managed_visible)).unwrap_or_default()
+            .map(|sample| sample.for_hud(now, crate::odin_resume::recovery::global_wake_epoch(), managed_visible))
+            .unwrap_or_default()
     }
 
     /// Context only: stale, mixed-window or unknown host samples never certify a flip.
     pub(crate) fn cached_host_load() -> (Option<f64>, Option<f64>) {
         let now = Instant::now();
-        HOST_LOAD.try_lock().ok().map(|load| load.at(now)).unwrap_or_default()
+        HOST_LOAD.try_lock().ok()
+            .map(|load| load.at(now, crate::odin_resume::recovery::global_wake_epoch()))
+            .unwrap_or_default()
     }
 
     /// Strict window; never bridge a reset, duplicate timestamp or suspend gap.
@@ -1238,16 +1281,31 @@ fn update_host_load() {
         std::io::BufReader::new(file.take(513)).read_line(&mut value).ok()?;
         (value.len() <= 512 && !value.is_empty()).then_some(value)
     };
-    let started = Instant::now();
+    let stamp = HostReadStamp::begin();
     let cpu = line("/proc/stat").as_deref().and_then(cpu_ticks);
     let gpu = line("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage").as_deref().and_then(gpu_load);
-    HOST_LOAD.lock().unwrap_or_else(|e| e.into_inner()).update(started, cpu, gpu);
+    {
+        let mut load = HOST_LOAD.lock().unwrap_or_else(|error| error.into_inner());
+        let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
+        if stamp.can_publish(load.last, Instant::now(), wake_epoch, HOST_LOAD_MAX_AGE) {
+            load.update(stamp, cpu, gpu);
+        }
+    }
 
-    // Stamp before reading, never extend the lifetime of a slow or stale scan.
-    let started = Instant::now();
-    let sample = read_odin_host_temperatures()
-        .map(|celsius| HostTemperatureSample { started, celsius });
-    *HOST_TEMPERATURES.lock().unwrap_or_else(|error| error.into_inner()) = sample;
+    // Keep the original observation time across slow or unsuccessful reads.
+    // Missing channels also carry a stamp so an older probe cannot revive them.
+    let stamp = HostReadStamp::begin();
+    let celsius = read_odin_host_temperatures().unwrap_or_default();
+    let mut temperatures = HOST_TEMPERATURES.lock().unwrap_or_else(|error| error.into_inner());
+    let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
+    if stamp.can_publish(
+        temperatures.as_ref().map(|last| last.stamp),
+        Instant::now(),
+        wake_epoch,
+        HOST_TEMPERATURE_MAX_AGE,
+    ) {
+        *temperatures = Some(HostTemperatureSample { stamp, celsius });
+    }
 }
 
 // The HUD follows the original controls::NETWORK_OBSERVATION_VALID
@@ -1889,10 +1947,11 @@ mod pack_power_tests {
         assert_eq!(super::gpu_load("0 %"), Some(0.0));
         let t = std::time::Instant::now();
         let mut cache = super::HostLoad::default();
-        cache.update(t, Some(ticks), None);
-        cache.update(t + std::time::Duration::from_secs(1), Some(later), Some(f64::NAN));
+        let stamp = |started| super::HostReadStamp { started, wake_epoch: 0 };
+        cache.update(stamp(t), Some(ticks), None);
+        cache.update(stamp(t + std::time::Duration::from_secs(1)), Some(later), Some(f64::NAN));
         assert_eq!(cache.percent, (Some(50.0), None));
-        cache.update(t + std::time::Duration::from_secs(35), Some(later), Some(100.0));
+        cache.update(stamp(t + std::time::Duration::from_secs(35)), Some(later), Some(100.0));
         assert_eq!(cache.percent, (None, Some(100.0)));
         assert_eq!(super::cpu_load(later, ticks), None);
         for mw in [1, 49, 250_001, u32::MAX] { assert_eq!(super::watts_mw(mw), None); }
@@ -1908,19 +1967,20 @@ mod pack_power_tests {
         let second = start + Duration::from_secs(1);
         let third = start + Duration::from_secs(2);
         let mut cache = super::HostLoad::default();
-        cache.update(start, Some([0; 8]), Some(64.0));
-        assert_eq!(cache.at(start), (None, Some(64.0)));
-        cache.update(second, Some([0, 0, 1, 1, 0, 0, 0, 0]), None);
-        assert_eq!(cache.at(second), (Some(50.0), None), "missing GPU does not borrow old data");
-        assert_eq!(cache.at(start), (None, None), "a future sample is not fresh");
-        assert_eq!(cache.at(second + super::HOST_LOAD_MAX_AGE), (Some(50.0), None));
-        assert_eq!(cache.at(second + super::HOST_LOAD_MAX_AGE + Duration::from_nanos(1)), (None, None));
+        let stamp = |started| super::HostReadStamp { started, wake_epoch: 0 };
+        cache.update(stamp(start), Some([0; 8]), Some(64.0));
+        assert_eq!(cache.at(start, 0), (None, Some(64.0)));
+        cache.update(stamp(second), Some([0, 0, 1, 1, 0, 0, 0, 0]), None);
+        assert_eq!(cache.at(second, 0), (Some(50.0), None), "missing GPU does not borrow old data");
+        assert_eq!(cache.at(start, 0), (None, None), "a future sample is not fresh");
+        assert_eq!(cache.at(second + super::HOST_LOAD_MAX_AGE, 0), (Some(50.0), None));
+        assert_eq!(cache.at(second + super::HOST_LOAD_MAX_AGE + Duration::from_nanos(1), 0), (None, None));
 
         // Losing the physical source clears its baseline as well as visible values.
         cache.clear();
-        assert_eq!(cache.at(third), (None, None));
-        cache.update(third, Some([0, 0, 2, 2, 0, 0, 0, 0]), Some(0.0));
-        assert_eq!(cache.at(third), (None, Some(0.0)), "first new CPU reading has no prior delta");
+        assert_eq!(cache.at(third, 0), (None, None));
+        cache.update(stamp(third), Some([0, 0, 2, 2, 0, 0, 0, 0]), Some(0.0));
+        assert_eq!(cache.at(third, 0), (None, Some(0.0)), "first new CPU reading has no prior delta");
     }
 
     #[test]

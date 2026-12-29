@@ -8402,6 +8402,7 @@ mod tests {
             view_read_only: client.view_read_only.clone(),
             always_render: false,
             paused: false,
+            hide_pending: false,
             fixture: true,
             language: "schinese".into(),
             plugin_name: "Wine Cellar".into(),
