@@ -3150,12 +3150,40 @@ impl BigPicture {
         (s.clamp(1.0, 2.2), hint_bar_h + 14.0 * s)
     }
 
+    // Workshop draws a local search keyboard. Do not add it to osk_open():
+    // the generic owner would draw again and route actions to another field.
+    fn close_workshop_search_osk(&mut self, frame: Option<u64>) -> bool {
+        if self.activate_product.is_open() || self.pin_modal_open()
+            || self.cloud_conflict.is_open() || self.launch_dialog || self.launch_modal_owns_input()
+            || self.menu.is_some() || self.quick_access.is_some() || self.game_gear_menu.is_some()
+            || self.library_filter_drawer.is_some() || self.is_lock_screen_active()
+            || self.guide_chord_sheet || self.shortcut_picker.is_some()
+        {
+            return false;
+        }
+        let page = self.page();
+        let Some(field) = self.workshop.close_search_osk_for(&page, self.page_focus_epoch, frame) else {
+            return false;
+        };
+        self.osk.reset_focus();
+        self.osk.field_rect = None;
+        self.focus.current = Some(field);
+        self.focus.by_pointer = false;
+        self.focus.moved = true;
+        self.focus.take_press();
+        self.preferred = Some(field);
+        true
+    }
+
     pub(crate) fn close_osk(&mut self) -> bool {
         self.chat_emoticon_picker = false;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !self.activate_product.is_open() && !self.pin_modal_open()
             && !self.cloud_conflict.is_open() && !self.launch_dialog
             && collections::close_account_create_keyboard(self) {
+            return true;
+        }
+        if self.close_workshop_search_osk(None) {
             return true;
         }
         if self.osk_open() {
@@ -9358,6 +9386,23 @@ impl BigPicture {
                         let leaving_search = self.is_steam_skin() && self.page() == Page::Search;
                         let search_owns_back = native_chat_back && page.chat_target()
                             .is_some_and(|target| self.consume_chat_search_back(&ctx, app, target, chat_ime_edge));
+                        let frame = ctx.cumulative_frame_nr();
+                        if matches!(page, Page::Workshop(_, _, None))
+                            && (self.workshop.search_back_fenced(frame)
+                                || (self.page_focus_frame_current(&page, input_page_epoch)
+                                    && handoff::focused(&ctx) && self.close_workshop_search_osk(Some(frame))))
+                        {
+                            // Keep other Back owners above this branch. No A,
+                            // movement, or same-frame click falls to the list.
+                            press = false;
+                            dir = None;
+                            submit = false;
+                            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+                            stick_scroll = 0.0;
+                            ctx.request_repaint();
+                            nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                            break;
+                        }
                         if !search_owns_back {
                             self.back(now);
                         }
