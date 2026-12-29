@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn w51_quick_chat_editor_card_never_overlaps_top_or_bottom_save_panel() {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0,540.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0,540.0));
         for s in [1.0,1.25,1.5] {
             for top in [false,true] {
                 for height in [300.0,480.0,518.0] {
