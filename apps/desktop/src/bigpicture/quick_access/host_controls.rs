@@ -715,7 +715,7 @@ impl Panel {
                 playing_revision: s.playing_revision,
             });
         if self.audio_owner != owner {
-            self.app_volume.reset();
+            self.app_volume.retire_steam_launch();
             self.mixer.reset();
             self.mic_mute = MicMuteGate::default();
             self.game_volume_view = None;
@@ -754,7 +754,7 @@ impl Panel {
         if self.game_volume_view != view || view == Some(GameVolumeView::Ambiguous) {
             // Revoke queued intents via their private gate lease, while the
             // independent general mixer keeps its invocation and row leases.
-            self.app_volume.reset();
+            self.app_volume.retire_steam_launch();
             self.game_mixer_request = None;
             self.game_volume_view = view;
         }
@@ -795,7 +795,7 @@ impl Panel {
         }
         self.set_game_volume_view(view);
         let Some(view) = view else {
-            self.app_volume.reset();
+            self.app_volume.retire_steam_launch();
             return false;
         };
         let control = &bp.sys_status.controls;
@@ -807,7 +807,9 @@ impl Panel {
         // A transport reconnect invalidates the native play observation.
         // Do not invalidate the separate microphone/general mixer scope.
         let publication = publication.filter(|_| !matches!(view, GameVolumeView::Steam(_))
-            || !matches!(&f.app.state.link, client::Link::Reconnecting { .. }));
+            || (owner.is_some() && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+                && f.app.state.launching.is_none()
+                && !matches!(&f.app.state.link, client::Link::Reconnecting { .. })));
         let pending = control.pending_mixer;
         let ctx = rows.ui.ctx().clone();
         // Invalidate a held gesture before this frame can consume it, but
@@ -815,7 +817,7 @@ impl Panel {
         // An absent sample retires visibility through draw, not as failure.
         if let (Some(latest), Some(failed)) = (publication, self.game_mixer_request.as_mut())
             && self.app_volume.owns_receipt(&failed.target)
-            && failed.target.authorize(latest).is_some()
+            && failed.target.matches_current_track(latest)
             && failed.take_failure(&bp.sys_status) {
             self.app_volume.cancel_receipt_gesture(&failed.target);
         }
@@ -952,7 +954,7 @@ impl Panel {
 
     pub(super) fn reset_app_volume(&mut self) {
         self.revoke_audio_visit();
-        self.app_volume.reset();
+        self.app_volume.retire_steam_launch();
         self.dismiss_mixer();
         self.audio_owner = None;
         self.mic_mute = MicMuteGate::default();
