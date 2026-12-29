@@ -149,30 +149,151 @@ pub(super) fn library_name(v: u8) -> &'static str {
     }
 }
 
+fn system_language_title(interface: i18n::Lang) -> &'static str {
+    match interface {
+        i18n::Lang::English => "Select preferred language",
+        i18n::Lang::French => "Choisir la langue préférée",
+        i18n::Lang::Spanish => "Elige el idioma preferido",
+        i18n::Lang::Russian => "Выберите предпочитаемый язык",
+        i18n::Lang::SimplifiedChinese => "选择首选语言",
+    }
+}
+
+fn aurora_language_for_steam_key(key: &str) -> Option<i18n::Lang> {
+    i18n::Lang::ALL.into_iter().find(|lang| lang.steam_name() == key)
+}
+
+// Endonyms for the client's runtime catalog. The five Aurora interface locales
+// keep using the same native names as the separate General setting.
+fn steam_language_endonym(key: &'static str) -> &'static str {
+    if let Some(lang) = aurora_language_for_steam_key(key) {
+        return lang.native_name();
+    }
+    match key {
+        "arabic" => "العربية",
+        "bulgarian" => "Български",
+        "tchinese" => "繁體中文",
+        "czech" => "Čeština",
+        "danish" => "Dansk",
+        "dutch" => "Nederlands",
+        "finnish" => "Suomi",
+        "german" => "Deutsch",
+        "greek" => "Ελληνικά",
+        "hungarian" => "Magyar",
+        "indonesian" => "Bahasa Indonesia",
+        "italian" => "Italiano",
+        "japanese" => "日本語",
+        "koreana" => "한국어",
+        "malay" => "Bahasa Melayu",
+        "norwegian" => "Norsk",
+        "polish" => "Polski",
+        "portuguese" => "Português (Portugal)",
+        "brazilian" => "Português (Brasil)",
+        "romanian" => "Română",
+        "latam" => "Español (Latinoamérica)",
+        "swedish" => "Svenska",
+        "thai" => "ไทย",
+        "turkish" => "Türkçe",
+        "ukrainian" => "Українська",
+        "vietnamese" => "Tiếng Việt",
+        _ => key,
+    }
+}
+
+fn system_language_choice(current: usize, change: ChoiceChange) -> Option<(&'static str, Option<i18n::Lang>)> {
+    let keys = client::game_language::PLATFORM;
+    let next = change.index(keys.len(), current);
+    let key = *keys.get(next)?;
+    (next != current).then(|| (key, aurora_language_for_steam_key(key)))
+}
+
+pub(super) fn system_language_row_for(interface: i18n::Lang, preferred: Option<&str>) -> Row {
+    let keys = client::game_language::PLATFORM;
+    let current = preferred
+        .and_then(|key| keys.iter().position(|&candidate| candidate == key))
+        .or_else(|| keys.iter().position(|&key| key == interface.steam_name()))
+        .unwrap_or(0);
+    choice(
+        "gen-lang",
+        system_language_title(interface),
+        "",
+        steam_language_endonym(keys[current]).to_owned(),
+        current == 0,
+        current + 1 == keys.len(),
+        keyed_menu_step(
+            keys.iter().map(|&key| (key.to_owned(), steam_language_endonym(key).to_owned())),
+            Some(current),
+            move |_, f, ctx, change| {
+                let Some((key, translated)) = system_language_choice(current, change) else { return };
+                f.app.prefs.steam_ui_language = Some(key.to_owned());
+                client::ipc::set_preferred_steam_ui_language(Some(key));
+                // A valid Steam runtime language may have no Aurora UI
+                // translation. Do not replace the existing UI locale or touch
+                // the separate per-game preference in that case.
+                if let Some(next) = translated {
+                    f.actions.push(Action::SetLanguage(next.code().into()));
+                }
+                ctx.request_repaint();
+            },
+        ),
+    )
+}
+
 pub(super) fn interface_language_row(steam_system: bool) -> Row {
-    let lang = if steam_system {
-        client::ipc::preferred_steam_ui_language().and_then(i18n::Lang::from_code).unwrap_or_else(i18n::language)
-    } else {
-        i18n::language()
-    };
+    let lang = i18n::language();
+    if steam_system {
+        return system_language_row_for(lang, client::ipc::preferred_steam_ui_language());
+    }
     let langs = i18n::Lang::ALL;
     let lang_idx = langs.iter().position(|l| *l == lang).unwrap_or(0);
-    let (label, note) = if steam_system {
-        (t!("Preferred language"),
-            t!("Sets the Aurora interface and Steam runtime language; individual game preferences take priority."))
-    } else {
-        (t!("Language"), "")
-    };
-    choice("gen-lang", label, note, lang.native_name().to_string(),
+    choice("gen-lang", t!("Language"), "", lang.native_name().to_string(),
         lang_idx == 0, lang_idx + 1 >= langs.len(),
         menu_step(langs.map(i18n::Lang::native_name), Some(lang_idx), move |_, f, _, change| {
             let next = langs[change.index(langs.len(), lang_idx)];
-            if steam_system {
-                f.app.prefs.steam_ui_language = Some(next.steam_name().to_owned());
-                client::ipc::set_preferred_steam_ui_language(Some(next.steam_name()));
-            }
             f.actions.push(Action::SetLanguage(next.code().into()));
         }))
+}
+
+#[test]
+fn w50_system_language_row_keeps_the_full_runtime_catalog_and_local_locale_independent() {
+    let keys = client::game_language::PLATFORM;
+    let chinese = i18n::Lang::SimplifiedChinese;
+    let Row::Choice { key, label, note, value, step, .. } =
+        system_language_row_for(chinese, Some("latam"))
+    else {
+        panic!("expected the real System language choice");
+    };
+    let menu = step.menu.expect("language picker has a real menu");
+    let current = menu.selected.expect("preserved Steam preference");
+    assert_eq!((key.as_str(), label.as_str(), note.as_str()), ("gen-lang", "选择首选语言", ""));
+    assert_eq!(value, "Español (Latinoamérica)");
+    assert_eq!(menu.entries[current].0, "latam");
+    assert!(menu.entries.iter().map(|(key, _)| key.as_str()).eq(keys.iter().copied()));
+    assert_eq!(menu.entries.iter().map(|(_, label)| label).collect::<std::collections::HashSet<_>>().len(), keys.len());
+    assert!(menu.entries.iter().all(|(key, label)| label != key && !label.is_empty()));
+    let french = keys.iter().position(|&key| key == "french").unwrap();
+    let japanese = keys.iter().position(|&key| key == "japanese").unwrap();
+    assert_eq!(system_language_choice(current, ChoiceChange::Pick(current)), None);
+    assert_eq!(system_language_choice(current, ChoiceChange::Pick(keys.len())), None);
+    assert_eq!(system_language_choice(current, ChoiceChange::Pick(japanese)), Some(("japanese", None)));
+    assert_eq!(system_language_choice(current, ChoiceChange::Pick(french)), Some(("french", Some(i18n::Lang::French))));
+    let Row::Choice { label, value, step, .. } =
+        system_language_row_for(i18n::Lang::French, Some("french"))
+    else {
+        panic!("expected the same System language choice after the supported locale changes");
+    };
+    assert_eq!(label, "Choisir la langue préférée");
+    assert_eq!(value, "Français");
+    assert_eq!(step.menu.unwrap().selected, Some(french));
+
+    for preferred in [None, Some("invalid")] {
+        let Row::Choice { value, step, .. } = system_language_row_for(chinese, preferred) else {
+            panic!("expected the System language choice");
+        };
+        let menu = step.menu.unwrap();
+        assert_eq!(value, "简体中文");
+        assert_eq!(menu.entries[menu.selected.unwrap()].0, "schinese");
+    }
 }
 
 // Settings controls belong to the launcher model, not to a particular screenshot geometry.

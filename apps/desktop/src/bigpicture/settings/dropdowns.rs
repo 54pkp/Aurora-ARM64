@@ -1342,6 +1342,82 @@ fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_con
 }
 
 #[test]
+fn w50_system_language_picker_reveals_the_checked_long_name_and_back_keeps_the_row() {
+    use crate::bigpicture::Press;
+
+    let ctx = egui::Context::default();
+    ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 430.0));
+    let source = Id::unique(("bp-set-row", SYSTEM, "gen-lang"));
+    let mut bp = BigPicture::default();
+    bp.open_settings_at(SYSTEM, 0.0);
+    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+    bp.sync_skin_with_ctx(&ctx);
+    let keys = client::game_language::PLATFORM;
+    let initial = keys.iter().position(|&key| key == "latam").unwrap();
+    let mut time = 0.0;
+    let mut drive = |bp: &mut BigPicture, open, mut presses: Vec<(Press, bool)>| {
+        time += 0.25;
+        let mut receipt = None;
+        let mut focused = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput { focused: true, screen_rect: Some(screen), time: Some(time), ..Default::default() },
+            |ui| {
+                let captured = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                assert!(open || (captured.blocks_background && presses.is_empty()));
+                let Row::Choice { label, value, step, .. } =
+                    super::account::system_language_row_for(i18n::Lang::English, Some("latam"))
+                else {
+                    panic!("fixture must use the real System language choice");
+                };
+                route_listed_setting_row(bp, &ctx, source, &label, &value, true, open, step);
+                if let Some((section, source_row, pick)) =
+                    bp.settings.listed_dropdown.draw(ui, screen, 1.5, &captured, None)
+                {
+                    restore_listed_choice(bp, section, source_row);
+                    assert_eq!((section, source_row), (SYSTEM, source));
+                    // Record only the real pick. Never run its persistence action in the fixture.
+                    receipt = Some(pick.map(|(_, index)| index));
+                }
+                if let Some((_, opened_frame)) = &bp.settings.listed_dropdown.opened {
+                    let sheet_id = source.with(("listed-options", SYSTEM, *opened_frame));
+                    focused = bp.settings.listed_dropdown.focus.current.and_then(|id| {
+                        let index = (0..keys.len()).find(|&i| sheet_id.with(i) == id)?;
+                        let rect = ctx.read_response(id)?.interact_rect;
+                        assert!(screen.contains_rect(rect));
+                        assert!(rect.height() + 0.01 >= paint::MIN_HIT_TARGET_PX);
+                        Some(index)
+                    });
+                }
+            },
+        );
+        output.textures_delta.clear();
+        (receipt, focused)
+    };
+
+    assert_eq!(drive(&mut bp, true, vec![]), (None, None));
+    assert_eq!(drive(&mut bp, false, vec![]), (None, Some(initial)));
+    assert_eq!(
+        drive(&mut bp, false, vec![(Press::Move(Dir::Down), false), (Press::A, false)]),
+        (None, Some(initial + 1)),
+    );
+    bp.focus.current = None;
+    assert_eq!(drive(&mut bp, false, vec![(Press::B, false)]), (None, None));
+    assert!(!bp.settings.listed_dropdown.is_open());
+    assert_eq!(bp.settings.section, SYSTEM);
+    assert_eq!(bp.settings.last_focus, Some(source));
+    assert_eq!(bp.focus.current, Some(source));
+
+    assert_eq!(drive(&mut bp, true, vec![]), (None, None));
+    assert_eq!(drive(&mut bp, false, vec![]), (None, Some(initial)));
+    assert_eq!(
+        drive(&mut bp, false, vec![(Press::A, false)]),
+        (Some(None), None),
+        "choosing the already checked key closes without writing the preference",
+    );
+}
+
+#[test]
 fn w29_storage_and_bandwidth_selectors_reserve_text_and_caret_at_compact_widths() {
     for (width, scale) in [(720.0, 1.0), (1080.0, 1.5)] {
         for key in ["storage-default-drive", "dl-speed", "dl-region"] {
