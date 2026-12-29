@@ -167,17 +167,24 @@ fn accept_choice(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     ctx.request_repaint();
 }
 
-fn note(view: NetworkShareView, available: bool) -> String {
+fn note(view: Option<NetworkShareView>) -> String {
     let mut text = t!("Allow games to share my IP address using Steam Networking for faster connections.").to_owned();
     text.push(' ');
     text.push_str(t!("Applies only to future managed game launches; existing privacy protections still apply."));
-    let state = if !available { Some(t!("Unavailable")) }
-        else if view.pending.is_some() { Some(t!("Pending")) }
-        else if view.failed.is_some() { Some(t!("Failed")) }
-        else if !view.published { Some(t!("Unavailable")) }
-        else { None };
+    let state = match view {
+        None => Some(t!("Unavailable")),
+        Some(view) if view.pending.is_some() => Some(t!("Pending")),
+        Some(view) if view.failed.is_some() => Some(t!("Failed")),
+        Some(view) if !view.published => Some(t!("Unavailable")),
+        Some(_) => None,
+    };
     if let Some(state) = state { text.push_str(" · "); text.push_str(state); }
     text
+}
+
+fn unavailable_row() -> Row {
+    // The explanation describes the policy, not a prior account's setting.
+    Row::Info { label: t!("Steam Networking").into(), value: note(None) }
 }
 
 pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, rows: &mut Vec<Row>) {
@@ -197,12 +204,12 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
 
     rows.push(Row::Info { label: t!("More").into(), value: String::new() });
     let Some(shown) = shown else {
-        rows.push(Row::Info { label: t!("Steam Networking").into(), value: t!("Unavailable").into() });
+        rows.push(unavailable_row());
         return;
     };
     let selected = MODES.iter().position(|mode| *mode == view.mode).unwrap_or(0);
     let options = MODES.into_iter().map(|mode| (mode.to_string(), mode_label(mode).to_owned()));
-    rows.push(choice(KEY, t!("Steam Networking"), &note(view, true), mode_label(view.mode).into(),
+    rows.push(choice(KEY, t!("Steam Networking"), &note(Some(view)), mode_label(view.mode).into(),
         selected == 0, selected + 1 == MODES.len(),
         keyed_menu_step(options, Some(selected), move |bp, f, ctx, change| {
             if let Some(desired) = mode_pick(change) {
@@ -279,6 +286,16 @@ mod tests {
     fn visit(owner: u64, epoch: u64) -> Visit {
         Visit { owner: ScreenshotUiScope::synthetic(owner, epoch, Some(3)),
             visit: 4, opened: 5, viewport: egui::ViewportId::ROOT }
+    }
+
+    #[test]
+    fn w52_network_privacy_keeps_a_read_only_explanation_without_a_current_scope() {
+        let Row::Info { label, value } = unavailable_row() else {
+            panic!("network privacy without a live scope must not offer an action");
+        };
+        assert_eq!(label, t!("Steam Networking"));
+        assert!(value.contains(t!("Applies only to future managed game launches; existing privacy protections still apply.")));
+        assert!(value.ends_with(t!("Unavailable")));
     }
 
     #[test]

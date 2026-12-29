@@ -1,6 +1,7 @@
 //! Account, library, friends, home, interface, store and general settings.
 
 use super::*;
+use crate::bigpicture::quick_access::steam_offline_switch::{self as transition, Surface};
 
 #[path = "store_discovery.rs"]
 mod store_discovery;
@@ -543,6 +544,15 @@ pub(super) fn local_interface_rows(bp: &BigPicture, f: &Frame, saved_scroll_spee
     ]
 }
 
+fn library_remote_play_fallback(steam_skin: bool, launcher: bool) -> Option<Row> {
+    // The Steam launcher has its own read-only Remote Play settings page.
+    // Keep the existing notice only on surfaces without that destination.
+    (!super::gap1a::has_semantic_rows(steam_skin, launcher)).then(|| Row::Info {
+        label: crate::bigpicture::remote_play::settings_title().into(),
+        value: crate::bigpicture::remote_play::settings_short_status().into(),
+    })
+}
+
 pub(super) fn library_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
     let v = f.app.prefs.bigpicture_library.min(2) as usize;
     let mut out = vec![
@@ -568,11 +578,8 @@ pub(super) fn library_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
             flag(|x| &mut x.cloud),
         ),
         local_home_news_row(flags.show_whats_new, flag(|x| &mut x.show_whats_new), false),
-        Row::Info {
-            label: crate::bigpicture::remote_play::settings_title().into(),
-            value: crate::bigpicture::remote_play::settings_short_status().into(),
-        },
     ];
+    out.extend(library_remote_play_fallback(bp.is_steam_skin(), !bp.in_game()));
     out.push(library_product_row());
     let expected = crate::offline_ui::current_pending(&f.app.state).map(|(key, _)| key);
     let rows = crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local);
@@ -963,15 +970,31 @@ fn account_status_row(
     )
 }
 
-fn account_unknown_offline_row(offline:Option<bool>,note:&str)->Option<Row>{
-    offline.is_none().then(||Row::Info{label:t!("Offline mode").into(),
-        value:if note.is_empty(){t!("Unknown")}else{note}.into()})
+fn session_offline_mode_row(key: &str, view: transition::View, action: Act) -> Row {
+    let Some(offline) = view.offline else {
+        // Neither surface can present a prior account's boolean or manufacture Off.
+        return Row::Info {
+            label: t!("Offline mode").into(),
+            value: if view.note.is_empty() { t!("Unknown") } else { view.note }.into(),
+        };
+    };
+    toggle_enabled(
+        key,
+        t!("Offline mode"),
+        if view.note.is_empty() {
+            t!("Disconnect from Steam and play installed games offline.")
+        } else {
+            view.note
+        },
+        offline,
+        view.available && view.review.is_none(),
+        action,
+    )
 }
 
 pub(super) fn session_offline_rows(
     bp: &BigPicture, f: &mut Frame, internet: bool,
 ) -> Vec<Row> {
-    use crate::bigpicture::quick_access::steam_offline_switch::{self as transition, Surface};
     let (surface, page, origin, cancel, confirm) = if internet {
         (Surface::Internet, INTERNET, "net-offline-mode", "net-offline-cancel", "net-offline-confirm")
     } else {
@@ -986,15 +1009,8 @@ pub(super) fn session_offline_rows(
         transition::cancel_surface(surface);
     }
     let view = transition::view(bp, f, surface, true);
-    // An unavailable account readback has no on/off state. Do not show the
-    // previous account's switch (or manufacture Off) while reconnecting.
-    if !internet && let Some(row)=account_unknown_offline_row(view.offline,view.note) {
-        return vec![row];
-    }
-    let mut rows = vec![toggle_enabled(
-        origin, t!("Offline mode"),
-        if view.note.is_empty() { t!("Disconnect from Steam and play installed games offline.") } else { view.note },
-        view.offline.unwrap_or(false), view.available && view.review.is_none(),
+    let mut rows = vec![session_offline_mode_row(
+        origin, view,
         act(move |bp, f, ctx| {
             if transition::begin(bp, f, ctx, surface, view.offline) {
                 bp.focus.redirect_direction(cancel_id);
@@ -1002,6 +1018,9 @@ pub(super) fn session_offline_rows(
             }
         }),
     )];
+    if view.offline.is_none() {
+        return rows;
+    }
     if let Some(offline) = view.review {
         rows.extend([
             Row::Button {
@@ -1364,12 +1383,41 @@ fn w51_store_platform_edit_rejects_replaced_selection_even_after_aba() {
 #[cfg(test)]
 #[test]
 fn w51_account_unknown_offline_is_not_an_off_switch() {
-    assert!(matches!(account_unknown_offline_row(None,t!("Reconnecting…")),
-        Some(Row::Info{value,..}) if value==t!("Reconnecting…")));
-    assert!(matches!(account_unknown_offline_row(None,""),
-        Some(Row::Info{value,..}) if value==t!("Unknown")));
-    assert!(account_unknown_offline_row(Some(false),"").is_none());
-    assert!(account_unknown_offline_row(Some(true),"").is_none());
+    for key in ["acct-offline", "net-offline-mode"] {
+        let row = |view| session_offline_mode_row(key, view, act(|_, _, _| {}));
+        for (note, expected) in [
+            (t!("Reconnecting…"), t!("Reconnecting…")),
+            (t!("Unavailable"), t!("Unavailable")),
+            ("", t!("Unknown")),
+        ] {
+            assert!(matches!(row(transition::View { note, ..Default::default() }),
+                Row::Info { value, .. } if value == expected));
+        }
+        for offline in [false, true] {
+            assert!(matches!(row(transition::View {
+                offline: Some(offline), available: true, ..Default::default()
+            }), Row::Toggle { key: actual, on, enabled: true, .. } if actual == key && on == offline));
+        }
+        assert!(matches!(row(transition::View {
+            offline: Some(false), available: true, review: Some(true), ..Default::default()
+        }), Row::Toggle { on: false, enabled: false, .. }));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_library_remote_play_notice_remains_read_only_without_a_dedicated_page() {
+    for (steam_skin, launcher) in [(false, false), (false, true), (true, false), (true, true)] {
+        match library_remote_play_fallback(steam_skin, launcher) {
+            None => assert!(steam_skin && launcher),
+            Some(Row::Info { label, value }) => {
+                assert!(!(steam_skin && launcher));
+                assert_eq!(label, crate::bigpicture::remote_play::settings_title());
+                assert_eq!(value, crate::bigpicture::remote_play::settings_short_status());
+            }
+            _ => panic!("a Remote Play fallback must never carry an action"),
+        }
+    }
 }
 
 #[cfg(test)]
