@@ -15,7 +15,7 @@
 //! - Re-validates destructive choices against the live report before applying
 //!   them, and never auto-resolves a conflict on open or receipt change.
 
-use super::{BigPicture, Dir, Frame, Press, focus::Hit, handoff, nav_sound::{self, Cue}, paint, screens, steam_ui::modals::zoo};
+use super::{BigPicture, Dir, Frame, Press, focus::Hit, handoff, nav_sound::{self, Cue}, paint, screens, steam_ui::modals::{self, zoo}};
 use crate::app::SteamApp;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
@@ -1793,7 +1793,10 @@ fn review_body(inner: Rect, top: f32, footer_top: f32, gap: f32, min_reading_h: 
     }
 }
 
-fn review_scroller(ui: &mut Ui, viewport: Rect, id: Id, scroll: i32, scale: f32, paint_contents: impl FnOnce(&mut Ui)) {
+fn review_scroller(
+    ui: &mut Ui, viewport: Rect, id: Id, scroll: i32, page: i8, scale: f32,
+    paint_contents: impl FnOnce(&mut Ui),
+) {
     let clip = viewport.intersect(ui.clip_rect());
     if !clip.is_positive() { return; }
     let mut body = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(viewport)
@@ -1802,7 +1805,11 @@ fn review_scroller(ui: &mut Ui, viewport: Rect, id: Id, scroll: i32, scale: f32,
     egui::ScrollArea::vertical().id_salt("cloud-review-reading")
         .auto_shrink([false, false]).max_height(viewport.height())
         .show(&mut body, |ui| {
-            if scroll != 0 { ui.scroll_with_delta(vec2(0.0, -(scroll as f32) * (34.0 * scale))); }
+            let delta = (scroll as f32) * (34.0 * scale)
+                + modals::review_page_distance(clip, page, scale);
+            if delta != 0.0 {
+                ui.scroll_with_delta(vec2(0.0, -delta));
+            }
             paint_contents(ui);
         });
 }
@@ -2091,6 +2098,9 @@ pub(crate) fn show(
             _ => None,
         }).fold(0_i32, i32::saturating_add)
     } else { 0 };
+    let page = if steam_skin && ready && !presses.iter().any(|&(press, _)| press == Press::B) {
+        modals::review_page_key(ui)
+    } else { 0 };
     let y = inner.top();
 
     // ---- Header + Drive Location badge ----
@@ -2151,7 +2161,7 @@ pub(crate) fn show(
         // One reading surface, with no buttons or nested scrolling. Reflow to
         // the width actually offered by egui (including a reserved scrollbar).
         files_ui.set_clip_rect(modal_clip);
-        review_scroller(&mut files_ui, body.reading, reading_id, scroll, s, |ui| {
+        review_scroller(&mut files_ui, body.reading, reading_id, scroll, page, s, |ui| {
             let width = ui.available_width().max(1.0);
             let columns = ((width - gap) / 2.0).max(1.0);
             let note = ui.painter().layout(note_text.clone(), w::font(15.5 * s), note_color,
@@ -2235,7 +2245,7 @@ pub(crate) fn show(
             let list_h = ideal.max(file_row_h).min(avail_files_h);
             let clip = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), list_h));
             files_ui.set_clip_rect(body.reading.intersect(modal_clip));
-            review_scroller(&mut files_ui, clip, reading_id, scroll, s, |ui| {
+            review_scroller(&mut files_ui, clip, reading_id, scroll, page, s, |ui| {
                 session.reading.reflow(false, ui.available_width(), s, 0.0);
                 paint_conflict_content(ui, &session.report, &mut session.reading, s, t.text, t.text_dim, t.accent);
             });
@@ -2312,14 +2322,16 @@ pub(crate) fn show(
     if discarded { session.reset_controls(frame); }
     let ready = ready && !discarded;
     let hardware = if input_visible && input_pass && !discarded {
-        session.choose_presented_frame_press(presses, frame, ready,
+        session.choose_presented_frame_press(presses, frame, ready && page == 0,
             Some(visible_controls.as_slice()), || {
                 nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
             })
     } else { None };
     let clicked = if ready { clicked } else { None };
-    let chosen = apply_review_pointer(session, hardware, hardware_activation, clicked, frame);
-    if clicked.is_some() || hardware_activation {
+    // Keep the existing Back/Cancel veto. Paging cannot stage a source or
+    // spend a coincident affirmative release or click.
+    let chosen = apply_review_pointer(session, hardware, hardware_activation || page != 0, clicked, frame);
+    if clicked.is_some() || hardware_activation || page != 0 {
         ui.ctx().request_repaint();
     }
 
@@ -2963,7 +2975,7 @@ mod tests {
         for frame in 0..40 {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), time: Some(frame as f64 / 60.0),
                 ..Default::default() }, |ui| review_scroller(ui, area, Id::new("w46-scroll"),
-                    if frame > 0 { 2 } else { 0 }, 1.0, |ui| paint_conflict_content(ui, &report,
+                    if frame > 0 { 2 } else { 0 }, 0, 1.0, |ui| paint_conflict_content(ui, &report,
                         &mut reading, 1.0, Color32::WHITE, Color32::GRAY, Color32::BLUE)));
             for shape in &out.shapes {
                 if let egui::Shape::Text(t) = &shape.shape {
@@ -3166,7 +3178,7 @@ mod tests {
                     assert!((pinned.bottom() - footer_top).abs() < 0.01 && footer_top < inner.bottom());
                     let painter = ui.painter().with_clip_rect(pinned);
                     paint_review_note(&painter, pinned.min, s, "!", galley, Color32::WHITE);
-                    review_scroller(ui, body.reading, Id::new("w46-fixture-reading"), 0, s, |ui| {
+                    review_scroller(ui, body.reading, Id::new("w46-fixture-reading"), 0, 0, s, |ui| {
                         reading.reflow(true, ui.available_width(), s, 0.0);
                         paint_conflict_content(ui, &next, &mut reading, s, Color32::WHITE, Color32::GRAY, Color32::BLUE);
                     });
@@ -3193,8 +3205,10 @@ mod tests {
 
     #[test]
     fn w36_cloud_overflow_scrolls_full_note_without_moving_source_or_footer() {
-        let note = "Gerät: sehr langer Gerätename ohne Abkürzung / 2026-12-28 23:59:59 GMT+13:45.                     磁盘副本暂不可用。 Wait for the original request to finish; no save was changed. ".repeat(22);
-        for s in [1.0_f32, 1.42, 1.5] {
+        let note = "Устройство: длинное имя устройства / 2026-12-28 23:59:59 GMT+13:45. 磁盘副本暂不可用。 Wait for the original request to finish; no save was changed. ".repeat(22);
+        for (s, keyboard) in [1.0_f32, 1.25, 1.42, 1.5].into_iter()
+            .flat_map(|scale| [(scale, false), (scale, true)])
+        {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
             let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 560.0));
@@ -3205,9 +3219,18 @@ mod tests {
             let mut tail_seen = false;
             for frame in 0..90 {
                 let mut viewport = Rect::ZERO;
+                let events = if keyboard && frame > 0 {
+                    vec![egui::Event::Key {
+                        key: egui::Key::PageDown, physical_key: Some(egui::Key::PageDown),
+                        pressed: frame % 2 == 0, repeat: false, modifiers: egui::Modifiers::NONE,
+                    }]
+                } else { Vec::new() };
                 let mut out = ctx.run_ui(egui::RawInput {
-                    screen_rect: Some(view), time: Some(frame as f64 / 60.0), ..Default::default()
+                    screen_rect: Some(view), focused: true, events,
+                    time: Some(frame as f64 / 60.0), ..Default::default()
                 }, |ui| {
+                    let _ = super::super::input::keyboard(ui.ctx(), false);
+                    let page = modals::review_page_key(ui);
                     let note = ui.painter().layout(note.clone(), w::font(15.5 * s), Color32::WHITE,
                         inner.width() - 46.0 * s);
                     assert!(!note.elided);
@@ -3221,7 +3244,7 @@ mod tests {
                     ui.painter().rect_filled(sources, 0.0, Color32::BLUE);
                     ui.painter().rect_filled(footer, 0.0, Color32::RED);
                     review_scroller(ui, viewport, Id::new("w36-synthetic-overflow"),
-                        if frame == 0 { 0 } else { 3 }, s, |ui| {
+                        if keyboard || frame == 0 { 0 } else { 3 }, page, s, |ui| {
                             let (_, region) = ui.allocate_space(vec2(inner.width() - 20.0 * s, note.size().y + 6.0 * s));
                             paint_review_note(ui.painter(), region.min, s, "!", note, Color32::WHITE);
                         });
@@ -3241,7 +3264,7 @@ mod tests {
                 out.textures_delta.clear();
                 if tail_seen { break; }
             }
-            assert!(tail_seen, "every wrapped line must be readable with the controls outside the scroll clip at {s}");
+            assert!(tail_seen, "wrapped tail must be readable at {s}, keyboard={keyboard}");
         }
     }
 
@@ -3333,6 +3356,38 @@ mod tests {
             }).expect("timestamp painted");
             assert!(!text.galley.elided, "timestamp must fit the measured value column");
             assert!(compare.contains_rect(Rect::from_min_size(text.pos, text.galley.size())));
+        }
+    }
+
+    #[test]
+    fn w50_cloud_compare_wraps_long_localized_device_and_timestamp_without_overlap() {
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let theme = ui::Theme::daylight();
+            let stamp = "2026年12月29日 星期二 23:59:59，协调世界时偏移 +08:00";
+            let device = "Внутреннее хранилище тестового устройства с очень длинным названием";
+            let mut compare = Rect::ZERO;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let width = 250.0;
+                let rows = layout_meta_rows(ui.painter(), &theme, s, width, &[
+                    ("上次修改时间", stamp.to_owned()), ("Устройство", device.to_owned()),
+                ]);
+                compare = Rect::from_min_size(pos2(8.0, 8.0), vec2(width, meta_card_height(s, &rows)));
+                paint_meta_card(ui.painter(), &theme, s, true, compare, "", "Local", &rows, theme.accent);
+            });
+            out.textures_delta.clear();
+            let drawn = |wanted| out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text.as_str() == wanted => {
+                    assert!(t.galley.rows.len() > 1 && !t.galley.elided);
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            }).expect("complete multiline value");
+            let modified = drawn(stamp);
+            let location = drawn(device);
+            assert!(compare.contains_rect(modified) && compare.contains_rect(location));
+            assert!(modified.bottom() <= location.top());
         }
     }
 
