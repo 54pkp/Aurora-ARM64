@@ -4009,6 +4009,23 @@ impl BigPicture {
             || self.shortcut_picker.is_some() || self.guide_chord_sheet
     }
 
+    // The native QAM painter owns the real BigPicture while it is temporarily
+    // taken out of SteamApp. Never infer this scope from app.bigpicture there.
+    #[cfg(target_os = "linux")]
+    fn replay_navigation_launcher(&self, app: &SteamApp, ctx: &egui::Context) -> bool {
+        self.active && self.playback == Playback::Idle && !self.in_game()
+            && app.state.playing.is_none() && app.state.launching.is_none()
+            && !app.demo && !app.exiting && !app.recording_private_surface()
+            && !self.recording_drawer_blocked() && self.menu.is_none()
+            && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none()
+            && !self.chat_emoticon_picker
+            && matches!(self.focus_arbitrator.active_layer(), focus_arbitrator::ForegroundLayer::LauncherBase
+                | focus_arbitrator::ForegroundLayer::RightQam)
+            && ctx.viewport_id() == egui::ViewportId::ROOT && handoff::focused(ctx)
+            && ctx.current_pass_index() == 0 && !ctx.will_discard()
+            && signed_recording_owner(app).is_some()
+    }
+
     fn can_restore_qam(&self) -> bool {
         self.active && !self.in_game() && self.playback == Playback::Idle
             && self.menu.is_none() && self.quick_access.is_none()
@@ -6063,7 +6080,10 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                         Ok(duration_ms) => {
                             let key = crate::app::ReplayFeedbackKey::new(scope.account, scope.app_id,
                                 scope.session, app.state.launch_epoch, receipt.job_id);
-                            notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"), Some(key)));
+                            if let Some(asset) = verified {
+                                notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"),
+                                    Some((key, asset.clone()))));
+                            }
                         }
                         Err(reason) => notices.push((t!("Recording"), reason.message().to_owned(), None)),
                     }
@@ -6086,8 +6106,8 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         (notices, mode, saving_before_drain)
     };
     for (title, body, replay_key) in notices {
-        if let Some(key) = replay_key {
-            app.toast_verified_replay(now, key, title, body);
+        if let Some((key, asset)) = replay_key {
+            app.toast_verified_replay(now, key, asset, title, body);
         } else {
             app.toast(now, title, body);
         }

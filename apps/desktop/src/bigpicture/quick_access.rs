@@ -9657,7 +9657,13 @@ fn steam_quick_settings_rows(
         free &= !controls.show_mic_mute(rows, bp, f, step, free && audio_ready);
         free &= !controls.show_mixer(rows, bp, f, step, free && audio_ready);
         rows.active = rows_were_active && !revealing;
+        let recording_page_before = bp.page_focus_epoch;
         free &= !recording.show(rows, bp, f, free, drawer_instance, drawer_visit);
+        if bp.page_focus_epoch != recording_page_before && matches!(bp.page(), Page::Media(_)) {
+            *action_admitted = true;
+            rows.active = rows_were_active;
+            return true; // successful explicit recording navigation closes the drawer
+        }
         if action.is_none() && accepts_quick_writes && !free && !revealing { *action_admitted = true; }
         draw_offline_switch(rows, bp, f, free);
         rows.active = rows_were_active;
@@ -10473,12 +10479,139 @@ fn draw_qam_covered_replay_row(
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayNavRowKey {
+    receipt: crate::app::ReplayFeedbackKey,
+    drawer: u64,
+    visit: u64,
+    page: u64,
+    viewport: egui::ViewportId,
+    rect: [u32; 4],
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct ReplayNavGesture {
+    gate: QamPresentedGate<ReplayNavRowKey>,
+    pointer: Option<ReplayNavRowKey>,
+    focused: Option<(ReplayNavRowKey, u64)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ReplayNavGesture {
+    fn observe(&mut self, key: Option<ReplayNavRowKey>, frame: u64) -> bool {
+        if key.is_none() || frame < self.gate.last_frame
+            || frame > self.gate.last_frame.saturating_add(1)
+            || self.pointer.is_some_and(|old| Some(old) != key)
+            || self.focused.is_some_and(|(old, _)| Some(old) != key) {
+            self.pointer = None;
+            self.focused = None;
+        }
+        self.gate.observe(key, frame)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn draw_replay_navigation_row(rows: &mut DrawerRows<'_>, gesture: &mut ReplayNavGesture,
+    mut key: ReplayNavRowKey, eligible: bool) -> bool {
+    let label = t!("Media");
+    let ctx = rows.ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let s = rows.s;
+    let width = rows.span.span() + 2.0*steam_skin_panels::QAM_CONTENT_PAD_X*s;
+    let (pad, icon_w, galley) = manual_caption_size(rows.ui.painter(), width, s, label);
+    let rect = steam_qam_field_rect(rows, (galley.size().y + 18.0*s).max(48.0*s)/s);
+    key.rect = [rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits);
+    let full = manual_whole_row(rect, rows.clip, rows.ui.clip_rect());
+    let enabled = eligible && rows.active && rows.ui.is_enabled() && !ctx.will_discard();
+    let interactive = enabled && full.is_some() && rows.ui.is_visible();
+    let armed = gesture.observe(interactive.then_some(key), frame);
+    // Clipped rows may reveal/scroll but never activate.
+    let hit = enabled.then(|| rows.focus.item(rows.ui, qa_id("recording-media-receipt"),
+        rect, full.unwrap_or(Rect::NOTHING), rows.place));
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    let prior_focus = gesture.focused.is_some_and(|(old, at)|
+        old == key && at.checked_add(1) == Some(frame));
+    if focused { rows.focus.hide_ring(); }
+    let (pressed, down, released, origin, position) = rows.ui.input(|i| {
+        let p = &i.pointer;
+        (p.primary_pressed(), p.primary_down(), p.primary_released(), p.press_origin(), p.interact_pos())
+    });
+    let pointer_busy = pressed || down || released;
+    let activated = hit.as_ref().is_some_and(|hit| hit.activated);
+    let clicked = hit.as_ref().and_then(|hit| hit.response.as_ref()).is_some_and(|r| r.clicked());
+    if pressed && interactive && armed && origin.is_some_and(|p| rect.contains(p)) {
+        gesture.pointer = Some(key);
+    }
+    // A drag off, clipping, replacement or old release cannot carry intent.
+    if !pointer_busy || down && position.is_none_or(|p| !rect.contains(p)) { gesture.pointer = None; }
+    let pointer_ok = released && clicked && interactive && armed
+        && position.is_some_and(|p| rect.contains(p)) && gesture.pointer == Some(key);
+    if released { gesture.pointer = None; }
+    let pad_ok = !pointer_busy && activated && focused && prior_focus && interactive && armed;
+    gesture.focused = (interactive && focused).then_some((key, frame));
+    let accept = pointer_ok || pad_ok;
+    if accept { gesture.gate.spend(frame); }
+    else if gesture.gate.presented(frame, interactive, !pointer_busy && !activated)
+        || interactive && !armed && (released || activated) {
+        ctx.request_repaint();
+    }
+    let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
+    if visible.is_positive() {
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let mut painter = rows.ui.painter().with_clip_rect(visible);
+        if !enabled { painter.set_opacity(rows.ui.opacity() * 0.55); }
+        if focused {
+            steam_skin_panels::paint_qam_focused_surface(&painter, rect,
+                paint::radius(rect.width().min(rect.height())*0.5), s);
+        } else { steam_skin_panels::paint_qam_field_surface(&painter, rect, false, s); }
+        paint::line(&painter, pos2(rect.left()+pad, rect.center().y), Align2::LEFT_CENTER,
+            icons::IMAGE, w::font(19.0*s), palette.text_primary, icon_w);
+        paint::line_galley(&painter,pos2(rect.left()+pad+icon_w,rect.center().y),
+            Align2::LEFT_CENTER,label,galley,palette.text_primary);
+    }
+    accept
+}
+
+#[test]
+fn w52_replay_media_gesture_never_rebinds_new_job_or_visit() {
+    let mut key = ReplayNavRowKey {
+        receipt: crate::app::ReplayFeedbackKey::new(11, 22, 33, 44, 55),
+        drawer: 4, visit: 5, page: 6, viewport: egui::ViewportId::ROOT, rect: [1,2,3,4],
+    };
+    let mut gesture = ReplayNavGesture::default();
+    assert!(!gesture.observe(Some(key), 10));
+    assert!(gesture.gate.presented(10, true, true));
+    assert!(gesture.observe(Some(key), 11));
+    gesture.pointer = Some(key);
+    gesture.focused = Some((key, 11));
+    key.receipt = crate::app::ReplayFeedbackKey::new(11, 22, 33, 44, 56);
+    assert!(!gesture.observe(Some(key), 12));
+    assert!(gesture.pointer.is_none() && gesture.focused.is_none());
+    assert!(gesture.gate.presented(12, true, true));
+    assert!(gesture.observe(Some(key), 13));
+    gesture.pointer = Some(key);
+    key.rect[0] = 2;
+    assert!(!gesture.observe(Some(key), 13));
+    assert!(gesture.pointer.is_none());
+    key.visit += 1;
+    assert!(!gesture.observe(Some(key), 14));
+    assert!(gesture.gate.presented(14, true, true));
+    assert!(gesture.observe(Some(key), 15));
+    gesture.pointer = Some(key);
+    assert!(!gesture.observe(Some(key), 18)); // hidden frames break the press lease
+    assert!(gesture.pointer.is_none());
+    assert!(!gesture.observe(None, 19));
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct SteamQamRecording {
     toggle: QamPresentedGate<QamRecordingButtonKey>,
     cancel: QamPresentedGate<QamRecordingButtonKey>,
     confirm: QamPresentedGate<QamRecordingButtonKey>,
     replay: QamCoveredReplayGesture,
+    replay_nav: ReplayNavGesture,
     replay_notice: Option<(QamRecordingSession, std::time::Instant,
         Option<crate::app::client_lifecycle::RecentRecordingState>, &'static str)>,
     review: Option<SteamQamRecordingReview>,
@@ -10506,6 +10639,7 @@ impl SteamQamRecording {
         self.cancel = QamPresentedGate::default();
         self.confirm = QamPresentedGate::default();
         self.replay.retire_presentation();
+        self.replay_nav = ReplayNavGesture::default();
         self.replay_notice = None;
         if app.recording_ui.is_reviewing(crate::app::client_lifecycle::RecordingSurface::QuickAccess) {
             app.recording_ui.cancel_unconfirmed();
@@ -10640,6 +10774,32 @@ impl SteamQamRecording {
         // A real result is separate from the request admission. Never label
         // the accepted SaveManual call as a saved clip.
         draw_qam_recording_receipt(rows, info);
+        // HUD is passive. Only this dedicated native row can navigate, after
+        // the same original game has actually exited and this drawer owns input.
+        let nav = bp.replay_navigation_launcher(f.app, &ctx).then(||
+            f.app.replay_navigation().map(|proof| (proof.key, proof.asset.duration_ms))).flatten();
+        if let Some((receipt, duration_ms)) = nav {
+            let seconds = qam_clip_seconds(duration_ms);
+            draw_qam_recording_note(rows, &t!("Clip saved locally ({seconds}s)", seconds = seconds));
+            let key = ReplayNavRowKey { receipt, drawer, visit, page: page_epoch,
+                viewport: ctx.viewport_id(), rect: [0;4] };
+            let nav_eligible = owns_input && action_free && !control.reviewing
+                && !control.awaiting_return && !control.review_elsewhere
+                && bp.focus_arbitrator.active_layer() == super::focus_arbitrator::ForegroundLayer::RightQam;
+            if draw_replay_navigation_row(rows, &mut self.replay_nav, key, nav_eligible) {
+                // Revalidate the exact original receipt, owner and public
+                // launcher scope at the committing edge, not the label.
+                if nav_eligible && page_epoch == bp.page_focus_epoch
+                    && super::screens::media::open_replay_media(bp, f, &ctx, receipt) {
+                    rows.focus.take_press();
+                    play_sound(&ctx, bp, f, Cue::Confirm);
+                    return true;
+                }
+                rows.focus.take_press();
+                ctx.request_repaint();
+                return true;
+            }
+        } else { self.replay_nav = ReplayNavGesture::default(); }
         if control.reviewing || control.awaiting_return || control.review_elsewhere {
             if control.awaiting_return { rows.note(t!("Return to the game to start recording")); }
             if control.reviewing {
