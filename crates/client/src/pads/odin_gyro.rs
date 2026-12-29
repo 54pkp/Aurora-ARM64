@@ -10,12 +10,54 @@ pub enum OdinGyroStatus {
     Reporting,
 }
 
+/// Session-local zero-rate estimate for the activity display only. No
+/// hardware timing, persistent calibration or game binding is granted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OdinGyroCalibration {
+    Idle,
+    /// Still awaiting fresh, changing gyro and gravity observations.
+    Waiting,
+    /// A movement interrupted the stationary interval.
+    Moving,
+    Sampling {
+        collected: usize,
+        target: usize,
+    },
+    Applied {
+        offset_deg_s: [f32; 3],
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OdinGyroCalibrationAction {
+    Inspect,
+    Start,
+    Cancel,
+    Clear,
+}
+
+/// Does not start a reader or renew consent. Use alongside odin_gyro_sample.
+/// Cancel leaves the last completed estimate intact. Clear discards it.
+pub fn odin_gyro_calibration(
+    generation: u64,
+    action: OdinGyroCalibrationAction,
+) -> Option<OdinGyroCalibration> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return managed::calibration(generation, action);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = (generation, action);
+        None
+    }
+}
+
 /// A single changed rate report for the explicitly selected activity test.
 /// Axes are the Deck protocol's X/Y/Z, not calibrated handset orientation.
 /// host_event_ns is CLOCK_MONOTONIC at read readiness, never an IMU clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OdinGyroSample {
     pub generation: u64,
+    /// Corrected only by an estimate completed in this activity test.
     pub degrees_per_second: [f32; 3],
     pub received_at: std::time::Instant,
     pub host_event_ns: u64,
@@ -59,8 +101,12 @@ pub fn odin_gyro_status() -> Option<OdinGyroStatus> {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod evidence {
-    use super::{OdinGyroSample, OdinGyroStatus};
+    use super::{
+        OdinGyroCalibration as State, OdinGyroCalibrationAction as Action, OdinGyroSample,
+        OdinGyroStatus,
+    };
     use crate::pads::GYRO_REPORT_MAX_AGE;
+    use crate::pads::gyro::{CalibrationSampleOutcome, GyroCalibrator};
     use std::time::Duration;
     use std::time::Instant;
 
@@ -74,6 +120,7 @@ mod evidence {
         changed: Option<Instant>,
         event: Option<[i16; 3]>,
         single: bool,
+        gravity: Option<[f32; 3]>,
         window_start: Option<Instant>,
     }
 
@@ -83,6 +130,15 @@ mod evidence {
             &mut self,
             input: &mut impl std::io::Read,
             start: Instant,
+        ) -> Option<(OdinGyroStatus, Instant)> {
+            self.drain_for_test(input, start, false)
+        }
+
+        pub(super) fn drain_for_test(
+            &mut self,
+            input: &mut impl std::io::Read,
+            start: Instant,
+            calibrating: bool,
         ) -> Option<(OdinGyroStatus, Instant)> {
             use std::io::ErrorKind;
             // The previous complete drain bounds the age conservatively.
@@ -95,13 +151,22 @@ mod evidence {
             if since.is_none() {
                 *self = Self::default();
             }
-            // hidraw delivers indivisible reports. Inspect only the framing
-            // and signed gyro triple, never parse controls or retain packets.
+            // Never parse controls. Only explicit zero estimation needs the
+            // gravity triple in the same report, only until observation.
+            self.gravity = None;
             self.event = None;
             let mut bytes = [0; 65];
             for count in 0..128 {
                 match input.read(&mut bytes) {
                     Ok(64) if bytes[..4] == [1, 0, 9, 64] => {
+                        if calibrating && count == 0 && since.is_some() {
+                            // InputPlumber v0.83.0 drivers/steam_deck/{hid_report,mod}.rs:
+                            // signed +/-2g, 16384 LSB/g; target stores X, -Z, Y.
+                            let [x, neg_z, y] = [24usize, 26, 28].map(|i| {
+                                f32::from(i16::from_le_bytes([bytes[i], bytes[i + 1]])) / 16384.
+                            });
+                            self.gravity = Some([x, y, -neg_z]);
+                        }
                         if let Some(at) = since
                             && !self.accept(&bytes[..64], at)
                         {
@@ -114,6 +179,7 @@ mod evidence {
                         self.single = count == 1;
                         if !self.single {
                             self.event = None;
+                            self.gravity = None;
                         }
                         self.window_start = since;
                         self.drained = Some(start);
@@ -170,13 +236,165 @@ mod evidence {
         [f32::from(pitch), f32::from(roll), -f32::from(yaw)].map(|v| v * (2000.0 / 32768.0))
     }
 
+    struct Window {
+        first_rate: [f32; 3],
+        first_g: [f32; 3],
+        last_g: [f32; 3],
+        last_at: Instant,
+    }
+
+    struct Estimate {
+        meter: GyroCalibrator,
+        state: State,
+        started: Option<Instant>,
+        window: Option<Window>,
+    }
+
+    impl Default for Estimate {
+        fn default() -> Self {
+            Self {
+                meter: GyroCalibrator::new(true),
+                state: State::Idle,
+                started: None,
+                window: None,
+            }
+        }
+    }
+
+    fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+        (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+    }
+
+    impl Estimate {
+        fn interrupt(&mut self, state: State) {
+            self.window = None;
+            self.meter.cancel();
+            self.state = state;
+        }
+
+        fn expire(&mut self, now: Instant) {
+            if self
+                .window
+                .as_ref()
+                .is_some_and(|w| now.saturating_duration_since(w.last_at) >= GYRO_REPORT_MAX_AGE)
+            {
+                self.interrupt(State::Waiting);
+            }
+        }
+
+        // Feed the existing calibrator only a continuous quiet interval.
+        // Keep checking every packet for motion, including those arriving
+        // faster than the estimation cadence. Never count held values.
+        fn observe(&mut self, reports: &mut Reports, since: Instant, ready: Instant) {
+            let Some(started) = self.started else { return };
+            self.expire(ready);
+            let Some(g) = reports
+                .gravity
+                .take()
+                .filter(|_| since >= started && reports.single)
+            else {
+                self.interrupt(State::Waiting);
+                return;
+            };
+            let Some((_, raw)) = reports
+                .previous
+                .filter(|(_, r)| *r != [0; 3] && g != [0.; 3])
+            else {
+                self.interrupt(State::Waiting);
+                return;
+            };
+            let rate = degrees(raw);
+            // Conservative display-only acceptance: near 1 g, low angular
+            // speed and bounded excursions from the initial resting pose.
+            if (distance(g, [0.; 3]) - 1.).abs() > 0.05
+                || distance(rate, [0.; 3]) > 1.5
+                || self.window.as_ref().is_some_and(|w| {
+                    distance(w.first_rate, rate) > 0.5 || distance(w.first_g, g) > 0.02
+                })
+            {
+                self.interrupt(State::Moving);
+                return;
+            }
+            if reports.event.is_none() {
+                return;
+            }
+            let Some(window) = self.window.as_mut() else {
+                if self.meter.start().is_ok() {
+                    self.window = Some(Window {
+                        first_rate: rate,
+                        first_g: g,
+                        last_g: g,
+                        last_at: ready,
+                    });
+                }
+                return;
+            };
+            // 120 distinct observations spaced >= 16 ms (~2s minimum).
+            // A changing gyro alone cannot prove an active gravity channel.
+            if window.last_g == g
+                || ready.saturating_duration_since(window.last_at) < Duration::from_millis(16)
+            {
+                return;
+            }
+            window.last_g = g;
+            window.last_at = ready;
+            match self.meter.push_sample(rate) {
+                Ok(CalibrationSampleOutcome::Accepted { collected, target }) => {
+                    self.state = State::Sampling { collected, target }
+                }
+                Ok(CalibrationSampleOutcome::Completed(bias)) => {
+                    self.state = State::Applied {
+                        offset_deg_s: bias.offset_deg_s,
+                    };
+                    self.started = None;
+                    self.window = None;
+                }
+                _ => self.interrupt(State::Moving),
+            }
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct HostEvents {
+        estimate: Estimate,
+        generation: Option<u64>,
         last: Option<(Instant, u64)>,
         sample: Option<(OdinGyroSample, Instant)>,
     }
 
     impl HostEvents {
+        pub(super) fn calibrating(&self) -> bool {
+            self.estimate.started.is_some()
+        }
+
+        pub(super) fn control(&mut self, action: Action, now: Instant) -> State {
+            let e = &mut self.estimate;
+            e.expire(now);
+            match action {
+                Action::Start if e.started.is_none() => {
+                    e.started = Some(now);
+                    e.interrupt(State::Waiting);
+                }
+                Action::Cancel if e.started.is_some() => {
+                    let bias = e.meter.bias();
+                    e.started = None;
+                    e.interrupt(if bias.calibrated {
+                        State::Applied {
+                            offset_deg_s: bias.offset_deg_s,
+                        }
+                    } else {
+                        State::Idle
+                    });
+                }
+                Action::Clear => {
+                    *e = Estimate::default();
+                    self.sample = None;
+                }
+                _ => {}
+            }
+            e.state
+        }
+
         pub(super) fn observe(
             &mut self,
             reports: &mut Reports,
@@ -186,10 +404,11 @@ mod evidence {
             drained_at: Instant,
         ) -> bool {
             let Some(since) = reports.window_start else {
-                self.sample = None;
+                *self = Self::default();
                 return false;
             };
             if generation == 0
+                || self.generation.is_some_and(|old| old != generation)
                 || ns == 0
                 || self.last.is_some_and(|(at, stamp)| {
                     // Poll timeouts can bound readiness, never bridge a lost stream.
@@ -204,10 +423,12 @@ mod evidence {
                     .checked_duration_since(ready)
                     .is_none_or(|age| age > Duration::from_millis(20))
             {
-                self.sample = None;
+                *self = Self::default();
                 return false;
             }
+            self.generation = Some(generation);
             self.last = Some((ready, ns));
+            self.estimate.observe(reports, since, ready);
             // Discard any unconsumed observation on a backlog or neutral
             // transition. Identical forwarded frames never renew it.
             if !reports.single || reports.previous.is_none_or(|(_, axes)| axes == [0; 3]) {
@@ -216,7 +437,7 @@ mod evidence {
                 self.sample = Some((
                     OdinGyroSample {
                         generation,
-                        degrees_per_second: degrees(raw),
+                        degrees_per_second: self.estimate.meter.bias().apply(degrees(raw)),
                         received_at: ready,
                         host_event_ns: ns,
                     },
@@ -326,7 +547,7 @@ pub(super) mod managed {
         found
     }
 
-    fn prove(target: DeckTarget) -> Option<(DeckHidraw, DeckTarget)> {
+    fn prove(target: DeckTarget) -> Option<(DeckHidraw, DeckTarget, bool)> {
         let raw = unique_raw()?;
         let property = |key| {
             inputplumber_read(&[
@@ -343,8 +564,12 @@ pub(super) mod managed {
         let buttons = node("gpio-keys-paddles")?.0;
         let pad = node("AYN Odin3 Gamepad")?.0;
         let paths = property("SourceDevicePaths")?;
+        let caps = property("Capabilities")?;
+        let has_gravity = caps
+            .split_ascii_whitespace()
+            .any(|p| p == "\"Accelerometer:Center\"");
         if !matched_sources(&paths, pad.to_str()?, buttons.to_str()?)
-            || !property("Capabilities")?
+            || !caps
                 .split_ascii_whitespace()
                 .any(|p| p == "\"Gyroscope:Center\"")
             || property("SourceDevicePaths")?.trim() != paths.trim()
@@ -363,7 +588,7 @@ pub(super) mod managed {
         {
             return None;
         }
-        Some((raw, target))
+        Some((raw, target, has_gravity))
     }
 
     static TEST_REQUEST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
@@ -389,6 +614,22 @@ pub(super) mod managed {
         }
     }
 
+    pub(super) fn calibration(
+        expected: u64,
+        action: super::OdinGyroCalibrationAction,
+    ) -> Option<super::OdinGyroCalibration> {
+        let shared = STREAM.lock().ok()?.as_ref()?.upgrade()?;
+        let mut stream = shared.lock().ok()?;
+        if expected != stream.generation
+            || generation()? != expected
+            || !stream.has_gravity
+            || !stream.active(Instant::now())
+        {
+            return None;
+        }
+        Some(stream.events.control(action, Instant::now()))
+    }
+
     pub(super) fn end_test(generation: u64) {
         if let Ok(mut request) = TEST_REQUEST.lock()
             && request.is_some_and(|(id, _)| id == generation)
@@ -407,6 +648,7 @@ pub(super) mod managed {
     struct Stream {
         generation: u64,
         deadline: Instant,
+        has_gravity: bool,
         events: HostEvents,
         status: (OdinGyroStatus, Instant),
         stopped: bool,
@@ -467,7 +709,7 @@ pub(super) mod managed {
             if n != 1 || fd.revents != libc::POLLIN {
                 return None;
             }
-            let status = reports.drain(&mut file, ready)?;
+            let status = reports.drain_for_test(&mut file, ready, state.events.calibrating())?;
             let after = Instant::now();
             if !state.active(after) || !Reader::readable(raw) {
                 return None;
@@ -490,12 +732,18 @@ pub(super) mod managed {
         target: DeckTarget,
         file: File,
         proven: Instant,
+        has_gravity: bool,
         reports: Reports,
         stream: Option<Arc<Mutex<Stream>>>,
     }
 
     impl Reader {
-        fn open(raw: DeckHidraw, target: DeckTarget, proven: Instant) -> Option<Self> {
+        fn open(
+            raw: DeckHidraw,
+            target: DeckTarget,
+            proven: Instant,
+            has_gravity: bool,
+        ) -> Option<Self> {
             if proven.elapsed() >= LEASE || probe_deck_hidraw(&raw.device)? != raw {
                 return None;
             }
@@ -521,6 +769,7 @@ pub(super) mod managed {
                 target,
                 file,
                 proven,
+                has_gravity,
                 stream: None,
                 reports: Reports::default(),
             })
@@ -586,6 +835,7 @@ pub(super) mod managed {
             let shared = Arc::new(Mutex::new(Stream {
                 generation: self.generation,
                 deadline,
+                has_gravity: self.has_gravity,
                 events: HostEvents::default(),
                 status: (OdinGyroStatus::Waiting, now),
                 stopped: false,
@@ -634,7 +884,7 @@ pub(super) mod managed {
     enum Proof {
         Absent,
         Failed,
-        Verified(DeckHidraw, DeckTarget),
+        Verified(DeckHidraw, DeckTarget, bool),
     }
 
     #[derive(Default)]
@@ -663,19 +913,20 @@ pub(super) mod managed {
                     result => {
                         self.pending = None;
                         self.reader = match (result, self.checked) {
-                            (Ok(Proof::Verified(raw, target)), Some(at))
+                            (Ok(Proof::Verified(raw, target, has_gravity)), Some(at))
                                 if at.elapsed() < LEASE =>
                             {
                                 self.identified = true;
                                 if let Some(mut reader) = self.reader.take()
                                     && reader.raw == raw
                                     && reader.target == target
+                                    && reader.has_gravity == has_gravity
                                     && reader.current()
                                 {
                                     reader.proven = at;
                                     Some(reader)
                                 } else {
-                                    Reader::open(raw, target, at)
+                                    Reader::open(raw, target, at, has_gravity)
                                 }
                             }
                             (Ok(Proof::Absent), _) => {
@@ -697,9 +948,11 @@ pub(super) mod managed {
                     .name("odin-gyro-proof".into())
                     .spawn(move || {
                         let proof = match deck_target_with(inputplumber_read) {
-                            Some(target) => prove(target).map_or(Proof::Failed, |(raw, target)| {
-                                Proof::Verified(raw, target)
-                            }),
+                            Some(target) => {
+                                prove(target).map_or(Proof::Failed, |(raw, target, has_gravity)| {
+                                    Proof::Verified(raw, target, has_gravity)
+                                })
+                            }
                             None => Proof::Absent,
                         };
                         let _ = tx.send(proof);
@@ -762,6 +1015,150 @@ mod tests {
             b[30 + 2 * i..32 + 2 * i].copy_from_slice(&v.to_le_bytes());
         }
         b
+    }
+
+    struct Trial {
+        events: super::evidence::HostEvents,
+        reports: Reports,
+        now: Instant,
+        seq: u32,
+    }
+
+    impl Trial {
+        fn new() -> Self {
+            let now = Instant::now();
+            let mut reports = Reports::default();
+            reports
+                .drain(&mut Feed::one(frame(0, [1; 3])), now)
+                .unwrap();
+            reports
+                .drain(&mut Feed::one(frame(1, [1; 3])), now)
+                .unwrap();
+            Self {
+                events: Default::default(),
+                reports,
+                now,
+                seq: 1,
+            }
+        }
+
+        fn action(
+            &mut self,
+            action: super::OdinGyroCalibrationAction,
+        ) -> super::OdinGyroCalibration {
+            self.events.control(action, self.now)
+        }
+
+        fn next(&mut self, gyro: [i16; 3], gravity: [i16; 3], millis: u64) {
+            self.now += Duration::from_millis(millis);
+            self.seq += 1;
+            let mut packet = frame(self.seq, gyro);
+            for (index, axis) in gravity.into_iter().enumerate() {
+                packet[24 + index * 2..26 + index * 2].copy_from_slice(&axis.to_le_bytes());
+            }
+            self.reports
+                .drain_for_test(&mut Feed::one(packet), self.now, self.events.calibrating())
+                .unwrap();
+            assert!(self.events.observe(
+                &mut self.reports,
+                7,
+                self.now,
+                u64::from(self.seq),
+                self.now
+            ));
+        }
+
+        fn rest(&mut self, n: u32, ms: u64) {
+            for _ in 0..n {
+                let delta = if self.seq % 2 == 0 { 1 } else { -1 };
+                self.next([3 + delta, 4, 5], [delta, 0, 16384], ms);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_odin_gyro_estimate_applies_only_to_this_test_and_cancels_safely() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*};
+        let mut t = Trial::new();
+        t.rest(130, 16);
+        assert_eq!(t.action(Inspect), Idle);
+        assert_eq!(t.action(Start), Waiting);
+        t.rest(120, 16);
+        assert_eq!(
+            t.action(Inspect),
+            Sampling {
+                collected: 119,
+                target: 120
+            }
+        );
+        t.rest(1, 16);
+        let scale = 2000.0 / 32768.;
+        let applied = Applied {
+            offset_deg_s: [3. * scale, 5. * scale, -4. * scale],
+        };
+        assert_eq!(t.action(Inspect), applied);
+        assert!(!t.events.calibrating());
+        assert_eq!(t.action(Cancel), applied);
+        t.next([3, 4, 5], [0; 3], 16);
+        assert_eq!(t.events.take(7, t.now).unwrap().degrees_per_second, [0.; 3]);
+        assert_eq!(t.action(Start), Waiting);
+        t.rest(5, 16);
+        assert_eq!(t.action(Cancel), applied);
+        assert_eq!(t.action(Clear), Idle);
+        assert!(t.events.take(7, t.now).is_none());
+        t.next([3, 4, 5], [0; 3], 16);
+        assert_eq!(
+            t.events.take(7, t.now).unwrap().degrees_per_second,
+            [3. * scale, 5. * scale, -4. * scale]
+        );
+    }
+
+    #[test]
+    fn w52_odin_gyro_estimate_rejects_stale_gravity_motion_and_transport_bursts() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*};
+        let mut t = Trial::new();
+        t.action(Start);
+        for i in 0..150 {
+            t.next([i % 2 + 1, 4, 5], [0, 0, 16384], 16);
+        }
+        assert_eq!(t.action(Inspect), Waiting);
+        t.next([2, 4, 5], [0; 3], 16);
+        assert_eq!(t.action(Inspect), Waiting);
+        t.rest(121, 1);
+        assert!(matches!(
+            t.action(Inspect),
+            Sampling {
+                collected: 1..=7,
+                ..
+            }
+        ));
+        t.next([4, 4, 5], [0, 16384, 0], 1);
+        assert_eq!(t.action(Inspect), Moving);
+        t.rest(12, 16);
+        t.next([90, 4, 5], [0, 0, 16384], 1);
+        assert_eq!(t.action(Inspect), Moving);
+        t.rest(10, 16);
+        assert!(matches!(t.action(Inspect), Sampling { .. }));
+        assert_eq!(
+            t.events.control(Inspect, t.now + GYRO_REPORT_MAX_AGE),
+            Waiting
+        );
+        assert_eq!(t.action(Cancel), Idle);
+    }
+
+    #[test]
+    fn w52_odin_gyro_estimate_fails_closed_on_reader_replacement_or_invalid_time() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*};
+        for (generation, ns) in [(8, 500), (7, 0)] {
+            let mut t = Trial::new();
+            t.action(Start);
+            t.rest(121, 16);
+            assert!(matches!(t.action(Inspect), Applied { .. }));
+            let next = t.now + Duration::from_millis(1);
+            assert!(!t.events.observe(&mut t.reports, generation, next, ns, next));
+            assert_eq!(t.action(Inspect), Idle);
+            assert!(t.events.take(7, next).is_none());
+        }
     }
 
     #[test]
