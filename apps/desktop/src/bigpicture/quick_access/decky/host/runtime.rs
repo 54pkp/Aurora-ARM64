@@ -8411,6 +8411,8 @@ mod tests {
             startup_timeout: Duration::from_secs(15),
             last_telemetry: Value::Null,
             last_telemetry_at: now,
+            telemetry_retry_at: None,
+            telemetry_attempt_frame: None,
             last_playback_appid: None,
             catalog_key: None,
             last_catalog_at: now,
@@ -8425,6 +8427,8 @@ mod tests {
             ctx: egui::Context::default(),
             loopback_view: None,
         };
+        assert!(host.telemetry_retry_at.is_none());
+        assert!(host.telemetry_attempt_frame.is_none());
         assert!(host.launch_options.scope().is_none());
         let review_id = local_bridge::REVIEW_ID;
         let until = now + Duration::from_secs(30);
