@@ -6588,6 +6588,8 @@ struct QamPerfEditFrame {
     fps_pad_scope: Option<Id>,
     fps_pad_hold: Option<QamFpsPadHold>,
     color_revision: Option<u64>,
+    gpu_proof: Option<perf_profile::GpuEditProof>,
+    gpu_rail: Option<(Id, Rect, Rect)>,
 }
 
 #[derive(Clone, Default)]
@@ -6610,7 +6612,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
             fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
-            color_revision: None,
+            color_revision: None, gpu_proof: None, gpu_rail: None,
         });
     });
 }
@@ -6633,10 +6635,31 @@ fn qam_perf_edit_profile(
                 frame.fps_keys_owned = false;
                 frame.fps_pad_scope = None;
                 frame.fps_pad_hold = None;
+                frame.gpu_proof = None;
+                frame.gpu_rail = None;
                 frame.profile = profile;
             }
         }
     });
+}
+
+fn qam_perf_gpu_proof(ctx: &egui::Context, proof: perf_profile::GpuEditProof) {
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if let Some(frame) = &mut gate.current {
+            if frame.gpu_proof.as_ref() != Some(&proof) {
+                frame.gpu_rail = None;
+                frame.rows.retain(|(item, _)| !is_gpu_perf_edit(*item));
+            }
+            frame.gpu_proof = Some(proof);
+        }
+    });
+}
+
+fn is_gpu_perf_edit(item: Id) -> bool {
+    ["perf-manual-gpu", "perf-gpu-select-supported", "perf-gpu-mhz",
+        "perf-manual-gpu-takeover", "perf-manual-gpu-retry"]
+        .into_iter().any(|key| item == qa_id(key))
 }
 
 fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
@@ -6672,13 +6695,17 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         );
         let full = enabled && field.is_finite() && field.is_positive() && clip.contains_rect(field);
         let is_color = item == qa_id("display-color-preset");
+        let is_gpu = is_gpu_perf_edit(item);
         let eligible = full && frame.input.eligible && !discard
-            && (!is_color || frame.color_revision.is_some());
+            && (!is_color || frame.color_revision.is_some())
+            && (!is_gpu || frame.gpu_proof.as_ref().is_some_and(|proof|
+                item == qa_id("perf-manual-gpu") || proof.writable()));
         let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
             before.number.checked_add(1) == Some(frame.number)
                 && before.owner == frame.owner && before.profile == frame.profile
                 && before.viewport == frame.viewport && before.rows.contains(&(item, field))
                 && (!is_color || before.color_revision == frame.color_revision)
+                && (!is_gpu || before.gpu_proof == frame.gpu_proof)
         });
         if eligible {
             frame.rows.push((item, field));
@@ -6842,6 +6869,9 @@ fn qam_perf_fps_edit<T>(
 
 fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {
     qam_perf_row_edit(rows, step, item, rect, hit).unwrap_or_else(|| {
+        if is_steam_skin(rows.ui.ctx()) && is_gpu_perf_edit(item) {
+            return 0; // no current managed GPU proof, no input authority
+        }
         if rows.active && (hit.activated || rect.intersect(rows.clip).is_positive()) {
             step.for_item(item, hit.activated)
         } else {
@@ -7063,6 +7093,10 @@ pub(super) fn qa_button(
         rows.s,
         &palette,
     );
+    if is_gpu_perf_edit(id) {
+        return qam_perf_row_edit(rows, Step { item: None, delta: 0 }, id, rect, &hit)
+            .is_some_and(|direction| direction > 1);
+    }
     hit.activated
 }
 
@@ -7497,7 +7531,10 @@ fn qa_notch_slider(
     if steam_skin && let Some(revision) = color_revision {
         return qam_color_rail_edit(rows, step, item, visible, bar, hit.focused, revision, count, selected);
     }
-    let guarded_perf_track = steam_skin && matches!(key, "perf-profile-scaling" | "perf-gpu-mhz" | "perf-profile-overlay");
+    if steam_skin && key == "perf-gpu-mhz" {
+        return qam_scoped_notch_rail_edit(rows, step, item, visible, bar, hit.focused, None, count, selected);
+    }
+    let guarded_perf_track = steam_skin && matches!(key, "perf-profile-scaling" | "perf-profile-overlay");
     let pointer = if guarded_perf_track {
         steam_perf_track_pointer(rows, visible, bar, key == "perf-profile-overlay")
     } else {
@@ -7542,6 +7579,16 @@ fn qam_color_rail_edit(
     rows: &DrawerRows<'_>, step: Step, item: Id, visible: Rect, bar: Rect,
     focused: bool, revision: u64, count: usize, selected: usize,
 ) -> Option<usize> {
+    qam_scoped_notch_rail_edit(rows, step, item, visible, bar, focused, Some(revision), count, selected)
+}
+
+// Color and manual GPU keep distinct evidence. GPU uses the exact managed
+// capability and ordered target list, never a color revision or a hash of it.
+#[allow(clippy::too_many_arguments)]
+fn qam_scoped_notch_rail_edit(
+    rows: &DrawerRows<'_>, step: Step, item: Id, visible: Rect, bar: Rect,
+    focused: bool, color_revision: Option<u64>, count: usize, selected: usize,
+) -> Option<usize> {
     let ctx = rows.ui.ctx();
     let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(visible);
     let grab = bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(clip);
@@ -7554,20 +7601,36 @@ fn qam_color_rail_edit(
     let (number, owner, eligible, stable, touch, delta) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
+        let current_proof = color_revision.map_or_else(
+            || frame.gpu_proof.as_ref().is_some_and(perf_profile::GpuEditProof::writable),
+            |revision| frame.color_revision == Some(revision),
+        );
         let eligible = rows.active && rows.ui.is_enabled() && frame.input.eligible && !discard
-            && frame.color_revision == Some(revision)
-            && grab.is_finite() && grab.is_positive() && bar.is_finite() && bar.is_positive();
+            && current_proof && grab.is_finite() && grab.is_positive()
+            && bar.is_finite() && bar.is_positive();
         let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
+            let same_proof = color_revision.map_or_else(
+                || before.gpu_proof == frame.gpu_proof
+                    && before.gpu_rail == Some((item, bar, visible)),
+                |revision| before.color_revision == Some(revision),
+            );
             before.number.checked_add(1) == Some(frame.number)
                 && before.owner == frame.owner && before.profile == frame.profile
-                && before.viewport == frame.viewport && before.color_revision == Some(revision)
+                && before.viewport == frame.viewport && same_proof
                 && before.rows.contains(&(item, grab))
         });
-        if eligible { frame.rows.push((item, grab)); }
+        if eligible {
+            frame.rows.push((item, grab));
+            if color_revision.is_none() { frame.gpu_rail = Some((item, bar, visible)); }
+        }
         let delta = if focused && frame.input.focus == Some(item) {
             step.for_item(item, frame.input.a)
         } else { 0 };
-        Some((frame.number, frame.owner.with((frame.profile, item, revision)), eligible,
+        let owner = color_revision.map_or_else(
+            || frame.owner.with((frame.profile, item, "gpu-rail")),
+            |revision| frame.owner.with((frame.profile, item, revision)),
+        );
+        Some((frame.number, owner, eligible,
             stable, frame.input.touch && !frame.input.a && delta == 0, delta))
     })?;
     if eligible && !stable && (focused || over) { ctx.request_repaint(); }
