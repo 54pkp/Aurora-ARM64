@@ -347,10 +347,6 @@ impl SystemStatus {
             Some(format!("{} · {}",t!("Radio"),t!("Unavailable")))
         } else if self.visible_wifi_link() == Wifi::Connecting {
             Some(format!("{} · {}",t!("Wi-Fi"),t!("Connecting…")))
-        } else if self.visible_wifi_link() == Wifi::Unknown {
-            Some(format!("{} · {}",t!("Wi-Fi"),t!("Unknown")))
-        } else if self.effective_bluetooth_power()==BluetoothPower::Unknown {
-            Some(format!("{} · {}",t!("Bluetooth"),t!("Unknown")))
         } else { None }
     }
 
@@ -658,6 +654,18 @@ pub(super) fn parse_active_wifi(text: &str) -> (Option<String>, Option<u8>) {
         }
     }
     best.unwrap_or((None, None))
+}
+
+/// Isolated Wi-Fi telemetry only. Identical status/cache-only queries to the
+/// ordinary Health provider; never request a scan or query another subsystem.
+pub(super) fn read_live_wifi(mut command: impl FnMut(&str, &[&str]) -> Option<String>) -> (Wifi, WifiDetails) {
+    let status = command("/usr/bin/nmcli", &["--wait", "1", "--colors", "no", "-t", "-f", "TYPE,STATE", "device", "status"]);
+    let link = status.as_deref().map(wifi).unwrap_or_default();
+    let active = (link == Wifi::Connected).then(|| command("/usr/bin/nmcli",
+        &["--wait", "1", "--colors", "no", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"])).flatten();
+    let rfkill = (!matches!(link, Wifi::Connected | Wifi::Connecting))
+        .then(|| command("rfkill", &["-n", "-o", "TYPE,SOFT,HARD"])).flatten();
+    resolve_wifi(status.as_deref(), rfkill.as_deref(), active.as_deref())
 }
 
 /// Combine read-only `nmcli` status, optional `rfkill`, and optional cached
