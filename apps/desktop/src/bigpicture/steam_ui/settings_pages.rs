@@ -2170,7 +2170,7 @@ mod row_renderer {
     fn w52_power_group_bands_scroll_with_the_first_control_at_all_text_scales() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let unit = 1.42;
             let long = "Idle timer settings ".repeat(5);
             for text in [1.0, 1.25, 1.5] {
@@ -2189,6 +2189,8 @@ mod row_renderer {
                 assert!((idle.bottom() - scrolled.bottom() - 117.0).abs() < 0.01);
             }
         });
+        // This geometry-only frame has no renderer to apply the font atlas deltas.
+        output.textures_delta.clear();
     }
 
     // Isolate Bluetooth text geometry from the common row renderer. The
