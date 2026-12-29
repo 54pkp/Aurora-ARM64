@@ -2191,15 +2191,25 @@ impl Runner {
         // on MediaBack and on route wakes using only live in-memory ownership.
         let output_changed = self.refresh_output_route(machine);
         let state = machine.state();
-        if state != self.shown || scope != self.shown_scope {
+        let scope_changed = scope != self.shown_scope;
+        // A same-room rejoin can change generation without changing target.
+        // State consumers only clear their old call scope on a changed target
+        // or no call. Revoke the old scope before publishing any replacement
+        // state; install the new scope only after its matching target exists.
+        if scope_changed && self.shown_scope.is_some() {
+            (self.sink)(Event::VoiceScope(None));
+        }
+        if state != self.shown || scope_changed {
             self.shown = state.clone();
             voice_event(&self.sink, VoiceEvent::State(state));
         }
-        if scope != self.shown_scope {
+        if scope_changed {
             self.shown_scope = scope;
             self.edits.devices.retain(|_, (ticket, _)| ticket.call == scope);
             self.edits.fields.retain(|field, _| !matches!(field, SettingsField::PersonGain(_) | SettingsField::PersonMute(_)));
-            (self.sink)(Event::VoiceScope(scope));
+            if scope.is_some() {
+                (self.sink)(Event::VoiceScope(scope));
+            }
         }
         let capture = scope.filter(|s| self.engine.as_ref().is_some_and(|(c, _)| c == s))
             .map(|s| (s, self.capture.ticket()));
@@ -3272,6 +3282,59 @@ mod tests {
         let runner = Runner::new(tx, sink, Arc::new(AtomicU64::new(epoch)),
             Arc::new(CaptureControl::default()));
         (runner, rx, seen)
+    }
+
+    #[test]
+    fn w51_same_room_rejoin_retires_old_ui_scope_before_new_state() {
+        // Pure reducer and passive sink: discard actions, never start a link,
+        // engine, capture, ringtone, or real service operation.
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, mut rx, seen) = offline_friend_runner(session.epoch);
+        let mut machine = Machine::new(session.account, VoiceSettings::default());
+        machine.bind_session(session);
+        machine.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 3, room: 4 }));
+        let first = machine.call_scope().unwrap();
+        machine.handle_call(first, Input::Reply(Reply::Offer(Ok("synthetic".into()))));
+        machine.handle_call(first, Input::Engine(voice::EngineEvent::Connected));
+        machine.handle_call(first, Input::Notice(Notice::SessionConnected(Session {
+            ssrc: 9, client_ip: 1, client_port: 2, server_ip: 3, server_port: 4,
+        })));
+        machine.handle_call(first, Input::Reply(Reply::Joined(Ok(77))));
+        machine.handle_call(first, Input::Reply(Reply::Reported(Ok(()))));
+        runner.publish(&mut machine);
+        {
+            let mut events = seen.lock().unwrap();
+            assert!(matches!(events.as_slice(), [
+                Event::Voice(VoiceEvent::State(state)), Event::VoiceScope(Some(scope))
+            ] if state.call.as_ref().is_some_and(|c| c.phase == CallPhase::InCall) && *scope == first));
+            events.clear();
+        }
+
+        machine.handle_session(session, Input::Notice(Notice::Rejoin { group: 3, room: 4 }));
+        let next = machine.call_scope().unwrap();
+        assert_ne!(first, next);
+        assert_eq!(first.target, next.target);
+        assert!(machine.muted() && !machine.microphone_authorized());
+        runner.publish(&mut machine);
+        {
+            let mut events = seen.lock().unwrap();
+            assert!(matches!(events.as_slice(), [
+                Event::VoiceScope(None), Event::Voice(VoiceEvent::State(state)),
+                Event::VoiceScope(Some(scope))
+            ] if state.call.as_ref().is_some_and(|c| c.target == next.target
+                && c.phase == CallPhase::Connecting && c.muted) && *scope == next));
+            events.clear();
+        }
+        runner.publish(&mut machine);
+        assert!(seen.lock().unwrap().is_empty(), "steady state has no extra revocation");
+        assert!(machine.handle_call(first, Input::Reply(Reply::Reported(Ok(())))).is_empty());
+
+        machine.handle_session(session, Input::Op(VoiceOp::Leave));
+        runner.publish(&mut machine);
+        assert!(matches!(seen.lock().unwrap().as_slice(), [
+            Event::VoiceScope(None), Event::Voice(VoiceEvent::State(state))
+        ] if state.call.is_none()));
+        assert!(rx.try_recv().is_err(), "publication has no outbound work");
     }
 
     #[test]
