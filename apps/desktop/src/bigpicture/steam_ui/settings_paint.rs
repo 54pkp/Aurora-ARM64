@@ -1207,7 +1207,7 @@ fn w52_secondary_caption_scales_and_stays_in_its_existing_face() {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 240.0));
             let wide = Rect::from_min_size(pos2(10.0, 10.0), vec2(160.0, 40.0) * scale);
             let narrow = Rect::from_min_size(pos2(10.0, 85.0), vec2(100.0, 40.0) * scale);
-            let output = ctx.run_ui(egui::RawInput {
+            let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             }, |ui| {
@@ -1218,6 +1218,7 @@ fn w52_secondary_caption_scales_and_stays_in_its_existing_face() {
                 paint_secondary_button(ui.painter(), narrow, "Adjust external display colors",
                     FontId::proportional(16.0 * scale), true, SECONDARY_BASELINE * scale, scale);
             });
+            output.textures_delta.clear();
             let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(label) => Some((shape.clip_rect, label)),
                 _ => None,
