@@ -6,6 +6,7 @@ use display_ergonomics::{NightControl, NightTint, NightWallTime};
 
 #[path = "reader.rs"]
 mod reader_panel;
+mod color_editor;
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 mod internal_mode;
 
@@ -619,6 +620,11 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             }),
         },
     ]);
+    if hdr_protected || f.app.demo || f.app.exiting {
+        lock_inline_color_rows(&mut out, hdr_notice.unwrap_or(t!("Unavailable")), vib_idx, temp_idx);
+        let launcher_color = steam_skin && !bp.in_game();
+        retire_inline_color_input(bp, ctx, launcher_color);
+    }
     #[cfg(target_os = "linux")]
     if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session() {
         live_output_rows(&mut out, f, ctx);
@@ -1482,7 +1488,7 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
     // The actual color editor remains reachable. Its additional read-only
     // route is inserted by settings_pages.rs and should move to Advanced.
     brightness.push(action_row(DISPLAY_COLOR_DISCLOSURE, "",
-        if expanded { t!("Hide Display Color Controls") } else { t!("Adjust Display Colors") },
+        t!("Adjust Display Colors"),
         act(toggle_display_color_disclosure)));
     if expanded {
         // Show the local preview first, then genuine value sliders and reset.
@@ -1769,27 +1775,86 @@ fn insert_night_advanced(rows: &mut Vec<Row>, visit: u64, ctx: &egui::Context,
 }
 
 pub(super) const DISPLAY_COLOR_DISCLOSURE: &str = "disp-open-color-controls";
+pub(super) const LOCKED_COLOR_PRESET: &str = "disp-color-preset-locked";
+pub(super) const LOCKED_COLOR_RESET: &str = "disp-color-reset-locked";
+pub(super) const LOCKED_COLOR_VIBRANCE: &str = "disp-vibrancy-locked";
+pub(super) const LOCKED_COLOR_TEMPERATURE: &str = "disp-color-temp-locked";
+
+pub(super) fn locked_color_choice(key: &str) -> bool {
+    matches!(key, LOCKED_COLOR_PRESET | LOCKED_COLOR_VIBRANCE | LOCKED_COLOR_TEMPERATURE)
+}
+
+fn retire_inline_color_input(bp: &mut BigPicture, ctx: &egui::Context, launcher: bool) {
+    let preset = Id::unique(("bp-set-row", DISPLAY, "disp-color-preset"));
+    let color_row = |id| ["disp-color-preset", "disp-vibrancy", "disp-color-temp", "disp-color-reset"]
+        .into_iter().any(|key| id == Id::unique(("bp-set-row", DISPLAY, key)));
+    let dropdown = bp.settings.listed_dropdown.opened.as_ref().is_some_and(|(origin, _)|
+        origin.section == DISPLAY && origin.row == preset);
+    if dropdown { let _ = bp.settings.listed_dropdown.close(ctx); }
+    if dropdown || bp.focus.current.is_some_and(color_row) || bp.settings.last_focus.is_some_and(color_row)
+        || bp.settings.pending_step.is_some_and(|(id, _)| color_row(id))
+    {
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        bp.settings.pending_step = None;
+        let id = if launcher { Id::unique(("bp-set-row", DISPLAY, DISPLAY_COLOR_DISCLOSURE)) }
+            else { nav_id(DISPLAY) };
+        bp.focus.redirect_direction(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.last_row_index = None;
+        bp.settings.rows_paused = None;
+    }
+}
+
+fn lock_inline_color_rows(rows: &mut [Row], reason: &str, vib_idx: usize, temp_idx: usize) {
+    // In-game/legacy inline pages still preserve the exact displayed values,
+    // shape and reason, but locked controls carry no registered action.
+    for row in rows {
+        match row {
+            Row::Choice { key, note, at_start, at_end, slider_fraction, wide_slider, step, .. } => {
+                let (locked, rail) = match key.as_str() {
+                    "disp-color-preset" => (LOCKED_COLOR_PRESET, None),
+                    "disp-vibrancy" => (LOCKED_COLOR_VIBRANCE, Some((WideSliderKind::ColorVibrance, vib_idx, DISPLAY_VIBRANCY_STEPS.len()))),
+                    "disp-color-temp" => (LOCKED_COLOR_TEMPERATURE, Some((WideSliderKind::ColorTemperature, temp_idx, color_pass::DISPLAY_TEMP_STEPS_K.len()))),
+                    _ => continue,
+                };
+                *key = locked.into();
+                *note = reason.into();
+                *at_start = true;
+                *at_end = true;
+                *step = step_act(|_, _, _, _| {});
+                if let Some((kind, index, count)) = rail {
+                    *slider_fraction = Some(index as f32 / (count - 1) as f32);
+                    *wide_slider = Some(WideSlider { kind, steps: count, enabled: false });
+                }
+            }
+            Row::Button { key, label, act: action, .. } if key == "disp-color-reset" => {
+                *key = LOCKED_COLOR_RESET.into();
+                label.push_str("\n");
+                label.push_str(reason);
+                *action = act(|_, _, _| {});
+            }
+            _ => {}
+        }
+    }
+}
 
 pub(super) fn display_color_group_member(row: &Row) -> bool {
     match row {
         Row::ColorPreview { .. } => true,
         Row::Choice { key, .. } => matches!(key.as_str(),
-            "disp-color-preset" | "disp-vibrancy" | "disp-color-temp"),
-        Row::Button { key, .. } => key == "disp-color-reset",
+            "disp-color-preset" | "disp-vibrancy" | "disp-color-temp") || locked_color_choice(key),
+        Row::Button { key, .. } => matches!(key.as_str(), "disp-color-reset" | LOCKED_COLOR_RESET),
         _ => false,
     }
 }
 
-pub(super) fn toggle_display_color_disclosure(bp: &mut BigPicture, _: &mut Frame, _: &egui::Context) {
-    if bp.is_steam_skin() && bp.page() == Page::Settings
-        && bp.settings.section == DISPLAY && !bp.in_game()
-        && !settings_dropdown_open(bp)
-    {
-        bp.settings.display_color_expanded = !bp.settings.display_color_expanded;
-        // A direction queued for a disappearing color choice must not
-        // replay when that choice reappears.
-        bp.settings.pending_step = None;
-    }
+pub(super) fn toggle_display_color_disclosure(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
+    color_editor::open(bp, f, ctx);
+}
+
+pub(in crate::bigpicture) fn draw_color_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
+    color_editor::draw(bp, ui, f);
 }
 
 pub(super) fn steam_display_with_color_disclosure(rows: Vec<Row>, expanded: bool) -> Vec<Row> {
@@ -1800,8 +1865,7 @@ pub(super) fn steam_display_with_color_disclosure(rows: Vec<Row>, expanded: bool
     let location = overview.iter().position(|r| {
         matches!(r, Row::Choice { key, .. } if key == "disp-refresh-rate")
     }).map_or(overview.len().min(1), |i| i + 1);
-    let label = if expanded { t!("Hide Display Color Controls") }
-        else { t!("Adjust Display Colors") };
+    let label = t!("Adjust Display Colors");
     let entry = Row::Button {
         key: DISPLAY_COLOR_DISCLOSURE.into(),
         icon: icons::PAINT,
@@ -2083,6 +2147,29 @@ mod w06_display_controls_tests {
             }
             assert!(rows.iter().any(|row| matches!(row, Row::Toggle { key, on: true, enabled: true, .. } if key == "disp-auto-ui-scale")));
         }
+    }
+
+    #[test]
+    fn w52_legacy_color_lock_preserves_values_and_removes_every_edit_action() {
+        let mut rows = vec![
+            choice("disp-color-preset", "Preset", "", "Native".into(), false, false,
+                menu_step(color_pass::ColorPreset::ALL.map(color_preset_label), Some(0), |_, _, _, _| {})),
+            choice("disp-vibrancy", "Vibrance", "", "1.00×".into(), false, false, step_act(|_,_,_,_| {})),
+            choice("disp-color-temp", "Temperature", "", "6500K".into(), false, false, step_act(|_,_,_,_| {})),
+            action_row("disp-color-reset", "", "Reset", act(|_,_,_| {})),
+        ];
+        lock_inline_color_rows(&mut rows, "synthetic HDR lock", 5, 7);
+        assert!(matches!(&rows[0], Row::Choice { key, value, note, at_start:true, at_end:true, step, .. }
+            if key==LOCKED_COLOR_PRESET && value=="Native" && note=="synthetic HDR lock" && step.menu.is_none()));
+        for (row, key, value, n) in [(&rows[1], LOCKED_COLOR_VIBRANCE, "1.00×", DISPLAY_VIBRANCY_STEPS.len()),
+            (&rows[2], LOCKED_COLOR_TEMPERATURE, "6500K", color_pass::DISPLAY_TEMP_STEPS_K.len())] {
+            assert!(matches!(row, Row::Choice { key:k, value:v, note, at_start:true, at_end:true,
+                wide_slider:Some(WideSlider { enabled:false,steps,.. }), step, .. }
+                if k==key && v==value && note=="synthetic HDR lock" && *steps==n && step.menu.is_none()));
+        }
+        assert!(matches!(&rows[3], Row::Button { key,label,.. }
+            if key==LOCKED_COLOR_RESET && label.contains("synthetic HDR lock")));
+        assert!(rows.iter().all(display_color_group_member));
     }
 
     #[test]

@@ -5286,6 +5286,34 @@ mod row_renderer {
                         }
                     }
                     Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
+                        if section == DISPLAY && display::locked_color_choice(&key) {
+                            let u = control_scale;
+                            let ink = SpPalette::GREYNEUTRAL_11;
+                            let g = q.layout(note.clone(), field_note_font.clone(), ink, (width-24.0*u).max(1.0));
+                            let label_g = q.layout(format!("{label}  {value}"), field_label_font.clone(), ink, (width-24.0*u).max(1.0));
+                            let h = label_g.size().y + g.size().y + if wide_slider.is_some() { 48.0*u } else { 34.0*u };
+                            let r = column.next(&mut y, h.max(54.0*u), row_gap);
+                            let p = q.with_clip_rect(r.intersect(row_clip));
+                            p.rect_filled(r, paint::radius(2.0*u), Color32::from_rgb(36,39,46));
+                            let start = r.min + vec2(12.0*u, 8.0*u);
+                            p.galley(start, label_g.clone(), ink);
+                            if let Some(slider) = wide_slider {
+                                let k = slider_fraction.unwrap_or_default();
+                                let left = r.left()+16.0*u; let right = (r.right()-16.0*u).max(left);
+                                let yy = start.y+label_g.size().y+12.0*u;
+                                p.line_segment([pos2(left,yy),pos2(right,yy)], Stroke::new(4.0*u,Color32::from_gray(76)));
+                                p.circle_filled(pos2(left+(right-left)*k.clamp(0.0,1.0),yy),7.0*u,Color32::from_gray(142));
+                                let _ = slider; // shape only: no registered focus or input.
+                            } else {
+                                let y = start.y + label_g.size().y + 6.0*u;
+                                let selector = Rect::from_min_size(pos2(r.right()-40.0*u,y),vec2(28.0*u,14.0*u));
+                                p.rect_filled(selector,paint::radius(2.0*u),Color32::from_gray(61));
+                                p.add(egui::Shape::line(vec![selector.center()+vec2(-5.0*u,-2.0*u),
+                                    selector.center()+vec2(0.0,2.0*u), selector.center()+vec2(5.0*u,-2.0*u)],Stroke::new(1.4*u,ink)));
+                            }
+                            p.galley(pos2(start.x,r.bottom()-g.size().y-7.0*u),g,ink);
+                            continue;
+                        }
 
                         if steam_skin && section == STORAGE && key.starts_with(storage_details::ROOT_SORT_PREFIX)
                             && let Some(menu) = step.menu.as_ref()
@@ -5539,6 +5567,17 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if section == DISPLAY && key == display::LOCKED_COLOR_RESET {
+                            let u=control_scale;
+                            let ink=SpPalette::GREYNEUTRAL_11;
+                            let g=q.layout(label,field_label_font.clone(),ink,(width-32.0*u).max(1.0));
+                            let r=column.next(&mut y,(g.size().y+24.0*u).max(48.0*u),row_gap);
+                            let p=q.with_clip_rect(r.intersect(row_clip));
+                            p.rect_filled(r,paint::radius(2.0*u),Color32::from_rgb(36,39,46));
+                            p.rect_filled(r.shrink(5.0*u),paint::radius(2.0*u),Color32::from_gray(48));
+                            p.galley(pos2(r.left()+16.0*u,r.center().y-g.size().y*0.5),g,ink);
+                            continue; // same control face, no focus/Hit/dispatch
+                        }
                         if native_display_color_face(steam_skin, steam_launcher, section, &key) {
                             let face = DisplayColorFace::measure(&q, &label, width, control_scale, text);
                             let r = column.next(&mut y, face.height, row_gap);
@@ -6717,7 +6756,7 @@ mod categories {
                 return inventory;
             }
             if bp.settings.section == DISPLAY && !bp.in_game() {
-                super::readout::insert_display_color_entry(&mut rows);
+                super::readout::remove_inline_color_group(&mut rows);
                 return rows;
             }
             if bp.settings.section == BLUETOOTH {
@@ -6923,7 +6962,7 @@ mod categories {
 mod readout {
     use super::host::*;
 
-    const COLOR_ENTRY: &str = "disp-color-readout";
+    const COLOR_ENTRY: &str = DISPLAY_COLOR_DISCLOSURE;
     const COLOR_BACK: &str = "disp-color-readout-back";
 
     fn color_scope(settings: bool, steam: bool, launcher: bool, section: usize) -> bool {
@@ -6951,22 +6990,11 @@ mod readout {
         bp.settings.rows_paused = None;
     }
 
-    pub(super) fn insert_display_color_entry(rows: &mut Vec<Row>) {
-        // The root already has the actual color disclosure. Put the readout
-        // after its real expanded controls; never add a second closed-root row.
-        let Some(pos) = rows.iter().rposition(display_color_group_member).map(|i| i + 1) else { return };
-        rows.insert(pos, action_row(COLOR_ENTRY, icons::PAINT,
-            &format!("{} · {}", t!("Display colors"), t!("Read-only")), act(|bp, _, ctx| {
-            if color_scope_for(bp) && !display_color_open(bp) && !settings_dropdown_open(bp) {
-                let sc = bp.scroller("rows");
-                let parent = (sc.pos, sc.target);
-                sc.pos = 0.0;
-                sc.target = 0.0;
-                bp.settings.display_color_readout_parent = Some(parent);
-                bp.settings.display_color_readout_focus_pending = true;
-                ctx.request_repaint();
-            }
-        })));
+    pub(super) fn remove_inline_color_group(rows: &mut Vec<Row>) {
+        // The original launcher button is the one entry into the independent
+        // editor. Neither inline color duplicates nor a second readout button
+        // can register a stale focus/action alongside it.
+        rows.retain(|row| !display_color_group_member(row));
     }
 
     impl SettingsPageLayout {
@@ -7058,12 +7086,13 @@ mod readout {
         }
 
         #[test]
-        fn ui_w06_color_readout_is_nested_after_expanded_real_controls() {
+        fn ui_w52_color_editor_retains_the_single_original_entry_not_inline_duplicates() {
             let mut closed = vec![action_row(DISPLAY_COLOR_DISCLOSURE, icons::PAINT, "Colors", act(|_, _, _| {}))];
-            insert_display_color_entry(&mut closed);
+            remove_inline_color_group(&mut closed);
             assert_eq!(closed.len(), 1);
             closed.push(action_row("disp-color-reset", icons::PAINT, "Reset", act(|_, _, _| {})));
-            insert_display_color_entry(&mut closed);
+            remove_inline_color_group(&mut closed);
+            assert_eq!(closed.len(), 1);
             assert!(matches!(closed.last(), Some(Row::Button {key, ..}) if key == COLOR_ENTRY));
         }
 
@@ -8320,6 +8349,12 @@ mod page_session {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if show_wifi_modal(bp, ui, f, steam_skin) {
                 display::refresh_scale_preview(ui.ctx(), bp.settings.section, bp.page_focus_epoch, false);
+                return f.view.height();
+            }
+            if steam_skin && launcher && super::readout::display_color_open(bp) {
+                // The independently laid out colors page owns the screen;
+                // do not build the overview, its hardware probes or its rows.
+                display::draw_color_editor(bp, ui, f);
                 return f.view.height();
             }
             if steam_skin {

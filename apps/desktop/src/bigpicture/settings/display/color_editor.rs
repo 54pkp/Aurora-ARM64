@@ -1,0 +1,592 @@
+//! Native Display color editor. The Settings visit is navigation only;
+//! every edit still crosses the existing confirmed color broker and CAS.
+use super::*;
+
+const BACK_KEY: &str = "disp-color-readout-back";
+const PRESET_KEY: &str = "disp-color-preset";
+const VIBRANCE_KEY: &str = "disp-vibrancy";
+const TEMP_KEY: &str = "disp-color-temp";
+const RESET_KEY: &str = "disp-color-reset";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Control { Vibrance, Temperature, Preset, Reset, Back }
+
+impl Control {
+    const ALL: [Self; 5] = [Self::Vibrance, Self::Temperature, Self::Preset, Self::Reset, Self::Back];
+    fn key(self) -> &'static str {
+        match self { Self::Vibrance => VIBRANCE_KEY, Self::Temperature => TEMP_KEY,
+            Self::Preset => PRESET_KEY, Self::Reset => RESET_KEY, Self::Back => BACK_KEY }
+    }
+    fn id(self) -> Id { Id::unique(("bp-set-row", DISPLAY, self.key())) }
+    fn index(self) -> usize { Self::ALL.iter().position(|&c| c == self).unwrap_or(4) }
+    fn rail(self) -> bool { matches!(self, Self::Vibrance | Self::Temperature) }
+    fn steppable(self) -> bool { self.rail() || self == Self::Preset }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Visit {
+    owner: model::SteamId,
+    launch: u64,
+    connection: Option<u64>,
+    epochs: (u64, u64),
+    page: u64,
+    page_since: u64,
+    viewport: egui::ViewportId,
+}
+
+fn scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Visit> {
+    (bp.page() == Page::Settings && bp.is_steam_skin() && !bp.in_game()
+        && bp.settings.section == DISPLAY && ctx.viewport_id() == egui::ViewportId::ROOT)
+        .then(|| Visit { owner: f.app.state.steam_id, launch: f.app.state.launch_epoch,
+            connection: f.app.state.connection_attempt, epochs: f.app.qam_identity_epochs(),
+            page: bp.page_focus_epoch, page_since: bp.page_since.to_bits(), viewport: ctx.viewport_id() })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Witness {
+    prefs: ColorEditWitness,
+    feedback: RuntimeOutputFeedback,
+    wake: u64,
+    editable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Presentation {
+    frame: u64,
+    witness: Witness,
+    targets: [Rect; 5],
+    focus: Option<Control>,
+    active: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Contact {
+    control: Control,
+    target: Rect,
+}
+
+// Same exact presentation across frames, including the committed preference
+// and actual output/wake protection. Intermediate observations retire the
+// original gesture even when the next visible value is identical.
+#[derive(Clone, Debug, Default)]
+struct InputGate {
+    prior: Option<Presentation>,
+    contact: Option<Contact>,
+    neutral: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PointerInput { down: bool, pressed: bool, released: bool, position: Option<egui::Pos2> }
+
+impl InputGate {
+    fn begin(&mut self, shown: Presentation, pointer: PointerInput) -> bool {
+        let stable = self.prior.is_some_and(|prior|
+            prior.frame.checked_add(1) == Some(shown.frame) && prior.active && shown.active
+            && prior.witness == shown.witness && prior.targets == shown.targets);
+        if !stable { self.contact = None; self.neutral = false; }
+        let ready = stable && self.neutral;
+        if !pointer.pressed && !pointer.down && !pointer.released { self.neutral = shown.active; }
+        ready
+    }
+    fn pointer(&mut self, shown: Presentation, ready: bool, pointer: PointerInput,
+        hit: Option<Control>) -> Option<(Control, f32)>
+    {
+        if !ready { self.contact = None; return None; }
+        if pointer.pressed {
+            self.contact = hit.filter(|c| *c == Control::Back || shown.witness.editable)
+                .map(|control| Contact { control, target: shown.targets[control.index()] });
+        }
+        let valid = self.contact.is_some_and(|contact| {
+            contact.target == shown.targets[contact.control.index()]
+                && (contact.control == Control::Back || shown.witness.editable)
+                && pointer.position.is_some_and(|position| contact.target.contains(position))
+        });
+        if !valid { self.contact = None; }
+        if pointer.released {
+            let contact = self.contact.take()?;
+            let x = pointer.position?.x;
+            return Some((contact.control, ((x - contact.target.left()) / contact.target.width().max(1.0)).clamp(0.0, 1.0)));
+        }
+        if !pointer.down && !pointer.pressed { self.contact = None; }
+        None
+    }
+    fn finish(&mut self, shown: Presentation) { self.prior = Some(shown); }
+}
+
+#[derive(Clone)]
+struct Editor { visit: Visit, gate: InputGate }
+
+fn editor_id(ctx: &egui::Context) -> Id { Id::unique(("display-color-editor", ctx.viewport_id())) }
+
+fn retire_input(bp: &mut BigPicture) {
+    bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    bp.settings.pending_step = None;
+    bp.settings.choice_ids.clear();
+    bp.settings.choice_can_step_left.clear();
+    bp.settings.root_row_ids.clear();
+    bp.settings.root_rendered = false;
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+}
+
+pub(super) fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
+    let Some(visit) = scope(bp, f, ctx) else { return; };
+    if bp.settings.display_color_readout_parent.is_some() || settings_dropdown_open(bp)
+        || settings_dropdown_closed_this_frame(bp, ctx) || ctx.current_pass_index() != 0
+        || !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx)) { return; }
+    let sc = bp.scroller("rows");
+    let parent = (sc.pos, sc.target);
+    sc.pos = 0.0;
+    sc.target = 0.0;
+    bp.settings.display_color_readout_parent = Some(parent);
+    bp.settings.display_color_readout_focus_pending = false;
+    // Preserve access to the diagnostic detail that the old color entry
+    // disclosed, but the launcher projection now removes duplicate editors.
+    bp.settings.display_color_expanded = true;
+    retire_input(bp);
+    bp.focus.redirect_direction(Control::Vibrance.id());
+    bp.settings.last_focus = Some(Control::Vibrance.id());
+    let key = editor_id(ctx);
+    ctx.data_mut(|d| d.insert_temp(key, Editor { visit, gate: InputGate::default() }));
+    ctx.request_repaint();
+}
+
+fn close(bp: &mut BigPicture, ctx: &egui::Context) {
+    let id = editor_id(ctx);
+    ctx.data_mut(|d| d.remove::<Editor>(id));
+    retire_input(bp);
+    if SettingsPageLayout::close_display_color_readout(bp) { ctx.request_repaint(); }
+}
+
+fn witness(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) -> (Witness, Option<&'static str>) {
+    let (prefs, reason) = if f.app.demo || f.app.exiting {
+        (bp.settings.color_edit_witness(), Some(t!("Unavailable")))
+    } else { bp.settings.qam_color_preference(ctx) };
+    let reason = if !bp.settings.color_loaded { Some(t!("Unavailable")) } else {
+        reason.or_else(|| bp.settings.display_hdr_protected().then_some(t!("Display color adjustment is paused to preserve HDR color.")))
+    };
+    (Witness { prefs, feedback: scoped_output_feedback(), wake: current_wake_epoch(),
+        editable: reason.is_none() }, reason)
+}
+
+fn index(control: Control, colors: color_pass::DisplayColorSettings) -> (usize, usize) {
+    match control {
+        Control::Vibrance => (colors.vibrancy_index(), DISPLAY_VIBRANCY_STEPS.len()),
+        Control::Temperature => (color_pass::DISPLAY_TEMP_STEPS_K.iter().enumerate()
+            .min_by_key(|&(_, &v)| v.abs_diff(colors.temperature_k)).map_or(0, |(i, _)| i),
+            color_pass::DISPLAY_TEMP_STEPS_K.len()),
+        Control::Preset => (color_pass::ColorPreset::ALL.iter().position(|&p| p == colors.preset).unwrap_or(0),
+            color_pass::ColorPreset::ALL.len()),
+        _ => (0, 1),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Intent { Step(Control, i32), Pick(Control, usize), Reset, Back }
+
+fn edit(colors: &mut color_pass::DisplayColorSettings, intent: Intent) {
+    let shown = colors.for_controls();
+    let (control, next) = match intent {
+        Intent::Reset => { colors.reset_to_default(); return; }
+        Intent::Back => return,
+        Intent::Step(control, delta) => {
+            let (i, count) = index(control, shown);
+            (control, (i as i32 + delta).clamp(0, count.saturating_sub(1) as i32) as usize)
+        }
+        Intent::Pick(control, i) => {
+            let (_, count) = index(control, shown);
+            (control, i.min(count.saturating_sub(1)))
+        }
+    };
+    if index(control, shown).0 == next { return; }
+    match control {
+        Control::Vibrance => colors.set_vibrancy(DISPLAY_VIBRANCY_STEPS[next]),
+        Control::Temperature => colors.set_temperature_k(color_pass::DISPLAY_TEMP_STEPS_K[next]),
+        Control::Preset => colors.apply_preset(color_pass::ColorPreset::ALL[next]),
+        Control::Back | Control::Reset => {}
+    }
+}
+
+fn label(control: Control, colors: color_pass::DisplayColorSettings) -> String {
+    match control {
+        Control::Vibrance => format!("{}  {:.2}×", t!("Color vibrancy"), colors.vibrancy),
+        Control::Temperature => format!("{}  {}K", t!("Color temperature"), colors.temperature_k),
+        Control::Preset => format!("{}  ‹ {} ›", t!("Color Gamut Preset"), color_preset_label(colors.preset)),
+        Control::Reset => t!("Reset Display Colors to Default").into(),
+        Control::Back => t!("Back").into(),
+    }
+}
+
+#[derive(Clone)]
+struct Layout {
+    chart: Rect, cards: [Rect; 5], targets: [Rect; 5], labels: [Rect; 5],
+    reason: Rect, title: Rect, total: f32,
+}
+
+fn layout(p: &egui::Painter, area: Rect, unit: f32, font: &egui::FontId,
+    captions: &[String; 5], reason: Option<&str>) -> Layout
+{
+    let margin = (24.0 * unit).min(area.width() * 0.06);
+    let width = (area.width() - 2.0 * margin).max(1.0);
+    let left = area.left() + margin;
+    let gap = (12.0 * unit).min(width * 0.04);
+    let pad = (12.0 * unit).min(width * 0.07);
+    let label_h = |c: Control, w: f32| p.layout(captions[c.index()].clone(), font.clone(), Color32::WHITE, (w - 2.0 * pad).max(1.0)).size().y;
+    let title_h = p.layout(t!("Display colors").into(), font.clone(), Color32::WHITE, width).size().y + gap;
+    let title = Rect::from_min_size(pos2(left, area.top() + gap), vec2(width, title_h));
+    let chart = Rect::from_min_size(pos2(left, title.bottom() + gap), vec2(width,
+        (area.height() * 0.48).max(86.0 * unit)));
+    let reason_h = reason.map_or(0.0, |text| p.layout(text.into(), font.clone(), Color32::WHITE, width).size().y + gap);
+    let reason = Rect::from_min_size(pos2(left, chart.bottom() + gap), vec2(width, reason_h));
+    let mut y = reason.bottom() + gap;
+    let mut cards = [Rect::NOTHING; 5];
+    let mut targets = [Rect::NOTHING; 5];
+    let mut labels = [Rect::NOTHING; 5];
+    let paired = width >= 460.0 * unit;
+    let rail_w = if paired { (width - gap) * 0.5 } else { width };
+    let rail_label_h = label_h(Control::Vibrance, rail_w).max(label_h(Control::Temperature, rail_w));
+    let rail_h = (rail_label_h + (52.0 * unit) + 2.0 * pad).max(80.0 * unit);
+    for (i, c) in [Control::Vibrance, Control::Temperature].into_iter().enumerate() {
+        let x = if paired && i == 1 { left + rail_w + gap } else { left };
+        let card = Rect::from_min_size(pos2(x, y), vec2(rail_w, rail_h));
+        cards[c.index()] = card;
+        labels[c.index()] = Rect::from_min_size(card.min + vec2(pad, pad), vec2((rail_w - 2.0 * pad).max(1.0), rail_label_h));
+        targets[c.index()] = Rect::from_min_max(pos2(card.left() + pad, card.top() + pad + rail_label_h + gap),
+            pos2(card.right() - pad, card.bottom() - pad));
+        if !paired || i == 1 { y += rail_h + gap; }
+    }
+    for c in [Control::Preset, Control::Reset, Control::Back] {
+        let h = (label_h(c, width) + 2.0 * pad).max(46.0 * unit);
+        let card = Rect::from_min_size(pos2(left, y), vec2(width, h));
+        cards[c.index()] = card;
+        targets[c.index()] = card;
+        labels[c.index()] = card.shrink(pad);
+        y += h + gap;
+    }
+    Layout { chart, cards, targets, labels, reason, title, total: y - area.top() }
+}
+
+fn paint_chart(ui: &mut Ui, rect: Rect, bp: &BigPicture, shown: Witness) {
+    let p = ui.painter();
+    p.rect_filled(rect, paint::radius(4.0), Color32::from_gray(38));
+    let inset = (rect.width().min(rect.height()) * 0.08).max(1.0);
+    let inner = rect.shrink(inset);
+    if !inner.is_positive() { return; }
+    // Independently drawn grayscale blocks plus existing verified CTM
+    // swatches; no borrowed photo, imported artwork or claim of measured output.
+    let gray = Rect::from_min_size(inner.min, vec2(inner.width(), inner.height() * 0.20));
+    for i in 0..8 {
+        let cell = Rect::from_min_max(pos2(gray.left() + gray.width()*i as f32/8., gray.top()),
+            pos2(gray.left() + gray.width()*(i+1) as f32/8., gray.bottom()));
+        p.rect_filled(cell, 0.0, Color32::from_gray((i*255/7) as u8));
+    }
+    let colors = Rect::from_min_max(pos2(inner.left(), gray.bottom() + inset * 0.5), inner.max);
+    let mut engine = bp.settings.color_engine;
+    engine.settings = shown.prefs.settings;
+    let params = engine.to_pass_params(false, 0.0);
+    color_pass::paint_color_preview_swatches(ui, colors, &params, !shown.editable);
+}
+
+pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
+    let ctx = ui.ctx().clone();
+    let key = editor_id(&ctx);
+    let Some(mut editor) = ctx.data(|d| d.get_temp::<Editor>(key)) else { close(bp, &ctx); return; };
+    if scope(bp, f, &ctx) != Some(editor.visit) { close(bp, &ctx); return; }
+    let (shown_witness, reason) = witness(bp, f, &ctx);
+    let colors = shown_witness.prefs.settings.for_controls();
+    let area = f.view.intersect(ui.clip_rect());
+    if !area.is_positive() || !area.is_finite() { retire_input(bp); editor.gate = InputGate::default(); ctx.data_mut(|d| d.insert_temp(key, editor)); return; }
+    let unit = if f.s.is_finite() { f.s.clamp(0.5, 3.0) } else { 1.0 };
+    let text_scale = (bp.settings.accessibility_cfg.ui_text_scale_pct as f32 / 100.0).clamp(0.8, 1.5);
+    let font = w::font((18.0 * unit * text_scale).max(12.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    child.set_clip_rect(area);
+    let painter = child.painter().clone();
+    painter.rect_filled(area, 0.0, Color32::from_rgb(21, 24, 29));
+    let captions = Control::ALL.map(|control| label(control, colors));
+    let unscrolled = layout(&painter, area, unit, &font, &captions, reason);
+    let wheel = if ui.rect_contains_pointer(area) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+    let (scroll_pos, scrolling) = {
+        let sc = bp.scroller("rows");
+        sc.target -= wheel;
+        sc.target += f.stick_scroll;
+        sc.clamp(unscrolled.total, area.height());
+        let moving = sc.step(ui);
+        (sc.pos, moving || wheel != 0.0 || f.stick_scroll != 0.0 || (sc.pos-sc.target).abs() > 0.5)
+    };
+    let offset = vec2(0.0, -scroll_pos);
+    let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let visit = editor.visit;
+    let mut shown = Presentation { frame: ctx.cumulative_frame_nr(), witness: shown_witness,
+        targets: unscrolled.targets.map(|r| r.translate(offset)),
+        focus: Control::ALL.into_iter().find(|c| bp.focus.current == Some(c.id())),
+        active: ui.is_visible() && ui.is_enabled() && crate::bigpicture::handoff::focused(&ctx) && !f.app.exiting
+        && !f.app.demo && !ctx.will_discard() && listed_dropdown_root(bp)
+        && !settings_dropdown_open(bp) && !settings_dropdown_closed_this_frame(bp, &ctx) && !scrolling };
+    let pointer = ui.input(|i| PointerInput { down: i.pointer.primary_down(), pressed: i.pointer.primary_pressed(),
+        released: i.pointer.primary_released(), position: i.pointer.interact_pos() });
+    let ready = primary && editor.gate.begin(shown, pointer);
+    let allowed = |c: Control| c == Control::Back || shown_witness.editable;
+    let focused_before = editor.gate.prior.and_then(|p| p.focus);
+    let source = bp.focus.direction_source().map(|(id, _)| id);
+    let dir = bp.focus.last_dir;
+    let mut intent = None;
+    if primary && (!ready || shown.focus.is_none_or(|c| !allowed(c))) {
+        retire_input(bp);
+        if shown.focus.is_none_or(|c| !allowed(c)) {
+            bp.focus.redirect_direction(Control::Back.id());
+            shown.focus = Some(Control::Back);
+        }
+    } else if primary && ready && let (Some(dir), Some(source), Some(control)) = (dir, source, focused_before)
+        && source == control.id() && allowed(control)
+    {
+        let target = shown.targets[control.index()];
+        if area.contains_rect(target) && control.steppable() && matches!(dir, Dir::Left | Dir::Right) && !pointer.down && !pointer.released {
+            bp.focus.redirect_direction(control.id());
+            bp.focus.take_press();
+            if shown_witness.editable { intent = Some(Intent::Step(control, if dir == Dir::Right { 1 } else { -1 })); }
+        } else if matches!(dir, Dir::Up | Dir::Down) {
+            let candidates: Vec<_> = Control::ALL.into_iter().filter(|c| allowed(*c)).collect();
+            if let Some(i) = candidates.iter().position(|&c| c == control) {
+                let next = (i as i32 + if dir == Dir::Down { 1 } else { -1 }).clamp(0, candidates.len() as i32 - 1) as usize;
+                bp.focus.redirect_direction(candidates[next].id());
+                bp.focus.take_press();
+            }
+        }
+    }
+    let put_text = |rect: Rect, s: &str, col: Color32| {
+        let galley = painter.layout(s.to_owned(), font.clone(), col, rect.width().max(1.0));
+        painter.galley(rect.min, galley, col);
+    };
+    put_text(unscrolled.title.translate(offset), t!("Display colors"), Color32::WHITE);
+    paint_chart(&mut child, unscrolled.chart.translate(offset), bp, shown_witness);
+    if let Some(reason) = reason { put_text(unscrolled.reason.translate(offset), reason, Color32::from_gray(190)); }
+    let mut pointer_control = None;
+    let mut actual_focus = None;
+    for control in Control::ALL {
+        let i = control.index();
+        let card = unscrolled.cards[i].translate(offset);
+        let target = shown.targets[i];
+        let focus = allowed(control) && bp.focus.current == Some(control.id());
+        let visible = area.contains_rect(target) && child.clip_rect().contains_rect(target);
+        let full = visible && area.contains_rect(card);
+        let enabled = allowed(control);
+        let mut clicked = false;
+        if enabled {
+            if control.steppable() { bp.focus.mark_steppable(control.id()); }
+            let hit = bp.focus.item(&child, control.id(), card, area, Place::Page);
+            if hit.focused { actual_focus = Some(control); }
+            if ready && shown.active && full && pointer.pressed && pointer.position.is_some_and(|p| target.contains(p))
+                && hit.response.as_ref().is_some_and(|response| response.contains_pointer()) {
+                pointer_control = Some(control);
+            }
+            clicked = hit.activated && !bp.focus.by_pointer && focused_before == Some(control)
+                && ready && shown.active && full && !pointer.down && !pointer.released && dir.is_none();
+        }
+        let ink = if !enabled { Color32::from_gray(140) } else if focus { Color32::WHITE } else { Color32::from_gray(215) };
+        painter.rect_filled(card, paint::radius(3.0 * unit),
+            if focus { Color32::from_rgb(53, 64, 78) } else { Color32::from_rgb(38, 43, 52) });
+        if focus { painter.rect_stroke(card, paint::radius(3.0 * unit), egui::Stroke::new(2.0 * unit, Color32::WHITE), egui::StrokeKind::Inside); }
+        put_text(unscrolled.labels[i].translate(offset), &captions[i], ink);
+        if control.rail() {
+            let (idx, count) = index(control, colors);
+            let ratio = idx as f32 / (count - 1) as f32;
+            let y = target.center().y;
+            let r = (8.0 * unit).min(target.width() * 0.12).min(target.height() * 0.25).max(0.5);
+            let start = pos2(target.left()+r, y);
+            let end = pos2(target.right()-r, y);
+            if end.x > start.x {
+                let thumb = start.lerp(end, ratio);
+                painter.line_segment([start, end], egui::Stroke::new(4.0 * unit, Color32::from_gray(75)));
+                painter.line_segment([start, thumb], egui::Stroke::new(4.0 * unit,
+                    if enabled { Color32::from_rgb(29, 161, 242) } else { Color32::from_gray(118) }));
+                painter.circle_filled(thumb, r, if enabled { Color32::WHITE } else { Color32::from_gray(138) });
+            }
+        }
+        if clicked && intent.is_none() {
+            intent = match control {
+                Control::Back => Some(Intent::Back),
+                Control::Reset => Some(Intent::Reset),
+                Control::Preset => Some(Intent::Pick(Control::Preset,
+                    (index(Control::Preset, colors).0+1) % color_pass::ColorPreset::ALL.len())),
+                _ => None, // Rails use the original discrete Left/Right and actual track.
+            };
+        }
+    }
+    if primary && let Some((control, ratio)) = editor.gate.pointer(shown, ready, pointer, pointer_control) && intent.is_none() {
+        intent = match control {
+            Control::Back => Some(Intent::Back),
+            Control::Reset => Some(Intent::Reset),
+            Control::Preset => Some(Intent::Step(control, if ratio < 0.5 { -1 } else { 1 })),
+            _ => {
+                let (_, count) = index(control, colors);
+                // Use the same endpoint inset as the painted thumb travel.
+                let target = shown.targets[control.index()];
+                let r = (8.0 * unit).min(target.width() * 0.12).min(target.height() * 0.25).max(0.5);
+                let ratio = ((ratio * target.width() - r) / (target.width() - 2.0*r).max(1.0)).clamp(0.0, 1.0);
+                Some(Intent::Pick(control, (ratio * (count - 1) as f32).round() as usize))
+            }
+        };
+    }
+    shown.focus = actual_focus.or_else(|| Control::ALL.into_iter().find(|c| bp.focus.current == Some(c.id())));
+    if let Some(c) = shown.focus {
+        bp.settings.last_focus = Some(c.id());
+        if primary && !pointer.down && (dir.is_some() || editor.gate.prior.is_none()) && !scrolling
+            && !area.contains_rect(shown.targets[c.index()]) {
+            let rect = unscrolled.cards[c.index()];
+            let sc = bp.scroller("rows");
+            sc.reveal(rect.top()-area.top(), rect.bottom()-area.top(), area.height(), 12.0*unit);
+            ctx.request_repaint();
+        }
+    }
+    if primary { editor.gate.finish(shown); }
+    else if !ctx.will_discard() {
+        // A retained sizing pass can certify the geometry for the next
+        // frame, but never consume the same-frame gesture again.
+        if editor.gate.prior.is_none_or(|p| p.frame != shown.frame || p.witness != shown.witness
+            || p.targets != shown.targets || p.active != shown.active) {
+            editor.gate.contact = None;
+            editor.gate.neutral = shown.active && !pointer.pressed && !pointer.down && !pointer.released;
+        }
+        editor.gate.finish(shown);
+    }
+    ctx.data_mut(|d| d.insert_temp(key, editor));
+    if matches!(intent, Some(Intent::Back)) { close(bp, &ctx); return; }
+    if let Some(intent) = intent && ready && shown.active && shown_witness.editable
+        && scope(bp, f, &ctx) == Some(visit)
+        && display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(&ctx))
+    {
+        let (now, _) = witness(bp, f, &ctx);
+        if now == shown_witness && now.editable {
+            bp.settings.edit_confirmed_color(&ctx, f.actions, shown_witness.prefs, |colors| edit(colors, intent));
+        }
+        // Repaint the confirmed result and require a newly presented gesture.
+        let mut editor = ctx.data(|d| d.get_temp::<Editor>(key));
+        if let Some(e) = editor.as_mut() { e.gate = InputGate::default(); }
+        ctx.data_mut(|d| { if let Some(e) = editor { d.insert_temp(key, e); } });
+        ctx.request_repaint();
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_witness() -> Witness {
+        Witness { prefs: SettingsState::default().color_edit_witness(),
+            feedback: RuntimeOutputFeedback { managed: true, hdr: Some(false), direct_scanout: Some(false) },
+            wake: 7, editable: true }
+    }
+    fn screen_targets() -> [Rect; 5] {
+        std::array::from_fn(|i| Rect::from_min_size(pos2(10.0, 10.0+50.0*i as f32), vec2(160.0, 40.0)))
+    }
+    fn shot(frame: u64, witness: Witness) -> Presentation {
+        Presentation { frame, witness, targets: screen_targets(), focus: Some(Control::Vibrance), active: true }
+    }
+    fn idle() -> PointerInput {
+        PointerInput { down: false, pressed: false, released: false, position: None }
+    }
+
+    #[test]
+    fn w52_color_editor_never_reuses_a_pressed_track_across_hdr_unknown_or_wake() {
+        let editable = sample_witness();
+        let target = screen_targets()[0].center();
+        let press = PointerInput { down: true, pressed: true, released: false, position: Some(target) };
+        let hold = PointerInput { pressed: false, ..press };
+        let release = PointerInput { down: false, pressed: false, released: true, ..press };
+        for changed in [
+            Witness { feedback: RuntimeOutputFeedback { hdr: Some(true), ..editable.feedback }, editable: false, ..editable },
+            Witness { feedback: RuntimeOutputFeedback { hdr: None, ..editable.feedback }, editable: false, ..editable },
+            Witness { editable: false, ..editable }, // independent Auto-HDR/guard
+            Witness { wake: 8, ..editable },
+        ] {
+            let mut gate = InputGate::default();
+            assert!(!gate.begin(shot(1, editable), idle()));
+            gate.finish(shot(1, editable));
+            assert!(gate.begin(shot(2, editable), press));
+            assert_eq!(gate.pointer(shot(2, editable), true, press, Some(Control::Vibrance)), None);
+            gate.finish(shot(2, editable));
+            assert!(!gate.begin(shot(3, changed), hold));
+            gate.finish(shot(3, changed));
+            assert!(!gate.begin(shot(4, editable), hold));
+            gate.finish(shot(4, editable));
+            assert!(!gate.begin(shot(5, editable), release));
+            assert_eq!(gate.pointer(shot(5, editable), false, release, None), None);
+            gate.finish(shot(5, editable));
+            let _ = gate.begin(shot(6, editable), idle());
+            gate.finish(shot(6, editable));
+            assert!(gate.begin(shot(7, editable), press));
+            assert_eq!(gate.pointer(shot(7, editable), true, press, Some(Control::Vibrance)), None);
+            gate.finish(shot(7, editable));
+            assert!(gate.begin(shot(8, editable), release));
+            assert_eq!(gate.pointer(shot(8, editable), true, release, None), Some((Control::Vibrance, 0.5)));
+            assert_eq!(gate.pointer(shot(8, editable), true, release, None), None);
+        }
+        // A locked presentation cannot seize preset/reset/rail contacts.
+        let locked = Witness { editable: false, ..editable };
+        for control in [Control::Preset, Control::Reset, Control::Vibrance, Control::Temperature] {
+            let mut g = InputGate::default();
+            g.begin(shot(10, locked), idle()); g.finish(shot(10, locked));
+            let at = screen_targets()[control.index()].center();
+            let p = PointerInput { position: Some(at), ..press };
+            assert!(g.begin(shot(11, locked), p));
+            assert!(g.pointer(shot(11, locked), true, p, Some(control)).is_none());
+            assert!(g.contact.is_none());
+        }
+    }
+
+    #[test]
+    fn w52_color_editor_presets_and_real_rails_preserve_custom_and_back_never_reverts_confirmed() {
+        use color_pass::ColorPreset;
+        let mut confirmed = color_pass::DisplayColorSettings::default();
+        edit(&mut confirmed, Intent::Pick(Control::Vibrance, DISPLAY_VIBRANCY_STEPS.len()-1));
+        edit(&mut confirmed, Intent::Pick(Control::Temperature, 2));
+        let custom = confirmed;
+        assert_eq!(custom.preset, ColorPreset::Custom);
+        assert_eq!(custom.vibrancy, *DISPLAY_VIBRANCY_STEPS.last().unwrap());
+        assert_eq!(custom.temperature_k, color_pass::DISPLAY_TEMP_STEPS_K[2]);
+        let i = ColorPreset::ALL.iter().position(|&p| p == ColorPreset::Srgb).unwrap();
+        edit(&mut confirmed, Intent::Pick(Control::Preset, i));
+        assert_eq!(confirmed.preset, ColorPreset::Srgb);
+        let i = ColorPreset::ALL.iter().position(|&p| p == ColorPreset::Custom).unwrap();
+        edit(&mut confirmed, Intent::Pick(Control::Preset, i));
+        assert_eq!(confirmed.for_controls().vibrancy, custom.vibrancy);
+        assert_eq!(confirmed.temperature_k, custom.temperature_k);
+        let saved = confirmed;
+        edit(&mut confirmed, Intent::Back);
+        assert_eq!(confirmed, saved);
+        edit(&mut confirmed, Intent::Reset);
+        assert_eq!(confirmed, color_pass::DisplayColorSettings::default());
+    }
+
+    #[test]
+    fn w52_color_editor_long_captions_pair_or_stack_without_inverted_tracks() {
+        let ctx = egui::Context::default();
+        let labels = ["Очень длинная подпись яркости и насыщенности".into(),
+            "Настройка цветовой температуры дисплея 9300K".into(),
+            "Ajustar una configuración de gama de colores muy larga".into(),
+            "Réinitialiser les couleurs de cet écran aux valeurs par défaut".into(),
+            "Back".into()];
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for unit in [1.0, 1.15, 1.42, 1.5] {
+                for width in [320.0, 620.0, 1040.0, 1920.0] {
+                    let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0));
+                    let laid = layout(ui.painter(), area, unit, &w::font(25.0*unit), &labels,
+                        Some("Le réglage des couleurs est suspendu; la sortie réelle n'est pas confirmée."));
+                    for i in 0..5 {
+                        assert!(laid.cards[i].is_positive() && laid.cards[i].contains_rect(laid.targets[i]));
+                        assert!(laid.targets[i].is_positive() && laid.cards[i].contains_rect(laid.labels[i]));
+                        assert!(laid.cards[i].left() >= area.left() && laid.cards[i].right() <= area.right());
+                        for j in (i+1)..5 { assert!(!laid.cards[i].intersect(laid.cards[j]).is_positive()); }
+                    }
+                    assert!(laid.reason.is_positive() && laid.cards[0].top() >= laid.reason.bottom());
+                    assert!(laid.total >= laid.cards[4].bottom() - area.top());
+                    if width >= 1040.0 { assert_eq!(laid.cards[0].top(), laid.cards[1].top()); }
+                    if width == 320.0 { assert!(laid.cards[1].top() > laid.cards[0].bottom()); }
+                }
+            }
+        }).textures_delta.clear();
+    }
+}
