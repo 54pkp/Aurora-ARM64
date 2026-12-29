@@ -6,6 +6,22 @@ use std::time::{Duration, Instant};
 #[cfg(any(target_os = "linux", test))]
 mod route;
 
+#[cfg(any(target_os = "linux", test))]
+const NODE_PREFIX: &str = "aurora.accessibility.mono.";
+
+/// Publication exclusion only, never an ownership or write receipt. The
+/// creator uses this exact PID-generation group and its .out child. A game
+/// or player with the same displayed name, role or process binary is not it.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn auxiliary_outlet(name: Option<&str>, group: Option<&str>) -> bool {
+    let Some(group) = group else { return false };
+    if name.and_then(|s| s.strip_suffix(".out")) != Some(group) { return false; }
+    let Some((pid, generation)) = group.strip_prefix(NODE_PREFIX)
+        .and_then(|suffix| suffix.split_once('-')) else { return false };
+    let decimal = |s: &str| !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit());
+    decimal(pid) && decimal(generation) && pid.parse::<u32>().is_ok() && generation.parse::<u64>().is_ok()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MonoFailure {
     Activation,
