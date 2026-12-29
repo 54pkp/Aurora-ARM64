@@ -1260,21 +1260,23 @@ fn lock(shared: &Shared) -> MutexGuard<'_, State> {
 /// any background UI access.
 pub(crate) struct PowerMonitor {
     shared: Shared,
-    started: AtomicBool,
-    /// Kept so a worker that already exited can be reaped on drop. A worker
-    /// still inside a power attempt is detached rather than blocking the UI.
+    /// Serializes inspection, reaping and replacement of the single worker.
+    /// Never join a live worker: power attempts may legitimately await a reply.
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Set only by the test constructor; permits a fake bus on non-Linux hosts.
     injected: bool,
+    #[cfg(test)]
+    spawn_override: Option<Box<dyn Fn(Shared) -> std::io::Result<std::thread::JoinHandle<()>> + Send + Sync>>,
 }
 
 impl Default for PowerMonitor {
     fn default() -> Self {
         Self {
             shared: Shared::default(),
-            started: AtomicBool::new(false),
             handle: Mutex::new(None),
             injected: false,
+            #[cfg(test)]
+            spawn_override: None,
         }
     }
 }
@@ -1302,50 +1304,63 @@ impl PowerMonitor {
         self.injected || cfg!(target_os = "linux")
     }
 
-    fn ensure_started(&self) -> bool {
-        if self.started.load(Ordering::Acquire) {
-            return true;
+    /// One launch path for production and inert test factories. Construction
+    /// failure and panics publish the same terminal unavailable state.
+    fn spawn_worker(&self) -> std::io::Result<std::thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if let Some(spawn) = &self.spawn_override {
+            return spawn(Arc::clone(&self.shared));
         }
-        if self.injected {
-            return false;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if self.started.swap(true, Ordering::AcqRel) {
-                return true;
-            }
-            let shared = Arc::clone(&self.shared);
-            let crash_shared = Arc::clone(&self.shared);
-            let spawned = std::thread::Builder::new()
-                .name("bp-system-power".into())
-                .spawn(move || {
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        match live::LiveBus::new() {
-                            Some(bus) => run(shared, bus),
-                            None => mark_unavailable(shared),
-                        }
-                    }));
-                    if outcome.is_err() {
-                        // A panic must not leave the menu loading forever or
-                        // an in-flight write looking successful.
-                        mark_unavailable(crash_shared);
-                    }
-                });
-            match spawned {
-                Ok(handle) => {
-                    *self.handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
-                    true
-                }
-                Err(_) => {
-                    self.started.store(false, Ordering::Release);
-                    mark_unavailable(Arc::clone(&self.shared));
-                    false
-                }
+        if !self.injected {
+            #[cfg(target_os = "linux")]
+            {
+                return spawn_power_worker(Arc::clone(&self.shared), "bp-system-power", live::LiveBus::new);
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        Err(std::io::Error::other("power worker unavailable"))
+    }
+
+    /// Only explicit page entry may replace a failed worker. A generic
+    /// refresh (including policy and stale-confirmation paths) must not
+    /// accidentally recover and arm another power action.
+    fn probe_impl(&self, recover_on_open: bool, allow_initial: bool) {
+        if !self.enabled() {
+            return;
+        }
+        let mut handle = self.handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if handle.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            let mut state = lock(&self.shared);
+            if !state.shutdown && !state.unavailable {
+                self.queue_probe(&mut state);
+            }
+            return;
+        }
+        if handle.is_some() {
+            if !recover_on_open {
+                return;
+            }
+            // is_finished() was observed while holding the lifecycle lock;
+            // join cannot wait on bus I/O. No old worker can publish afterward.
+            if let Some(finished) = handle.take() {
+                let _ = finished.join();
+            }
+            mark_unavailable(Arc::clone(&self.shared));
+        }
         {
-            false
+            let mut state = lock(&self.shared);
+            if state.shutdown || (!recover_on_open && (state.unavailable || !allow_initial)) {
+                return;
+            }
+            // No worker and no queued action: failures retire all previous
+            // work and invalidate reviews. Keep an unknown outcome forever
+            // unless the existing verified wake/reconciliation settles it.
+            state.unavailable = false;
+            state.published.capabilities = None;
+            self.queue_probe(&mut state);
+        }
+        match self.spawn_worker() {
+            Ok(worker) => *handle = Some(worker),
+            Err(_) => mark_unavailable(Arc::clone(&self.shared)),
         }
     }
 
@@ -1365,25 +1380,19 @@ impl PowerMonitor {
         status
     }
 
-    /// Ask the worker for a fresh capability snapshot. User-initiated (when
-    /// the system power page opens); no automatic polling or execution.
+    /// Ordinary read-only refresh. May start a never-used monitor, but
+    /// never replaces a worker after a failed thread/runtime/write.
     pub(crate) fn probe(&self) {
-        if !self.enabled() || !self.ensure_started() {
-            return;
-        }
-        let mut state = lock(&self.shared);
-        if state.shutdown {
-            return;
-        }
-        if state.unavailable {
-            // The worker could not create its runtime or bus client. Do not
-            // leave the menu spinning on a request no thread will process.
-            state.published.loading = false;
-            state.published.capabilities =
-                Some(Capabilities { actions: normalized_actions([Availability::Blocked(Blocked::LoginUnavailable); 4]) });
-            state.probe_seq = state.probe_done;
-            return;
-        }
+        self.probe_impl(false, true);
+    }
+
+    /// Explicit System Power page entry. Only this path may re-open after
+    /// startup failure or a worker that has actually terminated.
+    pub(crate) fn probe_on_open(&self) {
+        self.probe_impl(true, true);
+    }
+
+    fn queue_probe(&self, state: &mut State) {
         state.gate.refresh();
         state.capability_generation = state.capability_generation.wrapping_add(1);
         state.probe_seq = state.probe_seq.wrapping_add(1);
@@ -1435,7 +1444,7 @@ impl PowerMonitor {
 
     /// Ok means enqueued, not sent or accepted by the bus.
     pub(crate) fn perform_scoped(&self, action: PowerAction, review: PowerReview) -> Result<(), PowerReviewRejection> {
-        if !self.enabled() || !self.ensure_started() {
+        if !self.enabled() {
             return Err(PowerReviewRejection::Unavailable);
         }
         let mut state = lock(&self.shared);
@@ -1469,7 +1478,7 @@ impl PowerMonitor {
     /// currently available, the snapshot is loading, or another action is in
     /// flight, so the caller cannot bypass the capability query or confirm.
     pub(crate) fn perform(&self, action: PowerAction) -> bool {
-        if !self.enabled() || !self.ensure_started() {
+        if !self.enabled() {
             return false;
         }
         let mut state = lock(&self.shared);
@@ -1527,16 +1536,19 @@ impl PowerMonitor {
         // A previously visible menu must not retain pre-suspend capabilities, even
         // when a hardware button (rather than our Sleep action) initiated the cycle.
         // Preserve an uncertain restart/shutdown and never clear a worker-owned write.
-        state.published.capabilities = None;
+        // A failed worker stays explicitly unavailable, rather than
+        // prompting an automatic recovery from an ordinary refresh.
+        if !state.unavailable {
+            state.published.capabilities = None;
+        }
         if state.published.indeterminate.is_none() {
             state.published.outcome = None;
         }
         drop(state);
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
         super::armada_power::invalidate_tuning_on_wake();
-        if self.started.load(Ordering::Acquire) {
-            self.probe(); // Read-only; refreshes the Odin generation before dispatch.
-        }
+        // Refresh only a live worker; resume is not an explicit page entry.
+        self.probe_impl(false, false);
     }
 
     /// Bind the existing Odin sleep monitor. A prepare/lost notification
@@ -1561,24 +1573,21 @@ impl PowerMonitor {
 
     #[cfg(test)]
     fn with_bus(bus: impl Bus + Send + 'static) -> Self {
-        let monitor = Self {
-            shared: Shared::default(),
-            started: AtomicBool::new(true),
-            handle: Mutex::new(None),
-            injected: true,
-        };
-        let shared = Arc::clone(&monitor.shared);
-        let crash_shared = Arc::clone(&monitor.shared);
-        let handle = std::thread::Builder::new()
-            .name("bp-system-power-test".into())
-            .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(shared, bus)));
-                if outcome.is_err() {
-                    mark_unavailable(crash_shared);
-                }
-            })
+        let mut monitor = Self::default();
+        monitor.injected = true;
+        let handle = spawn_power_worker(Arc::clone(&monitor.shared), "bp-system-power-test", move || Some(bus))
             .expect("spawn test power worker");
         *monitor.handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        monitor
+    }
+
+    #[cfg(test)]
+    fn with_worker_factory(
+        spawn: impl Fn(Shared) -> std::io::Result<std::thread::JoinHandle<()>> + Send + Sync + 'static,
+    ) -> Self {
+        let mut monitor = Self::default();
+        monitor.injected = true;
+        monitor.spawn_override = Some(Box::new(spawn));
         monitor
     }
 
@@ -1594,9 +1603,31 @@ impl PowerMonitor {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn spawn_power_worker<B: Bus + 'static>(
+    shared: Shared,
+    name: &str,
+    make_bus: impl FnOnce() -> Option<B> + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let crash_shared = Arc::clone(&shared);
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match make_bus() {
+                Some(bus) => run(shared, bus),
+                None => mark_unavailable(shared),
+            }
+        }));
+        if result.is_err() {
+            // A panic must not leave loading forever or suggest a successful write.
+            mark_unavailable(crash_shared);
+        }
+    })
+}
+
 fn mark_unavailable(shared: Shared) {
     let mut state = lock(&shared);
     state.unavailable = true;
+    state.capability_generation = state.capability_generation.wrapping_add(1);
     state.cancel_queued_reviews(PowerReviewRejection::Unavailable);
     state.queued.clear();
     if let Some(action) = state.published.in_flight.take() {
@@ -2979,6 +3010,153 @@ mod tests {
         );
         assert!(!monitor.perform(PowerAction::Restart));
         assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
+    }
+
+    fn wait_for_worker_exit(monitor: &PowerMonitor) {
+        let start = Instant::now();
+        while !monitor.handle.lock().unwrap().as_ref().is_some_and(|worker| worker.is_finished()) {
+            assert!(start.elapsed() < Duration::from_secs(3), "fake worker did not terminate");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn w52_worker_spawn_failure_recovers_only_on_explicit_open_and_starts_one_worker() {
+        let fake = Fake::ready();
+        let bus = fake.clone();
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = launches.clone();
+        let monitor = PowerMonitor::with_worker_factory(move |shared| {
+            if count.fetch_add(1, Ordering::AcqRel) == 0 {
+                return Err(std::io::Error::other("synthetic thread spawn failure"));
+            }
+            let bus = bus.clone();
+            spawn_power_worker(shared, "bp-system-power-test-recovered", move || Some(bus))
+        });
+        monitor.probe_on_open();
+        let status = loaded(&monitor);
+        assert_eq!(status.capabilities.unwrap().actions, [Availability::Blocked(Blocked::LoginUnavailable); 4]);
+        for _ in 0..3 {
+            monitor.probe();
+            monitor.on_wake_confirmed();
+            assert!(!monitor.perform(PowerAction::Restart));
+        }
+        assert_eq!(launches.load(Ordering::Acquire), 1);
+        assert_eq!(fake.inside(|inner| (inner.availability_calls, inner.perform_calls)), (0, 0));
+
+        // Simultaneous explicit requests must coalesce onto one replacement.
+        let (first_read, finish_read) = fake.block_availability();
+        std::thread::scope(|scope| {
+            scope.spawn(|| monitor.probe_on_open());
+            scope.spawn(|| monitor.probe_on_open());
+        });
+        first_read.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(launches.load(Ordering::Acquire), 2);
+        assert!(monitor.snapshot().loading);
+        finish_read.send(()).unwrap();
+        let status = loaded(&monitor);
+        assert_eq!(status.confirm_availability(PowerAction::Restart), Some(Availability::Ready));
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
+    }
+
+    #[test]
+    fn w52_runtime_creation_failure_requires_terminated_worker_and_explicit_open() {
+        let fake = Fake::ready();
+        let bus = fake.clone();
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = launches.clone();
+        let monitor = PowerMonitor::with_worker_factory(move |shared| {
+            let first = count.fetch_add(1, Ordering::AcqRel) == 0;
+            let bus = bus.clone();
+            spawn_power_worker(shared, "bp-system-power-test-runtime", move || (!first).then_some(bus))
+        });
+        monitor.probe_on_open();
+        wait_for_worker_exit(&monitor);
+        assert_eq!(loaded(&monitor).capabilities.unwrap().actions, [Availability::Blocked(Blocked::LoginUnavailable); 4]);
+        monitor.probe();
+        monitor.on_wake_confirmed();
+        assert!(!monitor.perform(PowerAction::Restart));
+        assert_eq!(launches.load(Ordering::Acquire), 1);
+        monitor.probe_on_open();
+        assert_eq!(loaded(&monitor).confirm_availability(PowerAction::Restart), Some(Availability::Ready));
+        assert_eq!(launches.load(Ordering::Acquire), 2);
+        assert_eq!(fake.inside(|inner| (inner.availability_calls, inner.perform_calls)), (4, 0));
+    }
+
+    #[test]
+    fn w52_failure_publication_does_not_reap_worker_that_is_still_exiting() {
+        let fake = Fake::ready();
+        let bus = fake.clone();
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = launches.clone();
+        let (marked, observed) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let release_slot = Mutex::new(Some(wait_release));
+        let monitor = PowerMonitor::with_worker_factory(move |shared| {
+            if count.fetch_add(1, Ordering::AcqRel) == 0 {
+                let marked = marked.clone();
+                let wait_release = release_slot.lock().unwrap().take().unwrap();
+                return std::thread::Builder::new().name("bp-system-power-test-exiting".into()).spawn(move || {
+                    mark_unavailable(shared);
+                    marked.send(()).unwrap();
+                    let _ = wait_release.recv();
+                });
+            }
+            let bus = bus.clone();
+            spawn_power_worker(shared, "bp-system-power-test-after-exit", move || Some(bus))
+        });
+        monitor.probe_on_open();
+        observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        monitor.probe_on_open();
+        assert_eq!(launches.load(Ordering::Acquire), 1);
+        assert!(!monitor.snapshot().loading);
+        release.send(()).unwrap();
+        wait_for_worker_exit(&monitor);
+        monitor.probe_on_open();
+        assert_eq!(loaded(&monitor).confirm_availability(PowerAction::Restart), Some(Availability::Ready));
+        assert_eq!(launches.load(Ordering::Acquire), 2);
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
+    }
+
+    #[test]
+    fn w52_worker_write_panic_recovery_keeps_unknown_and_revokes_original_review() {
+        for action in [PowerAction::Restart, PowerAction::ShutDown] {
+            let first = Fake::ready();
+            first.inside(|inner| inner.panic_on_perform = true);
+            let second = Fake::ready();
+            let bus_first = first.clone();
+            let bus_second = second.clone();
+            let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = launches.clone();
+            let monitor = PowerMonitor::with_worker_factory(move |shared| {
+                let bus = if count.fetch_add(1, Ordering::AcqRel) == 0 { bus_first.clone() } else { bus_second.clone() };
+                spawn_power_worker(shared, "bp-system-power-test-write-crash", move || Some(bus))
+            });
+            monitor.publish_review_scope(Some(test_review_scope()));
+            monitor.probe_on_open();
+            loaded(&monitor);
+            let ticket = monitor.review_power(action).unwrap();
+            assert_eq!(monitor.perform_scoped(action, ticket.clone()), Ok(()));
+            wait_for_worker_exit(&monitor);
+            let status = loaded(&monitor);
+            assert_eq!(status.indeterminate, Some(action));
+            assert_eq!(status.outcome, Some(Outcome::Unknown(action)));
+            assert!(!monitor.review_is_current(&ticket));
+            monitor.probe();
+            monitor.on_wake_confirmed();
+            assert_eq!(launches.load(Ordering::Acquire), 1);
+            monitor.probe_on_open();
+            let status = loaded(&monitor);
+            assert_eq!(launches.load(Ordering::Acquire), 2);
+            assert_eq!(status.indeterminate, Some(action));
+            assert_eq!(status.outcome, Some(Outcome::Unknown(action)));
+            assert_eq!(status.confirm_availability(action), None);
+            assert!(monitor.perform_scoped(action, ticket).is_err());
+            assert!(monitor.review_power(PowerAction::Sleep).is_none());
+            assert!(!monitor.perform(PowerAction::Sleep));
+            assert_eq!(first.inside(|inner| inner.perform_calls), 1);
+            assert_eq!(second.inside(|inner| (inner.availability_calls, inner.perform_calls)), (4, 0));
+        }
     }
 
     #[test]
