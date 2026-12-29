@@ -2715,6 +2715,9 @@ pub struct GameControllerRuntimeConfig {
     pub active_action_set: usize,
     pub gyro_behavior: GyroBehaviorMode,
     pub stick_deadzone_pct: u8,
+    /// Explicit stick-only override; sparse action-set records retain all other inheritance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stick_deadzone_override_pct: Option<u8>,
     pub trigger_curve: TriggerCurvePreset,
     /// Per-title extended inputs; old documents retain their previous behavior.
     pub extended_buttons_enabled: bool,
@@ -2733,6 +2736,7 @@ impl Default for GameControllerRuntimeConfig {
             active_action_set: 0,
             gyro_behavior: GyroBehaviorMode::Inherit,
             stick_deadzone_pct: 10,
+            stick_deadzone_override_pct: None,
             trigger_curve: TriggerCurvePreset::Linear,
             extended_buttons_enabled: true,
             back_paddles: BackPaddleBindings::default(),
@@ -2780,6 +2784,15 @@ impl GameControllerRuntimeConfig {
     /// Clamped radial stick deadzone in `0.0..=0.50`.
     pub fn stick_deadzone_f32(&self) -> f32 {
         f32::from(self.stick_deadzone_pct.min(50)) / 100.0
+    }
+
+    fn effective_stick_deadzone(&self, action_only: bool) -> Option<f32> {
+        match self.stick_deadzone_override_pct {
+            Some(pct) if pct <= 50 => Some(f32::from(pct) / 100.0),
+            Some(_) => None,
+            None if action_only => None,
+            None => Some(f32::from(self.stick_deadzone_pct.min(50)) / 100.0),
+        }
     }
 }
 
@@ -3057,22 +3070,36 @@ pub fn active_game_app_id() -> AppId {
 
 /// Look up per-game controller runtime overrides with bounded content-checked reload.
 pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConfig> {
+    game_controller_config_with_deadzone(app_id).0
+}
+
+/// Same bounded cache read as the legacy runtime configuration. A sparse
+/// stick-only override must not materialize a trigger, gyro or rear mapping.
+/// The separate stick value is valid only for the current activation.
+pub(crate) fn game_controller_config_with_deadzone(app_id: AppId)
+    -> (Option<GameControllerRuntimeConfig>, Option<f32>)
+{
     if app_id == 0 {
-        return None;
+        return (None, None);
     }
     let epoch = ACTIVE_ACTIVATION.load(Acquire);
     let path = game_controller_config_path();
     let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.refresh_if_stale(&path, false);
-    if !guard.verified_current() || guard.action_only_games.contains(&app_id) { return None; }
-    let mut config = guard.store.games.get(&app_id)?.with_rear_scope(app_id, None);
+    if !guard.verified_current() { return (None, None); }
+    let action_only = guard.action_only_games.contains(&app_id);
+    let Some(saved) = guard.store.games.get(&app_id) else { return (None, None); };
+    let current = active_game_app_id() == app_id && ACTIVE_ACTIVATION.load(Acquire) == epoch;
+    let deadzone = current.then(|| saved.effective_stick_deadzone(action_only)).flatten();
+    if action_only { return (None, deadzone); }
+    let mut config = saved.with_rear_scope(app_id, None);
     // Legacy callers do not carry current account/device/document proof. Keep
     // their unrelated settings but do not consume the scoped action-set index.
     if guard.scoped_games.contains(&app_id) { config.active_action_set = 0; }
-    if active_game_app_id() == app_id && ACTIVE_ACTIVATION.load(Acquire) == epoch {
+    if current {
         guard.paddle_poll = Some((app_id, epoch, Instant::now()));
     }
-    Some(config)
+    (Some(config), deadzone)
 }
 
 /// Current scoped SDL handoff, not a physical button or receiver receipt. Use
@@ -3943,6 +3970,21 @@ pub fn active_game_controller_config() -> Option<GameControllerRuntimeConfig> {
 #[cfg(test)]
 mod w25_native_scope_tests {
     use super::*;
+
+    #[test]
+    fn w52_stick_only_override_preserves_legacy_inheritance() {
+        let legacy: GameControllerRuntimeConfig = serde_json::from_str(r#"{"stick_deadzone_pct":20}"#).unwrap();
+        assert_eq!(legacy.effective_stick_deadzone(false), Some(0.20));
+        assert_eq!(legacy.effective_stick_deadzone(true), None);
+        let sparse: GameControllerRuntimeConfig = serde_json::from_str(r#"{"stick_deadzone_override_pct":10}"#).unwrap();
+        assert_eq!(sparse.effective_stick_deadzone(true), Some(0.10));
+        assert_eq!(sparse.effective_stick_deadzone(false), Some(0.10));
+        assert_eq!(sparse.trigger_curve, GameControllerRuntimeConfig::default().trigger_curve);
+        let bad: GameControllerRuntimeConfig = serde_json::from_str(r#"{"stick_deadzone_override_pct":51}"#).unwrap();
+        assert_eq!(bad.effective_stick_deadzone(true), None);
+        assert_eq!(bad.effective_stick_deadzone(false), None);
+    }
+
     #[test]
     fn source_slot_roundtrip_clear_without_crossing_device_or_layout() {
         let scope=serde_json::json!({"account":7,"game":42,"choice":BindingChoice::Auto,"layout_sha256":"b".repeat(64),
