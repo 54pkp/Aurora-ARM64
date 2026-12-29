@@ -11,7 +11,7 @@ use client::{
     workshop::{
         FavoriteFailure, FavoriteOp, FavoriteRequest, FavoriteResult, FavoriteScope,
         UserVote, VoteDirection, VoteFailure, VoteOp, VoteRequest, VoteResult, VoteScope,
-        WORKSHOP_VOTE_TIMEOUT,
+        SyncBlock, SyncCopy, SyncResult, SyncTicket, SyncTrigger, WORKSHOP_VOTE_TIMEOUT,
     },
 };
 use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -129,7 +129,11 @@ struct Record {
     download: Option<bool>,
     pending: Option<WorkshopMutationTicket>,
     kept_files: bool,
-    ignore_next_sync: bool,
+    auto_parent: Option<WorkshopMutationTicket>,
+    auto_pending: Option<SyncTicket>,
+    auto_latest: u64,
+    retired_manual_attempt: u64,
+    auto_notice: Option<SyncFailure>,
 }
 
 impl Record {
@@ -623,6 +627,7 @@ enum SyncFailure {
     Check,
     Incomplete,
     Partial,
+    Blocked(SyncBlock),
 }
 
 impl SyncFailure {
@@ -633,6 +638,66 @@ impl SyncFailure {
             // that every subscription failed.
             Self::Incomplete => t!("Workshop sync did not complete."),
             Self::Partial => t!("Some Workshop items failed to sync."),
+            Self::Blocked(SyncBlock::NoInstall) => t!("Workshop sync skipped: no installed copy."),
+            Self::Blocked(SyncBlock::Ambiguous) => t!("Workshop sync skipped: more than one installed copy."),
+            Self::Blocked(SyncBlock::ScanUnknown) => t!("Workshop sync unavailable: library scan is incomplete. Refresh to check again."),
+            Self::Blocked(SyncBlock::Stale) => t!("Workshop sync stopped: the installed copy changed. Refresh to check again."),
+            Self::Blocked(SyncBlock::Unconfirmed) => t!("Workshop sync result is not confirmed."),
+            Self::Blocked(SyncBlock::Failed) => t!("Last Workshop check failed."),
+        }
+    }
+
+    fn receipt(result: &SyncResult) -> Option<Self> {
+        match result {
+            Err(block) => Some(Self::Blocked(*block)),
+            Ok(report) if report.failed.is_empty() => None,
+            Ok(report) if report.downloaded.is_empty() => Some(Self::Incomplete),
+            Ok(_) => Some(Self::Partial),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct SyncProbeKey {
+    owner: SteamId,
+    login: u64,
+    app: AppId,
+    local_revision: u64,
+}
+
+struct SyncProbe {
+    key: SyncProbeKey,
+    expires: Instant,
+    pending: Option<mpsc::Receiver<Result<SyncCopy, SyncBlock>>>,
+    result: Option<Result<SyncCopy, SyncBlock>>,
+}
+
+impl SyncProbe {
+    fn start(key: SyncProbeKey, root: PathBuf, now: Instant, ctx: &egui::Context) -> Self {
+        let (send, recv) = mpsc::channel();
+        let ctx = ctx.clone();
+        let thread = std::thread::Builder::new().name("workshop-sync-probe".into()).spawn(move || {
+            let _ = send.send(SyncCopy::scan(&root, key.app));
+            ctx.request_repaint();
+        });
+        let failed = thread.is_err();
+        Self { key, expires: now + Duration::from_secs(30),
+            pending: if failed { None } else { Some(recv) },
+            result: if failed { Some(Err(SyncBlock::ScanUnknown)) } else { None } }
+    }
+
+    fn poll(&mut self, now: Instant, ctx: &egui::Context) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) => { self.result = Some(result); self.pending = None; }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.result = Some(Err(SyncBlock::ScanUnknown));
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(200).min(self.expires.saturating_duration_since(now)));
+                }
+            }
         }
     }
 }
@@ -698,7 +763,9 @@ pub(crate) struct History {
     description_page: Option<(Id, usize)>,
     detail_launch_epoch: u64,
     confirm_unsubscribe: Option<UnsubscribeTarget>,
-    sync_in_flight: BTreeSet<AppId>,
+    manual_syncs: BTreeMap<AppId, SyncTicket>,
+    manual_sync_status: ReadCache<AppId, Option<SyncFailure>, 32>,
+    sync_probe: Option<SyncProbe>,
     subscription_activation: SubscriptionActivation,
     qa_frame: Option<QaFrame>,
 }
@@ -1489,6 +1556,7 @@ impl History {
         let previously_subscribed = self.is_subscribed_in_view(app, item) == Some(true);
         let ticket = WorkshopMutationTicket::new(owner, app, item, subscribe)?;
         if !self.begin_subscription_barrier(ticket) { return None; }
+        let prior_manual = self.manual_syncs.get(&app).map(SyncTicket::attempt);
         let row = self.items.get_or_default(item);
         row.app = app;
         // Keep the last confirmed state while the mutation is pending, even
@@ -1496,10 +1564,15 @@ impl History {
         if previously_subscribed && row.subscription().is_none() {
             row.observe_subscription_positive();
         }
-        if subscribe {
-            // Do not clear confirmed local evidence merely because a request
-            // was issued. Success retires it; failure preserves the old state.
-            row.ignore_next_sync = self.sync_in_flight.contains(&app);
+        // Retire ownership of an older automatic worker immediately, without
+        // changing confirmed evidence about the previous subscription.
+        row.auto_parent = None;
+        row.auto_pending = None;
+        if subscribe && let Some(attempt) = prior_manual {
+            // The previous app-wide sync cannot confirm this new subscription
+            // or overwrite its earlier local evidence, even if Subscribe fails.
+            // Only a later exact manual attempt may update this row.
+            row.retired_manual_attempt = row.retired_manual_attempt.max(attempt);
         }
         row.change_error = None;
         row.pending = Some(ticket);
@@ -1854,6 +1927,9 @@ impl History {
                     return;
                 }
                 if ticket.subscribe { row.download = None; }
+                row.auto_parent = ticket.subscribe.then_some(*ticket);
+                row.auto_latest = 0;
+                row.auto_notice = None;
                 row.kept_files = !ticket.subscribe; // the only reviewed removal here is Keep
                 row.change = Some(ticket.subscribe);
                 row.change_error = None;
@@ -1936,11 +2012,17 @@ impl History {
                     self.sub_receipt.finish(*request_id, false);
                 }
             }
+            Event::WorkshopSyncStarted { ticket } => self.auto_sync_started(ticket),
+            Event::WorkshopSyncScoped { ticket, result } => {
+                self.scoped_sync_finished(ticket, result, Instant::now());
+            }
             Event::WorkshopSync { app_id, result } if *app_id != 0 => {
                 self.local_inventory.invalidate(*app_id);
-                self.sync_in_flight.remove(app_id);
-                // A successful RPC can still report missing or failed items.
-                // Keep only a scoped outcome, never a title or backend error.
+                // Legacy/launch notifications may refresh read-only files.
+                // They never own native in-flight tickets or their feedback.
+                if self.manual_syncs.contains_key(app_id) || self.manual_sync_status.get(app_id).is_some() {
+                    return;
+                }
                 let failure = match result {
                     Err(_) => Some(SyncFailure::Check),
                     Ok(report) if report.failed.is_empty() => None,
@@ -1952,35 +2034,116 @@ impl History {
                 } else {
                     self.sync_failures.retain(|id, _| id != app_id);
                 }
-                if let Ok(report) = result {
-                    // Reports omit unchanged items. They do not prove a subscription
-                    // or a usable installation, and carry no title visibility flags.
-                    for (id, ok) in report.downloaded.iter().map(|a| (a.0, true))
-                        .chain(report.failed.iter().map(|a| (a.0, false))) {
-                        if id == 0 || self.blocked.contains_key(&(*app_id, id)) { continue; }
-                        if self.items.get(&id).is_some_and(|r| r.app != 0 && r.app != *app_id) { continue; }
-                        let row = self.items.get_or_default(id);
-                        row.app = *app_id;
-                        if !row.ignore_next_sync && !row.pending.is_some_and(|ticket| ticket.subscribe)
-                            && row.change != Some(false) {
-                            row.download = Some(ok);
-                        }
-                    }
-                }
-                for row in self.items.values_mut().filter(|r| r.app == *app_id) {
-                    row.ignore_next_sync = false;
-                }
+                if let Ok(report) = result { self.apply_download_report(*app_id, report, None); }
             }
             _ => {}
         }
     }
 
+    fn begin_scoped_sync(&mut self, ticket: SyncTicket) -> bool {
+        let app = ticket.app_id();
+        if !ticket.is_manual() || !ticket.matches_session(self.owner, self.detail_launch_epoch)
+            || self.manual_syncs.contains_key(&app) || self.disconnected
+        {
+            return false;
+        }
+        self.manual_syncs.insert(app, ticket);
+        true
+    }
+
+    fn auto_sync_started(&mut self, ticket: &SyncTicket) {
+        let SyncTrigger::Subscription(parent) = ticket.trigger() else { return };
+        if !ticket.matches_session(self.owner, self.detail_launch_epoch)
+            || self.blocked.contains_key(&(parent.app_id, parent.file_id))
+        { return; }
+        let Some(row) = self.items.get_mut(&parent.file_id) else { return };
+        if row.app == parent.app_id && row.auto_parent == Some(parent)
+            && row.auto_pending.is_none() && row.auto_latest == 0 {
+            row.auto_latest = ticket.attempt();
+            row.auto_pending = Some(ticket.clone());
+        }
+    }
+
+    fn scoped_sync_finished(&mut self, ticket: &SyncTicket, result: &SyncResult, now: Instant) {
+        if !ticket.matches_session(self.owner, self.detail_launch_epoch) { return; }
+        let app = ticket.app_id();
+        let timeout = Err(SyncBlock::Unconfirmed);
+        let result = if ticket.expired(now) { &timeout } else { result };
+        match ticket.trigger() {
+            SyncTrigger::Manual => {
+                if !self.manual_syncs.get(&app).is_some_and(|expected| expected.same_attempt(ticket)) {
+                    return;
+                }
+                self.manual_syncs.remove(&app);
+                self.manual_sync_status.insert(app, SyncFailure::receipt(result));
+                if let Ok(report) = result {
+                    self.apply_download_report(app, report, Some(ticket.attempt()));
+                }
+            }
+            SyncTrigger::Subscription(parent) => {
+                if self.blocked.contains_key(&(app, parent.file_id)) { return; }
+                let Some(row) = self.items.get_mut(&parent.file_id) else { return };
+                if row.app != app || row.auto_parent != Some(parent)
+                    || !row.auto_pending.as_ref().is_some_and(|expected| expected.same_attempt(ticket))
+                { return; }
+                row.auto_parent = None;
+                row.auto_pending = None;
+                row.auto_notice = SyncFailure::receipt(result);
+                // The automatic report can include dependencies. Only its
+                // original reviewed item belongs to this receipt.
+                if let Ok(report) = result {
+                    if report.failed.iter().any(|x| x.0 == parent.file_id) {
+                        row.download = Some(false);
+                    } else if report.downloaded.iter().any(|x| x.0 == parent.file_id) {
+                        row.download = Some(true);
+                    }
+                }
+            }
+            SyncTrigger::LegacyManual | SyncTrigger::LegacyItem => return,
+        }
+        self.local_inventory.invalidate(app);
+    }
+
+    fn apply_download_report(&mut self, app: AppId, report: &client::workshop::Report, attempt: Option<u64>) {
+        for (id, ok) in report.downloaded.iter().map(|x| (x.0, true))
+            .chain(report.failed.iter().map(|x| (x.0, false)))
+        {
+            if id == 0 || self.blocked.contains_key(&(app, id)) { continue; }
+            if self.items.get(&id).is_some_and(|row| row.app != 0 && row.app != app) { continue; }
+            let row = self.items.get_or_default(id);
+            row.app = app;
+            if row.auto_parent.is_none() && row.auto_pending.is_none()
+                && !row.pending.is_some_and(|ticket| ticket.subscribe) && row.change != Some(false)
+                && attempt.map_or(
+                    row.auto_latest == 0 && row.retired_manual_attempt == 0,
+                    |turn| row.auto_latest < turn && row.retired_manual_attempt < turn,
+                )
+            {
+                row.download = Some(ok);
+            }
+        }
+    }
+
+    fn retire_expired_syncs(&mut self, now: Instant, ctx: &egui::Context, app: AppId, item: Option<u64>) {
+        let manual = self.manual_syncs.get(&app);
+        let auto = item.and_then(|id| self.items.get(&id))
+            .filter(|row| row.app == app).and_then(|row| row.auto_pending.as_ref());
+        for pending in [manual.cloned(), auto.cloned()].into_iter().flatten() {
+            if pending.expired(now) {
+                self.scoped_sync_finished(&pending, &Err(SyncBlock::Unconfirmed), now);
+            } else {
+                ctx.request_repaint_after(pending.remaining(now));
+            }
+        }
+    }
+
     fn sync_notice(&self, app: AppId) -> Option<&'static str> {
-        self.sync_failures.get(&app).copied().map(SyncFailure::label)
+        self.manual_sync_status.get(&app).copied().unwrap_or_else(|| self.sync_failures.get(&app).copied())
+            .map(SyncFailure::label)
     }
 
     pub(crate) fn has(&self, app: AppId) -> bool {
-        app != 0 && (self.sync_failures.get(&app).is_some() || self.items.values().any(|r| r.app == app))
+        app != 0 && (self.sync_notice(app).is_some() || self.items.values().any(|r| r.app == app))
     }
 
     fn allows(&self, demo: bool, session_owner: SteamId, page_owner: SteamId, app: AppId) -> bool {
@@ -3275,10 +3438,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     }
 
     // Refresh on item detail also retries the local probe when offline.
-    let syncing = bp.workshop.sync_in_flight.contains(&app);
+    bp.workshop.retire_expired_syncs(Instant::now(), ui.ctx(), app, selected);
+    let now = Instant::now();
+    let probe_key = SyncProbeKey { owner, login: f.app.state.launch_epoch, app, local_revision: f.app.local_rev };
+    if bp.workshop.sync_probe.as_ref().is_some_and(|p| p.key != probe_key || now >= p.expires) {
+        bp.workshop.sync_probe = None;
+    }
+    if let Some(probe) = &mut bp.workshop.sync_probe { probe.poll(now, ui.ctx()); }
+    let availability = match &bp.workshop.sync_probe {
+        Some(probe) => probe.result.as_ref().map_or(Err(SyncBlock::ScanUnknown), |r| r.as_ref().map(|_| ()).map_err(|e| *e)),
+        None => SyncCopy::availability(&f.app.local, app),
+    };
+    let syncing = bp.workshop.manual_syncs.contains_key(&app);
     let sync_id = Id::unique(("ws-sync", owner, app, selected));
     let sync_label = if syncing { t!("Syncing") } else { t!("Sync now") };
-    let sync_kind = if !mutation_ready || syncing { paint::Kind::Muted } else { paint::Kind::Primary };
+    let sync_kind = if !mutation_ready || syncing || availability.is_err() { paint::Kind::Muted } else { paint::Kind::Primary };
     let refresh_id = Id::unique(("ws-refresh", owner, app, selected));
     let detail_refresh = detail_visit.map(|visit| bp.workshop.detail_refresh(visit));
     let refresh_available = (online || selected.is_some())
@@ -3311,12 +3485,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 ui.ctx().request_repaint();
                 return 0.0;
             }
-            1 if mutation_active && !syncing => {
-                bp.workshop.sync_in_flight.insert(app);
-                f.app.client.send(Command::SyncWorkshop { app_id: app });
+            1 if mutation_active && !syncing && availability.is_ok() => {
+                let copy = match &bp.workshop.sync_probe {
+                    Some(probe) => probe.result.clone().unwrap_or(Err(SyncBlock::ScanUnknown)),
+                    None => SyncCopy::capture(&f.app.local, app),
+                };
+                match copy {
+                    Ok(copy) => {
+                        if let Some(ticket) = SyncTicket::manual(owner, probe_key.login, app, Ok(copy), now)
+                            && bp.workshop.begin_scoped_sync(ticket.clone())
+                            && !f.app.client.try_sync_workshop(ticket.clone())
+                        {
+                            bp.workshop.scoped_sync_finished(&ticket, &Err(SyncBlock::Unconfirmed), now);
+                        }
+                    }
+                    Err(reason) => bp.workshop.manual_sync_status.insert(app, Some(SyncFailure::Blocked(reason))),
+                }
                 ui.ctx().request_repaint();
             }
             2 if refresh_available => {
+                if mutation_ready && availability.is_err() && bp.workshop.sync_probe.as_ref().is_none_or(|p| p.pending.is_none()) {
+                    bp.workshop.sync_probe = Some(SyncProbe::start(probe_key, f.app.local.steam_root.clone(), now, ui.ctx()));
+                }
                 if detail_visit.is_none_or(|visit| bp.workshop.rearm_detail_read(visit)) {
                     bp.workshop.local_inventory.invalidate(app);
                     if selected.is_none() {
@@ -3333,7 +3523,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     if let Some(notice) = connection_notice(&f.app.state.link) {
         caption(ui, f, &mut y, notice);
     }
-    if let Some(notice) = bp.workshop.sync_notice(app) {
+    if let Some(notice) = bp.workshop.sync_notice(app)
+        .or_else(|| mutation_ready.then(|| availability.err().map(|reason| SyncFailure::Blocked(reason).label())).flatten())
+    {
+        caption(ui, f, &mut y, notice);
+    }
+    if let Some(notice) = selected.and_then(|id| bp.workshop.detail(app, id))
+        .and_then(|row| row.auto_notice).map(SyncFailure::label)
+    {
         caption(ui, f, &mut y, notice);
     }
 
@@ -4691,6 +4888,19 @@ mod tests {
     impl History {
         /// Register through the real admission path. Never manufacture the
         /// expected ticket by consulting a newer row when delivering a reply.
+        fn begin_sync_fixture(&mut self, app: AppId) -> SyncTicket {
+            if self.detail_launch_epoch == 0 { self.detail_launch_epoch = 1; }
+            let ticket = SyncTicket::manual(self.owner, self.detail_launch_epoch, app,
+                Err(SyncBlock::ScanUnknown), Instant::now()).unwrap();
+            assert!(self.begin_scoped_sync(ticket.clone()));
+            ticket
+        }
+
+        fn manual_sync_fixture(&mut self, app: AppId, result: SyncResult) {
+            let ticket = self.manual_syncs.get(&app).cloned().unwrap_or_else(|| self.begin_sync_fixture(app));
+            self.event(&Event::WorkshopSyncScoped { ticket, result });
+        }
+
         fn fixture_attempt(&mut self, app: AppId, item: u64, subscribe: bool) -> WorkshopMutationTicket {
             self.reset_catalog_for_app(app);
             let target = UnsubscribeTarget { owner: self.owner, app, item };
@@ -4779,7 +4989,7 @@ mod tests {
         assert_eq!(h.detail(11, 7).unwrap().summary(), t!("Unsubscribed. Local files were kept."));
         assert_eq!(h.local_inventory.snapshot(11).unwrap().state(7), Some(true));
         h.items.get_mut(&7).unwrap().download = Some(false);
-        h.sync_in_flight.insert(11);
+        h.begin_sync_fixture(11);
         let denied = h.fixture_attempt(11,7,true);
         assert_eq!(h.detail(11, 7).unwrap().download, Some(false));
         assert!(h.detail(11, 7).unwrap().kept_files);
@@ -4798,17 +5008,100 @@ mod tests {
         h.event(&old_sync());
         assert_eq!(h.detail(11, 7).unwrap().download, None);
         assert_eq!(h.detail(11, 7).unwrap().summary(), t!("Subscribed"));
-        h.event(&old_sync()); // the next, new sync can publish its result
+        h.event(&old_sync()); // repeated legacy never owns the new attempt
+        assert_eq!(h.detail(11, 7).unwrap().download, None);
+        let new = SyncTicket::subscription(41, h.detail_launch_epoch, 11, retry,
+            Err(SyncBlock::NoInstall), Instant::now()).unwrap();
+        h.event(&Event::WorkshopSyncStarted { ticket: new.clone() });
+        h.event(&Event::WorkshopSyncScoped { ticket: new, result: Ok(client::workshop::Report {
+            downloaded: vec![(7, String::new())], failed: vec![],
+        }) });
         assert_eq!(h.detail(11, 7).unwrap().download, Some(true));
+    }
+
+    #[test]
+    fn w52_scoped_auto_and_manual_receipts_do_not_claim_each_other() {
+        let (mut h, target) = tracked_fixture();
+        let manual = h.begin_sync_fixture(11);
+        let keep = h.fixture_attempt(11, 7, false);
+        h.event(&Event::WorkshopMutationResult { ticket: keep, result: Ok(()) });
+        let parent = h.fixture_attempt(11, 7, true);
+        h.event(&Event::WorkshopMutationResult { ticket: parent, result: Ok(()) });
+        let auto = SyncTicket::subscription(target.owner, h.detail_launch_epoch, 11, parent,
+            Err(SyncBlock::NoInstall), Instant::now()).unwrap();
+        // A guessed terminal before its own start cannot claim the row.
+        h.event(&Event::WorkshopSyncScoped { ticket: auto.clone(), result: Err(SyncBlock::NoInstall) });
+        assert!(h.detail(11, 7).unwrap().auto_notice.is_none());
+        h.event(&Event::WorkshopSyncStarted { ticket: auto.clone() });
+        h.event(&Event::WorkshopSyncScoped { ticket: auto.clone(), result: Err(SyncBlock::NoInstall) });
+        assert!(h.manual_syncs.get(&11).unwrap().same_attempt(&manual));
+        assert_eq!(h.detail(11, 7).unwrap().auto_notice, Some(SyncFailure::Blocked(SyncBlock::NoInstall)));
+        assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(true));
+        let before = h.detail(11, 7).unwrap().download;
+        h.event(&Event::WorkshopSyncScoped { ticket: manual, result: Ok(client::workshop::Report {
+            downloaded: vec![(7, String::new())], failed: vec![],
+        }) });
+        assert_eq!(h.detail(11, 7).unwrap().download, before);
+        assert_eq!(h.detail(11, 7).unwrap().auto_notice, Some(SyncFailure::Blocked(SyncBlock::NoInstall)));
+        assert_eq!(h.sync_notice(11), None);
+        assert!(!h.manual_syncs.contains_key(&11));
+        h.event(&Event::WorkshopSyncStarted { ticket: auto.clone() });
+        h.event(&Event::WorkshopSyncScoped { ticket: auto, result: Err(SyncBlock::Failed) });
+        assert_eq!(h.detail(11, 7).unwrap().auto_notice, Some(SyncFailure::Blocked(SyncBlock::NoInstall)));
+    }
+
+    #[test]
+    fn w52_resubscribe_failure_keeps_prior_manual_receipt_retired_per_row() {
+        let (mut h, _) = tracked_fixture();
+        h.fixture_item(&Event::Hub(Response::Item {
+            language: "english".into(),
+            file_id: 9,
+            result: Ok(Item { entry: file(9, 11), subscribed: false, ..Default::default() }),
+        }));
+        assert_eq!(h.detail(11, 9).unwrap().subscription(), None);
+        let old = h.begin_sync_fixture(11);
+        let requested = h.fixture_attempt(11, 9, true);
+        h.event(&Event::WorkshopMutationResult { ticket: requested, result: Err("synthetic".into()) });
+        let report = || client::workshop::Report {
+            downloaded: vec![(9, String::new()), (7, String::new())],
+            failed: vec![],
+        };
+        h.event(&Event::WorkshopSyncScoped { ticket: old, result: Ok(report()) });
+        assert_eq!(h.detail(11, 9).unwrap().subscription(), None);
+        assert_eq!(h.detail(11, 9).unwrap().download, None);
+        assert_eq!(h.detail(11, 7).unwrap().download, Some(true));
+        assert!(h.detail(11, 9).unwrap().change_error.is_some());
+        let fresh = h.begin_sync_fixture(11);
+        h.event(&Event::WorkshopSyncScoped { ticket: fresh, result: Ok(report()) });
+        assert_eq!(h.detail(11, 9).unwrap().download, Some(true));
+        assert_eq!(h.detail(11, 9).unwrap().subscription(), None);
+    }
+
+    #[test]
+    fn w52_manual_sync_timeout_retries_without_adopting_late_or_old_epoch_results() {
+        let (mut h, _) = tracked_fixture();
+        let old = h.begin_sync_fixture(11);
+        h.scoped_sync_finished(&old, &Ok(Default::default()), Instant::now() + Duration::from_secs(301));
+        assert_eq!(h.sync_notice(11), Some(t!("Workshop sync result is not confirmed.")));
+        let retry = h.begin_sync_fixture(11);
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(Default::default()) });
+        h.event(&Event::WorkshopSyncScoped { ticket: old, result: Err(SyncBlock::Failed) });
+        assert!(h.manual_syncs.get(&11).unwrap().same_attempt(&retry));
+        h.observe_detail_epoch(41, 2);
+        let resumed = h.begin_sync_fixture(11);
+        h.event(&Event::WorkshopSyncScoped { ticket: retry, result: Ok(Default::default()) });
+        assert!(h.manual_syncs.get(&11).unwrap().same_attempt(&resumed));
+        h.event(&Event::WorkshopSyncScoped { ticket: resumed, result: Err(SyncBlock::Ambiguous) });
+        assert_eq!(h.sync_notice(11), Some(t!("Workshop sync skipped: more than one installed copy.")));
     }
 
     #[test]
     fn w40_prior_game_mutation_does_not_clear_current_game_query_and_sync() {
         let (mut h, target) = tracked_fixture();
         let ticket = h.fixture_attempt(11,7,false);
-        h.sync_in_flight.insert(11);
+        h.begin_sync_fixture(11);
         h.reset_catalog_for_app(12);
-        h.sync_in_flight.insert(12);
+        h.begin_sync_fixture(12);
         let request = h.build_query_command(12, WorkshopTab::Subscribed, "english").unwrap();
         let Command::QueryNativeWorkshop { request_id, .. } = request else { panic!() };
         assert!(h.sub_receipt.loading());
@@ -4817,22 +5110,24 @@ mod tests {
         assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(false));
         assert!(h.track_command(target, Command::WorkshopSubscribe { app_id: 11, file_id: 7 }).is_none());
         h.event(&Event::WorkshopSync { app_id: 11, result: Err("synthetic".into()) });
-        assert!(!h.sync_in_flight.contains(&11));
-        assert!(h.sync_in_flight.contains(&12));
-        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+        assert!(h.manual_syncs.contains_key(&11), "legacy did not finish the manual request");
+        h.manual_sync_fixture(11, Err(SyncBlock::Failed));
+        assert!(!h.manual_syncs.contains_key(&11));
+        assert!(h.manual_syncs.contains_key(&12));
+        h.manual_sync_fixture(11, Ok(client::workshop::Report {
             downloaded: vec![(9, "unpublished title".into())],
             failed: vec![(8, "private title".into(), "private error".into())],
-        }) });
+        }));
         assert_eq!(h.sync_notice(11), Some(t!("Some Workshop items failed to sync.")));
         assert_eq!(h.sync_notice(12), None, "another game's partial completion is not visible");
-        assert!(h.sync_in_flight.contains(&12));
+        assert!(h.manual_syncs.contains_key(&12));
         assert!(h.sub_receipt.loading());
-        h.event(&Event::WorkshopSync { app_id: 12, result: Ok(client::workshop::Report {
+        h.manual_sync_fixture(12, Ok(client::workshop::Report {
             downloaded: vec![], failed: vec![(91, "hidden title".into(), "hidden error".into())],
-        }) });
-        assert!(!h.sync_in_flight.contains(&12));
+        }));
+        assert!(!h.manual_syncs.contains_key(&12));
         assert_eq!(h.sync_notice(12), Some(t!("Workshop sync did not complete.")));
-        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report::default()) });
+        h.manual_sync_fixture(11, Ok(client::workshop::Report::default()));
         assert_eq!(h.sync_notice(11), None);
         assert_eq!(h.sync_notice(12), Some(t!("Workshop sync did not complete.")),
             "another game's clean completion cannot clear this notice");
@@ -5795,19 +6090,19 @@ mod tests {
         assert_eq!(row.download, Some(true));
         assert_eq!(history.items.get(&8).unwrap().download, Some(false));
         assert_eq!(history.sync_notice(11), Some(t!("Some Workshop items failed to sync.")));
-        history.sync_in_flight.insert(11); // Existing explicit Sync now action.
+        history.begin_sync_fixture(11); // Existing explicit Sync now action.
         assert_eq!(history.sync_notice(11), Some(t!("Some Workshop items failed to sync.")),
             "starting a retry does not count as success");
-        history.event(&Event::WorkshopSync { app_id: 11, result: Err("offline".into()) });
-        assert_eq!(history.sync_failures.get(&11), Some(&SyncFailure::Check));
+        history.manual_sync_fixture(11, Err(SyncBlock::Failed));
+        assert_eq!(history.manual_sync_status.get(&11), Some(&Some(SyncFailure::Blocked(SyncBlock::Failed))));
         assert_eq!(history.sync_notice(11), Some(t!("Last Workshop check failed.")));
         history.event(&Event::WorkshopSubscribed { file_id: 8, result: Ok(()) });
         assert_eq!(history.items.get(&8).unwrap().subscription(), None, "legacy broadcast cannot prove an account mutation");
-        history.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+        history.manual_sync_fixture(11, Ok(client::workshop::Report {
             downloaded: vec![], failed: vec![(8, "private title".into(), "private error".into())],
-        }) });
+        }));
         assert_eq!(history.sync_notice(11), Some(t!("Workshop sync did not complete.")));
-        history.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report::default()) });
+        history.manual_sync_fixture(11, Ok(client::workshop::Report::default()));
         assert_eq!(history.sync_notice(11), None);
         assert_eq!(history.items.get(&8).unwrap().download, Some(false),
             "an unchanged/omitted item gains no new transfer evidence");
