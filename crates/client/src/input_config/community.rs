@@ -1,4 +1,5 @@
 use super::{BindingChoice, CommunityCacheVersion, LayoutDocument, MAX_BYTES};
+use super::current::{self, CurrentReadError};
 use model::AppId;
 use net::Connection;
 use proto::*;
@@ -10,7 +11,7 @@ const CONTROLLER_CONFIGS_APP: u32 = 241100;
 /// `EPublishedFileInfoMatchingFileType::k_PFI_MatchingFileType_ControllerBindings` (request filter).
 const QUERY_CONTROLLER_BINDINGS: u32 = 15;
 /// `EWorkshopFileType::k_EWorkshopFileTypeControllerBinding` (response `PublishedFileDetails.file_type`).
-const DETAIL_CONTROLLER_BINDING: u32 = 12;
+pub(super) const DETAIL_CONTROLLER_BINDING: u32 = 12;
 const PAGE_SIZE: u32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +79,7 @@ struct CurrentControllerTarget {
 pub struct CurrentControllerPreview {
     target: Arc<CurrentControllerTarget>,
     source: CurrentControllerSource,
-    document: Result<LayoutDocument, String>,
+    document: Result<LayoutDocument, CurrentReadError>,
 }
 
 impl CurrentControllerPreview {
@@ -89,7 +90,10 @@ impl CurrentControllerPreview {
     }
 
     pub fn source(&self) -> &CurrentControllerSource { &self.source }
-    pub fn document(&self) -> Result<&LayoutDocument, &str> { self.document.as_ref().map_err(String::as_str) }
+    pub fn document(&self) -> Result<&LayoutDocument, &str> { self.checked_document().map_err(CurrentReadError::reason) }
+    pub fn checked_document(&self) -> Result<&LayoutDocument, CurrentReadError> {
+        self.document.as_ref().map_err(|err| *err)
+    }
 }
 
 pub type CurrentControllerPreviewResult = Result<CurrentControllerPreview, &'static str>;
@@ -142,49 +146,52 @@ impl CurrentControllerLookup {
 }
 
 fn exact_current_source(rows: &[DesiredControllerRow], target: &CurrentControllerTarget)
-    -> Result<CurrentControllerSource, &'static str> {
-    if rows.len() > 64 { return Err("Current controller response exceeds its row limit"); }
+    -> Result<CurrentControllerSource, CurrentReadError> {
+    use CurrentReadError::*;
+    if rows.is_empty() { return Err(NoSelection); }
+    if rows.len() > 64 { return Err(TooLarge); }
     let app = target.key.app_id.to_string();
     let mut exact = rows.iter().filter(|r| r.appidorname.as_deref() == Some(app.as_str())
         && r.serial_number.as_deref() == Some(target.serial.as_str()));
-    let row = exact.next().ok_or("No current configuration for this app and controller")?;
-    if exact.next().is_some() { return Err("Ambiguous current configurations"); }
+    let row = exact.next().ok_or(WrongTarget)?;
+    // Names/titles are never identities. Even byte-identical selection pointers
+    // must not be collapsed into one successful personal/current selection.
+    let same = |r: &DesiredControllerRow| (r.publishedfileid, &r.templatename, r.autosave)
+        == (row.publishedfileid, &row.templatename, row.autosave);
+    if let Some(other) = exact.next() {
+        return Err(if same(other) && exact.all(same) { Duplicate } else { Ambiguous });
+    }
     match (row.publishedfileid.unwrap_or(0), row.templatename.as_deref().unwrap_or("")) {
         (id, "") if id != 0 => Ok(CurrentControllerSource::PublishedFile(id)),
-        (0, name) if !name.is_empty() && name.len() <= 128 && !name.contains("..")
+        (0, name) if !name.is_empty() && name.len() <= 128 && !name.starts_with('.')
+            && !name.contains("..")
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) =>
             Ok(CurrentControllerSource::TemplateName(name.to_owned())),
-        _ => Err("Unverified current configuration descriptor"),
+        _ => Err(MissingDescriptor),
     }
 }
 
+/// Existing actor adapter. The typed read below does not cache, import, select
+/// or enumerate layouts, or turn a failed content read into a successful one.
 pub(crate) async fn inspect_current_controller(conn: &Connection, lookup: CurrentControllerLookup,
     current: impl Fn() -> bool) -> CurrentControllerPreviewResult {
-    let authorized = || current() && !conn.is_closed() && conn.is_logged_on()
-        && conn.steam_id() == lookup.target.owner;
-    if !authorized() { return Err("Current controller request is no longer active"); }
-    // Use the authenticated request envelope only; never fall back to a non-authenticated UM call.
-    let wire = lookup.wire();
-    let header = CMsgProtoBufHeader { target_job_name: Some(CURRENT_CONFIG_METHOD.into()), ..Default::default() };
-    let packet = conn.request_with(net::emsg::SERVICE_METHOD_CALL_FROM_CLIENT, header, &wire).await
-        .map_err(|_| "Current controller lookup unavailable")?;
-    if !authorized() { return Err("Current controller request is no longer active"); }
-    let packet = packet.check().map_err(|_| "Current controller lookup rejected")?;
-    if packet.body.len() > 64 * 1024 { return Err("Current controller response exceeds its byte limit"); }
-    let response: DesiredControllerResponse = packet.body().map_err(|_| "Invalid current controller response")?;
-    let source = exact_current_source(&response.configurations, &lookup.target)?;
+    read_current_controller(conn, lookup, current).await.map_err(CurrentReadError::reason)
+}
+
+pub(crate) async fn read_current_controller(conn: &Connection, lookup: CurrentControllerLookup,
+    current: impl Fn() -> bool) -> Result<CurrentControllerPreview, CurrentReadError> {
+    let target = &lookup.target;
+    let check = || current::access(current(), !conn.is_closed() && conn.is_logged_on(), conn.steam_id(), target.owner);
+    let reply: DesiredControllerResponse = current::authenticated(conn, target.owner, CURRENT_CONFIG_METHOD,
+        &lookup.wire(), 64 * 1024, &check).await?;
+    let source = exact_current_source(&reply.configurations, target)?;
     let document = match &source {
-        CurrentControllerSource::PublishedFile(id) => {
-            // Reuse the exact app / approved-host / bounded VDF read, but not the
-            // CommunityDownload path (it would keep a cache and an apply lease).
-            match download_text(conn, *id, Some(lookup.target.key.app_id)).await {
-                Ok(text) => LayoutDocument::parse(&text).map_err(|_| "Invalid current layout document".into()),
-                Err(_) => Err("The exact current layout could not be previewed".into()),
-            }
-        }
-        CurrentControllerSource::TemplateName(_) => Err("The selected template has no verified remote layout body".into()),
+        CurrentControllerSource::PublishedFile(id) => current::published(conn, *id, target.key.app_id, target.owner, &check).await,
+        CurrentControllerSource::TemplateName(_) => Err(CurrentReadError::TemplateOnly),
     };
-    if !authorized() { return Err("Current controller request is no longer active"); }
+    // A readable descriptor with an unreadable body stays explicitly distinct;
+    // loss of the original authority revokes even the descriptor itself.
+    check()?;
     Ok(CurrentControllerPreview { target: lookup.target, source, document })
 }
 
@@ -454,16 +461,10 @@ fn http() -> Result<&'static reqwest::Client, String> {
     static HTTP: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
     HTTP.get_or_init(|| reqwest::Client::builder().https_only(true)
         .timeout(Duration::from_secs(20)).connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() > 5 || !trusted(attempt.url()) {
-                attempt.error("untrusted Workshop redirect or redirect limit exceeded")
-            } else {
-                attempt.follow()
-            }
-        })).build()).as_ref().map_err(ToString::to_string)
+        .redirect(reqwest::redirect::Policy::none()).build()).as_ref().map_err(ToString::to_string)
 }
 
-fn download_detail(details: &[PublishedFileDetails], id: u64, app_id: Option<AppId>) -> Option<&PublishedFileDetails> {
+pub(super) fn download_detail(details: &[PublishedFileDetails], id: u64, app_id: Option<AppId>) -> Option<&PublishedFileDetails> {
     if id == 0 || app_id == Some(0) { return None; }
     let mut exact = details.iter().filter(|d| d.publishedfileid() == id);
     let detail = exact.next()?;
@@ -475,14 +476,15 @@ fn download_detail(details: &[PublishedFileDetails], id: u64, app_id: Option<App
     Some(detail)
 }
 
+pub(super) fn details_request(id: u64) -> CPublishedFileGetDetailsRequest {
+    CPublishedFileGetDetailsRequest {
+        publishedfileids: vec![id], includetags: Some(true), includekvtags: Some(true), ..Default::default()
+    }
+}
+
 pub(super) async fn download_text(conn: &Connection, id: u64, app_id: Option<AppId>) -> Result<String, String> {
     if id == 0 || app_id == Some(0) { return Err("invalid controller layout target".into()); }
-    let req = CPublishedFileGetDetailsRequest {
-        publishedfileids: vec![id],
-        includetags: Some(true),
-        includekvtags: Some(true),
-        ..Default::default()
-    };
+    let req = details_request(id);
     let details = conn.call::<_, CPublishedFileGetDetailsResponse>("PublishedFile.GetDetails#1", &req)
         .await.map_err(|err| err.to_string())?;
     let detail = download_detail(&details.publishedfiledetails, id, app_id).ok_or_else(|| {
@@ -492,26 +494,51 @@ pub(super) async fn download_text(conn: &Connection, id: u64, app_id: Option<App
         tracing::warn!(id, ?app_id, ?sample, "Steam GetDetails did not match expected controller layout");
         "Steam did not return a matching controller layout".to_string()
     })?;
-    let raw = detail.file_url();
-    let url = reqwest::Url::parse(raw).map_err(|_| "invalid Workshop download URL")?;
-    if raw.contains('\\') || raw.chars().any(char::is_control) || !trusted(&url) {
-        return Err("untrusted Workshop download URL".into());
-    }
-    let mut response = http()?.get(url).send().await.and_then(|r| r.error_for_status())
-        .map_err(|err| err.without_url().to_string())?;
-    if !response.status().is_success() || response.content_length().is_some_and(|n| n > MAX_BYTES as u64) {
-        return Err("Workshop download failed or exceeds 4 MiB".into());
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| err.without_url().to_string())? {
-        if chunk.len() > MAX_BYTES - bytes.len() {
-            return Err("Workshop layout exceeds 4 MiB".into());
+    read_layout_body(detail.file_url(), &|| Ok(())).await
+        .map(|(text, _)| text).map_err(|error| error.reason().to_owned())
+}
+
+pub(super) async fn read_layout_body(raw: &str, check: &impl Fn() -> Result<(), CurrentReadError>)
+    -> Result<(String, LayoutDocument), CurrentReadError> {
+    use CurrentReadError::*;
+    fn safe_text(s: &str) -> bool { !s.contains('\\') && !s.chars().any(char::is_control) }
+    let mut url = reqwest::Url::parse(raw).map_err(|_| UnsafeUrl)?;
+    if !safe_text(raw) || !trusted(&url) { return Err(UnsafeUrl); }
+    // One deadline including redirects and all body chunks. Redirects are
+    // explicit so a revoked selection does not initiate the *next* request.
+    let read = async {
+        let client = http().map_err(|_| FetchFailed)?;
+        for redirects in 0..=5 {
+            let mut response = current::guarded(check, || client.get(url.clone()).send())
+                .await?.map_err(|_| FetchFailed)?;
+            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                let location = response.headers().get(reqwest::header::LOCATION)
+                    .and_then(|h| h.to_str().ok()).filter(|s| !s.is_empty() && safe_text(s)).ok_or(UnsafeUrl)?;
+                url = url.join(location).map_err(|_| UnsafeUrl)?;
+                if redirects == 5 || !trusted(&url) { return Err(UnsafeUrl); }
+                continue;
+            }
+            if !response.status().is_success() { return Err(FetchFailed); }
+            if response.content_length().is_some_and(|n| n > MAX_BYTES as u64) { return Err(TooLarge); }
+            let mut bytes = Vec::new();
+            loop {
+                check()?;
+                let part = response.chunk().await;
+                check()?;
+                let Some(chunk) = part.map_err(|_| FetchFailed)? else { break };
+                if chunk.len() > MAX_BYTES - bytes.len() { return Err(TooLarge); }
+                bytes.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8(bytes).map_err(|_| InvalidDocument)?;
+            let document = LayoutDocument::parse(&text).map_err(|_| InvalidDocument)?;
+            check()?;
+            return Ok((text, document));
         }
-        bytes.extend_from_slice(&chunk);
-    }
-    let text = String::from_utf8(bytes).map_err(|_| "Workshop layout is not UTF-8")?;
-    LayoutDocument::parse(&text).map_err(|err| err.to_string())?;
-    Ok(text)
+        Err(UnsafeUrl)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(20), read).await;
+    check()?;
+    result.map_err(|_| FetchFailed)?
 }
 
 // Full Steam identity, login epoch and transport generation (zero is a valid first transport).
@@ -706,6 +733,29 @@ mod tests {
     }
 
     #[test]
+    fn w52_descriptor_distinguishes_empty_wrong_duplicate_competing_and_template_only() {
+        use CurrentReadError::*;
+        let key = LayoutRequest { account: 7, app_id: 41, request_id: 9 };
+        let (lookup, _) = CurrentControllerLookup::begin(model::account_to_steam_id(7), 13, key, "pad".into(), 2).unwrap();
+        let row = |id: Option<u64>, name: Option<&str>| DesiredControllerRow {
+            appidorname: Some("41".into()), serial_number: Some("pad".into()),
+            publishedfileid: id, templatename: name.map(str::to_owned), ..Default::default()
+        };
+        let pick = |rows: &[DesiredControllerRow]| exact_current_source(rows, &lookup.target);
+        let a = row(Some(9), None);
+        let b = row(Some(10), None);
+        assert_eq!(pick(&[]), Err(NoSelection));
+        assert_eq!(pick(&[DesiredControllerRow { serial_number: None, ..a.clone() }]), Err(WrongTarget));
+        assert_eq!(pick(&[row(None, None)]), Err(MissingDescriptor));
+        assert_eq!(pick(&[row(Some(9), Some("same"))]), Err(MissingDescriptor));
+        assert_eq!(pick(&[row(None, Some("../same"))]), Err(MissingDescriptor));
+        assert_eq!(pick(&[a.clone(), a.clone()]), Err(Duplicate));
+        assert_eq!(pick(&[a, b]), Err(Ambiguous));
+        assert_eq!(pick(&[row(None, Some("same.vdf"))]), Ok(CurrentControllerSource::TemplateName("same.vdf".into())));
+        assert_eq!(pick(&vec![row(None, Some("same")); 65]), Err(TooLarge));
+    }
+
+    #[test]
     fn w52_current_lookup_is_one_shot_and_cannot_relabel_the_target() {
         let owner = model::account_to_steam_id(7);
         let key = LayoutRequest { account: 7, app_id: 41, request_id: 9 };
@@ -718,7 +768,7 @@ mod tests {
         assert!(CurrentControllerLookup::begin(owner, 13, key, "".into(), 2).is_none());
         assert!(CurrentControllerLookup::begin(owner, 13, key, "fixture".into(), 0).is_none());
         let preview = CurrentControllerPreview { target: lookup.target,
-            source: CurrentControllerSource::TemplateName("fixture".into()), document: Err("no verified body".into()) };
+            source: CurrentControllerSource::TemplateName("fixture".into()), document: Err(CurrentReadError::TemplateOnly) };
         assert!(preview.matches(owner, 13, key, "fixture", 2));
         assert!(!preview.matches(owner, 14, key, "fixture", 2));
         assert!(!preview.matches(owner, 13, key, "other", 2));
