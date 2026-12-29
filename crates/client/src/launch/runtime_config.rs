@@ -279,6 +279,64 @@ impl std::fmt::Debug for CompatToolRegistration {
     }
 }
 
+// Global Settings additionally witnesses the installed directory and command
+// objects. A same-path remount/replacement with different filesystem identity
+// is not the earlier registration. These values are only in-memory, never
+// serialized as preferences or shown in UI/debug text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GlobalCompatFileIdentity {
+    directory: (u64, u64),
+    command: (u64, u64),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct GlobalCompatRegistration {
+    registration: CompatToolRegistration,
+    identity: Option<GlobalCompatFileIdentity>,
+}
+impl std::fmt::Debug for GlobalCompatRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlobalCompatRegistration").finish_non_exhaustive()
+    }
+}
+
+/// One actual discovery pass for the Settings global picker. Keep all registry
+/// evidence, including unresolved/competing entries, rather than selecting
+/// the first available alias or joining two separately sampled lists.
+#[derive(Clone, Debug, Default)]
+pub struct GlobalCompatCatalog {
+    pub tools: Vec<DiscoveredTool>,
+    registrations: Vec<GlobalCompatRegistration>,
+}
+impl GlobalCompatCatalog {
+    pub fn eligible_registration(&self, name: &str, require_arm64: bool)
+        -> Result<(&DiscoveredTool, &GlobalCompatRegistration), CompatToolEligibilityError>
+    {
+        use CompatToolEligibilityError::*;
+        let tool = named_compat_tool_eligibility(&self.tools, name, require_arm64)?;
+        let mut matches = self.registrations.iter()
+            .filter(|entry| tool_name_matches(&tool.name, &entry.registration.name));
+        let registered = matches.next().ok_or(NotInstalled)?;
+        if matches.next().is_some() { return Err(Ambiguous); }
+        // Alias resolution is allowed for the saved value, not to substitute
+        // a different registration spelling after the user saw an exact row.
+        if registered.registration.name != tool.name || registered.identity.is_none() {
+            return Err(NotInstalled);
+        }
+        Ok((tool, registered))
+    }
+
+    /// The caller supplies the exact row and opaque registration originally
+    /// presented. Neither a friendly label nor the saved name confers this
+    /// identity. This is a preference admission, not authority to run a tool.
+    pub fn confirm_registration(&self, shown: &DiscoveredTool,
+        registration: &GlobalCompatRegistration, require_arm64: bool) -> Option<String>
+    {
+        let (live, current) = self.eligible_registration(&shown.name, require_arm64).ok()?;
+        (live == shown && current == registration).then(|| live.name.clone())
+    }
+}
+
 pub fn requires_compat_tool_registration(tool: Option<&str>) -> bool {
     tool.is_some_and(|name| !is_reserved_tool_name(name))
 }
@@ -2652,6 +2710,32 @@ fn registered_tool_has_arm64_payload(tool: &CompatToolRegistration) -> bool {
     ["files/bin-arm64/wine", "files/bin/wine", "files/bin/wine64",
      "dist/bin/wine", "dist/bin/wine64"]
         .iter().any(|rel| compat_payload_evidence(root, &root.join(rel)).is_some_and(|(arm64, _)| arm64))
+}
+
+// Only the Linux global Settings picker consumes this extra identity. The
+// established per-title/launch/installation discovery remains unchanged.
+#[cfg(target_os = "linux")]
+fn global_compat_file_identity(registration: &CompatToolRegistration) -> Option<GlobalCompatFileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let directory = std::fs::symlink_metadata(&registration.install_dir).ok()?;
+    let command = std::fs::symlink_metadata(&registration.command).ok()?;
+    if !directory.is_dir() || !command.is_file() || directory.ino()==0 || command.ino()==0 {
+        return None;
+    }
+    Some(GlobalCompatFileIdentity {
+        directory:(directory.dev(),directory.ino()),command:(command.dev(),command.ino()),
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn discovered_global_compat_catalog() -> GlobalCompatCatalog {
+    let Some(root)=local::find_steam_root() else{return GlobalCompatCatalog::default();};
+    let (tools, registrations)=discover_tool_registry_at(&root);
+    let registrations=registrations.into_iter().map(|registration|{
+        let identity=global_compat_file_identity(&registration);
+        GlobalCompatRegistration { registration, identity }
+    }).collect();
+    GlobalCompatCatalog { tools, registrations }
 }
 
 fn discovered_tools_at(root: &Path) -> Vec<DiscoveredTool> {
@@ -5635,6 +5719,74 @@ mod tests {
                 || panic!("sentinel must not consult discovery")).unwrap();
             assert_eq!(current.as_deref(), mode);
         }
+    }
+
+    #[test]
+    fn w52_global_compat_confirmation_checks_exact_registration_and_object_identity() {
+        let row=tool("proton_11-arm64","Fixture ARM64",CompatToolOrigin::ValveProton,true);
+        let shown=GlobalCompatRegistration{
+            registration:CompatToolRegistration{
+                name:row.name.clone(),app_id:Some(4_628_740),runtime_app:Some(602),
+                install_dir:"fixture/tool-a".into(),command:"fixture/tool-a/proton".into(),
+                arguments:vec!["%verb%".into(),"--fixture".into()],
+            },
+            identity:Some(GlobalCompatFileIdentity{directory:(1,11),command:(1,12)}),
+        };
+        let catalog=|tools,registrations| GlobalCompatCatalog{tools,registrations};
+        let exact=catalog(vec![row.clone()],vec![shown.clone()]);
+        assert_eq!(exact.eligible_registration("4628740",true).unwrap(),(&row,&shown));
+        assert_eq!(exact.confirm_registration(&row,&shown,true),Some(row.name.clone()));
+
+        // Same displayed key/name/origin/architecture, different actual registration.
+        for (field,different) in [
+            ("root",CompatToolRegistration{install_dir:"fixture/tool-b".into(),
+                command:"fixture/tool-b/proton".into(),..shown.registration.clone()}),
+            ("command",CompatToolRegistration{command:"fixture/tool-a/alternate".into(),..shown.registration.clone()}),
+            ("arguments",CompatToolRegistration{arguments:vec!["--other".into(),"%verb%".into()],..shown.registration.clone()}),
+            ("runtime",CompatToolRegistration{runtime_app:Some(603),..shown.registration.clone()}),
+            ("app",CompatToolRegistration{app_id:Some(604),..shown.registration.clone()}),
+        ]{
+            let changed=GlobalCompatRegistration{registration:different,..shown.clone()};
+            assert!(catalog(vec![row.clone()],vec![changed]).confirm_registration(&row,&shown,true).is_none(),"{field}");
+        }
+        for identity in [
+            None,
+            Some(GlobalCompatFileIdentity{directory:(2,11),command:(2,12)}),
+            Some(GlobalCompatFileIdentity{directory:(1,31),command:(1,12)}),
+            Some(GlobalCompatFileIdentity{directory:(1,11),command:(1,32)}),
+        ]{
+            let changed=GlobalCompatRegistration { identity,..shown.clone() };
+            assert!(catalog(vec![row.clone()],vec![changed]).confirm_registration(&row,&shown,true).is_none());
+        }
+        let bad_arch=DiscoveredTool{arm64:false,..row.clone()};
+        assert_eq!(catalog(vec![bad_arch.clone()],vec![shown.clone()]).eligible_registration(&row.name,true),
+            Err(CompatToolEligibilityError::IncompatibleArchitecture));
+        assert!(catalog(vec![bad_arch],vec![shown.clone()]).confirm_registration(&row,&shown,false).is_none());
+        let x86=tool("proton_11","Fixture x86",CompatToolOrigin::ValveProton,false);
+        assert!(catalog(vec![x86],vec![shown.clone()]).confirm_registration(&row,&shown,true).is_none());
+        assert!(catalog(vec![],vec![shown.clone()]).confirm_registration(&row,&shown,true).is_none());
+        assert!(catalog(vec![row.clone()],vec![]).confirm_registration(&row,&shown,true).is_none());
+        let alias=DiscoveredTool{name:"4628740".into(),..row.clone()};
+        let alias_reg=GlobalCompatRegistration{registration:CompatToolRegistration{name:alias.name.clone(),
+            ..shown.registration.clone()},..shown.clone()};
+        assert!(catalog(vec![row.clone(),alias.clone()],vec![shown.clone(),alias_reg.clone()])
+            .confirm_registration(&row,&shown,true).is_none());
+        // A competing registration is not masked even if the visible roster
+        // is incomplete, and alias-only cannot substitute the reviewed exact row.
+        assert!(catalog(vec![row.clone()],vec![shown.clone(),alias_reg.clone()])
+            .confirm_registration(&row,&shown,true).is_none());
+        assert!(catalog(vec![row.clone()],vec![alias_reg.clone()]).confirm_registration(&row,&shown,true).is_none());
+        assert!(catalog(vec![alias],vec![alias_reg]).confirm_registration(&row,&shown,true).is_none());
+        assert!(catalog(vec![row.clone()],vec![shown.clone(),shown.clone()])
+            .confirm_registration(&row,&shown,true).is_none());
+        assert!(exact.confirm_registration(&DiscoveredTool{display:"Other".into(),..row.clone()},&shown,true).is_none());
+        // Only the new picker that actually observes the new exact registration
+        // may later confirm it. No old path or parameters are persisted here.
+        let remounted=GlobalCompatRegistration{identity:Some(GlobalCompatFileIdentity{
+            directory:(2,21),command:(2,22)}),..shown.clone()};
+        let fresh=catalog(vec![row.clone()],vec![remounted.clone()]);
+        assert!(fresh.confirm_registration(&row,&shown,true).is_none());
+        assert_eq!(fresh.confirm_registration(&row,&remounted,true),Some(row.name));
     }
 
     #[test]
