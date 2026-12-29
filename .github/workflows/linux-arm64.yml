@@ -45,14 +45,16 @@ jobs:
       linux-x64-hit: ${{ steps.lookup_linux_x64.outputs.cache-hit }}
       linux-x64-key: ${{ steps.key.outputs.linux_x64_value }}
     steps:
-      # startsWith is only a prefilter: Git branch refs are case-sensitive.
-      - id: arm_regression_preview
-        if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/qa/aurora-arm-tests-')
+      # Run this named check on formal paths too; classify the full ref case-sensitively.
+      - name: Classify ARM regression preview
+        id: arm_regression_preview
         shell: bash
         run: |
+          enabled=false
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/qa/aurora-arm-tests-* ]]; then
-            printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
+            enabled=true
           fi
+          printf 'enabled=%s\n' "$enabled" >> "$GITHUB_OUTPUT"
       - if: steps.arm_regression_preview.outputs.enabled != 'true'
         uses: actions/checkout@v7
         with:
@@ -675,14 +677,16 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'int/aurora-')
         run: python -I -B tools/odin3_ci_reuse.py runtime linux-arm64-tests
       # Do not restore or save the shared Rust cache for a preview.
-      # startsWith is only a prefilter: Git branch refs are case-sensitive.
-      - id: arm_regression_preview
-        if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/qa/aurora-arm-tests-')
+      # Run this named check on formal paths too; classify the full ref case-sensitively.
+      - name: Classify ARM regression preview
+        id: arm_regression_preview
         shell: bash
         run: |
+          enabled=false
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/qa/aurora-arm-tests-* ]]; then
-            printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
+            enabled=true
           fi
+          printf 'enabled=%s\n' "$enabled" >> "$GITHUB_OUTPUT"
       - if: steps.arm_regression_preview.outputs.enabled != 'true'
         uses: Swatinem/rust-cache@v2
         with:
