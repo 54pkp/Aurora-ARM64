@@ -286,26 +286,54 @@ impl LayoutDocument {
         bindings.0.push((input.name().into(), Value::Str(output.encode())));
     }
 
-    /// Compile Steam's simple legacy groups from the default preset. Aurora
-    /// overrides apply last. Native Steam Input presets use their own actions.
+    /// Compile simple Legacy groups from the startup base set. Aurora overrides
+    /// apply last. Native Steam Input uses its own actions.
     pub fn legacy_map(&self) -> LegacyMap {
+        self.legacy_map_for_set(None, &[]).unwrap_or_default()
+    }
+
+    /// Compile the named base set (or startup base) and explicitly active
+    /// layers, in activation order. Later layers replace earlier groups for
+    /// the same source. This is a read-only projection, not a VDF edit.
+    pub fn legacy_map_for_set(&self, base: Option<&str>, layers: &[&str]) -> Option<LegacyMap> {
         let mut map = LegacyMap::default();
         let m = self.mappings();
         let groups: HashMap<_, _> = m.iter().filter(|(k, _)| k.eq_ignore_ascii_case("group"))
             .filter_map(|(_, v)| { let group = v.as_obj()?; Some((group.str("id")?, group)) }).collect();
         let presets = || m.iter().filter(|(k, _)| k.eq_ignore_ascii_case("preset")).filter_map(|(_, v)| v.as_obj());
-        // Only a valid, unambiguous base-set option may override Steam's original default.
-        let selected = self.custom_legacy_startup_set().filter(|wanted|
-            self.editable_action_sets().is_ok_and(|sets| sets.iter().any(|(id,_)| id==*wanted)));
-        let preset = selected.and_then(|key| presets().find(|p|p.str("name")==Some(key)))
-            .or_else(||presets().find(|p|p.str("id")==Some("0"))).or_else(||presets().next());
-        for (id, raw) in preset.and_then(|p| p.obj("group_source_bindings")).into_iter().flat_map(Obj::iter) {
-            let mut words = raw.as_str().unwrap_or_default().split_whitespace();
-            let Some(source) = words.next() else { continue };
-            if words.next() != Some("active") {
-                continue;
+        let is_layer = |name: &str| m.iter().any(|(key, value)|
+            key.eq_ignore_ascii_case("action_layers")
+                && value.as_obj().is_some_and(|defs| defs.get(name).is_some()));
+        let named = |name: &str| {
+            let mut matches = presets().filter(|p| p.str("name") == Some(name));
+            let only = matches.next()?;
+            matches.next().is_none().then_some(only)
+        };
+        let base_preset = if let Some(name) = base {
+            if is_layer(name) { return None; }
+            Some(named(name)?)
+        } else {
+            // Only a valid, unambiguous base set may override the startup
+            // default. A layer isn't a base even if its id is 0 or it's first.
+            let selected = self.custom_legacy_startup_set().filter(|wanted|
+                self.editable_action_sets().is_ok_and(|sets| sets.iter().any(|(id, _)| id == *wanted)));
+            let bases = || presets().filter(|p| !p.str("name").is_some_and(is_layer));
+            selected.and_then(named)
+                .or_else(|| bases().find(|p| p.str("id") == Some("0")))
+                .or_else(|| bases().next())
+        };
+
+        let mut active = base_preset.map_or_else(Vec::new, |p| legacy_group_links(p, &groups));
+        if base_preset.is_some() {
+            for name in layers {
+                let Some(layer) = is_layer(name).then(|| named(name)).flatten() else { continue };
+                let links = legacy_group_links(layer, &groups);
+                let sources: std::collections::HashSet<_> = links.iter().map(|(source, _)| *source).collect();
+                active.retain(|(source, _)| !sources.contains(source));
+                active.extend(links);
             }
-            let Some(group) = groups.get(id) else { continue };
+        }
+        for (source, group) in active {
             if let Some(control) = Control::from_steam(source, "") {
                 let output = match group.str("mode") {
                     Some("absolute_mouse" | "relative_mouse" | "mouse_joystick") => Some(Output::MouseMove),
@@ -332,8 +360,17 @@ impl LayoutDocument {
         for (input, output) in self.overrides() {
             map.0.insert(input, vec![output]);
         }
-        map
+        Some(map)
     }
+}
+
+fn legacy_group_links<'a>(preset: &'a Obj, groups: &HashMap<&'a str, &'a Obj>) -> Vec<(&'a str, &'a Obj)> {
+    preset.obj("group_source_bindings").into_iter().flat_map(Obj::iter).filter_map(|(id, raw)| {
+        let mut words = raw.as_str()?.split_whitespace();
+        let source = words.next()?;
+        if words.next() != Some("active") { return None; }
+        Some((source, *groups.get(id)?))
+    }).collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -842,6 +879,43 @@ mod w42_action_set_edit_tests {
         assert_eq!(original.legacy_map(),legacy);
         after.set_legacy_startup_set(None).unwrap();
         assert_eq!(after.legacy_map(),legacy);
+    }
+
+    #[test]
+    fn w52_legacy_explicit_layers_never_become_startup_and_vdf_round_trips() {
+        use Control::*;
+        let source = r#""controller_mappings" {
+            "action_layers" { "Overlay" { "title" "Aux" "unknown" "a" "unknown" "b" } }
+            "preset" { "id" "0" "name" "Overlay" "group_source_bindings" { "3" "button_diamond active" } }
+            "preset" { "id" "1" "name" "Walk" "group_source_bindings" { "1" "button_diamond active" } }
+            "preset" { "id" "2" "name" "Drive" "group_source_bindings" { "2" "button_diamond active" } }
+            "group" { "id" "1" "inputs" { "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button B" } } } }
+                                       "button_b" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button A" } } } } } }
+            "group" { "id" "2" "inputs" { "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button X" } } } } } }
+            "group" { "id" "3" "inputs" { "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button Y" } } } } } }
+            "aurora_bindings" { "RB" "pad LB" }
+            "vendor" { "field" "1" "field" "2" }
+        }"#;
+        let mut doc = LayoutDocument::parse(source).unwrap();
+        let original = doc.write();
+        let default = doc.legacy_map();
+        assert_eq!(default.0.get(&A), Some(&vec![Output::Pad(B)]));
+        assert_eq!(default.0.get(&B), Some(&vec![Output::Pad(A)]));
+        let overlay = doc.legacy_map_for_set(None, &["Overlay"]).unwrap();
+        assert_eq!(overlay.0.get(&A), Some(&vec![Output::Pad(Y)]));
+        assert!(!overlay.0.contains_key(&B)); // The layer replaces the source, not individual outputs.
+        assert_eq!(overlay.0.get(&RB), Some(&vec![Output::Pad(LB)]));
+        assert!(doc.legacy_map_for_set(Some("Overlay"), &[]).is_none());
+        assert!(doc.legacy_map_for_set(Some("RemovedSet"), &[]).is_none());
+        assert_eq!(doc.legacy_map_for_set(None, &["RemovedLayer"]), Some(default.clone()));
+        assert_eq!(doc.write(), original);
+        doc.set_legacy_startup_set(Some("Drive")).unwrap();
+        let mut reopened = LayoutDocument::parse(&doc.write()).unwrap();
+        assert_eq!(reopened.custom_legacy_startup_set(), Some("Drive"));
+        assert_eq!(reopened.legacy_map().0.get(&A), Some(&vec![Output::Pad(X)]));
+        assert_eq!(reopened.legacy_map_for_set(Some("Walk"), &[]), Some(default));
+        reopened.set_legacy_startup_set(None).unwrap();
+        assert_eq!(reopened.write(), original);
     }
 
     #[test]
