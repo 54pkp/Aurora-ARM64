@@ -2598,6 +2598,33 @@ pub(crate) fn painted_controller_notice_row(ctx: &egui::Context) -> Option<Rect>
     current_toast_paint_rect(ctx, controller_notice_key(ctx.viewport_id()))
 }
 
+/// A single ROOT System switch, registered only by its actual clipped paint.
+/// ROOT cannot be recreated as a child viewport; the existing frame/pass
+/// stamp retires this receipt whenever the row is not painted again.
+pub(crate) fn protect_visible_clock_toggle(ctx: &egui::Context, clipped: Rect) {
+    if ctx.viewport_id() == egui::ViewportId::ROOT {
+        reserve_toast_paint_rect(ctx, egui::Id::unique("w52-protected-clock-toggle"), clipped);
+    }
+}
+
+pub(crate) fn painted_clock_toggle(ctx: &egui::Context) -> Option<Rect> {
+    if ctx.viewport_id() != egui::ViewportId::ROOT { return None; }
+    current_toast_paint_rect(ctx, egui::Id::unique("w52-protected-clock-toggle"))
+}
+
+#[test]
+fn w52_clock_toggle_avoidance_uses_existing_notice_solver() {
+    let viewport = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1080.0));
+    let preferred = Rect::from_min_max(egui::pos2(1134.0, 854.0), egui::pos2(1878.0, 950.0));
+    let visible = Rect::from_min_max(egui::pos2(1791.0, 877.0), egui::pos2(1845.0, 910.0));
+    let clear = protected_notice_slot(viewport, 994.0, 452.0, preferred, &[visible], 8.0)
+        .expect("visible clock toggle has a clear notice slot");
+    assert_eq!(clear.size(), preferred.size());
+    assert!(!clear.shrink(0.01).intersects(visible.expand(8.0)));
+    assert!(viewport.contains_rect(clear) && clear.bottom() <= 994.0);
+    assert_eq!(protected_notice_slot(viewport, 994.0, 452.0, preferred, &[], 8.0), Some(preferred));
+}
+
 /// Actual clipped, nonempty amount ink from the shared storage row painter.
 pub(crate) fn protect_visible_storage_capacity(ctx: &egui::Context, rect: Rect) {
     if !rect.is_finite() || !rect.is_positive() { return; }
@@ -2809,6 +2836,7 @@ fn render_toasts(
         .filter(|rect| rect.is_finite() && rect.is_positive());
     let qam = steam_skin.then(|| painted_qam_panel_rect(ctx)).flatten();
     let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
+    let clock = steam_skin.then(|| painted_clock_toggle(ctx)).flatten();
     let storage = if steam_skin { painted_storage_capacity_rects(ctx) } else { Vec::new() };
     let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some();
     let preferred_stack = |v: &ToastVisuals, count| {
@@ -2830,7 +2858,7 @@ fn render_toasts(
     let notice_pose = |toast: &crate::app::Toast| steam_notice_elapsed_ms(toast, now)
         .and_then(|elapsed| crate::bigpicture::steam_skin_overlay::SteamToastPose::for_frame(
             ctx, elapsed, crate::app::Toast::DURATION_MS, anchor, reduced));
-    let motion = (!base_scoped && (controller.is_some() || !storage.is_empty())).then(|| {
+    let motion = (!base_scoped && (controller.is_some() || clock.is_some() || !storage.is_empty())).then(|| {
         let preferred = preferred_stack(&v, 4);
         let limit = Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), limit_bottom));
         let placed = hud.and_then(|hud| avoid_level_hud(limit, preferred, hud, v.card_gap))
@@ -2839,12 +2867,13 @@ fn render_toasts(
             .fold(placed, |bounds, pose| bounds.union(placed.translate(vec2(pose.dx, 0.0))))
             .expand(v.card_gap)
     });
-    let row_collision = motion.is_some_and(|motion| controller.is_some_and(|row| motion.intersects(row)));
+    let row_collision = motion.is_some_and(|motion|
+        controller.into_iter().chain(clock).any(|row| motion.intersects(row)));
     let storage_collision = motion.is_some_and(|motion| storage.iter().any(|rect| motion.intersects(*rect)));
     let scoped_slot = base_scoped || row_collision || storage_collision;
     let mut count = if scoped_slot { 1 } else { 4 };
     // Solve the animated position once for all visible paint constraints.
-    let scoped_motion = scoped_slot && (qam.is_some() || controller.is_some() || !storage.is_empty());
+    let scoped_motion = scoped_slot && (qam.is_some() || controller.is_some() || clock.is_some() || !storage.is_empty());
     let scoped_pose = scoped_motion.then(|| toasts.last()).flatten().and_then(notice_pose);
     let offset = vec2(scoped_pose.as_ref().map_or(0.0, |pose| pose.dx), 0.0);
     let mut moved = None;
@@ -2855,7 +2884,7 @@ fn render_toasts(
         let focused = chrome.filter(|_| protected || notice.is_some() || qam.is_some()
             || row_collision || storage_collision).and_then(|c| c.focused);
         let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard)
-            .chain(qam).chain(controller).chain(storage.iter().copied()).collect();
+            .chain(qam).chain(controller).chain(clock).chain(storage.iter().copied()).collect();
         let slot_viewport = match qam {
             Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap),
             None => Some(viewport),

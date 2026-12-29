@@ -266,6 +266,20 @@ pub(crate) fn calibrated_launcher_view(
     }
 }
 
+/// Only the caller's current-pass ROOT chrome receipt proves that the
+/// incoming view already reserves the painted bands. Do not expand it into
+/// the header/footer (or across the keyboard reserve) using a CSS estimate.
+/// No receipt retains the historical calibration, including its slide.
+pub(crate) fn calibrated_launcher_view_for_root(
+    screen: Rect, view: Rect, frame_scale: f32, rail_scale: f32, current_root: Option<f32>,
+) -> Rect {
+    if current_root.is_some() {
+        view
+    } else {
+        calibrated_launcher_view(screen, view, frame_scale, rail_scale)
+    }
+}
+
 /// The 1920x1080 System reference has 1353 CSS columns (DPR 1.42).
 /// Only cap automatic launcher enlargement: never shrink an already smaller
 /// desktop scale or squeeze compact text below its 1x logical size. The caller
@@ -2429,6 +2443,21 @@ fn calibrated_launcher_view_aligns_vertical_chrome_while_preserving_slide_and_os
     let cal_osk = calibrated_launcher_view(screen, with_osk, 1.7665554, 1.42);
     assert!((cal_osk.top() - 56.8).abs() < 0.01);
     assert_eq!(cal_osk.bottom(), 620.0);
+}
+
+#[test]
+fn w52_published_root_view_never_expands_into_painted_bands_or_osk() {
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let live = Rect::from_min_max(pos2(0.0, 83.0), pos2(1920.0, 994.0));
+    let old = calibrated_launcher_view(screen, live, 2.07, 1.42);
+    assert!(old.top() < live.top() && old.bottom() > live.bottom());
+    assert_eq!(calibrated_launcher_view_for_root(screen, live, 2.07, 1.42, None), old);
+    for live in [live, live.translate(vec2(48.0, 0.0)),
+        Rect::from_min_max(live.min, pos2(live.right(), 620.0))] {
+        assert_eq!(calibrated_launcher_view_for_root(screen, live, 2.07, 1.42, Some(2.07)), live);
+    }
+    let auto = Rect::from_min_max(pos2(0.0, 56.8), pos2(1920.0, 1021.07));
+    assert_eq!(calibrated_launcher_view_for_root(screen, auto, 1.7665554, 1.42, Some(1.42)), auto);
 }
 
 #[test]

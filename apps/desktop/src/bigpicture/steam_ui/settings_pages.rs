@@ -5507,6 +5507,10 @@ mod row_renderer {
                             } else {
                                 steam_skin_settings::paint_locked_settings_toggle(&q, geom.track, on);
                             }
+                            if section == SYSTEM && key == "sys-clock-24h" && steam_launcher {
+                                crate::shell::protect_visible_clock_toggle(q.ctx(),
+                                    geom.track.intersect(shown).intersect(q.clip_rect()));
+                            }
                             steam_skin_settings::paint_settings_toggle_text(
                                 &q, geom.label, label_g, note_g, (label_col, note_col), s,
                             );
@@ -7422,6 +7426,67 @@ mod columns {
         view.map_or(frame_scale, compute)
     }
 
+    // Legacy Prefs can also resolve to Manual, but that is not evidence of
+    // an explicitly committed global mode. Keep the old calibration for it.
+    fn settings_uses_view_layout(
+        section: usize,
+        explicit_saved: Option<crate::bigpicture::system::display_ergonomics::ViewScalePreference>,
+        current_root: Option<f32>,
+    ) -> bool {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference::Manual;
+        matches!(section, DISPLAY | ACCESSIBILITY | INTERFACE)
+            || (section == SYSTEM && current_root.is_some()
+                && matches!(explicit_saved, Some(Manual(value)) if (value - 1.0).abs() > f32::EPSILON))
+    }
+
+    #[test]
+    fn w52_settings_confirmed_manual_uses_same_layout_on_system_and_display() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 83.0), pos2(1920.0, 994.0));
+        let compute = |user| 1.38 * user;
+        for user in [1.15, 1.25, 1.5] {
+            let root = Some(compute(user));
+            let manual = Some(View::Manual(user));
+            let system = settings_layout_from_view(1.0,
+                settings_uses_view_layout(SYSTEM, manual, root).then_some(user), compute);
+            let display = settings_layout_from_view(1.0,
+                settings_uses_view_layout(DISPLAY, manual, root).then_some(user), compute);
+            assert!(!settings_uses_view_layout(INTERNET, manual, root));
+            assert_eq!(system, display);
+            let a = steam_settings_paint_layout(view, system, true, None);
+            let b = steam_settings_paint_layout(view, display, true, None);
+            assert_eq!(a.rail, b.rail);
+            if user == 1.5 {
+                // The observed 384 vs 527 split must not merely become
+                // equally capped: the committed manual width must win.
+                assert!((a.rail.width() - 526.608).abs() < 0.1);
+            }
+            assert_eq!((a.content_x, a.content_w), (b.content_x, b.content_w));
+            assert!(a.rail.top() >= view.top() && a.list.bottom() <= view.bottom());
+            assert!(a.rows_top < view.bottom() && a.content_w > 0.0);
+            let row_h = a.rail_row_height(1.0);
+            let (slots, extent) = super::layout_launcher_rail_rows(super::launcher_rail_entries(), row_h, a.rail_scale);
+            let first = slots.iter().find(|slot| slot.entry.section() == Some(SYSTEM)).unwrap();
+            let last = slots.iter().rev().find(|slot| slot.entry.section().is_some()).unwrap();
+            let mut scroll = crate::bigpicture::focus::Scroller::default();
+            let visible = a.list.height() - 8.0 * a.rail_scale;
+            scroll.reveal(last.top, last.top + last.height, visible, 16.0 * system);
+            scroll.clamp(extent + 40.0 * system, visible);
+            assert!(last.top >= scroll.target && last.top + last.height <= scroll.target + visible + 0.001);
+            scroll.reveal(first.top, first.top + first.height, visible, 16.0 * system);
+            assert!(first.top >= scroll.target && first.top + first.height <= scroll.target + visible);
+            assert!(screen.contains_rect(a.rail));
+        }
+        // Stock 100%, Auto, invalid/missing committed evidence and child
+        // scale previews retain their distinct pre-existing paths.
+        for saved in [None, Some(View::Manual(1.0)), Some(View::Auto { restore: 1.5 })] {
+            assert!(!settings_uses_view_layout(SYSTEM, saved, Some(1.42)));
+            assert!(settings_uses_view_layout(DISPLAY, saved, Some(1.42)));
+        }
+        assert!(!settings_uses_view_layout(SYSTEM, Some(View::Manual(1.5)), None));
+    }
+
     #[test]
     fn w19_settings_cold_manual_and_auto_preview_recompute_in_the_same_frame() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
@@ -7455,7 +7520,12 @@ mod columns {
             let legacy = f.app.prefs.bigpicture_scale;
             let saved_view = bp.settings.loaded_view_scale_multiplier(legacy);
             let saved_preference = bp.settings.cached_view_scale_preference(legacy);
-            let saved_text = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
+            let saved_accessibility = bp.settings.ensure_accessibility_loaded();
+            let saved_text = saved_accessibility.ui_text_scale_pct;
+            let explicit_saved = saved_accessibility.ui_view_scale.and(saved_preference);
+            let current_root = (steam_skin && steam_launcher).then(||
+                crate::bigpicture::steam_ui::chrome::root_launcher_geometry_scale(ctx)).flatten();
+            let use_view_layout = settings_uses_view_layout(section, explicit_saved, current_root);
             let draft = display::refresh_scale_preview(ctx, section, bp.page_focus_epoch,
                 steam_skin && scale_section && in_body && matches!(bp.page(), Page::Settings)
                     && crate::bigpicture::handoff::focused(ctx));
@@ -7471,11 +7541,11 @@ mod columns {
             // cold open the incoming frame may already reflect persisted V
             // while legacy Prefs still says 100%; equality with that legacy
             // value is therefore never a shortcut to reusing frame geometry.
-            let s = settings_layout_from_view(s, scale_section.then_some(user_view),
+            let s = settings_layout_from_view(s, use_view_layout.then_some(user_view),
                 |view| bp.compute_scale(ctx, screen, view));
             let standard = steam_skin && steam_launcher && settings_reference_accessible(bp, ui)
                 && text_preview.is_none_or(|pct| pct == 100)
-                && (!scale_section || (user_view - 1.0).abs() <= f32::EPSILON);
+                && (!use_view_layout || (user_view - 1.0).abs() <= f32::EPSILON);
             let reference = gap1a::Reference::detect(
                 screen, f.view, s, ppp, standard && bp.is_steam_skin(), || true);
             // The native Steam launcher shell owns its scale even when an
@@ -7487,7 +7557,8 @@ mod columns {
             let s = shell.map_or(s, |m| m.page_scale);
             let mut mixed_section = false;
             let body_view = shell.map_or(f.view, |m| {
-                super::settings_paint::calibrated_launcher_view(screen, f.view, frame_scale, m.rail_scale)
+                super::settings_paint::calibrated_launcher_view_for_root(
+                    screen, f.view, frame_scale, m.rail_scale, current_root)
             });
             let left = body_view.left() + f.pad;
             let top = body_view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
@@ -7694,7 +7765,8 @@ mod columns {
                 mixed_section = true;
                 display::refresh_scale_preview(ctx, bp.settings.section, bp.page_focus_epoch, false);
                 super::settings_paint::publish_settings_text_preview(ctx, None);
-                if preview.is_some() { ctx.request_repaint(); }
+                if preview.is_some() || use_view_layout != settings_uses_view_layout(
+                    bp.settings.section, explicit_saved, current_root) { ctx.request_repaint(); }
             }
             let calibrated_launcher = shell.is_some();
             let body_control_scale = steam_settings_control_scale(s, steam_skin && steam_launcher);
@@ -7726,8 +7798,12 @@ mod columns {
                 gap_style.zip(steam_layout).map_or((x, width),
                     |(style, layout)| style.columns(f.view, layout.pane))
             };
+            // Reference eligibility also owns the already shipped System
+            // package grouping and clock insertion. Manual layout may bypass
+            // its stock-size cap, not those real rows or their actions.
             let gap2_system = steam_skin && steam_launcher && bp.settings.section == SYSTEM
-                && reference.is_some();
+                && (reference.is_some() || (settings_uses_view_layout(SYSTEM, explicit_saved, current_root)
+                    && settings_reference_accessible(bp, ui)));
             let scroll_shell_heading = gap2_system || download_unit.is_some()
                 || (steam_skin && steam_launcher && !bp.settings.steam_theme_nav.is_open()
                     && gap1a::heading_scrolls(bp.settings.section));
@@ -7789,8 +7865,8 @@ mod columns {
                     pos2(x + width + 12.0 * s, if calibrated_launcher { body_view.bottom() } else { body_view.bottom() - 6.0 * s }),
                 )
             };
-            let gap2 = steam_skin && steam_launcher && matches!(bp.settings.section, SYSTEM | CONTROLLER)
-                && reference.is_some();
+            let gap2 = gap2_system || (steam_skin && steam_launcher && bp.settings.section == CONTROLLER
+                && reference.is_some());
             // Never execute the ordinary Display builder (dock/panel probes and
             // actionable edits) while the read-only color view owns the pane.
             let mut list_rows = if color_readout {
@@ -8796,6 +8872,53 @@ mod wave89_settings_parity_tests {
         assert!(clock_hdr.bottom() < 870.0, "Clock heading pushed too low: {}", clock_hdr.bottom());
         let clock_card_top = clock_hdr.bottom();
         assert!(clock_card_top + 64.0 * control <= view.bottom(), "Clock control must remain visible on 1080p");
+    }
+
+    #[test]
+    fn w52_settings_consume_only_current_root_chrome_geometry() {
+        use crate::bigpicture::steam_ui::chrome;
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 83.0), pos2(1920.0, 994.0));
+        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(input(), |ui| {
+            assert_eq!(chrome::root_launcher_geometry_scale(ui.ctx()), None);
+            chrome::publish_root_launcher_geometry(ui.ctx(), screen, Some(View::Manual(1.5)), 2.07);
+            let current = chrome::root_launcher_geometry_scale(ui.ctx());
+            assert_eq!(current, Some(2.07));
+            assert_eq!(settings_paint::calibrated_launcher_view_for_root(screen, view, 2.07, 1.42, current), view);
+        });
+        out.textures_delta.clear();
+        let mut next = ctx.run_ui(input(), |ui| {
+            let current = chrome::root_launcher_geometry_scale(ui.ctx());
+            assert_eq!(current, None);
+            assert_eq!(settings_paint::calibrated_launcher_view_for_root(screen, view, 2.07, 1.42, current),
+                settings_paint::calibrated_launcher_view(screen, view, 2.07, 1.42));
+        });
+        next.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_clock_toggle_notice_protects_only_actual_current_root_paint() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let track = Rect::from_min_max(pos2(1791.0, 877.0), pos2(1845.0, 910.0));
+        let row_clip = Rect::from_min_max(pos2(438.0, 885.0), pos2(1866.0, 994.0));
+        let visible = track.intersect(row_clip);
+        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(input(), |ui| {
+            assert!(crate::shell::painted_clock_toggle(ui.ctx()).is_none());
+            crate::shell::protect_visible_clock_toggle(ui.ctx(), track.intersect(Rect::NOTHING));
+            assert!(crate::shell::painted_clock_toggle(ui.ctx()).is_none());
+            crate::shell::protect_visible_clock_toggle(ui.ctx(), visible);
+            assert_eq!(crate::shell::painted_clock_toggle(ui.ctx()), Some(visible));
+        });
+        out.textures_delta.clear();
+        let mut next = ctx.run_ui(input(), |ui| {
+            assert!(crate::shell::painted_clock_toggle(ui.ctx()).is_none());
+        });
+        next.textures_delta.clear();
     }
 
     #[test]
