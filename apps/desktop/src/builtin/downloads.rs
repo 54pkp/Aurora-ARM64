@@ -2227,9 +2227,9 @@ impl Downloads {
         if !view.can_start || view.ticket.as_ref()!=old_ticket {return false;}
         let Some(request) = ctx.state.integrity_verify_request(game,ctx.local.steam_root.clone(),expected.volume.clone())
             else{return false;};
-        self.integrity_pending.insert(expected.app,request.clone());
-        ctx.send(client::Command::VerifyGameScoped { request });
-        true
+        record_integrity_admission(request,
+            |request| ctx.try_enqueue_verify_scoped(request.clone()),
+            |request| { self.integrity_pending.insert(expected.app, request); })
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2239,9 +2239,9 @@ impl Downloads {
         let Some(game) = Self::integrity_game(ctx,expected) else {return false;};
         let view = self.integrity_view(ctx,game,expected.clone());
         if !view.can_cancel || view.ticket.as_ref()!=Some(ticket) {return false;}
-        self.integrity_cancel_sent.push(ticket.clone());
-        ctx.send(client::Command::CancelVerifyScoped { ticket: ticket.clone() });
-        true
+        record_integrity_admission(ticket.clone(),
+            |ticket| ctx.try_enqueue_cancel_verify_scoped(ticket.clone()),
+            |ticket| self.integrity_cancel_sent.push(ticket))
     }
 
     pub(crate) fn native_queue_frame(&self, state: &client::State) -> Option<NativeQueueFrame> {
@@ -4040,6 +4040,45 @@ pub(crate) fn download_step(presets: &[u32], current: u32, delta: i32) -> u32 {
         presets.first().copied().unwrap_or(current)
     } else {
         current
+    }
+}
+
+/// Publish a local pending request or cancellation latch only after the
+/// transport admitted that exact receipt. The actor event remains authoritative.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn record_integrity_admission<T>(
+    receipt: T,
+    admit: impl FnOnce(&T) -> bool,
+    publish: impl FnOnce(T),
+) -> bool {
+    if !admit(&receipt) { return false; }
+    publish(receipt);
+    true
+}
+
+#[cfg(test)]
+mod w52_integrity_admission_tests {
+    use super::record_integrity_admission;
+
+    #[test]
+    fn definite_rejection_preserves_existing_receipts_and_allows_fresh_retry() {
+        let mut pending = std::collections::HashMap::from([(7, (4, 10))]);
+        let mut cancelled = vec![(4, 8)];
+        // A failed enqueue can neither replace the existing request nor add
+        // a false cancellation receipt, so both affordances remain retryable.
+        assert!(!record_integrity_admission((4, 11), |r| {
+            assert_eq!(*r, (4, 11));
+            false
+        }, |r| { pending.insert(7, r); }));
+        assert_eq!(pending.get(&7), Some(&(4, 10)));
+        assert!(!record_integrity_admission((4, 11), |_| false, |t| cancelled.push(t)));
+        assert_eq!(cancelled, vec![(4, 8)]);
+        assert!(record_integrity_admission((4, 12), |r| *r == (4, 12),
+            |r| { pending.insert(7, r); }));
+        assert!(record_integrity_admission((4, 12), |t| *t == (4, 12),
+            |t| cancelled.push(t)));
+        assert_eq!(pending.get(&7), Some(&(4, 12)));
+        assert_eq!(cancelled, vec![(4, 8), (4, 12)]);
     }
 }
 
