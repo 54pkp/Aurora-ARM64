@@ -63,6 +63,9 @@ pub(super) struct ViewLayoutSnapshot {
     // status diagnostics. Never shown for an unresolved Desktop surface.
     details: Vec<Row>,
     document: Option<DocumentView>,
+    // Display provenance only for the authenticated resolved document; a
+    // preview cache or a selected option alone cannot attest its source name.
+    resolved_identity: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,7 +92,19 @@ struct DocumentBinding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DocumentGroup {
     title: String,
+    // None for a non-preset mapping/unknown group, not an invented action set.
+    is_layer: Option<bool>,
     bindings: Vec<DocumentBinding>,
+}
+
+impl DocumentGroup {
+    fn caption(&self) -> String {
+        match self.is_layer {
+            Some(true) => format!("{}: {}", t!("Action layer"), self.title),
+            Some(false) => format!("{}: {}", t!("Action set"), self.title),
+            None => self.title.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,7 +154,8 @@ impl DocumentView {
             .filter_map(|(_, value)| value.as_obj()).enumerate()
         {
             let name = preset.str("name").unwrap_or_default();
-            let title = summaries.get(index).filter(|set| set.name == name)
+            let summary = summaries.get(index).filter(|set| set.name == name);
+            let title = summary
                 .and_then(|set| metadata_caption(&set.title)).or_else(|| metadata_caption(name))
                 .unwrap_or_else(|| format!("{} {}", t!("Game actions"), index + 1));
             let mut bindings = Vec::new();
@@ -188,7 +204,7 @@ impl DocumentView {
             } else {
                 gamepad_groups.push(group_index);
             }
-            groups.push(DocumentGroup { title, bindings });
+            groups.push(DocumentGroup { title, is_layer: summary.map(|set| set.is_layer), bindings });
         }
         // Overrides have their own stored scope, not an invented binding in
         // each native preset. Keep separate so set changes never mix inputs.
@@ -198,11 +214,11 @@ impl DocumentView {
         }).collect();
         if !overrides.is_empty() {
             gamepad_groups.push(groups.len());
-            groups.push(DocumentGroup { title: t!("Mappings").into(), bindings: overrides });
+            groups.push(DocumentGroup { title: t!("Mappings").into(), is_layer: None, bindings: overrides });
         }
         if groups.is_empty() {
             gamepad_groups.push(0);
-            groups.push(DocumentGroup { title: t!("Mappings").into(), bindings: Vec::new() });
+            groups.push(DocumentGroup { title: t!("Mappings").into(), is_layer: None, bindings: Vec::new() });
         }
         let desktop_group = match desktop_candidates.as_slice() {
             [(index, true)] => Some(*index),
@@ -260,20 +276,28 @@ impl ViewLayoutSnapshot {
             return None;
         }
         let game_title = game_title.trim();
-        let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
-            details: Vec::new(), document: resolved_document.map(DocumentView::from_document) };
-        out.section(format!("{} · {}", t!("Local layouts"), t!("Read-only")));
-        out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
-
-        out.section(t!("Steam Input"));
-        out.row(t!("Saved layout. Runtime bindings not verified."));
-        out.row(match saved_choice {
+        let selected_source = match saved_choice {
             BindingChoice::Auto => t!("Automatic"),
             BindingChoice::Workshop(_) => t!("Workshop"),
             BindingChoice::Community(_) => t!("Community"),
             BindingChoice::Custom(_) | BindingChoice::LocalFile(_) => t!("Local layouts"),
             BindingChoice::Template(_) => t!("Template"),
+        };
+        let resolved_identity = resolved_document.map(|doc| {
+            // The first label is the saved selection's type, not a claim about
+            // the origin of an automatic resolution or a runtime receipt.
+            doc.title().and_then(metadata_caption)
+                .map_or_else(|| selected_source.to_owned(),
+                    |name| format!("{selected_source} · {name}"))
         });
+        let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
+            details: Vec::new(), document: resolved_document.map(DocumentView::from_document), resolved_identity };
+        out.section(format!("{} · {}", t!("Local layouts"), t!("Read-only")));
+        out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
+
+        out.section(t!("Steam Input"));
+        out.row(t!("Saved layout. Runtime bindings not verified."));
+        out.row(selected_source);
         let local_doc = resolved_document.or_else(|| {
             // Only the authenticated cold resolver may associate a document
             // with Auto or Workshop; editor preview caches never do that.
@@ -785,7 +809,15 @@ pub(super) fn draw_selected(
     }
     let s = crate::bigpicture::steam_ui::primitives::sanitize_scale(scale);
     let clip = ui.clip_rect();
-    let column = Rect::from_min_max(pos2(left, clip.top()), pos2(left + width, clip.bottom()));
+    // Match the real visible column: at high text scale or a cropped host
+    // viewport, painting an offscreen-sized pill makes its full-hit guard fail.
+    let right = (left + width).min(clip.right());
+    let left = left.max(clip.left());
+    let width = right - left;
+    if !clip.is_finite() || !clip.is_positive() || !width.is_finite() || width <= 0.0 {
+        return (0.0, None);
+    }
+    let column = Rect::from_min_max(pos2(left, clip.top()), pos2(right, clip.bottom()));
     let drag_id = scope.back_id().with(("diagram-body", selection.group, selection.surface == ViewSurface::Desktop));
     let armed = armed && ui.is_enabled() && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard();
@@ -834,7 +866,10 @@ pub(super) fn draw_selected(
     let doc = snapshot.document.as_ref();
     let group = doc.and_then(|doc| doc.group(selection));
     let status = if group.is_some() {
-        format!("{} · {}",t!("Read-only"),t!("Saved layout. Runtime bindings not verified."))
+        let status = format!("{} · {}",t!("Read-only"),t!("Saved layout. Runtime bindings not verified."));
+        if let Some(identity)=snapshot.resolved_identity.as_ref() {
+            format!("{status}\n{identity}")
+        } else { status }
     } else {
         format!("{} · {}",t!("Read-only"),super::layout_unresolved())
     };
@@ -855,7 +890,7 @@ pub(super) fn draw_selected(
     y += row_h+gap;
     let group_count = snapshot.group_count(selection);
     if let Some(group) = group.filter(|_| group_count>1) {
-        let progress=format!("{} / {} · {}",selection.group+1,group_count,group.title);
+        let progress=format!("{} / {} · {}",selection.group+1,group_count,group.caption());
         let side=(76.0*s).min(width*0.20).max(1.0);
         let title_w=(width-2.0*side-2.0*gap).max(1.0);
         let title=cfg_paint::summary_text(p,&progress,title_w,15.0*s,SpPalette::HIGH_EMPHASIS);
@@ -877,7 +912,7 @@ pub(super) fn draw_selected(
         Some(SummaryDeviceKind::Xbox) => {
             // A known other device retains its real silhouette even when its
             // Desktop surface is unresolved, without borrowing any bindings.
-            let unknown = DocumentGroup { title: t!("Unknown").into(), bindings: Vec::new() };
+            let unknown = DocumentGroup { title: t!("Unknown").into(), is_layer: None, bindings: Vec::new() };
             paint_document_diagram(ui,diagram,s,SummaryDeviceKind::Xbox,&unknown)
         }
         // No verified mapping/device: preserve the reference handheld key
@@ -887,7 +922,7 @@ pub(super) fn draw_selected(
     } + gap;
     let mut selected_rows: Vec<Row> = Vec::new();
     if let Some(group) = group {
-        selected_rows.push(Row { text: group.title.clone(), section:true });
+        selected_rows.push(Row { text: group.caption(), section:true });
         if group.bindings.is_empty() {
             selected_rows.push(Row { text: t!("Unassigned").into(), section:false });
         }
@@ -980,6 +1015,7 @@ mod tests {
     fn w33_view_only_uses_shared_configurator_for_saved_binding() {
         let group = DocumentGroup {
             title: "Fixture".into(),
+            is_layer: Some(false),
             bindings: vec![
                 DocumentBinding {
                     source: "switch".into(),
@@ -1017,6 +1053,7 @@ mod tests {
     fn w40_summary_read_only_diagram_keeps_all_same_group_commands_in_order() {
         let group = DocumentGroup {
             title: "Selected only".into(),
+            is_layer: Some(false),
             bindings: (0..7).map(|index| DocumentBinding {
                 source: "button_diamond".into(),
                 input: "button_a".into(),
@@ -1024,7 +1061,7 @@ mod tests {
                 control: Some(Control::A),
             }).collect(),
         };
-        let other = DocumentGroup { title: "Other".into(), bindings: Vec::new() };
+        let other = DocumentGroup { title: "Other".into(), is_layer: Some(false), bindings: Vec::new() };
         let buckets = document_callouts(&group, SummaryDeviceKind::Xbox);
         assert_eq!(buckets[5].len(), 7);
         for (index, (glyph, label)) in buckets[5].iter().enumerate() {
@@ -1075,6 +1112,91 @@ mod tests {
         let unknown_view = DocumentView::from_document(&unknown);
         assert_eq!(unknown_view.kind, None);
         assert_eq!(unknown_view.groups, mapping.groups);
+    }
+
+    #[test]
+    fn w50_resolved_layout_paints_source_name_and_distinct_layer_without_preview_leak() {
+        let layout_title = format!("Fixture {} end", "Long layout name 界 ".repeat(8));
+        let raw = W26_LAYOUT.replace(
+            r#""actions" { "one" { "title" "First group" } "two" { "title" "Second group" } }"#,
+            r#""actions" { "one" { "title" "First group" } }
+                "action_layers" { "two" { "title" "Second group" } }"#,
+        );
+        let mut doc = LayoutDocument::parse(&raw).unwrap();
+        doc.set_title(&layout_title);
+        let before = doc.write();
+        let sheet = ViewLayoutSnapshot::from_resolved_snapshot(
+            visit(), "Fixture", &BindingChoice::Auto, Some(&doc), None, None, None, "en",
+        ).unwrap();
+        let choice = BindingChoice::Auto;
+        let first = ViewSelection::default();
+        let layer = sheet.shoulder_target(first, 1);
+        assert_eq!(sheet.shoulder_target(layer, -1), first);
+        assert_eq!(sheet.document.as_ref().unwrap().group(first).unwrap().is_layer, Some(false));
+        assert_eq!(sheet.document.as_ref().unwrap().group(layer).unwrap().is_layer, Some(true));
+        assert_eq!(sheet.document.as_ref().unwrap().group(layer).unwrap().bindings[0].control, Some(Control::B));
+        assert_eq!(sheet.resolved_identity.as_deref(),
+            Some(format!("{} · {layout_title}", t!("Automatic")).as_str()));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 900.0));
+        let mut focus = Focus::default();
+        // The host gives a nominal wider column; the actual clip is the
+        // input/paint boundary at 150%. Text wraps and Back stays reachable.
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let (_, intent) = draw_selected(ui, &mut focus, 12.0, 0.0, 900.0, 1.5,
+                visit(), &sheet, &choice, layer, false, true);
+            assert_eq!(intent, None);
+        });
+        rendered.textures_delta.clear();
+        let title = rendered.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().contains(&layout_title) => Some(text),
+            _ => None,
+        }).expect("actual resolved layout title painted");
+        assert!(title.galley.rows.len() > 1);
+        assert!(title.pos.x >= 0.0 && title.pos.x + title.galley.size().x <= screen.right()+0.5);
+        assert!(rendered.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text().contains(&format!("{}: Second group",t!("Action layer"))))));
+        let unknown = ViewLayoutSnapshot::from_snapshot(
+            visit(), "Fixture", &choice, Some(&doc), None, None, "en",
+        ).unwrap();
+        assert!(unknown.resolved_identity.is_none());
+        let mut unknown_view = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui,None,false);
+            let (_,intent) = draw_selected(ui,&mut focus,12.0,0.0,620.0,1.5,
+                visit(),&sheet,&choice,ViewSelection{surface:ViewSurface::Desktop,group:0},false,true);
+            assert_eq!(intent,None);
+        });
+        unknown_view.textures_delta.clear();
+        assert!(!unknown_view.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text().contains(&layout_title) || text.galley.text().contains("different_action"))));
+
+        // A nominally wider content pane used to place the second pill
+        // wholly outside the real clip. Register its actual narrowed hit,
+        // then a fresh confirm on that real row must switch the view only.
+        let desktop = ViewSelection { surface: ViewSurface::Desktop, group: 0 };
+        let gamepad_pill = visit().surface_id(ViewSurface::Gamepad);
+        let mut focus = Focus::default();
+        focus.current = Some(gamepad_pill);
+        let mut neutral = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+            focus.begin(ui,None,false);
+            let (_,intent)=draw_selected(ui,&mut focus,12.0,0.0,1400.0,1.5,
+                visit(),&sheet,&choice,desktop,false,true);
+            assert_eq!(intent,None);
+            assert!(focus.exists(gamepad_pill));
+            assert!(focus.focused().is_some_and(|(r,_)|ui.clip_rect().contains_rect(r)));
+        });
+        neutral.textures_delta.clear();
+        let mut picked=None;
+        let mut selected=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+            focus.begin(ui,None,true);
+            let (_,intent)=draw_selected(ui,&mut focus,12.0,0.0,1400.0,1.5,
+                visit(),&sheet,&choice,desktop,false,true);
+            picked=picked.or(intent);
+        });
+        selected.textures_delta.clear();
+        assert_eq!(picked,Some(ViewLayoutIntent::SelectSurface(ViewSurface::Gamepad)));
+        assert_eq!(doc.write(), before);
     }
 
     #[test]
@@ -1141,7 +1263,7 @@ mod tests {
             let ctx=egui::Context::default();
             ui::install_fonts(&ctx);
             let narrow=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,8000.0));
-            let group=DocumentGroup {title:"Actual group".into(),bindings:vec![
+            let group=DocumentGroup {title:"Actual group".into(),is_layer:Some(false),bindings:vec![
                 DocumentBinding {source:"button_diamond".into(),input:"button_a".into(),
                     control:Some(Control::A),label:format!("{} END-OF-REAL-BINDING", "long command ".repeat(80))},
                 DocumentBinding {source:"left_trackpad".into(),input:"touch".into(),control:None,label:"Genuine pad".into()}
