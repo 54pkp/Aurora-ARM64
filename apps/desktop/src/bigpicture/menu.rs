@@ -1746,6 +1746,7 @@ impl Menu {
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
         ui.input(|i| self.keyboard(now, &i.raw.events));
         let (mut dir, mut press) = self.take_navigation(active);
+        let mut active = active;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let moved = dir.is_some();
         if self.view == View::Main
@@ -1756,7 +1757,14 @@ impl Menu {
             dir = None;
             press = true;
         } else if matches!(self.view, View::RunningGame(_) | View::RunningShortcut(_)) && dir == Some(Dir::Left) {
-            self.leave_to_parent();
+            if self.leave_to_parent() {
+                // Like Back, Left consumes the right pane's frame. In
+                // particular, an old scrim release must not close the newly
+                // restored root, even though both panes share the scrim ID.
+                self.fence_after_back(true);
+                active = false;
+                ui.ctx().request_repaint();
+            }
             dir = None;
         }
         self.focus.begin_drawer(ui, dir, press, |_| false, true);
@@ -6975,6 +6983,58 @@ mod power_tests {
                     assert_eq!(menu.focus.current, Some(running_game_item_id()));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w52_running_left_does_not_apply_old_scrim_release_to_root() {
+        use steam_ui::main_menu::{MainMenuScope, running_game_item_id};
+
+        let app = 42;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let scope = MainMenuScope { owner: 1, login: 2, page: 3, playing_revision: 4 };
+        let model = w26_menu_model(Some(app));
+        let outside = pos2(1248.0, 360.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: outside, button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut menu = Menu::new(0.0);
+            menu.nav_sounds = false;
+            menu.set_view(View::RunningGame(app));
+            let frame = |menu: &mut Menu, presses: &[(Press, bool)], events| {
+                let _ = menu.input(presses, 2.0);
+                let cancelled = menu.take_frame_cancellation();
+                let mut picked = None;
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    let (down, released) = ui.input(|i|
+                        (i.pointer.primary_down(), i.pointer.button_released(egui::PointerButton::Primary)));
+                    let pointer_blocked = menu.pointer_quarantined(down, released);
+                    let active = !cancelled && !pointer_blocked && menu.closing.is_none();
+                    picked = menu.draw_steam_main(ui, screen, scale, 1.0, 2.0, active, true,
+                        &model, None, None, None, scope, false);
+                }).textures_delta.clear();
+                picked
+            };
+
+            assert_eq!(frame(&mut menu, &[], vec![]), None);
+            assert_eq!(frame(&mut menu, &[], vec![egui::Event::PointerMoved(outside), button(true)]), None);
+            assert_eq!(frame(&mut menu, &[(Press::Move(Dir::Left), false), (Press::A, false)],
+                vec![button(false)]), None);
+            assert_eq!(menu.view, View::Main);
+            assert_eq!(menu.focus.current, Some(running_game_item_id()));
+            assert!(menu.closing.is_none(), "Left must only return one level at scale {scale}");
+
+            // The cancelled transition paints the new parent. A fresh
+            // contact on its own scrim is allowed to close it normally.
+            assert_eq!(frame(&mut menu, &[], vec![]), None);
+            assert_eq!(frame(&mut menu, &[], vec![button(true)]), None);
+            assert_eq!(frame(&mut menu, &[], vec![button(false)]), None);
+            assert_eq!(menu.closing, Some(2.0), "fresh scrim click at scale {scale}");
         }
     }
 
