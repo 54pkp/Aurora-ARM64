@@ -11133,17 +11133,21 @@ impl BigPicture {
         let s = self.launcher_page_scale(picture_scale);
         // ---- draw ----
         let steam_skin = self.is_steam_skin();
-        let chrome_mode = if steam_skin && !self.in_game() {
+        let (chrome_mode, chrome_text_factor) = if steam_skin && !self.in_game() {
             let acc = self.settings.ensure_accessibility_loaded();
-            if !acc.high_contrast && acc.ui_text_scale_pct == 100 {
-                root_view_scale.committed
+            if !acc.high_contrast {
+                (root_view_scale.committed, acc.ui_text_scale_factor())
             } else {
-                None
+                (None, 1.0)
             }
         } else {
-            None
+            (None, 1.0)
         };
-        steam_ui::chrome::publish_root_launcher_geometry(&ctx, screen, chrome_mode, picture_scale);
+        // Text is a separate, same-pass input: changing it must not retire
+        // the committed view geometry used by both chrome bands.
+        steam_ui::chrome::publish_root_launcher_geometry_with_text(
+            &ctx, screen, chrome_mode, picture_scale, chrome_text_factor,
+        );
         let controller_layout_chrome_frame = self.controller_view_chrome_frame(&ctx);
         let top_h = if steam_skin {
             steam_ui::chrome::reserved_header_height(self, ui, screen, s,
