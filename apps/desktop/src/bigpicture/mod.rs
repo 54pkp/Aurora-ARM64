@@ -265,10 +265,9 @@ pub(crate) enum StoreHandoff {
 }
 
 impl StoreHandoff {
-    fn product_source(self) -> Option<(AppId, Id)> {
+    fn product(self) -> Option<AppId> {
         match self {
-            Self::StoreAppPurchase(id) => Some((id, Id::unique(("bp-sa-main", id)))),
-            Self::StoreAppGift(id) => Some((id, Id::unique(("bp-sa-gift", id)))),
+            Self::StoreAppPurchase(id) | Self::StoreAppGift(id) => Some(id),
             _ => None,
         }
     }
@@ -1488,6 +1487,7 @@ pub struct BigPicture {
     gap6_keyboard_active: bool,
     support_pending: Option<((SteamId, Option<AppId>), u64)>,
     pub(crate) store_handoff: Option<(StoreHandoff, u64)>,
+    store_review_origin: Option<screens::StoreReviewOrigin>,
     store_route_owner: Option<(SteamId, u64, u64, bool, bool)>,
     store_route_online: Option<bool>,
     pub(crate) market_requested: Option<SteamId>,
@@ -4207,12 +4207,12 @@ impl BigPicture {
         if self.support_pending.take().is_some() && matches!(self.page(), Page::Support(..)) {
             return;
         }
-        if let Some((handoff, _)) = self.store_handoff.take()
+        if self.store_handoff.take().is_some()
             && matches!(self.page(), Page::Cart | Page::StoreApp(_) | Page::Wishlist)
         {
-            self.focus.current = handoff.product_source()
-                .filter(|(id, _)| self.page() == Page::StoreApp(*id))
-                .map(|(_, source)| source);
+            // The renderer validates the captured owner, ticket and visit before
+            // restoring the actual painted opener. Never synthesize an old ID here.
+            self.focus.current = None;
             self.focus.by_pointer = false;
             self.focus.moved = true;
             return;

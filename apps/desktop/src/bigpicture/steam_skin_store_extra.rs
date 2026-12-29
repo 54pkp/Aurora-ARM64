@@ -64,6 +64,127 @@ pub(crate) const READ_ONLY_MARKET_BADGE: &str = "只读浏览 · 不触发交易
 /// High-contrast Steam lime-white ink (`>= 4.5:1` WCAG AA) on `#5c7e10` discount badges.
 pub(crate) const DISCOUNT_BADGE_TEXT: Color32 = Color32::from_rgb(0xf5, 0xff, 0xcc);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum CartPresence {
+    SelfItem,
+    GiftsOnly,
+    Absent,
+    Unknown,
+}
+
+pub(super) fn unique_lines(rows: &[model::CartLine]) -> std::collections::HashSet<u64> {
+    let (mut seen, mut repeated) = (
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+    );
+    for row in rows {
+        if row.line_item_id == 0 || !seen.insert(row.line_item_id) {
+            repeated.insert(row.line_item_id);
+        }
+    }
+    seen.retain(|id| !repeated.contains(id));
+    seen
+}
+
+pub(super) fn cart_presence(rows: Option<&[model::CartLine]>, package: u32) -> CartPresence {
+    use CartPresence::*;
+    let Some(rows) = rows.filter(|_| package != 0) else {
+        return Unknown;
+    };
+    let keys = unique_lines(rows);
+    let mut gift = false;
+    let mut ambiguous = false;
+    for row in rows
+        .iter()
+        .filter(|r| r.package_id == package || r.package_id == 0)
+    {
+        if row.package_id == 0
+            || !keys.contains(&row.line_item_id)
+            || (!row.is_gift && row.gift_to.is_some())
+        {
+            ambiguous = true;
+        } else if row.is_gift {
+            gift = true;
+        } else {
+            return SelfItem;
+        }
+    }
+    if ambiguous {
+        Unknown
+    } else if gift {
+        GiftsOnly
+    } else {
+        Absent
+    }
+}
+
+/// Allocate the read-only description before a trailing action. When both
+/// cannot fit at their readable sizes the action moves to its own line.
+pub(super) fn data_action_widths(width: f32, wanted: f32, s: f32) -> (f32, f32, bool) {
+    let width = width.max(1.0);
+    let action = wanted.min(width);
+    let available = width - wanted - 14.0 * s;
+    if available >= 160.0 * s {
+        (available, action, false)
+    } else {
+        (width, action, true)
+    }
+}
+
+#[cfg(test)]
+mod cart_viewport_tests {
+    use super::*;
+    fn row(id: u64, pkg: u32, gift: bool, to: Option<u32>) -> model::CartLine {
+        model::CartLine {
+            line_item_id: id,
+            package_id: pkg,
+            is_gift: gift,
+            gift_to: to,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn independent_self_and_gift_require_current_unambiguous_rows() {
+        use CartPresence::*;
+        let a = row(7, 80, false, None);
+        let b = row(8, 80, true, None);
+        let c = row(9, 80, true, Some(5));
+        assert_eq!(cart_presence(None, 80), Unknown);
+        assert_eq!(cart_presence(Some(&[]), 80), Absent);
+        assert_eq!(cart_presence(Some(&[b.clone(), c.clone()]), 80), GiftsOnly);
+        assert_eq!(cart_presence(Some(&[c.clone(), a.clone()]), 80), SelfItem);
+        assert_eq!(cart_presence(Some(&[row(0, 80, false, None)]), 80), Unknown);
+        assert_eq!(
+            cart_presence(Some(&[row(6, 80, false, Some(5))]), 80),
+            Unknown
+        );
+        assert_eq!(
+            cart_presence(Some(&[a.clone(), row(7, 90, true, None)]), 80),
+            Unknown
+        );
+        assert_eq!(
+            unique_lines(&[a.clone(), b.clone(), c.clone()]),
+            unique_lines(&[c, b, a])
+        );
+    }
+    #[test]
+    fn description_and_translated_actions_fit_300_to_900_at_all_scales() {
+        for width in [300., 360., 480., 640., 900.] {
+            for s in [1., 1.2, 1.42, 1.5] {
+                for actual in [112., 221., 470., 1011.] {
+                    let (desc, action, stacked) = data_action_widths(width, actual * s, s);
+                    assert!(desc > 0. && action > 0. && action <= width && desc <= width);
+                    if stacked {
+                        assert_eq!(desc, width);
+                    } else {
+                        assert!(desc >= 160. * s && desc + action + 14. * s <= width + 0.001);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn sanitize_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.5, 3.0)
