@@ -512,6 +512,57 @@ pub(crate) fn friends_hover(app: &mut SteamApp, ui: &mut Ui, t: &Theme, button: 
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
 }
 
+/// A friend-request notice is historical; only the current inbox and accepted
+/// relationship snapshot can establish its present target or identify its sender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FriendRequestNotice {
+    Summary,
+    Pending(u64),
+    Accepted(u64),
+    Unresolved,
+}
+
+fn friend_request_notice(state: &client::State, n: &model::Notification) -> FriendRequestNotice {
+    use FriendRequestNotice::*;
+    let Some(id) = n.from else { return Summary };
+    let demo = state.account == "demo" && state.phase == client::state::Phase::LoggedIn
+        && state.notifications.is_some();
+    if id == 0 || id == state.steam_id || state.steam_id == 0
+        || !(state.notification_live() || demo)
+        || n.id == 0
+        || !state.notifications.as_ref().is_some_and(|inbox| inbox.items.iter().any(|row|
+            row.id == n.id && row.kind == 5 && row.from == Some(id) && row.time == n.time))
+    {
+        return Unresolved;
+    }
+    match state.friends.get(&id) {
+        Some(model::Relationship::RequestRecipient) => Pending(id),
+        Some(model::Relationship::Friend) => Accepted(id),
+        _ => Unresolved,
+    }
+}
+
+impl FriendRequestNotice {
+    fn person(self) -> Option<u64> {
+        match self {
+            Self::Pending(id) | Self::Accepted(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn text(self, state: &client::State) -> String {
+        let name = self.person().and_then(|id| state.personas.get(&id).filter(|p| p.steam_id == id))
+            .map(|p| p.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(t!("Someone"));
+        let event = t!("{name} sent you a friend request", name = name);
+        match self {
+            Self::Pending(_) => format!("{event} · {}", t!("Pending")),
+            Self::Accepted(_) => format!("{event} · {}", t!("Friends")),
+            Self::Unresolved => format!("{event} · {}", t!("Unknown")),
+            Self::Summary => event,
+        }
+    }
+}
+
 /// Icon and plain-language text for a notification. Covers every type
 /// Steam defines (ESteamNotificationType).
 pub fn notification_text(state: &client::State, n: &model::Notification) -> (&'static str, String) {
@@ -532,7 +583,7 @@ pub fn notification_text(state: &client::State, n: &model::Notification) -> (&'s
         4 if n.app_id == Some(753) && n.source_app.is_some_and(|a| a != 0) => (icons::BACKPACK, t!("New item from {game}", game = game(n.source_app))),
         4 if n.app_id == Some(753) => (icons::BACKPACK, s(t!("New item in your Steam inventory"))),
         4 => (icons::BACKPACK, t!("New item in your {game} inventory", game = game(n.app_id))),
-        5 => (icons::USER_PLUS, t!("{name} sent you a friend request", name = who())),
+        5 => (icons::USER_PLUS, friend_request_notice(state, n).text(state)),
         6 => (icons::TAG, s(t!("A big Steam sale has started"))),
         7 => (icons::DOWNLOAD, t!("{game} is ready to preload", game = game(n.app_id))),
         8 => (icons::HEART, t!("{game} from your wishlist is on sale", game = game(n.app_id))),
@@ -618,9 +669,10 @@ fn notification_target(state: &client::State, n: &model::Notification) -> Notifi
             }
         }
         4 => nav("inventory", Some(format!("{me}/{}", n.app_id.filter(|a| *a != 0).unwrap_or(753)))),
-        5 => match n.from {
-            Some(id) if state.friends.get(&id) != Some(&model::Relationship::RequestRecipient) => nav("profile", Some(id.to_string())),
-            _ => nav("community", Some("invites".into())),
+        5 => match friend_request_notice(state, n) {
+            FriendRequestNotice::Accepted(id) => nav("profile", Some(id.to_string())),
+            _ if me != 0 => nav("community", Some("invites".into())),
+            _ => NotificationTarget::None,
         },
         6 => nav("store", None),
         7 | 12 | 22 | 24 => nav("library", app.map(|a| a.to_string())),
@@ -690,10 +742,18 @@ pub(crate) fn notification_picture_scaled(ui: &Ui, t: &Theme, state: &client::St
     let radius = egui::CornerRadius::same((6.0 * s).round().clamp(4.0, 255.0) as u8);
     let game = match n.kind {
         4 if n.app_id == Some(753) => n.source_app,
+        5 => None,
         _ => n.app_id,
     }
     .filter(|a| *a != 0 && *a != 753);
-    let person = if private && n.kind == 13 { None } else { n.from.filter(|id| *id != state.steam_id) };
+    let person = if n.kind == 5 {
+        friend_request_notice(state, n).person()
+            .filter(|id| state.personas.get(id).is_some_and(|p| p.steam_id == *id))
+    } else if private && n.kind == 13 {
+        None
+    } else {
+        n.from.filter(|id| *id != state.steam_id)
+    };
     // People first where the person is the point; the game otherwise.
     let person_first = matches!(n.kind, 3 | 5 | 9 | 13 | 15 | 16 | 18);
     let draw_person = |id: u64| w::paint_cover(ui, rect, &art::avatar(state.persona(id).avatar_hash.as_deref()), radius);
@@ -1255,6 +1315,67 @@ pub(crate) fn downloads_control(app: &mut SteamApp, ui: &mut Ui, t: &Theme, bar:
     }
 }
 
+/// One read-only projection for the remote QAM/menu presence and ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteFriendPresence {
+    Unknown,
+    Offline(Option<u64>),
+    Visible { state: PersonaState, playing: bool },
+}
+
+pub(crate) fn remote_friend_presence(state: &client::State, p: &Persona) -> RemoteFriendPresence {
+    use RemoteFriendPresence::*;
+    if !state.online() || state.phase != client::state::Phase::LoggedIn
+        || state.steam_id == 0 || p.steam_id == 0 || p.steam_id == state.steam_id
+    {
+        return Unknown;
+    }
+    match p.state {
+        // Never infer an invisible friend's location/game or even advertise invisibility.
+        PersonaState::Invisible => Offline(None),
+        PersonaState::Offline => Offline(p.last_logoff.filter(|&t| t > 0)),
+        visible => Visible { state: visible, playing: p.in_game() },
+    }
+}
+
+impl RemoteFriendPresence {
+    pub(crate) fn online(self) -> bool {
+        matches!(self, Self::Visible { .. })
+    }
+
+    pub(crate) fn playing(self) -> bool {
+        matches!(self, Self::Visible { playing: true, .. })
+    }
+
+    pub(crate) fn fingerprint(self) -> (u32, bool, Option<u64>) {
+        match self {
+            Self::Unknown => (u32::MAX, false, None),
+            Self::Offline(last) => (PersonaState::Offline.as_u32(), false, last),
+            Self::Visible { state, playing } => (state.as_u32(), playing, None),
+        }
+    }
+
+    pub(crate) fn color(self, t: &Theme) -> egui::Color32 {
+        match self {
+            Self::Unknown | Self::Offline(_) => t.text_faint,
+            Self::Visible { playing: true, .. } => t.in_game,
+            Self::Visible { state: PersonaState::Busy, .. } => t.danger,
+            Self::Visible { state: PersonaState::Away | PersonaState::Snooze, .. } => t.away,
+            Self::Visible { .. } => t.online,
+        }
+    }
+
+    pub(crate) fn text(self, state: &client::State, p: &Persona) -> String {
+        match self {
+            Self::Unknown => t!("Unknown").into(),
+            Self::Offline(Some(t)) => t!("Last online {when}", when = ui::ago(t)),
+            Self::Offline(None) => t!("Offline").into(),
+            Self::Visible { playing: true, .. } => playing_status_text(state, p),
+            Self::Visible { state, .. } => i18n::tr_dyn(state.label()),
+        }
+    }
+}
+
 pub fn status_color(t: &Theme, p: &Persona) -> egui::Color32 {
     if p.in_game() {
         return t.in_game;
@@ -1372,14 +1493,24 @@ pub fn game_page(state: &client::State, app: model::AppId) -> Action {
     }
 }
 
-pub fn status_text(state: &client::State, p: &Persona) -> String {
+fn playing_status_text(state: &client::State, p: &Persona) -> String {
     let game = p.game_app_id.and_then(|id| state.app_name(id).map(String::from)).or_else(|| p.game_name.clone());
+    let mut line = t!("Playing {game}", game = game.unwrap_or_else(|| t!("a game").to_string()));
+    if let Some(rich) = &p.rich_status {
+        line = format!("{line} · {rich}");
+    }
+    line
+}
+
+pub fn status_text(state: &client::State, p: &Persona) -> String {
+    // The account's own selected status is not a remote presence projection.
+    if p.steam_id != 0 && p.steam_id != state.steam_id
+        && matches!(p.state, PersonaState::Offline | PersonaState::Invisible)
+    {
+        return remote_friend_presence(state, p).text(state, p);
+    }
     if p.in_game() {
-        let mut line = t!("Playing {game}", game = game.unwrap_or_else(|| t!("a game").to_string()));
-        if let Some(rich) = &p.rich_status {
-            line = format!("{line} · {rich}");
-        }
-        return line;
+        return playing_status_text(state, p);
     }
     match (p.state, p.last_logoff) {
         (PersonaState::Offline, Some(t)) if t > 0 => t!("Last online {when}", when = ui::ago(t)),
@@ -3219,6 +3350,105 @@ mod tests {
     }
 
     #[test]
+    fn w52_friend_request_notice_requires_the_live_current_inbox_and_relationship() {
+        use FriendRequestNotice::*;
+        use model::Relationship;
+        let (mut state, live) = live_inbox();
+        let friend = 75;
+        let notice = model::Notification { id: 11, kind: 5, from: Some(friend), time: 10, ..Default::default() };
+        let name = "fixture-requester";
+        state.personas.insert(friend, Persona { steam_id: friend, name: name.into(), ..Default::default() });
+        state.notifications.as_mut().unwrap().items.push(notice.clone());
+        state.friends.insert(friend, Relationship::RequestRecipient);
+        assert_eq!(friend_request_notice(&state, &notice), Pending(friend));
+        assert!(notification_text(&state, &notice).1.contains(name));
+        assert!(notification_text(&state, &notice).1.ends_with(t!("Pending")));
+        assert_nav(active_notification_target(&state, &notice), "community", Some("invites"));
+
+        state.friends.insert(friend, Relationship::Friend);
+        assert_eq!(friend_request_notice(&state, &notice), Accepted(friend));
+        assert!(notification_text(&state, &notice).1.ends_with(t!("Friends")));
+        assert_nav(active_notification_target(&state, &notice), "profile", Some(&friend.to_string()));
+
+        for relationship in [Some(Relationship::None), Some(Relationship::RequestInitiator),
+            Some(Relationship::Blocked), Some(Relationship::Ignored), None]
+        {
+            match relationship {
+                Some(rel) => { state.friends.insert(friend, rel); }
+                None => { state.friends.remove(&friend); }
+            }
+            let projection = friend_request_notice(&state, &notice);
+            assert_eq!(projection, Unresolved);
+            assert_eq!(projection.person(), None);
+            let (_, label) = notification_text(&state, &notice);
+            assert!(!label.contains(name));
+            assert!(label.ends_with(t!("Unknown")));
+            assert_nav(active_notification_target(&state, &notice), "community", Some("invites"));
+        }
+
+        state.friends.insert(friend, Relationship::Friend);
+        state.personas.get_mut(&friend).unwrap().steam_id = friend + 1;
+        assert!(!notification_text(&state, &notice).1.contains(name));
+        let old_notice = model::Notification { time: 9, ..notice.clone() };
+        assert_eq!(friend_request_notice(&state, &old_notice), Unresolved);
+        assert_nav(active_notification_target(&state, &old_notice), "community", Some("invites"));
+        let summary = model::Notification { kind: 5, ..Default::default() };
+        assert_eq!(friend_request_notice(&state, &summary), Summary);
+        assert_nav(active_notification_target(&state, &summary), "community", Some("invites"));
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert_eq!(friend_request_notice(&state, &notice), Unresolved);
+        assert!(matches!(active_notification_target(&state, &notice), NotificationTarget::None));
+
+        drop(live);
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "other-fixture".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::Notifications(Default::default()));
+        let other_live = std::sync::Arc::new(());
+        state.apply(&client::Event::NotificationAccess { owner: 8, ticket: std::sync::Arc::downgrade(&other_live) });
+        state.friends.insert(friend, Relationship::Friend);
+        assert_eq!(friend_request_notice(&state, &notice), Unresolved);
+        assert_nav(active_notification_target(&state, &notice), "community", Some("invites"));
+    }
+
+    #[test]
+    fn w52_remote_presence_hides_game_only_delta_without_changing_self_status() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.phase = client::state::Phase::LoggedIn;
+        let theme = Theme::default();
+        let mut p = Persona { steam_id: 8, state: PersonaState::Offline,
+            game_name: Some("fixture-game".into()), rich_status: Some("fixture-rich".into()),
+            ..Default::default() };
+        for hidden in [PersonaState::Offline, PersonaState::Invisible] {
+            p.state = hidden;
+            let projected = remote_friend_presence(&state, &p);
+            assert!(!projected.online() && !projected.playing());
+            assert_eq!(projected.color(&theme), theme.text_faint);
+            assert_eq!(projected.text(&state, &p), t!("Offline"));
+            assert_eq!(status_text(&state, &p), t!("Offline"));
+        }
+        p.state = PersonaState::Away;
+        let visible = remote_friend_presence(&state, &p);
+        assert!(visible.online() && visible.playing());
+        assert_eq!(visible.color(&theme), theme.in_game);
+        assert!(visible.text(&state, &p).contains("fixture-rich"));
+        p.game_name = None;
+        assert_eq!(remote_friend_presence(&state, &p).color(&theme), theme.away);
+        p.state = PersonaState::Busy;
+        assert_eq!(remote_friend_presence(&state, &p).color(&theme), theme.danger);
+
+        state.link = client::Link::Offline;
+        p.game_name = Some("fixture-game".into());
+        let unknown = remote_friend_presence(&state, &p);
+        assert_eq!(unknown, RemoteFriendPresence::Unknown);
+        assert_eq!(unknown.text(&state, &p), t!("Unknown"));
+        assert_eq!(unknown.color(&theme), theme.text_faint);
+        let me = Persona { steam_id: state.steam_id, state: PersonaState::Invisible, ..Default::default() };
+        assert_eq!(status_text(&state, &me), i18n::tr_dyn(PersonaState::Invisible.label()));
+        assert_eq!(status_color(&theme, &me), theme.text_faint);
+    }
+
+    #[test]
     fn notification_browser_only_closes_for_accepted_handoffs() {
         let (state, live) = live_inbox();
         let mut actions = Vec::new();
@@ -3306,19 +3536,25 @@ mod tests {
             Some(&format!("{me}/753")),
         );
 
-        // Kind 5: friend request summary or pending invite -> community/invites; accepted friend -> profile.
+        // Kind 5: use a current inbox receipt, not an unauthenticated roster fixture.
+        let (mut inbox, _live) = live_inbox();
+        inbox.friends.insert(friend, model::Relationship::Friend);
+        inbox.friends.insert(requester, model::Relationship::RequestRecipient);
+        let pending = model::Notification { id: 51, kind: 5, from: Some(requester), ..Default::default() };
+        let accepted = model::Notification { id: 52, kind: 5, from: Some(friend), ..Default::default() };
+        inbox.notifications.as_mut().unwrap().items.extend([pending.clone(), accepted.clone()]);
         assert_nav(
-            notification_target(&state, &model::Notification { kind: 5, ..Default::default() }),
+            notification_target(&inbox, &model::Notification { kind: 5, ..Default::default() }),
             "community",
             Some("invites"),
         );
         assert_nav(
-            notification_target(&state, &model::Notification { kind: 5, from: Some(requester), ..Default::default() }),
+            notification_target(&inbox, &pending),
             "community",
             Some("invites"),
         );
         assert_nav(
-            notification_target(&state, &model::Notification { kind: 5, from: Some(friend), ..Default::default() }),
+            notification_target(&inbox, &accepted),
             "profile",
             Some(&friend.to_string()),
         );
