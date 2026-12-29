@@ -6,25 +6,41 @@
                 recording_replay_instruction, recording_property_input_pass,
                 recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
                 recording_property_replay_retention, RecordingPropertyPickerWitness,
+                try_recording_property_config, try_recording_property_snapshot,
+                recording_property_unknown, RecordingPropertyAvailability,
+                try_recording_property_policy, RecordingPolicyWarmKey, poll_recording_policy_warm,
+                start_recording_policy_warm,
             };
             use super::super::settings::property_input::{
                 PropertyCommit, commit_property_value, recording_preference_readout,
                 recording_wrapped_galley,
             };
-            use super::super::system::recording::{RecordingManager, RecordingMode, RecordingState};
+            use super::super::system::recording::{RecordingMode, RecordingState};
             use super::super::{PropertyRecordingAction, RecordingUiAction};
             use crate::app::client_lifecycle::{RecordingSurface, RecentRecordingState};
-            let (global_mode, buffer_minutes) = {
-                let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-                let config = manager.config();
-                (config.mode, config.buffer_minutes)
+            let owner = super::super::signed_recording_owner(f.app);
+            let warm_key = |owner, return_visit, depth| RecordingPolicyWarmKey{
+                owner, login:f.app.state.launch_epoch, account_epoch:f.app.qam_identity_epochs().0,
+                app:id,depth,return_visit,viewport:ui.ctx().viewport_id(),
             };
+            let returned_to_opener=bp.focus.current==Some(Id::unique(("bp-game-recording-settings",id)))
+                && f.now>=bp.page_since && f.now-bp.page_since<=0.5;
+            poll_recording_policy_warm(owner.filter(|_| !f.app.demo && !f.app.exiting
+                && property_view_clear(bp,ui,id,has_inline_confirm))
+                .map(|owner|warm_key(owner,bp.page_focus_epoch,bp.stack.len())),frame,returned_to_opener);
+            let snapshot = try_recording_property_snapshot(f.app);
+            let manager_available = snapshot.is_some();
+            let (global_mode, buffer_minutes, ctl, backend_unavailable) = snapshot
+                .unwrap_or_else(|| (RecordingMode::Off, 0, recording_property_unknown(), None));
             use super::super::{GameRecordingPolicy, RecordingPolicyDropdown};
-            let policy = super::super::game_recording_policy(f.app, id);
+            let observed_policy = manager_available.then(|| try_recording_property_policy(owner,id)).flatten();
+            let policy_known=observed_policy.is_some();
+            let policy = observed_policy.unwrap_or(Err("Capture settings unavailable"));
+            let property_available=manager_available && policy_known;
             // The saved choice is not capture permission or a running session.
             let preference = recording_preference_readout(global_mode, policy);
             let mode = preference.effective;
-            let title = if global_mode==RecordingMode::Off {t!("Background recording")} else {t!("Recording mode")};
+            let title = if manager_available && global_mode==RecordingMode::Off {t!("Background recording")} else {t!("Recording mode")};
             let options = GameRecordingPolicy::OPTIONS.map(|choice| match choice {
                 GameRecordingPolicy::Inherit => t!("Use global settings"),
                 GameRecordingPolicy::Disabled => t!("Off"),
@@ -36,7 +52,40 @@
             let key = super::super::recording_policy_dropdown_key();
             let input_key = key.with("input");
             let witness_key = key.with("preference-picker-witness");
-            let owner = super::super::signed_recording_owner(f.app);
+            let availability_key = key.with("manager-availability");
+            let availability_scope=Id::new((id,owner,f.app.state.launch_epoch,bp.page_since.to_bits(),
+                bp.page_focus_epoch,ui.ctx().viewport_id()));
+            let pointer_active=ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
+                || i.pointer.primary_released() || i.events.iter().any(|e|matches!(e,egui::Event::Touch{..})));
+            let capture_input_ready=ui.ctx().data_mut(|d| {
+                let (next,ready)=RecordingPropertyAvailability::observe(
+                    d.get_temp::<RecordingPropertyAvailability>(availability_key),
+                    availability_scope,frame,property_available,pointer_active);
+                d.insert_temp(availability_key,next);
+                ready
+            });
+            if !property_available && property_view_clear(bp,ui,id,has_inline_confirm) {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            // A submit-time read may fail even when this paint's snapshot
+            // was current. Retire this frame and require a fresh neutral edge.
+            let retire_recording_input = |ctx:&egui::Context| {
+                ctx.data_mut(|d|{
+                    let (next,_)=RecordingPropertyAvailability::observe(
+                        d.get_temp::<RecordingPropertyAvailability>(availability_key),
+                        availability_scope,frame,false,pointer_active);
+                    d.insert_temp(availability_key,next);
+                    d.remove::<PropertiesInputShown>(key.with("authorization-input-scope"));
+                    d.remove::<(u64,Id)>(key.with("visible-recording-actions"));
+                    d.remove::<CompleteRowInput>(policy_id.with("complete-row-input"));
+                    for row in [Row::Review,Row::ReviewCancel,Row::Audio,Row::Confirm,
+                        Row::AwaitingCancel,Row::Save,Row::Discard,Row::Revoke] {
+                        d.remove::<CompleteRowInput>(row.id(id).with("complete-row-input"));
+                    }
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            };
+            if !property_available { retire_recording_input(ui.ctx()); }
             let live_scope = live_properties_dropdown_scope(bp, ui, id, owner, has_inline_confirm);
             let ui_locale = i18n::language().code();
             let presentation_scope = |scope, locale| {
@@ -47,7 +96,7 @@
             let mode_code = |mode| match mode { RecordingMode::Off => 0u8, RecordingMode::Manual => 1, RecordingMode::Background => 2 };
             let policy_index = preference.selected;
             let identity = preference_scope.zip(policy_index).map(|(scope,index)| scope.with((mode_code(global_mode),index)));
-            let policy_ready = live_scope.is_some() && identity.is_some() && preference.editable;
+            let policy_ready = property_available && live_scope.is_some() && identity.is_some() && preference.editable;
             let reset_recording_focus = |focus: &mut Focus, next: Option<Id>| {
                 focus.take_press();
                 focus.current = next;
@@ -86,7 +135,7 @@
                 let mut input = ui.ctx().data(|d| d.get_temp::<PropertiesDropdownInput>(input_key)).unwrap_or_default();
                 let selected = GameRecordingPolicy::OPTIONS.iter().position(|p| *p == sheet.initial).unwrap_or(0);
                 let before_paint = (bp.focus.current, bp.focus.by_pointer, bp.focus.moved);
-                let allow_picker_input = input_unfenced && recording_property_input_pass(ui.ctx());
+                let allow_picker_input = input_unfenced && capture_input_ready && recording_property_input_pass(ui.ctx());
                 if !allow_picker_input {
                     bp.focus.take_press();
                     input.block_activation(frame);
@@ -115,22 +164,26 @@
                     {
                         // The master mode and signed login may change while a
                         // picker paints. Recheck before the real owner CAS.
-                        let global_now=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().mode;
+                        let global_now=try_recording_property_config().map(|(mode,_)|mode);
                         let owner_now=super::super::signed_recording_owner(f.app);
+                        let live_policy=try_recording_property_policy(owner_now,id);
+                        let available_now=global_now.is_some() && live_policy.is_some();
                         let scope_now = property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
-                        let current = (global_now == global_mode && global_now != RecordingMode::Off
+                        let current = (global_now == Some(global_mode) && global_mode != RecordingMode::Off
                             && recording_property_presentation_is_current(preference_scope, scope_now,
                                 i18n::language().code(), &snap.language)
                             && owner_now == Some(sheet.owner))
-                            .then(|| super::super::game_recording_policy(f.app, id).ok()).flatten();
+                            .then(|| live_policy.and_then(Result::ok)).flatten();
                         let result = commit_property_value(&sheet.initial, current, next, |wanted| -> Result<Option<GameRecordingPolicy>, &'static str> {
                             super::super::set_game_recording_policy(
                                 f.app, sheet.owner, id, sheet.initial, *wanted,
                             )?;
-                            Ok(super::super::game_recording_policy(f.app, id).ok())
+                            Ok(try_recording_property_policy(Some(sheet.owner),id).and_then(Result::ok))
                         });
+                        if !available_now { retire_recording_input(ui.ctx()); }
                         let reason = match result {
                             PropertyCommit::Unchanged | PropertyCommit::Verified => None,
+                            PropertyCommit::Stale if !available_now => Some("Capture settings unavailable"),
                             PropertyCommit::Stale => Some("Recording state changed"),
                             PropertyCommit::Failed(reason) => Some(reason),
                             PropertyCommit::Unverified => Some("Capture settings unavailable"),
@@ -147,12 +200,12 @@
                     // Restore only a real opener after the terminal reread.
                     // The master can turn Off or the signed page can retire
                     // during this picker; never leave stale policy focus.
-                    let master_now=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().mode;
+                    let master_now=try_recording_property_config().map(|(mode,_)|mode);
                     let owner_now=super::super::signed_recording_owner(f.app);
                     let scope_now=property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
                     let ready_now=recording_property_presentation_is_current(preference_scope,scope_now,
                         i18n::language().code(),&snap.language)
-                        && recording_preference_readout(master_now,super::super::game_recording_policy(f.app,id)).editable;
+                        && master_now.zip(try_recording_property_policy(owner_now,id)).is_some_and(|(master,policy)| recording_preference_readout(master,policy).editable);
                     let next=recording_property_exit_focus(property_view_clear(bp,ui,id,has_inline_confirm),
                         ready_now,policy_id,settings_id);
                     reset_recording_focus(&mut bp.focus, next);
@@ -162,7 +215,6 @@
             }
             // Preferences describe intent, not a live grant. Only a matched,
             // current game launch may describe a recording or supply runtime rows.
-            let ctl = super::super::recording_controls(f.app, RecordingSurface::Settings);
             let launch = super::super::recording_identity(f.app)
                 .filter(|&(who, game, _)| owner == Some(who) && game == id);
             let runtime_current = policy_ready && mode != RecordingMode::Off
@@ -180,18 +232,9 @@
             };
             let saving = matches!(state, Some(RecordingState::Saving))
                 || runtime_current && matches!(ctl.recent, Some(RecentRecordingState::Saving));
-            // Read cached native readiness for this exact candidate only. A
-            // known missing backend must not masquerade as reviewable; an
-            // unknown cache neither proves support nor creates a live grant.
-            let backend_unavailable = if runtime_current && idle && ctl.can_review && !ctl.reviewing
-                && !ctl.awaiting_return && !ctl.review_elsewhere && ctl.manual_ticket.is_none()
-            {
-                f.app.recording_ui.target(launch).and_then(|target| {
-                    let manager = RecordingManager::try_global()?.try_lock().ok()?;
-                    let (_, readiness) = manager.try_qam_readback(target)?;
-                    readiness.err()
-                })
-            } else { None };
+            // Same nonblocking manager observation supplied cached readiness.
+            // Unknown backend state is not an active grant.
+            let backend_unavailable = backend_unavailable.filter(|_| runtime_current && idle);
             let review_eligible = idle && ctl.can_review && backend_unavailable.is_none();
             let runtime_scope = identity.zip(launch).filter(|_| runtime_current).map(|(scope, launch)| {
                 scope.with((launch, state_app, idle, unavailable, saving, ctl.manual_ticket,
@@ -204,7 +247,7 @@
                 reset_recording_focus(&mut bp.focus, view_clear.then_some(fallback));
             }
             // Global Off remains a master ceiling, not a write of per-game Off.
-            let mode_label = if global_mode != RecordingMode::Off && policy.is_err() { t!("Unavailable") } else { match mode {
+            let mode_label = if !property_available || global_mode != RecordingMode::Off && policy.is_err() { t!("Unavailable") } else { match mode {
                 RecordingMode::Off => t!("Off"),
                 RecordingMode::Manual => t!("Manual"),
                 RecordingMode::Background => t!("Background"),
@@ -219,10 +262,11 @@
             // not grant capture. Require the same complete visible row.
             let settings_scope = (view_clear && clean_input).then(|| Id::new((
                 id, f.app.state.launch_epoch, bp.page_since.to_bits(), bp.page_focus_epoch,
-                ui.ctx().viewport_id(), identity, mode_code(global_mode), runtime_scope,
+                ui.ctx().viewport_id(), identity, property_available.then(||mode_code(global_mode)), runtime_scope,
                 ui_locale, snap.language.as_str(),
             )));
-            let reason = if global_mode == RecordingMode::Off { t!("Enable recording in Settings first") }
+            let reason = if !property_available { t!("Capture settings unavailable") }
+                else if global_mode == RecordingMode::Off { t!("Enable recording in Settings first") }
                 else if policy.is_err() { t!("Capture settings unavailable") }
                 else if mode == RecordingMode::Off { t!("Recording off") }
                 else if ctl.app_id == Some(id) && ctl.mode != mode { t!("Recording state changed") }
@@ -237,6 +281,7 @@
                 else if let Some(reason) = backend_unavailable { i18n::tr(reason) }
                 else if ctl.review_elsewhere { t!("Finish the current recording review first.") }
                 else if ctl.reviewing || review_eligible { t!("Recording requires your confirmation") }
+                else if state.is_none() { t!("Capture settings unavailable") }
                 else { t!("No active recording") };
             let policy_cue = if runtime_current && (active || ctl.can_revoke || ctl.reviewing
                 || ctl.awaiting_return || ctl.review_elsewhere || ctl.manual_ticket.is_some())
@@ -246,7 +291,7 @@
             let rec_act = if odin_body {
                 let heading = t!("Game Recording");
                 let manage_label = t!("Manage Game Recording");
-                let master_off = global_mode == RecordingMode::Off;
+                let master_off = property_available && global_mode == RecordingMode::Off;
                 let status_text = if master_off { t!("Game recording is disabled for all games.") } else { reason };
                 let hint = if master_off {
                     Some(reason)
@@ -323,15 +368,29 @@
                         Some(t!("Manage Game Recording")), false, s).activated)
             };
             if rec_act && recording_property_input_pass(ui.ctx()) {
+                let prior_depth=bp.stack.len();
+                let login=f.app.state.launch_epoch;
+                let account_epoch=f.app.qam_identity_epochs().0;
+                let viewport=ui.ctx().viewport_id();
                 bp.open_property_recording_settings(ui.ctx(), f, id);
+                // Only the existing real successful Manage navigation may
+                // ask a bounded read-only policy worker. A PIN-blocked push
+                // or passive paint can never warm either recorder or policy.
+                if bp.page()==Page::Settings && bp.stack.len()==prior_depth+1
+                    && bp.stack.ends_with(&[Page::GameManage(id),Page::Settings])
+                    && let Some(owner)=owner
+                {
+                    start_recording_policy_warm(RecordingPolicyWarmKey{owner,login,account_epoch,
+                        app:id,depth:prior_depth,return_visit:bp.page_focus_epoch.wrapping_add(1),viewport},ui.ctx());
+                }
                 return (y - top + 36.0 * s).max(orig_view.height());
             }
-            let policy_value = if global_mode == RecordingMode::Off { t!("Disabled") } else {
+            let policy_value = if !property_available { t!("Unavailable") } else if global_mode == RecordingMode::Off { t!("Disabled") } else {
                 policy_index.map(|idx| options[idx]).unwrap_or(t!("Unavailable"))
             };
             // Keep the normal right-hand well, but measure narrow/large-text
             // rows before placing controls. The well owns the stacked hit.
-            let policy_input_scope = identity.filter(|_| policy_ready && clean_input)
+            let policy_input_scope = identity.filter(|_| policy_ready && clean_input && capture_input_ready)
                 .map(|scope| scope.with(runtime_scope));
             let policy_act = if odin_body {
                 let p = ui.painter();
@@ -339,7 +398,7 @@
                 let inner = (width - 2.0 * pad).max(1.0);
                 let title_font = w::font(SpTypography::FIELD_LABEL * s);
                 let cue_font = w::font(SpTypography::FIELD_DESC * s);
-                let cue = if policy_ready { policy_cue } else if global_mode == RecordingMode::Off {
+                let cue = if !property_available { t!("Capture settings unavailable") } else if policy_ready { policy_cue } else if global_mode == RecordingMode::Off {
                     t!("This game will not be recorded.")
                 } else if policy.is_err() {
                     t!("Capture settings unavailable")
@@ -586,7 +645,7 @@
                 if let Some(scope) = focus_scope { d.insert_temp(focus_key, (frame, scope)); }
                 else { d.remove::<(u64, Id)>(focus_key); }
             });
-            let gesture_scope = action_scope.filter(|_| clean_input);
+            let gesture_scope = action_scope.filter(|_| clean_input && capture_input_ready);
             // Keep the root's real touch-contact proof (including a fast
             // tap within one frame). This extra latch only retires contact
             // begun before a mode/action change and waits for neutral input.
@@ -625,7 +684,17 @@
                     } else {
                         primitives::sp_row_action(ui, &mut bp.focus, row_id, r, clip, label, None, value, false, s).activated
                     };
-                    let accepted = authorization_ready && activated && recording_property_input_pass(ui.ctx());
+                    let candidate = authorization_ready && activated && recording_property_input_pass(ui.ctx());
+                    let still_available = !candidate || try_recording_property_snapshot(f.app)
+                        .is_some_and(|(master,_,live,_)| master == global_mode && master != RecordingMode::Off
+                            && live.app_id == Some(id) && live.mode == mode
+                            && super::super::recording_identity(f.app) == launch
+                            && try_recording_property_policy(owner,id)==Some(policy));
+                    if candidate && !still_available {
+                        retire_recording_input(ui.ctx());
+                        f.actions.push(extensions::Action::Toast(t!("Capture settings unavailable").into()));
+                    }
+                    let accepted = candidate && still_available;
                     if activated && !accepted { ui.ctx().request_repaint(); }
                     match super::super::finish_property_recording_reveal(f.app, ui, witness, accepted) {
                         Ok(applied) => applied,
@@ -688,25 +757,29 @@
                     };
                     drop(runtime_row);
                     if let Some(action) = action.filter(|_| recording_property_input_pass(ui.ctx())) {
-                        let live=super::super::recording_controls(f.app,RecordingSurface::Settings);
+                        let current=try_recording_property_snapshot(f.app);
                         let live_owner=super::super::signed_recording_owner(f.app);
-                        let global_now=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().mode;
+                        let live_policy=try_recording_property_policy(live_owner,id);
+                        let global_now=current.as_ref().map(|(master,_,_,_)|*master);
                         let scope_now = property_preference_key(bp,ui,id,live_owner,&f.app.state,has_inline_confirm);
-                        let same_launch=global_now==global_mode && global_now!=RecordingMode::Off
+                        let same_launch=global_now==Some(global_mode) && global_mode!=RecordingMode::Off
                             && launch.is_some() && super::super::recording_identity(f.app)==launch
                             && recording_property_presentation_is_current(preference_scope, scope_now,
                                 i18n::language().code(), &snap.language)
-                            && live_owner==owner && live.mode==mode && live.app_id==Some(id)
-                            && super::super::game_recording_policy(f.app,id)==policy;
-                        let same_action=match action{
+                            && live_owner==owner && current.as_ref().is_some_and(|(_,_,live,_)|live.mode==mode && live.app_id==Some(id))
+                            && live_policy==Some(policy);
+                        let same_action=current.as_ref().is_some_and(|(_,_,live,_)|match action{
                             RecordingUiAction::SaveManual(ticket)|RecordingUiAction::DiscardManual(ticket)=>
                                 mode==RecordingMode::Manual&&live.manual_ticket==Some(ticket),
                             RecordingUiAction::Revoke=>live.can_revoke&&live.manual_ticket.is_none()
                                 && active==matches!(live.state.as_ref(),
                                     Some(RecordingState::Recording { app_id: Some(game), .. }) if *game == id),
                             _=>false,
-                        };
-                        let result=if same_launch&&same_action{
+                        });
+                        let result=if current.is_none() || live_policy.is_none(){
+                            retire_recording_input(ui.ctx());
+                            Err("Capture settings unavailable")
+                        }else if same_launch&&same_action{
                             super::super::request_recording_control(f.app,RecordingSurface::Settings,action)
                         }else{Err("Recording state changed")};
                         if let Err(reason)=result{f.actions.push(extensions::Action::Toast(i18n::tr(reason).into()));}
@@ -736,7 +809,7 @@
             // Read the manager's saved preference for this game's effective
             // background mode even when the global mode is Manual. This is
             // informational and never seeds a gesture or extends a live grant.
-            if let Some(minutes) = recording_property_replay_retention(mode, buffer_minutes) {
+            if property_available && let Some(minutes) = recording_property_replay_retention(mode, buffer_minutes) {
                 y = paint_recording_info(ui, y,
                     &t!("Background retention preference ({min} min)", min = minutes),
                     t!("Applies to the next authorization. It can shorten but cannot extend the current authorization."));

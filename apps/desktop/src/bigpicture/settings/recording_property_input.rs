@@ -1,10 +1,191 @@
 //! Input/row projection for Steam GameMode Properties > Game Recording.
-//! This shared module has no access to accounts, media, permissions or persistence.
+//! Passive readback and explicit account-scoped policy warmup; no media, capture permissions or persistence writes.
 
 use egui::Id;
 use model::AppId;
-use crate::bigpicture::system::recording::{RecordingMode, RecordingState};
+use crate::bigpicture::system::recording::{RecordingManager, RecordingMode, RecordingState};
+use crate::bigpicture::{RecordingControlSnapshot, project_recording_controls, recording_identity};
+use crate::app::{SteamApp, client_lifecycle::RecordingSurface};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+use crate::bigpicture::{GameRecordingPolicy, GameRecordingPolicies, GAME_RECORDING_POLICIES,
+    read_game_recording_policy, game_recording_policy_cache};
 use crate::app::client_lifecycle::RecentRecordingState;
+
+// The only passive manager admission: an absent, busy or poisoned lock is
+// unknown. This never calls RecordingManager::global() or warms a backend.
+fn recording_property_try_observe<T, R>(manager: Option<&Mutex<T>>,
+    project: impl FnOnce(&T) -> R) -> Option<R>
+{
+    let guard = manager?.try_lock().ok()?;
+    Some(project(&guard))
+}
+
+pub(in crate::bigpicture) fn try_recording_property_config() -> Option<(RecordingMode, u16)> {
+    recording_property_try_observe(RecordingManager::try_global(), |manager|
+        (manager.config().mode, manager.config().buffer_minutes))
+}
+
+pub(in crate::bigpicture) fn try_recording_property_snapshot(app: &SteamApp)
+    -> Option<(RecordingMode, u16, RecordingControlSnapshot, Option<&'static str>)>
+{
+    recording_property_try_observe(RecordingManager::try_global(), |manager| {
+        let config = manager.config();
+        let ctl = project_recording_controls(app, RecordingSurface::Settings, manager, true)?;
+        let backend_unavailable = if matches!(ctl.state.as_ref(), Some(RecordingState::Idle))
+            && ctl.can_review && !ctl.reviewing && !ctl.awaiting_return
+            && !ctl.review_elsewhere && ctl.manual_ticket.is_none()
+        {
+            app.recording_ui.target(recording_identity(app)).and_then(|scope|
+                manager.try_qam_readback(scope).and_then(|(_, readiness)| readiness.err()))
+        } else { None };
+        Some((config.mode, config.buffer_minutes, ctl, backend_unavailable))
+    }).flatten()
+}
+
+/// Internal no-action projection only. A busy pane never displays Off/Idle
+/// or any of these absent values as a recording observation.
+pub(in crate::bigpicture) fn recording_property_unknown() -> RecordingControlSnapshot {
+    RecordingControlSnapshot { mode: RecordingMode::Off, state: None, reviewing: false,
+        awaiting_return: false, review_elsewhere: false, can_review: false, can_save: false,
+        sealed_ticket: None, manual_ticket: None, savable_ms: None, recent: None,
+        can_revoke: false, elapsed: 0, app_id: None }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) struct RecordingPropertyAvailability {
+    scope: Id,
+    frame: u64,
+    available: bool,
+    blocked_frame: bool,
+    wait_pointer_up: bool,
+}
+
+impl RecordingPropertyAvailability {
+    pub(in crate::bigpicture) fn observe(prior: Option<Self>, scope: Id, frame: u64,
+        available: bool, pointer_active: bool) -> (Self, bool)
+    {
+        let adjacent=prior.filter(|old| old.scope==scope && frame>=old.frame && frame-old.frame<=1);
+        let changed=adjacent.is_none_or(|old| old.available!=available);
+        let blocked_frame=!available || changed || adjacent.is_some_and(|old|
+            old.frame==frame && old.blocked_frame);
+        let held=prior.is_some_and(|old| old.wait_pointer_up) || (blocked_frame && pointer_active);
+        let ready=available && !blocked_frame && !held;
+        // The neutral release frame itself never re-arms the old contact.
+        let wait_pointer_up=held && pointer_active;
+        (Self {scope,frame,available,blocked_frame,wait_pointer_up},ready)
+    }
+}
+
+/// Only an already observed policy cache may supply a passive property row.
+/// Cold or contended is distinct from a stored Inherit or stored error.
+pub(in crate::bigpicture) fn try_recording_property_policy(owner: Option<u64>, app: AppId)
+    -> Option<Result<GameRecordingPolicy, &'static str>>
+{
+    let Some(owner)=owner.filter(|owner|*owner!=0 && app!=0) else {
+        return Some(Err("Recording account unavailable"));
+    };
+    let cache=GAME_RECORDING_POLICIES.get()?.try_lock().ok()?;
+    Some(match cache.get(&owner)? {
+        Ok(values)=>Ok(values.get(&app).copied().unwrap_or_default()),
+        Err(reason)=>Err(*reason),
+    })
+}
+
+/// The only allowed cold-policy read is after a successful explicit native
+/// Manage Game Recording navigation. Its original direct B-return page and
+/// login generations are the sole context that may publish a result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::bigpicture) struct RecordingPolicyWarmKey {
+    pub owner:u64, pub login:u64, pub account_epoch:u64, pub app:AppId,
+    pub depth:usize, pub return_visit:u64, pub viewport:egui::ViewportId,
+}
+
+type PolicyWarmResult=Result<GameRecordingPolicies,&'static str>;
+struct PolicyWarmPending {
+    key:RecordingPolicyWarmKey,
+    deadline:Instant,
+    receiver:mpsc::Receiver<PolicyWarmResult>,
+    result:Option<PolicyWarmResult>,
+    returned_frame:Option<u64>,
+    retired:bool,
+}
+impl PolicyWarmPending {
+    fn observe(&mut self, current:Option<RecordingPolicyWarmKey>, frame:u64,
+        direct_return:bool, now:Instant)
+    {
+        let continuous=self.returned_frame.map_or(direct_return,|last|
+            frame>=last && frame-last<=1);
+        if current!=Some(self.key) || now>=self.deadline || !continuous {
+            self.retired=true;
+        }
+        self.returned_frame=Some(frame);
+    }
+    fn collect(&mut self)->bool {
+        if self.result.is_none() {
+            match self.receiver.try_recv() {
+                Ok(result)=>self.result=Some(result),
+                Err(mpsc::TryRecvError::Empty)=>return false,
+                Err(mpsc::TryRecvError::Disconnected)=>self.result=Some(Err("Capture settings unavailable")),
+            }
+        }
+        true
+    }
+}
+static POLICY_WARM:OnceLock<Mutex<Option<PolicyWarmPending>>>=OnceLock::new();
+
+pub(in crate::bigpicture) fn start_recording_policy_warm(key:RecordingPolicyWarmKey,ctx:&egui::Context) {
+    if key.owner==0 || key.login==0 || key.app==0 {return;}
+    {
+        // Explicit user navigation may initialize only the in-memory policy
+        // registry. Passive poll never calls get_or_init.
+        let Ok(cache)=game_recording_policy_cache().try_lock() else{return;};
+        if cache.contains_key(&key.owner){return;}
+    }
+    let Ok(mut slot)=POLICY_WARM.get_or_init(Default::default).try_lock() else{return;};
+    if let Some(old)=slot.as_mut() {
+        // Even a departed or timed-out read still owns the one worker slot
+        // until it naturally completes; never pile up background disk reads.
+        if !old.collect(){old.retired|=old.key!=key;return;}
+        if old.key==key && !old.retired{return;}
+        *slot=None;
+    }
+    let (tx,receiver)=mpsc::sync_channel(1);
+    let repaint=ctx.clone();
+    if std::thread::Builder::new().name("recording-policy-readback".into()).spawn(move||{
+        // Real existing read-only policy parser, performed without any
+        // registry or recording lock. No manager init or stored value write.
+        let result=read_game_recording_policy(key.owner);
+        let _=tx.try_send(result);
+        repaint.request_repaint();
+    }).is_err(){return;}
+    *slot=Some(PolicyWarmPending{key,deadline:Instant::now()+Duration::from_secs(15),
+        receiver,result:None,returned_frame:None,retired:false});
+}
+
+fn publish_policy_warm(cache:&Mutex<std::collections::BTreeMap<u64,PolicyWarmResult>>,
+    pending:&mut PolicyWarmPending)->bool
+{
+    if pending.retired{return true;}
+    let Ok(mut policies)=cache.try_lock() else{return false;};
+    if policies.contains_key(&pending.key.owner){return true;}
+    if let Some(result)=pending.result.take(){
+        // A newer owner CAS/cache load wins. Never replace it with old disk.
+        policies.entry(pending.key.owner).or_insert(result);
+        true
+    } else {false}
+}
+
+/// Only called by the real recording Properties body, never by the worker.
+/// If navigation/account changed, the worker result cannot become cache data.
+pub(in crate::bigpicture) fn poll_recording_policy_warm(current:Option<RecordingPolicyWarmKey>,frame:u64,direct_return:bool) {
+    let Some(slot)=POLICY_WARM.get() else{return;};
+    let Ok(mut slot)=slot.try_lock() else{return;};
+    let Some(pending)=slot.as_mut() else{return;};
+    pending.observe(current,frame,direct_return,Instant::now());
+    if !pending.collect(){return;}
+    if pending.retired || GAME_RECORDING_POLICIES.get().is_some_and(|cache|publish_policy_warm(cache,pending)){*slot=None;}
+}
 
 /// The chord runs in the uncovered game. A terminal receipt is independent
 /// of the next shortcut, while a pending save still occupies the worker.
@@ -308,6 +489,98 @@ impl RecordingPropertyInput {
 mod tests {
     use super::{RecordingPropertyInput as Input, RecordingPropertyRow as Row, RecordingPropertyRows as Rows};
     use egui::Id;
+
+    #[test]
+    fn w52_recording_property_passive_snapshot_never_initializes_and_never_waits() {
+        use super::recording_property_try_observe as observe;
+        use std::sync::{Mutex,OnceLock};
+        let cold=OnceLock::<Mutex<(u8,u16)>>::new();
+        assert_eq!(observe(cold.get(), |_| panic!("cold read must not initialize")),None::<(u8,u16)>);
+        assert!(cold.get().is_none());
+        let ready=Mutex::new((1u8,15u16));
+        let held=ready.lock().unwrap();
+        assert_eq!(observe(Some(&ready), |_| panic!("busy read must not project")),None::<(u8,u16)>);
+        drop(held);
+        assert_eq!(observe(Some(&ready), |value| *value),Some((1,15)));
+        let held=ready.lock().unwrap();
+        assert_eq!(observe(Some(&ready), |value| *value),None,
+            "a previously ready paint is not a submit receipt while busy");
+        drop(held);
+        assert_eq!(observe(Some(&ready), |value| *value),Some((1,15)));
+    }
+
+    #[test]
+    fn w52_recording_property_busy_transition_retires_old_release_and_same_frame_replay() {
+        use super::RecordingPropertyAvailability as Gate;
+        let scope=Id::new("recording-property-fixture");
+        let (g,ready)=Gate::observe(None,scope,1,true,false);
+        assert!(!ready);
+        let (g,ready)=Gate::observe(Some(g),scope,2,true,true);
+        assert!(ready);
+        let (g,ready)=Gate::observe(Some(g),scope,3,false,true);
+        assert!(!ready);
+        let (g,ready)=Gate::observe(Some(g),scope,3,true,true);
+        assert!(!ready,"same frame cannot reuse the held receipt after busy");
+        let (g,ready)=Gate::observe(Some(g),scope,4,true,true);
+        assert!(!ready,"old release is not a new action");
+        let (g,ready)=Gate::observe(Some(g),scope,5,true,false);
+        assert!(!ready,"neutral frame itself is not the old release");
+        let (g,ready)=Gate::observe(Some(g),scope,6,true,true);
+        assert!(ready,"fresh input after neutral recovery remains possible");
+        assert!(!Gate::observe(Some(g),scope.with("other visit"),7,true,true).1);
+    }
+
+    #[test]
+    fn w52_recording_policy_warm_same_return_only_and_never_overwrites_newer_cache() {
+        use super::{PolicyWarmPending,RecordingPolicyWarmKey as Key,publish_policy_warm,GameRecordingPolicy as P};
+        use std::{collections::BTreeMap,sync::{Mutex,mpsc},time::{Duration,Instant}};
+        let now=Instant::now();
+        let key=Key{owner:7,login:8,account_epoch:9,app:42,depth:2,
+            return_visit:11,viewport:egui::ViewportId::ROOT};
+        let make=|| {
+            let (tx,receiver)=mpsc::sync_channel(1);
+            tx.try_send(Ok(BTreeMap::from([(42,P::RequestBackground)]))).ok().unwrap();
+            PolicyWarmPending{key,deadline:now+Duration::from_secs(15),receiver,result:None,returned_frame:None,retired:false}
+        };
+        let cache=Mutex::new(BTreeMap::new());
+        let mut pending=make();
+        pending.observe(Some(key),1,true,now);
+        assert!(pending.collect());
+        let held=cache.lock().unwrap();
+        assert!(!publish_policy_warm(&cache,&mut pending),"busy cache retains result without waiting");
+        assert!(held.is_empty());
+        drop(held);
+        assert!(publish_policy_warm(&cache,&mut pending));
+        assert_eq!(cache.lock().unwrap()[&7].as_ref().unwrap()[&42],P::RequestBackground);
+        cache.lock().unwrap().insert(7,Ok(BTreeMap::from([(42,P::RequestManual)])));
+        let mut late=make(); assert!(late.collect());
+        assert!(publish_policy_warm(&cache,&mut late));
+        assert_eq!(cache.lock().unwrap()[&7].as_ref().unwrap()[&42],P::RequestManual);
+        let empty=Mutex::new(BTreeMap::new());
+        for changed in [None,Some(Key{owner:99,..key}),Some(Key{login:99,..key}),
+            Some(Key{account_epoch:99,..key}),Some(Key{return_visit:12,..key}),
+            Some(Key{app:43,..key}),Some(Key{depth:3,..key})] {
+            let mut retired=make();
+            retired.observe(changed,1,true,now);
+            assert!(retired.collect());
+            assert!(publish_policy_warm(&empty,&mut retired));
+            assert!(empty.lock().unwrap().is_empty());
+        }
+        let mut expired=make();
+        expired.observe(Some(key),1,true,now+Duration::from_secs(16));
+        assert!(expired.collect() && publish_policy_warm(&empty,&mut expired));
+        assert!(empty.lock().unwrap().is_empty());
+        // A return that was not the original opener, or a recording-tab
+        // paint gap after return, must not publish delayed data.
+        let mut no_opener=make();
+        no_opener.observe(Some(key),1,false,now);
+        assert!(no_opener.collect() && publish_policy_warm(&empty,&mut no_opener));
+        let mut gap=make();
+        gap.observe(Some(key),1,true,now);
+        gap.observe(Some(key),3,true,now);
+        assert!(gap.collect() && publish_policy_warm(&empty,&mut gap));
+        assert!(empty.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn w52_replay_hint_survives_a_receipt_only_for_the_active_background_game() {
