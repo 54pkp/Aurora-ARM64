@@ -652,21 +652,23 @@ fn measure_paired_header(p: &Painter, width: f32, s: f32, title: &str, caption: 
     let line = p.fonts_mut(|fonts| fonts.row_height(&font));
     let title_line = p.layout_no_wrap(title.to_owned(), font.clone(), Color32::PLACEHOLDER);
     let value_line = p.layout_no_wrap(caption.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let title_only = caption.is_empty();
     let stacked = title.contains('\n') || caption.contains('\n')
-        || title_line.size().x + value_line.size().x + 8.0 * s > available;
+        || title_line.size().x + if title_only { 0.0 } else { value_line.size().x + 8.0 * s } > available;
     let normal_center = (10.0 * s).max(line * 0.5);
     let top = normal_center - line * 0.5;
     let (title, value, title_y, value_y) = if stacked {
         let title = wrap_performance_field(p, title, font.clone(), Color32::PLACEHOLDER, available);
         let value = wrap_performance_field(p, caption, font, Color32::PLACEHOLDER, available);
-        let value_y = top + title.size().y + 3.0 * s;
+        let value_y = if title_only { top } else { top + title.size().y + 3.0 * s };
         (title, value, top, value_y)
     } else {
         let title_y = (normal_center - title_line.size().y * 0.5).max(0.0);
         let value_y = (normal_center - value_line.size().y * 0.5).max(0.0);
         (title_line, value_line, title_y, value_y)
     };
-    let ink_bottom = (title_y + title.size().y).max(value_y + value.size().y);
+    let ink_bottom = if title_only { title_y + title.size().y }
+        else { (title_y + title.size().y).max(value_y + value.size().y) };
     let nominal_bottom = normal_center + line * 0.5;
     let extension = if stacked {
         ((ink_bottom + 2.0 * s - nominal_bottom) / s).ceil().max(0.0) * s
@@ -686,6 +688,12 @@ pub(crate) fn paired_performance_row_height(p: &Painter, width: f32, s: f32, tit
     let s = primitives::sanitize_scale(s);
     let (left, right) = performance_rail_insets(width, s);
     measure_paired_header(p, width - left - right, s, title, caption).height
+}
+
+/// HUD's long localized title uses the same measured header as the live
+/// rail. The selected number is already indicated by the five stops.
+pub(crate) fn hud_overlay_row_height(p: &Painter, width: f32, s: f32, title: &str) -> f32 {
+    paired_performance_row_height(p, width, s, title, "")
 }
 
 /// The QAM performance rail uses the same header, complete track face and
@@ -715,44 +723,31 @@ pub(crate) fn paint_performance_slider(
     });
     let idle = !focused && !contrast;
     let title_ink = if idle { SpPalette::FIELD_LABEL } else { palette.text_primary };
-    let font = w::font(16.0 * s);
-    let header_h = p.fonts_mut(|fonts| fonts.row_height(&font));
     let (inset_left, inset_right) = performance_rail_insets(rect.width(), s);
     let left = rect.left() + inset_left;
     let right = rect.right() - inset_right;
     let width = right - left;
-    let header_y = rect.top() + (10.0 * s).max(header_h * 0.5);
-    let single_bottom = header_y + header_h * 0.5;
     if caption.is_empty() {
         paint_qam_field_surface(&p, rect, focused, s);
     } else {
         paint_stock_performance_surface(&p, rect, focused, s);
     }
     let radius = 0.5 * SpMetrics::SLIDER_HANDLE_DIAMETER * s;
-    let (header_bottom, rail_y) = if caption.is_empty() {
-        // Stock overlay/choice rail geometry remains the existing one-line
-        // contract; only the paired FPS/Hz header has a measured value.
-        let title_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right, single_bottom))
-            .intersect(visible);
-        if title_clip.is_positive() {
-            paint::line(&p.with_clip_rect(title_clip), pos2(left, header_y), Align2::LEFT_CENTER,
-                title, font, title_ink, width.max(0.0));
-        }
-        (single_bottom, (header_y + 28.0 * s).max(single_bottom + s + radius))
-    } else {
-        let header = measure_paired_header(&p, width, s, title, caption);
-        let header_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.top() + header.bottom))
-            .intersect(visible);
-        if header_clip.is_positive() {
-            let hp = p.with_clip_rect(header_clip);
-            paint::line_galley(&hp, pos2(left, rect.top() + header.title_y), Align2::LEFT_TOP,
-                title, header.title, title_ink);
+    let header = measure_paired_header(&p, width, s, title, caption);
+    let header_bottom = rect.top() + header.bottom;
+    let rail_y = rect.top() + header.rail_y;
+    let header_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right, header_bottom))
+        .intersect(visible);
+    if header_clip.is_positive() {
+        let hp = p.with_clip_rect(header_clip);
+        paint::line_galley(&hp, pos2(left, rect.top() + header.title_y), Align2::LEFT_TOP,
+            title, header.title, title_ink);
+        if !caption.is_empty() {
             let (value_x, align) = if header.stacked { (left, Align2::LEFT_TOP) } else { (right, Align2::RIGHT_TOP) };
             paint::line_galley(&hp, pos2(value_x, rect.top() + header.value_y), align,
                 caption, header.value, title_ink);
         }
-        (rect.top() + header.bottom, rect.top() + header.rail_y)
-    };
+    }
     if width <= 2.0 * radius {
         return Rect::NOTHING;
     }
@@ -1322,6 +1317,54 @@ mod tests {
     }
 
     #[test]
+    fn w50_hud_localized_title_allocates_full_ink_and_real_five_stops() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        for s in [1.0_f32, 1.42, 1.5] {
+            for width in [128.0_f32, 299.0, 380.0] {
+                for title in ["Nivel de superposición de rendimiento",
+                    "Niveau de l'overlay de performances", "Уровень оверлея производительности",
+                    "性能叠层级别"]
+                {
+                    let mut row = Rect::NOTHING;
+                    let mut travel = Rect::NOTHING;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        let h = hud_overlay_row_height(ui.painter(), width * s, s, title);
+                        row = Rect::from_min_size(pos2(60.0, 60.0), vec2(width * s, h * s));
+                        travel = paint_hud_overlay_slider(ui.painter(), row, title, "Not repeated",
+                            0.5, &["Off", "1", "2", "3", "4"], false, s, None);
+                        assert!(travel.is_positive() && row.contains_rect(travel));
+                        let cut = Rect::from_min_max(pos2(row.left(), travel.center().y - s), row.max);
+                        assert_eq!(paint_hud_overlay_slider(&ui.painter().with_clip_rect(cut), row,
+                            title, "", 0.5, &["Off", "1", "2", "3", "4"], false, s, None), Rect::NOTHING);
+                    });
+                    out.textures_delta.clear();
+                    let title_at = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Text(t) if t.galley.text() == title => {
+                            let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                            assert!(!t.galley.elided);
+                            assert!(shape.clip_rect.expand(0.01).contains_rect(bounds));
+                            Some(bounds)
+                        }
+                        _ => None,
+                    }).expect("complete localized title");
+                    assert!(row.contains_rect(title_at));
+                    assert!(title_at.bottom() < travel.center().y - 12.0 * s);
+                    for i in 0..5 {
+                        let x = travel.left() + travel.width() * i as f32 / 4.0;
+                        assert!(row.contains(pos2(x, travel.center().y)));
+                    }
+                    assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        Shape::Text(t) if t.galley.text() == "Not repeated")));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w41_clipped_hud_slider_returns_no_edit_travel_even_with_visible_centers() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
@@ -1331,7 +1374,9 @@ mod tests {
         }, |ui| {
             for s in [1.0_f32, 1.25, 1.42, 1.5] {
                 for width in [128.0, 280.0, 380.0] {
-                    let row = Rect::from_min_size(pos2(60.0, 60.0), vec2(width * s, 76.0 * s));
+                    let title = "Performance overlay level";
+                    let h = hud_overlay_row_height(ui.painter(), width * s, s, title);
+                    let row = Rect::from_min_size(pos2(60.0, 60.0), vec2(width * s, h * s));
                     let ticks = ["Off", "1", "2", "3", "4"];
                     for notch in 0..5 {
                         let draw = |p: &Painter| paint_hud_overlay_slider(p, row,

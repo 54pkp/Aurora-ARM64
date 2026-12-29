@@ -6228,13 +6228,17 @@ fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut Profi
     let selected = usize::from(overlay.as_u8());
     let upper = OverlayLevel::ALL.len() - 1;
     let fraction = |index: usize| index as f32 / upper as f32;
-    let rect = super::steam_qam_field_rect(rows, 76.0);
+    let title = t!("Performance overlay level");
+    let width = rows.span.span() + 2.0 * QAM_CONTENT_PAD_X * rows.s;
+    let height = super::super::steam_ui::qam::performance::hud_overlay_row_height(
+        rows.ui.painter(), width, rows.s, title);
+    let rect = super::steam_qam_field_rect(rows, height);
     let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
     let ctx = rows.ui.ctx().clone();
     let enabled = rows.active && rows.ui.is_visible() && rows.ui.is_enabled() && !ctx.will_discard();
     let was_focused = rows.focus.current == Some(item);
     let bar = paint_hud_overlay_slider(&rows.ui.painter().with_clip_rect(clip), rect,
-        t!("Performance overlay level"), overlay_level_label(overlay), fraction(selected),
+        title, overlay_level_label(overlay), fraction(selected),
         &[t!("Off"), "1", "2", "3", "4"], was_focused, rows.s,
         enabled.then_some(SpSliderFocus { id: item, animate: rect.intersects(clip) }));
     let binding = ctx.data_mut(|data| {
