@@ -41,6 +41,8 @@ static NATIVE_GYRO_ENDPOINTS:OnceLock<Mutex<NativeGyroSnapshot>>=OnceLock::new()
 
 mod gyro_overview;
 mod odin_gyro;
+pub use odin_gyro::game::{odin_gyro_game_enable, odin_gyro_game_enabled,
+    odin_gyro_game_disable, odin_gyro_game_available, odin_gyro_game_endpoint, authorize_odin_gyro_game};
 pub use odin_gyro::{OdinGyroCalibration, OdinGyroCalibrationAction, odin_gyro_calibration,
     OdinGyroSample, OdinGyroStatus, odin_gyro_end_test, odin_gyro_generation,
     odin_gyro_sample, odin_gyro_status};
@@ -189,7 +191,7 @@ pub fn scoped_gyro_editor_scope(owner:u64,login:u64,app:AppId,choice:&crate::Bin
 }
 pub fn set_active_game_app_id(app:model::AppId){
     let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
-    if active_game_app_id()!=app { state.clear(); state.endpoint=None; }
+    if active_game_app_id()!=app { state.clear(); state.endpoint=None; odin_gyro_game_disable(); }
     crate::input_config::set_active_game_app_id(app);
 }
 pub use shm::{
@@ -629,6 +631,7 @@ pub fn settings() -> ControllerSettings {
 
 pub fn set_settings(mut next: ControllerSettings) {
     next.calibration = next.calibration.clamped();
+    if !next.calibration.gyro_enabled || !next.families.generic { odin_gyro_game_disable(); }
     next.device_calibrations = next
         .device_calibrations
         .into_iter()
@@ -711,6 +714,7 @@ pub enum GyroReportSource {
     SdlEvent,
     SdlDevice,
     OdinEvdev,
+    OdinHost,
 }
 
 pub const GYRO_REPORT_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(150);
@@ -740,6 +744,7 @@ impl GyroReportStamp {
             gyro::MotionClock::Sdl => GyroReportSource::SdlEvent,
             gyro::MotionClock::SdlDevice => GyroReportSource::SdlDevice,
             gyro::MotionClock::Evdev(_) => GyroReportSource::OdinEvdev,
+            gyro::MotionClock::OdinHost(_) => GyroReportSource::OdinHost,
         };
         Self { source, generation, timestamp_ns: rate.ns, received_at }
     }
@@ -1926,10 +1931,10 @@ fn gyro_output_state()-> &'static Mutex<GyroOutputState> {
 /// physical axes on its next sample. The focus owner must renew from current
 /// compositor authority, not playing/AppID, a UI snapshot, or GET_TREE alone.
 #[must_use]
-pub struct GyroForegroundLease { epoch:u64 }
+pub struct GyroForegroundLease { epoch:u64, output:&'static Mutex<GyroOutputState> }
 impl GyroForegroundLease {
     pub fn renew(&self)->bool {
-        let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
+        let mut state=self.output.lock().unwrap_or_else(|e|e.into_inner());
         let now=std::time::Instant::now();
         let endpoint_ok=state.target.as_ref().is_some_and(|t|state.endpoint.as_ref().is_some_and(|(e,when)|
             t.app==e.app && t.device==e.device_generation && t.id==e.id
@@ -1942,7 +1947,7 @@ impl GyroForegroundLease {
         false
     }
     pub fn readback(&self) -> GyroOutputReadback {
-        let state = gyro_output_state().lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.output.lock().unwrap_or_else(|e| e.into_inner());
         if state.target.as_ref().is_none_or(|target| target.app != crate::input_config::active_game_app_id()) {
             return GyroOutputReadback::default();
         }
@@ -1958,7 +1963,7 @@ impl GyroForegroundLease {
 }
 impl Drop for GyroForegroundLease {
     fn drop(&mut self){
-        let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
+        let mut state=self.output.lock().unwrap_or_else(|e|e.into_inner());
         if state.target.as_ref().is_some_and(|t|t.epoch==self.epoch) { state.clear(); }
     }
 }
@@ -1974,16 +1979,21 @@ pub fn gyro_live_endpoint()->Option<GyroInputEndpoint>{
 /// permission from a saved controller preference or from active_game_app_id.
 pub fn authorize_gyro_foreground(app:model::AppId, session:u64, device:u32, id:&str,
     relative:Option<GyroTargetRelativeSink>) -> Option<GyroForegroundLease> {
+    authorize_gyro_output(gyro_output_state(),app,session,device,id,relative)
+}
+
+fn authorize_gyro_output(output:&'static Mutex<GyroOutputState>,app:model::AppId,session:u64,device:u32,id:&str,
+    relative:Option<GyroTargetRelativeSink>)->Option<GyroForegroundLease>{
     if app==0 || session==0 || device==0 || id.is_empty() || id.len()>1024
         || app!=crate::input_config::active_game_app_id() || !vpad_active() || inspection::active() {return None;}
-    let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
+    let mut state=output.lock().unwrap_or_else(|e|e.into_inner());
     if !state.endpoint.as_ref().is_some_and(|(e,when)|e.app==app && e.device_generation==device && e.id==id
         &&when.elapsed()<std::time::Duration::from_millis(100)) {return None;}
     state.generation=state.generation.checked_add(1)?;
     let epoch=state.generation;
     state.clear();
     state.target=Some(GyroOutputTarget{epoch,session,app,device,id:id.to_owned(),expires:std::time::Instant::now()+std::time::Duration::from_millis(100),relative});
-    Some(GyroForegroundLease{epoch})
+    Some(GyroForegroundLease{epoch,output})
 }
 fn revoke_gyro_foreground(){
     let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner()); state.clear(); state.endpoint=None;
@@ -3384,6 +3394,7 @@ pub(crate) fn start_virtual_pads(include_xbox: bool) -> bool {
 }
 
 pub(crate) fn stop_virtual_pads(include_xbox: bool) {
+    odin_gyro_game_disable();
     revoke_gyro_foreground();
     let mut n = VPAD_USERS.load(std::sync::atomic::Ordering::Acquire);
     while n > 0 {
@@ -6870,7 +6881,9 @@ mod platform {
             let virtual_include_xbox = vpad_include_xbox();
             let ui_on = ui_active();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            gyro_monitor.tick(ui_on && odin_session && !force && !soft_reprobe && !flush_neutral
+            gyro_monitor.tick(ui_on, cfg.calibration.gyro_enabled && pads.len()<=1
+                && pads.iter().all(|p| (p.vendor,p.product)==(0x28de,0x11ff)),
+                odin_session && !force && !soft_reprobe && !flush_neutral
                 && cfg.families.generic && pair.primary.is_none()
                 && !pads.iter().any(|p| p.deck_proof_required || (p.vendor, p.product) == (0x28de, 0x12f0)));
             let imu_frame = if (ui_on || virtual_on) && pair.source_bound && !flush_neutral {
@@ -8524,7 +8537,9 @@ mod platform {
             }
             let ui_on = ui_active();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            gyro_monitor.tick(ui_on && !force && !flush_neutral && cfg.families.generic && pair.primary.is_none());
+            gyro_monitor.tick(ui_on, cfg.calibration.gyro_enabled && nodes.len()<=1
+                && nodes.iter().all(|(p,_)| (p.vendor_id,p.product_id)==(0x28de,0x11ff)),
+                !force && !flush_neutral && cfg.families.generic && pair.primary.is_none());
             let imu_frame = if ui_on && pair.source_bound && !flush_neutral {
                 pair.aux.imu.as_mut().and_then(OdinMotion::sample)
             } else { None };
@@ -8757,6 +8772,8 @@ mod platform {
                     None
                 };
                 let timeout_ms = if ui_on { 50 } else { 100 };
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let timeout_ms = if gyro_monitor.playing() { 2 } else { timeout_ms };
                 let rc = poll_fds(&mut pollfds, timeout_ms);
                 if rc < 0 {
                     std::thread::sleep(Duration::from_millis(16));
