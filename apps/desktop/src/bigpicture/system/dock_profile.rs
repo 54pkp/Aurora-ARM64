@@ -1432,11 +1432,15 @@ fn show_observed_dock_plan(
         dock.active_plan.display_mode = mode;
     } else if dock.active_plan.connector_id == HANDHELD_CONNECTOR
         && matches!(dock.active_plan.mode_state, DockMode::Handheld)
-        && let Some(mhz) = outputs.and_then(super::panel_refresh::observed_native_panel_mhz)
     {
-        // Keep the persisted preference and default unchanged. The summary
-        // should describe the DSI observation, not its saved 120 Hz baseline.
-        dock.active_plan.display_mode.refresh_hz = mhz.saturating_add(500) / 1000;
+        // Already handheld? Hotplug reconciliation leaves the previous
+        // presentation intact. Rebase on the preference for each observation
+        // so an earlier DSI timing cannot stand in for missing current evidence.
+        let mut mode = dock.handheld_plan.display_mode;
+        if let Some(mhz) = outputs.and_then(super::panel_refresh::observed_native_panel_mhz) {
+            mode.refresh_hz = mhz.saturating_add(500) / 1000;
+        }
+        dock.active_plan.display_mode = mode;
     }
 }
 
@@ -1782,10 +1786,28 @@ mod tests {
             assert_eq!(dock.handheld_plan, handheld);
             assert_eq!(dock.saved_profiles, saved);
         }
-        // Never retain the runtime external mode from an earlier poll.
+        // Never retain the runtime external or DSI mode from an earlier poll.
         show_observed_dock_plan(&mut dock, &old_probes, None);
         assert_eq!(dock.active_plan, handheld);
         assert_eq!(dock.saved_profiles, saved);
+
+        let live = json!([panel]);
+        let mut dark = panel.clone();
+        dark["power"] = false.into();
+        let mut stale = panel.clone();
+        stale["modes"][0]["refresh"] = 60000.into();
+        for unverified in [
+            json!([dark]),
+            json!([panel, {"name":"DSI-1","active":false}]),
+            json!([stale]),
+        ] {
+            show_observed_dock_plan(&mut dock, &old_probes, Some(&live));
+            assert_eq!(dock.active_plan.display_mode, DisplayMode::new(1920, 1080, 60));
+            show_observed_dock_plan(&mut dock, &old_probes, Some(&unverified));
+            assert_eq!(dock.active_plan, handheld);
+            assert_eq!(dock.handheld_plan, handheld);
+            assert_eq!(dock.saved_profiles, saved);
+        }
     }
 
     #[test]
