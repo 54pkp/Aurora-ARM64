@@ -1887,7 +1887,7 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
     let default = options.iter().position(|(path, _)|
         Some(path.as_str()) == bp.settings.storage_prefs.default_library_path.as_deref());
     let keys = first_volume_keys(preview);
-    let Some((index, selected)) = choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), default)
+    let Some((index, selected)) = presented_storage_volume(bp, f, ctx, &keys, default)
         else {
             out.push(Row::Info { label: t!("Storage volume").into(), value: t!("Scanning…").into() });
             return;
@@ -1924,7 +1924,7 @@ fn append_storage_volume(
     let (index, key) = if bp.is_steam_skin() {
         let indexed = retained.map_or_else(|| volume_keys(ctx, receipt, entries),
             |identities| volume_keys_from_identities(receipt, entries, identities));
-        let Some(chosen) = choose_volume(&indexed, bp.settings.storage_volume_view.as_ref(), default) else {
+        let Some(chosen) = presented_storage_volume(bp, f, ctx, &indexed, default) else {
             out.push(Row::Info { label: t!("Storage volume").into(), value:
                 if retained.is_some() { t!("Scanning…").into() } else { t!("Drive unavailable").into() } });
             if retained.is_some() {
@@ -2262,6 +2262,7 @@ pub(super) fn restore_storage_media_visit(bp: &mut BigPicture, f: &Frame, ctx: &
         { discard(); return; }
         bp.settings.open_at(STORAGE);
         bp.settings.storage_volume_view = Some(saved.volume.clone());
+        remember_storage_volume_intent(ctx, storage_volume_visit(bp, f, ctx), &saved.volume);
         bp.focus.current = Some(nav_id(STORAGE));
         saved.returned = Some((bp.page_focus_epoch, Instant::now()));
         ctx.data_mut(|data| data.insert_temp(id, saved.clone()));
@@ -2381,6 +2382,79 @@ fn choose_volume<'a>(
         .or_else(|| keys.first())
 }
 
+fn storage_volume_visit(bp: &BigPicture, f: &Frame, ctx: &egui::Context)
+    -> storage_details::StorageRootFocusScope
+{
+    storage_details::StorageRootFocusScope {
+        visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(),
+        owner: crate::offline_ui::session_owner(&f.app.state),
+        login: f.app.state.launch_epoch, connection: f.app.state.connection_attempt,
+        viewport: ctx.viewport_id(),
+    }
+}
+
+fn storage_volume_intent_id(scope: storage_details::StorageRootFocusScope) -> Id {
+    Id::unique(("w52-storage-volume-intent", scope.viewport))
+}
+
+fn remember_storage_volume_intent(
+    ctx: &egui::Context, scope: storage_details::StorageRootFocusScope,
+    key: &storage_details::VolumeKey,
+) {
+    ctx.data_mut(|data| data.insert_temp(storage_volume_intent_id(scope), (scope, key.clone())));
+}
+
+fn storage_volume_intent(ctx: &egui::Context, scope: storage_details::StorageRootFocusScope)
+    -> Option<storage_details::VolumeKey>
+{
+    ctx.data(|data| data.get_temp::<(storage_details::StorageRootFocusScope, storage_details::VolumeKey)>(
+        storage_volume_intent_id(scope)))
+        .filter(|(observed, _)| *observed == scope).map(|(_, key)| key)
+}
+
+// The host remembers every painted tab, including a scan-only fallback.
+// That is continuity, not a user override of the configured default.
+// A manual tab or a verified Back restores only its exact mount instance.
+fn choose_presented_storage_volume<'a>(
+    keys: &'a [(usize, storage_details::VolumeKey)],
+    intent: Option<&storage_details::VolumeKey>, preferred: Option<usize>,
+    painted: Option<&storage_details::VolumeKey>,
+) -> Option<&'a (usize, storage_details::VolumeKey)> {
+    let exact = |expected: &storage_details::VolumeKey| {
+        let mut same = keys.iter().filter(|(_, key)| key.same_instance(expected));
+        same.next().filter(|_| same.next().is_none())
+    };
+    intent.and_then(exact)
+        .or_else(|| preferred.and_then(|index| keys.iter().find(|(i, _)| *i == index)))
+        .or_else(|| painted.and_then(exact))
+        .or_else(|| keys.first())
+}
+
+fn presented_storage_volume<'a>(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    keys: &'a [(usize, storage_details::VolumeKey)], preferred: Option<usize>,
+) -> Option<&'a (usize, storage_details::VolumeKey)> {
+    let painted = bp.settings.storage_volume_view.as_ref();
+    if !bp.is_steam_skin() {
+        return choose_volume(keys, painted, preferred);
+    }
+    let scope = storage_volume_visit(bp, f, ctx);
+    // The shared Settings host clears its view when opening a section.
+    let intent = if painted.is_some() {
+        storage_volume_intent(ctx, scope)
+    } else {
+        ctx.data_mut(|data| data.remove::<(storage_details::StorageRootFocusScope, storage_details::VolumeKey)>(
+            storage_volume_intent_id(scope)));
+        None
+    };
+    // Keep the existing read-only copy return on its mount while its origin
+    // is still pending. The exact receipt and copy checks in the host remain.
+    let returning = bp.settings.storage_copy_return.as_ref()
+        .filter(|(owner, _)| scope.owner == Some(*owner) && scope.login != 0)
+        .and_then(|(_, copy)| copy.volume.volume());
+    choose_presented_storage_volume(keys, returning.or(intent.as_ref()), preferred, painted)
+}
+
 #[cfg(test)]
 fn test_volume_key(root: &str, instance: u64, receipt: Instant) -> storage_details::VolumeKey {
     let root = PathBuf::from(root);
@@ -2406,6 +2480,56 @@ fn w15_storage_tabs_single_empty_and_same_label_roots_never_use_an_ordinal_as_id
     let remount = [(0, a.clone()), (1, replaced)];
     assert_eq!(choose_volume(&remount, Some(&b), Some(0)).map(|(_, key)| key), Some(&a));
     assert!(!b.same_instance(&remount[1].1));
+}
+
+#[test]
+fn w52_storage_ready_restores_preferred_after_preview_and_hotplug() {
+    let at = Instant::now();
+    let complete = at + Duration::from_millis(10);
+    let first = test_volume_key("/fixture/internal", 11, at);
+    let internal = test_volume_key("/fixture/internal", 11, complete);
+    let preferred = test_volume_key("/fixture/card", 21, complete);
+    let preview = [(0, first.clone())];
+    let both = [(0, internal.clone()), (1, preferred.clone())];
+
+    assert_eq!(choose_presented_storage_volume(&preview, None, None, None), Some(&preview[0]));
+    assert_eq!(choose_presented_storage_volume(&both, None, Some(1), Some(&first)), Some(&both[1]));
+    assert_eq!(choose_presented_storage_volume(&both, Some(&first), Some(1), Some(&first)), Some(&both[0]));
+
+    let unplugged = [(0, internal.clone())];
+    assert_eq!(choose_presented_storage_volume(&unplugged, None, None, Some(&preferred)), Some(&unplugged[0]));
+    let replacement = test_volume_key("/fixture/card", 22, complete);
+    let returned = [(7, internal), (3, replacement)];
+    assert_eq!(choose_presented_storage_volume(&returned, None, Some(3), Some(&first)), Some(&returned[1]));
+    // A same-path replacement is not a manual override of a different default.
+    assert_eq!(choose_presented_storage_volume(&returned, Some(&preferred), Some(7), Some(&first)), Some(&returned[0]));
+}
+
+#[test]
+fn w52_storage_explicit_tab_intent_is_scoped_and_not_a_receipt() {
+    let ctx = egui::Context::default();
+    let origin = storage_details::StorageRootFocusScope { visit: 7, opened: 2, owner: Some(9),
+        login: 10, connection: Some(12), viewport: egui::ViewportId::ROOT };
+    let at = Instant::now();
+    let old = test_volume_key("/fixture/internal", 11, at);
+    let fresh = test_volume_key("/fixture/internal", 11, at + Duration::from_millis(1));
+    remember_storage_volume_intent(&ctx, origin, &old);
+    assert_eq!(storage_volume_intent(&ctx, origin), Some(old.clone()));
+    for changed in [
+        storage_details::StorageRootFocusScope { visit: 8, ..origin },
+        storage_details::StorageRootFocusScope { opened: 3, ..origin },
+        storage_details::StorageRootFocusScope { owner: Some(42), ..origin },
+        storage_details::StorageRootFocusScope { login: 11, ..origin },
+        storage_details::StorageRootFocusScope { connection: None, ..origin },
+        storage_details::StorageRootFocusScope { viewport: egui::ViewportId::from_hash_of("other"), ..origin },
+    ] {
+        assert!(storage_volume_intent(&ctx, changed).is_none());
+    }
+    let keys = [(0, fresh.clone())];
+    assert!(fresh.same_instance(&old));
+    assert_ne!(old.tab_id(), fresh.tab_id());
+    assert_eq!(choose_presented_storage_volume(&keys, Some(&old), None, None), Some(&keys[0]));
+    assert!(!selected_volume_matches(&keys, Some(&old), None, &old));
 }
 
 #[test]
@@ -2574,6 +2698,7 @@ pub(super) fn choose_storage_tab(
     if first_storage_view_current(bp, f, ctx, &before, Some(&after))
         || retained_storage_view_current(bp, f, ctx, &before, Some(&after))
     {
+        remember_storage_volume_intent(ctx, storage_volume_visit(bp, f, ctx), &after);
         apply_storage_tab_transition(bp, after);
         ctx.request_repaint();
         return;
@@ -2591,6 +2716,7 @@ pub(super) fn choose_storage_tab(
         return;
     }
     // Do not touch default_library_path, prefs, actions, or the probe worker.
+    remember_storage_volume_intent(ctx, storage_volume_visit(bp, f, ctx), &after);
     apply_storage_tab_transition(bp, after);
     ctx.request_repaint();
 }
