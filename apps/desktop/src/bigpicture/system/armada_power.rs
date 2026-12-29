@@ -2501,7 +2501,14 @@ impl<T: Copy + Eq> TuningLease<T> {
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TuningOwner { account: u64, app: u32, revision: u64 }
+struct TuningOwner { account: u64, login: u64, app: u32, revision: u64 }
+
+#[cfg(any(target_os = "linux", test))]
+impl TuningOwner {
+    fn active(self) -> bool {
+        self.account != 0 && self.login != 0 && self.app != 0 && self.revision != 0
+    }
+}
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3044,7 +3051,7 @@ impl AppliedTuning {
     fn reconcile_for_context(&mut self, owner: TuningOwner, clock: Option<u16>, lavd: Option<bool>,
         takeover: Option<(u16, u16)>,
         mut execute: impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> TuningResult {
-        let (clock, lavd) = if owner.app == 0 || owner.account == 0 || owner.revision == 0 { (None, None) } else { (clock, lavd) };
+        let (clock, lavd) = if owner.active() { (clock, lavd) } else { (None, None) };
         let mut gpu_ok = true;
         if self.gpu_owner != Some(owner) {
             self.gpu_revoked = None;
@@ -3077,7 +3084,7 @@ impl AppliedTuning {
     fn reconcile_for_game(&mut self, game: u32, clock: Option<u16>, lavd: Option<bool>,
         takeover: Option<(u16, u16)>,
         execute: impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
-        let r = self.reconcile_for_context(TuningOwner { account: 1, app: game, revision: 1 }, clock, lavd, takeover, execute);
+        let r = self.reconcile_for_context(TuningOwner { account: 1, login: 1, app: game, revision: 1 }, clock, lavd, takeover, execute);
         r.gpu && r.cpu
     }
 }
@@ -3090,9 +3097,112 @@ struct TuningScope {
 }
 
 #[cfg(any(test, target_os = "linux"))]
+type TuningStore = client::perf_profile::ProfileStore;
+#[cfg(any(test, target_os = "linux"))]
+type TuningChoice = (Option<u16>, Option<bool>);
+
+#[cfg(any(test, target_os = "linux"))]
+fn tuning_choice(store: &TuningStore, owner: TuningOwner) -> TuningChoice {
+    if !owner.active() { return (None, None); }
+    let p = store.active_profile(Some(owner.app));
+    (p.manual_gpu_clock_mhz, p.cpu_lavd)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn has_hardware_policy(store: &TuningStore) -> bool {
+    let opted_in = |p: &client::perf_profile::PerformanceProfile| p.manual_gpu_clock_mhz.is_some() || p.cpu_lavd.is_some();
+    opted_in(&store.global) || store.per_game.values().any(|e| e.enabled && opted_in(&e.profile))
+}
+
+// A complete, verified durable profile is not a current-frame admission.
+// A running game keeps its chosen policy while another view saves a future
+// global/per-title edit. A new authenticated launch chooses the durable
+// policy, never an older admission; every setter still needs fresh backend
+// capability, ownership and readback. A wake discards unconfirmed live choice.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct TuningPolicies {
+    saved: Option<TuningStore>,
+    launch: Option<(TuningOwner, TuningChoice)>,
+    admission: Option<(TuningScope, TuningChoice)>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl TuningPolicies {
+    fn observe(&mut self, scope: TuningScope) {
+        if !scope.owner.active() {
+            self.launch = None;
+            self.admission = None;
+            return;
+        }
+        if self.launch.is_none_or(|(owner, _)| owner != scope.owner) {
+            self.launch = Some((scope.owner, self.saved.as_ref().map_or((None, None),
+                |store| tuning_choice(store, scope.owner))));
+        }
+        if self.admission.is_some_and(|(owner, _)| owner != scope) {
+            self.admission = None;
+        }
+    }
+
+    fn desired(&self, scope: TuningScope, actual: u32) -> TuningChoice {
+        if !scope.owner.active() || scope.owner.app != actual { return (None, None); }
+        self.admission.filter(|(owner, _)| *owner == scope).map(|(_, choice)| choice)
+            .or_else(|| self.launch.filter(|(owner, _)| *owner == scope.owner).map(|(_, choice)| choice))
+            .unwrap_or((None, None))
+    }
+
+    fn install_saved(&mut self, scope: TuningScope, store: &TuningStore, bootstrap: bool) {
+        if bootstrap && self.saved.is_some() { return; }
+        self.observe(scope);
+        let first_boot = bootstrap && self.saved.is_none();
+        let verified = tuning_choice(store, scope.owner);
+        self.saved = Some(store.clone());
+        if first_boot {
+            // The initial disk read is an existing saved policy, not a new
+            // inactive edit. It may initialize a current genuine game.
+            if let Some((_, policy)) = self.launch.as_mut() { *policy = verified; }
+        } else if let Some((_, selected)) = self.admission.filter(|(owner, _)| *owner == scope)
+            && let Some((_, policy)) = self.launch.as_mut()
+        {
+            // Only the matching, actually admitted selection can become this
+            // launch's confirmed policy. A deferred global change does not.
+            if selected.0 == verified.0 { policy.0 = selected.0; }
+            if selected.1 == verified.1 { policy.1 = selected.1; }
+        }
+    }
+
+    fn admit(&mut self, scope: TuningScope, selected: TuningChoice) {
+        self.observe(scope);
+        if !scope.owner.active() { return; }
+        let verified = self.saved.as_ref().map_or((None, None), |saved| tuning_choice(saved, scope.owner));
+        if let Some((_, policy)) = self.launch.as_mut() {
+            // An explicit withdrawal remains withdrawn even if the save
+            // fails or a wake beats its readback. An unconfirmed Some is
+            // scoped to this wake only; never replay it after retirement.
+            if selected.0.is_none() || selected.0 == verified.0 { policy.0 = selected.0; }
+            if selected.1.is_none() || selected.1 == verified.1 { policy.1 = selected.1; }
+        }
+        self.admission = Some((scope, selected));
+    }
+
+    fn needs_worker(&self, scope: TuningScope) -> bool {
+        let active = self.desired(scope, scope.owner.app);
+        self.saved.as_ref().is_some_and(has_hardware_policy) || active.0.is_some() || active.1.is_some()
+    }
+}
+
+#[cfg(test)]
+pub(in crate::bigpicture) fn confirmed_tuning_store_for_test(store: &TuningStore) -> TuningStore {
+    let mut policies = TuningPolicies::default();
+    policies.install_saved(TuningScope::default(), store, true);
+    policies.saved.unwrap()
+}
+
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Default)]
 struct TuningContext {
     owner: TuningOwner,
+    policies: TuningPolicies,
     wake: u64,
     takeover: Option<(u64, u16, u16, GpuGeneration)>,
     result: Option<TuningResult>,
@@ -3109,6 +3219,8 @@ impl TuningContext {
         // A still-owned lease keeps its original pair in AppliedTuning.
         // Only the pre-wake readback and transient user tickets are retired.
         self.wake = self.wake.wrapping_add(1);
+        let scope = self.scope();
+        self.policies.observe(scope);
         self.takeover = None;
         self.result = None;
         self.gpu_state = None;
@@ -3118,7 +3230,7 @@ impl TuningContext {
     fn publish(&mut self, scope: TuningScope, active_app: u32, result: TuningResult,
         gpu: Option<(GpuGeneration, GpuPolicyState)>) {
         if self.scope() != scope { return; }
-        self.result = (scope.owner.app != 0 && active_app == scope.owner.app).then_some(result);
+        self.result = (scope.owner.active() && active_app == scope.owner.app).then_some(result);
         self.gpu_state = self.result.and(gpu);
     }
 }
@@ -3130,11 +3242,13 @@ static TUNING_CONTEXT: std::sync::LazyLock<std::sync::Mutex<TuningContext>> =
 /// Root calls on actual State updates, independent of QAM visibility.
 /// Same AppID but changed launch revision or account retires both old leases.
 #[cfg(target_os = "linux")]
-pub(crate) fn observe_tuning_context(account: u64, app: Option<u32>, revision: u64) {
-    let owner = TuningOwner { account, app: app.unwrap_or(0), revision };
+pub(crate) fn observe_tuning_context(account: u64, login: u64, app: Option<u32>, revision: u64) {
+    let owner = TuningOwner { account, login, app: app.unwrap_or(0), revision };
     let same_app_new_owner = if let Ok(mut context) = TUNING_CONTEXT.lock() && context.owner != owner {
         let same_app = context.owner.app == owner.app;
         context.owner = owner;
+        let scope = context.scope();
+        context.policies.observe(scope);
         context.takeover = None;
         context.result = None;
         context.gpu_state = None;
@@ -3160,11 +3274,13 @@ fn current_tuning_scope() -> Option<TuningScope> {
     TUNING_CONTEXT.lock().ok().map(|c| c.scope())
 }
 #[cfg(target_os = "linux")]
-pub(crate) fn authorize_manual_takeover(account: u64, app: u32, revision: u64, observed: u16, requested: u16, capability: &GpuCapability) -> bool {
-    if account == 0 || app == 0 || revision == 0 || observed == requested
+pub(crate) fn authorize_manual_takeover(account: u64, login: u64, app: u32, revision: u64, observed: u16, requested: u16, capability: &GpuCapability) -> bool {
+    if account == 0 || login == 0 || app == 0 || revision == 0 || observed == requested
         || !capability.permits(observed) || !capability.permits(requested) { return false; }
     let Ok(mut context) = TUNING_CONTEXT.lock() else { return false; };
-    if context.owner != (TuningOwner { account, app, revision }) { return false; }
+    if context.owner != (TuningOwner { account, login, app, revision })
+        || client::pads::active_game_app_id() != app
+        || context.policies.desired(context.scope(), app).0 != Some(requested) { return false; }
     context.takeover = Some((TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire), observed, requested, capability.generation.clone()));
     context.result = None;
     true
@@ -3179,23 +3295,24 @@ fn record_tuning_result(scope: TuningScope, policy: u64, result: TuningResult,
     }
 }
 #[cfg(target_os = "linux")]
-pub(crate) fn tuning_results(account: u64, app: u32, revision: u64) -> Option<(bool, bool)> {
+pub(crate) fn tuning_results(account: u64, login: u64, app: u32, revision: u64) -> Option<(bool, bool)> {
     let c = TUNING_CONTEXT.lock().ok()?;
-    if c.owner != (TuningOwner { account, app, revision }) { return None; }
+    if c.owner != (TuningOwner { account, login, app, revision }) { return None; }
     c.result.map(|r| (r.gpu, r.cpu))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn tuning_gpu_state(account: u64, app: u32, revision: u64, generation: &GpuGeneration) -> Option<GpuPolicyState> {
+pub(crate) fn tuning_gpu_state(account: u64, login: u64, app: u32, revision: u64, generation: &GpuGeneration) -> Option<GpuPolicyState> {
     let c = TUNING_CONTEXT.lock().ok()?;
-    if c.owner != (TuningOwner { account, app, revision }) { return None; }
+    if c.owner != (TuningOwner { account, login, app, revision }) { return None; }
     c.gpu_state.as_ref().and_then(|(g, state)| (g == generation).then_some(*state))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn retry_gpu_target(account: u64, app: u32, revision: u64, capability: &GpuCapability) -> bool {
+pub(crate) fn retry_gpu_target(account: u64, login: u64, app: u32, revision: u64, capability: &GpuCapability) -> bool {
     let Ok(mut context) = TUNING_CONTEXT.lock() else { return false };
-    if context.owner != (TuningOwner { account, app, revision }) || capability.writable_targets().is_none()
+    if context.owner != (TuningOwner { account, login, app, revision }) || !context.owner.active()
+        || client::pads::active_game_app_id() != app || capability.writable_targets().is_none()
         || context.gpu_state.as_ref() != Some(&(capability.generation.clone(), GpuPolicyState::Failed)) { return false; }
     context.gpu_retry = Some((TUNING_POLICY_SEQ.load(Ordering::Acquire), capability.generation.clone()));
     context.gpu_state = None;
@@ -3204,53 +3321,127 @@ pub(crate) fn retry_gpu_target(account: u64, app: u32, revision: u64, capability
 }
 
 #[cfg(target_os = "linux")]
-type TuningStore = client::perf_profile::ProfileStore;
-#[cfg(target_os = "linux")]
-fn has_hardware_policy(store: &TuningStore) -> bool {
-    let opted_in = |p: &client::perf_profile::PerformanceProfile| p.manual_gpu_clock_mhz.is_some() || p.cpu_lavd.is_some();
-    opted_in(&store.global) || store.per_game.values().any(|e| e.enabled && opted_in(&e.profile))
-}
-#[cfg(target_os = "linux")]
-static TUNING_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<(u64, TuningStore)>>> = std::sync::OnceLock::new();
+static TUNING_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<()>>> = std::sync::OnceLock::new();
 #[cfg(target_os = "linux")]
 static TUNING_POLICY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// One serialized writer, independent of QAM lifetime. The shared playing AppId is
-/// maintained by App even with the drawer closed. Legacy profiles start no worker.
+#[cfg(target_os = "linux")]
+fn tuning_publication_allowed() -> bool {
+    std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1") && client::store::preview_root().is_none()
+}
+
+#[cfg(target_os = "linux")]
+fn retire_tuning_policy_result(context: &mut TuningContext) {
+    TUNING_POLICY_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    context.takeover = None;
+    context.result = None;
+    context.gpu_state = None;
+    context.gpu_retry = None;
+}
+
+/// Initial load of genuine on-disk profiles; later idle wake/load cannot
+/// replace an already verified newer save in this process.
 #[cfg(target_os = "linux")]
 pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
-    if std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1") || client::store::preview_root().is_some() { return; }
-    let ticket = TUNING_POLICY_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
-    if let Ok(mut context) = TUNING_CONTEXT.lock() { context.result = None; context.gpu_state = None; context.gpu_retry = None; }
+    publish_verified_hardware_profiles(store, true);
+}
+
+/// Only a successful whole-store verified save may replace the durable
+/// policy. Its readback may finish after the drawer closes.
+#[cfg(target_os = "linux")]
+pub(crate) fn confirm_saved_hardware_profiles(store: &TuningStore) {
+    publish_verified_hardware_profiles(store, false);
+}
+
+#[cfg(target_os = "linux")]
+fn publish_verified_hardware_profiles(store: &TuningStore, bootstrap: bool) {
+    if !tuning_publication_allowed() { return; }
+    let needed = {
+        let Ok(mut context) = TUNING_CONTEXT.lock() else { return; };
+        let scope = context.scope();
+        let actual = client::pads::active_game_app_id();
+        let before = context.policies.desired(scope, actual);
+        context.policies.install_saved(scope, store, bootstrap);
+        if context.policies.desired(scope, actual) != before {
+            retire_tuning_policy_result(&mut context);
+        }
+        context.policies.needs_worker(scope)
+    };
+    wake_tuning_worker(needed);
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) struct TuningSelection {
+    scope: TuningScope,
+    pub(crate) selected: (Option<u16>, Option<bool>),
+    policy: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn live_hardware_selection(account: u64, login: u64, app: u32, revision: u64) -> Option<TuningSelection> {
+    let owner = TuningOwner { account, login, app, revision };
+    let context = TUNING_CONTEXT.lock().ok()?;
+    if !owner.active() || context.owner != owner || client::pads::active_game_app_id() != app {
+        return None;
+    }
+    let scope = context.scope();
+    Some(TuningSelection { scope, selected: context.policies.desired(scope, app),
+        policy: TUNING_POLICY_SEQ.load(Ordering::Acquire) })
+}
+
+/// Live UI admissions are short-lived exact-context selections, not proof of
+/// hardware success, and cannot overwrite any future saved profile.
+#[cfg(target_os = "linux")]
+pub(crate) fn admit_hardware_selection(before: TuningSelection, selected: (Option<u16>, Option<bool>), reconcile_scope: bool) -> bool {
+    if !tuning_publication_allowed() { return false; }
+    let needed = {
+        let Ok(mut context) = TUNING_CONTEXT.lock() else { return false; };
+        let scope = context.scope();
+        let actual = client::pads::active_game_app_id();
+        if !scope.owner.active() || scope != before.scope || actual != scope.owner.app
+            || TUNING_POLICY_SEQ.load(Ordering::Acquire) != before.policy
+            || context.policies.desired(scope, actual) != before.selected { return false; }
+        context.policies.admit(scope, selected);
+        if reconcile_scope || before.selected != selected { retire_tuning_policy_result(&mut context); }
+        context.policies.needs_worker(scope)
+    };
+    wake_tuning_worker(needed);
+    true
+}
+
+// One serialized writer, independent of QAM lifetime. The channel is only a
+// wake signal; both policy components are read from the single locked
+// context snapshot, so differently ordered save/admission wakes cannot drop
+// one another or restore an old global profile.
+#[cfg(target_os = "linux")]
+fn wake_tuning_worker(needed: bool) {
     if let Some(existing) = TUNING_TX.get() {
-        if let Some(tx) = existing { let _ = tx.send((ticket, store.clone())); }
+        if let Some(tx) = existing { let _ = tx.send(()); }
         return;
     }
-    if !has_hardware_policy(store) { return; }
+    if !needed { return; }
     let tx = TUNING_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, TuningStore)>();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new().name("aurora-game-power".into()).spawn(move || {
-            let Ok((mut policy, mut store)) = rx.recv() else { return; };
+            if rx.recv().is_err() { return; }
             let mut applied = AppliedTuning::default();
             let mut last = None;
             let mut retry = std::time::Instant::now();
             loop {
-                while let Ok((seq, new)) = rx.try_recv() { if seq >= policy { policy = seq; store = new; } }
-                let (scope, takeover, user_retry) = TUNING_CONTEXT.lock().map_or(
-                    (TuningScope::default(), None, None), |mut c| {
+                while rx.try_recv().is_ok() {}
+                let actual = client::pads::active_game_app_id();
+                let (scope, desired, policy, needed, takeover, user_retry) = TUNING_CONTEXT.lock().map_or(
+                    (TuningScope::default(), (None, None), 0, false, None, None), |mut c| {
+                        let scope = c.scope();
+                        let policy = TUNING_POLICY_SEQ.load(Ordering::Acquire);
                         let permit = c.takeover.take().and_then(|(seq, observed, requested, generation)|
-                            (seq == policy && seq == TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire))
-                                .then_some((observed, requested, generation)));
+                            (seq == policy).then_some((observed, requested, generation)));
                         let retry = c.gpu_retry.take().and_then(|(seq, generation)| (seq == policy).then_some(generation));
-                        (c.scope(), permit, retry)
+                        (scope, c.policies.desired(scope, actual), policy, c.policies.needs_worker(scope), permit, retry)
                     });
                 let owner = scope.owner;
                 let id = owner.app;
-                let p = store.active_profile(Some(id));
-                let actual = client::pads::active_game_app_id();
-                let desired = if owner.account != 0 && owner.revision != 0 && id != 0 && id == actual {
-                    (p.manual_gpu_clock_mhz, p.cpu_lavd)
-                } else { (None, None) };
                 // A confirmed wake requires a fresh observation even if the
                 // AppID, daemon, and OPP table did not change.
                 let request = (scope, desired, policy);
@@ -3292,11 +3483,11 @@ pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
                     retry = std::time::Instant::now() + std::time::Duration::from_secs(
                         if desired.0.is_none() && result.gpu && result.cpu { 86400 } else { 15 });
                 }
-                if applied.gpu.is_none() && applied.scheduler.is_none() && !has_hardware_policy(&store) {
-                    match rx.recv() { Ok((seq, updated)) => { if seq >= policy { policy = seq; store = updated; } continue; }, Err(_) => break }
+                if applied.gpu.is_none() && applied.scheduler.is_none() && !needed {
+                    match rx.recv() { Ok(()) => continue, Err(_) => break }
                 }
                 match rx.recv_timeout(std::time::Duration::from_millis(500)) {
-                    Ok((seq, new)) => { if seq >= policy { policy = seq; store = new; } }, Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                         // Cleanup still requires exact held state. The worker
                         // is retiring, so no new game policy can be acquired.
@@ -3320,13 +3511,14 @@ pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
             }
         }).map_err(|err| {
             if let Some(scope) = current_tuning_scope() {
-                record_tuning_result(scope, ticket, TuningResult { gpu: false, cpu: false }, None);
+                record_tuning_result(scope, TUNING_POLICY_SEQ.load(Ordering::Acquire),
+                    TuningResult { gpu: false, cpu: false }, None);
             }
             tracing::warn!("could not start game power worker: {err}");
         }).ok()?;
         Some(tx)
     });
-    if let Some(tx) = tx { let _ = tx.send((ticket, store.clone())); }
+    if let Some(tx) = tx { let _ = tx.send(()); }
 }
 
 // ============================================================================
@@ -3889,8 +4081,10 @@ pub(crate) fn apply_persisted_charge_limit_blocking() -> bool {
     // Existing cold-boot/post-wake power reconciliation entry point. Restore
     // opted-in game profiles independently of battery charge-limit support.
     if TUNING_TX.get().is_none() {
-        let (profiles, _) = client::perf_profile::load_from_path(&client::perf_profile::default_profiles_path());
-        sync_hardware_profiles(&profiles);
+        let (profiles, status) = client::perf_profile::load_from_path(&client::perf_profile::default_profiles_path());
+        if status != client::perf_profile::LoadStatus::CorruptFallback {
+            sync_hardware_profiles(&profiles);
+        }
     }
     let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
     let Some(policy) = load_charge_limit_policy_from_path(&path) else {
@@ -4218,10 +4412,152 @@ mod tests {
     }
 
     #[test]
+    fn w52_verified_global_tuning_is_future_policy_not_inactive_live_admission() {
+        let owner = TuningOwner { account: 7, login: 3, app: 11, revision: 1 };
+        let a = TuningScope { owner, wake: 1 };
+        let idle = TuningScope { owner: TuningOwner { app: 0, ..owner }, wake: 1 };
+        let b = TuningScope { owner: TuningOwner { app: 22, revision: 2, ..owner }, wake: 1 };
+        let mut baseline = TuningStore::default();
+        baseline.global.manual_gpu_clock_mhz = Some(501);
+        baseline.global.cpu_lavd = Some(true);
+        let mut next = baseline.clone();
+        next.global.manual_gpu_clock_mhz = Some(616);
+        next.global.cpu_lavd = Some(false);
+
+        let mut stopped = TuningPolicies::default();
+        stopped.install_saved(idle, &baseline, true);
+        stopped.install_saved(idle, &next, false);
+        assert_eq!(stopped.saved.as_ref(), Some(&next));
+        assert_eq!(stopped.desired(idle, 0), (None, None));
+        assert_eq!(stopped.desired(idle, b.owner.app), (None, None));
+        assert!(stopped.admission.is_none());
+        stopped.observe(b);
+        assert_eq!(stopped.desired(b, b.owner.app), (Some(616), Some(false)));
+        assert_eq!(stopped.desired(b, 0), (None, None));
+        assert_eq!(stopped.desired(b, a.owner.app), (None, None));
+
+        // Initial no-policy -> first durable selection must start the worker
+        // even though an inactive edit has absolutely no live target.
+        let mut first = TuningPolicies::default();
+        first.install_saved(idle, &TuningStore::default(), true);
+        assert!(!first.needs_worker(idle));
+        first.install_saved(idle, &next, false);
+        assert!(first.needs_worker(idle));
+        assert_eq!(first.desired(idle, b.owner.app), (None, None));
+        first.observe(b);
+        assert_eq!(first.desired(b, b.owner.app), (Some(616), Some(false)));
+
+        // Current game A remains on its actual launch selection through a
+        // deferred global edit (including a wake); new B reads the Saved C2.
+        let mut active = TuningPolicies::default();
+        active.install_saved(a, &baseline, true);
+        assert_eq!(active.desired(a, owner.app), (Some(501), Some(true)));
+        active.install_saved(a, &next, false);
+        assert_eq!(active.desired(a, owner.app), (Some(501), Some(true)));
+        let woken = TuningScope { wake: 2, ..a };
+        active.observe(woken);
+        assert_eq!(active.desired(woken, owner.app), (Some(501), Some(true)));
+        let b = TuningScope { wake: 2, ..b };
+        active.observe(b);
+        assert_eq!(active.desired(b, b.owner.app), (Some(616), Some(false)));
+
+        // A new per-game saved policy does not replace the global entry or
+        // the other running game's policy. No UI selection inherited.
+        let mut per_game = next.clone();
+        assert!(per_game.set_per_game_enabled(owner.app, true));
+        per_game.update_active(Some(owner.app), |p| {
+            p.manual_gpu_clock_mhz = Some(501);
+            p.cpu_lavd = Some(true);
+        });
+        active.install_saved(b, &per_game, false);
+        assert_eq!(active.desired(b, b.owner.app), (Some(616), Some(false)));
+        let relaunched = TuningScope { owner: TuningOwner { revision: 3, ..owner }, wake: 2 };
+        active.observe(relaunched);
+        assert_eq!(active.desired(relaunched, owner.app), (Some(501), Some(true)));
+        assert_eq!(active.saved.as_ref().unwrap().global, next.global);
+
+        // A transient admitted Some can act in this wake only unless the
+        // matching store is actually verified. Failed/unknown save is no
+        // publication. Explicit removal is fail closed even if not saved.
+        active.admit(relaunched, (Some(616), Some(false)));
+        assert_eq!(active.desired(relaunched, owner.app), (Some(616), Some(false)));
+        let wake3 = TuningScope { wake: 3, ..relaunched };
+        active.observe(wake3);
+        assert_eq!(active.desired(wake3, owner.app), (Some(501), Some(true)));
+        active.admit(wake3, (Some(616), Some(false)));
+        let mut verified = per_game.clone();
+        verified.update_active(Some(owner.app), |p| {
+            p.manual_gpu_clock_mhz = Some(616); p.cpu_lavd = Some(false);
+        });
+        active.install_saved(wake3, &verified, false);
+        let wake4 = TuningScope { wake: 4, ..wake3 };
+        active.observe(wake4);
+        assert_eq!(active.desired(wake4, owner.app), (Some(616), Some(false)));
+        active.admit(wake4, (None, None));
+        let wake5 = TuningScope { wake: 5, ..wake4 };
+        active.observe(wake5);
+        assert_eq!(active.desired(wake5, owner.app), (None, None));
+        let relogin = TuningScope { owner: TuningOwner { login: 4, ..wake5.owner }, ..wake5 };
+        active.observe(relogin);
+        assert!(active.admission.is_none());
+        assert_eq!(active.desired(relogin, owner.app), (Some(616), Some(false)));
+        let unauth = TuningScope { owner: TuningOwner { login: 0, ..relogin.owner }, ..relogin };
+        active.observe(unauth);
+        assert_eq!(active.desired(unauth, owner.app), (None, None));
+        assert!(active.admission.is_none() && active.launch.is_none());
+    }
+
+    #[test]
+    fn w52_next_saved_gpu_policy_still_requires_fresh_legal_owned_backend() {
+        let scope = TuningScope {
+            owner: TuningOwner { account: 7, login: 3, app: 22, revision: 2 }, wake: 1,
+        };
+        let mut policies = TuningPolicies::default();
+        let mut saved = TuningStore::default();
+        saved.global.manual_gpu_clock_mhz = Some(616);
+        policies.install_saved(TuningScope::default(), &saved, false);
+        policies.observe(scope);
+        let desired = policies.desired(scope, scope.owner.app);
+        assert_eq!(desired, (Some(616), None));
+        // Pure synthetic replies. No actual bus, device, file or process.
+        for (cap, manual) in [
+            (None, false),
+            (Some(GpuCapability::fixture(&[410, 501], 1, true)), false),
+            (Some(GpuCapability::fixture(&[410, 501, 616], 1, false)), false),
+            (Some(GpuCapability::fixture(&[410, 501, 616], 1, true)), true),
+        ] {
+            let mut applied = AppliedTuning { gpu_capability: cap, ..Default::default() };
+            let mut bus = FakeTuningBus { clock: 410, manual, ..Default::default() };
+            let result = applied.reconcile_for_context(scope.owner, desired.0, desired.1, None,
+                |r| bus.execute(r));
+            assert!(!result.gpu);
+            assert!(bus.writes.is_empty());
+            assert_eq!((bus.clock, bus.manual), (410, manual));
+        }
+        let mut applied = AppliedTuning { gpu_capability: Some(GpuCapability::fixture(&[410, 501, 616], 1, true)),
+            ..Default::default() };
+        let mut bus = FakeTuningBus { clock: 410, ..Default::default() };
+        assert!(applied.reconcile_for_context(scope.owner, desired.0, desired.1, None,
+            |r| bus.execute(r)).gpu);
+        assert!(bus.manual);
+        assert_eq!(bus.clock, 616);
+        let writes = bus.writes.len();
+        assert!(bus.writes.iter().all(|(key, value)| key != "ManualGpuClock" || value != "501"));
+        let lost = TuningScope { owner: TuningOwner { login: 0, ..scope.owner }, ..scope };
+        policies.observe(lost);
+        let retired = policies.desired(lost, scope.owner.app);
+        assert_eq!(retired, (None, None));
+        assert!(applied.reconcile_for_context(lost.owner, retired.0, retired.1, None,
+            |r| bus.execute(r)).gpu);
+        assert_eq!((bus.manual, bus.clock), (false, 410));
+        assert_eq!(bus.writes.len() - writes, 2, "only owned baseline restore");
+    }
+
+    #[test]
     fn w12_same_app_restart_retires_manual_lease_and_reports_independent_results() {
         let mut applied = AppliedTuning::with_fixture();
         let mut bus = FakeTuningBus { manual: true, clock: 410, ..Default::default() };
-        let a = TuningOwner { account: 7, app: 11, revision: 1 };
+        let a = TuningOwner { account: 7, login: 1, app: 11, revision: 1 };
         let b = TuningOwner { revision: 2, ..a };
         let first = applied.reconcile_for_context(a, Some(610), Some(true), Some((410,610)), |r| bus.execute(r));
         assert_eq!(first, TuningResult { gpu: true, cpu: true });
@@ -4236,7 +4572,7 @@ mod tests {
 
     #[test]
     fn w47_wake_retires_receipt_and_tickets_without_losing_the_owned_restore_pair() {
-        let owner = TuningOwner { account: 7, app: 11, revision: 1 };
+        let owner = TuningOwner { account: 7, login: 1, app: 11, revision: 1 };
         let mut context = TuningContext { owner, ..Default::default() };
         let mut applied = AppliedTuning::with_fixture();
         let generation = applied.gpu_capability.as_ref().unwrap().generation.clone();
@@ -4476,7 +4812,7 @@ mod tests {
             ..Default::default()
         };
         let bus = DelayedGpuRestoreBus { bus: FakeTuningBus { clock: 1100, ..Default::default() }, ..Default::default() };
-        (tuning, bus, TuningOwner { account: 7, app: 11, revision: 1 })
+        (tuning, bus, TuningOwner { account: 7, login: 1, app: 11, revision: 1 })
     }
 
     #[test]

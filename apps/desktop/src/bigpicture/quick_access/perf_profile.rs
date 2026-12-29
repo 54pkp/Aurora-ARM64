@@ -744,6 +744,7 @@ fn scaling_filter_label(filter: ScalingFilter) -> &'static str {
 #[derive(Default)]
 struct SaverState {
     pending: Option<(PathBuf, ProfileStore, u64)>,
+    pending_hardware: bool,
     deadline: Option<Instant>,
     flush_now: bool,
     shutdown: bool,
@@ -785,6 +786,24 @@ impl Drop for AsyncSaver {
     }
 }
 
+// The existing local save and its verified publication form one ordered
+// receipt across drawer saver instances. Usually this lock is taken on the
+// existing background IO worker; the old no-worker synchronous fallback
+// already performs the same file write. No new filesystem operation.
+fn save_profile_with_hardware_receipt(path: &std::path::Path, store: &ProfileStore,
+    _hardware: bool) -> std::io::Result<ProfileStore> {
+    #[cfg(all(target_os = "linux", not(test)))]
+    static RECEIPT_ORDER: Mutex<()> = Mutex::new(());
+    #[cfg(all(target_os = "linux", not(test)))]
+    let _order = _hardware.then(|| RECEIPT_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+    let result = save_to_path_verified(path, store);
+    #[cfg(all(target_os = "linux", not(test)))]
+    if _hardware && let Ok(readback) = &result {
+        armada_power::confirm_saved_hardware_profiles(readback);
+    }
+    result
+}
+
 fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
     let (lock, cv) = &*shared;
     loop {
@@ -816,13 +835,16 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
             st.deadline = None;
             st.flush_now = false;
             let task = st.pending.take();
+            let hardware = std::mem::take(&mut st.pending_hardware);
             st.in_flight = task.is_some();
-            task
+            task.map(|task| (task, hardware))
         };
-        let Some((path, store, seq)) = task else {
+        let Some(((path, store, seq), _hardware)) = task else {
             continue;
         };
-        let result = save_to_path_verified(&path, &store);
+        // The same genuine whole-store readback that settles persistence also
+        // updates future policy even if the drawer disappeared.
+        let result = save_profile_with_hardware_receipt(&path, &store, _hardware);
         // A verified global value is current; on possibly partial failure
         // withdraw it and let the next ROOT frame read the actual store.
         let launcher_refresh = settle_launcher_level_for_save(&path,
@@ -1016,12 +1038,19 @@ impl AsyncSaver {
         store: ProfileStore,
         ctx: Option<egui::Context>,
     ) -> Result<u64, String> {
+        self.enqueue_profile(path, store, ctx, false)
+    }
+
+    fn enqueue_profile(
+        &mut self, path: PathBuf, store: ProfileStore, ctx: Option<egui::Context>,
+        hardware: bool,
+    ) -> Result<u64, String> {
         // Allocate the revision before either execution path. A synchronous
         // fallback must never claim revision zero or lack actual readback.
         self.next_gen = self.next_gen.checked_add(1).ok_or_else(|| "profile save revision exhausted".to_owned())?;
         let seq = self.next_gen;
         if !self.ensure_worker() {
-            let result = save_to_path_verified(&path, &store);
+            let result = save_profile_with_hardware_receipt(&path, &store, hardware);
             if settle_launcher_level_for_save(&path,
                 result.as_ref().ok().map(|readback| readback.global.overlay_level))
                 && let Some(ctx) = &ctx {
@@ -1036,6 +1065,7 @@ impl AsyncSaver {
         }
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.pending = Some((path, store, seq));
+        st.pending_hardware = hardware;
         st.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
         if let Some(ctx) = ctx {
             st.wake_ctx = Some(ctx);
@@ -1090,6 +1120,7 @@ impl AsyncSaver {
             // older write already in the OS must still drain before loading.
             st.flushed_gen = st.flushed_gen.max(revision);
         }
+        st.pending_hardware = false;
         st.deadline = None;
         st.flush_now = false;
         st.wake_ctx = None;
@@ -3561,22 +3592,6 @@ fn armada_tuning_choice(profile: &PerformanceProfile) -> ArmadaTuning {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn armada_worker_store(
-    store: &ProfileStore, running: Option<AppId>, admitted: ArmadaTuning, reconcile_scope: bool,
-) -> ProfileStore {
-    let mut next = store.clone();
-    if !reconcile_scope {
-        next.update_active(running, |profile| {
-            profile.manual_gpu_clock_mhz = admitted.0;
-            profile.cpu_lavd = admitted.1;
-        });
-    }
-    // A scope switch publishes the original policies intact: the worker
-    // chooses by actual game, with its own fresh provider/ownership checks.
-    next
-}
-
-#[cfg(any(test, target_os = "linux"))]
 fn should_submit_game_power(
     reconcile_scope: bool, configured: Option<PowerProfilePreset>, fresh_preset: bool,
 ) -> bool {
@@ -3609,6 +3624,7 @@ struct ArmadaPublishedTuning {
     login: u64,
     running: Option<AppId>,
     revision: u64,
+    wake: u64,
     selected: ArmadaTuning,
     cpu_proof: Option<ArmadaCpuProof>,
 }
@@ -4075,6 +4091,11 @@ impl Panel {
                 self.pending_load = None;
                 match reply {
                     Ok((store, status)) => {
+                        #[cfg(all(target_os = "linux", not(test)))]
+                        if status != LoadStatus::CorruptFallback
+                            && self.save_session.is_some_and(ProfileSaveSession::allows_retry) {
+                            armada_power::sync_hardware_profiles(&store);
+                        }
                         self.persistence.load(&store, status, self.saver.next_gen);
                         self.store = store;
                         self.corrupt_fallback = status == LoadStatus::CorruptFallback;
@@ -4255,11 +4276,16 @@ impl Panel {
 
     fn persist(&mut self, isolated: bool, ctx: Option<egui::Context>, immediate: bool, retry: bool) {
         if isolated { return; }
-        self.persist_to(default_profiles_path(), ctx, immediate, retry);
+        let hardware = self.save_session.is_some_and(ProfileSaveSession::allows_retry);
+        self.persist_to_inner(default_profiles_path(), ctx, immediate, retry, hardware);
     }
 
     fn persist_to(&mut self, path: PathBuf, ctx: Option<egui::Context>, immediate: bool, retry: bool) {
-        let result = self.saver.enqueue(path.clone(), self.store.clone(), ctx);
+        self.persist_to_inner(path, ctx, immediate, retry, false);
+    }
+
+    fn persist_to_inner(&mut self, path: PathBuf, ctx: Option<egui::Context>, immediate: bool, retry: bool, hardware: bool) {
+        let result = self.saver.enqueue_profile(path.clone(), self.store.clone(), ctx, hardware);
         // The enqueue allocates the sequence even for a synchronous failure.
         self.persistence.record_selection(self.saver.next_gen, &self.store, retry);
         match result {
@@ -4437,6 +4463,15 @@ impl Panel {
         before: ArmadaTuning, prior_scope: ProfileScope, before_saved: ArmadaTuning, reconcile_scope: bool,
     ) {
         let running = state.playing.filter(|&id| id != 0);
+        // A detail editor for a stopped/different title may save a future
+        // policy, but cannot target the running worker at all. The verified
+        // saver publishes that policy independently on successful readback.
+        let Some(app) = running.filter(|_| active == running) else { return; };
+        if state.phase != client::state::Phase::LoggedIn
+            || !self.save_session.is_some_and(|session| session.allows_retry()
+                && session.owner == state.steam_id && session.transport == state.launch_epoch) { return; }
+        let Some(live) = armada_power::live_hardware_selection(state.steam_id, state.launch_epoch,
+            app, state.playing_revision) else { return; };
         let current_scope = self.store.active_scope(running);
         let scope_changed = prior_scope != current_scope;
         if scope_changed && current_scope == ProfileScope::Global && !reconcile_scope {
@@ -4451,12 +4486,13 @@ impl Panel {
         }
 
         let id = egui::Id::unique(ARMADA_PUBLISHED_TUNING_KEY);
+        let wake = super::current_wake_epoch();
+        let published = live.selected;
         let previous = ctx.data(|d| d.get_temp::<ArmadaPublishedTuning>(id))
             .filter(|p| p.owner == state.steam_id && p.login == state.launch_epoch
-                && p.running == running && p.revision == state.playing_revision);
-        let published = previous.as_ref().map_or(before, |p| p.selected);
-        let same_selection = active == running;
-        let fresh = same_selection.then(|| self.armada.current_for(self.armada_owner(state, active), Instant::now())).flatten();
+                && p.running == running && p.revision == state.playing_revision && p.wake == wake
+                && p.selected == published);
+        let fresh = self.armada.current_for(self.armada_owner(state, active), Instant::now());
         let gpu = current.0.is_some_and(|target| fresh.is_some_and(|sample| sample.gpu_admits(target)));
         let cpu = fresh.and_then(ArmadaSample::cpu).is_some();
         let selected = if reconcile_scope {
@@ -4467,10 +4503,12 @@ impl Panel {
                 armada_next_tuning(before.1, current.1, published.1, scope_changed, cpu),
             )
         };
-        // Keep the saved user's intention intact; only the in-process live
-        // worker receives the gated effective scope. Inactive edits remain
-        // available for the existing independent next-launch reconciliation.
-        let inactive_edit = active != running && before_saved != saved;
+        // Only this exact currently running selection is admitted. The
+        // future store is never reconstructed from the active projection.
+        if (reconcile_scope || selected != published)
+            && !armada_power::admit_hardware_selection(live, selected, reconcile_scope) {
+            return;
+        }
         let cpu_proof = if selected.1 != published.1 || scope_changed {
             selected.1.zip(fresh).and_then(|(target, sample)| Some(ArmadaCpuProof {
                 view: sample.ticket.view, provider: sample.cpu.clone()?, target, issued: Instant::now(),
@@ -4478,12 +4516,8 @@ impl Panel {
         } else {
             previous.and_then(|previous| previous.cpu_proof)
         };
-        if reconcile_scope || selected != published || inactive_edit || (running.is_none() && before != current) {
-            let live = armada_worker_store(&self.store, running, selected, reconcile_scope);
-            armada_power::sync_hardware_profiles(&live);
-        }
         ctx.data_mut(|d| d.insert_temp(id, ArmadaPublishedTuning {
-            owner: state.steam_id, login: state.launch_epoch, running, revision: state.playing_revision, selected, cpu_proof,
+            owner: state.steam_id, login: state.launch_epoch, running, revision: state.playing_revision, wake, selected, cpu_proof,
         }));
         if selected != published { self.armada.invalidate_probe(); }
     }
@@ -4823,7 +4857,11 @@ impl Panel {
             self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
         }
         #[cfg(target_os = "linux")]
-        if !isolated { armada_power::observe_tuning_context(f.app.state.steam_id, f.app.state.playing, f.app.state.playing_revision); }
+        if !isolated {
+            armada_power::observe_tuning_context(f.app.state.steam_id,
+                if save_session.authenticated { save_session.transport } else { 0 },
+                f.app.state.playing, f.app.state.playing_revision);
+        }
         let drawer_visit = native_perf_state(rows.ui.ctx()).drawer_visit;
         self.observe_refresh_edit_view(RefreshEditView {
             app: active_app, scope: self.store.active_scope(active_app), visit: drawer_visit,
@@ -4966,7 +5004,7 @@ impl Panel {
                 && pre_launch_target(active_app, Some(id)).is_none())
                 && self.armada.current_for(self.armada_owner(&f.app.state, active_app), Instant::now())
                     .and_then(ArmadaSample::cpu).is_some()
-                && let Some((gpu, cpu)) = armada_power::tuning_results(f.app.state.steam_id, app, f.app.state.playing_revision) {
+                && let Some((gpu, cpu)) = armada_power::tuning_results(f.app.state.steam_id, f.app.state.launch_epoch, app, f.app.state.playing_revision) {
                 let _ = gpu; // GPU target receipts are shown separately beside the control.
                 if !cpu { rows.note(t!("CPU scheduler setting not confirmed")); }
             }
@@ -5198,9 +5236,15 @@ impl Panel {
                 let effective_owner = running.is_some_and(|id| Some(id) == active_app
                     && self.store.scope_applies_live(self.store.active_scope(active_app), Some(id)));
                 #[cfg(target_os = "linux")]
+                let live_gpu_choice = effective_owner.then(|| running.and_then(|app|
+                    armada_power::live_hardware_selection(f.app.state.steam_id, f.app.state.launch_epoch,
+                        app, f.app.state.playing_revision).map(|selection| selection.selected.0))).flatten();
+                #[cfg(not(target_os = "linux"))]
+                let live_gpu_choice: Option<Option<u16>> = None;
+                #[cfg(target_os = "linux")]
                 let policy_state = if effective_owner {
                     capability.as_ref().and_then(|cap| running.and_then(|app|
-                        armada_power::tuning_gpu_state(f.app.state.steam_id, app, f.app.state.playing_revision, &cap.generation)))
+                        armada_power::tuning_gpu_state(f.app.state.steam_id, f.app.state.launch_epoch, app, f.app.state.playing_revision, &cap.generation)))
                 } else { None };
                 #[cfg(not(target_os = "linux"))]
                 let policy_state: Option<GpuPolicyState> = None;
@@ -5289,25 +5333,25 @@ impl Panel {
                     if !isolated && effective_owner
                         && let (Some(capability), Some((true, current)), Some(want), Some(app)) =
                             (capability.as_ref(), observed_gpu, configured, running)
-                        && original == configured && want != current
+                        && original == configured && want != current && live_gpu_choice == Some(configured)
                         && qa_button(rows, qa_id("perf-manual-gpu-takeover"), icons::SLIDERS,
                             t!("Take over existing manual GPU clock"), "", false)
                         && rows.active && self.armada.current_for(view_owner, Instant::now())
                             .is_some_and(|sample| sample.gpu_admits(want)
                                 && sample.telemetry.gpu_capability.as_ref().is_some_and(|cap| cap.generation == capability.generation))
-                        && armada_power::authorize_manual_takeover(f.app.state.steam_id, app, f.app.state.playing_revision, current, want, capability)
+                        && armada_power::authorize_manual_takeover(f.app.state.steam_id, f.app.state.launch_epoch, app, f.app.state.playing_revision, current, want, capability)
                     {
                         self.armada.invalidate_probe();
                     }
                     #[cfg(target_os = "linux")]
-                    if !isolated && effective_owner && original == configured
+                    if !isolated && effective_owner && original == configured && live_gpu_choice == Some(configured)
                         && policy_state == Some(GpuPolicyState::Failed)
                         && let (Some(capability), Some(app)) = (capability.as_ref(), running)
                         && qa_button(rows, qa_id("perf-manual-gpu-retry"), icons::REFRESH, t!("Retry GPU clock"), "", false)
                         && rows.active && self.armada.current_for(view_owner, Instant::now())
                             .is_some_and(|sample| sample.telemetry.gpu_capability.as_ref().is_some_and(
                                 |cap| cap.generation == capability.generation && cap.writable_targets().is_some()))
-                        && armada_power::retry_gpu_target(f.app.state.steam_id, app, f.app.state.playing_revision, capability)
+                        && armada_power::retry_gpu_target(f.app.state.steam_id, f.app.state.launch_epoch, app, f.app.state.playing_revision, capability)
                     { self.armada.invalidate_probe(); }
                 } else if pending_gpu || configured.is_some() {
                     release_only_gpu_rows(rows, step, &mut configured, pending_gpu, gpu_wake);
@@ -5373,6 +5417,8 @@ impl Panel {
                     rows.note(t!("Applies the next time this game starts, if authorized."));
                 } else if original != configured {
                     rows.note(t!("GPU profile selection changed; hardware effect not confirmed."));
+                } else if configured.is_some() && live_gpu_choice.is_some_and(|active| active != configured) {
+                    rows.note(t!("Applies the next time this game starts, if authorized."));
                 } else if pending_gpu && can_write {
                     rows.note(t!("GPU clock request unresolved; no repeat write until confirmed."));
                 } else if configured.is_none() {
@@ -5698,13 +5744,20 @@ impl Panel {
                     (sample.ticket.view == proof.view && sample.cpu.as_ref() == Some(&proof.provider)
                         && sample.read_at >= proof.issued && requested == Some(proof.target))
                         .then_some(())?;
-                    armada_power::tuning_results(f.app.state.steam_id, app, f.app.state.playing_revision)
+                    armada_power::tuning_results(f.app.state.steam_id, f.app.state.launch_epoch, app, f.app.state.playing_revision)
                         .map(|(_, cpu)| cpu)
                 });
                 #[cfg(not(target_os = "linux"))]
                 let cpu_ack = None;
+                #[cfg(target_os = "linux")]
+                let live_cpu_choice = running.filter(|&app| Some(app) == active_app).and_then(|app|
+                    armada_power::live_hardware_selection(f.app.state.steam_id, f.app.state.launch_epoch,
+                        app, f.app.state.playing_revision).map(|selection| selection.selected.1));
+                #[cfg(not(target_os = "linux"))]
+                let live_cpu_choice: Option<Option<bool>> = None;
                 if running.is_none() || running != active_app
-                    || !self.store.scope_applies_live(self.store.active_scope(active_app), running) {
+                    || !self.store.scope_applies_live(self.store.active_scope(active_app), running)
+                    || (before == requested && live_cpu_choice.is_some_and(|live| live != requested)) {
                     rows.note(t!("Applies the next time this game starts."));
                 } else if before != requested {
                     // A readable CPU value is not proof that a write was accepted.
@@ -11277,7 +11330,7 @@ mod tests {
         // existing reconciler path instead. It does not use the old preset.
         assert!(!should_submit_game_power(false, global.armada_power_profile, false));
         assert!(should_submit_game_power(release, global.armada_power_profile, false));
-        let worker = armada_worker_store(&store, Some(a), (None, None), release);
+        let worker = armada_power::confirmed_tuning_store_for_test(&store);
         for app in [None, Some(a), Some(unconfigured)] {
             assert_eq!(worker.active_profile(app), global);
         }
@@ -11303,7 +11356,7 @@ mod tests {
         let enable = changes_live_profile_scope(context, Some(a), ProfileScope::Global, &store);
         assert!(enable);
         assert!(should_submit_game_power(enable, a_saved.armada_power_profile, false));
-        let worker = armada_worker_store(&store, Some(a), (None, None), enable);
+        let worker = armada_power::confirmed_tuning_store_for_test(&store);
         assert_eq!(worker.active_profile(Some(a)), a_saved);
         assert_eq!(worker.active_profile(Some(b)), b_saved);
         assert_eq!(worker.active_profile(None), global);
