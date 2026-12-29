@@ -1919,12 +1919,25 @@ fn is_high_contrast_ctx(ctx: &egui::Context) -> bool {
 
 // ---------- Authoritative SteamOS Library Renderer ----------
 
+// Only the paint witness is shared with headless hosts. The native offer
+// itself (and its current() authority) remains in the ARM64 renderer's host.
 struct HiddenRootFrame {
-    offer: super::super::collections::LibraryHiddenRootOffer,
+    scope: (model::SteamId,u64,u64,u64,Option<usize>),
     active: bool,
     recovering: bool,
     accepted: std::cell::Cell<Option<(u64,u64)>>,
     registered: std::cell::Cell<Option<(Rect,Rect)>>,
+}
+
+fn hidden_root_paint_id() -> Id {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { crate::bigpicture::collections::library_hidden_root_id() }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        // Same paint identity in synthetic frames, never an offer or native
+        // action. The collection host is not linked on these platforms.
+        Id::unique("bp-steam-lib-account-hidden-preview")
+    }
 }
 
 struct LibraryDrawInput<'a> {
@@ -2439,18 +2452,24 @@ pub(crate) fn draw(
             .map(|owner| (owner, f.app.state.launch_epoch))
     } else { None };
     let root = model.active_tab == LibraryTab::Collections && model.drilled_collection.is_none();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let hidden_offer = if root && steam_layout && !model.search_open && model.search_query.is_empty()
         && model.filter_scope.is_some_and(|scope| super::super::identity::viewer(&f.app.state) == Some(scope.owner))
     {
-        super::super::collections::library_hidden_root_offer(bp, f)
+        crate::bigpicture::collections::library_hidden_root_offer(bp, f)
     } else { None };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let returned_hidden = if root && steam_layout && !covered && bp.active
         && ui.ctx().viewport_id() == egui::ViewportId::ROOT
         && !super::super::shortcuts::library_import_transition(ui.ctx())
     {
-        super::super::collections::restore_library_preview_focus(bp,ui,f)
+        crate::bigpicture::collections::restore_library_preview_focus(bp,ui,f)
     } else { None };
-    let hidden_id = super::super::collections::library_hidden_root_id();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let returned_hidden: Option<Id> = None;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let hidden_id = hidden_root_paint_id();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(target) = returned_hidden
         && (target != hidden_id || hidden_offer.is_none_or(|offer| offer.count.is_none()))
     {
@@ -2461,8 +2480,9 @@ pub(crate) fn draw(
         scroll.pos = 0.0;
         scroll.target = 0.0;
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let hidden_root = hidden_offer.map(|offer| HiddenRootFrame {
-        offer,
+        scope: offer.paint_scope(),
         active: returned_hidden.is_none() && live_collection_scope.is_some_and(|(owner,_)| owner==offer.owner)
             && super::super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()
             && !super::super::shortcuts::library_import_transition(ui.ctx())
@@ -2471,6 +2491,8 @@ pub(crate) fn draw(
         accepted: std::cell::Cell::new(None),
         registered: std::cell::Cell::new(None),
     });
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let hidden_root: Option<HiddenRootFrame> = None;
     let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
     let gallery_contrast = library_interface_contrast(
         steam_layout, covered, model, || bp.settings.ensure_accessibility_loaded().high_contrast,
@@ -2645,6 +2667,7 @@ pub(crate) fn draw(
         },
         model,
     );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(target) = returned_hidden {
         let mut target = target;
         if target == hidden_id {
@@ -2667,15 +2690,16 @@ pub(crate) fn draw(
                 scroll.target = 0.0;
             }
         }
-        super::super::collections::finish_library_preview_focus(bp,target);
+        crate::bigpicture::collections::finish_library_preview_focus(bp,target);
         ui.ctx().request_repaint();
         return (height,None);
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(root) = hidden_root.as_ref()
         && action.is_none() && !ui.ctx().will_discard()
         && root.accepted.get() == Some((ui.ctx().cumulative_frame_nr(),ui.ctx().cumulative_pass_nr()))
-        && root.offer.current(bp,f)
-        && super::super::collections::open_hidden_from_library(bp,ui,f)
+        && hidden_offer.is_some_and(|offer| offer.current(bp,f))
+        && crate::bigpicture::collections::open_hidden_from_library(bp,ui,f)
     {
         // The actual root button already consumed this input. The host must
         // not dispatch another LibraryAction after the page transition.
@@ -3641,7 +3665,7 @@ impl LibraryCardActivation {
             (model.shortcut_revision, (source == "non-steam").then_some(model.shortcut_view)),
             model.import_scope.map(|scope| (scope.parent, scope.login, scope.viewport)),
             input.family_state.map(|state| state.launch_epoch),
-            input.hidden_root.map(|root| root.offer.paint_scope()),
+            input.hidden_root.map(|root| root.scope),
         ));
         let frame = ui.ctx().cumulative_frame_nr();
         let mut history = ui.data(|d| d.get_temp::<CardPaintHistory>(key)).unwrap_or_default();
@@ -5476,13 +5500,13 @@ fn draw_collections_grid(
 fn draw_hidden_root_entry(bp: &mut BigPicture, ui: &Ui, root: &HiddenRootFrame,
     activation: &mut LibraryCardActivation, left: f32, y: f32, width: f32,
     clip: Rect, s: f32, no_other_action: bool) -> f32 {
-    let id = super::super::collections::library_hidden_root_id();
+    let id = hidden_root_paint_id();
     let rect = Rect::from_min_size(pos2(left,y+16.0*s),
         vec2(width.min((380.0*s).max(paint::MIN_HIT_TARGET_PX)),paint::row_height(44.0,s)));
-    let count = root.offer.count;
+    let (owner,_,_,_,count) = root.scope;
     let actionable = root.active && count.is_some() && no_other_action && ui.is_enabled()
         && ui.is_visible() && ui.opacity() >= 0.99 && !ui.ctx().will_discard()
-        && activation.accepts_owner(root.offer.owner)
+        && activation.accepts_owner(owner)
         && rect.width() >= paint::MIN_HIT_TARGET_PX
         && !ui.input(|i| i.key_pressed(egui::Key::Escape));
     if actionable {
@@ -14932,15 +14956,19 @@ mod tests {
         let mut model=sample_model(LibraryTab::Collections);
         model.collections.clear();
         let owner=model.filter_scope.unwrap().owner;
-        let id=super::super::super::collections::library_hidden_root_id();
+        let id=hidden_root_paint_id();
+        assert_eq!(id,Id::unique("bp-steam-lib-account-hidden-preview"));
         let mut bp=BigPicture::default();
         let pos=pos2(120.,120.);
         let edge=|pressed|egui::Event::PointerButton {pos,pressed,button:egui::PointerButton::Primary,
             modifiers:egui::Modifiers::NONE};
         let frame=|bp:&mut BigPicture, count, offer_owner, login, active, recovering, confirm, events| {
-            let offer=super::super::super::collections::LibraryHiddenRootOffer::fixture(
-                offer_owner,7,login,11,count);
-            let root=HiddenRootFrame {offer,active,recovering,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let scope=crate::bigpicture::collections::LibraryHiddenRootOffer::fixture(
+                offer_owner,7,login,11,count).paint_scope();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let scope=(offer_owner,7,login,11,count);
+            let root=HiddenRootFrame {scope,active,recovering,
                 accepted:std::cell::Cell::new(None),registered:std::cell::Cell::new(None)};
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(view),focused:true,events,..Default::default()},|ui|{
                 ui.set_clip_rect(view);

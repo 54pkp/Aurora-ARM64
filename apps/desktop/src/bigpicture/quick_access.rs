@@ -12362,7 +12362,7 @@ fn steam_quick_settings_rows(
     let (airplane_disabled, wifi_disabled, bluetooth_disabled) =
         (Some(t!("Unavailable")), Some(t!("Unavailable")), Some(t!("Unavailable")));
     let bluetooth_navigation_available = accepts_quick_writes && !navigation_only
-        && bp.active && !bp.in_game() && bp.playback == Playback::Idle
+        && bp.active && !bp.in_game() && bp.playback == super::Playback::Idle
         && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.steam_id != 0
         && login != 0 && f.app.state.launch_epoch != 0 && f.app.state.playing.is_none()
         && f.app.state.launching.is_none() && !f.app.login.cancelling && f.app.login.signing_in.is_none()
@@ -12685,7 +12685,7 @@ fn steam_quick_settings_rows(
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if bluetooth_navigation_available && quick_settings::bluetooth_navigation_visible(&model, availability)
                 && accepts_quick_writes && rows.active && input_clear && !ctx.will_discard()
-                && !bp.in_game() && bp.playback == Playback::Idle && native_qam_uncovered(bp, &ctx)
+                && !bp.in_game() && bp.playback == super::Playback::Idle && native_qam_uncovered(bp, &ctx)
                 && f.app.state.phase == client::state::Phase::LoggedIn
                 && let Some(scope) = drag_scope
                 && scope.account == f.app.state.steam_id && scope.login == f.app.qam_identity_epochs().0

@@ -2,6 +2,7 @@
 use super::*;
 use client::pads::{GyroActivationCapability, GyroEditorCapabilities, ScopedGyroGate};
 use client::pads::gyro::{GyroActivation, activation_buttons};
+use super::super::controller_view::activation_label;
 
 pub(super) fn scope_for_document(base:serde_json::Value, doc:&LayoutDocument, cfg:&GameControllerConfig)->Option<serde_json::Value>{
     let (_,sets)=client::parse_vdf_summary(&doc.write());
@@ -19,24 +20,6 @@ fn inherited_mode(cfg:&GameControllerConfig, id:AppId, scope:&serde_json::Value)
     let old=client::pads::gyro_device_scope(scope).and_then(|base|NativeAxisGroup::desired(id,&cfg.native_axes,&base))
         .map(|t|GyroBehaviorMode::from_scoped(t.gyro_mode)).unwrap_or_default();
     if old!=GyroBehaviorMode::Inherit{old}else{cfg.gyro_behavior}
-}
-// The persisted StickTouch gate is driven by physical SDL trackpad contact.
-fn activation_caption_key(activation: GyroActivation) -> &'static str {
-    match activation {
-        GyroActivation::StickTouch => "Trackpad Touch",
-        other => other.label(),
-    }
-}
-
-pub(super) fn activation_label(gate:Option<ScopedGyroGate>)->String {
-    match gate {
-        None=>t!("Inherit").into(),
-        Some(g) if g.activation==GyroActivation::ButtonHold=>{
-            let button=activation_buttons().iter().find(|(_,mask)|*mask==g.button_mask).map(|(label,_)|i18n::tr(label)).unwrap_or(t!("Unknown"));
-            format!("{}: {}",t!("Button Hold"),button)
-        }
-        Some(g)=>i18n::tr(activation_caption_key(g.activation)).into(),
-    }
 }
 pub(super) fn saved_label(mode:GyroBehaviorMode,scope:&serde_json::Value,cfg:&GameControllerConfig,id:AppId)->String{
     if !is_set(scope){return mode.label().into();}
@@ -85,29 +68,6 @@ pub(super) fn can_write(ticket:&ScopedAxisEdit,next:ScopedAxisTuning)->bool{
 mod tests {
     use super::*;
     use client::pads::{GyroActivationCapabilities,GyroOutputCapability};
-    #[test]
-    fn w52_scoped_gyro_trackpad_caption_reuses_existing_locales() {
-        let key = activation_caption_key(GyroActivation::StickTouch);
-        for (locale, caption) in [
-            ("en", "Trackpad Touch"),
-            ("zh-CN", "触控板触摸"),
-            ("es", "Toque del panel táctil"),
-            ("fr", "Contact sur le pavé tactile"),
-            ("ru", "Касание трекпада"),
-        ] {
-            assert_eq!(i18n::tr_for_code(locale, key), caption);
-        }
-        for activation in [
-            GyroActivation::AlwaysOn,
-            GyroActivation::LeftTriggerPull,
-            GyroActivation::RightTriggerPull,
-            GyroActivation::BackPaddle,
-            GyroActivation::ButtonHold,
-        ] {
-            assert_eq!(activation_caption_key(activation), activation.label());
-        }
-    }
-
     #[test]
     fn w52_scoped_gyro_trackpad_caption_keeps_gate_and_capabilities() {
         let stored = serde_json::json!({"activation": "StickTouch", "button_mask": 0});

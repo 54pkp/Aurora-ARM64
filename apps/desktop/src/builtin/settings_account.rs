@@ -1720,7 +1720,7 @@ mod family_access_tests {
                 5 => group.shared.push(group.shared[19].clone()),
                 _ => group.shared_available = false,
             }
-            let app = &group.shared[19];
+            let app = &stale.family.as_ref().unwrap().shared[19];
             assert!(FamilyCopyCatalog::current(&state, 7, &stale)
                 .and_then(|catalog| catalog.row(&state, app)).is_none());
         }

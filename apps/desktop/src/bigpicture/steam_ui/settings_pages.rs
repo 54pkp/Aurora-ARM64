@@ -2868,6 +2868,8 @@ mod row_renderer {
     }
     use super::host::notification_provider;
     use super::{host::*, settings_paint::{self, RowColumn}};
+    use super::{storage_row_whole, storage_tab_compact_galley, storage_tab_full_readout,
+        storage_tab_neighbor, storage_tab_one_line, storage_tab_reach_height, storage_tab_readout_spans};
     use crate::bigpicture::steam_skin::SpPalette;
 
     // Native appearance is the same saved preference consumed by the shell;
@@ -5587,7 +5589,7 @@ mod row_renderer {
                                 let k = slider_fraction.unwrap_or_default();
                                 let left = r.left()+16.0*u; let right = (r.right()-16.0*u).max(left);
                                 let yy = start.y+label_g.size().y+12.0*u;
-                                p.line_segment([pos2(left,yy),pos2(right,yy)], Stroke::new(4.0*u,Color32::from_gray(76)));
+                                p.line_segment([pos2(left,yy),pos2(right,yy)], egui::Stroke::new(4.0*u,Color32::from_gray(76)));
                                 p.circle_filled(pos2(left+(right-left)*k.clamp(0.0,1.0),yy),7.0*u,Color32::from_gray(142));
                                 let _ = slider; // shape only: no registered focus or input.
                             } else {
@@ -5595,7 +5597,7 @@ mod row_renderer {
                                 let selector = Rect::from_min_size(pos2(r.right()-40.0*u,y),vec2(28.0*u,14.0*u));
                                 p.rect_filled(selector,paint::radius(2.0*u),Color32::from_gray(61));
                                 p.add(egui::Shape::line(vec![selector.center()+vec2(-5.0*u,-2.0*u),
-                                    selector.center()+vec2(0.0,2.0*u), selector.center()+vec2(5.0*u,-2.0*u)],Stroke::new(1.4*u,ink)));
+                                    selector.center()+vec2(0.0,2.0*u), selector.center()+vec2(5.0*u,-2.0*u)],egui::Stroke::new(1.4*u,ink)));
                             }
                             p.galley(pos2(start.x,r.bottom()-g.size().y-7.0*u),g,ink);
                             continue;
