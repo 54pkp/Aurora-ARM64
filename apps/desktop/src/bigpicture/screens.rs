@@ -12,6 +12,7 @@ pub(super) mod hub_reader;
 pub(super) mod library_search;
 mod library_search_entry;
 mod store_editions;
+mod store_shelf;
 mod friends_voice;
 mod group_voice;
 pub(super) mod account_privacy;
@@ -105,6 +106,10 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     let page = bp.page();
+    if bp.store_shelf_live.is_some() && !bp.stack.iter().any(|page|matches!(page,Page::StoreShelf(..))) {
+        bp.store_shelf_live=None;
+        with_store(f.app,f.actions,|store,_|store.close_native_shelf());
+    }
     if BigPicture::is_store_route(&page)
         && bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store)
     {
@@ -181,6 +186,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         #[cfg(target_os = "linux")]
         Page::Compatibility(id) => compatibility_page(bp, ui, f, top, id),
         Page::StoreApp(id) => store_app(bp, ui, f, top, id),
+        Page::StoreShelf(kind,visit) => store_shelf::page(bp,ui,f,top,kind,visit),
         Page::DiscoveryQueue(pos) => discovery_queue_page(bp, ui, f, top, pos),
         Page::Cart => cart_page(bp, ui, f, top),
         Page::Wishlist => wishlist_page(bp, ui, f, top),
@@ -15590,6 +15596,10 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
     }
     y += 72.0 * s + 44.0 * s;
+    let shelf_scope = if online && !f.app.demo && !f.app.exiting {
+        with_store(f.app,f.actions,|st,cx|st.native_shelf_scope(cx)).flatten()
+    }else{None};
+    let mut shown_shelves=std::collections::HashSet::new();
     let front = with_store(f.app, f.actions, |st, cx| st.front_for(cx)).flatten();
     match front {
         None if !online => {
@@ -15619,7 +15629,7 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             if !shown.values().any(|&visibility| visibility == Some(true)) {
                 if online && shown.values().any(Option::is_none) {
                     store_status_readout(ui, f, y, icons::STORE, t!("Loading…"), "");
-                    return y - top + 400.0 * s;
+                    y += 400.0 * s;
                 }
                 if !online {
                     store_link_notice(ui, f, y);
@@ -15644,14 +15654,19 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 order += 2;
                 y += 90.0 * s;
             }
-            for sec in sections.iter().filter(|s| !s.items.is_empty()).take(6) {
+            for sec in sections.iter().filter(|s| !s.items.is_empty()
+                || crate::builtin::store::NativeShelf::from_key(&s.id).is_some()).take(6) {
                 let mut seen = std::collections::BTreeSet::new();
                 let items: Vec<&store::Item> = sec.items.iter()
                     .filter(|i| ok(&i.app_id) && seen.insert(i.app_id)).collect();
-                if items.is_empty() {
-                    continue;
-                }
+                let full=crate::builtin::store::NativeShelf::from_key(&sec.id)
+                    .filter(|kind|shelf_scope.is_some() && shown_shelves.insert(*kind));
+                if items.is_empty() && full.is_none() { continue; }
                 heading(ui, f, &mut y, &sec.title);
+                if let Some(kind)=full && let Some(scope)=shelf_scope.as_ref() {
+                    if store_shelf::opener(bp,ui,f,&mut y,kind,scope) {return y-top;}
+                }
+                if items.is_empty() {continue;}
                 let key = format!("sec-{}", sec.id);
                 let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-sec", &sec.id, items[i].app_id)));
                 for (i, r, hit) in tiles {
@@ -15659,6 +15674,17 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 }
                 order += 1;
                 y += 90.0 * s;
+            }
+        }
+    }
+    // A genuinely empty/filtered preview is not the end of an advancing
+    // public query. Expose known section entrypoints even when the preview
+    // endpoint omitted a shelf. No unavailable card is fabricated.
+    if let Some(scope)=shelf_scope.as_ref() {
+        for kind in crate::builtin::store::NativeShelf::ALL {
+            if shown_shelves.insert(kind) {
+                heading(ui,f,&mut y,&kind.title());
+                if store_shelf::opener(bp,ui,f,&mut y,kind,scope) {return y-top;}
             }
         }
     }
@@ -15690,6 +15716,12 @@ fn store_app_buy_label(cart_add_ready: bool) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, r: Rect, hit: &Hit, order: usize, item: &store::Item, shown: Option<bool>, large: bool) {
+    store_tile_with_query_price(bp,ui,f,r,hit,order,item,shown,large,None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_tile_with_query_price(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, r: Rect, hit: &Hit,
+    order: usize, item: &store::Item, shown: Option<bool>, large: bool, query_price: Option<Option<&str>>) {
     use library_search_entry::{StoreLibraryProvenance as Source, store_library_provenance};
     if shown != Some(true) {
         return;
@@ -15699,7 +15731,9 @@ fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, r: Rect, hit: &Hi
         f.app.local.games.iter().any(|game| game.app_id == item.app_id));
     let owned = source == Source::CurrentLicense;
     let priced = online && source == Source::NotInCurrentCatalog;
-    let price = if owned || priced { store_tile_price(owned, &item.price) }
+    let price = if owned { store_tile_price(true,&item.price) }
+        else if priced { query_price.map_or_else(||store_tile_price(false,&item.price),
+            |price|price.unwrap_or_default().to_owned()) }
         else { t!("License not confirmed").to_owned() };
     let color = if owned { f.t.online } else { f.t.text_dim };
     // Do not hand an HTTP artwork URL to the image loader in cache-only mode.
