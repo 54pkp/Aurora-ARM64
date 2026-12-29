@@ -73,26 +73,95 @@ impl LibraryStorageBreakdown {
 /// Missing category folders count as `0` bytes. Symlinks and Windows reparse
 /// points are never followed, including at `<library>` or `<library>/steamapps`.
 pub fn library_storage_breakdown(library: &Path) -> LibraryStorageBreakdown {
-    read_library_snapshot(library, |apps| measured_breakdown(library, apps, &[]))
+    read_library_snapshot(library, |apps| measured_breakdown(library, apps, &[], None))
         .unwrap_or_else(|| LibraryStorageBreakdown { library: library.to_owned(), ..Default::default() })
 }
 
-fn measured_breakdown(library: &Path, apps: &Path, installed: &[AppId]) -> LibraryStorageBreakdown {
+type AppDirectorySizes = Vec<(AppId, u64)>;
+
+#[derive(Default)]
+struct AuxiliaryAppDirectories {
+    shader_cache: AppDirectorySizes,
+    compatdata: AppDirectorySizes,
+    workshop: AppDirectorySizes,
+}
+
+fn measured_breakdown(
+    library: &Path,
+    apps: &Path,
+    installed: &[AppId],
+    app_dirs: Option<&mut AuxiliaryAppDirectories>,
+) -> LibraryStorageBreakdown {
     let common = apps.join("common");
     let (games_bytes, dlc_bytes) = measure_games(&common, installed);
+    let (shader_dirs, compat_dirs, workshop_dirs) = match app_dirs {
+        Some(dirs) => (
+            Some(&mut dirs.shader_cache),
+            Some(&mut dirs.compatdata),
+            Some(&mut dirs.workshop),
+        ),
+        None => (None, None, None),
+    };
     LibraryStorageBreakdown {
         library: library.to_owned(),
         games_bytes,
         dlc_bytes,
         soundtracks_bytes: dir_size_no_symlinks(&apps.join("music")),
-        shader_cache_bytes: dir_size_no_symlinks(&apps.join("shadercache")),
-        compat_prefixes_bytes: dir_size_no_symlinks(&apps.join("compatdata")),
+        shader_cache_bytes: measure_auxiliary_category(&apps.join("shadercache"), shader_dirs),
+        compat_prefixes_bytes: measure_auxiliary_category(&apps.join("compatdata"), compat_dirs),
         workshop_bytes: {
             let parent = apps.join("workshop");
-            if is_real_dir(&parent) { dir_size_no_symlinks(&parent.join("content")) } else { 0 }
+            // Checking just the final directory would cross a redirected parent.
+            if is_real_dir(&parent) {
+                measure_auxiliary_category(&parent.join("content"), workshop_dirs)
+            } else {
+                0
+            }
         },
         free_space_bytes: fs4::available_space(apps).ok(),
     }
+}
+
+// Attribute the same file observations that produce the category total. Do
+// not start another walk at an App directory: that would not only resample
+// files, but also reset the depth limit and the directory-identity guard.
+fn measure_auxiliary_category(root: &Path, app_dirs: Option<&mut AppDirectorySizes>) -> u64 {
+    let Some(app_dirs) = app_dirs else {
+        return dir_size_no_symlinks(root);
+    };
+    // Keep separate physical directories with the same numeric ID (e.g. 2 and
+    // 0002), preserving orphan directory counts and summing installed rows.
+    let mut folders = std::collections::BTreeMap::<String, (AppId, u64)>::new();
+    let (total, _) = measure_files(root, |path, bytes| {
+        if bytes == 0 {
+            // Empty or zero-byte-only directories did not produce an App row.
+            return;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            return;
+        };
+        let mut components = relative.components();
+        let (Some(std::path::Component::Normal(folder)), Some(std::path::Component::Normal(_))) =
+            (components.next(), components.next())
+        else {
+            // A file directly under the category belongs only to its total.
+            return;
+        };
+        let Some(name) = folder.to_str() else {
+            return;
+        };
+        if let Some((_, sum)) = folders.get_mut(name) {
+            *sum = sum.saturating_add(bytes);
+        } else if name.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(app_id) = name.parse::<AppId>()
+            && app_id != 0
+        {
+            folders.insert(name.to_owned(), (app_id, bytes));
+        }
+    });
+    *app_dirs = folders.into_values().collect();
+    app_dirs.sort_unstable_by_key(|&(app_id, _)| app_id);
+    total
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -367,7 +436,8 @@ pub fn library_detailed_storage(
 }
 
 fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId]) -> LibraryDetailedStorage {
-    let breakdown = measured_breakdown(library, steamapps, installed_app_ids);
+    let mut app_dirs = AuxiliaryAppDirectories::default();
+    let breakdown = measured_breakdown(library, steamapps, installed_app_ids, Some(&mut app_dirs));
     let mut per_game: std::collections::BTreeMap<AppId, PerGameStorageBreakdown> =
         std::collections::BTreeMap::new();
     let mut orphaned = OrphanedStorageSummary::default();
@@ -375,40 +445,7 @@ fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId]) ->
     let installed_set: std::collections::HashSet<AppId> =
         installed_app_ids.iter().copied().collect();
 
-    let scan_numeric_subdirs = |parent: &Path| -> Vec<(AppId, u64)> {
-        if !is_real_dir(parent) {
-            return Vec::new();
-        }
-        let Ok(entries) = fs::read_dir(parent) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            if let Ok(ft) = entry.file_type()
-                && ft.is_symlink()
-            {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(app_id) = name_str.parse::<AppId>() else {
-                continue;
-            };
-            if app_id == 0 {
-                continue;
-            }
-            let bytes = dir_size_no_symlinks(&entry.path());
-            if bytes > 0 {
-                out.push((app_id, bytes));
-            }
-        }
-        out.sort_by_key(|(id, _)| *id);
-        out
-    };
-
-    for (app_id, bytes) in scan_numeric_subdirs(&steamapps.join("shadercache")) {
+    for (app_id, bytes) in app_dirs.shader_cache {
         if installed_set.contains(&app_id) {
             let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
                 app_id,
@@ -421,7 +458,7 @@ fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId]) ->
         }
     }
 
-    for (app_id, bytes) in scan_numeric_subdirs(&steamapps.join("compatdata")) {
+    for (app_id, bytes) in app_dirs.compatdata {
         if installed_set.contains(&app_id) {
             let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
                 app_id,
@@ -434,14 +471,7 @@ fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId]) ->
         }
     }
 
-    // Checking only the final "content" directory would traverse a redirected workshop parent.
-    let workshop = steamapps.join("workshop");
-    let workshop_entries = if is_real_dir(&workshop) {
-        scan_numeric_subdirs(&workshop.join("content"))
-    } else {
-        Vec::new()
-    };
-    for (app_id, bytes) in workshop_entries {
+    for (app_id, bytes) in app_dirs.workshop {
         if installed_set.contains(&app_id) {
             let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
                 app_id,
@@ -1474,5 +1504,99 @@ mod tests {
         assert_eq!(detailed.orphaned.orphaned_compat_bytes, 700);
         assert_eq!(detailed.orphaned.total_bytes(), 1000);
         assert_eq!(detailed.orphaned.total_dirs(), 2);
+    }
+
+    #[test]
+    fn detailed_auxiliary_totals_include_unattributed_files_without_creating_app_rows() {
+        let tmp = TempDir::new("detailed-single-app-walk");
+        let lib = tmp.path().join("Lib");
+        let apps = lib.join("steamapps");
+
+        write_bytes(&apps.join("shadercache/100/main.foz"), 11);
+        write_bytes(&apps.join("shadercache/0100/nested/main.foz"), 13);
+        write_bytes(&apps.join("shadercache/9/old.foz"), 17);
+        write_bytes(&apps.join("shadercache/2/old.foz"), 19);
+        write_bytes(&apps.join("shadercache/0002/old.foz"), 5);
+        write_bytes(&apps.join("shadercache/misc/100/data"), 23);
+        write_bytes(&apps.join("shadercache/700"), 29);
+        write_bytes(&apps.join("shadercache/0/data"), 31);
+        write_bytes(&apps.join("shadercache/+100/data"), 37);
+        write_bytes(&apps.join("shadercache/4294967296/data"), 41);
+        write_bytes(&apps.join("shadercache/8/zero"), 0);
+        fs::create_dir_all(apps.join("shadercache/3")).unwrap();
+
+        write_bytes(&apps.join("compatdata/100/pfx/a"), 43);
+        write_bytes(&apps.join("compatdata/9/pfx/old"), 47);
+        write_bytes(&apps.join("compatdata/flat"), 53);
+        write_bytes(&apps.join("workshop/content/100/item/a"), 59);
+        write_bytes(&apps.join("workshop/content/9/item/old"), 61);
+        write_bytes(&apps.join("workshop/content/777"), 67);
+        write_bytes(&apps.join("workshop/downloads/100/staging"), 71);
+
+        let detailed = library_detailed_storage(&lib, &[100, 700, 777, 8, 3]);
+        let summary = library_storage_breakdown(&lib);
+        assert_eq!(detailed.breakdown.shader_cache_bytes, 226);
+        assert_eq!(detailed.breakdown.compat_prefixes_bytes, 143);
+        assert_eq!(detailed.breakdown.workshop_bytes, 187);
+        assert_eq!(detailed.breakdown.used_bytes(), summary.used_bytes());
+        assert_eq!(detailed.per_game.keys().copied().collect::<Vec<_>>(), [100]);
+        let row = detailed.per_game[&100];
+        assert_eq!(
+            (row.shader_cache_bytes, row.compatdata_bytes, row.workshop_bytes),
+            (24, 43, 59),
+        );
+        assert_eq!(detailed.orphaned.orphaned_shader_apps, [2, 2, 9]);
+        assert_eq!(detailed.orphaned.orphaned_shader_bytes, 41);
+        assert_eq!(detailed.orphaned.orphaned_compat_apps, [9]);
+        assert_eq!(detailed.orphaned.orphaned_compat_bytes, 47);
+        assert_eq!(detailed.orphaned.total_dirs(), 4);
+    }
+
+    #[test]
+    fn detailed_app_does_not_reset_category_depth_limit() {
+        let tmp = TempDir::new("detailed-single-depth");
+        let lib = tmp.path().join("Lib");
+        let root = lib.join("steamapps/shadercache");
+        let mut last_allowed = root.join("100");
+        for _ in 1..MAX_DIR_WALK_DEPTH {
+            last_allowed.push("d");
+        }
+        write_bytes(&root.join("cache.bin"), 5);
+        write_bytes(&last_allowed.join("observed"), 7);
+        write_bytes(&last_allowed.join("d/not-observed"), 113);
+
+        let detailed = library_detailed_storage(&lib, &[100]);
+        assert_eq!(detailed.breakdown.shader_cache_bytes, 12);
+        assert_eq!(detailed.per_game[&100].shader_cache_bytes, 7);
+        // The old second walk from App 100 would have included 113 extra
+        // bytes because its depth started one directory below the category.
+        assert_eq!(detailed.orphaned.total_bytes(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detailed_walk_skips_links_without_using_their_app_ids() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("detailed-single-links");
+        let lib = tmp.path().join("Lib");
+        let apps = lib.join("steamapps");
+        let outside = tmp.path().join("unrelated-synthetic");
+        write_bytes(&outside.join("content/100/other"), 113);
+        write_bytes(&apps.join("shadercache/100/same-app"), 17);
+        symlink(&outside, apps.join("shadercache/9")).unwrap();
+        symlink(&outside, apps.join("workshop")).unwrap();
+        symlink(
+            outside.join("content/100/other"),
+            apps.join("shadercache/100/link"),
+        )
+        .unwrap();
+
+        let detailed = library_detailed_storage(&lib, &[100]);
+        assert_eq!(detailed.breakdown.shader_cache_bytes, 17);
+        assert_eq!(detailed.per_game[&100].shader_cache_bytes, 17);
+        assert!(detailed.orphaned.orphaned_shader_apps.is_empty());
+        assert_eq!(detailed.breakdown.workshop_bytes, 0);
+        assert_eq!(detailed.per_game[&100].workshop_bytes, 0);
     }
 }
