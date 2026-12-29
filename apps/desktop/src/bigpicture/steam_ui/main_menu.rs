@@ -491,6 +491,8 @@ struct RunningRootOwner {
 /// Local to one opened Menu, never shared with the power/quit confirmation path.
 #[derive(Default)]
 pub(crate) struct MainMenuSelection {
+    // Unlike row receipts, the opener's logical owner survives B/Left and
+    // the host's per-view reset within this same Menu instance.
     running_root_owner: Option<RunningRootOwner>,
     stamp: Option<MenuPresentation>,
     // A logical focus witness is not an activation receipt. It survives an
@@ -502,7 +504,9 @@ pub(crate) struct MainMenuSelection {
 
 impl MainMenuSelection {
     pub(crate) fn clear(&mut self) {
-        self.running_root_owner = None;
+        // Menu::set_view clears on either side of a pane change. A restored
+        // fixed opener ID still needs to be checked against its old launch.
+        // This logical identity is never a selection or pointer receipt.
         self.recording_focus = None;
         self.clear_presentation();
     }
@@ -842,16 +846,20 @@ pub(crate) fn draw_with_shortcut(
     }
 
     let running_panel = running_panel && (model.running_game.is_some() || !local_rows.is_empty());
-    if active && !running_panel {
-        selection.observe_running_root(
-            model.running_game.as_ref().map(|game| RunningRootOwner {
-                owner: scope.owner,
-                login: scope.login,
-                playing_revision: scope.playing_revision,
-                app: game.app_id,
-            }),
-            focus,
-        );
+    if active && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard() {
+        let owner = model.running_game.as_ref().map(|game| RunningRootOwner {
+            owner: scope.owner,
+            login: scope.login,
+            playing_revision: scope.playing_revision,
+            app: game.app_id,
+        });
+        if !running_panel {
+            selection.observe_running_root(owner, focus);
+        } else if selection.running_root_owner.is_none() {
+            // Returning from a directly restored RunningGame pane should
+            // inherit its first live owner, not whichever game is next.
+            selection.running_root_owner = owner;
+        }
     }
     let right_width = if running_panel {
         running_controls_width(layout.bounds, s)
@@ -1420,6 +1428,67 @@ mod tests {
         assert_eq!(frame(Some(43), restart, Some(Dir::Up), false, false), (None, stay));
         let exited = MainMenuScope { playing_revision: 15, ..restart };
         assert_eq!(frame(None, exited, None, false, true), (None, home));
+    }
+
+    #[test]
+    fn w52_running_back_only_restores_the_opener_for_the_same_launch() {
+        let root = running_game_item_id();
+        let home = main_menu_item_id("home");
+        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+        for (direct, next_app, next_scope) in [
+            (false, Some(42), scope),
+            (false, Some(42), MainMenuScope { playing_revision: 5, ..scope }),
+            (true, Some(43), MainMenuScope { playing_revision: 5, ..scope }),
+            (true, Some(42), MainMenuScope { owner: 5, login: 6, ..scope }),
+            (false, None, MainMenuScope { playing_revision: 5, ..scope }),
+        ] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(19.0, 13.0), vec2(1024.0, 640.0));
+            let model = |app: Option<AppId>| MainMenuModel {
+                running_game: app.map(|app_id| MainMenuRunningGame {
+                    app_id, name: "Same synthetic title".into(), icon_uri: None, in_game: true,
+                    notes_available: false, recording_available: false,
+                    recording: None, can_switch_windows: false,
+                }),
+                ..sample_idle_model(MainMenuRoute::Home)
+            };
+            let mut selection = MainMenuSelection::default();
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let frame = |selection: &mut MainMenuSelection, focus: &mut Focus,
+                         scroll: &mut Scroller, model: &MainMenuModel, scope, right, press| {
+                let mut result = None;
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, press, |_| false, true);
+                    result = draw(focus, scroll, selection, scope, ui, screen, 1.5, 1.0,
+                        0.0, false, true, true, right, model, None).0;
+                }).textures_delta.clear();
+                result
+            };
+            if !direct {
+                focus.current = Some(root);
+                assert_eq!(frame(&mut selection, &mut focus, &mut scroll,
+                    &model(Some(42)), scope, false, false), None);
+                selection.clear();
+            }
+            focus = Focus::default();
+            focus.current = Some(main_menu_item_id("resume-game"));
+            assert_eq!(frame(&mut selection, &mut focus, &mut scroll,
+                &model(Some(42)), scope, true, false), None);
+            // The actual B handler changes views before the next draw and
+            // restores the fixed opener ID. It must not transfer its owner.
+            selection.clear();
+            focus = Focus::default();
+            focus.current = Some(root);
+            scroll = Scroller::default();
+            let same = next_app == Some(42) && next_scope == scope;
+            assert_eq!(frame(&mut selection, &mut focus, &mut scroll,
+                &model(next_app), next_scope, false, true), None);
+            assert_eq!(focus.current, Some(if same { root } else { home }));
+            assert_eq!(frame(&mut selection, &mut focus, &mut scroll,
+                &model(next_app), next_scope, false, false), None);
+            assert_eq!(focus.current, Some(if same { root } else { home }));
+        }
     }
 
     #[test]
