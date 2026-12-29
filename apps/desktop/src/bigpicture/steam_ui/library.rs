@@ -3704,6 +3704,20 @@ impl LibraryGridPlan {
 
     fn index_of(&self, id: Id) -> Option<usize> { self.index.get(&id).copied() }
 
+    /// Resolve a controller-owned return only after the old view and focus have
+    /// been checked. An empty projection cannot supply an ordinal or neighbor:
+    /// use the anchor from the last nonempty frame if the original ID is gone.
+    fn resume_after_empty(
+        &self, old: &LibraryGridFocusObservation, current: Option<Id>, by_pointer: bool,
+    ) -> Option<(Id, usize)> {
+        let original = old.after_empty(current, by_pointer)?;
+        if let Some(index) = self.index_of(original) {
+            return Some((original, index));
+        }
+        let replacement = old.anchor.as_ref()?.replacement(Some(original), self.ids.len(), |i| self.ids[i])?;
+        self.index_of(replacement).map(|index| (replacement, index))
+    }
+
     fn row_range(&self, start: usize, end: usize) -> std::ops::Range<usize> {
         let first = |row| self.rows.get(row).map_or(self.ids.len(), |&(i, _)| i);
         first(start)..first(end)
@@ -3928,11 +3942,13 @@ fn draw_capsule_grid(
     let manual_scroll = reported_scroll || manual_tail;
     let mut focused = bp.focus.current.and_then(|id| plan.index_of(id).map(|index| (id, index)));
     let pointer_gesture = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
-    let resumed = if focused.is_none() && interactive && !bp.focus.moved && !pointer_gesture
+    // The host can still hold the original ID when an empty body has no
+    // controls. Treat that case as a return too: the empty frame may have
+    // reset the page scroller, even if the ID and row have not moved.
+    let resumed = if interactive && !bp.focus.moved && !pointer_gesture
         && !input.x && !input.y && !input.lb && !input.rb && !input.lt && !input.rt
     {
-        old.as_ref().and_then(|old| old.after_empty(bp.focus.current, bp.focus.by_pointer))
-            .and_then(|id| plan.index_of(id).map(|index| (id, index)))
+        old.as_ref().and_then(|old| plan.resume_after_empty(old, bp.focus.current, bp.focus.by_pointer))
     } else {
         None
     };
@@ -7661,6 +7677,146 @@ mod tests {
         assert_eq!(bp.focus.current, Some(picked.focus_id));
         assert_eq!(frame(&mut bp, &model, false), None);
         assert_eq!(frame(&mut bp, &model, true), Some(LibraryAction::OpenGame(picked.app_id)));
+    }
+
+    #[test]
+    fn w52_grid_empty_return_recovers_middle_and_back_rows_before_confirming() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let state = w41_fixture_identity();
+        let (mut full, cols, stride) = multirow_fixture(view);
+        full.active_filter_count = 1;
+        let ordinal = cols * 5 + 1;
+        let original = full.games[ordinal].focus_id;
+        let successor = full.games[ordinal + 1].focus_id;
+        let predecessor = full.games[ordinal - 1].focus_id;
+        let mut empty = full.clone();
+        empty.games.clear();
+
+        for case in ["same", "reordered", "next", "previous", "ordinal", "clamped", "retained"] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(original);
+            bp.scroller("page").pos = 5.0 * stride;
+            bp.scroller("page").target = 5.0 * stride;
+            let frame = |bp: &mut BigPicture, model: &LibraryModel, confirm| {
+                w41_capsule_frame(&ctx, bp, view, 1.0, model, &state, false, confirm)
+            };
+            assert_eq!(frame(&mut bp, &full, false), None, "{case}");
+            assert_eq!(frame(&mut bp, &empty, false), None, "{case}");
+            // The real host clamps the empty body's content to one viewport.
+            // Simulate that boundary, then let the actual grid request reveal.
+            bp.scroller("page").pos = 0.0;
+            bp.scroller("page").target = 0.0;
+            if case == "retained" {
+                // A direct logical return can retain the ID, but not its scroll.
+                bp.focus.current = Some(original);
+            }
+
+            let mut refill = full.clone();
+            let expected = match case {
+                "same" | "retained" => original,
+                "reordered" => {
+                    refill.games.rotate_right(cols);
+                    original
+                }
+                "next" | "previous" | "ordinal" | "clamped" => {
+                    refill.games.remove(ordinal);
+                    if case != "next" { refill.games.remove(ordinal); }
+                    if case == "ordinal" || case == "clamped" {
+                        refill.games.remove(ordinal - 1);
+                    }
+                    match case {
+                        "next" => {
+                            refill.games.rotate_right(cols);
+                            assert_ne!(refill.games[ordinal].focus_id, successor);
+                            successor
+                        }
+                        "previous" => {
+                            refill.games.rotate_left(cols);
+                            predecessor
+                        }
+                        "ordinal" => refill.games[ordinal].focus_id,
+                        "clamped" => {
+                            refill.games.truncate(cols * 4 + 1);
+                            refill.games.last().unwrap().focus_id
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let game = refill.games.iter().find(|game| game.focus_id == expected).unwrap();
+            assert_ne!(refill.games[0].focus_id, expected, "{case}");
+            assert_eq!(frame(&mut bp, &refill, true), None, "old A crossed empty view: {case}");
+            assert_eq!(bp.focus.current, Some(expected), "{case}");
+            let target = bp.scroller("page").target;
+            assert!(target > 0.0, "hidden target was not revealed: {case}");
+            bp.scroller("page").pos = target;
+            assert_eq!(frame(&mut bp, &refill, false), None, "{case}");
+            assert!(view.contains_rect(bp.focus.focused().unwrap().0), "{case}");
+            assert_eq!(frame(&mut bp, &refill, true), Some(LibraryAction::OpenGame(game.app_id)),
+                "only a fresh edge on the settled target may dispatch: {case}");
+        }
+    }
+
+    #[test]
+    fn w52_grid_empty_return_does_not_restore_retired_view_owners() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let (mut full, cols, _) = multirow_fixture(view);
+        full.active_filter_count = 1;
+        let original = full.games[cols * 4 + 1].focus_id;
+        let mut empty = full.clone();
+        empty.games.clear();
+        for boundary in ["visit", "tab", "login", "loading", "offline"] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let state = w41_fixture_identity();
+            bp.focus.current = Some(original);
+            let frame = |bp: &mut BigPicture, model: &LibraryModel, state: &client::state::State| {
+                w41_capsule_frame(&ctx, bp, view, 1.0, model, state, false, false)
+            };
+            assert_eq!(frame(&mut bp, &full, &state), None);
+            assert_eq!(frame(&mut bp, &empty, &state), None);
+            let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
+            assert!(ctx.data(|d| d.get_temp::<LibraryGridFocusObservation>(key)).unwrap().empty);
+            let mut changed = empty.clone();
+            let mut later = w41_fixture_identity();
+            match boundary {
+                "visit" => changed.filter_scope.as_mut().unwrap().visit += 1,
+                "tab" => changed.active_tab = LibraryTab::Installed,
+                "login" => later.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 5 }),
+                "loading" => changed.loading_library = true,
+                "offline" => changed.offline_library_empty = true,
+                _ => unreachable!(),
+            }
+            assert_eq!(frame(&mut bp, &changed, &later), None, "{boundary}");
+            assert!(ctx.data(|d| d.get_temp::<LibraryGridFocusObservation>(key)).is_none(), "{boundary}");
+            // Even coming back to the initial scope cannot resurrect an anchor
+            // after another view painted a real empty frame.
+            assert_eq!(frame(&mut bp, &full, &state), None, "{boundary}");
+            assert_ne!(bp.focus.current, Some(original), "{boundary}");
+        }
+    }
+
+    #[test]
+    fn w52_grid_empty_return_respects_pointer_owned_focus_and_toolbar_choices() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let (mut model, cols, stride) = multirow_fixture(view);
+        let at = cols * 3 + 1;
+        let ids: Vec<_> = model.games.iter().map(|game| game.focus_id).collect();
+        let original = ids[at];
+        let observation = LibraryGridFocusObservation {
+            scope: Some(LibraryGridFocusScope { parent: model.filter_scope.unwrap(), login: 4 }),
+            tab: model.active_tab, collection: None, focused: Some((original, 3.0 * stride)),
+            geometry: None, anchor: super::super::super::screens::library_search::GridAnchor::at(at, ids.len(), |i| ids[i]),
+            revealing: None, opened_detail: false, manual_owner: None, empty: true,
+        };
+        model.games.remove(at);
+        let plan = LibraryGridPlan::build(&model, cols, stride, None, false, None, None);
+        assert_eq!(plan.resume_after_empty(&observation, Some(original), true), None);
+        assert_eq!(plan.resume_after_empty(&observation, Some(model.active_tab.id()), false), None);
+        assert_eq!(plan.resume_after_empty(&observation, Some(ids[at + 1]), false), None);
+        assert_eq!(plan.resume_after_empty(&observation, Some(original), false), Some((ids[at + 1], at)));
     }
 
     #[test]
