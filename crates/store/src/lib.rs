@@ -6,6 +6,7 @@
 
 pub mod browse;
 pub mod disk;
+pub mod edition_options;
 pub mod gift;
 pub mod events;
 pub mod itad;
@@ -132,6 +133,8 @@ pub struct Details {
     pub is_free: bool,
     pub price: Option<Price>,
     pub price_text: Option<String>,
+    /// Regional browse-only options. Use `for_current` before displaying them.
+    pub edition_options: edition_options::EditionOptions,
     pub screenshots: Vec<Screenshot>,
     pub requirements_min: Vec<html::Block>,
     pub requirements_rec: Vec<html::Block>,
@@ -451,6 +454,7 @@ impl StoreClient {
             .query(&[("appids", id.to_string()), ("cc", self.country.clone()), ("l", self.language.clone())]);
         let mut raw: HashMap<String, RawEnvelope> = self.cached_json(req, max_age).await?;
         let d = raw.remove(&id.to_string()).filter(|e| e.success).and_then(|e| e.data).ok_or(Error::NotFound(id))?;
+        let edition_options = edition_options::EditionOptions::from_app_details(id, &self.country, &d);
         let (min, rec) = match d.pc_requirements {
             serde_json::Value::Object(m) => (
                 m.get("minimum").and_then(|v| v.as_str()).map(requirements).unwrap_or_default(),
@@ -476,13 +480,9 @@ impl StoreClient {
             release_date: d.release_date.as_ref().map(|r| r.date.clone()).unwrap_or_default(),
             coming_soon: d.release_date.map(|r| r.coming_soon).unwrap_or(false),
             is_free: d.is_free,
-            price_text: d.price_overview.as_ref().map(|p| p.final_formatted.clone()),
-            price: d.price_overview.map(|p| Price {
-                initial: Some(p.initial),
-                final_: Some(p.final_),
-                discount: p.discount_percent.min(100),
-                currency: p.currency,
-            }),
+            price_text: d.price_overview.as_ref().and_then(RawPrice::formatted),
+            price: d.price_overview.map(RawPrice::into_price),
+            edition_options,
             screenshots: d
                 .screenshots
                 .into_iter()
@@ -971,6 +971,10 @@ struct RawEnvelope {
 
 #[derive(Deserialize)]
 struct RawDetails {
+    // Non-authoritative for legacy details; the browse-only edition projector
+    // uses a present value to cross-check the requested AppID.
+    #[serde(default)]
+    steam_appid: serde_json::Value,
     #[serde(default, deserialize_with = "null_default")]
     name: String,
     #[serde(rename = "type", default, deserialize_with = "null_default")]
@@ -1029,6 +1033,8 @@ struct RawDetails {
 struct RawPackageGroup {
     #[serde(default, deserialize_with = "null_default")]
     name: String,
+    #[serde(default)]
+    title: serde_json::Value,
     #[serde(default, deserialize_with = "null_default")]
     subs: Vec<RawSub>,
 }
@@ -1037,6 +1043,12 @@ struct RawPackageGroup {
 struct RawSub {
     #[serde(default, deserialize_with = "u32_str_or_num")]
     packageid: u32,
+    #[serde(default)]
+    option_text: serde_json::Value,
+    #[serde(default)]
+    price_in_cents_with_discount: serde_json::Value,
+    #[serde(default)]
+    currency: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -1065,14 +1077,36 @@ struct RawRelease {
 struct RawPrice {
     #[serde(default, deserialize_with = "null_default")]
     currency: String,
-    #[serde(default, deserialize_with = "u64_str_or_num")]
-    initial: u64,
-    #[serde(rename = "final", default, deserialize_with = "u64_str_or_num")]
-    final_: u64,
+    #[serde(default, deserialize_with = "detail_amount")]
+    initial: Option<u64>,
+    #[serde(rename = "final", default, deserialize_with = "detail_amount")]
+    final_: Option<u64>,
     #[serde(default, deserialize_with = "u8_str_or_num")]
     discount_percent: u8,
     #[serde(default, deserialize_with = "null_default")]
     final_formatted: String,
+}
+
+fn detail_amount<'de, D>(d: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(edition_options::unsigned(&serde_json::Value::deserialize(d)?))
+}
+
+impl RawPrice {
+    fn formatted(&self) -> Option<String> {
+        (!self.final_formatted.trim().is_empty()).then(|| self.final_formatted.clone())
+    }
+
+    fn into_price(self) -> Price {
+        Price {
+            initial: self.initial,
+            final_: self.final_,
+            discount: self.discount_percent.min(100),
+            currency: self.currency,
+        }
+    }
 }
 #[derive(Deserialize)]
 struct RawShot {
@@ -1167,6 +1201,48 @@ mod tests {
         let sale = Price { initial: Some(1000), final_: Some(500), discount: 50, currency: "EUR".into() };
         assert!(!sale.label().is_empty());
         assert!(sale.original_label().is_some());
+    }
+
+    #[test]
+    fn w52_app_details_only_explicit_final_amount_becomes_zero() {
+        use serde_json::json;
+        for (raw, expected_amount, expected_text) in [
+            (json!({}), None, None),
+            (json!({"initial":450,"final":null}), None, None),
+            (json!({"final":-1}), None, None),
+            (json!({"final":"malformed"}), None, None),
+            (json!({"final":false,"final_formatted":"$4.50"}), None, Some("$4.50")),
+            (json!({"final_formatted":"$4.50"}), None, Some("$4.50")),
+            (json!({"final":0}), Some(0), None),
+            (json!({"final":"0"}), Some(0), None),
+            (json!({"final":450,"currency":"USD"}), Some(450), None),
+        ] {
+            let raw: super::RawPrice = serde_json::from_value(raw).unwrap();
+            assert_eq!(raw.formatted().as_deref(), expected_text);
+            let price = raw.into_price();
+            assert_eq!(price.final_, expected_amount);
+            if expected_amount.is_none() {
+                assert!(price.label().is_empty());
+            } else if expected_amount == Some(0) {
+                assert_eq!(price.label(), "Free");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_app_details_free_flag_is_separate_from_a_missing_amount() {
+        let synthetic = serde_json::json!({
+            "42":{"success":true,"data":{"is_free":true,"price_overview":{"currency":"USD"}}},
+            "43":{"success":true,"data":{"is_free":false,"price_overview":{"currency":"USD","final":0}}},
+            "44":{"success":true,"data":{"is_free":true}}
+        });
+        let d: std::collections::HashMap<String, super::RawEnvelope> = serde_json::from_value(synthetic).unwrap();
+        assert!(d["42"].data.as_ref().unwrap().is_free);
+        assert_eq!(d["42"].data.as_ref().unwrap().price_overview.as_ref().unwrap().final_, None);
+        assert!(!d["43"].data.as_ref().unwrap().is_free);
+        assert_eq!(d["43"].data.as_ref().unwrap().price_overview.as_ref().unwrap().final_, Some(0));
+        assert!(d["44"].data.as_ref().unwrap().is_free);
+        assert!(d["44"].data.as_ref().unwrap().price_overview.is_none());
     }
 
     #[test]
@@ -1303,8 +1379,8 @@ mod tests {
         assert_eq!(d.package_groups[0].subs[0].packageid, 707693);
         assert_eq!(d.dlc, vec![2868390, 3000001]);
         let price = d.price_overview.unwrap();
-        assert_eq!(price.initial, 2200);
-        assert_eq!(price.final_, 1760);
+        assert_eq!(price.initial, Some(2200));
+        assert_eq!(price.final_, Some(1760));
         assert_eq!(price.discount_percent, 20);
         assert_eq!(d.metacritic.unwrap().score, 77);
         assert_eq!(d.recommendations.unwrap().total, 85432);
