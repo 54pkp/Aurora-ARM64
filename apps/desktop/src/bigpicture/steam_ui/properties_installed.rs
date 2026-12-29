@@ -898,31 +898,66 @@
                     _ => size,
                 }
             };
-            if odin_body {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let tool_fixture = qa_tool_properties::enabled(id);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let tool_fixture = false;
+            let compact_manage = installed_compact_manage(steam_launcher, !secondary,
+                owned.as_ref().map(|app| app.kind.as_str()),
+                copy_live && !busy && !running && has_manage_snapshot && allow_scoped_panel
+                    && properties_owner.is_some(), tool_fixture);
+            // Keep the actual management opener ID/child unchanged. Its compact
+            // face shares the installation-size band rather than adding a
+            // third root card. Paint/register it after Move and Verify so the
+            // normal rail A still enters those body controls first.
+            let mut manage_option = None;
+            if odin_body || compact_manage {
                 let p = ui.painter().with_clip_rect(clip);
+                let band_top = y;
                 let lbl = format!("{}: ", t!("Size of installation"));
                 let font = w::font(SpTypography::ACTIVITY_META * s);
                 let value_font = w::font_medium(SpTypography::ACTIVITY_META * s);
+                let option = (compact_manage && panel.is_none()).then(|| {
+                    let label = t!("Manage");
+                    let font = w::font(SpTypography::FIELD_LABEL * s);
+                    let (option_width, alongside) = installed_manage_option_width(
+                        width, paint::text_width(&p, label, font.clone()), s, hit_floor);
+                    let mut job = egui::text::LayoutJob::simple(label.to_owned(), font,
+                        Color32::PLACEHOLDER, (option_width - 16.0 * s).max(1.0));
+                    job.wrap.break_anywhere = true;
+                    let galley = p.layout_job(job);
+                    let option_height = (galley.size().y + 12.0 * s).max(40.0 * s).max(hit_floor);
+                    (option_width, option_height, alongside, galley)
+                });
+                let size_width = option.as_ref().filter(|(_, _, alongside, _)| *alongside)
+                    .map_or(width, |(option_width, _, _, _)| (width - option_width - 12.0 * s).max(1.0));
                 let lbl_w = paint::text_width(&p, &lbl, font.clone());
-                let value_w = (width - lbl_w - 5.0 * s).max(1.0);
+                let value_w = (size_width - lbl_w - 5.0 * s).max(1.0);
                 let h = 24.0 * s;
-                if lbl_w <= width * 0.45
+                if lbl_w <= size_width * 0.45
                     && paint::text_width(&p, &storage, value_font.clone()) <= value_w
                 {
                     paint::line(&p, pos2(left, y + h * 0.5), Align2::LEFT_CENTER,
-                        &lbl, font, SpPalette::GREYNEUTRAL_11, width * 0.45);
+                        &lbl, font, SpPalette::GREYNEUTRAL_11, size_width * 0.45);
                     paint::line(&p, pos2(left + lbl_w + 5.0 * s, y + h * 0.5), Align2::LEFT_CENTER,
                         &storage, value_font, SpPalette::BLUE_8, value_w);
                     y += h + 18.0 * s;
                 } else {
                     y = paint::wrapped(&p, pos2(left, y), &lbl, font,
-                        SpPalette::GREYNEUTRAL_11, width, usize::MAX).bottom() + 2.0 * s;
+                        SpPalette::GREYNEUTRAL_11, size_width, usize::MAX).bottom() + 2.0 * s;
                     let mut job = egui::text::LayoutJob::simple(
-                        storage.clone(), value_font, Color32::PLACEHOLDER, width.max(1.0));
+                        storage.clone(), value_font, Color32::PLACEHOLDER, size_width.max(1.0));
                     job.wrap.break_anywhere = true;
                     let galley = p.layout_job(job);
                     y = paint::line_galley(&p, pos2(left, y), Align2::LEFT_TOP,
                         &storage, galley, SpPalette::BLUE_8).bottom() + 18.0 * s;
+                }
+                if let Some((option_width, option_height, alongside, galley)) = option {
+                    let rect = Rect::from_min_size(
+                        pos2(left + width - option_width, if alongside { band_top } else { y }),
+                        vec2(option_width, option_height));
+                    y = y.max(rect.bottom() + if alongside { 2.0 * s } else { 8.0 * s });
+                    manage_option = Some((rect, galley));
                 }
             } else {
                 primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
@@ -1342,12 +1377,21 @@
                     manage::apply_uninstall_focus(&mut pending_focus, manage_id,
                         &mut bp.preferred, &mut bp.focus.current);
                 }
-                if action(ui, &mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
-                          t!("Manage"), (!manage_ready).then(|| if conflicting_work { t!("Busy") }
-                              else if scan_pending { t!("Scan requested") }
-                              else if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) } else { t!("Unavailable") }))
-                    && fresh
-                {
+                let manage_pressed = if let Some((rect, galley)) = manage_option {
+                    // Exact same installed-copy witness as the full row; the
+                    // compact shape/visit is bound separately by the gesture.
+                    let scope = move_action_scope(manage_id).filter(|_| manage_ready && fresh
+                        && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+                        && !has_inline_confirm && !bp.cloud_conflict.is_open()
+                        && !bp.activate_product.is_open() && !bp.guide_chord_sheet);
+                    paint_installed_manage_option(ui, &mut bp.focus, manage_id, rect, clip, galley, scope, s)
+                } else {
+                    action(ui, &mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
+                           t!("Manage"), (!manage_ready).then(|| if conflicting_work { t!("Busy") }
+                               else if scan_pending { t!("Scan requested") }
+                               else if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) } else { t!("Unavailable") }))
+                };
+                if manage_pressed && fresh {
                     next_panel = Some(FilePanel::Manage);
                     bp.focus.pause_frame();
                     bp.focus.current = Some(manage_back);
