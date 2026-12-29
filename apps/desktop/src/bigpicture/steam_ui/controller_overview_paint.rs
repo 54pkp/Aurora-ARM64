@@ -97,9 +97,10 @@ pub(super) fn overview_axes_height(s:f32)->f32{
 }
 
 pub(crate) fn overview_layout(view: Rect, top: f32, s: f32) -> OverviewLayout {
-    let width = (view.width() * 0.66)
-        .clamp(580.0 * s, 800.0 * s)
-        .min((view.width() - 32.0 * s).max(1.0));
+    // The public reference is an 800 CSS-px content band, not a
+    // percentage of the current viewport. Respect the selected scale and
+    // clamp only when the actual viewport cannot accommodate the band.
+    let width = (800.0 * s).min((view.width() - 32.0 * s).max(1.0));
     let left = view.center().x - width * 0.5;
     // A 100% overview help target needs 44 points even when the reference
     // 30 CSS face is smaller. Reserve its space before the chooser.
@@ -198,10 +199,142 @@ pub(crate) fn paint_overview_shell(
             pos2(left, top + 25.0 * s),
             Align2::LEFT_CENTER,
             heading,
-            w::font_semibold(16.0 * s),
+            w::font(18.0 * s),
             SpPalette::HIGH_EMPHASIS,
             heading_w,
         );
+    }
+}
+
+/// Controller-specific compact icons drawn from geometry, not an icon font
+/// or copied artwork. The 24 CSS-px face is independent of the hit target.
+#[derive(Clone, Copy)]
+pub(super) enum OverviewIcon { Gear, Help }
+
+pub(super) fn paint_overview_icon(
+    p: &Painter, rect: Rect, s: f32, icon: OverviewIcon, ink: Color32, face: Color32,
+) {
+    let size=(24.0*s).min(rect.width()*0.82).min(rect.height()*0.92);
+    if !size.is_finite() || size<=0.0 || !rect.is_positive(){return;}
+    let p=p.with_clip_rect(p.clip_rect().intersect(rect));
+    let c=rect.center();
+    let r=size*0.43;
+    match icon {
+        OverviewIcon::Gear => {
+            // Eight teeth, with a genuine transparent center. Construct a
+            // single indexed ring so its concave outline never becomes a
+            // filled polygon and no background-colored hole is needed.
+            let mut mesh=egui::Mesh::default();
+            const N: usize=32;
+            for i in 0..N {
+                let angle=std::f32::consts::TAU*(i as f32+0.5)/N as f32;
+                let dir=vec2(angle.cos(),angle.sin());
+                let outer=if i%4==1 || i%4==2 {r} else {r*0.75};
+                mesh.colored_vertex(c+dir*outer,ink);
+                mesh.colored_vertex(c+dir*r*0.40,ink);
+            }
+            for i in 0..N {
+                let a=(2*i) as u32;
+                let b=(2*((i+1)%N)) as u32;
+                mesh.add_triangle(a,b,a+1);
+                mesh.add_triangle(a+1,b,b+1);
+            }
+            p.add(egui::Shape::mesh(mesh));
+        }
+        OverviewIcon::Help => {
+            p.circle_filled(c,r,ink);
+            let points=[(-0.25,-0.22),(-0.20,-0.45),(0.0,-0.52),
+                (0.24,-0.44),(0.31,-0.23),(0.20,-0.07),(0.0,0.06),(0.0,0.22)];
+            p.add(egui::Shape::line(points.into_iter()
+                .map(|(x,y)|c+vec2(x*r,y*r)).collect(),
+                egui::Stroke::new((0.26*r).max(1.0),face)));
+            p.circle_filled(c+vec2(0.0,0.52*r),0.14*r,face);
+        }
+    }
+}
+
+pub(super) const QUICK_CARD_SURFACE: Color32 = Color32::from_rgb(35, 38, 46);
+pub(super) const QUICK_CARD_INK: Color32 = Color32::from_rgb(220, 222, 223);
+
+pub(super) struct ExtendedCardLayout {
+    pub card: Rect,
+    pub label: Rect,
+    pub track: Rect,
+}
+
+/// Both the content extent and actual paint/hit path use this geometry:
+/// 46-css card, 38x22 switch, 12/16 insets. Narrow labels wrap, and at
+/// extreme widths the switch gets its own line instead of overlapping.
+pub(super) fn extended_card_layout(
+    p: &Painter, left:f32, y:f32, width:f32, s:f32, title:&str,
+) -> ExtendedCardLayout {
+    let l=(12.0*s).min(width*0.12);
+    let r=(16.0*s).min(width*0.16);
+    let inner=(width-l-r).max(0.0);
+    let track_w=(SpMetrics::TOGGLE_WIDTH*s).min(inner);
+    let track_h=SpMetrics::TOGGLE_HEIGHT*s;
+    let stacked=inner-track_w-12.0*s<40.0*s;
+    let label_w=if stacked{inner}else{(inner-track_w-12.0*s).max(0.0)};
+    let g=controller_label_galley(p,title,w::font(16.0*s),QUICK_CARD_INK,
+        label_w.max(1.0),Align2::LEFT_CENTER);
+    let text_h=g.size().y+8.0*s;
+    let base=(46.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let h=if stacked{base.max(text_h+track_h+12.0*s)}else{base.max(text_h)};
+    let card=Rect::from_min_size(pos2(left,y),vec2(width,h));
+    let center_y=if stacked{card.bottom()-6.0*s-track_h/2.0}else{card.center().y};
+    let track=Rect::from_center_size(pos2(card.right()-r-track_w/2.0,center_y),vec2(track_w,track_h));
+    let label=Rect::from_min_size(pos2(left+l,y),vec2(label_w,
+        if stacked{(track.top()-y-4.0*s).max(0.0)}else{h}));
+    ExtendedCardLayout{card,label,track}
+}
+
+/// Same shared production toggle motion sample (thumb/rail independently
+/// eased by ToggleMotion), rendered on the controller's full card rather
+/// than the unrelated flat properties-list row. Passive host stays settled.
+pub(super) fn paint_extended_card(
+    p:&Painter, layout:&ExtendedCardLayout, title:&str, enabled:bool,
+    actionable:bool, focused:bool, glow:f32, high_contrast:bool,
+    thumb:f32, rail:f32, s:f32,
+) {
+    let p=p.with_clip_rect(p.clip_rect().intersect(layout.card));
+    let radius=primitives::corner_radius(2.0*s);
+    p.rect_filled(layout.card,radius,QUICK_CARD_SURFACE);
+    if focused{
+        p.rect_filled(layout.card,radius,SpPalette::GREYNEUTRAL_8);
+        if high_contrast{
+            p.rect_stroke(layout.card,radius,egui::Stroke::new((2.0*s).max(1.5),SpPalette::FOCUS_BG),egui::StrokeKind::Inside);
+        }
+    }else if glow.is_finite() && glow>0.01{
+        p.rect_filled(layout.card,radius,SpPalette::GREYNEUTRAL_8.gamma_multiply(glow.clamp(0.0,1.0)*0.45));
+    }
+    let ink=if !actionable{SpPalette::GREYNEUTRAL_11}
+        else if focused{SpPalette::HIGH_EMPHASIS}else{QUICK_CARD_INK};
+    paint_controller_label(&p,layout.label,title,w::font(16.0*s),ink,Align2::LEFT_CENTER);
+    let track=layout.track;
+    if !track.is_positive(){return;}
+    let settled=if enabled{1.0}else{0.0};
+    let thumb=if thumb.is_finite(){thumb.clamp(-0.25,1.25)}else{settled};
+    let rail=if rail.is_finite(){rail.clamp(0.0,1.0)}else{settled};
+    let off=if focused{SpPalette::GREYNEUTRAL_6}else{SpPalette::SURFACE_TRANSLUCENT_15};
+    super::settings_paint::paint_switch_track(&p,track,if rail>=1.0{SpPalette::BLUE_8}else{off});
+    if rail>0.0 && rail<1.0{
+        let edge=track.left()+track.width()*(11.0+16.0*rail)/38.0;
+        let reveal=Rect::from_min_max(track.min,pos2(edge,track.bottom()));
+        super::settings_paint::paint_switch_track(&p.with_clip_rect(p.clip_rect().intersect(reveal)),track,SpPalette::BLUE_8);
+    }
+    if focused && high_contrast{
+        let outline=track.expand(1.5*s);
+        p.rect_stroke(outline,primitives::corner_radius(outline.height()/2.0),
+            egui::Stroke::new((2.0*s).max(1.5),SpPalette::BLUE_8),egui::StrokeKind::Outside);
+    }
+    let d=(SpMetrics::TOGGLE_THUMB_DIAMETER*s).min(track.height()).min(track.width());
+    let travel=(SpMetrics::TOGGLE_TRAVEL_PX*s).min((track.width()-d).max(0.0));
+    if d>0.0{
+        let c=pos2(track.left()+d/2.0+travel*thumb,track.center().y);
+        let local=p.with_clip_rect(p.clip_rect().intersect(track.expand(5.0*s)));
+        super::settings_paint::paint_switch_thumb(&local,Some((c,d/2.0)),SpPalette::FOCUS_BG);
+        let rim=if high_contrast&&focused{SpPalette::FOCUS_INK}else{SpPalette::SHADOW_SUBTLE};
+        local.circle_stroke(c,d/2.0,egui::Stroke::new((1.0*s).max(1.0),rim));
     }
 }
 
@@ -628,6 +761,51 @@ mod tests {
             assert!(empty.cells[0].width() < 250.0);
             assert!((empty.cells[0].center().x - 390.0).abs() < 0.01);
         });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w50_controller_full_card_mesh_matches_reference_and_narrow_clamp() {
+        let ctx=egui::Context::default();
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
+        let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui|{
+            let p=ui.painter();
+            for scale in [1.0,1.25,1.42,1.5] {
+                let wide=overview_layout(view,0.0,scale);
+                assert!((wide.width-800.0*scale).abs()<0.01);
+                let full=extended_card_layout(p,wide.left+10.0*scale,120.0,780.0*scale,scale,"Enable Extended Buttons");
+                assert!((full.card.height()-46.0*scale).abs()<0.05);
+                assert!((full.track.width()-38.0*scale).abs()<0.05);
+                assert!((full.track.height()-22.0*scale).abs()<0.05);
+                assert!(full.card.contains_rect(full.track)&&full.card.contains_rect(full.label));
+                assert!(!full.label.intersect(full.track).is_positive());
+                let narrow=extended_card_layout(p,0.0,220.0,110.0*scale,scale,
+                    "Activer les boutons additionnels du contrôleur");
+                assert!(narrow.card.height()>full.card.height());
+                assert!(narrow.card.contains_rect(narrow.track)&&narrow.card.contains_rect(narrow.label));
+                assert!(!narrow.label.intersect(narrow.track).is_positive());
+                for (i,enabled) in [false,true].into_iter().enumerate(){
+                    let mut row=extended_card_layout(p,400.0,320.0+i as f32*100.0,500.0,scale,"Enable Extended Buttons");
+                    row.card=row.card.translate(vec2((scale-1.0)*200.0,0.0));
+                    row.label=row.label.translate(vec2((scale-1.0)*200.0,0.0));
+                    row.track=row.track.translate(vec2((scale-1.0)*200.0,0.0));
+                    paint_extended_card(p,&row,"Enable Extended Buttons",enabled,i==0,false,0.0,false,
+                        if enabled{1.0}else{0.0},if enabled{1.0}else{0.0},scale);
+                }
+                let rect=Rect::from_min_size(pos2(100.0+200.0*scale,600.0),vec2(40.0*scale,40.0*scale));
+                paint_overview_icon(p,rect,scale,OverviewIcon::Gear,QUICK_CARD_INK,QUICK_CARD_SURFACE);
+                paint_overview_icon(p,rect.translate(vec2(70.0*scale,0.0)),scale,OverviewIcon::Help,
+                    QUICK_CARD_INK,QUICK_CARD_SURFACE);
+            }
+        });
+        let cards=output.shapes.iter().filter(|c|matches!(&c.shape,
+            egui::Shape::Rect(r) if r.fill==QUICK_CARD_SURFACE)).count();
+        let gears=output.shapes.iter().filter(|c|matches!(&c.shape,
+            egui::Shape::Mesh(m) if m.vertices.len()==64 && m.indices.len()==192)).count();
+        assert_eq!(cards,8,"Both editable and passive on/off rows have actual opaque surfaces");
+        assert_eq!(gears,4,"Eight-tooth vector with independent center opening at every legal scale");
+        assert!(!output.shapes.iter().any(|c|matches!(&c.shape,
+            egui::Shape::LineSegment{stroke,..} if stroke.color==SpPalette::FIELD_SEPARATOR)));
         output.textures_delta.clear();
     }
 
