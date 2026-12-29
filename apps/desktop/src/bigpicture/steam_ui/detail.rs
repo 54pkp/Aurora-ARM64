@@ -2139,6 +2139,24 @@ fn detail_secondary_controller(bp: &BigPicture, id: Id) -> bool {
         && bp.focus.last_dir.is_none() && !bp.focus.moved
 }
 
+/// This applies only to the canonical action row. Its Select prompt may
+/// describe the real hardware edge, not synthesize a future unbound press.
+pub(super) fn action_row_footer_select(bp: &BigPicture, ctx: &egui::Context, app: AppId) -> Option<bool> {
+    let Some(id) = bp.focus.current else { return Some(false); };
+    if ![detail_play_id(app), detail_stop_id(app), detail_controller_id(app),
+        detail_gear_id(app), detail_favorite_id(app)].contains(&id)
+    {
+        // A body or tab target retains its own bindings. An absent old
+        // target, including another app's row, cannot advertise Select.
+        return (!bp.focus.exists(id)).then_some(false);
+    }
+    let key = private_ui_id(("detail-secondary-gesture", id, ctx.viewport_id()));
+    Some(ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && bp.focus.reader_visible_focus(ctx) == Some(id)
+        && ctx.data(|d| d.get_temp::<DetailPrimaryGesture>(key).is_some_and(|receipt|
+            receipt.frame == ctx.cumulative_frame_nr() && receipt.visible.is_some())))
+}
+
 // Like the primary CTA, an intent needs a live visible witness. A secondary
 // control also seals its exact action value and geometry, including a pointer
 // press's previous fully visible frame. Moving/scrolled/covered controls lose
@@ -2176,6 +2194,48 @@ fn observe_detail_secondary(ui: &Ui, id: Id, scope: Option<Id>, action: DetailSe
         d.insert_temp(key, gesture);
         accepted
     })
+}
+
+#[test]
+fn w52_detail_footer_select_uses_only_current_focus_and_painted_action() {
+    use super::super::focus::Place;
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let mut bp = BigPicture::default();
+    let app = 12;
+    let id = detail_stop_id(app);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 240.0));
+    let face = Rect::from_min_size(pos2(26.0, 30.0), vec2(60.0, 60.0));
+    bp.focus.current = Some(id);
+    // Force a nonzero real pass before inspecting a default gesture slot.
+    let mut initial = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
+    initial.textures_delta.clear();
+    let frame = |bp: &mut BigPicture, bind: bool, draw: bool| {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, ..Default::default()
+        }, |ui| {
+            bp.focus.begin(ui, None, false);
+            // No promise from the previous frame, even with the same ID.
+            assert_eq!(action_row_footer_select(bp, ui.ctx(), app), Some(false));
+            if draw {
+                let hit = bp.focus.item(ui, id, face, screen, Place::Page);
+                let scope = bind.then(|| Id::new(("w52-detail-footer", app)));
+                assert!(!observe_detail_secondary(ui, id, scope, DetailSecondaryAction::Stop,
+                    face, screen, &hit, true, false, false));
+            }
+            assert_eq!(action_row_footer_select(bp, ui.ctx(), app), Some(bind && draw));
+            if draw {
+                // Switch to a different canonical row and lose this one.
+                bp.focus.current = Some(detail_play_id(app + 1));
+                assert_eq!(action_row_footer_select(bp, ui.ctx(), app + 1), Some(false));
+                bp.focus.current = Some(id);
+            }
+        });
+        out.textures_delta.clear();
+    };
+    frame(&mut bp, true, true);
+    frame(&mut bp, false, true);
+    frame(&mut bp, false, false);
 }
 
 #[test]

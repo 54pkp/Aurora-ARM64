@@ -9450,6 +9450,31 @@ fn w50_detail_cloud_readout_uses_current_app_and_keeps_offline_soundtrack_unknow
     assert_eq!(detail_cloud_readout(&state, app, false, true), ("—".to_string(), false, false));
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn detail_finishing_face(label: String, opens_downloads: bool) -> super::steam_ui::detail::PrimaryCtaKind {
+    use super::steam_ui::detail::PrimaryCtaKind;
+    if opens_downloads {
+        PrimaryCtaKind::Status {
+            label: format!("{} · {label}", t!("View Downloads")),
+            icon: icons::DOWNLOAD,
+        }
+    } else {
+        PrimaryCtaKind::Status { label, icon: icons::CLOCK }
+    }
+}
+
+#[test]
+fn w52_detail_finishing_projects_the_live_shared_job_action_only() {
+    use super::steam_ui::detail::PrimaryCtaKind;
+    let phase = t!("Finishing…");
+    let active = detail_finishing_face(phase.into(), true);
+    assert!(matches!(active, PrimaryCtaKind::Status { label, icon }
+        if icon == icons::DOWNLOAD && label == format!("{} · {phase}", t!("View Downloads"))));
+    let waiting = detail_finishing_face(phase.into(), false);
+    assert!(matches!(waiting, PrimaryCtaKind::Status { label, icon }
+        if icon == icons::CLOCK && label == phase));
+}
+
 pub(crate) fn build_game_detail_model(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -9539,6 +9564,10 @@ pub(crate) fn build_game_detail_model(
                 MainAction::Running => PrimaryCtaKind::Status { label: t!("Unavailable").into(), icon: icons::INFO },
                 MainAction::Queued => PrimaryCtaKind::Queued,
                 MainAction::Preparing => PrimaryCtaKind::Launching { label, cancelable: cancel_launch },
+                // The existing native shared-job dispatcher opens Downloads
+                // for Finishing; an unpinned job remains an inert phase.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                MainAction::Finishing => detail_finishing_face(label, bp.slot.active(id)),
                 _ => match progress {
                     Some(progress) => PrimaryCtaKind::Downloading { progress, label },
                     None => PrimaryCtaKind::Status { label, icon },

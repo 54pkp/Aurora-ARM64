@@ -2933,6 +2933,33 @@ pub(in crate::bigpicture) fn gap6_keyboard_unit(bp: &mut BigPicture, ui: &Ui, sc
     footer_flow::unit(screen.width(), footer_height(screen, scale), paint::MIN_HIT_TARGET_PX)
 }
 
+fn detail_row_footer_select(bp: &BigPicture, ui: &Ui, page: &Page) -> Option<bool> {
+    let Page::Game(app) = *page else { return None; };
+    if inferred_footer_covered_above_picker(bp, ui)
+        || active_overlay_kind(bp, ui, page) != SteamOverlayKind::None
+    { return None; }
+    super::detail::action_row_footer_select(bp, ui.ctx(), app)
+}
+
+fn apply_detail_row_footer_select(hints: &mut Vec<(Press, String)>, select: Option<bool>) {
+    if select == Some(false) {
+        hints.retain(|(press, _)| *press != Press::A);
+    }
+}
+
+#[test]
+fn w52_detail_footer_changes_only_select_at_a_retired_action_row() {
+    let original = vec![(Press::Guide, "menu".to_owned()), (Press::Start, "options".to_owned()),
+        (Press::A, "select".to_owned()), (Press::B, "back".to_owned())];
+    for availability in [None, Some(true), Some(false)] {
+        let mut hints = original.clone();
+        apply_detail_row_footer_select(&mut hints, availability);
+        let expected = original.iter().filter(|(press, _)| availability != Some(false) || *press != Press::A)
+            .cloned().collect::<Vec<_>>();
+        assert_eq!(hints, expected);
+    }
+}
+
 fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect,
     page: &Page) -> bool {
     use footer_flow::Key;
@@ -2991,6 +3018,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let odin = Some(if home { PageChrome::Home } else if library { PageChrome::Library } else { PageChrome::Detail });
     publish_footer_footprint(bp, ui, bar, text_factor);
     let scope = footer_action_scope(bp, ui.ctx());
+    let detail_select = (!overlay).then(|| detail_row_footer_select(bp, ui, page)).flatten();
     if sort {
         // Measured bottom strip is near-neutral charcoal, not solid black.
         p.rect_filled(bar, CornerRadius::ZERO, Color32::from_gray(6));
@@ -3005,6 +3033,8 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let x = |v| screen.left() + v * u;
     let last = bp.flash.filter(|(_, at)| (0.0..0.3).contains(&(f.now - at))).map(|(press,_)| press);
     for (key,l,kw,tx,r) in slots {
+        let detail_select_key = key == Key::Select && detail_select.is_some();
+        if detail_select_key && detail_select == Some(false) { continue; }
         let (cap,label,press) = command(key);
         let key_h = (45.0 * u * text_factor).min(bar.height());
         let key_rect = Rect::from_min_size(pos2(x(l), cy - key_h * 0.5), vec2(kw * u, key_h));
@@ -3016,8 +3046,10 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
         // A touch beginning on this cap does not authorize a different tab,
         // game or newly exposed card at release, even if the label is unchanged.
         let target = library_footer.map(|footer| footer.interaction_id(key == Key::Options));
-        let resp = ui.interact(hit, Id::unique(("w195-gap6-footer",&scope,cap,target)), Sense::click());
-        let active = resp.is_pointer_button_down_on() || (press.is_some() && last==press);
+        let resp = (!detail_select_key).then(||
+            ui.interact(hit, Id::unique(("w195-gap6-footer",&scope,cap,target)), Sense::click()));
+        let active = resp.as_ref().is_some_and(egui::Response::is_pointer_button_down_on)
+            || (press.is_some() && last==press);
         let ink = Color32::from_rgb(35,38,46);
         p.rect_filled(key_rect, primitives::corner_radius(5.0*u),
             if active { Color32::from_rgb(180,210,237) } else { Color32::WHITE });
@@ -3025,7 +3057,11 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
             cap, font.clone(), ink);
         p.with_clip_rect(hit).text(pos2(x(tx),cy), Align2::LEFT_CENTER, label,
             font.clone(), Color32::WHITE);
-        if !footer_cover_owns_input(bp, ui.ctx()) && footer_fresh_click(ui,&resp,&scope,press,hit,(GlyphFamily::Keyboard, false)) && bp.pointer_hint.is_none() {
+        if let Some(resp) = resp
+            && !footer_cover_owns_input(bp, ui.ctx())
+            && footer_fresh_click(ui, &resp, &scope, press, hit, (GlyphFamily::Keyboard, false))
+            && bp.pointer_hint.is_none()
+        {
             if let Some(press) = press { queue_footer_press(bp,ui.ctx(),&scope,press); }
             else if super::super::handoff::focused(ui.ctx())
                 && let Some(footer) = super::library::gap6_library_footer(ui, bp.steam_library_tab, bp.focus.current)
@@ -3238,6 +3274,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         bp.is_steam_home_page().then(|| bp.steam_home_navigation.footer(&bp.focus)),
     );
     let mut hints = hints;
+    apply_detail_row_footer_select(&mut hints, detail_row_footer_select(bp, ui, &page));
     if matches!(page, Page::Settings) && !drawer_open && !modal_open && !osk_open
         && !footer_cover_owns_input(bp, ui.ctx()) && !bp.launch_dialog && bp.shortcut_picker.is_none()
     {
@@ -3324,6 +3361,7 @@ pub(crate) fn draw_footer_items(
         && super::super::input::swapped_ab();
     let page = bp.page();
     let base_bindings = page_owns_footer_bindings(bp, ui, &page);
+    let detail_select = detail_row_footer_select(bp, ui, &page);
     let picker = page == Page::Settings
         && super::super::settings::settings_dropdown_visible(bp)
         && !inferred_footer_covered_above_picker(bp, ui);
@@ -3418,8 +3456,10 @@ pub(crate) fn draw_footer_items(
         // receipt, so its informational A glyph must not synthesize a click.
         // The controller view's focus/phase-bound body also owns Select.
         // Its A glyph is informational; direct row touch remains available.
-        if (picker_prompts.is_some() || controller_view_footer_available(bp, ui))
-            && *press == Press::A { continue; }
+        // The Detail row also consumes only the actual settled A/Enter
+        // edge. A footer click has no current action-row admission ticket.
+        if (picker_prompts.is_some() || controller_view_footer_available(bp, ui)
+            || detail_select.is_some()) && *press == Press::A { continue; }
         // The D-pad badge indicates direction(s). A single footer click
         // cannot choose left vs right or acquire an audio route ticket.
         // The actual slider track retains its native pointer interaction.
