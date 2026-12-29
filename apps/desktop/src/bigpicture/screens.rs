@@ -102,6 +102,19 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 }
 
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
+    let page = bp.page();
+    if BigPicture::is_store_route(&page)
+        && bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store)
+    {
+        let top = f.view.top() - pos;
+        store_status_readout(ui, f, top, icons::LOCK, t!("Restricted by Family View PIN"), "");
+        return 500.0 * f.s;
+    }
+    if BigPicture::is_store_online_only_route(&page) && !f.app.state.online() {
+        let top = f.view.top() - pos;
+        store_link_notice(ui, f, top);
+        return 500.0 * f.s;
+    }
     // A view that is no longer the real Steam Properties Privacy page never
     // keeps its actor lease or pending confirmation for a later page visit.
     if !matches!(bp.page(), Page::GameManage(_))
@@ -3878,6 +3891,11 @@ fn apply_home_action(
         },
         HomeAction::OpenStoreApp(id) => bp.open(Page::StoreApp(id), f.now),
         HomeAction::OpenStoreRecommendation(id, owned) => {
+            use library_search_entry::{StoreLibraryProvenance as Source, store_library_provenance};
+            if bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store) {
+                f.actions.push(Action::Toast(t!("Restricted by Family View PIN").into()));
+                return;
+            }
             let Some(painted) = model.store_scope.as_ref() else { return; };
             if home_recs_scope(f.app) != Some((painted.owner, painted.login, painted.language))
                 || model.active_tab != bp.steam_home_tab
@@ -3900,10 +3918,22 @@ fn apply_home_action(
                     == Some(painted)
             }).unwrap_or(false);
             if current {
-                if owned { open_game(bp, f, id); } else { bp.open(Page::StoreApp(id), f.now); }
+                if owned {
+                    if store_library_provenance(&f.app.state, id, false) == Source::CurrentLicense {
+                        bp.open(Page::Game(id), f.now);
+                    } else {
+                        f.actions.push(Action::Toast(t!("License not confirmed").into()));
+                    }
+                } else {
+                    bp.open(Page::StoreApp(id), f.now);
+                }
             }
         }
         HomeAction::OpenSpecial(id) => {
+            if bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store) {
+                f.actions.push(Action::Toast(t!("Restricted by Family View PIN").into()));
+                return;
+            }
             let hidden = with_library(f.app, f.actions, |lib, _| lib.hidden_set()).unwrap_or_default();
             if home_specials(f, bp.steam_home_tab, &hidden).cards().iter().any(|c| c.app_id == id) {
                 bp.open(Page::StoreApp(id), f.now);
@@ -13909,6 +13939,7 @@ struct StoreReview {
     country: String,
     currency: Option<i32>,
     ticket: std::sync::Arc<()>,
+    product_catalog: Option<(u64, Option<u64>, u64)>,
 }
 impl StoreReview {
     fn capture(state: &client::State, handoff: StoreHandoff) -> Option<Self> {
@@ -13920,12 +13951,18 @@ impl StoreReview {
                     && state.steam_id != 0 && state.account != "demo" && state.cart.is_none() => ticket.clone(),
             _ => state.cart_ticket()?,
         };
+        let product_catalog = handoff.product_source().map(|_| (
+            state.launch_epoch,
+            state.current_catalog_license.as_ref().map(|receipt| receipt.turn),
+            state.catalog_license_retired_turn,
+        ));
         Some(Self { owner: state.steam_id, country: state.country.clone(),
-            currency: state.wallet.map(|w| w.1), ticket })
+            currency: state.wallet.map(|w| w.1), ticket, product_catalog })
     }
     fn current(&self, live: Option<&Self>) -> bool {
         live.is_some_and(|v| v.owner == self.owner && v.country == self.country
-            && v.currency == self.currency && std::sync::Arc::ptr_eq(&v.ticket, &self.ticket))
+            && v.currency == self.currency && v.product_catalog == self.product_catalog
+            && std::sync::Arc::ptr_eq(&v.ticket, &self.ticket))
     }
 }
 fn start_store_review(bp: &mut BigPicture, ui: &Ui, state: &client::State, handoff: StoreHandoff) {
@@ -15268,6 +15305,15 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
     y - top + 24.0 * s
 }
 
+fn store_link_notice(ui: &Ui, f: &Frame, y: f32) {
+    let title = match f.app.state.link {
+        client::Link::Offline => t!("Steam is offline"),
+        client::Link::Reconnecting { .. } => t!("Reconnecting…"),
+        client::Link::Online => t!("Store unavailable"),
+    };
+    store_status_readout(ui, f, y, icons::STORE, title, t!("Connect to Steam to view this page."));
+}
+
 fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
@@ -15277,71 +15323,74 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     if hit.activated {
         bp.open(Page::Search, f.now);
     }
-    let label = Store::cart_count_label(&f.app.state);
-    let mut x = search.right() + 20.0 * s;
-    if x + paint::pill_width(ui, true, &label, s) > f.view.right() - f.pad {
-        x = f.view.left() + f.pad;
-        y += 88.0 * s;
-    }
-    let (cart, hit) = button(bp, ui, f, Id::unique("bp-store-cart"), pos2(x, y), 0.0,
-        Some(icons::CART), &label, Kind::Secondary, None);
-    if hit.activated {
-        bp.open(Page::Cart, f.now);
-    }
-    let dq_label = t!("Discovery queue");
-    let mut x = cart.right() + 20.0 * s;
-    if x + paint::pill_width(ui, true, dq_label, s) > f.view.right() - f.pad {
-        x = f.view.left() + f.pad;
-        y += 88.0 * s;
-    }
-    let (dq, hit) = button(bp, ui, f, Id::unique("bp-store-discovery"), pos2(x, y), 0.0,
-        Some(icons::STACK), dq_label, Kind::Secondary, None);
-    if hit.activated {
-        bp.open(Page::DiscoveryQueue(0), f.now);
-    }
-    let market_label = t!("Community Market");
-    let mut x = dq.right() + 20.0 * s;
-    if x + paint::pill_width(ui, true, market_label, s) > f.view.right() - f.pad {
-        x = f.view.left() + f.pad;
-        y += 88.0 * s;
-    }
-    let (market, hit) = button(bp, ui, f, Id::unique("bp-store-market"), pos2(x, y), 0.0,
-        Some(icons::STOREFRONT), market_label, Kind::Secondary, None);
-    if hit.activated {
-        bp.open(Page::Market(MarketTab::BuyOrders), f.now);
-    }
-    let wishlist_label = t!("Wishlist");
-    let mut x = market.right() + 20.0 * s;
-    if x + paint::pill_width(ui, true, wishlist_label, s) > f.view.right() - f.pad {
-        x = f.view.left() + f.pad;
-        y += 88.0 * s;
-    }
-    let (wishlist, hit) = button(bp, ui, f, Id::unique("bp-store-wishlist"), pos2(x, y), 0.0,
-        Some(icons::HEART), wishlist_label, Kind::Secondary, None);
-    if hit.activated {
-        bp.open(Page::Wishlist, f.now);
-    }
-    if !f.app.demo {
-        if let Some(load) = f.app.state.wishlist_load(false) {
-            f.app.client.send(load);
-        } else if let Some(retry) = f.app.state.wishlist_load(true) {
-            let mut x = wishlist.right() + 20.0 * s;
-            if x + paint::pill_width(ui, true, t!("Reload wishlist"), s) > f.view.right() - f.pad {
-                x = f.view.left() + f.pad;
-                y += 88.0 * s;
-            }
-            let (_, hit) = button(bp, ui, f, Id::unique("bp-store-reload-wishlist"), pos2(x, y), 0.0,
-                Some(icons::REFRESH), t!("Reload wishlist"), Kind::Secondary, None);
-            if hit.activated {
-                f.app.client.send(retry);
+    let online = f.app.state.online();
+    if online {
+        let label = Store::cart_count_label(&f.app.state);
+        let mut x = search.right() + 20.0 * s;
+        if x + paint::pill_width(ui, true, &label, s) > f.view.right() - f.pad {
+            x = f.view.left() + f.pad;
+            y += 88.0 * s;
+        }
+        let (cart, hit) = button(bp, ui, f, Id::unique("bp-store-cart"), pos2(x, y), 0.0,
+            Some(icons::CART), &label, Kind::Secondary, None);
+        if hit.activated {
+            bp.open(Page::Cart, f.now);
+        }
+        let dq_label = t!("Discovery queue");
+        let mut x = cart.right() + 20.0 * s;
+        if x + paint::pill_width(ui, true, dq_label, s) > f.view.right() - f.pad {
+            x = f.view.left() + f.pad;
+            y += 88.0 * s;
+        }
+        let (dq, hit) = button(bp, ui, f, Id::unique("bp-store-discovery"), pos2(x, y), 0.0,
+            Some(icons::STACK), dq_label, Kind::Secondary, None);
+        if hit.activated {
+            bp.open(Page::DiscoveryQueue(0), f.now);
+        }
+        let market_label = t!("Community Market");
+        let mut x = dq.right() + 20.0 * s;
+        if x + paint::pill_width(ui, true, market_label, s) > f.view.right() - f.pad {
+            x = f.view.left() + f.pad;
+            y += 88.0 * s;
+        }
+        let (market, hit) = button(bp, ui, f, Id::unique("bp-store-market"), pos2(x, y), 0.0,
+            Some(icons::STOREFRONT), market_label, Kind::Secondary, None);
+        if hit.activated {
+            bp.open(Page::Market(MarketTab::BuyOrders), f.now);
+        }
+        let wishlist_label = t!("Wishlist");
+        let mut x = market.right() + 20.0 * s;
+        if x + paint::pill_width(ui, true, wishlist_label, s) > f.view.right() - f.pad {
+            x = f.view.left() + f.pad;
+            y += 88.0 * s;
+        }
+        let (wishlist, hit) = button(bp, ui, f, Id::unique("bp-store-wishlist"), pos2(x, y), 0.0,
+            Some(icons::HEART), wishlist_label, Kind::Secondary, None);
+        if hit.activated {
+            bp.open(Page::Wishlist, f.now);
+        }
+        if !f.app.demo {
+            if let Some(load) = f.app.state.wishlist_load(false) {
+                f.app.client.send(load);
+            } else if let Some(retry) = f.app.state.wishlist_load(true) {
+                let mut x = wishlist.right() + 20.0 * s;
+                if x + paint::pill_width(ui, true, t!("Reload wishlist"), s) > f.view.right() - f.pad {
+                    x = f.view.left() + f.pad;
+                    y += 88.0 * s;
+                }
+                let (_, hit) = button(bp, ui, f, Id::unique("bp-store-reload-wishlist"), pos2(x, y), 0.0,
+                    Some(icons::REFRESH), t!("Reload wishlist"), Kind::Secondary, None);
+                if hit.activated {
+                    f.app.client.send(retry);
+                }
             }
         }
     }
     y += 72.0 * s + 44.0 * s;
     let front = with_store(f.app, f.actions, |st, cx| st.front_for(cx)).flatten();
     match front {
-        None if super::steam_skin_store_extra::offline_store_locale_missing(&f.app.state, f.app.demo) => {
-            store_status_readout(ui, f, y, icons::STORE, t!("Steam is offline"), t!("Connect to Steam to view this page."));
+        None if !online => {
+            store_link_notice(ui, f, y);
             y += 400.0 * s;
         }
         None => {
@@ -15359,13 +15408,33 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         Some(Ok(front)) => {
             let (featured, sections) = &*front;
             let ids: Vec<AppId> = featured.iter().chain(sections.iter().flat_map(|s| s.items.iter())).map(|i| i.app_id).collect();
-            let shown: std::collections::HashMap<AppId, Option<bool>> = with_store(f.app, f.actions, |st, _| ids.iter().map(|id| (*id, st.shown(*id))).collect()).unwrap_or_default();
-            let ok = |id: &AppId| shown.get(id).copied().flatten() != Some(false);
-            let featured: Vec<&store::Item> = featured.iter().filter(|i| ok(&i.app_id)).collect();
+            let shown: std::collections::HashMap<AppId, Option<bool>> = with_store(f.app, f.actions, |st, _| {
+                ids.iter().map(|id| (*id, if online { st.shown(*id) }
+                    else { st.big_picture_cached_visibility(*id) })).collect()
+            }).unwrap_or_default();
+            let ok = |id: &AppId| shown.get(id).copied().flatten() == Some(true);
+            if !shown.values().any(|&visibility| visibility == Some(true)) {
+                if online && shown.values().any(Option::is_none) {
+                    store_status_readout(ui, f, y, icons::STORE, t!("Loading…"), "");
+                    return y - top + 400.0 * s;
+                }
+                if !online {
+                    store_link_notice(ui, f, y);
+                    return y - top + 400.0 * s;
+                }
+            }
+            if !online {
+                heading(ui, f, &mut y, t!("Offline"));
+            }
+            // A Pending row supplies no title, artwork, price, or focus ID.
+            // A denied row is absent. Remaining cards retain their own IDs.
+            let mut seen = std::collections::BTreeSet::new();
+            let featured: Vec<&store::Item> = featured.iter()
+                .filter(|i| ok(&i.app_id) && seen.insert(i.app_id)).collect();
             let mut order = 0;
             if !featured.is_empty() {
                 heading(ui, f, &mut y, t!("Featured"));
-                let tiles = shelf(bp, ui, f, &mut y, "featured", featured.len(), vec2(560.0 * s, 320.0 * s), |i| Id::unique(("bp-feat", i)));
+                let tiles = shelf(bp, ui, f, &mut y, "featured", featured.len(), vec2(560.0 * s, 320.0 * s), |i| Id::unique(("bp-feat", featured[i].app_id)));
                 for (i, r, hit) in tiles {
                     store_tile(bp, ui, f, r, &hit, order + i, featured[i], shown.get(&featured[i].app_id).copied().flatten(), true);
                 }
@@ -15373,13 +15442,15 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 y += 90.0 * s;
             }
             for sec in sections.iter().filter(|s| !s.items.is_empty()).take(6) {
-                let items: Vec<&store::Item> = sec.items.iter().filter(|i| ok(&i.app_id)).collect();
+                let mut seen = std::collections::BTreeSet::new();
+                let items: Vec<&store::Item> = sec.items.iter()
+                    .filter(|i| ok(&i.app_id) && seen.insert(i.app_id)).collect();
                 if items.is_empty() {
                     continue;
                 }
                 heading(ui, f, &mut y, &sec.title);
                 let key = format!("sec-{}", sec.id);
-                let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-sec", &sec.id, i)));
+                let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-sec", &sec.id, items[i].app_id)));
                 for (i, r, hit) in tiles {
                     store_tile(bp, ui, f, r, &hit, order + i, items[i], shown.get(&items[i].app_id).copied().flatten(), false);
                 }
@@ -15416,18 +15487,27 @@ fn store_app_buy_label(cart_add_ready: bool) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, r: Rect, hit: &Hit, order: usize, item: &store::Item, shown: Option<bool>, large: bool) {
-    let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&item.app_id));
-    let price = store_tile_price(owned, &item.price);
+    use library_search_entry::{StoreLibraryProvenance as Source, store_library_provenance};
+    if shown != Some(true) {
+        return;
+    }
+    let online = f.app.state.online();
+    let source = store_library_provenance(&f.app.state, item.app_id,
+        f.app.local.games.iter().any(|game| game.app_id == item.app_id));
+    let owned = source == Source::CurrentLicense;
+    let priced = online && source == Source::NotInCurrentCatalog;
+    let price = if owned || priced { store_tile_price(owned, &item.price) }
+        else { t!("License not confirmed").to_owned() };
     let color = if owned { f.t.online } else { f.t.text_dim };
-    // Not checked against the content filter yet: a placeholder.
-    let urls: Vec<&str> = if shown.is_none() { vec![] } else if large { item.large.as_deref().into_iter().chain(std::iter::once(item.header.as_str())).collect() } else { vec![item.header.as_str()] };
+    // Do not hand an HTTP artwork URL to the image loader in cache-only mode.
+    let urls: Vec<&str> = if !online { vec![] } else if large { item.large.as_deref().into_iter().chain(std::iter::once(item.header.as_str())).collect() } else { vec![item.header.as_str()] };
     let drawn = wide(bp, ui, f, r, hit, order, &urls, &item.name, &price, color);
     // Keep the normal artwork, intro and focus keyline underneath. Only the
     // actually hovered, current, content-approved card can lease the decoder.
     if is_steam_skin(ui.ctx()) && bp.page() == Page::Tab(Tab::Store)
         && !bp.in_game() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store)
-        && !f.app.demo && !f.app.exiting && shown == Some(true) && hit.focused && !hit.activated
+        && online && !f.app.demo && !f.app.exiting && hit.focused && !hit.activated
         && f.view.contains_rect(drawn) && ui.clip_rect().contains_rect(drawn)
         && appear_motion(ui, bp, order, f.app.prefs.bigpicture_instant_menus).0 >= 1.0
         && let Some(response) = hit.response.as_ref().filter(|response| response.hovered())
@@ -15440,7 +15520,7 @@ fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, r: Rect, hit: &Hi
             with_store(f.app, f.actions, |st, cx| st.native_store_micro(cx, ui, item.app_id, card, art, corner));
         }
     }
-    if let Some(discount) = store_tile_discount(owned, &item.price) {
+    if let Some(discount) = priced.then(|| store_tile_discount(false, &item.price)).flatten() {
         let steam_skin = is_steam_skin(ui.ctx());
         let badge = Rect::from_min_size(drawn.right_bottom() - vec2(84.0 * f.s, 40.0 * f.s), vec2(76.0 * f.s, 32.0 * f.s));
         let (bg, fg, rad) = if steam_skin {
@@ -15455,7 +15535,7 @@ fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, r: Rect, hit: &Hi
         ui.painter().rect_filled(badge, rad, bg);
         ui.painter().text(badge.center(), Align2::CENTER_CENTER, discount, w::font_bold(19.0 * f.s), fg);
     }
-    if hit.focused && shown == Some(true) {
+    if online && hit.focused {
         bp.bg_want = Some(item.app_id);
     }
     if hit.activated {
@@ -15465,20 +15545,37 @@ fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, r: Rect, hit: &Hi
 
 fn store_details_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: f32, id: AppId, error: &str) -> f32 {
     if empty(bp, ui, f, y, icons::WARNING, t!("The store didn't load"), &i18n::tr_dyn(error), Some((icons::REFRESH, t!("Try again")))) == Some(true) {
-        with_store(f.app, f.actions, |store, _| store.retry_details(id));
+        with_store(f.app, f.actions, |store, cx| store.retry_big_picture_details(cx, id));
     }
     500.0 * f.s
 }
 
 fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
-    if let Some((handoff, first)) = bp.store_handoff
-        && let Some((target, source)) = handoff.product_source()
-        && target == id
-    {
-        return store_handoff_confirm(bp, ui, f, top, handoff, first, source);
-    }
+    use library_search_entry::{StoreLibraryProvenance as Source, store_library_provenance};
     let s = f.s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
+    if !f.app.state.online() {
+        // Cached text only; neither art, trailer/reviews nor mutating controls
+        // may mint a worker or imply a current license in an offline visit.
+        let cached = with_store(f.app, f.actions, |store, cx| store.big_picture_details(cx, id))
+            .flatten().and_then(Result::ok);
+        if let Some(details) = cached {
+            let left = f.view.left() + f.pad;
+            let width = (f.view.width() - f.pad * 2.0).max(1.0);
+            let p = ui.painter();
+            let title = paint::wrapped(p, pos2(left, top + 24.0 * s), &details.name,
+                w::font_bold(34.0 * s), f.t.text, width, 2);
+            let note = paint::wrapped(p, pos2(left, title.bottom() + 18.0 * s), t!("Offline"),
+                w::font_bold(20.0 * s), f.t.text_dim, width, 2);
+            let body = paint::wrapped(p, pos2(left, note.bottom() + 18.0 * s), &details.short_description,
+                w::font(22.0 * s), f.t.text_dim, width, 8);
+            return body.bottom() - top + 24.0 * s;
+        }
+        store_link_notice(ui, f, top);
+        return 500.0 * s;
+    }
+    let ownership = store_library_provenance(&f.app.state, id,
+        f.app.local.games.iter().any(|game| game.app_id == id));
     match with_store(f.app, f.actions, |store, cx| store.big_picture_access(cx, id)).flatten() {
         Some(Ok(true)) => {}
         Some(Ok(false)) => {
@@ -15488,17 +15585,27 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             return 500.0 * s;
         }
         Some(Err(error)) => return store_details_error(bp, ui, f, top, id, &error),
-        None if super::steam_skin_store_extra::offline_store_locale_missing(&f.app.state, f.app.demo) => {
-            store_status_readout(ui, f, top, icons::STORE, t!("Steam is offline"), t!("Connect to Steam to view this page."));
-            return 500.0 * s;
-        }
         None => {
             empty(bp, ui, f, top, icons::STORE, t!("Loading…"), "", None);
             return 500.0 * s;
         }
     }
+    if let Some((handoff, first)) = bp.store_handoff
+        && let Some((target, source)) = handoff.product_source()
+        && target == id
+    {
+        let valid = match handoff {
+            StoreHandoff::StoreAppPurchase(_) => ownership == Source::NotInCurrentCatalog,
+            StoreHandoff::StoreAppGift(_) => matches!(ownership, Source::CurrentLicense | Source::NotInCurrentCatalog),
+            _ => false,
+        };
+        if valid {
+            return store_handoff_confirm(bp, ui, f, top, handoff, first, source);
+        }
+        bp.store_handoff = None;
+    }
     bp.bg_want = Some(id);
-    let details = match with_store(f.app, f.actions, |st, _| st.details_result(id)).flatten() {
+    let details = match with_store(f.app, f.actions, |st, cx| st.big_picture_details(cx, id)).flatten() {
         Some(Ok(details)) => Some(details),
         Some(Err(error)) => return store_details_error(bp, ui, f, top, id, &error),
         None => None,
@@ -15517,7 +15624,8 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let tx = header.right() + 48.0 * s;
     let tw = f.view.right() - f.pad - tx;
     let p = ui.painter().clone();
-    let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || f.app.local.games.iter().any(|g| g.app_id == id);
+    let owned = ownership == Source::CurrentLicense;
+    let unowned = ownership == Source::NotInCurrentCatalog && details.is_some();
     match &details {
         Some(d) => {
             let r = paint::wrapped(&p, pos2(tx, y), &d.name, w::font_bold(44.0 * s), f.t.text, tw, 2);
@@ -15537,19 +15645,26 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
 
     // Compare source-proven versions before the existing action strip.
     // The comparison never selects a package or changes purchase authority.
-    let main_id = Id::unique(("bp-sa-main", id));
+    let turn = f.app.state.current_catalog_license.as_ref().map(|r| r.turn);
+    let main_id = Id::unique(("bp-sa-main", id, ownership, f.app.state.steam_id,
+        f.app.state.launch_epoch, turn));
     if steam_skin {
         store_editions::show(bp, ui, f, &mut y, id, details.as_deref(), main_id);
     }
     // Buttons: open it, get it, or remember it.
     let x = left;
-    bp.preferred = Some(main_id);
+    if owned || unowned {
+        bp.preferred = Some(main_id);
+    }
     let free = details.as_ref().is_some_and(|d| d.is_free);
     if owned {
         let (_, hit) = button(bp, ui, f, main_id, pos2(x, y), 280.0 * s, Some(icons::BOOKS), t!("Open in library"), Kind::Primary, None);
         if hit.activated {
             bp.open(Page::Game(id), f.now);
         }
+    } else if !unowned {
+        paint::line(&p, pos2(x, y + 20.0 * s), Align2::LEFT_TOP, t!("License not confirmed"),
+            w::font(20.0 * s), f.t.text_dim, (f.view.right() - f.pad - x).max(0.0));
     } else if free {
         let (_, hit) = button(bp, ui, f, main_id, pos2(x, y), 280.0 * s, Some(icons::PLUS), t!("Add to library"), Kind::Play, None);
         if hit.activated {
@@ -15612,9 +15727,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     y += 72.0 * s + 30.0 * s;
     // Gift is a review-only handoff, including for owned paid games. Do not
     // offer it while product data is missing, or on free-to-play pages.
-    if details.as_ref().is_some_and(|d| !d.is_free) {
+    if (owned || unowned) && details.as_ref().is_some_and(|d| !d.is_free) {
         let gift = StoreHandoff::StoreAppGift(id);
-        let (_, hit) = button(bp, ui, f, Id::unique(("bp-sa-gift", id)), pos2(left, y), 280.0 * s,
+        let (_, hit) = button(bp, ui, f, main_id.with("gift"), pos2(left, y), 280.0 * s,
             Some(icons::GIFT), t!("Buy as a gift…"), Kind::Secondary, None);
         if hit.activated {
             start_store_review(bp, ui, &f.app.state, gift);

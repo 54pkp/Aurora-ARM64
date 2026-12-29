@@ -1040,7 +1040,9 @@ impl Store {
         self.wish.cancel_edit();
         self.free_pending = None;
         self.bump_fetch_epoch();
-        if self.front.as_ref().is_some_and(is_loading) {
+        if self.front.as_ref().is_some_and(|slot|
+            !matches!(&*slot.lock().unwrap(), Load::Ready(_)))
+        {
             self.front = None;
         }
         if self.search.as_ref().is_some_and(|(_, s)| is_loading(s)) {
@@ -1064,7 +1066,7 @@ impl Store {
             self.tags = None;
             self.tags_asked = None;
         }
-        self.details.retain(|_, s| !is_loading(s));
+        self.details.retain(|_, slot| matches!(&*slot.lock().unwrap(), Load::Ready(_)));
         self.details_generations.retain(|id, _| self.details.contains_key(id));
         self.bump_cart_titles();
         self.browse.retain(|_, s| !is_loading(s));
@@ -1310,9 +1312,34 @@ fn project_native_search_tags(
 /// What Big Picture reads from the store: the same data, cache and
 /// content filter as the store page.
 impl Store {
+    fn big_picture_known_offline_market(state: &client::State) -> bool {
+        state.link == client::Link::Offline && state.launch_epoch != 0
+            && crate::offline_ui::session_owner(state).is_some()
+            && model::store_country(state.wallet.map(|w| w.1), state.country.trim()).is_some()
+    }
+
+    /// Native read-only classification; unlike shown(), this cannot queue
+    /// content-rating hydration. The caller synchronizes owner/locale first.
+    pub(crate) fn big_picture_cached_visibility(&self, id: AppId) -> Option<bool> {
+        if id == 0 {
+            return None;
+        }
+        if self.allowed.contains(&id) || self.hidden.is_empty() {
+            return Some(true);
+        }
+        let details = self.cached_details(id)?;
+        Some(!details.content_descriptors.iter().any(|d| self.hidden.contains(d)))
+    }
+
     /// The front page (featured games and sections) in the account's currency.
     pub(crate) fn front_for(&mut self, ctx: &Ctx) -> Option<Result<Arc<StoreFront>, String>> {
         if !self.sync_locale(ctx) {
+            return None;
+        }
+        if !ctx.state.online() {
+            if Self::big_picture_known_offline_market(ctx.state) {
+                return self.front_data().and_then(Result::ok).map(Ok);
+            }
             return None;
         }
         if self.front.is_none() {
@@ -1330,10 +1357,10 @@ impl Store {
     {
         // Do this before checking locale availability: returning to the same
         // locale or text must not resurrect the retired request.
-        if fresh {
+        if fresh || !ctx.state.online() {
             self.retire_native_search();
         }
-        if !self.sync_locale(ctx) {
+        if !ctx.state.online() || !self.sync_locale(ctx) {
             return None;
         }
         let account_tags = self.native_search_tag_ids(ctx);
@@ -1492,7 +1519,13 @@ impl Store {
 
     /// `None` while locale or content descriptors are still loading.
     pub(crate) fn big_picture_access(&mut self, ctx: &Ctx, id: AppId) -> Option<Result<bool, String>> {
-        if !self.sync_locale(ctx) {
+        if id == 0 || !self.sync_locale(ctx) {
+            return None;
+        }
+        if !ctx.state.online() {
+            if Self::big_picture_known_offline_market(ctx.state) {
+                return self.big_picture_cached_visibility(id).map(Ok);
+            }
             return None;
         }
         if self.allowed.contains(&id) || self.hidden.is_empty() {
@@ -1504,6 +1537,29 @@ impl Store {
         self.details_result(id).map(|result| result.map(|details| {
             !details.content_descriptors.iter().any(|descriptor| self.hidden.contains(descriptor))
         }))
+    }
+
+    pub(crate) fn big_picture_details(
+        &mut self, ctx: &Ctx, id: AppId,
+    ) -> Option<Result<Arc<Details>, String>> {
+        if id == 0 || !self.sync_locale(ctx) {
+            return None;
+        }
+        if ctx.state.online() {
+            return self.details_result(id);
+        }
+        if Self::big_picture_known_offline_market(ctx.state)
+            && self.big_picture_cached_visibility(id) == Some(true)
+        {
+            return self.cached_details(id).map(Ok);
+        }
+        None
+    }
+
+    pub(crate) fn retry_big_picture_details(&mut self, ctx: &Ctx, id: AppId) {
+        if id != 0 && ctx.state.online() && self.sync_locale(ctx) {
+            self.retry_details(id);
+        }
     }
 
     pub(crate) fn allow_big_picture_page(&mut self, id: AppId) {
@@ -1555,7 +1611,7 @@ impl Store {
         if !matches!(self.big_picture_access(ctx, id), Some(Ok(true))) {
             return None;
         }
-        self.details(id)
+        self.big_picture_details(ctx, id).and_then(Result::ok)
     }
 
     /// Shared progressive wishlist hydration for both Desktop and Big Picture.
@@ -4005,6 +4061,49 @@ mod tests {
     }
 
     #[test]
+    fn native_offline_market_is_cache_only_even_with_a_known_country() {
+        let (_runtime, mut store) = offline_store();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 12 });
+        state.apply(&client::Event::Link(client::Link::Offline));
+        state.country = "us".into();
+        with_ctx(&state, &tx, |ctx| {
+            assert!(store.front_for(ctx).is_none());
+            store.hidden.insert(4);
+            assert_eq!(store.big_picture_access(ctx, 440), None);
+            assert!(store.big_picture_details(ctx, 440).is_none());
+            store.retry_big_picture_details(ctx, 440);
+            assert!(store.search_for_view(ctx, "synthetic", true).is_none());
+        });
+        assert!(store.front.is_none() && store.details.is_empty() && store.ratings_pending.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn native_offline_front_accepts_only_a_ready_exact_owner_market() {
+        let (_runtime, mut store) = offline_store();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 12 });
+        state.apply(&client::Event::Link(client::Link::Offline));
+        state.country = "us".into();
+        assert!(with_ctx(&state, &tx, |ctx| store.front_for(ctx)).is_none());
+        let fake = std::sync::Arc::new((vec![], vec![]));
+        store.front = Some(std::sync::Arc::new(std::sync::Mutex::new(super::Load::Ready(fake.clone()))));
+        let ready = with_ctx(&state, &tx, |ctx| store.front_for(ctx)).unwrap().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&ready, &fake));
+        state.apply(&client::Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 2 }));
+        assert!(with_ctx(&state, &tx, |ctx| store.front_for(ctx)).is_none());
+        state.apply(&client::Event::Link(client::Link::Offline));
+        state.country = "gb".into();
+        assert!(with_ctx(&state, &tx, |ctx| store.front_for(ctx)).is_none());
+        assert!(store.front.is_none() && rx.try_recv().is_err());
+    }
+
+    #[test]
     fn store_platform_preference_roundtrips_without_replacing_descriptors() {
         use extensions::Extension;
         let (_rt, mut store) = offline_store();
@@ -5616,7 +5715,9 @@ impl Store {
     /// playing). True when it ended.
     pub(crate) fn play_trailer(&mut self, ctx: &Ctx, ui: &mut Ui, t: &Theme, rect: Rect, id: AppId, i: usize) -> bool {
         // Indices only belong to the browse response used on the details page.
-        if !ctx.state.online() || !self.sync_locale(ctx) || !self.browse.contains_key(&id) {
+        if !ctx.state.online() || !matches!(self.big_picture_access(ctx, id), Some(Ok(true)))
+            || !self.browse.contains_key(&id)
+        {
             self.stop_trailer();
             return true;
         }
