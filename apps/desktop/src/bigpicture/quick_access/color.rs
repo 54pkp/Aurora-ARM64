@@ -2,20 +2,17 @@
 //! or start a recurring monitoring job from the Performance page.
 use super::{DrawerRows, Frame, qa_button, qa_caption, qa_id};
 use crate::odin_sway::color::{self, Report};
-use crate::bigpicture::color_pass::scoped_color_feedback_for_wake;
-use crate::odin_sway::feedback::{DsiAppliedMode, OutputSummary, Request, View};
+use crate::bigpicture::color_pass::{ColorOutputObservation, scoped_color_feedback_for_wake};
+use crate::odin_sway::feedback::{LiveDisplayFeedback, OutputSummary, Request, View};
 use i18n::t;
 use tokio::{sync::oneshot, task::JoinHandle};
 use ui::icons;
 
-// The compositor's scoped, expiring readback is the only source of live HDR
-// status here. SDR is an observation, not proof that HDR is unsupported.
-fn current_hdr_label(sampled: Option<bool>) -> String {
-    match sampled {
-        Some(true) => t!("HDR on").into(),
-        Some(false) => t!("SDR").into(),
-        None => format!("HDR · {}", t!("Unknown")),
-    }
+// Both labels come from the very same expiring broker value. Raw signal
+// can be SDR while an actual native/Auto mapping has already been applied.
+fn current_color_labels(sampled: Option<LiveDisplayFeedback>) -> (String, String) {
+    let observed = sampled.map(LiveDisplayFeedback::color_observation).unwrap_or_else(ColorOutputObservation::default);
+    (observed.signaling_readout(), observed.mapping_readout())
 }
 
 // The read-only requests belong to the menu's captured wake and live/demo
@@ -239,16 +236,9 @@ impl Panel {
         let painted_scope = self.poll_check(frame.app.demo, crate::odin_resume::recovery::global_wake_epoch);
         if !frame.app.demo {
             let sampled = scoped_color_feedback_for_wake(painted_scope.wake);
-            rows.note(&current_hdr_label(sampled.and_then(|r| r.hdr)));
-            // This is the applied LUT on the panel, not the requested profile
-            // or connector signaling. Read the same scoped broker snapshot once.
-            let mapping = match sampled.and_then(|r| r.dsi_applied) {
-                Some(DsiAppliedMode::NativePq) => format!("{} PQ", t!("Native")),
-                Some(DsiAppliedMode::StandardPq) => "HDR10 (PQ)".to_owned(),
-                Some(DsiAppliedMode::Auto) => format!("{} HDR", t!("Auto")),
-                None => t!("Unknown").to_owned(),
-            };
-            rows.note(&format!("DSI-1 LUT · {mapping}"));
+            let (signaling, mapping) = current_color_labels(sampled);
+            rows.note(&signaling);
+            rows.note(&mapping);
         }
         if self.pending.is_some() {
             rows.note(t!("Reading display capabilities…"));
@@ -369,10 +359,35 @@ mod tests {
     }
 
     #[test]
+    fn w52_qam_actual_mapping_and_signal_remain_separate_on_the_same_receipt() {
+        use crate::odin_sway::feedback::DsiAppliedMode;
+        for (mode, raw, expected_mapping) in [
+            (DsiAppliedMode::NativePq, false, format!("{} PQ", t!("Native"))),
+            (DsiAppliedMode::Auto, false, format!("{} HDR", t!("Auto"))),
+            (DsiAppliedMode::StandardPq, true, "HDR10 (PQ)".to_owned()),
+        ] {
+            let sample = LiveDisplayFeedback { managed: true, hdr: Some(raw),
+                dsi_applied: Some(mode), ..Default::default() };
+            let (signaling, mapping) = current_color_labels(Some(sample));
+            assert_eq!(signaling, format!("{} · {}", t!("HDR signaling"), if raw { t!("HDR on") } else { t!("SDR") }));
+            assert_eq!(mapping, format!("{} · {expected_mapping}", t!("Applied color mapping")));
+            let expired = LiveDisplayFeedback { dsi_applied: None, dsi_mapping_unconfirmed: true, ..sample };
+            let (same_signal, not_confirmed) = current_color_labels(Some(expired));
+            assert_eq!(same_signal, signaling);
+            assert_eq!(not_confirmed, format!("{} · {}", t!("Applied color mapping"), t!("Unknown")));
+        }
+    }
+
+    #[test]
     fn w39_active_hdr_readout_keeps_unknown_distinct_from_confirmed_sdr() {
-        assert_eq!(current_hdr_label(Some(true)), t!("HDR on"));
-        assert_eq!(current_hdr_label(Some(false)), t!("SDR"));
-        assert_eq!(current_hdr_label(None), format!("HDR · {}", t!("Unknown")));
+        for signal in [None, Some(true), Some(false)] {
+            let sample = LiveDisplayFeedback { hdr: signal, managed: true, ..Default::default() };
+            let (raw, mapping) = current_color_labels(Some(sample));
+            let expected = match signal { None => t!("Unknown"), Some(true) => t!("HDR on"), Some(false) => t!("SDR") };
+            assert_eq!(raw, format!("{} · {expected}", t!("HDR signaling")));
+            assert_eq!(mapping, format!("{} · {}", t!("Applied color mapping"), t!("Unknown")));
+        }
+        assert_eq!(current_color_labels(None), current_color_labels(Some(LiveDisplayFeedback::default())));
     }
 
     #[test]

@@ -88,6 +88,13 @@ pub(crate) fn advanced_night_sample(rgb: [u8; 3], tint: NightTint, strength: f32
 
 type ObservedOutput = (u64, Option<ColorOutputIdentity>);
 
+// The GL preparation/actual draw witness needs the same typed SDR veto as
+// the viewport and native drawer. A raw false HDR flag alone is insufficient.
+fn advanced_sdr_observed(output: super::ColorOutputObservation) -> bool {
+    output.managed && output.hdr == Some(false) && output.direct_scanout == Some(false)
+        && !output.hdr_protected(false, false)
+}
+
 fn safe_output() -> Option<ObservedOutput> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -97,7 +104,7 @@ fn safe_output() -> Option<ObservedOutput> {
         // advanced path uses the exact managed node/activation witness; if
         // it is absent, the ordinary separately gated tint stays available.
         let identity = super::color_output_identity(&output)?;
-        return (output.managed && output.hdr == Some(false) && output.direct_scanout == Some(false)
+        return (advanced_sdr_observed(output.color_observation())
             && !super::live_output_hdr_active() && !super::live_direct_scanout_active()
             && !super::live_compositor_supports_ctm())
             .then_some((wake, Some(identity)));
@@ -256,6 +263,23 @@ pub(crate) fn paint_root_color_pass(ctx: &Context, plan: &ColorPassPlan, eligibl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_advanced_night_requires_actual_sdr_not_only_false_signaling() {
+        use crate::bigpicture::color_pass::{ColorOutputObservation, OutputColorMapping};
+        let sdr = ColorOutputObservation { managed: true, hdr: Some(false),
+            direct_scanout: Some(false), mapping: OutputColorMapping::Legacy };
+        assert!(advanced_sdr_observed(sdr));
+        for mapping in [OutputColorMapping::NativePq, OutputColorMapping::StandardPq,
+            OutputColorMapping::Auto, OutputColorMapping::Unconfirmed] {
+            assert!(!advanced_sdr_observed(ColorOutputObservation { mapping, ..sdr }));
+        }
+        assert!(!advanced_sdr_observed(ColorOutputObservation { managed: false, ..sdr }));
+        assert!(!advanced_sdr_observed(ColorOutputObservation { hdr: None, ..sdr }));
+        assert!(!advanced_sdr_observed(ColorOutputObservation { direct_scanout: None, ..sdr }));
+        assert!(!advanced_sdr_observed(ColorOutputObservation { direct_scanout: Some(true), ..sdr }));
+        assert!(advanced_sdr_observed(sdr));
+    }
     use super::super::{ColorblindFilterMode, evaluate_color_pipeline_for_scanout as evaluate};
 
     #[test]

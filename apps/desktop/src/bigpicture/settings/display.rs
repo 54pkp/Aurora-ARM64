@@ -39,28 +39,26 @@ fn refresh_calibration_subtitle(status: Option<&panel_refresh::PanelCalibrationS
     }
 }
 
-fn hdr_readout(_guard: color_pass::HdrColorGuard, sampled: Option<bool>) -> Row {
-    // Do not transform a software protection latch or an unknown report into
-    // evidence of the physical output mode.
-    let value = match sampled {
-        Some(true) => t!("HDR on"),
-        Some(false) => t!("SDR"),
-        None => t!("Unknown"),
-    };
-    Row::Info { label: t!("HDR Color Guard").into(), value: value.into() }
+fn hdr_readout(_guard: color_pass::HdrColorGuard, sampled: RuntimeOutputFeedback) -> Row {
+    // Neither a protective latch nor an independent preference can label a
+    // physical mapping. Use exactly the same pair of labels as QAM.
+    let value = format!("{}\n{}", sampled.signaling_readout(), sampled.mapping_readout());
+    Row::Info { label: t!("HDR Color Guard").into(), value }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RuntimeOutputFeedback { managed: bool, hdr: Option<bool>, direct_scanout: Option<bool> }
+type RuntimeOutputFeedback = color_pass::ColorOutputObservation;
 
-fn scoped_output_feedback() -> RuntimeOutputFeedback {
+fn scoped_output_feedback() -> RuntimeOutputFeedback { scoped_output_feedback_for_wake(current_wake_epoch()) }
+
+fn scoped_output_feedback_for_wake(wake: u64) -> RuntimeOutputFeedback {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let sample = crate::odin_sway::feedback::live_display_feedback(current_wake_epoch());
-        RuntimeOutputFeedback { managed: sample.managed, hdr: sample.hdr, direct_scanout: sample.direct_scanout }
+        color_pass::scoped_color_feedback_for_wake(wake).map(|sample| sample.color_observation())
+            .unwrap_or(RuntimeOutputFeedback { managed: true, mapping: color_pass::OutputColorMapping::Unconfirmed,
+                ..Default::default() })
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    { RuntimeOutputFeedback::default() }
+    { let _ = wake; RuntimeOutputFeedback::default() }
 }
 
 fn refresh_display_feedback(ctx: &egui::Context) {
@@ -89,7 +87,7 @@ fn direct_scanout_protected(feedback: RuntimeOutputFeedback, legacy: bool) -> bo
 }
 
 fn hdr_feedback_protected(feedback: RuntimeOutputFeedback, independent: bool, legacy: bool) -> bool {
-    independent || if feedback.managed { feedback.hdr != Some(false) } else { legacy }
+    feedback.hdr_protected(independent, legacy)
 }
 
 #[derive(Clone, Copy)]
@@ -293,11 +291,11 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     }
     let color_paint = bp.settings.color_edit_witness();
     let color_settings = color_paint.settings.for_controls();
-    let sampled_hdr = display_hdr_output_sample(ctx);
-    let hdr_protected = bp.settings.display_hdr_protected();
-    let hdr_notice = hdr_guard_notice(bp.settings.color_engine.hdr_guard)
-        .or_else(|| if bp.settings.display_feedback_unknown() { Some(t!("Unavailable")) }
-            else { hdr_protected.then_some(t!("Display color adjustment is paused to preserve HDR color.")) });
+    let output_feedback = scoped_output_feedback();
+    let independent = bp.settings.independent_display_hdr_protection();
+    let legacy = color_pass::live_output_hdr_active();
+    let hdr_protected = hdr_feedback_protected(output_feedback, independent, legacy);
+    let hdr_notice = current_color_guard_notice(output_feedback, independent, legacy);
     let preset_idx = color_pass::ColorPreset::ALL
         .iter()
         .position(|p| *p == color_settings.preset)
@@ -589,7 +587,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, false, None));
     }
     out.extend([
-        match (hdr_readout(bp.settings.color_engine.hdr_guard, sampled_hdr), hdr_notice) {
+        match (hdr_readout(bp.settings.color_engine.hdr_guard, output_feedback), hdr_notice) {
             (Row::Info { label, value }, Some(note)) => Row::Info { label, value: format!("{value}\n{note}") },
             (row, _) => row,
         },
@@ -1999,14 +1997,22 @@ mod w06_display_controls_tests {
         let cfg = NightModeConfig { enabled: true, use_schedule: true,
             schedule: NightModeSchedule::new(1320, 360), color_temp_kelvin: 3400,
             advanced: Some(NightTint::default()) };
-        let sample = |hdr| RuntimeOutputFeedback { managed: true, hdr, direct_scanout: Some(false) };
+        let sample = |hdr| RuntimeOutputFeedback { managed: true, hdr, direct_scanout: Some(false), ..Default::default() };
         let time = test_night_sample(0);
         for (feedback, independent, legacy, auto, want) in [
             (sample(Some(false)), false, true, false, Clear), // fresh SDR overrides old legacy latch
             (sample(None), false, false, false, UnknownOutput),
             (sample(None), true, true, true, UnknownOutput), // fresh wake lacks current output proof
             (sample(Some(true)), false, false, false, ConfirmedHdr),
-            (sample(Some(false)), true, false, true, ConfirmedHdr),
+            (sample(Some(false)), true, false, true, ProtectionOnly), // requested Auto HDR isn't applied mapping
+            (RuntimeOutputFeedback { mapping: color_pass::OutputColorMapping::Auto, ..sample(Some(false)) },
+                false, false, false, ConfirmedHdr),
+            (RuntimeOutputFeedback { mapping: color_pass::OutputColorMapping::NativePq, ..sample(Some(false)) },
+                false, false, false, ConfirmedHdr),
+            (RuntimeOutputFeedback { mapping: color_pass::OutputColorMapping::StandardPq, ..sample(Some(true)) },
+                false, false, false, ConfirmedHdr),
+            (RuntimeOutputFeedback { mapping: color_pass::OutputColorMapping::Unconfirmed, ..sample(Some(false)) },
+                false, false, false, UnknownOutput),
             (sample(Some(false)), true, false, false, ProtectionOnly),
             (RuntimeOutputFeedback::default(), false, true, false, ProtectionOnly),
             (RuntimeOutputFeedback::default(), true, false, true, ProtectionOnly),
@@ -2216,7 +2222,7 @@ mod w06_display_controls_tests {
             fixture_choice("disp-max-game-resolution"),
             toggle("disp-night-mode", "Night", "", false, act(|_,_,_| {})),
             fixture_choice("disp-night-temp"),
-            hdr_readout(color_pass::HdrColorGuard::HDR_ACTIVE, Some(true)),
+            hdr_readout(color_pass::HdrColorGuard::HDR_ACTIVE, RuntimeOutputFeedback { hdr: Some(true), ..Default::default() }),
         ];
         let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7,
             LauncherOutputScope::External, true);
@@ -3135,13 +3141,34 @@ fn night_kelvin_strength(cfg: display_ergonomics::NightModeConfig) -> f32 {
 enum NightOutputProtection { Clear, ConfirmedHdr, UnknownOutput, ProtectionOnly }
 
 fn night_output_protection(feedback: RuntimeOutputFeedback, independent: bool, legacy: bool,
-    auto_hdr: bool) -> NightOutputProtection {
+    _auto_hdr: bool) -> NightOutputProtection {
     use NightOutputProtection::*;
     if !hdr_feedback_protected(feedback, independent, legacy) { return Clear; }
-    if feedback.managed && feedback.hdr.is_none() { return UnknownOutput; }
-    if feedback.hdr == Some(true) || (feedback.managed && feedback.hdr.is_some() && auto_hdr) {
+    if feedback.mapping_unconfirmed() { return UnknownOutput; }
+    // A requested/independent Auto-HDR guard protects the screen but cannot
+    // establish an applied category from SDR signaling.
+    if feedback.mapping.confirmed_hdr() || feedback.hdr == Some(true) {
         ConfirmedHdr
     } else { ProtectionOnly }
+}
+
+fn current_color_guard_notice(feedback: RuntimeOutputFeedback, independent: bool, legacy: bool) -> Option<&'static str> {
+    use color_pass::{HdrColorGuard, OutputColorMapping};
+    match night_output_protection(feedback, independent, legacy, false) {
+        NightOutputProtection::Clear => None,
+        NightOutputProtection::UnknownOutput => Some(t!("Unavailable")),
+        NightOutputProtection::ProtectionOnly => Some(t!("Display color adjustment is paused to preserve HDR color.")),
+        NightOutputProtection::ConfirmedHdr => {
+            if !feedback.mapping.confirmed_hdr() {
+                // A true HDR signal can veto SDR adjustments but does not
+                // describe which mapping the panel has actually applied.
+                return Some(t!("Display color adjustment is paused to preserve HDR color."));
+            }
+            let guard = if feedback.mapping == OutputColorMapping::Auto { HdrColorGuard::AUTO_HDR_ACTIVE }
+                else { HdrColorGuard::HDR_ACTIVE };
+            hdr_guard_notice(guard)
+        }
+    }
 }
 
 impl NightOutputProtection {
@@ -5299,12 +5326,12 @@ mod refresh_subtitle_tests {
 
     #[test]
     fn w30_unknown_scoped_feedback_bypasses_without_claiming_hdr_or_direct() {
-        let unknown = RuntimeOutputFeedback { managed:true, hdr:None, direct_scanout:None };
+        let unknown = RuntimeOutputFeedback { managed:true, hdr:None, direct_scanout:None, ..Default::default() };
         assert!(hdr_feedback_protected(unknown, false, false));
         assert!(direct_scanout_protected(unknown, false));
-        assert!(matches!(hdr_readout(color_pass::HdrColorGuard::SDR, unknown.hdr),
-            Row::Info { value,.. } if value == t!("Unknown")));
-        let sdr = RuntimeOutputFeedback { managed:true, hdr:Some(false), direct_scanout:None };
+        assert!(matches!(hdr_readout(color_pass::HdrColorGuard::SDR, unknown),
+            Row::Info { value,.. } if value == format!("{} · {}\n{} · {}", t!("HDR signaling"), t!("Unknown"), t!("Applied color mapping"), t!("Unknown"))));
+        let sdr = RuntimeOutputFeedback { managed:true, hdr:Some(false), direct_scanout:None, ..Default::default() };
         assert!(!hdr_feedback_protected(sdr, false, true), "current actual SDR supersedes old feedback latch");
         assert!(hdr_feedback_protected(sdr, true, false), "independent HDR guard remains");
         assert!(direct_scanout_protected(sdr, false), "unknown direct cannot release protection");
@@ -5313,7 +5340,7 @@ mod refresh_subtitle_tests {
         assert!(hdr_feedback_protected(native_composited, true, false), "independent HDR is never released by composed receipt");
         let native_direct = RuntimeOutputFeedback { direct_scanout: Some(true), ..sdr };
         assert!(direct_scanout_protected(native_direct, false), "fresh native direct receipt protects viewport");
-        let hdr = RuntimeOutputFeedback { managed:true, hdr:Some(true), direct_scanout:None };
+        let hdr = RuntimeOutputFeedback { managed:true, hdr:Some(true), direct_scanout:None, ..Default::default() };
         assert!(hdr_feedback_protected(hdr, false, false));
         assert_eq!(color_pass::evaluate_color_pipeline_for_scanout(
             &color_pass::DisplayColorParams::default(), hdr_feedback_protected(unknown, false, false),
@@ -5325,7 +5352,10 @@ mod refresh_subtitle_tests {
     fn w15_output_hdr_unknown_is_not_a_guard_assertion() {
         for (sample, expected) in [(None, t!("Unknown")), (Some(false), t!("SDR")), (Some(true), t!("HDR on"))] {
             for guard in [color_pass::HdrColorGuard::HDR_ACTIVE, color_pass::HdrColorGuard::SDR] {
-                assert!(matches!(hdr_readout(guard, sample), Row::Info { value, .. } if value == expected));
+                let feedback = RuntimeOutputFeedback { hdr: sample, ..Default::default() };
+                assert_eq!(feedback.signaling_label(), expected);
+                assert!(matches!(hdr_readout(guard, feedback), Row::Info { value, .. }
+                    if value == format!("{} · {expected}\n{} · {}", t!("HDR signaling"), t!("Applied color mapping"), t!("Unknown"))));
             }
         }
     }
@@ -5346,15 +5376,49 @@ mod refresh_subtitle_tests {
     }
 
     #[test]
+    fn w52_settings_mapping_readout_and_plan_match_applied_not_requested_hdr() {
+        use color_pass::{ColorPassPlan, DisplayColorParams, HdrColorGuard, OutputColorMapping};
+        let legacy = RuntimeOutputFeedback { managed:true, hdr:Some(false), direct_scanout:Some(false),
+            ..Default::default() };
+        let params = DisplayColorParams { temperature_k: 4000, ..Default::default() };
+        for (mapping, raw, expected_label) in [
+            (OutputColorMapping::NativePq, false, format!("{} PQ", t!("Native"))),
+            (OutputColorMapping::Auto, false, format!("{} HDR", t!("Auto"))),
+            (OutputColorMapping::StandardPq, true, "HDR10 (PQ)".to_owned()),
+            (OutputColorMapping::Unconfirmed, false, t!("Unknown").to_owned()),
+        ] {
+            let actual = RuntimeOutputFeedback { hdr: Some(raw), mapping, ..legacy };
+            let expected = format!("{} · {}\n{} · {expected_label}",
+                t!("HDR signaling"), if raw { t!("HDR on") } else { t!("SDR") }, t!("Applied color mapping"));
+            for guard in [HdrColorGuard::SDR, HdrColorGuard::AUTO_HDR_ACTIVE, HdrColorGuard::HDR_ACTIVE] {
+                assert!(matches!(hdr_readout(guard, actual), Row::Info { value, .. } if value == expected));
+            }
+            assert_eq!(color_pass::evaluate_color_pipeline_for_scanout(&params,
+                hdr_feedback_protected(actual, false, false), true, false), ColorPassPlan::BypassedForHdr);
+            assert_eq!(color_pass::evaluate_color_pipeline_for_scanout(&params,
+                hdr_feedback_protected(actual, false, false), false, false), ColorPassPlan::BypassedForHdr);
+            assert!(current_color_guard_notice(actual, false, false).is_some());
+        }
+        assert!(!hdr_feedback_protected(legacy, false, true));
+        assert!(hdr_feedback_protected(legacy, true, false));
+        assert_eq!(night_output_protection(legacy, true, false, true), NightOutputProtection::ProtectionOnly);
+        assert!(current_color_guard_notice(legacy, false, false).is_none());
+        assert!(matches!(color_pass::evaluate_color_pipeline_for_scanout(&params,
+            hdr_feedback_protected(legacy, false, false), false, false), ColorPassPlan::Tier2ViewportOverlay { .. }));
+    }
+
+    #[test]
     fn both_skin_overviews_keep_unknown_and_confirmed_output_read_only() {
         for sampled in [None, Some(false), Some(true)] {
             let expected = match sampled { None => t!("Unknown"), Some(false) => t!("SDR"), Some(true) => t!("HDR on") };
-            let make = || hdr_readout(color_pass::HdrColorGuard::SDR, sampled);
+            let feedback = RuntimeOutputFeedback { hdr: sampled, ..Default::default() };
+            assert_eq!(feedback.signaling_label(), expected);
+            let make = || hdr_readout(color_pass::HdrColorGuard::SDR, feedback);
             let default = vec![make()];
             let steam = steam_display_rows(vec![make()], Row::Info { label: String::new(), value: String::new() });
             for rows in [default, steam_display_with_color_disclosure(steam, false)] {
                 assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value }
-                    if label == t!("HDR Color Guard") && value == expected)));
+                    if label == t!("HDR Color Guard") && value == &format!("{} · {expected}\n{} · {}", t!("HDR signaling"), t!("Applied color mapping"), t!("Unknown")))));
             }
         }
     }
@@ -5852,12 +5916,7 @@ impl SettingsState {
             color_pass::live_output_hdr_active())
     }
 
-    fn display_feedback_unknown(&self) -> bool {
-        let feedback = scoped_output_feedback();
-        feedback.managed && feedback.hdr.is_none() && !self.independent_display_hdr_protection()
-    }
-
-    fn committed_display_snapshot(&self) -> DisplayColorPersist {
+     fn committed_display_snapshot(&self) -> DisplayColorPersist {
         // Persist against the actual confirmed fields, never a display-only
         // projection of an older built-in preset.
         let receipt = self.color_edit_witness();
@@ -5885,9 +5944,9 @@ impl SettingsState {
     {
         ensure_display_color_loaded(self, ctx);
         refresh_display_feedback(ctx);
-        let notice = hdr_guard_notice(self.color_engine.hdr_guard)
-            .or_else(|| if self.display_feedback_unknown() { Some(t!("Unavailable")) }
-                else { self.display_hdr_protected().then_some(t!("Display color adjustment is paused to preserve HDR color.")) });
+        let feedback = scoped_output_feedback();
+        let notice = current_color_guard_notice(feedback, self.independent_display_hdr_protection(),
+            color_pass::live_output_hdr_active());
         (self.color_edit_witness(), notice)
     }
 
@@ -6038,11 +6097,10 @@ impl SettingsState {
         super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
         // No viewport-local draft or stale runtime guard may replace the
         // confirmed global preference.
-        let feedback = scoped_output_feedback();
+        let wake_epoch = current_wake_epoch();
+        let feedback = scoped_output_feedback_for_wake(wake_epoch);
         let hdr_or_auto_hdr_active = hdr_feedback_protected(feedback, self.independent_display_hdr_protection(),
             color_pass::live_output_hdr_active());
-
-        let wake_epoch = current_wake_epoch();
         let cfg = self.night_mode_config();
         let time = cfg.requires_wall_clock().then(|| night_wall_time(ctx, wake_epoch)).flatten();
         self.last_wake_epoch = wake_epoch;
@@ -6056,7 +6114,7 @@ impl SettingsState {
             );
         let plan = color_pass::evaluate_color_pipeline_for_scanout(
             &params,
-            hdr_or_auto_hdr_active,
+            hdr_or_auto_hdr_active || current_wake_epoch() != wake_epoch,
             color_pass::live_compositor_supports_ctm(),
             direct_scanout_protected(feedback, color_pass::live_direct_scanout_active()),
         );
