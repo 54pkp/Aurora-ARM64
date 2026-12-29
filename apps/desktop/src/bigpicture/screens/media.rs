@@ -477,8 +477,19 @@ fn storage_media_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId)->f32 
     visit.page=visit.page.min(pages-1);
     let first=visit.page*capacity;
     if visit.selected.as_ref().is_some_and(|key|!entries.iter().any(|e|&e.key==key)){visit.selected=None;}
-    bp.media.card_thumbs.set_visible_budget(capacity);
-    bp.media.card_thumbs.poll(ui.ctx());
+    let visible = body.intersect(ui.clip_rect());
+    let visible_image = |slot: usize| {
+        let x = body.left() + (slot % columns) as f32 * (width + gap);
+        let y = body.top() + (slot / columns) as f32 * (height + gap);
+        Rect::from_min_size(pos2(x, y), vec2(width, (height - 32.0 * scale).max(0.0)))
+            .intersect(visible).is_positive()
+    };
+    let window: Vec<_> = entries.iter().skip(first).take(capacity).enumerate()
+        .filter_map(|(slot, entry)| visible_image(slot).then_some(entry)).collect();
+    let keys: Vec<_> = window.iter().map(|entry| &entry.key).collect();
+    bp.media.card_thumbs.begin_window(visit.epoch, &keys);
+    bp.media.card_thumbs.poll_checked(ui.ctx(), |key| window.iter().any(|entry|
+        &entry.key == key && key.path.parent().is_some_and(|root| current_card_key(root, &entry.dir, key))));
     for (slot,entry) in entries.iter().skip(first).take(capacity).enumerate() {
         let col=slot%columns;let row=slot/columns;
         let rect=Rect::from_min_size(pos2(body.left()+col as f32*(width+gap),body.top()+row as f32*(height+gap)),vec2(width,height));
@@ -496,14 +507,10 @@ fn storage_media_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId)->f32 
         let key=entry.key.clone();
         let dir=entry.dir.clone();
         let expected=visit.scope.clone();
-        let wake=ui.ctx().clone();
-        let thumb=bp.media.card_thumbs.get_or_request(&entry.key,|tx|{
-            f.app._rt.spawn_blocking(move|| {
-                if tx.is_closed(){return;}
+        let thumb=if visible_image(slot) {bp.media.card_thumbs.get_or_try_request(&entry.key,|tx|{
+            spawn_card_decode(&f.app._rt,ui.ctx(),tx,move|| {
                 // Scoped screenshot browse reads only the original file, never
-                // another mount's sidecar. Recording preview may use the existing
-                // validated local preview cache, not a public/cloud route.
-                let result=(|| {
+                // another mount's sidecar or a public/cloud route.
                     let table=storage_media_mount_table(&expected).ok_or(CardThumbError::Unreadable)?;
                     let parent=key.path.parent().ok_or(CardThumbError::Unreadable)?;
                     if !storage_media_dir_matches(&expected,&table,parent,&dir) {return Err(CardThumbError::Unreadable);}
@@ -524,10 +531,8 @@ fn storage_media_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId)->f32 
                         return Err(CardThumbError::Unreadable);
                     }
                     Ok(decoded)
-                })();
-                if tx.send(result).is_ok(){wake.request_repaint();}
-            });
-        });
+            })
+        })}else{CardThumb::Pending};
         if let Some((texture,size))=thumb.texture(){
             let [w,h]=size;let fitted=fit([w,h],image.width(),image.height());
             p.image(texture,Rect::from_center_size(image.center(),vec2(fitted[0],fitted[1])),
@@ -1747,6 +1752,12 @@ impl Album {
         self.entry_dir(self.at).map(|(_, p)| p)
     }
 
+    fn current_screenshot_preview(&self) -> bool {
+        let Some((dir, root)) = self.entry_dir(self.at) else { return false; };
+        let (Some(path), Some(stamp)) = (self.entry_path(self.at), self.review_stamp()) else { return false; };
+        current_card_key(root, dir, &CardThumbKey { path, stamp })
+    }
+
     // Copy the original path only while it still names the open album.
     fn backup_path(&self) -> Option<PathBuf> {
         use std::os::unix::fs::MetadataExt;
@@ -1937,9 +1948,7 @@ impl Album {
             self.at = self.at.min(self.names.len() - 1);
             let res = match self.entry_dir(self.at) {
                 Some((dir_fd, dir_path)) => {
-                    let expected = if self.sources.get(self.at) == Some(&EntrySource::Recordings) {
-                        self.thumb_stamps.get(self.at).copied().flatten()
-                    } else { None };
+                    let expected = self.thumb_stamps.get(self.at).copied().flatten();
                     let (id, result) = decode_entry_checked(dir_fd, dir_path,
                         self.names[self.at].as_os_str(), expected, &mut thumbnail);
                     last_id = id;
@@ -3866,6 +3875,31 @@ fn take_clip_focus_index(
 // Keep six four-column rows (24 tiles) hot, never decode an album en masse.
 const CARD_THUMB_CAPACITY: usize = 6 * steam_skin_views::MEDIA_GRID_COLUMNS;
 const CARD_THUMB_WORKERS: usize = 2;
+// A replaced Gallery drops its receivers but cannot cancel running decoders.
+static CARD_THUMB_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(CARD_THUMB_WORKERS);
+static ALBUM_PREVIEW_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+fn spawn_card_decode(
+    rt: &tokio::runtime::Runtime,
+    ctx: &egui::Context,
+    tx: oneshot::Sender<CardThumbResult>,
+    decode: impl FnOnce() -> CardThumbResult + Send + 'static,
+) -> bool {
+    let Ok(slot) = CARD_THUMB_SLOTS.try_acquire() else {
+        ctx.request_repaint_after(Duration::from_millis(50));
+        return false;
+    };
+    let ctx = ctx.clone();
+    rt.spawn_blocking(move || {
+        if !tx.is_closed() {
+            let _ = tx.send(decode());
+        }
+        drop(slot);
+        ctx.request_repaint();
+    });
+    true
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CardThumbKey {
@@ -3951,10 +3985,10 @@ impl ClipVersions {
     }
 }
 
-fn current_clip_key(root: &Path, dir: &File, key: &CardThumbKey) -> bool {
+fn current_card_key(root: &Path, dir: &File, key: &CardThumbKey) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Some(name) = key.path.file_name() else { return false; };
-    if key.path.parent() != Some(root) || !is_clip_file(Path::new(name)) { return false; }
+    if key.path.parent() != Some(root) { return false; }
     let Ok(held) = dir.metadata() else { return false; };
     let Ok(live) = std::fs::symlink_metadata(root) else { return false; };
     if !live.is_dir() || (held.dev(), held.ino()) != (live.dev(), live.ino()) {
@@ -3962,7 +3996,12 @@ fn current_clip_key(root: &Path, dir: &File, key: &CardThumbKey) -> bool {
     }
     let Ok(meta) = std::fs::symlink_metadata(fd(dir).join(name)) else { return false; };
     entry_stamp(name, &meta) == Some(key.stamp)
-        && resolve_validated_clip_path(root, name, &meta).as_deref() == Some(key.path.as_path())
+        && (!is_clip_file(Path::new(name))
+            || resolve_validated_clip_path(root, name, &meta).as_deref() == Some(key.path.as_path()))
+}
+
+fn current_clip_key(root: &Path, dir: &File, key: &CardThumbKey) -> bool {
+    is_clip_file(&key.path) && current_card_key(root, dir, key)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4026,6 +4065,8 @@ fn try_steam_shot_thumbnail(
 fn decode_card_thumb(dir: &File, key: &CardThumbKey) -> CardThumbResult {
     use CardThumbError::{Corrupt, NoPreview, Unreadable};
     let name = key.path.file_name().ok_or(Unreadable)?;
+    let root = key.path.parent().ok_or(Unreadable)?;
+    if !current_card_key(root, dir, key) { return Err(Unreadable); }
     let anchored = fd(dir).join(name);
     let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&anchored).map_err(|_| Unreadable)?;
@@ -4045,7 +4086,7 @@ fn decode_card_thumb(dir: &File, key: &CardThumbKey) -> CardThumbResult {
         }
     };
     // Never return another item's pixels on disappearance or replacement during decode.
-    if std::fs::symlink_metadata(&anchored).ok().and_then(|m| entry_stamp(name, &m)) != Some(key.stamp) {
+    if !current_card_key(root, dir, key) {
         return Err(Unreadable);
     }
     Ok(image)
@@ -4055,11 +4096,11 @@ struct PendingCardThumb {
     // A superseded request keeps its worker slot until the sender finishes.
     key: Option<CardThumbKey>,
     receiver: oneshot::Receiver<CardThumbResult>,
-    retry_failure: bool,
 }
 
 #[derive(Default)]
 struct CardThumbCache {
+    visit: Option<u64>,
     window_capacity: usize,
     ready: std::collections::VecDeque<(CardThumbKey, Result<egui::TextureHandle, CardThumbError>)>,
     pending: Vec<PendingCardThumb>,
@@ -4074,17 +4115,28 @@ impl CardThumbCache {
     }
 
     fn after_scan(&mut self) {
-        // A rescan retries earlier failures, including replies still in flight.
+        // A new album snapshot can reuse an already admitted same-stamp
+        // texture; no in-flight success or failure may cross this edge.
         self.ready.retain(|(_, image)| image.is_ok());
-        for pending in &mut self.pending { pending.retry_failure = true; }
+        for pending in &mut self.pending { pending.key = None; }
     }
 
-    fn set_visible_budget(&mut self, window: usize) {
-        self.window_capacity = window.clamp(CARD_THUMB_CAPACITY, CARD_THUMB_CAPACITY * 2);
+    fn begin_window(&mut self, visit: u64, wanted: &[&CardThumbKey]) {
+        if self.visit.replace(visit) != Some(visit) {
+            self.ready.clear();
+            for pending in &mut self.pending { pending.key = None; }
+        }
+        self.window_capacity = wanted.len().clamp(CARD_THUMB_CAPACITY, CARD_THUMB_CAPACITY * 2);
         while self.ready.len() > self.window_capacity { self.ready.pop_front(); }
+        for pending in &mut self.pending {
+            if pending.key.as_ref().is_some_and(|key| !wanted.contains(&key)) {
+                pending.key = None;
+            }
+        }
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn poll_checked(&mut self, ctx: &egui::Context, current: impl Fn(&CardThumbKey) -> bool) -> bool {
+        let mut source_changed = false;
         for i in (0..self.pending.len()).rev() {
             let result = match self.pending[i].receiver.try_recv() {
                 Ok(value) => value,
@@ -4093,19 +4145,35 @@ impl CardThumbCache {
             };
             let pending = self.pending.swap_remove(i);
             let Some(key) = pending.key else { continue; };
+            // At most CARD_THUMB_WORKERS receipt checks, never an album-wide
+            // probe on paint. A stale image (or error) cannot earn a texture.
+            let result = if current(&key) { result } else {
+                source_changed = true;
+                Err(CardThumbError::Unreadable)
+            };
             let result = result.and_then(|im| {
                 if im.size.contains(&0) {
                     return Err(CardThumbError::Corrupt);
                 }
                 Ok(ctx.load_texture("local-media-thumb", im, egui::TextureOptions::LINEAR))
             });
-            if pending.retry_failure && result.is_err() { continue; }
             if self.ready.len() >= self.window_capacity.max(CARD_THUMB_CAPACITY) { self.ready.pop_front(); }
             self.ready.push_back((key, result));
         }
+        source_changed
     }
 
+    #[cfg(test)]
+    fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_checked(ctx, |_| true);
+    }
+
+    #[cfg(test)]
     fn get_or_request(&mut self, key: &CardThumbKey, start: impl FnOnce(oneshot::Sender<CardThumbResult>)) -> CardThumb {
+        self.get_or_try_request(key, |tx| { start(tx); true })
+    }
+
+    fn get_or_try_request(&mut self, key: &CardThumbKey, start: impl FnOnce(oneshot::Sender<CardThumbResult>) -> bool) -> CardThumb {
         if let Some(i) = self.ready.iter().position(|(k, _)| k == key) {
             let entry = self.ready.remove(i).expect("known LRU index");
             let out = match &entry.1 {
@@ -4123,8 +4191,7 @@ impl CardThumbCache {
         }
         if self.pending.len() < CARD_THUMB_WORKERS && !self.pending.iter().any(|job| job.key.as_ref() == Some(key)) {
             let (tx, receiver) = oneshot::channel();
-            self.pending.push(PendingCardThumb { key: Some(key.clone()), receiver, retry_failure: false });
-            start(tx);
+            if start(tx) { self.pending.push(PendingCardThumb { key: Some(key.clone()), receiver }); }
         }
         CardThumb::Pending
     }
@@ -4184,6 +4251,7 @@ pub(in crate::bigpicture) struct Gallery {
     album: Option<Album>,
     page_paint: Option<Arc<MediaPagePaint>>,
     card_thumbs: CardThumbCache,
+    preview_visit: Option<u64>,
     clip_versions: ClipVersions,
     texture: Option<egui::TextureHandle>,
     shot_error: Option<ShotError>,
@@ -4785,17 +4853,23 @@ impl Gallery {
 
     fn presented_local_texture(&self) -> Option<&egui::TextureHandle> {
         let texture = self.texture.as_ref()?;
-        if let Some(album) = &self.album && album.current_kind() == Some(MediaKind::Clip) {
-            let key = album.selected_clip_key()?;
-            if self.clip_versions.status(&key, Instant::now()) != ClipVersion::Current {
-                return None;
+        if let Some(album) = &self.album {
+            match album.current_kind() {
+                Some(MediaKind::Clip) => {
+                    let key = album.selected_clip_key()?;
+                    if self.clip_versions.status(&key, Instant::now()) != ClipVersion::Current {
+                        return None;
+                    }
+                }
+                Some(MediaKind::Screenshot) if !album.current_screenshot_preview() => return None,
+                _ => {}
             }
         }
         Some(texture)
     }
 
-    // Called only for rectangles intersecting the clipped Steam viewport. No filesystem I/O
-    // on the paint thread and no fallback to the active full-screen texture or a neighbouring row.
+    // Called only for rectangles intersecting the clipped Steam viewport.
+    // This lookup never opens an image or falls back to a neighbouring row.
     fn visible_card_thumb(&mut self, row: &SteamMediaRow, app: &SteamApp, ctx: &egui::Context) -> CardThumb {
         let Some(key) = &row.thumb else { return CardThumb::Failed(CardThumbError::NoPreview); };
         let version = if is_clip_file(&key.path) {
@@ -4809,15 +4883,11 @@ impl Gallery {
             status
         } else { ClipVersion::Current };
         let album = self.album.as_ref();
-        let thumb = self.card_thumbs.get_or_request(key, |tx| {
+        let thumb = self.card_thumbs.get_or_try_request(key, |tx| {
             let dir = album.and_then(|a| a.entry_dir_handle(row.index)).map(|(dir, _)| Arc::clone(dir));
-            let key = key.clone();
-            let wake = ctx.clone();
-            app._rt.spawn_blocking(move || {
-                if tx.is_closed() { return; }
-                let result = dir.ok_or(CardThumbError::Unreadable).and_then(|dir| decode_card_thumb(&dir, &key));
-                if tx.send(result).is_ok() { wake.request_repaint(); }
-            });
+            let source = key.clone();
+            spawn_card_decode(&app._rt, ctx, tx, move ||
+                dir.ok_or(CardThumbError::Unreadable).and_then(|dir| decode_card_thumb(&dir, &source)))
         });
         if version == ClipVersion::Current { thumb } else { CardThumb::Pending }
     }
@@ -5704,6 +5774,7 @@ impl Gallery {
             *self = Self {
                 scope: Some((owner, id, root.clone())),
                 scope_login_epoch: app.state.launch_epoch,
+                preview_visit: self.preview_visit,
                 recording_revision: app.recording_ui.media_revision(owner, id),
                 shared: shared_after_change(self.shared, fresh, toggle),
                 tab: if fresh { MediaTab::default() } else { self.tab },
@@ -5768,6 +5839,14 @@ impl Gallery {
                         image = Some(Err(ShotError::Missing));
                         focus_new_clip = false;
                         self.refresh = true;
+                    }
+                    if image.is_some() && album.current_kind() == Some(MediaKind::Screenshot)
+                        && !album.current_screenshot_preview()
+                    {
+                        album.inspected = None;
+                        album.selected_id = None;
+                        image = Some(Err(ShotError::Missing));
+                        focus_new_clip = false;
                     }
                     if !explicit_replay_delivery_admitted(self.explicit_replay.is_some(), focus_new_clip,
                         self.explicit_replay.as_ref().is_some_and(|proof| proof.live()))
@@ -5972,7 +6051,19 @@ impl Gallery {
         self.pending_trim_focus = trim_stamp.is_some() && focus_clip.is_some();
         self.pending_d01_refresh = option_target.as_ref().map(|_| refresh);
         let ctx = ctx.clone();
-        app._rt.spawn_blocking(move || {
+        let rt = app._rt.handle().clone();
+        app._rt.spawn(async move {
+            let mut tx = tx;
+            let slot = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                slot = ALBUM_PREVIEW_SLOT.acquire() => match slot {
+                    Ok(slot) => slot,
+                    Err(_) => return,
+                },
+            };
+            rt.spawn_blocking(move || {
+            let _slot = slot;
             if tx.is_closed() || explicit.as_ref().is_some_and(|p| !p.live()) {
                 return;
             }
@@ -6080,6 +6171,7 @@ impl Gallery {
             if tx.send(result).is_ok() {
                 ctx.request_repaint();
             }
+            });
         });
     }
 }
@@ -6176,6 +6268,16 @@ fn native_replay_page_valid(bp: &BigPicture, f: &Frame, ctx: &egui::Context, id:
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
     if bp.media.storage_visit.is_some() { return storage_media_page(bp,ui,f,id); }
+    let gallery = &mut bp.media;
+    if gallery.preview_visit.replace(bp.page_focus_epoch).is_some_and(|old| old != bp.page_focus_epoch)
+        && !gallery.pending_trim_focus && gallery.explicit_replay.is_none()
+    {
+        gallery.pending = None;
+        gallery.pending_passive_scan = false;
+        gallery.pending_recording_focus = false;
+        gallery.texture = None;
+        gallery.refresh = true;
+    }
     if !native_replay_page_valid(bp, f, ui.ctx(), id) {
         bp.media.retire_native_replay();
     }
@@ -8213,10 +8315,30 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     if browse && projection_changed { bp.focus.take_press(); }
     if browse && pointer_fenced { bp.focus.retire_drawer_pointer_for_repaint(); }
 
-    if same && !page_items.is_empty() {
-        bp.media.card_thumbs.set_visible_budget(grid.near_view(grid_clip, bp.media.steam_grid_offset).len());
-        bp.media.card_thumbs.poll(ui.ctx());
-    }
+    // Focus neighbors are registered offscreen, but only the final clipped
+    // grid/list window is authorized to admit a decoded tile.
+    let visible_positions: Vec<_> = if !same { Vec::new() } else { match view_mode {
+        steam_skin_views::MediaViewMode::Grid =>
+            grid.near_view(grid_clip, bp.media.steam_grid_offset)
+                .filter(|&i| grid.tile(i, bp.media.steam_grid_offset)
+                    .is_some_and(|t| t.rect.intersect(grid_clip).is_positive())).collect(),
+        steam_skin_views::MediaViewMode::List => list_entries.iter().filter_map(|entry| match entry {
+            MediaListEntry::Item { row_idx, layout } if layout.thumb_rect.intersect(grid_clip).is_positive() => Some(*row_idx),
+            _ => None,
+        }).collect(),
+    }};
+    let window: Vec<_> = visible_positions.into_iter()
+        .filter_map(|i| page_items.get(i).and_then(|row| row.thumb.as_ref().map(|key| (row.index, key))))
+        .collect();
+    let keys: Vec<_> = window.iter().map(|(_, key)| *key).collect();
+    bp.media.card_thumbs.begin_window(bp.page_focus_epoch, &keys);
+    let album = bp.media.album.as_ref();
+    let source_changed = bp.media.card_thumbs.poll_checked(ui.ctx(), |key| {
+        window.iter().find(|(_, visible)| *visible == key)
+            .and_then(|(index, _)| album?.entry_dir(*index))
+            .is_some_and(|(dir, root)| current_card_key(root, dir, key))
+    });
+    if source_changed { bp.media.refresh = true; }
     let mut tile_play_origin: Option<Id> = None;
     let mut open_options_for_tile: Option<(usize, Id)> = None;
     let mut focus_anchor = None;
@@ -8333,7 +8455,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                                 open_options_for_tile = Some((abs_idx, tile_id));
                             }
                             if !layout.container.intersect(grid_clip).is_positive() { continue; }
-                            let thumb = layout.thumb_rect.intersects(grid_clip)
+                            let thumb = layout.thumb_rect.intersect(grid_clip).is_positive()
                                 .then(|| row.cloud.as_ref().map_or_else(
                                 || bp.media.visible_card_thumb(row, f.app, ui.ctx()),
                                 |shot| cloud_texture(ui.ctx(), shot.thumb_url())));
@@ -10180,6 +10302,49 @@ mod tests {
         cache.poll(&ctx);
         cache.after_scan();
         assert!(cache.get_or_request(&edited, |_| panic!()).texture().is_some());
+    }
+
+    #[test]
+    fn w52_card_window_retires_late_success_and_failure_without_gpu_upload() {
+        let ctx = egui::Context::default();
+        let mut cache = CardThumbCache::default();
+        let key = |ns| CardThumbKey {
+            path: PathBuf::from("/fixture/same.png"),
+            stamp: FileStamp(1, 2, 8, 10, 11, (12, ns)),
+        };
+        let old = key(1);
+        let new = key(2);
+        cache.begin_window(7, &[&old]);
+        let mut late = None;
+        cache.get_or_request(&old, |tx| late = Some(tx));
+        cache.begin_window(7, &[]);
+        cache.after_scan();
+        cache.begin_window(7, &[&new]);
+        cache.get_or_request(&new, |tx|
+            tx.send(Ok(egui::ColorImage::filled([2, 2], Color32::BLUE))).unwrap());
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!cache.poll_checked(ui.ctx(), |key| key == &new));
+        });
+        let id = cache.get_or_request(&new, |_| panic!("decoded again")).texture().unwrap().0;
+        assert!(out.textures_delta.set.iter().any(|(updated, _)| *updated == id));
+        out.textures_delta.clear();
+
+        late.unwrap().send(Ok(egui::ColorImage::filled([2, 2], Color32::RED))).unwrap();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!cache.poll_checked(ui.ctx(), |_| panic!("offscreen result admitted")));
+        });
+        assert_eq!(cache.ready.len(), 1);
+        assert_eq!(cache.get_or_request(&new, |_| panic!()).texture().unwrap().0, id);
+        assert!(out.textures_delta.set.iter().all(|(updated, _)| *updated == egui::TextureId::default())
+            && !out.textures_delta.free.contains(&id));
+        out.textures_delta.clear();
+
+        let mut failure = None;
+        cache.get_or_request(&old, |tx| failure = Some(tx));
+        cache.begin_window(8, &[&old]);
+        failure.unwrap().send(Err(CardThumbError::Corrupt)).unwrap();
+        assert!(!cache.poll_checked(&ctx, |_| panic!("old visit failure admitted")));
+        assert!(cache.ready.is_empty());
     }
 
     #[test]

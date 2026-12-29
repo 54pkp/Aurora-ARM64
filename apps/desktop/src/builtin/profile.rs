@@ -95,7 +95,7 @@ pub struct Profile {
     /// shimmering forever after one transient Steam failure.
     showcase_inventories: HashMap<(SteamId, model::AppId, u64), std::time::Instant>,
     /// Steam profile pages and name histories asked for.
-    page_requested: HashSet<SteamId>,
+    page_reads: sidebar::ProfilePageReads,
     aliases_requested: HashSet<SteamId>,
     /// "Clear Previous Aliases" waiting for confirmation.
     confirm_clear_aliases: bool,
@@ -139,6 +139,22 @@ impl Extension for Profile {
                 flags: self.flags.clone(),
                 ..Default::default()
             };
+        }
+        if matches!(event, client::Event::Connecting | client::Event::LoggedIn { .. }
+            | client::Event::LoggedOut { .. } | client::Event::LoginFailed(_)
+            | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
+            | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }))
+        {
+            self.page_reads.retire();
+            self.requested.clear();
+            self.games_requested.clear();
+            self.showcase_requested.clear();
+            self.lists_requested.retain(|(_, section, _)| *section != Section::Groups);
+        }
+        if self.page_reads.bind(ctx.state) {
+            if let client::Event::ProfilePage { steam_id, .. } = event {
+                self.page_reads.received(*steam_id);
+            }
         }
         match event {
             client::Event::Profile(p) => { self.requested.remove(&p.steam_id); }
@@ -280,7 +296,7 @@ impl Extension for Profile {
 
         // The profile's own Steam theme or game profile colors its panels,
         // like on Steam. Profiles without one keep Aurora's look.
-        let steam_theme = match ctx.state.profile_pages.get(&id).and_then(|r| r.as_ref().ok()) {
+        let steam_theme = match self.cached_profile_page(ctx.state, id).and_then(|r| r.as_ref().ok()) {
             Some(p) if p.theme == "GameProfile" => themes::from_vars(&p.theme_vars),
             Some(p) if !p.theme.is_empty() => themes::get(&p.theme),
             _ => info.as_ref().map(|i| i.theme.as_str()).filter(|t| !t.is_empty() && *t != "Default").and_then(themes::get),
@@ -300,7 +316,7 @@ impl Extension for Profile {
             w::fade_down(ui, Rect::from_min_size(full.min, vec2(full.width(), 340.0)), t.bg, 0.0);
         }
 
-        let is_game_profile = matches!(ctx.state.profile_pages.get(&id), Some(Ok(p)) if p.theme == "GameProfile");
+        let is_game_profile = matches!(self.cached_profile_page(ctx.state, id), Some(Ok(p)) if p.theme == "GameProfile");
         let bg_full = info.as_ref().is_some_and(|i| i.background_full);
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -420,7 +436,7 @@ impl Extension for Profile {
                                 });
                                 if let Some(i) = &info {
                                     // Real name, then the country flag and location, like Steam.
-                                    let flag = match ctx.state.profile_pages.get(&id) {
+                                    let flag = match self.cached_profile_page(ctx.state, id) {
                                         Some(Ok(p)) => p.country_flag.clone(),
                                         _ => String::new(),
                                     };
@@ -828,15 +844,25 @@ impl Profile {
 
     /// Recently played games on someone else's profile, like Steam's.
     fn recent_games(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
+        self.recent_games_readout(ui, t, ctx, id, true);
+    }
+
+    fn recent_games_readout(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, allow_loading: bool) {
         let cached = ctx.state.player_games.get(&id).cloned();
         let offline = !ctx.state.online();
         // Only the active account can fall back to personal_games' ownership-checked history.
-        let own_local = offline && id != 0 && id == ctx.state.steam_id;
-        let Some(result) = cached.or_else(|| own_local.then(|| Ok(Vec::new()))) else {
+        let own_local = id != 0 && crate::offline_ui::session_owner(ctx.state) == Some(id);
+        let fallback = || own_local.then(|| Ok(Vec::new()));
+        let result = match cached {
+            Some(Err(_)) if own_local => fallback(),
+            result => result.or_else(fallback),
+        };
+        let Some(result) = result else {
             panel(ui, t, |ui| {
                 ui.label(w::text_bold(t!("Recent activity"), 17.0, t.text));
-                if offline {
-                    ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
+                if offline || !allow_loading {
+                    ui.label(w::text(if offline { t!("This page needs a connection to Steam.") }
+                        else { t!("Couldn't open this profile") }, 13.5, t.text_dim));
                     return;
                 }
                 for _ in 0..3 {
@@ -1306,6 +1332,72 @@ mod tests {
     }
 
     #[test]
+    fn w52_profile_sidebar_real_readout_recovers_offline_failure_and_cache_eviction() {
+        use super::sidebar::ProfilePageReadout;
+        let mut profile = Profile::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 11, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 11, epoch: 1 });
+        state.apply(&client::Event::Link(client::Link::Offline));
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Offline));
+            assert!(rx.try_recv().is_err());
+        }
+        state.apply(&client::Event::Link(client::Link::Online));
+        // Even a populated but unattributed raw page is not a language receipt.
+        state.profile_pages.insert(22, Ok(model::ProfilePage::default()));
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Waiting));
+            assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Waiting));
+            assert!(matches!(rx.try_recv(), Ok(client::Command::LoadProfilePage { steam_id:22, .. })));
+            assert!(rx.try_recv().is_err());
+        }
+        let event = client::Event::ProfilePage { steam_id:22, result:Err("fixture error".into()) };
+        state.apply(&event);
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            profile.on_event(&event, &mut ctx);
+            assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Failed(e) if e == "fixture error"));
+            assert!(rx.try_recv().is_err(), "no repeat after a current failure");
+        }
+        state.profile_pages.clear();
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Waiting));
+            assert!(matches!(rx.try_recv(), Ok(client::Command::LoadProfilePage { steam_id:22, .. })));
+            assert!(rx.try_recv().is_err());
+        }
+        let event = client::Event::ProfilePage { steam_id:22, result:Ok(model::ProfilePage::default()) };
+        state.apply(&event);
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            profile.on_event(&event, &mut ctx);
+            assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Ready(_)));
+        }
+        let offline = client::Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            profile.on_event(&offline, &mut ctx);
+            assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Offline));
+            assert!(rx.try_recv().is_err());
+        }
+        state.apply(&client::Event::Link(client::Link::Online));
+        let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        assert!(matches!(profile.page_data(&mut ctx, 22), ProfilePageReadout::Waiting));
+        assert!(matches!(rx.try_recv(), Ok(client::Command::LoadProfilePage { steam_id:22, .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn only_steam_layout_requests_steam_profile_page_and_showcases() {
         let flags = super::super::settings::SharedFlags::default();
         let mut profile = super::Profile::new(flags.clone());
@@ -1314,7 +1406,9 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = client::Client::from_sender(tx);
         let mut state = client::State::default();
-        state.steam_id = 76561198000000000;
+        state.apply(&client::Event::LoggedIn { steam_id: 76561198000000000, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 76561198000000000, epoch: 1 });
+        state.apply(&client::Event::Link(client::Link::Online));
         let local = local::LocalState::default();
         let theme = ui::Theme::default();
         let mut registry = extensions::Registry::default();

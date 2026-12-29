@@ -34,7 +34,7 @@ use crate::audio::{Backend, DeviceRoute, OutputRetirement, PcmTime, Pull, Stream
 use crate::codec::{Encoder, FRAME};
 use crate::input_processing::{InputProcessingConfig, InputProcessor};
 use crate::link::{Link, LinkEvent};
-use crate::mix::Mixer;
+use crate::mix::{Mixer, TALKING_HOLD};
 use crate::ptt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,8 +48,6 @@ use std::time::{Duration, Instant};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const LOST_TIMEOUT: Duration = Duration::from_secs(15);
 const TALKING_LEVEL: f32 = 0.012;
-// 15 nominal 20 ms frames, even when no more callbacks are delivered.
-const TALKING_HOLD: Duration = Duration::from_millis(300);
 const QUEUE_FRAMES: usize = 2;
 // A bounded frame count is not a latency bound when the worker is stalled.
 // Match the native PipeWire continuity budget at this independent queue edge.
@@ -437,10 +435,10 @@ impl ReceivePolicy {
         EngineEvent::TalkingScoped{generation,roster,active,me}
     }
 
-    fn talking_event(&self,me:bool,generation:TalkingGeneration)->EngineEvent{
-        // Caller holds the one receive lock: Mixer::talking and the member
-        // identities cannot straddle a roster replacement or SSRC reuse.
-        self.talking_snapshot(self.mix.talking(),me,generation)
+    fn talking_event_at(&self, me: bool, generation: TalkingGeneration, now: Instant) -> EngineEvent {
+        // Caller holds the one receive lock: the decayed mixer activity and
+        // member identities cannot straddle a roster replacement or SSRC reuse.
+        self.talking_snapshot(self.mix.talking_at(now), me, generation)
     }
 }
 
@@ -1730,9 +1728,10 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
             let Some(now) = shared.with_talking_generation(|generation, rx, permit| {
                 // The sender's talk hangover belongs to the permit of the
                 // frame that produced it, not a later mute/unmute or PTT press.
-                let me = sender.talking_at(PcmTime::now()) && permit.is_some() && permit == transport_epoch
+                let sampled_at = PcmTime::now();
+                let me = sender.talking_at(sampled_at) && permit.is_some() && permit == transport_epoch
                     && (rx.scope.is_none() || generation.capture_live);
-                rx.talking_event(me, generation)
+                rx.talking_event_at(me, generation, sampled_at.monotonic)
             }) else { continue; };
             // Preserve legacy initial-empty behaviour, but send the complete
             // scoped initial/changed roster even when nobody is talking.
@@ -3470,7 +3469,8 @@ mod tests {
         let stamp = |rx: &ReceivePolicy| TalkingGeneration {
             capture_generation: 1, key_epoch: 0, receive_revision: rx.version, capture_live: true,
         };
-        assert_eq!(rx.talking_event(false, stamp(&rx)),EngineEvent::TalkingScoped{
+        let start = Instant::now();
+        assert_eq!(rx.talking_event_at(false, stamp(&rx), start),EngineEvent::TalkingScoped{
             generation:stamp(&rx),roster:vec![],active:vec![],me:false});
         let a=ReceiveMember{who:11,revision:1,ssrc:7,gain:1.0,muted:false};
         let b=ReceiveMember{who:22,revision:2,ssrc:8,gain:1.0,muted:false};
@@ -3485,7 +3485,7 @@ mod tests {
         let new=ReceiveMember{who:33,revision:3,..a};
         rx.replace(vec![new,b]);
         assert!(!rx.receive(old_version,7,1,&[]));
-        assert_eq!(rx.talking_event(false,stamp(&rx)),EngineEvent::TalkingScoped{
+        assert_eq!(rx.talking_event_at(false,stamp(&rx),start),EngineEvent::TalkingScoped{
             generation:stamp(&rx),roster:vec![(33,3,7),(22,2,8)],active:vec![],me:false});
         // Only numeric synthetic frames exercise the actual new mixer
         // publication, not a service or physical microphone/speaker.
@@ -3496,15 +3496,25 @@ mod tests {
             let n=enc.encode(&synthetic_speech(seq),&mut packet).unwrap();
             assert!(rx.receive(version,7,seq as u64,&packet[..n]));
         }
-        for _ in 0..6{rx.mix.pull(&mut [0.0;FRAME]);}
-        let next=rx.talking_event(false,stamp(&rx));
+        let played_at = Instant::now();
+        for _ in 0..6 { rx.mix.pull_at(&mut [0.0; FRAME], played_at); }
+        let next = rx.talking_event_at(false, stamp(&rx), played_at);
         assert_eq!(next,EngineEvent::TalkingScoped{
             generation:stamp(&rx),roster:vec![(33,3,7),(22,2,8)],active:vec![(33,3,7)],me:false});
         assert_ne!(first,next);
-        assert_eq!(rx.talking_event(true,stamp(&rx)),EngineEvent::TalkingScoped{
-            generation:stamp(&rx),roster:vec![(33,3,7),(22,2,8)],active:vec![(33,3,7)],me:true});
+        let deadline = played_at + TALKING_HOLD;
+        assert_eq!(rx.talking_event_at(true, stamp(&rx), deadline - Duration::from_millis(1)),
+            EngineEvent::TalkingScoped{
+                generation:stamp(&rx),roster:vec![(33,3,7),(22,2,8)],active:vec![(33,3,7)],me:true});
+        // No callback at the deadline. Keep the same roster and local bit.
+        assert_eq!(rx.talking_event_at(true, stamp(&rx), deadline), EngineEvent::TalkingScoped{
+            generation:stamp(&rx),roster:vec![(33,3,7),(22,2,8)],active:vec![],me:true});
+        // Reusing an audible SSRC before that deadline cannot inherit the light.
+        rx.replace(vec![a,b]);
+        assert_eq!(rx.talking_event_at(false, stamp(&rx), played_at), EngineEvent::TalkingScoped{
+            generation:stamp(&rx),roster:vec![(11,1,7),(22,2,8)],active:vec![],me:false});
         rx.replace(Vec::new());
-        assert_eq!(rx.talking_event(false,stamp(&rx)),EngineEvent::TalkingScoped{
+        assert_eq!(rx.talking_event_at(false, stamp(&rx), played_at),EngineEvent::TalkingScoped{
             generation:stamp(&rx),roster:vec![],active:vec![],me:false});
         rx.scope=None;
         assert_eq!(rx.talking_snapshot(vec![7],true,stamp(&rx)),EngineEvent::Talking(vec![ME,7]));

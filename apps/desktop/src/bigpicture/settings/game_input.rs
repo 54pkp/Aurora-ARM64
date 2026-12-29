@@ -180,22 +180,7 @@ fn load_virtual_store_from_path(path: &Path) -> GameVirtualControllerStore {
 // The display loader may fall back for old/corrupt preferences. A transaction
 // must instead reject unreadable, foreign-schema or changed disk state.
 fn read_virtual_store_strict(path: &Path) -> std::io::Result<GameVirtualControllerStore> {
-    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "virtual controller preferences unavailable");
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(GameVirtualControllerStore::default()),
-        Err(err) => return Err(err),
-    };
-    if !meta.file_type().is_file() || meta.len() > MAX_VIRTUAL_TARGETS_BYTES as u64 {
-        return Err(invalid());
-    }
-    let raw = std::fs::read(path)?;
-    if raw.len() > MAX_VIRTUAL_TARGETS_BYTES { return Err(invalid()); }
-    let store: GameVirtualControllerStore = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-    if store.schema_version != VIRTUAL_TARGETS_SCHEMA_VERSION || store.games.contains_key(&0) {
-        return Err(invalid());
-    }
-    Ok(store)
+    policy_document(path).map(|(_, store)| store)
 }
 
 fn save_virtual_store_to_path(
@@ -219,13 +204,432 @@ fn save_virtual_store_to_path(
     Ok(())
 }
 
+
+// No I/O lock is held by the worker while waiting for the UI's final decision.
+// Legacy in-process writers share this serialization boundary but readers only
+// need the short-lived in-memory cache lock.
+fn policy_writers() -> &'static Mutex<()> {
+    static WRITERS: Mutex<()> = Mutex::new(());
+    &WRITERS
+}
+
+fn policy_error() -> std::io::Error {
+    std::io::Error::other("controller policy changed or is no longer available")
+}
+
+#[derive(Clone)]
+pub(in crate::bigpicture) struct PolicyRead {
+    generation: u64,
+    bytes: Option<std::sync::Arc<[u8]>>,
+    pub(in crate::bigpicture) review: VirtualReviewSnapshot,
+    default_target: Option<EmulatedDevice>,
+    device: client::device_emulation::DeviceEmulationPolicy,
+}
+impl PolicyRead {
+    pub(in crate::bigpicture) fn target_readout(&self) -> (&'static str, String) {
+        format_target_property_readout(self.review.pref.target,
+            self.review.global_target.or(self.default_target).unwrap_or(EmulatedDevice::DeckUhid), false)
+    }
+    pub(in crate::bigpicture) fn next_target(&self) -> VirtualReviewChoice {
+        VirtualReviewChoice::Target(cycle_optional_target(self.review.pref.target, 1))
+    }
+    pub(in crate::bigpicture) fn effective_face(&self) -> FaceButtonLayout {
+        use client::device_emulation::FaceButtonLayout::{Xbox, Nintendo};
+        match self.device.face_layout {
+            Some(Xbox) => FaceButtonLayout::XboxABXY,
+            Some(Nintendo) => FaceButtonLayout::NintendoABXY,
+            None => self.review.face_layout(),
+        }
+    }
+    pub(in crate::bigpicture) fn device_face_override(&self) -> bool {
+        self.device.face_layout.is_some()
+    }
+}
+
+// Preserve absence as a separate receipt; never collapse unreadable, oversized,
+// incompatible, symlink or malformed data into a writable default.
+fn policy_document(path: &Path) -> std::io::Result<(Option<std::sync::Arc<[u8]>>, GameVirtualControllerStore)> {
+    use std::io::Read;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, Default::default())),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_VIRTUAL_TARGETS_BYTES as u64 {
+        return Err(policy_error());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_VIRTUAL_TARGETS_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_VIRTUAL_TARGETS_BYTES { return Err(policy_error()); }
+    let store: GameVirtualControllerStore = serde_json::from_slice(&bytes).map_err(|_| policy_error())?;
+    if store.schema_version != VIRTUAL_TARGETS_SCHEMA_VERSION || store.games.contains_key(&0) {
+        return Err(policy_error());
+    }
+    Ok((Some(bytes.into()), store))
+}
+
+fn read_policy(path: &Path, app: model::AppId) -> std::io::Result<PolicyRead> {
+    if app == 0 { return Err(policy_error()); }
+    let generation = policy_generation();
+    let (bytes, store) = policy_document(path)?;
+    Ok(PolicyRead { generation, bytes, review: VirtualReviewSnapshot::new(&store, app),
+        default_target: read_system_default_target(), device: client::device_emulation::effective_policy(app) })
+}
+
+struct PreparedPolicy {
+    staged: Option<tempfile::NamedTempFile>,
+    expected: Option<std::sync::Arc<[u8]>>,
+    result: Option<std::sync::Arc<[u8]>>,
+    store: GameVirtualControllerStore,
+}
+
+fn prepare_policy_at(path: &Path, app: model::AppId, before: &PolicyRead, choice: VirtualReviewChoice)
+    -> std::io::Result<PreparedPolicy> {
+    use std::io::Write;
+    if app == 0 || before.review.app_id != app { return Err(policy_error()); }
+    let (bytes, current) = policy_document(path)?;
+    if bytes != before.bytes || VirtualReviewSnapshot::new(&current, app) != before.review {
+        return Err(policy_error());
+    }
+    let mut next = current.clone();
+    match choice {
+        VirtualReviewChoice::Target(value) => { next.set_target_override(app, value); }
+        VirtualReviewChoice::Face(value) => { next.set_face_layout(app, value); }
+    }
+    if next == current {
+        return Ok(PreparedPolicy { staged: None, result: bytes.clone(), expected: bytes, store: current });
+    }
+    // Change just the reviewed field. Other games and future members of the
+    // envelope / row survive a save, including fields the typed reader ignores.
+    let mut json = match bytes.as_ref() {
+        Some(raw) => serde_json::from_slice::<serde_json::Value>(raw).map_err(|_| policy_error())?,
+        None => serde_json::to_value(&current).map_err(|_| policy_error())?,
+    };
+    let games = json.as_object_mut().ok_or_else(policy_error)?.entry("games")
+        .or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or_else(policy_error)?;
+    let game = games.entry(app.to_string()).or_insert_with(|| serde_json::json!({}))
+        .as_object_mut().ok_or_else(policy_error)?;
+    match choice {
+        VirtualReviewChoice::Target(None) => { game.remove("target"); }
+        VirtualReviewChoice::Target(Some(v)) => { game.insert("target".into(), serde_json::to_value(v).map_err(|_| policy_error())?); }
+        VirtualReviewChoice::Face(v) => { game.insert("face_layout".into(), serde_json::to_value(v).map_err(|_| policy_error())?); }
+    }
+    let json = serde_json::to_vec_pretty(&json).map_err(|_| policy_error())?;
+    if json.len() > MAX_VIRTUAL_TARGETS_BYTES
+        || serde_json::from_slice::<GameVirtualControllerStore>(&json).map_err(|_| policy_error())? != next {
+        return Err(policy_error());
+    }
+    let parent = path.parent().ok_or_else(policy_error)?;
+    std::fs::create_dir_all(parent)?;
+    let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+    stage.write_all(&json)?;
+    stage.as_file().sync_all()?;
+    Ok(PreparedPolicy { staged: Some(stage), expected: bytes, result: Some(json.into()), store: next })
+}
+
+impl PreparedPolicy {
+    // Hold the writer gate only across the final compare, replace and readback.
+    // The existing-path replace is serialized against Aurora's other writers;
+    // it is not a kernel-level compare-and-swap against arbitrary programs.
+    fn publish(self, path: &Path, still_current: impl FnOnce() -> bool) -> std::io::Result<(Option<std::sync::Arc<[u8]>>, GameVirtualControllerStore)> {
+        if policy_document(path)?.0 != self.expected || !still_current() { return Err(policy_error()); }
+        if let Some(stage) = self.staged {
+            if self.expected.is_some() { stage.persist(path).map_err(|e|e.error)?; }
+            else { stage.persist_noclobber(path).map_err(|e|e.error)?; }
+            #[cfg(unix)]
+            std::fs::File::open(path.parent().ok_or_else(policy_error)?)?.sync_all()?;
+        }
+        let (bytes, typed) = policy_document(path)?;
+        if bytes != self.result || typed != self.store { return Err(policy_error()); }
+        Ok((bytes, typed))
+    }
+}
+
+
+// One live disk job process-wide, including after a timed-out or hidden visit.
+// A stuck syscall cannot accumulate detached workers across reopen/retry.
+mod property_io {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}, mpsc};
+    use std::time::{Duration, Instant};
+
+    const LIMIT: Duration = Duration::from_secs(8);
+    const HOLD: u8 = 0;
+    const OPEN: u8 = 1;
+    const CLAIMED: u8 = 2;
+    const RETIRED: u8 = 3;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::bigpicture) struct Scope { pub(in crate::bigpicture) visit: egui::Id,
+        pub(in crate::bigpicture) app: model::AppId, pub(in crate::bigpicture) revision: u64 }
+
+    struct Lease { state: AtomicU8, until: Instant }
+    impl Lease {
+        fn new(until: Instant) -> Self { Self { state: AtomicU8::new(HOLD), until } }
+        fn hold(&self) { let _ = self.state.compare_exchange(OPEN, HOLD, Ordering::AcqRel, Ordering::Acquire); }
+        fn allow(&self) { let _ = self.state.compare_exchange(HOLD, OPEN, Ordering::AcqRel, Ordering::Acquire); }
+        fn claim(&self, now: Instant) -> bool {
+            now < self.until && self.state.compare_exchange(OPEN, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        }
+        fn retire(&self) { self.state.store(RETIRED, Ordering::Release); }
+    }
+
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    struct Worker;
+    impl Worker {
+        fn acquire() -> Option<Self> {
+            BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Self)
+        }
+    }
+    impl Drop for Worker { fn drop(&mut self) { BUSY.store(false, Ordering::Release); } }
+
+    #[derive(Clone)]
+    enum Job { Load, Save(Arc<PolicyRead>, VirtualReviewChoice) }
+    enum Reply { Prepared, Complete(std::io::Result<Arc<PolicyRead>>) }
+    struct Pending {
+        lease: Arc<Lease>, replies: mpsc::Receiver<Reply>, authorize: mpsc::SyncSender<()>,
+        saving: bool, prepared: bool, released: bool,
+    }
+    impl Drop for Pending { fn drop(&mut self) { self.lease.retire(); } }
+    enum Phase { Waiting(Job, Instant), Running(Pending), Ready(Arc<PolicyRead>), Failed(bool) }
+    struct Active {
+        scope: Scope, viewport: egui::ViewportId, frame: u64, pass: u64,
+        accept_retained: bool, phase: Phase,
+    }
+    thread_local! { static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) }; }
+
+    fn work(scope: Scope, job: Job, lease: &Lease, send: &mpsc::SyncSender<Reply>,
+        authorize: &mpsc::Receiver<()>, ctx: &egui::Context) -> std::io::Result<Arc<PolicyRead>> {
+        let path = virtual_targets_path();
+        if Instant::now() >= lease.until || lease.state.load(Ordering::Acquire) == RETIRED { return Err(policy_error()); }
+        let result = if let Job::Save(before, choice) = job {
+            let staged = prepare_policy_at(&path, scope.app, &before, choice)?;
+            send.send(Reply::Prepared).map_err(|_| policy_error())?;
+            ctx.request_repaint();
+            // No I/O mutex while staging, waiting for the retained UI pass, or
+            // rendering. Drop of the last sender wakes a worker on navigation.
+            authorize.recv_timeout(lease.until.saturating_duration_since(Instant::now())).map_err(|_| policy_error())?;
+            let _serial = policy_writers().try_lock().map_err(|_| policy_error())?;
+            let same_device = client::device_emulation::effective_policy(scope.app) == before.device;
+            let same_default = before.review.global_target.is_some() || read_system_default_target() == before.default_target;
+            let (bytes, store) = staged.publish(&path, || same_default && same_device && client::preferences_revision() == scope.revision
+                && lease.claim(Instant::now()))?;
+            // Durable, byte-exact readback succeeded. Publish the actual shared
+            // value for legacy readers, separately from this visit's UI receipt.
+            let review = VirtualReviewSnapshot::new(&store, scope.app);
+            let generation = publish_virtual_cache(store);
+            PolicyRead { generation, bytes, review, default_target: before.default_target, device: before.device.clone() }
+        } else { read_policy(&path, scope.app)? };
+        if client::preferences_revision() != scope.revision { return Err(policy_error()); }
+        Ok(Arc::new(result))
+    }
+
+    impl Active {
+        fn enqueue(&mut self, expected: Option<&Arc<PolicyRead>>, choice: Option<VirtualReviewChoice>) -> bool {
+            let job = match (&self.phase, expected, choice) {
+                (Phase::Ready(live), Some(expected), Some(choice)) if Arc::ptr_eq(live, expected) && live.generation == policy_generation() => Job::Save(live.clone(), choice),
+                (Phase::Failed(_), None, None) => Job::Load,
+                _ => return false,
+            };
+            self.phase = Active::waiting(job);
+            true
+        }
+        fn waiting(job: Job) -> Phase { Phase::Waiting(job, Instant::now() + LIMIT) }
+        fn poll(&mut self, ctx: &egui::Context) {
+            let now = Instant::now();
+            match &mut self.phase {
+                Phase::Waiting(job, deadline) => {
+                    if now >= *deadline { self.phase = Phase::Failed(matches!(job,Job::Save(..))); return; }
+                    let Some(worker) = Worker::acquire() else {
+                        ctx.request_repaint_after(Duration::from_millis(120)); return;
+                    };
+                    let until = *deadline;
+                    let scope = self.scope;
+                    let job = job.clone();
+                    let saving = matches!(job, Job::Save(..));
+                    let lease = Arc::new(Lease::new(until));
+                    let check = lease.clone();
+                    let (send, replies) = mpsc::sync_channel(2);
+                    let (authorize, gate) = mpsc::sync_channel(1);
+                    let wake = ctx.clone();
+                    let spawned = std::thread::Builder::new().name("bp-controller-review".into()).spawn(move || {
+                        let outcome = work(scope, job, &check, &send, &gate, &wake);
+                        let _ = send.try_send(Reply::Complete(outcome));
+                        drop(worker);
+                        wake.request_repaint();
+                    });
+                    self.phase = if spawned.is_ok() { Phase::Running(Pending { lease,
+                        replies, authorize, saving, prepared: false, released: false }) } else { Phase::Failed(saving) };
+                    ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
+                }
+                Phase::Running(pending) => {
+                    if now >= pending.lease.until { self.phase = Phase::Failed(pending.saving); return; }
+                    match pending.replies.try_recv() {
+                        Ok(Reply::Prepared) => pending.prepared = true,
+                        Ok(Reply::Complete(Ok(data))) if Instant::now() < pending.lease.until => {
+                            self.phase = Phase::Ready(data); return;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        _ => { self.phase = Phase::Failed(pending.saving); return; }
+                    }
+                    ctx.request_repaint_after(pending.lease.until.saturating_duration_since(Instant::now()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn hook(ctx: &egui::Context) {
+        let key = egui::Id::new("w52-virtual-policy-pass-hooks");
+        if ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(key),true)) { return; }
+        ctx.on_begin_pass("w52-virtual-policy-hold", Arc::new(|ui| ACTIVE.with(|slot| {
+            if let Some(v) = slot.borrow().as_ref().filter(|v| v.viewport == ui.ctx().viewport_id())
+                && let Phase::Running(pending) = &v.phase { pending.lease.hold(); }
+        })));
+        ctx.on_end_pass("w52-virtual-policy-retire", Arc::new(|ui| ACTIVE.with(|slot| {
+            let ctx = ui.ctx();
+            if ctx.will_discard() { return; }
+            let mut slot = slot.borrow_mut();
+            let Some(v) = slot.as_mut().filter(|v| v.viewport == ctx.viewport_id()) else { return; };
+            if v.frame != ctx.cumulative_frame_nr() || v.pass != ctx.cumulative_pass_nr() {
+                slot.take(); return;
+            }
+            if let Phase::Running(pending) = &mut v.phase
+                && pending.prepared && v.accept_retained && Instant::now() < pending.lease.until {
+                pending.lease.allow();
+                if !pending.released { pending.released = pending.authorize.try_send(()).is_ok(); }
+            }
+        })));
+    }
+
+    #[derive(Default)]
+    pub(in crate::bigpicture) struct View {
+        pub(in crate::bigpicture) read: Option<Arc<PolicyRead>>,
+        pub(in crate::bigpicture) failed: bool,
+        pub(in crate::bigpicture) save_failed: bool,
+        pub(in crate::bigpicture) saving: bool,
+    }
+    pub(in crate::bigpicture) fn view(ctx: &egui::Context, scope: Option<Scope>, accept: bool) -> View {
+        hook(ctx);
+        ACTIVE.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let Some(scope) = scope else { cell.take(); return View::default(); };
+            let viewport = ctx.viewport_id();
+            if !cell.as_ref().is_some_and(|v| v.scope == scope && v.viewport == viewport) {
+                *cell = Some(Active { scope, viewport, frame:0, pass:0, accept_retained:false,
+                    phase: Active::waiting(Job::Load) });
+            }
+            let v = cell.as_mut().expect("new or existing visit");
+            v.frame = ctx.cumulative_frame_nr(); v.pass = ctx.cumulative_pass_nr(); v.accept_retained = accept;
+            v.poll(ctx);
+            if matches!(&v.phase, Phase::Ready(data) if data.generation != policy_generation()) {
+                // A real in-process edit invalidates the display without a
+                // per-frame file check or a periodic job.
+                v.phase = Active::waiting(Job::Load);
+                ctx.request_repaint();
+            }
+            View { read: if let Phase::Ready(data) = &v.phase { Some(data.clone()) } else { None },
+                failed: matches!(v.phase, Phase::Failed(_)), save_failed: matches!(v.phase, Phase::Failed(true)),
+                saving: matches!(&v.phase, Phase::Running(p) if p.saving) || matches!(v.phase, Phase::Waiting(Job::Save(..),_)) }
+        })
+    }
+
+    // Called only on a fresh, guarded target/face row activation. A retry
+    // reloads; it never replays a previous write. Same-frame double taps lose
+    // the Ready receipt immediately on the first accepted decision.
+    pub(in crate::bigpicture) fn decide(ctx: &egui::Context, scope: Scope,
+        expected: Option<&Arc<PolicyRead>>, choice: Option<VirtualReviewChoice>) -> bool {
+        ACTIVE.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let Some(v) = cell.as_mut().filter(|v| v.scope == scope && v.viewport == ctx.viewport_id()
+                && v.accept_retained && v.frame == ctx.cumulative_frame_nr() && v.pass == ctx.cumulative_pass_nr()
+                && !ctx.will_discard() && client::preferences_revision() == scope.revision) else { return false; };
+            if !v.enqueue(expected, choice) { return false; }
+            ctx.request_repaint();
+            true
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn slow_failure_wrong_visit_and_double_press_do_not_reissue_or_accept_an_old_reply() {
+            let now = Instant::now();
+            let ctx = egui::Context::default();
+            let scope=Scope{visit:egui::Id::new(("account-a","/copy-a",7u64)),app:42,revision:1};
+            let fresh=Arc::new(PolicyRead { generation:policy_generation(), bytes: None, review:VirtualReviewSnapshot::new(&Default::default(),42),
+                default_target: Some(EmulatedDevice::DeckUhid), device: Default::default() });
+            let other=Arc::new((*fresh).clone());
+            let (events, replies)=mpsc::sync_channel(2);
+            let (authorize,_gate)=mpsc::sync_channel(1);
+            let mut v=Active {scope,viewport:egui::ViewportId::ROOT,frame:4,pass:4,accept_retained:true,
+                phase:Phase::Running(Pending{lease:Arc::new(Lease::new(now+LIMIT)),replies,authorize,
+                    saving:false,prepared:false,released:false})};
+            // No worker or real I/O in this fixture. Polling an empty channel
+            // keeps the same in-flight job; it never creates a second load.
+            v.poll(&ctx); v.poll(&ctx);
+            assert!(matches!(v.phase,Phase::Running(_)));
+            assert!(events.send(Reply::Complete(Ok(fresh.clone()))).is_ok()); v.poll(&ctx);
+            assert!(matches!(&v.phase,Phase::Ready(data) if Arc::ptr_eq(data,&fresh)));
+            let choice=Some(VirtualReviewChoice::Target(Some(EmulatedDevice::DualSense)));
+            assert!(!v.enqueue(Some(&other),choice), "same visible values, different receipt");
+            assert!(v.enqueue(Some(&fresh),choice)); assert!(!v.enqueue(Some(&fresh),choice));
+            assert!(!v.enqueue(None,None), "cannot replay pending save as retry");
+            let expired=Arc::new(Lease::new(now)); expired.allow();
+            let (events,replies)=mpsc::sync_channel(2); let (authorize,_)=mpsc::sync_channel(1);
+            v.phase=Phase::Running(Pending{lease:expired.clone(),replies,authorize,saving:true,prepared:false,released:false});
+            assert!(events.send(Reply::Complete(Ok(fresh.clone()))).is_ok());
+            v.poll(&ctx); assert!(matches!(v.phase,Phase::Failed(true))); assert!(!expired.claim(now));
+            assert!(v.enqueue(None,None)); assert!(matches!(v.phase, Phase::Waiting(Job::Load,_)));
+            let (events,replies)=mpsc::sync_channel(2); let (authorize,_)=mpsc::sync_channel(1);
+            v.phase=Phase::Running(Pending{lease:Arc::new(Lease::new(now+LIMIT)),replies,authorize,saving:false,prepared:false,released:false});
+            assert!(events.send(Reply::Complete(Err(policy_error()))).is_ok()); v.poll(&ctx); assert!(matches!(v.phase,Phase::Failed(false)));
+            // Session replacement / exit drops both the channel and its live permit.
+            let departing=Arc::new(Lease::new(now+LIMIT)); departing.allow();
+            let (events,replies)=mpsc::sync_channel(2); let (authorize,_)=mpsc::sync_channel(1);
+            v.phase=Phase::Running(Pending{lease:departing.clone(),replies,authorize,saving:true,prepared:false,released:false});
+            let different=Scope{visit:egui::Id::new(("account-b","/copy-b",8u64)),..scope};
+            assert!(different != scope); drop(v);
+            assert!(events.send(Reply::Complete(Ok(fresh))).is_err()); assert!(!departing.claim(now));
+        }
+
+        #[test]
+        fn late_abandoned_and_double_claims_never_consume_a_save() {
+            let now=Instant::now();
+            let token=Lease::new(now+LIMIT);
+            assert!(!token.claim(now));
+            token.allow(); token.hold(); assert!(!token.claim(now));
+            token.allow(); token.retire(); token.allow(); assert!(!token.claim(now));
+            let fresh=Lease::new(now+LIMIT); fresh.allow();
+            assert!(fresh.claim(now)); assert!(!fresh.claim(now));
+            let late=Lease::new(now+LIMIT); late.allow(); assert!(!late.claim(now+LIMIT));
+        }
+    }
+}
+pub(in crate::bigpicture) use property_io::{Scope as PolicyScope, view as property_policy_view,
+    decide as decide_property_policy};
+
 fn virtual_store() -> &'static Mutex<GameVirtualControllerStore> {
     static STORE: OnceLock<Mutex<GameVirtualControllerStore>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(load_virtual_store_from_path(&virtual_targets_path())))
 }
 
-// The caller holds the store lock through persistence: do not expose a mapping
-// the launcher cannot read if the write fails.
+static CACHE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+fn policy_generation() -> u64 { CACHE_GENERATION.load(std::sync::atomic::Ordering::Acquire) }
+
+fn publish_virtual_cache(next: GameVirtualControllerStore) -> u64 {
+    let mut old = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    if *old != next {
+        *old = next;
+        CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1)
+    } else { policy_generation() }
+}
+
+// Production callers serialize writers, then publish after disk readback;
+// the render-visible cache mutex is never held across deferred filesystem I/O.
 fn commit_virtual_change_at<R>(
     path: &Path,
     live: &mut GameVirtualControllerStore,
@@ -247,8 +651,11 @@ fn commit_virtual_change_at<R>(
 }
 
 fn commit_virtual_change<R>(change: impl FnOnce(&mut GameVirtualControllerStore) -> R) -> std::io::Result<R> {
-    let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
-    commit_virtual_change_at(&virtual_targets_path(), &mut live, change)
+    let _serial = policy_writers().try_lock().map_err(|_| policy_error())?;
+    let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let result = commit_virtual_change_at(&virtual_targets_path(), &mut live, change)?;
+    publish_virtual_cache(live);
+    Ok(result)
 }
 
 /// Review snapshot preserves the original explicit/inherited preference, not
@@ -286,9 +693,13 @@ fn open_virtual_review_at(path: &Path, live: &mut GameVirtualControllerStore, ap
 }
 
 pub(in crate::bigpicture) fn virtual_review_snapshot(app_id: model::AppId) -> Option<VirtualReviewSnapshot> {
-    let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(_serial) = policy_writers().try_lock() else { return game_save_receipt(app_id, Err(policy_error())); };
+    let mut live = GameVirtualControllerStore::default();
     match open_virtual_review_at(&virtual_targets_path(), &mut live, app_id) {
-        Ok(snapshot) => Some(snapshot), // Opening is not a successful save receipt.
+        Ok(snapshot) => {
+            publish_virtual_cache(live);
+            Some(snapshot)
+        }, // Opening is not a successful save receipt.
         Err(error) => game_save_receipt(app_id, Err(error)),
     }
 }
@@ -310,20 +721,22 @@ fn commit_virtual_review_at(path: &Path, live: &mut GameVirtualControllerStore, 
 
 pub(in crate::bigpicture) fn commit_virtual_review(app_id: model::AppId, expected: VirtualReviewSnapshot,
     choice: VirtualReviewChoice) -> bool {
-    let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
-    game_save_receipt(app_id, commit_virtual_review_at(&virtual_targets_path(), &mut live, app_id, expected, choice))
-        .is_some()
+    let Ok(_serial) = policy_writers().try_lock() else { return game_save_receipt::<()>(app_id, Err(policy_error())).is_some(); };
+    let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let result = commit_virtual_review_at(&virtual_targets_path(), &mut live, app_id, expected, choice);
+    if result.is_ok() { publish_virtual_cache(live); }
+    game_save_receipt(app_id, result).is_some()
 }
 
 /// Strictly read-only default target read once from `/etc/armada/controller.conf`.
 fn armada_default_target() -> EmulatedDevice {
     static DEFAULT_TARGET: OnceLock<EmulatedDevice> = OnceLock::new();
-    *DEFAULT_TARGET.get_or_init(|| {
-        crate::bigpicture::odin::controller_target::read_default_armada_controller_conf()
-            .ok()
-            .and_then(|cfg| EmulatedDevice::from_target_id(cfg.controller_type.id_str()))
-            .unwrap_or(EmulatedDevice::DeckUhid)
-    })
+    *DEFAULT_TARGET.get_or_init(|| read_system_default_target().unwrap_or(EmulatedDevice::DeckUhid))
+}
+
+fn read_system_default_target() -> Option<EmulatedDevice> {
+    crate::bigpicture::odin::controller_target::read_default_armada_controller_conf()
+        .ok().and_then(|cfg| EmulatedDevice::from_target_id(cfg.controller_type.id_str()))
 }
 
 fn step_wrapped(len: usize, idx: usize, delta: isize) -> usize {
@@ -415,17 +828,6 @@ fn format_target_property_readout(
         detail = format!("{}\n{detail}", t!("Could not save the controller setting. The previous mapping is still active."));
     }
     (value, detail)
-}
-
-/// Both parts are derived from one snapshot of the effective controller policy.
-/// The shorter row never claims saving succeeded or hides the resolved target.
-pub(in crate::bigpicture) fn virtual_target_property_readout(app_id: model::AppId) -> (&'static str, String) {
-    let system_default = armada_default_target();
-    let guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
-    let override_target = guard.per_game_target_override(app_id);
-    let global_target = guard.effective_global_target(system_default);
-    drop(guard);
-    format_target_property_readout(override_target, global_target, game_save_failed(app_id))
 }
 
 /// Use the ordinary properties description font and unrestricted wrapping.
@@ -1372,6 +1774,60 @@ mod tests {
             format_target_row_value(Some(EmulatedDevice::DualSense), EmulatedDevice::DeckUhid),
             format!("{}: DualSense (ds5)", t!("Controller"))
         );
+    }
+
+
+    #[test]
+    fn w52_staged_policy_only_replaces_exact_original_and_preserves_the_inherited_document() {
+        use EmulatedDevice::{DeckUhid, DualSense, XboxSeries};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("synthetic-controller.json");
+        let initial = br#"{"schema_version":1,"future":{"n":1},"global_target":"xbox_series","games":{"42":{"annotation":"keep"},"77":{"tag":"other game"}}}"#;
+        std::fs::write(&path, initial).unwrap();
+        // Hand-built synthetic receipt: no global singleton, player file,
+        // system controller configuration or actual device is opened.
+        let receipt = |path: &Path| {
+            let (bytes, value) = policy_document(path).unwrap();
+            PolicyRead { generation:policy_generation(), bytes, review: VirtualReviewSnapshot::new(&value,42),
+                default_target: Some(DeckUhid), device: Default::default() }
+        };
+        let first = receipt(&path);
+        let choice = VirtualReviewChoice::Target(Some(DualSense));
+        assert!(prepare_policy_at(&path, 77, &first, choice).is_err());
+        let pending = prepare_policy_at(&path, 42, &first, choice).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), initial);
+        assert!(pending.publish(&path, || false).is_err(), "lost confirmation/visit");
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), initial);
+        let pending = prepare_policy_at(&path, 42, &first, choice).unwrap();
+        let mut pretty_only = initial.to_vec(); pretty_only.push(b'\n');
+        std::fs::write(&path, &pretty_only).unwrap();
+        assert!(pending.publish(&path, || panic!("raw bytes changed before authorization")).is_err());
+        assert!(prepare_policy_at(&path, 42, &first, choice).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), pretty_only);
+        let fresh = receipt(&path);
+        let pending = prepare_policy_at(&path, 42, &fresh, choice).unwrap();
+        let mut changed: serde_json::Value = serde_json::from_slice(&pretty_only).unwrap();
+        changed["global_target"] = serde_json::to_value(DeckUhid).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(pending.publish(&path, || true).is_err(), "changed inherited value");
+        let fresh = receipt(&path);
+        let saved = prepare_policy_at(&path, 42, &fresh, choice).unwrap()
+            .publish(&path, || true).unwrap();
+        assert_eq!(saved.1.per_game_target_override(42), Some(DualSense));
+        assert_eq!(saved.1.global_target, Some(DeckUhid));
+        assert_eq!(saved.0.as_deref(),Some(std::fs::read(&path).unwrap().as_slice()));
+        let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["future"], changed["future"]);
+        assert_eq!(disk["games"]["77"], changed["games"]["77"]);
+        assert_eq!(disk["games"]["42"]["annotation"], "keep");
+        assert!(disk["games"]["42"].get("face_layout").is_none());
+        assert_eq!(load_virtual_store_from_path(&path).resolved_target(42, XboxSeries), DualSense);
+        let missing = directory.path().join("absent.json");
+        let fresh = receipt(&missing);
+        let pending = prepare_policy_at(&missing, 42, &fresh, choice).unwrap();
+        std::fs::write(&missing, b"malformed concurrent edit").unwrap();
+        assert!(pending.publish(&missing, || true).is_err());
+        assert_eq!(std::fs::read(&missing).unwrap(), b"malformed concurrent edit");
     }
 
     #[test]

@@ -6616,8 +6616,12 @@ mod columns {
                 && bp.settings.storage_detail_parent.is_none() && matches!(bp.page(), Page::Settings)
             {
                 let first_cards = downloads::storage_first_cards(bp, f, ctx);
+                let mature_cards = downloads::storage_copy_cards(bp, f, ctx);
                 let projected = storage_details::StorageRootFocusRows::from_rows(&list_rows)
-                    .with_first_readouts(&list_rows, &first_cards);
+                    .with_first_readouts(&list_rows, &first_cards)
+                    .with_current_layout(&mature_cards, area.intersect(ui.clip_rect()), x, width,
+                        rows_top, s, body_control_scale, super::settings_paint::settings_text_scale_pct(ctx),
+                        header_scrolls, ppp);
                 if root_owns_input && !mixed_section && !skin_overlay && ui.is_enabled()
                     && crate::bigpicture::handoff::focused(ctx)
                 {
@@ -6632,8 +6636,9 @@ mod columns {
                     let frame = ctx.cumulative_frame_nr();
                     let (down, edge) = ui.input(|i| (i.pointer.primary_down(),
                         i.pointer.primary_pressed() || i.pointer.primary_released()));
-                    let (next, blocked, changed) = storage_details::StorageRootFocusVisit::advance(
-                        prior.as_ref(), frame, scope, projected.clone(), down, edge);
+                    let scroll_pos = bp.scroller("rows").pos;
+                    let (next, blocked, changed) = storage_details::StorageRootFocusVisit::advance_at_scroll(
+                        prior.as_ref(), frame, scope, projected.clone(), scroll_pos, down, edge);
                     storage_block_input = blocked;
                     if blocked {
                         // The previous geometry may already have taken a tentative direction
@@ -6806,6 +6811,11 @@ mod columns {
                     bp.focus.take_press();
                     focus_current_section_rail(bp);
                 }
+            }
+            if storage_retargeted && reveal.is_none() && !bp.focus.by_pointer {
+                // The same semantic card may have new actual bounds.
+                reveal = bp.focus.current.and_then(|current| rendered_rows.iter()
+                    .find(|(id, _, _)| *id == current).copied());
             }
             // Leading info rows can fill the entire viewport. Reveal the first
             // actionable row before stepping the scroller, including on A / Right.

@@ -38,7 +38,9 @@ const KEEP_AFTER_SKIP: usize = 4;
 const MAX_CONCEAL: u32 = 5;
 const MAX_SPEAKERS: usize = 64;
 const TALKING_LEVEL: f32 = 0.012;
-const TALKING_HOLD: u32 = 15;
+// Preserve the existing 15 nominal 20 ms frame hangover without relying on
+// callbacks to keep arriving. Local capture uses the same hold duration.
+pub(crate) const TALKING_HOLD: Duration = Duration::from_millis(300);
 fn sane_gain(g: f32) -> f32 {
     if g.is_finite() {
         g.clamp(0.0, 4.0)
@@ -68,7 +70,8 @@ struct Speaker {
     concealed: u32,
     gain: f32,
     applied_gain: f32,
-    talking: u32,
+    // Only a frame actually mixed at audible level may refresh this clock.
+    last_audible_mix: Option<Instant>,
 }
 impl Speaker {
     fn new(gain: f32) -> Self {
@@ -83,7 +86,7 @@ impl Speaker {
             concealed: 0,
             gain: sane_gain(gain),
             applied_gain: sane_gain(gain),
-            talking: 0,
+            last_audible_mix: None,
         }
     }
     fn clear_decode_state(&mut self) {
@@ -121,7 +124,7 @@ impl Speaker {
     fn clear_pending_audio(&mut self) {
         self.discard_queue();
         self.next = None;
-        self.talking = 0;
+        self.last_audible_mix = None;
         self.clear_decode_state();
     }
     fn set_gain(&mut self, gain: f32) {
@@ -164,7 +167,7 @@ impl Speaker {
             // cutoff. Clear its tail/predictor without pruning fresh arrivals.
             self.clear_decode_state();
             self.next = None;
-            self.talking = 0;
+            self.last_audible_mix = None;
         }
     }
     // Retire PCM and predictor immediately. Rebuild only on a real pull,
@@ -178,7 +181,7 @@ impl Speaker {
             self.retire_sequence(seq);
         }
         self.next = None;
-        self.talking = 0;
+        self.last_audible_mix = None;
         self.clear_decode_state();
     }
     fn advance(&mut self, seq: u64) {
@@ -265,7 +268,7 @@ impl Speaker {
             }
         }
     }
-    fn mix_into(&mut self, out: &mut [f32]) {
+    fn mix_into(&mut self, out: &mut [f32], master_from: f32, master_to: f32) -> bool {
         // A malformed or short packet cannot cause unbounded callback work.
         for _ in 0..MAX_QUEUE {
             if self.decoded.len() >= FRAME {
@@ -285,8 +288,7 @@ impl Speaker {
         let samples = self.decoded.len().min(FRAME);
         let short_tail = samples < FRAME;
         if samples == 0 {
-            self.talking = self.talking.saturating_sub(1);
-            return;
+            return false;
         }
         // The missing tail contributes zero only for this speaker. Ease the
         // last 1 ms into that silence without touching other contributions.
@@ -300,16 +302,15 @@ impl Speaker {
             } else {
                 1.0
             };
-            let s = s * tail_gain;
-            power += s * s;
-            *slot += s * frame_gain(self.applied_gain, self.gain, i);
+            let contribution = s * tail_gain * frame_gain(self.applied_gain, self.gain, i);
+            *slot += contribution;
+            // Measure this speaker after both ramps, without changing the
+            // sum/master/clip order of the returned playback frame.
+            let audible = contribution * frame_gain(master_from, master_to, i);
+            power += audible * audible;
         }
         self.applied_gain = if short_tail { 0.0 } else { self.gain };
-        if (power / FRAME as f32).sqrt() > TALKING_LEVEL {
-            self.talking = TALKING_HOLD;
-        } else {
-            self.talking = self.talking.saturating_sub(1);
-        }
+        (power / FRAME as f32).sqrt() > TALKING_LEVEL
     }
 }
 
@@ -445,7 +446,7 @@ impl Mixer {
     pub fn pull(&mut self, out: &mut [f32]) {
         self.pull_at(out, Instant::now());
     }
-    fn pull_at(&mut self, out: &mut [f32], now: Instant) {
+    pub(crate) fn pull_at(&mut self, out: &mut [f32], now: Instant) {
         out.fill(0.0);
         if out.len() != FRAME {
             return;
@@ -456,7 +457,9 @@ impl Mixer {
         for (id, s) in &mut self.speakers {
             if !self.muted.contains(id) && s.gain > 0.0 {
                 s.expire_playout(now);
-                s.mix_into(out);
+                if s.mix_into(out, self.applied_master, self.master) {
+                    s.last_audible_mix = Some(now);
+                }
                 s.last_mix = s.decoder.is_some().then_some(now);
             }
         }
@@ -466,10 +469,19 @@ impl Mixer {
         self.applied_master = self.master;
     }
     pub fn talking(&self) -> Vec<u32> {
+        self.talking_at(Instant::now())
+    }
+
+    pub(crate) fn talking_at(&self, now: Instant) -> Vec<u32> {
+        // A status poll must not touch the jitter buffer or sequence floor.
         let mut v: Vec<_> = self
             .speakers
             .iter()
-            .filter(|(_, s)| s.talking > 0)
+            .filter(|(_, s)| {
+                s.last_audible_mix
+                    .and_then(|at| now.checked_duration_since(at))
+                    .is_some_and(|age| age < TALKING_HOLD)
+            })
             .map(|(id, _)| *id)
             .collect();
         v.sort_unstable();
@@ -514,7 +526,7 @@ mod tests {
     #[test]
     fn w52_ptt_resume_keeps_first_real_packets_after_empty_queue_concealment() {
         let p = packets(4);
-        for pause in [1, MAX_CONCEAL, MAX_CONCEAL + 1, MAX_CONCEAL + TALKING_HOLD] {
+        for pause in [1, MAX_CONCEAL, MAX_CONCEAL + 1, MAX_CONCEAL + 15] {
             let mut m = Mixer::new(1.0);
             m.push(7, 10, &p[0]);
             m.push(7, 11, &p[1]);
@@ -604,6 +616,62 @@ mod tests {
             assert!(m.speakers[&7].queue.contains_key(&1000));
             assert!(rms(&pull(&mut m)) > 0.0);
             assert_eq!(m.speakers[&7].played_through, Some(1000));
+        }
+    }
+
+    #[test]
+    fn w52_remote_talking_decays_without_pulls_and_resumes_on_audible_playout() {
+        let p = packets(6);
+        let start = Instant::now();
+        let mut m = Mixer::new(1.0);
+        let mut out = [0.0; FRAME];
+        for (seq, packet) in p[..4].iter().enumerate() {
+            m.push_or_discard(7, seq as u64, packet, Some(start));
+        }
+        assert!(m.talking_at(start).is_empty(), "ingress alone is not speech");
+        let audible_at = start + Duration::from_millis(40);
+        for offset in [0, 20, 40] {
+            m.pull_at(&mut out, start + Duration::from_millis(offset));
+        }
+        assert!(rms(&out) > TALKING_LEVEL);
+        assert_eq!(m.speakers[&7].last_audible_mix, Some(audible_at));
+        let deadline = audible_at + TALKING_HOLD;
+        let just_before = deadline - Duration::from_millis(1);
+        m.push_or_discard(7, 4, &p[4], Some(deadline - Duration::from_millis(20)));
+        m.push_or_discard(7, 5, &p[5], Some(just_before));
+        assert_eq!(m.talking_at(just_before), vec![7]);
+        assert!(m.talking_at(deadline).is_empty());
+        m.pull_at(&mut [1.0; FRAME - 1], deadline);
+        assert!(m.talking_at(deadline + Duration::from_millis(1)).is_empty());
+        assert_eq!(m.speakers[&7].played_through, Some(2));
+        assert!(m.speakers[&7].queue.contains_key(&3));
+        m.pull_at(&mut out, deadline);
+        let resumed_at = deadline + Duration::from_millis(20);
+        m.pull_at(&mut out, resumed_at);
+        assert!(rms(&out) > TALKING_LEVEL);
+        assert_eq!(m.speakers[&7].played_through, Some(5));
+        assert_eq!(m.talking_at(resumed_at), vec![7]);
+        assert!(m.talking_at(resumed_at + TALKING_HOLD).is_empty());
+    }
+
+    #[test]
+    fn w52_remote_talking_uses_audible_per_stream_and_master_contribution() {
+        let now = Instant::now();
+        for (speaker_gain, master, expected) in [(1.0, 1.0, true), (0.01, 1.0, false), (1.0, 0.01, false)] {
+            let mut m = Mixer::new(master);
+            let mut s = Speaker::new(speaker_gain);
+            s.decoded.extend([0.2; FRAME]);
+            m.speakers.insert(7, s);
+            let mut out = [0.0; FRAME];
+            m.pull_at(&mut out, now);
+            assert!(rms(&out) > 0.0);
+            assert_eq!(m.talking_at(now).contains(&7), expected);
+            if expected {
+                m.set_muted(7, true);
+                assert!(m.talking_at(now).is_empty());
+                m.set_muted(7, false);
+                assert!(m.talking_at(now).is_empty());
+            }
         }
     }
 
@@ -786,11 +854,14 @@ mod tests {
         pull(&mut m);
         assert_eq!(m.speakers[&1].next, Some(1_000_001));
         assert_eq!(m.speakers[&1].concealed, 0);
-        for _ in 0..MAX_CONCEAL + TALKING_HOLD + 2 {
-            pull(&mut m);
+        let start = Instant::now();
+        let tick = Duration::from_millis(20);
+        let mut out = [0.0; FRAME];
+        for i in 0..=MAX_CONCEAL {
+            m.pull_at(&mut out, start + tick * i);
         }
         assert_eq!(m.speakers[&1].next, None);
-        assert!(m.talking().is_empty());
+        assert!(m.talking_at(start + tick * MAX_CONCEAL + TALKING_HOLD).is_empty());
         m.push(1, 1_000_000, &p[3]);
         assert!(m.speakers[&1].queue.is_empty());
     }
@@ -863,7 +934,7 @@ mod tests {
             // Simulate decoded data and a talking hangover in the same stream.
             let s = m.speakers.get_mut(&7).unwrap();
             s.decoded.extend([0.2; FRAME]);
-            s.talking = TALKING_HOLD;
+            s.last_audible_mix = Some(Instant::now());
             match gate {
                 0 => m.set_muted(7, true),
                 1 => m.set_gain(7, 0.0),
@@ -908,7 +979,7 @@ mod tests {
         m.push(7, 11, &p);
         let s = m.speakers.get_mut(&7).unwrap();
         s.decoded.extend([0.3; FRAME]);
-        s.talking = TALKING_HOLD;
+        s.last_audible_mix = Some(Instant::now());
         m.clear_received_audio();
         m.push(7, 10, &p);
         m.push(7, 11, &p);

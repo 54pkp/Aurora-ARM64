@@ -91,12 +91,14 @@ fn title_of(s: &Showcase) -> String {
 impl Profile {
     /// Every showcase on the profile, each in its own panel.
     pub(super) fn showcases(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
-        if !ctx.state.showcases.contains_key(&id) && self.showcase_requested.insert(id) {
+        if super::profile_session_live(ctx.state) && !ctx.state.showcases.contains_key(&id) && self.showcase_requested.insert(id) {
             ctx.send(Command::LoadShowcases { steam_id: id, language: i18n::language().steam_name().into() });
         }
         let list = match ctx.state.showcases.get(&id) {
             Some(Ok(list)) => list.clone(),
             Some(Err(_)) => return,
+            None if !super::profile_session_live(ctx.state)
+                || !self.page_read_waiting(ctx.state, id) => return,
             None => {
                 panel(ui, t, |ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
@@ -109,7 +111,7 @@ impl Profile {
         // Completionist and Workshop showcases as Steam's page draws them
         // (game headers, workshop pictures and stats only it has), matched
         // to the showcases by their order on the page.
-        let page = match ctx.state.profile_pages.get(&id) {
+        let page = match self.cached_profile_page(ctx.state, id) {
             Some(Ok(p)) => Some(p.clone()),
             _ => None,
         };
@@ -257,6 +259,9 @@ impl Profile {
                 let item = ctx.state.inventories.get(&key).and_then(|inv| inv.items.iter().find(|i| i.asset_id == slot.asset_id)).cloned();
                 let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
                 ui.painter().rect_filled(r, t.corner_small(), t.raised);
+                let page_item = self.cached_profile_page(ctx.state, id).and_then(|p| p.as_ref().ok())
+                    .and_then(|p| p.showcase_items.iter().find(|(asset, _)| *asset == slot.asset_id))
+                    .map(|(_, url)| url.as_str());
                 match &item {
                     Some(item) => {
                         if !w::paint_contain(ui, r.shrink(6.0), &art::econ(&item.icon, 192), Align2::CENTER_CENTER) {
@@ -270,9 +275,10 @@ impl Profile {
                             ctx.navigate("inventory", Some(format!("{id}/{app}")));
                         }
                     }
-                    None if ctx.state.profile_pages.get(&id).and_then(|p| p.as_ref().ok()).and_then(|p| p.showcase_items.iter().find(|(asset, _)| *asset == slot.asset_id)).is_some() => {
-                        let url = &ctx.state.profile_pages.get(&id).unwrap().as_ref().unwrap().showcase_items.iter().find(|(asset, _)| *asset == slot.asset_id).unwrap().1;
-                        w::image_or_skeleton(ui, t, r.shrink(6.0), url, CornerRadius::same(4));
+                    None if page_item.is_some() => {
+                        if let Some(url) = page_item {
+                            w::image_or_skeleton(ui, t, r.shrink(6.0), url, CornerRadius::same(4));
+                        }
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { ctx.navigate("inventory", Some(format!("{id}/{app}"))); }
                     }
                     None if ctx.state.inventories.contains_key(&key) => {
