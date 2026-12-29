@@ -1,6 +1,7 @@
 //! Notification, overlay, appearance, compatibility and keyboard settings.
 
 use super::*;
+use super::super::osk;
 use osk_prefs::OskPositionSurface;
 
 #[path = "notification_provider.rs"]
@@ -2137,6 +2138,55 @@ fn commit_native_keyboard_choice(
     Ok(true)
 }
 
+impl SettingsState {
+    // Only a live ordinary host calls this. Share the already loaded root
+    // preference with an isolated editor context; no new unowned disk read.
+    pub(in crate::bigpicture) fn sync_globe_context(&self, root: &egui::Context, surface: &egui::Context) {
+        let known = root.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY)));
+        if self.osk_prefs_loaded && known.as_ref().is_some_and(|p| p != &self.osk_prefs) { return; }
+        if let Some(prefs) = known.or_else(|| self.osk_prefs_loaded.then(|| self.osk_prefs.clone())) {
+            surface.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs));
+        }
+    }
+
+    pub(in crate::bigpicture) fn commit_globe_layout<T: Eq>(
+        &mut self, root: &egui::Context, surface: &egui::Context,
+        origin: Option<&T>, current: Option<&T>, receipt: &osk::GlobeLayoutSwitch,
+    ) -> std::io::Result<Option<OskPreferences>> {
+        self.commit_globe_layout_with(root, surface, origin, current, receipt, OskPreferences::save_globe_layout_confirmed)
+    }
+
+    fn commit_globe_layout_with<T: Eq>(
+        &mut self, root: &egui::Context, surface: &egui::Context,
+        origin: Option<&T>, current: Option<&T>, receipt: &osk::GlobeLayoutSwitch,
+        save: impl FnOnce(&OskPreferences, OskInputLanguage) -> std::io::Result<OskPreferences>,
+    ) -> std::io::Result<Option<OskPreferences>> {
+        use std::io::ErrorKind;
+        if origin.is_none() || origin != current { return Ok(None); }
+        let before = &receipt.before;
+        let cycle = &before.enabled_languages;
+        let exact_next = cycle.len() > 1 && cycle.iter().position(|&l| l == receipt.from)
+            .is_some_and(|i| cycle[(i+1) % cycle.len()] == receipt.to);
+        if !exact_next || receipt.from == receipt.to { return Ok(None); }
+        if self.osk_prefs_loaded && &self.osk_prefs != before { return Err(ErrorKind::WouldBlock.into()); }
+        for ctx in [root, surface] {
+            if ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY)))
+                .is_some_and(|p| &p != before) { return Err(ErrorKind::WouldBlock.into()); }
+        }
+        let mut expected = before.clone();
+        if !expected.select_layout(receipt.to) { return Ok(None); }
+        let saved = save(before, receipt.to)?;
+        if saved != expected { return Err(ErrorKind::InvalidData.into()); }
+        // One confirmed preference object, shared by Settings and both
+        // window contexts. Failed/retired/local switches never publish it.
+        self.osk_prefs_loaded = true;
+        self.osk_prefs = saved.clone();
+        publish_osk_prefs(root, &saved);
+        surface.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), saved.clone()));
+        Ok(Some(saved))
+    }
+}
+
 fn apply_native_keyboard_choice(
     bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     visit: osk_position_dropdown::KeyboardPrefsVisit, before: &OskPreferences,
@@ -3671,6 +3721,48 @@ mod notif_persist_tests {
 #[cfg(test)]
 mod w52_osk_position_settings_tests {
     use super::*;
+
+    #[test]
+    fn w52_globe_root_commit_requires_same_owner_and_exact_confirmed_delta() {
+        use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru, ZhCnPinyin as Zh};
+        let root = egui::Context::default();
+        let game = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let saved = OskPreferences { enabled_languages: vec![Ru, Zh, En],
+            current_layout: Some(Ru), opacity_pct:88, ..Default::default() };
+        bp.settings.osk_prefs_loaded = true;
+        bp.settings.osk_prefs = saved.clone();
+        publish_osk_prefs(&root, &saved);
+        bp.settings.sync_globe_context(&root, &game);
+        let receipt = osk::GlobeLayoutSwitch::fixture(saved.clone(), Ru, Zh);
+        let a = (5u64, 19u64, 3u64); let b=(5u64,20u64,3u64);
+        for (origin, current) in [(None, Some(&a)), (Some(&a),None), (Some(&a),Some(&b))] {
+            assert!(bp.settings.commit_globe_layout_with(&root,&game,origin,current,&receipt,
+                |_,_| panic!("unowned or retired receipt must not access preferences")).unwrap().is_none());
+        }
+        bp.settings.osk_prefs.opacity_pct = 89;
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |_,_| panic!("newer settings cannot be overwritten")).is_err());
+        bp.settings.osk_prefs = saved.clone();
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |_,_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |before,_| Ok(before.clone())).is_err());
+        assert_eq!(bp.settings.osk_prefs,saved);
+        for ctx in [&root,&game] {
+            assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(saved.clone()));
+        }
+        let verified = bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |before,to| { let mut next=before.clone(); assert!(next.select_layout(to)); Ok(next) }).unwrap().unwrap();
+        assert_eq!(verified.current_layout,Some(Zh));
+        assert_eq!(verified.opacity_pct,88);
+        assert_eq!(bp.settings.osk_prefs,verified);
+        for ctx in [&root,&game] {
+            assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(verified.clone()));
+        }
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |_,_| panic!("old duplicate receipt cannot write again")).is_err());
+    }
 
     #[test]
     fn w52_osk_choice_requires_current_before_image_and_verified_write() {
