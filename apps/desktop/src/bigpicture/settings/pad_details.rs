@@ -471,32 +471,54 @@ pub(super) struct ControllerInstance {
     vendor_id: u16,
     product_id: u16,
     connection: ConnectionKind,
+    generation: Option<u32>,
     disconnected: bool,
+}
+
+fn controller_reader_generation(id:&str)->Option<u32>{
+    client::ActionSetSummary::input_action_device_generation(id).filter(|g|*g!=0)
 }
 
 impl ControllerInstance {
     pub(super) fn current(pads: &[DetectedController], pad: &DetectedController) -> Option<Self> {
+        Self::current_with(pads,pad,controller_reader_generation)
+    }
+
+    fn current_with(pads:&[DetectedController],pad:&DetectedController,
+        generation:impl FnOnce(&str)->Option<u32>)->Option<Self>{
         addressable(pads, pad).then(|| Self {
             id: pad.id.clone(),
             backend: pad.backend,
             vendor_id: pad.vendor_id,
             product_id: pad.product_id,
             connection: pad.connection,
+            generation:generation(&pad.id),
             disconnected: false,
         })
     }
 
     pub(super) fn index(&self, pads: &[DetectedController]) -> Option<usize> {
+        self.index_with(pads,controller_reader_generation)
+    }
+
+    fn index_with(&self,pads:&[DetectedController],generation:impl FnOnce(&str)->Option<u32>)->Option<usize>{
         if self.disconnected { return None; }
-        pads.iter().position(|pad| {
+        let index=pads.iter().position(|pad| {
             pad.id == self.id && pad.backend == self.backend && pad.vendor_id == self.vendor_id
                 && pad.product_id == self.product_id && pad.connection == self.connection
                 && addressable(pads, pad)
-        })
+        })?;
+        // A recycled endpoint can look identical without an intervening UI
+        // publication. The generation captured on the original row must match.
+        (generation(&pads[index].id)==self.generation).then_some(index)
     }
 
     pub(super) fn observe(&mut self, pads: &[DetectedController]) -> Option<usize> {
-        let index = self.index(pads);
+        self.observe_with(pads,controller_reader_generation)
+    }
+
+    fn observe_with(&mut self,pads:&[DetectedController],generation:impl FnOnce(&str)->Option<u32>)->Option<usize>{
+        let index = self.index_with(pads,generation);
         if index.is_none() { self.retire(); }
         index
     }
@@ -1377,6 +1399,21 @@ mod tests {
         let address = ControllerInstance::current(&current, &current[0]).unwrap();
         current[0].connection = ConnectionKind::Wired;
         assert!(address.index(&current).is_none());
+    }
+
+    #[test]
+    fn w52_controller_instance_never_retargets_reused_id_at_new_reader_generation() {
+        let pads=[pad("synthetic-reused")];
+        let mut old=ControllerInstance::current_with(&pads,&pads[0],|_|Some(15)).unwrap();
+        assert_eq!(old.index_with(&pads,|_|Some(15)),Some(0));
+        assert_eq!(old.observe_with(&pads,|_|Some(16)),None);
+        assert_eq!(old.index_with(&pads,|_|Some(15)),None);
+        let next=ControllerInstance::current_with(&pads,&pads[0],|_|Some(16)).unwrap();
+        assert_eq!(next.index_with(&pads,|_|Some(16)),Some(0));
+        assert_eq!(next.index_with(&pads,|_|None),None);
+        let unsupported=ControllerInstance::current_with(&pads,&pads[0],|_|None).unwrap();
+        assert_eq!(unsupported.index_with(&pads,|_|None),Some(0));
+        assert_eq!(unsupported.index_with(&pads,|_|Some(16)),None);
     }
 
     #[test]
