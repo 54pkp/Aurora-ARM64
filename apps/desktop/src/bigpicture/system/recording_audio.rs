@@ -140,7 +140,7 @@ mod delivery {
         verify_owner: impl FnOnce() -> io::Result<()>,
         clock: impl FnOnce() -> io::Result<u64>,
     ) -> io::Result<u64> {
-        if !grant.current(grant.epoch) {
+        if !grant.current(grant.epoch) || grant.source_fence.observed_reason().is_some() {
             return Err(grant.error());
         }
         verify_owner()?;
@@ -482,7 +482,7 @@ enum PcmSourceState {
     #[default]
     Current,
     Stopped,
-    Lost,
+    Lost(Option<&'static str>),
 }
 
 #[derive(Default)]
@@ -493,13 +493,33 @@ impl PcmSourceFence {
         if let Ok(mut state) = self.0.lock()
             && *state == PcmSourceState::Current
         {
-            *state = if lost { PcmSourceState::Lost } else { PcmSourceState::Stopped };
+            *state = if lost { PcmSourceState::Lost(None) } else { PcmSourceState::Stopped };
         }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+    fn retire_observed_playback(&self, reason: &'static str) {
+        // Only a completed Pulse playback snapshot can reach here. Unlike
+        // receiver disappearance, mute/route/identity changes on the game
+        // playback are not caused by closing our private recording receiver.
+        // Let this evidence win over an ordinary stop racing its delivery.
+        if let Ok(mut state) = self.0.lock()
+            && !matches!(*state, PcmSourceState::Lost(Some(_)))
+        {
+            *state = PcmSourceState::Lost(Some(reason));
+        }
+    }
+
+    fn observed_reason(&self) -> Option<&'static str> {
+        self.0.lock().ok().and_then(|state| match *state {
+            PcmSourceState::Lost(reason) => reason,
+            _ => None,
+        })
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn lost(&self) -> bool {
-        self.0.lock().map_or(true, |state| *state == PcmSourceState::Lost)
+        self.0.lock().map_or(true, |state| matches!(*state, PcmSourceState::Lost(_)))
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -508,7 +528,7 @@ impl PcmSourceFence {
         // run under this gate; it never owns a probe/read or a join.
         let state = self.0.lock().map_err(|_| invalid("game PCM source fence unavailable"))?;
         match *state {
-            PcmSourceState::Lost => Err(invalid("game PCM source generation was lost")),
+            PcmSourceState::Lost(reason) => Err(invalid(reason.unwrap_or("game PCM source generation was lost"))),
             PcmSourceState::Stopped if !already_admitted => Err(io::ErrorKind::Interrupted.into()),
             _ => write(),
         }
@@ -570,6 +590,9 @@ impl Admission {
     }
 
     fn error(&self) -> io::Error {
+        if let Some(reason) = self.source_fence.observed_reason() {
+            return denied(reason);
+        }
         denied(
             self.fault
                 .lock()
@@ -689,6 +712,18 @@ impl SampleClock {
     }
 }
 
+// Read-only, tied to this specific audio admission, never an error from
+// command output or another game. No authority can be obtained from it.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) struct PlaybackLossReadback(Arc<Admission>);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl PlaybackLossReadback {
+    pub(super) fn reason(&self) -> Option<&'static str> {
+        self.0.source_fence.observed_reason()
+    }
+}
+
 pub(crate) struct GameAudio {
     grant: Arc<Admission>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
@@ -730,6 +765,11 @@ pub(crate) fn open<S: RecordingAudioScope + ?Sized>(
 }
 
 impl GameAudio {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn playback_loss_readback(&self) -> PlaybackLossReadback {
+        PlaybackLossReadback(self.grant.clone())
+    }
+
     pub(crate) fn is_current(&self, epoch: u64) -> bool {
         if !self.grant.current(epoch) {
             self.grant.stop("game audio scope, capture epoch or wake generation changed");
@@ -1062,24 +1102,43 @@ mod graph {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
-fn exact_pulse_hint(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackRouteFault {
+    Unverified,
+    IdentityChanged,
+    OutputChanged,
+    Muted,
+    MuteUnverified,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+impl PlaybackRouteFault {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Unverified => "current game does not have one verified Pulse playback stream",
+            Self::IdentityChanged => "game playback identity is ambiguous or changed",
+            Self::OutputChanged => "game playback changed audio output",
+            Self::Muted => "game playback is muted",
+            Self::MuteUnverified => "game playback mute could not be verified",
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+fn assess_pulse_route(
     streams: &[crate::bigpicture::system::audio_mixer::AppAudioStream],
     app_id: u32,
     pid: u32,
-) -> io::Result<crate::bigpicture::system::audio_mixer::GamePlaybackHint> {
+    pinned: Option<crate::bigpicture::system::audio_mixer::GamePlaybackHint>,
+) -> Result<crate::bigpicture::system::audio_mixer::GamePlaybackHint, PlaybackRouteFault> {
     use crate::bigpicture::system::audio_mixer::unique_game_playback_hint;
 
-    let hint = unique_game_playback_hint(streams, app_id)
-        .ok_or_else(|| denied("current game does not have one verified Pulse playback stream"))?;
+    let hint = unique_game_playback_hint(streams, app_id).ok_or(PlaybackRouteFault::Unverified)?;
     let mut matching = streams
         .iter()
         .filter(|stream| stream.stream_id.parse::<u32>().ok() == Some(hint.stream));
-    let stream = matching
-        .next()
-        .ok_or_else(|| denied("verified game Pulse stream is missing"))?;
-    let receipt = stream
-        .pulse_receipt
-        .ok_or_else(|| denied("game Pulse stream lost its receipt"))?;
+    let stream = matching.next().ok_or(PlaybackRouteFault::Unverified)?;
+    let receipt = stream.pulse_receipt.ok_or(PlaybackRouteFault::Unverified)?;
     // The PipeWire server-stamped owner is authoritative. Pulse properties
     // may omit the security PID, but cannot contradict it or alias this node.
     if matching.next().is_some()
@@ -1092,15 +1151,49 @@ fn exact_pulse_hint(
             .count()
             != 1
     {
-        return Err(denied("game Pulse stream identity is ambiguous or changed"));
+        return Err(PlaybackRouteFault::IdentityChanged);
     }
-    // This receiver taps the verified playback node, not the sink's mixed
-    // output. A valid volume/identity receipt does not prove it is unmuted.
-    // Do not route private PCM when mute is true or was not observed.
-    if stream.observed_pulse_mute() != Some(false) {
-        return Err(denied("game playback is muted or mute could not be verified"));
+    if let Some(pinned) = pinned {
+        if pinned.stream != hint.stream || pinned.serial != hint.serial {
+            return Err(PlaybackRouteFault::IdentityChanged);
+        }
+        if pinned.sink != hint.sink {
+            return Err(PlaybackRouteFault::OutputChanged);
+        }
     }
-    Ok(hint)
+    // The private receiver taps the playback node, not the sink's mixed
+    // output. A missing mute observation must never be read as unmuted.
+    match stream.observed_pulse_mute() {
+        Some(false) => Ok(hint),
+        Some(true) => Err(PlaybackRouteFault::Muted),
+        None => Err(PlaybackRouteFault::MuteUnverified),
+    }
+}
+
+#[cfg(test)]
+fn exact_pulse_hint(
+    streams: &[crate::bigpicture::system::audio_mixer::AppAudioStream],
+    app_id: u32,
+    pid: u32,
+) -> io::Result<crate::bigpicture::system::audio_mixer::GamePlaybackHint> {
+    assess_pulse_route(streams, app_id, pid, None).map_err(|fault| denied(fault.reason()))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+fn observe_pulse_route(
+    grant: &Admission,
+    streams: &[crate::bigpicture::system::audio_mixer::AppAudioStream],
+    pinned: Option<crate::bigpicture::system::audio_mixer::GamePlaybackHint>,
+    monitoring: bool,
+) -> io::Result<crate::bigpicture::system::audio_mixer::GamePlaybackHint> {
+    assess_pulse_route(streams, grant.key.app_id, grant.owner.pid, pinned).map_err(|fault| {
+        let reason = fault.reason();
+        if monitoring {
+            grant.source_fence.retire_observed_playback(reason);
+            grant.route_evidence.retire();
+        }
+        denied(reason)
+    })
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
@@ -1294,11 +1387,17 @@ mod linux {
         Graph::parse(&tool_output(grant, "pw-dump", &[], uid, MAX_DUMP)?)
     }
 
-    fn pulse(grant: &Admission, uid: u32) -> io::Result<GamePlaybackHint> {
+    fn pulse(
+        grant: &Admission,
+        uid: u32,
+        pinned: Option<GamePlaybackHint>,
+        monitoring: bool,
+    ) -> io::Result<GamePlaybackHint> {
+        // Failure/cancellation of the command is not a playback observation.
         let raw = tool_output(grant, "pactl", &["list", "sink-inputs"], uid, MAX_DUMP)?;
         let text =
             std::str::from_utf8(&raw).map_err(|_| invalid("invalid local Pulse snapshot"))?;
-        exact_pulse_hint(&parse_pactl_list_sink_inputs(text), grant.key.app_id, grant.owner.pid)
+        observe_pulse_route(grant, &parse_pactl_list_sink_inputs(text), pinned, monitoring)
     }
 
     struct Route {
@@ -1317,10 +1416,7 @@ mod linux {
                 || current_mono_ns(grant),
                 || {
                     authorized(grant)?;
-                    if pulse(grant, self.uid)? != self.pulse {
-                        if monitoring { grant.source_fence.retire(true); }
-                        return Err(denied("game playback evidence changed"));
-                    }
+                    pulse(grant, self.uid, Some(self.pulse), monitoring)?;
                     Ok(())
                 },
                 || {
@@ -1374,9 +1470,7 @@ mod linux {
         // monitor, microphone, daemon config change or auto route.
         for index in 0..2 {
             authorized(grant)?;
-            if pulse(grant, uid)? != hint {
-                return Err(denied("game playback changed before linking"));
-            }
+            pulse(grant, uid, Some(hint), false)?;
             // Check the exact port generations as close as possible to linking.
             // Do not resolve a new endpoint if this pinned route changed.
             let g = graph(grant, uid)?;
@@ -1465,7 +1559,7 @@ mod linux {
         pub(super) fn open(grant: Arc<Admission>) -> io::Result<Self> {
             authorized(&grant)?;
             let uid = unsafe { libc::geteuid() };
-            let hint = pulse(&grant, uid)?;
+            let hint = pulse(&grant, uid, None, false)?;
             let source = graph(&grant, uid)?.playback(grant.owner.pid, uid, hint.serial)?;
             let name = format!(
                 "aurora-game-replay-{}-{}-{}",
@@ -2183,6 +2277,73 @@ mod tests {
             let later = probe(&entries, resumed).unwrap();
             assert!(evidence::publish(grant, later, || Ok(resumed)).is_err());
             assert!(!grant.current(2));
+        }
+    }
+
+    #[test]
+    fn w52_capture_route_preserves_observed_mute_and_source_change_after_ordinary_stop() {
+        use crate::bigpicture::system::audio_mixer::{AppAudioStream, PulseStreamReceipt};
+
+        let initial = AppAudioStream {
+            stream_id: "91".into(),
+            app_name: "fixture-game".into(),
+            binary_name: "fixture".into(),
+            app_id: Some(7),
+            secure_pid: Some(42),
+            pulse_receipt: Some(PulseStreamReceipt {
+                sink: 99,
+                serial: 110,
+                game: Some(7),
+                process_pid: None,
+                secure_pid: Some(42),
+                observed_gain: true,
+                observed_mute: Some(false),
+                track_owner: None,
+            }),
+            volume_pct: 100,
+            muted: false,
+        };
+        let expected = exact_pulse_hint(std::slice::from_ref(&initial), 7, 42).unwrap();
+        let mut muted = initial.clone();
+        muted.pulse_receipt.as_mut().unwrap().observed_mute = Some(true);
+        let mut unknown = initial.clone();
+        unknown.pulse_receipt.as_mut().unwrap().observed_mute = None;
+        unknown.muted = true; // Legacy display fallback does not prove actual mute.
+        let mut headphones = initial.clone();
+        headphones.pulse_receipt.as_mut().unwrap().sink = 100;
+        let mut rejoined = initial.clone();
+        rejoined.pulse_receipt.as_mut().unwrap().serial = 111;
+        for (changed, fault) in [
+            (vec![muted], PlaybackRouteFault::Muted),
+            (vec![unknown], PlaybackRouteFault::MuteUnverified),
+            (vec![headphones], PlaybackRouteFault::OutputChanged),
+            (Vec::new(), PlaybackRouteFault::Unverified),
+            (vec![rejoined], PlaybackRouteFault::IdentityChanged),
+        ] {
+            for stop_first in [false, true] {
+                let receipt = RecordingAudioReceipt::confirm(
+                    &Scope(1, 7, 8, "test-output"), 2, owner(), true, Arc::new(|| true),
+                ).unwrap();
+                let grant = &receipt.0;
+                let stable = std::slice::from_ref(&initial);
+                assert_eq!(observe_pulse_route(grant, stable, Some(expected), true).unwrap(), expected);
+                let now = 5_000_000_000;
+                let sample = evidence::sample_route(|| Ok(now), || Ok(()), || Ok(())).unwrap();
+                evidence::publish(grant, sample, || Ok(now)).unwrap();
+
+                if stop_first { receipt.revoke(); }
+                let error = observe_pulse_route(grant, &changed, Some(expected), true).unwrap_err();
+                if !stop_first { receipt.revoke(); }
+                assert_eq!(error.to_string(), fault.reason());
+                assert_eq!(grant.error().to_string(), fault.reason());
+                assert!(grant.source_fence.lost());
+                assert!(grant.route_evidence.is_retired());
+                assert!(grant.source_fence.submit(true, || -> io::Result<()> {
+                    panic!("a packet from the previously observed route must not reach the mux")
+                }).is_err());
+                let later = evidence::sample_route(|| Ok(now + 10), || Ok(()), || Ok(())).unwrap();
+                assert!(evidence::publish(grant, later, || Ok(now + 10)).is_err());
+            }
         }
     }
 
