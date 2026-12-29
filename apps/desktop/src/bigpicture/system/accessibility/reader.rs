@@ -25,6 +25,7 @@ struct Mailbox {
     pending: Option<Utterance>,
     active: Option<u64>,
     failed: bool,
+    settings_revision: u64,
     probe_pending: bool,
     worker_started: bool,
     start_attempted: bool,
@@ -39,6 +40,7 @@ impl Default for Mailbox {
             pending: None,
             active: None,
             failed: false,
+            settings_revision: 0,
             probe_pending: false,
             worker_started: false,
             start_attempted: false,
@@ -72,15 +74,43 @@ impl Mailbox {
         self.retire();
         self.settings = settings;
         self.language = language;
+        self.settings_revision = self.settings_revision.wrapping_add(1);
         self.probe_pending = settings.enabled;
         // An explicitly changed voice/setting is a fresh attempt. Do not
         // let an old voice's failure suppress the new one indefinitely.
         // Identical frame publication still preserves the failure receipt.
         self.failed = false;
-        if !settings.enabled {
-            self.start_attempted = false;
-        }
+        // Allow one worker start for a changed configuration, even if the
+        // prior spawn failed while speech remained enabled.
+        self.start_attempted = false;
         true
+    }
+
+    fn take_probe(&mut self) -> Option<u64> {
+        std::mem::take(&mut self.probe_pending).then_some(self.settings_revision)
+    }
+
+    fn finish_probe(&mut self, revision: u64, available: bool) {
+        // Focus offers and covers retire speech, not backend availability.
+        // Only reconfiguration may make this receipt stale.
+        if !available && self.settings.enabled && self.settings_revision == revision {
+            self.failed = true;
+        }
+    }
+
+    fn reserve_worker_start(&mut self) -> bool {
+        if !self.settings.enabled || self.worker_started || self.start_attempted {
+            return false;
+        }
+        self.start_attempted = true;
+        self.worker_started = true;
+        true
+    }
+
+    fn worker_start_failed(&mut self) {
+        self.worker_started = false;
+        self.failed = self.settings.enabled;
+        self.pending = None;
     }
 
     fn offer(&mut self, text: &str) -> bool {
@@ -239,23 +269,15 @@ pub(crate) fn failed() -> bool {
 
 #[cfg(target_os = "linux")]
 fn ensure_worker(engine: &'static Engine) {
-    {
-        let mut state = engine.lock();
-        if !state.settings.enabled || state.worker_started || state.start_attempted {
-            return;
-        }
-        state.start_attempted = true;
-        state.worker_started = true;
+    if !engine.lock().reserve_worker_start() {
+        return;
     }
     if std::thread::Builder::new()
         .name("aurora-public-reader".into())
         .spawn(move || linux::run(engine))
         .is_err()
     {
-        let mut state = engine.lock();
-        state.worker_started = false;
-        state.failed = state.settings.enabled;
-        state.pending = None;
+        engine.lock().worker_start_failed();
     }
 }
 
@@ -287,9 +309,8 @@ mod linux {
     fn next(engine: &Engine) -> Work {
         let mut state = engine.lock();
         loop {
-            if state.probe_pending {
-                state.probe_pending = false;
-                return Work::Probe(state.generation);
+            if let Some(revision) = state.take_probe() {
+                return Work::Probe(revision);
             }
             if let Some(job) = state.take_speech() {
                 return Work::Speech(job);
@@ -309,13 +330,9 @@ mod linux {
     pub(super) fn run(engine: &'static Engine) {
         loop {
             match next(engine) {
-                Work::Probe(generation) => {
-                    if !available() {
-                        let mut state = engine.lock();
-                        if state.settings.enabled && state.generation == generation {
-                            state.failed = true;
-                        }
-                    }
+                Work::Probe(revision) => {
+                    let available = available();
+                    engine.lock().finish_probe(revision, available);
                 }
                 Work::Speech(job) => {
                     let result = render(engine, &job);
@@ -556,6 +573,50 @@ mod tests {
         assert!(state.configure(on(), i18n::Lang::Russian));
         state.offer("Public control");
         assert_eq!(state.take_speech().unwrap().language, i18n::Lang::Russian);
+    }
+
+    #[test]
+    fn w51_reader_backend_probe_survives_cover_but_not_reconfiguration() {
+        let mut state = Mailbox::default();
+        assert!(state.configure(on(), i18n::Lang::English));
+        let initial_probe = state.take_probe().unwrap();
+        assert!(state.offer("Public control"));
+        assert!(state.offer("Public next control"));
+        assert!(state.revoke_if_live()); // OSK/PIN/authorization cover
+        assert!(state.take_speech().is_none());
+        state.finish_probe(initial_probe, false);
+        assert!(state.failed); // Focus revocation must not mask an absent backend.
+
+        assert!(state.configure(on(), i18n::Lang::French));
+        let fresh_probe = state.take_probe().unwrap();
+        state.finish_probe(initial_probe, false);
+        assert!(!state.failed);
+        state.finish_probe(fresh_probe, true);
+        assert!(!state.failed);
+
+        assert!(state.configure(ReaderSettings::default(), i18n::Lang::French));
+        assert!(state.take_probe().is_none());
+        state.finish_probe(fresh_probe, false);
+        assert!(!state.failed);
+    }
+
+    #[test]
+    fn w51_reader_failed_worker_retries_only_on_changed_configuration() {
+        let mut state = Mailbox::default();
+        assert!(!state.reserve_worker_start());
+        assert!(state.configure(on(), i18n::Lang::English));
+        assert!(state.reserve_worker_start());
+        assert!(state.offer("Public control"));
+        state.worker_start_failed();
+        assert!(state.failed);
+        assert!(state.take_speech().is_none());
+        assert!(!state.configure(on(), i18n::Lang::English));
+        assert!(!state.reserve_worker_start()); // Identical frames never spin.
+
+        let changed = ReaderSettings { rate: 30, ..on() };
+        assert!(state.configure(changed, i18n::Lang::English));
+        assert!(state.reserve_worker_start());
+        assert!(!state.reserve_worker_start()); // Still only one live worker.
     }
 
     #[test]
