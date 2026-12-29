@@ -5231,7 +5231,7 @@ mod tests {
         let long = "Fixture label — anonymous path ".repeat(12);
         for (left, width, scale) in [(17.0, 200.0, 1.0), (65.0, 88.0, 1.5)] {
             let inner = Rect::from_min_size(pos2(left, 30.0), vec2(width, 35.0));
-            let output = ctx.run_ui(egui::RawInput {
+            let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 240.0))),
                 ..Default::default()
             }, |ui| {
@@ -5241,6 +5241,8 @@ mod tests {
                 paint_shortcut_property_preview(ui.painter(), inner.translate(vec2(0.0, 40.0)),
                     "Short", font, color);
             });
+            // Headless fixture inspects shapes without submitting GPU textures.
+            output.textures_delta.clear();
             let text = |value: &str| output.shapes.iter().find_map(|entry| match &entry.shape {
                 egui::Shape::Text(text) if text.galley.job.text == value => Some((entry.clip_rect, text)),
                 _ => None,
@@ -5277,10 +5279,10 @@ mod tests {
         bp.stack = vec![visit.route("manage")];
         bp.page_focus_epoch = parent.page_epoch;
         bp.shortcut_picker = Some(picker());
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.back(1.0);
             assert!(shortcut_cover_returned_this_frame(ui.ctx()));
-        });
+        }).textures_delta.clear();
         assert!(!shortcut_cover_returned_this_frame(&ctx));
         assert!(bp.shortcut_picker.is_none());
         assert_eq!(bp.page(), visit.route("manage"));
