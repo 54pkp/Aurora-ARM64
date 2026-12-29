@@ -2169,6 +2169,7 @@ pub(super) struct Queued {
     community_order: Option<u64>,
     voice_order: Option<u64>,
     pub(super) voice_leave: Option<crate::voice::LeaveDelivery>,
+    pub(super) voice_join: Option<crate::voice::RoomJoinDelivery>,
     legacy_link: Option<LegacyLinkStamp>,
     pub(super) cloud_review: Option<std::sync::Arc<()>>,
     #[cfg(target_os = "linux")]
@@ -2527,7 +2528,8 @@ impl VoiceTransport {
     }
 
     fn dispatch(&self, command: Command, stamp: Option<u64>, owner: SteamId, live: bool,
-        sink: &Sink, leave: Option<crate::voice::LeaveDelivery>) {
+        sink: &Sink, leave: Option<crate::voice::LeaveDelivery>,
+        join: Option<crate::voice::RoomJoinDelivery>) {
         if !voice_fresh(stamp, self.floor, owner) {
             return; // Old commands cannot even report errors into the new account.
         }
@@ -2560,7 +2562,7 @@ impl VoiceTransport {
                 if !self.rooms.matches(ticket)
                     || !groups.matches_voice_ticket(ticket.session, ticket)
                     || ticket.session.account != owner
-                    || !actor.join_room_scoped(ticket) {
+                    || !actor.join_room_with_delivery(ticket, join) {
                     voice_rejected(sink, "The voice room membership changed; confirm again.");
                 }
             }
@@ -2614,6 +2616,44 @@ mod j1_voice_routing_tests {
     use model::voice::CallTarget;
 
     #[test]
+    fn w52_room_admission_predispatch_refuses_only_its_own_click() {
+        use crate::voice::RoomJoinStatus;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = crate::Client {
+            tx: crate::ClientTx::Engine(tx, CloudInbox::default()),
+            transfer_origin: Default::default(), legacy_link_origin: Default::default(),
+            generations: Default::default(), voice_rooms: Default::default(),
+        };
+        let session = VoiceSessionScope { account: 7, epoch: 2 };
+        let groups = crate::chat_groups::ActiveGroups::default();
+        groups.test_replace_voice_room(4, 5);
+        client.voice_rooms.bind(session, groups.clone());
+        let ticket = client.voice_room_ticket(session, 4, 5).unwrap();
+        let diagnostics = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = diagnostics.clone();
+        let sink: Sink = std::sync::Arc::new(move |event| {
+            if matches!(event, Event::VoiceRejected(_)) { n.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        });
+        let mut voice = VoiceTransport::new(&sink, Default::default());
+        let a = client.try_join_voice_room_tracked(ticket).unwrap();
+        let b = client.try_join_voice_room_tracked(ticket).unwrap();
+        assert!(a != b && b == b.clone());
+        let original = rx.try_recv().unwrap();
+        let retry = rx.try_recv().unwrap();
+        voice.dispatch(retry.command, retry.voice_order, session.account, false, &sink, retry.voice_leave, retry.voice_join);
+        assert_eq!(b.status_for(ticket), Some(RoomJoinStatus::Rejected(None)));
+        assert_eq!(a.status_for(ticket), Some(RoomJoinStatus::Queued));
+        assert_eq!(diagnostics.load(std::sync::atomic::Ordering::Relaxed), 1, "live-epoch global diagnostic preserved");
+        voice.retire();
+        voice.dispatch(original.command, original.voice_order, session.account, false, &sink, original.voice_leave, original.voice_join);
+        assert_eq!(a.status_for(ticket), Some(RoomJoinStatus::Rejected(None)));
+        assert_eq!(diagnostics.load(std::sync::atomic::Ordering::Relaxed), 1, "no stale global diagnostic");
+        groups.test_replace_voice_room(4, 6);
+        assert!(client.try_join_voice_room_tracked(ticket).is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn w52_leave_queue_and_session_refusals_are_private_and_scoped() {
         use crate::voice::LeaveStatus;
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2633,7 +2673,7 @@ mod j1_voice_routing_tests {
             assert!(matches!(&item.command, Command::VoiceScoped(scope, VoiceOp::Leave) if *scope == call));
             assert_eq!(receipt.status_for(call), Some(LeaveStatus::Queued));
             if stale { voice.retire(); }
-            voice.dispatch(item.command, item.voice_order, session.account, false, &sink, item.voice_leave);
+            voice.dispatch(item.command, item.voice_order, session.account, false, &sink, item.voice_leave, item.voice_join);
             assert_eq!(receipt.status_for(call), Some(LeaveStatus::Rejected));
         }
         drop(rx);
@@ -2744,6 +2784,7 @@ impl Queued {
             social_order: crate::chat_delivery::stamp(&command),
             community_order: community_target(&command).is_some().then(community_order),
             voice_leave: None,
+            voice_join: None,
             voice_order: matches!(&command, Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..)
                 | Command::VoiceRoomJoinScoped(_)).then(voice_order),
             command,
@@ -9617,6 +9658,7 @@ async fn online(
         let mut legacy_link = None;
         let mut voice_stamp = None;
         let mut voice_leave = None;
+        let mut voice_join = None;
         // drop_connection / reconnected retire these sinks. Late HTTP or chat
         // replies cannot repopulate the next transport's private caches.
         let transport_events = st.profile_events.chat.clone();
@@ -9669,6 +9711,7 @@ async fn online(
                 legacy_link = item.legacy_link;
                 voice_stamp = item.voice_order;
                 voice_leave = item.voice_leave;
+                voice_join = item.voice_join;
                 cloud_review = item.cloud_review;
                 #[cfg(target_os = "linux")]
                 { issued = item.issued; join_scope = item.friend_join; }
@@ -9864,7 +9907,7 @@ async fn online(
                             continue;
                         }
                     }
-                    st.voice.dispatch(cmd, voice_stamp, st.me, live, sink, voice_leave);
+                    st.voice.dispatch(cmd, voice_stamp, st.me, live, sink, voice_leave, voice_join);
                 }
                 Some(Command::SetPersonaState(s)) => {
                     st.persona_state = s;
