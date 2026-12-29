@@ -1924,8 +1924,10 @@ pub(crate) fn paint_editor_page_title(
         // An unregistered named family produces synthetic boxes in epaint.
         // Measure and paint with the same available face at every size.
         let bold = w::font_bold(22.0 * s);
-        let has_bold = p.ctx().fonts(|fonts| {
-            fonts.definitions().families.get(&bold.family).is_some_and(|faces| !faces.is_empty())
+        let (has_bold, has_proportional) = p.ctx().fonts(|fonts| {
+            let families = &fonts.definitions().families;
+            let installed = |family: &egui::FontFamily| families.get(family).is_some_and(|faces| !faces.is_empty());
+            (installed(&bold.family), installed(&egui::FontFamily::Proportional))
         });
         let title_font = |css: f32| if has_bold { w::font_bold(css * s) } else { w::font(css * s) };
         let regular = paint::layout_line(p, title, title_font(22.0), ink, bounds.width());
@@ -1934,7 +1936,15 @@ pub(crate) fn paint_editor_page_title(
             // Reuse the existing title lane and preserve the help hit target
             // and first row's position. Prefer a full two-line title to a
             // single-line ellipsis when a longer translation fits.
-            for font_css in [18.0, 16.0, 14.0, 12.0] {
+            // Without either face, epaint advances a pixel-rounded box even
+            // for spaces and punctuation. Only this case gets two more tries
+            // after the normal type scale fails. Keep the same hit/clip bounds.
+            let sizes: &[f32] = if has_bold || has_proportional {
+                &[18.0, 16.0, 14.0, 12.0]
+            } else {
+                &[18.0, 16.0, 14.0, 12.0, 11.0, 10.0]
+            };
+            for &font_css in sizes {
                 let mut job = LayoutJob::simple(title.to_owned(), title_font(font_css), ink, bounds.width());
                 job.wrap.break_anywhere = true;
                 job.wrap.max_rows = 2;
@@ -2778,9 +2788,25 @@ mod tests {
         check_editor_title(ctx, family);
     }
 
+    #[test]
+    fn w52_editor_title_empty_fonts_keep_punctuation_and_both_lines_inside_the_lane() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        for title in [
+            "Erweitert: Aktionssatzverwaltung",
+            "Дополнительно: настройка кнопок",
+            "控制器设置：动作集、按键与虚拟菜单的高级配置",
+        ] {
+            check_editor_title_text(&ctx, egui::FontFamily::Proportional, title);
+        }
+    }
+
     fn check_editor_title(ctx: egui::Context, family: egui::FontFamily) {
-        let title = "Erweitert: Aktionssatzverwaltung";
-        for s in [0.85, 1.0, 1.5] {
+        check_editor_title_text(&ctx, family, "Erweitert: Aktionssatzverwaltung");
+    }
+
+    fn check_editor_title_text(ctx: &egui::Context, family: egui::FontFamily, title: &str) {
+        for s in [0.85, 1.0, 1.15, 1.25, 1.30, 1.42, 1.5] {
             // Keep the same compact CSS title lane at each paint scale, and
             // offset the content origin as the scrolled host does.
             let view = Rect::from_min_size(pos2(21.0, -13.0), vec2(400.0, 480.0) * s);
@@ -2799,12 +2825,28 @@ mod tests {
                 Shape::Text(t) if t.galley.text() == title => Some((t, s.clip_rect)),
                 _ => None,
             }).expect("compact action set title");
-            assert_eq!(text.galley.job.sections[0].format.font_id.family, family);
-            assert_eq!(text.galley.rows.len(), 2);
-            assert!(!text.galley.elided);
-            assert!(clip.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
-            assert!(clip.right() < layout.help_btn_rect.left());
-            assert!(clip.bottom() < layout.first_content_y());
+            let font = &text.galley.job.sections[0].format.font_id;
+            let details = || {
+                let rows: Vec<_> = text.galley.rows.iter().map(|row| {
+                    let advances: Vec<_> = row.glyphs.iter().map(|g| (g.chr, g.pos.x, g.advance_width)).collect();
+                    (row.text(), row.rect(), advances)
+                }).collect();
+                format!("title={title:?} scale={s} width={width} pos={:?} clip={clip:?} help={:?} first_y={} font={font:?} rows={rows:?}",
+                    text.pos, layout.help_btn_rect, layout.first_content_y())
+            };
+            assert_eq!(text.galley.job.sections[0].format.font_id.family, family, "{}", details());
+            assert_eq!(text.galley.rows.len(), 2, "{}", details());
+            assert!(!text.galley.elided, "{}", details());
+            assert!(clip.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())), "{}", details());
+            assert!(clip.right() < layout.help_btn_rect.left(), "{}", details());
+            assert!(clip.bottom() < layout.first_content_y(), "{}", details());
+            let installed = ctx.fonts(|fonts| fonts.definitions().families.get(&family).is_some_and(|faces| !faces.is_empty()));
+            let floor = if installed { 12.0 } else { 10.0 };
+            assert!(font.size >= floor * s, "{}", details());
+            if !installed {
+                let painted: String = text.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|g| g.chr)).collect();
+                assert_eq!(painted, title, "{}", details());
+            }
         }
     }
 
