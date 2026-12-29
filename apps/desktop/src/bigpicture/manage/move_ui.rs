@@ -43,10 +43,16 @@ impl Visit {
 }
 
 type SpaceResult = Result<u64, StorageError>;
-type SpaceSlot = std::sync::Arc<std::sync::OnceLock<SpaceResult>>;
+#[derive(Clone, Copy, Debug)]
+struct SpaceSample {
+    result: SpaceResult,
+    checked_at: std::time::Instant,
+}
+type SpaceSlot = std::sync::Arc<std::sync::OnceLock<SpaceSample>>;
 type ShaderSlot = std::sync::Arc<std::sync::OnceLock<u64>>;
 
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SPACE_REVIEW_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn move_safety_margin(game_bytes: u64) -> u64 {
     (game_bytes / 20).clamp(MOVE_MIN_SAFETY_MARGIN, MOVE_MAX_SAFETY_MARGIN)
@@ -62,11 +68,11 @@ fn move_required_bytes(game_bytes: u64, same_mount: bool) -> Result<u64, Storage
 }
 
 fn format_preflight_space_line(game_bytes: u64, same_mount: bool) -> Option<String> {
-    if same_mount || game_bytes == 0 {
+    if !same_mount && game_bytes == 0 {
         return None;
     }
-    let need = move_required_bytes(game_bytes, false).ok()?;
-    Some(t!("Space required: {size}", size = ui::bytes(need)))
+    let need = move_required_bytes(game_bytes, same_mount).ok()?;
+    Some(t!("Space required: {size}", size = super::install::capacity_bound(need, true)))
 }
 
 fn format_shader_cache_line(shader_cache_bytes: u64) -> Option<String> {
@@ -280,29 +286,96 @@ fn library_content_note(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReviewedSpace {
+    bytes: u64,
+    valid_until: std::time::Instant,
+}
+
+impl ReviewedSpace {
+    fn current(self, now: std::time::Instant) -> bool { now < self.valid_until }
+}
+
 enum SpaceProbe {
     Checking { slot: SpaceSlot, deadline: std::time::Instant },
-    Ready(SpaceResult),
+    Ready(Result<ReviewedSpace, StorageError>),
+    Expired,
 }
 
 impl SpaceProbe {
-    // A blocked filesystem call cannot be interrupted safely. Expire the
-    // confirmation even if the first repaint after its deadline sees success.
+    fn ready_capacity(&self) -> Option<ReviewedSpace> {
+        match self { Self::Ready(Ok(capacity)) => Some(*capacity), _ => None }
+    }
+
+    fn expired(&self) -> bool { matches!(self, Self::Expired) }
+
+    fn confirmation_action(&self) -> &'static str {
+        if self.expired() { "expired-recheck" } else { "confirm" }
+    }
+
+    // Preserve the old checking deadline. Success is then leased from the
+    // real worker sample, not the first paint. Focus/repaint cannot renew it.
     fn observe(&mut self, now: std::time::Instant, wake: impl FnOnce(std::time::Duration)) -> Option<SpaceResult> {
-        let (slot, deadline) = match self {
-            Self::Ready(result) => return Some(*result),
-            Self::Checking { slot, deadline } => (slot, *deadline),
-        };
-        let result = if now >= deadline {
-            Err(StorageError::SpaceUnknown)
-        } else if let Some(result) = slot.get() {
-            *result
-        } else {
-            wake(deadline - now);
-            return None;
-        };
-        *self = Self::Ready(result);
-        Some(result)
+        if let Self::Checking { slot, deadline } = self {
+            let result = if now >= *deadline {
+                Err(StorageError::SpaceUnknown)
+            } else if let Some(sample) = slot.get() {
+                if sample.checked_at > now {
+                    Err(StorageError::SpaceUnknown)
+                } else {
+                    sample.result.map(|bytes| ReviewedSpace {
+                        bytes, valid_until: sample.checked_at + SPACE_REVIEW_TTL,
+                    })
+                }
+            } else {
+                wake(*deadline - now);
+                return None;
+            };
+            *self = Self::Ready(result);
+        }
+        match self {
+            Self::Ready(Ok(capacity)) if capacity.current(now) => {
+                wake(capacity.valid_until - now);
+                Some(Ok(capacity.bytes))
+            }
+            Self::Ready(Ok(_)) => {
+                *self = Self::Expired;
+                Some(Err(StorageError::SpaceUnknown))
+            }
+            Self::Ready(Err(error)) => Some(Err(*error)),
+            Self::Expired => Some(Err(StorageError::SpaceUnknown)),
+            Self::Checking { .. } => unreachable!("checking probe resolved above"),
+        }
+    }
+}
+
+// Second check never renews the originally reviewed capacity's consent.
+// Retire a pending slot too; its late answer cannot become a new review.
+fn expire_reviewed_space(
+    confirming: &mut Option<ReviewedSpace>, space: &mut SpaceProbe, now: std::time::Instant,
+) {
+    if confirming.is_some_and(|old| !old.current(now)) {
+        *confirming = None;
+        *space = SpaceProbe::Expired;
+    }
+}
+
+fn expired_space_label() -> &'static str {
+    match i18n::language() {
+        i18n::Lang::English => "Storage check expired. Recheck storage.",
+        i18n::Lang::SimplifiedChinese => "存储检查已过期，请重新检查。",
+        i18n::Lang::Russian => "Проверка места устарела. Проверьте снова.",
+        i18n::Lang::French => "Vérification du stockage expirée. Vérifiez à nouveau.",
+        i18n::Lang::Spanish => "La comprobación de almacenamiento caducó. Vuelve a comprobar.",
+    }
+}
+
+fn move_space_status(probe: Option<&SpaceResult>, expired: bool) -> String {
+    if expired { return expired_space_label().into(); }
+    match probe {
+        None => t!("Checking storage…").to_string(),
+        Some(Err(error)) => preflight_error_label(*error),
+        Some(Ok(bytes)) => t!("{free} free", free = super::install::capacity_bound(*bytes, false)),
     }
 }
 
@@ -366,9 +439,10 @@ fn probe_space(
             let result = copy
                 .available(&game, &path)
                 .and_then(|free| validate_move_space(free, game.size_on_disk, same_mount));
+            let checked_at = std::time::Instant::now();
             drop(permit);
             if let Some(slot) = pending.upgrade() {
-                let _ = slot.set(result);
+                let _ = slot.set(SpaceSample { result, checked_at });
                 ctx.request_repaint();
             }
         })
@@ -495,7 +569,7 @@ pub(super) struct StartMoveReview {
     same_mount: bool,
     space: SpaceProbe,
     shader_cache: ShaderSlot,
-    confirming: Option<u64>,
+    confirming: Option<ReviewedSpace>,
 }
 
 impl StartMoveReview {
@@ -505,6 +579,27 @@ impl StartMoveReview {
 
     fn button(&self, action: &'static str) -> Id {
         self.origin().with((self.opened_frame, action))
+    }
+
+    fn confirm_button(&self) -> Id {
+        // Expiry changes the actual action identity, not only its label.
+        self.button(self.space.confirmation_action())
+    }
+
+    fn observe_space(&mut self, now: std::time::Instant, wake: impl FnOnce(std::time::Duration)) -> Option<SpaceResult> {
+        expire_reviewed_space(&mut self.confirming, &mut self.space, now);
+        let mut next = self.confirming.map(|capacity| capacity.valid_until - now);
+        let result = self.space.observe(now, |delay| {
+            next = Some(next.map_or(delay, |old| old.min(delay)));
+        });
+        if self.space.expired() { self.confirming = None; }
+        if let Some(delay) = next { wake(delay); }
+        result
+    }
+
+    fn consent_current(&self, now: std::time::Instant) -> bool {
+        self.confirming.is_some_and(|original| original.current(now))
+            && self.space.ready_capacity().is_some_and(|checked| checked.current(now))
     }
 
     fn matches_origin(&self, visit: Visit, game: &model::InstalledGame) -> bool {
@@ -577,6 +672,10 @@ fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Fram
     g: &model::InstalledGame, r: StartMoveReview, visit: Visit, input: Option<&Input>,
 ) {
     let changed = || t!("Storage or session changed. Review the move again.").to_string();
+    if !r.consent_current(std::time::Instant::now()) {
+        show_move_failure(bp, ctx, f, &r, visit, t!("Recheck storage"), expired_space_label().into());
+        return;
+    }
     let running_apps: Vec<AppId> = f.app.state.playing.into_iter().chain(f.app.state.launching).collect();
     match run_move_preflight(g, &r.destination, &running_apps, r.same_mount) {
         Err(reason) => {
@@ -592,7 +691,7 @@ fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Fram
             show_move_failure(bp, ctx, f, &r, visit, short, move_preflight_message(reason, &g.library, &r.destination));
             return;
         }
-        Ok(report) if !final_capacity_matches(r.confirming, report.available_bytes)
+        Ok(report) if !final_capacity_matches(r.confirming.map(|capacity| capacity.bytes), report.available_bytes)
             || !authenticated_move(f)
             || Selection::capture(&g.library, &r.destination).as_ref() != Ok(&r.selection) =>
         {
@@ -603,10 +702,17 @@ fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Fram
     }
     // Preserve the reviewed paths, mount snapshot and wake stamp all the way
     // to the existing scoped actor. Queue admission isn't a product receipt.
+    let expired = std::cell::Cell::new(false);
     match enqueue_confirmed_move(input, visit.wake, || {
+        if !r.consent_current(std::time::Instant::now()) {
+            expired.set(true);
+            return false;
+        }
         f.app.client.try_enqueue_reviewed_move(g.clone(), r.destination.clone(), r.selection.clone())
     }) {
         Ok(()) => bp.focus.current = Some(Id::unique(("bp-manage-fav", g.app_id))),
+        Err(_) if expired.get() => show_move_failure(bp, ctx, f, &r, visit,
+            t!("Recheck storage"), expired_space_label().into()),
         Err(MoveEnqueueError::InputChanged) => show_move_failure(bp, ctx, f, &r, visit,
             t!("Storage changed"), changed()),
         Err(MoveEnqueueError::TransportUnavailable) => show_move_failure(bp, ctx, f, &r, visit,
@@ -1787,8 +1893,13 @@ fn render_d01_move_modal(
         return;
     };
     let target = r.destination.join("steamapps/common").join(folder);
+    let probe = r.observe_space(std::time::Instant::now(), |delay| {
+        ui.ctx().request_repaint_after(delay);
+    });
+    let probe = probe.as_ref();
+    let expired = r.space.expired();
     let cancel_id = r.button("cancel");
-    let confirm_id = r.button("confirm");
+    let confirm_id = r.confirm_button();
     let fresh = next == Some(cancel_id);
     let escaped = !matches!(bp.focus.current, Some(row) if row == cancel_id || row == confirm_id);
     if fresh || escaped {
@@ -1796,15 +1907,7 @@ fn render_d01_move_modal(
     }
     bp.preferred = Some(cancel_id);
 
-    let probe = r.space.observe(std::time::Instant::now(), |delay| {
-        ui.ctx().request_repaint_after(delay);
-    });
-    let probe = probe.as_ref();
-    let status = match probe {
-        None => t!("Checking storage…").to_string(),
-        Some(Err(e)) => preflight_error_label(*e),
-        Some(Ok(bytes)) => t!("{free} free", free = ui::bytes(*bytes)),
-    };
+    let status = move_space_status(probe, expired);
     let confirm_label = if matches!(probe, Some(Err(_))) {
         t!("Recheck storage")
     } else {
@@ -1905,7 +2008,7 @@ fn render_d01_move_modal(
     }
     let cancel = !fresh && !scrolling && (chrome.dismissed_outside
         || (!escaped && cancel_hit.is_some_and(|hit| hit.activated)));
-    let step = review_step(cancel, r.confirming, probe);
+    let step = review_step(cancel, r.confirming.map(|capacity| capacity.bytes), probe);
     let rejected = review_step_refusal(step);
     if step == ReviewStep::Cancel {
         bp.manage.review = Some(Review::Start(r));
@@ -1924,9 +2027,9 @@ fn render_d01_move_modal(
             && !scrolling
             && confirm_hit.is_some_and(|hit| hit.response.is_some()
                 && fresh_confirmation(hit.activated, bp.focus.moved, visit.frame, r.visit.frame))
-            && let Some(result) = probe
+            && probe.is_some()
         {
-            r.confirming = result.as_ref().ok().copied();
+            r.confirming = r.space.ready_capacity();
             r.space = probe_space(
                 &r.selection,
                 &r.destination,
@@ -2195,9 +2298,14 @@ pub(super) fn show(
         let row_h = (58.0 * s).max(44.0);
         let row_step = row_h + (8.0 * s).max(6.0);
         let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        let probe = r.observe_space(std::time::Instant::now(), |delay| {
+            ui.ctx().request_repaint_after(delay);
+        });
+        let probe = probe.as_ref();
+        let expired = r.space.expired();
         let cancel_id = r.button("cancel");
-        let confirm_id = r.button("confirm");
-        if next == Some(cancel_id) {
+        let confirm_id = r.confirm_button();
+        if next == Some(cancel_id) || (expired && bp.focus.current == Some(r.button("confirm"))) {
             super::enter_move_cancel(bp, cancel_id);
         }
         // One adjacent row below Cancel (or above Confirm) plus breathing room.
@@ -2219,15 +2327,7 @@ pub(super) fn show(
         )
         .activated;
         *y += row_step;
-        let probe = r.space.observe(std::time::Instant::now(), |delay| {
-            ui.ctx().request_repaint_after(delay);
-        });
-        let probe = probe.as_ref();
-        let status = match probe {
-            None => t!("Checking storage…").to_string(),
-            Some(Err(e)) => preflight_error_label(*e),
-            Some(Ok(bytes)) => t!("{free} free", free = ui::bytes(*bytes)),
-        };
+        let status = move_space_status(probe, expired);
         let confirm_hit = super::steam_or_aurora_row(
             bp,
             ui,
@@ -2253,7 +2353,7 @@ pub(super) fn show(
         *y += row_step;
         // Even the first probe can discover a replacement card before the
         // next library scan. Never offer an in-place retry for that identity.
-        let step = review_step(cancel, r.confirming, probe);
+        let step = review_step(cancel, r.confirming.map(|capacity| capacity.bytes), probe);
         let rejected = review_step_refusal(step);
         if step == ReviewStep::Cancel {
             bp.manage.review = Some(Review::Start(r));
@@ -2272,11 +2372,11 @@ pub(super) fn show(
             // Only a later, still-current UI visit can dispatch the command.
             if confirm_hit.response.is_some() && ui.ctx().current_pass_index() == 0
                 && fresh_confirmation(confirm_hit.activated, bp.focus.moved, visit.frame, r.visit.frame)
-                && let Some(result) = probe
+                && probe.is_some()
             {
                 // A failed initial probe only offers a new check. Even if that
                 // succeeds, the newly visible capacity still needs confirmation.
-                r.confirming = result.as_ref().ok().copied();
+                r.confirming = r.space.ready_capacity();
                 r.space = probe_space(
                     &r.selection,
                     &r.destination,
@@ -2747,7 +2847,7 @@ fn ui_w09_move_rescan_not_first_frame_duplicate_or_wrong_visit() {
 #[cfg(test)]
 #[test]
 fn every_move_review_explains_save_protection_independently_of_capacity_probe() {
-    assert!(format_preflight_space_line(0, true).is_none());
+    assert!(format_preflight_space_line(0, true).is_some());
     let ctx = egui::Context::default();
     let out = ctx.run_ui(egui::RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0))), ..Default::default()
@@ -3037,14 +3137,48 @@ fn move_probe_deadline_cannot_revive_a_late_confirmation() {
     let mut wait = None;
     assert_eq!(probe.observe(start, |d| wait = Some(d)), None);
     assert_eq!(wait, Some(PROBE_TIMEOUT));
-    slot.set(Ok(4096)).unwrap();
+    slot.set(SpaceSample { result: Ok(4096), checked_at: start }).unwrap();
     let result = probe.observe(deadline, |_| panic!()).unwrap();
     assert_eq!(result, Err(SpaceUnknown));
     assert!(!still_confirmed(4096, result.ok()));
     assert_eq!(probe.observe(deadline, |_| panic!()), Some(Err(SpaceUnknown)));
     let mut fresh = SpaceProbe::Checking { slot, deadline };
-    assert_eq!(fresh.observe(start, |_| panic!()), Some(Ok(4096)));
-    assert_eq!(fresh.observe(deadline, |_| panic!()), Some(Ok(4096)));
+    assert_eq!(fresh.observe(start, |d| assert_eq!(d, SPACE_REVIEW_TTL)), Some(Ok(4096)));
+    assert_eq!(fresh.observe(deadline, |d| assert_eq!(d, SPACE_REVIEW_TTL - PROBE_TIMEOUT)), Some(Ok(4096)));
+    assert_eq!(fresh.observe(start + SPACE_REVIEW_TTL, |_| panic!()), Some(Err(SpaceUnknown)));
+    assert!(fresh.expired());
+    assert_eq!(fresh.observe(start + SPACE_REVIEW_TTL + PROBE_TIMEOUT, |_| panic!()), Some(Err(SpaceUnknown)));
+}
+
+#[cfg(test)]
+#[test]
+fn w51_reviewed_capacity_expires_even_during_second_check_or_late_paint() {
+    let start = std::time::Instant::now();
+    let slot = SpaceSlot::default();
+    slot.set(SpaceSample { result: Ok(8192), checked_at: start }).unwrap();
+    let mut ready = SpaceProbe::Checking { slot, deadline: start + PROBE_TIMEOUT };
+    let later = start + std::time::Duration::from_secs(7);
+    let mut wake = None;
+    assert_eq!(ready.observe(later, |d| wake = Some(d)), Some(Ok(8192)));
+    assert_eq!(wake, Some(SPACE_REVIEW_TTL - (later - start)));
+    let old = ready.ready_capacity().unwrap();
+    assert_eq!(old.valid_until, start + SPACE_REVIEW_TTL);
+    let origin = Id::unique("synthetic-review");
+    let confirm_id = origin.with(ready.confirmation_action());
+    assert_eq!(ready.confirmation_action(), "confirm");
+    let second = SpaceSlot::default();
+    let mut in_flight = SpaceProbe::Checking { slot: second.clone(),
+        deadline: old.valid_until + PROBE_TIMEOUT };
+    let mut consent = Some(old);
+    expire_reviewed_space(&mut consent, &mut in_flight, old.valid_until);
+    assert!(consent.is_none() && in_flight.expired());
+    assert_eq!(in_flight.confirmation_action(), "expired-recheck");
+    assert_ne!(confirm_id, origin.with(in_flight.confirmation_action()));
+    second.set(SpaceSample { result: Ok(8192), checked_at: old.valid_until }).unwrap();
+    let observed = in_flight.observe(old.valid_until, |_| panic!());
+    assert_eq!(observed, Some(Err(StorageError::SpaceUnknown)));
+    assert_eq!(review_step(false, consent.map(|c| c.bytes), observed.as_ref()), ReviewStep::Wait);
+    assert_eq!(review_step(true, consent.map(|c| c.bytes), observed.as_ref()), ReviewStep::Cancel);
 }
 
 #[cfg(test)]
@@ -3358,13 +3492,23 @@ fn ui_w42_move_preflight_preserves_visible_shortfall_and_byte_gate() {
 #[test]
 fn preflight_space_and_shader_cache_display_formatting() {
     let gib = 1024 * 1024 * 1024u64;
-    // Same-mount rename or zero-byte installs omit the cross-mount space requirement line.
-    assert_eq!(format_preflight_space_line(4 * gib, true), None);
+    // Rename requires its real 16 MiB headroom even with a zero-byte estimate.
+    let same = t!("Space required: {size}", size = super::install::capacity_bound(SAME_MOUNT_MARGIN, true));
+    assert_eq!(format_preflight_space_line(4 * gib, true), Some(same.clone()));
+    assert_eq!(format_preflight_space_line(0, true), Some(same));
     assert_eq!(format_preflight_space_line(0, false), None);
     assert_eq!(format_preflight_space_line(u64::MAX, false), None);
 
     let cross_mount = format_preflight_space_line(2 * gib, false).expect("cross-mount line");
-    assert!(!cross_mount.is_empty());
+    let need = move_required_bytes(2 * gib, false).unwrap();
+    assert_eq!(cross_mount, t!("Space required: {size}", size = super::install::capacity_bound(need, true)));
+    // Just below a binary unit, successful free cannot round up to a larger
+    // amount while the real byte count remains the final authorization.
+    let free = gib - 1;
+    let success = Ok(free);
+    assert_eq!(move_space_status(Some(&success), false),
+        t!("{free} free", free = super::install::capacity_bound(free, false)));
+    assert_eq!(move_space_status(None, true), expired_space_label());
 
     // Zero shader cache is omitted; non-zero includes the localized Shader cache label.
     assert_eq!(format_shader_cache_line(0), None);

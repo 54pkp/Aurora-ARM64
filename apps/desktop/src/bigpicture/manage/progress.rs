@@ -442,14 +442,15 @@ fn ui_w38_move_terminal_uses_the_typed_reason_only_for_failed() {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn move_status_for_copy(
-    label: String, source: &std::path::Path, viewing_source: bool,
+    label: String, source: &std::path::Path, destination: &std::path::Path,
 ) -> String {
-    if viewing_source {
-        label
-    } else {
-        use i18n::t;
-        format!("{label}\n{}", t!("Move from {path}", path = source.display()))
-    }
+    use i18n::t;
+    // Both directions belong to the accepted ticket, independent of the
+    // currently selected copy or discovery state. This is presentation only.
+    let from = t!("Move from {path}", path = source.display());
+    let to = source.file_name().map(|folder| destination.join("steamapps/common").join(folder));
+    let to = to.as_deref().unwrap_or(destination);
+    format!("{label}\n{from}\n{}", t!("Move to {path}", path = to.display()))
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
@@ -458,11 +459,13 @@ fn w47_move_status_keeps_a_long_original_copy_distinct() {
     use i18n::t;
     use std::path::Path;
     let source = Path::new("/fixture/removable/long_original_library_name/steamapps/common/FakeGame");
+    let destination = Path::new("/fixture/other/really_long_accepted_destination_library");
+    let target = destination.join("steamapps/common/FakeGame");
     let text = t!("Moving game…").to_string();
-    assert_eq!(move_status_for_copy(text.clone(), source, true), text);
     assert_eq!(
-        move_status_for_copy(text.clone(), source, false),
-        format!("{text}\n{}", t!("Move from {path}", path = source.display())),
+        move_status_for_copy(text.clone(), source, destination),
+        format!("{text}\n{}\n{}", t!("Move from {path}", path = source.display()),
+            t!("Move to {path}", path = target.display())),
     );
 }
 
@@ -552,15 +555,14 @@ pub(super) fn show(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(snapshot) = scoped_move {
         let ticket = &snapshot.ticket;
-        let viewing_source = bp.installation(f.app, id).is_some_and(|game| ticket.matches_source(game))
-            && ticket.mounts_current();
+        let destination = ticket.selection().destination_requested();
         if matches!(summary, Summary::Moving(_)) {
-            text = move_status_for_copy(text, ticket.source_path(), viewing_source);
+            text = move_status_for_copy(text, ticket.source_path(), destination);
         } else if snapshot.phase.is_terminal() {
             let phase = move_phase_label(snapshot.phase);
             let detail = move_terminal_label(snapshot.phase, snapshot.storage_failure());
             let label = if detail == phase { detail } else { format!("{phase}\n{detail}") };
-            let result = move_status_for_copy(label, ticket.source_path(), viewing_source);
+            let result = move_status_for_copy(label, ticket.source_path(), destination);
             if matches!(summary, Summary::MoveTerminal(..)) {
                 text = result;
             } else if matches!(summary, Summary::Incomplete) {
