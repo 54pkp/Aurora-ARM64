@@ -3,7 +3,7 @@ use super::super::steam_skin_panels::SteamSkinPalette;
 use super::super::system::{Backlight, Output, RadioError, SystemMonitor, SystemStatus,
     display_ergonomics::{backlight_track_fraction, handheld_backlight}};
 use super::{
-    BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_button, qa_caption, qa_id,
+    BigPicture, DrawerRows, Frame, Step, icons, play_sound, qa_button, qa_caption, qa_id,
     qa_tile, qa_toggle, t,
 };
 use super::{app_volume_target::{AudioScope, Intent, ShortcutAuthority, ShortcutIdentity}, paint, w};
@@ -37,51 +37,264 @@ fn special_level_readout(steam: bool, muted: bool, percent: Option<u8>, physical
     (percent == Some(0) && physical_raw.is_some_and(|v| v > 0)).then(|| t!("Minimum"))
 }
 
-// The standard row owns all ordinary values and AuroraDefault. Only the two
-// special Steam values need the native painter's explicit right-hand readout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostTrackContact {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HostTrackView {
+    viewport: egui::ViewportId,
+    rect: egui::Rect,
+    visible: egui::Rect,
+    travel: egui::Rect,
+    ink: egui::Rect,
+    radius: f32,
+    drag_radius: f32,
+}
+
+impl HostTrackView {
+    fn contains_start(self, pos: egui::Pos2, fraction: f32) -> bool {
+        let center = pos2(self.travel.left() + self.travel.width() * fraction, self.travel.center().y);
+        self.visible.contains(pos) && (self.ink.contains(pos)
+            || (self.radius > 0.0 && center.distance_sq(pos) <= self.radius * self.radius))
+    }
+
+    fn contains_drag(self, pos: egui::Pos2) -> bool {
+        pos.x.is_finite() && pos.y.is_finite() && self.visible.contains(pos)
+            && (pos.y - self.travel.center().y).abs() <= self.drag_radius
+    }
+
+    fn value(self, pos: egui::Pos2, minimum: u8) -> Option<u8> {
+        if !self.contains_drag(pos) || !self.travel.is_positive() { return None; }
+        let value = (((pos.x - self.travel.left()) / self.travel.width()).clamp(0.0, 1.0)
+            * 100.0).round() as u8;
+        let value = value.clamp(minimum, 100);
+        // A clipped endpoint (including the quantized/floor center) cannot
+        // become writable just because a visible part of the rail is pressed.
+        super::visible_qam_tick(self.travel, self.visible, f32::from(value) / 100.0).then_some(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HostTrackPress {
+    contact: HostTrackContact,
+    pos: egui::Pos2,
+}
+
+#[derive(Default)]
+struct HostLevelTrack {
+    painted: Option<(u64, HostTrackView, f32)>,
+    frame: Option<u64>,
+    press: Option<HostTrackPress>,
+}
+
+impl HostLevelTrack {
+    fn retire(&mut self) {
+        self.painted = None;
+        self.press = None;
+    }
+
+    /// One new down on the previously and currently painted rail owns this
+    /// exact row. A continuation can use explicit motion even if the drawer
+    /// has suppressed its click response after classifying a horizontal drag.
+    /// Hover, a silent held pointer and a release from another contact never
+    /// manufacture another intent.
+    fn pointer(
+        &mut self, frame: u64, view: Option<HostTrackView>, fraction: f32,
+        events: &[egui::Event], projected: Option<egui::Pos2>, held: bool,
+        owns_down: bool, focused: bool, ready: bool,
+    ) -> Option<egui::Pos2> {
+        use egui::{Event, PointerButton, TouchPhase};
+        if self.frame == Some(frame) {
+            if self.painted.map(|(_, v, _)| v) != view { self.retire(); }
+            return None;
+        }
+        self.frame = Some(frame);
+        let previous = self.painted.take();
+        let old_press = self.press.take();
+        let view = view?;
+        self.painted = Some((frame, view, fraction));
+        let (prior_frame, prior_view, prior_fraction) = previous?;
+        if prior_frame.checked_add(1) != Some(frame) || prior_view != view { return None; }
+
+        let projection = super::super::input::primary_projection(events, old_press.is_some());
+        if projection.retired.is_some() { return None; }
+        let mut down = None;
+        let mut up = None;
+        let mut mouse_motion = None;
+        let mut touch = None;
+        let mut touch_start = None;
+        let mut touch_motion = None;
+        let mut touch_end = None;
+        let mut following_press = old_press.is_some();
+        for event in events {
+            match *event {
+                Event::WindowFocused(false) => return None,
+                Event::PointerButton { button: PointerButton::Primary, pressed: true, pos, .. } => {
+                    if following_press || down.replace(pos).is_some() || up.is_some() { return None; }
+                    following_press = true;
+                }
+                Event::PointerButton { button: PointerButton::Primary, pressed: false, pos, .. } => {
+                    if !following_press || up.replace(pos).is_some() || !view.contains_drag(pos) { return None; }
+                    following_press = false;
+                }
+                Event::PointerMoved(pos) if following_press => {
+                    if !view.contains_drag(pos) { return None; }
+                    mouse_motion = Some(pos);
+                }
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    let source = HostTrackContact::Touch(device_id, id);
+                    if touch.is_some_and(|prior| prior != source) || touch_end.is_some()
+                        || !view.contains_drag(pos) { return None; }
+                    touch = Some(source);
+                    match phase {
+                        TouchPhase::Start if old_press.is_none() && touch_start.is_none() => touch_start = Some(pos),
+                        TouchPhase::Move if old_press.is_some() || touch_start.is_some() => touch_motion = Some(pos),
+                        TouchPhase::End if old_press.is_some() || touch_start.is_some() => touch_end = Some(pos),
+                        _ => return None,
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (contact, initial, began) = if let Some(origin) = down {
+            if old_press.is_some() || !owns_down || !ready
+                || !view.contains_start(origin, fraction)
+                || !prior_view.contains_start(origin, prior_fraction) { return None; }
+            let contact = if let Some(source) = touch {
+                if touch_start != Some(origin) { return None; }
+                source
+            } else { HostTrackContact::Mouse };
+            (contact, origin, true)
+        } else {
+            let earlier = old_press?;
+            if !focused || touch_start.is_some() { return None; }
+            (earlier.contact, earlier.pos, false)
+        };
+
+        if touch.is_some_and(|source| source != contact) || (up.is_some() && held) {
+            return None;
+        }
+        let next = match contact {
+            HostTrackContact::Mouse => {
+                if touch.is_some() { return None; }
+                up.or(mouse_motion).unwrap_or(initial)
+            }
+            HostTrackContact::Touch(..) => {
+                if touch_end != up { return None; }
+                let native = touch_end.or(touch_motion).or(touch_start).unwrap_or(initial);
+                // On Wayland the primary pointer is a projection, not the
+                // contact identity. Only this touch's actual position may move it.
+                if mouse_motion.is_some_and(|p| p != native) { return None; }
+                native
+            }
+        };
+        if !view.contains_drag(next) || projected.is_some_and(|pos| pos != next)
+            || (!held && up.is_none()) { return None; }
+        if held && up.is_none() {
+            self.press = Some(HostTrackPress { contact, pos: next });
+        }
+        (ready && (began || next != initial)).then_some(next)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostLevelIntent {
+    value: u8,
+    pointer: bool,
+}
+
+// Use the existing painters in both host presentations, but never delegate the
+// write decision to the generic whole-row level handler. The special readout
+// may become a numeric percentage mid-drag; it is the same painted control.
 fn host_level(
     rows: &mut DrawerRows<'_>, step: Step, key: &str, icon: &str, label: &str,
     current: Option<u8>, minimum: u8, writable: bool, special: Option<&str>,
-) -> Option<u8> {
-    let Some(value_text) = special else { return level(rows, step, key, icon, label, current, minimum, writable) };
-    let rect = super::steam_qam_field_rect(rows, 64.0);
+    track: &mut HostLevelTrack, same_endpoint: bool, ready: bool,
+) -> Option<HostLevelIntent> {
+    let steam = super::is_steam_skin(rows.ui.ctx());
+    let s = rows.s;
+    let writable = writable && current.is_some();
+    let rect = if steam { super::steam_qam_field_rect(rows, 64.0) } else { rows.next_rect(80.0) };
     let item = qa_id(key);
-    let hit = (writable && current.is_some()).then(|| {
-        rows.focus.mark_steppable(item);
+    let value = special.unwrap_or_else(|| super::level_readout(current));
+    let fraction = backlight_track_fraction(current.unwrap_or(0));
+    if writable { rows.focus.mark_steppable(item); }
+    let (hit, bar, radius, full_rail) = if steam {
         let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
-        rows.focus.item(rows.ui, item, rect, clip, rows.place)
+        let hit = writable.then(|| rows.focus.item(rows.ui, item, rect, clip, rows.place));
+        let glyph = super::QamLevelGlyph::for_host_level(key, icon);
+        let known = current.is_some() && glyph.is_some();
+        let rail = if known { super::QamSliderRail::KnownHostLevel } else { super::QamSliderRail::Standard };
+        let bar = super::paint_steam_sp_slider_row_with_focus(rows.ui.painter(), rect, glyph, None, label, value,
+            fraction, hit.as_ref().is_some_and(|h| h.focused), s, &SteamSkinPalette::steam_deck_dark(), rail,
+            (rows.active && rows.ui.is_enabled()).then_some(super::primitives::SpSliderFocus {
+                id: item, animate: writable && rect.intersects(rows.clip),
+            }));
+        // Same nominal handle as the existing painter; a decorative focus
+        // halo is not authority. Its center is the returned true travel.
+        let slider_s = s.max((rect.width() / 300.0).min(s * 1.3).min(4.0));
+        let full = known && rect.width() >= (320.0 * s).max(356.0) && rect.width() >= 144.0 * s;
+        (hit, bar, 12.0 * slider_s, full)
+    } else {
+        let hit = writable.then(|| rows.tile(item, rect));
+        let p = rows.ui.painter();
+        if !writable {
+            p.rect_filled(rect, paint::radius(12.0 * s), egui::Color32::from_white_alpha(9));
+        }
+        let pad = 18.0 * s;
+        p.text(rect.min + egui::vec2(pad, 24.0 * s), Align2::LEFT_CENTER, icon, w::font(22.0 * s), rows.theme.accent);
+        paint::line(p, rect.min + egui::vec2(pad + 34.0 * s, 24.0 * s), Align2::LEFT_CENTER,
+            label, w::font_semibold(20.5 * s), rows.theme.text, rect.width() - 120.0 * s);
+        p.text(rect.right_top() + egui::vec2(-pad, 24.0 * s), Align2::RIGHT_CENTER, value, w::font_semibold(19.0 * s), rows.theme.text_dim);
+        let bar = egui::Rect::from_min_size(rect.left_bottom() + egui::vec2(pad, -24.0 * s),
+            egui::vec2((rect.width() - pad * 2.0).max(1.0), 9.0 * s));
+        paint::level_bar(p, rows.theme, bar, fraction, writable);
+        (hit, bar, 0.0, false)
+    };
+    let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
+    let view = (same_endpoint && writable && rows.active && rows.ui.is_enabled() && rows.ui.is_visible()
+        && super::super::handoff::focused(rows.ui.ctx()) && !rows.ui.ctx().will_discard()
+        && visible.is_positive() && bar.is_positive() && [bar.min.x, bar.min.y, bar.max.x, bar.max.y, radius]
+            .into_iter().all(f32::is_finite))
+        .then_some(HostTrackView {
+            viewport: rows.ui.ctx().viewport_id(), rect, visible, travel: bar,
+            ink: if full_rail { bar.expand2(egui::vec2(radius, 0.0)) } else { bar },
+            radius, drag_radius: radius.max(12.0 * s) + bar.height() * 0.5,
+        });
+    let response = hit.as_ref().and_then(|h| h.response.as_ref());
+    let owns_down = response.is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
+    let focused = rows.focus.current == Some(item);
+    let frame = rows.ui.ctx().cumulative_frame_nr();
+    let (pointer_active, pointer) = rows.ui.input(|i| {
+        let pointer_active = track.press.is_some() || i.pointer.primary_down()
+            || i.pointer.primary_pressed() || i.pointer.primary_released()
+            || i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        (pointer_active, track.pointer(frame, view, fraction, &i.raw.events,
+            i.pointer.interact_pos(), i.pointer.primary_down(), owns_down, focused, ready))
     });
-    let glyph = super::QamLevelGlyph::for_host_level(key, icon);
-    let rail = if current.is_some() && glyph.is_some() { super::QamSliderRail::KnownHostLevel }
-        else { super::QamSliderRail::Standard };
-    let bar = super::paint_steam_sp_slider_row_with_focus(rows.ui.painter(), rect, glyph, None, label, value_text,
-        backlight_track_fraction(current.unwrap_or(0)), hit.as_ref().is_some_and(|h| h.focused),
-        rows.s, &SteamSkinPalette::steam_deck_dark(), rail,
-        (rows.active && rows.ui.is_enabled()).then_some(super::primitives::SpSliderFocus {
-            id: item, animate: hit.is_some() && rect.intersects(rows.clip),
-        }));
-    let visible = rect.intersect(rows.clip);
-    let hit = hit.filter(|_| rows.active && visible.is_positive())?;
-    let dragging = rows.ui.rect_contains_pointer(visible) && rows.ui.input(|i| i.pointer.primary_down());
-    let pointer = hit.response.as_ref().filter(|r| r.clicked() || dragging)
-        .and_then(|r| r.interact_pointer_pos())
-        .or_else(|| dragging.then(|| rows.ui.input(|i| i.pointer.interact_pos())).flatten());
-    if let Some(p) = pointer && rect.contains(p) {
-        rows.focus.current = Some(item);
-        rows.focus.by_pointer = true;
-        let pct = (((p.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0) * 100.0).round() as u8;
-        return Some(pct.clamp(minimum, 100)).filter(|pct| Some(*pct) != current);
+    if pointer_active {
+        if let Some(p) = pointer {
+            rows.focus.current = Some(item);
+            rows.focus.by_pointer = true;
+            return view?.value(p, minimum).filter(|pct| Some(*pct) != current)
+                .map(|value| HostLevelIntent { value, pointer: true });
+        }
+        // Clicking the label/value still focuses the row through Focus::item;
+        // its activation must not be reinterpreted as a controller A step.
+        return None;
     }
+    let hit = hit.filter(|_| rows.active && visible.is_positive() && ready)?;
+    if step.item != Some(item) || rows.focus.current != Some(item) { return None; }
     let delta = step.for_item(item, hit.activated);
     if delta == 0 { return None; }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if hit.response.as_ref().is_some_and(|r| r.clicked()) || (delta < 0 && current.is_some_and(|v| v <= minimum)) {
-        return None;
-    }
+    if delta < 0 && current.is_some_and(|v| v <= minimum) { return None; }
     let pct = (i32::from(current?) + 5 * delta.signum()).clamp(i32::from(minimum), 100) as u8;
-    Some(pct).filter(|pct| Some(*pct) != current)
+    Some(pct).filter(|pct| Some(*pct) != current).map(|value| HostLevelIntent { value, pointer: false })
 }
-
 #[test]
 fn w120_mt39_muted_host_readout_keeps_its_step_and_focus_on_the_live_painter() {
     use super::{Focus, Id, Place, Rangef, SpPalette, Theme};
@@ -92,6 +305,7 @@ fn w120_mt39_muted_host_readout_keeps_its_step_and_focus_on_the_live_painter() {
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 520.0));
     let theme = Theme::daylight();
     let mut focus = Focus::default();
+    let mut track = HostLevelTrack::default();
     let mut frame = |time, target, writable| {
         let mut change = None;
         let mut out = ctx.run_ui(egui::RawInput {
@@ -105,7 +319,7 @@ fn w120_mt39_muted_host_readout_keeps_its_step_and_focus_on_the_live_painter() {
             };
             let step = Step { item: Some(qa_id("volume")), delta: 1 };
             change = host_level(&mut rows, step, "volume", icons::SPEAKER_X, "Volume",
-                Some(50), 0, writable, Some("Muted"));
+                Some(50), 0, writable, Some("Muted"), &mut track, true, true).map(|intent| intent.value);
         });
         out.textures_delta.clear();
         let knob = out.shapes.iter().find_map(|s| match &s.shape {
@@ -123,6 +337,159 @@ fn w120_mt39_muted_host_readout_keeps_its_step_and_focus_on_the_live_painter() {
     assert_eq!(frame(1.22, "volume", true).0, rest);
 }
 
+#[test]
+fn w52_host_track_pointer_requires_current_painted_start_motion_and_contact() {
+    use egui::{Event, Modifiers, PointerButton, Rect, TouchDeviceId, TouchId, TouchPhase};
+    let rect = Rect::from_min_max(pos2(10.0, 10.0), pos2(350.0, 80.0));
+    let bar = Rect::from_min_max(pos2(40.0, 54.0), pos2(320.0, 60.0));
+    let scene = HostTrackView {
+        viewport: egui::ViewportId::ROOT, rect, visible: rect, travel: bar,
+        ink: bar, radius: 12.0, drag_radius: 15.0,
+    };
+    let v = Some(scene);
+    let center = bar.center();
+    let left = pos2(bar.left(), center.y);
+    let right = pos2(bar.right(), center.y);
+    let label = pos2(rect.right() - 16.0, rect.top() + 20.0);
+    let outside = pos2(center.x, rect.bottom() + 1.0);
+    let edge = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let touch = |device, id, phase, pos| Event::Touch {
+        device_id: TouchDeviceId(device), id: TouchId(id), phase, pos, force: None,
+    };
+    let mut gate = HostLevelTrack::default();
+    assert_eq!(gate.pointer(1, v, 0.5, &[], None, false, false, true, true), None);
+    assert_eq!(gate.pointer(2, v, 0.5, &[edge(label, true)], Some(label), true, true, true, true), None);
+    assert_eq!(gate.pointer(3, v, 0.5, &[Event::PointerMoved(center)], Some(center), true, false, true, true), None);
+    assert_eq!(gate.pointer(4, v, 0.5, &[edge(center, false)], Some(center), false, false, true, true), None);
+    assert_eq!(gate.pointer(5, v, 0.5, &[edge(left, true)], Some(left), true, true, true, true), Some(left));
+    assert_eq!(gate.pointer(5, v, 0.5, &[edge(left, true)], Some(left), true, true, true, true), None, "same frame cannot spend twice");
+    assert_eq!(gate.pointer(6, v, 0.5, &[], Some(left), true, false, true, true), None, "held repaint is not motion");
+    assert_eq!(gate.pointer(7, v, 0.5, &[Event::PointerMoved(right)], Some(right), true, false, true, true), Some(right));
+    assert_eq!(scene.value(left, 0), Some(0));
+    assert_eq!(scene.value(left, 5), Some(5));
+    assert_eq!(scene.value(right, 0), Some(100));
+    assert_eq!(gate.pointer(8, v, 0.5, &[Event::PointerMoved(outside), Event::PointerMoved(center)], Some(center), true, false, true, true), None, "crossing a row and returning in one batch still retires");
+    assert_eq!(gate.pointer(9, v, 0.5, &[edge(center, false)], Some(center), false, false, true, true), None);
+
+    let clipped = HostTrackView { visible: Rect::from_min_max(rect.min, pos2(bar.right() - 0.2, rect.bottom())), ..scene };
+    assert!(clipped.contains_drag(pos2(bar.right() - 0.4, center.y)));
+    assert_eq!(clipped.value(pos2(bar.right() - 0.4, center.y), 0), None, "rounded endpoint is clipped");
+    assert!(!clipped.contains_start(right, 1.0));
+
+    assert_eq!(gate.pointer(10, v, 0.5, &[touch(7, 1, TouchPhase::Start, center), edge(center, true)],
+        Some(center), true, true, true, true), Some(center));
+    assert_eq!(gate.pointer(11, v, 0.5, &[touch(7, 1, TouchPhase::Move, right), Event::PointerMoved(right)],
+        Some(right), true, false, true, true), Some(right));
+    assert_eq!(gate.pointer(12, v, 0.5, &[touch(8, 1, TouchPhase::Move, left), Event::PointerMoved(left)],
+        Some(left), true, false, true, true), None, "foreign device cannot take over");
+    assert_eq!(gate.pointer(13, v, 0.5, &[touch(7, 1, TouchPhase::Move, center), Event::PointerMoved(center)],
+        Some(center), true, false, true, true), None);
+    assert_eq!(gate.pointer(14, v, 0.5, &[touch(7, 1, TouchPhase::End, center), edge(center, false)],
+        Some(center), false, false, true, true), None);
+    assert_eq!(gate.pointer(15, v, 0.5, &[touch(7, 2, TouchPhase::Start, center), edge(center, true)],
+        Some(center), true, true, true, true), Some(center));
+    assert_eq!(gate.pointer(16, None, 0.5, &[], Some(center), true, false, true, true), None, "clipped/retargeted row");
+    assert_eq!(gate.pointer(17, v, 0.5, &[touch(7, 2, TouchPhase::Move, right), Event::PointerMoved(right)],
+        Some(right), true, false, true, true), None, "reveal must not revive contact");
+    assert_eq!(gate.pointer(18, v, 0.5, &[touch(7, 2, TouchPhase::End, right), edge(right, false)],
+        Some(right), false, false, true, true), None);
+    assert_eq!(gate.pointer(19, v, 0.5, &[touch(7, 3, TouchPhase::Start, center), edge(center, true)],
+        Some(center), true, true, true, true), Some(center));
+    assert_eq!(gate.pointer(20, v, 0.5, &[touch(7, 3, TouchPhase::Cancel, center), edge(center, false)],
+        Some(center), false, false, true, true), None, "cancel batch retired");
+    assert_eq!(gate.pointer(22, v, 0.5, &[edge(center, true)], Some(center), true, true, true, true), None,
+        "a missed paint invalidates the previous widget");
+}
+
+#[test]
+fn w120_mt39_host_track_painted_two_rows_multiframe_touch_and_pad() {
+    use super::{Focus, Id, Place, Rangef, Theme};
+    use egui::{Event, Modifiers, PointerButton, Rect, TouchDeviceId, TouchId, TouchPhase};
+    use super::super::steam_skin_switch::ActiveSkin;
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 520.0));
+    let touch = |id, phase, pos| {
+        let mut events = vec![
+            Event::Touch { device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None },
+            Event::PointerMoved(pos),
+        ];
+        if phase != TouchPhase::Move {
+            events.push(Event::PointerButton { pos, button: PointerButton::Primary,
+                pressed: phase == TouchPhase::Start, modifiers: Modifiers::NONE });
+        }
+        events
+    };
+    for (scale, skin, special) in [
+        (1.0, ActiveSkin::SteamGameMode, true), (1.5, ActiveSkin::SteamGameMode, true),
+        (1.0, ActiveSkin::SteamGameMode, false), (1.5, ActiveSkin::SteamGameMode, false),
+        (1.0, ActiveSkin::LegacyCompatibility, false), (1.5, ActiveSkin::LegacyCompatibility, false),
+    ] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+        let theme = Theme::daylight();
+        let mut focus = Focus::default();
+        let vol_id = qa_id("volume");
+        let bright_id = qa_id("brightness");
+        focus.current = Some(vol_id);
+        let mut volume = HostLevelTrack::default();
+        let mut brightness = HostLevelTrack::default();
+        let mut time = 1.0;
+        let mut frame = |events: Vec<Event>, clip: Rect, same: [bool; 2], pad: bool| {
+            time += 0.1;
+            let mut intents = [None; 2];
+            let mut views = [None; 2];
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+                events, ..Default::default() }, |ui| {
+                if pad { focus.current = Some(vol_id); }
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip, span: Rangef::new(120.0, 620.0),
+                    y: 90.0, s: scale, active: true, place: Place::Page, open_style: true,
+                };
+                let step = Step { item: pad.then_some(vol_id), delta: if pad { 1 } else { 0 } };
+                intents[0] = host_level(&mut rows, step, "volume", icons::SPEAKER_X, "Volume",
+                    Some(50), 0, true, special.then_some("Muted"), &mut volume, same[0], true);
+                intents[1] = host_level(&mut rows, step, "brightness", icons::SPARKLE, "Brightness",
+                    Some(0), 5, true, special.then_some("Minimum"), &mut brightness, same[1], true);
+                views[0] = volume.painted.map(|(_, view, _)| view);
+                views[1] = brightness.painted.map(|(_, view, _)| view);
+                rows.focus.end(&[vol_id, bright_id], vol_id);
+            });
+            out.textures_delta.clear();
+            (intents, views)
+        };
+        let all = [true, true];
+        let (_, [v, b]) = frame(vec![], screen, all, false);
+        let (v, b) = (v.expect("painted volume"), b.expect("painted brightness"));
+        let no = [None, None];
+        let label = pos2(v.rect.right() - 18.0 * scale, v.rect.top() + 20.0 * scale);
+        let v_left = pos2(v.travel.left(), v.travel.center().y);
+        let v_right = pos2(v.travel.right(), v.travel.center().y);
+        let b_left = pos2(b.travel.left(), b.travel.center().y);
+        let b_right = pos2(b.travel.right(), b.travel.center().y);
+        assert_eq!(frame(touch(1, TouchPhase::Start, label), screen, all, false).0, no);
+        assert_eq!(frame(touch(1, TouchPhase::Move, v_right), screen, all, false).0, no);
+        assert_eq!(frame(touch(1, TouchPhase::End, v_right), screen, all, false).0, no);
+        let intent = |value| Some(HostLevelIntent { value, pointer: true });
+        assert_eq!(frame(touch(2, TouchPhase::Start, v_left), screen, all, false).0, [intent(0), None]);
+        assert_eq!(frame(touch(2, TouchPhase::Move, v_right), screen, all, false).0, [intent(100), None]);
+        assert_eq!(frame(touch(2, TouchPhase::Move, b_right), screen, all, false).0, no);
+        assert_eq!(frame(touch(2, TouchPhase::Move, v_left), screen, all, false).0, no);
+        assert_eq!(frame(touch(2, TouchPhase::End, v_left), screen, all, false).0, no);
+        assert_eq!(frame(touch(3, TouchPhase::Start, b_left), screen, all, false).0, [None, intent(5)]);
+        assert_eq!(frame(touch(3, TouchPhase::Move, b_right), screen, all, false).0, [None, intent(100)]);
+        assert_eq!(frame(vec![], screen, [true, false], false).0, no, "backlight target lost");
+        assert_eq!(frame(touch(3, TouchPhase::Move, b_left), screen, all, false).0, no);
+        assert_eq!(frame(touch(3, TouchPhase::End, b_left), screen, all, false).0, no);
+        let cut = Rect::from_min_max(screen.min, pos2(screen.right(), v.travel.top() - scale));
+        assert_eq!(frame(touch(4, TouchPhase::Start, v_left), cut, all, false).0, no);
+        assert_eq!(frame(touch(4, TouchPhase::Move, v_right), screen, all, false).0, no);
+        assert_eq!(frame(touch(4, TouchPhase::End, v_right), screen, all, false).0, no);
+        frame(vec![], screen, all, false);
+        assert_eq!(frame(vec![], screen, all, true).0,
+            [Some(HostLevelIntent { value: 55, pointer: false }), None]);
+    }
+}
 #[test]
 fn drawer_readouts_distinguish_muted_floor_black_unknown_and_default() {
     assert_eq!(special_level_readout(true, true, Some(72), None), Some(t!("Muted")));
@@ -704,6 +1071,8 @@ pub(super) struct Panel {
     last_airplane: Option<bool>,
     last_brightness: Option<(u8, u32, u64)>,
     last_light: Option<Backlight>,
+    volume_track: HostLevelTrack,
+    brightness_track: HostLevelTrack,
     airplane_ssh_blocked: bool,
     suspend: bool,
     settle: bool,
@@ -717,6 +1086,8 @@ impl Panel {
         self.last_airplane = None;
         self.last_brightness = None;
         self.last_light = None;
+        self.volume_track.retire();
+        self.brightness_track.retire();
     }
 
     pub(super) fn focus(&mut self, focused: bool) {
@@ -1271,6 +1642,7 @@ impl Panel {
         let volume = sys.volume_percent.map(clamp_percent);
         let reading = handheld_backlight(sys, f.app.demo);
         let brightness = reading.map(|seen| seen.percent);
+        let mute_changed = self.last_mute.is_some_and(|(was_muted, _, _)| was_muted != sys.volume_muted);
         let volume_ready = self.volume_ready(sys);
         let shown = reading.filter(|_| sys.can_set_brightness).map(|seen| (seen.percent, seen.raw, seen.revision));
         let previous = std::mem::replace(&mut self.last_brightness, shown);
@@ -1294,13 +1666,13 @@ impl Panel {
         );
         let rhythm = FrontLevelRhythm::new(rows, brightness_first, volume_first);
         let volume_icon = if sys.volume_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
-        let volume_intent = |rows: &mut DrawerRows<'_>| {
+        let volume_intent = |track: &mut HostLevelTrack, rows: &mut DrawerRows<'_>| {
             host_level(rows, step, "volume", volume_icon, t!("Volume"), volume, 0, sys.can_set_volume,
-                special_level_readout(is_steam_skin, sys.volume_muted, volume, None))
-                .filter(|_| same_output && volume_ready && Self::directed_at(rows, step, "volume"))
+                special_level_readout(is_steam_skin, sys.volume_muted, volume, None),
+                track, same_output && !mute_changed, same_output && volume_ready)
+                .map(|intent| intent.value)
         };
-        let brightness_intent = |rows: &mut DrawerRows<'_>, key: &Backlight| {
-            let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
+        let brightness_intent = |track: &mut HostLevelTrack, rows: &mut DrawerRows<'_>, key: &Backlight| {
             let intent = host_level(
                 rows,
                 step,
@@ -1311,8 +1683,8 @@ impl Panel {
                 5,
                 sys.can_set_brightness && reading.is_some(),
                 special_level_readout(is_steam_skin, false, brightness, reading.map(|seen| seen.raw)),
-            ).filter(|_| same_light && brightness_ready && Self::directed_at(rows, step, "brightness"))
-                .and_then(|value| key.level_target(brightness, value, pointer_active))
+                track, same_light, same_light && brightness_ready,
+            ).and_then(|intent| key.level_target(brightness, intent.value, intent.pointer))
                 .filter(|value| Some(*value) != brightness);
             if controls.pending_light {
                 rows.note(t!("Brightness change pending."));
@@ -1324,7 +1696,7 @@ impl Panel {
         // The first row already labels Brightness. Avoid painting a second
         // heading over it; Audio groups Volume before the device/status rows.
         if brightness_first && let Some(key) = &controls.light {
-            if let Some(value) = brightness_intent(rows, key)
+            if let Some(value) = brightness_intent(&mut self.brightness_track, rows, key)
                 && let Some(seen) = reading
                 && bp.system.set_light_from_readback(seen, value, &ctx)
             {
@@ -1335,7 +1707,7 @@ impl Panel {
         }
         if volume_first && let Some(output) = &controls.current {
             rhythm.audio_heading(rows, &palette);
-            if let Some(value) = volume_intent(rows) {
+            if let Some(value) = volume_intent(&mut self.volume_track, rows) {
                 play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
                 ctx.request_repaint();
@@ -1530,7 +1902,7 @@ impl Panel {
             if controls.raw_volume.is_some_and(|v| v > 100) {
                 rows.note(t!("Volume exceeds 100%."));
             }
-            if !volume_first && let Some(value) = volume_intent(rows) {
+            if !volume_first && let Some(value) = volume_intent(&mut self.volume_track, rows) {
                 play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
                 ctx.request_repaint();
@@ -1599,7 +1971,7 @@ impl Panel {
         }
         if !brightness_first {
             if let Some(key) = &controls.light {
-                if let Some(value) = brightness_intent(rows, key)
+                if let Some(value) = brightness_intent(&mut self.brightness_track, rows, key)
                     && let Some(seen) = reading
                     && bp.system.set_light_from_readback(seen, value, &ctx)
                 {

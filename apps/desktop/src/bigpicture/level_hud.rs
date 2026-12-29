@@ -143,6 +143,37 @@ fn bounded_text_factor(factor: f32) -> f32 {
     if factor.is_finite() { factor.clamp(1.0, 1.5) } else { 1.0 }
 }
 
+// The isolated passive layer has no launcher chrome. Publish only its
+// confirmed text preference for this real paint pass, never a chrome rect
+// or a Settings preview. The next pass must supply its own value.
+#[derive(Clone, Copy)]
+struct NativePassiveTextFactor {
+    pass: u64,
+    factor: f32,
+}
+
+fn native_passive_text_key(ctx: &Context) -> egui::Id {
+    egui::Id::unique(("w52-native-passive-hud-text-factor", ctx.viewport_id()))
+}
+
+pub(super) fn publish_native_passive_text_factor(ctx: &Context, factor: f32) {
+    let key = native_passive_text_key(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(key, NativePassiveTextFactor {
+        pass,
+        factor: bounded_text_factor(factor),
+    }));
+}
+
+pub(super) fn passive_hud_text_factor(ctx: &Context) -> f32 {
+    let key = native_passive_text_key(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<NativePassiveTextFactor>(key))
+        .filter(|stamp| stamp.pass == pass)
+        .map_or_else(|| bounded_text_factor(crate::shell::steam_notice_text_factor(ctx)),
+            |stamp| stamp.factor)
+}
+
 fn level_rect_scaled(screen: Rect, toast_anchor: Align2, text_factor: f32) -> Option<Rect> {
     use super::steam_skin_overlay::compute_toast_rect_in_corner;
     let text_factor = bounded_text_factor(text_factor);
@@ -498,7 +529,7 @@ impl LevelHud {
             let corner = super::system::notif_rules::live_policy().corner;
             let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
             let screen = level_safe_screen(ctx, steam);
-            let text_factor = bounded_text_factor(if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 });
+            let text_factor = if steam { passive_hud_text_factor(ctx) } else { 1.0 };
             level_rect_scaled(screen, anchor, text_factor)
         });
         crate::shell::set_level_hud_exclusion(ctx, bounds);
@@ -513,7 +544,7 @@ impl LevelHud {
         let alpha = if slide { 1.0 } else { self.alpha(now, reduced, qam).unwrap() };
         let (label, value, percent) = e.kind.display();
         let screen = level_safe_screen(ctx, steam);
-        let text_factor = bounded_text_factor(if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 });
+        let text_factor = if steam { passive_hud_text_factor(ctx) } else { 1.0 };
 
         // The portrait fallback parks at the opposite edge of a top toast stack.
         let toward_edge = if bounds.center().y <= screen.center().y { -1.0 } else { 1.0 };
@@ -924,6 +955,40 @@ mod tests {
                 if t.galley.text()=="100%" && !t.galley.elided
                 && slot.expand(0.5).contains_rect(t.visual_bounding_rect()))));
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_native_passive_level_hud_uses_this_pass_exclusion_and_ink() {
+        let ctx = Context::default();
+        let theme = ui::Theme::default();
+        let mut h = LevelHud::default();
+        h.show(volume(100), 0.0);
+        for ppp in [1.0_f32, 1.5] {
+            let screen = Rect::from_min_size(pos2(7.25, 12.75), vec2(700.0, 450.0) / ppp);
+            for factor in [Some(1.0), Some(1.5), None, Some(1.0)] {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                let mut reserved = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    if let Some(factor) = factor {
+                        publish_native_passive_text_factor(ui.ctx(), factor);
+                    }
+                    let slot = h.publish_exclusion(ui.ctx(), 0.25, false, true).unwrap();
+                    assert!(screen.contains_rect(slot));
+                    assert!((slot.height() - (44.0 + 18.0 * (factor.unwrap_or(1.0) - 1.0))).abs() < 0.01);
+                    assert!(crate::shell::steam_footer_safe_rect(ui.ctx()).is_none());
+                    reserved = Some(slot);
+                    h.paint_frame(ui.ctx(), &theme, 0.25, true, false, true);
+                });
+                let slot = reserved.unwrap();
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                    if r.fill == SpPalette::GREYNEUTRAL_2 && r.rect == slot && shape.clip_rect == slot)));
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if t.galley.text() == "100%" && !t.galley.elided
+                    && slot.expand(0.5).contains_rect(t.visual_bounding_rect()))));
+                out.textures_delta.clear();
+            }
         }
     }
 

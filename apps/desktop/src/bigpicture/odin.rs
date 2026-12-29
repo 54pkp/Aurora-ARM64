@@ -3468,6 +3468,7 @@ struct ToastOverlay {
     next_wake: Option<Instant>,
     next_managed_sample: Option<Instant>,
     last_ppp: Option<u32>,
+    last_hud_text_factor: Option<u32>,
     last_signature: NativeToastSignature,
     last_critical: Option<u8>,
     managed_output: Option<u64>,
@@ -3753,6 +3754,7 @@ impl ToastOverlay {
             next_wake: None,
             next_managed_sample: None,
             last_ppp: None,
+            last_hud_text_factor: None,
             last_signature: Vec::new(),
             last_critical: None,
             managed_output: None,
@@ -3856,8 +3858,8 @@ impl ToastOverlay {
     }
 
     fn draw(&mut self, main: &Context, app: &mut SteamApp, hud: &super::level_hud::LevelHud,
-        steam: bool, reduced: bool, show_hud: bool, show_battery: bool, notice_now: f64,
-        managed_key: Option<ManagedHudTarget>, battery: Option<f32>, managed_probe: bool) -> bool {
+        steam: bool, hud_text_factor: f32, reduced: bool, show_hud: bool, show_battery: bool,
+        notice_now: f64, managed_key: Option<ManagedHudTarget>, battery: Option<f32>, managed_probe: bool) -> bool {
         let mut binding_reset = false;
         if !self.receive(&mut binding_reset) {
             self.retire_managed_hud(main, app, managed_key.is_some());
@@ -3966,12 +3968,15 @@ impl ToastOverlay {
             return true;
         };
         let target_ppp = layer_pixels_per_point(main);
-        self.dirty |= self.last_ppp != Some(target_ppp.to_bits());
+        let text_factor = if steam && (hud_active || managed.is_some()) { hud_text_factor } else { 1.0 };
+        self.dirty |= self.last_ppp != Some(target_ppp.to_bits())
+            || self.last_hud_text_factor != Some(text_factor.to_bits());
         if !self.slot || !self.dirty {
             return true;
         }
         self.dirty = false;
         self.last_ppp = Some(target_ppp.to_bits());
+        self.last_hud_text_factor = Some(text_factor.to_bits());
         self.ctx.set_pixels_per_point(target_ppp);
         let screen = Rect::from_min_size(
             Pos2::ZERO,
@@ -3992,6 +3997,7 @@ impl ToastOverlay {
         let t = &app.prefs.theme;
         let mut managed_draw=None;
         let mut out = self.ctx.run_ui(raw, |ui| {
+            super::level_hud::publish_native_passive_text_factor(ui.ctx(), text_factor);
             let critical_rect = critical.and_then(|secs| SteamApp::paint_critical_battery_banner(ui.ctx(), t, secs, false).1);
             let occupied = hud.publish_exclusion(ui.ctx(), hud_now, !hud_active, steam);
             managed_draw = None;
@@ -5097,7 +5103,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             tl.close();
         }
         let closing = tl.closing;
-        let reduced = super::merged_decky_live_accessibility(&app.prefs, bp.settings.ensure_accessibility_loaded()).0;
+        let accessibility = bp.settings.ensure_accessibility_loaded();
+        let reduced = super::merged_decky_live_accessibility(&app.prefs, accessibility).0;
+        // The committed text setting is separate from the automatic view/DPR
+        // scale. Never pass its staged Settings preview or Auto restore value.
+        let hud_text_factor = accessibility.ui_text_scale_factor();
         // Mapping may have taken time; a retired or expired worker may not
         // paint the managed HUD or acknowledge its first presentation.
         let paint_foreground = managed_foreground && (foreground_live() || shortcut_live())
@@ -5110,8 +5120,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
         let paint_key=managed_key.filter(|_|paint_foreground);
         let paint_probe=managed_probe && paint_foreground;
-        if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), reduced, show_hud, show_battery, notice_now,
-            paint_key, bp.sys_status.battery_percent.map(f32::from), paint_probe) {
+        if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), hud_text_factor, reduced, show_hud,
+            show_battery, notice_now, paint_key, bp.sys_status.battery_percent.map(f32::from), paint_probe) {
             if paint_probe && !has_managed_hud { layer.managed_probe_failed = true; }
             if !closing {
                 layer.toast_retry.on_failure(Instant::now());

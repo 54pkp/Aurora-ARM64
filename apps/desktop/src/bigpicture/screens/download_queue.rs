@@ -943,13 +943,23 @@ fn keep_requested(first: bool, moved: bool, activated: bool, clicked: bool, outs
     outside || clicked || (!first && !moved && activated)
 }
 
-fn queued_cancel_neighbor(
-    queue: &[AppId], removed: AppId, usable: impl Fn(AppId) -> bool,
-) -> Option<(usize, AppId)> {
-    let index = queue.iter().position(|&id| id == removed)?;
-    ((index + 1)..queue.len()).chain((0..index).rev())
-        .map(|candidate| (candidate, queue[candidate]))
-        .find(|&(_, id)| id != 0 && id != removed && usable(id))
+fn queued_cancel_neighbors(queue: &[AppId], removed: AppId) -> impl Iterator<Item = AppId> + '_ {
+    queue.iter().position(|&id| id == removed).into_iter()
+        .flat_map(move |index| ((index + 1)..queue.len()).chain((0..index).rev()))
+        .map(move |index| queue[index])
+        .filter(move |&id| id != 0 && id != removed)
+}
+
+fn unique_queue_app_ids(queue: &[AppId]) -> std::collections::HashSet<AppId> {
+    let mut seen = std::collections::HashSet::new();
+    let mut repeated = std::collections::HashSet::new();
+    for &id in queue.iter().filter(|&&id| id != 0) {
+        if !seen.insert(id) {
+            repeated.insert(id);
+        }
+    }
+    seen.retain(|id| !repeated.contains(id));
+    seen
 }
 
 fn published_pending_target(frame: &crate::builtin::downloads::NativeQueueFrame, id: AppId) -> bool {
@@ -958,19 +968,30 @@ fn published_pending_target(frame: &crate::builtin::downloads::NativeQueueFrame,
         && frame.upcoming.iter().filter(|&&app| app == id).count() == 1
 }
 
-fn published_cancel_neighbor(
+fn published_cancel_neighbors(
     frame: &crate::builtin::downloads::NativeQueueFrame,
+    raw: &[AppId],
     removed: AppId,
-) -> Option<(usize, AppId, usize)> {
-    if !published_pending_target(frame, removed) { return None; }
-    let (n, id) = queued_cancel_neighbor(&frame.upcoming, removed,
-        |id| published_pending_target(frame,id))?;
-    Some((n, id, frame.upcoming.len()))
+) -> Option<std::sync::Arc<[AppId]>> {
+    if !published_pending_target(frame, removed) {
+        return None;
+    }
+    // The native display catalog deduplicates the raw queue. In particular,
+    // the display list alone cannot certify a unique re-selection target.
+    let raw_unique = unique_queue_app_ids(raw);
+    if !raw_unique.contains(&removed) {
+        return None;
+    }
+    let published_unique = unique_queue_app_ids(&frame.upcoming);
+    let worker = frame.worker.map(|(id, _)| id);
+    Some(queued_cancel_neighbors(&frame.upcoming, removed)
+        .filter(|id| Some(*id) != worker && raw_unique.contains(id) && published_unique.contains(id))
+        .collect::<Vec<_>>().into())
 }
 
-#[derive(Clone,Copy)]
+#[derive(Clone)]
 struct CancelFocus {
-    owner:SteamId,login:u64,original:AppId,expected:Target,neighbor:Option<AppId>,
+    owner:SteamId,login:u64,original:AppId,expected:Target,neighbors:std::sync::Arc<[AppId]>,
     page_epoch:u64,armed_at:f64,online:bool,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -982,18 +1003,37 @@ fn cancel_focus_key(ui:&Ui)->Id{
 fn pending_row_key(owner:SteamId,id:AppId)->Id{
     Id::unique(("bp-re5-dl-queue",owner,id))
 }
-fn cancel_focus_result(ticket:CancelFocus, current:Option<Target>,
-    raw:&[AppId],held:bool,frame:Option<&crate::builtin::downloads::NativeQueueFrame>)->CancelFocusResult{
+fn cancel_focus_result(
+    ticket: &CancelFocus,
+    current: Option<Target>,
+    raw: &[AppId],
+    held: bool,
+    frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+    registered: impl Fn(AppId) -> bool,
+) -> CancelFocusResult {
     use CancelFocusResult::*;
-    let Some(frame)=frame.filter(|f|f.queue_published&&f.catalog_ready) else{return Wait;};
+    let Some(frame) = frame.filter(|f| f.queue_published && f.catalog_ready) else {
+        return Wait;
+    };
     // A new queue revision alone does not prove removal. Preservation wins
     // on rejection/reorder, hold or promotion; only actual absence can move.
-    if current==Some(ticket.expected){return Wait;}
-    if !matches!(current,Some(Target::Queued{..})){return Wait;}
-    if raw.contains(&ticket.original)||frame.upcoming.contains(&ticket.original)||held
-        ||frame.worker.is_some_and(|(id,_)|id==ticket.original){return Retire;}
-    ticket.neighbor.filter(|&id|raw.iter().filter(|&&app|app==id).count()==1
-        &&published_pending_target(frame,id)).map_or(Retire,Focus)
+    if current == Some(ticket.expected) || !matches!(current, Some(Target::Queued { .. })) {
+        return Wait;
+    }
+    if raw.contains(&ticket.original) || frame.upcoming.contains(&ticket.original) || held
+        || frame.worker.is_some_and(|(id, _)| id == ticket.original)
+    {
+        return Retire;
+    }
+    let raw_unique = unique_queue_app_ids(raw);
+    let published_unique = unique_queue_app_ids(&frame.upcoming);
+    let worker = frame.worker.map(|(id, _)| id);
+    // If the first frozen successor was removed or moved into the worker,
+    // continue to the next original identity, not this snapshot's old index.
+    ticket.neighbors.iter().copied().find(|id| {
+        Some(*id) != worker && raw_unique.contains(id) && published_unique.contains(id)
+            && registered(*id)
+    }).map_or(Retire, Focus)
 }
 
 pub(super) fn settle_cancel_focus(bp:&mut BigPicture,ui:&Ui,f:&Frame,top:f32,scale:f32,
@@ -1014,14 +1054,14 @@ pub(super) fn settle_cancel_focus(bp:&mut BigPicture,ui:&Ui,f:&Frame,top:f32,sca
         ||bp.focus.current!=Some(pending_row_key(ticket.owner,ticket.original)){
         CancelFocusResult::Retire
     }else{
-        cancel_focus_result(ticket,state.held.queued_target(),&state.download_queue,
-            state.download_held(ticket.original),frame)
+        cancel_focus_result(&ticket,state.held.queued_target(),&state.download_queue,
+            state.download_held(ticket.original),frame,
+            |id| bp.focus.exists(pending_row_key(ticket.owner,id)))
     };
     if result==CancelFocusResult::Wait{return false;}
     ui.ctx().data_mut(|d|d.remove::<CancelFocus>(key));
     let CancelFocusResult::Focus(id)=result else{return false;};
     let target=pending_row_key(ticket.owner,id);
-    if !bp.focus.exists(target){return false;}
     bp.focus.current=Some(target);
     bp.focus.by_pointer=false;
     bp.focus.moved=true;
@@ -1041,12 +1081,12 @@ pub(super) fn settle_cancel_focus(bp:&mut BigPicture,ui:&Ui,f:&Frame,top:f32,sca
 }
 
 fn stop_and_return(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, review: Review, input: Option<&Input>) {
-    // Capture only the exact initially published pending neighbor. This is
-    // navigation intent, never a completion or mutation receipt.
+    // Capture only initially published pending identities in reading order
+    // (next first, then previous). This is navigation, not a mutation receipt.
     let queued=matches!(review.target,Target::Queued{..})&&super::is_steam_skin(ui.ctx());
     let published=if queued{super::with_downloads(f.app,f.actions,|dl,cx|{
         let frame=dl.native_queue_frame(cx.state)?;
-        published_pending_target(&frame,review.id).then_some(published_cancel_neighbor(&frame,review.id).map(|(_,id,_)|id))
+        published_cancel_neighbors(&frame,&cx.state.download_queue,review.id)
     }).flatten()}else{None};
     let mut dispatched=false;
     review.send(input,|command|{
@@ -1056,7 +1096,7 @@ fn stop_and_return(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, review: Review, 
     bp.back(f.now);
     let key=cancel_focus_key(ui);
     ui.ctx().data_mut(|d|d.remove::<CancelFocus>(key));
-    if let Some(neighbor)=published
+    if let Some(neighbors)=published
         && bp.page()==Page::Tab(Tab::Downloads)
         && (f.app.state.steam_id,f.app.state.launch_epoch)==(review.owner,review.login_epoch){
         // The original row remains the selected identity, even if enqueue
@@ -1065,9 +1105,9 @@ fn stop_and_return(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, review: Review, 
         bp.focus.by_pointer=false;
         bp.focus.moved=true;
         bp.focus.take_press();
-        if dispatched {
+        if dispatched && !neighbors.is_empty() {
             ui.ctx().data_mut(|d|d.insert_temp(key,CancelFocus{owner:review.owner,login:review.login_epoch,
-                original:review.id,expected:review.target,neighbor,page_epoch:bp.page_focus_epoch,
+                original:review.id,expected:review.target,neighbors,page_epoch:bp.page_focus_epoch,
                 armed_at:f.now,online:review.online}));
         }
     }
@@ -1644,16 +1684,16 @@ mod tests {
             worker: Some((42, 12)), current: None, upcoming: vec![17, 25, 99],
             queue_published: true, catalog_ready: true, last_result: None,
         };
-        assert_eq!(published_cancel_neighbor(&frame, 17), Some((1, 25, 3)));
+        assert_eq!(published_cancel_neighbors(&frame, &frame.upcoming, 17).as_deref(), Some(&[25,99][..]));
         frame.worker = Some((25, 13)); // 25 became the active hero; not a pending focus key
         frame.upcoming = vec![17, 99];
-        assert_eq!(published_cancel_neighbor(&frame, 17), Some((1, 99, 2)));
+        assert_eq!(published_cancel_neighbors(&frame, &[17,25,99], 17).as_deref(), Some(&[99][..]));
         frame.worker = Some((17, 14)); // the reviewed pending job itself was promoted
         frame.upcoming = vec![99];
-        assert_eq!(published_cancel_neighbor(&frame, 17), None);
+        assert!(published_cancel_neighbors(&frame, &[17,99], 17).is_none());
         frame.upcoming = vec![17, 99]; // stale raw order, not an admitted publication
         frame.queue_published = false;
-        assert_eq!(published_cancel_neighbor(&frame, 17), None);
+        assert!(published_cancel_neighbors(&frame, &frame.upcoming, 17).is_none());
     }
 
     #[test]
@@ -1661,24 +1701,50 @@ mod tests {
         use crate::builtin::downloads::NativeQueueFrame;
         use CancelFocusResult::*;
         let expected=Target::Queued{revision:91};
-        let ticket=CancelFocus{owner:7,login:3,original:17,expected,neighbor:Some(25),
+        let ticket=CancelFocus{owner:7,login:3,original:17,expected,neighbors:vec![25].into(),
             page_epoch:2,armed_at:1.,online:true};
+        let result = |current, raw: &[AppId], held, frame: Option<&NativeQueueFrame>| {
+            cancel_focus_result(&ticket, current, raw, held, frame, |_| true)
+        };
         let before=NativeQueueFrame{worker:Some((42,12)),current:None,upcoming:vec![17,25,99],
             queue_published:true,catalog_ready:true,last_result:None};
-        assert_eq!(cancel_focus_result(ticket,Some(expected),&[17,25,99],false,Some(&before)),Wait);
+        assert_eq!(result(Some(expected),&[17,25,99],false,Some(&before)),Wait);
         let next=Some(Target::Queued{revision:92});
-        assert_eq!(cancel_focus_result(ticket,next,&[17,25,99],false,Some(&before)),Retire);
+        assert_eq!(result(next,&[17,25,99],false,Some(&before)),Retire);
         let after=NativeQueueFrame{upcoming:vec![99,25],..before.clone()};
-        assert_eq!(cancel_focus_result(ticket,Some(expected),&[99,25],false,Some(&after)),Wait);
-        assert_eq!(cancel_focus_result(ticket,next,&[17,99,25],false,Some(&after)),Retire);
-        assert_eq!(cancel_focus_result(ticket,next,&[99,25],false,Some(&after)),Focus(25));
-        assert_eq!(cancel_focus_result(ticket,next,&[99,25],true,Some(&after)),Retire);
+        assert_eq!(result(Some(expected),&[99,25],false,Some(&after)),Wait);
+        assert_eq!(result(next,&[17,99,25],false,Some(&after)),Retire);
+        assert_eq!(result(next,&[99,25],false,Some(&after)),Focus(25));
+        assert_eq!(result(next,&[99,25],true,Some(&after)),Retire);
         let promoted=NativeQueueFrame{worker:Some((17,13)),..after.clone()};
-        assert_eq!(cancel_focus_result(ticket,next,&[99,25],false,Some(&promoted)),Retire);
+        assert_eq!(result(next,&[99,25],false,Some(&promoted)),Retire);
         let ambiguous=NativeQueueFrame{upcoming:vec![25,25,99],..after.clone()};
-        assert_eq!(cancel_focus_result(ticket,next,&[25,25,99],false,Some(&ambiguous)),Retire);
+        assert_eq!(result(next,&[25,25,99],false,Some(&ambiguous)),Retire);
         let unpublished=NativeQueueFrame{queue_published:false,..after};
-        assert_eq!(cancel_focus_result(ticket,next,&[99,25],false,Some(&unpublished)),Wait);
+        assert_eq!(result(next,&[99,25],false,Some(&unpublished)),Wait);
+    }
+
+    #[test]
+    fn w52_cancel_return_skips_retired_successors_without_adopting_new_queue_rows() {
+        use crate::builtin::downloads::NativeQueueFrame;
+        use CancelFocusResult::*;
+        let opened = NativeQueueFrame { worker: Some((42, 12)), current: None,
+            upcoming: vec![11, 17, 25, 32, 99], queue_published: true, catalog_ready: true,
+            last_result: None };
+        let expected = Target::Queued { revision: 91 };
+        let ticket = CancelFocus { owner: 7, login: 3, original: 17, expected,
+            neighbors: published_cancel_neighbors(&opened, &opened.upcoming, 17).unwrap(),
+            page_epoch: 2, armed_at: 1., online: true };
+        assert_eq!(&*ticket.neighbors, &[25, 32, 99, 11]);
+        let latest = NativeQueueFrame { worker: Some((25, 14)), upcoming: vec![82, 99, 32, 11], ..opened };
+        let next = Some(Target::Queued { revision: 92 });
+        // A promotion, insertion at the removed row, and reorder in the same
+        // published frame cannot replace the frozen following AppId chain.
+        assert_eq!(cancel_focus_result(&ticket, next, &[82, 99, 32, 11], false, Some(&latest), |_| true), Focus(32));
+        // The provider can deduplicate 32 for display; raw ambiguity wins.
+        assert_eq!(cancel_focus_result(&ticket, next, &[82, 99, 32, 11, 32], false, Some(&latest), |_| true), Focus(99));
+        assert_eq!(cancel_focus_result(&ticket, next, &[82, 99, 32, 11], false, Some(&latest), |id| id == 11), Focus(11));
+        assert_eq!(cancel_focus_result(&ticket, next, &[82, 99, 32, 11], false, Some(&latest), |id| id == 82), Retire);
     }
 
     #[test]
@@ -1696,9 +1762,11 @@ mod tests {
         assert!(admitted && sample.is_none());
         assert!(!review_evidence(review, None).0);
         assert!(!review_evidence(Review { expired: true, ..review }, Some(&current)).0);
-        assert_eq!(published_cancel_neighbor(&current, REVIEWED), Some((2, 99, 3)));
+        assert_eq!(published_cancel_neighbors(&current, &current.upcoming, REVIEWED).as_deref(), Some(&[99,25][..]));
         let duplicate_neighbor=NativeQueueFrame{upcoming:vec![25,REVIEWED,99,99],..current.clone()};
-        assert_eq!(published_cancel_neighbor(&duplicate_neighbor,REVIEWED),Some((0,25,4)));
+        assert_eq!(published_cancel_neighbors(&duplicate_neighbor,&duplicate_neighbor.upcoming,REVIEWED).as_deref(),Some(&[25][..]));
+        assert_eq!(published_cancel_neighbors(&current,&[25,REVIEWED,99,99],REVIEWED).as_deref(),Some(&[25][..]));
+        assert!(published_cancel_neighbors(&current,&[25,REVIEWED,REVIEWED,99],REVIEWED).is_none());
         assert!(!review_evidence(Review{login_epoch:0,..review},Some(&current)).0);
         let mut dispatched=false;
         Review{login_epoch:0,..review}.send(None,|_|dispatched=true);
@@ -1712,7 +1780,7 @@ mod tests {
             NativeQueueFrame { upcoming: vec![25, REVIEWED, REVIEWED, 99], ..current.clone() },
         ] {
             assert!(!review_evidence(review, Some(&unavailable)).0);
-            assert_eq!(published_cancel_neighbor(&unavailable, REVIEWED), None);
+            assert!(published_cancel_neighbors(&unavailable, &unavailable.upcoming, REVIEWED).is_none());
         }
         assert!(!published_pending_target(&current, 0));
     }
@@ -2718,11 +2786,11 @@ mod tests {
     #[test]
     fn w36_queue_cancel_prefers_next_surviving_identity_then_previous() {
         let queue = [12, 17, 0, 17, 22, 25];
-        assert_eq!(queued_cancel_neighbor(&queue, 17, |_| true), Some((4, 22)));
-        assert_eq!(queued_cancel_neighbor(&queue, 17, |id| id != 22), Some((5, 25)));
-        assert_eq!(queued_cancel_neighbor(&queue, 17, |id| id < 20), Some((0, 12)));
-        assert_eq!(queued_cancel_neighbor(&[17], 17, |_| true), None);
-        assert_eq!(queued_cancel_neighbor(&queue, 8, |_| true), None);
+        assert_eq!(queued_cancel_neighbors(&queue, 17).collect::<Vec<_>>(), vec![22,25,12]);
+        assert_eq!(queued_cancel_neighbors(&queue, 17).find(|&id| id != 22), Some(25));
+        assert_eq!(queued_cancel_neighbors(&queue, 17).find(|&id| id < 20), Some(12));
+        assert_eq!(queued_cancel_neighbors(&[17], 17).next(), None);
+        assert_eq!(queued_cancel_neighbors(&queue, 8).next(), None);
     }
 
     #[test]
