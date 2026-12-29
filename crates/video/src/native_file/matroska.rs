@@ -517,20 +517,32 @@ fn cluster<F: Fn() -> bool>(
 
 fn finish(mut streams: Vec<Stream>, info: &Info) -> R<Movie> {
     let mut movie = Movie::default();
+    let video_only = streams.len() == 1 && streams[0].track.is_video();
     for mut s in streams.drain(..) {
         let last = s.track.samples.last_mut().ok_or(BAD)?;
         if last.duration == 0 {
-            // Matroska Duration covers the whole presentation (possibly
-            // including an audio tail). Prefer actual per-track packet/default
-            // durations when available; never concoct an FPS for VFR media.
-            last.duration = s
-                .default_us
-                .or_else(|| {
-                    u32::try_from(info.end_us?.checked_sub(last.dts)?)
-                        .ok()
-                        .filter(|v| *v != 0)
-                })
+            if let Some(duration) = s.default_us {
+                // Track DefaultDuration is independent of the other track.
+                // AAC's known access-unit duration also arrives here.
+                last.duration = duration;
+            } else if video_only {
+                // Without another track, Segment Duration describes the
+                // video presentation. Preserve the single-track fallback.
+                last.duration = u32::try_from(
+                    info.end_us
+                        .and_then(|end| end.checked_sub(last.dts))
+                        .ok_or("Local Matroska has no terminal packet duration")?,
+                )
+                .ok()
+                .filter(|v| *v != 0)
                 .ok_or("Local Matroska has no terminal packet duration")?;
+            } else if !s.track.is_video() {
+                return Err("Local Matroska has no terminal packet duration");
+            }
+            // In A/V media Segment Duration has no video-track provenance.
+            // Leave the final video duration unknown (zero): its PTS bounds
+            // earlier pictures, but gives no positive span for this picture.
+            // In particular, never use an AAC tail or infer a fixed VFR rate.
         }
         let end = last
             .dts
@@ -940,6 +952,10 @@ mod tests {
         transform: bool,
         audio_delay_ns: u64,
         unknown_segment: bool,
+        segment_duration_ms: Option<f64>,
+        default_video_ns: Option<u64>,
+        last_video_ms: Option<u64>,
+        audio_tail_delta: Option<i16>,
     }
     impl Default for Case<'_> {
         fn default() -> Self {
@@ -951,6 +967,10 @@ mod tests {
                 transform: false,
                 audio_delay_ns: 0,
                 unknown_segment: false,
+                segment_duration_ms: Some(125.0),
+                default_video_ns: Some(33_333_333),
+                last_video_ms: Some(13),
+                audio_tail_delta: None,
             }
         }
     }
@@ -959,20 +979,23 @@ mod tests {
             EBML,
             &[u(0x42f7, 1), el(0x4282, b"matroska"), u(0x4285, 2)].concat(),
         );
-        let info = el(
-            INFO,
-            &[u(0x2ad7b1, 1_000_000), el(0x4489, &125.0f64.to_be_bytes())].concat(),
-        );
+        let mut info_body = u(0x2ad7b1, 1_000_000);
+        if let Some(duration) = c.segment_duration_ms {
+            info_body.extend(el(0x4489, &duration.to_be_bytes()));
+        }
+        let info = el(INFO, &info_body);
         let mut vt = [
             u(0xd7, 1),
             u(0x73c5, 1),
             u(0x83, 1),
             el(0x86, c.codec),
             el(0x63a2, &avcc()),
-            u(0x23e383, 33_333_333),
-            el(0xe0, &[u(0xb0, 16), u(0xba, 16)].concat()),
         ]
         .concat();
+        if let Some(duration) = c.default_video_ns {
+            vt.extend(u(0x23e383, duration));
+        }
+        vt.extend(el(0xe0, &[u(0xb0, 16), u(0xba, 16)].concat()));
         if c.transform {
             vt.extend(el(0x6d80, &[]));
         }
@@ -1006,14 +1029,18 @@ mod tests {
             ]
             .concat(),
         ));
-        let second = [
-            u(0xe7, 128),
-            el(
+        let mut second = u(0xe7, 128);
+        if let Some(duration) = c.last_video_ms {
+            second.extend(el(
                 0xa0,
-                &[el(0xa1, &payload(1, -16, 0, &gray(160))), u(0x9b, 13)].concat(),
-            ),
-        ]
-        .concat();
+                &[el(0xa1, &payload(1, -16, 0, &gray(160))), u(0x9b, duration)].concat(),
+            ));
+        } else {
+            second.extend(el(0xa3, &payload(1, -16, 0x80, &gray(160))));
+        }
+        if let (Some((_, aud)), Some(delta)) = (c.audio, c.audio_tail_delta) {
+            second.extend(el(0xa3, &payload(2, delta, 0x80, aud)));
+        }
         let s = [
             info,
             el(TRACKS, &ts),
@@ -1217,6 +1244,122 @@ mod tests {
         assert_eq!(interior.movie.video().unwrap().samples.iter().map(|s|s.dts).collect::<Vec<_>>(),
             vec![0,37_000]);
         assert!(selection_window(parse(&full, || true).unwrap(), selection(112, 126), full.len(), || true).is_err());
+    }
+
+    #[test]
+    fn w52_av_unknown_last_picture_never_borrows_segment_or_audio_tail() {
+        let audio = silent_aac();
+        for segment_duration_ms in [Some(222.0), None] {
+            let full = mk(Case {
+                audio: Some((&[0x11, 0x90], &audio)),
+                segment_duration_ms,
+                default_video_ns: None,
+                last_video_ms: None,
+                audio_tail_delta: Some(72), // AAC PTS 200ms, end 221.333ms.
+                ..Case::default()
+            });
+            let mut source = std::io::Cursor::new(&full);
+            let (index, _proof) = descriptor_index(&mut source, full.len(), || true).unwrap();
+            for movie in [parse(&full, || true).unwrap(), index] {
+                let video = movie.video().unwrap();
+                assert_eq!(video.duration, 112_000);
+                assert_eq!(video.samples.last().unwrap().duration, 0);
+                let audio = movie.audio().unwrap();
+                assert_eq!(audio.duration, 221_333);
+                let (spans, tail) =
+                    crate::local_playback::presentation_timeline(video, || true).unwrap();
+                assert_eq!(
+                    spans,
+                    vec![(0, 37_000), (37_000, 112_000), (112_000, 112_000)]
+                );
+                assert!(tail.is_none());
+                // Prior PTS coverage is still usable, including exact end.
+                assert!(crate::local_playback::covered_selection(&spans, selection(37, 112)));
+                for invalid in [selection(111, 113), selection(112, 113), selection(200, 210)] {
+                    assert!(!crate::local_playback::covered_selection(&spans, invalid));
+                }
+                let win = selection_window(movie, selection(37, 112), full.len(), || true).unwrap();
+                assert_eq!(
+                    win.movie.video().unwrap().samples.iter().map(|s| s.dts).collect::<Vec<_>>(),
+                    vec![0, 37_000]
+                );
+            }
+            for invalid in [selection(111, 113), selection(112, 113), selection(200, 210)] {
+                assert!(selection_window(
+                    parse(&full, || true).unwrap(), invalid, full.len(), || true
+                ).is_err());
+                let (index, _) = descriptor_index(&mut source, full.len(), || true).unwrap();
+                assert!(selection_window(index, invalid, full.len(), || true).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn w52_unknown_single_picture_in_av_has_no_positive_coverage() {
+        let audio = silent_aac();
+        let full = mk(Case {
+            audio: Some((&[0x11, 0x90], &audio)),
+            audio_tail_delta: Some(72),
+            ..Case::default()
+        });
+        // Isolate finish's degenerate terminal evidence: the only picture
+        // has PTS zero and no duration; the audio track still has valid data.
+        let streams = parse(&full, || true).unwrap().tracks.into_iter().map(|mut track| {
+            let default_us = if track.is_video() {
+                track.samples.truncate(1);
+                track.samples[0].duration = 0;
+                None
+            } else {
+                Some(21_333)
+            };
+            Stream { track, default_us }
+        }).collect();
+        assert!(finish(streams, &Info { scale_ns: 1_000_000, end_us: Some(222_000) }).is_err());
+    }
+
+    #[test]
+    fn w52_terminal_block_default_and_video_only_keep_proven_picture_coverage() {
+        let audio = silent_aac();
+        for (audio_track, default_video_ns, last_video_ms, segment_duration_ms, end_us) in [
+            (true, Some(33_333_333), Some(13), Some(222.0), 125_000),
+            (true, None, Some(13), Some(222.0), 125_000),
+            (true, Some(33_333_333), None, Some(222.0), 145_333),
+            (false, None, None, Some(125.0), 125_000),
+        ] {
+            let full = mk(Case {
+                audio: audio_track.then_some((&[0x11, 0x90][..], audio.as_slice())),
+                default_video_ns,
+                last_video_ms,
+                segment_duration_ms,
+                audio_tail_delta: audio_track.then_some(72),
+                ..Case::default()
+            });
+            let mut source = std::io::Cursor::new(&full);
+            for beyond in [false, true] {
+                let bounds = super::super::SelectionBounds {
+                    start_us: 112_000,
+                    end_us: end_us + if beyond { 1 } else { 0 },
+                };
+                let (index, _) = descriptor_index(&mut source, full.len(), || true).unwrap();
+                for movie in [parse(&full, || true).unwrap(), index] {
+                    let video = movie.video().unwrap();
+                    assert_eq!(video.duration, end_us as u64);
+                    assert_eq!(video.samples.last().unwrap().duration, (end_us - 112_000) as u32);
+                    let (spans, tail) =
+                        crate::local_playback::presentation_timeline(video, || true).unwrap();
+                    assert_eq!(spans.last().copied(), Some((112_000, end_us)));
+                    assert!(tail.is_some());
+                    let result = selection_window(movie, bounds, full.len(), || true);
+                    if beyond {
+                        assert!(result.is_err());
+                    } else {
+                        let win = result.unwrap();
+                        assert_eq!(win.movie.video().unwrap().samples.len(), 1);
+                        assert_eq!(win.movie.video().unwrap().samples[0].dts, 112_000);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
