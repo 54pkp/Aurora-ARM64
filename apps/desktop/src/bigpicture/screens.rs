@@ -23833,6 +23833,47 @@ fn narrow_chat_composer_keeps_send_inside_viewport() {
     }
 }
 
+// Paint the keyboard-owned Unicode range in the existing clipped galley,
+// including a selected line break, with the chat composer's own colors.
+fn paint_chat_partial_selection(
+    galley: &mut std::sync::Arc<egui::Galley>,
+    visuals: &egui::Visuals,
+    range: std::ops::Range<usize>,
+    bg: egui::Color32,
+    fg: egui::Color32,
+) {
+    let mut visuals = visuals.clone();
+    visuals.selection.bg_fill = bg;
+    visuals.selection.stroke.color = fg;
+    let range = egui::text_selection::CCursorRange::two(
+        egui::text::CCursor::new(range.start), egui::text::CCursor::new(range.end),
+    );
+    egui::text_selection::visuals::paint_text_selection(galley, &visuals, &range, None);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_chat_galley_paints_only_the_selected_rows_of_the_unicode_draft() {
+    let ctx = egui::Context::default();
+    let mut witness = None;
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        if witness.is_some() { return; }
+        let mut galley = ui.fonts_mut(|f| f.layout_job(egui::text::LayoutJob::simple(
+            "甲e\u{301}\n👩‍💻乙\n末尾".into(), egui::FontId::proportional(18.0),
+            egui::Color32::WHITE, 240.0,
+        )));
+        let counts = |galley: &egui::Galley| galley.rows.iter()
+            .map(|row| row.visuals.mesh.indices.len()).collect::<Vec<_>>();
+        let before = counts(&galley);
+        paint_chat_partial_selection(&mut galley, ui.visuals(), 1..7,
+            egui::Color32::DARK_BLUE, egui::Color32::WHITE);
+        witness = Some((before, counts(&galley)));
+    }).textures_delta.clear();
+    let (before, after) = witness.expect("composer galley was drawn");
+    assert_eq!(before.len(), 3);
+    assert_eq!(after, vec![before[0] + 6, before[1] + 6, before[2]]);
+}
+
 fn chat_composer_input_bottom(
     ctx: &egui::Context,
     screen: Rect,
@@ -24380,6 +24421,21 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
     }
     let inner = field.shrink2(vec2(text_pad_x, if steam_skin { 9.0 * s } else { 17.0 * s }));
+    let selection = if steam_skin && chat_interactive && hit.focused && !bp.chat_keys
+        && ui.is_visible() && inner.intersect(ui.clip_rect()).is_positive()
+        && bp.page() == Page::Chat(target) && super::handoff::focused(ui.ctx())
+        && bp.drafts.accepts_editor_input_for(&f.app.state, target)
+    {
+        if first_pass {
+            bp.osk.observe_chat_selection_surface(ui.ctx(), target);
+        }
+        bp.osk.chat_selection_range(&bp.drafts.text)
+    } else {
+        if first_pass {
+            bp.osk.clear_chat_selection_surface();
+        }
+        None
+    };
     let placeholder_col = if steam_foc_field {
         super::steam_skin::SpPalette::GREYNEUTRAL_10
     } else if steam_skin {
@@ -24403,13 +24459,16 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             .min(cursor.top());
         let at = pos2(inner.left(), inner.top() - scroll);
         let painter = p.with_clip_rect(inner);
+        let mut galley = galley;
+        let sel_col = if steam_skin {
+            super::steam_skin::SpPalette::BLUE_8.gamma_multiply(0.30)
+        } else {
+            f.t.accent.gamma_multiply(0.30)
+        };
         if bp.osk.selected_all {
-            let sel_col = if steam_skin {
-                super::steam_skin::SpPalette::BLUE_8.gamma_multiply(0.30)
-            } else {
-                f.t.accent.gamma_multiply(0.30)
-            };
             painter.rect_filled(inner, 3.0, sel_col);
+        } else if let Some(range) = selection {
+            paint_chat_partial_selection(&mut galley, ui.visuals(), range, sel_col, input_fg);
         }
         painter.galley(at, galley, input_fg);
         cursor.translate(at.to_vec2())
