@@ -485,6 +485,26 @@ mod tests {
     }
 
     #[test]
+    fn w52_chat_restore_friend_removal_between_roster_receipts_retires_local_bookmark() {
+        let (mut state,mut session,mut saved)=(State::default(),Session::default(),Saved::default());
+        enable(&mut saved,11);
+        let scope=login(&mut session,&mut state,&mut saved,11,7);
+        let target=Target::Friend(99);
+        assert!(saved.record(11,saved.revision(),target));
+        step(&mut session,&mut state,&mut saved,Event::Friends(vec![(99,model::Relationship::Friend)]));
+        // The real actor-only typed roster producer is crate-private. Seed
+        // only the earlier-observation marker for this local removal branch,
+        // never a fake state permission: even now no item can be offered.
+        session.friend_ready_seen=true;
+        assert!(session.witness(&state,scope,target).is_none());
+        step(&mut session,&mut state,&mut saved,Event::Friends(Vec::new()));
+        assert!(saved.entries(11).is_empty());
+        step(&mut session,&mut state,&mut saved,Event::Friends(vec![(99,model::Relationship::Friend)]));
+        assert!(saved.entries(11).is_empty());
+        assert!(session.witness(&state,scope,target).is_none());
+    }
+
+    #[test]
     fn w52_chat_restore_relogin_raw_group_merge_and_permission_loss_do_not_revive() {
         let (mut state,mut session,mut saved)=(State::default(),Session::default(),Saved::default());
         enable(&mut saved,11);enable(&mut saved,12);
