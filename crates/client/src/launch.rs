@@ -1065,26 +1065,36 @@ pub fn managed_render_policy(
     }
 }
 
+/// Read-only proof that the exact process belongs to this confirmed managed
+/// native launch. This does not grant audio or render permission. Callers
+/// must use kernel-attested peer identity and recheck on any actual write.
+/// Missing, retired and unsupported targets return false.
+pub fn verify_managed_launch_process(
+    owner: u64, login_epoch: u64, app_id: AppId, playing_revision: u64,
+    peer_pid: u32, peer_start_ticks: u64,
+) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        managed_render_launch::verify_process(
+            owner, login_epoch, app_id, playing_revision, peer_pid, peer_start_ticks,
+        )
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = (owner, login_epoch, app_id, playing_revision, peer_pid, peer_start_ticks);
+        false
+    }
+}
+
 impl crate::Client {
-    /// Read-only proof that the exact process belongs to this confirmed managed
-    /// native launch. This does not grant audio or render permission. Callers
-    /// must use kernel-attested peer identity and recheck on any actual write.
-    /// Missing, retired and unsupported targets return false.
+    /// See the crate-level read-only managed launch verifier.
     pub fn verify_managed_launch_process(
         owner: u64, login_epoch: u64, app_id: AppId, playing_revision: u64,
         peer_pid: u32, peer_start_ticks: u64,
     ) -> bool {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            managed_render_launch::verify_process(
-                owner, login_epoch, app_id, playing_revision, peer_pid, peer_start_ticks,
-            )
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        {
-            let _ = (owner, login_epoch, app_id, playing_revision, peer_pid, peer_start_ticks);
-            false
-        }
+        self::verify_managed_launch_process(
+            owner, login_epoch, app_id, playing_revision, peer_pid, peer_start_ticks,
+        )
     }
 }
 
