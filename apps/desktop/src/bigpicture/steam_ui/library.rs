@@ -2588,10 +2588,12 @@ fn draw_inner(
     let mut clicked = None;
     let family = input.glyph_family;
     let origin = pos2(view.left(), shown_tabs.top() - RECENT_RAIL_START_CSS * css_unit);
+    let rail_motion = input.motion.map(|(scope, _)| scope)
+        .filter(|_| ui.is_visible() && !input.reduced_motion);
     gallery_paint::paint_library_rail(
         ui.painter(), origin, css_unit, &tabs, active_tab_idx, reveal, family,
         [SteamGlyph::from_press(Press::Lb, family), SteamGlyph::from_press(Press::Rb, family)],
-        input.reduced_motion, high_contrast,
+        rail_motion, high_contrast,
         |idx, rect, rail_clip| {
             let hit = bp.focus.item(ui, visible_tabs[idx].id(), rect, clip.intersect(rail_clip), Place::Page);
             if hit.activated { clicked = Some(idx); }

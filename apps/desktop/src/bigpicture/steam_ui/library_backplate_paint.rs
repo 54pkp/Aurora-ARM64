@@ -190,8 +190,39 @@ pub(crate) fn paint_recent_rail(
     family: GlyphFamily, flanks: [SteamGlyph; 2],
     mut register_focus: impl FnMut(usize, Rect) -> bool,
 ) {
-    paint_library_rail(p, origin, s, &tabs, active, active, family, flanks, true,
+    paint_library_rail(p, origin, s, &tabs, active, active, family, flanks, None,
         false, |idx, hit, _| register_focus(idx, hit));
+}
+
+#[derive(Clone, Copy)]
+struct RailMotion {
+    layout: egui::Id,
+    frame: u64,
+    started: f64,
+    from: f32,
+    to: f32,
+    linear: bool,
+}
+
+impl RailMotion {
+    const SECONDS: f64 = 0.2;
+
+    fn in_flight(self, now: f64) -> bool {
+        self.from != self.to && now < self.started + Self::SECONDS
+    }
+
+    fn at(self, now: f64) -> f32 {
+        if !self.in_flight(now) {
+            return self.to;
+        }
+        let t = ((now - self.started) / Self::SECONDS).clamp(0.0, 1.0);
+        let eased = if self.linear {
+            t
+        } else {
+            (1.0 - (std::f64::consts::PI * t).cos()) * 0.5
+        };
+        self.from + (self.to - self.from) * eased as f32
+    }
 }
 
 /// CSS rail shared by every live category count. Full natural item widths are
@@ -200,11 +231,17 @@ pub(crate) fn paint_recent_rail(
 pub(crate) fn paint_library_rail(
     p: &Painter, origin: Pos2, s: f32, tabs: &[RailTab<'_>], active: usize,
     reveal: usize, family: GlyphFamily, flanks: [SteamGlyph; 2],
-    reduced_motion: bool, high_contrast: bool,
+    motion_scope: Option<egui::Id>, high_contrast: bool,
     mut register_focus: impl FnMut(usize, Rect, Rect) -> bool,
 ) {
+    let ctx = p.ctx();
+    let id = p.layer_id().id.with(("w52-library-rail-scroll", ctx.viewport_id()));
+    let retire_motion = || ctx.data_mut(|d| { d.remove::<RailMotion>(id); });
     if tabs.is_empty() || active >= tabs.len() || !origin.x.is_finite()
-        || !origin.y.is_finite() || !s.is_finite() || s <= 0.0 { return; }
+        || !origin.y.is_finite() || !s.is_finite() || s <= 0.0 {
+        retire_motion();
+        return;
+    }
 
     let bold = FontId::new(12.0 * s, FontFamily::Name("bold".into()));
     let cx = origin.x + RECENT_REFERENCE_WIDTH * s * 0.5;
@@ -221,7 +258,10 @@ pub(crate) fn paint_library_rail(
         (left, right)
     };
     let width = shown_right - shown_left;
-    if !width.is_finite() || width <= 0.0 { return; }
+    if !width.is_finite() || width <= 0.0 {
+        retire_motion();
+        return;
+    }
     let pad = 16.0 * s;
     let gap = 2.0 * s;
     let inner_gap = 7.5 * s;
@@ -259,58 +299,44 @@ pub(crate) fn paint_library_rail(
         prefix + selected_w * 0.5 - width * 0.5
     }.clamp(0.0, max_scroll);
 
-    #[derive(Clone, Copy)]
-    struct RailMotion {
-        layout: egui::Id,
-        frame: u64,
-        started: f64,
-        from: f32,
-        to: f32,
-    }
-
-    impl RailMotion {
-        const SECONDS: f64 = 0.18;
-
-        fn at(self, now: f64) -> f32 {
-            if self.from == self.to { return self.to; }
-            let t = ((now - self.started) / Self::SECONDS).clamp(0.0, 1.0) as f32;
-            self.from + (self.to - self.from) * (t * (2.0 - t))
-        }
-    }
-
-    let ctx = p.ctx();
-    let id = p.layer_id().id.with(("w52-library-rail-scroll", ctx.viewport_id()));
-    let rail_layout = egui::Id::new((shown_left.to_bits(), shown_right.to_bits(), s.to_bits(),
-        tabs.iter().zip(&labels).map(|(tab, item)| (tab.category as u8, item.4.to_bits()))
-            .collect::<Vec<_>>()));
     let now = ctx.input(|i| i.time);
-    let frame = ctx.cumulative_frame_nr();
-    let settled = RailMotion { layout: rail_layout, frame, started: now, from: target, to: target };
-    let last = ctx.data(|d| d.get_temp::<RailMotion>(id));
-    let motion = if reduced_motion || !visible || !now.is_finite() || max_scroll == 0.0 {
-        settled
-    } else if let Some(old) = last.filter(|old| old.layout == rail_layout && old.started.is_finite()
-        && now >= old.started && frame >= old.frame && frame <= old.frame.saturating_add(1))
+    let scroll = if let Some(scope) = motion_scope.filter(|_| visible && now.is_finite()
+        && max_scroll > 0.0)
     {
-        if old.to == target {
-            RailMotion { frame, ..old }
+        let rail_layout = egui::Id::new((scope, shown_left.to_bits(), shown_right.to_bits(), s.to_bits(),
+            tabs.iter().zip(&labels).map(|(tab, item)| (tab.category as u8, item.4.to_bits()))
+                .collect::<Vec<_>>()));
+        let frame = ctx.cumulative_frame_nr();
+        let settled = RailMotion {
+            layout: rail_layout, frame, started: now, from: target, to: target, linear: false,
+        };
+        let last = ctx.data(|d| d.get_temp::<RailMotion>(id));
+        let motion = if let Some(old) = last.filter(|old| old.layout == rail_layout
+            && now >= old.started && frame >= old.frame && frame <= old.frame.saturating_add(1))
+        {
+            if old.to == target {
+                RailMotion { frame, ..old }
+            } else {
+                // A new reveal eases from rest. In flight, redirect linearly
+                // from the rail's current sampled position, not an old endpoint.
+                RailMotion { from: old.at(now), linear: old.in_flight(now), ..settled }
+            }
         } else {
-            // Reverse from what this same input clock actually painted.
-            RailMotion { from: old.at(now), ..settled }
+            // First reveal or a different visit, geometry or set: place it directly.
+            settled
+        };
+        ctx.data_mut(|d| d.insert_temp(id, motion));
+        if motion.in_flight(now) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                (motion.started + RailMotion::SECONDS - now).min(1.0 / 120.0),
+            ));
         }
+        motion.at(now).clamp(0.0, max_scroll)
     } else {
-        // A different set, viewport or scale has no prior visual coordinates.
-        settled
+        // A hidden/covered/reduced-motion rail must not replay its old timeline.
+        retire_motion();
+        target
     };
-    let scroll = motion.at(now).clamp(0.0, max_scroll);
-    ctx.data_mut(|d| d.insert_temp(id, motion));
-    if !reduced_motion && visible && motion.from != motion.to
-        && now < motion.started + RailMotion::SECONDS
-    {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-            (motion.started + RailMotion::SECONDS - now).min(1.0 / 120.0),
-        ));
-    }
     let mut x = if max_scroll == 0.0 {
         (cx - total * 0.5).clamp(shown_left, (shown_right - total).max(shown_left))
     } else {
@@ -1545,11 +1571,20 @@ mod tests {
         }
     }
 
+    fn library_rail_test_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name("bold".into()), proportional);
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
     #[test]
     fn re5_library_rail_all_counts_center_and_preserve_full_hit_rects() {
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1353.5,761.5));
         for n in 5..=8 {
-            let ctx=egui::Context::default();
+            let ctx=library_rail_test_context();
             let cats=[RecentRailCategory::SteamOsCompatible,RecentRailCategory::AllGames,
                 RecentRailCategory::Installed,RecentRailCategory::Favorites,RecentRailCategory::RemotePlay,
                 RecentRailCategory::Collections,RecentRailCategory::NonSteam,RecentRailCategory::Soundtracks];
@@ -1559,7 +1594,7 @@ mod tests {
             let mut slots=Vec::new();
             let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 paint_library_rail(ui.painter(),Pos2::ZERO,1.,&tabs,2,2,GlyphFamily::SteamDeck,
-                    [SteamGlyph::Lb,SteamGlyph::Rb],true,false,|_,hit,clip|{
+                    [SteamGlyph::Lb,SteamGlyph::Rb],None,false,|_,hit,clip|{
                         slots.push((hit,clip));false
                     });
             });
@@ -1570,12 +1605,12 @@ mod tests {
             assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r)
                 if r.fill==Color32::from_white_alpha(38)&&r.rect.height()==34.)));
         }
-        let ctx=egui::Context::default();
+        let ctx=library_rail_test_context();
         let tabs=vec![RailTab{category:RecentRailCategory::AllGames,
             label:"LONG WIDE LOCALIZED LABEL FOR SCROLLING",count:Some(99999)};8];
         let mut output = ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             paint_library_rail(ui.painter(),Pos2::ZERO,1.,&tabs,7,7,GlyphFamily::SteamDeck,
-                [SteamGlyph::Lb,SteamGlyph::Rb],true,false,|idx,hit,clip|{
+                [SteamGlyph::Lb,SteamGlyph::Rb],None,false,|idx,hit,clip|{
                     if idx==7 { assert!(clip.contains_rect(hit)); }
                     if idx==0 { assert!(hit.right()<clip.right()); }
                     idx==7
@@ -1597,9 +1632,11 @@ mod tests {
         let tabs = categories.map(|category| RailTab {
             category, label: "Long translated library category", count: Some(12345),
         });
-        let ctx = egui::Context::default();
+        let ctx = library_rail_test_context();
+        let scope = egui::Id::new("library-rail-test");
         let crop = Rect::from_min_max(pos2(444.0, 80.0), pos2(818.0, 138.0));
-        let sample = |time, reveal, reduced, clip| {
+        let rail_bounds = Rect::from_min_max(pos2(127.0, 80.0), pos2(1327.5, 138.0));
+        let sample = |time, reveal, motion_scope, clip| {
             let mut hits = Vec::new();
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(time),
@@ -1608,9 +1645,9 @@ mod tests {
                     let painter = ui.painter().with_clip_rect(clip);
                     paint_library_rail(
                         &painter, origin, 1.0, &tabs, 3, reveal, GlyphFamily::SteamDeck,
-                        [SteamGlyph::Lb, SteamGlyph::Rb], reduced, false,
+                        [SteamGlyph::Lb, SteamGlyph::Rb], motion_scope, false,
                         |index, hit, actual_clip| {
-                            assert_eq!(actual_clip, clip);
+                            assert_eq!(actual_clip, rail_bounds.intersect(clip));
                             hits.push(hit);
                             index == reveal
                         },
@@ -1623,20 +1660,57 @@ mod tests {
             hits
         };
 
-        let first = sample(1.0, 0, false, crop);
+        let left = |hits: &[Rect]| hits[0].left();
+        let expect_fraction = |hits: &[Rect], from: &[Rect], to: &[Rect], fraction: f32| {
+            let expected = left(from) + (left(to) - left(from)) * fraction;
+            assert!((left(hits) - expected).abs() < 0.02, "{} != {expected}", left(hits));
+        };
+        let enabled = Some(scope);
+        // A first reveal to the trailing edge is immediate, not from scroll zero.
+        let last = sample(1.0, 7, enabled, crop);
+        assert!(crop.expand(0.01).contains_rect(last[7]));
+        assert_eq!(sample(2.0, 0, enabled, crop), last);
+        let sine_50 = sample(2.05, 0, enabled, crop);
+        let sine_100 = sample(2.10, 0, enabled, crop);
+        let sine_150 = sample(2.15, 0, enabled, crop);
+        let first = sample(2.20, 0, enabled, crop);
         assert!(crop.expand(0.01).contains_rect(first[0]));
-        assert_eq!(sample(2.0, 7, false, crop), first);
-        let in_flight = sample(2.09, 7, false, crop);
-        assert!(in_flight[0].left() < first[0].left());
-        let reversed = sample(2.09, 0, false, crop);
+        assert!(left(&first) - left(&last) > 100.0);
+        expect_fraction(&sine_50, &last, &first, 0.1464466);
+        expect_fraction(&sine_100, &last, &first, 0.5);
+        expect_fraction(&sine_150, &last, &first, 0.8535534);
+
+        assert_eq!(sample(3.0, 7, enabled, crop), first);
+        let in_flight = sample(3.08, 7, enabled, crop);
+        let reversed = sample(3.08, 0, enabled, crop);
         assert_eq!(reversed, in_flight);
-        let returning = sample(2.14, 0, false, crop);
-        assert!(returning[0].left() > reversed[0].left());
-        let immediately_last = sample(2.15, 7, true, crop);
-        assert!(crop.expand(0.01).contains_rect(immediately_last[7]));
-        assert_eq!(sample(2.16, 7, false, crop), immediately_last);
+        expect_fraction(&sample(3.13, 0, enabled, crop), &reversed, &first, 0.25);
+        let second_pose = sample(3.18, 0, enabled, crop);
+        expect_fraction(&second_pose, &reversed, &first, 0.5);
+        assert_eq!(sample(3.18, 7, enabled, crop), second_pose);
+        expect_fraction(&sample(3.28, 7, enabled, crop), &second_pose, &last, 0.5);
+        assert_eq!(sample(3.39, 7, enabled, crop), last);
+
+        // The current clip can go away with or without a render of the Library.
+        assert_eq!(sample(4.0, 0, enabled, crop), last);
+        let _ = sample(4.04, 7, enabled, crop.translate(vec2(0.0, 75.0)));
+        assert_eq!(sample(4.05, 0, enabled, crop), first);
+        assert_eq!(sample(5.0, 7, enabled, crop), first);
+        assert_eq!(sample(5.05, 7, None, crop), last);
+        assert_eq!(sample(5.06, 0, enabled, crop), first);
+        assert_eq!(sample(6.0, 7, enabled, crop), first);
+        let mut omitted = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(6.04), ..Default::default() },
+            |_| {},
+        );
+        omitted.textures_delta.clear();
+        assert_eq!(sample(6.05, 7, enabled, crop), last);
+        assert_eq!(sample(7.0, 0, enabled, crop), last);
+        let new_visit = Some(scope.with("return"));
+        assert_eq!(sample(7.04, 0, new_visit, crop), first);
+
         let smaller = Rect::from_min_max(pos2(460.0, 80.0), pos2(806.0, 138.0));
-        let after_geometry_change = sample(2.17, 7, false, smaller);
+        let after_geometry_change = sample(7.05, 7, new_visit, smaller);
         assert!(smaller.expand(0.01).contains_rect(after_geometry_change[7]));
     }
 
