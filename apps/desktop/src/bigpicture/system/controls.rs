@@ -33,6 +33,7 @@ impl super::super::BigPicture {
 }
 
 const MIXER_SAMPLE_VALID: Duration = Duration::from_secs(6);
+const SETTINGS_MIXER_RECHECK: Duration = Duration::from_secs(2);
 const MIXER_WRITE_WINDOW: Duration = Duration::from_secs(2);
 const MIXER_PROBE_BUDGET: Duration = Duration::from_millis(900);
 
@@ -67,6 +68,24 @@ pub enum Target {
     // A speaker and jack may share the same sink name and index.
     PulsePort { name: String, index: u32, port: String },
     Wire { id: u32, serial: u64, name: String },
+}
+
+// The native source ID is a presentation of this exact inspected Wire
+// endpoint, not an alias, guessed graph index or independent receipt.
+fn mic_wire_source_matches(target: &Target, source: &str) -> bool {
+    let Target::Wire { id, serial, name } = target else { return false };
+    if *id == 0 || *id == u32::MAX || *serial == 0 || name.is_empty() || name.ends_with(".monitor") {
+        return false;
+    }
+    let Some(rest) = source.strip_prefix("wire:") else { return false; };
+    let Some((actual_id, rest)) = rest.split_once(':') else { return false; };
+    let Some((actual_serial, actual_name)) = rest.split_once(':') else { return false; };
+    // Positive canonical decimal, no leading zero or alternate numeric role.
+    let canonical = |value: &str| !value.is_empty() && !value.starts_with('0')
+        && value.bytes().all(|b| b.is_ascii_digit());
+    canonical(actual_id) && canonical(actual_serial)
+        && actual_id.parse::<u32>() == Ok(*id) && actual_serial.parse::<u64>() == Ok(*serial)
+        && actual_name == name.as_str()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -282,7 +301,7 @@ impl QamMixerEndpoint {
                 Some((stream.observed_pulse_volume(), stream.observed_pulse_mute()))
             }
             Self::Microphone { target, source_id }
-                if snap.mic_target.as_ref() == Some(target)
+                if snap.verified_mic_target() == Some(target)
                     && snap.mic_source_id.as_deref() == Some(source_id.as_str()) =>
             {
                 Some((snap.mic_volume_pct, snap.mic_muted))
@@ -476,8 +495,8 @@ impl Controls {
     /// frame. This is a display value, not a capability to change that source.
     pub(in crate::bigpicture) fn qam_observed_microphone_gain(&self) -> Option<u8> {
         if self.unavailable || self.loading { return None; }
-        self.mic_endpoint.as_ref()?;
-        self.mic_source_id.as_ref().filter(|id| !id.is_empty())?;
+        let endpoint = self.mic_endpoint.as_ref()?;
+        if !mic_wire_source_matches(endpoint, self.mic_source_id.as_deref()?) { return None; }
         self.mic_volume_pct.map(|gain| gain.min(100))
     }
 
@@ -486,7 +505,19 @@ impl Controls {
         if self.unavailable || self.loading || self.switching {
             return None;
         }
-        self.mic_endpoint.as_ref()
+        let target = self.mic_endpoint.as_ref()?;
+        mic_wire_source_matches(target, self.mic_source_id.as_deref()?).then_some(target)
+    }
+
+    /// Presentation-only join to a current, independently verified Settings
+    /// graph row. Do not compare a Pulse index to a Wire node id or grant
+    /// writes from this check; action admission remains separately guarded.
+    pub(in crate::bigpicture) fn settings_mic_source_matches(
+        &self, node: &audio_mixer::SettingsAudioNode,
+    ) -> bool {
+        if self.pending_mixer { return false; }
+        let Some(Target::Wire { serial, name, .. }) = self.qam_microphone_target() else { return false };
+        node.matches_wire_source(*serial, name)
     }
 
     /// Gain, mute and a physical endpoint are independent observations.
@@ -577,6 +608,13 @@ pub(super) struct MixerSnapshot {
     pub mic_muted: Option<bool>,
     pub mic_target: Option<Target>,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
+}
+
+impl MixerSnapshot {
+    fn verified_mic_target(&self) -> Option<&Target> {
+        let target = self.mic_target.as_ref()?;
+        mic_wire_source_matches(target, self.mic_source_id.as_deref()?).then_some(target)
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -2743,6 +2781,18 @@ impl State {
         self.active.mixer.is_some() || self.active_fast.mixer.is_some() || self.queued.mixer.is_some()
     }
 
+    fn queue_settings_mixer(&mut self, now: Instant) -> Duration {
+        if self.active.read_mixer || self.queued.read_mixer || self.mixer_busy() {
+            return SETTINGS_MIXER_RECHECK;
+        }
+        let left = self.mixer_at.and_then(|at| (at + SETTINGS_MIXER_RECHECK).checked_duration_since(now));
+        if let Some(left) = left.filter(|left| !left.is_zero()) {
+            return left;
+        }
+        self.queued.read_mixer = true;
+        SETTINGS_MIXER_RECHECK
+    }
+
     fn fresh_mixer_sample(&self, now: Instant) -> Option<(&MixerSnapshot, Instant)> {
         let at = self.mixer_at?;
         if self.switching() { return None; }
@@ -2943,7 +2993,7 @@ impl State {
             state.app_streams = m.streams.clone();
             state.app_stream_backend = m.stream_backend;
             state.bt_audio_cards = m.bt_audio_cards.clone();
-            if matches!(&m.mic_target, Some(Target::Wire { .. })) && m.mic_source_id.is_some() {
+            if m.verified_mic_target().is_some() {
                 state.mic_source_id = m.mic_source_id.clone();
                 state.mic_endpoint = m.mic_target.clone();
                 state.mic_volume_pct = m.mic_volume_pct;
@@ -2955,7 +3005,7 @@ impl State {
         }
         if !state.loading && state.switching && let Some((m, _)) = self.mixer_at
             .and_then(|at| self.observed_mixer_sample(at, now))
-            && matches!(&m.mic_target, Some(Target::Wire { .. })) && m.mic_source_id.is_some()
+            && m.verified_mic_target().is_some()
         {
             // Display only. qam_microphone_target() still denies writes
             // throughout the switch, and no app-stream state is republished.
@@ -3588,13 +3638,15 @@ impl SystemMonitor {
     }
 
     pub(crate) fn request_settings_mixer(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut wake = None;
         self.update(Some(ctx), |s| {
-            if !s.active.read_mixer && s.active_fast.mixer.is_none() && s.queued.mixer.is_none()
-                && s.mixer_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
-            {
-                s.queued.read_mixer = true;
-            }
+            wake = Some(s.queue_settings_mixer(now));
         });
+        // A failed/unchanged probe can legitimately publish no visual change.
+        // While this page is visible, retain the next original two-second
+        // recheck opportunity without extending the observed sample's lease.
+        if let Some(delay) = wake { ctx.request_repaint_after(delay); }
     }
 
     pub fn refresh_now(&mut self, ctx: Option<&egui::Context>) {
@@ -3712,9 +3764,9 @@ impl SystemMonitor {
         let source_id = source_id.to_owned();
         self.update(Some(ctx), |s| {
             if s.mixer_busy() { return; }
-            if let Some(mixer) = s.report.mixer.as_ref()
+            if let Some((mixer, _)) = s.fresh_mixer_sample(Instant::now())
                 && mixer.mic_source_id.as_deref() == Some(source_id.as_str())
-                && let Some(target) = mixer.mic_target.clone()
+                && let Some(target) = mixer.verified_mic_target().cloned()
             {
                 s.queued.mixer = Some(MixerRequest::MicMute { target, muted });
             }
@@ -3779,9 +3831,9 @@ impl SystemMonitor {
         let clamped = volume_pct.min(super::audio_mixer::MAX_VOLUME_PCT);
         self.update(Some(ctx), |s| {
             if s.mixer_busy() { return; }
-            if let Some(mixer) = s.report.mixer.as_ref()
+            if let Some((mixer, _)) = s.fresh_mixer_sample(Instant::now())
                 && mixer.mic_source_id.as_deref() == Some(source_id.as_str())
-                && let Some(target) = mixer.mic_target.clone()
+                && let Some(target) = mixer.verified_mic_target().cloned()
             {
                 s.queued.mixer = Some(MixerRequest::MicGain { target, volume_pct: clamped });
             }

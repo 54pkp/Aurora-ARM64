@@ -1720,6 +1720,59 @@ fn w09_a1_mixer_snapshot_exposes_a_concrete_generation_for_writes() {
 }
 
 #[test]
+fn w50_mic_concrete_read_precedes_optional_alias_and_rejects_ambiguous_or_monitor_sources() {
+    // A synthetic source uses the same quoted decimal property/tree syntax as
+    // the controller's redacted positive observation. No real source or samples.
+    let source = "id 55, type PipeWire:Interface:Node\n * media.class = \"Audio/Source\"\n * object.serial = \"590\"\n * node.name = \"alsa_input.synthetic\"\n * node.description = \"Built-in Fixture\"\n * api.alsa.pcm.stream = \"capture\"\n device.id = \"8\"\n audio.channels = \"2\"";
+    let mut script = Script::default();
+    script.push("wpctl status", Some("Audio\n ├─ Sources:\n │  * 55. Fixture input\n"));
+    script.push(W09_INSPECT, Some(source));
+    script.push("wpctl get-volume 55", Some("Volume: 0.68 [MUTED]\n"));
+    script.push(W09_INSPECT, Some(source));
+    script.push("pactl info", None);
+    script.push("pactl list sink-inputs", Some(""));
+    script.push("pactl list cards", Some(""));
+    let mut host = script.host();
+    let snap = Backend::mixer_snapshot(&mut host);
+    assert_eq!(snap.mic_source_id.as_deref(), Some("wire:55:590:alsa_input.synthetic"));
+    assert_eq!((snap.mic_volume_pct, snap.mic_muted), (Some(68), Some(true)));
+    assert!(snap.verified_mic_target().is_some());
+    assert!(host.exec.0.is_empty(), "missing vol in the graph does not duplicate the concrete read");
+
+    for status in [
+        "Audio\n Sources:\n * 55. Fixture [vol: 0.64]\n * 56. Other [vol: 0.31]\n",
+        "Audio\n Sinks:\n 55. Output [vol: 0.64]\n Sources:\n * 55. Fixture [vol: 0.64]\n",
+    ] {
+        let mut script = Script::default();
+        script.push("wpctl status", Some(status));
+        script.push(W09_INSPECT, Some(source));
+        script.push("pactl info", None);
+        script.push("pactl list sink-inputs", Some(""));
+        script.push("pactl list cards", Some(""));
+        let mut host = script.host();
+        let snap = Backend::mixer_snapshot(&mut host);
+        assert!(snap.verified_mic_target().is_none() && snap.mic_source_id.is_none());
+        assert!(host.exec.0.is_empty(), "ambiguous graph cannot select a numeric target");
+    }
+
+    for invalid in [
+        source.replace("alsa_input.synthetic", "alsa_input.synthetic.monitor"),
+        source.replace("590", "0"),
+        format!("{source}\n * object.serial = \"591\""),
+        format!("{source}\n * stream.monitor = \"true\""),
+        source.replace("capture", "playback"),
+    ] {
+        // Actual pre-write path: invalid identity must consume only inspect.
+        let mut script = Script::default();
+        script.push(W09_INSPECT, Some(&invalid));
+        let mut host = script.host();
+        let original = Target::Wire { id: 55, serial: 590, name: "alsa_input.synthetic".into() };
+        assert!(!Backend::set_mic_gain(&mut host, &original, 40, &|| true));
+        assert!(host.exec.0.is_empty(), "monitor/zero/ambiguous source cannot write");
+    }
+}
+
+#[test]
 fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
     // 1. Default source in wpctl status without [vol:] falls back to `wpctl get-volume <id>`.
     let mut script = Script::default();
@@ -1727,8 +1780,8 @@ fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
         "wpctl status",
         Some("Audio\n ├─ Sources:\n │  * 55. Built-in Mic\n"),
     );
-    script.push("wpctl get-volume 55", Some("Volume: 0.82 [MUTED]\n"));
     script.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
+    script.push("wpctl get-volume 55", Some("Volume: 0.82 [MUTED]\n"));
     script.push("pactl info", None);
     script.push("pactl list sink-inputs", Some(""));
     script.push("pactl list cards", Some(""));
@@ -1742,13 +1795,13 @@ fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
     // 2. No wpctl status/get-volume falls back to pactl @DEFAULT_SOURCE@.
     let mut pulse = Script::default();
     pulse.push("wpctl status", None);
+    pulse.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
     pulse.push("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", None);
     pulse.push(
         "pactl get-source-volume @DEFAULT_SOURCE@",
         Some("Volume: mono: 32768 /  50% / -18.06 dB\n"),
     );
     pulse.push("pactl get-source-mute @DEFAULT_SOURCE@", Some("Mute: no\n"));
-    pulse.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
     pulse.push("pactl info", None);
     pulse.push("pactl list sink-inputs", Some(""));
     pulse.push("pactl list cards", Some(""));
@@ -1762,9 +1815,9 @@ fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
     // 3. Unavailable hardware returns None (never invents 77).
     let mut none = Script::default();
     none.push("wpctl status", None);
+    none.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
     none.push("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", None);
     none.push("pactl get-source-volume @DEFAULT_SOURCE@", None);
-    none.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
     none.push("pactl info", None);
     none.push("pactl list sink-inputs", None);
     none.push("pactl list cards", None);
@@ -1983,6 +2036,8 @@ fn w15_qam_endpoint_accessors_require_concrete_current_publications() {
     assert_eq!(published.qam_audio_endpoint(), Some(&target));
     assert_eq!(published.qam_microphone_target(), None);
     published.mic_endpoint = Some(target.clone());
+    assert_eq!(published.qam_microphone_target(), None, "the alias itself never attests a concrete source");
+    published.mic_source_id = Some("wire:55:590:fixture_mic".into());
     assert_eq!(published.qam_microphone_target(), Some(&target));
     published.switching = true;
     assert_eq!(published.qam_audio_endpoint(), None);
@@ -2015,6 +2070,72 @@ fn w16_monitor(now: Instant, mic: MixerSnapshot) -> SystemMonitor {
         state.report.mixer = Some(mic);
     }
     monitor
+}
+
+#[test]
+fn w50_settings_mic_read_recheck_uses_original_age_and_never_overlaps_active_mixer() {
+    let now = Instant::now();
+    let mut state = State::default();
+    assert_eq!(state.queue_settings_mixer(now), SETTINGS_MIXER_RECHECK);
+    assert!(state.queued.read_mixer);
+    assert_eq!(state.queue_settings_mixer(now), SETTINGS_MIXER_RECHECK);
+    assert!(state.mixer_at.is_none());
+    state.queued.read_mixer = false;
+    state.active.read_mixer = true;
+    assert_eq!(state.queue_settings_mixer(now), SETTINGS_MIXER_RECHECK);
+    assert!(!state.queued.read_mixer);
+    state.active.read_mixer = false;
+    let job = Job { read_mixer: true, ..Default::default() };
+    state.complete_mixer(&job, None, Some(MixerSnapshot::default()), Some(now), None);
+    assert_eq!(state.queue_settings_mixer(now + Duration::from_millis(500)), Duration::from_millis(1500));
+    assert!(!state.queued.read_mixer);
+    assert_eq!(state.queue_settings_mixer(now + SETTINGS_MIXER_RECHECK), SETTINGS_MIXER_RECHECK);
+    assert!(state.queued.read_mixer);
+    assert_eq!(state.mixer_at, Some(now), "requesting repaint never renews an observation");
+    assert!(state.fresh_mixer_sample(now + MIXER_SAMPLE_VALID).is_none());
+}
+
+#[test]
+fn w50_settings_mic_graph_join_rejects_alias_stale_serial_and_name_without_matching_indices() {
+    use super::audio_mixer::{SettingsAudioKind, SettingsAudioNode, SettingsAudioServer, SettingsAudioTarget};
+    let now = Instant::now();
+    let monitor = w16_monitor(now, w16_mic(40, Some(0), Some(false)));
+    let mut state = monitor.shared.0.lock().unwrap();
+    let mut row = SettingsAudioNode {
+        target: SettingsAudioTarget { server: SettingsAudioServer { cookie: 7, socket_device: 1, socket_inode: 2 },
+            kind: SettingsAudioKind::Input, index: 999, serial: 40, name: "synthetic-mic".into() },
+        label: "Fixture".into(), volume: Some(0), mute: Some(false), is_default: true,
+        active_profile: None, profiles: Vec::new(),
+    };
+    let mut published = state.cached_at(now).controls;
+    assert!(published.settings_mic_source_matches(&row), "Pulse index is not the Wire id");
+    row.target.serial = 41;
+    assert!(!published.settings_mic_source_matches(&row));
+    row.target.serial = 40;
+    row.target.name = "different".into();
+    assert!(!published.settings_mic_source_matches(&row));
+    row.target.name = "synthetic-mic".into();
+    row.is_default = false;
+    assert!(!published.settings_mic_source_matches(&row));
+    row.is_default = true;
+    published.pending_mixer = true;
+    assert!(!published.settings_mic_source_matches(&row));
+    published.pending_mixer = false;
+    published.mic_source_id = Some("@DEFAULT_AUDIO_SOURCE@".into());
+    assert!(!published.settings_mic_source_matches(&row));
+    assert!(published.qam_microphone_readback().is_none());
+
+    let job = Job { read_mixer: true, ..Default::default() };
+    let later = now + Duration::from_millis(25);
+    // A new alias-only observation revokes the old exact publication, and a
+    // late earlier exact sample may not overwrite that newer failure.
+    let alias = MixerSnapshot { mic_source_id: Some("17".into()), mic_volume_pct: Some(50),
+        mic_muted: Some(false), ..Default::default() };
+    state.complete_mixer(&job, None, Some(alias), Some(later), None);
+    assert!(!state.cached_at(later).controls.settings_mic_source_matches(&row));
+    state.complete_mixer(&job, None, Some(w16_mic(40, Some(0), Some(false))), Some(now), None);
+    assert!(!state.cached_at(later).controls.settings_mic_source_matches(&row));
+    assert!(state.cached_at(later).controls.qam_microphone_target().is_none());
 }
 
 #[test]
