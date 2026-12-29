@@ -523,6 +523,238 @@ fn switching_games_clears_stale_feedback_and_tracks_disconnected_pad() {
     assert_eq!(page.downloading_req, Some((key, 99)));
 }
 
+/// An immutable native chooser visit, not a download or application ticket.
+/// The actor publishes launch_epoch for authentication/reconnect; the local
+/// weak visit additionally retires a request when its chooser disappears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeCommunityScope {
+    pub(crate) owner: model::SteamId,
+    pub(crate) app: AppId,
+    pub(crate) login: u64,
+    pub(crate) ui_login: u64,
+    pub(crate) visit: u64,
+}
+impl NativeCommunityScope {
+    fn current(self, state: &client::State) -> bool {
+        self.owner != 0 && model::account_id(self.owner) != 0 && self.app != 0
+            && self.login != 0 && self.ui_login != 0 && self.visit != 0
+            && state.phase == client::state::Phase::LoggedIn && state.account != "demo"
+            && state.link == client::Link::Online && state.steam_id == self.owner
+            && state.launch_epoch == self.login
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NativeCommunityStatus { Idle, Loading, Ready, Failed }
+
+#[derive(Clone)]
+pub(crate) struct NativeCommunityPage {
+    pub(crate) rows: std::sync::Arc<Vec<CommunityLayout>>,
+    pub(crate) status: NativeCommunityStatus,
+    pub(crate) more: bool,
+    pub(crate) retry_first: bool,
+}
+struct NativeCommunityRead<C = CommunityCursor> {
+    scope: NativeCommunityScope,
+    visit: std::sync::Weak<()>,
+    rows: std::sync::Arc<Vec<CommunityLayout>>,
+    cursor: Option<C>,
+    request: Option<(LayoutRequest, bool)>,
+    status: NativeCommunityStatus,
+    retry_first: bool,
+    started: Option<std::time::Instant>,
+}
+impl<C: Clone> NativeCommunityRead<C> {
+    fn new(scope: NativeCommunityScope, visit: &std::sync::Arc<()>) -> Self {
+        Self { scope, visit: std::sync::Arc::downgrade(visit), rows: Default::default(),
+            cursor: None, request: None, status: NativeCommunityStatus::Idle,
+            retry_first: true, started: None }
+    }
+    fn matches(&self, scope: NativeCommunityScope, visit: &std::sync::Arc<()>) -> bool {
+        self.scope == scope && self.visit.ptr_eq(&std::sync::Arc::downgrade(visit))
+    }
+    fn snapshot(&self) -> NativeCommunityPage {
+        NativeCommunityPage { rows: self.rows.clone(), status: self.status,
+            more: self.cursor.is_some(), retry_first: self.retry_first }
+    }
+    fn timeout(&mut self, now: std::time::Instant) {
+        if self.started.is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_secs(30))
+            && let Some((_, first)) = self.request.take() {
+            self.started = None;
+            self.retry_first = first;
+            self.status = NativeCommunityStatus::Failed;
+        }
+    }
+    fn begin(&mut self, key: LayoutRequest, first: bool, now: std::time::Instant) -> Option<Option<C>> {
+        self.timeout(now);
+        if self.request.is_some() { return None; }
+        let cursor = if first { None } else { Some(self.cursor.clone()?) };
+        self.request = Some((key, first));
+        self.started = Some(now);
+        self.retry_first = first;
+        self.status = NativeCommunityStatus::Loading;
+        Some(cursor)
+    }
+    fn accept_page(&mut self, key: LayoutRequest, result: Result<(&[CommunityLayout], Option<C>), ()>) {
+        let Some((_, first)) = self.request.filter(|(expected, _)| *expected == key) else { return };
+        self.request = None;
+        self.started = None;
+        self.retry_first = first;
+        match result {
+            Ok((items, next)) => {
+                // The server cursor owns the paging mode; do not construct
+                // or guess a next page and do not call an empty filter a full catalog.
+                let mut rows = if first { Vec::new() } else { (*self.rows).clone() };
+                for item in items {
+                    if item.id != 0 && !rows.iter().any(|old| old.id == item.id) {
+                        rows.push(item.clone());
+                    }
+                }
+                // Bound the in-memory visit without claiming a truncated
+                // page is a complete result. Keep the previous page on error.
+                if rows.len() > 2048 {
+                    self.status = NativeCommunityStatus::Failed;
+                    return;
+                }
+                self.rows = std::sync::Arc::new(rows);
+                self.cursor = next;
+                self.status = NativeCommunityStatus::Ready;
+            }
+            Err(_) => self.status = NativeCommunityStatus::Failed,
+        }
+    }
+}
+#[derive(Default)]
+struct NativeCommunityBroker {
+    active: Option<NativeCommunityRead>,
+    // Track retired authentication generations independent of desktop
+    // selection and preserve across ControllerPage rebinds.
+    retired: Option<(model::SteamId, u64)>,
+}
+impl NativeCommunityBroker {
+    fn admitted(&self, scope: NativeCommunityScope, state: &client::State) -> bool {
+        scope.current(state) && self.retired.is_none_or(|(owner, epoch)|
+            owner != scope.owner || scope.login > epoch)
+    }
+    fn retire(&mut self, state: &client::State) {
+        let prior = self.active.take().map(|read| (read.scope.owner, read.scope.login));
+        let observed = (state.steam_id != 0 && state.launch_epoch != 0)
+            .then_some((state.steam_id, state.launch_epoch));
+        for witness in prior.into_iter().chain(observed) {
+            if self.retired.is_none_or(|(owner, epoch)| owner != witness.0 || witness.1 > epoch) {
+                self.retired = Some(witness);
+            }
+        }
+    }
+    fn observe(&mut self, event: &client::Event, state: &client::State) {
+        use client::Event;
+        if matches!(event, Event::Connecting | Event::ConnectingScoped { .. }
+            | Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginCancelled
+            | Event::LoginFailed(_) | Event::ConnectionError { .. } | Event::ConnectionErrorScoped { .. })
+            || matches!(event, Event::Link(link) if *link != client::Link::Online) {
+            self.retire(state);
+            return;
+        }
+        if self.active.as_ref().is_some_and(|read|
+            !self.admitted(read.scope, state) || read.visit.strong_count() == 0) {
+            self.active = None;
+        }
+        if let Event::ControllerLayouts { key, result } = event
+            && let Some(read) = self.active.as_mut() {
+            read.timeout(std::time::Instant::now());
+            read.accept_page(*key, result.as_ref().map(|page| (page.items.as_slice(), page.next.clone())).map_err(|_| ()));
+        }
+    }
+}
+
+#[cfg(test)]
+fn native_community_fixture(id: u64) -> CommunityLayout {
+    CommunityLayout { id, author: 0, title: "Same title".into(), description: "fixture".into(),
+        controller_type: "controller_xboxone".into(), votes_up: 0, votes_down: 0, sessions: 0 }
+}
+#[cfg(test)]
+fn native_community_scope_fixture() -> (NativeCommunityScope, client::State) {
+    let owner = model::account_to_steam_id(1);
+    let scope = NativeCommunityScope { owner, app: 42, login: 10, ui_login: 5, visit: 8 };
+    let mut state = client::State::default();
+    state.steam_id = owner;
+    state.launch_epoch = scope.login;
+    state.phase = client::state::Phase::LoggedIn;
+    state.link = client::Link::Online;
+    state.account = "fixture".into();
+    (scope, state)
+}
+
+#[test]
+fn w52_native_community_browse_cursor_dedup_retry_and_timeout() {
+    use NativeCommunityStatus::*;
+    let (scope,_) = native_community_scope_fixture();
+    let token = std::sync::Arc::new(());
+    let mut read = NativeCommunityRead::<u32>::new(scope,&token);
+    let now = std::time::Instant::now();
+    let key = |request_id| LayoutRequest { account: 1, app_id: 42, request_id };
+    assert_eq!(read.begin(key(1),true,now),Some(None));
+    assert_eq!(read.begin(key(2),true,now),None);
+    read.accept_page(key(9),Ok((&[native_community_fixture(9)],None)));
+    assert_eq!(read.status,Loading);
+    // Empty filtered page still has a real next cursor.
+    read.accept_page(key(1),Ok((&[],Some(77))));
+    assert_eq!(read.status,Ready);
+    assert!(read.snapshot().more && read.rows.is_empty());
+    assert_eq!(read.begin(key(2),false,now),Some(Some(77)));
+    read.accept_page(key(2),Err(()));
+    assert_eq!(read.status,Failed);
+    assert!(!read.retry_first && read.snapshot().more);
+    assert_eq!(read.begin(key(3),false,now),Some(Some(77)));
+    read.accept_page(key(3),Ok((&[native_community_fixture(3),native_community_fixture(3),native_community_fixture(4)],Some(88))));
+    assert_eq!(read.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![3,4]);
+    assert_eq!(read.begin(key(4),false,now),Some(Some(88)));
+    read.timeout(now + Duration::from_secs(30));
+    assert_eq!(read.status,Failed);
+    read.accept_page(key(4),Ok((&[native_community_fixture(5)],None)));
+    assert_eq!(read.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![3,4]);
+    assert_eq!(read.begin(key(5),false,now+Duration::from_secs(30)),Some(Some(88)));
+    read.accept_page(key(5),Ok((&[native_community_fixture(4),native_community_fixture(5)],None)));
+    assert_eq!(read.rows.iter().map(|r| r.id).collect::<Vec<_>>(),vec![3,4,5]);
+    assert!(!read.snapshot().more && read.begin(key(6),false,now).is_none());
+}
+
+#[test]
+fn w52_native_community_browse_exact_actor_visit_and_separate_key_space() {
+    let (scope,mut state) = native_community_scope_fixture();
+    let mut page = ControllerPage::default();
+    // Request construction only. No client, network, download or application.
+    let desktop = page.next_request(1,42);
+    let visit = std::sync::Arc::new(());
+    let Some(Command::QueryControllerLayouts { key: first, cursor: None }) =
+        page.native_community_request(&state,scope,&visit,true) else { panic!("query"); };
+    assert_ne!(first,desktop);
+    let reply = |key,id| client::Event::ControllerLayouts { key,
+        result: Ok(client::CommunityPage { items: vec![native_community_fixture(id)], next: None }) };
+    page.native_community_event(&reply(desktop,99),&state);
+    assert_eq!(page.native_community_snapshot(&state,scope,&visit).unwrap().status,NativeCommunityStatus::Loading);
+    let replacement = std::sync::Arc::new(());
+    let second_scope = NativeCommunityScope { app: 43, visit: 9, ..scope };
+    let Some(Command::QueryControllerLayouts { key: second, cursor: None }) =
+        page.native_community_request(&state,second_scope,&replacement,true) else { panic!("replacement query"); };
+    page.native_community_event(&reply(first,100),&state);
+    assert!(page.native_community_snapshot(&state,scope,&visit).is_none());
+    assert!(page.native_community_snapshot(&state,second_scope,&replacement).unwrap().rows.is_empty());
+    page.native_community_event(&reply(second,101),&state);
+    assert_eq!(page.native_community_snapshot(&state,second_scope,&replacement).unwrap().rows[0].id,101);
+    state.link = client::Link::Offline;
+    page.native_community_event(&client::Event::Link(client::Link::Offline),&state);
+    state.link = client::Link::Online;
+    assert!(page.native_community_request(&state,second_scope,&replacement,true).is_none());
+    state.launch_epoch += 1;
+    let fresh = NativeCommunityScope { login: state.launch_epoch, ..second_scope };
+    let third = page.native_community_request(&state,fresh,&replacement,true).unwrap();
+    let Command::QueryControllerLayouts { key: third, .. } = third else { panic!("metadata only"); };
+    drop(replacement);
+    page.native_community_event(&reply(third,102),&state);
+    assert!(page.native_community.active.is_none());
+}
+
 #[derive(Default)]
 pub struct ControllerPage {
     owner: Option<model::SteamId>,
@@ -545,6 +777,7 @@ pub struct ControllerPage {
     community_error: Option<String>,
     community_items: Vec<CommunityLayout>,
     community_next: Option<CommunityCursor>,
+    native_community: NativeCommunityBroker,
     downloading_req: Option<(LayoutRequest, u64)>,
     download_ticket: Option<client::CommunityDownload>,
     editor_app: Option<AppId>,
@@ -756,6 +989,7 @@ impl ControllerPage {
             owner,
             selected_controller: std::mem::take(&mut self.selected_controller),
             next_req_id: self.next_req_id,
+            native_community: std::mem::take(&mut self.native_community),
             ..Self::default()
         };
     }
@@ -829,6 +1063,42 @@ impl ControllerPage {
         }
         self.layout_changed(game);
         true
+    }
+
+    pub(super) fn native_community_event(&mut self, event: &client::Event, state: &client::State) {
+        self.native_community.observe(event, state);
+    }
+
+    pub(super) fn native_community_snapshot(&mut self, state: &client::State,
+        scope: NativeCommunityScope, visit: &std::sync::Arc<()>) -> Option<NativeCommunityPage> {
+        if !self.native_community.admitted(scope, state) {
+            if self.native_community.active.as_ref().is_some_and(|read| read.matches(scope,visit)) {
+                self.native_community.active = None;
+            }
+            return None;
+        }
+        let read = self.native_community.active.as_mut().filter(|read| read.matches(scope, visit))?;
+        read.timeout(std::time::Instant::now());
+        Some(read.snapshot())
+    }
+
+    /// The only command this adapter emits is an explicitly requested
+    /// read-only QueryControllerLayouts. Never share desktop auto-apply.
+    pub(super) fn native_community_request(&mut self, state: &client::State,
+        scope: NativeCommunityScope, visit: &std::sync::Arc<()>, first: bool) -> Option<Command> {
+        if !self.native_community.admitted(scope, state) { return None; }
+        if self.native_community.active.as_ref().is_none_or(|read| !read.matches(scope, visit)) {
+            if !first { return None; }
+            self.native_community.active = Some(NativeCommunityRead::new(scope, visit));
+        }
+        let read = self.native_community.active.as_mut()?;
+        // Do not recycle a key in the native bridge. Same allocator as
+        // desktop queries/inspection/downloads prevents namespace collision.
+        let request_id = self.next_req_id.checked_add(1)?;
+        let key = LayoutRequest { account: model::account_id(scope.owner), app_id: scope.app, request_id };
+        let cursor = read.begin(key, first, std::time::Instant::now())?;
+        self.next_req_id = request_id;
+        Some(Command::QueryControllerLayouts { key, cursor })
     }
 
     fn next_request(&mut self, account: u32, app_id: AppId) -> LayoutRequest {
