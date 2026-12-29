@@ -7218,9 +7218,22 @@ mod tests {
         assert!(m5_run_real_overlay(&ctx, &mut state, 1.2, OskInput::default(), true).is_empty());
         preedit(&mut state, "nihao");
         let expected = state.pinyin.candidates()[0].to_string();
-        m5_run_real_overlay(&ctx, &mut state, 1.25, OskInput::default(), true);
-        state.focus.current = Some(Id::unique(("bp-osk-pinyin", 2usize)));
-        let actions = m5_run_real_overlay(&ctx, &mut state, 1.30, OskInput { confirm: true, rt: true, ..Default::default() }, true);
+        let word = Id::unique(("bp-osk-pinyin", 2usize));
+        let pick = OskInput { confirm: true, rt: true, ..Default::default() };
+        // The previous 250 ms paint is still the passive part of the dock
+        // slide. Its candidate has no live semantic/geometry witness.
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.25, OskInput::default(), true).is_empty());
+        state.focus.current = Some(word);
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.30, pick, true).is_empty(),
+            "a passive candidate paint cannot authorize either word selection or Submit");
+        assert_eq!(state.pinyin.preedit(), "nihao");
+
+        // Paint the same candidate with the dock at rest, then issue a fresh
+        // confirm edge instead of weakening the production witness.
+        assert!(m5_run_real_overlay(&ctx, &mut state, 1.34, OskInput::default(), true).is_empty());
+        assert!(state.last_caps.iter().any(|&(id, rect)| id == word && rect.is_positive()));
+        state.focus.current = Some(word);
+        let actions = m5_run_real_overlay(&ctx, &mut state, 1.36, pick, true);
         let mut text = String::new();
         let mut immutable_submission = false;
         for action in actions {
