@@ -3988,6 +3988,26 @@ fn fullscreen_close_id() -> Id {
     Id::unique("media-fullscreen-close")
 }
 
+fn local_fullscreen_heading(stage: Rect, scale: f32) -> (Rect, Rect) {
+    let margin = 8.0 * scale;
+    let badge_size = vec2(66.0 * scale, 24.0 * scale);
+    let badge = Rect::from_min_size(
+        pos2(stage.right() - badge_size.x - margin, stage.top() + 4.0 * scale),
+        badge_size,
+    );
+    let center = stage.center().x;
+    // Keep short captions centered and give long captions a clip that cannot
+    // touch the badge. At extreme widths prioritize the existing badge.
+    let half_width = (badge.left() - margin - center)
+        .min(center - stage.left())
+        .max(0.0);
+    let caption = Rect::from_min_max(
+        pos2(center - half_width, stage.top()),
+        pos2(center + half_width, stage.bottom()),
+    );
+    (caption, badge)
+}
+
 fn next_media_d01_instance() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -6318,6 +6338,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     let load_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
                     paint::line(&p, stage.center(), Align2::CENTER_CENTER, t!("Loading…"), w::font(22.0 * s), load_col, stage.width());
                 }
+                let local_heading = (steam_skin && cloud.is_none())
+                    .then(|| local_fullscreen_heading(stage, s));
                 if let Some(shot) = &cloud {
                     paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER,
                         &shot.title, w::font(18.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
@@ -6325,18 +6347,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     let caption = cached_media_caption(ui, "sp-media-fullscreen-caption",
                         Id::unique(("fullscreen", a.at, a.names.len(), a.label.as_str())), || format!("{} / {} · {}", a.at + 1, a.names.len(), a.label));
                     let cap_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
-                    paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER, &caption, w::font(18.0 * s), cap_col, stage.width());
+                    let pos = pos2(stage.center().x, stage.top() + 14.0 * s);
+                    if let Some((title_clip, _)) = local_heading {
+                        if title_clip.width() >= 1.0 {
+                            paint::line(&p.with_clip_rect(title_clip), pos, Align2::CENTER_CENTER,
+                                &caption, w::font(18.0 * s), cap_col, title_clip.width());
+                        }
+                    } else {
+                        paint::line(&p, pos, Align2::CENTER_CENTER, &caption, w::font(18.0 * s), cap_col, stage.width());
+                    }
                 }
                 if steam_skin {
                     use super::super::steam_skin::SpPalette;
-                    if cloud.is_none() {
-                    let badge_w = 66.0 * s;
-                    let badge_h = 24.0 * s;
-                    let badge_rect = Rect::from_min_size(pos2(stage.right() - badge_w - 8.0 * s, stage.top() + 4.0 * s), vec2(badge_w, badge_h));
-                    let br = paint::radius(2.0 * s);
-                    p.rect_filled(badge_rect, br, SpPalette::GREYNEUTRAL_6);
-                    p.rect_stroke(badge_rect, br, egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
-                    paint::line(&p, badge_rect.center(), Align2::CENTER_CENTER, LOCAL_ONLY_BADGE_TEXT, w::font_bold(11.5 * s), SpPalette::HIGH_EMPHASIS, badge_w - 8.0 * s);
+                    if let Some((_, badge_rect)) = local_heading {
+                        let br = paint::radius(2.0 * s);
+                        p.rect_filled(badge_rect, br, SpPalette::GREYNEUTRAL_6);
+                        p.rect_stroke(badge_rect, br, egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
+                        paint::line(&p, badge_rect.center(), Align2::CENTER_CENTER, LOCAL_ONLY_BADGE_TEXT,
+                            w::font_bold(11.5 * s), SpPalette::HIGH_EMPHASIS, badge_rect.width() - 8.0 * s);
                     }
                     let r = paint::radius(2.0 * s);
                     let (fill, ink) = if close_hit.focused {
@@ -8381,6 +8409,30 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_local_fullscreen_long_title_reserves_badge_space() {
+        use super::*;
+
+        for (width, scale) in [(600.0, 0.75), (360.0, 1.0), (280.0, 1.5)] {
+            let stage = Rect::from_min_size(pos2(24.0, 36.0), vec2(width, 220.0));
+            let (caption, badge) = local_fullscreen_heading(stage, scale);
+            // A caption that fills the old full-width layout could reach the
+            // badge. Its new draw/ellipsis bound leaves the badge and a gap.
+            assert!(stage.intersects(badge));
+            assert_eq!(caption.center().x, stage.center().x);
+            assert!(caption.width() > 1.0);
+            assert!(caption.left() >= stage.left());
+            assert!(caption.right() + 8.0 * scale <= badge.left());
+            assert!(!caption.intersects(badge));
+            assert_eq!(badge.right() + 8.0 * scale, stage.right());
+        }
+
+        let narrow = Rect::from_min_size(pos2(24.0, 36.0), vec2(120.0, 100.0));
+        let (caption, badge) = local_fullscreen_heading(narrow, 1.0);
+        assert_eq!(caption.width(), 0.0);
+        assert!(narrow.intersects(badge));
+    }
+
     #[test]
     fn w36_media_return_resolves_exact_asset_then_nearest_distinct_verified_row(){
         use super::*;
