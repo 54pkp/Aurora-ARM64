@@ -55,6 +55,10 @@ pub(crate) fn key_space(row: usize, col: usize) -> Option<(f32, f32)> {
     Some((sum(col) / total, sum(col + 1) / total))
 }
 
+// Same real activator contract as client::pads::action_layers::R5Press.
+pub(crate) const LONG_HOLD_MS: u16 = 500;
+pub(crate) const DOUBLE_WINDOW_MS: u16 = 300;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gate {
     Held,
@@ -78,8 +82,8 @@ pub(crate) fn preview(
 ) -> ([Option<Span>; 2], u16) {
     let hold = hold.clamp(50, 2000);
     let starts = match gate {
-        Gate::Long if hold <= 500 => None,
-        Gate::Long => Some(500),
+        Gate::Long if hold <= LONG_HOLD_MS => None,
+        Gate::Long => Some(LONG_HOLD_MS),
         Gate::Release => Some(hold),
         _ => Some(0u16),
     };
@@ -120,13 +124,33 @@ pub(crate) fn handle_ms(
     sub: bool,
 ) -> u16 {
     let origin = match gate {
-        Gate::Long => 500,
+        Gate::Long => LONG_HOLD_MS,
         Gate::Release => hold.clamp(50, 2000),
         _ => 0u16,
     };
     let start = origin.saturating_add(if tail { delay.min(2000) } else { 0 });
     let ms = absolute.saturating_sub(start).min(2000);
     ((ms + 25) / 50 * 50).clamp(if sub && tail { 50 } else { 0 }, 2000)
+}
+
+/// Translate actual horizontal displacement from the contact into a preview
+/// handle position. Starting anywhere inside the hit box has zero offset.
+pub(crate) fn drag_absolute(drawn: u16, delta_x: f32, width: f32, end: u16) -> u16 {
+    if !delta_x.is_finite() || !width.is_finite() || width <= 0. { return drawn; }
+    (f32::from(drawn) + delta_x / width * f32::from(end))
+        .round().clamp(0., f32::from(end)) as u16
+}
+
+/// A clipped tail is not necessarily the persisted duration (notably when
+/// zero means natural hold). A vertical drag or movement within the original
+/// time bucket must never replace that saved duration.
+pub(crate) fn moved_handle_ms(
+    gate: Gate, hold: u16, delay: u16, old: u16, drawn: u16, absolute: u16,
+    tail: bool, sub: bool,
+) -> Option<u16> {
+    let prior = handle_ms(gate, hold, delay, drawn, tail, sub);
+    let next = handle_ms(gate, hold, delay, absolute, tail, sub);
+    (next != prior && next != old).then_some(next)
 }
 
 pub(crate) fn pick_ms(t: f32, min: u16, max: u16) -> u16 {
@@ -198,6 +222,39 @@ mod tests {
         assert_eq!(handle_ms(Gate::Start, 200, 0, 4, true, false), 0);
         assert_eq!(handle_ms(Gate::Held, 200, 0, u16::MAX, false, true), 2000);
     }
+    #[test]
+    fn w52_gap11_clipped_tail_no_horizontal_edit_preserves_saved_duration() {
+        assert_eq!(drag_absolute(200, 0., 1000., 500), 200);
+        assert_eq!(drag_absolute(200, -100., 1000., 500), 150);
+        assert_eq!(drag_absolute(200, f32::NAN, 1000., 500), 200);
+        // Natural hold and a finite duration longer than the simulated hold
+        // share the visible tail, but must retain their distinct saved values.
+        for old in [0, 1500] {
+            assert_eq!(moved_handle_ms(Gate::Held, 200, 50, old, 200, 200, true, false), None);
+            assert_eq!(moved_handle_ms(Gate::Held, 200, 50, old, 200, 208, true, false), None);
+            assert_eq!(moved_handle_ms(Gate::Held, 200, 50, old, 200, 150, true, false), Some(100));
+        }
+        assert_eq!(moved_handle_ms(Gate::Long, 650, 50, 500, 650, 650, true, true), None);
+        assert_eq!(moved_handle_ms(Gate::Long, 650, 50, 500, 650, 600, true, true), Some(50));
+        assert_eq!(moved_handle_ms(Gate::Release, 250, 57, 57, 307, 309, false, false), None);
+    }
+
+    #[test]
+    fn w52_gap11_gate_boundaries_match_real_activator_without_device() {
+        use client::pads::action_layers::{ActivatorKind, ActivatorRuntime};
+        let mut long = ActivatorRuntime::new(ActivatorKind::LongPress { hold_ms: u64::from(LONG_HOLD_MS) });
+        assert!(!long.tick(true, 0));
+        assert!(!long.tick(true, u64::from(LONG_HOLD_MS - 1)));
+        assert!(long.tick(true, u64::from(LONG_HOLD_MS)));
+        assert!(!long.tick(false, u64::from(LONG_HOLD_MS + 1)));
+        for (gap, expected) in [(DOUBLE_WINDOW_MS, true), (DOUBLE_WINDOW_MS + 1, false)] {
+            let mut double = ActivatorRuntime::new(ActivatorKind::DoublePress { window_ms: u64::from(DOUBLE_WINDOW_MS) });
+            assert!(!double.tick(true, 0));
+            assert!(!double.tick(false, 1));
+            assert_eq!(double.tick(true, u64::from(gap)), expected);
+        }
+    }
+
     #[test]
     fn w196_gap11_long_is_not_active_before_threshold_and_slider_is_bounded() {
         let cmds = [(true, 0, 0), (true, 100, 50)];

@@ -35,6 +35,7 @@ impl Default for Demo {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Action {
     Back,
     Key(usize, usize),
@@ -45,6 +46,106 @@ pub(super) enum Action {
 pub(super) struct Sheet {
     pub bottom: f32,
     pub action: Option<Action>,
+}
+
+// One result belongs to this sheet pass. Returning (including Escape) wins
+// over a coincident pointer release or focus activation; later painted rows
+// cannot replace an already selected action with another edit.
+fn record_action(action: &mut Option<Action>, next: Action) {
+    let priority = |action: Action| match action {
+        Action::Back => 3,
+        Action::Open(_) => 2,
+        Action::Hold(_) | Action::Key(..) => 1,
+        Action::Edit(_) => 0,
+    };
+    if action.is_none_or(|current| priority(next) > priority(current)) {
+        *action = Some(next);
+    }
+}
+
+fn initial_action(ui: &Ui) -> Option<Action> {
+    ui.input(|i| i.key_pressed(egui::Key::Escape)).then_some(Action::Back)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TimingWitness {
+    program: R5Program,
+    hold: u16,
+    area: Rect,
+    hit: Rect,
+    track: Rect,
+    value: u16,
+}
+
+#[derive(Clone, Copy)]
+struct PendingGesture {
+    witness: TimingWitness,
+    last_frame: u64,
+    start_x: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct GestureLedger {
+    pending: Option<PendingGesture>,
+    last_press: Option<u64>,
+    last_finish: Option<u64>,
+}
+
+impl GestureLedger {
+    fn observe(&mut self, witness: TimingWitness, frame: u64, fresh: bool, active: bool,
+        finished: bool, valid: bool, start_x: f32) -> Option<f32> {
+        let new_press = fresh && self.last_press != Some(frame);
+        if fresh { self.last_press = Some(frame); }
+        if !valid || self.pending.is_some_and(|p| p.witness != witness
+            || !frame.checked_sub(p.last_frame).is_some_and(|gap| gap <= 1)) {
+            self.pending = None;
+        }
+        if !valid { return None; }
+        if new_press && (active || finished) && start_x.is_finite() {
+            self.pending = Some(PendingGesture { witness, last_frame: frame, start_x });
+        }
+        if finished {
+            let origin = self.pending.take().filter(|_| self.last_finish != Some(frame)).map(|p| p.start_x);
+            self.last_finish = Some(frame);
+            return origin;
+        }
+        if active {
+            if let Some(p) = &mut self.pending { p.last_frame = frame; }
+        } else {
+            self.pending = None;
+        }
+        None
+    }
+}
+
+// The parent ID already contains owner, app, visit and view epoch. Bind
+// the local pointer sequence additionally to the exact reviewed program,
+// simulated hold and painted/hit geometry. No drag imports a replacement
+// layout's timing; leaving a rail, cancellation or a missed frame retires it.
+fn gesture_finished(ui: &Ui, id: Id, resp: &egui::Response, witness: TimingWitness,
+    pointer_inside: bool, first: bool) -> Option<f32> {
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let (fresh, released, cancelled, start_x) = ui.input(|i| (
+        i.pointer.button_pressed(egui::PointerButton::Primary),
+        i.pointer.button_released(egui::PointerButton::Primary),
+        i.key_pressed(egui::Key::Escape) || i.events.iter().any(|e| matches!(e,
+            egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }
+            | egui::Event::WindowFocused(false))),
+        i.pointer.press_origin().or_else(|| i.pointer.interact_pos()).map_or(f32::NAN, |p| p.x),
+    ));
+    let active = resp.is_pointer_button_down_on() || resp.dragged();
+    // PointerGone may follow a legitimate touch-up in the same frame;
+    // require the real release edge, not a response stopped by cancellation.
+    let finished = released && (resp.clicked() || resp.drag_stopped());
+    let valid = ui.is_enabled() && !first && !cancelled && pointer_inside;
+    ctx.data_mut(|d| {
+        let key = id.with("timing-gesture-receipt");
+        let mut ledger = d.get_temp::<GestureLedger>(key).unwrap_or_default();
+        let accepted = ledger.observe(witness, frame, fresh, active, finished, valid, start_x);
+        d.insert_temp(key, ledger);
+        accepted
+    })
 }
 
 fn line(p: &Painter, r: Rect, txt: &str, size: f32, ink: Color32) {
@@ -96,7 +197,7 @@ pub(super) fn keyboard(
 ) -> Sheet {
     let center = area.center().x;
     let mut y = area.top();
-    let mut action = None;
+    let mut action = initial_action(ui);
     let tab = Rect::from_min_size(pos2(center - 202. * u, y), vec2(180. * u, 62. * u));
     if button(
         ui,
@@ -107,7 +208,7 @@ pub(super) fn keyboard(
         u,
         false,
     ) {
-        action = Some(Action::Back);
+        record_action(&mut action, Action::Back);
     }
     let right = tab.translate(vec2(195. * u, 0.));
     ui.painter()
@@ -155,7 +256,7 @@ pub(super) fn keyboard(
                 u,
                 demo.selected == Some((row, col)),
             ) {
-                action = Some(Action::Key(row, col));
+                record_action(&mut action, Action::Key(row, col));
             }
         }
         y += 99. * u;
@@ -180,6 +281,7 @@ pub(super) fn keyboard(
         24. * u,
         DIM,
     );
+    if matches!(action, Some(Action::Back)) { ui.ctx().stop_dragging(); }
     Sheet {
         bottom: y + 72. * u,
         action,
@@ -199,6 +301,9 @@ fn slider(
     min: u16,
     max: u16,
     u: f32,
+    program: R5Program,
+    hold: u16,
+    first: bool,
 ) -> Option<u16> {
     let p = ui.painter_at(r);
     p.rect_filled(r, paint::radius(4. * u), CARD);
@@ -228,6 +333,11 @@ fn slider(
         .filter(|p| bounds.contains(*p));
     let candidate =
         ptr.map(|pt| model::pick_ms((pt.x - track.left()) / track.width().max(1.), min, max));
+    let finished = resp.as_ref().is_some_and(|resp| gesture_finished(
+        ui, id.with("rail"), resp,
+        TimingWitness { program, hold, area: r, hit: bounds, track, value },
+        ptr.is_some(), first,
+    ).is_some());
     let dragging = resp.as_ref().is_some_and(|r| r.dragged());
     let shown = if dragging {
         candidate.unwrap_or(value)
@@ -264,10 +374,7 @@ fn slider(
         Some(value.saturating_sub(50).max(min))
     } else if plus {
         Some(value.saturating_add(50).min(max))
-    } else if resp
-        .as_ref()
-        .is_some_and(|r| r.clicked() || r.drag_stopped())
-    {
+    } else if finished {
         candidate
     } else {
         None
@@ -275,7 +382,7 @@ fn slider(
     picked.filter(|v| *v != value)
 }
 
-fn chart(ui: &Ui, id: Id, area: Rect, u: f32, p: R5Program, hold: u16) -> Option<R5Edit> {
+fn chart(ui: &Ui, id: Id, area: Rect, u: f32, p: R5Program, hold: u16, first: bool) -> Option<R5Edit> {
     let mut edit = None;
     let painter = ui.painter_at(area);
     let names = [p.main, p.sub];
@@ -386,16 +493,19 @@ fn chart(ui: &Ui, id: Id, area: Rect, u: f32, p: R5Program, hold: u16) -> Option
                 if !hit.is_positive() {
                     continue;
                 }
-                let resp = ui.interact(hit, id.with((i, is_tail)), Sense::drag());
-                let Some(pointer) = resp
-                    .interact_pointer_pos()
-                    .filter(|pos| area.intersect(ui.clip_rect()).contains(*pos))
-                else {
-                    continue;
-                };
-                let absolute = (((pointer.x - left) / (right - left)).clamp(0., 1.)
-                    * f32::from(end))
-                .round() as u16;
+                let handle_id = id.with((i, is_tail));
+                let resp = ui.interact(hit, handle_id, Sense::drag());
+                let pointer = resp.interact_pointer_pos()
+                    .filter(|pos| area.intersect(ui.clip_rect()).contains(*pos));
+                let finished_origin = gesture_finished(ui, handle_id, &resp,
+                    TimingWitness { program: p, hold, area, hit, track: bounds, value: t },
+                    pointer.is_some(), first);
+                let Some(pointer) = pointer else { continue; };
+                let start_x = finished_origin.or_else(|| ui.input(|i| i.pointer.press_origin()).map(|p| p.x))
+                    .unwrap_or(pointer.x);
+                // Drag relative to the actual contact, not the center of the
+                // wider handle hit box. A vertical off-center drag is inert.
+                let absolute = model::drag_absolute(t, pointer.x - start_x, right - left, end);
                 let delay = if i == 0 { p.main_delay_ms } else { p.delay_ms };
                 let value = model::handle_ms(gate, hold, delay, absolute, is_tail, i == 1);
                 if resp.dragged() {
@@ -408,7 +518,7 @@ fn chart(ui: &Ui, id: Id, area: Rect, u: f32, p: R5Program, hold: u16) -> Option
                         Color32::WHITE,
                     );
                 }
-                if resp.drag_stopped() {
+                if finished_origin.is_some() && resp.drag_stopped() && edit.is_none() {
                     let old = if !is_tail {
                         delay
                     } else if i == 0 {
@@ -416,8 +526,10 @@ fn chart(ui: &Ui, id: Id, area: Rect, u: f32, p: R5Program, hold: u16) -> Option
                     } else {
                         p.duration_ms
                     };
-                    let d = i32::from(value) - i32::from(old);
-                    if d != 0 {
+                    if let Some(changed) = model::moved_handle_ms(
+                        gate, hold, delay, old, t, absolute, is_tail, i == 1,
+                    ) {
+                        let d = i32::from(changed) - i32::from(old);
                         edit = Some(match (i, is_tail) {
                             (0, false) => R5Edit::MainDelay(d),
                             (0, true) => R5Edit::MainDuration(d),
@@ -451,7 +563,7 @@ pub(super) fn timeline(
 ) -> Sheet {
     let p = p.bounded();
     let mut y = area.top();
-    let mut action = None;
+    let mut action = initial_action(ui);
     let back = Rect::from_min_size(pos2(area.right() - 150. * u, y), vec2(150. * u, 65. * u));
     if first {
         focus.current = Some(id.with("back"));
@@ -465,7 +577,7 @@ pub(super) fn timeline(
         u,
         false,
     ) {
-        action = Some(Action::Back);
+        record_action(&mut action, Action::Back);
     }
     line(
         ui.painter(),
@@ -507,7 +619,10 @@ pub(super) fn timeline(
         R5Press::Release => t!("Release commands start at release, not at initial press."),
         _ => t!("Each lane shows the actual command window in milliseconds."),
     };
-    line(ui.painter(), part(area, y, 40. * u), hint, 23. * u, DIM);
+    let hint = if p.press == R5Press::Double {
+        format!("{hint} · ≤ {} ms", model::DOUBLE_WINDOW_MS)
+    } else { hint.to_owned() };
+    line(ui.painter(), part(area, y, 40. * u), &hint, 23. * u, DIM);
     y += 44. * u;
     if let Some(edit) = chart(
         ui,
@@ -516,8 +631,9 @@ pub(super) fn timeline(
         u,
         p,
         demo.hold,
+        first,
     ) {
-        action = Some(Action::Edit(edit));
+        record_action(&mut action, Action::Edit(edit));
     }
     y += 202. * u;
     if let Some(v) = slider(
@@ -530,8 +646,11 @@ pub(super) fn timeline(
         50,
         2000,
         u,
+        p,
+        demo.hold,
+        first,
     ) {
-        action = Some(Action::Hold(v));
+        record_action(&mut action, Action::Hold(v));
     }
     y += 91. * u;
     let open = Rect::from_min_size(pos2(area.right() - 370. * u, y), vec2(370. * u, 60. * u));
@@ -544,7 +663,7 @@ pub(super) fn timeline(
         u,
         false,
     ) {
-        action = Some(Action::Open(R5Page::Trigger));
+        record_action(&mut action, Action::Open(R5Page::Trigger));
     }
     line(
         ui.painter(),
@@ -584,7 +703,7 @@ pub(super) fn timeline(
             u,
             false,
         ) {
-            action = Some(Action::Open(if i == 0 {
+            record_action(&mut action, Action::Open(if i == 0 {
                 R5Page::Main
             } else {
                 R5Page::Sub
@@ -606,9 +725,12 @@ pub(super) fn timeline(
             0,
             R5Program::MAX_MS,
             u,
+            p,
+            demo.hold,
+            first,
         ) {
             let d = i32::from(n) - i32::from(start);
-            action = Some(Action::Edit(if i == 0 {
+            record_action(&mut action, Action::Edit(if i == 0 {
                 R5Edit::MainDelay(d)
             } else {
                 R5Edit::Delay(d)
@@ -624,9 +746,12 @@ pub(super) fn timeline(
             if i == 0 { 0 } else { 50 },
             R5Program::MAX_MS,
             u,
+            p,
+            demo.hold,
+            first,
         ) {
             let d = i32::from(n) - i32::from(duration);
-            action = Some(Action::Edit(if i == 0 {
+            record_action(&mut action, Action::Edit(if i == 0 {
                 R5Edit::MainDuration(d)
             } else {
                 R5Edit::Duration(d)
@@ -646,6 +771,7 @@ pub(super) fn timeline(
         23. * u,
         if failed { Color32::LIGHT_RED } else { DIM },
     );
+    if matches!(action, Some(Action::Back)) { ui.ctx().stop_dragging(); }
     Sheet {
         bottom: y + 62. * u,
         action,
@@ -655,6 +781,97 @@ pub(super) fn timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_gap11_one_action_back_wins_over_same_pass_timing_and_navigation() {
+        let mut action = None;
+        record_action(&mut action, Action::Edit(R5Edit::MainDelay(50)));
+        record_action(&mut action, Action::Hold(350));
+        assert!(matches!(action, Some(Action::Hold(350))), "local preview beats simultaneous write");
+        record_action(&mut action, Action::Open(R5Page::Trigger));
+        assert!(matches!(action, Some(Action::Open(R5Page::Trigger))));
+        record_action(&mut action, Action::Back);
+        record_action(&mut action, Action::Open(R5Page::Sub));
+        record_action(&mut action, Action::Edit(R5Edit::Duration(50)));
+        assert!(matches!(action, Some(Action::Back)));
+    }
+
+    #[test]
+    fn w52_gap11_gesture_retires_changed_program_geometry_cancel_and_duplicate_finish() {
+        let rect = Rect::from_min_size(pos2(20., 30.), vec2(200., 50.));
+        let p = R5Program { main: R5Button::A, sub: R5Button::B, ..Default::default() };
+        let witness = TimingWitness { program: p, hold: 200, area: rect, hit: rect, track: rect, value: 0 };
+        let changed = TimingWitness { program: R5Program { sub: R5Button::X, ..p }, ..witness };
+        let shifted = TimingWitness { hit: rect.translate(vec2(1., 0.)), ..witness };
+        let mut receipt = GestureLedger::default();
+        assert!(receipt.observe(witness, 1, true, true, false, true, 42.).is_none());
+        assert!(receipt.observe(changed, 2, false, true, false, true, 42.).is_none());
+        assert!(receipt.observe(witness, 3, false, false, true, true, 42.).is_none(), "old program cannot revive");
+        assert!(receipt.observe(witness, 4, true, true, false, true, 42.).is_none());
+        assert!(receipt.observe(shifted, 5, false, false, true, true, 42.).is_none());
+        assert!(receipt.observe(witness, 6, true, true, false, true, 42.).is_none());
+        assert!(receipt.observe(witness, 7, false, true, false, false, 42.).is_none(), "cancel or leave");
+        assert!(receipt.observe(witness, 8, false, false, true, true, 42.).is_none());
+        assert!(receipt.observe(witness, 9, true, true, false, true, 42.).is_none());
+        assert!(receipt.observe(witness, 11, false, false, true, true, 42.).is_none(), "not painted in intervening frame");
+        assert!(receipt.observe(witness, 12, true, true, false, true, 42.).is_none());
+        assert_eq!(receipt.observe(witness, 13, false, false, true, true, 42.), Some(42.));
+        assert!(receipt.observe(witness, 13, false, false, true, true, 42.).is_none());
+        assert_eq!(receipt.observe(witness, 14, true, false, true, true, 42.), Some(42.), "fresh same-frame tap");
+        assert!(receipt.observe(witness, 14, true, false, true, true, 42.).is_none(), "discarded pass");
+    }
+
+    #[test]
+    fn w52_gap11_escape_beats_existing_focus_activation_in_actual_timeline() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut focus = Focus::default();
+        let id = Id::unique("w52-gap11-cancel-sheet");
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.,1080.));
+        let program = R5Program { main: R5Button::A, sub: R5Button::B, ..Default::default() };
+        let raw = egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: Some(egui::Key::Escape),
+            pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }], ..Default::default() };
+        ctx.run_ui(raw, |ui| {
+            focus.begin(ui, None, true);
+            focus.current = Some(id.with(("start", 1usize)).with("plus"));
+            assert!(matches!(timeline(ui, &mut focus, id, screen, 1., Demo::default(),
+                program, false, false).action, Some(Action::Back)));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_gap11_rail_release_requires_current_layout_and_fresh_press() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut focus = Focus::default();
+        let id = Id::unique("w52-gap11-rail");
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100., 240.));
+        let row = Rect::from_min_size(pos2(20., 30.), vec2(900.,76.));
+        let point = pos2(665., row.center().y);
+        let program = R5Program { main: R5Button::A, sub: R5Button::B, ..Default::default() };
+        let replacement = R5Program { sub: R5Button::Y, ..program };
+        let edge = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let mut frame = |events: Vec<Event>, p, first| {
+            let mut result = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    result = slider(ui, &mut focus, id, row, "Delay", 0, 0, 2000, 1.,
+                        p, 200, first);
+                }).textures_delta.clear();
+            result
+        };
+        assert_eq!(frame(vec![], program, false), None);
+        assert_eq!(frame(vec![Event::PointerMoved(point), edge(true)], program, false), None);
+        assert_eq!(frame(vec![edge(false)], replacement, false), None);
+        assert_eq!(frame(vec![], replacement, false), None);
+        assert_eq!(frame(vec![edge(true)], replacement, false), None);
+        assert!(frame(vec![edge(false)], replacement, false).is_some_and(|ms| ms > 0 && ms < 2000));
+    }
+
     #[test]
     fn w196_gap11_preview_slider_and_persistent_track_emit_distinct_actions() {
         let ctx = egui::Context::default();
@@ -669,7 +886,7 @@ mod tests {
         };
         let mut run = |target: Id| {
             let mut action = None;
-            let _ = ctx.run_ui(
+            ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -690,7 +907,7 @@ mod tests {
                     )
                     .action;
                 },
-            );
+            ).textures_delta.clear();
             action
         };
         assert!(matches!(
@@ -716,7 +933,7 @@ mod tests {
         let id = Id::unique("gap11-fixture");
         let mut picked = None;
         for (first, go, key) in [(true, false, (0usize, 0usize)), (false, true, (5, 1))] {
-            let _ = ctx.run_ui(
+            ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -731,7 +948,7 @@ mod tests {
                         picked = Some((r, c));
                     }
                 },
-            );
+            ).textures_delta.clear();
             assert_eq!(focus.current, Some(id.with(key)));
         }
         assert_eq!(picked, Some((5, 1)));
