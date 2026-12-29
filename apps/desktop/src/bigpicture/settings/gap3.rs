@@ -859,21 +859,158 @@ pub(super) mod inventory {
         }
     }
 
-    // No implicit scan, pairing or radio change. Take the user to the real
-    // Bluetooth page; that page owns its scan controls and hardware checks.
-    fn open_add(bp: &mut BigPicture) {
-        if !inventory_root(bp) { return; }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct AddControllerScope {
+        page_epoch: u64,
+        arrived: u64,
+        viewport: egui::ViewportId,
+        account: Option<model::SteamId>,
+        login_epoch: u64,
+    }
+
+    impl AddControllerScope {
+        fn current(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Self {
+            Self { page_epoch: bp.page_focus_epoch, arrived: bp.page_since.to_bits(),
+                viewport: ctx.viewport_id(), account: crate::bigpicture::identity::viewer(&f.app.state),
+                login_epoch: f.app.state.launch_epoch }
+        }
+        fn same_page(self, bp: &BigPicture) -> bool {
+            self.page_epoch == bp.page_focus_epoch && self.arrived == bp.page_since.to_bits()
+                && self.viewport == egui::ViewportId::ROOT
+                && bp.is_steam_skin() && !bp.in_game() && bp.page() == Page::Settings
+        }
+    }
+
+    pub(in crate::bigpicture::settings) struct AddControllerVisit {
+        scope: AddControllerScope,
+        parent: HubBookmark,
+        focus_pending: bool,
+    }
+
+    fn bluetooth_row(key: &str) -> Id {
+        Id::unique(("bp-set-row", BLUETOOTH, key))
+    }
+
+    // No implicit scan, pairing or radio change. Take the user into the
+    // actual managed Bluetooth action body, preserving the original inventory
+    // bookmark. The real Bluetooth page still owns all hardware actions.
+    fn open_add(bp: &mut BigPicture, scope: AddControllerScope) {
+        if !inventory_root(bp) || bp.settings.gap18_advanced_parent.is_some()
+            || !scope.same_page(bp)
+            || bp.focus.current != Some(controller_calibration_row_id(ADD))
+            || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+        { return; }
+        let parent = hub_bookmark(bp);
+        bp.focus.take_press();
+        bp.focus.clear_page_geometry();
         bp.settings.open_at(BLUETOOTH);
-        bp.focus.current = Some(nav_id(BLUETOOTH));
+        bp.settings.add_controller_visit = Some(AddControllerVisit { scope, parent, focus_pending: true });
+        // Read-only recovery is always the initial safe target until the
+        // actual live row projection says Scan or an explicit Off toggle is available.
+        let row = bluetooth_row("bt-refresh");
+        bp.focus.current = Some(row);
         bp.focus.by_pointer = false;
+        bp.settings.last_focus = Some(row);
+        bp.settings.last_row_index = None;
+        bp.settings.rows_paused = None;
+        bp.settings.pending_step = None;
+        bp.settings.bluetooth_transition_focus = Some((row, None));
         let scroll = bp.scroller("rows");
         scroll.pos = 0.;
         scroll.target = 0.;
     }
 
+    fn add_focus_target(rows: &[Row]) -> Option<Id> {
+        // Raw Bluetooth rows are already projected from a fresh adapter
+        // snapshot. Unknown/off/blocked recovery removes the scan action.
+        // Never derive hardware state from cached device names or row order.
+        let has_button = |wanted: &str| rows.iter().any(|row| matches!(row,
+            Row::Button { key, .. } if key == wanted));
+        if has_button("bt-scan") {
+            return Some(bluetooth_row("bt-scan"));
+        }
+        if rows.iter().any(|row| matches!(row,
+            Row::Toggle { key, enabled: true, on: false, .. } if key == "bt-power"))
+        {
+            // Focus is not consent. A separate explicit A/touch must spend
+            // the original power row's own current snapshot guard.
+            return Some(bluetooth_row("bt-power"));
+        }
+        has_button("bt-refresh").then(|| bluetooth_row("bt-refresh"))
+    }
+
+    fn prepare_add_focus(bp: &mut BigPicture, scope: AddControllerScope, enabled: bool, rows: &[Row]) {
+        if bp.settings.add_controller_visit.as_ref().is_some_and(|visit|
+            visit.scope != scope || !scope.same_page(bp) || bp.settings.section != BLUETOOTH)
+        {
+            bp.settings.add_controller_visit = None;
+            return;
+        }
+        if !enabled || !bp.settings.add_controller_visit.as_ref().is_some_and(|visit| visit.focus_pending) {
+            return;
+        }
+        let row = add_focus_target(rows).unwrap_or_else(|| nav_id(BLUETOOTH));
+        if let Some(visit) = bp.settings.add_controller_visit.as_mut() { visit.focus_pending = false; }
+        // The incoming command belonged to Add, not this newly registered row.
+        // Focus only once; later adapter refreshes must not steal the user's focus.
+        bp.focus.take_press();
+        bp.focus.redirect_direction(row);
+        bp.settings.last_focus = Some(row);
+        bp.settings.last_row_index = None;
+        bp.settings.rows_paused = None;
+        bp.settings.pending_step = None;
+    }
+
+    pub(in crate::bigpicture::settings) fn observe_add_rows(
+        bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, steam_skin: bool, rows: &[Row],
+    ) {
+        let scope = AddControllerScope::current(bp, f, ctx);
+        let enabled = steam_skin && !f.app.exiting && !f.app.demo
+            && super::super::super::handoff::focused(ctx) && !ctx.will_discard()
+            && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog
+            && !bp.osk_open() && bp.settings.bluetooth_overview_parent.is_none()
+            && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !f.app.overlay.is_visible() && f.app.launch_popup.is_none()
+            && bp.settings.eject_confirm.is_none() && bp.settings.signout_guard.is_none()
+            && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings);
+        prepare_add_focus(bp, scope, enabled, rows);
+    }
+
+    pub(in crate::bigpicture::settings) fn back_add(bp: &mut BigPicture) -> bool {
+        let Some(visit) = bp.settings.add_controller_visit.as_ref() else { return false };
+        if !visit.scope.same_page(bp) || bp.settings.section != BLUETOOTH {
+            bp.settings.add_controller_visit = None;
+            return false;
+        }
+        if bp.menu.is_some() || bp.quick_access.is_some() || bp.launch_dialog
+            || bp.osk_open() || bp.settings.bluetooth_overview_parent.is_some()
+            || bp.pin_modal_open() || bp.is_lock_screen_active()
+            || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
+            || bp.settings.eject_confirm.is_some() || bp.settings.signout_guard.is_some()
+            || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+        {
+            return false;
+        }
+        let Some(visit) = bp.settings.add_controller_visit.take() else { return false };
+        // Same normal section departure as the rail, including retiring any
+        // explicitly started scan. No new command, device or synthetic row.
+        bp.focus.take_press();
+        bp.focus.clear_page_geometry();
+        bp.settings.open_at(CONTROLLER);
+        hub_focus(bp, ADD, Some(visit.parent));
+        apply_controller_calibration_transition(bp);
+        true
+    }
+
     pub(in crate::bigpicture::settings) fn root_actions() -> [Row; 2] {
         [
-            action_row(ADD, "", t!("Add a controller"), act(|bp, _, _| open_add(bp))),
+            action_row(ADD, "", t!("Add a controller"), act(|bp, f, ctx| {
+                if !f.app.exiting && !f.app.demo && super::super::super::handoff::focused(ctx) && !ctx.will_discard() {
+                    open_add(bp, AddControllerScope::current(bp, f, ctx));
+                    ctx.request_repaint();
+                }
+            })),
             action_row(ADVANCED, "", title(), act(|bp, _, _| enter(bp))),
         ]
     }
@@ -903,7 +1040,9 @@ pub(super) mod inventory {
 
     pub(in crate::bigpicture::settings) fn action<'a>(key: &str, label: &'a str) -> Option<(&'a str, &'static str)> {
         match key {
-            ADD => Some((label, t!("Bluetooth settings"))),
+            // The public controller inventory presents one Add Controller
+            // button, not a settings-navigation button.
+            ADD => Some(("", t!("Add a controller"))),
             key if key.starts_with("ctrl-w13-device-") => Some((label, t!("Details"))),
             ADVANCED => Some((label, t!("Show advanced settings"))),
             _ => None,
@@ -920,6 +1059,10 @@ pub(super) mod inventory {
             apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
             bp.sync_skin_with_ctx(&ctx);
             bp
+        }
+        fn synthetic_scope(bp: &BigPicture) -> AddControllerScope {
+            AddControllerScope { page_epoch: bp.page_focus_epoch, arrived: bp.page_since.to_bits(),
+                viewport: egui::ViewportId::ROOT, account: Some(42), login_epoch: 7 }
         }
         fn keys(rows: &[Row]) -> Vec<&str> {
             rows.iter().map(|r| match r {
@@ -983,10 +1126,142 @@ pub(super) mod inventory {
             restore_flat(&mut bp);
             apply_controller_calibration_transition(&mut bp);
             assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-refresh")));
-            open_add(&mut bp);
+            bp.focus.current = Some(controller_calibration_row_id(ADD));
+            let scope = synthetic_scope(&bp);
+            open_add(&mut bp, scope);
             assert_eq!(bp.settings.section, BLUETOOTH);
-            assert_eq!(bp.focus.current, Some(nav_id(BLUETOOTH)));
+            assert_eq!(bp.focus.current, Some(bluetooth_row("bt-refresh")));
             assert!(bp.settings.bt_scan.is_none());
+            assert!(bp.settings.bt_rx.is_none());
+            assert!(consume_active_settings_back(&mut bp));
+            assert_eq!(bp.settings.section, CONTROLLER);
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(ADD)));
+            assert!(bp.settings.add_controller_visit.is_none());
+        }
+
+        fn route_rows(power: Option<(bool, bool)>, can_scan: bool) -> Vec<Row> {
+            let never = || act(|_, _, _| panic!("navigation must never dispatch a Bluetooth action"));
+            let mut rows = vec![];
+            if let Some((on, enabled)) = power {
+                rows.push(toggle_enabled("bt-power", "Bluetooth", "", on, enabled, never()));
+            }
+            if can_scan { rows.push(action_row("bt-scan", "", "Scan", never())); }
+            rows.push(action_row("bt-refresh", "", "Refresh", never()));
+            rows
+        }
+
+        #[test]
+        fn w52_add_controller_routes_real_actions_once_and_restores_bookmark() {
+            for (power, can_scan, expected) in [
+                (Some((true, true)), true, "bt-scan"),
+                (Some((false, true)), false, "bt-power"),
+                (Some((false, false)), false, "bt-refresh"),
+                (None, false, "bt-refresh"),
+            ] {
+                let mut bp = root();
+                let scope = synthetic_scope(&bp);
+                let add = controller_calibration_row_id(ADD);
+                bp.focus.current = Some(add);
+                bp.settings.last_row_index = Some(6);
+                bp.scroller("rows").pos = 37.0;
+                bp.scroller("rows").target = 42.0;
+                open_add(&mut bp, scope);
+                assert_eq!(bp.focus.current, Some(bluetooth_row("bt-refresh")));
+                assert_eq!(bp.settings.section, BLUETOOTH);
+                assert!(bp.settings.bt_scan.is_none() && bp.settings.bt_rx.is_none());
+                assert!(bp.settings.bt_pair_session.is_none());
+                let rows = route_rows(power, can_scan);
+                prepare_add_focus(&mut bp, scope, false, &rows);
+                assert_eq!(bp.focus.current, Some(bluetooth_row("bt-refresh")), "covered pass cannot move focus");
+                prepare_add_focus(&mut bp, scope, true, &rows);
+                assert_eq!(bp.focus.current, Some(bluetooth_row(expected)));
+                assert_eq!(bp.settings.last_focus, bp.focus.current);
+                let user_choice = bluetooth_row("bt-refresh");
+                bp.focus.current = Some(user_choice);
+                prepare_add_focus(&mut bp, scope, true, &route_rows(Some((true, true)), true));
+                assert_eq!(bp.focus.current, Some(user_choice), "later probe cannot steal selected focus");
+                assert!(bp.settings.bt_scan.is_none() && bp.settings.bt_rx.is_none());
+                assert!(consume_active_settings_back(&mut bp));
+                assert_eq!(bp.settings.section, CONTROLLER);
+                assert_eq!(bp.focus.current, Some(add));
+                assert_eq!(bp.settings.last_row_index, Some(6));
+                assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (37.0, 42.0));
+                assert!(!back_add(&mut bp), "the original entry can return only once");
+            }
+        }
+
+        #[test]
+        fn w52_add_controller_retires_stale_login_and_does_not_own_plain_bluetooth() {
+            let mut bp = root();
+            let scope = synthetic_scope(&bp);
+            open_add(&mut bp, scope);
+            assert_eq!(bp.settings.section, CONTROLLER, "another row cannot invoke Add");
+            let add = controller_calibration_row_id(ADD);
+            bp.focus.current = Some(add);
+            open_add(&mut bp, scope);
+            let other = AddControllerScope { login_epoch: scope.login_epoch + 1, ..scope };
+            prepare_add_focus(&mut bp, other, true, &route_rows(Some((true, true)), true));
+            assert!(bp.settings.add_controller_visit.is_none());
+            assert_eq!(bp.focus.current, Some(bluetooth_row("bt-refresh")));
+            assert!(!back_add(&mut bp));
+            bp.settings.open_at(CONTROLLER);
+            bp.focus.current = Some(add);
+            open_add(&mut bp, scope);
+            bp.settings.open_at(CONTROLLER);
+            prepare_add_focus(&mut bp, scope, true, &[]);
+            assert!(bp.settings.add_controller_visit.is_none());
+            bp.settings.open_at(BLUETOOTH);
+            assert!(!back_add(&mut bp), "ordinary Bluetooth rail navigation has no Add bookmark");
+        }
+
+        #[test]
+        fn w52_add_controller_native_body_accepts_a_or_fresh_touch_at_each_scale() {
+            use crate::bigpicture::settings::dropdowns::{W21BodyActivation, W21BodyInput};
+            let id = controller_calibration_row_id(ADD);
+            for scale in [1.0_f32, 1.25, 1.5] {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 500.0));
+                let row = Rect::from_min_size(pos2(310.0, 120.0), vec2(550.0, 64.0 * scale));
+                let field = gap18_inventory_field(row, scale, None).expect("Add action field");
+                assert!(field.button.is_positive() && row.contains_rect(field.button));
+                assert!(field.title.right() <= field.button.left());
+                assert_eq!(action(ADD, "old label"), Some(("", t!("Add a controller"))));
+                for touch in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut bp = root();
+                    bp.focus.current = Some(id);
+                    let scope = synthetic_scope(&bp);
+                    let mut frame = |confirm, events| {
+                        let mut accepted = false;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
+                            |ui| {
+                                bp.focus.begin(ui, None, confirm);
+                                let input = W21BodyInput { native: true, active: true, scrolling: false,
+                                    direction: None, clip: screen, reveal: std::cell::Cell::new(None) };
+                                let hit = input.focus_item(&mut bp.focus, ui, id, row, screen);
+                                let activation = input.activate(ui, id, &hit, row, Some(field.button));
+                                accepted |= activation != W21BodyActivation::None;
+                                bp.focus.end(&[], id);
+                            });
+                        out.textures_delta.clear();
+                        if accepted { open_add(&mut bp, scope); }
+                        accepted
+                    };
+                    let pointer = |pressed| vec![
+                        egui::Event::PointerMoved(field.button.center()),
+                        egui::Event::PointerButton { pos: field.button.center(), button: egui::PointerButton::Primary,
+                            pressed, modifiers: egui::Modifiers::NONE },
+                    ];
+                    assert!(!frame(false, vec![]));
+                    if touch { assert!(!frame(false, pointer(true))); }
+                    assert!(frame(!touch, if touch { pointer(false) } else { vec![] }));
+                    assert_eq!(bp.settings.section, BLUETOOTH);
+                    assert!(bp.settings.bt_scan.is_none() && bp.settings.bt_rx.is_none());
+                    assert!(bp.settings.bt_pair_session.is_none());
+                    assert!(back_add(&mut bp));
+                    assert_eq!(bp.focus.current, Some(id));
+                }
+            }
         }
     }
 }

@@ -416,6 +416,8 @@ pub struct SettingsState {
     storage_return_expected: Option<Id>,
     bluetooth_overview_parent: Option<BluetoothOverviewParent>,
     bluetooth_transition_focus: Option<(Id, Option<usize>)>,
+    // A local controller-to-Bluetooth navigation lease; no radio permission.
+    add_controller_visit: Option<gap18_inventory::AddControllerVisit>,
     controller_hub: Option<ControllerHub>,
     gap18_advanced_parent: Option<HubBookmark>,
     controller_calibration_parent: Option<ControllerCalibrationParent>,
@@ -770,7 +772,11 @@ pub(super) fn gap7_unit(bp: &mut BigPicture, ctx: &egui::Context, f: &Frame) -> 
 }
 
 fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
-    SettingsPageLayout::rows(bp, f, ctx, steam_skin, _gap2_system)
+    let rows = SettingsPageLayout::rows(bp, f, ctx, steam_skin, _gap2_system);
+    // The existing managed Bluetooth builder remains the sole producer of
+    // actual power/scan/refresh rows. The Add route can only focus one of them.
+    gap18_inventory::observe_add_rows(bp, f, ctx, steam_skin, &rows);
+    rows
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -844,6 +850,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         || close_storage_details(bp)
         || SettingsPageLayout::close_display_color_readout(bp)
         || close_network_details(bp) || close_bluetooth_overview(bp)
+        || gap18_inventory::back_add(bp)
         || navigate_controller_panel(bp, false) || back_hub(bp) || gap18_inventory::back(bp) || consume_themes_back(bp)
         || (matches!(bp.page(), Page::Settings)
             && super::quick_access::steam_offline_switch::cancel_settings_review(bp))
