@@ -999,14 +999,13 @@ fn spawn_tracked_render_child(
 ) -> std::io::Result<Child> {
     let claimed = bind_launch_generation(cmd, app, grant);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let policy = claimed.and_then(|_| {
-        odin_display::is_dedicated_wayland_session()
-            .then(|| origin.classified(cmd, |key| std::env::var_os(key))).flatten()
-    });
+    let native_grant = claimed.filter(|_| odin_display::is_dedicated_wayland_session());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let policy = native_grant.and_then(|_| origin.classified(cmd, |key| std::env::var_os(key)));
     match cmd.spawn() {
         Ok(child) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if let (Some(grant), Some(policy)) = (claimed, policy) {
+            if let Some(grant) = native_grant {
                 managed_render_launch::record_spawn(grant, child.id(), policy, origin.resolution(), origin.allow_tearing());
             }
             Ok(child)
@@ -1063,6 +1062,29 @@ pub fn managed_render_policy(
     {
         let _ = (owner, login, app, playing_revision, peer_pid, peer_start_ticks);
         None
+    }
+}
+
+impl crate::Client {
+    /// Read-only proof that the exact process belongs to this confirmed managed
+    /// native launch. This does not grant audio or render permission. Callers
+    /// must use kernel-attested peer identity and recheck on any actual write.
+    /// Missing, retired and unsupported targets return false.
+    pub fn verify_managed_launch_process(
+        owner: u64, login_epoch: u64, app_id: AppId, playing_revision: u64,
+        peer_pid: u32, peer_start_ticks: u64,
+    ) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            managed_render_launch::verify_process(
+                owner, login_epoch, app_id, playing_revision, peer_pid, peer_start_ticks,
+            )
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let _ = (owner, login_epoch, app_id, playing_revision, peer_pid, peer_start_ticks);
+            false
+        }
     }
 }
 
@@ -1364,9 +1386,26 @@ mod managed_render_launch {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Ticket {
-        expected: View, base: u64, root: Process, policy: Policy,
+        expected: View, base: u64, root: Process, policy: Option<Policy>,
         allow_tearing: bool,
         resolution: Option<ManagedResolutionLimit>, frame_limit: Option<LaunchFrameLimitSource>,
+        spawned_at: Instant,
+    }
+
+    // Only the fresh spawn-to-confirmation handoff has a deadline. A long
+    // running game remains eligible only while the exact live lineage and
+    // current ticket can be revalidated; elapsed game time is not liveness.
+    const LAUNCH_PROCESS_START_TTL: Duration = Duration::from_secs(30);
+
+    fn verify_stable_process(
+        ticket: impl Fn() -> Option<Ticket>, pid: u32, birth: u64,
+        read: impl Fn(u32) -> Option<Process>,
+    ) -> bool {
+        if pid <= 1 || birth == 0 { return false; }
+        let Some(current) = ticket() else { return false; };
+        in_lineage(current.root, pid, birth, &read)
+            && read(current.root.pid) == Some(current.root)
+            && ticket() == Some(current)
     }
 
     // Carries the exact submitted child, login and playing revision. A repeated
@@ -1419,6 +1458,7 @@ mod managed_render_launch {
         issued: Option<LaunchGeneration>,
         pending: Option<Ticket>,
         active: Option<Ticket>,
+        active_process_confirmed: bool,
         resolution_serial: u64,
         resolution_watch: Option<ResolutionWatch>,
     }
@@ -1426,7 +1466,7 @@ mod managed_render_launch {
     impl Book {
         const fn new() -> Self {
             Self { view: None, retired_session: None, issued: None, pending: None, active: None,
-                resolution_serial: 0, resolution_watch: None }
+                active_process_confirmed: false, resolution_serial: 0, resolution_watch: None }
         }
         fn forget_grant(&mut self) {
             if let Some(grant) = self.issued.take() {
@@ -1450,20 +1490,47 @@ mod managed_render_launch {
             self.register_with_resolution(grant, root, policy, None, None, false);
         }
 
+        #[cfg(test)]
         fn register_with_resolution(&mut self, grant: &LaunchGeneration, root: Process, policy: Policy,
             resolution: Option<ManagedResolutionLimit>, frame_limit: Option<LaunchFrameLimitSource>, allow_tearing: bool) {
+            self.register_ticket(
+                grant, root, Some(ClassifiedPolicy { eligibility: policy, frame_limit }),
+                resolution, allow_tearing, Instant::now(),
+            );
+        }
+
+        fn register_claimed(&mut self, grant: &LaunchGeneration, root: Process, policy: Option<ClassifiedPolicy>,
+            resolution: Option<ManagedResolutionLimit>, allow_tearing: bool, now: Instant) {
+            use std::sync::atomic::Ordering;
+            if root.pid <= 1 || root.birth == 0 || grant.claim.load(Ordering::Acquire) != super::LAUNCH_CLAIMED {
+                return;
+            }
+            self.register_ticket(grant, root, policy, resolution, allow_tearing, now);
+        }
+
+        fn register_ticket(&mut self, grant: &LaunchGeneration, root: Process, policy: Option<ClassifiedPolicy>,
+            resolution: Option<ManagedResolutionLimit>, allow_tearing: bool, now: Instant) {
             let Some(view) = self.view else { return; };
             if self.issued.as_ref() != Some(grant) || grant.login == 0
                 || view.owner != grant.owner || view.login != grant.login
                 || view.revision != grant.base_revision || self.pending.is_some() {
                 return;
             }
+            let (policy, resolution, frame_limit, allow_tearing) = match policy {
+                Some(p) => (Some(p.eligibility), resolution, p.frame_limit, allow_tearing),
+                None => (None, None, None, false),
+            };
             self.pending = Some(Ticket {
                 expected: View { playing: Some(grant.app), revision: grant.revision, ..view },
                 base: grant.base_revision, root, policy, resolution, frame_limit, allow_tearing,
+                spawned_at: now,
             });
         }
         fn advance(&mut self, before: View, after: Option<View>, started: Option<AppId>, cancelled: Option<AppId>, reset: bool) {
+            self.advance_at(before, after, started, cancelled, reset, Instant::now());
+        }
+        fn advance_at(&mut self, before: View, after: Option<View>, started: Option<AppId>,
+            cancelled: Option<AppId>, reset: bool, now: Instant) {
             if reset && before.owner != 0 && before.login != 0 {
                 self.retired_session = Some((before.owner, before.login));
             }
@@ -1475,6 +1542,8 @@ mod managed_render_launch {
             }
             if let Some(ticket) = self.pending {
                 if started == ticket.expected.playing && after == Some(ticket.expected) && before.revision == ticket.base {
+                    self.active_process_confirmed = now.checked_duration_since(ticket.spawned_at)
+                        .is_some_and(|age| age < LAUNCH_PROCESS_START_TTL);
                     self.active = self.pending.take();
                 } else if after != Some(before) || cancelled == ticket.expected.playing
                     || started.is_some() {
@@ -1486,8 +1555,13 @@ mod managed_render_launch {
                 self.forget_grant();
             }
             self.active = self.active.filter(|ticket| after == Some(ticket.expected));
+            self.active_process_confirmed &= self.active.is_some();
             self.clear_stale_resolution();
             self.view = after;
+        }
+        fn process_ticket(&self, scope: View) -> Option<Ticket> {
+            if !self.active_process_confirmed || self.view != Some(scope) { return None; }
+            self.active.filter(|ticket| ticket.expected == scope)
         }
         fn retire(&mut self, root: Process) {
             let not_same = |t: &Ticket| (t.root.pid, t.root.birth) != (root.pid, root.birth);
@@ -1496,6 +1570,7 @@ mod managed_render_launch {
                 self.forget_grant();
             }
             self.active = self.active.filter(not_same);
+            self.active_process_confirmed &= self.active.is_some();
             self.clear_stale_resolution();
         }
 
@@ -1852,6 +1927,94 @@ mod managed_render_launch {
         }
 
         #[test]
+        fn w52_unclassified_native_launch_attests_only_the_confirmed_exact_process() {
+            let now = Instant::now();
+            let open = view(17, 30, None, 10);
+            let active = view(17, 30, Some(7), 11);
+            let root = identity(10, 3, 7, 100);
+            let peer = identity(12, 10, 9, 100);
+            let read = |pid| [root, peer].into_iter().find(|p| p.pid == pid);
+            let mut b = Book::new();
+            b.advance_at(open, Some(open), None, None, false, now);
+            let issued = grant(open, 7);
+            b.issue(&issued);
+            let dormant_limit = Some(ManagedResolutionLimit {
+                width: 1280, height: 800, allow_internal: false,
+            });
+            b.register_claimed(&issued, root, None, dormant_limit, true, now);
+            assert!(b.pending.is_none()); // A ticket issued, but not claimed at spawn.
+            let mut cmd = Command::new("fixture-never-spawned");
+            assert!(super::super::bind_launch_generation(&mut cmd, 7, Some(&issued)).is_some());
+            b.register_claimed(&issued, root, None, dormant_limit, true, now);
+            assert!(super::super::bind_launch_generation(&mut cmd, 7, Some(&issued)).is_none());
+            b.register_claimed(&issued, identity(20, 3, 9, 100), None, None, true, now);
+            let pending = b.pending.unwrap();
+            assert_eq!(pending.root, root); // Never replace a claimed root.
+            assert_eq!((pending.policy, pending.resolution, pending.frame_limit, pending.allow_tearing),
+                (None, None, None, false));
+            assert!(TearingLaunch::capture(&b, 17, 30, 7, root).is_none());
+            assert!(!verify_stable_process(|| b.process_ticket(active), peer.pid, peer.birth, read));
+            b.advance_at(open, Some(active), Some(7), None, false, now + Duration::from_secs(1));
+            assert!(verify_stable_process(|| b.process_ticket(active), peer.pid, peer.birth, read));
+            assert!(!verify_stable_process(|| b.process_ticket(active), peer.pid, 10, read));
+            assert!(!verify_stable_process(|| b.process_ticket(view(18, 30, Some(7), 11)), peer.pid, peer.birth, read));
+            assert!(!verify_stable_process(|| b.process_ticket(view(17, 31, Some(7), 11)), peer.pid, peer.birth, read));
+            assert!(!verify_stable_process(|| b.process_ticket(view(17, 30, Some(8), 11)), peer.pid, peer.birth, read));
+            assert!(!verify_stable_process(|| b.process_ticket(view(17, 30, Some(7), 10)), peer.pid, peer.birth, read));
+            let other_uid = identity(12, 10, 9, 101);
+            assert!(!verify_stable_process(|| b.process_ticket(active), peer.pid, peer.birth, |pid|
+                [root, other_uid].into_iter().find(|p| p.pid == pid)));
+            let replacement = identity(10, 3, 8, 100);
+            assert!(!verify_stable_process(|| b.process_ticket(active), peer.pid, peer.birth, |pid|
+                [replacement, peer].into_iter().find(|p| p.pid == pid)));
+            let calls = std::cell::Cell::new(0);
+            assert!(!verify_stable_process(|| {
+                calls.set(calls.get() + 1);
+                b.process_ticket(active).filter(|_| calls.get() == 1)
+            }, peer.pid, peer.birth, read));
+            assert_eq!(calls.get(), 2); // Revocation between the two snapshots.
+            b.retire(root);
+            assert!(b.process_ticket(active).is_none());
+        }
+
+        #[test]
+        fn w52_launch_process_proof_expires_before_start_or_on_reconnect_and_relaunch() {
+            let now = Instant::now();
+            let open = view(17, 30, None, 10);
+            let active = view(17, 30, Some(7), 11);
+            let root = identity(10, 3, 7, 100);
+            let make_pending = || {
+                let mut b = Book::new();
+                b.advance_at(open, Some(open), None, None, false, now);
+                let issued = grant(open, 7);
+                b.issue(&issued);
+                let mut cmd = Command::new("fixture-never-spawned");
+                super::super::bind_launch_generation(&mut cmd, 7, Some(&issued)).unwrap();
+                b.register_claimed(&issued, root, None, None, false, now);
+                b
+            };
+            let mut late = make_pending();
+            late.advance_at(open, Some(active), Some(7), None, false, now + LAUNCH_PROCESS_START_TTL);
+            assert!(late.process_ticket(active).is_none());
+            let mut cancelled = make_pending();
+            cancelled.advance_at(open, Some(open), None, Some(7), false, now);
+            cancelled.advance_at(open, Some(active), Some(7), None, false, now);
+            assert!(cancelled.process_ticket(active).is_none());
+            let mut disconnect = make_pending();
+            disconnect.advance_at(open, Some(active), Some(7), None, false, now);
+            assert!(disconnect.process_ticket(active).is_some());
+            disconnect.advance_at(active, Some(active), None, None, true, now);
+            disconnect.advance_at(active, Some(active), Some(7), None, false, now);
+            assert!(disconnect.process_ticket(active).is_none());
+            let mut relaunch = make_pending();
+            relaunch.advance_at(open, Some(active), Some(7), None, false, now);
+            let stopped = view(17, 30, None, 12);
+            relaunch.advance_at(active, Some(stopped), None, None, false, now);
+            relaunch.advance_at(stopped, Some(view(17, 30, Some(7), 13)), Some(7), None, false, now);
+            assert!(relaunch.process_ticket(view(17, 30, Some(7), 13)).is_none());
+        }
+
+        #[test]
         fn w19_render_launch_requires_live_same_uid_birth_and_strict_lineage() {
             let root = identity(10, 3, 7, 100);
             let middle = identity(11, 10, 8, 100);
@@ -1899,12 +2062,10 @@ mod managed_render_launch {
     pub(super) fn note_issued(grant: &LaunchGeneration) { book().issue(grant); }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(super) fn record_spawn(grant: &LaunchGeneration, child: u32, policy: ClassifiedPolicy,
+    pub(super) fn record_spawn(grant: &LaunchGeneration, child: u32, policy: Option<ClassifiedPolicy>,
         resolution: Option<ManagedResolutionLimit>, allow_tearing: bool) {
-        let Some(root) = process(child) else { return; };
-        if grant.claim.load(std::sync::atomic::Ordering::Acquire) == super::LAUNCH_CLAIMED {
-            book().register_with_resolution(grant, root, policy.eligibility, resolution, policy.frame_limit, allow_tearing);
-        }
+        let Some(root) = process(child).filter(|root| root.parent == std::process::id()) else { return; };
+        book().register_claimed(grant, root, policy, resolution, allow_tearing, Instant::now());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1946,7 +2107,7 @@ mod managed_render_launch {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn policy(owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64) -> Option<Policy> {
-        Some(verified_ticket(owner, login, app, revision, pid, birth)?.policy)
+        verified_ticket(owner, login, app, revision, pid, birth)?.policy
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1957,9 +2118,15 @@ mod managed_render_launch {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn verify_process(owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64) -> bool {
+        let scope = View { owner, login, playing: Some(app), revision };
+        verify_stable_process(|| BOOK.lock().ok()?.process_ticket(scope), pid, birth, process)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn verified_ticket(owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64) -> Option<Ticket> {
         let scope = View { owner, login, playing: Some(app), revision };
-        let ticket = book().active.filter(|t| t.expected == scope)?;
+        let ticket = book().active.filter(|t| t.expected == scope && t.policy.is_some())?;
         // Do not hold the state lock during proc reads. Verify the exact same
         // ticket is still live before returning the classified policy.
         if !in_lineage(ticket.root, pid, birth, process) { return None; }
