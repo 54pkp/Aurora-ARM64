@@ -6,6 +6,7 @@
 //! data model and never performs automatic sysfs writes.
 
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 /// Minimum allowed soft-pull threshold for dual-stage triggers.
 pub const SOFT_PULL_MIN: f32 = 0.05;
@@ -171,6 +172,132 @@ impl PulseFeedback {
 /// hardware model. The stamp also fences late driver completion callbacks.
 pub(super) type PulseStamp = u64;
 
+/// A capability for one admitted Settings pulse. The connection ID is the
+/// producer's per-open route, never a display name, VID/PID or virtual slot.
+/// The private stamp prevents one UI visit from reading/canceling another.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DiagnosticPulseTicket {
+    id: String,
+    stamp: PulseStamp,
+    requested_at: Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DiagnosticPulseScope {
+    name: String,
+    backend: &'static str,
+    transport: super::ConnectionKind,
+    ids: (u16, u16),
+    generation: Option<(u32, Instant)>,
+}
+
+fn live_pulse_generation(id: &str) -> Option<(u32, Instant)> {
+    let roster = super::ACTION_INPUT_DEVICES.get()?.lock().ok()?;
+    roster.continuous_route(id, Instant::now())
+}
+
+/// Matches the same policy used for probe dispatch, including the global
+/// override. A per-device profile cannot override a revoked global permit.
+pub fn diagnostic_pulse_allowed(pad: &super::DetectedController) -> bool {
+    if !pad.has_rumble || pad.id.trim().is_empty() || pad.backend == "sysfs" {
+        return false;
+    }
+    diagnostic_rumble_enabled(pad.vendor_id, pad.product_id, &pad.name)
+}
+
+/// Read the saved permissions and intensity; this does not probe hardware.
+pub fn diagnostic_rumble_enabled(vendor: u16, product: u16, name: &str) -> bool {
+    let key = super::device_calibration_key(vendor, product, name);
+    let enabled = {
+        let settings = super::settings_lock().lock().unwrap_or_else(|e| e.into_inner());
+        settings.calibration.rumble_enabled && settings.calibration_for(&key).rumble_enabled
+    };
+    diagnostic_gain_allowed(enabled, super::ergonomics().rumble)
+}
+
+fn diagnostic_gain_allowed(enabled: bool, rumble: RumbleConfig) -> bool {
+    enabled && rumble.test_motors(enabled) != (0, 0)
+}
+
+impl DiagnosticPulseScope {
+    fn from_observation(pad: &super::DetectedController, observed_generation: Option<u32>) -> Option<Self> {
+        let generation = live_pulse_generation(&pad.id);
+        if generation.map(|(generation, _)| generation) != observed_generation {
+            return None;
+        }
+        Some(Self {
+            name: pad.name.clone(),
+            backend: pad.backend,
+            transport: pad.connection,
+            ids: (pad.vendor_id, pad.product_id),
+            generation,
+        })
+    }
+
+    fn matches(&self, pad: &super::DetectedController) -> bool {
+        self.name == pad.name && self.backend == pad.backend && self.transport == pad.connection
+            && self.ids == (pad.vendor_id, pad.product_id)
+    }
+
+    fn is_current(&self, id: &str) -> bool {
+        {
+            let snapshot = super::snapshot_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let mut matches = snapshot.controllers.iter().filter(|pad| pad.id == id && pad.backend != "sysfs");
+            let Some(pad) = matches.next() else { return false; };
+            if matches.next().is_some() || !pad.has_rumble || !self.matches(pad) {
+                return false;
+            }
+        }
+        // The portable fallback still carries the producer's per-open ID;
+        // a published route must also retain its actual continuous generation.
+        live_pulse_generation(id) == self.generation
+            && diagnostic_rumble_enabled(self.ids.0, self.ids.1, &self.name)
+    }
+}
+
+/// Queue against the exact observed endpoint and return the actual queue ticket.
+/// This starts neither a new route nor a second hardware writer.
+pub fn request_diagnostic_pulse(
+    pad: &super::DetectedController,
+    observed_generation: Option<u32>,
+) -> Option<DiagnosticPulseTicket> {
+    let scope = DiagnosticPulseScope::from_observation(pad, observed_generation)?;
+    if !scope.is_current(&pad.id) {
+        return None;
+    }
+    let stamp;
+    let requested_at;
+    {
+        let mut pulses = super::TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner());
+        requested_at = Instant::now();
+        stamp = pulses.request_inner(&pad.id, requested_at, Some(scope))?;
+    }
+    super::UI_LAST_POLL_MS.store(super::shm::now_ms(), std::sync::atomic::Ordering::Relaxed);
+    super::platform::ensure_ui_reader();
+    Some(DiagnosticPulseTicket { id: pad.id.clone(), stamp, requested_at })
+}
+
+impl DiagnosticPulseTicket {
+    /// Anchor receipt and cooldown clocks to real queue admission.
+    pub fn requested_at(&self) -> Instant { self.requested_at }
+
+    /// Acknowledges this request only; DriverAccepted is not motor readback.
+    pub fn feedback(&self, now: Instant) -> Option<PulseFeedback> {
+        let pulses = super::TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = pulses.ticket_entry(self)?;
+        entry.scope.as_ref()?.is_current(&self.id).then(|| {
+            entry.state.observed(now.saturating_duration_since(entry.created))
+        }).flatten()
+    }
+
+    /// Revoke starts/late receipts through the existing reader's active
+    /// checks. An effect already accepted by a driver cannot be stopped here:
+    /// doing so belongs to the loop that owns the actual motor/output lease.
+    pub fn retire(&self) {
+        super::TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).cancel_ticket(self);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct InstancePulses {
     entries: std::collections::BTreeMap<String, PulseEntry>,
@@ -181,23 +308,40 @@ struct PulseEntry {
     created: std::time::Instant,
     state: PulseFeedback,
     queued: bool,
+    scope: Option<DiagnosticPulseScope>,
 }
+
+impl PulseEntry {
+    fn pending(&self, now: Instant) -> bool {
+        self.state == PulseFeedback::Requested
+            && now.saturating_duration_since(self.created).as_secs() < 2
+    }
+
+    fn can_dispatch(&self, id: &str, now: Instant) -> bool {
+        self.pending(now) && self.scope.as_ref().is_none_or(|scope| scope.is_current(id))
+    }
+}
+
 impl InstancePulses {
-    pub fn request(&mut self, id: &str, now: std::time::Instant) -> bool {
+    pub fn request(&mut self, id: &str, now: Instant) -> bool {
+        self.request_inner(id, now, None).is_some()
+    }
+
+    fn request_inner(&mut self, id: &str, now: Instant, scope: Option<DiagnosticPulseScope>) -> Option<PulseStamp> {
         self.entries.retain(|_, entry| now.saturating_duration_since(entry.created).as_secs() < 8);
         if self.entries.get(id).is_some_and(|entry| {
             let elapsed = now.saturating_duration_since(entry.created);
             elapsed.as_millis() < 350
                 || (elapsed.as_secs() < 2 && entry.state == PulseFeedback::Requested)
         }) || (self.entries.len() >= 32 && !self.entries.contains_key(id)) {
-            return false;
+            return None;
         }
-        let Some(next) = self.sequence.checked_add(1) else { return false; };
+        let next = self.sequence.checked_add(1)?;
         self.sequence = next;
         self.entries.insert(id.to_owned(), PulseEntry {
-            stamp: self.sequence, created: now, state: PulseFeedback::Requested, queued: true,
+            stamp: next, created: now, state: PulseFeedback::Requested, queued: true, scope,
         });
-        true
+        Some(next)
     }
 
     pub fn take(&mut self, now: std::time::Instant) -> std::collections::BTreeMap<String, PulseStamp> {
@@ -214,28 +358,37 @@ impl InstancePulses {
     pub fn cancel(&mut self, id: &str) {
         if let Some(entry) = self.entries.get_mut(id) {
             entry.queued = false;
-            if entry.state == PulseFeedback::Requested {
+            if entry.scope.take().is_some() || entry.state == PulseFeedback::Requested {
                 entry.state = PulseFeedback::NotDelivered;
             }
         }
     }
 
-    pub fn active(&self, stamp: PulseStamp, now: std::time::Instant) -> bool {
-        self.entries.values().any(|entry| entry.stamp == stamp
-            && entry.state == PulseFeedback::Requested
-            && now.saturating_duration_since(entry.created).as_secs() < 2)
+    fn ticket_entry(&self, ticket: &DiagnosticPulseTicket) -> Option<&PulseEntry> {
+        self.entries.get(&ticket.id)
+            .filter(|entry| entry.stamp == ticket.stamp && entry.scope.is_some())
     }
 
-    pub fn active_for(&self, id: &str, stamp: PulseStamp, now: std::time::Instant) -> bool {
-        self.entries.get(id).is_some_and(|entry| entry.stamp == stamp
-            && entry.state == PulseFeedback::Requested
-            && now.saturating_duration_since(entry.created).as_secs() < 2)
+    fn cancel_ticket(&mut self, ticket: &DiagnosticPulseTicket) -> bool {
+        let Some(entry) = self.entries.get_mut(&ticket.id)
+            .filter(|entry| entry.stamp == ticket.stamp && entry.scope.is_some())
+        else { return false; };
+        entry.queued = false;
+        entry.state = PulseFeedback::NotDelivered;
+        entry.scope = None;
+        true
     }
 
-    pub fn record(&mut self, stamp: PulseStamp, success: bool, now: std::time::Instant) {
-        if self.active(stamp, now)
-            && let Some(entry) = self.entries.values_mut().find(|entry| entry.stamp == stamp)
-        {
+    pub fn active(&self, stamp: PulseStamp, now: Instant) -> bool {
+        self.entries.iter().any(|(id, entry)| entry.stamp == stamp && entry.can_dispatch(id, now))
+    }
+
+    pub fn active_for(&self, id: &str, stamp: PulseStamp, now: Instant) -> bool {
+        self.entries.get(id).is_some_and(|entry| entry.stamp == stamp && entry.can_dispatch(id, now))
+    }
+
+    pub fn record(&mut self, stamp: PulseStamp, success: bool, now: Instant) {
+        if let Some(entry) = self.entries.values_mut().find(|entry| entry.stamp == stamp && entry.pending(now)) {
             entry.state = if success { PulseFeedback::DriverAccepted } else { PulseFeedback::NotDelivered };
         }
     }
@@ -244,6 +397,54 @@ impl InstancePulses {
         let entry = self.entries.get(id)?;
         entry.state.observed(now.saturating_duration_since(entry.created))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_retired_diagnostic_ticket_cannot_cancel_or_read_a_replacement() {
+    use std::time::Duration;
+    let start = Instant::now();
+    let scope = |generation, since| DiagnosticPulseScope {
+        name: "Twin".to_owned(), backend: "SDL3", transport: super::ConnectionKind::Wired,
+        ids: (1, 2), generation: Some((generation, since)),
+    };
+    let mut queue = InstancePulses::default();
+    let id = "same-input-id".to_owned();
+    let stamp = queue.request_inner(&id, start, Some(scope(41, start))).unwrap();
+    let old = DiagnosticPulseTicket { id: id.clone(), stamp, requested_at: start };
+    assert_eq!(queue.take(start)[&id], stamp);
+    assert!(queue.cancel_ticket(&old));
+    queue.record(stamp, true, start);
+    assert!(queue.ticket_entry(&old).is_none());
+    let later = start + Duration::from_millis(600);
+    let stamp = queue.request_inner(&id, later, Some(scope(42, later))).unwrap();
+    let new = DiagnosticPulseTicket { id: id.clone(), stamp, requested_at: later };
+    assert_ne!(old, new);
+    assert!(!queue.cancel_ticket(&old));
+    assert!(queue.ticket_entry(&new).unwrap().pending(later));
+    assert_eq!(queue.take(later)[&id], stamp);
+    queue.record(stamp, true, later);
+    assert_eq!(queue.ticket_entry(&new).unwrap().state, PulseFeedback::DriverAccepted);
+    assert!(queue.cancel_ticket(&new));
+    assert!(queue.take(later).is_empty());
+    assert!(queue.request("separate-identify-connection", later));
+    let id = "separate-identify-connection".to_owned();
+    let other = queue.take(later)[&id];
+    assert!(!queue.cancel_ticket(&old));
+    assert!(queue.active_for(&id, other, later));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_diagnostic_authorization_is_not_inferred_from_interface_haptics() {
+    let mut rumble = RumbleConfig { ui_haptics: HapticUiStrength::High, ..RumbleConfig::default() };
+    assert!(diagnostic_gain_allowed(true, rumble));
+    assert!(!diagnostic_gain_allowed(false, rumble));
+    rumble.enabled = false;
+    assert!(!diagnostic_gain_allowed(true, rumble));
+    rumble.enabled = true;
+    rumble.intensity_pct = 0;
+    assert!(!diagnostic_gain_allowed(true, rumble));
 }
 
 #[cfg(test)]
