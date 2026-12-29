@@ -75,6 +75,117 @@ fn focus_storage_recovery(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, re
     }
 }
 
+// Display-side legacy errors are still strings. IDs, filenames, URL paths
+// and arbitrary server detail are not status codes or transport evidence.
+fn starts_error_phrase(lower: &str, phrase: &str) -> bool {
+    lower.strip_prefix(phrase).is_some_and(|tail| {
+        let mut chars = tail.chars();
+        match chars.next() {
+            None => true,
+            Some(c) if c.is_whitespace() => true,
+            Some(c) if matches!(c, ':' | '.' | ',' | ';' | ')' | '…') =>
+                chars.next().is_none_or(|next| next.is_whitespace() || matches!(next, ')' | '.' | '…')),
+            Some('(') => true,
+            _ => false,
+        }
+    })
+}
+
+fn leading_http_status(text: &str) -> Option<(u16, &str)> {
+    let text = text.trim_start();
+    let digits = text.get(..3)?;
+    let tail = text.get(3..)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit())
+        || tail.chars().next().is_some_and(|c| !c.is_whitespace() && !matches!(c, ')' | ':' | ','))
+    {
+        return None;
+    }
+    Some((digits.parse().ok()?, tail.trim_start()))
+}
+
+fn retry_http_status(code: u16) -> bool {
+    // Actual HTTP transport/server status categories from client download
+    // failure.rs; preserve the existing explicit CDN auth retry cooldown.
+    matches!(code, 401 | 403 | 408 | 425 | 429 | 500..=599)
+        && !matches!(code, 501 | 505)
+}
+
+fn explicit_http_status(lower: &str) -> Option<u16> {
+    for prefix in [
+        "http status server error (", "http status client error (", "http status error (",
+        "http status code ", "http status ", "http error: ", "http/1.0 ", "http/1.1 ", "http/2 ", "http/2.0 ",
+        "http ", "http: ", "cdn http ", "cdn returned http ", "cdn error (http ",
+        "cdn status ", "cdn error: ", "cdn returned ", "cdn ",
+        "steam content server refused authorization (http ",
+    ] {
+        if let Some((code, _)) = lower.strip_prefix(prefix).and_then(leading_http_status) {
+            return Some(code);
+        }
+    }
+
+    // Some existing receipts begin with a bare HTTP status and its actual
+    // reason phrase. A number by itself (including an EResult or depot ID)
+    // isn't sufficient, even if it happens to be a valid HTTP status.
+    let (code, reason) = leading_http_status(lower)?;
+    let phrases: &[&str] = match code {
+        401 => &["unauthorized"],
+        403 => &["forbidden", "cdn auth rejected"],
+        408 => &["request timeout"],
+        425 => &["too early"],
+        429 => &["too many requests"],
+        500 => &["internal server error"],
+        502 => &["bad gateway"],
+        503 => &["service unavailable", "service temporarily unavailable"],
+        504 => &["gateway timeout"],
+        _ => &[],
+    };
+    phrases.iter().any(|phrase| starts_error_phrase(reason, phrase)).then_some(code)
+}
+
+fn explicit_network_failure(lower: &str) -> bool {
+    // Known error wrappers, not a search for a protocol inside a path/URL.
+    let wrapped = lower.strip_prefix("download failed: ").unwrap_or(lower);
+    if let Some(status) = explicit_http_status(wrapped) {
+        return retry_http_status(status);
+    }
+    let (transport, message) = if let Some(body) = wrapped.strip_prefix("http: ")
+        .or_else(|| wrapped.strip_prefix("websocket: "))
+    {
+        (true, body.trim_start())
+    } else {
+        (wrapped != lower, wrapped.strip_prefix("io: ").unwrap_or(wrapped))
+    };
+    if transport && let Some(status) = explicit_http_status(message) {
+        return retry_http_status(status);
+    }
+
+    const NETWORK_MESSAGES: &[&str] = &[
+        "download failed due to a network or server error",
+        "temporary network error", "transient network error", "network error",
+        "failed to connect", "connection reset", "connection refused", "connection closed",
+        "connection aborted", "connection lost", "not connected", "disconnected from steam", "broken pipe",
+        "network unreachable", "network is unreachable", "host unreachable", "host is unreachable",
+        "network offline", "network is offline", "network unavailable", "network is unavailable",
+        "network connection failed", "network request failed", "network failure", "network timed out", "network timeout",
+        "request timed out", "request timeout", "connection timed out", "connection timeout",
+        "no steam servers available", "no content servers available",
+        "steam is temporarily unavailable", "server busy, try again",
+        "cdn authorization expired", "too many requests", "rate limit exceeded", "rate limited",
+        "dns error", "dns lookup failed", "dns resolution failed", "failed to resolve host", "could not resolve host",
+        "name resolution failed", "temporary failure in name resolution", "failed to perform dns lookup",
+        "tls error", "tls handshake failed", "tls handshake error", "ssl handshake failed",
+    ];
+    if NETWORK_MESSAGES.iter().any(|phrase| starts_error_phrase(message, phrase)) {
+        return true;
+    }
+    // A bare local EOF or generic timeout isn't itself transport evidence.
+    transport && [
+        "unexpected eof", "early eof", "timed out", "timeout", "error sending request for url",
+        "error reading a body from connection", "error decoding response body",
+        "connection error", "dns", "tls", "connection reset without closing handshake",
+    ].iter().any(|phrase| starts_error_phrase(message, phrase))
+}
+
 fn classify_failure(error: Option<&str>) -> FailureKind {
     if is_cancelled_error(error) {
         return FailureKind::Cancelled;
@@ -109,46 +220,19 @@ fn classify_failure(error: Option<&str>) -> FailureKind {
         "eagain",
         "interrupted",
         "eintr",
-        "temporarily unavailable",
         "sharing violation",
     ];
     if TRANSIENT_DISK.iter().any(|needle| lower.contains(needle)) {
         return FailureKind::TransientDisk;
     }
 
-    const TRANSIENT_NETWORK: &[&str] = &[
-        "timed out",
-        "timeout",
-        "connection reset",
-        "connection refused",
-        "connection closed",
-        "connection aborted",
-        "broken pipe",
-        "unexpected eof",
-        "early eof",
-        "dns",
-        "resolve",
-        "network",
-        "unreachable",
-        "offline",
-        "no steam servers available",
-        "http:",
-        "websocket:",
-        "tls",
-        "502",
-        "503",
-        "504",
-        "403",
-        "429",
-        "forbidden",
-        "authorization expired",
-        "too many requests",
-        "rate limit",
-        "temporary",
-        "transient",
-    ];
-    if TRANSIENT_NETWORK.iter().any(|needle| lower.contains(needle)) {
+    if explicit_network_failure(&lower) {
         return FailureKind::TransientNetwork;
+    }
+    // Preserve the existing generic local-busy fallback, but don't mistake
+    // an explicit Steam/HTTP service-unavailable response for storage busy.
+    if lower.contains("temporarily unavailable") {
+        return FailureKind::TransientDisk;
     }
 
     FailureKind::Other
@@ -924,6 +1008,93 @@ fn failure_classification_separates_cancelled_transient_and_fatal_storage() {
     for raw in [None, Some(""), Some("   "), Some("Depot manifest identity mismatch")] {
         assert_eq!(classify_failure(raw), FailureKind::Other);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_retry_class_keeps_ids_and_paths_outside_network_cooldown() {
+    for raw in [
+        "depot 14031: mismatched response",
+        "depot 503: invalid key length",
+        "Steam denied manifest access for depot 14031 (EResult 503). Check account ownership or retry later.",
+        "manifest request code denied for depot 403 manifest 429502504 (EResult 15)",
+        "bad manifest: unexpected EOF",
+        "bad data: path /tmp/503/manifest/403.bin",
+        r"failed to open D:\games\503\network_offline\manifest_14031.vdf",
+        "cannot resolve /tmp/tls/dns/503/cache",
+        "bad data: https://synthetic.invalid/depot/503/manifest",
+        "503 Service Unavailable.bin",
+        "network error.txt",
+        "Steam error 503: depot 14031",
+        "503",
+        "403",
+        "HTTP 404 Not Found",
+        "HTTP 407 Proxy Authentication Required",
+        "HTTP status server error (501 Not Implemented)",
+        "HTTP: invalid URL",
+        "The Steam session expired. Sign in again to go online. Offline mode requires a saved account and a local library. Downloaded files are unchanged.",
+    ] {
+        let kind = classify_failure(Some(raw));
+        assert_eq!(kind, FailureKind::Other, "{raw}");
+        assert_eq!(backoff_seconds(kind, 1), None);
+        let mut tracker = RetryTracker::default();
+        tracker.observe(42, TransferLifecycle::Failed, Some(kind), 10.0);
+        assert_eq!(tracker.remaining_cooldown(10.0), 0, "{raw}");
+        assert_eq!(tracker.attempts, 0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_retry_class_preserves_real_protocol_and_storage_priority() {
+    for raw in [
+        "http: connection reset by peer",
+        "HTTP/1.1 503 Service Unavailable",
+        "HTTP status server error (503 Service Unavailable) for url (https://synthetic.invalid/14031)",
+        "download failed: HTTP status server error (502 Bad Gateway)",
+        "download failed: error sending request for url (https://synthetic.invalid/503)",
+        "HTTP status code 429",
+        "503 Service Temporarily Unavailable",
+        "websocket: unexpected EOF",
+        "Steam is temporarily unavailable (depot 14031)",
+        "Download failed due to a network or server error.",
+        "Steam content server refused authorization (HTTP 403). Your partial progress is saved; retry when ready.",
+        "CDN 403 Forbidden",
+        "CDN authorization expired. Retrying on another server…",
+        "403 cdn auth rejected",
+        "request timed out",
+        "network offline",
+    ] {
+        assert_eq!(classify_failure(Some(raw)), FailureKind::TransientNetwork, "{raw}");
+    }
+    for raw in [
+        "HTTP 503 Service Unavailable: insufficient space",
+        "network offline: read-only filesystem on /tmp/503",
+        "HTTP 403 Forbidden: selected library is unavailable",
+        "disk error: device or resource busy (depot 14031)",
+    ] {
+        let expected = if raw.starts_with("disk error") { FailureKind::TransientDisk } else { FailureKind::StorageFatal };
+        assert_eq!(classify_failure(Some(raw)), expected, "{raw}");
+    }
+
+    // Run the actual classifier into the existing cooldown tracker, not a
+    // guessed UI delay. Ordinary repeated paints don't renew the deadline.
+    let mut tracker = RetryTracker::default();
+    let old = classify_failure(Some("depot 14031: mismatched response"));
+    tracker.observe(7, TransferLifecycle::Failed, Some(old), 20.0);
+    assert_eq!(tracker.remaining_cooldown(20.0), 0);
+    let actual = classify_failure(Some("HTTP 503 Service Unavailable"));
+    tracker.observe(7, TransferLifecycle::Failed, Some(actual), 22.0);
+    assert_eq!(tracker.remaining_cooldown(22.0), 2);
+    tracker.observe(7, TransferLifecycle::Failed, Some(actual), 23.0);
+    assert_eq!(tracker.remaining_cooldown(23.0), 1);
+    assert_eq!(tracker.remaining_cooldown(24.0), 0);
+    tracker.observe(7, TransferLifecycle::Active, None, 24.0);
+    tracker.observe(7, TransferLifecycle::Failed, Some(actual), 25.0);
+    assert_eq!(tracker.remaining_cooldown(25.0), 4);
+    tracker.observe(7, TransferLifecycle::Failed, Some(old), 25.1);
+    assert_eq!(tracker.remaining_cooldown(25.1), 0);
+    assert_eq!(tracker.attempts, 0);
 }
 
 #[cfg(test)]
