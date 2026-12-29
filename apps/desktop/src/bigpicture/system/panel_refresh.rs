@@ -1462,25 +1462,41 @@ fn apply_and_persist_candidate(
 ) -> Result<(PanelRefreshConfig, PanelRefreshReceipt), PanelRefreshError> {
     let (candidate, target) = plan_config_update(current, scope, request)?;
     if !still_current() { return Err(PanelRefreshError::ApplyFailed("refresh selection superseded")); }
+    // A checked manual request (including QAM Retry) must retain its
+    // original selection fence through both probes and every setter, even
+    // a conditional rollback. Revocation is not a new authorization to
+    // restore the previous rate on a potentially different live context.
+    let attempted = std::cell::Cell::new(false);
+    let mut apply_current = |rate| {
+        if !still_current() { return Err("refresh selection superseded"); }
+        attempted.set(true);
+        apply_fn(rate)
+    };
+    let mut probe_current = || {
+        if !still_current() { return None; }
+        let observed = probe_fn();
+        if still_current() { observed } else { None }
+    };
+    let superseded = || PanelRefreshError::ApplyFailed(if attempted.get() {
+        "refresh superseded; previous mode could not be verified"
+    } else { "refresh selection superseded" });
     let mut switched_from = None;
     let observed_live = if apply_hardware {
-        let previous = probe_fn().ok_or(PanelRefreshError::ApplyFailed("current panel mode unavailable; no write"))?;
-        if !still_current() { return Err(PanelRefreshError::ApplyFailed("refresh selection superseded")); }
-        let observed = switch_refresh(previous, target, &mut apply_fn, &mut probe_fn)?;
+        let previous = probe_current();
+        if !still_current() { return Err(superseded()); }
+        let previous = previous.ok_or(PanelRefreshError::ApplyFailed("current panel mode unavailable; no write"))?;
+        let result = switch_refresh(previous, target, &mut apply_current, &mut probe_current);
+        if !still_current() { return Err(superseded()); }
+        let observed = result?;
         if previous != target { switched_from = Some(previous); }
         Some(observed)
     } else { None };
-    if !still_current() {
-        if switched_from.is_some_and(|prev| !restore_refresh(prev, &mut apply_fn, &mut probe_fn)) {
-            return Err(PanelRefreshError::ApplyFailed("refresh superseded; previous mode could not be verified"));
-        }
-        return Err(PanelRefreshError::ApplyFailed("refresh selection superseded"));
-    }
+    if !still_current() { return Err(superseded()); }
 
     if let Err(err) = save_config_verified(path, &candidate) {
         let mut detail = err.to_string();
         if let Some(prev) = switched_from {
-            if !restore_refresh(prev, &mut apply_fn, &mut probe_fn) {
+            if !restore_refresh(prev, &mut apply_current, &mut probe_current) {
                 detail.push_str("; hardware rollback could not be confirmed");
             }
         }
@@ -1628,8 +1644,10 @@ pub(crate) fn apply_and_persist_refresh_global_checked(
     #[cfg(target_os = "linux")]
     let (candidate, receipt) = apply_and_persist_candidate(
         &path, &current, scope, request, apply_hardware,
-        |rate| endpoint.as_ref().ok_or("panel endpoint unavailable")?.apply(rate),
-        || endpoint.as_ref()?.probe(), still_current,
+        // Do not drop the caller's seq/foreground retry permit at the
+        // bounded endpoint pre-query or subprocess command boundary.
+        |rate| endpoint.as_ref().ok_or("panel endpoint unavailable")?.apply_current(rate, &still_current),
+        || endpoint.as_ref()?.probe_current(&still_current), &still_current,
     )?;
     #[cfg(not(target_os = "linux"))]
     let (candidate, receipt) = apply_and_persist_candidate(
@@ -2810,6 +2828,69 @@ mod w94_p02b05_refresh_tests {
             ),
             Ok(old),
         );
+    }
+
+    #[test]
+    fn w52_checked_manual_refresh_revocation_during_preprobe_blocks_write_and_receipt() {
+        use std::cell::Cell;
+        let old = OdinRefreshRate::Hz60;
+        for target in [old, OdinRefreshRate::Hz120] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("synthetic-panel-refresh.json");
+            let original = PanelRefreshConfig { baseline: old, ..Default::default() };
+            save_config_verified(&path, &original).unwrap();
+            let permit = Cell::new(true);
+            let probes = Cell::new(0);
+            let result = apply_and_persist_candidate(&path, &original, PanelRefreshScope::Global,
+                PanelRefreshRequest::Explicit(target), true,
+                |_| panic!("revoked second probe must not admit setter, even if it returned old mode"),
+                || {
+                    probes.set(probes.get() + 1);
+                    if probes.get() == 2 { permit.set(false); }
+                    Some(old)
+                }, || permit.get());
+            assert_eq!(result, Err(PanelRefreshError::ApplyFailed("refresh selection superseded")));
+            assert_eq!(probes.get(), 2);
+            assert_eq!(read_config_from_path(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn w52_checked_manual_refresh_revoked_after_setter_never_issues_stale_rollback_or_saves() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-panel-refresh.json");
+        let old = OdinRefreshRate::Hz60;
+        let target = OdinRefreshRate::Hz120;
+        let original = PanelRefreshConfig { baseline: target, per_game: [(42, old)].into() };
+        save_config_verified(&path, &original).unwrap();
+        let current = Cell::new(true);
+        let live = Cell::new(Some(old));
+        let mut writes = Vec::new();
+        let mut probes = 0;
+        let result = apply_and_persist_candidate(&path, &original, PanelRefreshScope::PerGame(42),
+            PanelRefreshRequest::Auto, true, |rate| {
+                writes.push(rate);
+                live.set(Some(rate)); // The already admitted command might have taken effect.
+                current.set(false); // Drawer/identity/selection retired while awaiting its reply.
+                Err("synthetic reply cancelled")
+            }, || { probes += 1; live.get() }, || current.get());
+        assert_eq!(result, Err(PanelRefreshError::ApplyFailed(
+            "refresh superseded; previous mode could not be verified")));
+        assert_eq!(writes, [target], "retired worker cannot issue another setter or rollback");
+        assert_eq!(probes, 2, "no stale readback can become a receipt");
+        assert_eq!(read_config_from_path(&path).unwrap(), original);
+
+        // A fresh, authorized same-target operation must probe actual mode,
+        // not assume the previous refusal left hardware unchanged.
+        current.set(true);
+        let (saved, receipt) = apply_and_persist_candidate(&path, &original,
+            PanelRefreshScope::PerGame(42), PanelRefreshRequest::Auto, true,
+            |_| panic!("already observed target needs no extra setter"), || live.get(), || current.get()).unwrap();
+        assert_eq!(receipt, PanelRefreshReceipt { target, observed_live: Some(target), persisted: true });
+        assert_eq!(saved.baseline, target);
+        assert!(!saved.per_game.contains_key(&42));
+        assert_eq!(read_config_from_path(&path).unwrap(), saved);
     }
 
     #[test]
