@@ -702,6 +702,34 @@ pub(crate) fn layout_candidate_bar(
     }
 }
 
+// A line box can be asymmetric (descenders, punctuation, fallback face).
+// Keep its reference position if it fits, else translate only the actual
+// ink back into the same cell before shrinking or eliding any text.
+fn anchored_ime_ink(bounds: Rect, anchor: Pos2, align: Align2, galley: &Galley) -> Option<Pos2> {
+    let at = align.anchor_size(anchor, galley.size()).min;
+    let mesh = galley.mesh_bounds;
+    let fits = |pos: Pos2| {
+        let drawn = mesh.translate(pos.to_vec2());
+        drawn.is_finite() && drawn.is_positive() && bounds.contains_rect(drawn)
+    };
+    if fits(at) { return Some(at); }
+    if !mesh.is_finite() || !mesh.is_positive() || !bounds.is_finite() || !bounds.is_positive()
+        || mesh.width() > bounds.width() || mesh.height() > bounds.height() {
+        return None;
+    }
+    let lo = bounds.min - mesh.min.to_vec2();
+    let hi = bounds.max - mesh.max.to_vec2();
+    // Move just enough to retain left/right alignment as far as possible.
+    // A re-add can be one ULP outside at fractional origins; the exact
+    // contained centered placement is an independent final possibility.
+    if lo.x <= hi.x && lo.y <= hi.y {
+        let clamped = pos2(at.x.clamp(lo.x, hi.x), at.y.clamp(lo.y, hi.y));
+        if fits(clamped) { return Some(clamped); }
+    }
+    let centered = bounds.center() - mesh.center().to_vec2();
+    fits(centered).then_some(centered)
+}
+
 /// Fit IME ink to its cell, measuring the actual font mesh rather than
 /// slicing the first or last stroke of the candidate or paging label.
 fn paint_ime_line(
@@ -719,9 +747,7 @@ fn paint_ime_line(
     }
     let min_size = (font.size * 0.54).max(7.0).min(font.size);
     let paint_if_fits = |galley: Arc<Galley>| {
-        let pos = align.anchor_size(anchor, galley.size()).min;
-        let drawn = galley.mesh_bounds.translate(pos.to_vec2());
-        if drawn.is_finite() && drawn.is_positive() && bounds.contains_rect(drawn) {
+        if let Some(pos) = anchored_ime_ink(bounds, anchor, align, &galley) {
             p.with_clip_rect(clip).galley(pos, galley, ink);
             true
         } else {
@@ -751,9 +777,44 @@ fn paint_ime_line(
     if width > 2.0 {
         let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, width - 1.0);
         job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
         job.wrap.overflow_character = Some('\u{2026}');
         paint_if_fits(p.layout_job(job));
     }
+}
+
+/// Passive emoji/owned-asset status. Keep the ordinary single-line look
+/// when it fits; a narrow grid has height for a localized wrapped notice.
+/// Never change the actual grid, item or navigation ownership.
+pub(super) fn paint_osk_notice(p: &Painter, bounds: Rect, label: &str, mut font: FontId, ink: Color32) {
+    let clip = bounds.intersect(p.clip_rect());
+    if !bounds.is_finite() || !bounds.is_positive() || !clip.is_positive() || label.is_empty() {
+        return;
+    }
+    let anchor = bounds.center();
+    let paint_if_fits = |galley: Arc<Galley>| {
+        if let Some(at) = anchored_ime_ink(bounds, anchor, Align2::CENTER_CENTER, &galley) {
+            p.with_clip_rect(clip).galley(at, galley, ink);
+            true
+        } else {
+            false
+        }
+    };
+    if paint_if_fits(p.layout_no_wrap(label.to_owned(), font.clone(), ink)) {
+        return;
+    }
+    let min_size = (font.size * 0.70).max(9.0).min(font.size);
+    let width = (bounds.width() - 2.0 * (font.size * 0.25).min(bounds.width() * 0.05)).max(1.0);
+    loop {
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), font.clone(), ink, width);
+        job.wrap.break_anywhere = true;
+        if paint_if_fits(p.layout_job(job)) { return; }
+        if font.size <= min_size { break; }
+        font.size = (font.size * 0.86).max(min_size);
+    }
+    // A very short passive sticker strip cannot fit multiple lines. Use the
+    // same bounded single-line ink fallback, never draw beyond that strip.
+    paint_ime_line(p, bounds, anchor, Align2::CENTER_CENTER, label, font, ink);
 }
 
 /// The single focused control in the currently registered candidate rail.
@@ -999,7 +1060,12 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
     let mut cat_i = 0usize;
     for slot_idx in 0..total_slots {
         let sx = start_x + slot_idx as f32 * (slot_w + slot_gap);
-        let r = Rect::from_min_size(pos2(sx, tab_y), vec2(slot_w, tab_h));
+        // At fractional 150% origins the reconstructed last edge can be
+        // one ULP past its allocated band. Clamp inward without widening
+        // an adjacent category or its actual hit rectangle.
+        let r = Rect::from_min_max(pos2(sx, tab_y), pos2(
+            (sx + slot_w).min(tabs_avail_right),
+            (tab_y + tab_h).min(category_bar.bottom())));
         if slot_idx == 4 {
             separator_slot = r;
         } else if cat_i < EMOJI_CATEGORY_COUNT {
@@ -1744,6 +1810,75 @@ mod tests {
                     && cap.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2()))
             }), "original glyph must paint with the unchanged exact cap clip");
         }
+    }
+
+    #[test]
+    fn w52_text_board_ime_keeps_measured_asymmetric_ink_before_shrinking() {
+        let ctx = text_only();
+        let mut expected = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            for (i, scale) in [1.0_f32, 1.42, 1.5].into_iter().enumerate() {
+                let font = FontId::proportional((14.0 * scale).clamp(10.0, 20.0));
+                let (label, bounds) = ["j", "g", ".", "|", "W", "?"].into_iter().find_map(|label| {
+                    let g = p.layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
+                    let mesh = g.mesh_bounds;
+                    if !mesh.is_positive() { return None; }
+                    let bounds = Rect::from_min_size(pos2(21.37 + 60.0 * i as f32, 31.81),
+                        mesh.size() + vec2(0.25, 0.25));
+                    let old = Align2::CENTER_CENTER.anchor_size(bounds.center(), g.size()).min;
+                    (!bounds.contains_rect(mesh.translate(old.to_vec2()))).then_some((label, bounds))
+                }).expect("actual asymmetric glyph fits but line-box placement does not");
+                paint_ime_line(p, bounds, bounds.center(), Align2::CENTER_CENTER,
+                    label, font.clone(), Color32::WHITE);
+                expected.push((label.to_owned(), bounds, font));
+            }
+            let bounds = Rect::from_min_size(pos2(25.0, 100.0), vec2(62.0, 28.0));
+            let long = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            paint_ime_line(p, bounds, bounds.center(), Align2::CENTER_CENTER, long,
+                FontId::proportional(20.0), Color32::WHITE);
+        });
+        out.textures_delta.clear();
+        for (label, bounds, font) in expected {
+            assert!(out.shapes.iter().any(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else { return false };
+                t.galley.job.text == label && t.galley.job.sections[0].format.font_id == font
+                    && !t.galley.elided && shape.clip_rect == bounds
+                    && bounds.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2()))
+            }), "measure original ink before changing the original font");
+        }
+        let bounds = Rect::from_min_size(pos2(25.0, 100.0), vec2(62.0, 28.0));
+        assert!(out.shapes.iter().any(|shape| {
+            let egui::Shape::Text(t) = &shape.shape else { return false };
+            t.galley.job.text == "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                && t.galley.elided && shape.clip_rect == bounds
+                && bounds.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2()))
+        }));
+    }
+
+    #[test]
+    fn w52_text_board_fractional_emoji_end_band_remains_exact() {
+        // Old f32 last right 1756.990112, allocated right 1756.989990.
+        let panel = Rect::from_min_size(pos2(30.21, 71.327), vec2(1817.23, 326.6));
+        let s = 1.5;
+        let layout = layout_emoji_panel(panel, 16, s);
+        let inner_w = panel.width() - (1.0 * s).min(panel.width() * 0.025)
+            - (3.0 * s).min(panel.width() * 0.075);
+        let right = layout.rb_rect.left() - (16.0 * s).min(inner_w * 0.03);
+        let last = *layout.category_tabs.last().unwrap();
+        assert!(last.right() <= right && last.is_positive());
+        assert!(layout.category_tabs.iter().all(|r| layout.category_bar.contains_rect(*r)));
+        assert_eq!(layout.grid_slots.len(), 48);
+        assert!(layout.grid_slots.iter().zip(&layout.grid_cells).all(|(hit, ink)|
+            hit.contains_rect(*ink)));
+        let empty = layout_candidate_bar(Rect::from_min_size(pos2(14.0, 8.0), vec2(310.0, 28.0)), 0, s);
+        assert!(empty.candidate_rects.is_empty());
+        let words = ["候选文字边界测试用超长中文词组"];
+        let end = layout_candidate_bar(empty.bar_rect, words.len(), s);
+        assert_eq!(end.candidate_rects.len(), words.len());
+        assert!(end.bar_rect.contains_rect(end.candidate_rects[0]));
+        assert!(!end.candidate_rects[0].intersect(end.next_btn).is_positive());
+        assert!(!end.candidate_rects[0].intersect(end.prev_btn).is_positive());
     }
 
     #[test]
