@@ -426,7 +426,7 @@ fn append_missing_download_rows(out: &mut Vec<Row>, known: Option<&DownloadSetti
     out.push(toggle_enabled("dl-limit-bw", t!("Limit bandwidth"), why,
         known.is_some_and(|s| s.limit_bandwidth), false, ignored()));
     if let Some(s) = known.filter(|s| s.limit_bandwidth) {
-        out.push(unavailable_download_choice("dl-speed", t!("Speed limit"), why, shown_download_cap(s.limit_kbps, s.show_bits, scope.is_some())));
+        out.push(unavailable_download_choice("dl-speed", t!("Speed limit"), why, shown_download_cap(s.limit_kbps, s.show_bits, scope.is_some(), i18n::language())));
     }
     let schedule = if client::STANDALONE_ARM { t!("Queue automatic updates only between") }
         else { t!("Only auto-update games between") };
@@ -1163,6 +1163,32 @@ mod extension_availability_tests {
         }
         for invalid in ["2.097151", "819.200001"] {
             assert_eq!(DownloadRateUnit::Megabits.parse(invalid, en), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn w52_unavailable_download_cap_retains_native_units_and_noncommitting_choice() {
+        let scope = DownloadScope::next(None, 17, true, 9);
+        for scope in [None, Some(scope)] {
+            for bits in [false, true] {
+                let settings = DownloadSettings {
+                    limit_bandwidth: true, limit_kbps: 712, show_bits: bits, ..Default::default()
+                };
+                let mut rows = Vec::new();
+                let lang = i18n::language();
+                append_missing_download_rows(&mut rows, Some(&settings), scope);
+                let mut speed = rows.iter().filter(|row| matches!(row, Row::Choice { key, .. } if key == "dl-speed"));
+                let Row::Choice { value, at_start, at_end, step, .. } = speed.next().expect("last-known cap row") else {
+                    unreachable!()
+                };
+                assert_eq!(value, &shown_download_cap(712, bits, scope.is_some(), lang));
+                let menu = step.menu.as_ref().expect("retained selector shape");
+                assert!(*at_start && *at_end && menu.entries.is_empty() && menu.selected.is_none());
+                assert!(speed.next().is_none());
+            }
+            let mut rows = Vec::new();
+            append_missing_download_rows(&mut rows, None, scope);
+            assert!(!rows.iter().any(|row| matches!(row, Row::Choice { key, .. } if key == "dl-speed")));
         }
     }
 
@@ -6066,7 +6092,7 @@ mod volume_snapshot_tests {
 
     fn sample_volume_fixture(total: u64, available: u64) -> VolumeStorageUsage {
         VolumeStorageUsage {
-            capacity: local::odin_storage::VolumeCapacity::measured(total, available),
+            capacity: local::storage_breakdown::VolumeCapacity::measured(total, available),
             categories: None,
         }
     }
