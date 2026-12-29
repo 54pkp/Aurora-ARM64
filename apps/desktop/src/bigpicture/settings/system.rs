@@ -2387,6 +2387,62 @@ fn bt_device_visible(dev: &bluez_manager::BluetoothDeviceInfo, show_all: bool) -
     show_all || dev.paired || dev.connected
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BtDeviceListGroup { PairedOrConnected, Available }
+
+fn bt_device_group(dev: &bluez_manager::BluetoothDeviceInfo) -> BtDeviceListGroup {
+    if dev.paired || dev.connected { BtDeviceListGroup::PairedOrConnected } else { BtDeviceListGroup::Available }
+}
+
+fn bt_grouped_devices(devices: &[bluez_manager::BluetoothDeviceInfo], show_all: bool)
+    -> [Vec<&bluez_manager::BluetoothDeviceInfo>; 2] {
+    let (saved, available) = devices.iter().filter(|dev| bt_device_visible(dev, show_all))
+        .partition(|dev| bt_device_group(dev) == BtDeviceListGroup::PairedOrConnected);
+    [saved, available]
+}
+
+fn bt_group_heading(group: BtDeviceListGroup) -> Row {
+    let label = match group {
+        BtDeviceListGroup::PairedOrConnected => format!("{} / {}", t!("Paired"), t!("Connected")),
+        BtDeviceListGroup::Available => steam_system_text("Available to pair",
+            "Disponibles pour l’association", "Disponibles para emparejar", "Доступны для сопряжения",
+            "可配对的设备").to_owned(),
+    };
+    // An ordinary Info row, not a focus stop or an action.
+    Row::Info { label, value: String::new() }
+}
+
+fn bt_device_icon(kind: bluez_manager::BluetoothDeviceKind) -> &'static str {
+    use bluez_manager::BluetoothDeviceKind::*;
+    match kind {
+        Controller => icons::CONTROLLER,
+        Keyboard => icons::KEYBOARD,
+        Audio => icons::SPEAKER_HIGH,
+        Computer => icons::DESKTOP,
+        Generic | Mouse | Phone => icons::LINK,
+    }
+}
+
+fn bt_type_label(kind: bluez_manager::BluetoothDeviceKind) -> Option<&'static str> {
+    use bluez_manager::BluetoothDeviceKind::*;
+    Some(match kind {
+        Controller => t!("Controller"),
+        Keyboard => t!("Keyboard"),
+        Mouse => steam_system_text("Mouse", "Souris", "Ratón", "Мышь", "鼠标"),
+        Audio => t!("Audio"),
+        Computer => steam_system_text("Computer", "Ordinateur", "Ordenador", "Компьютер", "电脑"),
+        Phone => steam_system_text("Phone", "Téléphone", "Teléfono", "Телефон", "手机"),
+        Generic => return None,
+    })
+}
+
+fn bt_typed_status(status: String, kind: bluez_manager::BluetoothDeviceKind) -> String {
+    match bt_type_label(kind) {
+        Some(kind) => format!("{status} · {kind}"),
+        None => status,
+    }
+}
+
 fn bt_radio_blocked(snap: &BluetoothProbeSnapshot) -> bool {
     let blocked = snap.adapter.hard_blocked || bluez_manager::find_bluetooth_rfkill(&snap.rfkill)
         .is_some_and(|entry| entry.hard_blocked || entry.soft_blocked);
@@ -2465,7 +2521,7 @@ mod w28_bluetooth_list_tests {
 
     fn device(mac: &str, paired: bool, connected: bool) -> BluetoothDeviceInfo {
         BluetoothDeviceInfo { mac: mac.into(), name: "Synthetic same name".into(),
-            paired, connected, rssi: None, battery_pct: None }
+            kind: bluez_manager::BluetoothDeviceKind::Generic, paired, connected, rssi: None, battery_pct: None }
     }
 
     fn snapshot(devices: Vec<BluetoothDeviceInfo>) -> BluetoothProbeSnapshot {
@@ -2491,6 +2547,34 @@ mod w28_bluetooth_list_tests {
         assert_ne!(bt_origin(&paired.mac), bt_origin(&temporary.mac));
         assert_ne!(bt_origin(&discovered.mac), bt_origin(&temporary.mac));
         assert_eq!(mixed.devices.iter().filter(|dev| bt_device_visible(dev, true)).count(), 3);
+    }
+
+    #[test]
+    fn w50_bluetooth_groups_keep_same_name_targets_and_actual_type_separate() {
+        use bluez_manager::BluetoothDeviceKind::*;
+        let mut nearby = device("02:00:00:00:00:01", false, false);
+        let mut saved = device("02:00:00:00:00:02", true, false);
+        let mut connected = device("02:00:00:00:00:03", false, true);
+        nearby.kind = Audio;
+        saved.kind = Keyboard;
+        connected.kind = Controller;
+        let mixed = [nearby, saved, connected];
+        let [known, other] = bt_grouped_devices(&mixed, true);
+        assert_eq!(known.iter().map(|d| d.mac.as_str()).collect::<Vec<_>>(),
+            [mixed[1].mac.as_str(), mixed[2].mac.as_str()]);
+        assert_eq!(other[0].mac, mixed[0].mac);
+        let [known, other] = bt_grouped_devices(&mixed, false);
+        assert_eq!(known.len(), 2);
+        assert!(other.is_empty());
+        assert!(matches!(bt_group_heading(BtDeviceListGroup::PairedOrConnected),
+            Row::Info { label, value } if !label.is_empty() && value.is_empty()));
+        assert_eq!(bt_device_icon(Controller), icons::CONTROLLER);
+        assert_eq!(bt_device_icon(Keyboard), icons::KEYBOARD);
+        assert_eq!(bt_device_icon(Generic), icons::LINK);
+        assert_eq!(bt_typed_status("Synthetic action".into(), Generic), "Synthetic action");
+        assert!(bt_typed_status("Synthetic action".into(), Keyboard).contains(t!("Keyboard")));
+        assert_eq!(BtRowAction::for_device(mixed[2].paired, mixed[2].connected), BtRowAction::Disconnect);
+        assert_ne!(bt_origin(&mixed[1].mac), bt_origin(&mixed[2].mac));
     }
 
     #[test]
@@ -2819,7 +2903,7 @@ mod w34_bt_row_ticket_tests {
         BluetoothProbeSnapshot {
             adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
             devices: vec![bluez_manager::BluetoothDeviceInfo { mac: mac.into(), name: "Fixture".into(),
-                paired: true, connected: false, rssi: None, battery_pct: Some(50) }],
+                kind: bluez_manager::BluetoothDeviceKind::Generic, paired: true, connected: false, rssi: None, battery_pct: Some(50) }],
             available: true, sampled_at: Some(at),
             witnesses: vec![bluez_manager::BtDeviceWitness {
                 owner: ":1.2".into(), adapter: "hci0".into(), adapter_address: "02:00:00:00:00:02".into(),
@@ -3303,7 +3387,7 @@ mod w25_bt_forget_tests {
         BluetoothProbeSnapshot { available: true,
             adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
             devices: vec![bluez_manager::BluetoothDeviceInfo { mac: "AA:BB:CC:DD:EE:FF".into(),
-                name: "Fixture".into(), paired: true, connected: true, rssi: None, battery_pct: None }],
+                name: "Fixture".into(), kind: bluez_manager::BluetoothDeviceKind::Generic, paired: true, connected: true, rssi: None, battery_pct: None }],
             rfkill: vec![], sampled_at: Some(at),
             witnesses: vec![bluez_manager::BtDeviceWitness {
                 owner: ":1.7".into(), adapter: "hci0".into(), adapter_address: "00:11:22:33:44:55".into(),
@@ -3383,6 +3467,9 @@ mod w25_bt_forget_tests {
         ] };
         let next = at + Duration::from_millis(1);
         snap.sampled_at = Some(next);
+        // A newly observed display category is neither a new device nor an
+        // authorization change; exact object identity still remaps the focus.
+        snap.devices[0].kind = bluez_manager::BluetoothDeviceKind::Controller;
         let refreshed = bt_forget_device(&snap, mac, next).unwrap();
         let current = BtPresentedVisit { scope, rows: vec![
             BtPresentedRow::Forget(refreshed.clone()), BtPresentedRow::Device(refreshed.row.clone()),
@@ -3618,22 +3705,29 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     if list_state != BluetoothListState::Visible {
         push_bluetooth_empty(&mut out, list_state);
     } else {
-        for dev in snap.devices.iter().filter(|dev| bt_device_visible(dev, actual_show_all)) {
+        let mut previous_group = None;
+        for dev in bt_grouped_devices(&snap.devices, actual_show_all).into_iter().flatten() {
+            let group = bt_device_group(dev);
+            if previous_group != Some(group) {
+                if steam_launcher { out.push(bt_group_heading(group)); }
+                previous_group = Some(group);
+            }
             let mac = dev.mac.clone();
             let rfkill_copy = snap.rfkill.clone();
             let pair_name = dev.name.clone();
             let connected = dev.connected;
             let mode = BtRowAction::for_device(dev.paired, connected);
             let Some(ticket) = sample_at.and_then(|at| BtRowTicket::capture(&snap, &mac, at)) else {
-                out.push(Row::Info { label: dev.name.clone(), value: t!("Bluetooth unavailable").into() });
+                out.push(Row::Info { label: dev.name.clone(),
+                    value: bt_typed_status(t!("Bluetooth unavailable").into(), dev.kind) });
                 continue;
             };
             let key = ticket.key();
             visit.rows.push(BtPresentedRow::Device(ticket.clone()));
-            let status_suffix = mode.label(dev.battery_pct);
+            let status_suffix = bt_typed_status(mode.label(dev.battery_pct), dev.kind);
             out.push(Row::Button {
                 key,
-                icon: icons::LINK,
+                icon: bt_device_icon(dev.kind),
                 label: format!("{} ({status_suffix})", dev.name),
                 danger: false,
                 checked: connected,
@@ -3712,6 +3806,7 @@ pub(super) fn bluetooth_button_presentation(bp: &BigPicture, key: &str, now: Ins
         } else if dev.paired {
             format!("{} · {}", t!("Paired"), ticket.mode.label(None))
         } else { ticket.mode.label(None) };
+        let action = if forget { action } else { bt_typed_status(action, dev.kind) };
         let battery = dev.battery_pct.filter(|pct|
             !forget && !ticket.mode.needs_pair_session() && *pct <= 100);
         Some(BtButtonPresentation { name, action, battery })
@@ -7529,7 +7624,7 @@ mod wave8_settings_tests {
             available: true, sampled_at: Some(at),
             adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
             devices: vec![bluez_manager::BluetoothDeviceInfo { mac: mac.into(), name: "fixture".into(),
-                paired: false, connected: false, rssi: None, battery_pct: None }],
+                kind: bluez_manager::BluetoothDeviceKind::Generic, paired: false, connected: false, rssi: None, battery_pct: None }],
             witnesses: vec![bluez_manager::BtDeviceWitness { owner: ":1.2".into(), adapter: "hci0".into(),
                 adapter_address: "02:00:00:00:00:02".into(), path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into(),
                 mac: mac.into(), address_type: "public".into(), paired: false, connected: false }],

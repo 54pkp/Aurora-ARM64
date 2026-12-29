@@ -24,6 +24,59 @@ pub const DEFAULT_ADAPTER: &str = "hci0";
 /// Strict upper bound for a Bluetooth discovery scan session (15 seconds).
 pub const SCAN_TIMEOUT_SECS: u64 = 15;
 
+/// Display-only category from the same BlueZ device observation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BluetoothDeviceKind {
+    #[default]
+    Generic,
+    Controller,
+    Keyboard,
+    Mouse,
+    Audio,
+    Computer,
+    Phone,
+}
+
+// Recognize only defined icon names and unambiguous Class/Appearance values.
+// Missing, unsupported, or contradictory evidence cannot create a type.
+// This never inspects an Alias/name or participates in a write witness.
+#[cfg(any(test, target_os = "linux"))]
+fn bluetooth_device_kind(icon: Option<&str>, class: Option<u32>, appearance: Option<u16>) -> BluetoothDeviceKind {
+    use BluetoothDeviceKind::*;
+    let icon_kind = match icon {
+        Some("input-gaming") => Controller,
+        Some("input-keyboard") => Keyboard,
+        Some("input-mouse") => Mouse,
+        Some("audio-headset" | "audio-headphones" | "audio-speakers" | "audio-card") => Audio,
+        Some("computer" | "computer-laptop" | "computer-desktop") => Computer,
+        Some("phone" | "phone-mobile") => Phone,
+        _ => Generic,
+    };
+    let class_kind = class.filter(|c| *c <= 0x00ff_ffff && *c & 3 == 0).map_or(Generic, |c| {
+        // Class of Device: major bits 8..12, minor bits 2..7.
+        match ((c >> 8) & 0x1f, (c >> 2) & 0x3f) {
+            (1, _) => Computer,
+            (2, _) => Phone,
+            (4, 1 | 2 | 4 | 5 | 6 | 7 | 8) => Audio,
+            (5, 1 | 2) => Controller,
+            (5, 0x10) => Keyboard,
+            (5, 0x20) => Mouse,
+            _ => Generic,
+        }
+    });
+    let appearance_kind = match appearance {
+        Some(0x0040) => Phone,   // Generic phone
+        Some(0x0080) => Computer, // Generic computer
+        Some(0x03c1) => Keyboard,
+        Some(0x03c2) => Mouse,
+        Some(0x03c3 | 0x03c4) => Controller,
+        _ => Generic,
+    };
+    let mut recognized = [icon_kind, class_kind, appearance_kind].into_iter().filter(|kind| *kind != Generic);
+    let Some(first) = recognized.next() else { return Generic; };
+    if recognized.all(|kind| kind == first) { first } else { Generic }
+}
+
 /// Read-only snapshot of a Bluetooth device parsed from BlueZ / `bluetoothctl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BluetoothDeviceInfo {
@@ -31,6 +84,7 @@ pub struct BluetoothDeviceInfo {
     pub mac: String,
     /// Human-readable device name (falls back to `Alias` or `mac`).
     pub name: String,
+    pub kind: BluetoothDeviceKind,
     pub paired: bool,
     pub connected: bool,
     /// Received Signal Strength Indicator in dBm (negative values; closer to 0 is stronger).
@@ -558,6 +612,7 @@ pub fn parse_bluetoothctl_devices(output: &str) -> Vec<BluetoothDeviceInfo> {
         devices.push(BluetoothDeviceInfo {
             mac,
             name,
+            kind: BluetoothDeviceKind::Generic,
             paired: false,
             connected: false,
             rssi: None,
@@ -575,6 +630,17 @@ pub fn parse_bluetoothctl_info(output: &str) -> Option<BluetoothDeviceInfo> {
     let mut mac: Option<String> = None;
     let mut name: Option<String> = None;
     let mut alias: Option<String> = None;
+    let mut icon: Option<String> = None;
+    let mut class = None;
+    let mut appearance = None;
+    let property_number = |raw: &str| -> Option<u32> {
+        let number = raw.split_ascii_whitespace().next()?;
+        if let Some(hex) = number.strip_prefix("0x").or_else(|| number.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            number.parse().ok()
+        }
+    };
     let mut paired = false;
     let mut connected = false;
     let mut rssi: Option<i16> = None;
@@ -601,6 +667,9 @@ pub fn parse_bluetoothctl_info(output: &str) -> Option<BluetoothDeviceInfo> {
         match key {
             "Name" if !val.is_empty() => name = Some(val.to_owned()),
             "Alias" if !val.is_empty() => alias = Some(val.to_owned()),
+            "Icon" => icon = Some(val.to_owned()),
+            "Class" => class = property_number(val),
+            "Appearance" => appearance = property_number(val).and_then(|n| u16::try_from(n).ok()),
             "Paired" => {
                 if let Some(b) = parse_yes_no(val) {
                     paired = b;
@@ -631,6 +700,7 @@ pub fn parse_bluetoothctl_info(output: &str) -> Option<BluetoothDeviceInfo> {
     Some(BluetoothDeviceInfo {
         mac,
         name: resolved_name,
+        kind: bluetooth_device_kind(icon.as_deref(), class, appearance),
         paired,
         connected,
         rssi,
@@ -1669,7 +1739,10 @@ pub(crate) mod native {
             let name = native_device_name(text("Alias"), text("Name"), &mac);
             let battery_pct = interfaces.get("org.bluez.Battery1").and_then(|b| b.get("Percentage"))
                 .and_then(|v| u8::try_from(v).ok()).filter(|n| *n <= 100);
-            devices.push(BluetoothDeviceInfo { mac: mac.to_ascii_uppercase(), name, paired, connected,
+            let kind = bluetooth_device_kind(text("Icon"),
+                p.get("Class").and_then(|v| u32::try_from(v).ok()),
+                p.get("Appearance").and_then(|v| u16::try_from(v).ok()));
+            devices.push(BluetoothDeviceInfo { mac: mac.to_ascii_uppercase(), name, kind, paired, connected,
                 rssi: p.get("RSSI").and_then(|v| i16::try_from(v).ok()), battery_pct });
         }
         devices.sort_by(cmp_devices_for_game_mode);
@@ -2238,11 +2311,34 @@ mod tests {
     }
 
     #[test]
+    fn w50_bluetooth_type_requires_observed_consistent_properties_not_name() {
+        use BluetoothDeviceKind::*;
+        assert_eq!(bluetooth_device_kind(None, None, None), Generic);
+        assert_eq!(bluetooth_device_kind(Some("input-gaming"), Some(0x0508), Some(0x03c4)), Controller);
+        assert_eq!(bluetooth_device_kind(None, Some(0x2540), Some(0x03c1)), Keyboard);
+        assert_eq!(bluetooth_device_kind(None, None, Some(0x03c2)), Mouse);
+        assert_eq!(bluetooth_device_kind(Some("audio-headset"), Some(0x0404), None), Audio);
+        assert_eq!(bluetooth_device_kind(Some("input-gaming"), None, Some(0x03c1)), Generic);
+        assert_eq!(bluetooth_device_kind(Some("unknown"), Some(0x05c0), Some(0x03c0)), Generic);
+        assert_eq!(bluetooth_device_kind(None, Some(0xff000508), None), Generic);
+        assert_eq!(bluetooth_device_kind(None, Some(0x0509), None), Generic);
+        let listed = parse_bluetoothctl_devices("Device 02:00:00:00:00:01 Controller Keyboard Headphones");
+        assert_eq!(listed[0].kind, Generic);
+        let row = parse_bluetoothctl_info("Device 02:00:00:00:00:01 (public)\nName: Fixture\nIcon: input-gaming\nClass: 0x0508\nAppearance: 0x03c4\nPaired: yes\nConnected: yes\nBattery Percentage: 0x55 (85)").unwrap();
+        assert_eq!(row.kind, Controller);
+        assert!(row.connected && row.paired);
+        assert_eq!(row.battery_pct, Some(85));
+        let row = parse_bluetoothctl_info("Device 02:00:00:00:00:01 (public)\nName: Headphones\nIcon: input-gaming\nAppearance: 0x03c1").unwrap();
+        assert_eq!(row.kind, Generic);
+    }
+
+    #[test]
     fn game_mode_sorting_orders_connected_then_paired_then_rssi() {
         let mut devs = vec![
             BluetoothDeviceInfo {
                 mac: "00:00:00:00:00:03".into(),
                 name: "Nearby".into(),
+                kind: BluetoothDeviceKind::Generic,
                 paired: false,
                 connected: false,
                 rssi: Some(-40),
@@ -2251,6 +2347,7 @@ mod tests {
             BluetoothDeviceInfo {
                 mac: "00:00:00:00:00:02".into(),
                 name: "PairedWeak".into(),
+                kind: BluetoothDeviceKind::Generic,
                 paired: true,
                 connected: false,
                 rssi: Some(-80),
@@ -2259,6 +2356,7 @@ mod tests {
             BluetoothDeviceInfo {
                 mac: "00:00:00:00:00:01".into(),
                 name: "ActivePad".into(),
+                kind: BluetoothDeviceKind::Generic,
                 paired: true,
                 connected: true,
                 rssi: Some(-60),
