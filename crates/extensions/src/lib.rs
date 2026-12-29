@@ -217,6 +217,16 @@ impl<'a> Ctx<'a> {
     pub fn send(&self, cmd: Command) {
         self.client.send(cmd);
     }
+    /// Queue only the same live incoming/outgoing request displayed by this UI.
+    /// The actor independently checks the roster observation before I/O.
+    pub fn try_friend_request_decision(&self, witness: client::FriendRequestWitness,
+        decision: client::FriendRequestDecision) -> Option<client::FriendRequestReceipt>
+    {
+        if self.state.friend_request_witness(witness.target()) != Some(witness)
+            || !witness.permits(decision) { return None; }
+        self.client.try_friend_request_decision(witness, decision)
+    }
+
     /// Admit only the exact reviewed verification request for the current
     /// login. Queue admission does not establish worker acceptance.
     pub fn try_enqueue_verify_scoped(&self, request: client::IntegrityVerifyRequest) -> bool {

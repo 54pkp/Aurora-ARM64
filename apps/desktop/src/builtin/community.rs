@@ -84,6 +84,40 @@ pub struct Community {
     add: String,
     remove_confirm: Option<SteamId>,
     players_loaded: bool,
+    friend_request_receipts: std::collections::BTreeMap<SteamId, FriendRequestUiReceipt>,
+}
+
+struct FriendRequestUiReceipt {
+    receipt: client::FriendRequestReceipt,
+    reported: Option<client::FriendRequestStatus>,
+}
+
+fn friend_request_status_text(status: client::FriendRequestStatus) -> &'static str {
+    use client::FriendRequestStatus::*;
+    match status {
+        Queued => t!("Queued"),
+        Submitted => t!("Waiting for confirmation"),
+        Confirmed => t!("Completed"),
+        Rejected => t!("Request rejected"),
+        TransportFailed => t!("Failed"),
+        Unconfirmed => t!("Not confirmed"),
+    }
+}
+
+fn friend_request_action_text(action: client::FriendRequestDecision) -> &'static str {
+    use client::FriendRequestDecision::*;
+    match action {
+        Accept => t!("Accept"),
+        Ignore => t!("Ignore"),
+        Cancel => t!("Cancel invite"),
+    }
+}
+
+fn friend_request_button_allowed(witness: Option<client::FriendRequestWitness>,
+    previous: Option<&client::FriendRequestReceipt>, action: client::FriendRequestDecision) -> bool
+{
+    witness.is_some_and(|w| w.permits(action)
+        && previous.is_none_or(|r| !r.status().pending() && r.witness() != w))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -141,6 +175,16 @@ impl Extension for Community {
     }
 
     fn on_event(&mut self, event: &Event, _ctx: &mut Ctx) {
+        // Retire only these request receipts, including while another tab is open.
+        if matches!(event, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
+            || matches!(event, Event::Link(link) if *link != client::Link::Online)
+        {
+            self.friend_request_receipts.clear();
+        }
+        if let Event::LaunchEpoch { owner, epoch } = event {
+            self.friend_request_receipts.retain(|_, entry| entry.receipt.witness().matches_login(*owner, *epoch));
+        }
         match event {
             Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::ConnectionError { .. } => *self = Self::default(),
             Event::LoggedIn { steam_id, .. } => {
@@ -1179,12 +1223,32 @@ impl Community {
     }
 
     fn invites(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        use client::FriendRequestDecision as Decision;
+        // Clear even same-account receipts at the authenticated login boundary.
+        self.friend_request_receipts.retain(|_, entry|
+            ctx.state.friend_request_login_current(entry.receipt.witness()));
+        for entry in self.friend_request_receipts.values_mut() {
+            let status = entry.receipt.status();
+            if status.pending() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            } else if entry.reported != Some(status) {
+                // A real terminal receipt remains observable even when the
+                // request disappeared from the live list. No guessed success.
+                ctx.toast(format!("{}: {}", friend_request_action_text(entry.receipt.decision()),
+                    friend_request_status_text(status)));
+                entry.reported = Some(status);
+            }
+        }
+        self.friend_request_receipts.retain(|target, entry| entry.receipt.status().pending()
+            || ctx.state.friend_request_witness(*target) == Some(entry.receipt.witness()));
         let pick = |rel: model::Relationship| -> Vec<model::Persona> { ctx.state.friends.iter().filter(|(_, r)| **r == rel).map(|(id, _)| ctx.state.persona(*id)).collect() };
         let received = pick(model::Relationship::RequestRecipient);
         let sent = pick(model::Relationship::RequestInitiator);
         ui.label(w::text_bold(t!("Invites"), 20.0, t.text));
         ui.add_space(10.0);
-        if received.is_empty() && sent.is_empty() {
+        if !ctx.state.friend_request_roster_ready() {
+            ui.label(w::text(t!("Not confirmed"), 13.5, t.text_faint));
+        } else if received.is_empty() && sent.is_empty() {
             ui.label(w::text(t!("No pending invites."), 13.5, t.text_faint));
         }
         for (title, list, incoming) in [(t!("RECEIVED"), received, true), (t!("SENT"), sent, false)] {
@@ -1194,29 +1258,60 @@ impl Community {
             ui.label(w::text_bold(format!("{title}  ·  {}", list.len()), 11.5, t.text_faint));
             ui.add_space(6.0);
             for p in &list {
-                egui::Frame::new().fill(t.surface).corner_radius(CornerRadius::same(4)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    ui.set_width(ui.available_width().min(720.0));
-                    ui.horizontal(|ui| {
-                        w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, None);
-                        let name = if p.name.is_empty() { p.steam_id.to_string() } else { p.name.clone() };
-                        ui.label(w::text_semibold(name, 14.0, t.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if incoming {
-                                if w::button(ui, t, Some(icons::X), t!("Ignore"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                    ctx.send(client::Command::RemoveFriend { steam_id: p.steam_id });
+                let witness = ctx.state.friend_request_witness(p.steam_id);
+                let previous = self.friend_request_receipts.get(&p.steam_id).map(|entry| &entry.receipt);
+                // Exact stable row scope and revision-bound action IDs prevent
+                // a press on an old row/relationship from becoming a new action.
+                let row_scope = ("friend-request", ctx.state.steam_id, ctx.state.launch_epoch, p.steam_id, incoming);
+                let mut picked = None;
+                ui.push_id(row_scope, |ui| {
+                    egui::Frame::new().fill(t.surface).corner_radius(CornerRadius::same(4)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width().min(720.0));
+                        ui.horizontal(|ui| {
+                            w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, None);
+                            let name = if p.name.is_empty() { p.steam_id.to_string() } else { p.name.clone() };
+                            ui.label(w::text_semibold(name, 14.0, t.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut decide = |ui: &mut Ui, decision, icon, kind| {
+                                    let allowed = friend_request_button_allowed(witness, previous, decision);
+                                    ui.push_id((witness, decision), |ui| {
+                                        ui.add_enabled_ui(allowed, |ui| {
+                                            let clicked = w::button(ui, t, Some(icon), friend_request_action_text(decision),
+                                                kind, w::Size::Sm).clicked();
+                                            if allowed && clicked { picked = Some(decision); }
+                                        });
+                                    });
+                                };
+                                if incoming {
+                                    decide(ui, Decision::Ignore, icons::X, w::Kind::Ghost);
+                                    decide(ui, Decision::Accept, icons::CHECK, w::Kind::Primary);
+                                } else {
+                                    decide(ui, Decision::Cancel, icons::X, w::Kind::Ghost);
                                 }
-                                if w::button(ui, t, Some(icons::CHECK), t!("Accept"), w::Kind::Primary, w::Size::Sm).clicked() {
-                                    ctx.send(client::Command::AddFriend { steam_id: p.steam_id });
+                                if w::button(ui, t, Some(icons::USER_CIRCLE), t!("Profile"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                    ctx.navigate("profile", Some(p.steam_id.to_string()));
                                 }
-                            } else if w::button(ui, t, Some(icons::X), t!("Cancel invite"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                ctx.send(client::Command::RemoveFriend { steam_id: p.steam_id });
-                            }
-                            if w::button(ui, t, Some(icons::USER_CIRCLE), t!("Profile"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                ctx.navigate("profile", Some(p.steam_id.to_string()));
-                            }
+                            });
                         });
+                        if let Some(previous) = previous {
+                            ui.label(w::text(friend_request_status_text(previous.status()), 12.0, t.text_dim));
+                        } else if witness.is_none() {
+                            ui.label(w::text(t!("Not confirmed"), 12.0, t.text_faint));
+                        }
                     });
                 });
+                if let (Some(witness), Some(decision)) = (witness, picked) {
+                    if self.friend_request_receipts.len() >= 64
+                        && !self.friend_request_receipts.contains_key(&p.steam_id)
+                    {
+                        ctx.toast(t!("Request rejected"));
+                    } else if let Some(receipt) = ctx.try_friend_request_decision(witness, decision) {
+                        self.friend_request_receipts.insert(p.steam_id, FriendRequestUiReceipt { receipt, reported: None });
+                        ui.ctx().request_repaint();
+                    } else {
+                        ctx.toast(t!("Request rejected"));
+                    }
+                }
                 ui.add_space(6.0);
             }
             ui.add_space(10.0);

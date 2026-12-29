@@ -1340,6 +1340,7 @@ impl crate::Client {
 mod inventory_scope;
 mod review_scope;
 mod friend_join;
+pub(crate) mod friend_request;
 mod wishlist_sync;
 mod library;
 use wishlist_sync::Action as WishAction;
@@ -6727,6 +6728,7 @@ struct Online {
     me: SteamId,
     account: String,
     friends: HashMap<SteamId, Relationship>,
+    friend_requests: friend_request::FriendRequestBook,
     personas: HashMap<SteamId, Persona>,
     apps: HashMap<AppId, OwnedApp>,
     playing: Option<AppId>,
@@ -9300,6 +9302,7 @@ async fn online(
         me,
         account: account.account_name.clone(),
         friends: HashMap::new(),
+        friend_requests: Default::default(),
         personas: HashMap::new(),
         apps: HashMap::new(),
         playing: None,
@@ -9509,6 +9512,8 @@ async fn online(
     // Session serializes policy changes with pause/resume, disconnect and storage checks.
     let mut throttle_tick = tokio::time::interval(Duration::from_millis(500));
     throttle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut friend_request_tick = tokio::time::interval(Duration::from_millis(500));
+    friend_request_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut integrity_tick = tokio::time::interval(Duration::from_millis(500));
     integrity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Polled only while an approved batch has pending capabilities (never a new sweep).
@@ -11451,6 +11456,22 @@ async fn online(
                     st.load_history(friend, chat_sink);
                 }
                 Some(Command::LoadProfile { steam_id }) => st.load_profile(steam_id, chat_sink),
+                Some(Command::DecideFriendRequest(action)) => {
+                    let scope = st.friend_request_scope();
+                    let target = action.witness().target();
+                    // Revalidate exact live scope, current relation and observation.
+                    // No generic AddFriend/RemoveFriend command is used here.
+                    if st.friend_requests.admit(&action, scope, &st.friends, std::time::Instant::now()) {
+                        let submitted = match action.decision() {
+                            crate::FriendRequestDecision::Accept => st.conn.send(emsg::CLIENT_ADD_FRIEND,
+                                &CMsgClientAddFriend { steamid_to_add: Some(target), ..Default::default() }).is_ok(),
+                            crate::FriendRequestDecision::Ignore | crate::FriendRequestDecision::Cancel =>
+                                st.conn.send(emsg::CLIENT_REMOVE_FRIEND,
+                                    &CMsgClientRemoveFriend { friendid: Some(target) }).is_ok(),
+                        };
+                        action.submitted(submitted);
+                    }
+                }
                 Some(Command::AddFriend { steam_id }) => {
                     let _ = conn.send(emsg::CLIENT_ADD_FRIEND, &CMsgClientAddFriend { steamid_to_add: Some(steam_id), ..Default::default() });
                 }
@@ -12729,6 +12750,9 @@ async fn online(
                     if st.held.has_reconnect_wake() { st.publish_held(sink); }
                 }
             }
+            _ = friend_request_tick.tick(), if st.friend_requests.waiting() => {
+                st.friend_requests.expire(std::time::Instant::now());
+            },
             _ = integrity_tick.tick(), if !st.integrity_verifies.is_empty() => {
                 for work in st.integrity_verifies.values_mut() {
                     if work.ticket.matches_context(st.me, st.launch_epoch)
@@ -13770,10 +13794,21 @@ impl Online {
                     self.friends.clear();
                 }
                 let mut new_ids = Vec::new();
+                let mut friend_request_touched = HashSet::new();
+                let mut friend_request_roster_valid = true;
                 for f in &list.friends {
                     let id = f.ulfriendid();
+                    // The legacy display map remains unchanged. A missing
+                    // identity/relation or duplicate individual record must
+                    // not turn a defaulted None into a confirmed removal.
+                    if f.ulfriendid.is_none() || id == 0 {
+                        friend_request_roster_valid = false;
+                    }
                     if !is_individual(id) {
                         continue;
+                    }
+                    if f.efriendrelationship.is_none() || !friend_request_touched.insert(id) {
+                        friend_request_roster_valid = false;
                     }
                     let rel = Relationship::from_u32(f.efriendrelationship());
                     if rel == Relationship::None {
@@ -13804,6 +13839,12 @@ impl Online {
                     }
                 }
                 sink(Event::Friends(self.friends.iter().map(|(k, v)| (*k, *v)).collect()));
+                let scope = self.friend_request_scope().filter(|_| friend_request_roster_valid);
+                if let Some(roster) = self.friend_requests.observe(scope, !list.bincremental(),
+                    &friend_request_touched, &self.friends, std::time::Instant::now())
+                {
+                    sink(Event::FriendRequestRoster(roster));
+                }
                 self.cache_dirty = true;
                 if !new_ids.is_empty() {
                     self.conn.send(
@@ -14164,6 +14205,11 @@ impl Online {
 
     fn live_social(&self) -> bool {
         social_transport(self.link, self.me, self.conn.steam_id(), self.conn.is_logged_on() && !self.conn.is_closed())
+    }
+
+    fn friend_request_scope(&self) -> Option<friend_request::FriendRequestScope> {
+        friend_request::FriendRequestScope::live(self.me, self.launch_epoch, self.generation,
+            self.live_social() && self.account != "demo")
     }
 
     fn persona_logoff_scope(&self) -> Option<PersonaLogoffScope> {
@@ -17569,6 +17615,7 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.friend_requests.retire();
                 self.network_privacy_login.retire();
                 self.retire_store_os(sink);
                 self.discovery_reads.retire();
@@ -17608,6 +17655,7 @@ impl Online {
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         let offline_mode = next_link == Link::Offline;
+        self.friend_requests.retire();
         self.private_apps.retire();
         self.inspection_epoch.retire();
         self.revoke_frozen_dlc(sink);
