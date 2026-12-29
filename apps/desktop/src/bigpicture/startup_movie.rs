@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use egui::{Context, Id, Rect, Ui};
 use model::ProfileItemChoice;
 use crate::app::SteamApp;
+use super::input::Press;
 
 const LOAD_LIMIT: Duration = Duration::from_secs(4);
 const PLAY_LIMIT: Duration = Duration::from_secs(60);
@@ -166,6 +167,20 @@ impl Attempt {
         };
         limit.saturating_sub(elapsed)
     }
+}
+
+/// Movie input never reaches Home. The existing launcher level owner alone
+/// handles real volume keys; skip and all other presses remain cover-owned.
+pub(super) fn route_cover_presses(presses: &[(Press, bool)], mut apply_volume: impl FnMut(Press)) -> bool {
+    let mut skip = false;
+    for &(press, _) in presses {
+        match press {
+            Press::VolumeStep(_) | Press::VolumeMute => apply_volume(press),
+            Press::B | Press::Guide | Press::QuickAccess => skip = true,
+            _ => {}
+        }
+    }
+    skip
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -506,6 +521,32 @@ mod tests {
             suppress_legacy: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn w52_start_intro_routes_only_volume_and_preserves_skip() {
+        let at = Instant::now();
+        let mut routed = Vec::new();
+        let skip = route_cover_presses(
+            &[
+                (Press::VolumeStep(-1), false),
+                (Press::A, true),
+                (Press::BrightnessStep(1), false),
+                (Press::B, true),
+                (Press::VolumeMute, false),
+            ],
+            |press| routed.push(press),
+        );
+        assert!(skip);
+        assert_eq!(routed, [Press::VolumeStep(-1), Press::VolumeMute]);
+
+        let mut runtime = synthetic_launch(at, false);
+        assert_eq!(runtime.finish_if_due(skip, at + LOAD_LIMIT), Some(FrameResult::Completed));
+        assert_eq!(runtime.finish_if_due(false, at + LOAD_LIMIT), None);
+        assert!(!runtime.legacy_intro());
+
+        assert!(!route_cover_presses(&[(Press::VolumeStep(1), false)], |press| routed.push(press)));
+        assert_eq!(routed.last(), Some(&Press::VolumeStep(1)));
     }
 
     #[test]

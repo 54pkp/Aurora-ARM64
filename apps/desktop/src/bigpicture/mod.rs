@@ -8468,7 +8468,9 @@ impl BigPicture {
             let mut cancel=false;
             if ctx.current_pass_index()==0 && !ctx.will_discard() {
                 let presses=self.drain_pad_and_keys(&ctx,false);
-                cancel=presses.iter().any(|(press,_)|matches!(press,Press::B|Press::Guide|Press::QuickAccess));
+                cancel=startup_movie::route_cover_presses(&presses, |press| {
+                    self.apply_level_press(press, &ctx, now, false);
+                });
                 self.queued.clear();self.pointer_hint=None;
                 self.focus.pause_frame();
             }
