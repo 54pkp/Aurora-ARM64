@@ -131,12 +131,25 @@ pub fn summarize_installed<'a>(games: impl IntoIterator<Item = &'a InstalledGame
     summarize_installed_with(games, is_soundtrack)
 }
 
+/// Device-wide manifest observation, not personal play history. Preserve the
+/// exact copy identity so storage consumers need not infer another user's history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLastPlayed {
+    pub app_id: AppId,
+    pub library: PathBuf,
+    pub install_dir: PathBuf,
+    pub unix_seconds: u64,
+}
+
 /// Snapshot of everything we know about the local install.
 #[derive(Debug, Clone, Default)]
 pub struct LocalState {
     pub steam_root: PathBuf,
     pub libraries: Vec<PathBuf>,
+    /// Installed copies with personal timing fields from the selected localconfig only.
     pub games: Vec<InstalledGame>,
+    /// Raw device manifest times, separate from account-bound history.
+    pub device_last_played: Vec<DeviceLastPlayed>,
     /// Storage views need all copies. Keep the normal game list keyed by AppId.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub installations: Vec<InstalledGame>,
@@ -238,6 +251,39 @@ fn merge_installations(mut rows: Vec<InstalledGame>) -> (Vec<InstalledGame>, Vec
     (primary, rows)
 }
 
+/// The same selection for the scan and for account-bound consumers. Never
+/// use a multiply-marked or multiply-listed owner as personal evidence.
+pub fn selected_local_history_owner(accounts: &[LocalAccount]) -> Option<model::SteamId> {
+    let mut marked = accounts.iter().filter(|a| a.most_recent);
+    let selected = marked.next().or(accounts.first())?;
+    (selected.steam_id != 0 && marked.next().is_none()
+        && accounts.iter().filter(|a| a.steam_id == selected.steam_id).count() == 1)
+        .then_some(selected.steam_id)
+}
+
+/// A wall-clock claim is only a date when the time source is known and the
+/// timestamp is positive and not in the future. No installed/mtime fallback.
+pub fn valid_personal_last_played(value: Option<u64>, now: Option<u64>) -> Option<u64> {
+    value.filter(|&date| date > 0 && now.is_some_and(|now| date <= now))
+}
+
+fn project_personal_history(games: &mut [InstalledGame], usage: Option<&HashMap<AppId, Usage>>,
+    now: Option<u64>) -> Vec<DeviceLastPlayed> {
+    let mut device = Vec::new();
+    for game in games {
+        if let Some(unix_seconds) = game.last_played {
+            device.push(DeviceLastPlayed { app_id: game.app_id, library: game.library.clone(),
+                install_dir: game.install_dir.clone(), unix_seconds });
+        }
+        let personal = usage.and_then(|usage| usage.get(&game.app_id));
+        // Even an absent or malformed localconfig entry must clear the shared
+        // manifest date. Both the primary and all-copy UI rows use this projection.
+        game.playtime_minutes = personal.and_then(|u| u.playtime_minutes);
+        game.last_played = valid_personal_last_played(personal.and_then(|u| u.last_played), now);
+    }
+    device
+}
+
 /// Load the full local state. Missing optional files are skipped, not errors.
 pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
     // No Steam installed: games go to a Steam-shaped folder of our own.
@@ -258,12 +304,17 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
         Vec::new()
     });
 
-    let usage = accounts
-        .iter()
-        .find(|a| a.most_recent)
-        .or(accounts.first())
-        .map(|a| playtime(&root, model::account_id(a.steam_id)))
+    // Retain the existing launch-options selection and single read. A valid
+    // full SteamID and unique selected account are additionally required for
+    // personal history: low 32-bit folder IDs are not themselves owner proof.
+    let usage_account = accounts.iter().find(|a| a.most_recent).or(accounts.first());
+    let usage = usage_account.map(|a| playtime(&root, model::account_id(a.steam_id)))
         .unwrap_or_default();
+    let personal_usage = selected_local_history_owner(&accounts).and_then(|owner| {
+        let account = model::account_id(owner);
+        (account != 0 && model::account_to_steam_id(account) == owner
+            && usage_account.is_some_and(|a| a.steam_id == owner)).then_some(&usage)
+    });
 
     // Associate each scan with the volume actually present then, not the one
     // a pending update might find later at the same path.
@@ -287,12 +338,9 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
         .iter()
         .flat_map(|lib| scan_library(lib))
         .collect();
-    for g in &mut games {
-        if let Some(u) = usage.get(&g.app_id) {
-            g.playtime_minutes = u.playtime_minutes;
-            g.last_played = u.last_played.or(g.last_played);
-        }
-    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().map(|time| time.as_secs());
+    let device_last_played = project_personal_history(&mut games, personal_usage, now);
     let steam_launch_options: HashMap<AppId, String> = usage
         .iter()
         .filter_map(|(&id, u)| Some((id, u.launch_options.clone()?)))
@@ -304,7 +352,7 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
     let _ = all_installations;
 
     Ok(LocalState {
-        steam_root: root, libraries, games, accounts, steam_launch_options,
+        steam_root: root, libraries, games, device_last_played, accounts, steam_launch_options,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         installations,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1500,14 +1548,38 @@ pub fn playtime(root: &Path, account_id: u32) -> HashMap<AppId, Usage> {
         .join("config")
         .join("localconfig.vdf");
     let Some(bytes) = read_localconfig_bytes(&path) else { return HashMap::new() };
-    let Some((text, was_lossy)) = steam_settings::decode_vdf_lossy_checked(&bytes) else {
+    parse_playtime(&bytes)
+}
+
+fn unique_localconfig_value<'a>(obj: &'a vdf::Obj, name: &str) -> Option<&'a vdf::Value> {
+    let mut rows = obj.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
+    let (_, value) = rows.next()?;
+    rows.next().is_none().then_some(value)
+}
+
+fn unique_history_number(obj: &vdf::Obj, name: &str) -> Option<u64> {
+    unique_localconfig_value(obj, name)?.as_str()?.trim().parse().ok()
+}
+
+fn parse_playtime(bytes: &[u8]) -> HashMap<AppId, Usage> {
+    let Some((text, was_lossy)) = steam_settings::decode_vdf_lossy_checked(bytes) else {
         return HashMap::new();
     };
     let Ok(doc) = vdf::parse(&text) else { return HashMap::new() };
-    let Some(apps) = doc.path(&["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"])
-    else {
-        return HashMap::new();
-    };
+    let path = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"];
+    let Some(apps) = doc.path(&path) else { return HashMap::new(); };
+    // Existing LaunchOptions handling is unchanged. Personal numeric facts
+    // require an unambiguous path, canonical AppID and unique numeric keys.
+    let unique_apps = path.into_iter().try_fold(&doc, |obj, name|
+        unique_localconfig_value(obj, name)?.as_obj());
+    let mut counts = HashMap::<AppId, usize>::new();
+    if let Some(history) = unique_apps {
+        for (key, _) in history.iter() {
+            if let Ok(id) = key.parse::<AppId>() {
+                *counts.entry(id).or_default() += 1;
+            }
+        }
+    }
     apps.iter()
         .filter_map(|(id, v)| {
             let app_id: AppId = id.parse().ok()?;
@@ -1523,8 +1595,10 @@ pub fn playtime(root: &Path, account_id: u32) -> HashMap<AppId, Usage> {
             Some((
                 app_id,
                 Usage {
-                    playtime_minutes: o.u64("Playtime"),
-                    last_played: o.u64("LastPlayed").filter(|&t| t > 0),
+                    playtime_minutes: (counts.get(&app_id) == Some(&1))
+                        .then(|| unique_history_number(o, "Playtime")).flatten(),
+                    last_played: (counts.get(&app_id) == Some(&1))
+                        .then(|| unique_history_number(o, "LastPlayed")).flatten().filter(|&t| t > 0),
                     launch_options,
                 },
             ))
@@ -1752,6 +1826,71 @@ mod tests {
         assert_eq!(rows[0].install_dir, apps.join("common").join("Same Name"));
         assert!(!is_soundtrack(&rows[0]));
         let _ = fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn w52_personal_projection_never_inherits_device_acf_even_with_empty_usage() {
+        let row = |app_id, library: &str, timestamp| InstalledGame {
+            app_id, name: "fixture".into(), install_dir: PathBuf::from(library).join("common"),
+            library: PathBuf::from(library), size_on_disk: 321, last_updated: Some(99),
+            last_update_bytes: Some(12), last_played: Some(timestamp), playtime_minutes: None,
+            state: InstallState::Installed,
+        };
+        let raw = vec![row(7, "/fixture/A", 200), row(7, "/fixture/B", 210), row(8, "/fixture/A", 220)];
+        let mut a = raw.clone();
+        let usage_a = HashMap::from([(8, Usage { playtime_minutes: Some(0), last_played: None, launch_options: None })]);
+        let device = project_personal_history(&mut a, Some(&usage_a), Some(400));
+        assert_eq!(device.iter().map(|x| x.unix_seconds).collect::<Vec<_>>(), vec![200, 210, 220]);
+        assert_eq!(device[0].library, raw[0].library);
+        assert_ne!(device[0].install_dir, device[1].install_dir);
+        assert_eq!((a[0].last_played, a[0].playtime_minutes), (None, None));
+        assert_eq!((a[1].last_played, a[1].playtime_minutes), (None, None));
+        assert_eq!((a[2].last_played, a[2].playtime_minutes), (None, Some(0)));
+        assert_eq!((a[0].size_on_disk, a[0].last_updated, a[0].last_update_bytes, a[0].state),
+            (321, Some(99), Some(12), InstallState::Installed));
+        // The other account has its own independently read source, never A's
+        // snapshot nor whichever device-wide copy was most recently used.
+        let mut b = raw.clone();
+        let usage_b = HashMap::from([
+            (7, Usage { playtime_minutes: Some(50), last_played: Some(300), launch_options: None }),
+            (8, Usage { playtime_minutes: Some(20), last_played: Some(401), launch_options: None }),
+        ]);
+        assert_eq!(project_personal_history(&mut b, Some(&usage_b), Some(400)), device);
+        assert_eq!((b[0].last_played, b[1].last_played), (Some(300), Some(300)));
+        assert_eq!((b[2].last_played, b[2].playtime_minutes), (None, Some(20)));
+        let mut unavailable = raw.clone();
+        project_personal_history(&mut unavailable, None, Some(400));
+        assert!(unavailable.iter().all(|g| g.last_played.is_none() && g.playtime_minutes.is_none()));
+        let mut clock_unknown = raw.clone();
+        project_personal_history(&mut clock_unknown, Some(&usage_b), None);
+        assert_eq!((clock_unknown[0].last_played, clock_unknown[0].playtime_minutes), (None, Some(50)));
+    }
+
+    #[test]
+    fn w52_history_owner_and_localconfig_rows_require_one_exact_source() {
+        let owner = model::account_to_steam_id(42);
+        let other = model::account_to_steam_id(43);
+        let account = |steam_id, most_recent| LocalAccount {
+            steam_id, most_recent, account_name: String::new(), persona_name: String::new(), last_login: None,
+        };
+        assert_eq!(selected_local_history_owner(&[account(owner, true), account(other, false)]), Some(owner));
+        assert_eq!(selected_local_history_owner(&[account(other, false), account(owner, false)]), Some(other));
+        assert_eq!(selected_local_history_owner(&[account(owner, true), account(other, true)]), None);
+        assert_eq!(selected_local_history_owner(&[account(owner, true), account(owner, false)]), None);
+        assert_eq!(selected_local_history_owner(&[]), None);
+        let make = |rows: &str| format!("\"UserLocalConfigStore\" {{ \"Software\" {{ \"Valve\" {{ \"Steam\" {{ \"apps\" {{ {rows} }} }} }} }} }}");
+        let rows = make(r#""7" {"Playtime" "0" "LastPlayed" "0"} "8" {"Playtime" "12" "LastPlayed" "300"}"#);
+        let data = parse_playtime(rows.as_bytes());
+        assert_eq!((data[&7].playtime_minutes, data[&7].last_played), (Some(0), None));
+        assert_eq!((data[&8].playtime_minutes, data[&8].last_played), (Some(12), Some(300)));
+        assert!(parse_playtime(b"\"UserLocalConfigStore\" {").is_empty());
+        let dup = make(r#""7" {"Playtime" "0" "LastPlayed" "400"} "07" {"LastPlayed" "500"} "8" {"Playtime" "12" "lastplayed" "300" "LastPlayed" "400"}"#);
+        let data = parse_playtime(dup.as_bytes());
+        assert_eq!((data[&7].playtime_minutes, data[&7].last_played), (None, None));
+        assert_eq!((data[&8].playtime_minutes, data[&8].last_played), (Some(12), None));
+        let duplicated_path = format!("{rows} {rows}");
+        let data = parse_playtime(duplicated_path.as_bytes());
+        assert!(data.values().all(|v| v.playtime_minutes.is_none() && v.last_played.is_none()));
     }
 
     #[test]
