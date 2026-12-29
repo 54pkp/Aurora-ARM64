@@ -454,7 +454,7 @@ pub struct Store {
     /// Set while the app navigates us (Back, Forward, links): don't record again.
     in_nav: bool,
     /// A free game being added to the account.
-    free_pending: Option<AppId>,
+    free_pending: HashMap<AppId, FreeAttempt>,
     /// Text in the Browse page's tag search box.
     tag_query: String,
     rt: tokio::runtime::Handle,
@@ -657,7 +657,7 @@ impl Store {
             history: HashMap::new(),
             nav_out: None,
             in_nav: false,
-            free_pending: None,
+            free_pending: HashMap::new(),
             tag_query: String::new(),
             itad_key: String::new(),
             price_log: Default::default(),
@@ -1048,7 +1048,7 @@ impl Store {
         self.replace_discovery_queue(None);
         self.wish.pending = None;
         self.wish.cancel_edit();
-        self.free_pending = None;
+        self.free_pending.clear();
         self.invalidate_native_shelf();
         self.bump_fetch_epoch();
         if self.front.as_ref().is_some_and(|slot|
@@ -1813,7 +1813,7 @@ impl Extension for Store {
             self.details_generations.clear();
             self.bump_cart_titles();
             self.wish = Default::default();
-            self.free_pending = None;
+            self.free_pending.clear();
             // The review window retires itself on an account change.
             // Keep an unsent draft across a reconnect of the same account.
             self.points = Default::default();
@@ -1841,16 +1841,11 @@ impl Extension for Store {
             self.demo_wish_removed.clear();
             self.demo_wish_added.clear();
         }
-        if let client::Event::FreeLicense { app_id, result } = event {
-            if self.free_pending == Some(*app_id) {
-                self.free_pending = None;
-            }
-            if ctx.state.online() && ctx.state.steam_id != 0 {
-                match result {
-                    Ok(()) => ctx.toast(t!("Added to your library. You can install it from there.")),
-                    Err(e) => ctx.toast(i18n::tr_dyn(e).to_string()),
-                }
-            }
+        // The legacy reply has no owner, epoch or request ticket. It is never
+        // permission to mark an app owned, clear an intent, re-send, or toast a
+        // prior viewer's error. Both surfaces project the accepted catalog below.
+        if matches!(event, client::Event::FreeLicense { .. } | client::Event::CurrentCatalogLicense(_)) {
+            self.egui.request_repaint();
         }
     }
 
@@ -3087,7 +3082,10 @@ impl Store {
             ui.add_space(28.0);
 
             // Purchase box.
-            let owned = ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || ctx.local.games.iter().any(|g| g.app_id == id);
+            let free_claim = self.free_claim(ctx, id);
+            let owned = if d.is_free { free_claim == FreeClaim::Owned } else {
+                ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || ctx.local.games.iter().any(|g| g.app_id == id)
+            };
             w::card(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let title = if d.is_free { t!("Play {name}", name = d.name) } else { t!("Buy {name}", name = d.name) };
@@ -3127,15 +3125,14 @@ impl Store {
                                 }
                             }
                         } else if d.is_free {
-                            // Like Steam's "Play Game": the free license goes on the account.
-                            let pending = self.free_pending == Some(id);
-                            let can_claim = can_claim_free(ctx.state);
-                            let label = if pending { t!("Adding…") } else { t!("Add to library") };
-                            let r = ui.add_enabled_ui(!pending && can_claim, |ui| w::button(ui, t, Some(icons::PLUS), label, w::Kind::Play, w::Size::Lg)).inner;
-                            if r.on_hover_text(t!("Free to play: adds it to your account, then you can install it")).clicked() {
-                                self.free_pending = Some(id);
-                                ctx.send(client::Command::RequestFreeLicense { app_id: id });
-                            }
+                            let label = match free_claim {
+                                FreeClaim::Ready => t!("Add to library"),
+                                FreeClaim::Waiting => t!("Waiting for confirmation"),
+                                _ => t!("License not confirmed"),
+                            };
+                            let r = ui.add_enabled_ui(free_claim == FreeClaim::Ready, |ui|
+                                w::button(ui, t, Some(icons::PLUS), label, w::Kind::Play, w::Size::Lg)).inner;
+                            if r.clicked() { self.claim_free(ctx, id); }
                             ui.add_space(8.0);
                             ui.label(w::text_semibold(t!("Free"), 15.0, t.text));
                         } else if d.coming_soon {
@@ -4005,6 +4002,112 @@ fn classic_recs_scope(
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FreeClaim {
+    Ready,
+    Waiting,
+    Unconfirmed,
+    Unknown,
+    Owned,
+}
+
+#[derive(Clone, Debug)]
+struct FreeAttempt {
+    owner: model::SteamId,
+    epoch: u64,
+    start_turn: u64,
+    started: std::time::Instant,
+}
+
+impl Store {
+    // This Store instance is shared by the BP and desktop frontends. Keeping
+    // each AppID separate prevents A → B → A from minting a second request.
+    pub(crate) fn free_claim(&self, ctx: &Ctx, id: AppId) -> FreeClaim {
+        use FreeClaim::*;
+        let state = ctx.state;
+        if !can_claim_free(state) || id == 0 {
+            return Unknown;
+        }
+        let pending = self
+            .free_pending
+            .get(&id)
+            .filter(|p| p.owner == state.steam_id && p.epoch == state.launch_epoch);
+        let publication = state.current_catalog_license.as_ref().filter(|p| {
+            crate::offline_ui::session_owner(state) == Some(p.owner)
+                && p.epoch != 0
+                && p.epoch == state.launch_epoch
+                && p.epoch == state.catalog_license_epoch
+                && p.turn != 0
+                && p.turn != state.catalog_license_retired_turn
+                && p.apps.is_some()
+        });
+        if let Some(p) = publication {
+            if state.has_current_catalog_license(id)
+                && pending.is_none_or(|intent| p.turn > intent.start_turn)
+            {
+                return Owned;
+            }
+            if let Some(intent) = pending {
+                if intent.started.elapsed() < std::time::Duration::from_secs(30) {
+                    return Waiting;
+                }
+                // No automatic retry. Only a later accepted *negative* catalog
+                // after the wait can expose a new, explicit user action.
+                if p.turn <= intent.start_turn || p.apps.as_ref().is_some_and(|v| v.contains(&id)) {
+                    return Unconfirmed;
+                }
+            }
+            if p.apps.as_ref().is_some_and(|v| !v.contains(&id))
+                && !state.apps.as_ref().is_some_and(|v| v.contains_key(&id))
+                && !ctx.local.games.iter().any(|game| game.app_id == id)
+            {
+                return Ready;
+            }
+        }
+        match pending {
+            Some(p) if p.started.elapsed() < std::time::Duration::from_secs(30) => Waiting,
+            Some(_) => Unconfirmed,
+            None => Unknown,
+        }
+    }
+
+    pub(crate) fn claim_free(&mut self, ctx: &mut Ctx, id: AppId) -> bool {
+        // Recheck accepted details as well as the live negative catalog at the
+        // actual tap. A hidden, replaced, paid or missing item cannot send.
+        if self.free_claim(ctx, id) != FreeClaim::Ready
+            || !self.cached_details(id).is_some_and(|d| {
+                d.is_free
+                    && (self.allowed.contains(&id)
+                        || !d
+                            .content_descriptors
+                            .iter()
+                            .any(|v| self.hidden.contains(v)))
+            })
+        {
+            return false;
+        }
+        let Some(receipt) = ctx.state.current_catalog_license.as_ref() else {
+            return false;
+        };
+        let (owner, epoch) = (ctx.state.steam_id, ctx.state.launch_epoch);
+        self.free_pending
+            .retain(|_, p| p.owner == owner && p.epoch == epoch);
+        self.free_pending.insert(
+            id,
+            FreeAttempt {
+                owner,
+                epoch,
+                start_turn: receipt.turn,
+                started: std::time::Instant::now(),
+            },
+        );
+        ctx.send(client::Command::RequestFreeLicense { app_id: id });
+        self.egui
+            .request_repaint_after(std::time::Duration::from_secs(30));
+        true
+    }
+}
+
 fn can_claim_free(state: &client::State) -> bool {
     state.online() && state.steam_id != 0 && state.account != "demo"
 }
@@ -4076,6 +4179,110 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let store = super::Store::new(rt.handle().clone(), egui::Context::default());
         (rt, store)
+    }
+
+    #[test]
+    fn shared_free_claim_requires_new_accepted_app_evidence_and_never_replays() {
+        use super::FreeClaim::*;
+        let (_rt, mut store) = offline_store();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = client::State::default();
+        let publication = |owner, epoch, turn, apps: Option<&[model::AppId]>| {
+            client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+                owner,
+                epoch,
+                turn,
+                apps: apps.map(|a| std::sync::Arc::new(a.iter().copied().collect())),
+            })
+        };
+        state.apply(&client::Event::LoggedIn {
+            steam_id: 7,
+            account: "fixture".into(),
+        });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch {
+            owner: 7,
+            epoch: 11,
+        });
+        state.apply(&publication(7, 11, 1, None));
+        state.apply(&publication(7, 11, 1, Some(&[])));
+        assert!(
+            !with_ctx(&state, &tx, |cx| store.claim_free(cx, 80)),
+            "no accepted free item yet"
+        );
+        store.set_details_slot(
+            80,
+            std::sync::Arc::new(std::sync::Mutex::new(super::Load::Ready(
+                std::sync::Arc::new(super::Details {
+                    app_id: 80,
+                    is_free: true,
+                    ..Default::default()
+                }),
+            ))),
+        );
+        with_ctx(&state, &tx, |cx| {
+            assert_eq!(store.free_claim(cx, 80), Ready);
+            assert!(store.claim_free(cx, 80));
+            assert!(!store.claim_free(cx, 80));
+            assert_eq!(store.free_claim(cx, 81), Ready);
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(client::Command::RequestFreeLicense { app_id: 80 })
+        ));
+        assert!(rx.try_recv().is_err());
+        store.cancel_on_page_exit();
+        for result in [Ok(()), Err("unscoped test result".into())] {
+            assert!(
+                run_event(
+                    &mut store,
+                    &state,
+                    &client::Event::FreeLicense { app_id: 80, result }
+                )
+                .is_empty()
+            );
+            assert_eq!(
+                with_ctx(&state, &tx, |cx| store.free_claim(cx, 80)),
+                Waiting
+            );
+        }
+        state.apply(&publication(8, 11, 2, Some(&[80]))); // wrong viewer
+        state.apply(&publication(7, 11, 1, Some(&[80]))); // prior turn already consumed
+        assert_eq!(
+            with_ctx(&state, &tx, |cx| store.free_claim(cx, 80)),
+            Waiting
+        );
+        store.free_pending.get_mut(&80).unwrap().started -= std::time::Duration::from_secs(31);
+        assert_eq!(
+            with_ctx(&state, &tx, |cx| store.free_claim(cx, 80)),
+            Unconfirmed
+        );
+        assert!(rx.try_recv().is_err());
+        state.apply(&publication(7, 11, 2, None));
+        state.apply(&publication(7, 11, 2, Some(&[81]))); // not this app; can re-arm only on an explicit click
+        assert_eq!(with_ctx(&state, &tx, |cx| store.free_claim(cx, 80)), Ready);
+        assert!(rx.try_recv().is_err());
+        state.apply(&client::Event::Apps(vec![model::OwnedApp {
+            app_id: 80,
+            ..Default::default()
+        }]));
+        state.apply(&publication(7, 11, 3, None));
+        state.apply(&publication(7, 11, 3, Some(&[80])));
+        assert_eq!(with_ctx(&state, &tx, |cx| store.free_claim(cx, 80)), Owned);
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert_eq!(
+            with_ctx(&state, &tx, |cx| store.free_claim(cx, 80)),
+            Unknown
+        );
+        state.apply(&client::Event::LoggedIn {
+            steam_id: 9,
+            account: "other".into(),
+        });
+        assert_eq!(
+            with_ctx(&state, &tx, |cx| store.free_claim(cx, 80)),
+            Unknown
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -4789,7 +4996,7 @@ mod tests {
         // Offline transition cancels in-flight loading slots, discovery wait, free_pending, and wishlist pending
         // while retaining already-loaded detail pages.
         store.discovery_wait = true;
-        store.free_pending = Some(570);
+        store.free_pending.insert(570, super::FreeAttempt { owner: state.steam_id, epoch: state.launch_epoch, start_turn: 1, started: std::time::Instant::now() });
         store.wish.pending = Some(vec![570]);
         store.start_search("hades".into());
         store.ensure_search();
@@ -4805,7 +5012,7 @@ mod tests {
         run_event(&mut store, &state, &offline);
         assert!(!store.online);
         assert!(!store.discovery_wait && store.discovery_skip.is_none());
-        assert!(store.free_pending.is_none());
+        assert!(store.free_pending.is_empty());
         assert!(store.wish.pending.is_none() && !store.wish.heart_pending);
         assert!(store.search.is_none());
         assert!(store.details.contains_key(&10));
@@ -4934,7 +5141,7 @@ mod tests {
         assert_eq!(with_ctx(&state,&tx,|ctx|store.queue_state_for(ctx,false)),Some(Ok(vec![100,200,300])));
         assert_eq!(store.discovery.as_ref().and_then(|r| r.as_ref().ok()).map(Vec::as_slice), Some(&[100, 200, 300][..]));
 
-        store.free_pending = Some(100);
+        store.free_pending.insert(100, super::FreeAttempt { owner: state.steam_id, epoch: state.launch_epoch, start_turn: 1, started: std::time::Instant::now() });
         store.owned.insert(100);
         store.allowed.insert(200);
         store.open(View::Wishlist);
@@ -4944,15 +5151,15 @@ mod tests {
         run_event(&mut store, &state, &failed);
         assert!(store.view == View::Home);
         assert!(store.discovery.is_none() && !store.discovery_wait);
-        assert!(store.free_pending.is_none() && store.owned.is_empty() && store.allowed.is_empty());
+        assert!(store.free_pending.is_empty() && store.owned.is_empty() && store.allowed.is_empty());
 
         // Switching to a new account also drops stale discovery/free/search state.
         let login = client::Event::LoggedIn { steam_id: 9, account: "bob".into() };
         state.apply(&login);
         store.start_search("old".into());
-        store.free_pending = Some(55);
+        store.free_pending.insert(55, super::FreeAttempt { owner: state.steam_id, epoch: state.launch_epoch, start_turn: 1, started: std::time::Instant::now() });
         run_event(&mut store, &state, &login);
-        assert!(store.view == View::Home && store.search.is_none() && store.free_pending.is_none());
+        assert!(store.view == View::Home && store.search.is_none() && store.free_pending.is_empty());
     }
 
     #[test]
