@@ -9,16 +9,18 @@ type Scene = Arc<[ClippedPrimitive]>;
 const MAX_RETAINED_BYTES: usize = 2 * 1024 * 1024;
 
 // Match the native egui_glow scissor conversion (round in physical pixels,
-// then clamp to the framebuffer). Equal *unclamped* integer bounds remain
-// equal for every framebuffer size. A non-positive rounded span is empty
-// after clamping too. Never infer visibility from vertex alpha, UVs, or an
-// unverified callback. Invalid/nonfinite coordinates use exact comparison.
+// then clamp to the framebuffer). The lower bound is always zero; apply
+// that clamp before comparing, even without knowing the upper bounds.
+// Equal lower-clamped bounds remain equal at every framebuffer size.
+// A non-positive span (including a clip fully left/above the origin) is
+// empty after the remaining clamp too. Never infer visibility from vertex
+// alpha, UVs or callbacks. Invalid/nonfinite coordinates use exact comparison.
 fn raster_clip(item: &ClippedPrimitive, ppp: f32) -> Option<[i32; 4]> {
     if !ppp.is_finite() || ppp <= 0.0 { return None; }
     let r = item.clip_rect;
     let physical = [r.min.x, r.min.y, r.max.x, r.max.y].map(|v| v * ppp);
     physical.iter().all(|v| v.is_finite())
-        .then(|| physical.map(|v| v.round() as i32))
+        .then(|| physical.map(|v| (v.round() as i32).max(0)))
 }
 
 fn empty_mesh_scissor(item: &ClippedPrimitive, ppp: f32) -> bool {
@@ -366,6 +368,77 @@ mod tests {
         assert!(!empty_mesh_scissor(&cb[0], 1.5));
         assert!(d.prepare(cb.clone(), 1.5, &t, None, true).is_some());
         assert!(d.prepare(cb, 1.5, &t, None, true).is_some());
+    }
+
+    #[test]
+    fn w51_negative_scissor_churn_skips_idle_but_keeps_first_and_last_pixel() {
+        let textures = TexturesDelta::default();
+        for ppp in [1.0_f32, 1.25, 1.5] {
+            for horizontal in [false, true] {
+                let mut damage = Damage::default();
+                let frame = |min: f32, edge: f32, color: u8| {
+                    let mut scene = square();
+                    // A partially visible clip slides to/along the origin, but
+                    // all its negative minima clamp to the same physical zero.
+                    if horizontal { scene[0].clip_rect.min.x = min; }
+                    else { scene[0].clip_rect.min.y = min; }
+                    let mut mask = square().pop().unwrap();
+                    if horizontal {
+                        mask.clip_rect.min.x = min;
+                        mask.clip_rect.max.x = edge;
+                    } else {
+                        mask.clip_rect.min.y = min;
+                        mask.clip_rect.max.y = edge;
+                    }
+                    let Primitive::Mesh(mesh) = &mut mask.primitive else { unreachable!() };
+                    mesh.vertices[0].color = Color32::from_rgb(color, 64, 128);
+                    scene.push(mask);
+                    scene
+                };
+                let first = frame(-16.0, -1.0, 0);
+                assert!(first[1].clip_rect.is_positive());
+                assert!(empty_mesh_scissor(&first[1], ppp));
+                assert!(damage.prepare(first, ppp, &textures, Some("guide"), true).is_some());
+                // Synthetic 120Hz-equivalent idle wakes: neither the visible
+                // lower-clamped edge nor the wholly outside mask has changed
+                // raster coverage. No actual FPS/device measurement implied.
+                for tick in 1..=120_u8 {
+                    let f = frame(-16.0 - f32::from(tick % 4),
+                                  -1.0 - f32::from(tick % 3), tick);
+                    assert!(empty_mesh_scissor(&f[1], ppp));
+                    assert!(damage.prepare(f, ppp, &textures, Some("guide"), true).is_none(),
+                        "idle tick {} us", u64::from(tick) * 8_333);
+                }
+                assert_eq!((damage.committed_frames, damage.suppressed_frames), (1, 120));
+
+                // The first physical pixel enters at the real rounded 0.5
+                // boundary. Its terminal appearance must reach the worker.
+                let visible = frame(-16.0, 0.51 / ppp, 121);
+                assert!(!empty_mesh_scissor(&visible[1], ppp));
+                assert!(damage.prepare(visible.clone(), ppp, &textures, Some("guide"), true).is_some());
+                assert!(damage.prepare(visible.clone(), ppp, &textures, Some("guide"), true).is_none());
+                // Active animation still submits even with identical pixels.
+                assert!(damage.prepare(visible, ppp, &textures, Some("guide"), false).is_some());
+                // Last pixel disappears: the existing buffer must be replaced.
+                assert!(damage.prepare(frame(-16.0, 0.49 / ppp, 122), ppp, &textures, Some("guide"), true).is_some());
+                assert!(damage.prepare(frame(-19.0, -2.0, 123), ppp, &textures, Some("guide"), true).is_none());
+
+                // Worker rejection / Configure still force a genuine retry;
+                // never treat callbacks as invisible merely from scissor.
+                let (mut slot, mut dirty) = (false, false);
+                damage.retry_rejected(&mut slot, &mut dirty);
+                assert!(slot && dirty);
+                assert!(damage.prepare(frame(-19.0, -2.0, 123), ppp, &textures, Some("guide"), true).is_some());
+                let mut callback = frame(-19.0, -2.0, 123);
+                callback[1].primitive = Primitive::Callback(egui::PaintCallback {
+                    rect: callback[1].clip_rect, callback: Arc::new(()),
+                });
+                assert!(!empty_mesh_scissor(&callback[1], ppp));
+                assert!(damage.prepare(callback.clone(), ppp, &textures, Some("guide"), true).is_some());
+                assert!(damage.prepare(callback, ppp, &textures, Some("guide"), true).is_some());
+                assert!(damage.last.is_none());
+            }
+        }
     }
 
     #[test]
