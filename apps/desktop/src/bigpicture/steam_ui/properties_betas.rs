@@ -57,8 +57,50 @@
     }
     impl Drop for Code { fn drop(&mut self) { self.clear(); } }
 
-    fn local(en: &'static str, zh: &'static str) -> &'static str {
-        if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }
+    // Keep extractable application keys, with an immediate locale fallback
+    // until the shared catalog lands. The official token (where one exists)
+    // remains preferred over either of these application strings.
+    fn beta_copy(
+        lang: i18n::Lang, translated: &'static str, fallback: [&'static str; 5],
+    ) -> &'static str {
+        use i18n::Lang::*;
+        if translated != fallback[0] {
+            return translated;
+        }
+        fallback[match lang {
+            English => 0, SimplifiedChinese => 1, Russian => 2, French => 3, Spanish => 4,
+        }]
+    }
+
+    fn beta_review_changed_copy(lang: i18n::Lang) -> &'static str {
+        beta_copy(lang, i18n::t!("Branch details changed. Review the switch again.", @lang lang), [
+            "Branch details changed. Review the switch again.",
+            "分支信息已变更，请重新审核切换。",
+            "Данные ветки изменились. Проверьте переключение ещё раз.",
+            "Les informations de la branche ont changé. Vérifiez à nouveau le changement.",
+            "La información de la rama cambió. Revisa de nuevo el cambio.",
+        ])
+    }
+
+    fn beta_private_copy(lang: i18n::Lang) -> [String; 3] {
+        let title = beta_copy(lang, i18n::t!("Private Versions", @lang lang), [
+            "Private Versions", "私密版本", "Скрытые версии", "Versions privées", "Versiones privadas",
+        ]);
+        let help = beta_copy(lang, i18n::t!("Enter access code to unlock a private game version or beta:", @lang lang), [
+            "Enter access code to unlock a private game version or beta:",
+            "输入访问代码以解锁私密游戏版本或测试版：",
+            "Введите код доступа, чтобы открыть скрытую или бета-версию игры:",
+            "Saisissez le code d’accès pour déverrouiller une version privée ou bêta du jeu :",
+            "Introduce el código de acceso para desbloquear una versión privada o beta del juego:",
+        ]);
+        let check = beta_copy(lang, i18n::t!("Check Code", @lang lang), [
+            "Check Code", "检查代码", "Проверить код", "Vérifier le code", "Verificar código",
+        ]);
+        [
+            i18n::steam_loc_for_lang(lang, "#AppProperties_Beta_Private", title),
+            i18n::steam_loc_for_lang(lang, "#AppProperties_Beta_AccessCode", help),
+            i18n::steam_loc_for_lang(lang, "#AppProperties_Beta_CheckCode", check),
+        ]
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,13 +348,26 @@
     }
 
     fn public_beta_hold_label(hold: PublicBetaHold) -> &'static str {
+        beta_hold_copy(hold, i18n::language())
+    }
+
+    fn beta_hold_copy(hold: PublicBetaHold, lang: i18n::Lang) -> &'static str {
         match hold {
-            PublicBetaHold::Unsupported => t!("Unavailable"),
-            PublicBetaHold::Offline => t!("Go online to apply changes"),
-            PublicBetaHold::Busy => t!("Busy"),
-            PublicBetaHold::Metadata => local("Branch details unavailable.", "分支信息暂不可用。"),
-            PublicBetaHold::ManifestMissing => local("Branch manifest unavailable.", "该分支的安装清单暂不可用。"),
-            PublicBetaHold::ManifestZero => local("Invalid branch manifest.", "该分支的安装清单无效。"),
+            PublicBetaHold::Unsupported => i18n::t!("Unavailable", @lang lang),
+            PublicBetaHold::Offline => i18n::t!("Go online to apply changes", @lang lang),
+            PublicBetaHold::Busy => i18n::t!("Busy", @lang lang),
+            PublicBetaHold::Metadata => beta_copy(lang, i18n::t!("Branch details unavailable.", @lang lang), [
+                "Branch details unavailable.", "分支信息暂不可用。", "Данные ветки недоступны.",
+                "Informations de la branche indisponibles.", "Información de la rama no disponible.",
+            ]),
+            PublicBetaHold::ManifestMissing => beta_copy(lang, i18n::t!("Branch manifest unavailable.", @lang lang), [
+                "Branch manifest unavailable.", "该分支的安装清单暂不可用。", "Манифест ветки недоступен.",
+                "Manifeste de la branche indisponible.", "Manifiesto de la rama no disponible.",
+            ]),
+            PublicBetaHold::ManifestZero => beta_copy(lang, i18n::t!("Invalid branch manifest.", @lang lang), [
+                "Invalid branch manifest.", "该分支的安装清单无效。", "Недействительный манифест ветки.",
+                "Manifeste de la branche non valide.", "Manifiesto de la rama no válido.",
+            ]),
         }
     }
 
@@ -595,6 +650,114 @@
         painter.layout_job(job)
     }
 
+    struct BetaActionLayout {
+        rect: Rect,
+        caption: Arc<egui::Galley>,
+        icon: Option<Arc<egui::Galley>>,
+        gap: f32,
+        primitive_fits: bool,
+    }
+
+    fn beta_action_layout(
+        p: &egui::Painter, at: Pos2, width: f32, s: f32, label: &str, icon: &str, primary: bool,
+    ) -> BetaActionLayout {
+        let ink = SpPalette::HIGH_EMPHASIS;
+        let icon = p.layout_no_wrap(icon.to_owned(), w::font(if primary { 18.0 * s } else { 16.0 * s }), ink);
+        let primitive_reserve = 36.0 * s + icon.size().x;
+        let pad = (14.0 * s).min(width * 0.13);
+        // A decorative icon must not leave a one-glyph text column.
+        let icon = (width - 2.0 * pad - 8.0 * s - icon.size().x >= 32.0 * s).then_some(icon);
+        let gap = if icon.is_some() { 8.0 * s } else { 0.0 };
+        let icon_w = icon.as_ref().map_or(0.0, |g| g.size().x);
+        let display = if primary { label.to_uppercase() } else { label.to_owned() };
+        let font = w::font_bold(if primary { SpTypography::PLAY_BUTTON * s } else { SpTypography::FIELD_LABEL * s });
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&display, 0.0, egui::TextFormat {
+            font_id: font, color: ink, extra_letter_spacing: if primary { s } else { 0.0 }, ..Default::default()
+        });
+        job.wrap.max_width = (width - 2.0 * pad - icon_w - gap).max(1.0);
+        job.wrap.break_anywhere = true;
+        let caption = p.layout_job(job);
+        let content_h = caption.size().y.max(icon.as_ref().map_or(0.0, |g| g.size().y));
+        let nominal_h = paint::row_height(48.0, s);
+        let primitive_fits = icon.is_some() && caption.rows.len() == 1
+            && width >= paint::MIN_HIT_TARGET_PX && caption.size().x + primitive_reserve <= width
+            && content_h + 12.0 * s <= nominal_h;
+        let rect = Rect::from_min_size(at, vec2(width, nominal_h.max(content_h + 12.0 * s)));
+        BetaActionLayout { rect, caption, icon, gap, primitive_fits }
+    }
+
+    fn beta_review_actions(
+        p: &egui::Painter, at: Pos2, width: f32, s: f32, cancel: &str, confirm: &str,
+    ) -> [BetaActionLayout; 2] {
+        let gap = 12.0 * s;
+        if width >= 320.0 * s {
+            let column = ((width - gap) * 0.5).min(240.0 * s);
+            let mut left = beta_action_layout(p, at, column, s, cancel, icons::X, false);
+            let mut right = beta_action_layout(p, at + vec2(column + gap, 0.0), column, s, confirm,
+                icons::DOWNLOAD, true);
+            if left.primitive_fits && right.primitive_fits {
+                let height = left.rect.height().max(right.rect.height());
+                left.rect.max.y = left.rect.min.y + height;
+                right.rect.max.y = right.rect.min.y + height;
+                return [left, right];
+            }
+        }
+        let first = beta_action_layout(p, at, width, s, cancel, icons::X, false);
+        let second = beta_action_layout(p, pos2(at.x, first.rect.bottom() + gap), width, s,
+            confirm, icons::DOWNLOAD, true);
+        [first, second]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_beta_action(
+        ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, layout: &BetaActionLayout,
+        label: &str, icon: &str, kind: SpButtonKind, s: f32, enabled: bool,
+    ) -> bool {
+        let rect = layout.rect;
+        if enabled && layout.primitive_fits {
+            let hit = primitives::sp_button(ui, focus, id, rect, clip, Some(icon), label, kind, None, s);
+            record_qa_focus_label(id, rect, clip, hit.focused, label);
+            return hit.activated;
+        }
+        // Wrapped and disabled buttons share the measured visual rectangle.
+        // Only an actually enabled action registers the single complete hit.
+        let hit = enabled.then(|| focus.item(ui, id, rect, clip, Place::Page));
+        let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+        let activated = hit.as_ref().is_some_and(|hit| hit.activated);
+        if let Some(response) = hit.and_then(|hit| hit.response) {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        if enabled { record_qa_focus_label(id, rect, clip, focused, label); }
+        if focused { focus.hide_ring(); }
+        let p = ui.painter().with_clip_rect(rect.intersect(clip).intersect(ui.clip_rect()));
+        let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+        let primary = enabled && kind == SpButtonKind::InstallBlue;
+        if primary {
+            primitives::sp_horizontal_gradient(&p, rect, cr, SpPalette::INSTALL_GRADIENT_START, SpPalette::INSTALL_GRADIENT_END);
+            if focused {
+                p.rect_stroke(rect, cr, Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG), StrokeKind::Inside);
+            }
+        } else {
+            p.rect_filled(rect, cr, if focused { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_7 });
+        }
+        let ink = if !enabled { SpPalette::FIELD_LABEL }
+            else if focused && !primary { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+        let content_width = layout.caption.size().x
+            + layout.icon.as_ref().map_or(0.0, |g| g.size().x + layout.gap);
+        let mut x = rect.center().x - content_width * 0.5;
+        if let Some(icon) = &layout.icon {
+            let bounds = Align2::LEFT_CENTER.anchor_size(pos2(x, rect.center().y), icon.size());
+            p.add(egui::Shape::galley_with_override_text_color(bounds.min - icon.rect.min.to_vec2(), icon.clone(), ink));
+            x += icon.size().x + layout.gap;
+        }
+        let bounds = Align2::LEFT_CENTER.anchor_size(pos2(x, rect.center().y), layout.caption.size());
+        p.add(egui::Shape::galley_with_override_text_color(bounds.min - layout.caption.rect.min.to_vec2(), layout.caption.clone(), ink));
+        // Record only the stable action label, never Beta metadata or paths.
+        if enabled { paint::qa_record_control(&p, rect, label); }
+        activated
+    }
+
     // Keep the ordinary 40+20+45 CSS bands of the official Beta table.
     // A translated intro/header is measured, not silently ellipsized; any
     // larger band advances the same y coordinate used for row hit geometry.
@@ -830,6 +993,54 @@
                 assert!((check.left() - field.right() - 10.0 * scale).abs() < 0.01);
                 assert_eq!(caption.rows.len(), 1);
             }
+            // Every supported locale gets a usable fallback and actual
+            // action geometry. A long localized caption can exceed a column
+            // without truncation or overlapping the other action/focus rect.
+            use i18n::Lang::{English, SimplifiedChinese, Russian, French, Spanish};
+            for lang in [English, SimplifiedChinese, Russian, French, Spanish] {
+                let private = beta_private_copy(lang);
+                assert!(private.iter().all(|value| !value.is_empty() && !value.starts_with('#')));
+                if lang != English {
+                    assert_ne!(beta_hold_copy(PublicBetaHold::ManifestZero, lang),
+                        beta_hold_copy(PublicBetaHold::ManifestZero, English));
+                    assert_ne!(beta_review_changed_copy(lang), beta_review_changed_copy(English));
+                }
+                let cancel = i18n::t!("Cancel", @lang lang);
+                let confirm = i18n::t!("Switch now", @lang lang);
+                for scale in [1.0, 1.25, 1.5] {
+                    for width in [168.0, 300.0, 520.0] {
+                        let at = pos2(11.0, 80.0);
+                        let [a,b] = beta_review_actions(ui.painter(), at, width, scale, cancel, confirm);
+                        assert!(!a.rect.intersects(b.rect));
+                        for action in [&a, &b] {
+                            assert!(action.rect.left() >= at.x && action.rect.right() <= at.x + width + 0.01);
+                            assert!(action.rect.height() >= paint::MIN_HIT_TARGET_PX);
+                            assert!(!action.caption.elided);
+                            assert!(action.caption.size().y + 12.0 * scale <= action.rect.height() + 0.01);
+                        }
+                    }
+                    let caption = format!("{confirm} {}", "synthetic-very-long-review-label-".repeat(3));
+                    let [a,b] = beta_review_actions(ui.painter(), pos2(5.0, 20.0), 180.0,
+                        scale, cancel, &caption);
+                    assert!(b.rect.top() > a.rect.bottom() && b.caption.rows.len() > 1 && !b.primitive_fits);
+                    assert_eq!(b.caption.job.text, caption.to_uppercase());
+                    assert!(b.rect.height() > paint::row_height(48.0, scale));
+                }
+            }
+            // Scope and paint signatures remain exact with the new action
+            // rectangles: another App, withdrawn branch, and a moved target
+            // cannot consume the previously pressed A or pointer release.
+            let mut other_app = owned.clone();
+            other_app.app_id = 8;
+            let other_pick = public_beta_pick_signature(&other_app, 8, "preview", pick_scope.with(8), "public").unwrap();
+            let mut guard = CompleteRowInput::default();
+            assert!(!guard.observe(Some(pick), 1, false, false, false, false));
+            assert!(guard.observe(Some(pick), 2, true, true, false, false));
+            assert!(!guard.observe(Some(other_pick), 3, false, false, true, false));
+            assert!(!guard.pointer_press);
+            assert!(!guard.observe(None, 4, false, false, false, false));
+            assert!(!guard.observe(Some(pick.with("relayout")), 5, false, false, false, false));
+            assert!(guard.observe(Some(pick.with("relayout")), 6, false, false, false, false));
             owned.depots.push(owned.depots[0].clone());
             assert!(matches!(public_beta_manifest(&owned, 7, "preview"), Err(PublicBetaHold::Metadata)));
             owned.depots.pop();
@@ -1510,14 +1721,14 @@
 
             bp.preferred = Some(cancel_id);
             beta_restore_focus(&mut pending_focus, cancel_id, &mut bp.preferred, &mut bp.focus);
-            let gap = 12.0 * s;
-            let stacked = width < 320.0 * s;
-            let btn_w = if stacked { width } else { ((width - gap) * 0.5).min(240.0 * s) };
-            let btn_h = paint::row_height(48.0, s);
-            let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
-            let confirm_rect = Rect::from_min_size(
-                if stacked { pos2(left, cancel_rect.bottom() + gap) }
-                else { pos2(cancel_rect.right() + gap, y) }, vec2(btn_w, btn_h));
+            let cancel_label = t!("Cancel");
+            let [cancel_layout, confirm_layout] = beta_review_actions(
+                ui.painter(), pos2(left, y), width, s, cancel_label, action_label,
+            );
+            // Focus, host reveal, the complete-row guard and the painter all
+            // use exactly the measured, translated action rectangle.
+            let cancel_rect = cancel_layout.rect;
+            let confirm_rect = confirm_layout.rect;
             let fresh = frame > receipt.opened_frame && ui.ctx().current_pass_index() == 0
                 && !ui.ctx().will_discard() && !no_reuse && public_switch_allowed;
             let confirm_id = switch.with("confirm");
@@ -1534,13 +1745,13 @@
             beta_reveal_clipped_press(ui,&mut bp.focus,confirm_id,confirm_rect,clip,fresh && !picked);
             let cancel = guarded_complete_property_row(ui, &mut bp.focus, cancel_id, cancel_rect, clip,
                 fresh.then_some(scope.with(receipt.opened_frame)),
-                |ui, focus| primitives::sp_button(ui, focus, cancel_id, cancel_rect, clip, Some(icons::X),
-                    t!("Cancel"), SpButtonKind::Neutral, None, s).activated);
+                |ui, focus| paint_beta_action(ui, focus, cancel_id, clip, &cancel_layout,
+                    cancel_label, icons::X, SpButtonKind::Neutral, s, true));
             let confirmed = guarded_complete_property_row(
                 ui, &mut bp.focus, confirm_id, confirm_rect, clip,
                 (fresh && !cancel && !picked).then_some(scope.with(receipt.opened_frame)),
-                |ui, focus| primitives::sp_button(ui, focus, confirm_id, confirm_rect, clip,
-                    Some(icons::DOWNLOAD), action_label, SpButtonKind::InstallBlue, None, s).activated,
+                |ui, focus| paint_beta_action(ui, focus, confirm_id, clip, &confirm_layout,
+                    action_label, icons::DOWNLOAD, SpButtonKind::InstallBlue, s, true),
             );
             if cancel || picked || confirmed {
                 // Rebuild from live public metadata at the confirmation edge, even
@@ -1594,10 +1805,11 @@
                 });
                 ui.ctx().request_repaint();
             }
-            y = confirm_rect.bottom() + 14.0 * s;
+            y = cancel_rect.bottom().max(confirm_rect.bottom()) + 14.0 * s;
         } else {
-            let rect = Rect::from_min_size(pos2(left, y),
-                vec2(width.min(280.0 * s), paint::row_height(48.0, s)));
+            let layout = beta_action_layout(ui.painter(), pos2(left, y), width.min(280.0 * s),
+                s, action_label, icons::DOWNLOAD, true);
+            let rect = layout.rect;
             if let Some((_, scope)) = live.filter(|_|!editor_open && private.as_ref().is_none_or(|v|v.pending.is_none())) {
                 beta_restore_focus(&mut pending_focus, switch, &mut bp.preferred, &mut bp.focus);
                 let can_open = !no_reuse && !picked && public_switch_allowed
@@ -1605,8 +1817,8 @@
                 beta_reveal_clipped_press(ui,&mut bp.focus,switch,rect,clip,can_open);
                 let activated = guarded_complete_property_row(
                     ui, &mut bp.focus, switch, rect, clip, can_open.then_some(*scope),
-                    |ui, focus| primitives::sp_button(ui, focus, switch, rect, clip,
-                        Some(icons::DOWNLOAD), action_label, SpButtonKind::InstallBlue, None, s).activated,
+                    |ui, focus| paint_beta_action(ui, focus, switch, clip, &layout,
+                        action_label, icons::DOWNLOAD, SpButtonKind::InstallBlue, s, true),
                 );
                 if activated && let Ok((preview, signature)) = current_review(bp) {
                     bp.manage.beta_preview = Some(preview);
@@ -1624,15 +1836,8 @@
                 let reason=candidate.as_ref().and_then(|r|r.as_ref().err()).copied().map(public_beta_hold_label);
                 // Paint the button in the original footprint, but register no
                 // focus row, selectable widget, pointer or touch hit target.
-                let p = ui.painter().with_clip_rect(rect.intersect(clip));
-                p.rect_filled(rect, primitives::corner_radius(SpMetrics::RADIUS_SM * s), SpPalette::GREYNEUTRAL_7);
-                let ink = SpPalette::FIELD_LABEL;
-                let icon = p.layout_no_wrap(icons::DOWNLOAD.to_owned(), w::font(18.0 * s), ink);
-                let label = p.layout_no_wrap(action_label.to_owned(), w::font_bold(SpTypography::FIELD_LABEL * s), ink);
-                let x = rect.center().x - (icon.size().x + 8.0 * s + label.size().x) * 0.5;
-                let label_x = x + icon.size().x + 8.0 * s;
-                p.galley(pos2(x, rect.center().y - icon.size().y * 0.5), icon, ink);
-                p.galley(pos2(label_x, rect.center().y - label.size().y * 0.5), label, ink);
+                paint_beta_action(ui, &mut bp.focus, switch, clip, &layout, action_label,
+                    icons::DOWNLOAD, SpButtonKind::InstallBlue, s, false);
                 if let Some(reason)=reason {
                     let p = ui.painter().with_clip_rect(clip);
                     let text = beta_wrapped_text(&p, reason, w::font(14.0 * s), SpPalette::FIELD_LABEL, width);
@@ -1653,7 +1858,7 @@
     }
     if ui.ctx().data(|d| d.get_temp::<(Option<model::SteamId>, u64, (u64, u64))>(note_key)) == Some(note_scope) {
         let p = ui.painter().with_clip_rect(clip);
-        let note=local("Branch details changed. Review the switch again.", "分支信息已变更，请重新审核切换。");
+        let note = beta_review_changed_copy(i18n::language());
         let galley=beta_wrapped_text(&p,note,w::font(14.0*s),SpPalette::FIELD_LABEL,width);
         let r=paint::line_galley(&p,pos2(left,y),Align2::LEFT_TOP,note,galley,SpPalette::FIELD_LABEL);
         y+=(24.0*s).max(r.height()+4.0*s);
@@ -1667,10 +1872,7 @@
     let painter = ui.painter().with_clip_rect(clip);
     if steam_launcher && id != 0 && owned.as_ref().is_some_and(|game| !game.is_dlc()) {
         y += 20.0 * unit;
-        let title = i18n::steam_loc_or("#AppProperties_Beta_Private", local("Private Versions", "私密版本"));
-        let help = i18n::steam_loc_or("#AppProperties_Beta_AccessCode", local(
-            "Enter access code to unlock a private game version or beta:", "输入访问代码以解锁私密游戏版本或测试版："));
-        let check_label = i18n::steam_loc_or("#AppProperties_Beta_CheckCode", local("Check Code", "检查代码"));
+        let [title, help, check_label] = beta_private_copy(i18n::language());
         let title_galley = beta_wrapped_text(&painter, &title, w::font(14.0 * unit),
             SpPalette::HIGH_EMPHASIS, width);
         let title_rect = paint::line_galley(&painter, pos2(left, y), Align2::LEFT_TOP,
@@ -1914,13 +2116,17 @@
             if !granted.is_empty() {
                 // Deliberately separate from the public version selector and
                 // switch/manifest path. Grants only identify eligible versions.
-                let unchanged = match i18n::language() {
-                    i18n::Lang::English => "Private installation authorization unavailable. No installation changes were made.",
-                    i18n::Lang::SimplifiedChinese => "尚无私密版本安装授权。未更改安装。",
-                    i18n::Lang::Russian => "Разрешение на закрытую установку недоступно. Установленные файлы не изменены.",
-                    i18n::Lang::French => "Autorisation d’installation privée indisponible. Aucun fichier installé n’a été modifié.",
-                    i18n::Lang::Spanish => "Autorización de instalación privada no disponible. No se modificó la instalación.",
-                };
+                let lang = i18n::language();
+                let unchanged = beta_copy(lang,
+                    i18n::t!("Private installation authorization unavailable. No installation changes were made.", @lang lang),
+                    [
+                        "Private installation authorization unavailable. No installation changes were made.",
+                        "尚无私密版本安装授权。未更改安装。",
+                        "Разрешение на закрытую установку недоступно. Установленные файлы не изменены.",
+                        "Autorisation d’installation privée indisponible. Aucun fichier installé n’a été modifié.",
+                        "Autorización de instalación privada no disponible. No se modificó la instalación.",
+                    ],
+                );
                 let notice = beta_wrapped_text(&painter, unchanged, w::font(14.0 * unit),
                     SpPalette::FIELD_LABEL, width);
                 let notice_rect = paint::line_galley(&painter, pos2(left, y), Align2::LEFT_TOP,
