@@ -12,8 +12,9 @@ pub enum OdinGyroStatus {
     Reporting,
 }
 
-/// Session-local zero-rate estimate for the activity display only. No
-/// hardware timing, persistent calibration or game binding is granted.
+/// Session-local zero-rate status. Activity-test and game-bias APIs use
+/// separate estimates and permissions; neither grants a hardware clock or
+/// persistent calibration.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OdinGyroCalibration {
     Idle,
@@ -152,7 +153,23 @@ mod evidence {
             start: Instant,
             config: crate::pads::gyro::GyroConfig,
         ) -> Option<(OdinGyroStatus, Instant)> {
-            self.drain_mode(input, start, false, Some(config))
+            self.drain_game_calibrating(input, start, config, false)
+        }
+
+        pub(super) fn drain_game_calibrating(
+            &mut self,
+            input: &mut impl std::io::Read,
+            start: Instant,
+            config: crate::pads::gyro::GyroConfig,
+            calibrating: bool,
+        ) -> Option<(OdinGyroStatus, Instant)> {
+            self.drain_mode(input, start, calibrating, Some(config))
+        }
+
+        // A live actual single report, even when its axes have not changed.
+        // Neutral placeholders and backlogs cannot extend a game bias grant.
+        pub(super) fn single_source(&self) -> bool {
+            self.single && self.previous.is_some_and(|(_, axes)| axes != [0; 3])
         }
 
         fn drain_mode(
@@ -277,7 +294,7 @@ mod evidence {
         last_at: Instant,
     }
 
-    struct Estimate {
+    pub(super) struct Estimate {
         meter: GyroCalibrator,
         state: State,
         started: Option<Instant>,
@@ -300,6 +317,17 @@ mod evidence {
     }
 
     impl Estimate {
+        pub(super) fn begin_game(&mut self, now: Instant) {
+            // A new game request never seeds from the test's committed bias.
+            *self = Self::default();
+            self.started = Some(now);
+            self.interrupt(State::Waiting);
+        }
+
+        pub(super) fn game_state(&self) -> State {
+            self.state
+        }
+
         fn interrupt(&mut self, state: State) {
             self.window = None;
             self.meter.cancel();
@@ -437,6 +465,35 @@ mod evidence {
             ns: u64,
             drained_at: Instant,
         ) -> bool {
+            self.observe_mode(reports, generation, ready, ns, drained_at, false, None)
+        }
+
+        // Reuse the exact same raw stationary acceptance and host readiness
+        // guards, but never correct or seed a game report from the activity
+        // test's estimate. The caller owns a distinct authorized estimator.
+        pub(super) fn observe_game(
+            &mut self,
+            reports: &mut Reports,
+            generation: u64,
+            ready: Instant,
+            ns: u64,
+            drained_at: Instant,
+            estimate: Option<&mut Estimate>,
+        ) -> bool {
+            self.observe_mode(reports, generation, ready, ns, drained_at, true, estimate)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn observe_mode(
+            &mut self,
+            reports: &mut Reports,
+            generation: u64,
+            ready: Instant,
+            ns: u64,
+            drained_at: Instant,
+            game: bool,
+            estimate: Option<&mut Estimate>,
+        ) -> bool {
             let Some(since) = reports.window_start else {
                 *self = Self::default();
                 return false;
@@ -462,7 +519,13 @@ mod evidence {
             }
             self.generation = Some(generation);
             self.last = Some((ready, ns));
-            self.estimate.observe(reports, since, ready);
+            if game {
+                if let Some(estimate) = estimate {
+                    estimate.observe(reports, since, ready);
+                }
+            } else {
+                self.estimate.observe(reports, since, ready);
+            }
             // Discard any unconsumed observation on a backlog or neutral
             // transition. Identical forwarded frames never renew it.
             if !reports.single || reports.previous.is_none_or(|(_, axes)| axes == [0; 3]) {
@@ -471,7 +534,11 @@ mod evidence {
                 self.sample = Some((
                     OdinGyroSample {
                         generation,
-                        degrees_per_second: self.estimate.meter.bias().apply(degrees(raw)),
+                        degrees_per_second: if game {
+                            degrees(raw)
+                        } else {
+                            self.estimate.meter.bias().apply(degrees(raw))
+                        },
                         received_at: ready,
                         host_event_ns: ns,
                     },
@@ -909,7 +976,7 @@ pub(super) mod managed {
             if armed {
                 let raw = &self.raw;
                 let expires = self.proven + LEASE;
-                let status = self.lane.poll(self.generation, &mut self.file, || {
+                let status = self.lane.poll(self.generation, self.has_gravity, &mut self.file, || {
                     Instant::now() < expires && Self::readable(raw)
                 })?;
                 if status.is_some() || !ui {
@@ -932,7 +999,7 @@ pub(super) mod managed {
 
     impl Drop for Reader {
         fn drop(&mut self) {
-            super::game::roster(None);
+            super::game::roster(None, false);
             self.stop_test();
         }
     }
@@ -962,11 +1029,10 @@ pub(super) mod managed {
                 && DEMAND
                     .lock()
                     .is_ok_and(|d| d.is_some_and(|t| t.elapsed() < Duration::from_millis(500)));
+            let reader = self.reader.as_ref().filter(|_| enabled && eligible);
             self.armed = super::game::roster(
-                self.reader
-                    .as_ref()
-                    .filter(|_| enabled && eligible)
-                    .map(|r| r.generation),
+                reader.map(|r| r.generation),
+                reader.is_some_and(|r| r.has_gravity),
             );
             if !enabled
                 || (!ui && !self.armed)
@@ -1188,6 +1254,26 @@ mod tests {
             ));
         }
 
+        fn next_game(&mut self, bias: &mut super::game::GameBias,
+            gyro: [i16; 3], gravity: [i16; 3], millis: u64,
+        ) -> bool {
+            use crate::pads::gyro::{GyroActivation, GyroBehavior, GyroConfig};
+            self.now += Duration::from_millis(millis);
+            self.seq += 1;
+            let mut packet = frame(self.seq, gyro);
+            for (index, axis) in gravity.into_iter().enumerate() {
+                packet[24 + index * 2..26 + index * 2].copy_from_slice(&axis.to_le_bytes());
+            }
+            let config = GyroConfig { behavior: GyroBehavior::AsMouse,
+                activation: GyroActivation::AlwaysOn, ..Default::default() };
+            self.reports.drain_game_calibrating(
+                &mut Feed::one(packet), self.now, config, bias.sampling(),
+            ).unwrap();
+            bias.reconcile(Some(77), self.now, false);
+            bias.observe_reports(&mut self.events, &mut self.reports,
+                7, self.now, u64::from(self.seq), self.now)
+        }
+
         fn rest(&mut self, n: u32, ms: u64) {
             for _ in 0..n {
                 let delta = if self.seq % 2 == 0 { 1 } else { -1 };
@@ -1231,6 +1317,94 @@ mod tests {
             t.events.take(7, t.now).unwrap().degrees_per_second,
             [3. * scale, 5. * scale, -4. * scale]
         );
+    }
+
+    #[test]
+    fn w52_odin_game_bias_explicit_pending_expiry_and_scope_retirement() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*, game::GameBias};
+        let now = Instant::now();
+        let mut bias = GameBias::default();
+        assert_eq!(bias.control(Inspect, None, now), Idle);
+        assert_eq!(bias.control(Start, None, now), Waiting);
+        assert!(bias.estimate().is_none() && !bias.bias().calibrated);
+        let late = now + Duration::from_secs(14);
+        assert_eq!(bias.control(Start, None, late), Waiting);
+        bias.reconcile(Some(77), now + Duration::from_secs(15), true);
+        assert_eq!(bias.state(), Idle, "repeated Start did not extend old request");
+        assert!(bias.estimate().is_none());
+
+        let next = now + Duration::from_secs(16);
+        assert_eq!(bias.control(Start, None, next), Waiting);
+        bias.reconcile(None, next, true);
+        assert!(bias.estimate().is_none());
+        bias.reconcile(Some(77), next, true);
+        assert!(bias.sampling() && bias.estimate().is_some());
+        bias.reconcile(None, next, false);
+        assert_eq!(bias.state(), Idle);
+        bias.reconcile(Some(77), next, true);
+        assert_eq!(bias.state(), Idle, "new foreground cannot silently rearm");
+        bias.control(Start, Some(77), next);
+        bias.reconcile(Some(77), next, true);
+        bias.reconcile(Some(78), next, false);
+        assert_eq!(bias.state(), Idle, "another target epoch retires the grant");
+        bias.control(Start, None, next);
+        assert_eq!(bias.control(Cancel, None, next), Idle);
+        bias.control(Start, None, next);
+        assert_eq!(bias.control(Clear, None, next), Idle);
+        super::game::motion::checks::check_bias_scope();
+    }
+
+    #[test]
+    fn w52_odin_game_bias_raw_stationary_only_and_never_borrows_activity_estimate() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*, game::GameBias};
+        let mut t = Trial::new();
+        t.action(Start);
+        t.rest(121, 16);
+        assert!(matches!(t.action(Inspect), Applied { .. }));
+        let scale = 2000.0 / 32768.;
+        let expected = [3. * scale, 5. * scale, -4. * scale];
+
+        let mut bias = GameBias::default();
+        assert!(!bias.bias().calibrated);
+        // Even with the synthetic activity HostEvents holding a completed
+        // estimate, the actual game observation path returns uncorrected raw.
+        assert!(t.next_game(&mut bias, [3, 4, 5], [0; 3], 16));
+        assert_eq!(t.events.take(7, t.now).unwrap().degrees_per_second, expected);
+        assert_eq!(bias.state(), Idle);
+
+        assert_eq!(bias.control(Start, Some(77), t.now), Waiting);
+        bias.reconcile(Some(77), t.now, true);
+        // A constant or missing gravity witness cannot complete calibration.
+        for _ in 0..8 {
+            let delta = if t.seq % 2 == 0 { 1 } else { -1 };
+            assert!(t.next_game(&mut bias, [3 + delta, 4, 5], [0, 0, 16384], 16));
+        }
+        assert!(!matches!(bias.state(), Applied { .. }));
+        // Fresh legitimate motion interrupts; same stationary gate starts again.
+        assert!(t.next_game(&mut bias, [90, 4, 5], [0, 0, 16384], 16));
+        assert_eq!(bias.state(), Moving);
+        for _ in 0..121 {
+            let delta = if t.seq % 2 == 0 { 1 } else { -1 };
+            assert!(t.next_game(&mut bias, [3 + delta, 4, 5], [delta, 0, 16384], 16));
+        }
+        assert_eq!(bias.state(), Applied { offset_deg_s: expected });
+        assert!(bias.bias().calibrated);
+        assert!(t.next_game(&mut bias, [3, 4, 5], [0; 3], 16));
+        let raw = t.events.take(7, t.now).unwrap().degrees_per_second;
+        assert_eq!(raw, expected);
+        assert_eq!(bias.bias().apply(raw), [0.; 3], "correct only once on the game output path");
+        // Same-source timeout invalidates applied readback; actual read of a
+        // replacement generation or invalid host readiness also clears.
+        let expired = t.now + GYRO_REPORT_MAX_AGE;
+        bias.reconcile(Some(77), expired, false);
+        assert_eq!(bias.state(), Idle);
+        bias.control(Start, Some(77), expired);
+        bias.reconcile(Some(77), expired, true);
+        let replaced = expired + Duration::from_millis(1);
+        assert!(!bias.observe_reports(&mut t.events, &mut t.reports, 8,
+            replaced, u64::from(t.seq) + 1, replaced));
+        assert_eq!(bias.state(), Idle);
+        assert!(!bias.bias().calibrated);
     }
 
     #[test]
