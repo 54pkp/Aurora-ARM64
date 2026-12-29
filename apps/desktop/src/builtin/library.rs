@@ -740,6 +740,17 @@ struct CloudHold {
     draft: Option<(crate::bigpicture::cloud_conflict::ConflictAction, u64)>,
 }
 
+// A live local record has a process-local incarnation even when every stored
+// byte matches a removed record. A held draft keeps its token alive, so a
+// replacement cannot reuse it. This is not a disk, launch or collection ID.
+#[derive(Clone, Debug, Default)]
+struct ShortcutPropertyInstance(Arc<()>);
+
+impl PartialEq for ShortcutPropertyInstance {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+impl Eq for ShortcutPropertyInstance {}
+
 /// A game added by hand (not from Steam).
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -788,6 +799,8 @@ struct CustomGame {
     collections: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shortcut_entity: Option<String>,
+    #[serde(skip)]
+    property_instance: ShortcutPropertyInstance,
     #[serde(default)]
     shortcut_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -847,7 +860,17 @@ pub(crate) struct ShortcutPropertyDraft {
     entity: String,
     fingerprint: String,
     revision: u64,
+    instance: Option<ShortcutPropertyInstance>,
     pub(crate) values: ShortcutPropertyValues,
+}
+
+impl ShortcutPropertyDraft {
+    // A verified Save may change the visible key, literals and revision, but
+    // may only re-anchor the same account, source and live record.
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.plugin == other.plugin
+            && self.entity == other.entity && self.instance == other.instance
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -992,7 +1015,8 @@ impl CustomGame {
         ShortcutPropertyDraft {
             owner, key: self.key(), plugin: false,
             entity: self.shortcut_entity.clone().unwrap_or_else(|| fingerprint.clone()),
-            fingerprint, revision: self.shortcut_revision, values: self.property_values(),
+            fingerprint, revision: self.shortcut_revision, instance: Some(self.property_instance.clone()),
+            values: self.property_values(),
         }
     }
     fn apply_properties(&mut self, entity: String, revision: u64, values: ShortcutPropertyValues) {
@@ -5721,6 +5745,7 @@ impl Library {
                 tags: Vec::new(),
                 collections: Vec::new(),
                 shortcut_entity: entity,
+                property_instance: ShortcutPropertyInstance::default(),
                 shortcut_revision: 0,
                 shortcut_compat: None,
             });
@@ -6563,6 +6588,7 @@ impl Library {
         Some(ShortcutPropertyDraft {
             owner, key, plugin: true, entity, fingerprint,
             revision: record.map_or(0, |record| record.revision),
+            instance: None, // Managed publisher fields remain read-only.
             values: ShortcutPropertyValues {
                 name: entry.display_name(), exe: entry.shortcut.exe.clone(),
                 start_dir: entry.shortcut.start_dir.clone(), args: entry.shortcut.launch_options.clone(),
@@ -6742,8 +6768,9 @@ impl Library {
             if self.running_shortcuts.lock().unwrap().entries.contains_key(&original) {
                 return Err(t!("Running"));
             }
-            // Desktop edits must keep the established logical entity. A late
-            // older BP draft can no longer match this new revision.
+            // Desktop edits keep the live instance and the established logical
+            // entity. A newly added record below must never inherit this token.
+            game.property_instance = previous.property_instance.clone();
             game.collection_import_owner = previous.collection_import_owner.or(previous.visible_import_owner)
                 .filter(|id| Some(*id) == owner);
             if previous.shortcut_entity.is_some() || game.collection_import_owner.is_some() {
@@ -6767,6 +6794,7 @@ impl Library {
         } else {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !game.plugin_wrappers.empty() { self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed); }
+            game.property_instance = ShortcutPropertyInstance::default();
             self.custom.push(game);
             Ok(self.custom.len() - 1)
         }
@@ -12367,6 +12395,42 @@ mod themed_library_tests {
         recovered.restore_shortcut_properties();
         assert_eq!(recovered.custom[0].key(), key);
         assert_eq!(recovered.custom[1].property_values(), other.property_values());
+    }
+
+    #[test]
+    fn w52_shortcut_property_identical_legacy_recreate_rejects_stale_draft_before_persist() {
+        let mut library = Library { account: Some(7), ..Default::default() };
+        let add = || CustomGame { name: "Same title".into(), exe: "/synthetic/one.exe".into(),
+            start_dir: "/synthetic/work".into(), args: "--fixture".into(), ..Default::default() };
+        let first = library.save_shortcut(add()).unwrap();
+        let key = library.custom[first].key();
+        let original = library.shortcut_property_draft(7, key).unwrap();
+        let stored = serde_json::to_string(&library.custom[first]).unwrap();
+        let sibling = CustomGame { exe: "/synthetic/other.exe".into(), ..add() };
+        library.save_shortcut(sibling).unwrap();
+        library.custom.reverse();
+        assert_eq!(library.shortcut_property_draft(7, key), Some(original.clone()));
+
+        // Both managed mutations can occur between consecutive UI samples.
+        library.custom.retain(|row| row.key() != key);
+        let index = library.save_shortcut(add()).unwrap();
+        let replacement = library.shortcut_property_draft(7, key).unwrap();
+        assert_eq!((&replacement.entity, &replacement.fingerprint, replacement.revision, &replacement.values),
+            (&original.entity, &original.fingerprint, original.revision, &original.values));
+        assert_eq!(serde_json::to_string(&library.custom[index]).unwrap(), stored);
+        let loaded: CustomGame = serde_json::from_str(&stored).unwrap();
+        assert!(!replacement.same_instance(&loaded.property_draft(7)));
+        assert!(!original.same_instance(&replacement));
+        let mut edited = replacement.values.clone();
+        edited.args.push_str("  --next \"literal value\"  ");
+        assert!(library.commit_shortcut_properties_with(&original, edited.clone(), |_, _| {
+            panic!("stale instance must not reach persistence");
+        }).is_err());
+        assert_eq!(library.shortcut_property_draft(7, key), Some(replacement.clone()));
+        let key = library.commit_shortcut_properties_with(&replacement, edited.clone(), |_, _| Ok(())).unwrap();
+        let after = library.shortcut_property_draft(7, key).unwrap();
+        assert_eq!(after.values, edited);
+        assert!(replacement.same_instance(&after));
     }
 
     #[test]
