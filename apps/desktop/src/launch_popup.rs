@@ -1344,6 +1344,8 @@ pub struct LaunchPopup {
     cancel_unavailable: bool,
     retry_allowed: bool,
     retry_not_queued: bool,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    device_busy_denial: Option<DeviceBusyDenial>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     prefix_cleanup_scope: Option<client::LaunchScope>,
     preparation_detail: Option<String>,
@@ -1586,6 +1588,8 @@ impl LaunchPopup {
         // enqueue never reaches this path and keeps the original failure.
         if !matches!(self.stage, Stage::Launching | Stage::Failed { .. }) { return false; }
         self.stage = Stage::Failed { message: failure.message().into(), preformatted: true };
+        // A new exact admission receipt replaces the old cause, never text.
+        self.device_busy_denial = None;
         self.native_failure = None;
         self.review_failure = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1664,6 +1668,8 @@ impl LaunchPopup {
             cancel_unavailable: false,
             retry_allowed: true,
             retry_not_queued: false,
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            device_busy_denial: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             prefix_cleanup_scope: None,
             preparation_detail: None,
@@ -2098,9 +2104,22 @@ struct FailureFocus {
     geometry: Option<FailureGeometry>,
     reading: Option<(egui::Id, egui::Id)>,
     reading_owner_frame: Option<u64>,
+    device_gate_seen: Option<(DeviceRetryGate, Option<std::time::Instant>)>,
 }
 
 impl FailureFocus {
+    fn observe_device_gate(&mut self, witness: (DeviceRetryGate, Option<std::time::Instant>)) -> bool {
+        let changed = self.device_gate_seen.replace(witness).is_some_and(|prior| prior != witness);
+        if changed {
+            // A gate flip is a new actionable presentation, not a new
+            // popup. Retire old button geometry and re-arm from Close.
+            self.selected = FailureAction::Close;
+            self.geometry = None;
+            self.opened_frame = None;
+        }
+        changed
+    }
+
     fn steam_read_visit(&mut self, detail: egui::Id, frame: u64) -> egui::Id {
         if self.reading.is_none_or(|(prior, _)| prior != detail) {
             // Reflow alone is not a new story. A new failure or retry phase is,
@@ -2352,6 +2371,59 @@ fn popup_allows_retry(popup: Option<&LaunchPopup>, app_id: AppId) -> bool {
     popup.is_some_and(|p| p.app_id == app_id && p.retry_allowed && matches!(p.stage, Stage::Failed { .. }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DeviceRetryGate {
+    Open,
+    Busy,
+    AwaitingClear,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug)]
+struct DeviceBusyDenial {
+    owner: model::SteamId,
+    epoch: u64,
+    at: std::time::Instant,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn device_retry_gate(denial: Option<DeviceBusyDenial>, state: &client::State) -> DeviceRetryGate {
+    use DeviceRetryGate::*;
+    // The State reducer validates owner/epoch on receipt, clears on
+    // disconnect/login change, and supplies the existing 60-second TTL.
+    // Unknown is never affirmative clearance of the confirmed busy denial.
+    let current = state.phase == client::state::Phase::LoggedIn
+        && state.online() && state.steam_id != 0 && state.launch_epoch != 0
+        && !state.account.is_empty() && state.account != "demo";
+    if denial.is_some_and(|d| !current || d.owner != state.steam_id || d.epoch != state.launch_epoch) {
+        return AwaitingClear;
+    }
+    let fresh = current.then(|| state.fresh_other_device_playing()).flatten()
+        .zip(state.other_device_playing.map(|(_, _, at)| at))
+        .filter(|(_, at)| *at <= std::time::Instant::now());
+    match (denial, fresh) {
+        // This is an account-wide exclusion, regardless of the other app ID.
+        (_, Some(((true, _), _))) => Busy,
+        (Some(d), Some(((false, _), at))) if at > d.at => Open,
+        (Some(_), _) => AwaitingClear,
+        (None, _) => Open,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn current_device_retry_witness(popup: Option<&LaunchPopup>, state: &client::State)
+    -> (DeviceRetryGate, Option<std::time::Instant>)
+{
+    let denial = popup.and_then(|p| p.device_busy_denial);
+    let gate = device_retry_gate(denial, state);
+    // Bind a formerly denied card's affirmative presentation to its actual
+    // clear report. A different report (even clear again) retires input
+    // geometry; an intervening busy->clear between paints cannot donate A.
+    let clear = (gate == DeviceRetryGate::Open && denial.is_some())
+        .then(|| state.other_device_playing.map(|(_, _, at)| at)).flatten();
+    (gate, clear)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn prefix_cleanup_popup_blocked(popup: Option<&LaunchPopup>, state: &client::State) -> bool {
     popup.is_some_and(|p| {
@@ -2439,6 +2511,7 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         popup.prefix_cleanup_scope = None;
         popup.copy_pending = None;
         popup.stage = Stage::Launching;
+        popup.device_busy_denial = None;
         popup.native_failure = None;
         popup.review_failure = None;
         popup.verify_offer = None;
@@ -2482,6 +2555,15 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         let ticket = ticket.clone();
         popup.copy_pending = None;
         if popup.present_copy_admission_failure(failure, now) {
+            if failure == CopyAdmissionFailure::OtherDeviceBusy {
+                // This is the selected copy's exact, current, terminal
+                // actor receipt. A previously cached clear is not proof that
+                // the other device has released play after this denial.
+                popup.device_busy_denial = Some(DeviceBusyDenial {
+                    owner: state.steam_id, epoch: state.launch_epoch,
+                    at: std::time::Instant::now(),
+                });
+            }
             // This attempt never established a turn. Retire only this
             // popup's prior accepted proof; an old launch outcome cannot
             // rewrite the new failure. A subsequent Retry must obtain a
@@ -2532,6 +2614,7 @@ fn settle_copy_admission(app: &mut SteamApp, now: f64, applied: Option<client::L
 fn exact_retry(app: &mut SteamApp, app_id: AppId, actions: &mut Vec<extensions::Action>) -> Option<(model::InstalledGame, local::odin_storage::LibraryId, client::LaunchArgs)> {
     if !retry_context_clear(app_id, app.state.playing, app.state.launching)
         || !app.state.online() || !popup_allows_retry(app.launch_popup.as_ref(), app_id)
+        || current_device_retry_witness(app.launch_popup.as_ref(), &app.state).0 != DeviceRetryGate::Open
         || prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state) { return None; }
     let popup = app.launch_popup.as_ref()?;
     if popup.copy_pending.is_some() { return None; }
@@ -2730,6 +2813,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         return;
     }
     let preformatted = *preformatted;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let device_denied = app.launch_popup.as_ref().is_some_and(|p| p.device_busy_denial.is_some());
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let device_denied = false;
     // Keep the existing root failure-modal ownership/input fence, but render
     // a distinct native waiting state until this Retry's actor confirms it.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2753,7 +2840,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let instance = app.launch_popup.as_ref().expect("checked failure popup").instance;
     let review_origin = app.launch_popup.as_ref().and_then(|p|p.review_failure);
     let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
-    let (mut headline, guidance) = if waiting {
+    let (mut headline, mut guidance) = if waiting {
         (t!("Waiting for confirmation").to_owned(),
             Some(t!("Return to game details without cancelling the launch.").to_owned()))
     } else { format_launch_failure_for_stage(error, preformatted, zh_cn) };
@@ -2763,7 +2850,13 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let prefix_blocked = false;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if prefix_blocked {
-        headline = i18n::tr(client::session::prefix_cleanup_block_reason()).to_owned();
+        let reason = i18n::tr(client::session::prefix_cleanup_block_reason()).to_owned();
+        if device_denied {
+            // The confirmed rejection is still this card's primary reason.
+            guidance = Some(guidance.map_or_else(|| reason.clone(), |prior| format!("{prior}\n{reason}")));
+        } else {
+            headline = reason;
+        }
     }
     let not_queued = app.launch_popup.as_ref().is_some_and(|p| p.retry_not_queued);
     if not_queued {
@@ -2774,7 +2867,31 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let family_block = if waiting { None } else { crate::builtin::library::family_launch_block(&app.state, app_id) };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let retryable = !waiting && !prefix_blocked && family_block.is_none()
+    let device_witness = if waiting { (DeviceRetryGate::Open, None) } else {
+        current_device_retry_witness(app.launch_popup.as_ref(), &app.state)
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let device_witness: (DeviceRetryGate, Option<std::time::Instant>) = (DeviceRetryGate::Open, None);
+    let device_gate = device_witness.0;
+    let device_blocked = device_gate != DeviceRetryGate::Open
+        && popup_allows_retry(app.launch_popup.as_ref(), app_id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !waiting && (device_denied || app.state.fresh_other_device_playing().is_some()) {
+        // A static card also needs to reflect expiry of the live report.
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    if device_blocked {
+        let reason = match device_gate {
+            DeviceRetryGate::Busy => t!("This Steam account is playing on another device."),
+            DeviceRetryGate::AwaitingClear => t!("Waiting for confirmation"),
+            DeviceRetryGate::Open => unreachable!(),
+        };
+        if headline != reason {
+            guidance = Some(guidance.map_or_else(|| reason.to_owned(), |prior| format!("{prior}\n{reason}")));
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let retryable = !waiting && !prefix_blocked && !device_blocked && family_block.is_none()
         && exact_retry(app, app_id, &mut Vec::new()).is_some();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let guidance = match (guidance, family_retry_copy(family_block)) {
@@ -2791,7 +2908,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let destination = if waiting {
         Some(FailureDestination::GameDetails)
-    } else if prefix_blocked {
+    } else if prefix_blocked || device_denied || device_blocked {
         None
     } else {
         let ordinary_recovery = (ordinary_steam && family_block.is_none()
@@ -2807,6 +2924,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let close_label = match destination {
         Some(FailureDestination::GameDetails) => t!("Game details"),
         Some(FailureDestination::Compatibility) => t!("Compatibility"),
+        None if device_denied || device_blocked => t!("Cancel"),
         None => t!("Close"),
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2854,6 +2972,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         else if verifyable { Some(FailureAction::Verify) } else { None };
     let (pointer_down, pointer_released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
     let mut failure = app.launch_popup.as_ref().expect("checked failure popup").failure_focus;
+    let device_gate_changed = failure.observe_device_gate(device_witness);
     let frame = ctx.cumulative_frame_nr();
     let modal_id = egui::Id::unique(("bp-launch-failure", app_id, instance));
     let (action, passive_dismiss) = if steam_skin {
@@ -2861,7 +2980,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             let pal = SteamModalPalette::steam_deck();
             let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
             let layout = steam_failure_layout_secondary(
-                ctx, screen, card_w, css_s, s, retryable || prefix_blocked, secondary, close_label,
+                ctx, screen, card_w, css_s, s, retryable || prefix_blocked || device_blocked, secondary, close_label,
                 &name, &headline, guidance.as_deref(), &pal, retryable,
             );
             let p = app.launch_popup.as_ref().expect("checked failure popup");
@@ -2878,7 +2997,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits(),
             ];
             let identity = visit.with((
-                retryable, (close_label, destination), prefix_blocked, secondary, verify_generation, recheck_generation,
+                retryable, (close_label, destination), prefix_blocked, device_witness, secondary, verify_generation, recheck_generation,
                 rect_key(screen), rect_key(layout.card), s.to_bits(), css_s.to_bits(),
                 (layout.pad.to_bits(), layout.footer_h.to_bits(), layout.gap.to_bits()),
             ));
@@ -2914,6 +3033,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                     let continuous = if client::STANDALONE_ARM { failure.steam_read_input_continuous(frame, owner) } else { owner };
                     let back = if continuous {
                         failure.step_secondary(frame, offered_retry, offered_secondary, keys.direction, false, keys.back)
+                    } else if device_gate_changed && owner && keys.back {
+                        // The same card's local gate changed, not its
+                        // owner. B still dismisses; no positive edge carries.
+                        Some(FailureAction::Close)
                     } else { None };
                     let selected = failure.selected;
                     if body.is_positive() {
@@ -3030,6 +3153,14 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         }
     } else {
         let keys = failure_keys(ctx, focused, false, pad, dismiss);
+        let device_gesture_guard = device_denied || device_blocked || device_gate_changed
+            || failure.confirm_key_held || failure.pointer_held
+            || failure.confirm_key_release_frame == Some(frame)
+            || failure.pointer_release_frame == Some(frame);
+        let retry_armed = !device_gesture_guard || failure.steam_confirm_allowed(
+            frame, focused && retryable && !device_gate_changed,
+            keys.down, keys.released, pointer_down, pointer_released,
+        );
         let previous = failure.selected;
         let action = failure.step_options(frame, retryable, verifyable, keys.direction, keys.accept, keys.back);
         let selected = failure.selected;
@@ -3054,7 +3185,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             let mut clicked = None;
             ui.horizontal_wrapped(|ui| {
                 for item in [FailureAction::Retry, FailureAction::Verify, FailureAction::Close] {
-                    if item == FailureAction::Retry && !retryable && !prefix_blocked { continue; }
+                    if item == FailureAction::Retry && !retryable && !prefix_blocked && !device_blocked { continue; }
                     if item == FailureAction::Verify && !verifyable { continue; }
                     let enabled = item != FailureAction::Retry || retryable;
                     let label = if item == FailureAction::Close { close_label } else { item.label() };
@@ -3069,7 +3200,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             clicked
         });
         (if focused && modal.should_close() { Some(FailureAction::Close) }
-        else { merge_failure_actions(action, modal.inner) }, false)
+        else { merge_failure_actions(action, modal.inner)
+            .filter(|a| *a != FailureAction::Retry || retry_armed) }, false)
     };
     let Some(popup) = app.launch_popup.as_mut().filter(|p|
         failure_action_owner(p, &app.state, app_id, instance, review_origin)) else { return };
@@ -3120,7 +3252,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             {
                 // Requery immediately before Retry: a newly trusted busy
                 // result is a hard block, not permission to select a lender.
-                if prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state)
+                if !retryable
+                    || current_device_retry_witness(app.launch_popup.as_ref(), &app.state) != device_witness
+                    || device_witness.0 != DeviceRetryGate::Open
+                    || prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state)
                     || crate::builtin::library::family_launch_block(&app.state, app_id).is_some() {
                     if let Some(popup) = app.launch_popup.as_mut().filter(|p| p.instance == instance) {
                         popup.failure_focus = FailureFocus::default();
@@ -3131,7 +3266,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 let submission = exact_retry(app, app_id, &mut actions).and_then(|(game, volume, args)| {
                     let (origin, _) = app.launch_popup.as_ref()?.copy_origin.as_ref()?;
                     let ticket = origin.retry(app.state.steam_id, app.state.launch_epoch, &game, volume)?;
-                    if client::session::prefix_cleanup_blocks_ticket(&ticket, app.state.steam_id, app.state.launch_epoch) {
+                    if current_device_retry_witness(app.launch_popup.as_ref(), &app.state) != device_witness
+                        || device_witness.0 != DeviceRetryGate::Open
+                        || client::session::prefix_cleanup_blocks_ticket(&ticket, app.state.steam_id, app.state.launch_epoch)
+                    {
                         return None;
                     }
                     // The real bool is enqueue admission, not launch success.
@@ -5152,6 +5290,124 @@ mod tests {
         assert_eq!(focus.step(2,false,1,false,false),None);
         assert_eq!(focus.selected,FailureAction::Close);
         assert_eq!(focus.step(3,false,0,true,true),Some(FailureAction::Close));
+    }
+
+    #[test]
+    fn w52_device_busy_retry_requires_current_explicit_post_denial_clear() {
+        use client::{Event, Link};
+        use DeviceRetryGate::*;
+        use std::time::{Duration, Instant};
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+        state.apply(&Event::Link(Link::Online));
+        let now = Instant::now();
+        let denial = DeviceBusyDenial { owner: 7, epoch: 3, at: now - Duration::from_secs(1) };
+        // A clear before this rejection is no authority to re-enter play.
+        state.other_device_playing = Some((false, None, now - Duration::from_secs(2)));
+        assert_eq!(device_retry_gate(Some(denial), &state), AwaitingClear);
+        state.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 3, blocked: Some(true), app_id: Some(99) });
+        assert_eq!(device_retry_gate(Some(denial), &state), Busy);
+        assert_eq!(device_retry_gate(None, &state), Busy);
+        // Different-title occupancy is still account-wide. Foreign owner
+        // and old-generation negative reports cannot clear it.
+        for (owner, epoch) in [(8, 3), (7, 2)] {
+            state.apply(&Event::OtherDevicePlaying { owner, epoch, blocked: Some(false), app_id: None });
+            assert_eq!(device_retry_gate(Some(denial), &state), Busy);
+        }
+        state.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 3, blocked: None, app_id: None });
+        assert_eq!(device_retry_gate(Some(denial), &state), AwaitingClear);
+        state.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 3, blocked: Some(false), app_id: None });
+        assert_eq!(device_retry_gate(Some(denial), &state), Open);
+        // An expired report, not a fabricated clear, retires Retry again.
+        state.other_device_playing = Some((false, None, now - Duration::from_secs(61)));
+        assert_eq!(device_retry_gate(Some(denial), &state), AwaitingClear);
+        state.other_device_playing = Some((false, None, now + Duration::from_secs(60)));
+        assert_eq!(device_retry_gate(Some(denial), &state), AwaitingClear);
+    }
+
+    #[test]
+    fn w52_device_busy_retry_reconnect_and_foreign_card_do_not_borrow_clear() {
+        use client::{Event, Link};
+        use DeviceRetryGate::*;
+        use std::time::{Duration, Instant};
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+        state.apply(&Event::Link(Link::Online));
+        let denial = DeviceBusyDenial { owner: 7, epoch: 3, at: Instant::now() - Duration::from_secs(1) };
+        state.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 3, blocked: Some(false), app_id: None });
+        assert_eq!(device_retry_gate(Some(denial), &state), Open);
+        state.apply(&Event::Link(Link::Offline));
+        assert_eq!(device_retry_gate(Some(denial), &state), AwaitingClear);
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(device_retry_gate(Some(denial), &state), AwaitingClear);
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 4 });
+        state.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 4, blocked: Some(false), app_id: None });
+        assert_eq!(device_retry_gate(Some(denial), &state), AwaitingClear);
+        assert_eq!(device_retry_gate(None, &state), Open);
+        let mut p = LaunchPopup::new(42, "Fixture".into(), 1.0);
+        assert!(p.present_copy_admission_failure(CopyAdmissionFailure::OtherDeviceBusy, 2.0));
+        p.device_busy_denial = Some(denial);
+        p.note_retry_enqueue(false);
+        assert!(p.device_busy_denial.is_some());
+        assert!(matches!(&p.stage, Stage::Failed { message, preformatted: true }
+            if message == CopyAdmissionFailure::OtherDeviceBusy.message()));
+        assert!(p.present_copy_admission_failure(CopyAdmissionFailure::Unavailable, 3.0));
+        assert!(p.device_busy_denial.is_none());
+    }
+
+    #[test]
+    fn w52_device_busy_retry_new_gesture_only_and_cancel_wins() {
+        use DeviceRetryGate::*;
+        let mut focus = FailureFocus::default();
+        let rect = egui::Rect::from_min_size(pos2(12.0, 24.0), vec2(100.0, 50.0));
+        let id = egui::Id::new("device-busy-fixture");
+        let disabled = FailureButtonRects { retry: None, verify: None, close: Some(rect) };
+        let enabled = FailureButtonRects { retry: Some(rect.translate(vec2(120.0, 0.0))), ..disabled };
+        assert!(!focus.observe_device_gate((Busy, None)));
+        assert!(!focus.steam_geometry_stable(1, id.with(Busy), disabled, false, false, true));
+        assert_eq!(focus.step(1, false, -1, false, false), None);
+        assert_eq!(focus.selected, FailureAction::Close);
+        assert!(focus.steam_geometry_stable(2, id.with(Busy), disabled, false, false, true));
+        // A held key and touch release on the gate change must not launch.
+        let clear_at = std::time::Instant::now();
+        assert!(focus.observe_device_gate((Open, Some(clear_at))));
+        assert!(!focus.steam_geometry_stable(3, id.with(Open), enabled, true, false, true));
+        assert!(!focus.steam_confirm_allowed(3, false, true, false, true, false));
+        assert!(focus.steam_geometry_stable(4, id.with(Open), enabled, true, false, true));
+        assert!(!focus.steam_confirm_allowed(4, true, false, true, false, true));
+        assert!(focus.steam_confirm_allowed(5, true, false, false, false, false));
+        assert_eq!(focus.step(3, true, 0, false, false), None);
+        assert_eq!(focus.step(5, true, -1, true, true), Some(FailureAction::Close));
+        assert_eq!(merge_failure_actions(Some(FailureAction::Retry), Some(FailureAction::Close)), Some(FailureAction::Close));
+        assert_eq!(failure_close_destination(None, true, true), None);
+        // Another fresh clear in the same gate direction still retires
+        // the original affirmative gesture.
+        assert!(focus.observe_device_gate((Open, Some(clear_at + std::time::Duration::from_millis(1)))));
+        assert_eq!(focus.selected, FailureAction::Close);
+        assert!(focus.observe_device_gate((Busy, None)));
+        assert_eq!(focus.selected, FailureAction::Close);
+        assert_eq!(focus.step(6, false, -1, false, true), Some(FailureAction::Close));
+    }
+
+    #[test]
+    fn w52_device_busy_retry_disabled_row_keeps_independent_cancel_across_scales() {
+        let ctx = egui::Context::default();
+        let pal = SteamModalPalette::steam_deck();
+        for scale in [1.0, 1.25, 1.5] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                let layout = steam_failure_layout_secondary(&ctx, screen, 480.0, scale, scale,
+                    true, None, "Cancel", "Fixture", "Other device busy", Some("Waiting for confirmation"), &pal, false);
+                assert!(layout.buttons.iter().any(|b| b.action == FailureAction::Retry && !b.enabled));
+                assert!(!layout.offers(FailureAction::Retry));
+                assert!(layout.offers(FailureAction::Close));
+                assert_eq!(layout.buttons.len(), 2);
+                assert!(!layout.buttons[0].local.intersect(layout.buttons[1].local).is_positive());
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]
