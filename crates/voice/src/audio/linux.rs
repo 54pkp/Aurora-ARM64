@@ -1102,6 +1102,9 @@ impl Stream for Running {
 
     fn output_retirement(&self)->Option<OutputRetirement>{
         if self.chosen.direction!=Direction::Output{return None;}
+        // A pw-cat stdin transfer plus pw-dump graph can confirm the route,
+        // never the same stream's playback position/time. Keep presented_source
+        // absent; neither this call stream nor local monitoring is a clock tap.
         // This closure owns precisely the current pipe's irreversible Signal,
         // not a global flag, a pipe lock, or a future replacement backend.
         let signal=self.signal.clone();

@@ -12,6 +12,12 @@ mod platform;
 #[path = "none.rs"]
 mod platform;
 
+// The clocked source contract is also exercised with synthetic timestamps on
+// Windows; no platform/audio tool is selected by these tests.
+#[cfg(any(target_os = "linux", test))]
+#[path = "linux/presented.rs"]
+pub(crate) mod presented;
+
 // This file uses only portable Rust APIs. On non-Linux hosts compile its offline
 // fixture tests too; never select that backend or spawn audio tools there.
 #[cfg(all(test, not(target_os = "linux")))]
@@ -114,6 +120,7 @@ struct OutputControl {
     retire: Box<dyn Fn() + Send + Sync>,
     live: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     discard_pcm: Option<Box<dyn Fn() + Send + Sync>>,
+    presented: Option<Arc<dyn crate::engine::PresentedReference>>,
 }
 
 /// Cloneable, exact-stream output retirement. The callback must be
@@ -126,7 +133,7 @@ impl OutputRetirement {
     pub fn new(retire: impl Fn() + Send + Sync + 'static) -> Self {
         Self(Arc::new(OutputControl {
             retired: AtomicBool::new(false), retire: Box::new(retire),
-            live: None, discard_pcm: None,
+            live: None, discard_pcm: None, presented: None,
         }))
     }
 
@@ -139,12 +146,38 @@ impl OutputRetirement {
     ) -> Self {
         Self(Arc::new(OutputControl {
             retired: AtomicBool::new(false), retire: Box::new(retire),
-            live: Some(Box::new(live)), discard_pcm: Some(Box::new(discard_pcm)),
+            live: Some(Box::new(live)), discard_pcm: Some(Box::new(discard_pcm)), presented: None,
         }))
     }
 
+    /// The optional source must be created by this exact clock-capable
+    /// playback activation. Ordinary pw-cat and capture/local-monitor handles
+    /// deliberately use with_frame_control/new and never attach a source.
+    #[cfg(any(target_os = "linux", test))]
+    #[allow(dead_code)] // Until a verified native PipeWire time/buffer provider is available.
+    pub(crate) fn with_clocked_frame_control(
+        retire: impl Fn() + Send + Sync + 'static,
+        live: impl Fn() -> bool + Send + Sync + 'static,
+        discard_pcm: impl Fn() + Send + Sync + 'static,
+        source: Arc<presented::PresentedQueue>,
+    ) -> Self {
+        Self(Arc::new(OutputControl {
+            retired: AtomicBool::new(false), retire: Box::new(retire),
+            live: Some(Box::new(live)), discard_pcm: Some(Box::new(discard_pcm)),
+            presented: if source.attach_once() { Some(source) } else { None },
+        }))
+    }
+
+    pub(crate) fn presented_source(&self) -> Option<Arc<dyn crate::engine::PresentedReference>> {
+        if !self.is_live() { return None; }
+        self.0.presented.clone()
+    }
+
     pub fn retire(&self) {
-        if !self.0.retired.swap(true, Ordering::AcqRel) { (self.0.retire)(); }
+        if !self.0.retired.swap(true, Ordering::AcqRel) {
+            if let Some(source)=&self.0.presented { source.retire_source(); }
+            (self.0.retire)();
+        }
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -154,7 +187,10 @@ impl OutputRetirement {
     }
 
     pub(crate) fn discard_pcm(&self) {
-        if self.is_live() && let Some(discard) = &self.0.discard_pcm { discard(); }
+        if self.is_live() {
+            if let Some(source)=&self.0.presented { source.discard(); }
+            if let Some(discard)=&self.0.discard_pcm { discard(); }
+        }
     }
 }
 
