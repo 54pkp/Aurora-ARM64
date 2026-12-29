@@ -375,8 +375,14 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
 // A Reader range is never an editable optimistic zero when its readback is
 // absent. Other range kinds keep their original eligibility contract.
 pub(super) fn settings_wide_slider_can_edit(slider: WideSlider, overlay: bool, fraction: Option<f32>) -> bool {
-    slider.enabled && !overlay && (slider.kind != WideSliderKind::Reader
+    slider.enabled && !overlay && (!matches!(slider.kind, WideSliderKind::Reader | WideSliderKind::NightWarmth)
         || fraction.is_some_and(|v| v.is_finite()))
+}
+
+// NightWarmth's persisted K and the exact paint receipt must own the
+// gesture for the same visit and wake. Other sliders keep their IDs.
+fn night_warmth_pointer_id(id: Id, visit: u64, scope: (Option<&std::path::Path>, u64), wake: u64, fraction: Option<f32>) -> Id {
+    id.with(("settings-night-warmth-range", visit, scope, wake, fraction.map(f32::to_bits)))
 }
 
 fn wide_slider_pointer_id(id: Id, kind: WideSliderKind, visit: u64, fraction: Option<f32>) -> Id {
@@ -405,6 +411,38 @@ pub(super) fn settings_wide_slider_pick(slider: WideSlider, fraction: Option<f32
     let fraction = fraction.unwrap_or(0.0);
     let travel = primitives::compute_sp_slider_geometry(field, fraction, scale).track;
     settings_wide_slider_index(x, fraction, travel, slider.steps)
+}
+
+#[test]
+fn w52_night_warmth_exact_kelvin_endpoints_and_pointer_scope_at_scaled_width() {
+    let id = Id::unique("night-warmth-synthetic");
+    let key = |visit, rev, wake, fraction| night_warmth_pointer_id(id, visit, (None, rev), wake, Some(fraction));
+    let actual_fraction = 100.0 / 3800.0;
+    let held = key(7, 90, 2, actual_fraction);
+    assert_ne!(held, night_warmth_pointer_id(id, 7, (Some(std::path::Path::new("synthetic-profile")), 90), 2, Some(actual_fraction)));
+    for newer in [key(8, 90, 2, actual_fraction), key(7, 91, 2, actual_fraction),
+        key(7, 90, 3, actual_fraction), key(7, 90, 2, 0.0)] {
+        assert_ne!(held, newer);
+    }
+    for scale in [1.0, 1.25, 1.42, 1.5] {
+        for width in [360.0, 1000.0 * scale] {
+            let kind = WideSliderKind::NightWarmth;
+            let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(width, settings_wide_slider_height(kind, scale)));
+            let (field, _) = settings_wide_slider_track(rect, kind, scale);
+            let slider = WideSlider { kind, steps: 39, enabled: true };
+            let thumb = primitives::compute_sp_slider_geometry(field, actual_fraction, scale);
+            assert!(rect.contains_rect(field));
+            assert!(thumb.handle_center.x > thumb.track.left());
+            assert_eq!(settings_wide_slider_pick(slider, Some(actual_fraction), field, scale, field.left()), Some(0));
+            assert_eq!(settings_wide_slider_pick(slider, Some(3700.0/3800.0), field, scale, field.right()), Some(38));
+            assert_eq!(settings_wide_slider_pick(slider, Some(3699.0/3800.0), field, scale, field.right()), Some(38));
+            assert_eq!(settings_wide_slider_pick(slider, Some(0.0), field, scale, field.left()), None);
+            assert_eq!(settings_wide_slider_pick(slider, Some(1.0), field, scale, field.right()), None);
+            assert_eq!(settings_wide_slider_pick(slider, Some(actual_fraction), field, scale, thumb.handle_center.x), None);
+            assert!(!settings_wide_slider_can_edit(slider, true, Some(actual_fraction)));
+            assert!(!settings_wide_slider_can_edit(slider, false, None));
+        }
+    }
 }
 
 #[test]
@@ -4190,7 +4228,10 @@ pub(super) fn draw_choice(
             }
             let touch = track.expand2(vec2(0.0, 10.0 * control_scale)).intersect(shown).intersect(row_clip);
             let pick = if touch.is_positive() {
-                let range = wide_slider_pointer_id(id, slider.kind, bp.page_focus_epoch, slider_fraction);
+                let range = if slider.kind == WideSliderKind::NightWarmth {
+                    night_warmth_pointer_id(id, bp.page_focus_epoch, bp.settings.color_edit_witness().night_warmth_scope(),
+                        current_wake_epoch(), slider_fraction)
+                } else { wide_slider_pointer_id(id, slider.kind, bp.page_focus_epoch, slider_fraction) };
                 let reply = child.interact(touch, range, egui::Sense::click_and_drag());
                 let click = if body_input.native {
                     let armed = body_input.visible(r, Some(track));

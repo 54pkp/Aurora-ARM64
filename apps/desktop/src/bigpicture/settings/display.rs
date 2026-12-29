@@ -312,12 +312,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         .map(|(i, _)| i)
         .unwrap_or(7);
     let night_cfg = color_paint.night_mode;
-    let night_temp_idx = NIGHT_MODE_TEMP_STEPS_K
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, &t)| t.abs_diff(night_cfg.color_temp_kelvin))
-        .map(|(i, _)| i)
-        .unwrap_or(2);
+    let night_kelvin = night_cfg.clamped_kelvin();
     let night_wake = current_wake_epoch();
     let night_time = night_cfg.requires_wall_clock().then(|| night_wall_time(ctx, night_wake)).flatten();
     let manual_active = night_cfg.manual_active_at(night_time);
@@ -581,15 +576,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             "disp-night-temp",
             t!("Night Mode Warmth"),
             t!("Target Night Mode color temperature (2700K–6500K)."),
-            format!("{}K", night_cfg.color_temp_kelvin),
-            night_temp_idx == 0,
-            night_temp_idx + 1 >= NIGHT_MODE_TEMP_STEPS_K.len(),
+            format!("{night_kelvin}K"),
+            night_kelvin == display_ergonomics::MIN_COLOR_TEMP_KELVIN,
+            night_kelvin == display_ergonomics::MAX_COLOR_TEMP_KELVIN,
             step_act(move |bp, f, ctx, delta| {
-                let next = NIGHT_MODE_TEMP_STEPS_K
-                    [step_index(NIGHT_MODE_TEMP_STEPS_K.len(), night_temp_idx, delta, delta > 1)];
-                edit_display_from_settings(bp, f, ctx, color_paint, Some(night_wake), |_, night| {
-                    night.color_temp_kelvin = display_ergonomics::clamp_color_temp_kelvin(next);
-                });
+                let Some(next) = step_night_kelvin(night_kelvin, delta, false, delta > 1) else { return; };
+                edit_display_from_settings(bp, f, ctx, color_paint, Some(night_wake), |_, night| night.color_temp_kelvin = next);
             }),
         ));
     }
@@ -696,7 +688,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             let scale = text_rows.remove(0);
             publish_launcher_output_scope(ctx, launcher_scope);
             let mut rows = steam_launcher_display_rows(overview, scale, bp.settings.display_color_expanded,
-                !bp.settings.display_hdr_protected(), color_paint, night_wake, vib_idx, temp_idx, night_temp_idx,
+                !bp.settings.display_hdr_protected(), color_paint, night_wake, vib_idx, temp_idx,
                 launcher_scope, dock_visible);
             insert_night_advanced(&mut rows, bp.page_focus_epoch, ctx, color_paint, night_wake,
                 !bp.settings.display_hdr_protected() && !f.app.demo && !f.app.exiting);
@@ -1376,7 +1368,7 @@ fn current_launcher_output_scope(ctx: &egui::Context, mode: Option<&dock_profile
 /// conditional on actual active output evidence; the common view preferences
 /// and game cap stay reachable regardless of physical mode availability.
 fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_editable: bool,
-    painted: ColorEditWitness, night_wake: u64, vib_idx: usize, temp_idx: usize, night_temp_idx: usize,
+    painted: ColorEditWitness, night_wake: u64, vib_idx: usize, temp_idx: usize,
     scope: LauncherOutputScope, dock_visible: bool) -> Vec<Row> {
     let mut brightness = Vec::new();
     let mut resolution = Vec::new();
@@ -1396,37 +1388,49 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
                     step.menu = None;
                 }
             }
-            let range = match key.as_str() {
-                "disp-vibrancy" => Some((WideSliderKind::ColorVibrance, vib_idx, DISPLAY_VIBRANCY_STEPS.len())),
-                "disp-color-temp" => Some((WideSliderKind::ColorTemperature, temp_idx, color_pass::DISPLAY_TEMP_STEPS_K.len())),
-                "disp-night-temp" => Some((WideSliderKind::NightWarmth, night_temp_idx, NIGHT_MODE_TEMP_STEPS_K.len())),
-                _ => None,
-            };
-            if let Some((kind, source_index, steps)) = range {
-                // Night tint runs cooler-to-warmer, opposite ascending Kelvin.
-                let index = if kind == WideSliderKind::NightWarmth { steps - 1 - source_index } else { source_index };
-                *at_start = index == 0;
-                *at_end = index + 1 == steps;
-                // The real setters accept absolute selections, including large
-                // jumps from the track. Reuse edit_display_color and its guards.
+            if key == "disp-night-temp" {
+                // The current K owns both endpoints and the actual continuous
+                // thumb. The basic/advanced controls use the same 100K grid,
+                // while a restored off-grid value stays exact until edited.
+                let current = painted.night_mode.clamped_kelvin();
+                *at_start = current == display_ergonomics::MAX_COLOR_TEMP_KELVIN;
+                *at_end = current == display_ergonomics::MIN_COLOR_TEMP_KELVIN;
+                *label = t!("Night Mode Tint").into();
+                *note = String::new();
                 step.run = Box::new(move |bp, f, ctx, change| {
                     if !sdr_editable { return; }
-                    let idx = change.index(steps, index);
-                    if idx == index { return; }
-                    edit_display_from_settings(bp, f, ctx, painted,
-                        (kind == WideSliderKind::NightWarmth).then_some(night_wake), |engine, night| {
-                        match kind {
-                            WideSliderKind::NightWarmth => night.color_temp_kelvin = display_ergonomics::clamp_color_temp_kelvin(NIGHT_MODE_TEMP_STEPS_K[steps - 1 - idx]),
-                            WideSliderKind::ColorVibrance => engine.settings.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx]),
-                            WideSliderKind::ColorTemperature => engine.settings.set_temperature_k(color_pass::DISPLAY_TEMP_STEPS_K[idx]),
-                            _ => {},
-                        }
-                    });
+                    let Some(next) = night_warmth_target(current, change) else { return; };
+                    edit_display_from_settings(bp, f, ctx, painted, Some(night_wake),
+                        |_, night| night.color_temp_kelvin = next);
                 });
-                *note = String::new();
-                if kind == WideSliderKind::NightWarmth { *label = t!("Night Mode Tint").into(); }
-                let fraction = index as f32 / (steps - 1) as f32;
-                row = use_wide_slider(row, WideSlider { kind, steps, enabled: sdr_editable }, fraction);
+                row = use_wide_slider(row, WideSlider { kind: WideSliderKind::NightWarmth,
+                    steps: NIGHT_KELVIN_STEPS, enabled: sdr_editable }, night_warmth_fraction(current));
+            } else {
+                let range = match key.as_str() {
+                    "disp-vibrancy" => Some((WideSliderKind::ColorVibrance, vib_idx, DISPLAY_VIBRANCY_STEPS.len())),
+                    "disp-color-temp" => Some((WideSliderKind::ColorTemperature, temp_idx, color_pass::DISPLAY_TEMP_STEPS_K.len())),
+                    _ => None,
+                };
+                if let Some((kind, index, steps)) = range {
+                    *at_start = index == 0;
+                    *at_end = index + 1 == steps;
+                    // Preserve the existing non-night control setters.
+                    step.run = Box::new(move |bp, f, ctx, change| {
+                        if !sdr_editable { return; }
+                        let idx = change.index(steps, index);
+                        if idx == index { return; }
+                        edit_display_from_settings(bp, f, ctx, painted, None, |engine, _| {
+                            match kind {
+                                WideSliderKind::ColorVibrance => engine.settings.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx]),
+                                WideSliderKind::ColorTemperature => engine.settings.set_temperature_k(color_pass::DISPLAY_TEMP_STEPS_K[idx]),
+                                _ => {},
+                            }
+                        });
+                    });
+                    *note = String::new();
+                    let fraction = index as f32 / (steps - 1) as f32;
+                    row = use_wide_slider(row, WideSlider { kind, steps, enabled: sdr_editable }, fraction);
+                }
             }
         }
         let color_group_member = display_color_group_member(&row);
@@ -1693,19 +1697,40 @@ pub(super) fn night_ramp(ctx: &egui::Context, cfg: display_ergonomics::NightMode
     })
 }
 
-fn night_tint_status(ctx: &egui::Context, cfg: display_ergonomics::NightModeConfig,
-    wake: u64, available: bool) -> &'static str {
+fn night_feedback_text(en: &'static str, fr: &'static str, es: &'static str,
+    ru: &'static str, zh: &'static str) -> &'static str {
+    match i18n::language() {
+        i18n::Lang::English => en,
+        i18n::Lang::French => fr,
+        i18n::Lang::Spanish => es,
+        i18n::Lang::Russian => ru,
+        i18n::Lang::SimplifiedChinese => zh,
+    }
+}
+
+fn night_waiting_for_clock_label() -> &'static str {
+    night_feedback_text("Saved · waiting for clock", "Enregistré · heure inconnue",
+        "Guardado · esperando la hora", "Сохранено · ожидание времени", "已保存 · 等待时钟")
+}
+
+fn night_tint_status_from(cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
+    available: bool, applied: impl FnOnce(NightTint, f32) -> bool) -> &'static str {
     if !available { return t!("Unavailable"); }
     let Some(tint) = cfg.advanced else { return t!("Default"); };
-    let time = cfg.requires_wall_clock().then(|| night_wall_time(ctx, wake)).flatten();
+    if cfg.configured_state_at(time).is_none() { return night_waiting_for_clock_label(); }
     let Some(strength) = night_mode_strength_at(cfg, time).filter(|s| *s > 0.0) else {
         return t!("Saved · inactive");
     };
-    if color_pass::advanced_night_applied(ctx, tint, strength) {
-        t!("Applied in this window")
-    } else {
-        t!("Saved · effect unconfirmed")
-    }
+    if applied(tint, strength) { t!("Applied in this window") }
+    else { t!("Saved · effect unconfirmed") }
+}
+
+fn night_tint_status(ctx: &egui::Context, cfg: display_ergonomics::NightModeConfig,
+    wake: u64, available: bool) -> &'static str {
+    let time = (available && cfg.advanced.is_some() && cfg.requires_wall_clock() && current_wake_epoch() == wake)
+        .then(|| night_wall_time(ctx, wake)).flatten().filter(|_| current_wake_epoch() == wake);
+    night_tint_status_from(cfg, time, available,
+        |tint, strength| current_wake_epoch() == wake && color_pass::advanced_night_applied(ctx, tint, strength))
 }
 
 fn insert_night_advanced(rows: &mut Vec<Row>, visit: u64, ctx: &egui::Context,
@@ -1727,13 +1752,7 @@ fn insert_night_advanced(rows: &mut Vec<Row>, visit: u64, ctx: &egui::Context,
             value: format!("{current}K · {}", t!("Unavailable")) });
         return;
     }
-    let mut levels: Vec<_> = (display_ergonomics::MIN_COLOR_TEMP_KELVIN
-        ..=display_ergonomics::MAX_COLOR_TEMP_KELVIN).step_by(100).collect();
-    // Keep a valid off-grid saved value as the exact current choice.
-    let selected = levels.binary_search(&current).unwrap_or_else(|at| {
-        levels.insert(at, current);
-        at
-    });
+    let (levels, selected) = night_kelvin_levels(current);
     let options = levels.iter().map(|k| (format!("night:{wake}:{}:{k}", painted.revision()),
         format!("{k}K"))).collect::<Vec<_>>();
     rows.insert(index + 1, choice(NIGHT_KELVIN, t!("Night Mode Warmth"),
@@ -1919,6 +1938,110 @@ mod w06_display_controls_tests {
     }
 
     #[test]
+    fn w52_night_kelvin_basic_uses_exact_current_advanced_grid_and_both_directions() {
+        use display_ergonomics::{MIN_COLOR_TEMP_KELVIN as MIN, MAX_COLOR_TEMP_KELVIN as MAX};
+        let mut previous = 1.0;
+        for current in MIN..=MAX {
+            let (levels, selected) = night_kelvin_levels(current);
+            assert_eq!(levels[selected], current);
+            assert_eq!(levels.first(), Some(&MIN));
+            assert_eq!(levels.last(), Some(&MAX));
+            assert!(levels.windows(2).all(|pair| pair[0] < pair[1]));
+            let fraction = night_warmth_fraction(current);
+            assert_eq!(fraction, f32::from(MAX - current) / f32::from(MAX - MIN));
+            if current > MIN { assert!(fraction < previous); }
+            previous = fraction;
+            assert_eq!(night_warmth_target(current, ChoiceChange::Pick(0)), (current != MAX).then_some(MAX));
+            assert_eq!(night_warmth_target(current, ChoiceChange::Pick(NIGHT_KELVIN_STEPS - 1)), (current != MIN).then_some(MIN));
+            assert_eq!(night_warmth_target(current, ChoiceChange::Step(-1)), levels.get(selected + 1).copied());
+            assert_eq!(night_warmth_target(current, ChoiceChange::Step(1)),
+                selected.checked_sub(1).map(|i| levels[i]));
+            assert_eq!(step_night_kelvin(current, -1, false, false), selected.checked_sub(1).map(|i| levels[i]));
+            assert_eq!(step_night_kelvin(current, 1, false, false), levels.get(selected + 1).copied());
+            assert_eq!(night_warmth_target(current, ChoiceChange::Pick(NIGHT_KELVIN_STEPS)), None);
+        }
+        for (from, delta, to) in [(6400, -1, 6500), (2800, 1, 2700), (2801, 1, 2800), (6499, -1, 6500),
+            (2900, -1, 3000)] {
+            assert_eq!(night_warmth_target(from, ChoiceChange::Step(delta)), Some(to));
+        }
+        assert_eq!(night_warmth_target(6500, ChoiceChange::Step(-1)), None);
+        assert_eq!(night_warmth_target(2700, ChoiceChange::Step(1)), None);
+        assert_eq!(night_warmth_target(3400, ChoiceChange::Step(0)), None);
+        for index in 0..NIGHT_KELVIN_STEPS {
+            let k = MAX - index as u16 * NIGHT_KELVIN_STEP_K;
+            assert_eq!(night_warmth_target(k, ChoiceChange::Pick(index)), None);
+        }
+    }
+
+    #[test]
+    fn w52_night_tint_missing_clock_is_not_inactive_or_old_applied() {
+        use display_ergonomics::{NightModeConfig, NightModeSchedule};
+        let mut cfg = NightModeConfig { enabled: true, use_schedule: true,
+            schedule: NightModeSchedule::new(22 * 60, 6 * 60), color_temp_kelvin: 3400,
+            advanced: Some(NightTint::default()) };
+        let reject_receipt = |_, _| panic!("inactive/unknown may not consume an earlier applied witness");
+        assert_eq!(night_tint_status_from(cfg, None, true, reject_receipt), night_waiting_for_clock_label());
+        assert_eq!(night_tint_status_from(cfg, None, false, reject_receipt), t!("Unavailable"));
+        assert_eq!(night_tint_status_from(cfg, test_night_sample(360), true, reject_receipt), t!("Saved · inactive"));
+        assert_eq!(night_tint_status_from(cfg, test_night_sample(0), true, |_, _| false), t!("Saved · effect unconfirmed"));
+        assert_eq!(night_tint_status_from(cfg, test_night_sample(0), true, |_, _| true), t!("Applied in this window"));
+        cfg.color_temp_kelvin = 6500;
+        assert_eq!(night_tint_status_from(cfg, None, true, reject_receipt), night_waiting_for_clock_label());
+        assert_eq!(night_tint_status_from(cfg, test_night_sample(0), true, reject_receipt), t!("Saved · inactive"));
+        cfg.advanced = None;
+        assert_eq!(night_tint_status_from(cfg, None, true, reject_receipt), t!("Default"));
+    }
+
+    #[test]
+    fn w52_night_output_protection_and_qam_note_use_current_evidence_not_a_guard_claim() {
+        use NightOutputProtection::*;
+        use display_ergonomics::{NightModeConfig, NightModeSchedule};
+        let cfg = NightModeConfig { enabled: true, use_schedule: true,
+            schedule: NightModeSchedule::new(1320, 360), color_temp_kelvin: 3400,
+            advanced: Some(NightTint::default()) };
+        let sample = |hdr| RuntimeOutputFeedback { managed: true, hdr, direct_scanout: Some(false) };
+        let time = test_night_sample(0);
+        for (feedback, independent, legacy, auto, want) in [
+            (sample(Some(false)), false, true, false, Clear), // fresh SDR overrides old legacy latch
+            (sample(None), false, false, false, UnknownOutput),
+            (sample(None), true, true, true, UnknownOutput), // fresh wake lacks current output proof
+            (sample(Some(true)), false, false, false, ConfirmedHdr),
+            (sample(Some(false)), true, false, true, ConfirmedHdr),
+            (sample(Some(false)), true, false, false, ProtectionOnly),
+            (RuntimeOutputFeedback::default(), false, true, false, ProtectionOnly),
+            (RuntimeOutputFeedback::default(), true, false, true, ProtectionOnly),
+            (RuntimeOutputFeedback::default(), false, false, false, Clear),
+        ] {
+            let protection = night_output_protection(feedback, independent, legacy, auto);
+            assert_eq!(protection, want);
+            assert_eq!(protection != Clear, hdr_feedback_protected(feedback, independent, legacy));
+            for launcher in [false, true] {
+                let (block, note) = qam_night_feedback_from(cfg, time, true, feedback, protection, false, false, launcher);
+                assert_eq!(block, protection.reason());
+                if let Some(reason) = block { assert_eq!(note.as_deref(), Some(reason)); }
+                if want == UnknownOutput || want == ProtectionOnly {
+                    assert_ne!(block, ConfirmedHdr.reason());
+                }
+            }
+        }
+        assert_eq!(Clear.at_wake(10, 11), UnknownOutput);
+        assert_eq!(ConfirmedHdr.at_wake(10, 11), UnknownOutput);
+        assert_eq!(ConfirmedHdr.at_wake(11, 11), ConfirmedHdr);
+        let old_hdr = sample(Some(true));
+        let (block, note) = qam_night_feedback_from(cfg, time, true, old_hdr,
+            ConfirmedHdr.at_wake(10, 11), false, false, false);
+        assert_eq!(block, UnknownOutput.reason());
+        assert_eq!(note.as_deref(), block);
+        let feedback = sample(Some(false));
+        let (block, no_clock) = qam_night_feedback_from(cfg, None, true, feedback, Clear, false, false, true);
+        assert_eq!(block, None);
+        let (_, outside) = qam_night_feedback_from(cfg, test_night_sample(360), true, feedback, Clear, false, false, true);
+        assert!(no_clock.is_some() && outside.is_some() && no_clock != outside);
+        assert_eq!(qam_night_feedback_from(cfg, time, false, feedback, ConfirmedHdr, false, false, true).0,
+            Some(t!("Unavailable")));
+    }
+
+    #[test]
     fn w52_tint_controls_keep_exact_endpoints_and_reset_only_night_color() {
         let mut tint = NightTint::default();
         for axis in [TintAxis::Hue, TintAxis::Peak, TintAxis::Shadow] {
@@ -2040,7 +2163,7 @@ mod w06_display_controls_tests {
         for scope in [LauncherOutputScope::InternalOnly, LauncherOutputScope::Unknown, LauncherOutputScope::External] {
             let status = Row::Info { label: t!("External display apply status").into(), value: detail.into() };
             let rows = steam_launcher_display_rows(vec![status], fixture_choice("disp-acc-text-scale"), true,
-                true, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, 2, scope, false);
+                true, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, scope, false);
             assert_eq!(rows.iter().any(|r| matches!(r, Row::Info { value, .. } if value == detail)),
                 scope == LauncherOutputScope::External);
         }
@@ -2064,7 +2187,7 @@ mod w06_display_controls_tests {
                 menu_step((0u8..24).map(|h| night_hour_label(h, 15)), Some(usize::from(hour)), |_,_,_,_| {}));
             let rows = steam_launcher_display_rows(vec![time("disp-night-to", 0), time("disp-night-from", 23)],
                 fixture_choice("disp-acc-text-scale"), false, editable, SettingsState::default().color_edit_witness(),
-                current_wake_epoch(), 5, 7, 2, LauncherOutputScope::InternalOnly, false);
+                current_wake_epoch(), 5, 7, LauncherOutputScope::InternalOnly, false);
             let start = rows.iter().position(|r| matches!(r, Row::Choice { key, .. } if key == "disp-night-from")).unwrap();
             for (offset, name, hour) in [(0, "disp-night-from", 23), (1, "disp-night-to", 0)] {
                 let Row::Choice { key, value, step, at_start, at_end, .. } = &rows[start + offset] else { panic!() };
@@ -2095,7 +2218,7 @@ mod w06_display_controls_tests {
             fixture_choice("disp-night-temp"),
             hdr_readout(color_pass::HdrColorGuard::HDR_ACTIVE, Some(true)),
         ];
-        let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, 2,
+        let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7,
             LauncherOutputScope::External, true);
         assert!(matches!(&rows[0], Row::Choice {
             key, label, value, note, at_start: true, at_end: true, slider_fraction: None,
@@ -2134,7 +2257,7 @@ mod w06_display_controls_tests {
             ];
             let external = scope == LauncherOutputScope::External;
             let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, true,
-                SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, 2, scope, external);
+                SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, scope, external);
             let keys: Vec<_> = rows.iter().filter_map(|row| match row {
                 Row::Choice { key, .. } | Row::Toggle { key, .. } | Row::Button { key, .. } => Some(key.as_str()),
                 _ => None,
@@ -2175,7 +2298,7 @@ mod w06_display_controls_tests {
     #[test]
     fn w06_display_controls_color_and_temperature_are_real_ranges() {
         let rows = steam_launcher_display_rows(vec![fixture_choice("disp-vibrancy"), fixture_choice("disp-color-temp")],
-            fixture_choice("disp-acc-text-scale"), true, true, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, 2,
+            fixture_choice("disp-acc-text-scale"), true, true, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7,
             LauncherOutputScope::Unknown, false);
         for (key_expected, expected_steps) in [("disp-vibrancy", DISPLAY_VIBRANCY_STEPS.len()),
                 ("disp-color-temp", color_pass::DISPLAY_TEMP_STEPS_K.len())] {
@@ -2835,6 +2958,11 @@ pub(in crate::bigpicture) struct ColorEditWitness {
 impl ColorEditWitness {
     pub(in crate::bigpicture) fn revision(self) -> u64 { self.revision }
 
+    // The exact preference profile also owns a Basic night gesture.
+    pub(super) fn night_warmth_scope(self) -> (Option<&'static std::path::Path>, u64) {
+        (self.profile, self.revision)
+    }
+
     fn matches_night(self, displayed: display_ergonomics::NightModeConfig, revision: u64) -> bool {
         self.night_mode == displayed && self.revision == revision
     }
@@ -3000,6 +3128,39 @@ fn night_kelvin_strength(cfg: display_ergonomics::NightModeConfig) -> f32 {
     ((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
 }
 
+// A fail-closed HDR gate is not a positive physical output observation.
+// This projection uses exactly that gate but separates unknown/protection
+// from a genuinely confirmed HDR/Auto-HDR output. It never prepares a plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NightOutputProtection { Clear, ConfirmedHdr, UnknownOutput, ProtectionOnly }
+
+fn night_output_protection(feedback: RuntimeOutputFeedback, independent: bool, legacy: bool,
+    auto_hdr: bool) -> NightOutputProtection {
+    use NightOutputProtection::*;
+    if !hdr_feedback_protected(feedback, independent, legacy) { return Clear; }
+    if feedback.managed && feedback.hdr.is_none() { return UnknownOutput; }
+    if feedback.hdr == Some(true) || (feedback.managed && feedback.hdr.is_some() && auto_hdr) {
+        ConfirmedHdr
+    } else { ProtectionOnly }
+}
+
+impl NightOutputProtection {
+    fn at_wake(self, painted: u64, current: u64) -> Self {
+        if painted == current { self } else { Self::UnknownOutput }
+    }
+
+    fn reason(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Clear => return None,
+            Self::ConfirmedHdr => t!("Night Mode paused while HDR is active."),
+            Self::UnknownOutput => night_feedback_text("Paused · output state unconfirmed",
+                "En pause · état de la sortie inconnu", "En pausa · estado de salida sin confirmar",
+                "Приостановлено · состояние экрана неизвестно", "已暂停 · 输出状态未确认"),
+            Self::ProtectionOnly => t!("Display color adjustment is paused to preserve HDR color."),
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum QamNightRuntime {
     Unavailable,
@@ -3038,6 +3199,31 @@ fn qam_night_runtime(cfg: display_ergonomics::NightModeConfig, time: Option<Nigh
         // also does not run the launcher's viewport tint pass.
         _ => NotProjected,
     }
+}
+
+fn qam_night_feedback_from(cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
+    supported: bool, feedback: RuntimeOutputFeedback, protection: NightOutputProtection,
+    ctm: bool, legacy_direct_scanout: bool, viewport_tint: bool) -> (Option<&'static str>, Option<String>) {
+    let label = t!("Night mode");
+    let paused = t!("Paused");
+    if !supported { return (Some(t!("Unavailable")), Some(format!("{label} · {}", t!("Unavailable")))); }
+    if let Some(reason) = protection.reason() { return (Some(reason), Some(reason.into())); }
+    let runtime = qam_night_runtime(cfg, time, supported, false, ctm,
+        direct_scanout_protected(feedback, legacy_direct_scanout), viewport_tint);
+    let notice = match runtime {
+        QamNightRuntime::Unavailable | QamNightRuntime::Hdr => Some(format!("{label} · {}", t!("Unavailable"))),
+        QamNightRuntime::AwaitingClock => Some(night_feedback_text("Night mode paused · clock unavailable",
+            "Mode nuit en pause · heure inconnue", "Modo nocturno en pausa · hora desconocida",
+            "Ночной режим приостановлен · время неизвестно", "夜间模式已暂停 · 时钟不可用").into()),
+        QamNightRuntime::OutsideSchedule => Some(format!("{} · {paused} · {}",
+            t!("Night Mode Schedule"), cfg.schedule.format_window())),
+        QamNightRuntime::DirectScanout if feedback.managed && feedback.direct_scanout.is_none() =>
+            Some(format!("{label} / {paused} / {}", t!("Unknown"))),
+        QamNightRuntime::DirectScanout => Some(format!("{label} · {paused} · {}", t!("Hardware direct scanout"))),
+        QamNightRuntime::NotProjected => Some(t!("Night Mode has no confirmed effect on this screen.").into()),
+        QamNightRuntime::Off | QamNightRuntime::Neutral | QamNightRuntime::ViewportTint => None,
+    };
+    (None, notice)
 }
 
 pub(super) fn dock_scaling_label(scaling: dock_profile::ScalingMode) -> &'static str {
@@ -5565,7 +5751,50 @@ fn w51_night_only_aba_retires_settings_and_qam_paint_on_the_same_global_revision
     COLOR_PREFERENCE_RECEIPT.set(None);
 }
 
-const NIGHT_MODE_TEMP_STEPS_K: [u16; 9] = [2700, 3000, 3400, 3800, 4200, 4800, 5400, 6000, 6500];
+const NIGHT_KELVIN_STEP_K: u16 = 100;
+const NIGHT_KELVIN_STEPS: usize = ((display_ergonomics::MAX_COLOR_TEMP_KELVIN
+    - display_ergonomics::MIN_COLOR_TEMP_KELVIN) / NIGHT_KELVIN_STEP_K) as usize + 1;
+
+fn night_kelvin_levels(current: u16) -> (Vec<u16>, usize) {
+    let current = display_ergonomics::clamp_color_temp_kelvin(current);
+    let mut levels: Vec<_> = (display_ergonomics::MIN_COLOR_TEMP_KELVIN..=display_ergonomics::MAX_COLOR_TEMP_KELVIN)
+        .step_by(usize::from(NIGHT_KELVIN_STEP_K)).collect();
+    let selected = levels.binary_search(&current).unwrap_or_else(|at| {
+        levels.insert(at, current);
+        at
+    });
+    (levels, selected)
+}
+
+// All directional steps start at the real saved K, not a rounded index.
+// The ordinary legacy choice retains ascending Kelvin; Steam warmth faces
+// the opposite direction and cannot wrap a press across either endpoint.
+fn step_night_kelvin(current: u16, delta: i32, warmth: bool, wrap: bool) -> Option<u16> {
+    if delta == 0 { return None; }
+    let current = display_ergonomics::clamp_color_temp_kelvin(current);
+    let (levels, selected) = night_kelvin_levels(current);
+    let direction = if warmth { -delta.signum() } else { delta.signum() };
+    let next = levels[step_index(levels.len(), selected, direction, wrap && !warmth)];
+    (next != current).then_some(next)
+}
+
+fn night_warmth_fraction(current: u16) -> f32 {
+    let max = display_ergonomics::MAX_COLOR_TEMP_KELVIN;
+    let min = display_ergonomics::MIN_COLOR_TEMP_KELVIN;
+    f32::from(max - display_ergonomics::clamp_color_temp_kelvin(current)) / f32::from(max - min)
+}
+
+fn night_warmth_target(current: u16, change: ChoiceChange) -> Option<u16> {
+    let current = display_ergonomics::clamp_color_temp_kelvin(current);
+    match change {
+        ChoiceChange::Step(delta) => step_night_kelvin(current, delta, true, false),
+        ChoiceChange::Pick(index) if index < NIGHT_KELVIN_STEPS => {
+            let target = display_ergonomics::MAX_COLOR_TEMP_KELVIN - index as u16 * NIGHT_KELVIN_STEP_K;
+            (target != current).then_some(target)
+        }
+        ChoiceChange::Pick(_) => None,
+    }
+}
 
 
 pub(super) fn display_color_labels<'a>(key: &str, label: &'a str) -> Option<(&'static str, &'a str)> {
@@ -5695,9 +5924,8 @@ impl SettingsState {
         }
         ensure_display_color_loaded(self, ctx);
         refresh_display_feedback(ctx);
-        if self.display_hdr_protected() {
-            actions.push(Action::Toast(if self.display_feedback_unknown() { t!("Unavailable") }
-                else { t!("Night Mode paused while HDR is active.") }.into()));
+        if let Some(reason) = self.night_mode_protection(scoped_output_feedback()).reason() {
+            actions.push(Action::Toast(reason.into()));
             return false;
         }
         let painted = self.color_edit_witness();
@@ -5727,35 +5955,33 @@ impl SettingsState {
     pub(in crate::bigpicture) fn qam_night_wall_time(&self, ctx: &egui::Context,
         cfg: display_ergonomics::NightModeConfig, wake: u64,
     ) -> Option<NightWallTime> {
-        cfg.requires_wall_clock().then(|| night_wall_time(ctx, wake)).flatten()
+        (cfg.requires_wall_clock() && current_wake_epoch() == wake).then(|| night_wall_time(ctx, wake))
+            .flatten().filter(|_| current_wake_epoch() == wake)
+    }
+
+    fn night_mode_protection(&self, feedback: RuntimeOutputFeedback) -> NightOutputProtection {
+        night_output_protection(feedback, self.independent_display_hdr_protection(),
+            color_pass::live_output_hdr_active(), self.color_engine.hdr_guard.auto_hdr_active)
+    }
+
+    // Return the edit-block short reason and the independent runtime note from
+    // one current feedback sample. The renderer needs no active color plan
+    // preparation, and the edit API rechecks the original guard on dispatch.
+    pub(in crate::bigpicture) fn qam_night_mode_feedback(&self,
+        cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
+        supported: bool, viewport_tint: bool, wake: u64,
+    ) -> (Option<&'static str>, Option<String>) {
+        let feedback = scoped_output_feedback();
+        let protection = self.night_mode_protection(feedback).at_wake(wake, current_wake_epoch());
+        qam_night_feedback_from(cfg, time, supported, feedback, protection,
+            color_pass::live_compositor_supports_ctm(), color_pass::live_direct_scanout_active(), viewport_tint)
     }
 
     pub(in crate::bigpicture) fn qam_night_mode_notice(&self,
         cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
-        supported: bool, viewport_tint: bool,
+        supported: bool, viewport_tint: bool, wake: u64,
     ) -> Option<String> {
-        let feedback = scoped_output_feedback();
-        let independent = self.independent_display_hdr_protection();
-        let runtime = qam_night_runtime(cfg, time, supported,
-            supported && hdr_feedback_protected(feedback, independent, color_pass::live_output_hdr_active()),
-            color_pass::live_compositor_supports_ctm(), direct_scanout_protected(feedback,
-                color_pass::live_direct_scanout_active()), viewport_tint);
-        let label = t!("Night mode");
-        let paused = t!("Paused");
-        match runtime {
-            QamNightRuntime::Unavailable => Some(format!("{label} · {}", t!("Unavailable"))),
-            QamNightRuntime::Hdr if feedback.managed && feedback.hdr.is_none() && !independent =>
-                Some(format!("{label} / {paused} / {}", t!("Unknown"))),
-            QamNightRuntime::Hdr => Some(t!("Night Mode paused while HDR is active.").into()),
-            QamNightRuntime::AwaitingClock => Some(format!("{label} · {paused} · {}", t!("Unknown"))),
-            QamNightRuntime::OutsideSchedule => Some(format!("{} · {paused} · {}",
-                t!("Night Mode Schedule"), cfg.schedule.format_window())),
-            QamNightRuntime::DirectScanout if feedback.managed && feedback.direct_scanout.is_none() =>
-                Some(format!("{label} / {paused} / {}", t!("Unknown"))),
-            QamNightRuntime::DirectScanout => Some(format!("{label} · {paused} · {}", t!("Hardware direct scanout"))),
-            QamNightRuntime::NotProjected => Some(t!("Night Mode has no confirmed effect on this screen.").into()),
-            QamNightRuntime::Off | QamNightRuntime::Neutral | QamNightRuntime::ViewportTint => None,
-        }
+        self.qam_night_mode_feedback(cfg, time, supported, viewport_tint, wake).1
     }
 
     /// Lazily loads `accessibility.json` once without mutating `aurora_decky_live_*`
@@ -5941,6 +6167,36 @@ mod wave32_sdr_tests {
 mod w27_night_mode_tests {
     use super::*;
     use QamNightRuntime::*;
+
+    #[test]
+    fn w52_night_kelvin_confirmed_profile_roundtrip_rejects_old_paint_and_exact_noop() {
+        COLOR_PREFERENCE_RECEIPT.set(None);
+        let ctx = egui::Context::default();
+        let mut settings = SettingsState::default();
+        let mut companion = SettingsState::default();
+        let mut actual = settings.committed_display_snapshot();
+        actual.night_mode.color_temp_kelvin = 6400;
+        actual.night_mode.advanced = Some(NightTint::default());
+        publish_display_readback(&mut settings, &ctx, actual);
+        let old = settings.color_edit_witness();
+        let mut writes = 0;
+        let target = night_warmth_target(old.night_mode.clamped_kelvin(), ChoiceChange::Pick(0)).unwrap();
+        assert!(commit_confirmed_display(&mut settings, &ctx, old, |_, night| night.color_temp_kelvin = target,
+            |from, to| {
+                writes += 1;
+                assert_eq!(from.night_mode.color_temp_kelvin, 6400);
+                assert_eq!(to.night_mode, display_ergonomics::NightModeConfig { color_temp_kelvin: 6500, ..from.night_mode });
+                assert_eq!(to.color_settings, from.color_settings);
+                Ok(*to)
+            }).unwrap());
+        assert_eq!(writes, 1);
+        let fresh = companion.color_edit_witness();
+        assert_eq!(fresh.night_mode.color_temp_kelvin, 6500);
+        assert_eq!(night_warmth_target(fresh.night_mode.clamped_kelvin(), ChoiceChange::Pick(0)), None);
+        assert!(commit_confirmed_display(&mut companion, &ctx, old,
+            |_, night| night.color_temp_kelvin = 2800, |_, _| panic!("old paint may not write")).is_err());
+        COLOR_PREFERENCE_RECEIPT.set(None);
+    }
 
     #[test]
     fn w27_night_mode_rejected_save_cannot_publish_or_drive_the_next_frame() {

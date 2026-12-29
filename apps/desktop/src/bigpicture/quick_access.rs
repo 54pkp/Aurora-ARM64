@@ -12208,18 +12208,16 @@ fn steam_quick_settings_rows(
     let night_revision = night_paint.revision();
     let night_wake = current_wake_epoch();
     let night_time = night_supported.then(|| bp.settings.qam_night_wall_time(&ctx, *night_mode, night_wake)).flatten();
-    let night_manual = night_mode.manual_active_at(night_time);
-    let night_runtime_note = (!f.app.demo && night_supported).then(|| bp.settings.qam_night_mode_notice(
-        *night_mode, night_time, night_supported, bp.surface == super::PictureSurface::Launcher,
-    )).flatten();
-    // The renderer derives this plan from the same HDR gate the edit API
-    // rechecks; do not duplicate the HDR/env/dock checks in the UI.
-    let night_hdr = night_supported && matches!(bp.active_color_pass_plan(&ctx),
-        super::color_pass::ColorPassPlan::BypassedForHdr);
-    let night_mode_disabled = if !night_supported { Some(t!("Unavailable")) }
-        else if night_hdr { Some(t!("Night Mode paused while HDR is active.")) }
-        else if night_manual.is_none() { Some(t!("Unknown")) }
-        else if !accepts_quick_writes { Some(t!("Read-only")) } else { None };
+    let (night_output_disabled, night_runtime_note) = bp.settings.qam_night_mode_feedback(
+        *night_mode, night_time, night_supported, bp.surface == super::PictureSurface::Launcher, night_wake,
+    );
+    let night_manual = night_mode.manual_active_at(night_time.filter(|_| current_wake_epoch() == night_wake));
+    // Readback/guard has a typed reason, not a claim that every bypass is HDR.
+    // No plan preparation for a caption. The actual edit path rechecks it.
+    let night_mode_disabled = night_output_disabled.or_else(|| {
+        if night_manual.is_none() { Some(t!("Unknown")) }
+        else if !accepts_quick_writes { Some(t!("Read-only")) } else { None }
+    });
     let sys = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let radio_now = Instant::now();
@@ -12450,7 +12448,8 @@ fn steam_quick_settings_rows(
     {
         super::menu::offer_presented_reader(rows.ui, rows.focus, rows.active, viewport, id, &label);
     }
-    if !night_hdr && let Some(note) = night_runtime_note {
+    if !f.app.demo && night_supported && night_output_disabled.is_none()
+        && let Some(note) = night_runtime_note {
         rows.note(&note);
     }
     // Consume exactly this native Quick Settings pass's row reveal once,
@@ -14862,8 +14861,9 @@ fn system_rows(
     {
         apply_qam_night_mode(rows, bp, f, night_mode, night_revision, supported, night_wake, NightControl::Schedule);
     }
+    let night_time = supported.then(|| bp.settings.qam_night_wall_time(rows.ui.ctx(), *night_mode, night_wake)).flatten();
     if let Some(note) = bp.settings.qam_night_mode_notice(
-        *night_mode, night_time, supported, bp.surface == super::PictureSurface::Launcher,
+        *night_mode, night_time, supported, bp.surface == super::PictureSurface::Launcher, night_wake,
     ) {
         rows.note(&note);
     } else if night_mode.schedule_enabled() {
