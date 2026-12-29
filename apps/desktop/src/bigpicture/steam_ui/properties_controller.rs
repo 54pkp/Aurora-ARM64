@@ -18,8 +18,36 @@
     let live = crate::bigpicture::controller_property_account(&f.app.state)
         .filter(|(owner, _)| properties_owner == Some(*owner) && !f.app.demo);
     let frame = ui.ctx().cumulative_frame_nr();
+
+    const fn controller_property_action_pass(
+        discarded: bool,
+        picker_return: bool,
+        configurator_return: bool,
+    ) -> bool {
+        !discarded && !picker_return && !configurator_return
+    }
+
+    #[cfg(test)]
+    const _: () = {
+        // Only an ordinary paint may arm the three controller entry paths.
+        assert!(controller_property_action_pass(false, false, false));
+        assert!(!controller_property_action_pass(true, false, false));
+        assert!(!controller_property_action_pass(false, true, false));
+        assert!(!controller_property_action_pass(false, false, true));
+        assert!(!controller_property_action_pass(true, true, true));
+    };
+
+    // The classic layout measures the configurator link after the selectors.
+    // Fence the return before any row can consume an edge, but still record
+    // the actual link geometry where it is painted.
+    let configurator_return = bp.controller_property_link_restoring(live, id, origin, frame);
     let current_inputs = !focus_rebased && !retired_dropdown && !controller_handoff
         && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
+    let accepts_input = |ui: &Ui| {
+        current_inputs && controller_property_action_pass(
+            ui.ctx().will_discard(), returning_opener.is_some(), configurator_return,
+        )
+    };
     // A child navigation needs the same live parent that can issue its return
     // ticket. An unscoped open would enter the child without an exact B target.
     let parent_scroll = bp.scroll.get(&format!("{}/page", bp.page_state_key()))
@@ -47,8 +75,7 @@
         (property_connection_status(None), None)
     };
     let controller_scope = preference_key.map(|key| key.with((devices, connections)));
-    let link_scope = controller_scope.filter(|_| configurator_available && current_inputs
-        && !ui.ctx().will_discard());
+    let link_scope = controller_scope.filter(|_| configurator_available && accepts_input(ui));
     let mut restoring_outer = false;
     let mut configuration_activated = false;
     if odin_body {
@@ -240,7 +267,8 @@
         });
         (activated, r.bottom())
     };
-    let input_scope = controller_scope.filter(|_| reason.is_none() && current_inputs && !restoring_outer)
+    let input_scope = controller_scope
+        .filter(|_| reason.is_none() && accepts_input(ui) && !restoring_outer)
         .map(|key| key.with(override_mode));
     let (steam_input_act, bottom) = selector(ui, &mut bp.focus, steam_input_id, y, card_detail_h,
         &override_title, Some(restart), ctrl_label, reason, input_scope);
@@ -426,8 +454,8 @@
         let painted_target = (target_value, target_detail.clone());
         let before_target = game_input::per_game_virtual_target_override(id);
         let native_access = preference_key.is_some() && policy_access && !busy;
-        let native_scope = controller_scope.filter(|_| native_access && current_inputs
-            && !restoring_outer && !ui.ctx().will_discard());
+        let native_scope = controller_scope
+            .filter(|_| native_access && accepts_input(ui) && !restoring_outer);
         let target_id = Id::unique(("properties-controller-target", id));
         // Keep app/visit/geometry from the parent gesture, and distinguish
         // inherit from an explicit target even if their rendered labels match.
