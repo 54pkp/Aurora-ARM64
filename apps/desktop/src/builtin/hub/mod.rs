@@ -464,17 +464,18 @@ pub struct Io<'a> {
     reader_visit: Option<ReaderVisit>,
     reader_hit: Option<ReaderHit>,
     reader_choice: Option<ReaderChoice>,
+    reader_scroll: f32,
     focus: Option<ReaderFocus<'a>>,
 }
 
 impl<'a> Io<'a> {
     pub fn new(state: &'a State, overlay: bool) -> Self {
         Self { state, cmds: Vec::new(), actions: Vec::new(), open: Vec::new(), overlay,
-            native_app: None, reader_visit: None, reader_hit: None, reader_choice: None, focus: None }
+            native_app: None, reader_visit: None, reader_hit: None, reader_choice: None, reader_scroll: 0.0, focus: None }
     }
 
-    pub(crate) fn new_reader(state: &'a State, visit: ReaderVisit, focus: ReaderFocus<'a>) -> Self {
-        Self { native_app: Some(visit.app), reader_visit: Some(visit), focus: Some(focus), ..Self::new(state, false) }
+    pub(crate) fn new_reader(state: &'a State, visit: ReaderVisit, focus: ReaderFocus<'a>, reader_scroll: f32) -> Self {
+        Self { native_app: Some(visit.app), reader_visit: Some(visit), focus: Some(focus), reader_scroll, ..Self::new(state, false) }
     }
 
     pub(crate) fn finish_reader(self, visit: ReaderVisit) -> (Vec<Command>, Option<ReaderChoice>) {
@@ -1032,6 +1033,10 @@ impl HubView {
             }
         };
         egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
+            let dy = std::mem::take(&mut io.reader_scroll);
+            if dy.is_finite() && dy != 0.0 && ui.is_enabled() && ui.is_visible() {
+                ui.scroll_with_delta(egui::vec2(0.0, dy));
+            }
             let pad = if io.overlay { 4.0 } else { 24.0 };
             match &view {
                 View::Hub { app, tab: HubTab::Discussions } => {

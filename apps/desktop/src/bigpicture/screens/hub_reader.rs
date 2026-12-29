@@ -283,7 +283,18 @@ pub(in crate::bigpicture) fn route_input(
     };
     let reader = ctx.data(|d| d.get_temp::<Arc<Mutex<Reader>>>(Id::new(ROUTE)));
     if visit.running {
-        route_running_input(visit, ctx, presses, reader.as_ref());
+        // An expired draw retires the origin and never runs reader_input.
+        // Leave exactly one Back for the host stack on the next input pass.
+        // Never recreate the revoked running menu or forward an old selection.
+        if !ctx.data(|d| d.get_temp::<RunningVisit>(running_slot()))
+            .is_some_and(|running| running.visit == visit)
+        {
+            let back = cancel_edge(presses, false) && !reader_pointer_busy(ctx)
+                && !presses.iter().any(|(p, _)| matches!(p, Press::Guide | Press::Start | Press::QuickAccess));
+            retain_after_back(presses, back);
+            return back;
+        }
+        route_running_input(visit, ctx, presses, reader.as_ref(), bp.in_game());
         return false;
     }
     let Some(reader) = reader else {
@@ -304,15 +315,37 @@ pub(in crate::bigpicture) fn route_input(
     reader_input(bp, ctx, presses, &mut reader)
 }
 
+fn take_running_edges(ctx: &egui::Context, visit: Visit, frame: u64) -> Option<RunningEdges> {
+    ctx.data_mut(|d| {
+        let edges = d.get_temp::<RunningEdges>(edges_slot());
+        d.remove::<RunningEdges>(edges_slot());
+        edges.filter(|e| e.visit == visit && e.frame == frame)
+    })
+}
+
+fn native_reader_scroll(presses: &[(Press, bool)], scale: f32) -> f32 {
+    let mut delta = 0.0;
+    for (press, _) in presses {
+        let Press::Scroll(step) = press else { return 0.0 };
+        delta -= f32::from(*step) * 110.0 * scale;
+    }
+    delta
+}
+
 fn route_running_input(
     visit: Visit, ctx: &egui::Context, presses: &mut Vec<(Press, bool)>,
-    reader: Option<&Arc<Mutex<Reader>>>,
+    reader: Option<&Arc<Mutex<Reader>>>, native_sheet: bool,
 ) {
     let frame = ctx.cumulative_frame_nr();
     let keyboard = reader.and_then(|r| r.lock().ok())
         .is_some_and(|r| r.visit == visit && r.keyboard.is_some());
     let mut incoming = presses.clone();
     let interrupted = fence_running_presses(presses, keyboard);
+    // The native sheet runs its own frame without ROOT's feed_input.
+    // Its copy in RunningEdges is the sole owner of this wheel step.
+    if native_sheet {
+        presses.retain(|(p, _)| !matches!(p, Press::Scroll(_)));
+    }
     if incoming.iter().any(|(press, _)| matches!(press, Press::Move(_))) {
         incoming.retain(|(press, _)| *press != Press::A);
     }
@@ -494,11 +527,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     };
     let frame = ctx.cumulative_frame_nr();
     let running_input = running.map(|r| {
-        let edges = ctx.data_mut(|d| {
-            let edges = d.get_temp::<RunningEdges>(edges_slot());
-            d.remove::<RunningEdges>(edges_slot());
-            edges.filter(|e| e.visit == visit && e.frame == frame)
-        });
+        let edges = take_running_edges(&ctx, visit, frame);
         let visible = child.is_enabled() && child.is_visible()
             && child.clip_rect().is_positive()
             && bp.menu.is_none() && RunningGuidesOrigin::input_visible(bp, ui, f)
@@ -508,10 +537,14 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         (r, edges.map_or_else(Vec::new, |e| e.presses), pointer_safe)
     });
     let running_visible = running_input.as_ref().is_none_or(|(_, _, visible)| *visible);
+    let mut scroll_delta = 0.0;
     if let Some((running, mut presses, visible)) = running_input {
         if !visible {
             reader.keyboard_input = None;
         } else if reader.painted_frame != Some(frame) {
+            if bp.in_game() && reader.keyboard.is_none() {
+                scroll_delta = native_reader_scroll(&presses, f.s);
+            }
             let was_blocked = reader.blocked_frame == Some(frame);
             let back = cancel_edge(&presses, false);
             if reader_input(bp, &ctx, &mut presses, &mut reader) {
@@ -557,6 +590,11 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         (old.contact.is_some()||pointer_down.is_some_and(|p|old.rows.iter().any(|(_,r)|r.contains(p)))));
     let body_input = live && reader.keyboard.is_none() && pointer_safe
         && (!release || release_owned || (editing&&uninterrupted));
+    if !body_input || !uninterrupted || held || release || pointer_down.is_some()
+        || reader.requested_focus.is_some() || bp.focus.moved
+    {
+        scroll_delta = 0.0;
+    }
     if !body_input {child.disable();}
     let physical_search_key=body_input && editing && uninterrupted && ctx.input(|i|i.events.iter().any(|e|
         matches!(e,egui::Event::Key{key:egui::Key::Enter|egui::Key::Escape,pressed:true,repeat:false,modifiers,..} if modifiers.is_none())));
@@ -611,7 +649,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
                 false
             }
         };
-        let mut io = Io::new_reader(&f.app.state, visit.key(), &mut focus);
+        let mut io = Io::new_reader(&f.app.state, visit.key(), &mut focus, scroll_delta);
         reader.view.show(&mut child, &f.t, &mut io);
         io.finish_reader(visit.key())
     };
@@ -807,6 +845,62 @@ mod tests {
         assert_eq!(running.arg(), "42/guides/5/7/running");
         assert!(Visit::parse("42/hub/5/7/running").is_none());
         assert!(Visit::parse("42/guides/0/7/running").is_none());
+    }
+
+    #[test]
+    fn w51_running_reader_scroll_has_one_owner_and_one_frame_at_each_scale() {
+        let ctx = egui::Context::default();
+        let visit = Visit::parse("42/guides/5/7/running").unwrap();
+        let frame = ctx.cumulative_frame_nr();
+        let step = (Press::Scroll(1), false);
+        for scale in [0.75, 1.0, 1.5, 2.0] {
+            assert_eq!(native_reader_scroll(&[(Press::Scroll(-1), false)], scale), 110.0 * scale);
+            assert_eq!(native_reader_scroll(&[step, (Press::B, false)], scale), 0.0);
+            let mut input = vec![step];
+            route_running_input(visit, &ctx, &mut input, None, true);
+            assert!(input.is_empty());
+            let edges = take_running_edges(&ctx, visit, frame).unwrap();
+            assert_eq!(native_reader_scroll(&edges.presses, scale), -110.0 * scale);
+            assert!(take_running_edges(&ctx, visit, frame).is_none());
+        }
+        let mut root = vec![step];
+        route_running_input(visit, &ctx, &mut root, None, false);
+        assert_eq!(root, [step]);
+        assert!(take_running_edges(&ctx, visit, frame + 1).is_none());
+        let mut mixed = vec![step, (Press::A, false)];
+        route_running_input(visit, &ctx, &mut mixed, None, true);
+        assert_eq!(mixed, [(Press::A, false)]);
+        let edges = take_running_edges(&ctx, visit, frame).unwrap();
+        assert_eq!(native_reader_scroll(&edges.presses, 1.0), 0.0);
+        let mut input = vec![step];
+        route_running_input(visit, &ctx, &mut input, None, true);
+        assert!(take_running_edges(&ctx, Visit { token: 8, ..visit }, frame).is_none());
+        assert!(take_running_edges(&ctx, visit, frame).is_none());
+    }
+
+    #[test]
+    fn w51_expired_running_guides_release_one_host_back_without_restoring_the_drawer() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open(Page::Game(42), 0.1);
+        let source = Id::new("reader-parent");
+        bp.focus.current = Some(source);
+        let visit = Visit::parse("42/guides/5/7/running").unwrap();
+        bp.open(Page::Embedded(ROUTE.into(), Some(visit.arg())), 0.2);
+        let back = (Press::B, false);
+        let a = (Press::A, false);
+        let qam = (Press::QuickAccess, false);
+        let mut interrupted = vec![back, a, qam];
+        assert!(!route_input(&mut bp, &ctx, &mut interrupted));
+        assert_eq!(interrupted, [qam]);
+        let mut keys = vec![back, a, (Press::Scroll(1), false), back];
+        assert!(route_input(&mut bp, &ctx, &mut keys));
+        assert_eq!(keys, [back]);
+        assert!(ctx.data(|d| d.get_temp::<RunningEdges>(edges_slot())).is_none());
+        bp.back(0.3);
+        assert_eq!(bp.page(), Page::Game(42));
+        assert_eq!(bp.focus.current, Some(source));
+        assert!(bp.menu.is_none());
     }
 
     #[test]
