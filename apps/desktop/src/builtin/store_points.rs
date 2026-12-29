@@ -159,6 +159,44 @@ struct NativeFrame {
 struct NativePreviewPaint {scope:NativeScope,frame:u64,detail:bool}
 fn native_input_key()->egui::Id {egui::Id::new("w49-points-native-input")}
 fn native_preview_key()->egui::Id {egui::Id::new("w49-points-native-preview")}
+
+// One explicit Settings entry, not a persisted Points preference or a
+// new route argument. The native visit must stay continuous until the
+// existing Points page really paints (the Store region may still load).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NativeThemeEntry {
+    scope: NativeScope,
+    connection: u64,
+    shelf: Shelf,
+    frame: u64,
+}
+
+fn theme_entry_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::new(("w52-native-theme-points-entry", viewport))
+}
+
+fn advance_theme_entry(
+    entry: NativeThemeEntry, scope: NativeScope, frame: u64, allowed: bool,
+) -> Option<NativeThemeEntry> {
+    (allowed && entry.scope == scope
+        && (entry.frame == frame || entry.frame.checked_add(1) == Some(frame)))
+        .then_some(NativeThemeEntry { frame, ..entry })
+}
+
+fn take_theme_entry(
+    ctx: &egui::Context, native: NativeFrame, connection: Option<u64>, online: bool,
+) -> Option<Shelf> {
+    let id = theme_entry_key(native.scope.viewport);
+    let entry = ctx.data_mut(|d| {
+        let entry = d.get_temp::<NativeThemeEntry>(id);
+        d.remove::<NativeThemeEntry>(id);
+        entry
+    })?;
+    (online && native.active && !native.restricted && !native.back
+        && entry.scope == native.scope && entry.frame == native.frame
+        && connection == Some(entry.connection)).then_some(entry.shelf)
+}
+
 fn native_frame(ctx:&egui::Context)->Option<NativeFrame>{
     let frame=ctx.cumulative_frame_nr();
     let vp=ctx.viewport_id();
@@ -291,6 +329,7 @@ pub(super) struct Points {
     painted:Option<Painted>,
     contact:Option<Contact>,
     last_frame:Option<(egui::ViewportId,u64)>,
+    theme_visit: Option<(NativeScope, u64)>,
 }
 impl Points {
     fn retire_view(&mut self){
@@ -302,8 +341,33 @@ impl Points {
     fn retire_context(&mut self,transport:bool){
         self.key=None;self.generation=self.generation.wrapping_add(1);
         self.pages.clear();self.retire_view();self.last_frame=None;
-        if transport {self.balance_scope=None;self.balance_asked=false;}
+        if transport {
+            self.balance_scope=None;self.balance_asked=false;
+            if self.theme_visit.take().is_some() {self.shelf=Shelf::Featured;}
+        }
     }
+
+    fn choose_theme_entry(&mut self, visit: Option<(NativeScope, u64)>, entry: Option<Shelf>) -> bool {
+        if self.theme_visit.is_some() && self.theme_visit != visit {
+            self.theme_visit = None;
+            // Do not leak a former Settings category into the ordinary
+            // native Points entry. An explicit desktop game shelf is distinct.
+            if visit.is_some() || !matches!(self.shelf, Shelf::Game(_)) {
+                self.shelf = Shelf::Featured;
+            }
+            self.key = None;
+            self.retire_view();
+        }
+        if let (Some(scope), Some(shelf)) = (visit, entry) {
+            if self.theme_visit == Some(scope) { return false; }
+            self.theme_visit = Some(scope);
+            self.shelf = shelf;
+            self.key = None;
+            self.retire_view();
+            true
+        } else { false }
+    }
+
     fn reconcile(&mut self,key:CatalogKey)->bool{
         if self.key.as_ref()==Some(&key){return false;}
         self.key=Some(key);
@@ -354,7 +418,35 @@ impl Store {
             // the existing launcher/PIN owner, not old activation/navigation.
             presses.retain(|(p,_)|!matches!(p,Press::Move(_)|Press::A));
         }
-        ctx.data_mut(|d|d.insert_temp(native_input_key(),NativeFrame{scope,frame,active,restricted,dir,confirm,back}));
+        let entry_id = theme_entry_key(scope.viewport);
+        ctx.data_mut(|d| {
+            d.insert_temp(native_input_key(),NativeFrame{scope,frame,active,restricted,dir,confirm,back});
+            if let Some(entry) = d.get_temp::<NativeThemeEntry>(entry_id) {
+                if let Some(next) = advance_theme_entry(entry, scope, frame, active && !back_edge) {
+                    d.insert_temp(entry_id, next);
+                } else {
+                    d.remove::<NativeThemeEntry>(entry_id);
+                }
+            }
+        });
+    }
+
+    /// Call only after the original Settings row successfully opens the
+    /// exact existing native Points route through BigPicture::open.
+    pub(crate) fn route_native_theme_points_entry(ctx: &egui::Context, owner: model::SteamId,
+        login: u64, connection: u64, visit: u64, startup_movie: bool)
+    {
+        if owner == 0 || login == 0 || connection == 0 || visit == 0
+            || ctx.viewport_id() != egui::ViewportId::ROOT
+            || ctx.current_pass_index() != 0 || ctx.will_discard()
+        { return; }
+        // No source A/touch edge crosses into the destination.
+        Self::route_native_points_input(ctx, owner, login, visit, true, false, &mut Vec::new());
+        let scope = NativeScope { owner, login, visit, viewport: ctx.viewport_id() };
+        let frame = ctx.cumulative_frame_nr();
+        let shelf = Shelf::Kind(if startup_movie { class::STARTUP_MOVIE } else { class::KEYBOARD });
+        let id = theme_entry_key(scope.viewport);
+        ctx.data_mut(|d| d.insert_temp(id, NativeThemeEntry { scope, connection, shelf, frame }));
     }
 
     pub(crate) fn native_points_present(ctx:&egui::Context)->bool{native_frame(ctx).is_some()}
@@ -377,9 +469,22 @@ impl Store {
         if native.is_some_and(|n|!n.active){self.points.retire_view();return;}
         let owner=ctx.state.steam_id;let login=ctx.state.launch_epoch;
         let connection=ctx.state.connection_attempt;
-        if native.is_some_and(|n|n.scope.owner!=owner||n.scope.login!=login){
-            self.points.retire_view();return;
+        if native.is_some_and(|n|n.scope.owner!=owner||n.scope.login!=login
+            || owner == 0 || login == 0 || !ctx.state.online() || ctx.state.account == "demo")
+        {
+            let id = theme_entry_key(vp);
+            ui.ctx().data_mut(|d| d.remove::<NativeThemeEntry>(id));
+            self.points.retire_context(true);return;
         }
+        let entry = if active { native.and_then(|n| take_theme_entry(ui.ctx(), n, connection, ctx.state.online())) }
+            else { None };
+        let selected_entry = if active {
+            self.points.choose_theme_entry(native.and_then(|n|
+                connection.filter(|c| *c != 0).map(|c| (n.scope, c))), entry)
+        } else { false };
+        let native = if selected_entry {
+            native.map(|n| NativeFrame { dir:None, confirm:false, back:false, ..n })
+        } else { native };
         if self.points.balance_scope!=Some((owner,login,connection)){
             self.points.balance_scope=Some((owner,login,connection));self.points.balance_asked=false;
         }
@@ -684,6 +789,80 @@ mod tests {
         assert!(points.balance_scope.is_none()&&!points.balance_asked);
         assert!(points.reconcile(key));
         assert_ne!(points.generation,generation);
+    }
+
+    #[test]
+    fn w52_theme_entry_exact_scope_connection_and_one_shot_shelf() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0,480.0));
+        let mut points = Points::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
+            let ctx=ui.ctx();
+            Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
+            let native=native_frame(ctx).unwrap();
+            assert!(!native.confirm && native.dir.is_none());
+            let entry=take_theme_entry(ctx,native,Some(13),true);
+            assert_eq!(entry,Some(Shelf::Kind(class::KEYBOARD)));
+            assert!(points.choose_theme_entry(Some((native.scope,13)),entry));
+            assert_eq!(points.shelf,Shelf::Kind(class::KEYBOARD));
+            assert_eq!(take_theme_entry(ctx,native,Some(13),true),None);
+            points.shelf=Shelf::Kind(class::AVATAR);
+            assert!(!points.choose_theme_entry(Some((native.scope,13)),None));
+            assert_eq!(points.shelf,Shelf::Kind(class::AVATAR),"do not reselect the entry after user navigation");
+        });out.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
+            let ctx=ui.ctx();
+            Store::route_native_points_input(ctx,7,9,12,true,false,&mut Vec::new());
+            let ordinary=native_frame(ctx).unwrap();
+            assert!(!points.choose_theme_entry(Some((ordinary.scope,13)),None));
+            assert_eq!(points.shelf,Shelf::Featured,"ordinary Points visit does not inherit a Settings category");
+            Store::route_native_theme_points_entry(ctx,7,9,13,14,true);
+        });out.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
+            let ctx=ui.ctx();
+            Store::route_native_points_input(ctx,7,9,14,true,false,&mut Vec::new());
+            let native=native_frame(ctx).unwrap();
+            let entry=take_theme_entry(ctx,native,Some(13),true);
+            assert_eq!(entry,Some(Shelf::Kind(class::STARTUP_MOVIE)));
+            assert!(points.choose_theme_entry(Some((native.scope,13)),entry));
+            assert!(!points.choose_theme_entry(Some((native.scope,14)),None));
+            assert_eq!(points.shelf,Shelf::Featured,"same visit on new transport cannot retain entry");
+            points.retire_context(true);
+            assert_eq!(points.shelf,Shelf::Featured);
+            assert!(points.theme_visit.is_none());
+        });out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_theme_entry_denial_reconnect_offline_back_and_generation_retire() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,480.0));
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let ctx=ui.ctx();
+            Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
+            Store::route_native_points_input(ctx,7,9,11,true,true,&mut Vec::new());
+            let blocked=native_frame(ctx).unwrap();
+            assert!(blocked.restricted);
+            assert_eq!(take_theme_entry(ctx,blocked,Some(13),true),None);
+            for (owner,login,visit) in [(8,9,11),(7,10,11),(7,9,12)] {
+                Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
+                Store::route_native_points_input(ctx,owner,login,visit,true,false,&mut Vec::new());
+                assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Some(13),true),None);
+            }
+            Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
+            assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Some(14),true),None);
+            Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
+            assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Some(13),false),None);
+            Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
+            let mut back=vec![(Press::B,false)];
+            Store::route_native_points_input(ctx,7,9,11,true,false,&mut back);
+            assert_eq!(back,[(Press::B,false)]);
+            assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Some(13),true),None);
+            let native=native_frame(ctx).unwrap();
+            let entry=NativeThemeEntry{scope:native.scope,connection:13,shelf:Shelf::Kind(class::KEYBOARD),frame:1};
+            assert!(advance_theme_entry(entry,native.scope,3,true).is_none());
+            assert!(advance_theme_entry(entry,native.scope,2,false).is_none());
+        });out.textures_delta.clear();
     }
 
     #[test]

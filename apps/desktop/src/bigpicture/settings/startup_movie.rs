@@ -7,7 +7,6 @@ use model::ProfileItemChoice;
 use std::cell::Cell;
 
 const REQUEST_WAIT: f64 = 15.0;
-const SHOP: &str = "https://store.steampowered.com/points/shop";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Scope {
@@ -465,24 +464,6 @@ fn reset_load_if_logged_out(f: &Frame<'_>) {
     }
 }
 
-fn shop_act(scope: Scope) -> Act {
-    act(move |bp, f, ctx| {
-        if !scope.current(bp, f, ctx) {
-            return;
-        }
-        // Same existing native profile link policy. Only the explicit user
-        // action can open this fixed public storefront URL; no fetch on paint.
-        if crate::links::external_browser_blocked_in_session() {
-            ctx.copy_text(SHOP.to_string());
-            f.actions.push(Action::Toast(t!("Copy link").into()));
-        } else if !crate::links::open_http(SHOP) {
-            f.actions.push(Action::Toast(
-                t!("Couldn't open the browser. Check your default browser and try again.").into(),
-            ));
-        }
-    })
-}
-
 fn append_movie_cards(
     out: &mut Vec<Row>, scope: Scope, stamp: Id, observed: Selection, current: Selection,
     catalog: &Catalog,
@@ -635,7 +616,7 @@ fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool,
     }
 }
 
-pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
+pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) -> Vec<Row> {
     if bp.settings.steam_theme_nav.is_open() {
         return Vec::new();
     }
@@ -649,6 +630,9 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
             t!("Default"),
             t!("This page needs a connection to Steam."),
         ));
+        if bp.is_steam_skin() && !bp.in_game() {
+            append_theme_points_rows(&mut out, ThemePointsKind::StartupMovie, bp, f, ctx);
+        }
         append_saver_rows(&mut out, None, crate::bigpicture::screen_saver::native_source_available(),
             None, crate::bigpicture::screen_saver::RecentArtView::default());
         return out;
@@ -758,16 +742,7 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
                 refresh_available_act(scope,stamp,observed)));
         }
     }
-    out.push(row_button(
-        scope.key(stamp, "shop"),
-        icons::STOREFRONT,
-        loc(
-            "#Settings_Customization_StartupVideo_PointsShop_Visit",
-            "Visit the Points Shop",
-        ),
-        false,
-        shop_act(scope),
-    ));
+    append_theme_points_rows(&mut out, ThemePointsKind::StartupMovie, bp, f, ctx);
 
     let recent_owner=crate::bigpicture::screen_saver::RecentArtOwner::current(&f.app.state);
     append_saver_rows(&mut out, Some(scope), crate::bigpicture::screen_saver::native_source_available(),

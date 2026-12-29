@@ -1646,7 +1646,7 @@ pub(super) fn overlay_rows(flags: AppFlags) -> Vec<Row> {
     out
 }
 
-pub(super) fn appearance_rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
+pub(super) fn appearance_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let themes_list = bp
         .settings
         .themes
@@ -1661,7 +1661,7 @@ pub(super) fn appearance_rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
         })
         .clone();
 
-    let mut out = startup_movie_settings::rows(bp, f);
+    let mut out = startup_movie_settings::rows(bp, f, ctx);
     out.extend(appearance_identity_and_theme_rows(
         ActiveSkin::SteamGameMode,
         &themes_list,
@@ -2227,7 +2227,303 @@ fn osk_layout_rows(
     rows
 }
 
-pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
+// The shop entry is a navigation edge, not a preference write or a URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemePointsKind { Keyboard, StartupMovie }
+
+impl ThemePointsKind {
+    fn section(self) -> usize {
+        match self { Self::Keyboard => KEYBOARD, Self::StartupMovie => APPEARANCE }
+    }
+
+    fn key(self) -> &'static str {
+        // Page memory restores this exact row after B. Do not hash the
+        // page_focus_epoch or the changing inventory into the focus ID.
+        match self { Self::Keyboard => "osk-points-shop", Self::StartupMovie => "startup-movie-points-shop" }
+    }
+
+    fn title(self) -> String {
+        match self {
+            Self::Keyboard => i18n::steam_loc_or("#Settings_Keyboard_PointsShop", "Find More Keyboard Themes"),
+            Self::StartupMovie => i18n::steam_loc_or("#Settings_Customization_StartupVideo_PointsShop", "Find More Startup Movies"),
+        }.into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThemePointsOrigin {
+    kind: ThemePointsKind,
+    owner: u64,
+    login: u64,
+    connection: u64,
+    visit: u64,
+    entered_at: u64,
+    painted_at: u64,
+}
+
+impl ThemePointsOrigin {
+    fn capture(kind: ThemePointsKind, bp: &BigPicture, f: &Frame<'_>) -> Option<Self> {
+        Self::capture_state(kind, bp, &f.app.state, f.app.demo, f.app.exiting, f.now)
+    }
+
+    fn capture_state(kind: ThemePointsKind, bp: &BigPicture, state: &client::State,
+        demo: bool, exiting: bool, now: f64) -> Option<Self>
+    {
+        if bp.page() != Page::Settings || bp.settings.section != kind.section()
+            || !bp.active || !bp.is_steam_skin() || bp.in_game()
+            || demo || exiting || state.account == "demo"
+            || state.phase != client::state::Phase::LoggedIn || !state.online()
+            || state.steam_id == 0 || state.launch_epoch == 0 || bp.page_focus_epoch == 0
+            || !now.is_finite()
+        { return None; }
+        Some(Self { kind, owner: state.steam_id, login: state.launch_epoch,
+            connection: state.connection_attempt.filter(|n| *n != 0)?,
+            visit: bp.page_focus_epoch, entered_at: bp.page_since.to_bits(),
+            painted_at: now.to_bits() })
+    }
+
+    fn current(self, bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context) -> bool {
+        Self::capture(self.kind, bp, f) == Some(self)
+            && ctx.viewport_id() == egui::ViewportId::ROOT
+            && ctx.current_pass_index() == 0 && !ctx.will_discard()
+            && listed_dropdown_root(bp) && !settings_dropdown_visible(bp)
+            && !bp.settings.steam_theme_nav.is_open()
+            && !bp.is_lock_screen_active() && !bp.launch_modal_owns_input()
+            && !bp.guide_chord_sheet && bp.shortcut_picker.is_none()
+            && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+            && super::super::handoff::focused(ctx)
+            && (self.kind != ThemePointsKind::Keyboard || quick_chat::surface_live(bp, ctx))
+    }
+}
+
+// Stable focus IDs let B return, but must not let a pointer contact or
+// held old navigation edge acquire a replacement account's action.
+#[derive(Clone, Copy)]
+struct ThemePointsWitness {
+    origin: ThemePointsOrigin,
+    frame: u64,
+    neutral: bool,
+    armed: bool,
+}
+
+fn next_theme_points_witness(previous: Option<ThemePointsWitness>, origin: ThemePointsOrigin,
+    frame: u64, neutral: bool) -> ThemePointsWitness
+{
+    let same = previous.filter(|old| {
+        ThemePointsOrigin { painted_at: origin.painted_at, ..old.origin } == origin
+            && (old.frame == frame || old.frame.checked_add(1) == Some(frame))
+    });
+    let armed = same.is_some_and(|old| old.armed
+        || (old.frame.checked_add(1) == Some(frame) && old.neutral));
+    let neutral = neutral && same.is_none_or(|old| old.frame != frame || old.neutral);
+    ThemePointsWitness { origin, frame, neutral, armed }
+}
+
+fn theme_points_witness_id(kind: ThemePointsKind, ctx: &egui::Context) -> Id {
+    Id::unique(("w52-theme-points-gesture", kind.key(), ctx.viewport_id()))
+}
+
+fn observe_theme_points_witness(kind: ThemePointsKind, origin: Option<ThemePointsOrigin>,
+    bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context)
+{
+    let id = theme_points_witness_id(kind, ctx);
+    let current = origin.filter(|o| o.current(bp,f,ctx));
+    let frame = ctx.cumulative_frame_nr();
+    let neutral = !ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
+        || i.pointer.primary_released() || i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space)
+        || i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+        || i.key_released(egui::Key::Enter) || i.key_released(egui::Key::Space))
+        && !bp.focus.current.is_some_and(|row| bp.focus.controller_press_on(row));
+    ctx.data_mut(|d| {
+        if let Some(origin) = current {
+            let next = next_theme_points_witness(d.get_temp(id), origin, frame, neutral);
+            d.insert_temp(id, next);
+        } else {
+            d.remove::<ThemePointsWitness>(id);
+        }
+    });
+}
+
+fn consume_theme_points_witness(origin: ThemePointsOrigin, ctx: &egui::Context) -> bool {
+    let id = theme_points_witness_id(origin.kind, ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if d.get_temp::<ThemePointsWitness>(id).is_some_and(|w|
+            w.origin == origin && w.frame == frame && w.armed)
+        {
+            d.remove::<ThemePointsWitness>(id);
+            true
+        } else { false }
+    })
+}
+
+fn theme_points_action(origin: ThemePointsOrigin) -> Act {
+    act(move |bp, f, ctx| {
+        if origin.current(bp, f, ctx) && consume_theme_points_witness(origin,ctx) {
+            open_theme_points(origin, bp, ctx, f.now);
+        }
+    })
+}
+
+fn open_theme_points(origin: ThemePointsOrigin, bp: &mut BigPicture, ctx: &egui::Context, now: f64) -> bool {
+    if bp.page() != Page::Settings || bp.settings.section != origin.kind.section()
+        || bp.page_focus_epoch != origin.visit || bp.page_since.to_bits() != origin.entered_at
+        || now.to_bits() != origin.painted_at
+    { return false; }
+    // The existing Settings body dispatcher has spent one real A/touch
+    // activation. Record the actual opener before open_page remembers it.
+    let row = Id::unique(("bp-set-row", origin.kind.section(), origin.kind.key()));
+    bp.focus.current = Some(row);
+    bp.settings.last_focus = Some(row);
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    let depth = bp.stack.len();
+    let previous_visit = bp.page_focus_epoch;
+    let destination = Page::Embedded("store".into(), Some("points".into()));
+    // Keep the real Family View PIN gate and denial path; no pending
+    // category is published until this precise page is actually opened.
+    bp.open(destination.clone(), now);
+    if bp.stack.len() == depth + 1 && bp.page() == destination
+        && bp.page_focus_epoch != previous_visit
+        && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store)
+    {
+        crate::builtin::store::Store::route_native_theme_points_entry(
+            ctx, origin.owner, origin.login, origin.connection, bp.page_focus_epoch,
+            origin.kind == ThemePointsKind::StartupMovie);
+        ctx.request_repaint();
+        true
+    } else { false }
+}
+
+fn append_theme_points_rows(out: &mut Vec<Row>, kind: ThemePointsKind, bp: &BigPicture,
+    f: &Frame<'_>, ctx: &egui::Context)
+{
+    let origin = ThemePointsOrigin::capture(kind, bp, f);
+    observe_theme_points_witness(kind, origin, bp, f, ctx);
+    let title = kind.title();
+    let note = if origin.is_none() {
+        t!("This page needs a connection to Steam.").to_owned()
+    } else if kind == ThemePointsKind::Keyboard {
+        i18n::steam_loc_or("#Settings_Keyboard_PointsShop_Desc",
+            "Use your Steam Points to acquire more Keyboard Themes to customize your Steam experience.").into()
+    } else { String::new() };
+    out.push(Row::Info { label: title, value: note });
+    if let Some(origin) = origin {
+        let label = i18n::steam_loc_or("#Settings_Customization_StartupVideo_PointsShop_Visit", "Visit the Points Shop");
+        out.push(action_row(kind.key(), icons::STOREFRONT, &label, theme_points_action(origin)));
+    }
+}
+
+#[cfg(test)]
+mod theme_points_tests {
+    use super::*;
+
+    fn fixture(kind: ThemePointsKind) -> (BigPicture, client::State) {
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.open(Page::Settings, 1.0);
+        bp.settings.section = kind.section();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.account = "synthetic".into();
+        state.steam_id = 17;
+        state.launch_epoch = 3;
+        state.connection_attempt = Some(9);
+        (bp, state)
+    }
+
+    #[test]
+    fn w52_theme_points_origin_is_current_account_connection_visit_and_frame() {
+        let kind=ThemePointsKind::Keyboard;
+        let (mut bp,mut state)=fixture(kind);
+        let original=ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).unwrap();
+        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,3.0),Some(original));
+        state.steam_id=18;
+        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0),Some(original));
+        state.steam_id=17;state.launch_epoch=4;
+        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0),Some(original));
+        state.launch_epoch=3;state.connection_attempt=Some(10);
+        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0),Some(original));
+        state.connection_attempt=None;
+        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).is_none());
+        state.connection_attempt=Some(9);
+        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,true,false,2.0).is_none());
+        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,true,2.0).is_none());
+        bp.settings.section=APPEARANCE;
+        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).is_none());
+    }
+
+    #[test]
+    fn w52_theme_points_held_contact_requires_new_neutral_scope_and_consumes_once() {
+        let ctx=egui::Context::default();
+        let (bp,state)=fixture(ThemePointsKind::Keyboard);
+        let a=ThemePointsOrigin::capture_state(ThemePointsKind::Keyboard,&bp,&state,false,false,2.0).unwrap();
+        let b=ThemePointsOrigin{connection:10,..a};
+        let first=next_theme_points_witness(None,a,1,true);
+        assert!(!first.armed);
+        let pressed=next_theme_points_witness(Some(first),a,2,false);
+        assert!(pressed.armed);
+        let stale=next_theme_points_witness(Some(pressed),b,3,false);
+        assert!(!stale.armed,"old held/released pointer cannot arm a replacement connection");
+        let neutral=next_theme_points_witness(Some(stale),b,4,true);
+        assert!(!neutral.armed);
+        let fresh=next_theme_points_witness(Some(neutral),b,5,false);
+        assert!(fresh.armed);
+        assert!(!next_theme_points_witness(Some(fresh),b,7,false).armed,"unpainted/covered gap retires");
+        assert!(!next_theme_points_witness(Some(fresh),a,6,false).armed,"A-B-A never borrows the old grant");
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            let ctx=ui.ctx();let id=theme_points_witness_id(b.kind,ctx);
+            let frame=ctx.cumulative_frame_nr();
+            ctx.data_mut(|d|d.insert_temp(id,ThemePointsWitness{frame,..fresh}));
+            assert!(!consume_theme_points_witness(a,ctx));
+            assert!(consume_theme_points_witness(b,ctx));
+            assert!(!consume_theme_points_witness(b,ctx));
+        });out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_native_theme_open_and_back_preserve_origin_and_family_denial() {
+        use crate::builtin::store::Store;
+        let ctx=egui::Context::default();
+        for kind in [ThemePointsKind::Keyboard,ThemePointsKind::StartupMovie] {
+            let (mut bp,state)=fixture(kind);
+            let origin=ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).unwrap();
+            let opener=Id::unique(("bp-set-row",kind.section(),kind.key()));
+            let depth=bp.stack.len();
+            let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+                let ctx=ui.ctx();
+                assert!(open_theme_points(origin,&mut bp,ctx,2.0));
+                assert_eq!(bp.page(),Page::Embedded("store".into(),Some("points".into())));
+                assert_eq!(bp.stack.len(),depth+1);
+                assert_eq!(Store::native_points_visit(ctx),Some(bp.page_focus_epoch));
+                assert!(!open_theme_points(origin,&mut bp,ctx,2.0));
+                bp.back(3.0);
+                assert_eq!(bp.page(),Page::Settings);
+                assert_eq!(bp.focus.current,Some(opener));
+                assert_eq!(bp.settings.section,kind.section());
+                assert!(!open_theme_points(origin,&mut bp,ctx,2.0),"old visit cannot re-open");
+            });out.textures_delta.clear();
+            // Anonymous in-memory lock fixture, never written to disk.
+            let code=family_pin::PinCode::from_digits("1357").unwrap();
+            let record=family_pin::PinLockRecord::with_salt(&code,"abcdef0123456789",
+                family_pin::LockScreenPolicy::default());
+            bp.pin_controller=Some(family_pin::PinLockController::from_record(record));
+            assert!(bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store));
+            let origin=ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,4.0).unwrap();
+            let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+                assert!(!open_theme_points(origin,&mut bp,ui.ctx(),4.0));
+                assert!(bp.pin_modal_open());
+                assert_eq!(bp.page(),Page::Settings);
+                assert_eq!(bp.stack.len(),depth);
+                assert!(!Store::native_points_present(ui.ctx()),"no destination ticket on PIN denial");
+            });out.textures_delta.clear();
+        }
+    }
+}
+
+pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if !bp.settings.osk_prefs_loaded {
         bp.settings.osk_prefs_loaded = true;
         bp.settings.osk_prefs = OskPreferences::load_or_default();
@@ -2250,8 +2546,11 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
     let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx);
     visit.publish(ctx);
 
-    let mut out = vec![
-        osk_theme_row(&prefs, lang),
+    let mut out = vec![osk_theme_row(&prefs, lang)];
+    if bp.is_steam_skin() && !bp.in_game() {
+        append_theme_points_rows(&mut out, ThemePointsKind::Keyboard, bp, f, ctx);
+    }
+    out.extend([
         osk_position_row(&prefs, lang),
         osk_overlay_location_row(&prefs, lang, visit),
         slider_choice(
@@ -2296,7 +2595,7 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
                 publish_osk_prefs(ctx, &bp.settings.osk_prefs);
             }),
         ),
-    ];
+    ]);
     out.extend(osk_layout_rows(&prefs, lang, visit));
     // Native order: active keyboards, then trackpad input, then quick chat.
     out.push(Row::Info { label: t!("Trackpad Input").into(), value: String::new() });
