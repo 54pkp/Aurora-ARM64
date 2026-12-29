@@ -446,16 +446,37 @@ mod tests {
         let labels = [
             ("Advanced settings", "高级设置"),
             ("Add a controller", "添加新控制器"),
-            ("Bluetooth settings", "蓝牙设置"),
+            ("Confirm Bluetooth pairing", "确认蓝牙配对"),
             ("Show advanced settings", "显示高级设置"),
             ("Back to Controller", "返回控制器"),
         ];
+        // Both inventory projections must keep the actual Add action label.
+        // An unrelated translation or a test-only use is not a route match.
+        let source = include_str!("../../../apps/desktop/src/bigpicture/settings/gap3.rs");
+        let (_, inventory) = source.split_once("pub(super) mod inventory {").expect("inventory module");
+        let (inventory, _) = inventory.split_once("#[cfg(test)]").expect("inventory test boundary");
+        assert!(
+            inventory.contains(r#"action_row(ADD, "", t!("Add a controller"),"#)
+                && inventory.contains(r#"ADD => Some(("", t!("Add a controller"))),"#),
+            "the real inventory Add control must use the localized action"
+        );
+
+        let source = include_str!("../../../apps/desktop/src/bigpicture/settings/system.rs");
+        let (_, review) = source.split_once("fn show_bt_pair_modal(").expect("Bluetooth review");
+        let (review, _) = review.split_once("fn show_bt_pair_entry(").expect("Bluetooth review boundary");
+        assert!(
+            review.contains(r#"ConfirmPasskey(key) => (t!("Confirm Bluetooth pairing"),"#)
+                && review.contains(r#"AuthorizeJustWorks => (t!("Confirm Bluetooth pairing"),"#),
+            "the actual Bluetooth review must use the localized title"
+        );
+
         let used = app_strings();
         for (key, original_zh) in labels {
             assert!(used.iter().any(|s| s == key), "unused controller label: {key}");
             for lang in [Lang::SimplifiedChinese, Lang::Spanish, Lang::French, Lang::Russian] {
                 let value = table(lang).unwrap().get(key).copied().expect("missing controller label");
                 assert!(!value.trim().is_empty() && value != key, "{lang:?}: {key}");
+                assert_eq!(tr_for_language(lang, key), value, "{lang:?}: controller lookup {key}");
                 if lang == Lang::SimplifiedChinese {
                     assert_eq!(value, original_zh);
                 }
