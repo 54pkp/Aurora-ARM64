@@ -342,7 +342,7 @@ fn paint_emoji_category_icon(
     bg_hole: Color32,
     scale: f32,
 ) {
-    let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
+    let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.25, 3.0) } else { 1.0 };
     let c = pos2(rect.center().x, rect.center().y - 0.7 * s);
     let stroke = egui::Stroke::new((2.1 * s).max(1.4), ink);
     match idx {
@@ -397,15 +397,19 @@ fn paint_emoji_category_icon(
             ));
         }
         EmojiPanelLayout::TEXT_SYMBOL_CATEGORY => {
-            let p = p.with_clip_rect(rect);
             let label = p.layout_no_wrap(
                 i18n::t!("Text symbols").to_owned(), FontId::proportional(12.0 * s), ink,
             );
-            if label.size().x + 4.0 * s <= rect.width() {
-                p.galley(c - label.size() * 0.5, label, ink);
+            if label.size().x + 4.0 * s <= rect.width()
+                && let Some(at) = anchored_ime_ink(rect, c, Align2::CENTER_CENTER, &label)
+            {
+                p.galley(at, label, ink);
             } else {
                 // Narrow tabs still show a text mark, not an effect icon.
-                p.text(c, Align2::CENTER_CENTER, "Aa", FontId::proportional(16.0 * s), ink);
+                let font = FontId::proportional((16.0 * s).max(5.0));
+                if !paint_fitted_osk_line(p, rect, "Aa", font.clone(), ink) {
+                    paint_fitted_osk_line(p, rect, "A", font, ink);
+                }
             }
         }
         4 => {
@@ -520,7 +524,7 @@ fn paint_emoji_category_icon(
                 FontFamily::Proportional
             };
             let font = FontId::new((25.0 * s).clamp(15.0, 34.0), fam);
-            p.text(c, Align2::CENTER_CENTER, "&", font, ink);
+            paint_ime_line(p, rect, c, Align2::CENTER_CENTER, "&", font, ink);
         }
         _ => {
             // Waving flag banner (no tall pole; 0.35 CSS overlap eliminates subpixel quad seams)
@@ -842,6 +846,73 @@ fn paint_ime_line(
     }
 }
 
+/// Keep a complete candidate legible when a narrow rail has room for two rows.
+/// The ordinal, selection, navigation and host hit cell remain independent.
+fn paint_candidate_word(p: &Painter, bounds: Rect, label: &str, font: FontId, ink: Color32) {
+    let clip = bounds.intersect(p.clip_rect());
+    if !bounds.is_finite() || !bounds.is_positive() || !clip.is_positive() || label.is_empty() {
+        return;
+    }
+    let anchor = bounds.center();
+    let paint_if_fits = |galley: Arc<Galley>| {
+        if let Some(at) = anchored_ime_ink(bounds, anchor, Align2::CENTER_CENTER, &galley) {
+            p.with_clip_rect(clip).galley(at, galley, ink);
+            true
+        } else {
+            false
+        }
+    };
+    if paint_if_fits(p.layout_no_wrap(label.to_owned(), font.clone(), ink)) {
+        return;
+    }
+
+    let mut wrapped_font = font.clone();
+    let min_size = (font.size * 0.54).max(7.0).min(font.size);
+    wrapped_font.size = (font.size * 0.86).max(min_size);
+    if bounds.width() > 2.0 {
+        loop {
+            // Default epaint wrapping recognizes CJK break opportunities and
+            // retains ordinary word boundaries when they fit.
+            let mut job = egui::text::LayoutJob::simple(
+                label.to_owned(), wrapped_font.clone(), ink, bounds.width() - 1.0,
+            );
+            job.wrap.max_rows = 2;
+            let galley = p.layout_job(job);
+            if !galley.elided && paint_if_fits(galley) {
+                return;
+            }
+            if wrapped_font.size <= min_size {
+                break;
+            }
+            wrapped_font.size = (wrapped_font.size * 0.86).max(min_size);
+        }
+    }
+    // Use measured single-line elision only when complete ink cannot fit.
+    paint_ime_line(p, bounds, anchor, Align2::CENTER_CENTER, label, font, ink);
+}
+
+/// Fit unabridged ink inside one physical legend cell.
+pub(super) fn paint_fitted_osk_line(
+    p: &Painter, bounds: Rect, label: &str, mut font: FontId, ink: Color32,
+) -> bool {
+    let clip = bounds.intersect(p.clip_rect());
+    if !bounds.is_positive() || !clip.is_positive() {
+        return false;
+    }
+    let min_size = (font.size * 0.48).max(5.0).min(font.size);
+    loop {
+        let galley = p.layout_no_wrap(label.to_owned(), font.clone(), ink);
+        if let Some(at) = anchored_ime_ink(bounds, bounds.center(), Align2::CENTER_CENTER, &galley) {
+            p.with_clip_rect(clip).galley(at, galley, ink);
+            return true;
+        }
+        if font.size <= min_size {
+            return false;
+        }
+        font.size = (font.size * 0.82).max(min_size);
+    }
+}
+
 /// Passive emoji/owned-asset status. Keep the ordinary single-line look
 /// when it fits; a narrow grid has height for a localized wrapped notice.
 /// Never change the actual grid, item or navigation ownership.
@@ -1004,15 +1075,7 @@ pub(crate) fn paint_candidate_bar(
             num_fg,
         );
         let word_rect = Rect::from_min_max(pos2(number_rect.right(), rect.top()), rect.max);
-        paint_ime_line(
-            &sp,
-            word_rect,
-            word_rect.center(),
-            Align2::CENTER_CENTER,
-            word,
-            cand_font.clone(),
-            fg,
-        );
+        paint_candidate_word(&sp, word_rect, word, cand_font.clone(), fg);
     }
 
     if page_count > 0 && layout.page_rect.is_positive() {
@@ -1145,16 +1208,33 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
     let bot_w = (inner_w - (3.5 * s).min(inner_w * 0.07)).max(0.0);
     let gap = gap.min(bot_w / 12.0);
     let bot_avail = (bot_w - gap * 6.0).max(0.0);
+    let mut widths = raw_weights.map(|w| bot_avail * (w / sum_w));
+    // Preserve the reference widths at normal sizes. Under pressure, give
+    // each existing action (including the two pagers and dismiss) a square
+    // target when possible; only take the deficit from wider neighboring caps.
+    let floor = (EMOJI_CATEGORY_TAB_H_CSS * s).min(bot_avail / widths.len() as f32);
+    let deficit: f32 = widths.iter().map(|&w| (floor - w).max(0.0)).sum();
+    if deficit > 0.0 {
+        let surplus: f32 = widths.iter().map(|&w| (w - floor).max(0.0)).sum();
+        let keep = 1.0 - deficit / surplus.max(deficit);
+        for w in &mut widths {
+            *w = floor + (*w - floor).max(0.0) * keep;
+        }
+    }
+    let bot_right = (bot_left + bot_w).min(panel_rect.right());
     let mut bx = bot_left;
     let mut bottom_row = [Rect::NOTHING; 7];
-    for (i, &w) in raw_weights.iter().enumerate() {
-        let right = if i == 6 {
-            bot_left + bot_w
+    for (i, w) in widths.into_iter().enumerate() {
+        let right = if i + 1 == bottom_row.len() {
+            bot_right
         } else {
-            (bx + bot_avail * (w / sum_w)).min(bot_left + bot_w)
+            (bx + w).min(bot_right)
         };
-        bottom_row[i] = Rect::from_min_max(pos2(bx, cap_y), pos2(right.max(bx), cap_y + cap_h));
-        bx = right + gap;
+        bottom_row[i] = Rect::from_min_max(
+            pos2(bx, cap_y),
+            pos2(right, (cap_y + cap_h).min(panel_rect.bottom())),
+        );
+        bx = (right + gap).min(bot_right);
     }
 
     // Middle 3-row Emoji grid (`pitch_y = 44 CSS`, `pitch_x = 58 CSS` or evenly fitted for `cols`).
@@ -1286,8 +1366,9 @@ pub(crate) fn paint_emoji_panel_chrome(
         };
         p.rect_filled(tab_rect, CornerRadius::ZERO, fill);
         let icon_s = s.min(tab_rect.width().min(tab_rect.height()) / 24.0);
-        if icon_s >= 0.5 {
-            paint_emoji_category_icon(&p, tab_rect, idx, ink, fill, icon_s);
+        let icon_clip = clip.intersect(tab_rect);
+        if icon_s >= 0.25 && icon_clip.is_positive() {
+            paint_emoji_category_icon(&p.with_clip_rect(icon_clip), tab_rect, idx, ink, fill, icon_s);
         }
     }
 }
@@ -1842,6 +1923,119 @@ mod tests {
                             && shape.clip_rect.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))),
                         "full label {wanted} at {s}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_search_osk_candidate_wrap_keeps_selection_ordinal_and_complete_ink() {
+        let ctx = text_only();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(950.0, 640.0));
+        // Use a bundled deterministic face, not a device-dependent CJK font.
+        let word = "WWWWWWWW WWWWWWWW";
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            for y in [13.37, 528.25] {
+                let mut expected = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    let p = ui.painter();
+                    let nominal = (14.0 * s).clamp(10.0, 20.0);
+                    let min_size = (nominal * 0.54).max(7.0);
+                    let minimum = p.layout_no_wrap(word.to_owned(), FontId::proportional(min_size),
+                        Color32::WHITE);
+                    let column = minimum.mesh_bounds.width() * 0.62;
+                    let gutter = 16.0 * s;
+                    let layout = |w| {
+                        let bar = Rect::from_min_size(pos2(11.23, y), vec2(w, 28.0 * s));
+                        layout_candidate_bar_measured(p, bar, &[word], 2, 5, s)
+                    };
+                    // Exercise the same layout used for host hit registration,
+                    // narrowing its viewport until only a two-line word fits.
+                    let (mut lo, mut hi) = (90.0, 640.0);
+                    for _ in 0..20 {
+                        let mid = (lo + hi) * 0.5;
+                        if layout(mid).candidate_rects[0].width() < column + gutter {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let lay = layout(hi);
+                    let slot = lay.candidate_rects[0];
+                    let ordinal = Rect::from_min_max(
+                        slot.min, pos2(slot.left() + gutter.min(slot.width() * 0.25), slot.bottom()),
+                    );
+                    let label = Rect::from_min_max(pos2(ordinal.right(), slot.top()), slot.max);
+                    assert!(minimum.mesh_bounds.width() > label.width());
+                    for other in [lay.preedit_rect, lay.prev_btn, lay.next_btn, lay.page_rect] {
+                        assert!(!slot.intersect(other).is_positive());
+                    }
+                    paint_candidate_bar(p, &lay, "ni", &[word], 0,
+                        Some(CandidateBarFocus::Word(0)), 2, 5, s);
+                    expected = Some((slot, ordinal, label));
+                });
+                out.textures_delta.clear();
+                let (slot, ordinal, label) = expected.expect("painted candidate");
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.rect == slot && r.fill == Color32::WHITE)));
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == "1" && s.clip_rect == ordinal)));
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == word && !t.galley.elided && t.galley.rows.len() == 2
+                        && s.clip_rect == label
+                        && label.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))),
+                    "both complete lines must fit the original word cell at {s}x and y={y}");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_search_osk_emoji_narrow_footer_reserves_original_pagers_and_dismiss_hits() {
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            for y in [13.37, 460.27] {
+                for width in [260.0, 430.0, 1284.0] {
+                    let panel = Rect::from_min_size(pos2(11.23, y), vec2(width, 126.75));
+                    let layout = layout_emoji_panel(panel, 16, s);
+                    let row = layout.bottom_row;
+                    let total: f32 = row.iter().map(|rect| rect.width()).sum();
+                    let expected = (44.0 * s).min(total / row.len() as f32);
+                    for (i, rect) in row.iter().enumerate() {
+                        assert!(rect.is_positive() && panel.contains_rect(*rect));
+                        assert!(rect.width() + 0.001 >= expected, "action {i} fell below {expected}");
+                        assert!(layout.grid_rect.bottom() <= rect.top());
+                        assert!(row[i + 1..].iter().all(|other| !rect.intersect(*other).is_positive()));
+                    }
+                    assert!(row[0].left() < row[4].left());
+                    assert!(row[4].left() < row[5].left() && row[5].left() < row[6].left());
+                    if width == 1284.0 {
+                        assert!((row[1].width() / row[2].width() - 3.6).abs() < 0.01);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_search_osk_emoji_compressed_categories_keep_the_text_and_symbol_marks() {
+        let ctx = text_only();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(950.0, 640.0));
+        for y in [13.37, 460.27] {
+            let panel = Rect::from_min_size(pos2(11.23, y), vec2(246.0, 126.75));
+            let s = 1.5;
+            let l = layout_emoji_panel(panel, 16, s);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| paint_emoji_panel_chrome(ui.painter(), &l, 0, Some(11), s));
+            out.textures_delta.clear();
+            for (i, labels) in [(EmojiPanelLayout::TEXT_SYMBOL_CATEGORY, &["Aa", "A"][..]),
+                (11, &["&"][..])]
+            {
+                let cap = l.category_tabs[i];
+                assert!(cap.width() >= 6.0 && cap.width() < 12.0);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if labels.contains(&t.galley.text()) && s.clip_rect == cap && !t.galley.elided
+                        && cap.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))));
             }
         }
     }

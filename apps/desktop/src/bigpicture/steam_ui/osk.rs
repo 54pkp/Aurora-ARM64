@@ -236,7 +236,7 @@ fn reference_symbol_stack(
     let upper = shift.mesh_bounds.translate(a.to_vec2());
     let lower = primary.mesh_bounds.translate(b.to_vec2());
     // Our installed fonts may have larger glyphs than the reference.
-    // Fall back to the previous layout if stacking would clip or overlap.
+    // Reject this fixed placement if the actual ink would clip or overlap.
     (upper.is_positive() && lower.is_positive()
         && rect.contains_rect(upper) && rect.contains_rect(lower)
         && upper.bottom() <= lower.top())
@@ -340,6 +340,21 @@ pub(crate) fn paint_host_cap_with_shine(
                 p.galley(primary_pos, primary, ink);
                 return;
             }
+            // The shared hit rectangle stays fixed. Reserve separate upper
+            // and lower ink cells instead of painting a clipped upper-right
+            // legend over the centered main glyph on compressed faces.
+            let divide = rect.top() + rect.height() * (19.0 / 44.0);
+            let seam = (0.7 * s).min(rect.height() * 0.02);
+            let upper = Rect::from_min_max(rect.min, pos2(rect.right(), divide - seam));
+            let lower = Rect::from_min_max(pos2(rect.left(), divide + seam), rect.max);
+            if extra_paint::paint_fitted_osk_line(&p, lower, cap.label, w::font(size), ink) {
+                extra_paint::paint_fitted_osk_line(&p, upper, label, w::font(14.0 * s), secondary_ink);
+            } else {
+                // Prefer the actual key if two independently readable
+                // legends cannot fit in the available pixels.
+                extra_paint::paint_fitted_osk_line(&p, rect, cap.label, w::font(size), ink);
+            }
+            return;
         }
         let (x, align, size) = if legend > 0.0 {
             (rect.left() + legend * 0.5, Align2::CENTER_CENTER, (11.0*s).min(legend))
@@ -356,6 +371,37 @@ pub(crate) fn paint_host_cap_with_shine(
         }
     }
     let family = family.filter(|family| *family != GlyphFamily::Keyboard);
+    if ordinary_reference && cap.secondary_label.is_none()
+        && matches!(cap.badge, Some(SteamGlyph::FaceBack))
+        && (rect.width() < 54.0 * s || rect.height() < 24.0 * s)
+    {
+        // A compressed cap used to drop the controller badge below 34 CSS,
+        // and the remaining caption could be clipped. Give the actual mapped
+        // shortcut and its caption their own ink cells; keep the original hit.
+        let padding = (2.0 * s).min(rect.width().min(rect.height()) * 0.10);
+        let inner = rect.shrink(padding);
+        let font = w::font((12.0 * s).clamp(10.0, 18.0));
+        if let Some(family) = family {
+            let side = (16.0 * s).min(inner.width()).min(inner.height() * 0.5);
+            let caption = Rect::from_min_max(
+                pos2(inner.left(), inner.top() + side + padding), inner.max,
+            );
+            let center_y = if extra_paint::paint_fitted_osk_line(&p, caption, cap.label, font, ink) {
+                inner.top() + side * 0.5
+            } else {
+                inner.center().y
+            };
+            let badge = Rect::from_center_size(pos2(inner.center().x, center_y), vec2(side, side));
+            let glyph = remap_face(SteamGlyph::FaceBack, family, swapped_ab);
+            let badge_p = p.with_clip_rect(clip.intersect(badge));
+            if !super::glyphs::paint_official_osk_badge(&badge_p, badge, glyph, family, focused) {
+                paint_glyph(&badge_p, badge, glyph, family, glyph_style, s);
+            }
+        } else {
+            extra_paint::paint_fitted_osk_line(&p, inner, cap.label, font, ink);
+        }
+        return;
+    }
     let action_placement = if ordinary_reference && legend == 0.0 && cap.secondary_label.is_none() {
         match (cap.kind, cap.badge) {
             (SteamOskKeyKind::Character, Some(SteamGlyph::FaceY)) => SteamOskActionPlacement::Spacebar,
@@ -1311,6 +1357,77 @@ mod tests {
             assert!(ime_legend.right() <= ime.left() + 16.0 * s + 1.0);
             assert_eq!(hint_font.size, (11.0 * s).clamp(9.0, 14.0));
             assert!((hint.left() - (action.left() + 6.0 * s)).abs() <= 1.0 && action.contains_rect(hint));
+        }
+    }
+
+    #[test]
+    fn w52_search_osk_narrow_default_dual_legends_keep_both_meshes_inside_the_cap() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(950.0, 640.0));
+        let colors = OskSkinColors::default();
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            for (y, focused) in [(15.37, false), (520.25, true)] {
+                let key = Rect::from_min_size(pos2(11.23, y), vec2(11.0 * s, 42.0 * s));
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    let p = ui.painter();
+                    let shift = p.layout_no_wrap("@".to_owned(), w::font(14.0 * s), Color32::WHITE);
+                    let primary = p.layout_no_wrap("W".to_owned(), w::font(16.0 * s), Color32::WHITE);
+                    assert!(reference_symbol_stack(key, &shift, &primary).is_none());
+                    paint_host_cap(p, key, SteamOskHostKey {
+                        label: "W", secondary_label: Some("@"), badge: None,
+                        kind: SteamOskKeyKind::Character, compact_ime_face: false,
+                    }, &colors, focused, false, None, false, s);
+                });
+                out.textures_delta.clear();
+                let ink = |label: &str| {
+                    out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            let mesh = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                            assert!(mesh.is_positive() && s.clip_rect.contains_rect(mesh));
+                            Some(mesh)
+                        }
+                        _ => None,
+                    }).expect("complete dual legend")
+                };
+                let shifted = ink("@");
+                let primary = ink("W");
+                assert!(key.contains_rect(shifted) && key.contains_rect(primary));
+                assert!(shifted.bottom() < primary.top());
+            }
+        }
+    }
+
+    #[test]
+    fn w52_search_osk_narrow_back_cap_preserves_the_mapped_badge_and_caption() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(950.0, 640.0));
+        let colors = OskSkinColors::default();
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            for (swapped, key, focused) in [
+                (false, pos2(11.23, 15.37), false),
+                (true, pos2(11.23, 520.25), true),
+            ] {
+                let key = Rect::from_min_size(key, vec2(27.0 * s, 40.0 * s));
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    paint_host_cap(ui.painter(), key, SteamOskHostKey {
+                        label: "Back", secondary_label: None,
+                        badge: Some(SteamGlyph::FaceBack), kind: SteamOskKeyKind::Modifier,
+                        compact_ime_face: false,
+                    }, &colors, focused, false, Some(GlyphFamily::Xbox), swapped, s);
+                });
+                out.textures_delta.clear();
+                let expected = if swapped { "A" } else { "B" };
+                let wrong = if swapped { "B" } else { "A" };
+                assert!(out.shapes.iter().any(|s| has_text(&s.shape, expected)));
+                assert!(!out.shapes.iter().any(|s| has_text(&s.shape, wrong)));
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == "Back" && key.contains_rect(s.clip_rect)
+                        && s.clip_rect.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))));
+            }
         }
     }
 
