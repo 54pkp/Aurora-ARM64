@@ -1,0 +1,502 @@
+//! Native Details' independent read-only status thread visit. Reuses the
+//! paint-only Home reader; never manufactures a Home feed Post or write grant.
+use super::{DetailActivityTarget, DetailNavIntent, DetailNavScope, DetailNavTarget,
+    DetailTab, GameDetailModel, FriendOverflowBack, detail_language, detail_visible_activity,
+    detail_secondary_controller, detail_secondary_hit_rect, observe_detail_gesture};
+use crate::{app::SteamApp, bigpicture::{BigPicture, Frame, Page, focus::{Place, Scroller}}};
+use client::{DetailFriendThreadVisit, HomeFriendThreadAccess, HomeFriendThreadPending, HomeFriendThreadReply};
+use client::feed::{FriendThreadComment, FriendThreadCursor, FriendThreadReadError};
+use egui::{Color32, Context, Id, Rect, Ui, pos2, vec2};
+use model::detail_social::AppUserNewsEvent;
+use std::{collections::HashSet, sync::{Arc, Mutex}, time::Duration};
+use i18n::t;
+use ui::widgets as w;
+
+// The existing Home module is native ARM-only. Reuse the exact same local
+// paint source in other desktop/test builds, not a second painter implementation.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use super::super::home::status_thread as painter;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+#[path = "home_status_thread.rs"]
+mod painter;
+use painter::{Action, Stage};
+
+const MAX_COMMENTS: usize = 240;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Origin {
+    nav: DetailNavScope,
+    target: DetailActivityTarget,
+    login: u64,
+    snapshot: u64,
+    opened: u64,
+}
+
+impl Origin {
+    fn source(self, state: &client::State) -> Option<&AppUserNewsEvent> {
+        if state.steam_id != self.nav.owner || state.launch_epoch != self.nav.epoch
+            || self.nav.language != detail_language()
+        { return None; }
+        detail_visible_activity(state, self.nav.app)
+            .find_map(|(identity, _, event)| (identity == self.target).then_some(event))
+    }
+
+    fn owner_current(self, app: &SteamApp) -> bool {
+        !app.demo && !app.exiting && app.state.online()
+            && app.qam_identity_epochs().0 == self.login
+            && app.state.launch_epoch == self.nav.epoch
+            && crate::offline_ui::session_owner(&app.state) == Some(self.nav.owner)
+    }
+
+    fn same_page(self, bp: &BigPicture, app: &SteamApp) -> bool {
+        self.owner_current(app) && bp.page() == Page::Game(self.nav.app)
+            && bp.page_focus_epoch == self.nav.visit && bp.page_since.to_bits() == self.nav.arrived
+            && bp.steam_detail_tab == DetailTab::Activity
+            && self.nav.language == detail_language()
+    }
+
+    fn focus(self) -> Id { self.nav.focus_id(DetailNavTarget::Comments(self.target)) }
+    fn screen(self) -> Id { Id::new(("native-detail-status-reader", self.nav, self.target, self.snapshot, self.opened)) }
+}
+
+struct Reader {
+    origin: Origin,
+    visit: DetailFriendThreadVisit,
+    parent_scroll: Scroller,
+    parent_key: String,
+    scale: f32,
+    last_focus: Option<Id>,
+    first_draw: bool,
+    stage: Stage,
+    rows: Vec<FriendThreadComment>,
+    cursor: Option<FriendThreadCursor>,
+    pending: Option<HomeFriendThreadPending>,
+    access: Option<HomeFriendThreadAccess>,
+    revision: u64,
+}
+
+type Stored = Arc<Mutex<Reader>>;
+fn key(ctx: &Context) -> Id { Id::unique(("detail-friend-thread-visit", ctx.viewport_id())) }
+fn back_key(ctx: &Context) -> Id { Id::unique(("detail-friend-thread-back-fence", ctx.viewport_id())) }
+fn saved(ctx: &Context) -> Option<Stored> {
+    let key = key(ctx);
+    ctx.data(|d| d.get_temp::<Stored>(key))
+}
+fn real_pass(ctx: &Context) -> bool { ctx.current_pass_index() == 0 && !ctx.will_discard() }
+fn active_surface(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+    bp.active && bp.is_steam_skin() && !bp.in_game() && !f.app.demo && !f.app.exiting
+        && f.app.state.playing.is_none() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.launch_modal_owns_input() && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
+        && bp.game_gear_menu.is_none() && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.osk_open() && ui.is_visible() && ui.is_enabled() && ui.opacity() >= 0.99
+        && crate::bigpicture::handoff::focused(ui.ctx())
+}
+
+fn current_source(reader: &Reader, app: &SteamApp) -> bool {
+    reader.origin.source(&app.state).is_some_and(|post|
+        client::DetailFriendThreadVisit::source_revision(&app.state, post, reader.origin.nav.language)
+            == Some(reader.origin.snapshot)
+            && reader.visit.is_current(&app.state, post, reader.origin.nav.language))
+}
+
+/// One independently measured real Comments target; the original profile row
+/// and long read-only stops remain unchanged and separately navigable.
+pub(super) fn opener(bp: &mut BigPicture, ui: &Ui, intent: DetailNavIntent, snapshot: u64,
+    area: Rect, clip: Rect, s: f32, interactive: bool) -> (f32, bool)
+{
+    let mut job = egui::text::LayoutJob::simple(t!("Comments").to_owned(), w::font(15.0 * s),
+        Color32::PLACEHOLDER, (area.width() - 24.0 * s).max(1.0));
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let height = (44.0 * s).max(crate::bigpicture::paint::MIN_HIT_TARGET_PX).max(galley.size().y + 16.0 * s);
+    let rect = Rect::from_min_size(area.min, vec2(area.width(), height));
+    let id = intent.scope.focus_id(intent.target);
+    let visible = interactive && detail_secondary_hit_rect(rect).is_positive()
+        && clip.intersect(ui.clip_rect()).contains_rect(detail_secondary_hit_rect(rect));
+    let controller = detail_secondary_controller(bp, id);
+    let hit = bp.focus.item(ui, id, rect, if visible { clip } else { Rect::NOTHING }, Place::Page);
+    let accepted = observe_detail_gesture(ui, ("detail-comments", id), Some(Id::new((intent.scope, intent.target, snapshot))),
+        rect, clip, &hit, visible, controller);
+    if rect.intersects(clip) {
+        let p = ui.painter().with_clip_rect(clip.intersect(rect));
+        let ink = super::paint_detail_activity_event_surface(&p, rect, hit.focused, hit.glow);
+        p.galley(pos2(rect.left() + 12.0 * s, rect.center().y - galley.size().y * 0.5), galley, ink);
+    }
+    (height, accepted)
+}
+
+/// A known real status source with unavailable/unknown comment authority
+/// remains a profile item; this caption has no hit, focus or dispatch.
+pub(super) fn unavailable(ui: &Ui, area: Rect, clip: Rect, s: f32) -> f32 {
+    let text = format!("{}: {}", t!("Comments"), t!("Unavailable"));
+    let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+    let bounds = crate::bigpicture::paint::wrapped(&p, area.min + vec2(12.0 * s, 0.0),
+        &text, w::font(13.0 * s), Color32::from_white_alpha(180), (area.width() - 24.0 * s).max(1.0), usize::MAX);
+    bounds.height() + 10.0 * s
+}
+
+pub(super) fn open(bp: &mut BigPicture, ui: &Ui, f: &Frame, nav: DetailNavScope,
+    target: DetailActivityTarget, snapshot: u64)
+{
+    let ctx = ui.ctx();
+    if !real_pass(ctx) || !active_surface(bp, ui, f) || saved(ctx).is_some()
+        || nav.tab != DetailTab::Activity || snapshot == 0
+        || f.app.qam_identity_epochs().0 == 0 || f.lb || f.rb || f.start
+    { return; }
+    let origin = Origin { nav, target, login: f.app.qam_identity_epochs().0, snapshot,
+        opened: ctx.cumulative_frame_nr() };
+    if !origin.same_page(bp, f.app) || bp.focus.current != Some(origin.focus()) { return; }
+    let Some(post) = origin.source(&f.app.state) else { return; };
+    if DetailFriendThreadVisit::source_revision(&f.app.state, post, nav.language) != Some(snapshot) {
+        return;
+    }
+    let Some(visit) = DetailFriendThreadVisit::open(&f.app.state, post, nav.language) else { return; };
+    let parent_scroll = *bp.scroller("page");
+    let parent_key = bp.page_state_key();
+    *bp.scroller("page") = Scroller::default();
+    bp.focus.take_press();
+    bp.focus.current = Some(origin.screen().with("heading"));
+    bp.focus.by_pointer = false;
+    let key = key(ctx);
+    ctx.data_mut(|d| d.insert_temp(key, Arc::new(Mutex::new(Reader {
+        origin, visit, parent_scroll, parent_key, scale: f.s, last_focus: None, first_draw: true,
+        stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
+        access: None, revision: 0,
+    }))));
+    ctx.request_repaint();
+}
+
+fn restored_scroll(mut original: Scroller, original_scale: f32, scale: Option<f32>) -> Scroller {
+    let factor = scale.filter(|new| new.is_finite() && *new > 0.0)
+        .filter(|_| original_scale.is_finite() && original_scale > 0.0)
+        .map_or(1.0, |new| new / original_scale);
+    original.pos *= factor;
+    original.target *= factor;
+    original
+}
+
+fn can_append(rows: &[FriendThreadComment], next: &[FriendThreadComment]) -> bool {
+    let mut seen: HashSet<_> = rows.iter().map(|row| row.id).collect();
+    rows.len() == seen.len() && next.iter().all(|row| row.id != 0 && seen.insert(row.id))
+}
+
+impl Reader {
+    fn fail(&mut self, stage: Stage) {
+        self.rows.clear(); self.cursor = None; self.pending = None; self.access = None;
+        self.stage = stage;
+    }
+
+    fn begin(&mut self, f: &Frame, ctx: &Context, older: bool) {
+        if self.pending.is_some() || !current_source(self, f.app) { return; }
+        let cursor = if older {
+            let Some(cursor) = self.cursor.clone() else { return; };
+            Some(cursor)
+        } else { None };
+        let wake = ctx.clone();
+        self.pending = f.app.client.try_read_detail_friend_thread(&self.visit, cursor, move || wake.request_repaint());
+        if self.pending.is_some() {
+            self.stage = if older { Stage::LoadingOlder } else { Stage::LoadingFirst };
+        } else { self.fail(Stage::Unknown); }
+        ctx.request_repaint();
+    }
+
+    fn poll(&mut self) {
+        let Some(reply) = self.pending.as_mut().and_then(HomeFriendThreadPending::poll) else { return; };
+        let Some(ticket) = self.pending.take() else { return; };
+        let older = self.stage == Stage::LoadingOlder;
+        self.revision = self.revision.saturating_add(1);
+        match reply {
+            HomeFriendThreadReply::Receipt(receipt, access) if access.is_current() => {
+                match receipt.into_current(Some((self.visit.target(), ticket.attempt()))) {
+                    Some(Ok(page)) if (!page.confirmed_empty || (!older && page.comments.is_empty() && page.next.is_none()))
+                        && can_append(&self.rows, &page.comments) => {
+                        self.access = Some(access);
+                        let filtered = page.comments.is_empty() && !page.confirmed_empty;
+                        let remaining = MAX_COMMENTS.saturating_sub(self.rows.len());
+                        let limit = page.comments.len() > remaining || (page.comments.len() == remaining && page.next.is_some());
+                        self.rows.extend(page.comments.into_iter().take(remaining));
+                        self.cursor = if limit { None } else { page.next };
+                        self.stage = if page.confirmed_empty { Stage::Empty } else if limit { Stage::Limit }
+                            else if filtered { Stage::Filtered } else { Stage::Ready };
+                    }
+                    Some(Ok(_)) | Some(Err(FriendThreadReadError::PageChanged)) => self.fail(Stage::Changed),
+                    Some(Err(FriendThreadReadError::Unavailable)) => self.fail(Stage::Unavailable),
+                    Some(Err(FriendThreadReadError::Unverified)) => self.fail(Stage::Error),
+                    None | Some(Err(FriendThreadReadError::Retired)) => self.fail(Stage::Unknown),
+                }
+            }
+            _ => self.fail(Stage::Unknown),
+        }
+    }
+
+    fn restore(&self, bp: &mut BigPicture, app: &SteamApp, scale: Option<f32>) -> Id {
+        if self.origin.same_page(bp, app) && current_source(self, app) {
+            *bp.scroller("page") = restored_scroll(self.parent_scroll, self.scale, scale);
+            self.origin.focus()
+        } else {
+            *bp.scroller("page") = Scroller::default();
+            bp.steam_detail_tab.id()
+        }
+    }
+}
+
+pub(super) fn owns_page(bp: &BigPicture, ctx: &Context) -> bool {
+    saved(ctx).is_some_and(|v| v.lock().is_ok_and(|r| bp.page() == Page::Game(r.origin.nav.app)
+        && bp.page_focus_epoch == r.origin.nav.visit && bp.steam_detail_tab == DetailTab::Activity))
+}
+
+// Called even if a different ordinary page is about to paint. No read can
+// renew when covered, switched or expired; explicitly drop the attempt/lease.
+pub(super) fn retire_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> Option<f32> {
+    let ctx = ui.ctx();
+    if !real_pass(ctx) { return None; }
+    let stored = saved(ctx)?;
+    let Ok(mut reader) = stored.lock() else {
+        let key = key(ctx);
+        ctx.data_mut(|d| d.remove::<Stored>(key));
+        return None;
+    };
+    if reader.origin.same_page(bp, f.app) && active_surface(bp, ui, f)
+        && current_source(&reader, f.app)
+    { return None; }
+    let same = bp.page() == Page::Game(reader.origin.nav.app)
+        && bp.page_focus_epoch == reader.origin.nav.visit;
+    if same {
+        let restore = reader.restore(bp, f.app, Some(f.s));
+        bp.focus.current = Some(restore);
+        bp.focus.by_pointer = false;
+        bp.focus.take_press();
+        bp.recording_fresh_a = false;
+        f.lb = false; f.rb = false; f.start = false;
+    } else if reader.origin.owner_current(f.app) && current_source(&reader, f.app)
+        && bp.stack.contains(&Page::Game(reader.origin.nav.app))
+        && reader.last_focus.is_some_and(|id| bp.memory.get(&reader.parent_key) == Some(&id))
+    {
+        // Navigation that left the detail page remembered only the retired
+        // reader focus. Restore just that exact saved parent, not another page.
+        bp.memory.insert(reader.parent_key.clone(), reader.origin.focus());
+        bp.scroll.insert(format!("{}/page", reader.parent_key), reader.parent_scroll);
+    }
+    reader.fail(Stage::Unavailable);
+    let key = key(ctx);
+    ctx.data_mut(|d| d.remove::<Stored>(key));
+    ctx.request_repaint();
+    same.then(|| bp.scroller("page").pos)
+}
+
+#[derive(Clone, Copy)]
+struct BackFence { nav: DetailNavScope, frame: u64, keyboard: bool }
+
+pub(super) fn consume_back(bp: &mut BigPicture, ctx: &Context, app: &SteamApp, from_keys: bool, scale: f32)
+    -> Option<FriendOverflowBack>
+{
+    let frame = ctx.cumulative_frame_nr();
+    let fresh_key = !from_keys || ctx.input(|i| i.raw.events.iter().any(|event| matches!(event,
+        egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, modifiers, .. }
+            if modifiers.matches_logically(egui::Modifiers::NONE))));
+    let back_key = back_key(ctx);
+    let fence = ctx.data(|d| d.get_temp::<BackFence>(back_key));
+    if fence.is_some_and(|f| bp.page() == Page::Game(f.nav.app) && bp.page_focus_epoch == f.nav.visit
+        && bp.steam_detail_tab == DetailTab::Activity && app.state.steam_id == f.nav.owner
+        && app.state.launch_epoch == f.nav.epoch && f.nav.language == detail_language()
+        && (f.frame == frame || (from_keys && !fresh_key && f.keyboard))) {
+        return Some(FriendOverflowBack::Duplicate);
+    }
+    let stored = saved(ctx)?;
+    let mut reader = stored.lock().ok()?;
+    if !reader.origin.same_page(bp, app) { return None; }
+    if !fresh_key { return Some(FriendOverflowBack::Duplicate); }
+    let restore = reader.restore(bp, app, Some(scale));
+    reader.fail(Stage::Unavailable);
+    let slot = key(ctx);
+    let fence = BackFence { nav: reader.origin.nav, frame, keyboard: from_keys };
+    ctx.data_mut(|d| { d.remove::<Stored>(slot); d.insert_temp(back_key, fence); });
+    bp.focus.take_press();
+    bp.focus.moved = true;
+    Some(FriendOverflowBack::Collapsed(restore))
+}
+
+pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, model: &GameDetailModel) -> Option<f32> {
+    let ctx = ui.ctx();
+    let stored = saved(ctx)?;
+    let mut reader = stored.lock().ok()?;
+    if !reader.origin.same_page(bp, f.app) || model.app_id != reader.origin.nav.app
+        || model.active_tab != DetailTab::Activity || model.is_soundtrack || model.full_game.is_some()
+    {
+        // Model admission can change while the same AppID stays on screen.
+        // Do not renew or render the previous reader, or activate a row below
+        // that just-retired surface during this pass.
+        if real_pass(ctx) {
+            reader.fail(Stage::Unavailable);
+            let slot = key(ctx);
+            ctx.data_mut(|d| d.remove::<Stored>(slot));
+            bp.focus.take_press();
+            bp.recording_fresh_a = false;
+            *bp.scroller("page") = Scroller::default();
+            bp.focus.current = Some(DetailTab::Activity.id());
+            ctx.request_repaint();
+        }
+        return Some(f.view.height());
+    }
+    let top = if reader.first_draw {
+        if real_pass(ctx) {
+            reader.first_draw = false;
+            *bp.scroller("page") = Scroller::default();
+            bp.focus.current = Some(reader.origin.screen().with("heading"));
+            bp.focus.take_press();
+        }
+        f.view.top()
+    } else { top };
+    let active = active_surface(bp, ui, f);
+    let source = reader.origin.source(&f.app.state);
+    let valid = active && source.is_some_and(|post| {
+        if real_pass(ctx) { reader.visit.keep_visible(&f.app.state, post, reader.origin.nav.language) }
+        else { reader.visit.is_current(&f.app.state, post, reader.origin.nav.language) }
+    });
+    let screen = reader.origin.screen();
+    if !valid {
+        // A stale in-flight lease cannot be renewed. After cancelling it,
+        // an explicit Retry may admit the same still-current source, never
+        // the old receipt. Unavailable source stays disabled until Back.
+        let stage = if active && current_source(&reader, f.app) { Stage::Unknown } else { Stage::Unavailable };
+        if real_pass(ctx) { reader.fail(stage); ctx.request_repaint(); }
+        return Some(painter::draw(bp, ui, f, top, screen, 0, stage, &[], false, false).0);
+    }
+    if real_pass(ctx) {
+        reader.last_focus = bp.focus.current;
+        if reader.access.as_ref().is_some_and(|access| !access.is_current()) {
+            reader.fail(Stage::Unknown);
+            reader.revision = reader.revision.saturating_add(1);
+        }
+        reader.poll();
+        if reader.stage == Stage::Initial && ctx.cumulative_frame_nr() != reader.origin.opened {
+            reader.begin(f, ctx, false);
+        }
+        if reader.pending.is_some() || reader.access.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+    let display = reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    let rows = if display { &reader.rows[..] } else { &[] };
+    let stage = if !display && reader.stage.has_verified_content() { Stage::Unknown } else { reader.stage };
+    let revision = reader.revision;
+    let (height, action) = painter::draw_scoped(bp, ui, f, top, screen, revision,
+        stage, rows, display && reader.cursor.is_some(), real_pass(ctx),
+        |_, ui, id, rect, bounds, hit, active, controller| {
+            observe_detail_gesture(ui, ("detail-thread-action",id), Some(screen.with((id,revision))),
+                rect, bounds, hit, active, controller)
+        });
+    if real_pass(ctx) {
+        match action {
+            Some(Action::Older) if display && matches!(stage, Stage::Ready | Stage::Filtered) =>
+                reader.begin(f, ctx, true),
+            Some(Action::Retry) if stage.retryable() => reader.begin(f, ctx, false),
+            _ => {}
+        }
+    }
+    Some(height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Pos2, RawInput};
+
+    fn origin() -> DetailNavScope {
+        DetailNavScope { owner: model::account_to_steam_id(7), epoch: 3, app: 42,
+            visit: 6, arrived: 0, tab: DetailTab::Activity, language: "english" }
+    }
+
+    #[test]
+    fn w52_detail_thread_opener_uses_fresh_visible_same_snapshot_at_all_scales() {
+        let nav = origin();
+        let target = DetailActivityTarget { actor: model::account_to_steam_id(8), event: Id::new("fixture") };
+        let intent = DetailNavIntent { scope: nav, target: DetailNavTarget::Comments(target) };
+        let id = nav.focus_id(intent.target);
+        assert_ne!(id, nav.focus_id(DetailNavTarget::Activity(target)));
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            let view = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+            let area = Rect::from_min_size(pos2(24.0, 80.0), vec2(250.0, 1.0));
+            let mut bp = BigPicture::default();
+            // First draw cannot dispatch. Snapshot changes invalidate old A;
+            // only a new press following a full unchanged paint is accepted.
+            for (snapshot, fresh, clip, expected) in [
+                (1, true, view, false), (1, true, view, true),
+                (2, true, view, false), (2, false, view, false),
+                (2, true, view, true),
+                (2, true, Rect::from_min_max(view.min, pos2(640.0, 90.0)), false),
+                (2, true, view, false), (2, true, view, true),
+            ] {
+                let mut output = ctx.run_ui(RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(clip);
+                    bp.focus.current = Some(id);
+                    bp.focus.by_pointer = false;
+                    bp.recording_fresh_a = fresh;
+                    bp.focus.begin(ui, None, fresh);
+                    let (height, opened) = opener(&mut bp, ui, intent, snapshot, area, clip, scale, true);
+                    assert!(height >= 44.0 * scale);
+                    assert!(bp.focus.exists(id));
+                    bp.focus.end(&[id], id);
+                    assert_eq!(opened, expected);
+                });
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w52_detail_thread_touch_cannot_release_on_replacement_snapshot() {
+        let nav = origin();
+        let target = DetailActivityTarget { actor: model::account_to_steam_id(8), event: Id::new("fixture-touch") };
+        let intent = DetailNavIntent { scope: nav, target: DetailNavTarget::Comments(target) };
+        let id = nav.focus_id(intent.target);
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let area = Rect::from_min_size(pos2(24.0, 80.0), vec2(250.0, 1.0));
+        let mut bp = BigPicture::default();
+        let point = pos2(100.0, 110.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        for (snapshot, events, expected) in [
+            (1, vec![], false),
+            (1, vec![egui::Event::PointerMoved(point), click(true)], false),
+            (2, vec![click(false)], false),
+            (2, vec![click(true)], false),
+            (2, vec![click(false)], true),
+        ] {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(view), focused: true, events, ..Default::default() }, |ui| {
+                bp.focus.current = Some(id);
+                bp.focus.begin(ui, None, false);
+                assert_eq!(opener(&mut bp, ui, intent, snapshot, area, view, 1.42, true).1, expected);
+                bp.focus.end(&[id], id);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_detail_thread_scroll_restores_exact_original_and_scales_without_guess() {
+        let mut scroll = Scroller::default();
+        scroll.pos = 176.0;
+        scroll.target = 180.0;
+        let same = restored_scroll(scroll, 1.0, Some(1.0));
+        assert_eq!((same.pos, same.target), (176.0, 180.0));
+        let scaled = restored_scroll(scroll, 1.0, Some(1.5));
+        assert_eq!((scaled.pos, scaled.target), (264.0, 270.0));
+        let unknown = restored_scroll(scroll, 1.0, Some(f32::NAN));
+        assert_eq!((unknown.pos, unknown.target), (176.0, 180.0));
+    }
+
+    #[test]
+    fn w52_detail_thread_never_appends_duplicate_or_zero_comment_identity() {
+        let row = |id| FriendThreadComment { id, author: 7, timestamp: 1, text: "fixture".into() };
+        assert!(can_append(&[row(1), row(2)], &[row(3), row(4)]));
+        assert!(!can_append(&[row(1), row(2)], &[row(2)]));
+        assert!(!can_append(&[row(1)], &[row(3), row(3)]));
+        assert!(!can_append(&[row(1)], &[row(0)]));
+    }
+}

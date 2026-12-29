@@ -1,7 +1,7 @@
 //! Paint-only native status comments. All data/requests belong to the reader.
 use crate::bigpicture::{BigPicture, Frame, focus::Place, paint};
 use client::feed::FriendThreadComment;
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use ui::widgets as w;
 
@@ -50,6 +50,18 @@ pub(in crate::bigpicture) fn draw(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
     stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool,
 ) -> (f32, Option<Action>) {
+    draw_scoped(bp, ui, f, top, scope, revision, stage, rows, has_next, active,
+        |_, _, _, rect, bounds, hit, active, _| active && hit.activated && bounds.contains_rect(rect))
+}
+
+/// The paint-only reader is shared; Detail supplies its stricter fresh
+/// controller/touch witness without changing the existing Home admission.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn draw_scoped(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
+    stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool,
+    mut activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+) -> (f32, Option<Action>) {
     let s = f.s;
     let width = (f.view.width() - 2.0 * f.pad).min(900.0 * s);
     if !width.is_finite() || width <= 0.0 || !s.is_finite() || s <= 0.0 {
@@ -92,13 +104,21 @@ pub(in crate::bigpicture) fn draw(
         } else { None };
     let mut output = None;
     if let Some((action, label)) = control {
-        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * s));
-        let hit = bp.focus.item(ui, scope.with(("thread-button", stage as u8, revision)), rect, bounds, Place::Page);
+        let mut job = egui::text::LayoutJob::simple(label, w::font(19.0 * s), Color32::WHITE,
+            (width - 20.0 * s).max(1.0));
+        job.wrap.break_anywhere = true;
+        let galley = p.layout_job(job);
+        let height = (48.0 * s).max(galley.size().y + 16.0 * s);
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
+        let id = scope.with(("thread-button", stage as u8, revision));
+        let controller = bp.recording_fresh_a && bp.focus.controller_press_on(id)
+            && bp.focus.last_dir.is_none() && !bp.focus.moved;
+        let hit = bp.focus.item(ui, id, rect, if active { bounds } else { Rect::NOTHING }, Place::Page);
         p.rect_filled(rect, CornerRadius::ZERO,
             if hit.focused { Color32::from_rgb(68, 100, 135) } else { Color32::from_rgb(42, 52, 68) });
-        p.text(rect.center(), Align2::CENTER_CENTER, label, w::font(19.0 * s), Color32::WHITE);
+        p.galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
         if hit.focused { bp.focus.ring_around(rect, 0.0); }
-        if active && hit.activated && bounds.contains_rect(rect) { output = Some(action); }
+        if activate(bp, ui, id, rect, bounds, &hit, active, controller) { output = Some(action); }
         y = rect.bottom();
     }
     ((y - top + 36.0 * s).max(f.view.height()), output)

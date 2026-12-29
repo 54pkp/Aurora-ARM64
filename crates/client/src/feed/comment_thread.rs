@@ -159,6 +159,35 @@ impl FriendStatusThread {
         (std::ptr::eq(selected, current) && candidates.next().is_none()).then_some(target)
     }
 
+    /// Native Detail UserNews is an independent source. It must be the exact
+    /// row in the current successful authenticated snapshot, not an invented
+    /// Home Post or a copied/stale event with the same title.
+    pub(crate) fn from_current_detail_activity(
+        view: FriendThreadView, state: &crate::State, selected: &AppUserNewsEvent,
+    ) -> Option<Self> {
+        if view.login_generation != state.launch_epoch || view.link_generation != state.launch_epoch {
+            return None;
+        }
+        state.detail_news_snapshot(selected.app_id, &view.language)?;
+        let target = Self::from_native_post(view, state, selected)?;
+        let rows = state.app_user_news.get(&(target.app, target.view.language.clone()))?
+            .as_ref()?.as_ref().ok()?;
+        // UserNews eventtime is the wire post ID. Even nonidentical payloads
+        // sharing this actor/post locator are ambiguous, not extra targets.
+        let mut candidates = rows.iter().filter(|row| row.actor == target.actor
+            && row.time == u64::from(target.post_id)
+            && matches!(&row.kind, AppUserNewsKind::UserStatus(_)));
+        let current = candidates.next()?;
+        (std::ptr::eq(selected, current) && candidates.next().is_none()).then_some(target)
+    }
+
+    pub(crate) fn still_current_detail_activity(
+        &self, state: &crate::State, post: &AppUserNewsEvent, language: &str,
+    ) -> bool {
+        self.view.language == language
+            && Self::from_current_detail_activity(self.view.clone(), state, post).as_ref() == Some(self)
+    }
+
     pub(crate) fn still_current_home_activity(
         &self, state: &crate::State, post: &super::Post, language: &str,
     ) -> bool {
