@@ -141,28 +141,25 @@ impl Reference {
         rect.top() + 118.0 * u
     }
 
-    /// The switch is a disabled illustration, not a hit target. Keep Aurora's actual
-    /// unsupported status visible and reserve a separate width for it below the title.
+    /// Unsupported streaming is a disclosure, not an Off preference.
+    /// Measure both text blocks at the card's full available width; there is
+    /// no switch illustration, control affordance or reserved hit region.
     pub fn remote_status(self, p: &Painter, at: egui::Pos2, width: f32, status: &str) -> Rect {
         let u = self.unit;
-        let pad = 24.0 * u;
+        let pad = (24.0 * u).min(width * 0.2);
+        let room = (width - 2.0 * pad).max(1.0);
+        let title_color = Color32::from_rgb(220, 222, 223);
         let text_color = Color32::from_rgb(184, 188, 191);
-        let note = layout_wrapped(p, status, w::font(24.0 * u), text_color,
-            (width - 2.0 * pad).max(1.0), 8);
-        let h = (152.0 * u).max(69.0 * u + note.size().y + 20.0 * u);
+        let title = p.layout(t!("Remote Play").to_owned(), w::font(30.0 * u), title_color, room);
+        let note = p.layout(status.to_owned(), w::font(24.0 * u), text_color, room);
+        let note_y = 24.0 * u + title.size().y + 8.0 * u;
+        let h = (152.0 * u).max(note_y + note.size().y + 20.0 * u);
         let r = Rect::from_min_size(at, vec2(width, h));
         if r.intersects(p.clip_rect()) {
             let p = p.with_clip_rect(r.intersect(p.clip_rect()));
             p.rect_filled(r, paint::radius(3.0 * u), Color32::from_rgb(35, 38, 46));
-            let switch_center = pos2(r.right() - 64.0 * u, r.top() + 43.0 * u);
-            let track = Rect::from_center_size(switch_center, vec2(74.0, 41.0) * u);
-            paint::line(&p, pos2(r.left() + pad, switch_center.y), Align2::LEFT_CENTER,
-                t!("Enable Remote Play"), w::font(30.0 * u), Color32::from_rgb(220, 222, 223),
-                (track.left() - r.left() - 2.0 * pad).max(1.0));
-            p.rect_filled(track, paint::radius(21.0 * u), Color32::from_rgb(68, 70, 77));
-            // Deliberately dimmer than an operable Steam switch.
-            p.circle_filled(pos2(track.left() + 20.5 * u, switch_center.y), 20.5 * u, Color32::from_gray(160));
-            p.galley(at + vec2(pad, 69.0 * u), note, text_color);
+            p.galley(at + vec2(pad, 24.0 * u), title, title_color);
+            p.galley(at + vec2(pad, note_y), note, text_color);
         }
         r
     }
@@ -651,6 +648,46 @@ mod tests {
             if value.as_str() == super::super::super::remote_play::settings_short_status() && key == Group::Remote.key()));
         assert!(matches!(Group::Remote.project(remote_rows(), Group::Remote.is_closed(true)).as_slice(),
             [Row::Info { .. }, Row::Button { .. }, Row::Info { .. }]));
+    }
+
+    #[test]
+    fn w52_remote_status_is_a_measured_explanation_without_a_switch() {
+        let ctx = egui::Context::default();
+        let status = "Local feature tags are not a streaming capability. This explanation keeps the actual unsupported state visible at every width.";
+        let title = t!("Remote Play");
+        for unit in [0.85, 1.0, 1.25, 1.42, 1.5] {
+            for width in [220.0, 440.0, 980.0] {
+                let mut card = Rect::NOTHING;
+                let mut frame = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(wide()), ..Default::default() },
+                    |ui| {
+                        card = Reference { unit }.remote_status(ui.painter(), pos2(60.0, 80.0), width, status);
+                    },
+                );
+                frame.textures_delta.clear();
+
+                let text_bounds = |expected: &str| frame.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == expected =>
+                        Some(Rect::from_min_size(t.pos, t.galley.size())),
+                    _ => None,
+                });
+                assert_eq!(card.width(), width);
+                let title_rect = text_bounds(title).expect("explanation title");
+                let note_rect = text_bounds(status).expect("complete explanation");
+                assert!(title_rect.bottom() <= note_rect.top());
+                for rect in [title_rect, note_rect] {
+                    assert!(rect.left() >= card.left() && rect.right() <= card.right() + 0.5);
+                    assert!(rect.top() >= card.top() && rect.bottom() <= card.bottom() + 0.5);
+                }
+                assert!(frame.shapes.iter().all(|shape| match &shape.shape {
+                    egui::Shape::Circle(circle) => !card.contains(circle.center),
+                    egui::Shape::Rect(rect) =>
+                        rect.fill != Color32::from_rgb(68, 70, 77)
+                        || !card.contains(rect.rect.center()),
+                    _ => true,
+                }), "no simulated switch inside explanation card");
+            }
+        }
     }
 
     #[test]
