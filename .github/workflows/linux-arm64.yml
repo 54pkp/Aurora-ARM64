@@ -25,6 +25,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: linux-arm64-${{ github.ref }}-${{ github.sha }}
@@ -32,9 +33,12 @@ concurrency:
 
 jobs:
   steamclient-guest-cache:
+    needs: [promotion-decision]
+    if: always() && !cancelled() && needs.promotion-decision.outputs.reuse != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      candidate: ${{ steps.candidate.outputs.eligible }}
       hit: ${{ steps.lookup.outputs.cache-hit }}
       cache-key: ${{ steps.key.outputs.value }}
       linux-x64-hit: ${{ steps.lookup_linux_x64.outputs.cache-hit }}
@@ -43,6 +47,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Identify full-check integration dispatch
+        id: candidate
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SOURCE_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: python3 -I -B tools/odin3_ci_reuse.py eligible
       - id: key
         name: Compute odin-standalone guest cache keys
         run: |
@@ -67,7 +77,7 @@ jobs:
 
   steamclient-guest:
     needs: [steamclient-guest-cache]
-    if: needs.steamclient-guest-cache.outputs.hit != 'true'
+    if: always() && !cancelled() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest-cache.outputs.hit != 'true' || needs.steamclient-guest-cache.outputs.candidate == 'true')
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -75,6 +85,9 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    outputs:
+      identity: ${{ steps.producer.outputs.identity }}
+      qa0: ${{ steps.qa0.outputs.artifact-id }}:${{ steps.qa0.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -85,6 +98,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
           rustup target add --toolchain stable-x86_64-pc-windows-msvc x86_64-pc-windows-msvc i686-pc-windows-msvc
+      - name: Capture resolved production toolchain and dependency identity
+        id: producer
+        if: github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'int/aurora-')
+        run: python -I -B tools/odin3_ci_reuse.py runtime steamclient-guest
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -136,6 +153,7 @@ jobs:
           enableCrossOsArchive: true
       - name: Upload odin-standalone guest DLL pair
         uses: actions/upload-artifact@v7
+        id: qa0
         with:
           name: odin3-steamclient-guest
           path: |
@@ -147,13 +165,16 @@ jobs:
 
   steamclient-linux-x64:
     needs: [steamclient-guest-cache]
-    if: needs.steamclient-guest-cache.outputs.linux-x64-hit != 'true'
+    if: always() && !cancelled() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest-cache.outputs.linux-x64-hit != 'true' || needs.steamclient-guest-cache.outputs.candidate == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    outputs:
+      identity: ${{ steps.producer.outputs.identity }}
+      qa1: ${{ steps.qa1.outputs.artifact-id }}:${{ steps.qa1.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -162,6 +183,10 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+      - name: Capture resolved production toolchain and dependency identity
+        id: producer
+        if: github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'int/aurora-')
+        run: python -I -B tools/odin3_ci_reuse.py runtime steamclient-linux-x64
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -202,6 +227,7 @@ jobs:
           key: ${{ needs.steamclient-guest-cache.outputs.linux-x64-key }}
       - name: Upload odin-standalone Linux x86_64 steamclient.so
         uses: actions/upload-artifact@v7
+        id: qa1
         with:
           name: odin3-steamclient-linux-x64
           path: |
@@ -212,13 +238,18 @@ jobs:
 
   linux-arm64:
     needs: [steamclient-guest-cache, steamclient-guest, steamclient-linux-x64]
-    if: always() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest.result == 'success' || needs.steamclient-guest.result == 'skipped') && (needs.steamclient-linux-x64.result == 'success' || needs.steamclient-linux-x64.result == 'skipped')
+    if: always() && !cancelled() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest.result == 'success' || needs.steamclient-guest.result == 'skipped') && (needs.steamclient-linux-x64.result == 'success' || needs.steamclient-linux-x64.result == 'skipped')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    outputs:
+      identity: ${{ steps.producer.outputs.identity }}
+      qa2: ${{ steps.qa2.outputs.artifact-id }}:${{ steps.qa2.outputs.artifact-digest }}
+      qa3: ${{ steps.qa3.outputs.artifact-id }}:${{ steps.qa3.outputs.artifact-digest }}
+      qa4: ${{ steps.qa4.outputs.artifact-id }}:${{ steps.qa4.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -264,6 +295,10 @@ jobs:
             dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1
           rustup toolchain install stable --profile minimal
           rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+      - name: Capture resolved production toolchain and dependency identity
+        id: producer
+        if: github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'int/aurora-')
+        run: python -I -B tools/odin3_ci_reuse.py runtime linux-arm64
       - name: Install optional display dependencies
         if: github.event_name == 'workflow_dispatch' && inputs.virtual_displays
         run: sudo apt-get install -y --no-install-recommends dbus-x11 fonts-noto-cjk weston xvfb x11-utils xauth
@@ -485,6 +520,7 @@ jobs:
             --out "$RUNNER_TEMP/odin3-decky-check"
       - name: Upload the independent Decky test for handheld validation
         uses: actions/upload-artifact@v7
+        id: qa3
         with:
           name: Odin3-Decky-Host-Check
           path: |
@@ -550,7 +586,9 @@ jobs:
           EOF
       - name: Verify offline Odin color tables without DRM or a session
         run: python3 -I -B tools/odin3-color-test.py dist/Aurora-Linux-aarch64/aurora
-      - uses: actions/upload-artifact@v7
+      - name: Upload original Aurora-Linux-aarch64
+        uses: actions/upload-artifact@v7
+        id: qa2
         with:
           name: Aurora-Linux-aarch64
           path: |
@@ -582,6 +620,7 @@ jobs:
           sha256sum --check odin3_play_scope.sha256
       - name: Upload the standalone Odin Play scope probe for QA
         uses: actions/upload-artifact@v7
+        id: qa4
         with:
           name: Odin3-Play-Scope
           path: |
@@ -590,18 +629,23 @@ jobs:
           if-no-files-found: error
 
   linux-arm64-tests:
-    needs: []
+    needs: [promotion-decision]
+    if: always() && !cancelled() && needs.promotion-decision.outputs.reuse != 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
       CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "false"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    outputs:
+      identity: ${{ steps.producer.outputs.identity }}
     steps:
       - uses: actions/checkout@v7
+        id: source
         with:
           persist-credentials: false
       - name: Install native build dependencies
+        id: deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -611,49 +655,61 @@ jobs:
             dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1 ffmpeg
           rustup toolchain install stable --profile minimal
           rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+      - name: Capture resolved production toolchain and dependency identity
+        id: producer
+        if: github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'int/aurora-')
+        run: python -I -B tools/odin3_ci_reuse.py runtime linux-arm64-tests
       - uses: Swatinem/rust-cache@v2
         with:
           key: arm64-debug-tests-v2
           cache-on-failure: true
       - name: Check isolated presentation accounting and packaging guards
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         run: |
-          python3 -B tools/test_odin3_progress.py
-          python3 -I -B -m unittest discover -s tools -p test_odin3_compat.py -v
-          python3 tools/odin3-progress.py --check
-          python3 -I -B tools/odin3-core-coverage.py --check
-          python3 -I -B tools/test_odin3_core_results.py
-          python3 -I -B tools/test_odin3_test_target.py
-          python3 -I -B tools/test_odin3_guest_pair.py
-          python3 -I -B tools/test_odin3_guest_source.py
-          python3 -I -B tools/test_odin3_guest_preflight.py
-          python3 -I -B tools/test_odin3_package_guide.py
-          python3 -B tools/test_odin3_hdr_report.py
-          python3 tools/test_odin3_scanout.py
-          python3 tools/test_odin3_panel_report.py
-          python3 -B tools/test_odin3_decky_audit.py
-          python3 -I -B tools/test_odin3_decky_capabilities.py
-          python3 -B tools/test_odin3_decky_preview.py
-          python3 -B tools/test_odin3_compositor_compare.py
-          python3 -B tools/test_odin3_compositor_bench.py
-          python3 -B tools/test_odin3_power_window.py
-          python3 -B tools/test_odin3_virtual_timing.py
-          python3 -B tools/test_odin3_plan.py
-          python3 -B tools/test_odin3_session.py
-          python3 -B tools/test_odin3_clarion.py
-          python3 -B tools/test_odin3_ranking.py
-          python3 -B tools/test_odin3_pilot.py
-          python3 -B tools/test_odin3_bundle_publish.py
-          python3 -I -B tools/test_odin3_client.py
-          python3 -B tools/test_odin3_kwin_cleanup.py
-          python3 -B tools/test_odin3_kwin_seed.py
-          python3 -I -B -X utf8 -m unittest discover -s tools/odin3-virtual-candidates
-          python3 -I -B tools/odin3-decky-keyboard/check.py --check-source
-          python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
-          python3 -I -B -X utf8 -m unittest discover -s tools/odin3-bundle-check
-          python3 -B tools/test_odin3_layer.py
+          failed=0
+          check() { local rc=0; timeout -k 15s 3m "$@" || rc=$?; if ((rc)); then printf '::error::%s (rc=%s)\n' "$*" "$rc"; failed=1; fi; }
+          check python3 -I -B tools/test_odin3_ci_reuse.py
+          check python3 -B tools/test_odin3_progress.py
+          check python3 -I -B -m unittest discover -s tools -p test_odin3_compat.py -v
+          check python3 tools/odin3-progress.py --check
+          check python3 -I -B tools/odin3-core-coverage.py --check
+          check python3 -I -B tools/test_odin3_core_results.py
+          check python3 -I -B tools/test_odin3_test_target.py
+          check python3 -I -B tools/test_odin3_guest_pair.py
+          check python3 -I -B tools/test_odin3_guest_source.py
+          check python3 -I -B tools/test_odin3_guest_preflight.py
+          check python3 -I -B tools/test_odin3_package_guide.py
+          check python3 -B tools/test_odin3_hdr_report.py
+          check python3 tools/test_odin3_scanout.py
+          check python3 tools/test_odin3_panel_report.py
+          check python3 -B tools/test_odin3_decky_audit.py
+          check python3 -I -B tools/test_odin3_decky_capabilities.py
+          check python3 -B tools/test_odin3_decky_preview.py
+          check python3 -B tools/test_odin3_compositor_compare.py
+          check python3 -B tools/test_odin3_compositor_bench.py
+          check python3 -B tools/test_odin3_power_window.py
+          check python3 -B tools/test_odin3_virtual_timing.py
+          check python3 -B tools/test_odin3_plan.py
+          check python3 -B tools/test_odin3_session.py
+          check python3 -B tools/test_odin3_clarion.py
+          check python3 -B tools/test_odin3_ranking.py
+          check python3 -B tools/test_odin3_pilot.py
+          check python3 -B tools/test_odin3_bundle_publish.py
+          check python3 -I -B tools/test_odin3_client.py
+          check python3 -B tools/test_odin3_kwin_cleanup.py
+          check python3 -B tools/test_odin3_kwin_seed.py
+          check python3 -I -B -X utf8 -m unittest discover -s tools/odin3-virtual-candidates
+          check python3 -I -B tools/odin3-decky-keyboard/check.py --check-source
+          check python3 -I -B tools/odin3-decky-keyboard/check.py --self-test
+          check python3 -I -B -X utf8 -m unittest discover -s tools/odin3-bundle-check
+          check python3 -B tools/test_odin3_layer.py
+          exit "$failed"
       - name: Run platform-neutral tests
-        run: cargo test --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper -p voice
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: timeout -k 15s 12m cargo test --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper -p voice
       - name: Verify and configure FFmpeg 8.1.4 SDK for native debug tests
+        id: sdk
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -678,6 +734,7 @@ jobs:
           done
           printf 'AURORA_FFMPEG_SDK=%s\n' "$sdk" >> "$GITHUB_ENV"
       - name: Verify real FFmpeg tools for the recording publication fixture
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -695,6 +752,7 @@ jobs:
           ffmpeg -nostdin -v error -xerror -i "$fixture" -map 0:v:0 -an -f null -
           printf 'Verified real FFmpeg/ffprobe FFV1 fixture: %s\n' "$codec"
       - name: Check shortcut launch, controller UI and local metadata on ARM64
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
         env:
           ODIN3_TEST_PROFILE: debug
         run: |
@@ -704,17 +762,25 @@ jobs:
             -p aurora -p store -p plugins -p video -p ui --lib --bin aurora --no-run \
             --message-format=json-render-diagnostics > "$artifacts"
           rustlib=$(rustc --print target-libdir)
+          failures=0
           checked() {
-            local suite="$1" result
+            local suite="$1" result rc=0 audit=0 budget=3m
             shift
-            result=$(mktemp "$RUNNER_TEMP/odin3-tests.XXXXXX")
+            result=$(mktemp "$RUNNER_TEMP/odin3-tests.XXXXXX") || { failures=1; return 0; }
             if [[ "$suite" == steamclient-standalone ]]; then
-              cargo test --locked "$@" --format pretty --color never | tee "$result"
+              # This lane also builds a separate feature configuration.
+              budget=6m
+              timeout -k 15s "$budget" cargo test --locked "$@" --format pretty --color never | tee "$result" || rc=$?
             else
               LD_LIBRARY_PATH="$PWD/target/debug/deps:$PWD/target/debug:$rustlib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-                python3 -I -B tools/odin3-test-target.py "$artifacts" "$suite" "$@" | tee "$result"
+                timeout -k 15s "$budget" python3 -I -B tools/odin3-test-target.py "$artifacts" "$suite" "$@" | tee "$result" || rc=$?
             fi
-            python3 -I -B tools/odin3-core-results.py "$suite" < "$result"
+            # Always validate the (possibly partial) log. Neither pipeline/timeout nor parser rc can be masked.
+            python3 -I -B tools/odin3-core-results.py "$suite" < "$result" || audit=$?
+            if (( rc || audit )); then
+              printf '::error::suite=%s runner_rc=%s audit_rc=%s\n' "$suite" "$rc" "$audit"
+              failures=1
+            fi
           }
           core_filters=(launch::game_resolution:: w132_ session::odin_stop::tests::w130_ session::qa_verify::tests:: w121_private_parent_ w124_ w127_ launch::wine_version::tests:: launch::tests::w126_lepton_alias_ launch::tests::p04b_lepton_armada_commandline_and_non_windows_compat_pin cm_stagger_tests:: cdn::tests::http_errors_never_retain_manifest_or_chunk_urls cdn::tests::access_denial_stops_failover_but_transport_failures_do_not login_events:: cart_scope:: wishlist_sync:: wishlist_retries_ offline::account_cache_tests:: reconnect_preserves_chat reconnect_preserves_catalog cloud_policy:: cloud::tests::equal_sha_aliases download::tests::manifest_code_ cloud_operations_share_a_lock cloud_pending_marker cloud::tests::cloud_batch_ cloud::tests::pre_overwrite_rollback cloud::tests::stopped_sync_ odin_install:: odin_install_finish:: odin_verify:: manage::tests::move_game_ odin_uri:: odin_storage:: download::odin:: download::failure:: download::held:: download::auto_guard:: collections::local:: odin_preflight_ odin_stop:: non_steam_ steam_handoff_ game_language_ launch_host_policy_ proton_architecture_ odin_scope_ odin_tracking:: odin_observer::integration:: odin_display:: odin_turnip:: pads::inspection:: pads::tests::build_live_input pads::platform::fallback_identity_survives_reorder pads::platform::fallback_read_distinguishes_idle_from_lost_input tests::scans_soundtracks_from_music_and_games_from_common tests::common_directory_stays_authoritative_when_music_directory_exists_too \
             login_wait_tests:: login_owner_must_match reconnect_survives_other_commands offline_totals_survive_reconnection \
@@ -832,7 +898,9 @@ jobs:
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
           checked video -p video --lib -- live::tests::broadcast_ checks_probe_exit empty_decode_cannot_loop requires_media_segments local_playback::tests::w52_retired_decode_error_cannot_fail_a_successor_seek
           checked steamclient-standalone -p steamclient --features odin-standalone --lib -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
+          exit "$failures"
       - name: Test the four pure Odin Play scope policies
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -843,11 +911,244 @@ jobs:
             tests::w121_rust_scope_seed_tree_and_lock_policy_rejects_non_fixture
           )
           log="$RUNNER_TEMP/odin3-play-scope-tests.log"
-          cargo test --locked -p client --example odin3_play_scope -- --test-threads=1 --exact "${cases[@]}" | tee "$log"
+          timeout -k 15s 8m cargo test --locked -p client --example odin3_play_scope -- --test-threads=1 --exact "${cases[@]}" | tee "$log"
           for case_name in "${cases[@]}"; do
             grep -Fxq "test $case_name ... ok" "$log"
           done
           grep -Fq 'test result: ok. 4 passed; 0 failed; 0 ignored;' "$log"
-      # The resume fixture runs offline, after the workspace tests populate Cargo's registry.
+      # Run even after unrelated failures, using the existing offline/private fixture.
       - name: Exercise suspend and resume with a private D-Bus peer
-        run: python3 -B tools/test_odin3_resume.py
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: timeout -k 15s 6m python3 -B tools/test_odin3_resume.py
+
+  promotion-source:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/linux-arm64' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    continue-on-error: true
+    outputs:
+      proof: ${{ steps.prove.outputs.proof }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the original dispatch and immutable archive bytes
+        id: prove
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout -k 5s 7m python3 -I -B tools/odin3_ci_reuse.py lookup
+
+  promotion-probe-steamclient-guest:
+    needs: [promotion-source]
+    if: needs.promotion-source.outputs.proof != ''
+    runs-on: windows-latest
+    timeout-minutes: 12
+    continue-on-error: true
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    outputs:
+      identity: ${{ steps.probe.outputs.identity }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust MSVC targets for odin-standalone guest DLLs
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup target add --toolchain stable-x86_64-pc-windows-msvc x86_64-pc-windows-msvc i686-pc-windows-msvc
+      - name: Measure actual inputs without compiling or packaging
+        id: probe
+        run: python -I -B tools/odin3_ci_reuse.py runtime steamclient-guest
+      - if: ${{ false }}
+        uses: Swatinem/rust-cache@v2
+      - if: ${{ false }}
+        uses: actions/cache/save@v4
+        with:
+          key: unused-promotion-probe
+          path: .github/workflows/linux-arm64.yml
+      - if: ${{ false }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: .github/workflows/linux-arm64.yml
+
+  promotion-probe-steamclient-linux-x64:
+    needs: [promotion-source]
+    if: needs.promotion-source.outputs.proof != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    continue-on-error: true
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    outputs:
+      identity: ${{ steps.probe.outputs.identity }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain for Linux x86_64 steamclient.so
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+      - name: Measure actual inputs without compiling or packaging
+        id: probe
+        run: python -I -B tools/odin3_ci_reuse.py runtime steamclient-linux-x64
+      - if: ${{ false }}
+        uses: Swatinem/rust-cache@v2
+      - if: ${{ false }}
+        uses: actions/cache/save@v4
+        with:
+          key: unused-promotion-probe
+          path: .github/workflows/linux-arm64.yml
+      - if: ${{ false }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: .github/workflows/linux-arm64.yml
+
+  promotion-probe-linux-arm64:
+    needs: [promotion-source]
+    if: needs.promotion-source.outputs.proof != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    continue-on-error: true
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    outputs:
+      identity: ${{ steps.probe.outputs.identity }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libssl-dev libgtk-3-dev libxdo-dev \
+            libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libdrm-dev \
+            libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
+            dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1
+          rustup toolchain install stable --profile minimal
+          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+      - name: Measure actual inputs without compiling or packaging
+        id: probe
+        run: python -I -B tools/odin3_ci_reuse.py runtime linux-arm64
+      - if: ${{ false }}
+        uses: Swatinem/rust-cache@v2
+      - if: ${{ false }}
+        uses: actions/cache/restore@v4
+        with:
+          key: unused-promotion-probe
+          path: .github/workflows/linux-arm64.yml
+      - if: ${{ false }}
+        uses: actions/download-artifact@v8
+      - if: ${{ false }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: .github/workflows/linux-arm64.yml
+
+  promotion-probe-linux-arm64-tests:
+    needs: [promotion-source]
+    if: needs.promotion-source.outputs.proof != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    continue-on-error: true
+    env:
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "false"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    outputs:
+      identity: ${{ steps.probe.outputs.identity }}
+    steps:
+      - uses: actions/checkout@v7
+        id: source
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        id: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build lld pkg-config libssl-dev libgtk-3-dev libxdo-dev \
+            libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libdrm-dev \
+            libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
+            dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1 ffmpeg
+          rustup toolchain install stable --profile minimal
+          rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
+      - name: Measure actual inputs without compiling or packaging
+        id: probe
+        run: python -I -B tools/odin3_ci_reuse.py runtime linux-arm64-tests
+      - if: ${{ false }}
+        uses: Swatinem/rust-cache@v2
+
+  promotion-decision:
+    needs: [promotion-source, promotion-probe-steamclient-guest, promotion-probe-steamclient-linux-x64, promotion-probe-linux-arm64, promotion-probe-linux-arm64-tests]
+    if: >-
+      always() && !cancelled() && needs.promotion-source.outputs.proof != '' &&
+      needs.promotion-probe-steamclient-guest.result == 'success' &&
+      needs.promotion-probe-steamclient-linux-x64.result == 'success' &&
+      needs.promotion-probe-linux-arm64.result == 'success' &&
+      needs.promotion-probe-linux-arm64-tests.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    continue-on-error: true
+    outputs:
+      reuse: ${{ steps.decide.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Link proven original QA artifacts, or leave all full jobs enabled
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_PROOF: ${{ needs.promotion-source.outputs.proof }}
+          CURRENT_RUNTIME: >-
+            {"steamclient-guest":"${{ needs.promotion-probe-steamclient-guest.outputs.identity }}","steamclient-linux-x64":"${{ needs.promotion-probe-steamclient-linux-x64.outputs.identity }}","linux-arm64":"${{ needs.promotion-probe-linux-arm64.outputs.identity }}","linux-arm64-tests":"${{ needs.promotion-probe-linux-arm64-tests.outputs.identity }}"}
+        run: python3 -I -B tools/odin3_ci_reuse.py decide
+
+  promotion-record:
+    needs: [steamclient-guest-cache, steamclient-guest, steamclient-linux-x64, linux-arm64, linux-arm64-tests]
+    if: >-
+      always() && !cancelled() && needs.steamclient-guest-cache.outputs.candidate == 'true' &&
+      needs.steamclient-guest-cache.result == 'success' &&
+      needs.steamclient-guest.result == 'success' &&
+      needs.steamclient-linux-x64.result == 'success' &&
+      needs.linux-arm64.result == 'success' &&
+      needs.linux-arm64-tests.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Bind source identity to original upload receipts
+        id: record
+        env:
+          SOURCE_ACTOR_ID: ${{ github.actor_id }}
+          SOURCE_INPUTS: ${{ toJSON(github.event.inputs) }}
+          SOURCE_RUNTIME: >-
+            {"steamclient-guest":"${{ needs.steamclient-guest.outputs.identity }}","steamclient-linux-x64":"${{ needs.steamclient-linux-x64.outputs.identity }}","linux-arm64":"${{ needs.linux-arm64.outputs.identity }}","linux-arm64-tests":"${{ needs.linux-arm64-tests.outputs.identity }}"}
+          SOURCE_ARTIFACTS: >-
+            {"odin3-steamclient-guest":"${{ needs.steamclient-guest.outputs.qa0 }}","odin3-steamclient-linux-x64":"${{ needs.steamclient-linux-x64.outputs.qa1 }}","Aurora-Linux-aarch64":"${{ needs.linux-arm64.outputs.qa2 }}","Odin3-Decky-Host-Check":"${{ needs.linux-arm64.outputs.qa3 }}","Odin3-Play-Scope":"${{ needs.linux-arm64.outputs.qa4 }}"}
+        run: python3 -I -B tools/odin3_ci_reuse.py record
+      - name: Upload provenance for this full dispatch
+        if: steps.record.outputs.recorded == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Odin3-CI-Provenance-v1
+          path: ${{ runner.temp }}/provenance.json
+          retention-days: 1
+          if-no-files-found: error
