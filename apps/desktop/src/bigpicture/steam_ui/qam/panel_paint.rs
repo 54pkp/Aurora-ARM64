@@ -1049,7 +1049,7 @@ pub fn paint_qam_section_header(p: &Painter, rect: Rect, title: &str, scale: f32
     paint_qam_section_header_tinted(p, rect, title, QamPalette::SECTION_HEADER_INK, scale);
 }
 
-fn paint_qam_section_header_tinted(p: &Painter, rect: Rect, title: &str, color: Color32, scale: f32) {
+pub(super) fn paint_qam_section_header_tinted(p: &Painter, rect: Rect, title: &str, color: Color32, scale: f32) {
     let clip = rect.intersect(p.clip_rect());
     if !clip.is_positive() {
         return;
@@ -1079,7 +1079,7 @@ fn paint_qam_section_header_tinted(p: &Painter, rect: Rect, title: &str, color: 
     sp.galley(pos2(rect.left() + inset, y), galley, color);
 }
 
-fn paint_row_separator(p: &Painter, content_span_x: Rangef, y: f32, scale: f32) {
+pub(super) fn paint_row_separator(p: &Painter, content_span_x: Rangef, y: f32, scale: f32) {
     let ppp = p.ctx().pixels_per_point().max(1.0);
     // SteamOS CSS `border-bottom: 1px solid rgba(255,255,255,0.10)` snaps to integer
     // physical pixel rows (1 or 2 crisp physical px at DPR 1.42, zero half-alpha AA fringes).
