@@ -29,7 +29,25 @@
         && !bp.stack.is_empty() && parent_scroll.0.is_finite() && parent_scroll.1.is_finite()
         && parent_scroll.0 >= 0.0 && parent_scroll.1 >= 0.0;
     let retire_link_focus = !configurator_available && bp.focus.current == Some(origin);
-    let link_scope = preference_key.filter(|_| configurator_available && current_inputs
+    let (connections, devices) = if policy_access {
+        let pads = bp.pads;
+        let (observed, settled) = bp.settings.observe_controllers(pads, ui.ctx());
+        // The ordinary sampler already schedules its reconnect burst. Once
+        // stable, a same-count device swap still needs a new render to reach
+        // that sampler's existing 3s stale check even with no user input.
+        if settled {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(3_100));
+        }
+        // Same-family replacements need not change the counts. Keep only
+        // a transient gesture stamp, excluding live axes and battery state.
+        let devices = observed.controllers.iter().fold(Id::new((pads, settled, observed.backend)),
+            |stamp, pad| stamp.with((pad.backend, &pad.id, pad.vendor_id, pad.product_id, pad.slot)));
+        (property_connection_status(Some((observed, settled))), Some(devices))
+    } else {
+        (property_connection_status(None), None)
+    };
+    let controller_scope = preference_key.map(|key| key.with((devices, connections)));
+    let link_scope = controller_scope.filter(|_| configurator_available && current_inputs
         && !ui.ctx().will_discard());
     let mut restoring_outer = false;
     let mut configuration_activated = false;
@@ -133,110 +151,106 @@
         bp.focus.by_pointer = false;
         bp.focus.set_first_page_entry(false);
     }
-    let note = reason.unwrap_or(restart);
-    let card_chrome = odin_body || reason.is_some();
-    let label_size = SpTypography::FIELD_LABEL * s;
-    let fonts = [
-        if card_chrome { w::font(label_size) } else { w::font_medium(label_size) },
-        w::font(SpTypography::FIELD_DESC * s),
-        w::font(if card_chrome { label_size } else { SpTypography::ACTIVITY_META * s }),
-    ];
-    let stacked = stacked_property_controller(ui.painter(), [&override_title, note, ctrl_label],
-        fonts, width, s, card_chrome);
-    let normal_h = if odin_body { card_detail_h } else { row_h };
-    let h = stacked.as_ref().map_or(normal_h, |layout| layout.height.max(normal_h));
-    let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-    y += h + if odin_body { card_gap } else { 0.0 };
-    let input_scope = preference_key.filter(|_| reason.is_none() && current_inputs && !restoring_outer)
-        .map(|key| key.with(override_mode));
-    let steam_input_act = guarded_complete_property_row(ui, &mut bp.focus, steam_input_id,
-        r, clip, input_scope, |ui, focus| {
-        if let Some(layout) = stacked {
-            let hit = reason.is_none().then(|| focus.item(ui, steam_input_id, r, clip, Place::Page));
-            let focused = hit.as_ref().is_some_and(|hit| hit.focused);
-            let activated = hit.as_ref().is_some_and(|hit| hit.activated);
-            record_qa_focus_label(steam_input_id, r, clip, focused, &override_title);
-            if focused { focus.hide_ring(); }
-            if let Some(resp) = hit.and_then(|hit| hit.response) {
-                resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            }
-            let visible = r.intersect(clip).intersect(ui.clip_rect());
-            if visible.is_positive() {
-                let p = ui.painter().with_clip_rect(visible);
-                let cr = primitives::corner_radius(2.0 * s);
-                let fill = match (card_chrome, focused) {
-                    (true, true) => SpPalette::SETTINGS_FOCUS_END,
-                    (true, false) => SpPalette::GREYNEUTRAL_6,
-                    (false, true) => SpPalette::GREYNEUTRAL_8,
-                    (false, false) => Color32::TRANSPARENT,
-                };
-                p.rect_filled(r, cr, fill);
-                if !card_chrome {
-                    p.line_segment([r.left_bottom(), r.right_bottom()],
-                        Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
-                }
-                let high_contrast = ui.ctx().data(|d|
-                    d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
-                if focused && high_contrast {
-                    p.rect_stroke(r, cr, Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
-                        egui::StrokeKind::Inside);
-                }
-                let well = layout.well.translate(r.min.to_vec2());
-                let well_fill = if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(0x44, 0x46, 0x4d) };
-                let well_ink = if focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
-                let title_ink = if focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
-                let note_ink = if focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 };
-                p.rect_filled(well, cr, well_fill);
-                let [title, note, value] = layout.text;
-                p.galley(r.min + vec2(layout.x, layout.title_y), title, title_ink);
-                p.galley(r.min + vec2(layout.x, layout.note_y), note, note_ink);
-                p.galley(pos2(well.left() + layout.well_pad, well.center().y - value.size().y * 0.5),
-                    value, well_ink);
-                if reason.is_none() {
-                    let glyph = layout.chevron;
-                    let tip = pos2(well.right() - layout.well_pad - glyph, well.center().y);
-                    p.add(egui::Shape::convex_polygon(vec![
-                        tip + vec2(-glyph, -glyph * 0.45), tip + vec2(glyph, -glyph * 0.45),
-                        tip + vec2(0.0, glyph * 0.55),
-                    ], well_ink, Stroke::NONE));
-                }
-            }
-            activated
-        } else if let Some(reason) = reason {
-            paint_readonly_property_preference(ui, focus, steam_input_id, r, clip, false, |ui, focus| {
-                paint_properties_card_dropdown(ui, focus, steam_input_id, r, clip,
-                    &override_title, Some(reason), ctrl_label, s);
-            });
-            false
-        } else if odin_body {
-            paint_properties_card_dropdown(ui, focus, steam_input_id, r, clip,
-                &override_title, Some(restart), ctrl_label, s)
-        } else {
-            primitives::sp_row_action(ui, focus, steam_input_id, r, clip,
-                &override_title, Some(restart), Some(ctrl_label), false, s).activated
+    let selector = |ui: &mut Ui, focus: &mut Focus, row_id: Id, top: f32, card_h: f32,
+                    title: &str, subtitle: Option<&str>, value: &str, reason: Option<&str>,
+                    input_scope: Option<Id>| {
+        if reason.is_some() && focus.current == Some(row_id) {
+            focus.take_press();
+            focus.current = None;
         }
-    });
+        let note = reason.or(subtitle).unwrap_or_default();
+        let card_chrome = odin_body || reason.is_some();
+        let label_size = SpTypography::FIELD_LABEL * s;
+        let fonts = [
+            if card_chrome { w::font(label_size) } else { w::font_medium(label_size) },
+            w::font(SpTypography::FIELD_DESC * s),
+            w::font(if card_chrome { label_size } else { SpTypography::ACTIVITY_META * s }),
+        ];
+        let stacked = stacked_property_controller(ui.painter(), [title, note, value],
+            fonts, width, s, card_chrome);
+        let normal_h = if odin_body { card_h } else { row_h };
+        let h = stacked.as_ref().map_or(normal_h, |layout| layout.height.max(normal_h));
+        let r = Rect::from_min_size(pos2(left, top), vec2(width, h));
+        let hit_rect = properties_customization::selector_hit_rect(
+            r, stacked.as_ref().map(|layout| layout.well), clip.intersect(ui.clip_rect()));
+        let activated = guarded_complete_property_row(ui, focus, row_id,
+            hit_rect, clip, input_scope, |ui, focus| {
+            if let Some(layout) = stacked {
+                let hit = reason.is_none().then(|| focus.item(ui, row_id, hit_rect, clip, Place::Page));
+                let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+                let activated = hit.as_ref().is_some_and(|hit| hit.activated);
+                record_qa_focus_label(row_id, hit_rect, clip, focused, title);
+                if focused { focus.hide_ring(); }
+                if let Some(resp) = hit.and_then(|hit| hit.response) {
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+                let visible = r.intersect(clip).intersect(ui.clip_rect());
+                if visible.is_positive() {
+                    let p = ui.painter().with_clip_rect(visible);
+                    let cr = primitives::corner_radius(2.0 * s);
+                    let fill = match (card_chrome, focused) {
+                        (true, true) => SpPalette::SETTINGS_FOCUS_END,
+                        (true, false) => SpPalette::GREYNEUTRAL_6,
+                        (false, true) => SpPalette::GREYNEUTRAL_8,
+                        (false, false) => Color32::TRANSPARENT,
+                    };
+                    p.rect_filled(r, cr, fill);
+                    if !card_chrome {
+                        p.line_segment([r.left_bottom(), r.right_bottom()],
+                            Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
+                    }
+                    let high_contrast = ui.ctx().data(|d|
+                        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+                    if focused && high_contrast {
+                        p.rect_stroke(r, cr, Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+                            egui::StrokeKind::Inside);
+                    }
+                    let well = layout.well.translate(r.min.to_vec2());
+                    let well_fill = if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(0x44, 0x46, 0x4d) };
+                    let well_ink = if focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
+                    let title_ink = if focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+                    let note_ink = if focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 };
+                    p.rect_filled(well, cr, well_fill);
+                    let [title, note, value] = layout.text;
+                    p.galley(r.min + vec2(layout.x, layout.title_y), title, title_ink);
+                    p.galley(r.min + vec2(layout.x, layout.note_y), note, note_ink);
+                    p.galley(pos2(well.left() + layout.well_pad, well.center().y - value.size().y * 0.5),
+                        value, well_ink);
+                    if reason.is_none() {
+                        let glyph = layout.chevron;
+                        let tip = pos2(well.right() - layout.well_pad - glyph, well.center().y);
+                        p.add(egui::Shape::convex_polygon(vec![
+                            tip + vec2(-glyph, -glyph * 0.45), tip + vec2(glyph, -glyph * 0.45),
+                            tip + vec2(0.0, glyph * 0.55),
+                        ], well_ink, Stroke::NONE));
+                    }
+                }
+                activated
+            } else if let Some(reason) = reason {
+                paint_properties_card_dropdown_mode(ui, focus, row_id, r, clip,
+                    title, Some(reason), value, false, s);
+                false
+            } else if odin_body {
+                paint_properties_card_dropdown(ui, focus, row_id, r, clip,
+                    title, subtitle, value, s)
+            } else {
+                primitives::sp_row_action(ui, focus, row_id, r, clip,
+                    title, subtitle, Some(value), false, s).activated
+            }
+        });
+        (activated, r.bottom())
+    };
+    let input_scope = controller_scope.filter(|_| reason.is_none() && current_inputs && !restoring_outer)
+        .map(|key| key.with(override_mode));
+    let (steam_input_act, bottom) = selector(ui, &mut bp.focus, steam_input_id, y, card_detail_h,
+        &override_title, Some(restart), ctrl_label, reason, input_scope);
+    y = bottom + if odin_body { card_gap } else { 0.0 };
     if steam_input_act {
         active_dropdown = Some(PropertiesDropdownKind::SteamInput);
         ui.ctx().request_repaint();
     }
 
     let globals = settings.as_ref().map(|v| &v.families);
-    let connections = if policy_access {
-        let pads = bp.pads;
-        let (observed, settled) = bp.settings.observe_controllers(pads, ui.ctx());
-        // The ordinary sampler already schedules its reconnect burst. Once
-        // stable, a same-count device swap still needs a new render to reach
-        // that sampler's existing 3s stale check even with no user input.
-        if settled {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(3_100));
-        }
-        property_connection_status(Some((observed, settled)))
-    } else {
-        property_connection_status(None)
-    };
-
-
     // The existing overview cache remains the source for the mapped rows.
     // Only the new Steam row uses the passive producer witness; rereading the
     // overview cache cannot extend the life of a physical connection report.
@@ -294,10 +308,10 @@
         }
     }
 
-    let steam_status_key = Id::unique("properties-steam-controller-status");
+    let steam_status_key = Id::unique(("properties-steam-controller-status", ui.ctx().viewport_id()));
     let steam_connection = if policy_access {
         let scope = steam_status_key.with((properties_owner, f.app.state.launch_epoch, id,
-            bp.page_focus_epoch, bp.page_since.to_bits()));
+            bp.page_focus_epoch, bp.page_since.to_bits(), devices));
         let now = Instant::now();
         let current = ui.ctx().data(|d| d.get_temp::<Arc<SteamStatusWatch>>(steam_status_key));
         let result = current.as_ref().filter(|watch| watch.scope == scope)
@@ -412,35 +426,18 @@
         let painted_target = (target_value, target_detail.clone());
         let before_target = game_input::per_game_virtual_target_override(id);
         let native_access = preference_key.is_some() && policy_access && !busy;
-        let native_scope = preference_key.filter(|_| native_access && !focus_rebased
-            && !retired_dropdown && !controller_handoff && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y);
+        let native_scope = controller_scope.filter(|_| native_access && current_inputs
+            && !restoring_outer && !ui.ctx().will_discard());
         let target_id = Id::unique(("properties-controller-target", id));
         // Keep app/visit/geometry from the parent gesture, and distinguish
         // inherit from an explicit target even if their rendered labels match.
         let target_scope = native_scope.map(|key|
             key.with(("native-target", before_target, target_value, &target_detail)));
-        let target_act = if !native_access {
-            let h = if odin_body { card_detail_h } else { row_h };
-            let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-            y += h;
-            ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(target_id.with("complete-row-input")));
-            paint_locked_property(ui, &mut bp.focus, target_id,
-                r, clip, t!("Virtual controller target"), if busy { t!("Busy") } else { t!("Not verified") }, odin_body, s);
-            false
-        } else {
-            let h = if odin_body { card_single_h } else { row_h };
-            let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-            y += h;
-            guarded_complete_property_row(ui, &mut bp.focus, target_id, r, clip, target_scope, |ui, focus| {
-                if odin_body {
-                    paint_properties_card_dropdown(ui, focus, target_id, r, clip,
-                        t!("Virtual controller target"), None, target_value, s)
-                } else {
-                    primitives::sp_row_action(ui, focus, target_id, r, clip, t!("Virtual controller target"),
-                        None, Some(target_value), false, s).activated
-                }
-            })
-        };
+        let native_reason = (!native_access).then(|| if busy { t!("Busy") } else { t!("Not verified") });
+        let (target_act, bottom) = selector(ui, &mut bp.focus, target_id, y,
+            if native_access { card_single_h } else { card_detail_h },
+            t!("Virtual controller target"), None, target_value, native_reason, target_scope);
+        y = bottom;
         // The target ID, capabilities and failure text are not an action or a
         // narrow dropdown value. Measure every wrapped row, even when scrolled
         // off-screen, so the next control and content height follow the text.
@@ -472,28 +469,10 @@
         let face_id = Id::unique(("properties-controller-face", id));
         let face_scope = native_scope.map(|key|
             key.with(("native-face", face, before_face_override, face_label)));
-        let face_act = if !native_access {
-            let h = if odin_body { card_detail_h } else { row_h };
-            let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-            y += h + if odin_body { card_gap } else { 0.0 };
-            ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(face_id.with("complete-row-input")));
-            paint_locked_property(ui, &mut bp.focus, face_id,
-                r, clip, t!("Controller button labels"), if busy { t!("Busy") } else { t!("Not verified") }, odin_body, s);
-            false
-        } else {
-            let h = if odin_body { card_detail_h } else { row_h };
-            let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-            y += h + if odin_body { card_gap } else { 0.0 };
-            guarded_complete_property_row(ui, &mut bp.focus, face_id, r, clip, face_scope, |ui, focus| {
-                if odin_body {
-                    paint_properties_card_dropdown(ui, focus, face_id, r, clip, t!("Controller button labels"),
-                        override_face.then(|| t!("Per-game override")), face_label, s)
-                } else {
-                    primitives::sp_row_action(ui, focus, face_id, r, clip, t!("Controller button labels"),
-                        override_face.then(|| t!("Per-game override")), Some(face_label), false, s).activated
-                }
-            })
-        };
+        let (face_act, bottom) = selector(ui, &mut bp.focus, face_id, y, card_detail_h,
+            t!("Controller button labels"), override_face.then(|| t!("Per-game override")),
+            face_label, native_reason, face_scope);
+        y = bottom + if odin_body { card_gap } else { 0.0 };
         if face_act && !busy {
             if game_input::virtual_face_layout(id) != face
                 || client::device_emulation::effective_policy(id).face_layout != before_face_override
