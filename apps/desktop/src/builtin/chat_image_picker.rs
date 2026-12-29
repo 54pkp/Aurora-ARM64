@@ -20,6 +20,47 @@ enum PickerIntent {
     Row { is_file: bool, path: PathBuf },
 }
 
+enum PickerTarget {
+    Image(PathBuf),
+    Folder(PathBuf),
+    StaleFile,
+}
+
+impl PickerIntent {
+    fn resolve(self, is_file: impl Fn(&Path) -> bool) -> PickerTarget {
+        match self {
+            Self::Address(path) if is_image(&path) && is_file(&path) => PickerTarget::Image(path),
+            Self::Row { is_file: true, path } if is_image(&path) && is_file(&path) => {
+                PickerTarget::Image(path)
+            }
+            Self::Row { is_file: true, .. } => PickerTarget::StaleFile,
+            Self::Address(path) | Self::Row { path, .. } => PickerTarget::Folder(path),
+        }
+    }
+}
+
+fn picker_path_key(path: &Path, is_file: bool) -> Id {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::LazyLock;
+
+    // Hash the exact path and kind before egui can record the salt's Debug form.
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    Id::new(HASHER.hash_one((path, is_file)))
+}
+
+fn picker_row(ui: &mut Ui, t: &Theme, picker: Id, path: &Path, is_file: bool) -> egui::Response {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let icon = if is_file { icons::IMAGE } else { icons::FOLDER };
+    let label = w::text(format!("{icon}  {name}"), 13.0, t.text);
+    let id = picker.with(("row", picker_path_key(path, is_file)));
+    // An explicit child ID keeps the Button's actual interaction ID independent
+    // of show_rows' auto-ID position, including after a directory refresh.
+    ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+        ui.add(egui::Button::new(label).frame(false).truncate().min_size(vec2(0.0, 28.0)))
+            .on_hover_text(name.as_ref())
+    }).inner
+}
+
 pub(super) enum PickerOutcome {
     Pending(ImagePicker),
     Picked(PathBuf),
@@ -129,28 +170,12 @@ impl ImagePicker {
             }
 
             let selected = egui::ScrollArea::vertical()
-                .id_salt(&self.directory)
+                .id_salt(picker_path_key(&self.directory, false))
                 .max_height((size.y - 180.0).clamp(60.0, 280.0))
                 .show_rows(ui, 28.0, self.entries.len(), |ui, rows| {
                     let mut selected = None;
                     for (is_file, path) in &self.entries[rows] {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        let icon = if *is_file {
-                            icons::IMAGE
-                        } else {
-                            icons::FOLDER
-                        };
-                        let label = w::text(format!("{icon}  {name}"), 13.0, t.text);
-                        if ui
-                            .add(
-                                egui::Button::new(label)
-                                    .frame(false)
-                                    .truncate()
-                                    .min_size(vec2(0.0, 28.0)),
-                            )
-                            .on_hover_text(name.as_ref())
-                            .clicked()
-                        {
+                        if picker_row(ui, t, id, path, *is_file).clicked() {
                             selected = Some((*is_file, path.clone()));
                         }
                     }
@@ -165,18 +190,28 @@ impl ImagePicker {
         // Always observe dismissal, even with a candidate from the address
         // field or a row. A cancel never returns a file or opens a directory.
         let dismissed = modal.should_close();
-        match picker_intent(cancel, dismissed, modal.inner) {
-            Err(()) => PickerOutcome::Canceled,
-            Ok(Some(PickerIntent::Address(path))) if is_image(&path) && path.is_file() =>
-                PickerOutcome::Picked(path),
-            Ok(Some(PickerIntent::Row { is_file: true, path })) =>
-                PickerOutcome::Picked(path),
-            Ok(Some(PickerIntent::Address(path) | PickerIntent::Row { path, .. })) => {
+        let target = match picker_intent(cancel, dismissed, modal.inner) {
+            Err(()) => return PickerOutcome::Canceled,
+            Ok(None) => return PickerOutcome::Pending(self),
+            Ok(Some(intent)) => intent.resolve(Path::is_file),
+        };
+        match target {
+            PickerTarget::Image(path) => PickerOutcome::Picked(path),
+            PickerTarget::Folder(path) => {
                 self.open(path);
                 ctx.request_repaint();
                 PickerOutcome::Pending(self)
             }
-            Ok(None) => PickerOutcome::Pending(self),
+            PickerTarget::StaleFile => {
+                // The directory snapshot is not a current claim that a file
+                // still exists. Refresh the rows without staging an attachment.
+                self.open(self.directory.clone());
+                if self.error.is_none() {
+                    self.error = Some(t!("Image is no longer available").to_string());
+                }
+                ctx.request_repaint();
+                PickerOutcome::Pending(self)
+            }
         }
     }
 }
@@ -207,6 +242,59 @@ mod tests {
             picker_intent(false, false, Some(PickerIntent::Address(path()))),
             Ok(Some(PickerIntent::Address(_)))
         ));
+    }
+
+    #[test]
+    fn listed_image_must_still_be_a_file_before_it_can_open_the_review() {
+        let path = PathBuf::from("synthetic fixture/image.WEBP");
+        let row = || PickerIntent::Row { is_file: true, path: path.clone() };
+        let address = || PickerIntent::Address(path.clone());
+
+        assert!(matches!(row().resolve(|_| false), PickerTarget::StaleFile));
+        assert!(matches!(row().resolve(|candidate| candidate == path.as_path()),
+            PickerTarget::Image(selected) if selected == path));
+        assert!(matches!(address().resolve(|_| true),
+            PickerTarget::Image(selected) if selected == path));
+        assert!(matches!(address().resolve(|_| false),
+            PickerTarget::Folder(selected) if selected == path));
+        assert!(matches!(PickerIntent::Row {
+            is_file: false, path: path.clone(),
+        }.resolve(|_| panic!("folder rows must not be promoted to images")),
+            PickerTarget::Folder(selected) if selected == path));
+        assert!(matches!(PickerIntent::Row {
+            is_file: true, path: PathBuf::from("synthetic.txt"),
+        }.resolve(|_| true), PickerTarget::StaleFile));
+    }
+
+    #[test]
+    fn picker_row_identity_does_not_follow_a_reused_list_position() {
+        let left = Path::new("left/synthetic.png");
+        let right = Path::new("right/synthetic.png");
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let picker = Id::new("synthetic-picker");
+        let mut previous = None;
+        let mut reordered = None;
+        let mut other_kind = None;
+        let mut other_picker = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            previous = Some([left, right].map(|path| picker_row(ui, &theme, picker, path, true).id));
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            reordered = Some([right, left].map(|path| picker_row(ui, &theme, picker, path, true).id));
+            other_kind = Some(picker_row(ui, &theme, picker, left, false).id);
+            other_picker = Some(picker_row(ui, &theme, picker.with("other"), left, true).id);
+        });
+        out.textures_delta.clear();
+        let previous = previous.unwrap();
+        let reordered = reordered.unwrap();
+
+        assert_eq!(previous[1], reordered[0]);
+        assert_eq!(previous[0], reordered[1]);
+        assert_ne!(previous[0], reordered[0]);
+        assert_ne!(Some(previous[0]), other_kind);
+        assert_ne!(Some(previous[0]), other_picker);
     }
 
     #[test]
