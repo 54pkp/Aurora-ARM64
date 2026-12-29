@@ -14,6 +14,9 @@ const MAX_LABEL_BYTES: usize = 512;
 // Coalesce when replacing pending/active speech; an idle first focus
 // is still ready immediately. Active speech is revoked at once.
 const FOCUS_SETTLE: Duration = Duration::from_millis(75);
+// A focus announcement is transient. A blocked probe, old child drain or
+// slow backend launch must not start speaking that same label much later.
+const MAX_HANDOFF_AGE: Duration = Duration::from_millis(500);
 const MISSING_BACKEND_REPROBE: Duration = Duration::from_secs(1);
 
 // The existing process-wide wake epoch is a second fence independent of
@@ -46,6 +49,7 @@ enum Work {
 struct Utterance {
     generation: u64,
     ready_at: Instant,
+    expires_at: Instant,
     text: String,
     settings: ReaderSettings,
     language: i18n::Lang,
@@ -236,6 +240,7 @@ impl Mailbox {
         self.pending = Some(Utterance {
             generation: self.generation,
             ready_at: if replacing { now + FOCUS_SETTLE } else { now },
+            expires_at: now + MAX_HANDOFF_AGE,
             text: text.to_owned(),
             settings: self.settings,
             language: self.settings.language.resolve(self.language),
@@ -272,6 +277,11 @@ impl Mailbox {
             self.revoke_if_live();
             return Work::Idle;
         }
+        // Discard without reporting a backend failure or deferring this
+        // label to the next route/visit. The old child must still be reaped.
+        if self.pending.as_ref().is_some_and(|job| now >= job.expires_at) {
+            self.retire();
+        }
         if self.active.is_some() {
             return Work::Idle;
         }
@@ -288,6 +298,10 @@ impl Mailbox {
 
     fn can_output(&self, generation: u64, live_language: i18n::Lang) -> bool {
         self.active == Some(generation) && self.current(generation) && self.language == live_language
+    }
+
+    fn can_handoff_at(&self, job: &Utterance, live_language: i18n::Lang, now: Instant) -> bool {
+        now < job.expires_at && self.can_output(job.generation, live_language)
     }
 
     fn finish_output(&mut self, generation: u64, live_language: i18n::Lang, success: Option<bool>) {
@@ -631,7 +645,7 @@ mod linux {
     fn launch(engine: &Engine, job: &Utterance) -> io::Result<Option<OwnedChild>> {
         let parent = unsafe { libc::getpid() };
         launch_fixed(job, probe_candidate,
-            || engine.lock().can_output(job.generation, i18n::language()),
+            || engine.lock().can_handoff_at(job, i18n::language(), Instant::now()),
             |exe, p| {
             let mut command = Command::new(exe);
             command.args(["--stdin", "-b", "1", "-a"])
@@ -666,14 +680,18 @@ mod linux {
         })
     }
 
+    fn handoff_allowed(engine: &Engine, job: &Utterance) -> bool {
+        engine.lock().can_handoff_at(job, i18n::language(), Instant::now())
+    }
+
     fn render(engine: &Engine, job: &Utterance) -> (Option<bool>, bool) {
-        if !engine.lock().can_output(job.generation, i18n::language()) {
+        if !handoff_allowed(engine, job) {
             return (None, true); // no child was launched
         }
         let mut active = match launch(engine, job) {
             Ok(Some(child)) => child,
             Ok(None) => return (None, true), // canceled before any child existed
-            Err(_) => return (Some(false), true),
+            Err(_) => return (handoff_allowed(engine, job).then_some(false), true),
         };
         let result = render_owned(engine, job, &mut active);
         let drained = active.stop_and_reap();
@@ -683,7 +701,7 @@ mod linux {
     fn render_owned(engine: &Engine, job: &Utterance, active: &mut OwnedChild) -> Option<bool> {
         let mut stdin = match active.child.stdin.take() {
             Some(pipe) => pipe,
-            None => return Some(false),
+            None => return handoff_allowed(engine, job).then_some(false),
         };
         // A single short nonblocking write, smaller than Linux PIPE_BUF.
         // The lock only covers the bounded handoff and ticket check, never
@@ -694,11 +712,11 @@ mod linux {
             let flags = libc::fcntl(fd, libc::F_GETFL);
             flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
         } {
-            return Some(false);
+            return handoff_allowed(engine, job).then_some(false);
         }
         {
             let state = engine.lock();
-            if !state.can_output(job.generation, i18n::language()) {
+            if !state.can_handoff_at(job, i18n::language(), Instant::now()) {
                 return None;
             }
             if !matches!(stdin.write(job.text.as_bytes()), Ok(n) if n == job.text.len()) {
@@ -708,6 +726,8 @@ mod linux {
             // slip between this check/write and committing the input.
             drop(stdin);
         }
+        // After the text is handed off, keep the existing active time
+        // budget and revocation checks; queue age must not clip live speech.
         let deadline = Instant::now() + MAX_SPEECH;
         loop {
             if !engine.lock().can_output(job.generation, i18n::language()) {
@@ -1012,6 +1032,84 @@ mod tests {
             self.0.push((job.text.clone(), job.language));
             true
         }
+    }
+
+    #[test]
+    fn w52_reader_announce_expires_pending_at_the_exact_deadline() {
+        let (start, lang) = (Instant::now(), i18n::Lang::English);
+        let mut state = Mailbox::default();
+        state.configure(on(), lang);
+        let Work::Probe(probe) = state.next_work(start, lang) else { panic!("expected probe") };
+        let expired_at = start + MAX_HANDOFF_AGE;
+        assert_eq!(state.admit("Old public focus", start, lang), SpeechAdmission::Claimed);
+        state.finish_probe_at(probe, true, expired_at);
+        assert!(matches!(state.next_work(expired_at, lang), Work::Idle));
+        assert!(state.pending.is_none() && state.active.is_none() && !state.failed);
+
+        // New input can claim a slot; the expired label did not get replayed.
+        assert_eq!(state.admit("New public focus", expired_at, lang), SpeechAdmission::Claimed);
+        let job = ready(&mut state, expired_at, lang);
+        let mut sink = FakeOutput::default();
+        assert!(sink.handoff(&state, &job, lang));
+        assert_eq!(sink.0, [("New public focus".to_owned(), lang)]);
+    }
+
+    #[test]
+    fn w52_reader_announce_handoff_rechecks_expiry_and_existing_revocation() {
+        let (start, lang) = (Instant::now(), i18n::Lang::English);
+        let mut state = Mailbox::default();
+        state.configure(on(), lang);
+        accept_probe(&mut state, start, lang);
+        state.admit("Old preparing focus", start, lang);
+        let old = ready(&mut state, start, lang);
+        let deadline = start + MAX_HANDOFF_AGE;
+        let mut sink = FakeOutput::default();
+        let offer = |sink: &mut FakeOutput, state: &Mailbox, job: &Utterance, now| {
+            state.can_handoff_at(job, lang, now) && sink.handoff(state, job, lang)
+        };
+        assert!(state.can_handoff_at(&old, lang, deadline - Duration::from_millis(1)));
+        assert!(!offer(&mut sink, &state, &old, deadline));
+        state.finish_drained(old.generation, lang, None, true);
+        assert!(!state.failed);
+
+        state.admit("Focus before cover", deadline, lang);
+        let covered = ready(&mut state, deadline, lang);
+        assert!(state.revoke_if_live());
+        assert!(!offer(&mut sink, &state, &covered, deadline));
+        state.finish_drained(covered.generation, lang, None, true);
+
+        state.admit("Public after reveal", deadline, lang);
+        let new = ready(&mut state, deadline, lang);
+        assert!(offer(&mut sink, &state, &new, deadline));
+        // Active cancellation still depends on the ticket, not its queue age.
+        assert!(state.can_output(new.generation, lang));
+        assert_eq!(sink.0, [("Public after reveal".to_owned(), lang)]);
+    }
+
+    #[test]
+    fn w52_reader_announce_drops_expired_replacement_while_old_child_is_draining() {
+        let (start, lang) = (Instant::now(), i18n::Lang::English);
+        let mut state = Mailbox::default();
+        let mut sink = FakeOutput::default();
+        state.configure(on(), lang);
+        accept_probe(&mut state, start, lang);
+        state.admit("Public already handed off", start, lang);
+        let playing = ready(&mut state, start, lang);
+        assert!(sink.handoff(&state, &playing, lang));
+        let new_at = start + Duration::from_millis(10);
+        state.admit("Public first replacement", start, lang);
+        state.admit("Public latest replacement", new_at, lang);
+        assert_eq!(state.pending.as_ref().unwrap().text, "Public latest replacement");
+        assert_eq!(state.active, Some(playing.generation));
+        assert!(!state.can_output(playing.generation, lang));
+
+        let deadline = new_at + MAX_HANDOFF_AGE;
+        assert!(matches!(state.next_work(deadline, lang), Work::Idle));
+        assert!(state.pending.is_none());
+        assert_eq!(state.active, Some(playing.generation)); // no fake reap or second child
+        state.finish_drained(playing.generation, lang, None, true);
+        assert!(matches!(state.next_work(deadline, lang), Work::Idle));
+        assert_eq!(sink.0, [("Public already handed off".to_owned(), lang)]);
     }
 
     fn retained_focus(
