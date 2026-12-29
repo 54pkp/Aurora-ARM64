@@ -266,6 +266,16 @@ class QamEdgeDetectionC5W92RegressionTests(unittest.TestCase):
             self.assertGreater(res_clip["bottom_clip_ink_px"], h.BOTTOM_CLIP_MAX_PIXELS)
 
 
+class WattageRegexCompatibilityTests(unittest.TestCase):
+    def test_keeps_legacy_global_caseless_wattage_matching(self):
+        for text in ("8w", "12.5 W", "450mW", "4MW", "12 watts", "1 WATT", "8.2\u74e6"):
+            with self.subTest(text=text):
+                self.assertIsNotNone(h.WATTAGE_TELEMETRY_RE.search(text))
+        for text in ("x8w", "1.5wattage", "7mw_extra", "90 Hz"):
+            with self.subTest(text=text):
+                self.assertIsNone(h.WATTAGE_TELEMETRY_RE.search(text))
+
+
 class MandatoryContextGateTests(unittest.TestCase):
     def test_accepts_vvvvvv_and_installed_tab_variants(self):
         for ctx in (
