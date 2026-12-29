@@ -886,8 +886,8 @@ fn layout_with_pack(
         let temp = super::system::SystemStatus::valid_hud_host_temperature(temp);
         HudSegment::new(label, format_proc_metric(percent, temp), temp_tone(temp))
     };
-    let cpu_seg = || processor(l.cpu, snapshot.cpu_percent, snapshot.cpu_temp_c);
-    let gpu_seg = || processor(l.gpu, snapshot.gpu_percent, snapshot.gpu_temp_c);
+    let cpu_seg = || processor(l.cpu, rates.cpu_percent, snapshot.cpu_temp_c);
+    let gpu_seg = || processor(l.gpu, rates.gpu_percent, snapshot.gpu_temp_c);
 
     let counter = || HudSegment::new(label_for!(locale.lang(), t!("Generated frames")),
         rates.generated_frames.map_or_else(|| MISSING_METRIC.to_owned(), |v| v.to_string()),
@@ -1229,7 +1229,8 @@ pub(crate) fn paint_perf_hud_for_managed_game(
 ) -> Option<PerfHudLayout> {
     if !level.is_visible() { return None; }
     let observed = managed_standalone_observation(ctx, launch);
-    paint_perf_hud_with_observation(ctx, level, snapshot, corner, HudLocale::current(), observed, true)
+    let managed = launch.0 != 0 && launch.1 != 0;
+    paint_perf_hud_with_observation(ctx, level, snapshot, corner, HudLocale::current(), observed, managed)
 }
 
 fn managed_standalone_observation(
@@ -1241,8 +1242,8 @@ fn managed_standalone_observation(
     (written == stamp && launch.0 != 0 && launch.1 != 0 && observed.launch == launch).then_some(observed)
 }
 
-/// View of the independent scoped rate fields; history and long text remain
-/// borrowed from the original measured snapshot.
+/// Independent scoped frame rates and processor load. Frame history and long
+/// text remain borrowed from the original measured snapshot.
 #[derive(Clone, Copy)]
 struct HudRates {
     native_fps: Option<f32>,
@@ -1250,6 +1251,8 @@ struct HudRates {
     generated_frames: Option<u64>,
     upscale: UpscaleReadout,
     direct_scanout: Option<bool>,
+    cpu_percent: Option<f32>,
+    gpu_percent: Option<f32>,
 }
 
 impl HudRates {
@@ -1261,6 +1264,8 @@ impl HudRates {
                 generated_frames: observed.generated,
                 upscale: observed.upscale,
                 direct_scanout: observed.direct,
+                cpu_percent: snapshot.cpu_percent,
+                gpu_percent: snapshot.gpu_percent,
             }
         } else {
             Self {
@@ -1269,8 +1274,20 @@ impl HudRates {
                 generated_frames: snapshot.generated_frames,
                 upscale: snapshot.upscale,
                 direct_scanout: snapshot.direct_scanout,
+                cpu_percent: snapshot.cpu_percent,
+                gpu_percent: snapshot.gpu_percent,
             }
         }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn with_host_load(mut self, (cpu, gpu): (Option<f64>, Option<f64>)) -> Self {
+        // Validate before narrowing to f32; e.g. a value just above 100
+        // must not round back into the accepted interval.
+        let percent = |v: Option<f64>| v.filter(|v| (0.0..=100.0).contains(v)).map(|v| v as f32);
+        self.cpu_percent = sanitize_non_negative(self.cpu_percent, 100.0).or_else(|| percent(cpu));
+        self.gpu_percent = sanitize_non_negative(self.gpu_percent, 100.0).or_else(|| percent(gpu));
+        self
     }
 }
 
@@ -1283,10 +1300,19 @@ fn window_interval_ms(native_fps: Option<f32>) -> Option<f32> {
 
 fn paint_perf_hud_with_observation(
     ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
-    corner: HudCorner, locale: HudLocale, observed: Option<HudObservation>, estimate_interval: bool,
+    corner: HudCorner, locale: HudLocale, observed: Option<HudObservation>, managed_game: bool,
 ) -> Option<PerfHudLayout> {
     if !level.is_visible() { return None; }
     let rates = HudRates::from_snapshot(snapshot, observed);
+    // Managed game snapshots populate temperature but leave utilization empty.
+    // Project the existing physical-host worker's fresh cache for L2-L4, not
+    // the launcher, a prior frame, or a device read from the paint thread.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+    let rates = if managed_game && level >= PerfOverlayLevel::HorizontalBar {
+        rates.with_host_load(super::system::SystemStatus::cached_host_load())
+    } else {
+        rates
+    };
     // Production overlay snapshots carry the battery percent but not its terminal
     // measurement. Reuse the Odin background refresh; never read sysfs in a frame.
     #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
@@ -1303,7 +1329,7 @@ fn paint_perf_hud_with_observation(
     }
     // A display-only approximate FT never feeds the L4 range/plot. Actual
     // successful-present data, if available, wins over this scalar estimate.
-    let estimate = (estimate_interval && level != PerfOverlayLevel::FpsOnly)
+    let estimate = (managed_game && level != PerfOverlayLevel::FpsOnly)
         .then(|| window_interval_ms(rates.native_fps)).flatten();
     let native = native_passive_hud_paint(ctx);
     let viewport = native.map_or_else(|| ctx.content_rect(), |scope| ctx.content_rect().intersect(scope.clip));
@@ -2668,6 +2694,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_managed_host_load_projects_each_current_domain_without_stale_fallback() {
+        let snapshot = PerfHudSnapshot {
+            cpu_temp_c: Some(67.0),
+            ..Default::default()
+        };
+        let layout = |level, cache| {
+            let rates = HudRates::from_snapshot(&snapshot, None).with_host_load(cache);
+            layout_with_pack(level, &snapshot, snapshot.pack, viewport_1080p(),
+                HudCorner::TopLeft, HudLocale::En, rates, None).unwrap()
+        };
+        for level in [PerfOverlayLevel::HorizontalBar, PerfOverlayLevel::DetailVertical,
+            PerfOverlayLevel::FullVertical] {
+            let fresh = flat_text(&layout(level, (Some(0.0), Some(82.0))));
+            assert!(fresh.contains("Native FPS --"), "{fresh}");
+            assert!(fresh.contains("CPU 0% 67°C") && fresh.contains("GPU 82% --"), "{fresh}");
+
+            let partial = flat_text(&layout(level, (Some(f64::NAN), Some(100.0))));
+            assert!(partial.contains("CPU -- 67°C") && partial.contains("GPU 100% --"), "{partial}");
+
+            let lost = flat_text(&layout(level, (None, None)));
+            assert!(lost.contains("CPU -- 67°C") && lost.contains("GPU -- --"), "{lost}");
+            assert!(!lost.contains("82%"), "{lost}");
+        }
+        let l1 = flat_text(&layout(PerfOverlayLevel::FpsOnly, (Some(17.0), Some(82.0))));
+        assert!(!l1.contains("CPU") && !l1.contains("GPU"), "{l1}");
+
+        let supplied = PerfHudSnapshot { cpu_percent: Some(46.0), ..Default::default() };
+        let rates = HudRates::from_snapshot(&supplied, None).with_host_load((Some(17.0), Some(100.000_000_1)));
+        assert_eq!((rates.cpu_percent, rates.gpu_percent), (Some(46.0), None));
+        assert_eq!(snapshot.cpu_percent, None);
+        assert_eq!(snapshot.gpu_percent, None);
     }
 
     #[test]
