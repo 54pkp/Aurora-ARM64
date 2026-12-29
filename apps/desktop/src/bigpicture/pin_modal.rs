@@ -270,6 +270,52 @@ impl PinClearBatch {
     }
 }
 
+/// The modal input owner tracks the actual visible surface independently of
+/// painter/widget IDs. A geometry/DPR change can repaint the same widget
+/// without making previously buffered symbols or controls current again.
+#[derive(Clone, Copy, PartialEq)]
+struct PinEntrySurface {
+    body: Rect,
+    footer: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+    steam: bool,
+}
+
+impl PinEntrySurface {
+    fn new(body: Rect, footer: Rect, scale: f32, pixels_per_point: f32, steam: bool) -> Option<Self> {
+        let valid_rect = |r: Rect| r.is_positive()
+            && [r.min.x, r.min.y, r.max.x, r.max.y].into_iter().all(f32::is_finite);
+        (valid_rect(body) && valid_rect(footer) && scale.is_finite() && scale > 0.0
+            && pixels_per_point.is_finite() && pixels_per_point > 0.0)
+            .then_some(Self { body, footer, scale, pixels_per_point, steam })
+    }
+}
+
+/// Confirm is a review of the draft that was visible when the gesture began.
+/// A separate edit while the pointer is held invalidates only pointer
+/// Confirm, through the release frame, without taking away Back or Clear.
+#[derive(Default)]
+struct PinHeldConfirm {
+    draining: bool,
+    blocked_frame: Option<u64>,
+}
+
+impl PinHeldConfirm {
+    fn reviewed(&mut self, frame: u64, primary_down: bool, other_edit: bool) -> bool {
+        if self.blocked_frame == Some(frame) {
+            return false;
+        }
+        self.draining |= primary_down && other_edit;
+        if self.draining {
+            self.draining = primary_down;
+            self.blocked_frame = Some(frame);
+            return false;
+        }
+        true
+    }
+}
+
 /// Rendering can observe expiry between two input batches. Cooldown itself is
 /// owned by the controller; this only requires a fresh presentation/gesture.
 #[derive(Default)]
@@ -443,6 +489,8 @@ pub(crate) struct PinLockModal {
     // The discarded batch is still evidence of input on this presentation.
     observed_press_frame: Option<u64>,
     clear_batch: PinClearBatch,
+    held_confirm: PinHeldConfirm,
+    entry_surface: Option<PinEntrySurface>,
     cooldown_reentry: PinCooldownReentry,
     feedback: Option<PinFeedback>,
     feedback_presentation: Option<PinFeedbackPresentation>,
@@ -505,6 +553,8 @@ impl PinLockModal {
             pending_presses: Vec::new(),
             observed_press_frame: None,
             clear_batch: PinClearBatch::default(),
+            held_confirm: PinHeldConfirm::default(),
+            entry_surface: None,
             cooldown_reentry: PinCooldownReentry::default(),
             feedback: None,
             feedback_presentation: None,
@@ -548,6 +598,7 @@ impl PinLockModal {
         });
         self.pending_presses.clear();
         self.clear_batch = PinClearBatch::default();
+        self.held_confirm = PinHeldConfirm::default();
         self.reset_entry_focus();
         self.return_origin = None;
         // Retirement is a fresh-input boundary for ordinary modals too.
@@ -572,6 +623,19 @@ impl PinLockModal {
         changed
     }
 
+    fn observe_entry_surface(&mut self, frame: u64, surface: PinEntrySurface) -> bool {
+        let changed = self.entry_surface.replace(surface).is_some_and(|old| old != surface);
+        if changed {
+            // This is still the same visit. Retire the draft and its focus,
+            // not the existing return bookmark, which is checked on Back.
+            let origin = self.return_origin;
+            self.retire_entry();
+            self.return_origin = origin;
+            self.observed_press_frame = Some(frame);
+        }
+        changed
+    }
+
     /// A skipped ROOT frame, hidden/clipped view or focus loss may leave old
     /// input queued. Inert frames cannot retain either configuration step.
     fn observe_entry_visibility(&mut self, frame: u64, visible: bool) -> bool {
@@ -585,6 +649,7 @@ impl PinLockModal {
         } else {
             let first_loss = !self.entry_inert;
             self.last_visible_frame = None;
+            self.entry_surface = None;
             self.entry_inert = true;
             first_loss
         };
@@ -1412,6 +1477,8 @@ impl PinLockModal {
             self.feedback = None;
             self.status_notice = None;
             bp.retire_pin_input();
+            ui.ctx().stop_dragging();
+            ui.ctx().request_repaint();
             bp.pin_pending_toast = None;
             bp.focus.current = None;
             bp.focus.by_pointer = false;
@@ -1498,10 +1565,17 @@ impl PinLockModal {
         let ctx = ui.ctx().clone();
         let frame_nr = ctx.cumulative_frame_nr();
         let opened_frame = *self.opened_frame.get_or_insert(frame_nr);
+        let s = sanitize_scale(f.s);
+        let steam = bp.is_steam_skin();
+        let (screen, footer) = pin_host_layout(ui.max_rect(), ctx.content_rect(), ui.clip_rect(), s);
+        let surface = PinEntrySurface::new(screen, footer, s, ctx.pixels_per_point(), steam);
         let visible = scope_valid && ctx.viewport_id() == egui::ViewportId::ROOT
             && !bp.chat_input_blocked && super::handoff::focused(&ctx)
-            && ui.is_visible() && ui.is_enabled() && ui.clip_rect().intersect(ui.max_rect()).is_positive();
-        let retired = self.observe_entry_visibility(frame_nr, visible);
+            && ui.is_visible() && ui.is_enabled() && surface.is_some();
+        let visibility_retired = self.observe_entry_visibility(frame_nr, visible);
+        let surface_retired = surface.filter(|_| visible)
+            .is_some_and(|surface| self.observe_entry_surface(frame_nr, surface));
+        let retired = visibility_retired || surface_retired;
         if retired {
             bp.retire_pin_input();
             ctx.stop_dragging();
@@ -1577,8 +1651,6 @@ impl PinLockModal {
             presses.clear();
             armed = false;
         }
-        let s = sanitize_scale(f.s);
-        let (screen, footer) = pin_host_layout(ui.max_rect(), ctx.content_rect(), ui.clip_rect(), s);
         let primary_down = ctx.input(|i| i.pointer.primary_down());
         let pointer_blocked = self.clear_batch.blocks_pointer(frame_nr, primary_down);
         let pointer_armed = armed && !pointer_blocked;
@@ -1615,7 +1687,6 @@ impl PinLockModal {
         // Drawing may report an otherwise reviewed layout even with pointer
         // dispatch disabled. It never grants affirmative input to a clear batch.
         let pointer_armed = armed && pointer_armed && !clear_requested;
-        let steam = bp.is_steam_skin();
         let reduced_motion = paint::is_reduced_motion_ctx(&ctx) || f.app.prefs.bigpicture_instant_menus;
         let shake = self.error_animation(std::time::Instant::now(), reduced_motion);
         if shake.is_some() {
@@ -1679,6 +1750,10 @@ impl PinLockModal {
             && steam_view.as_ref().is_none_or(|(_, ready)| *ready);
         let reviewed = layout_reviewed(self);
         let raw_edit = ctx.input(|i| pin_keyboard_edits_draft(&i.events));
+        let other_edit = raw_edit || presses.iter().any(|&(press, _)| {
+            pin_pad_edits_draft(painted_layout.0, painted_focus, press)
+        });
+        let pointer_confirm_reviewed = self.held_confirm.reviewed(frame_nr, primary_down, armed && other_edit);
         let pointer_edit = steam_view.as_ref().is_some_and(|(events, _)| {
             events.clicked_quick_key.is_some()
                 || events.clicked_cell.is_some_and(|cell| cell != KeypadCell::Confirm)
@@ -1779,7 +1854,9 @@ impl PinLockModal {
                 events.clicked_quick_key = None;
                 events.clicked_cell = events.clicked_cell.filter(|cell| cell.is_recovery_action());
             }
-            confirm.filter_pointer(&mut events, armed && entry_ready && layout_reviewed(self));
+            confirm.filter_pointer(
+                &mut events, armed && entry_ready && layout_reviewed(self) && pointer_confirm_reviewed,
+            );
             let (outcome, cue) = self.apply_steam_pin_pointer(events, armed, ctrl, now_secs);
             if armed && self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down) {
                 bp.retire_pin_input();
@@ -4063,6 +4140,135 @@ mod tests {
                 assert_eq!(ctrl.failed_attempts(), 0);
             }
         }
+    }
+
+    #[test]
+    fn w52_pin_surface_change_retires_draft_but_not_same_visit_return() {
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0));
+        let (body, footer) = clear_control_layout(full, 1.0);
+        let first = PinEntrySurface::new(body, footer, 1.0, 1.42, true).unwrap();
+        let (scaled_body, scaled_footer) = clear_control_layout(full, 1.5);
+        let clip = full.shrink(8.0);
+        let (clip_body, clip_footer) = pin_host_layout(full, full, clip, 1.0);
+        for replacement in [
+            PinEntrySurface::new(scaled_body, scaled_footer, 1.5, 1.42, true).unwrap(),
+            PinEntrySurface::new(body, footer, 1.0, 1.5, true).unwrap(),
+            PinEntrySurface::new(clip_body, clip_footer, 1.0, 1.42, true).unwrap(),
+        ] {
+            let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 0);
+            modal.remember_settings_row(17, 2, Id::new("pin-scale-opener"), Id::new("pin-scale-next"));
+            let origin = PinReturnOrigin {
+                session: PinSessionScope::new(Some(17), 1),
+                family: None,
+                visit: 8,
+                viewport: egui::ViewportId::ROOT,
+                focus: Some(Id::new("pin-scale-opener")),
+            };
+            modal.return_origin = Some(origin);
+            assert!(!modal.observe_entry_surface(1, first));
+            assert_eq!(modal.mandatory_frame_armed(2, true, true), (false, true));
+            assert_eq!(modal.mandatory_frame_armed(3, true, false), (true, false));
+            modal.stage = ConfigureStage::ConfirmSecond { first_digits: vec![PinInputKey::A] };
+            modal.digits.push(PinInputKey::X);
+            modal.focus = KeypadCell::Confirm;
+            modal.pending_presses.push((Press::Start, false));
+            assert_eq!(modal.pending_presses.len(), 1);
+            assert!(!modal.observe_entry_surface(3, first));
+            assert_eq!(modal.entered_len(), 1);
+
+            assert!(modal.observe_entry_surface(4, replacement));
+            assert!(matches!(modal.stage, ConfigureStage::EnterFirst));
+            assert!(modal.digits.is_empty() && modal.pending_presses.is_empty());
+            assert_eq!(modal.focus, KeypadCell::Digit(1));
+            assert!(modal.return_origin.is_some_and(|saved| saved.still_covers(origin)));
+            assert!(modal.opener.is_some());
+            assert!(!modal.entry_neutral(4, true));
+            assert_eq!(modal.mandatory_frame_armed(4, true, false), (false, false));
+            let old_release = egui::Event::PointerButton {
+                pos: pos2(80.0, 90.0),
+                button: egui::PointerButton::Primary, pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let neutral = PinKeyboardFrame::from_events(&[old_release]).is_neutral(true);
+            assert_eq!(modal.mandatory_frame_armed(5, true, neutral), (false, false));
+            assert_eq!(modal.mandatory_frame_armed(6, true, true), (false, true));
+            assert_eq!(modal.mandatory_frame_armed(7, true, false), (true, false));
+        }
+        assert!(PinEntrySurface::new(body, footer, 1.0, f32::NAN, true).is_none());
+        assert!(PinEntrySurface::new(body, footer, 0.0, 1.42, true).is_none());
+        assert!(PinEntrySurface::new(Rect::NOTHING, footer, 1.0, 1.42, true).is_none());
+    }
+
+    #[test]
+    fn w52_pin_held_confirm_is_not_rebound_across_a_separate_edit() {
+        use super::super::steam_ui::modals::PinModalDrawEvents;
+
+        let mut hold = PinHeldConfirm::default();
+        assert!(hold.reviewed(10, true, false));
+        // A separate keyboard edit lands while the pointer is still held.
+        let edit = pin_keyboard_edits_draft(&[w21_pin_key_event(egui::Key::Backspace, true)]);
+        assert!(edit);
+        assert!(!hold.reviewed(11, true, edit));
+        assert!(!hold.reviewed(12, true, false));
+        let mut actions = PinModalDrawEvents {
+            clicked_cell: Some(KeypadCell::Confirm), ..Default::default()
+        };
+        let mut permit = PinConfirmOnPaint::new(true, PinInputMode::Numeric, KeypadCell::Confirm, &[], false);
+        permit.filter_pointer(&mut actions, hold.reviewed(13, false, false));
+        assert_eq!(actions.clicked_cell, None);
+        assert!(!hold.reviewed(13, false, false), "release stays retired on a repeated paint");
+        assert!(hold.reviewed(14, true, false));
+        assert!(hold.reviewed(15, false, false));
+        actions.clicked_cell = Some(KeypadCell::Confirm);
+        permit.filter_pointer(&mut actions, true);
+        assert_eq!(actions.clicked_cell, Some(KeypadCell::Confirm));
+    }
+
+    #[test]
+    fn w52_pin_steam_paint_shows_entry_not_confirmation_after_scale_retirement() {
+        use super::super::steam_ui::modals::{PinHostEntrance, PinModalViewSpec, draw_pin_modal};
+
+        let ctx = egui::Context::default();
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0));
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 0);
+        let frame = |modal: &mut PinLockModal, scale: f32, time, should_retire| {
+            let mut retired = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(full), focused: true, time: Some(time), ..Default::default()
+            }, |ui| {
+                let (body, footer) = pin_host_layout(ui.max_rect(), ctx.content_rect(), ui.clip_rect(), scale);
+                let surface = PinEntrySurface::new(body, footer, scale, ctx.pixels_per_point(), true).unwrap();
+                retired |= modal.observe_entry_surface(ctx.cumulative_frame_nr(), surface);
+                let spec = PinModalViewSpec {
+                    purpose: modal.purpose,
+                    confirm_second_stage: modal.pin_layout().1,
+                    input_mode: modal.input_mode,
+                    entered_len: modal.entered_len(),
+                    focused_cell: modal.focus,
+                    locked_out: false,
+                    feedback: None,
+                    error_shake_elapsed_secs: None,
+                    family: paint::GlyphFamily::SteamDeck,
+                };
+                let (events, _) = draw_pin_modal(ui, body, scale, false, &spec, PinHostEntrance {
+                    opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 0.0,
+                });
+                assert_eq!(events, Default::default());
+            });
+            out.textures_delta.clear();
+            assert_eq!(retired, should_retire);
+            let expected = if should_retire { t!("Choose a 4-6 digit PIN") }
+                else { t!("Enter the same PIN again to confirm") };
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.job.text == expected)));
+        };
+        modal.stage = ConfigureStage::ConfirmSecond { first_digits: vec![PinInputKey::A] };
+        modal.digits.push(PinInputKey::X);
+        modal.focus = KeypadCell::Confirm;
+        frame(&mut modal, 1.0, 0.0, false);
+        frame(&mut modal, 1.5, 0.04, true);
+        assert!(modal.digits.is_empty());
+        assert_eq!(modal.focus, KeypadCell::Digit(1));
     }
 
     #[test]
