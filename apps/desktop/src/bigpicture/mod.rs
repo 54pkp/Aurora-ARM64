@@ -7496,6 +7496,7 @@ fn end_accessibility_reader_pass(
 
 fn install_accessibility_reader_retained_pass(ctx: &egui::Context) {
     if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
+    nav_sound::begin_reader_feedback(ctx);
     let key = Id::new("w50-reader-retained-pass-installed");
     let install = ctx.data_mut(|d| {
         if d.get_temp::<bool>(key).unwrap_or(false) { return false; }
@@ -7505,7 +7506,16 @@ fn install_accessibility_reader_retained_pass(ctx: &egui::Context) {
     if install {
         ctx.on_end_pass("w50-public-focus-retained", std::sync::Arc::new(|ui| {
             let ctx = ui.ctx();
-            dispatch_accessibility_reader(end_accessibility_reader_pass(ctx, i18n::language()));
+            let speech_claimed = match end_accessibility_reader_pass(ctx, i18n::language()) {
+                focus::reader::Effect::Speak(label) => {
+                    system::accessibility::reader::speak_for_feedback(&label)
+                }
+                effect => {
+                    dispatch_accessibility_reader(effect);
+                    false
+                }
+            };
+            nav_sound::finish_reader_feedback(ctx, handoff::focused(ctx), speech_claimed);
         }));
     }
 }

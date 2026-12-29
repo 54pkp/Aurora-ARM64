@@ -337,6 +337,84 @@ fn has_navigation_action(bits: u8) -> bool {
     bits & ((1u8 << Cue::TabSwitch.index()) | (1u8 << Cue::Back.index())) != 0
 }
 
+#[derive(Clone)]
+struct RetainedFeedback {
+    frame: u64,
+    settled: bool,
+    cues: Vec<(Cue, InputPermit, Instant)>,
+}
+
+fn retained_feedback_id() -> egui::Id {
+    egui::Id::new("w52-root-reader-navigation-feedback")
+}
+
+/// The ordinary ROOT paint installs the matching end callback. No standalone
+/// notification, other viewport or compatibility caller can arm this lane.
+pub(super) fn begin_reader_feedback(ctx: &egui::Context) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT || !cfg!(any(target_os = "linux", test)) {
+        return;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| {
+        let id = retained_feedback_id();
+        if !data.get_temp::<RetainedFeedback>(id).is_some_and(|s| s.frame == frame) {
+            data.insert_temp(id, RetainedFeedback { frame, settled: false, cues: Vec::new() });
+        }
+    });
+}
+
+fn submit_input_cue(ctx: &egui::Context, cue: Cue, permit: InputPermit) -> bool {
+    if ctx.viewport_id() == egui::ViewportId::ROOT {
+        let frame = ctx.cumulative_frame_nr();
+        let staged = ctx.data_mut(|data| {
+            let id = retained_feedback_id();
+            let mut state = data.get_temp::<RetainedFeedback>(id).filter(|s| s.frame == frame)?;
+            if state.settled || state.cues.iter().any(|(queued, _, _)| *queued == cue) {
+                return Some(false);
+            }
+            // The existing owned cue mask permits at most the four kinds.
+            state.cues.push((cue, permit.clone(), Instant::now()));
+            data.insert_temp(id, state);
+            Some(true)
+        });
+        if let Some(staged) = staged {
+            return staged;
+        }
+    }
+    submit_cue(cue, Some(permit))
+}
+
+/// Resolve feedback once at the same retained ROOT frame that chose speech.
+/// A discarded paint cannot emit, and a superseded frame never flushes in a
+/// later one. Previously admitted non-provisional input may survive layout
+/// retries within the same frame; pointer release keeps its existing fence.
+pub(super) fn finish_reader_feedback(ctx: &egui::Context, focused: bool, speech_claimed: bool) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT || (focused && ctx.will_discard()) {
+        return;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let cues = ctx.data_mut(|data| {
+        let id = retained_feedback_id();
+        let mut state = data.get_temp::<RetainedFeedback>(id)?;
+        if state.frame != frame || state.settled {
+            return None;
+        }
+        state.settled = true;
+        let cues = std::mem::take(&mut state.cues);
+        data.insert_temp(id, state);
+        Some(cues)
+    });
+    if focused && !speech_claimed && let Some(cues) = cues {
+        for (cue, permit, at) in cues {
+            // The original master generation, mute/revocation and limiter
+            // still govern actual submission. Drop stale retained input.
+            if permit.current() && at.elapsed() <= MAX_QUEUE_AGE {
+                submit_cue(cue, Some(permit));
+            }
+        }
+    }
+}
+
 pub(super) struct InputFrame {
     ctx: egui::Context,
     release_pass: Option<(egui::ViewportId, u64, u64)>,
@@ -365,7 +443,7 @@ impl Drop for InputFrame {
                 && permit.current()
                 && !std::thread::panicking()
             {
-                submit_cue(Cue::Confirm, Some(permit));
+                submit_input_cue(&self.ctx, Cue::Confirm, permit);
             }
         }
         clear_input_policy(&self.ctx);
@@ -496,7 +574,7 @@ fn play_for_input(ctx: &egui::Context, cue: Cue, input: InputPolicy, legacy: boo
     match admission {
         Admission::Denied => false,
         Admission::Deferred => true,
-        Admission::Immediate => submit_cue(cue, Some(input.permit)),
+        Admission::Immediate => submit_input_cue(ctx, cue, input.permit),
     }
 }
 
@@ -1213,6 +1291,84 @@ mod tests {
             for cue in Cue::ALL { assert!(play_with_policy(cue, live)); }
         });
         assert_eq!(cues, Cue::ALL);
+    }
+
+    #[test]
+    fn w52_voice_feedback_fallback_obeys_original_owner_veto_and_frame() {
+        let ctx = egui::Context::default();
+        let (_, cues) = record_test_cues(|| {
+            for mode in 0..4 {
+                let mut admission = (false, true);
+                ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                    let ctx = ui.ctx();
+                    begin_reader_feedback(ctx);
+                    {
+                        let _frame = input_frame(ctx);
+                        let policy = set_input_policy(ctx, audible());
+                        admission = (play_with_policy(Cue::Confirm, policy),
+                            play_input_cue(ctx, Cue::Confirm, true));
+                        if mode == 0 {
+                            set_input_policy(ctx, PlaybackPolicy { system_muted: true, ..policy });
+                        }
+                    }
+                    if mode != 2 {
+                        finish_reader_feedback(ctx, mode != 1, false);
+                        finish_reader_feedback(ctx, mode != 1, false);
+                    }
+                    // mode 2 leaves before end; its prior cue cannot be played
+                    // in the following frame. Only mode 3's live cue plays.
+                }).textures_delta.clear();
+                assert_eq!(admission, (true, false));
+            }
+        });
+        assert_eq!(cues, [Cue::Confirm]);
+    }
+
+    #[test]
+    fn w52_voice_feedback_pointer_release_needs_retained_frame_without_speech() {
+        for (discard, spoken, expected) in [
+            (false, false, vec![Cue::Confirm]),
+            (false, true, Vec::new()),
+            (true, false, Vec::new()),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+            let (_, cues) = record_test_cues(|| {
+                let mut release = None;
+                for (time, pressed) in [(1.0, true), (1.01, false)] {
+                    ctx.run_ui(
+                        egui::RawInput {
+                            focused: true,
+                            time: Some(time),
+                            events: vec![egui::Event::PointerButton {
+                                pos: egui::pos2(50., 50.), button: egui::PointerButton::Primary,
+                                pressed, modifiers: egui::Modifiers::NONE,
+                            }],
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let ctx = ui.ctx();
+                            begin_reader_feedback(ctx);
+                            if ctx.current_pass_index() == 0 {
+                                let _frame = input_frame(ctx);
+                                set_input_policy(ctx, audible());
+                                if !pressed {
+                                    let edge = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+                                    let accepted = play_generic_focus_confirm(ctx);
+                                    if discard {
+                                        ctx.request_discard("provisional public focus input");
+                                    }
+                                    release = Some((edge, accepted, ctx.will_discard()));
+                                }
+                            }
+                            finish_reader_feedback(ctx, true, !pressed && spoken);
+                        },
+                    ).textures_delta.clear();
+                }
+                assert_eq!(release, Some((true, true, discard)));
+            });
+            assert_eq!(cues, expected);
+        }
     }
 
     #[test]
