@@ -607,11 +607,11 @@ impl ActionSetContext {
         let (_,sets)=client::parse_vdf_summary(&encoded);
         use sha2::{Digest,Sha256};
         let digest=format!("{:x}",Sha256::digest(encoded.as_bytes()));
-        let out=Self::from_display(bp,f,scope,saved,selected,document,sets,digest)?;
+        let out=Self::from_display(bp,f,scope,saved,selected,document,sets,digest,false)?;
         (prior==(out.revision,out.preferences,out.actor_login,out.ui_login,out.install.clone(),out.root.clone())).then_some(out)
     }
     fn from_display(bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>,
-        document:LayoutDocument,sets:Vec<client::ActionSetSummary>,digest:String)->Option<Self>{
+        document:LayoutDocument,sets:Vec<client::ActionSetSummary>,digest:String,browse_default:bool)->Option<Self>{
         let account=model::account_id(scope.owner);
         if account==0 || scope.game==0 || client::app_binding(scope.game)!=*saved{return None;}
         let revision=client::ActionSetSummary::selection_revision(scope.game);
@@ -621,8 +621,10 @@ impl ActionSetContext {
         let actor_login=if f.app.state.online(){f.app.state.launch_epoch}else{0};
         let ui_login=f.app.qam_identity_epochs().0;
         let snapshot=client::poll_controllers();
-        let endpoint=selected_endpoint(&snapshot,selected);
-        let device=cal_device_for_endpoint(&snapshot,endpoint.as_ref(),selected.is_none());
+        // A generic official default is a real document for passive browsing
+        // only. It never borrows the current controller's identity.
+        let endpoint=if browse_default {None} else {selected_endpoint(&snapshot,selected)};
+        let device=if browse_default {None} else {cal_device_for_endpoint(&snapshot,endpoint.as_ref(),selected.is_none())};
         let mut binding_scope = serde_json::json!({
             "account": account, "game": scope.game, "choice": saved, "layout_sha256": &digest,
         });
@@ -849,6 +851,7 @@ struct DisplayKey {
     root:PathBuf, copy:Option<super::controller_view::SelectedInstallation>,
     choice:BindingChoice, selected:Option<NativeEndpoint>, endpoint:Option<NativeEndpoint>,
     roster:Vec<CalDevice>,
+    auto_source:Option<(u8,u64,u64,String)>,
 }
 fn display_key(bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>)->Option<DisplayKey>{
     if visit(bp,f,scope.game)!=Some(scope) || !f.app.state.online() || client::app_binding(scope.game)!=*saved {return None;}
@@ -860,32 +863,37 @@ fn display_key(bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,selected
         && f.app.local.games.iter().filter(|g|g.app_id==scope.game).take(2).count()>1{return None;}
     let snap=client::poll_controllers();
     let roster=snap.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>()?;
+    let auto_source = (*saved == BindingChoice::Auto).then(|| {
+        let install = copy.as_ref().map(|entry| entry.path.as_path()).unwrap_or(Path::new(""));
+        client::ActionSetSummary::auto_display_stamp(&f.app.local.steam_root,scope.owner,actor_login,scope.game,install)
+    }).flatten();
     Some(DisplayKey{visit:scope,actor_login,ui_login,preferences:client::preferences_revision(),revision,
         root:f.app.local.steam_root.clone(),copy,choice:saved.clone(),selected:selected.cloned(),
-        endpoint:selected_endpoint(&snap,selected),roster})
+        endpoint:selected_endpoint(&snap,selected),roster,auto_source})
 }
 struct DisplaySnapshot {
-    context:ActionSetContext, shared_document:std::sync::Arc<LayoutDocument>,
+    context:ActionSetContext, shared_document:std::sync::Arc<LayoutDocument>, browse_default:bool,
 }
 impl std::ops::Deref for DisplaySnapshot {
     type Target=ActionSetContext;
     fn deref(&self)->&Self::Target{&self.context}
 }
-type DisplayRead=Result<Option<(LayoutDocument,Vec<client::ActionSetSummary>,String)>,String>;
+type DisplayRead=Result<Option<(LayoutDocument,Vec<client::ActionSetSummary>,String,bool)>,String>;
 type DisplayResult=std::sync::Arc<Mutex<Option<DisplayRead>>>;
 #[derive(Clone)]
 enum DisplayState { Checking, Missing, Failed, Ready(std::sync::Arc<DisplaySnapshot>) }
 impl DisplayState {
     fn ready(&self)->Option<&DisplaySnapshot>{match self{Self::Ready(v)=>Some(v),_=>None}}
-    fn caption(&self)->&'static str{match self{Self::Checking=>t!("Checking layout"),Self::Missing=>t!("No source layout"),Self::Failed=>t!("Source layout unavailable"),Self::Ready(_)=>t!("Saved")}}
+    fn caption(&self)->&'static str{match self{Self::Checking=>t!("Checking layout"),Self::Missing=>t!("No source layout"),Self::Failed=>t!("Source layout unavailable"),Self::Ready(ctx) if ctx.browse_default=>t!("Read only"),Self::Ready(_)=>t!("Saved")}}
     // Auto's real source can arrive later (e.g. installed mapping or actor
     // publication), even with an unchanged selection/visit. Recheck negative
     // observations at the existing bounded cadence, never hammer each paint.
     fn retry_after(&self)->Option<std::time::Duration>{
-        matches!(self,Self::Missing|Self::Failed).then(||std::time::Duration::from_secs(10))
+        (matches!(self,Self::Missing|Self::Failed) || matches!(self,Self::Ready(ctx) if ctx.browse_default)).then(||std::time::Duration::from_secs(10))
     }
     fn action_set_reason(&self, cfg:&GameControllerConfig)->Option<&'static str>{
         match self.ready() {
+            Some(ctx) if ctx.browse_default => Some(t!("Read only")),
             Some(ctx) if ctx.has_selectable() => None,
             Some(ctx) => Some(ctx.unavailable_reason(cfg)),
             None => Some(self.caption()),
@@ -913,11 +921,11 @@ fn display_context(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoi
         if let Some(result)=complete {
             if key.as_ref()==Some(job) {
                 let state=match result {
-                    Ok(Some((doc,sets,digest)))=>{
+                    Ok(Some((doc,sets,digest,browse_default)))=>{
                         let shared_document=std::sync::Arc::new(doc.clone());
-                        ActionSetContext::from_display(bp,f,scope,saved,selected,doc,sets,digest)
+                        ActionSetContext::from_display(bp,f,scope,saved,selected,doc,sets,digest,browse_default)
                             .filter(|_|display_key(bp,f,scope,saved,selected).as_ref()==Some(job))
-                            .map(|context|DisplayState::Ready(std::sync::Arc::new(DisplaySnapshot{context,shared_document})))
+                            .map(|context|DisplayState::Ready(std::sync::Arc::new(DisplaySnapshot{context,shared_document,browse_default})))
                             .unwrap_or(DisplayState::Failed)
                     },
                     Ok(None)=>DisplayState::Missing,
@@ -937,9 +945,15 @@ fn display_context(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoi
         let task=key.clone();let result:DisplayResult=Default::default();let output=result.clone();let wake=ui.ctx().clone();
         if std::thread::Builder::new().name("controller-display".into()).spawn(move||{
             let install=task.copy.as_ref().map(|copy|copy.path.as_path()).unwrap_or(Path::new(""));
-            let read=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||client::ActionSetSummary::selected_display_scoped(
-                &task.choice,&task.root,task.visit.owner,task.actor_login,task.visit.game,install)))
-                .unwrap_or_else(|_|Err("Layout read failed".into()));
+            let read=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> DisplayRead {
+                let display=client::ActionSetSummary::selected_display_scoped(
+                    &task.choice,&task.root,task.visit.owner,task.actor_login,task.visit.game,install)?;
+                if let Some((doc,sets,digest))=display { return Ok(Some((doc,sets,digest,false))); }
+                if task.choice != BindingChoice::Auto { return Ok(None); }
+                client::ActionSetSummary::selected_auto_default_display_scoped(
+                    &task.root,task.visit.owner,task.actor_login,task.visit.game,install)
+                    .map(|v|v.map(|(doc,sets,digest)|(doc,sets,digest,true)))
+            })).unwrap_or_else(|_|Err("Layout read failed".into()));
             *output.lock().unwrap_or_else(|e|e.into_inner())=Some(read);
             wake.request_repaint();
         }).is_ok(){
@@ -1011,7 +1025,7 @@ fn w50_template_readback_retires_on_epoch_owner_device_origin_and_back() {
     let visit = Visit { owner: 76561197960265735, game: 42, opened: 3 };
     let key = DisplayKey { visit, actor_login: 4, ui_login: 5, preferences: 6, revision: 7,
         root: PathBuf::from("synthetic-root"), copy: None, choice: BindingChoice::Auto,
-        selected: None, endpoint: None, roster: vec![] };
+        selected: None, endpoint: None, roster: vec![], auto_source:None };
     assert!(same_template_turn(&key, 10, &key, 10));
     assert!(!same_template_turn(&key, 10, &key, 11));
     // Mutate independent observed inputs and require identity equality,
@@ -1073,7 +1087,7 @@ fn w50_template_readback_retires_on_epoch_owner_device_origin_and_back() {
 #[test]
 fn w33_display_scope_changes_never_share_warm_result(){
     let key=DisplayKey{visit:Visit{owner:1,game:2,opened:3},actor_login:4,ui_login:5,preferences:6,revision:7,
-        root:PathBuf::from("synthetic-root"),copy:None,choice:BindingChoice::Auto,selected:None,endpoint:None,roster:vec![]};
+        root:PathBuf::from("synthetic-root"),copy:None,choice:BindingChoice::Auto,selected:None,endpoint:None,roster:vec![],auto_source:None};
     let entry=DisplayEntry{key:key.clone(),state:DisplayState::Missing,at:std::time::Instant::now()};
     assert!(Some(entry.clone()).filter(|e|e.key==key).is_some());
     for changed in [
@@ -1082,6 +1096,7 @@ fn w33_display_scope_changes_never_share_warm_result(){
         DisplayKey{visit:Visit{owner:2,..key.visit},..key.clone()},
         DisplayKey{visit:Visit{opened:4,..key.visit},..key.clone()},
         DisplayKey{root:PathBuf::from("synthetic-other"),..key.clone()},
+        DisplayKey{auto_source:Some((2,1,4,"new-verified-default".into())),..key.clone()},
     ]{assert!(Some(entry.clone()).filter(|e|e.key==changed).is_none());}
     assert!(DisplayState::Checking.ready().is_none());assert!(DisplayState::Failed.ready().is_none());
     assert_eq!(DisplayState::Missing.retry_after(),Some(std::time::Duration::from_secs(10)));
@@ -3415,6 +3430,7 @@ impl Picker {
         let endpoint=selected_gyro_endpoint(&client::poll_controllers(),self.gyro_native_endpoint.as_ref())?;
         let display=display_context(bp,ui,f,visit,saved,self.native_endpoint.as_ref());
         let ctx=display.ready()?;
+        if ctx.browse_default { return None; }
         let identity=client::pads::scoped_gyro_editor_scope(visit.owner,ctx.actor_login,visit.game,saved,&ctx.digest,&ctx.install.as_ref()?.path,&endpoint)?;
         let mode=scoped_gyro_saved(cfg,visit.game,Some(&identity))?;
         if stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
@@ -6796,7 +6812,7 @@ pub(super) fn overview_summary_scoped(
             let rear_identity = ctx.rear_identity(id, &cfg);
             let rear_cfg = cfg.rear_display(id, rear_identity.as_ref());
             out.rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&rear_cfg)).to_owned());
-            if overview_interactive(bp,ui,f,id) && (rear_identity.is_some() || cfg.rear_program_groups.is_empty())
+            if !ctx.browse_default && overview_interactive(bp,ui,f,id) && (rear_identity.is_some() || cfg.rear_program_groups.is_empty())
                 && RearKey::R5.program_supported(&rear_cfg) {
                 let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
                 if let Some(editor) = R5EditorScope::capture(scope, catalog_login(f), wake,
@@ -6885,6 +6901,7 @@ fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
         G::Ready(endpoint)=>{
             let display=display_context(bp,ui,f,scope,&saved,bp.settings.layout.native_endpoint.as_ref());
             let Some(ctx)=display.ready()else{return (display.caption(),None);};
+            if ctx.browse_default { return (t!("Read only"),None); }
             let Some(install)=ctx.install.as_ref()else{return (label,None);};
             let Some(identity)=client::pads::scoped_gyro_editor_scope(scope.owner,ctx.actor_login,id,&saved,&ctx.digest,&install.path,endpoint)
                 else{return (label,None);};
@@ -10171,7 +10188,7 @@ mod tests {
 
         let visit = Visit { owner: 76561197960265729, game: 42, opened: 1 };
         let proof = DisplayKey { visit, actor_login: 4, ui_login: 5, preferences: 3, revision: 2,
-            root: ctx.root.clone(), copy: None, choice, selected: None, endpoint: None, roster: vec![] };
+            root: ctx.root.clone(), copy: None, choice, selected: None, endpoint: None, roster: vec![], auto_source:None };
         let mut next = proof.clone();
         next.revision += 1; next.preferences += 1;
         assert!(private_set_same_domain(&proof, &next)); // only the receipt may admit this revision
