@@ -1,6 +1,6 @@
 use super::{
     Audio, Backend, Backlight, Light, MixerSnapshot, Output, RadioRequest, RadioState, Radios,
-    Target, WifiAp, WifiScanDevice, WifiSnapshot, selectable_bssid,
+    RadioError, Target, WifiAp, WifiDisconnectTarget, WifiScanDevice, WifiSnapshot, selectable_bssid,
 };
 use super::super::audio_mixer::{
     AppAudioStream, WpctlStatusSnapshot, parse_pactl_list_cards_bluetooth,
@@ -9,7 +9,7 @@ use super::super::audio_mixer::{
 use super::super::net_diag::{
     self, WifiNetworkDetails, WifiSecurity, build_nmcli_add_profile_args, build_nmcli_connect_open_args,
     WifiLinkRates, default_network_details::parse_station_rates,
-    build_nmcli_delete_uuid_args, build_nmcli_disconnect_device_args, build_nmcli_saved_wifi_args,
+    build_nmcli_delete_uuid_args, build_nmcli_saved_wifi_args,
     build_nmcli_up_uuid_args, build_nmcli_wifi_scan_args, extract_nmcli_added_uuid,
     format_nmcli_passwd_file, parse_nmcli_device_detail, parse_nmcli_saved_wifi,
     parse_nmcli_wifi_scan, validate_wifi_ssid,
@@ -1928,9 +1928,18 @@ impl<E: Executor> Host<E> {
         }
     }
 
+    #[cfg(test)]
     fn read_bound_wifi_details(
         &mut self,
     ) -> (Option<net_diag::WifiConnectionDetail>, Option<(net_diag::ScopedWifiReadback, Instant)>) {
+        let (detail, readback, _) = self.read_bound_wifi_details_and_target();
+        (detail, readback)
+    }
+
+    fn read_bound_wifi_details_and_target(&mut self) -> (
+        Option<net_diag::WifiConnectionDetail>, Option<(net_diag::ScopedWifiReadback, Instant)>,
+        Option<WifiDisconnectTarget>,
+    ) {
         const IDENTITY: &[&str] = &[
             "--wait", "2", "--colors", "no", "-t", "-f",
             "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH",
@@ -1955,6 +1964,7 @@ impl<E: Executor> Host<E> {
         ]);
         // Picker/write confirmation has its own established legacy input.
         let detail = raw.as_deref().and_then(parse_nmcli_device_detail);
+        let mut disconnect = None;
         let readback = (|| {
             let owner = owner.as_deref()?;
             let before = before.as_ref()?;
@@ -2011,9 +2021,12 @@ impl<E: Executor> Host<E> {
             {
                 return None;
             }
+            disconnect = witness.ap.as_ref().map(|ap| WifiDisconnectTarget {
+                owner: owner.to_owned(), link: before.clone(), ap: ap.clone(),
+            });
             Some((group, observed_at))
         })();
-        (detail, readback)
+        (detail, readback, disconnect)
     }
 
     fn read_wifi_picker_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
@@ -2199,16 +2212,46 @@ impl<E: Executor> Host<E> {
             .ok_or("Failed to forget saved Wi-Fi network")
     }
 
-    fn write_wifi_disconnect(&mut self, device: &str) -> Result<(), &'static str> {
-        if !net_diag::is_valid_net_device(device) {
-            return Err("Invalid Wi-Fi interface name");
+    fn write_wifi_disconnect_exact(
+        &mut self, target: &WifiDisconnectTarget, fresh: &dyn Fn() -> bool,
+    ) -> Result<(), RadioError> {
+        use RadioError::{SshSessionActive, Unconfirmed};
+        const NM: &str = "org.freedesktop.NetworkManager";
+        const ACTIVE: &str = "/org/freedesktop/NetworkManager/ActiveConnection/";
+        const AP: &str = "/org/freedesktop/NetworkManager/AccessPoint/";
+        if !fresh() || self.nm_service_owner().as_deref() != Some(target.owner.as_str()) {
+            return Err(Unconfirmed);
         }
-        let args = build_nmcli_disconnect_device_args(device)?;
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.exec
-            .command("/usr/bin/nmcli", &refs)
-            .map(|_| ())
-            .ok_or("Failed to disconnect Wi-Fi")
+        let identity = self.exec.command("/usr/bin/nmcli", &[
+            "--wait", "2", "--colors", "no", "-t", "-f",
+            "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH",
+            "device", "show",
+        ]).as_deref().and_then(net_diag::active_wifi_identity);
+        if identity.as_ref() != Some(&target.link) { return Err(Unconfirmed); }
+
+        let current_ap = self.nm_wifi_properties(&target.owner, &target.link.device_path,
+            "org.freedesktop.NetworkManager.Device.Wireless", &["ActiveAccessPoint"]);
+        let current_activation = self.nm_wifi_properties(&target.owner, &target.link.device_path,
+            "org.freedesktop.NetworkManager.Device", &["ActiveConnection"]);
+        if current_ap.as_deref().and_then(|raw| net_diag::decode_nm_object(raw, AP)).flatten()
+                != Some(target.ap.as_str())
+            || current_activation.as_deref().and_then(|raw| net_diag::decode_nm_object(raw, ACTIVE)).flatten()
+                != Some(target.link.activation_path.as_str())
+            || self.nm_service_owner().as_deref() != Some(target.owner.as_str())
+        {
+            return Err(Unconfirmed);
+        }
+        if self.check_ssh_session_active() { return Err(SshSessionActive); }
+        if !fresh() { return Err(Unconfirmed); }
+
+        // Never fall back to a name or Device.Disconnect: a delayed request
+        // for retired A must not disconnect the replacement B on that device.
+        // The unique bus owner also fences recycled paths after NM restarts.
+        self.exec.command("/usr/bin/busctl", &[
+            "--system", "--no-pager", "call", &target.owner,
+            "/org/freedesktop/NetworkManager", NM, "DeactivateConnection", "o",
+            &target.link.activation_path,
+        ]).map(|_| ()).ok_or(Unconfirmed)
     }
 
     fn default_mic_target(&mut self) -> Option<Target> {
@@ -2720,9 +2763,9 @@ impl<E: Executor> Backend for Host<E> {
     }
     fn wifi_snapshot_with_details(
         &mut self,
-    ) -> (WifiSnapshot, Option<(net_diag::ScopedWifiReadback, Instant)>) {
+    ) -> (WifiSnapshot, Option<(net_diag::ScopedWifiReadback, Instant)>, Option<WifiDisconnectTarget>) {
         let mut snap = self.read_wifi_picker_snapshot(false);
-        let (detail, readback) = self.read_bound_wifi_details();
+        let (detail, readback, disconnect) = self.read_bound_wifi_details_and_target();
         snap.detail = detail;
         snap.scoped_details = readback.as_ref().map(|(group, at)| {
             let mut legacy = group.network.clone();
@@ -2731,7 +2774,7 @@ impl<E: Executor> Backend for Host<E> {
             legacy.detail.directional_link_rates = None;
             (legacy, *at)
         });
-        (snap, readback)
+        (snap, readback, disconnect)
     }
     fn wifi_connect(
         &mut self,
@@ -2753,8 +2796,10 @@ impl<E: Executor> Backend for Host<E> {
     fn wifi_forget_saved(&mut self, uuid: &str) -> Result<(), &'static str> {
         self.write_wifi_forget_saved(uuid)
     }
-    fn wifi_disconnect(&mut self, device: &str) -> Result<(), &'static str> {
-        self.write_wifi_disconnect(device)
+    fn wifi_disconnect_exact(
+        &mut self, target: &WifiDisconnectTarget, fresh: &dyn Fn() -> bool,
+    ) -> Result<(), RadioError> {
+        self.write_wifi_disconnect_exact(target, fresh)
     }
 }
 
@@ -3065,6 +3110,48 @@ mod w41_bound_wifi_tests {
             let (command, response) = self.0.pop_front().expect("only expected fixture calls");
             assert_eq!(format!("{tool} {}", args.join(" ")), command);
             response
+        }
+    }
+
+    #[test]
+    fn w52_disconnect_emits_only_the_expected_activation_on_current_owner() {
+        const ACTIVE_ONLY: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/4 org.freedesktop.NetworkManager.Device ActiveConnection";
+        const DEACTIVATE: &str = "/usr/bin/busctl --system --no-pager call :1.22 /org/freedesktop/NetworkManager org.freedesktop.NetworkManager DeactivateConnection o /org/freedesktop/NetworkManager/ActiveConnection/9";
+        let target = WifiDisconnectTarget {
+            owner: ":1.22".into(), link: net_diag::active_wifi_identity(LINK).unwrap(),
+            ap: "/org/freedesktop/NetworkManager/AccessPoint/6".into(),
+        };
+        let changed = LINK.replace("ActiveConnection/9", "ActiveConnection/19");
+        for case in 0..8 {
+            let mut script = Stub::default();
+            if case != 7 {
+                script.push(OWNER, if case == 1 { "s \":1.23\"" } else { "s \":1.22\"" });
+            }
+            if !matches!(case, 1 | 7) {
+                script.push(IDENTITY, if case == 2 { changed.as_str() } else { LINK });
+            }
+            if !matches!(case, 1 | 2 | 7) {
+                script.push(ACTIVE_AP, if case == 3 { AP7 } else { AP6 });
+                script.push(ACTIVE_ONLY, if case == 4 { "o \"/\"" }
+                    else { "o \"/org/freedesktop/NetworkManager/ActiveConnection/9\"" });
+            }
+            if matches!(case, 0 | 5 | 6) {
+                script.push(OWNER, if case == 5 { "s \":1.23\"" } else { "s \":1.22\"" });
+            }
+            if case == 6 {
+                script.push("/usr/bin/cat /proc/net/tcp",
+                    "  sl  local_address rem_address   st\n   0: 0A000005:0016 0A000001:C350 01\n");
+            }
+            if case == 0 {
+                script.0.push_back(("/usr/bin/cat /proc/net/tcp", None));
+                script.0.push_back(("/usr/bin/cat /proc/net/tcp6", None));
+                script.push(DEACTIVATE, "");
+            }
+            let mut host = Host { exec: script };
+            let expect = match case { 0 => Ok(()), 6 => Err(RadioError::SshSessionActive),
+                _ => Err(RadioError::Unconfirmed) };
+            assert_eq!(host.write_wifi_disconnect_exact(&target, &|| case != 7), expect, "case {case}");
+            assert!(host.exec.0.is_empty(), "case {case}");
         }
     }
 

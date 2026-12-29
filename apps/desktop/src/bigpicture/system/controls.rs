@@ -47,6 +47,9 @@ const ETHERNET_VALID: Duration = Duration::from_secs(7);
 const ETHERNET_PROBE_BUDGET: Duration = Duration::from_millis(1200);
 const RADIO_FRESH_WINDOW: Duration = Duration::from_secs(4);
 static NEXT_QAM_RADIO_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WIFI_JOIN_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WIFI_DISCONNECT_ID: AtomicU64 = AtomicU64::new(1);
+const WIFI_JOIN_RESULT_VALID: Duration = Duration::from_secs(25);
 const NETWORK_OBSERVATION_VALID: Duration = Duration::from_secs(15);
 const WIFI_LINK_VALID: Duration = Duration::from_secs(4);
 const WIFI_LINK_RECHECK: Duration = Duration::from_secs(2);
@@ -486,9 +489,36 @@ pub struct Controls {
     /// A queued or active association/profile mutation, not discovery/readback.
     pub(super) wifi_change_pending: bool,
     pub wifi_status: Option<String>,
+    wifi_scanning: bool,
+    wifi_hidden_join_pending: bool,
+    wifi_join_reply: Option<WifiJoinReply>,
+    wifi_disconnect_ticket: Option<u64>,
 }
 
 impl Controls {
+    pub(crate) fn wifi_scanning(&self) -> bool { self.wifi_scanning }
+
+    pub(crate) fn wifi_hidden_join_pending(&self) -> bool { self.wifi_hidden_join_pending }
+
+    pub(crate) fn wifi_disconnect_ticket(&self) -> Option<u64> { self.wifi_disconnect_ticket }
+
+    pub(crate) fn wifi_join_result(&self, ticket: u64, now: Instant) -> Option<Result<(), RadioError>> {
+        self.wifi_join_reply.as_ref()
+            .filter(|reply| reply.ticket == ticket && reply.fresh(now))
+            .map(|reply| reply.result)
+    }
+
+    pub(crate) fn wifi_saved_retry_available(&self, ticket: u64, bssid: &str, now: Instant) -> bool {
+        !self.loading && !self.unavailable && !self.wifi_busy && !self.pending_radio
+            && self.radios.wifi == RadioState::On && !self.radios.ssh_active
+            && self.wifi_saved_retry_matches(ticket, bssid, now)
+    }
+
+    pub(crate) fn wifi_saved_retry_matches(&self, ticket: u64, bssid: &str, now: Instant) -> bool {
+        self.wifi_join_reply.as_ref().is_some_and(|reply| reply.ticket == ticket
+                && reply.fresh(now) && reply.saved_retry.as_ref()
+                    .is_some_and(|ap| ap.bssid.eq_ignore_ascii_case(bssid)))
+    }
     /// The master slider may capture this exact output on press. Alias or
     /// unavailable publications are never a writable drag destination.
     pub(in crate::bigpicture) fn qam_audio_endpoint(&self) -> Option<&Target> {
@@ -606,6 +636,126 @@ impl Controls {
     }
 }
 
+#[cfg(test)]
+mod w52_net_join_owner_tests {
+    use super::*;
+
+    const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const PEER: &str = "02:00:00:00:00:13";
+
+    fn state(now: Instant) -> State {
+        let mut state = State::default();
+        state.report.radios = Some(Radios { wifi: RadioState::On, ..Radios::default() });
+        state.radio_observation = Some(NetworkObservation { generation: 1, at: now });
+        state.report.health.wifi = Wifi::Connected;
+        state.wifi_observation = Some(NetworkObservation { generation: 1, at: now });
+        state.report.wifi = Some(WifiSnapshot {
+            detail: Some(WifiConnectionDetail { device: "wlan-fixture".into(), ..Default::default() }),
+            ..Default::default()
+        });
+        state
+    }
+
+    #[test]
+    fn w52_hidden_join_reports_only_queue_admission_and_its_terminal_ticket() {
+        let now = Instant::now();
+        let mut state = state(now);
+        let join = |state: &mut State| state.admit_hidden_wifi("fixture".into(), None, WifiSecurity::Open);
+        state.queued.wifi = Some(WifiRequest::Scan);
+        assert_eq!(join(&mut state), Err("Another Wi-Fi change is pending."));
+        assert!(state.cached_at(now).controls.wifi_scanning());
+        assert!(!state.cached_at(now).controls.wifi_hidden_join_pending());
+        assert!(state.queued.wifi_join_ticket.is_none());
+
+        state.report.radios.as_mut().unwrap().ssh_active = true;
+        state.queued.wifi = None;
+        assert_eq!(join(&mut state), Err("Blocked while an SSH session is active"));
+        assert!(state.queued.wifi.is_none());
+
+        state.report.radios.as_mut().unwrap().ssh_active = false;
+        let ticket = join(&mut state).unwrap();
+        assert!(state.cached_at(now).controls.wifi_hidden_join_pending());
+        assert!(!state.cached_at(now).controls.wifi_scanning());
+        assert!(join(&mut state).is_err());
+        let (job, _, _) = state.next_slow();
+        assert_eq!(job.wifi_join_ticket, Some(ticket));
+        state.complete(Report {
+            network_generation: job.network_generation,
+            wifi_join_reply: Some(WifiJoinReply { ticket, at: now,
+                result: Err(RadioError::Unconfirmed), saved_retry: None }),
+            ..Report::default()
+        });
+        let controls = state.cached_at(now).controls;
+        assert!(!controls.wifi_hidden_join_pending());
+        assert_eq!(controls.wifi_join_result(ticket, now), Some(Err(RadioError::Unconfirmed)));
+        assert_eq!(controls.wifi_join_result(ticket.wrapping_add(1), now), None);
+        assert_eq!(controls.wifi_join_result(ticket, now + WIFI_JOIN_RESULT_VALID), None);
+    }
+
+    #[test]
+    fn w52_saved_ap_retry_cannot_migrate_to_same_name_or_revive_after_removal() {
+        let now = Instant::now();
+        let mut s = state(now);
+        let device = WifiScanDevice { name: "wlan-fixture".into(), object: "/fixture/device/4".into() };
+        let ap = WifiAp { device: device.clone(), bssid: PEER.into(), ssid: "fixture".into(),
+            security: WifiSecurity::Wpa2, saved_uuid: Some(UUID.into()) };
+        let saved = WifiSnapshot {
+            scan_device: Some(device),
+            networks: vec![WifiNetwork { bssid: PEER.into(), ssid: "fixture".into(), signal: None,
+                band: Default::default(), security: WifiSecurity::Wpa2, in_use: false, saved: true,
+                saved_uuid: Some(UUID.into()) }],
+            saved: vec![SavedWifiNetwork { name: "fixture".into(), uuid: UUID.into(), active: false }],
+            ..WifiSnapshot::default()
+        };
+        s.report.wifi = Some(saved.clone());
+        s.report.wifi_join_reply = Some(WifiJoinReply { ticket: 7, at: now,
+            result: Err(RadioError::Unconfirmed), saved_retry: Some(ap.clone()) });
+        assert!(s.saved_retry_matches(7, &ap, now));
+        assert!(!s.saved_retry_matches(8, &ap, now));
+        assert!(!s.saved_retry_matches(7, &ap, now + Duration::from_secs(120)));
+        let mut replacement = saved.clone();
+        replacement.networks[0].bssid = "02:00:00:00:00:14".into();
+        let job = Job { read_wifi: true, ..Job::default() };
+        s.complete_job(job.clone(), Report { wifi: Some(replacement), ..Report::default() }, None);
+        assert!(!s.saved_retry_matches(7, &ap, now));
+        s.complete_job(job, Report { wifi: Some(saved), ..Report::default() }, None);
+        assert!(!s.saved_retry_matches(7, &ap, now));
+    }
+
+    #[test]
+    fn w52_disconnect_ticket_retires_changed_expired_or_protected_associations() {
+        let now = Instant::now();
+        let mut s = state(now);
+        let target = WifiDisconnectTarget {
+            owner: ":1.12".into(),
+            link: super::super::net_diag::WifiLinkIdentity {
+                device: "wlan-fixture".into(), device_path: "/fixture/device/4".into(),
+                activation_path: "/fixture/activation/3".into(),
+            },
+            ap: "/fixture/ap/1".into(),
+        };
+        let sample = |generation| NetworkObservation { generation, at: now };
+        s.update_wifi_disconnect_lease(Some((target.clone(), sample(1))), now);
+        let initial = s.current_wifi_disconnect(now).unwrap().id;
+        s.update_wifi_disconnect_lease(Some((target.clone(), sample(2))), now);
+        assert_eq!(s.current_wifi_disconnect(now).unwrap().id, initial);
+
+        let new_target = WifiDisconnectTarget { ap: "/fixture/ap/2".into(), ..target };
+        s.update_wifi_disconnect_lease(Some((new_target, sample(3))), now);
+        let second = s.current_wifi_disconnect(now).unwrap().id;
+        assert_ne!(second, initial);
+        assert!(!s.admit_wifi_disconnect(initial, now));
+        assert!(!s.admit_wifi_disconnect(second, now + WIFI_DETAIL_VALID));
+
+        s.report.radios.as_mut().unwrap().ssh_active = true;
+        assert!(!s.admit_wifi_disconnect(second, now));
+        s.report.radios.as_mut().unwrap().ssh_active = false;
+        assert!(s.admit_wifi_disconnect(second, now));
+        assert!(!s.admit_wifi_disconnect(second, now));
+        assert!(matches!(s.queued.wifi, Some(WifiRequest::DisconnectAssociation(_))));
+    }
+}
+
 #[test]
 fn w07_wifi_toggle_requires_confirmed_idle_radio_and_preserves_ssh() {
     let mut c = Controls::default();
@@ -704,9 +854,54 @@ impl WifiAp {
         Some(live.in_use)
     }
 
+    fn saved_retry_matches(&self, scan: &WifiSnapshot) -> bool {
+        self.security.requires_password() && self.matches(scan) == Some(false)
+            && self.saved_uuid.as_ref().is_some_and(|uuid| is_valid_nmcli_uuid(uuid)
+                && scan.exact_ap(&self.bssid).and_then(|row| row.saved_uuid.as_ref()) == Some(uuid)
+                && scan.saved.iter().filter(|profile| profile.uuid.eq_ignore_ascii_case(uuid)).count() == 1)
+    }
+
     fn readback_confirmed(&self, scan: &WifiSnapshot) -> bool {
         self.matches(scan) == Some(true)
             && scan.detail.as_ref().is_some_and(|detail| detail.device == self.device.name)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WifiJoinReply {
+    ticket: u64,
+    at: Instant,
+    result: Result<(), RadioError>,
+    saved_retry: Option<WifiAp>,
+}
+
+impl WifiJoinReply {
+    fn fresh(&self, now: Instant) -> bool {
+        let ttl = if self.saved_retry.is_some() { Duration::from_secs(120) }
+            else { WIFI_JOIN_RESULT_VALID };
+        now.checked_duration_since(self.at).is_some_and(|age| age < ttl)
+    }
+}
+
+// The command owner retains these objects. Settings sees only a short-lived,
+// equality-only gesture number and cannot substitute a name or an interface.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct WifiDisconnectTarget {
+    owner: String,
+    link: super::net_diag::WifiLinkIdentity,
+    ap: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct WifiDisconnectLease {
+    target: WifiDisconnectTarget,
+    id: u64,
+    observed: NetworkObservation,
+}
+
+impl WifiDisconnectLease {
+    fn fresh(&self, now: Instant) -> bool {
+        now.checked_duration_since(self.observed.at).is_some_and(|age| age < WIFI_DETAIL_VALID)
     }
 }
 
@@ -722,6 +917,7 @@ pub(crate) enum WifiRequest {
     ConnectAp {
         ap: WifiAp,
         psk: Option<String>,
+        manual_retry: bool,
     },
     ReconnectSaved {
         uuid: String,
@@ -729,6 +925,9 @@ pub(crate) enum WifiRequest {
     ForgetSaved {
         uuid: String,
     },
+    DisconnectAssociation(WifiDisconnectLease),
+    // Only a pending/protection fixture. There is no unspecific production write.
+    #[cfg(test)]
     DisconnectActive,
 }
 
@@ -782,6 +981,7 @@ struct Job {
     mixer: Option<MixerRequest>,
     qam_mixer_ticket: Option<QamMixerTicket>,
     wifi: Option<WifiRequest>,
+    wifi_join_ticket: Option<u64>,
     read_levels: bool,
     read_audio: bool,
     read_radios: bool,
@@ -898,8 +1098,10 @@ trait Backend {
     fn default_route_interfaces(&mut self) -> [Option<String>; 2] {
         [None, None]
     }
-    fn wifi_snapshot_with_details(&mut self) -> (WifiSnapshot, Option<(ScopedWifiReadback, Instant)>) {
-        (self.wifi_snapshot(false), None)
+    fn wifi_snapshot_with_details(&mut self) -> (
+        WifiSnapshot, Option<(ScopedWifiReadback, Instant)>, Option<WifiDisconnectTarget>,
+    ) {
+        (self.wifi_snapshot(false), None, None)
     }
     fn wifi_connect(
         &mut self,
@@ -921,6 +1123,12 @@ trait Backend {
     fn wifi_forget_saved(&mut self, _uuid: &str) -> Result<(), &'static str> {
         Err("Wi-Fi backend unavailable")
     }
+    fn wifi_disconnect_exact(
+        &mut self, _target: &WifiDisconnectTarget, _fresh: &dyn Fn() -> bool,
+    ) -> Result<(), RadioError> {
+        Err(RadioError::Unavailable)
+    }
+    #[cfg(test)]
     fn wifi_disconnect(&mut self, _device: &str) -> Result<(), &'static str> {
         Err("Wi-Fi backend unavailable")
     }
@@ -934,6 +1142,7 @@ struct Report {
     mixer: Option<MixerSnapshot>,
     wifi: Option<WifiSnapshot>,
     wifi_route_details: Option<(ScopedWifiReadback, NetworkObservation)>,
+    wifi_disconnect_target: Option<(WifiDisconnectTarget, NetworkObservation)>,
     // Capture attempt also retires stale evidence on provider failure.
     ethernet_readback: Option<(Option<EthernetReadback>, NetworkObservation)>,
     default_route_interfaces: Option<([Option<String>; 2], NetworkObservation)>,
@@ -942,6 +1151,7 @@ struct Report {
     // never authority for the scoped detail payload's own timestamp.
     wifi_read_finished: Option<Instant>,
     wifi_status: Option<String>,
+    wifi_join_reply: Option<WifiJoinReply>,
     health: Health,
     network_generation: u64,
     radio_sampled_at: Option<Instant>,
@@ -1270,10 +1480,20 @@ fn adjust_radio(
     (after, false, err)
 }
 
+#[cfg(test)]
 fn execute_wifi(
     backend: &mut impl Backend,
     request: &WifiRequest,
     allowed: &dyn Fn() -> bool,
+) -> (Option<WifiSnapshot>, Option<Radios>, RadioError, Option<String>) {
+    execute_wifi_with_retry(backend, request, allowed, &mut None)
+}
+
+fn execute_wifi_with_retry(
+    backend: &mut impl Backend,
+    request: &WifiRequest,
+    allowed: &dyn Fn() -> bool,
+    saved_retry: &mut Option<WifiAp>,
 ) -> (Option<WifiSnapshot>, Option<Radios>, RadioError, Option<String>) {
     if !allowed() {
         return (None, None, RadioError::Unconfirmed, None);
@@ -1300,6 +1520,9 @@ fn execute_wifi(
             if !allowed() {
                 return (Some(before), Some(radios), RadioError::Unconfirmed, None);
             }
+            if radios.wifi != RadioState::On || radios.airplane_mode == RadioState::On {
+                return (Some(before), Some(radios), RadioError::Unavailable, Some("Wi-Fi unavailable".into()));
+            }
             match backend.wifi_connect(ssid, psk.as_deref(), *security, *hidden) {
                 Ok(()) => {
                     let snap = backend.wifi_snapshot(false);
@@ -1311,7 +1534,7 @@ fn execute_wifi(
                 }
             }
         }
-        WifiRequest::ConnectAp { ap, psk } => {
+        WifiRequest::ConnectAp { ap, psk, manual_retry } => {
             let radios = backend.radios();
             let before = backend.wifi_snapshot(false);
             let active = before.detail.is_some() || before.saved.iter().any(|p| p.active)
@@ -1321,6 +1544,7 @@ fn execute_wifi(
                     Some("Blocked while an SSH session is active".into()));
             }
             if !allowed() || radios.wifi != RadioState::On || ap.matches(&before).is_none()
+                || (*manual_retry && (psk.is_none() || !ap.saved_retry_matches(&before)))
                 || (psk.is_none() && ap.saved_uuid.is_some()
                     && before.exact_ap(&ap.bssid).and_then(|n| n.saved_uuid.as_ref()) != ap.saved_uuid.as_ref())
             {
@@ -1338,7 +1562,16 @@ fn execute_wifi(
                     (Some(after), Some(radios), RadioError::None, Some(format!("Connected to {}", ap.ssid))),
                 Ok(()) => (Some(after), Some(radios), RadioError::Unconfirmed,
                     Some("Wi-Fi connection not confirmed for the selected access point.".into())),
-                Err(msg) => (Some(after), Some(radios), RadioError::Unconfirmed, Some(msg.into())),
+                Err(msg) => {
+                    // This is only a neutral option after a real attempt
+                    // failed, not a classification of the backend's error.
+                    if allowed() && (psk.is_none() || *manual_retry)
+                        && ap.saved_retry_matches(&before) && ap.saved_retry_matches(&after)
+                    {
+                        *saved_retry = Some(ap.clone());
+                    }
+                    (Some(after), Some(radios), RadioError::Unconfirmed, Some(msg.into()))
+                }
             }
         }
         WifiRequest::ReconnectSaved { uuid } => {
@@ -1397,33 +1630,37 @@ fn execute_wifi(
                 }
             }
         }
+        WifiRequest::DisconnectAssociation(lease) => {
+            backend.invalidate_radio_cache();
+            let radios = backend.radios();
+            let live = || allowed() && lease.fresh(Instant::now());
+            let result = if radios.ssh_active {
+                Err(RadioError::SshSessionActive)
+            } else if radios.wifi != RadioState::On || radios.airplane_mode == RadioState::On {
+                Err(RadioError::Unavailable)
+            } else if !live() {
+                Err(RadioError::Unconfirmed)
+            } else {
+                // The concrete owner must re-read and compare the target
+                // immediately before submitting a deactivation for that object.
+                backend.wifi_disconnect_exact(&lease.target, &live)
+            };
+            let (error, status) = match result {
+                Ok(()) => (RadioError::None, "Wi-Fi disconnect requested."),
+                Err(RadioError::SshSessionActive) => (RadioError::SshSessionActive,
+                    "Blocked while an SSH session is active"),
+                Err(RadioError::Unavailable) => (RadioError::Unavailable, "No confirmed Wi-Fi connection"),
+                Err(_) => (RadioError::Unconfirmed, "Wireless change not confirmed."),
+            };
+            let after = live().then(|| backend.wifi_snapshot(false));
+            (after, Some(radios), error, Some(status.into()))
+        }
+        #[cfg(test)]
         WifiRequest::DisconnectActive => {
             let radios = backend.radios();
-            let before = backend.wifi_snapshot(false);
-            if radios.ssh_active {
-                return (
-                    Some(before),
-                    Some(radios),
-                    RadioError::SshSessionActive,
-                    Some("Blocked while an SSH session is active".into()),
-                );
-            }
-            let Some(dev) = before.detail.as_ref().map(|d| d.device.as_str()) else {
-                return (Some(before), Some(radios), RadioError::Unavailable, Some("No active Wi-Fi connection".into()));
-            };
-            if !allowed() {
-                return (Some(before), Some(radios), RadioError::Unconfirmed, None);
-            }
-            match backend.wifi_disconnect(dev) {
-                Ok(()) => {
-                    let snap = backend.wifi_snapshot(false);
-                    (Some(snap), Some(radios), RadioError::None, Some("Disconnected".into()))
-                }
-                Err(msg) => {
-                    let snap = backend.wifi_snapshot(false);
-                    (Some(snap), Some(radios), RadioError::Unconfirmed, Some(msg.to_owned()))
-                }
-            }
+            let error = if radios.ssh_active { RadioError::SshSessionActive }
+                else { RadioError::Unconfirmed };
+            (None, Some(radios), error, None)
         }
     }
 }
@@ -1891,13 +2128,23 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         let wifi_fresh = || running() && queued.elapsed() < WIFI_JOB_DEADLINE;
         let preflight_at = Instant::now();
         backend.begin(preflight_at + WIFI_JOB_DEADLINE);
-        let (mut snap, radios, mut err, mut msg) = execute_wifi(backend, req, &wifi_fresh);
+        let mut saved_retry = None;
+        let (mut snap, radios, mut err, mut msg) =
+            execute_wifi_with_retry(backend, req, &wifi_fresh, &mut saved_retry);
         // A blocking command may return after its admitted deadline. In that
         // case neither its result nor a successful-looking snapshot is a receipt.
         if req.changes_association() && !wifi_fresh() {
             snap = None;
             err = RadioError::Unconfirmed;
             msg = Some("Wireless change not confirmed.".into());
+            saved_retry = None;
+        }
+        if let Some(ticket) = job.wifi_join_ticket {
+            report.wifi_join_reply = Some(WifiJoinReply {
+                ticket, at: Instant::now(),
+                result: if err == RadioError::None { Ok(()) } else { Err(err) },
+                saved_retry,
+            });
         }
         report.wifi_read_finished = snap.as_ref().map(|_| Instant::now());
         report.wifi = snap;
@@ -1915,8 +2162,10 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
     } else if job.read_wifi && running() {
         // Already on the slow worker; rescan=false never changes radio state.
         backend.begin(Instant::now() + Duration::from_secs(2));
-        let (snapshot, scoped) = backend.wifi_snapshot_with_details();
+        let (snapshot, scoped, target) = backend.wifi_snapshot_with_details();
         report.wifi = Some(snapshot);
+        report.wifi_disconnect_target = target.zip(scoped.as_ref().map(|(_, at)|
+            NetworkObservation { generation: job.network_generation, at: *at }));
         report.wifi_route_details = scoped.map(|(group, at)| {
             (group, NetworkObservation { generation: job.network_generation, at })
         });
@@ -1985,6 +2234,7 @@ struct State {
     light_route_revision: u64,
     wifi_scan_epoch: u64,
     wifi_receipt_epoch: u64,
+    wifi_disconnect_lease: Option<WifiDisconnectLease>,
     report: Report,
     audio_at: Option<Instant>,
     audio_retry: Option<Instant>,
@@ -2059,6 +2309,55 @@ impl State {
         {
             self.queued.read_radios = true;
         }
+    }
+
+    fn wifi_join_gate(&mut self) -> Result<(), &'static str> {
+        let (health, radios) = self.network_readback(Instant::now());
+        if radios.ssh_active && (health.wifi == Wifi::Connected
+            || self.report.wifi.as_ref().is_some_and(|w| w.detail.is_some()
+                || w.saved.iter().any(|p| p.active) || w.networks.iter().any(|n| n.in_use)))
+        {
+            self.report.radio_error = RadioError::SshSessionActive;
+            return Err("Blocked while an SSH session is active");
+        }
+        if self.active.wifi.is_some() || self.queued.wifi.is_some()
+            || [&self.active, &self.queued].iter().any(|job| job.radio.is_some())
+        {
+            return Err("Another Wi-Fi change is pending.");
+        }
+        if self.unavailable || self.shutdown || !self.current()
+            || radios.wifi != RadioState::On || radios.airplane_mode == RadioState::On
+        {
+            return Err("Unavailable");
+        }
+        Ok(())
+    }
+
+    fn queue_wifi_join(&mut self, request: WifiRequest) -> u64 {
+        let ticket = NEXT_WIFI_JOIN_ID.fetch_add(1, Ordering::Relaxed);
+        self.report.wifi_status = None;
+        self.report.wifi_join_reply = None;
+        self.queued.wifi = Some(request);
+        self.queued.wifi_join_ticket = Some(ticket);
+        self.queued.read_sysfs = true;
+        ticket
+    }
+
+    fn admit_hidden_wifi(
+        &mut self, ssid: String, psk: Option<String>, security: WifiSecurity,
+    ) -> Result<u64, &'static str> {
+        validate_wifi_ssid(&ssid)?;
+        self.wifi_join_gate()?;
+        Ok(self.queue_wifi_join(WifiRequest::Connect { ssid, psk, security, hidden: true }))
+    }
+
+    fn saved_retry_matches(&self, ticket: u64, ap: &WifiAp, now: Instant) -> bool {
+        self.report.wifi_join_reply.as_ref().is_some_and(|reply| reply.ticket == ticket
+            && reply.fresh(now) && reply.saved_retry.as_ref().is_some_and(|original|
+                original.device == ap.device && original.bssid.eq_ignore_ascii_case(&ap.bssid)
+                && original.ssid == ap.ssid && original.security == ap.security
+                && original.saved_uuid == ap.saved_uuid
+                && self.report.wifi.as_ref().is_some_and(|scan| original.saved_retry_matches(scan))))
     }
 
     fn wifi_mutating(&self) -> bool {
@@ -2312,6 +2611,7 @@ impl State {
     }
 
     fn invalidate_wifi_association(&mut self) {
+        self.wifi_disconnect_lease = None;
         self.report.wifi_route_details = None;
         if let Some(wifi) = &mut self.report.wifi {
             wifi.detail = None;
@@ -2517,6 +2817,7 @@ impl State {
             radio: self.queued.radio.take(),
             qam_radio_id: self.queued.qam_radio_id.take(),
             wifi: self.queued.wifi.take(),
+            wifi_join_ticket: self.queued.wifi_join_ticket.take(),
             read_audio: std::mem::take(&mut self.queued.read_audio),
             read_radios: std::mem::take(&mut self.queued.read_radios),
             read_mixer: std::mem::take(&mut self.queued.read_mixer),
@@ -2611,6 +2912,50 @@ impl State {
         }
     }
 
+    fn update_wifi_disconnect_lease(
+        &mut self, sample: Option<(WifiDisconnectTarget, NetworkObservation)>, now: Instant,
+    ) {
+        let prior = self.wifi_disconnect_lease.take();
+        self.wifi_disconnect_lease = sample
+            .filter(|(_, seen)| self.wifi_cutover.is_none_or(|edge| seen.follows(edge)))
+            .filter(|(target, _)| self.report.wifi.as_ref().and_then(|scan| scan.detail.as_ref())
+                .is_some_and(|detail| detail.device == target.link.device))
+            .map(|(target, observed)| {
+                let id = prior.as_ref().filter(|old|
+                    old.fresh(now) && old.target == target && observed.supersedes(old.observed))
+                    .map_or_else(|| NEXT_WIFI_DISCONNECT_ID.fetch_add(1, Ordering::Relaxed), |old| old.id);
+                WifiDisconnectLease { target, id, observed }
+            }).filter(|lease| lease.fresh(now));
+    }
+
+    fn current_wifi_disconnect(&self, now: Instant) -> Option<&WifiDisconnectLease> {
+        if self.unavailable || self.shutdown || !self.current()
+            || self.active.wifi.is_some() || self.queued.wifi.is_some()
+            || self.active.radio.is_some() || self.queued.radio.is_some()
+        {
+            return None;
+        }
+        let (health, radios) = self.network_readback(now);
+        if health.wifi != Wifi::Connected || radios.wifi != RadioState::On
+            || radios.airplane_mode == RadioState::On || radios.ssh_active
+        {
+            return None;
+        }
+        self.wifi_disconnect_lease.as_ref().filter(|lease| lease.fresh(now)
+            && self.wifi_cutover.is_none_or(|edge| lease.observed.follows(edge)))
+    }
+
+    fn admit_wifi_disconnect(&mut self, seen: u64, now: Instant) -> bool {
+        let Some(lease) = self.current_wifi_disconnect(now)
+            .filter(|lease| lease.id == seen).cloned()
+        else { return false };
+        self.report.wifi_status = None;
+        self.report.wifi_join_reply = None;
+        self.queued.wifi = Some(WifiRequest::DisconnectAssociation(lease));
+        self.queued.read_sysfs = true;
+        true
+    }
+
     fn complete_job(&mut self, job: Job, mut report: Report, started_gens: Option<(u64, u64)>) {
         if !self.current() {
             return;
@@ -2669,12 +3014,27 @@ impl State {
                 {
                     self.wifi_scan_epoch = self.wifi_scan_epoch.wrapping_add(1);
                 }
+                if let Some(reply) = self.report.wifi_join_reply.as_mut()
+                    && reply.saved_retry.as_ref().is_some_and(|ap| !ap.saved_retry_matches(&wifi))
+                {
+                    // An AP/profile observed absent or replaced cannot regain
+                    // authority from this previous failure if it later returns.
+                    reply.saved_retry = None;
+                }
                 self.report.wifi = Some(wifi);
+            }
+            if job.read_wifi && report.network_generation == job.network_generation {
+                self.update_wifi_disconnect_lease(report.wifi_disconnect_target.take()
+                    .filter(|(_, stamp)| stamp.generation == job.network_generation), Instant::now());
             }
             if job.wifi.as_ref().is_some_and(WifiRequest::changes_association)
                 && report.radio_error != RadioError::None
             {
                 self.report.radio_error = report.radio_error;
+            }
+            if job.wifi_join_ticket.is_some() && report.network_generation == job.network_generation {
+                self.report.wifi_join_reply = report.wifi_join_reply.take()
+                    .filter(|reply| Some(reply.ticket) == job.wifi_join_ticket);
             }
             if report.wifi_status.is_some() {
                 self.wifi_receipt_epoch = self.wifi_receipt_epoch.wrapping_add(1);
@@ -3217,6 +3577,10 @@ impl State {
         }
         state.pending_radio = state.pending_wifi_radio || state.pending_bluetooth_radio;
         state.wifi_busy = self.active.wifi.is_some() || self.queued.wifi.is_some();
+        state.wifi_scanning = [&self.active, &self.queued].into_iter()
+            .any(|job| matches!(job.wifi.as_ref(), Some(WifiRequest::Scan)));
+        state.wifi_hidden_join_pending = [&self.active, &self.queued].into_iter()
+            .any(|job| matches!(job.wifi.as_ref(), Some(WifiRequest::Connect { hidden: true, .. })));
         state.wifi_change_pending = [&self.active, &self.queued].into_iter()
             .any(|job| job.wifi.as_ref().is_some_and(WifiRequest::changes_association));
         if state.wifi_read_pending() {
@@ -3327,7 +3691,17 @@ impl State {
                 .map(|(details, _)| details.clone());
         }
         state.wifi_status = (!state.wifi_read_pending()).then(|| self.report.wifi_status.clone()).flatten();
+        if let Some(mut reply) = self.report.wifi_join_reply.as_ref()
+            .filter(|reply| reply.fresh(now)).cloned()
+        {
+            // Drop the re-entry capability when its exact saved profile,
+            // access point or adapter has disappeared from the live inventory.
+            reply.saved_retry = reply.saved_retry.take()
+                .filter(|ap| self.report.wifi.as_ref().is_some_and(|scan| ap.saved_retry_matches(scan)));
+            state.wifi_join_reply = Some(reply);
+        }
         state.wifi_receipt_epoch = self.wifi_receipt_epoch;
+        state.wifi_disconnect_ticket = self.current_wifi_disconnect(now).map(|lease| lease.id);
         state.pending_mixer = self.mixer_busy();
         if state.pending_mixer {
             status.can_set_mic = false;
@@ -4276,43 +4650,12 @@ impl SystemMonitor {
         });
     }
 
-    pub fn connect_wifi(
-        &mut self,
-        ssid: String,
-        psk: Option<String>,
-        security: WifiSecurity,
-        hidden: bool,
-        ctx: &egui::Context,
-    ) {
-        if validate_wifi_ssid(&ssid).is_err() {
-            self.update(Some(ctx), |s| {
-                s.report.wifi_status = Some("Invalid Wi-Fi network name".into());
-            });
-            return;
-        }
-        self.update(Some(ctx), |s| {
-            if s.report.radios.is_some_and(|r| r.ssh_active)
-                && s.report.wifi.as_ref().is_some_and(|w| {
-                    w.detail.is_some()
-                        || w.saved.iter().any(|p| p.active)
-                        || w.networks.iter().any(|n| n.in_use)
-                })
-            {
-                s.report.radio_error = RadioError::SshSessionActive;
-                s.report.wifi_status = Some("Blocked while an SSH session is active".into());
-                return;
-            }
-            if s.active.wifi.is_none() && s.queued.wifi.is_none() {
-                s.report.wifi_status = None;
-                s.queued.wifi = Some(WifiRequest::Connect {
-                    ssid,
-                    psk,
-                    security,
-                    hidden,
-                });
-                s.queued.read_sysfs = true;
-            }
-        });
+    pub(crate) fn connect_hidden_wifi(
+        &mut self, ssid: String, psk: Option<String>, security: WifiSecurity, ctx: &egui::Context,
+    ) -> Result<u64, &'static str> {
+        let mut result = Err("Unavailable");
+        self.update(Some(ctx), |s| result = s.admit_hidden_wifi(ssid, psk, security));
+        result
     }
 
     pub(crate) fn connect_wifi_ap(
@@ -4322,11 +4665,13 @@ impl SystemMonitor {
         ssid: &str,
         security: WifiSecurity,
         psk: Option<String>,
+        retry_ticket: Option<u64>,
         ctx: &egui::Context,
-    ) -> bool {
-        let mut queued = false;
+    ) -> Result<u64, &'static str> {
+        let mut result = Err("Unavailable");
         self.update(Some(ctx), |s| {
-            if s.active.wifi.is_some() || s.queued.wifi.is_some() || s.unavailable {
+            if let Err(reason) = s.wifi_join_gate() {
+                result = Err(reason);
                 return;
             }
             let live = s.report.wifi.as_ref().and_then(|scan| {
@@ -4339,23 +4684,21 @@ impl SystemMonitor {
                     })
             });
             let Some(ap) = live else {
-                s.report.wifi_status = Some("Wi-Fi access point changed. Scan and select it again.".into());
+                result = Err("Wi-Fi access point changed. Scan and select it again.");
                 return;
             };
-            if s.report.radios.is_some_and(|radios| radios.ssh_active)
-                && s.report.wifi.as_ref().is_some_and(|w| w.detail.is_some()
-                    || w.saved.iter().any(|p| p.active) || w.networks.iter().any(|n| n.in_use))
-            {
-                s.report.radio_error = RadioError::SshSessionActive;
-                s.report.wifi_status = Some("Blocked while an SSH session is active".into());
-                return;
+            if let Some(ticket) = retry_ticket {
+                let now = Instant::now();
+                if psk.is_none() || !s.saved_retry_matches(ticket, &ap, now) {
+                    result = Err("Wi-Fi access point changed. Scan and select it again.");
+                    return;
+                }
             }
-            s.report.wifi_status = None;
-            s.queued.wifi = Some(WifiRequest::ConnectAp { ap, psk });
-            s.queued.read_sysfs = true;
-            queued = true;
+            result = Ok(s.queue_wifi_join(WifiRequest::ConnectAp {
+                ap, psk, manual_retry: retry_ticket.is_some(),
+            }));
         });
-        queued
+        result
     }
 
     pub fn reconnect_saved_wifi(&mut self, uuid: String, ctx: &egui::Context) {
@@ -4394,19 +4737,10 @@ impl SystemMonitor {
         });
     }
 
-    pub fn disconnect_wifi(&mut self, ctx: &egui::Context) {
-        self.update(Some(ctx), |s| {
-            if s.report.radios.is_some_and(|r| r.ssh_active) {
-                s.report.radio_error = RadioError::SshSessionActive;
-                s.report.wifi_status = Some("Blocked while an SSH session is active".into());
-                return;
-            }
-            if s.active.wifi.is_none() && s.queued.wifi.is_none() {
-                s.report.wifi_status = None;
-                s.queued.wifi = Some(WifiRequest::DisconnectActive);
-                s.queued.read_sysfs = true;
-            }
-        });
+    pub(crate) fn disconnect_wifi(&mut self, seen: u64, ctx: &egui::Context) -> bool {
+        let mut queued = false;
+        self.update(Some(ctx), |s| queued = s.admit_wifi_disconnect(seen, Instant::now()));
+        queued
     }
 
     pub fn unmute(&mut self, output: &Output, seen: u16, ctx: &egui::Context) {
