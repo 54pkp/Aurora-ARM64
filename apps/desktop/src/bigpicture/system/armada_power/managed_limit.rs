@@ -131,19 +131,68 @@ struct Power1GpuProperties {
 
 #[cfg(any(test, target_os = "linux"))]
 impl Power1GpuProperties {
+    fn word(input: &str) -> Option<(&str, &str)> {
+        let input = input.trim_start();
+        let end = input.find(|c: char| c.is_ascii_whitespace()).unwrap_or(input.len());
+        (end != 0).then_some((&input[..end], &input[end..]))
+    }
+
+    fn quoted_tail(input: &str) -> Option<&str> {
+        let (_, tail) = super::parse_quoted_token(input.trim_start())?;
+        // A flag must be separated from the data column, not merely follow
+        // a quote in malformed output.
+        (tail.is_empty() || tail.starts_with(|c: char| c.is_ascii_whitespace())).then_some(tail)
+    }
+
     fn property(input: &str, name: &str, signature: &str) -> Option<bool> {
         let mut rows = input.lines().filter_map(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            let field = fields.next()?;
-            (field.strip_prefix('.').unwrap_or(field) == name).then_some(fields)
+            let (field, rest) = Self::word(line)?;
+            (field.strip_prefix('.').unwrap_or(field) == name).then_some(rest)
         });
-        let mut row = rows.next()?;
-        if rows.next().is_some() || row.next()? != "property" || row.next()? != signature {
+        let row = rows.next()?;
+        let (kind, row) = Self::word(row)?;
+        let (sig, data) = Self::word(row)?;
+        if rows.next().is_some() || kind != "property" || sig != signature {
             return None;
         }
-        // Exact unquoted token: the property values are typed and a quoted
-        // string value cannot act as a writable flag.
-        Some(row.any(|word| word == "writable"))
+        // Consume the typed Data column before interpreting the flags.
+        // split_ascii_whitespace on the whole row would mistake e.g.
+        // "not writable here" for an actual writable flag.
+        let (first, tail) = Self::word(data)?;
+        let flags = if first == "-" {
+            tail // busctl may omit the introspected value; Get is checked separately
+        } else {
+            match signature {
+                "s" => Self::quoted_tail(data)?,
+                "u" => {
+                    first.parse::<u32>().ok()?;
+                    tail
+                }
+                "as" => {
+                    let count = first.parse::<usize>().ok().filter(|n| *n <= 128)?;
+                    let mut rest = tail;
+                    for _ in 0..count {
+                        rest = Self::quoted_tail(rest)?;
+                    }
+                    rest
+                }
+                _ => return None,
+            }
+        };
+        // The remaining data must contain only complete flag tokens.
+        // Unknown/malformed introspection is not a grant to write.
+        let mut writable = false;
+        let mut constant = false;
+        for flag in flags.split_ascii_whitespace() {
+            match flag {
+                "writable" if !writable => writable = true,
+                "const" if !constant => constant = true,
+                "-" | "emits-change" | "emits-invalidation"
+                | "deprecated" | "privileged" | "explicit" | "hidden" => {}
+                _ => return None,
+            }
+        }
+        (!(writable && constant)).then_some(writable)
     }
 
     fn parse(input: &str) -> Option<Self> {
@@ -211,6 +260,27 @@ mod tests {
         assert!(!GpuControl::verified(FIXTURE, MODES, "u 160", "u 1100", 999, &hz).unwrap().requestable);
         let duplicate = format!("{FIXTURE}.ManualGpuClock property u 1100 writable\n");
         assert!(GpuControl::verified(&duplicate, MODES, "u 160", "u 1100", 1100, &hz).is_none());
+    }
+
+    #[test]
+    fn w51_introspection_value_cannot_masquerade_as_writable_flag() {
+        let hz = [160_000_000, 1100_000_000];
+        let quoted = FIXTURE.replace(r#"s "auto" emits-change writable"#,
+            r#"s "not writable here" emits-change"#);
+        let cap = GpuControl::verified(&quoted, MODES, "u 160", "u 1100", 1100, &hz).unwrap();
+        assert_eq!(cap.legal_mhz, [160, 1100]);
+        assert!(!cap.requestable, "a quoted value is never an operation flag");
+        let escaped = FIXTURE.replace(r#"s "auto" emits-change writable"#,
+            r#"s "test \" writable phrase" emits-change"#);
+        assert!(!GpuControl::verified(&escaped, MODES, "u 160", "u 1100", 1100, &hz).unwrap().requestable);
+        let joined = FIXTURE.replace(r#"s "auto" emits-change writable"#,
+            r#"s "auto"writable"#);
+        assert!(GpuControl::verified(&joined, MODES, "u 160", "u 1100", 1100, &hz).is_none());
+        let contradictory = FIXTURE.replace("emits-change writable", "const writable");
+        assert!(GpuControl::verified(&contradictory, MODES, "u 160", "u 1100", 1100, &hz).is_none());
+        let malformed = FIXTURE.replace(r#"as 2 "auto" "manual" const"#,
+            r#"as 3 "auto" "manual" const"#);
+        assert!(GpuControl::verified(&malformed, MODES, "u 160", "u 1100", 1100, &hz).is_none());
     }
 
     #[test]

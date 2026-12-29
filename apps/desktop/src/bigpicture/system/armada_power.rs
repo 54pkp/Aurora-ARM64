@@ -1522,6 +1522,23 @@ fn profile_command(profile: ArmadaPowerProfile) -> ArgvCommand {
     )
 }
 
+/// One work ticket can issue at most one profile Set. A timed-out or
+/// delayed provider may still apply it; the second poll only observes.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct ProfileDispatch {
+    attempted: bool,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl ProfileDispatch {
+    fn send(&mut self, current: bool, write: impl FnOnce() -> bool) -> bool {
+        if self.attempted || !current { return false; }
+        self.attempted = true;
+        write()
+    }
+}
+
 /// Baseline belongs to the *whole* run of per-game presets, not to the
 /// most recently entered game. Keep it across an unavailable or ambiguous
 /// write. The two ownership hints distinguish a failed transition from an
@@ -1698,13 +1715,14 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
                     let (store, _) = client::perf_profile::load_from_path(&client::perf_profile::default_profiles_path());
                     game_targets(&store, game)
                 });
+                let mut dispatch = ProfileDispatch::default();
                 for attempt in 0..2 {
                     if !current() { break; }
                     let (reason, requested) = state.plan(per_game, global);
                     let before = state.pre_game_baseline;
                     let result = state.reconcile(per_game, global, live_game_power_profile, |target| {
-                        current() && profile_command(target).to_std_command().ok()
-                            .and_then(|mut cmd| cmd.status().ok()).is_some_and(|s| s.success())
+                        dispatch.send(current(), || profile_command(target).to_std_command().ok()
+                            .and_then(|mut cmd| cmd.status().ok()).is_some_and(|s| s.success()))
                     });
                     let baseline = before.or(state.pre_game_baseline);
                     match result {
@@ -1739,7 +1757,7 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
 
 #[cfg(test)]
 mod game_transition_tests {
-    use super::{ArmadaPowerProfile as P, GamePowerState};
+    use super::{ArmadaPowerProfile as P, GamePowerState, ProfileDispatch};
     use std::cell::Cell;
 
     #[test]
@@ -1835,6 +1853,39 @@ mod game_transition_tests {
         state.reconcile(None, None, || Some(live.get()), |p| { live.set(p); true }).unwrap();
         assert_eq!(live.get(), P::Balanced);
         assert_eq!(state.pre_game_baseline, None);
+    }
+
+    #[test]
+    fn w51_one_profile_dispatch_per_ticket_and_late_live_readback() {
+        let mut state = GamePowerState::default();
+        let mut dispatch = ProfileDispatch::default();
+        let live = Cell::new(P::Balanced);
+        let writes = Cell::new(0);
+        // An unavailable read has not attempted a write.
+        assert!(state.reconcile(Some(P::Performance), None, || None,
+            |_| panic!("no observed baseline")).is_err());
+        // First attempt is acknowledged, but the provider has not yet
+        // published the new profile. A second poll cannot reissue the Set.
+        for _ in 0..2 {
+            assert!(state.reconcile(Some(P::Performance), None, || Some(live.get()), |_| {
+                dispatch.send(true, || { writes.set(writes.get()+1); true })
+            }).is_err());
+        }
+        assert_eq!(writes.get(), 1);
+        assert_eq!(state.pre_game_baseline, Some(P::Balanced));
+        live.set(P::Performance); // delayed same-ticket observed result
+        assert_eq!(state.reconcile(Some(P::Performance), None, || Some(live.get()),
+            |_| panic!("matching readback needs no Set")), Ok(("game_override", Some(P::Performance))));
+        assert_eq!(writes.get(), 1);
+        // A separate explicit game exit gets a fresh dispatch, so the
+        // original restore path remains available rather than being lost.
+        let mut exit = ProfileDispatch::default();
+        assert_eq!(state.reconcile(None, None, || Some(live.get()), |p|
+            exit.send(true, || { live.set(p); writes.set(writes.get()+1); true })),
+            Ok(("pre_game_restore", Some(P::Balanced))));
+        assert_eq!(writes.get(), 2);
+        assert_eq!(state.pre_game_baseline, None);
+        assert!(!ProfileDispatch::default().send(false, || panic!("stale ticket")));
     }
 
     #[test]
