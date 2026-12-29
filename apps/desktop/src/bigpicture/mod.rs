@@ -7541,6 +7541,31 @@ mod reader_boundary_tests {
     }
 
     #[test]
+    fn w52_voice_friend_readout_root_candidate_retires_replaced_voice_session() {
+        use model::voice::VoiceSessionScope;
+        use steam_ui::VoiceRoute;
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.link = client::Link::Online;
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        state.voice_session_scope = Some(session);
+        let voice = |session| Page::Voice(session, VoiceRoute::Group(11));
+        assert!(BigPicture::authenticated_voice_reader_page(voice(session), &state));
+        assert!(BigPicture::authenticated_voice_reader_page(Page::Voice(session, VoiceRoute::Friends(None)), &state));
+        assert!(!BigPicture::authenticated_voice_reader_page(Page::Group(11), &state));
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 2 };
+        assert!(!BigPicture::authenticated_voice_reader_page(voice(session), &state));
+        state.link = client::Link::Online;
+        let renewed = VoiceSessionScope { epoch: 9, ..session };
+        state.voice_session_scope = Some(renewed);
+        assert!(!BigPicture::authenticated_voice_reader_page(voice(session), &state));
+        assert!(BigPicture::authenticated_voice_reader_page(voice(renewed), &state));
+        state.steam_id = 9;
+        assert!(!BigPicture::authenticated_voice_reader_page(voice(renewed), &state));
+    }
+
+    #[test]
     fn w52_reader_link_boundary_retires_old_focus_but_retry_ticks_do_not() {
         use client::Link::{Offline, Online, Reconnecting};
         use i18n::Lang::English;
@@ -8584,6 +8609,10 @@ impl BigPicture {
             || steam_ui::game_menus::private_beta_input_fenced(ctx)
     }
 
+    fn authenticated_voice_reader_page(page: Page, state: &client::State) -> bool {
+        matches!(page, Page::Voice(session, _) if steam_ui::voice_session(state) == Some(session))
+    }
+
     fn public_reader_scope(&self, ctx: &egui::Context, app: &SteamApp,
         layer: focus::reader::Layer) -> Option<focus::reader::Scope> {
         use focus::reader::Layer;
@@ -8598,8 +8627,9 @@ impl BigPicture {
         let allowed = match layer {
             Layer::Page => self.focus_arbitrator.active_layer() == ForegroundLayer::LauncherBase
                 && !self.in_game() && self.menu.is_none() && self.quick_access.is_none()
-                && self.page() == Page::Settings && (self.settings.is_section(settings::ACCESSIBILITY)
-                    || self.settings.is_section(settings::DISPLAY)),
+                && ((self.page() == Page::Settings && (self.settings.is_section(settings::ACCESSIBILITY)
+                    || self.settings.is_section(settings::DISPLAY)))
+                    || Self::authenticated_voice_reader_page(self.page(), &app.state)),
             Layer::Menu => self.focus_arbitrator.active_layer() == ForegroundLayer::LeftSteamMenu
                 && self.menu.is_some() && self.quick_access.is_none(),
             Layer::Qam => self.focus_arbitrator.active_layer() == ForegroundLayer::RightQam

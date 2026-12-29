@@ -150,22 +150,25 @@ fn entry_with_rooms(
     mut live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool,
 ) -> Option<GroupEntry> {
     use crate::bigpicture::steam_ui::{self, VoiceNoticeKey};
-    use model::voice::{CallPhase, CallTarget};
+    use model::voice::CallTarget;
     if group == 0 { return None; }
     let roster = state.chat_groups.get(&group).filter(|g| g.id == group);
-    if let Some(VoiceNoticeKey::Call(scope, phase, muted)) = steam_ui::voice_projection(state).call
+    if let Some(VoiceNoticeKey::Call(scope, phase, _)) = steam_ui::voice_projection(state).call
         && matches!(scope.target, CallTarget::Room { group: target, room } if target == group && room != 0)
     {
-        let status = match phase {
-            CallPhase::Connecting => i18n::t!("Connecting…"),
-            CallPhase::Ringing => i18n::t!("Ringing…"),
-            CallPhase::InCall => i18n::t!("In voice chat"),
-            CallPhase::Reconnecting => i18n::t!("Reconnecting audio…"),
-        };
-        let mut subtitle = status.to_owned();
-        if phase == CallPhase::InCall && muted {
-            subtitle.push_str(" · ");
-            subtitle.push_str(i18n::t!("Muted"));
+        let mut subtitle = friends_voice::call_phase_label(phase).to_owned();
+        let output = friends_voice::call_playback_readout(state, scope);
+        // Inactive or retired channels retain the phase/safety entry only.
+        // Only this exact live room may report either local media direction.
+        if let Some(output) = output && let Some(call) = state.voice.call.as_ref() {
+            let microphone = if call.muted { Some(i18n::t!("Muted")) }
+                else if call.mic_problem.is_some() { Some(i18n::t!("Microphone unavailable")) }
+                else { None };
+            let playback = output.compact_issue();
+            for label in [microphone, playback.as_deref()].into_iter().flatten() {
+                subtitle.push_str(" · ");
+                subtitle.push_str(label);
+            }
         }
         // Even a retired room can still have an exact active call waiting
         // for the existing Leave safety owner. No roster count is conveyed.
@@ -410,6 +413,40 @@ mod tests {
         state.voice_session_scope=Some(session);
         state.link=client::Link::Offline;
         assert!(entry(&state,22).is_none());
+    }
+
+    #[test]
+    fn w52_voice_friend_readout_same_person_and_channel_id_do_not_share_groups() {
+        use model::{ChatGroup, ChatRoomChannel, voice::{Call, CallPhase, CallTarget, VoiceCallScope, VoiceSessionScope}};
+        let mut state = client::State::default();
+        state.link = client::Link::Online;
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        state.voice_session_scope = Some(session);
+        for group in [22, 23] {
+            state.chat_groups.insert(group, ChatGroup { id: group, rooms: vec![ChatRoomChannel {
+                id: 8, name: "Same long synthetic room".repeat(20),
+                voice_allowed: true, members_in_voice: vec![9], ..Default::default()
+            }], ..Default::default() });
+        }
+        let target = CallTarget::Room { group: 22, room: 8 };
+        state.voice_call_scope = Some(VoiceCallScope { session, generation: 1, target });
+        state.voice.call = Some(Call { target, phase: CallPhase::InCall, people: vec![],
+            muted: true, deaf: true, mic_problem: None, speaker_problem: None });
+        let subtitle = |s: &client::State, group| super::entry_with_rooms(s, group,
+            |owner, current, room| owner == session && current == group && room == 8)
+            .unwrap().subtitle.unwrap();
+        let ours = subtitle(&state, 22);
+        assert!(ours.contains(i18n::t!("Muted")) && ours.contains(i18n::t!("Sound off")));
+        assert_eq!(subtitle(&state, 23), i18n::t!("{n} in voice channels", n = 1).to_string());
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert_eq!(subtitle(&state, 22), i18n::t!("Reconnecting audio…"));
+        state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
+        state.chat_groups.get_mut(&22).unwrap().rooms.clear();
+        assert_eq!(subtitle(&state, 22), i18n::t!("In voice chat"));
+        state.link = client::Link::Offline;
+        assert!(super::entry_with_rooms(&state, 22, |_, _, _| false).is_none());
     }
 
     #[test]

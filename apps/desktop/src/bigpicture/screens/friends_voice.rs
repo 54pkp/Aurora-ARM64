@@ -1535,7 +1535,11 @@ impl RoomLeaveFocus {
     }
 }
 
+#[derive(Clone, Copy)]
+enum VoiceReaderControl { Leave, Revoke, AllowMicrophone, Playback }
+
 struct Panel {
+    reader_offer: Option<(Id, VoiceCallScope, VoiceReaderControl)>,
     left: f32,
     width: f32,
     y: f32,
@@ -1575,6 +1579,7 @@ impl Panel {
             !controls.enabled || !ui.is_visible() || wheel || in_scroll || f.stick_scroll != 0.0
                 || bp.focus.moved || bp.focus.last_dir.is_some()).with_member_roster(member_roster);
         Self {
+            reader_offer: None,
             left: f.view.left() + pad, width: (f.view.width() - 2.0 * pad).max(1.0),
             y: top + 12.0 * scale, scale, input_blocked: controls.block_panel,
             clip: f.view.intersect(ui.clip_rect()), gate, touch_scroll, scroll_key,
@@ -1666,6 +1671,12 @@ impl Panel {
     fn card_with_readout_focus(&mut self, bp: &mut BigPicture, ui: &mut Ui, id: Id, title: &str,
         detail: Option<&str>, value: Option<&str>, danger: bool, enabled: bool,
         retain_current: bool) -> bool {
+        self.card_with_voice_reader(bp, ui, id, title, detail, value, danger, enabled, retain_current, None)
+    }
+
+    fn card_with_voice_reader(&mut self, bp: &mut BigPicture, ui: &mut Ui, id: Id, title: &str,
+        detail: Option<&str>, value: Option<&str>, danger: bool, enabled: bool,
+        retain_current: bool, reader: Option<(VoiceCallScope, VoiceReaderControl)>) -> bool {
         let text = VoiceCardLayout::new(ui, self.width, self.clip.height(), self.scale, title, detail, value);
         let rect = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, text.height));
         self.y += text.height + 5.0 * self.scale;
@@ -1682,6 +1693,10 @@ impl Panel {
         let hit = sp_row_action(ui, &mut bp.focus, id, rect, self.clip, "", None, None, danger, self.scale);
         text.paint(ui, rect, self.clip, true, hit.focused, danger);
         let bounds = VoicePaint { rect: action_hit_rect(rect), clip: self.clip, review: None };
+        if hit.focused && ui.is_visible() && bounds.fully_visible()
+            && let Some((scope, control)) = reader {
+            self.reader_offer = Some((id, scope, control));
+        }
         let witness_id = id.with((title, value));
         let prior = self.gate.old.as_ref().and_then(|frame| frame.rows.get(&witness_id))
             .map(|row| row.paint);
@@ -2455,6 +2470,15 @@ impl Controls {
     }
 }
 
+pub(super) fn call_phase_label(phase: CallPhase) -> &'static str {
+    match phase {
+        CallPhase::Connecting => t!("Connecting…"),
+        CallPhase::Ringing => t!("Ringing…"),
+        CallPhase::InCall => t!("In voice chat"),
+        CallPhase::Reconnecting => t!("Reconnecting audio…"),
+    }
+}
+
 // These two scoped safety actions remain available during connection loss,
 // roster removal, and while the ordinary group management editor is expanded.
 // They are still subject to the same full-visibility and UI input gates.
@@ -2462,15 +2486,17 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
     panel.stage_text(ui, &target_name(state, call.target), true);
-    let phase = match call.phase {
-        CallPhase::Connecting => t!("Connecting…"),
-        CallPhase::Ringing => t!("Ringing…"),
-        CallPhase::InCall => t!("In voice chat"),
-        CallPhase::Reconnecting => t!("Reconnecting audio…"),
-    };
-    panel.text(ui, phase, false);
-    if call.mic_problem.is_some() { panel.text(ui, t!("Microphone unavailable"), false); }
-    if call.speaker_problem.is_some() { panel.text(ui, t!("Speakers unavailable"), false); }
+    panel.stage_text(ui, call_phase_label(call.phase), false);
+    // A recovering or retired route may still carry the previous device
+    // error. Keep the phase and scoped safety controls, not that readback.
+    if call.phase == CallPhase::InCall && target_allowed(state, scope.target) {
+        if call.mic_problem.is_some() { panel.stage_text(ui, t!("Microphone unavailable"), false); }
+        // Safety rows still precede the optional group editor. Keep an
+        // actual current output fault visible even if details are covered.
+        if call_playback_readout(state, scope) == Some(CallPlaybackReadout::Unavailable) {
+            panel.stage_text(ui, t!("Speakers unavailable"), false);
+        }
+    }
     // An ordinary group form no longer hides these rows. The actual launcher
     // keyboard, however, still owns both controller and pointer while visible.
     let keyboard = egui::LayerId::new(egui::Order::Foreground, Id::unique("bp-osk-overlay"));
@@ -2485,8 +2511,8 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
     // frame. Keep the current Leave position through waiting and that fence;
     // another visit or call generation cannot adopt it.
     let retain_current = enabled && controls.device_picker.is_none() && (leaving.is_some() || rejected);
-    if panel.card_with_readout_focus(bp, ui, leave_id, t!("Leave voice chat"), None, leave_label,
-        true, enabled && leaving.is_none(), retain_current) {
+    if panel.card_with_voice_reader(bp, ui, leave_id, t!("Leave voice chat"), None, leave_label,
+        true, enabled && leaving.is_none(), retain_current, Some((scope, VoiceReaderControl::Leave))) {
         controls.choose(Intent::Scoped(scope, VoiceOp::Leave));
     }
     if rejected {
@@ -2507,8 +2533,9 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
         }
     }
     // A visible explicit revoke dispatches immediately, even with a muted/error readback.
-    if panel.card(bp, ui, voice_id((scope, "revoke")), t!("Mute and revoke microphone permission"),
-        None, None, true, enabled) {
+    if panel.card_with_voice_reader(bp, ui, voice_id((scope, "revoke")),
+        t!("Mute and revoke microphone permission"), None, None, true, enabled, false,
+        Some((scope, VoiceReaderControl::Revoke))) {
         controls.choose(Intent::Scoped(scope, VoiceOp::SetMuted(true)));
     }
 }
@@ -2540,19 +2567,111 @@ fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> 
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CallPlaybackReadout {
+    Off, ZeroGain, Unavailable, Pending, Unverified, Ready,
+}
+
+impl CallPlaybackReadout {
+    fn label(self) -> String {
+        match self {
+            Self::Off => t!("Sound off").into(),
+            Self::ZeroGain => format!("{}: 0%", t!("Voice volume")),
+            Self::Unavailable => t!("Speakers unavailable").into(),
+            Self::Pending => format!("{}: {}", t!("Speakers or headphones"), t!("Pending")),
+            Self::Unverified => format!("{}: {}", t!("Speakers or headphones"), t!("Not confirmed")),
+            Self::Ready => format!("{}: {}", t!("Speakers or headphones"), t!("On")),
+        }
+    }
+
+    pub(super) fn compact_issue(self) -> Option<String> {
+        // The group entry is a compact link, not an output settings page.
+        matches!(self, Self::Off | Self::ZeroGain | Self::Unavailable).then(|| self.label())
+    }
+}
+
+pub(super) fn call_playback_readout(state: &State, scope: VoiceCallScope) -> Option<CallPlaybackReadout> {
+    use CallPlaybackReadout::*;
+    let call = state.voice.call.as_ref()?;
+    if super::super::steam_ui::voice_session(state) != Some(scope.session)
+        || call_scope(state) != Some(scope) || call.phase != CallPhase::InCall
+        || !target_allowed(state, scope.target) {
+        return None;
+    }
+    Some(if call.deaf { Off }
+        else if call_device_change_pending(state, scope, false) { Pending }
+        else if call.speaker_problem.is_some() { Unavailable }
+        else if state.voice_settings.output_volume == 0.0 { ZeroGain }
+        else if audible_gain(state.voice_settings.output_volume)
+            && activity_route_current(state, scope, false) { Ready }
+        else { Unverified })
+}
+
+fn audible_gain(gain: f32) -> bool { gain.is_finite() && gain > 0.0 }
+
+fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
+    control: VoiceReaderControl) -> Option<String> {
+    let (call, scope) = call_in_view(state, view)?;
+    if scope != expected || crate::bigpicture::steam_ui::voice_session(state) != Some(scope.session) {
+        return None;
+    }
+    let current_media = call.phase == CallPhase::InCall && target_allowed(state, scope.target);
+    // Only fixed command/state labels, never a room, friend, device, raw
+    // provider error, volume preference draft or other private content.
+    let action = match control {
+        VoiceReaderControl::Leave => t!("Leave voice chat"),
+        VoiceReaderControl::Revoke => t!("Mute and revoke microphone permission"),
+        VoiceReaderControl::AllowMicrophone if current_media
+            && microphone_readiness(state, scope).and_then(MicrophoneReadiness::revision).is_some() =>
+            t!("Allow microphone"),
+        VoiceReaderControl::Playback if current_media =>
+            if call.deaf { t!("Turn sound back on") } else { t!("Deafen") },
+        _ => return None,
+    };
+    let mut result = format!("{action}. {}.", call_phase_label(call.phase));
+    if current_media {
+        if call.muted {
+            result.push(' ');
+            result.push_str(t!("Microphone off"));
+            result.push('.');
+        }
+        if call.mic_problem.is_some() {
+            result.push(' ');
+            result.push_str(t!("Microphone unavailable"));
+            result.push('.');
+        } else if !call.muted && microphone_permission_current(state, scope) {
+            result.push(' ');
+            result.push_str(t!("Microphone allowed for this call"));
+            result.push('.');
+        } else if !call.muted {
+            result.push_str(&format!(" {}: {}.", t!("Microphone"), t!("Not confirmed")));
+        }
+        if let Some(output) = call_playback_readout(state, scope) {
+            result.push(' ');
+            result.push_str(&output.label());
+            result.push('.');
+        }
+    }
+    Some(result)
+}
+
 fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
     person: &model::voice::Participant) -> &'static str {
+    if call.phase != CallPhase::InCall || call_scope(state) != Some(scope) {
+        return t!("In voice chat");
+    }
     let own = person.steam_id == state.steam_id;
     // Listening and emitting audio are independent. Remote playback mute
     // is a local preference; it never becomes the remote microphone state.
     if if own { call.muted } else { person.muted } { t!("Muted") }
     else if !own && person.no_mic { t!("Microphone unavailable") }
-    else if call.phase == CallPhase::InCall && person.talking
-        && if own { call.mic_problem.is_none() && activity_route_current(state, scope, true) }
+    else if person.talking
+        && if own { call.mic_problem.is_none() && audible_gain(state.voice_settings.input_volume)
+            && activity_route_current(state, scope, true) }
         else { person.stream_revision != 0 && !call.deaf && call.speaker_problem.is_none()
             && !state.voice_settings.muted_for_me(person.steam_id)
-            && sane_volume(state.voice_settings.output_volume) > 0.0
-            && sane_volume(state.voice_settings.volume_of(person.steam_id)) > 0.0
+            && audible_gain(state.voice_settings.output_volume)
+            && audible_gain(state.voice_settings.volume_of(person.steam_id))
             && activity_route_current(state, scope, false) } { t!("Talking") }
     else { t!("In voice chat") }
 }
@@ -2560,7 +2679,7 @@ fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
 fn participant_sound_status(state: &State, call: &Call,
     person: &model::voice::Participant) -> Option<&'static str> {
     let sound_off = if person.steam_id == state.steam_id { call.deaf } else { person.deaf };
-    sound_off.then(|| t!("Sound off"))
+    (call.phase == CallPhase::InCall && sound_off).then(|| t!("Sound off"))
 }
 
 fn member_receipt_matches(change: &VoiceSettingsChange, who: SteamId, revision: u64) -> bool {
@@ -2601,37 +2720,47 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
     let live = call.phase == CallPhase::InCall;
     let enabled = controls.session == Some(scope.session) && controls.pending.is_none()
         && controls.intent.is_none() && controls.requests.ordinary_ready();
-    if let Some(readiness) = microphone_readiness(state, scope) {
-        let revision = readiness.revision();
-        let mic_id = microphone_row_id(scope, revision);
-        if panel.row(bp, ui, mic_id, t!("Microphone off"), None, Some(t!("Allow microphone")),
-            false, enabled && controls.requests.ptt_ready() && !controls.ptt_transition
-                && revision.is_some()) && let Some(revision) = revision {
-            controls.activate(bp, state, mic_id, Confirm::Microphone(scope, revision));
-        }
-        if let Some(notice) = readiness.notice() {
-            panel.text(ui, notice, false);
-        }
-    } else if call.muted {
-        panel.text(ui, t!("Microphone off"), false);
-    } else if microphone_permission_current(state, scope) {
-        // A grant is not an open microphone (e.g. PTT released). Keep the
-        // permission wording but distinguish missing current physical route.
-        panel.text(ui, t!("Microphone allowed for this call"), false);
-        if call.mic_problem.is_none() && !activity_route_current(state, scope, true) {
+    if live {
+        if let Some(readiness) = microphone_readiness(state, scope) {
+            let revision = readiness.revision();
+            let mic_id = microphone_row_id(scope, revision);
+            if panel.card_with_voice_reader(bp, ui, mic_id, t!("Microphone off"),
+                None, Some(t!("Allow microphone")), false,
+                enabled && controls.requests.ptt_ready() && !controls.ptt_transition && revision.is_some(),
+                false, Some((scope, VoiceReaderControl::AllowMicrophone))) && let Some(revision) = revision {
+                controls.activate(bp, state, mic_id, Confirm::Microphone(scope, revision));
+            }
+            if let Some(notice) = readiness.notice() {
+                panel.text(ui, notice, false);
+            }
+        } else if call.muted {
+            panel.text(ui, t!("Microphone off"), false);
+        } else if microphone_permission_current(state, scope) {
+            // A grant is not an open microphone (e.g. PTT released). Keep the
+            // permission wording but distinguish missing current physical route.
+            panel.text(ui, t!("Microphone allowed for this call"), false);
+            if call.mic_problem.is_none() && !activity_route_current(state, scope, true) {
+                panel.text(ui, t!("Selected, not yet verified"), false);
+            }
+        } else {
+            // A raw unmuted flag can arrive before the matching capture Scope.
+            // Do not claim the previous room's permission (revoke remains above).
             panel.text(ui, t!("Selected, not yet verified"), false);
         }
-    } else {
-        // A raw unmuted flag can arrive before the matching capture Scope.
-        // Do not claim the previous room's permission (revoke remains above).
-        panel.text(ui, t!("Selected, not yet verified"), false);
     }
     if let Some(pending) = controls.requests.ptt {
         panel.text(ui, request_label(f.now, pending.since), false);
     }
-    if live && panel.row(bp, ui, voice_id((scope, "deaf")),
-        if call.deaf { t!("Turn sound back on") } else { t!("Deafen") }, None, None, false, enabled) {
-        controls.choose(Intent::Scoped(scope, VoiceOp::SetDeaf(!call.deaf)));
+    if live {
+        let output = call_playback_readout(state, scope).map(CallPlaybackReadout::label);
+        let action = if call.deaf { t!("Turn sound back on") } else { t!("Deafen") };
+        // Measured card, not a fixed-width side label. A long translation
+        // gets a separate row and the next participant/volume hit starts
+        // after the entire sound card, even at a narrow 1.5x aperture.
+        if panel.card_with_voice_reader(bp, ui, voice_id((scope, "deaf")), action, None, output.as_deref(),
+            false, enabled, false, Some((scope, VoiceReaderControl::Playback))) {
+            controls.choose(Intent::Scoped(scope, VoiceOp::SetDeaf(!call.deaf)));
+        }
     }
     if !matches!(call.phase, CallPhase::InCall | CallPhase::Reconnecting) { return; }
     panel.text(ui, t!("People in voice chat"), true);
@@ -2652,7 +2781,8 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         if id == 0 || ambiguous.contains(&id) { continue; }
         let own = id == state.steam_id;
         let name = if own { t!("You").to_string() } else { state.persona(id).display_name() };
-        let status = participant_label(state, scope, call, person);
+        let status = if live { participant_label(state, scope, call, person) }
+            else { call_phase_label(call.phase) };
         let sound = participant_sound_status(state, call, person);
         panel.card(bp, ui, voice_id((scope, id, "participant-readout")), &name, Some(status), sound,
             false, false);
@@ -3422,6 +3552,18 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     }
     settings(bp, ui, f, &mut panel, &mut controls);
     draw_device_picker(bp, ui, f, &mut controls, &mut panel);
+    // A review, picker, group editor or navigation never reuses an
+    // underlying status. The root retained pass also checks final owner,
+    // visibility, the explicit reader preference, and cover revocation.
+    if controls.enabled && !controls.block_panel && controls.pending.is_none()
+        && controls.device_picker.is_none() && controls.intent.is_none()
+        && bp.page_focus_epoch == controls.visit
+        && let Some((id, scope, control)) = panel.reader_offer
+        && View::from_voice_page(bp.page(), scope.session) == Some(view)
+        && bp.focus.reader_visible_focus(ui.ctx()) == Some(id)
+        && let Some(label) = voice_reader_label(&f.app.state, view, scope, control) {
+        crate::bigpicture::focus::offer_reader_label(ui.ctx(), id, true, &label);
+    }
     controls.finish(&mut panel, ui, f);
     (panel.y - top + 24.0 * panel.scale).max(f.view.height())
 }
@@ -3429,6 +3571,116 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_voice_friend_readout_exact_private_free_call_and_playback() {
+        use CallPlaybackReadout::*;
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, scope, view) = w40_mic_state(target);
+            state.phase = client::state::Phase::LoggedIn;
+            state.account = "fixture-account".into();
+            state.voice_settings.readback.output_device.verified_route = Some((scope, "private-endpoint".into()));
+            state.voice_settings.output = None;
+            state.voice_settings.output_volume = 1.0;
+            assert_eq!(call_playback_readout(&state, scope), Some(Ready));
+            let label = |s: &State| voice_reader_label(s, view, scope, VoiceReaderControl::Playback);
+            let spoken = label(&state).unwrap();
+            assert!(spoken.contains(t!("In voice chat")));
+            assert!(spoken.contains(t!("Microphone off")));
+            assert!(spoken.contains(t!("Speakers or headphones")));
+            assert!(!spoken.contains("private-endpoint") && !spoken.contains("fixture-account"));
+            assert!(spoken.len() <= 512 && !spoken.chars().any(char::is_control));
+
+            state.voice_settings.output_volume = 0.0;
+            assert_eq!(call_playback_readout(&state, scope), Some(ZeroGain));
+            assert!(label(&state).unwrap().contains("0%"));
+            state.voice.call.as_mut().unwrap().deaf = true;
+            let sound_off = label(&state).unwrap();
+            assert!(sound_off.contains(t!("Sound off")) && sound_off.contains(t!("Turn sound back on")));
+            state.voice.call.as_mut().unwrap().deaf = false;
+            state.voice_settings.output_volume = 1.0;
+            let ticket = VoiceSettingsTicket { session, call: Some(scope), revision: 5, request: 2 };
+            state.voice_settings.readback.output_device.pending = Some((ticket, None));
+            assert_eq!(call_playback_readout(&state, scope), Some(Pending));
+            state.voice_settings.readback.output_device.pending = None;
+            state.voice.call.as_mut().unwrap().speaker_problem = Some("private provider error".into());
+            assert_eq!(call_playback_readout(&state, scope), Some(Unavailable));
+            assert!(!label(&state).unwrap().contains("private provider error"));
+            state.voice.call.as_mut().unwrap().speaker_problem = None;
+            state.voice_settings.readback.output_device.verified_route =
+                Some((VoiceCallScope { generation: scope.generation - 1, ..scope }, "old".into()));
+            assert_eq!(call_playback_readout(&state, scope), Some(Unverified));
+
+            let other = match view { View::Group(_) => View::Group(23), _ => View::Friend(Some(10)) };
+            assert!(voice_reader_label(&state, other, scope, VoiceReaderControl::Leave).is_none());
+            state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+            assert!(label(&state).is_none());
+            let recovery = voice_reader_label(&state, view, scope, VoiceReaderControl::Leave).unwrap();
+            assert!(recovery.contains(t!("Reconnecting audio…")));
+            assert!(!recovery.contains(t!("Microphone off")) && !recovery.contains(t!("Speakers or headphones")));
+            state.link = client::Link::Offline;
+            assert!(voice_reader_label(&state, view, scope, VoiceReaderControl::Leave).is_none());
+            state.link = client::Link::Online;
+            state.voice_session_scope = Some(VoiceSessionScope { epoch: session.epoch + 1, ..session });
+            assert!(voice_reader_label(&state, view, scope, VoiceReaderControl::Leave).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_voice_friend_readout_zero_capture_or_reconnect_masks_old_activity() {
+        let (mut state, session, scope, _) = w40_mic_state(CallTarget::Friend(9));
+        let mut old = model::voice::Participant {
+            steam_id: session.account, talking: true, ..Default::default()
+        };
+        state.voice.call.as_mut().unwrap().muted = false;
+        state.voice_settings.readback.capture = Some((scope, 2));
+        state.voice_settings.readback.input_device.verified_route = Some((scope, "a".into()));
+        state.voice_settings.input_volume = 1.0;
+        let read = |s: &State, p: &model::voice::Participant|
+            participant_label(s, scope, s.voice.call.as_ref().unwrap(), p);
+        assert_eq!(read(&state, &old), t!("Talking"));
+        state.voice_settings.input_volume = 0.0;
+        assert_eq!(read(&state, &old), t!("In voice chat"));
+        old.steam_id = 9;
+        old.stream_revision = 4;
+        old.muted = true;
+        old.deaf = true;
+        assert_eq!(read(&state, &old), t!("Muted"));
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert_eq!(read(&state, &old), t!("In voice chat"));
+        assert_eq!(participant_sound_status(&state, state.voice.call.as_ref().unwrap(), &old), None);
+    }
+
+    #[test]
+    fn w52_voice_friend_readout_long_status_stays_above_volume_hit_targets() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.42, 1.5] {
+                for width in [180.0, 254.0, 684.0] {
+                    let origin = pos2(21.0, 35.0);
+                    let action = "Включить звук голосового чата";
+                    let status = "Динамики или наушники: подключение не подтверждено";
+                    let card = VoiceCardLayout::new(ui, width, 480.0, scale, action, None, Some(status));
+                    let sound_hit = action_hit_rect(Rect::from_min_size(origin, vec2(width, card.height)));
+                    let status = card.value.as_ref().unwrap();
+                    assert!(sound_hit.contains_rect(Rect::from_min_size(origin + card.value_pos, status.size())));
+                    if width <= 254.0 {
+                        assert!(!card.value_inline);
+                        assert!(card.title_pos.y + card.title.size().y < card.value_pos.y);
+                    }
+                    let name = "Synthetic Long Voice Room · Étage supérieur 南門 ".repeat(18);
+                    let volume = MemberGainLayout::new(ui, pos2(origin.x, sound_hit.bottom() + 5.0 * scale),
+                        width, 480.0, scale, &name);
+                    for hit in [volume.minus, volume.plus] {
+                        assert!(hit.width() >= paint::MIN_HIT_TARGET_PX && hit.height() >= paint::MIN_HIT_TARGET_PX);
+                        assert!(!sound_hit.intersects(hit) && !volume.name_rect.shrink(0.1).intersects(hit));
+                    }
+                    assert!(!volume.minus.intersects(volume.plus));
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn w50_voice_device_picker_keeps_every_endpoint_and_cancel_in_short_aperture() {
