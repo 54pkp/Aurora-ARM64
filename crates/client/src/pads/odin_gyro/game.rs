@@ -9,6 +9,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::time::Instant;
+use super::{OdinGyroCalibration as BiasState, OdinGyroCalibrationAction as BiasAction};
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use super::evidence::Estimate;
 
 type Key = (u64, u64, u32, u64); // account, login, app, launch
 type Live = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -20,16 +24,129 @@ struct Selection {
     config: GyroConfig,
 }
 
+impl Selection {
+    fn matches(self, generation: u64, key: Key) -> bool {
+        self.generation == generation && self.key == key
+    }
+}
+
 struct Arm {
     selection: Selection,
     live: Option<Live>,
     // A new compositor grant may renew focus, never follow a replacement
     // process, surface or seat with the old selection.
     target: Option<(String, u32, u32)>,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    bias: GameBias,
 }
 
 static ARMED: Mutex<Option<Arm>> = Mutex::new(None);
 static ELIGIBLE: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static GRAVITY: AtomicU64 = AtomicU64::new(0);
+
+/// Only a pending explicit request can survive until its first foreground
+/// grant. Once bound, any grant loss or source change destroys it, including
+/// a completed bias. Nothing here is persisted or copied from activity tests.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(super) enum GameBias {
+    #[default]
+    Idle,
+    Waiting { until: Instant },
+    Bound { epoch: u64, until: Instant, last_report: Instant, estimate: Estimate },
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl GameBias {
+    const REQUEST_AGE: std::time::Duration = std::time::Duration::from_secs(15);
+
+    pub(super) fn state(&self) -> BiasState {
+        match self {
+            Self::Idle => BiasState::Idle,
+            Self::Waiting { .. } => BiasState::Waiting,
+            Self::Bound { estimate, .. } => estimate.game_state(),
+        }
+    }
+
+    pub(super) fn reconcile(&mut self, epoch: Option<u64>, now: Instant, bind: bool) {
+        match self {
+            Self::Waiting { until } if now >= *until => *self = Self::Idle,
+            Self::Waiting { until } if bind && epoch.is_some_and(|epoch| epoch != 0) => {
+                let mut estimate = Estimate::default();
+                estimate.begin_game(now);
+                *self = Self::Bound { epoch: epoch.unwrap(), until: *until, last_report: now, estimate };
+            }
+            Self::Bound { epoch: bound, until, last_report, estimate }
+                if epoch != Some(*bound)
+                    || (now >= *until && !matches!(estimate.game_state(), BiasState::Applied { .. }))
+                    || now.checked_duration_since(*last_report)
+                        .is_none_or(|age| age >= pads::GYRO_REPORT_MAX_AGE) =>
+            {
+                *self = Self::Idle;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn control(&mut self, action: BiasAction, epoch: Option<u64>, now: Instant) -> BiasState {
+        self.reconcile(epoch, now, false);
+        match action {
+            BiasAction::Start if matches!(self.state(), BiasState::Idle | BiasState::Applied { .. }) => {
+                *self = Self::Waiting { until: now + Self::REQUEST_AGE };
+            }
+            BiasAction::Cancel | BiasAction::Clear => *self = Self::Idle,
+            _ => {} // Inspect and repeated Start are never a lease renewal.
+        }
+        self.state()
+    }
+
+    pub(super) fn sampling(&self) -> bool {
+        matches!(self, Self::Bound { estimate, .. }
+            if !matches!(estimate.game_state(), BiasState::Applied { .. }))
+    }
+
+    pub(super) fn estimate(&mut self) -> Option<&mut Estimate> {
+        match self {
+            Self::Bound { estimate, .. }
+                if !matches!(estimate.game_state(), BiasState::Applied { .. }) => Some(estimate),
+            _ => None,
+        }
+    }
+
+    pub(super) fn report(&mut self, single: bool, now: Instant) {
+        if let Self::Bound { last_report, .. } = self
+            && single && now >= *last_report
+        {
+            *last_report = now;
+        }
+    }
+
+    pub(super) fn observe_reports(
+        &mut self,
+        events: &mut super::evidence::HostEvents,
+        reports: &mut super::evidence::Reports,
+        generation: u64, ready: Instant, ns: u64, now: Instant,
+    ) -> bool {
+        if !events.observe_game(reports, generation, ready, ns, now, self.estimate()) {
+            *self = Self::Idle;
+            return false;
+        }
+        self.report(reports.single_source(), now);
+        true
+    }
+
+    pub(super) fn lose_foreground(&mut self) {
+        if matches!(self, Self::Bound { .. }) { *self = Self::Idle; }
+    }
+
+    pub(super) fn bias(&self) -> pads::gyro::GyroBias {
+        match self.state() {
+            BiasState::Applied { offset_deg_s } => pads::gyro::GyroBias { offset_deg_s, calibrated: true },
+            _ => Default::default(),
+        }
+    }
+}
 
 // Isolate this sampler from the unrelated SDL/evdev roster. In particular,
 // a virtual Xbox poll must neither claim nor renew this endpoint.
@@ -148,6 +265,8 @@ pub fn odin_gyro_game_enable(generation: u64, key: Key, config: GyroConfig) -> b
         },
         live: None,
         target: None,
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        bias: GameBias::default(),
     });
     true
 }
@@ -157,6 +276,68 @@ pub fn odin_gyro_game_enabled(generation: u64, key: Key) -> Option<GyroConfig> {
     let s = arm.as_ref()?.selection;
     (s.key == key && s.generation == generation && odin_gyro_game_available(generation, key))
         .then_some(s.config)
+}
+
+/// Explicit session-only game bias, independent of the activity-test meter.
+/// Start may arm one short pending request on this exact enabled reader;
+/// only the real foreground worker can bind it and consume raw reports.
+pub fn odin_gyro_game_calibration(
+    generation: u64,
+    key: (u64, u64, model::AppId, u64),
+    action: BiasAction,
+) -> Option<BiasState> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let mut guard = ARMED.lock().ok()?;
+        let arm = guard.as_mut()?;
+        if !arm.selection.matches(generation, key) {
+            return None; // A stale UI must not cancel a new owner's request.
+        }
+        let mut out = output().lock().ok()?;
+        if !odin_gyro_game_available(generation, key)
+            || GRAVITY.load(Ordering::Acquire) != generation
+            || pads::inspection::active()
+        {
+            arm.bias = GameBias::Idle;
+            out.cancel_pending_relative();
+            return None;
+        }
+        let now = Instant::now();
+        let epoch = live_target_epoch(arm, &out, now);
+        let before = arm.bias.state();
+        let state = arm.bias.control(action, epoch, now);
+        if before != state {
+            // Expiry/foreground loss seen during Inspect is fail-closed too;
+            // it never starts or renews sampling.
+            out.cancel_pending_relative();
+            if epoch.is_some() {
+                out.receipt = pads::GyroOutputReceipt::Idle;
+            } else {
+                out.clear();
+            }
+        }
+        Some(state)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = (generation, key, action);
+        None
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn live_target_epoch(arm: &Arm, out: &pads::GyroOutputState, now: Instant) -> Option<u64> {
+    let s = arm.selection;
+    let t = out.target.as_ref()?;
+    let (endpoint, observed) = out.endpoint.as_ref()?;
+    (t.epoch != 0 && t.expires > now && t.session == s.key.3 && t.app == s.key.2
+        && now.checked_duration_since(*observed)
+            .is_some_and(|age| age < std::time::Duration::from_millis(100))
+        && t.device == s.generation as u32 && endpoint.app == t.app
+        && endpoint.device_generation == t.device && endpoint.id == t.id
+        && t.relative.is_some() && arm.target.is_some()
+        && arm.live.as_ref().is_some_and(|live| live()))
+        .then_some(t.epoch)
 }
 
 pub fn odin_gyro_game_disable() {
@@ -220,19 +401,28 @@ pub fn authorize_odin_gyro_game(
         &device.id,
         Some(sink),
     )?;
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    arm.bias.lose_foreground();
     arm.target = Some((target.0.to_owned(), target.1, target.2));
     arm.live = Some(live);
     Some(lease)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(super) fn roster(generation: Option<u64>) -> bool {
+pub(super) fn roster(generation: Option<u64>, has_gravity: bool) -> bool {
     ELIGIBLE.store(generation.unwrap_or(0), Ordering::Release);
+    GRAVITY.store(generation.filter(|_| has_gravity).unwrap_or(0), Ordering::Release);
     let Ok(mut arm) = ARMED.lock() else {
         return false;
     };
     if let Some(s) = arm.as_ref().map(|a| a.selection) {
         if Some(s.generation) == generation && matches_reader(s.generation, s.key) {
+            if !has_gravity && let Some(arm) = arm.as_mut()
+                && !matches!(arm.bias.state(), BiasState::Idle)
+            {
+                arm.bias = GameBias::Idle;
+                if let Ok(mut out) = output().lock() { out.cancel_pending_relative(); }
+            }
             return true;
         }
         retire(&mut arm);
@@ -242,6 +432,11 @@ pub(super) fn roster(generation: Option<u64>) -> bool {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn pause() {
+    // Activity test takes the reader; even an unbound game request may not
+    // silently follow that separate consent/measurement session.
+    if let Ok(mut guard) = ARMED.lock() && let Some(arm) = guard.as_mut() {
+        arm.bias = GameBias::Idle;
+    }
     if let Ok(mut out) = output().lock() {
         out.clear();
         out.endpoint = None;
@@ -336,98 +531,135 @@ pub(super) mod motion {
             }
         }
 
+        // Bias changes are a control boundary, not another timed sample.
+        // Suppress calibration output and reset the existing mouse anchor
+        // before the next post-consent raw report may drive anything.
+        fn apply_bias(
+            &mut self, s: Selection, out: &mut pads::GyroOutputState, bias: pads::gyro::GyroBias,
+        ) -> bool {
+            if self.aim.configure(s.key.2, Some(s.config), bias) {
+                self.pause_motion(out);
+                return true;
+            }
+            false
+        }
+
+        fn pause_motion(&mut self, out: &mut pads::GyroOutputState) {
+            out.cancel_pending_relative();
+            if out.target.is_some() {
+                // The prior write remains history, never a current ACK from
+                // a calibration or transition that emitted no game motion.
+                out.receipt = pads::GyroOutputReceipt::Idle;
+            }
+            self.aim.retire_live();
+            self.scope = None;
+            self.changed = None;
+        }
+
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         pub(crate) fn poll(
             &mut self,
             generation: u64,
+            has_gravity: bool,
             file: &mut std::fs::File,
             current: impl Fn() -> bool,
         ) -> Option<Option<(super::super::OdinGyroStatus, Instant)>> {
             use std::os::fd::AsRawFd;
-            let arm = ARMED.lock().ok()?;
+            let mut guard = ARMED.lock().ok()?;
             let mut out = output().lock().ok()?;
-            let Some(arm) = arm
-                .as_ref()
-                .filter(|a| a.selection.generation == generation)
-            else {
-                if self.epoch.is_some() {
-                    *self = Self::default();
-                }
+            let Some(arm) = guard.as_mut().filter(|a| a.selection.generation == generation) else {
+                if self.epoch.is_some() { *self = Self::default(); }
                 return Some(None);
             };
             let s = arm.selection;
-            let valid = || {
-                current()
-                    && !pads::inspection::active()
-                    && odin_gyro_game_available(generation, s.key)
-                    && arm.live.as_ref().is_some_and(|live| live())
-            };
-            let Some(epoch) = out
-                .target
-                .as_ref()
-                .filter(|t| {
-                    t.session == s.key.3
-                        && t.app == s.key.2
-                        && t.device == generation as u32
-                        && t.relative.is_some()
-                        && t.expires > Instant::now()
-                        && valid()
-                })
-                .map(|t| t.epoch)
-            else {
-                if self.epoch.is_some() {
-                    *self = Self::default();
-                }
+            let valid = || current()
+                && !pads::inspection::active()
+                && odin_gyro_game_available(generation, s.key);
+            let source_live = valid();
+            let epoch = if source_live { live_target_epoch(arm, &out, Instant::now()) } else { None };
+            if !source_live || !has_gravity || GRAVITY.load(Ordering::Acquire) != generation {
+                // Existing relative route can still run without accelerometer,
+                // but it has no game bias. Loss of the reader/owner cancels all.
+                arm.bias = GameBias::Idle;
+            } else {
+                arm.bias.reconcile(epoch, Instant::now(), true);
+            }
+            let Some(epoch) = epoch else {
+                if self.epoch.is_some() { *self = Self::default(); }
                 out.clear();
                 return Some(None);
             };
             if self.epoch != Some(epoch) {
                 *self = Self::default();
                 self.epoch = Some(epoch);
-                self.aim
-                    .configure(s.key.2, Some(s.config), Default::default());
+                self.apply_bias(s, &mut out, arm.bias.bias());
                 // Throw away the entire pre-focus queue before activation.
                 return self.reports.drain(file, Instant::now()).map(Some);
             }
-            let mut fd = libc::pollfd {
-                fd: file.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
+
+            let mut fd = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             let start = Instant::now();
-            // SAFETY: one initialized borrowed descriptor, no wait.
-            let n = unsafe { libc::poll(&mut fd, 1, 0) };
+            let n = unsafe { libc::poll(&mut fd, 1, 0) }; // borrowed descriptor, no wait
             if n == 0 {
                 self.reports.quiet(start);
+                // An applied bias cannot outlive a missing actual reader report.
+                arm.bias.reconcile(Some(epoch), start, false);
+                self.apply_bias(s, &mut out, arm.bias.bias());
+                if arm.bias.sampling() { self.pause_motion(&mut out); }
                 out.settle_relative(start, false);
                 return Some(Some(self.reports.status(start)));
             }
-            if n != 1 || fd.revents != libc::POLLIN {
-                return None;
-            }
+            if n != 1 || fd.revents != libc::POLLIN { return None; }
+
             let ready = Instant::now();
             let ns = pads::platform::motion_monotonic_ns()?;
-            let status = self.reports.drain_game(file, ready, s.config)?;
+            let sampling = arm.bias.sampling();
+            let status = self.reports.drain_game_calibrating(file, ready, s.config, sampling)?;
             let now = Instant::now();
-            if !self
-                .events
-                .observe(&mut self.reports, generation, ready, ns, now)
-            {
-                return None;
-            }
-            let sample = self.events.take(generation, now);
-            let trigger = self.reports.game_trigger.take();
-            if !valid()
-                || out
-                    .target
-                    .as_ref()
-                    .is_none_or(|t| t.expires <= Instant::now())
-            {
+            // Never feed a stationary estimator if the foreground/reader
+            // changed during the actual drain. The identical raw rate and
+            // accelerometer coordinates are already checked by HostEvents.
+            if !valid() || live_target_epoch(arm, &out, now) != Some(epoch) {
+                arm.bias = GameBias::Idle;
                 out.clear();
                 *self = Self::default();
                 return Some(None);
             }
+            arm.bias.reconcile(Some(epoch), now, false);
+            if !arm.bias.observe_reports(
+                &mut self.events, &mut self.reports, generation, ready, ns, now,
+            ) { return None; }
+            let sample = self.events.take(generation, now);
+            let trigger = self.reports.game_trigger.take();
+
+            if !valid() || live_target_epoch(arm, &out, Instant::now()) != Some(epoch) {
+                arm.bias = GameBias::Idle;
+                out.clear();
+                *self = Self::default();
+                return Some(None);
+            }
+            let changed = self.apply_bias(s, &mut out, arm.bias.bias());
+            if sampling || arm.bias.sampling() || changed {
+                // The real exact single raw report can refresh only the
+                // original sampled endpoint. No foreground lease or write
+                // proof is minted while calibration motion is suppressed.
+                if self.reports.single_source() {
+                    let id = out.target.as_ref()?.id.clone();
+                    out.observe(s.key.2, generation as u32, &id, true);
+                }
+                // Do not use the completion packet or an old held activation.
+                self.pause_motion(&mut out);
+                return Some(Some(status));
+            }
             self.consume(s, &mut out, now, trigger, sample);
+            // Relative input's existing ACK and same-target checks still own
+            // all writes. A failed output fence also revokes the game bias.
+            if !valid() || live_target_epoch(arm, &out, Instant::now()) != Some(epoch) {
+                arm.bias = GameBias::Idle;
+                out.clear();
+                *self = Self::default();
+                return Some(None);
+            }
             Some(Some(status))
         }
     }
@@ -491,6 +723,28 @@ pub(super) mod motion {
             assert!(gate(c, &p[..63]).is_none());
             c.behavior = GyroBehavior::AsRightStick;
             assert!(!supported(c));
+        }
+
+        pub(in crate::pads::odin_gyro) fn check_bias_scope() {
+            let s = Selection { generation: 7, key: (1, 2, 3, 4), config: config() };
+            assert!(s.matches(7, (1, 2, 3, 4)));
+            for key in [(9, 2, 3, 4), (1, 9, 3, 4), (1, 2, 9, 4), (1, 2, 3, 9)] {
+                assert!(!s.matches(7, key));
+            }
+            assert!(!s.matches(8, s.key));
+            let mut lane = Lane::default();
+            let mut out = pads::GyroOutputState::default();
+            assert!(lane.apply_bias(s, &mut out, Default::default()));
+            lane.scope = Some((1, 4, MotionClock::OdinHost(7)));
+            lane.changed = Some(Instant::now());
+            let bias = pads::gyro::GyroBias { offset_deg_s: [0.2, -0.3, 0.4], calibrated: true };
+            assert!(lane.apply_bias(s, &mut out, bias));
+            assert!(lane.scope.is_none() && lane.changed.is_none());
+            assert!(!lane.apply_bias(s, &mut out, bias));
+            lane.scope = Some((1, 4, MotionClock::OdinHost(7)));
+            lane.changed = Some(Instant::now());
+            assert!(lane.apply_bias(s, &mut out, Default::default()));
+            assert!(lane.scope.is_none() && lane.changed.is_none(), "clear retires old motion anchor");
         }
 
         pub(in crate::pads::odin_gyro) fn check_relative() {
