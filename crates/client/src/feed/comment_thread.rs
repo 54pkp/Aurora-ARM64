@@ -247,6 +247,14 @@ pub struct FriendThreadPage {
     /// A filtered page may have no rows but is not proof of an empty thread.
     pub confirmed_empty: bool,
     pub next: Option<FriendThreadCursor>,
+    action_state: (Option<bool>, Option<FriendThreadRating>),
+}
+
+impl FriendThreadPage {
+    /// Optional same-thread server readback, never an action grant.
+    pub fn action_state(&self) -> (Option<bool>, Option<FriendThreadRating>) {
+        self.action_state
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +461,10 @@ fn checked_page(
         return Err(Failure::Unverified);
     }
 
+    let rating = body.user_upvoted.zip(body.upvotes.and_then(|value| u32::try_from(value).ok()))
+        .filter(|(upvoted, upvotes)| !upvoted || *upvotes > 0)
+        .map(|(upvoted, upvotes)| FriendThreadRating { upvoted, upvotes });
+    let action_state = (body.can_post, rating);
     let overlap = if cursor.is_some() { 1 } else { 0 };
     if cursor.is_some() && raw_len <= 1 {
         return Err(Failure::PageChanged);
@@ -502,7 +514,7 @@ fn checked_page(
     } else {
         None
     };
-    Ok(FriendThreadPage { comments, confirmed_empty: cursor.is_none() && total == 0, next })
+    Ok(FriendThreadPage { comments, confirmed_empty: cursor.is_none() && total == 0, next, action_state })
 }
 
 async fn read_scoped<Check, Status, StatusFut, Thread, ThreadFut>(
@@ -622,6 +634,22 @@ mod tests {
             feature: Some(101), feature2: None,
             upvotes: None, user_upvoted: None, can_post: None,
         }
+    }
+
+    #[test]
+    fn w52_friend_thread_page_action_snapshot_is_optional_and_same_thread() {
+        let mut wire=page(0,0,vec![]);
+        assert_eq!(checked_page(&target(),None,wire.clone()).unwrap().action_state(),(None,None));
+        wire.can_post=Some(false);
+        wire.user_upvoted=Some(false);
+        wire.upvotes=Some(0);
+        assert_eq!(checked_page(&target(),None,wire.clone()).unwrap().action_state(),
+            (Some(false),Some(FriendThreadRating{upvoted:false,upvotes:0})));
+        wire.user_upvoted=Some(true);
+        assert_eq!(checked_page(&target(),None,wire.clone()).unwrap().action_state(),(Some(false),None));
+        wire.upvotes=Some(1);
+        wire.actor=Some(viewer());
+        assert!(checked_page(&target(),None,wire).is_err());
     }
 
     #[test]
