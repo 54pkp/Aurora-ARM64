@@ -69,13 +69,17 @@ pub(super) enum Paint {
     // The blend has no visible incoming pixels yet. Decode the animation,
     // but don't start its clock until an incoming frame is actually seen.
     EntryPoster,
+    // The stage is returning from a terminal miss. Only the exact cached
+    // surface may inherit its logical elapsed anchor; a new decode starts cold.
+    ResumeAfterMiss { elapsed: f64, texture: egui::TextureId },
     Follow { elapsed: f64, continuing: bool },
 }
 impl Paint {
     fn wants_animation(self) -> bool {
         matches!(
             self,
-            Self::Follow { .. } | Self::EntryPoster | Self::Preload { animate: true }
+            Self::Follow { .. } | Self::EntryPoster | Self::ResumeAfterMiss { .. }
+                | Self::Preload { animate: true }
         )
     }
     fn is_preload(self) -> bool {
@@ -405,6 +409,10 @@ fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, paint: Paint)
     let cursor = match paint {
         Paint::Follow { elapsed, continuing } if asset.clip.samples.len() > 1 =>
             asset.phase.follow(elapsed, continuing),
+        Paint::ResumeAfterMiss { elapsed, texture }
+            if asset.clip.samples.len() > 1
+                && asset.gpu.as_ref().is_some_and(|(_, handle)| handle.id() == texture) =>
+            asset.phase.follow(elapsed, false),
         _ => {
             // A poster, explicit no-motion, or an upgrade in flight should
             // not consume play time or rewind an already visible frame.
@@ -1314,6 +1322,72 @@ mod tests {
         let (cold, i) = frame(&make(APNG, 41), &scene, 41, 9.0);
         assert_ne!(cold.texture.id, a_id);
         assert_eq!(i, 0, "a cold visit starts at the real first frame");
+    }
+
+    #[test]
+    fn w52_hero_terminal_miss_reverse_anchors_persistent_apng_and_webp_pts() {
+        use super::super::{Art, Scene};
+
+        for bytes in [APNG, WEBP] {
+            let ctx = Context::default();
+            let state = Arc::new(Mutex::new(State::Ready(Some(Asset {
+                uri: "fixture:failed-retarget-a".into(),
+                source_digest: Sha256::digest(bytes).into(),
+                clip: decode(bytes, true, &|| true).unwrap(),
+                phase: Phase::default(),
+                gpu: None,
+            }))));
+            let sample = |scene: &Scene, at: f64| {
+                let mut result = None;
+                let output = ctx.run_ui(egui::RawInput { time: Some(at), ..Default::default() }, |_| {
+                    let (uri, h) = render_state(&ctx, &state, scene.custom_paint(41, at, true)).unwrap().unwrap();
+                    let slot = state.lock().unwrap();
+                    let State::Ready(Some(asset)) = &*slot else { panic!("expected decoded A") };
+                    result = Some((Art {
+                        app: 41, uri, texture: egui::load::SizedTexture::from_handle(&h), _owner: Some(h),
+                    }, asset.gpu.as_ref().unwrap().0.unwrap(), asset.phase.played));
+                });
+                let (art, index, pts) = result.unwrap();
+                let mut uploaded = false;
+                for (id, delta) in output.textures_delta.set {
+                    if id == art.texture.id {
+                        assert!(delta.pos.is_none());
+                        uploaded = true;
+                    }
+                }
+                for id in output.textures_delta.free {
+                    assert_ne!(id, art.texture.id);
+                }
+                (art, index, pts, uploaded)
+            };
+
+            let mut scene = Scene::default();
+            scene.select(41, 0, 1.0);
+            let (first, i, _, uploaded) = sample(&scene, 1.0);
+            let a_id = first.texture.id;
+            assert_eq!((i, uploaded), (0, true));
+            scene.present(Some(first), false, 1.0, true);
+            scene.sampled_motion = true;
+            let (blue, i, _, uploaded) = sample(&scene, 1.15);
+            assert_eq!((i, uploaded), (1, true));
+            scene.present(Some(blue), false, 1.15, true);
+
+            scene.select(42, 1, 25.0);
+            scene.present(None, true, 25.0, true);
+            scene.present(None, false, 25.04, true);
+            assert!(scene.active.is_none() && scene.inactive.is_none(), "never show A for failed B");
+            assert_eq!(scene.custom_keep(), [Some(41), None]);
+
+            scene.select(41, 0, 100.0);
+            let (a, i, pts, uploaded) = sample(&scene, 100.0);
+            assert_eq!((a.texture.id, i, uploaded), (a_id, 1, false));
+            assert!((pts - 0.15).abs() < 0.00001);
+            scene.present(Some(a), false, 100.0, true);
+            assert!((scene.active_elapsed(100.0) - 24.0).abs() < 0.00001);
+            let (_, i, pts, uploaded) = sample(&scene, 100.08);
+            assert_eq!((i, uploaded), (0, true));
+            assert!((pts - 0.23).abs() < 0.00001, "no elapsed catch-up after the held clip");
+        }
     }
 
     #[test]
