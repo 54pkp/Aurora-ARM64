@@ -6324,6 +6324,30 @@ fn draw_steam_configurator_editor(
         }
     }
 
+    // Do not consult title/device labels or a guessed active section. Only
+    // the real completed editor render and fully visible current focus.
+    if crate::bigpicture::qa_state::native_visit_enabled() && ready
+        && picker.view == View::Browse && picker.epoch == epoch
+        && let Some(focus) = bp.focus.reader_visible_focus(ui.ctx())
+        && let Some((rect, Place::Page)) = bp.focus.focused()
+        && let Some(section) = crate::bigpicture::qa_state::EditorSection::from_index(tab_idx)
+        && shell.view.intersect(ui.clip_rect()).contains_rect(shell.rail_tab_rect(active_tab))
+    {
+        let focus_tab = focused_rail_tab.filter(|&tab| {
+            let Some(idx) = Tab::ALL.iter().position(|&v| v == tab) else { return false };
+            focus == Id::unique(("bp-steam-cfg-rail", scope.owner, id, scope.opened, epoch, idx))
+                && shell.rail_tab_rect(tab) == rect
+                && shell.view.intersect(ui.clip_rect()).contains_rect(rect)
+        });
+        let focused_section = focus_tab.and_then(|tab| Tab::ALL.iter().position(|&v| v == tab))
+            .and_then(crate::bigpicture::qa_state::EditorSection::from_index);
+        if focused_section.is_some() || (focus_tab.is_none() && body_clip.contains_rect(rect)) {
+            crate::bigpicture::qa_state::record_native_visit(bp, f.app, ui, focus, Some(epoch),
+                crate::bigpicture::qa_state::NativeVisit::ControllerEditor {
+                    section, section_index: tab_idx, section_count: Tab::ALL.len(), focused_section,
+                });
+        }
+    }
     let trailing = layout.content_bottom_pad().max(cfg_paint::FOOTER_HEIGHT_CSS * cs);
     (y - top + trailing).max(view.height())
 }
@@ -7118,6 +7142,18 @@ fn show_document(
     if doc.rows.is_empty() && doc.native == 0 {
         note(ui, f, y, t!("No mappings to preview."));
     }
+}
+
+pub(in crate::bigpicture) fn qa_editor_current(
+    bp: &BigPicture, epoch: u64, section: crate::bigpicture::qa_state::EditorSection,
+) -> bool {
+    let p = &bp.settings.layout;
+    if !matches!(bp.page(), Page::Controller(_)) || p.view != View::Browse || p.epoch != epoch {
+        return false;
+    }
+    let active = p.steam_nav_tab.unwrap_or_else(|| nav_tab_for_section(p.steam_section));
+    cfg_paint::ConfiguratorNavTab::ALL.iter().position(|&tab| tab == active)
+        .and_then(crate::bigpicture::qa_state::EditorSection::from_index) == Some(section)
 }
 
 fn uses_full_steam_editor(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> bool {

@@ -15453,17 +15453,23 @@ mod qa_state {
         }
 
         fn retire_downloads(&mut self) {
-            if let Some(root) = &mut self.root { root.downloads_state = None; }
+            if let Some(root) = &mut self.root {
+                root.downloads_state = None;
+                root.native_visit = None;
+            }
         }
 
         fn downloads_current(&self, expected: Option<DownloadsReport>) -> bool {
             self.visible().is_some_and(|s| s.downloads_state == expected)
         }
+        fn native_visit_current(&self, expected: Option<NativeVisitReport>) -> bool {
+            self.visible().is_some_and(|s| s.native_visit == expected)
+        }
 
         fn update_root(&mut self, mut snapshot: Snapshot, epoch: Option<LayerEpoch>) {
             self.retire_stale_layer(epoch);
             // A layer may own presentation even while the root is rendering.
-            if self.layer.is_some() { snapshot.downloads_state = None; }
+            if self.layer.is_some() { snapshot.downloads_state = None; snapshot.native_visit = None; }
             self.root = Some(snapshot);
         }
 
@@ -15493,6 +15499,7 @@ mod qa_state {
         fn show_layer(&mut self, token: u64, mut frame: LayerFrame) {
             self.retire_downloads();
             frame.snapshot.downloads_state = None;
+            frame.snapshot.native_visit = None;
             // If the launcher has never painted, retain only the known game
             // as a fallback when the drawer leaves. Never copy its QAM focus.
             if self.root.is_none() {
@@ -15526,9 +15533,10 @@ mod qa_state {
                         // the anonymous report under the mailbox lock only at
                         // rename, so a retired report cannot be published late.
                         let expected = current.downloads_state;
+                        let expected_visit = current.native_visit;
                         let _ = qa_io::write_changed_guarded(path, json, &mut last_json, |tmp, dst| {
                             let latest = LATEST.lock().map_err(|_| std::io::ErrorKind::Interrupted)?;
-                            if !latest.downloads_current(expected) {
+                            if !latest.downloads_current(expected) || !latest.native_visit_current(expected_visit) {
                                 return Err(std::io::ErrorKind::Interrupted.into());
                             }
                             std::fs::rename(tmp, dst)
@@ -15555,7 +15563,7 @@ mod qa_state {
     }
     fn update_running(latest: &mut Option<Snapshot>, running_game: Option<Game>) {
         // Before the first paint, no UI is known. In particular, do not fabricate focus or a page.
-        let s = latest.get_or_insert_with(|| Snapshot { render_readback: None, osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "Unknown", tab: None, focused_id: None,
+        let s = latest.get_or_insert_with(|| Snapshot { native_visit: None, render_readback: None, osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "Unknown", tab: None, focused_id: None,
             focused_label: None, modal: None, online: false, osk_language: None, osk_preedit_len: None,
             decky_plugin: None, running_game: None,
             #[cfg(target_os = "linux")]
@@ -15563,6 +15571,7 @@ mod qa_state {
         s.running_game = running_game;
         // A game-only update is not a freshly rendered scale receipt.
         s.render_readback = None;
+        s.native_visit = None;
     }
     pub(super) fn sync_game(state: &client::State, ctx: &egui::Context) {
         // Disabled => no queue, snapshot, title lookup, allocation, disk access or repaint.
@@ -15709,6 +15718,7 @@ mod qa_state {
 
     pub(super) fn begin_downloads_frame(enabled: bool) {
         DOWNLOADS_ENABLED.set(enabled);
+        reset_native_visit_candidate();
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         DOWNLOADS_EXTRA.set(None);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -16105,7 +16115,7 @@ mod qa_state {
         }
 
         fn snapshot(report: Option<DownloadsReport>) -> Snapshot {
-            Snapshot { render_readback: None, downloads_state: report, osk_trigger: None, cover_paint: None,
+            Snapshot { native_visit: None, render_readback: None, downloads_state: report, osk_trigger: None, cover_paint: None,
                 search: SearchReport::default(), screen: "Tab", tab: Some("Downloads".into()),
                 focused_id: None, focused_label: None, modal: None, online: false,
                 osk_language: None, osk_preedit_len: None, decky_plugin: None, running_game: None,
@@ -16429,8 +16439,187 @@ mod qa_state {
             .map(|(_, _, sample)| sample)
     }
 
+    // Only these fixed public discriminants/ordinals may enter the new field.
+    // Private identities are used exclusively for current-pass admission.
+    #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub(in crate::bigpicture) enum EditorSection {
+        Buttons, Dpad, Triggers, Joysticks, Trackpads, Gyro, VirtualMenus, ActionSets,
+    }
+
+    impl EditorSection {
+        pub(in crate::bigpicture) fn from_index(index: usize) -> Option<Self> {
+            use EditorSection::*;
+            [Buttons, Dpad, Triggers, Joysticks, Trackpads, Gyro, VirtualMenus, ActionSets]
+                .get(index).copied()
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+    #[serde(tag = "surface", rename_all = "snake_case")]
+    pub(in crate::bigpicture) enum NativeVisit {
+        ControllerEditor {
+            section: EditorSection,
+            section_index: usize,
+            section_count: usize,
+            // None means the visible focus is inside the editor body, not a rail.
+            focused_section: Option<EditorSection>,
+        },
+        StorageVolumes {
+            // Zero-based indexes in the actual painted order; no device key.
+            focused_index: usize,
+            selected_index: Option<usize>,
+            total: usize,
+        },
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct NativeVisitStamp {
+        viewport: egui::ViewportId,
+        frame: u64,
+        pass: u64,
+        visit: u64,
+        owner: model::SteamId,
+        login: u64,
+        focus: egui::Id,
+        editor_epoch: Option<u64>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+    struct NativeVisitReport {
+        #[serde(skip)]
+        stamp: NativeVisitStamp,
+        #[serde(flatten)]
+        public: NativeVisit,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum NativeVisitCandidate {
+        #[default]
+        None,
+        Painted(NativeVisitReport),
+        Ambiguous,
+    }
+
+    thread_local! {
+        static NATIVE_VISIT_CANDIDATE: std::cell::Cell<NativeVisitCandidate> =
+            const { std::cell::Cell::new(NativeVisitCandidate::None) };
+    }
+
+    fn reset_native_visit_candidate() {
+        NATIVE_VISIT_CANDIDATE.set(NativeVisitCandidate::None);
+    }
+
+    // Reuse the existing private QA begin/end flag; there is no new switch,
+    // writer, allocation or probe on ordinary disabled launcher frames.
+    pub(in crate::bigpicture) fn native_visit_enabled() -> bool {
+        downloads_frame_enabled()
+    }
+
+    fn native_visit_stamp(bp: &BigPicture, state: &client::State, ctx: &egui::Context,
+        focus: egui::Id, editor_epoch: Option<u64>) -> NativeVisitStamp
+    {
+        NativeVisitStamp { viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr(),
+            pass: ctx.cumulative_pass_nr(), visit: bp.page_focus_epoch,
+            owner: state.steam_id, login: state.launch_epoch, focus, editor_epoch }
+    }
+
+    fn native_visit_public_scope(bp: &BigPicture, state: &client::State, ctx: &egui::Context) -> bool {
+        bp.active && bp.is_steam_skin() && !bp.in_game() && !bp.is_lock_screen_active()
+            && !bp.chat_input_blocked && !bp.guide_chord_sheet && !bp.osk_open()
+            && modal(bp, &bp.page()).is_none() && super::handoff::focused(ctx)
+            && ctx.viewport_id() == egui::ViewportId::ROOT && !ctx.will_discard()
+            && state.phase == client::state::Phase::LoggedIn
+            && state.steam_id != 0 && state.launch_epoch != 0
+    }
+
+    pub(in crate::bigpicture) fn record_native_visit(
+        bp: &BigPicture, app: &SteamApp, ui: &egui::Ui, focus: egui::Id,
+        editor_epoch: Option<u64>, public: NativeVisit,
+    ) {
+        if !native_visit_enabled() || app.demo || app.exiting || !ui.is_enabled()
+            || !ui.is_visible() || !native_visit_public_scope(bp, &app.state, ui.ctx())
+            || bp.focus.reader_visible_focus(ui.ctx()) != Some(focus)
+        { return; }
+        let candidate = NativeVisitReport {
+            stamp: native_visit_stamp(bp, &app.state, ui.ctx(), focus, editor_epoch), public,
+        };
+        NATIVE_VISIT_CANDIDATE.set(match NATIVE_VISIT_CANDIDATE.get() {
+            NativeVisitCandidate::None => NativeVisitCandidate::Painted(candidate),
+            _ => NativeVisitCandidate::Ambiguous,
+        });
+    }
+
+    fn native_visit_matches(candidate: NativeVisitReport, observed: NativeVisitStamp,
+        visible_focus: Option<egui::Id>) -> bool {
+        candidate.stamp == observed && visible_focus == Some(candidate.stamp.focus)
+    }
+
+    fn current_native_visit(bp: &BigPicture, app: &SteamApp, ctx: &egui::Context,
+        capture: bool) -> Option<NativeVisitReport>
+    {
+        let NativeVisitCandidate::Painted(candidate) =
+            NATIVE_VISIT_CANDIDATE.replace(NativeVisitCandidate::None) else { return None };
+        if !capture || app.demo || app.exiting || !native_visit_public_scope(bp, &app.state, ctx)
+            || !native_visit_matches(candidate, native_visit_stamp(bp, &app.state, ctx,
+                candidate.stamp.focus, candidate.stamp.editor_epoch), bp.focus.reader_visible_focus(ctx))
+        { return None; }
+        let same_surface = match candidate.public {
+            NativeVisit::StorageVolumes { .. } => candidate.stamp.editor_epoch.is_none()
+                && bp.storage_shortcut_page() && bp.w21_settings_body_confirm_scope(),
+            NativeVisit::ControllerEditor { section, .. } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { candidate.stamp.editor_epoch.is_some_and(|epoch|
+                    super::screens::controller_layout::qa_editor_current(bp, epoch, section)) }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                { let _ = section; false }
+            }
+        };
+        same_surface.then_some(candidate)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w52_json_visit_public_projection_and_retirement_never_export_private_stamp() {
+        let stamp = NativeVisitStamp {
+            viewport: egui::ViewportId::ROOT, frame: 123, pass: 456, visit: 789,
+            owner: 987654321, login: 23456789, focus: egui::Id::new("synthetic-private-device-path"),
+            editor_epoch: Some(3456789),
+        };
+        let candidate = NativeVisitReport {
+            stamp, public: NativeVisit::ControllerEditor { section: EditorSection::Gyro,
+                section_index: 5, section_count: 8, focused_section: Some(EditorSection::Buttons) },
+        };
+        assert_eq!(serde_json::to_value(candidate).unwrap(), serde_json::json!({
+            "surface": "controller_editor", "section": "gyro", "section_index": 5,
+            "section_count": 8, "focused_section": "buttons"
+        }));
+        assert!(native_visit_matches(candidate, stamp, Some(stamp.focus)));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { pass: 457, ..stamp }, Some(stamp.focus)));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { frame: 124, ..stamp }, Some(stamp.focus)));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { visit: 790, ..stamp }, Some(stamp.focus)));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { login: 1, ..stamp }, Some(stamp.focus)));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { owner: 1, ..stamp }, Some(stamp.focus)));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { editor_epoch: Some(7), ..stamp }, Some(stamp.focus)));
+        assert!(!native_visit_matches(candidate, stamp, None));
+        assert!(!native_visit_matches(candidate, stamp, Some(egui::Id::new("other-private-focus"))));
+        let mut mailbox = Latest::default();
+        update_running(&mut mailbox.root, None);
+        mailbox.root.as_mut().unwrap().native_visit = Some(candidate);
+        assert!(mailbox.native_visit_current(Some(candidate)));
+        mailbox.retire_downloads();
+        assert!(!mailbox.native_visit_current(Some(candidate)));
+        assert!(mailbox.native_visit_current(None));
+        NATIVE_VISIT_CANDIDATE.set(NativeVisitCandidate::Painted(candidate));
+        reset_native_visit_candidate();
+        assert!(matches!(NATIVE_VISIT_CANDIDATE.get(), NativeVisitCandidate::None));
+        assert!(serde_json::to_value(mailbox.visible().unwrap()).unwrap().get("native_visit").is_none());
+    }
+
     #[derive(Clone, Serialize)]
     struct Snapshot {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        native_visit: Option<NativeVisitReport>,
         #[serde(skip_serializing_if = "Option::is_none")]
         render_readback: Option<RenderReadback>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -16516,7 +16705,7 @@ mod qa_state {
         ).is_none());
     }
     pub(super) fn login(ctx:&egui::Context) {
-        if ui_enabled(ctx) {submit(Snapshot { render_readback: None,osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen:"Login",tab:None,focused_id:None,focused_label:None,
+        if ui_enabled(ctx) {submit(Snapshot { native_visit: None, render_readback: None,osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen:"Login",tab:None,focused_id:None,focused_label:None,
             modal:None,online:false,osk_language:None,osk_preedit_len:None,decky_plugin:None,running_game:None,
             #[cfg(target_os = "linux")]
             decky_management:None},None,ctx);}
@@ -16694,7 +16883,7 @@ mod qa_state {
         let (tab, focused_id, focused_label, decky_plugin) = fields
             .map(|f| (Some(f.tab), f.id.map(|id| format!("0x{:016x}", id.value())), f.label, f.plugin))
             .unwrap_or_default();
-        Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot { render_readback: None,
+        Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot { native_visit: None, render_readback: None,
             osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
             online: state.online(), osk_language: None, osk_preedit_len: None,
             decky_plugin, running_game: game(state),
@@ -16853,7 +17042,7 @@ mod qa_state {
                 let (focused_id, focused_label) = focused.map(|(id, label)|
                     (Some(format!("0x{:016x}", id.value())), Some(label))).unwrap_or_default();
                 Snapshot {
-                    render_readback: None, osk_trigger, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen, tab: None, focused_id, focused_label,
+                    native_visit: None, render_readback: None, osk_trigger, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen, tab: None, focused_id, focused_label,
                     modal: Some(modal), online: state.online(), osk_language: osk.map(|x| x.0),
                     osk_preedit_len: osk.map(|x| x.1), decky_plugin: None, running_game: game(state),
                     #[cfg(target_os = "linux")] decky_management: None,
@@ -16997,7 +17186,7 @@ mod qa_state {
         let focused_label = paint::qa_lookup_label(response.rect).filter(|s| s == label)
             .unwrap_or_else(|| label.to_owned());
         paint::qa_begin_frame(false);
-        submit(Snapshot { render_readback: None,
+        submit(Snapshot { native_visit: None, render_readback: None,
             osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
             focused_id: Some(format!("0x{:016x}", response.id.value())), focused_label: Some(focused_label),
             modal: Some("launch_failure"), online: app.state.online(), osk_language: None,
@@ -17037,6 +17226,7 @@ mod qa_state {
         let capture = may_capture(bp);
         let mut snapshot = snapshot_for_page(bp, &app.state, ctx, page, modal, capture);
         snapshot.downloads_state = downloads_report(bp, page, modal, capture);
+        snapshot.native_visit = current_native_visit(bp, app, ctx, capture);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         trace_downloads_draw(ctx, bp, app.state.steam_id, snapshot.downloads_state);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -17095,7 +17285,7 @@ mod qa_state {
             Some((code, action)) => (Some(code.to_owned()), Some(action.to_owned())),
             None => (focused_id, label),
         };
-        Snapshot { render_readback: capture.then(|| render_readback(_ctx)).flatten(),osk_trigger: None, cover_paint: None, search: search_report(bp, page, modal), downloads_state: None, screen:screen(page),tab,focused_id,
+        Snapshot { native_visit: None, render_readback: capture.then(|| render_readback(_ctx)).flatten(),osk_trigger: None, cover_paint: None, search: search_report(bp, page, modal), downloads_state: None, screen:screen(page),tab,focused_id,
             focused_label:label,modal,online:state.online(),osk_language:osk_language(bp,modal),
             osk_preedit_len:osk_preedit_len(bp,modal),decky_plugin,running_game,
             #[cfg(target_os = "linux")]
@@ -17182,7 +17372,7 @@ mod qa_state {
 
         #[test]
         fn event_updates_only_game_even_without_a_subsequent_frame() {
-            let mut latest = Some(Snapshot { render_readback: None, osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "GameManage", tab: Some("Installed Files".into()),
+            let mut latest = Some(Snapshot { native_visit: None, render_readback: None, osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "GameManage", tab: Some("Installed Files".into()),
                 focused_id: Some("0x27".into()), focused_label: Some("Verify".into()), modal: None, online: false,
                 osk_language: None, osk_preedit_len: None,
                 decky_plugin: None, running_game: None,
@@ -17207,7 +17397,7 @@ mod qa_state {
         const REPLACEMENT: LayerEpoch = LayerEpoch(1, true, 5);
 
         fn candidate(label: &str, plugin: Option<&str>) -> LayerFrame {
-            LayerFrame { epoch: PLAYING, snapshot: Snapshot { render_readback: None,
+            LayerFrame { epoch: PLAYING, snapshot: Snapshot { native_visit: None, render_readback: None,
                 osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "InGameQam",
                 tab: Some(if plugin.is_some() { "Decky" } else { "System" }.to_owned()),
                 focused_id: Some("0xaa".to_owned()),
