@@ -2,7 +2,7 @@
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 use i18n::t;
-use client::cloud::{BackupInventory, CloudPendingKey, CloudPendingReadout, CloudRunResult, CloudRuntimeView};
+use client::cloud::{BackupInventory, CloudIssue, CloudPendingKey, CloudPendingReadout, CloudRunResult, CloudRuntimeView};
 use client::{Event, State};
 use model::{AppId, SteamId};
 use super::super::Frame;
@@ -38,12 +38,24 @@ struct Visit {
 struct Receipts {
     pending: CloudPendingReadout,
     working: BTreeMap<AppId, u64>,
-    conflicts: BTreeMap<AppId, u64>,
+    // A conflict can count without granting Settings a manual review turn.
+    conflicts: BTreeMap<AppId, Option<u64>>,
     last: Option<(AppId, u64, CloudRunResult)>,
+    last_issue: Option<CloudIssue>,
     last_transfer: Option<(AppId, u64)>,
 }
 
 impl Receipts {
+    // The actor can drop its transport before the UI receives Link. Neither
+    // side alone can prove that the old per-connection receipts are still live.
+    fn for_display(self, ui_online: bool, actor_online: bool) -> (bool, Self) {
+        if ui_online && actor_online {
+            (true, self)
+        } else {
+            (false, Self { pending: CloudPendingReadout::Stale, ..Self::default() })
+        }
+    }
+
     fn observe(&mut self, state: &State, event: &Event) {
         match event {
             Event::CloudSyncing { app_id } => {
@@ -57,9 +69,7 @@ impl Receipts {
                 let Some(turn) = self.working.get(&id).copied() else { return };
                 // The post-State reducer must have settled the same accepted begin.
                 // A rejected, unmatched or duplicate report cannot advance the page.
-                if !state.cloud_readout_stamp(id).is_some_and(|stamp| stamp.turn == turn) {
-                    return;
-                }
+                let Some(stamp) = state.cloud_readout_stamp(id).filter(|s| s.turn == turn) else { return };
                 let Some(applied) = state.cloud.get(&id).filter(|r|
                     crate::builtin::library::Library::cloud_reports_match(r,report)) else { return };
                 self.working.remove(&id);
@@ -68,7 +78,8 @@ impl Receipts {
                 } else if applied.review_changed {
                     CloudRunResult::Changed
                 } else if !applied.conflicts.is_empty() {
-                    self.conflicts.insert(id, turn);
+                    let manual = super::super::cloud_conflict::verified_origin(state, applied) == Some(None);
+                    self.conflicts.insert(id, manual.then_some(turn));
                     CloudRunResult::Conflicts
                 } else if applied.downloaded != 0 || applied.uploaded != 0 {
                     CloudRunResult::Transferred
@@ -76,6 +87,7 @@ impl Receipts {
                     CloudRunResult::Checked
                 };
                 self.last = Some((id, applied.finished, result));
+                self.last_issue = stamp.issue;
                 if result == CloudRunResult::Transferred {
                     self.last_transfer = Some((id, applied.finished));
                 }
@@ -174,8 +186,9 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
         rows.push(info(t!("Cloud activity"), t!("No current account data")));
         return rows;
     };
-    rows.push(info(t!("Cloud connection"), if visit.online { t!("Online") } else { t!("Offline") }));
-    if visit.online {
+    let (online, receipts) = receipts.for_display(visit.online, s.online);
+    rows.push(info(t!("Cloud connection"), if online { t!("Online") } else { t!("Offline") }));
+    if online {
         rows.push(info(t!("Games syncing"), receipts.working.len()));
         rows.push(info(t!("Games with conflicts"), receipts.conflicts.len()));
     } else {
@@ -184,9 +197,9 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
     // K's admitted receipts remain the authority for account readouts. E's
     // live busy guard also keeps a check or review from being offered mid-sync.
     let active = receipts.working.keys().copied()
-        .chain(s.active.iter().copied().filter(|_| visit.online && s.online))
+        .chain(s.active.iter().copied().filter(|_| online))
         .collect();
-    let (pending_count, check_rows) = pending_readout(visit.online, &receipts.pending, &active, |key, id| {
+    let (pending_count, check_rows) = pending_readout(online, &receipts.pending, &active, |key, id| {
         game_action(&visit, id, GameAction::Check(key))
     });
     if let Some(pending_count) = pending_count { rows.push(pending_count); }
@@ -198,7 +211,8 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
             CloudRunResult::Checked => t!("Checked; no transfer"),
             CloudRunResult::Transferred => t!("Files transferred"),
             CloudRunResult::Conflicts => t!("Conflicts found"),
-            CloudRunResult::Failed => t!("Check or sync failed"),
+            CloudRunResult::Failed => receipts.last_issue.map(super::super::cloud_conflict::issue_reason)
+                .unwrap_or_else(|| t!("Check or sync failed")),
             CloudRunResult::Changed => t!("Files changed; review again"),
         };
         if !known_time(stamp) {
@@ -237,16 +251,19 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
             })));
     }
     rows.extend(check_rows);
-    let mut add_game = |id, action| {
-        rows.push(game_row(visit.online, active.contains(&id), id, action, || game_action(&visit, id, action)));
+    let game = |id, action| {
+        game_row(online, active.contains(&id), id, action, || game_action(&visit, id, action))
     };
     for (&id, &turn) in &receipts.conflicts {
-        add_game(id, GameAction::Review(turn));
+        rows.push(match turn {
+            Some(turn) => game(id, GameAction::Review(turn)),
+            None => info(&t!("Review conflicts: App {id}", id = id), t!("Cloud action unavailable")),
+        });
     }
     let mut browse = s.backup_apps;
     browse.extend(receipts.conflicts.keys().copied());
     if let Some((id, _, _)) = receipts.last { browse.insert(id); }
-    for id in browse { add_game(id, GameAction::Browse); }
+    for id in browse { rows.push(game(id, GameAction::Browse)); }
     rows
 }
 
@@ -425,7 +442,10 @@ fn game_action(visit: &Visit, id: AppId, action: GameAction) -> Act {
             bp.open(Page::Embedded("library".into(), Some(format!("props:{id}"))), f.now);
             return
         }
-        if !crate::offline_ui::cloud_live(&f.app.state) || f.app.state.restoring.is_some()
+        // The actor may have disconnected since the row was painted. Local
+        // backup browsing above does not require an online transfer permit.
+        if !visit.view.snapshot().is_some_and(|s| s.owner == visit.owner.id && s.online && !s.active.contains(&id))
+            || !crate::offline_ui::cloud_live(&f.app.state) || f.app.state.restoring.is_some()
             || f.app.state.launching == Some(id) || f.app.state.playing == Some(id)
             || f.app.state.cloud_syncing.contains(&id)
             || super::super::screens::with_library(f.app, f.actions, |lib, cx|
@@ -504,6 +524,65 @@ mod tests {
     fn apply(page: &mut Receipts, state: &mut State, event: Event) {
         state.apply(&event);
         page.observe(state, &event);
+    }
+
+    #[test]
+    fn w51_cloud_disconnect_before_link_hides_old_receipts_and_pending_buttons() {
+        let key = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 1 };
+        let page = Receipts {
+            pending: CloudPendingReadout::Ready { key, apps: [41].into_iter().collect() },
+            working: [(42, 1)].into_iter().collect(),
+            conflicts: [(43, Some(2))].into_iter().collect(),
+            last: Some((44, 100, CloudRunResult::Failed)),
+            last_issue: Some(CloudIssue::PermissionChanged),
+            last_transfer: Some((45, 90)),
+        };
+        for (ui, actor) in [(true, false), (false, true), (false, false)] {
+            let (online, projected) = page.clone().for_display(ui, actor);
+            assert!(!online);
+            assert!(projected.working.is_empty() && projected.conflicts.is_empty());
+            assert!(projected.last.is_none() && projected.last_transfer.is_none() && projected.last_issue.is_none());
+            assert_eq!(projected.pending, CloudPendingReadout::Stale);
+            let (status, rows) = pending_readout(online, &projected.pending, &Default::default(), |_, _| panic!("offline"));
+            assert!(matches!(status, Some(Row::Info { .. })) && rows.is_empty());
+        }
+        let (online, current) = page.for_display(true, true);
+        assert!(online && current.pending.ready().unwrap().0 == key);
+        assert_eq!(current.last_transfer, Some((45, 90)));
+    }
+
+    #[test]
+    fn w51_cloud_settings_keeps_typed_failures_and_requires_manual_review_origin() {
+        let mut page = Receipts::default();
+        let mut state = online_state(7, 8);
+        let begin = || Event::CloudSyncing { app_id: 41 };
+        let finish = |report| Event::CloudReport { report, held_launch: None };
+        apply(&mut page, &mut state, begin());
+        apply(&mut page, &mut state, finish(model::CloudReport {
+            app_id: 41, finished: 50, uploaded: 1,
+            errors: vec![("fixture".into(), CloudIssue::PermissionChanged.interruption_reason().into())],
+            ..Default::default()
+        }));
+        assert_eq!(page.last, Some((41, 50, CloudRunResult::Failed)));
+        assert_eq!(page.last_issue, Some(CloudIssue::PermissionChanged));
+        assert!(page.last_transfer.is_none());
+        for manual in [false, true] {
+            apply(&mut page, &mut state, begin());
+            let token = Arc::new(());
+            if manual {
+                apply(&mut page, &mut state, Event::CloudReviewOrigin {
+                    owner: 7, epoch: 8, app_id: 41, report: token.clone(), origin: None,
+                });
+            }
+            apply(&mut page, &mut state, finish(model::CloudReport {
+                app_id: 41, finished: 60, review: Some(token),
+                conflicts: vec![model::CloudConflict { name: "fixture".into(), ..Default::default() }],
+                ..Default::default()
+            }));
+            assert_eq!(page.last, Some((41, 60, CloudRunResult::Conflicts)));
+            assert!(page.last_issue.is_none());
+            assert_eq!(page.conflicts[&41], manual.then_some(state.cloud_readout_stamp(41).unwrap().turn));
+        }
     }
 
     #[test]
