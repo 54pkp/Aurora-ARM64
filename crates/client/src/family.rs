@@ -982,13 +982,16 @@ impl FamilyRecheckKey {
     }
 }
 
-/// UI witness additionally binds the real local connection/catalogue edition.
-/// The actor has its own independently-reduced copy of the same facts.
+/// UI witness additionally binds the real local connection/catalogue edition
+/// and this AppID's continuous running-report revision.
+/// The actor has its own independently-reduced copy of the same facts; the
+/// local report revision must never become part of FamilyRecheckKey or RPC.
 #[derive(Clone)]
 pub struct FamilyRecheckOffer {
     key: FamilyRecheckKey,
     scope: FamilyGuardScope,
     revision: Generation,
+    running_revision: u64,
     received: RunningReportStamp,
 }
 // A repeated identical live row renews the same offer, without clearing
@@ -996,6 +999,7 @@ pub struct FamilyRecheckOffer {
 impl PartialEq for FamilyRecheckOffer {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key && self.scope == other.scope && self.revision == other.revision
+            && self.running_revision == other.running_revision
     }
 }
 impl Eq for FamilyRecheckOffer {}
@@ -1005,7 +1009,8 @@ impl FamilyRecheckOffer {
         let scope = family_guard_scope(state)?;
         if !scope.has_connection_identity() { return None; }
         let (_, witness) = app_running_report(state, current_index(state)?, app)?;
-        Some(Self { key, scope, revision: authority_revision(state)?, received: witness.received })
+        Some(Self { key, scope, revision: authority_revision(state)?,
+            running_revision: witness.revision, received: witness.received })
     }
     pub fn matches(&self, state: &State) -> bool {
         Self::current(state, self.key.app).as_ref() == Some(self)
@@ -1313,6 +1318,82 @@ mod tests {
         assert!(!actor.authorizes_recheck(&replacement_request));
         ui.launch_epoch = 12;
         assert!(!replacement.matches(&ui));
+    }
+
+    #[test]
+    fn w52_family_recheck_same_holder_rebuild_retires_old_local_offer() {
+        let status = make_family(5, &[7, 8, 9], vec![
+            SharedApp { app_id: 42, owners: vec![8], ..Default::default() },
+            SharedApp { app_id: 43, owners: vec![8], ..Default::default() },
+        ], vec![]);
+        let mut ui = logged_in_state(7, status.clone());
+        ui.launch_epoch = 11;
+        ui.link = Link::Online;
+        let start = RunningReportStamp::now();
+        let stamp = |seconds: u64| RunningReportStamp {
+            monotonic: start.monotonic + Duration::from_secs(seconds),
+            wall: start.wall + Duration::from_secs(seconds),
+        };
+        let row = |app_id, member| FamilyRunningApp {
+            app_id, playing_members: vec![FamilyPlayingMember { member, owner: 8 }],
+        };
+        let update = |ui: &mut State, app_id, member, seconds| {
+            apply_running_report_at(ui, 7, 5, &[row(app_id, member)], stamp(seconds));
+        };
+        update(&mut ui, 42, 8, 0);
+        let first = FamilyRecheckOffer::current(&ui, 42).expect("busy offer");
+
+        update(&mut ui, 42, 8, 1);
+        assert!(first.matches(&ui) && first.observed_again(&ui), "continuous renewal preserves offer");
+        let renewed = FamilyRecheckOffer::current(&ui, 42).unwrap();
+        assert!(renewed == first);
+        update(&mut ui, 43, 9, 2);
+        assert!(renewed.matches(&ui) && !renewed.observed_again(&ui), "other app is not our report");
+
+        // Neither intermediate state need have been painted by the popup.
+        update(&mut ui, 42, 9, 3);
+        assert!(!first.matches(&ui));
+        update(&mut ui, 42, 8, 4);
+        let rebuilt = FamilyRecheckOffer::current(&ui, 42).expect("same visible conflict returns");
+        assert!(rebuilt.key == first.key && rebuilt.scope == first.scope
+            && rebuilt.revision == first.revision);
+        assert_ne!(rebuilt.running_revision, first.running_revision);
+        assert!(!first.matches(&ui) && !first.observed_again(&ui));
+        assert!(!renewed.matches(&ui) && !renewed.observed_again(&ui));
+
+        update(&mut ui, 42, 0, 5); // contradictory member retires this app's witness
+        assert!(FamilyRecheckOffer::current(&ui, 42).is_none());
+        update(&mut ui, 42, 8, 6);
+        let after_invalid = FamilyRecheckOffer::current(&ui, 42).unwrap();
+        assert!(after_invalid.key == rebuilt.key && after_invalid.revision == rebuilt.revision);
+        assert_ne!(after_invalid.running_revision, rebuilt.running_revision);
+        assert!(!rebuilt.matches(&ui) && !rebuilt.observed_again(&ui));
+
+        let after_gap = 6 + COPY_DISPLAY_AGE.as_secs();
+        update(&mut ui, 42, 8, after_gap); // equal row arriving after the existing lease expired
+        let fresh = FamilyRecheckOffer::current(&ui, 42).unwrap();
+        assert!(fresh.key == after_invalid.key && fresh.revision == after_invalid.revision);
+        assert_ne!(fresh.running_revision, after_invalid.running_revision);
+        assert!(!after_invalid.matches(&ui) && !after_invalid.observed_again(&ui));
+        update(&mut ui, 42, 8, after_gap + 1);
+        assert!(fresh.matches(&ui) && fresh.observed_again(&ui));
+        assert!(inspect(&ui, 42).is_busy());
+
+        // The actor first observes its own matching conflict. Its independently
+        // allocated revision is necessarily different, even for identical facts.
+        let actor = FamilyLaunchSnapshot::connected(7, 11);
+        actor.observe(&Event::Family { steam_id: 7, result: Ok(status) });
+        actor.observe(&Event::FamilyRunningApps { steam_id: 7, family_id: 5, apps: vec![row(42, 8)] });
+        {
+            let cache = actor.0.lock().unwrap();
+            let index = current_index(&cache.state).unwrap();
+            let (_, actor_witness) = app_running_report(&cache.state, index, 42).unwrap();
+            assert_ne!(actor_witness.revision, fresh.running_revision);
+        }
+        let (request, lease, _) = FamilyRecheckRequest::new(fresh);
+        assert!(request.belongs_to(7, 11) && actor.authorizes_recheck(&request));
+        drop(lease);
+        assert!(!actor.authorizes_recheck(&request));
     }
 
     #[test]

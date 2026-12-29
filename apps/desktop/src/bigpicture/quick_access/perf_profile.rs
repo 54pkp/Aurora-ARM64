@@ -157,6 +157,10 @@ fn scaling_mode_label(mode: ScalingMode) -> &'static str {
     }
 }
 
+// Official QAM presentation order only. Keep the backend enum and serialized profile untouched.
+const QAM_SCALING_MODES: [ScalingMode; 5] = [ScalingMode::Auto, ScalingMode::Integer,
+    ScalingMode::Fit, ScalingMode::Stretch, ScalingMode::Fill];
+
 fn scaling_mode_step(mode: ScalingMode, delta: i32) -> ScalingMode {
     stepped(&ScalingMode::ALL, mode, delta)
 }
@@ -2099,8 +2103,7 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
         native_tdp_controls(rows, false);
     }
     qa_disabled_perf_choice(rows, icons::MONITOR, t!("Refresh rate"), reason);
-    let modes = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit,
-        ScalingMode::Stretch, ScalingMode::Fill].map(scaling_mode_label);
+    let modes = QAM_SCALING_MODES.map(scaling_mode_label);
     qa_disabled_perf_slider_with_reason(rows, t!("Scaling mode"), &modes, reason);
     qa_disabled_perf_slider_with_reason(rows, t!("Scaling filter"),
         &ScalingFilter::PRIMARY_FILTERS.map(primary_filter_label), reason);
@@ -2986,7 +2989,7 @@ pub(super) struct Panel {
     steam_diagnostics_open: bool,
     launch_help: PerfLaunchHelp,
     last_limited_fps: BTreeMap<Option<AppId>, FpsLimit>,
-    gpu_target_picker: GpuTargetPicker<(ArmadaView, armada_power::GpuGeneration)>,
+    gpu_target_picker: GpuTargetPicker<(ArmadaView, armada_power::GpuGeneration, Option<u16>, Option<(bool, u16)>)>,
     panel_mode: PanelModeReadback,
     live_context: Option<LiveProfileContext>,
     live_context_since: Option<Instant>,
@@ -3038,6 +3041,12 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn cancel_gpu_preview(&mut self) -> bool {
+        let armed = self.gpu_target_picker.armed();
+        self.gpu_target_picker.clear();
+        armed
+    }
+
     fn can_reset_profile(&self, app: Option<AppId>) -> bool {
         self.store.active_can_reset(app)
             || self.last_limited_fps.contains_key(&fps_scope_key(self.store.active_scope(app)))
@@ -4313,19 +4322,21 @@ impl Panel {
                 // write. Explicit removal only releases the preference; it
                 // cannot force the daemon to Auto or assume a rollback.
                 let pending_gpu = policy_state == Some(GpuPolicyState::Pending);
-                let picker_key = if can_write && !pending_gpu && configured.is_none() {
-                    sample.zip(capability.as_ref()).map(|(sample, cap)| (sample.ticket.view, cap.generation.clone()))
+                let needs_target = configured.is_none_or(|v| !targets.is_some_and(|t| t.contains(&v)));
+                let picker_key = if can_write && !pending_gpu && needs_target {
+                    sample.zip(capability.as_ref()).map(|(sample, cap)| (sample.ticket.view, cap.generation.clone(),
+                        original, observed_gpu.filter(|(manual, _)| *manual)))
                 } else {
                     None
                 };
-                self.gpu_target_picker.retain(picker_key.as_ref());
+                self.gpu_target_picker.retain(picker_key.as_ref(), targets.unwrap_or_default());
                 if can_write && !pending_gpu {
                     let targets = targets.expect("writable requires explicit exact set");
                     let proof = sample.zip(capability.as_ref()).map(|(sample, cap)|
                         (sample.ticket.view, cap.generation.clone(), targets.to_vec()));
                     super::qam_perf_gpu_proof(rows.ui.ctx(), GpuEditProof {
                         capability: proof, configured, observed_manual: observed_gpu.filter(|(manual, _)| *manual),
-                        pending: false, armed: self.gpu_target_picker.armed(),
+                        pending: false, preview: self.gpu_target_picker.preview,
                     });
                     let toggled = qa_toggle(rows, step, qa_id("perf-manual-gpu"), GPU_CLOCK_ICON,
                         t!("Manual GPU clock"), configured.is_some() || self.gpu_target_picker.armed());
@@ -4333,13 +4344,11 @@ impl Panel {
                         if !on {
                             configured = None;
                             self.gpu_target_picker.clear();
-                        } else if let Some((true, observed)) = observed_gpu.filter(|(_, mhz)|
-                            capability.as_ref().is_some_and(|cap| cap.permits(*mhz))) {
-                            // Preserve an exact already-manual target. Never
-                            // infer one from measured Hz or an Auto-mode echo.
-                            configured = Some(observed);
                         } else if let Some(key) = &picker_key {
-                            self.gpu_target_picker.arm(key);
+                            // A real manual echo may seed the preview, never the saved profile.
+                            // Auto echoes and measured Hz are not selected targets.
+                            let preferred = observed_gpu.and_then(|(manual, mhz)| manual.then_some(mhz));
+                            self.gpu_target_picker.arm(key, targets, preferred);
                         }
                         rows.ui.ctx().request_repaint();
                     }
@@ -4363,16 +4372,27 @@ impl Panel {
                             // The off screen never exposes the write-capable
                             // choice row. A newly armed toggle is not a choice.
                             if configured.is_some() || self.gpu_target_picker.armed() {
+                                let display = self.gpu_target_picker.preview.map(|v| telemetry_quantity(v, "MHz"))
+                                    .unwrap_or_else(|| t!("Not selected").to_owned());
                                 let delta = qa_choice(rows, step, qa_id("perf-gpu-select-supported"), icons::SLIDERS,
-                                    t!("Select supported GPU clock"), t!("Not selected"));
-                                if toggled.is_none()
-                                    && let Some(target) = self.gpu_target_picker.requested_target(configured, targets, delta)
-                                {
-                                    configured = Some(target);
+                                    t!("Select supported GPU clock"), &display);
+                                if toggled.is_none() && delta != 0 {
+                                    if !self.gpu_target_picker.armed() {
+                                        if let Some(key) = &picker_key { self.gpu_target_picker.arm(key, targets, None); }
+                                    } else {
+                                        self.gpu_target_picker.browse(delta);
+                                    }
+                                    rows.ui.ctx().request_repaint();
                                 }
-                                if configured.is_none() {
-                                    rows.note(t!("Choose a supported GPU clock explicitly."));
+                                if let Some(candidate) = self.gpu_target_picker.preview {
+                                    let value = telemetry_quantity(candidate, "MHz");
+                                    if qa_button(rows, qa_id("perf-gpu-confirm-supported"), icons::SLIDERS,
+                                        t!("Confirm"), &value, false) && toggled.is_none() && delta == 0
+                                    {
+                                        configured = self.gpu_target_picker.confirm(picker_key.as_ref(), targets).or(original);
+                                    }
                                 }
+                                rows.note(t!("Choose a supported GPU clock explicitly."));
                             } else {
                                 super::qa_disabled_perf_choice(rows, icons::SLIDERS, t!("Select supported GPU clock"),
                                     super::PerfUnavailableReason::ManualGpuOff);
@@ -4529,13 +4549,15 @@ impl Panel {
             let scaling_mode_capable = if steam_skin { scaling_edit }
                 else { !client::odin_sway_direct_resolution() && is_gamescope_session() };
             if scaling_mode_capable {
-                let delta = profile_notches(
-                    rows, step, "perf-profile-scaling-mode", icons::MONITOR, t!("Scaling mode"),
-                    ScalingMode::ALL, extra.scaling_mode, scaling_mode_label, true,
-                );
-                let edited = delta != 0 && self.update_active_extra(active_app, |e| {
-                    e.scaling_mode = scaling_mode_step(extra.scaling_mode, delta);
-                });
+                let next = if steam_skin {
+                    profile_rail(rows, step, "perf-profile-scaling-mode", icons::MONITOR, t!("Scaling mode"),
+                        QAM_SCALING_MODES, extra.scaling_mode, scaling_mode_label, 0b1_1111)
+                } else {
+                    let delta = qa_choice(rows, step, qa_id("perf-profile-scaling-mode"), icons::MONITOR,
+                        t!("Scaling mode"), scaling_mode_label(extra.scaling_mode));
+                    (delta != 0).then(|| scaling_mode_step(extra.scaling_mode, delta))
+                };
+                let edited = next.is_some_and(|mode| self.update_active_extra(active_app, |e| e.scaling_mode = mode));
                 changed |= edited;
                 scaling_edited = edited && game_display_override.is_none();
                 if steam_skin {
@@ -4544,8 +4566,7 @@ impl Panel {
                     }
                 }
             } else if steam_skin {
-                let ticks = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit,
-                    ScalingMode::Stretch, ScalingMode::Fill].map(scaling_mode_label);
+                let ticks = QAM_SCALING_MODES.map(scaling_mode_label);
                 super::qa_disabled_perf_slider_with_reason(rows, t!("Scaling mode"), &ticks,
                     super::PerfUnavailableReason::Native(scaling_phase));
                 if owns_native {
@@ -4603,10 +4624,10 @@ impl Panel {
             let next_filter = if steam_skin {
                 let filters = ScalingFilter::PRIMARY_FILTERS;
                 let integer = profile.scaling_filter == ScalingFilter::Integer;
-                let primary = if let Some(selected) = filters.iter().position(|f| *f == profile.scaling_filter) {
-                    profile_notch_slider(rows, step, ProfileNotch::ScalingFilter, t!("Scaling filter"),
-                        primary_filter_label(profile.scaling_filter), filters.len(), selected,
-                        Some(&filters.map(primary_filter_label))).and_then(|i| filters.get(i).copied())
+                let allowed = qam_filter_mask(&filters, launch.options.as_deref());
+                let primary = if filters.contains(&profile.scaling_filter) {
+                    profile_rail(rows, step, "perf-profile-scaling", icons::SPARKLE, t!("Scaling filter"),
+                        filters, profile.scaling_filter, primary_filter_label, allowed)
                 } else {
                     // Do not falsely place an existing Integer filter on a
                     // Linear/Pixel/FSR notch.
@@ -4614,6 +4635,14 @@ impl Panel {
                         &filters.map(primary_filter_label), super::PerfUnavailableReason::ReadOnly);
                     None
                 };
+                // Keep the official Pixel stop. Name precisely the unavailable route and
+                // never rewrite an existing value merely by drawing the panel.
+                if profile.scaling_filter != ScalingFilter::Nearest
+                    && filters.iter().position(|&v| v == ScalingFilter::Nearest)
+                        .is_some_and(|i| allowed & (1 << i) == 0) {
+                    rows.note(&format!("{} · {}: {}", t!("Scaling filter"),
+                        primary_filter_label(ScalingFilter::Nearest), t!("Unavailable")));
+                }
                 let extension = qa_toggle(rows, step, qa_id("perf-profile-integer-filter"), icons::MONITOR,
                     t!("Integer scaling filter"), integer)
                     .map(|on| if on { ScalingFilter::Integer } else { ScalingFilter::Linear });
@@ -5021,6 +5050,15 @@ fn w38_hud_save_requires_the_current_writer_revision_and_exact_profile() {
 
 fn pipeline_request_note(intent: PipelineIntent) -> String {
     format!("{}: {}", t!("Per-game pipeline request"), intent.saved_label())
+}
+
+fn qam_filter_mask(filters: &[ScalingFilter], launch_options: Option<&str>) -> u8 {
+    use client::perf_profile::{ScalingLaunchRoute, scaling_launch_route_for_options};
+    let pixel_available = scaling_launch_route_for_options(ScalingFilter::Nearest, launch_options)
+        != ScalingLaunchRoute::NearestUnavailable;
+    filters.iter().enumerate().take(8).fold(0u8, |mask, (i, &f)| {
+        if f == ScalingFilter::Nearest && !pixel_available { mask } else { mask | (1 << i) }
+    })
 }
 
 fn scaling_launch_notes(filter: ScalingFilter, launch: &LaunchPreference) -> Vec<String> {
@@ -5596,42 +5634,52 @@ fn launcher_hud_row(rows: &mut DrawerRows<'_>, step: Step, f: &Frame<'_>, isolat
 
 // Explicit On without a legal current target arms only this visit, owner,
 // scope and provider generation. Arming is never a persisted clock request.
-struct GpuTargetPicker<K>(Option<K>);
+struct GpuTargetPicker<K> {
+    scope: Option<K>,
+    targets: Vec<u16>,
+    preview: Option<u16>,
+}
 
 impl<K> Default for GpuTargetPicker<K> {
     fn default() -> Self {
-        Self(None)
+        Self { scope: None, targets: Vec::new(), preview: None }
     }
 }
 
 impl<K: Clone + Eq> GpuTargetPicker<K> {
     fn clear(&mut self) {
-        self.0 = None;
+        self.scope = None;
+        self.targets.clear();
+        self.preview = None;
     }
 
-    fn retain(&mut self, current: Option<&K>) {
-        if self.0.as_ref() != current {
+    fn retain(&mut self, current: Option<&K>, targets: &[u16]) {
+        if self.scope.as_ref() != current || self.targets != targets {
             self.clear();
         }
     }
 
-    fn arm(&mut self, current: &K) {
-        self.0 = Some(current.clone());
+    fn arm(&mut self, current: &K, targets: &[u16], preferred: Option<u16>) {
+        self.clear();
+        if targets.is_empty() { return; }
+        self.scope = Some(current.clone());
+        self.targets.extend_from_slice(targets);
+        self.preview = preferred.filter(|t| targets.contains(t)).or_else(|| targets.first().copied());
     }
 
-    fn armed(&self) -> bool {
-        self.0.is_some()
+    fn armed(&self) -> bool { self.scope.is_some() }
+
+    fn browse(&mut self, delta: i32) {
+        if delta == 0 { return; }
+        if let Some(i) = self.preview.and_then(|v| self.targets.iter().position(|&t| t == v)) {
+            let next = (i as i32 + delta.signum()).clamp(0, self.targets.len() as i32 - 1) as usize;
+            self.preview = self.targets.get(next).copied();
+        }
     }
 
-    fn requested_target(&self, configured: Option<u16>, targets: &[u16], delta: i32) -> Option<u16> {
-        if configured.is_none() && !self.armed() {
-            return None;
-        }
-        match delta.cmp(&0) {
-            std::cmp::Ordering::Less => targets.last().copied(),
-            std::cmp::Ordering::Greater => targets.first().copied(),
-            std::cmp::Ordering::Equal => None,
-        }
+    fn confirm(&self, current: Option<&K>, targets: &[u16]) -> Option<u16> {
+        self.preview.filter(|value| self.armed() && self.scope.as_ref() == current
+            && self.targets == targets && targets.contains(value))
     }
 }
 
@@ -5643,7 +5691,7 @@ pub(super) struct GpuEditProof {
     configured: Option<u16>,
     observed_manual: Option<(bool, u16)>,
     pending: bool,
-    armed: bool,
+    preview: Option<u16>,
 }
 
 impl GpuEditProof {
@@ -5657,7 +5705,7 @@ impl GpuEditProof {
 // observing the outstanding write; this row never issues a hardware command.
 fn release_only_gpu_rows(rows: &mut DrawerRows<'_>, step: Step, configured: &mut Option<u16>, pending: bool) {
     super::qam_perf_gpu_proof(rows.ui.ctx(), GpuEditProof {
-        capability: None, configured: *configured, observed_manual: None, pending, armed: false,
+        capability: None, configured: *configured, observed_manual: None, pending, preview: None,
     });
     if configured.is_some() {
         if qa_toggle(rows, step, qa_id("perf-manual-gpu"), GPU_CLOCK_ICON,
@@ -5739,13 +5787,21 @@ mod w22_armada_freshness_tests {
         let fresh = (a, cap.generation.clone());
         let targets = cap.writable_targets().unwrap();
         for delta in [-1, 1, 2] {
-            assert_eq!(picker.requested_target(None, targets, delta), None);
+            picker.browse(delta);
+            assert_eq!(picker.confirm(Some(&fresh), targets), None);
         }
-        picker.arm(&fresh);
-        assert_eq!(picker.requested_target(None, targets, 0), None, "arming alone is not a request");
-        assert_eq!(picker.requested_target(None, targets, -1), Some(616));
-        assert_eq!(picker.requested_target(None, targets, 2), Some(501));
-        picker.retain(Some(&fresh));
+        picker.arm(&fresh, targets, None);
+        assert_eq!(picker.preview, Some(501));
+        picker.browse(-1);
+        assert_eq!(picker.preview, Some(501), "first Left cannot jump to max");
+        picker.browse(1);
+        assert_eq!(picker.preview, Some(616));
+        assert_eq!(picker.confirm(Some(&fresh), &[501, 750]), None);
+        assert_eq!(picker.confirm(Some(&fresh), targets), Some(616));
+        picker.clear(); // Back or toggle-off: a later confirm cannot replay the preview
+        assert_eq!(picker.confirm(Some(&fresh), targets), None);
+        picker.arm(&fresh, targets, Some(616));
+        picker.retain(Some(&fresh), targets);
         assert!(picker.armed());
 
         let b = view(43);
@@ -5754,14 +5810,14 @@ mod w22_armada_freshness_tests {
         let new_cap = armada_power::GpuCapability::fixture(&[501, 616], 12, true);
         for changed in [(b, cap.generation.clone()), (relaunched, cap.generation.clone()),
             (revisited, cap.generation.clone()), (a, new_cap.generation.clone())] {
-            picker.arm(&fresh);
-            picker.retain(Some(&changed));
+            picker.arm(&fresh, targets, None);
+            picker.retain(Some(&changed), targets);
             assert!(!picker.armed());
-            assert_eq!(picker.requested_target(None, targets, 2), None);
+            assert_eq!(picker.confirm(Some(&fresh), targets), None);
         }
-        picker.arm(&fresh);
-        picker.retain(None); // lost freshness, authority, or unresolved pending write
-        assert_eq!(picker.requested_target(None, targets, 2), None);
+        picker.arm(&fresh, targets, None);
+        picker.retain(None, targets); // lost freshness, authority, or unresolved pending write
+        assert_eq!(picker.confirm(Some(&fresh), targets), None);
 
         let t0 = Instant::now();
         let ticket = ArmadaReadTicket { view: a, request: 1, issued: t0 };
@@ -6769,22 +6825,16 @@ fn w33_shortcut_hud_status_requires_current_exact_layer_and_presented_sequence()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn profile_notches<T: Copy + PartialEq, const N: usize>(
+fn profile_rail<T: Copy + PartialEq, const N: usize>(
     rows: &mut DrawerRows<'_>, step: Step, key: &str, icon: &str, label: &str,
-    choices: [T; N], current: T, text: impl Fn(T) -> &'static str, show_ticks: bool,
-) -> i32 {
-    let id = qa_id(key);
+    choices: [T; N], current: T, text: impl Fn(T) -> &'static str, allowed: u8,
+) -> Option<T> {
+    let index = choices.iter().position(|x| *x == current)?;
     let value = text(current);
-    if !super::is_steam_skin(rows.ui.ctx()) {
-        return qa_choice(rows, step, id, icon, label, value);
-    }
-    let Some(index) = choices.iter().position(|x| *x == current) else { return 0; };
-    let ticks = show_ticks.then(|| choices.map(text));
-    qa_steam_perf_notches(
-        rows, step, id, label, value,
-        index as f32 / N.saturating_sub(1).max(1) as f32,
-        ticks.as_ref().map(|labels| labels.as_slice()),
-    )
+    let ticks = choices.map(text);
+    let labels = super::steam_perf_tick_labels(rows, Some(&ticks));
+    super::qa_notch_slider_impl(rows, step, key, icon, label, value, N, index,
+        labels, None, true, Some(allowed)).and_then(|i| choices.get(i).copied())
 }
 
 struct ProfileHeaderEdit {
@@ -6798,7 +6848,6 @@ struct ProfileHeaderEdit {
 
 pub(super) enum ProfileNotch {
     GpuClock,
-    ScalingFilter,
     OverlayLevel,
 }
 
@@ -6812,7 +6861,6 @@ pub(super) fn profile_notch_slider(
 ) -> Option<usize> {
     let (key, icon) = match control {
         ProfileNotch::GpuClock => ("perf-gpu-mhz", icons::SLIDERS),
-        ProfileNotch::ScalingFilter => ("perf-profile-scaling", icons::SPARKLE),
         ProfileNotch::OverlayLevel => ("perf-profile-overlay", icons::EYE),
     };
     qa_notch_slider(rows, step, key, icon, label, value, count, selected, labels, None)
@@ -8298,6 +8346,150 @@ mod tests {
     }
 
     #[test]
+    fn w52_native_scaling_pointer_matches_all_five_mode_stops_at_supported_scales() {
+        use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        // Literal truth order, deliberately independent of the profile enum's wire/storage order.
+        let official = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit, ScalingMode::Stretch, ScalingMode::Fill];
+        assert_eq!(QAM_SCALING_MODES, official);
+        assert_eq!(ScalingMode::ALL[3], ScalingMode::Fill);
+        let item = qa_id("perf-profile-scaling-mode");
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 650.0));
+            let painted = std::cell::Cell::new(None::<egui::Rect>);
+            let frame = |visit: u64, current: ScalingMode, delta: i32, events: Vec<egui::Event>| {
+                let theme = ui::Theme::daylight();
+                let mut focus = Focus::default();
+                let mut result = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    focus.current = Some(item);
+                    focus.begin(ui, None, false);
+                    begin_qam_perf_edits(ui.ctx(), egui::Id::new(("w52-mode", visit)), screen,
+                        QamPerfEditInput { eligible: true, focus: Some(item), touch: true, ..Default::default() });
+                    qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(42), false, false);
+                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                        span: egui::Rangef::new(40.0, 560.0), y: 150.0, s: scale, active: true, place: Place::Page, open_style: true };
+                    result = profile_rail(&mut rows, Step { item: Some(item), delta }, "perf-profile-scaling-mode",
+                        icons::MONITOR, t!("Scaling mode"), QAM_SCALING_MODES, current, scaling_mode_label, 31);
+                    painted.set(ui.ctx().data(|d|
+                        d.get_temp::<super::super::QamPerfEditGate>(super::super::qam_perf_edit_key())
+                            .and_then(|g| g.current).and_then(|f| f.profile_rails[0]).map(|(_, bar, _, _, _)| bar)));
+                    let _ = end_qam_perf_edits(ui.ctx());
+                });
+                out.textures_delta.clear();
+                result
+            };
+            for (i, &expected) in official.iter().enumerate() {
+                let start = if i == 0 { official[1] } else { official[i-1] };
+                assert_eq!(frame(1, start, 0, vec![]), None);
+                assert_eq!(frame(1, start, if i == 0 { -1 } else { 1 }, vec![]), Some(expected));
+                let bar = painted.get().expect("native mode rail");
+                let p = pos2(bar.left() + bar.width() * (i as f32 / 4.0), bar.center().y);
+                let button = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE };
+                assert_eq!(frame(1, start, 0, vec![egui::Event::PointerMoved(p)]), None);
+                assert_eq!(frame(1, start, 0, vec![button(true)]), None);
+                assert_eq!(frame(1, start, 0, vec![button(false)]), Some(expected));
+                assert_eq!(frame(1, start, 0, vec![button(true)]), None);
+                assert_eq!(frame(2, start, 0, vec![button(false)]), None, "old visit's release must not select a mode");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_saved_pixel_is_not_migrated_and_real_route_controls_new_selection() {
+        use super::super::qam_profile_notch_target;
+        let filters = ScalingFilter::PRIMARY_FILTERS;
+        for raw in [None, Some("WINE_FULLSCREEN_FSR=1 %command%"), Some("ENABLE_LSFG=1 %command%")] {
+            let allowed = qam_filter_mask(&filters, raw);
+            let pixel = client::perf_profile::scaling_launch_route_for_options(ScalingFilter::Nearest, raw)
+                != client::perf_profile::ScalingLaunchRoute::NearestUnavailable;
+            assert_eq!(allowed & 0b101, 0b101);
+            assert_eq!(allowed & 0b010 != 0, pixel, "take admission from the actual launch route");
+            assert_eq!(qam_profile_notch_target(3, 0, allowed, Some(1), 0), pixel.then_some(1));
+            assert_eq!(qam_profile_notch_target(3, 0, allowed, None, 1), Some(if pixel { 1 } else { 2 }));
+            let mut store = ProfileStore::default();
+            store.update_active(None, |p| p.scaling_filter = ScalingFilter::Nearest);
+            assert_eq!(qam_profile_notch_target(3, 1, allowed, None, 0), None);
+            assert_eq!(store.active_profile(None).scaling_filter, ScalingFilter::Nearest);
+            for (delta, expected) in [(-1, ScalingFilter::Linear), (1, ScalingFilter::Fsr)] {
+                let next = qam_profile_notch_target(3, 1, allowed, None, delta).unwrap();
+                assert_eq!(filters[next], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_gpu_confirm_requires_prior_visible_same_candidate_and_generation() {
+        use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 480.0));
+        let item = qa_id("perf-gpu-confirm-supported");
+        let view = armada_fixture_view(PresetOwner { user: 7, active_app: Some(42), running: Some(42),
+            revision: 1, scope: ProfileScope::PerGame(42) });
+        let frame = |generation: u64, candidate: u16, confirm: bool| {
+            let cap = armada_power::GpuCapability::fixture(&[501, 616], generation, true);
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let mut committed = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, confirm);
+                begin_qam_perf_edits(ui.ctx(), egui::Id::new("w52-confirm"), screen, QamPerfEditInput {
+                    eligible: true, focus: Some(item), a: confirm, touch: true, ..Default::default()
+                });
+                qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(42), false, false);
+                super::super::qam_perf_gpu_proof(ui.ctx(), GpuEditProof {
+                    capability: Some((view, cap.generation.clone(), vec![501,616])), configured: None, observed_manual: None,
+                    pending: false, preview: Some(candidate),
+                });
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: egui::Rangef::new(45.0, 470.0), y: 80.0, s: 1.0, active: true, place: Place::Page, open_style: true };
+                committed = qa_button(&mut rows, item, icons::SLIDERS, t!("Confirm"), &telemetry_quantity(candidate,"MHz"), false);
+                let _ = end_qam_perf_edits(ui.ctx());
+            });
+            out.textures_delta.clear();
+            committed
+        };
+        assert!(!frame(7, 501, false));
+        assert!(!frame(7, 616, true), "old candidate's A is not authority for the new one");
+        assert!(!frame(8, 616, true), "same value after hardware-generation replacement is a new review");
+        assert!(!frame(8, 616, false), "painting the candidate cannot submit it");
+        assert!(frame(8, 616, true), "a separate stable explicit confirm succeeds");
+    }
+
+    #[test]
+    fn w52_gpu_preview_back_does_not_write_and_shields_buffered_confirm() {
+        use super::super::{QuickAccess, Section};
+        let mut drawer = QuickAccess::new(1.0, Section::Performance);
+        drawer.steam_mode = true;
+        let view = armada_fixture_view(PresetOwner { user: 7, active_app: Some(42), running: Some(42),
+            revision: 1, scope: ProfileScope::PerGame(42) });
+        let cap = armada_power::GpuCapability::fixture(&[501, 616], 7, true);
+        let key = (view, cap.generation.clone(), None, None);
+        let panel = &mut drawer.perf_profile;
+        let before = panel.store.active_profile(Some(42)).manual_gpu_clock_mhz;
+        panel.gpu_target_picker.arm(&key, &[501, 616], None);
+        panel.gpu_target_picker.browse(-1);
+        assert_eq!(panel.gpu_target_picker.preview, Some(501));
+        panel.gpu_target_picker.browse(1);
+        assert_eq!(panel.gpu_target_picker.preview, Some(616));
+        assert_eq!(panel.store.active_profile(Some(42)).manual_gpu_clock_mhz, before);
+        drawer.input(&[(Press::B, false)], 2.0);
+        drawer.input(&[(Press::A, false), (Press::B, false)], 2.0);
+        assert!(drawer.pending.perf_gpu_back && !drawer.pending.press && drawer.closing.is_none());
+        assert_eq!(drawer.active_focus().current, Some(qa_id("perf-manual-gpu")));
+        assert!(!drawer.perf_profile.gpu_target_picker.armed());
+        assert_eq!(drawer.perf_profile.store.active_profile(Some(42)).manual_gpu_clock_mhz, before);
+    }
+
+    #[test]
     fn w52_gpu_notch_retires_same_rail_on_provider_or_target_change() {
         use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
         use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
@@ -8325,7 +8517,7 @@ mod tests {
                 super::super::qam_perf_gpu_proof(ui.ctx(), GpuEditProof {
                     capability: Some((view, cap.generation.clone(), targets.to_vec())),
                     configured: Some(targets[0]), observed_manual: Some((true, targets[0])),
-                    pending: false, armed: false,
+                    pending: false, preview: None,
                 });
                 let mut rows = DrawerRows {
                     ui, theme: &theme, focus: &mut focus, clip: screen,

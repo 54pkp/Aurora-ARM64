@@ -294,6 +294,74 @@ fn scope_store_shots(
 
 type StoreFront = (Vec<Item>, Vec<Section>);
 
+struct HomeHeroProjection<'a> {
+    items: Vec<&'a Item>,
+    pending: bool,
+}
+
+// Count only distinct eligible cards toward the existing personal hero
+// minimum. A pending rating may sustain the group's anonymous skeleton, but
+// can never supply hero art. No state or source ordering is mutated.
+fn project_home_hero<'a>(
+    items: &'a [Item], minimum: usize, limit: usize,
+    mut rating: impl FnMut(AppId) -> Option<bool>,
+) -> HomeHeroProjection<'a> {
+    let mut eligible = HashSet::new();
+    let mut safe = Vec::new();
+    let mut pending = false;
+    for item in items {
+        if item.app_id == 0 { continue; }
+        let status = rating(item.app_id);
+        if status == Some(false) || !eligible.insert(item.app_id) { continue; }
+        match status {
+            Some(true) if safe.len() < limit => safe.push(item),
+            None => pending = true,
+            _ => {}
+        }
+    }
+    if eligible.len() < minimum {
+        safe.clear();
+        pending = false;
+    }
+    HomeHeroProjection { items: safe, pending }
+}
+
+struct HomeShelfCard<'a> {
+    item: &'a Item,
+    ready: bool,
+}
+
+// Reserve a confirmed card only after its final local eligibility check. A
+// pending placeholder has a separate reservation, so an unresolved earlier
+// copy cannot exclude a later newly verified card. Preserve source order.
+fn project_home_shelf<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    shown: &mut HashSet<AppId>,
+    pending: &mut HashSet<AppId>,
+    mut rating: impl FnMut(AppId) -> Option<bool>,
+) -> Vec<HomeShelfCard<'a>> {
+    let mut local = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let id = item.app_id;
+        if id == 0 { continue; }
+        let status = rating(id);
+        if status == Some(false) || shown.contains(&id) || !local.insert(id) {
+            continue;
+        }
+        match status {
+            Some(true) => {
+                shown.insert(id);
+                pending.remove(&id);
+                out.push(HomeShelfCard { item, ready: true });
+            }
+            None if pending.insert(id) => out.push(HomeShelfCard { item, ready: false }),
+            _ => {}
+        }
+    }
+    out
+}
+
 const RECS_ADMISSION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const RECS_CARDS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
 
@@ -2146,53 +2214,40 @@ impl Store {
                 return;
             }
         };
-        // Hide items the user filtered out; wait for ratings before showing art.
         let (spotlight, sections) = front.as_ref();
-        let spotlight: Vec<_> = spotlight.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-        let mut sections: Vec<_> = sections
-            .iter()
-            .map(|s| {
-                let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) != Some(false)).collect();
-                (s, items)
-            })
-            .collect();
-        // Your picks first (Steam's discovery queues, friends, favourite tags),
-        // without games you own; the featured lists follow.
-        let recommendations = self.personal_sections();
-        let personal: Vec<_> = recommendations
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|s| {
-                let items: Vec<_> = s.items.iter().filter(|i| !self.owned.contains(&i.app_id) && self.safe(i.app_id) != Some(false)).collect();
-                (s, items)
-            })
-            .filter(|(_, items)| items.len() >= 3)
-            .collect();
-        let spotlight = match personal.first() {
-            Some((_, items)) => items.iter().copied().filter(|i| self.safe(i.app_id) == Some(true)).take(10).collect(),
-            None => spotlight,
-        };
-        for (_, items) in &mut sections {
-            items.retain(|i| !self.owned.contains(&i.app_id));
+        // Recommendations remain scoped to the same authenticated visit.
+        let recommendations = self.recs_read.scope
+            .filter(|scope| classic_recs_scope(ctx.state, scope.language) == Some(*scope))
+            .and_then(|_| self.personal_sections());
+        let personal = recommendations.as_deref().unwrap_or_default();
+        let mut shown = HashSet::new();
+        let mut pending = HashSet::new();
+
+        // Only the first personal group may supply the personal hero. If it
+        // cannot currently draw safe art, keep the official spotlight.
+        let (mut hero_drawn, mut hero_pending) = personal.first()
+            .map_or((false, false), |s| self.carousel(ui, t, &s.items, Some(&s.title), &mut shown));
+        if !hero_drawn {
+            let (drawn, checking) = self.carousel(ui, t, spotlight, None, &mut shown);
+            hero_drawn = drawn;
+            hero_pending |= checking;
         }
-        if spotlight.is_empty() && !self.ratings_pending.is_empty() {
+        if hero_drawn {
+            ui.add_space(32.0);
+        } else if hero_pending {
             let w_ = ui.available_width();
             let (r, _) = ui.allocate_exact_size(vec2(w_, 400.0), Sense::hover());
             w::skeleton(ui, t, r, t.corner());
             ui.add_space(32.0);
         }
-        if !spotlight.is_empty() {
-            if let Some((s, _)) = personal.first() {
-                ui.label(w::text_bold(&s.title, 20.0, t.text));
-                ui.add_space(8.0);
+        // Not choosing the first group is not permission to discard it.
+        // Cards already in the carousel are the only ones consumed by it;
+        // the remainder, including pending skeletons, remain shelf candidates.
+        for section in personal.iter().chain(sections.iter()) {
+            let items: Vec<_> = section.items.iter().collect();
+            if self.shelf(ui, t, section, &items, &mut shown, &mut pending) {
+                ui.add_space(28.0);
             }
-            self.carousel(ui, t, &spotlight);
-            ui.add_space(32.0);
-        }
-        for (s, items) in personal.iter().skip(1).chain(sections.iter()) {
-            self.shelf(ui, t, s, items);
-            ui.add_space(28.0);
         }
     }
 
@@ -2381,13 +2436,36 @@ impl Store {
         }
     }
 
-    fn carousel(&mut self, ui: &mut Ui, t: &Theme, items: &[&Item]) {
+    fn home_item_rating(&mut self, id: AppId, exclude_owned: bool) -> Option<bool> {
+        if id == 0 || (exclude_owned && self.owned.contains(&id)) {
+            Some(false)
+        } else {
+            self.safe(id)
+        }
+    }
+
+    /// Return whether a hero surface was drawn and whether its own eligible
+    /// ratings remain unresolved. No header or click target for an empty hero.
+    fn carousel(&mut self, ui: &mut Ui, t: &Theme, candidates: &[Item], title: Option<&str>,
+        shown: &mut HashSet<AppId>,
+    ) -> (bool, bool) {
+        let personal = title.is_some();
+        let projection = project_home_hero(candidates, if personal { 3 } else { 0 },
+            if personal { 10 } else { usize::MAX }, |id| self.home_item_rating(id, personal));
+        if projection.items.is_empty() {
+            return (false, projection.pending);
+        }
+        let items = projection.items;
         let now = ui.input(|i| i.time);
         let n = items.len();
         self.hero %= n;
+        if let Some(title) = title {
+            ui.label(w::text_bold(title, 20.0, t.text));
+            ui.add_space(8.0);
+        }
         let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 400.0), Sense::click());
-        if !resp.hovered() && n > 1 {
+        let (rect, hover) = ui.allocate_exact_size(vec2(width, 400.0), Sense::hover());
+        if !hover.hovered() && n > 1 {
             let elapsed = now - self.hero_changed;
             if elapsed >= 8.0 {
                 self.hero = (self.hero + 1) % n;
@@ -2397,6 +2475,17 @@ impl Store {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(remaining));
         }
         let item = items[self.hero];
+        // Ratings can resolve while the UI is constructing the surface. Recheck
+        // before creating the card/interaction, and never reuse an old card ID.
+        let rating = self.home_item_rating(item.app_id, personal);
+        if rating != Some(true) {
+            if rating.is_none() {
+                w::skeleton(ui, t, rect, t.corner());
+            }
+            ui.ctx().request_repaint();
+            return (true, projection.pending || rating.is_none());
+        }
+        let resp = ui.interact(rect, ui.make_persistent_id(("store-home-hero", personal, item.app_id)), Sense::click());
 
         let p = ui.painter();
         p.rect_filled(rect, t.corner(), t.surface);
@@ -2489,12 +2578,26 @@ impl Store {
             }
         }
         ui.add_space(14.0);
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+            && self.home_item_rating(item.app_id, personal) == Some(true)
+        {
             self.open(View::App(item.app_id));
         }
+        // Only verified members of the actually drawn carousel consume a
+        // recommendation. Do not consume denied, pending, duplicate or capped
+        // candidates merely because they occurred in the first group.
+        shown.extend(items.iter().filter(|i| self.home_item_rating(i.app_id, personal) == Some(true))
+            .map(|i| i.app_id));
+        (true, projection.pending)
     }
 
-    fn shelf(&mut self, ui: &mut Ui, t: &Theme, s: &Section, items: &[&Item]) {
+    fn shelf(&mut self, ui: &mut Ui, t: &Theme, s: &Section, items: &[&Item],
+        shown: &mut HashSet<AppId>, pending: &mut HashSet<AppId>,
+    ) -> bool {
+        // Final live projection precedes even the heading and pagination.
+        let items = project_home_shelf(items.iter().copied(), shown, pending,
+            |id| self.home_item_rating(id, true));
+        if items.is_empty() { return false; }
         let card_w = 272.0;
         let gap = 16.0;
         let per = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
@@ -2522,29 +2625,44 @@ impl Store {
         let actual_w = (ui.available_width() - gap * (per as f32 - 1.0)) / per as f32;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for item in items.iter().copied().skip(page * per).take(per) {
-                match self.safe(item.app_id) {
+            for card in items.iter().skip(page * per).take(per) {
+                let item = card.item;
+                let id = item.app_id;
+                match self.home_item_rating(id, true) {
                     None => {
+                        if card.ready {
+                            shown.remove(&id);
+                            if !pending.insert(id) { continue; }
+                        }
                         let h = actual_w * 215.0 / 460.0 + 64.0;
                         let (r, _) = ui.allocate_exact_size(vec2(actual_w, h), Sense::hover());
                         w::skeleton(ui, t, r, t.corner());
                     }
                     // A classification can finish after the projected shelf
                     // admitted an unknown skeleton. An explicit denial must
-                    // never reach the artwork or interaction path.
-                    Some(false) => {}
+                    // never reach the artwork or interaction path, nor consume
+                    // a later eligible copy in another group.
+                    Some(false) => {
+                        if card.ready { shown.remove(&id); } else { pending.remove(&id); }
+                    }
                     Some(true) => {
-                        let owned = self.owned.contains(&item.app_id);
-                        if self.store_card(ui, t, item, actual_w, owned).clicked() {
-                            self.open(View::App(item.app_id));
+                        if !card.ready {
+                            if !shown.insert(id) { continue; }
+                            pending.remove(&id);
+                        }
+                        let clicked = ui.push_id(("store-home-shelf-card", &s.id, id), |ui|
+                            self.store_card(ui, t, item, actual_w, false)).inner.clicked();
+                        if clicked && self.home_item_rating(id, true) == Some(true) {
+                            self.open(View::App(id));
                         }
                     }
                 }
             }
         });
-        if see_all {
+        if see_all && items.iter().any(|card| self.home_item_rating(card.item.app_id, true) != Some(false)) {
             self.open(View::Section(s.id.clone()));
         }
+        true
     }
 
     fn section(&mut self, ui: &mut Ui, t: &Theme, id: &str) {
@@ -3905,6 +4023,118 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(back, &prior) && !std::sync::Arc::ptr_eq(back, &filtered));
     }
 
+    fn synthetic_home_item(id: model::AppId) -> super::Item {
+        super::Item { app_id: id, name: format!("Synthetic card {id}"),
+            price: Default::default(), header: String::new(), large: None, windows: false }
+    }
+
+    #[test]
+    fn w52_store_home_projection_preserves_fallback_and_final_eligible_order() {
+        use super::{project_home_hero, project_home_shelf};
+        use std::collections::{HashMap, HashSet};
+        let first: Vec<_> = [1, 2, 1, 3, 4].into_iter().map(synthetic_home_item).collect();
+        let official: Vec<_> = [10, 11, 10].into_iter().map(synthetic_home_item).collect();
+        let second: Vec<_> = [10, 4, 5, 2, 6, 5].into_iter().map(synthetic_home_item).collect();
+        let mut ratings = HashMap::from([(10, Some(true)), (11, Some(true)),
+            (1, None), (2, None), (3, None), (4, Some(false)),
+            (5, Some(true)), (6, Some(false))]);
+        let rating = |id| ratings.get(&id).copied().flatten();
+        let empty = project_home_hero(&[], 3, 10, rating);
+        assert!(empty.items.is_empty() && !empty.pending);
+        let waiting = project_home_hero(&first, 3, 10, rating);
+        assert!(waiting.items.is_empty() && waiting.pending);
+        let public = project_home_hero(&official, 0, usize::MAX, rating);
+        assert_eq!(public.items.iter().map(|item| item.app_id).collect::<Vec<_>>(), [10, 11]);
+        let mut shown = public.items.iter().map(|item| item.app_id).collect::<HashSet<_>>();
+        let mut pending = HashSet::new();
+        let waiting_shelf = project_home_shelf(&first, &mut shown, &mut pending, rating);
+        assert_eq!(waiting_shelf.iter().map(|c| c.item.app_id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(waiting_shelf.iter().all(|card| !card.ready));
+        assert!(!shown.contains(&2));
+        // The earlier pending skeleton is not an eligibility claim. Late
+        // approval can appear in the next group; late denial cannot.
+        ratings.insert(2, Some(true));
+        ratings.insert(1, Some(false));
+        let second_cards = project_home_shelf(&second, &mut shown, &mut pending,
+            |id| ratings.get(&id).copied().flatten());
+        assert_eq!(second_cards.iter().map(|c| c.item.app_id).collect::<Vec<_>>(), [5, 2]);
+        assert!(second_cards.iter().all(|card| card.ready));
+        assert!(project_home_shelf(&second, &mut shown, &mut pending,
+            |id| ratings.get(&id).copied().flatten()).is_empty());
+        assert!(project_home_hero(&first, 3, 10, |_| Some(false)).items.is_empty());
+        // First group all owned is indistinguishable here from other explicitly
+        // excluded cards; a later eligible group is not consumed by it.
+        let mut owned = HashSet::from([1, 2, 3, 4]);
+        let owned_out = project_home_shelf(&first, &mut HashSet::new(), &mut HashSet::new(),
+            |id| if owned.contains(&id) { Some(false) } else { Some(true) });
+        assert!(owned_out.is_empty());
+        owned.remove(&4);
+        let one = project_home_hero(&first, 3, 10,
+            |id| Some(!owned.contains(&id)));
+        assert!(one.items.is_empty() && !one.pending);
+        let one_shelf = project_home_shelf(&first, &mut HashSet::new(), &mut HashSet::new(),
+            |id| Some(!owned.contains(&id)));
+        assert_eq!(one_shelf.iter().map(|c| c.item.app_id).collect::<Vec<_>>(), [4]);
+
+        let normal: Vec<_> = (1..=13).map(synthetic_home_item).collect();
+        let hero = project_home_hero(&normal, 3, 10, |_| Some(true));
+        assert_eq!(hero.items.iter().map(|item| item.app_id).collect::<Vec<_>>(), (1..=10).collect::<Vec<_>>());
+        let mut used: HashSet<_> = hero.items.iter().map(|item| item.app_id).collect();
+        let remaining = project_home_shelf(&normal, &mut used, &mut HashSet::new(), |_| Some(true));
+        assert_eq!(remaining.iter().map(|c| c.item.app_id).collect::<Vec<_>>(), [11, 12, 13]);
+    }
+
+    #[test]
+    fn w52_store_home_pending_or_denied_personal_hero_keeps_real_public_carousel() {
+        let (_rt, mut store) = offline_store();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        store.online = false;
+        store.hidden.insert(3);
+        store.owned.insert(10); // official hero historically keeps the existing owned ribbon
+        for id in [10, 11, 20] {
+            store.ratings.lock().unwrap().insert(id, vec![1]);
+            // Preload inert local failure: details() cannot spawn a metadata request.
+            store.set_details_slot(id, super::Shared::new(std::sync::Mutex::new(
+                super::Load::Failed("synthetic unavailable".into()))));
+        }
+        let first = super::Section { id:"you-first".into(), title:"Synthetic first".into(),
+            items: [1, 2, 3].into_iter().map(synthetic_home_item).collect() };
+        let official: Vec<_> = [10, 11, 10].into_iter().map(synthetic_home_item).collect();
+        let second = super::Section { id:"you-second".into(), title:"Synthetic second".into(),
+            items: [10, 11, 20, 20].into_iter().map(synthetic_home_item).collect() };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1080.0));
+        let frame = |store: &mut super::Store, now, checking| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                ..Default::default() }, |ui| {
+                let mut shown = std::collections::HashSet::new();
+                let mut pending = std::collections::HashSet::new();
+                let (drawn, waiting) = store.carousel(ui, &ui::Theme::default(), &first.items,
+                    Some(&first.title), &mut shown);
+                assert!(!drawn);
+                assert_eq!(waiting, checking);
+                assert!(shown.is_empty());
+                assert!(store.carousel(ui, &ui::Theme::default(), &official, None, &mut shown).0);
+                assert_eq!(shown, std::collections::HashSet::from([10, 11]));
+                let personal_items: Vec<_> = first.items.iter().collect();
+                assert_eq!(store.shelf(ui, &ui::Theme::default(), &first, &personal_items,
+                    &mut shown, &mut pending), checking);
+                let later_items: Vec<_> = second.items.iter().collect();
+                assert!(store.shelf(ui, &ui::Theme::default(), &second, &later_items,
+                    &mut shown, &mut pending));
+                assert_eq!(shown, std::collections::HashSet::from([10, 11, 20]));
+                assert_eq!(store.hero, if now >= 8.0 { 1 } else { 0 });
+            });
+            out.textures_delta.clear();
+            assert!(store.view == View::Home);
+        };
+        frame(&mut store, 1.0, true);
+        for id in [1, 2, 3] {
+            store.ratings.lock().unwrap().insert(id, vec![3]);
+        }
+        frame(&mut store, 9.0, false);
+    }
+
     #[test]
     fn w52_shelf_late_denied_rating_retains_no_card_or_skeleton() {
         let (_rt, mut store) = offline_store();
@@ -3917,19 +4147,27 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
         let frame = |store: &mut super::Store, items: &[&super::Item]| {
             let mut height = 0.0;
+            let mut drawn = false;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                height = ui.scope(|ui| store.shelf(ui, &ui::Theme::default(), &section, items)).response.rect.height();
+                let mut shown = std::collections::HashSet::new();
+                let mut pending = std::collections::HashSet::new();
+                height = ui.scope(|ui| {
+                    drawn = store.shelf(ui, &ui::Theme::default(), &section, items,
+                        &mut shown, &mut pending);
+                }).response.rect.height();
+                assert!(shown.is_empty(), "unresolved/denied cards never claim a visible slot");
             });
             out.textures_delta.clear();
-            height
+            (height, drawn)
         };
         let earlier_projection = [&section.items[0]];
         assert_eq!(store.safe(42), None);
-        let pending = frame(&mut store, &earlier_projection);
+        let (pending, pending_drawn) = frame(&mut store, &earlier_projection);
         store.ratings.lock().unwrap().insert(42, vec![3]);
         assert_eq!(store.safe(42), Some(false));
-        let denied = frame(&mut store, &earlier_projection);
-        let empty = frame(&mut store, &[]);
+        let (denied, denied_drawn) = frame(&mut store, &earlier_projection);
+        let (empty, empty_drawn) = frame(&mut store, &[]);
+        assert!(pending_drawn && !denied_drawn && !empty_drawn, "empty/denied group draws no heading");
         assert!(pending > denied + 50.0, "pending is only the original skeleton");
         assert!((denied - empty).abs() < 1.0, "late denial draws no card or skeleton");
         assert_eq!(store.view, View::Home);

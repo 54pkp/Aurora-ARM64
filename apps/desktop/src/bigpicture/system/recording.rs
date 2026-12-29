@@ -2664,11 +2664,79 @@ pub(crate) struct RecordingUsage {
     pub ring_bytes: u64,
 }
 
+const USAGE_PROBE_REFRESH: Duration = Duration::from_secs(3);
+const USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const USAGE_SNAPSHOT_TTL: Duration = Duration::from_secs(6);
+const USAGE_PROBE_UNAVAILABLE: &str = "Unable to read local recording usage";
+
 #[derive(Default)]
 struct UsageProbe {
-    pending: bool,
-    checked: Option<std::time::Instant>,
-    value: Option<Result<RecordingUsage, &'static str>>,
+    // Timeout revokes the right to publish, not ownership of the physical
+    // worker slot. One replacement is possible while a retired read drains.
+    workers: [Option<Instant>; 2],
+    active: Option<usize>,
+    last_finished: Option<Instant>,
+    sample: Option<(Instant, RecordingUsage)>,
+    unavailable: bool,
+}
+
+fn usage_within(now: Instant, since: Instant, limit: Duration) -> bool {
+    now.checked_duration_since(since).is_some_and(|age| age < limit)
+}
+
+impl UsageProbe {
+    fn retire(&mut self, now: Instant) {
+        self.active = None;
+        self.last_finished = Some(now);
+        self.sample = None;
+        self.unavailable = true;
+    }
+
+    fn begin(&mut self, now: Instant) -> Option<usize> {
+        if let Some(slot) = self.active {
+            if self.workers[slot].is_some_and(|started| usage_within(now, started, USAGE_PROBE_TIMEOUT)) {
+                return None;
+            }
+            self.retire(now);
+        }
+        if self.last_finished.is_some_and(|at| usage_within(now, at, USAGE_PROBE_REFRESH)) {
+            return None;
+        }
+        let slot = self.workers.iter().position(Option::is_none)?;
+        self.workers[slot] = Some(now);
+        self.active = Some(slot);
+        self.unavailable = false;
+        Some(slot)
+    }
+
+    fn finish(&mut self, slot: usize, now: Instant, value: Result<RecordingUsage, &'static str>) {
+        let Some(started) = self.workers[slot].take() else { return };
+        // A retired worker can release only its own slot. It cannot overwrite
+        // a replacement or turn its timeout into a fresh measurement.
+        if self.active != Some(slot) { return; }
+        if let Ok(usage) = value && usage_within(now, started, USAGE_PROBE_TIMEOUT) {
+            self.active = None;
+            self.last_finished = Some(now);
+            // Scan age begins at the first observation, not at delivery.
+            self.sample = Some((started, usage));
+        } else {
+            self.retire(now);
+        }
+    }
+
+    fn snapshot(&self, now: Instant) -> Option<Result<RecordingUsage, &'static str>> {
+        if self.unavailable {
+            return Some(Err(USAGE_PROBE_UNAVAILABLE));
+        }
+        self.sample.filter(|(started, _)| usage_within(now, *started, USAGE_SNAPSHOT_TTL))
+            .map(|(_, usage)| Ok(usage))
+    }
+}
+
+fn measure_usage_probe(
+    read: impl FnOnce() -> io::Result<RecordingUsage> + std::panic::UnwindSafe,
+) -> Result<RecordingUsage, &'static str> {
+    std::panic::catch_unwind(read).ok().and_then(Result::ok).ok_or(USAGE_PROBE_UNAVAILABLE)
 }
 
 fn existing_recording_directory(path: &Path) -> io::Result<bool> {
@@ -2724,13 +2792,20 @@ fn saved_recording_usage(root:&Path)->io::Result<RecordingUsage>{
 }
 
 fn recording_usage(root: &Path) -> io::Result<RecordingUsage> {
+    recording_usage_with_check(root, || Ok(()))
+}
+
+fn recording_usage_with_check(root: &Path, check: impl Fn() -> io::Result<()>) -> io::Result<RecordingUsage> {
+    check()?;
     if !existing_recording_directory(root)? { return Ok(RecordingUsage::default()); }
     let mut budget = 8192usize;
     let mut spend = || {
+        check()?;
         budget = budget.checked_sub(1).ok_or_else(|| io::Error::other("Recording inventory too large"))?;
         Ok::<(), io::Error>(())
     };
     let mut usage=scan_saved_recordings(root,&mut spend)?;
+    check()?;
     let ring_root = root.join(RING_SUBDIR_NAME);
     if existing_recording_directory(&ring_root)? {
         for session in fs::read_dir(&ring_root)? {
@@ -3634,26 +3709,30 @@ impl RecordingManager {
     }
 
     pub(crate) fn recording_usage_snapshot(&self) -> Option<Result<RecordingUsage, &'static str>> {
+        let Some(root) = self.recordings_dir.as_ref() else {
+            return Some(Err("Local recording directory is unavailable"));
+        };
         let mut probe = self.usage_probe.lock().unwrap_or_else(|e| e.into_inner());
-        if !probe.pending && probe.checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(3)) {
-            let Some(root) = self.recordings_dir.clone() else {
-                return Some(Err("Local recording directory is unavailable"));
-            };
-            let result = self.usage_probe.clone();
-            probe.pending = true;
+        let started = Instant::now();
+        if let Some(slot) = probe.begin(started) {
+            let root = root.clone();
+            let shared = self.usage_probe.clone();
             if std::thread::Builder::new().name("aurora-rec-usage".into()).spawn(move || {
-                let value = recording_usage(&root).map_err(|_| "Unable to read local recording usage");
-                let mut p = result.lock().unwrap_or_else(|e| e.into_inner());
-                p.value = Some(value);
-                p.checked = Some(std::time::Instant::now());
-                p.pending = false;
+                let value = measure_usage_probe(|| recording_usage_with_check(&root, || {
+                    // Cooperate between directory entries; an OS read that
+                    // does not return still consumes its bounded worker slot.
+                    if usage_within(Instant::now(), started, USAGE_PROBE_TIMEOUT) {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from(io::ErrorKind::TimedOut))
+                    }
+                }));
+                shared.lock().unwrap_or_else(|e| e.into_inner()).finish(slot, Instant::now(), value);
             }).is_err() {
-                probe.pending = false;
-                probe.checked = Some(std::time::Instant::now());
-                probe.value = Some(Err("Unable to read local recording usage"));
+                probe.finish(slot, Instant::now(), Err(USAGE_PROBE_UNAVAILABLE));
             }
         }
-        probe.value
+        probe.snapshot(Instant::now())
     }
 
     /// Non-destructive inspection: do not consume the media gallery's save receipt.
@@ -7233,6 +7312,80 @@ mod tests {
         assert_eq!(mgr.config(),&prefs);
         assert_eq!(load_config_from(&path),prefs);
         assert!(!dir.path().join("recordings").exists());
+    }
+
+    #[test]
+    fn usage_probe_drops_stale_full_snapshot_before_a_hung_refresh_returns() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let full = RecordingUsage { saved_count: 1, saved_bytes: 100, ring_bytes: 0 };
+        let smaller = RecordingUsage { saved_bytes: 37, ..full };
+        let mut probe = UsageProbe::default();
+        let cold = probe.begin(at(0)).unwrap();
+        probe.finish(cold, at(250), Ok(full));
+        assert_eq!(probe.snapshot(at(3249)), Some(Ok(full)));
+        assert_eq!(probe.begin(at(3249)), None);
+        let hung = probe.begin(at(3250)).unwrap();
+        assert_eq!(probe.snapshot(at(5999)), Some(Ok(full)));
+        assert_eq!(probe.snapshot(at(6000)), None);
+        assert_eq!(probe.begin(at(8250)), None);
+        assert_eq!(probe.snapshot(at(8250)), Some(Err(USAGE_PROBE_UNAVAILABLE)));
+        let retry = probe.begin(at(11250)).unwrap();
+        assert_ne!(hung, retry);
+        assert_eq!(probe.snapshot(at(11250)), None);
+        probe.finish(retry, at(11400), Ok(smaller));
+        probe.finish(hung, at(11500), Ok(full));
+        assert_eq!(probe.snapshot(at(11500)), Some(Ok(smaller)));
+        assert_eq!(probe.begin(at(14399)), None);
+    }
+
+    #[test]
+    fn usage_probe_bounds_physically_stuck_workers_and_reuses_only_returned_slots() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut probe = UsageProbe::default();
+        let first = probe.begin(at(0)).unwrap();
+        assert_eq!(probe.begin(at(5000)), None);
+        let second = probe.begin(at(8000)).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(probe.begin(at(13000)), None);
+        for ms in (16000..48000).step_by(1000) {
+            assert_eq!(probe.begin(at(ms)), None);
+            assert_eq!(probe.snapshot(at(ms)), Some(Err(USAGE_PROBE_UNAVAILABLE)));
+        }
+        probe.finish(first, at(48000), Ok(RecordingUsage::default()));
+        assert_eq!(probe.snapshot(at(48000)), Some(Err(USAGE_PROBE_UNAVAILABLE)));
+        let replacement = probe.begin(at(48000)).unwrap();
+        assert_eq!(replacement, first);
+        probe.finish(second, at(48100), Err(USAGE_PROBE_UNAVAILABLE));
+        assert_eq!(probe.snapshot(at(48100)), None);
+        probe.finish(replacement, at(48200), Ok(RecordingUsage::default()));
+        assert_eq!(probe.snapshot(at(48200)), Some(Ok(RecordingUsage::default())));
+    }
+
+    #[test]
+    fn usage_probe_rejects_deadline_completion_and_recovers_from_io_spawn_or_unwind_failure() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut probe = UsageProbe::default();
+        let slot = probe.begin(at(0)).unwrap();
+        probe.finish(slot, at(5000), Ok(RecordingUsage::default()));
+        assert_eq!(probe.snapshot(at(5000)), Some(Err(USAGE_PROBE_UNAVAILABLE)));
+        assert_eq!(probe.begin(at(7999)), None);
+        let spawn = probe.begin(at(8000)).unwrap();
+        assert_eq!(spawn, slot); // the completed, expired worker released its slot
+        probe.finish(spawn, at(8000), Err(USAGE_PROBE_UNAVAILABLE));
+        let io = measure_usage_probe(|| Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+        let unwind = measure_usage_probe(|| panic!("synthetic usage scan unwind"));
+        assert_eq!(io, unwind);
+        for (now, error) in [(11000, io), (14000, unwind)] {
+            let attempt = probe.begin(at(now)).unwrap();
+            probe.finish(attempt, at(now), error);
+            assert_eq!(probe.snapshot(at(now)), Some(Err(USAGE_PROBE_UNAVAILABLE)));
+        }
+        let retry = probe.begin(at(17000)).unwrap();
+        probe.finish(retry, at(17001), Ok(RecordingUsage::default()));
+        assert_eq!(probe.snapshot(at(17001)), Some(Ok(RecordingUsage::default())));
     }
 
     #[test]

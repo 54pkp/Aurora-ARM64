@@ -95,6 +95,12 @@ impl PcmTime {
     }
 }
 
+pub(crate) fn input_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        Err("microphone selection or permission superseded".into())
+    } else { Ok(()) }
+}
+
 pub(crate) fn output_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) {
         Err("speaker selection superseded".into())
@@ -189,6 +195,22 @@ pub trait Backend: Send + Sync {
         if expected.is_some() { return Err("audio backend cannot confirm the selected microphone".into()); }
         self.open_input(device, on_frame)
     }
+    /// A cancellable graph read; it still opens no capture stream.
+    fn resolve_input_candidate(&self, device: Option<&str>, cancelled: &AtomicBool) -> Result<Option<DeviceRoute>, String> {
+        input_cancelled(cancelled)?;
+        let route = self.resolve_input(device)?;
+        input_cancelled(cancelled)?;
+        Ok(route)
+    }
+    /// Backends that cannot interrupt their startup still have to discard a
+    /// late stream. The engine supplies a separate, initially sealed callback.
+    fn open_input_candidate(&self, device: Option<&str>, expected: Option<&DeviceRoute>,
+        on_frame: OnFrame, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+        input_cancelled(cancelled)?;
+        let stream = self.open_input_pinned(device, expected, on_frame)?;
+        input_cancelled(cancelled)?;
+        Ok(stream)
+    }
     /// Only call from an engine with current explicit capture permission.
     fn open_input(&self, device: Option<&str>, on_frame: OnFrame) -> Result<Box<dyn Stream>, String>;
     fn open_output(&self, device: Option<&str>, pull: Pull) -> Result<Box<dyn Stream>, String>;
@@ -218,6 +240,22 @@ impl Backend for System {
         { platform::open_input_pinned(device, expected, on_frame) }
         #[cfg(not(target_os = "linux"))]
         { let _ = expected; platform::open_input(device, on_frame) }
+    }
+
+    fn resolve_input_candidate(&self, device: Option<&str>, cancelled: &AtomicBool) -> Result<Option<DeviceRoute>, String> {
+        #[cfg(target_os = "linux")]
+        { platform::resolve_input_candidate(device, cancelled).map(Some) }
+        #[cfg(not(target_os = "linux"))]
+        { input_cancelled(cancelled)?; self.resolve_input(device) }
+    }
+
+    fn open_input_candidate(&self, device: Option<&str>, expected: Option<&DeviceRoute>,
+        on_frame: OnFrame, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+        #[cfg(target_os = "linux")]
+        { platform::open_input_candidate(device, expected, on_frame, cancelled) }
+        #[cfg(not(target_os = "linux"))]
+        { input_cancelled(cancelled)?; let stream = self.open_input_pinned(device, expected, on_frame)?;
+          input_cancelled(cancelled)?; Ok(stream) }
     }
 
     fn open_input(&self, device: Option<&str>, on_frame: OnFrame) -> Result<Box<dyn Stream>, String> {

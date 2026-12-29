@@ -28,6 +28,7 @@
 
 //! The encrypted audio connection to a voice server.
 
+use crate::codec::MAX_PACKET_BYTES;
 use crate::sdp::{AUDIO_MID, Description, LocalOffer, Setup, is_sha256_fingerprint};
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -70,7 +71,6 @@ pub enum LinkEvent {
     Back,
 }
 
-/// Session-local reception estimate for expected SSRCs, after SRTP authentication.
 /// Keep first readiness and recovery separate. RTC may finish an earlier
 /// setup just after the path goes offline; that is not a live connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +123,7 @@ impl LinkPhase {
     }
 }
 
+/// Session-local reception estimate for expected SSRCs, after SRTP authentication.
 /// Gaps count as missing until a late packet arrives within the last 64 sequences.
 /// This is not a server/RTCP loss report and does not count silence without a sequence gap.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -135,35 +136,50 @@ pub struct LossStats {
 struct ReceiveWindow {
     highest: Option<u64>,
     gaps: u64,
+    seen: u64,
 }
 
 impl ReceiveWindow {
-    fn observe(&mut self, seq: u64, stats: &mut LossStats) {
+    // The RTC supplies extended sequence numbers, including across the
+    // 16-bit wire wrap. Bit 0 is the newest packet in this roster window.
+    fn observe(&mut self, seq: u64, stats: &mut LossStats) -> bool {
         let Some(highest) = self.highest else {
             self.highest = Some(seq);
+            self.seen = 1;
             stats.received = stats.received.saturating_add(1);
-            return;
+            return true;
         };
         if seq > highest {
             let advance = seq - highest;
             self.highest = Some(seq);
-            // Bit 0 is the latest received sequence. Bits 1..=63 describe
-            // gaps that a nearby reordered packet can still fill.
-            self.gaps = if advance >= 64 {
-                u64::MAX & !1
+            if advance >= 64 {
+                self.seen = 1;
+                self.gaps = u64::MAX & !1;
             } else {
-                (self.gaps << advance) | (((1_u64 << advance) - 1) & !1)
-            };
+                self.seen = (self.seen << advance) | 1;
+                self.gaps = (self.gaps << advance) | (((1_u64 << advance) - 1) & !1);
+            }
             stats.missing = stats.missing.saturating_add(advance - 1);
             stats.received = stats.received.saturating_add(1);
-        } else {
-            let distance = highest - seq;
-            if distance < 64 && self.gaps & (1_u64 << distance) != 0 {
-                self.gaps &= !(1_u64 << distance);
-                stats.missing = stats.missing.saturating_sub(1);
-                stats.received = stats.received.saturating_add(1);
-            }
+            return true;
         }
+        let distance = highest - seq;
+        if distance >= 64 {
+            return false;
+        }
+        let bit = 1_u64 << distance;
+        if self.seen & bit != 0 {
+            return false;
+        }
+        self.seen |= bit;
+        // At startup, a packet preceding the first observation may still
+        // be reordered for playout; it did not create a counted gap.
+        if self.gaps & bit != 0 {
+            self.gaps &= !bit;
+            stats.missing = stats.missing.saturating_sub(1);
+            stats.received = stats.received.saturating_add(1);
+        }
+        true
     }
 }
 
@@ -199,9 +215,24 @@ fn receive_audio_event(
     // data into the worker event batch. A packet already delivered in a
     // previous batch still requires the engine's current version/identity
     // check; SSRC alone cannot label a delayed packet for a reused number.
-    if ssrc==0 || ssrc==own || speakers.binary_search(&ssrc).is_err(){return None;}
-    windows.entry(ssrc).or_default().observe(seq,stats);
-    Some(LinkEvent::Audio{ssrc,seq,payload:payload.to_vec()})
+    if ssrc == 0
+        || ssrc == own
+        || speakers.binary_search(&ssrc).is_err()
+        || payload.is_empty()
+        || payload.len() > MAX_PACKET_BYTES
+        || seq == u64::MAX
+    {
+        return None;
+    }
+    windows
+        .entry(ssrc)
+        .or_default()
+        .observe(seq, stats)
+        .then(|| LinkEvent::Audio {
+            ssrc,
+            seq,
+            payload: payload.to_vec(),
+        })
 }
 
 // Revocable one-shot authorization at the actual UDP egress. str0m owns an
@@ -907,6 +938,71 @@ mod tests {
         assert!(speakers.is_empty());
         assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,7,102,&payload).is_none());
         assert_eq!(stats,LossStats{received:4,missing:1});
+    }
+
+    #[test]
+    fn receive_emits_one_event_per_extended_sequence_inside_the_window() {
+        let mut windows = HashMap::new();
+        let mut stats = LossStats::default();
+        let mut arrived = Vec::new();
+        for seq in [
+            65_534, 65_533, 65_533, 65_534, 65_537, 65_535, 65_535, 65_536, 65_601, 65_537,
+            65_538, 65_538,
+        ] {
+            if let Some(LinkEvent::Audio { seq, .. }) =
+                receive_audio_event(90, &[7], &mut windows, &mut stats, 7, seq, &[3])
+            {
+                arrived.push(seq);
+            }
+        }
+        // Reorder before the first observation, across wrap, and at the
+        // last recoverable gap, but never revisit an emitted or stale frame.
+        assert_eq!(
+            arrived,
+            [65_534, 65_533, 65_537, 65_535, 65_536, 65_601, 65_538]
+        );
+        assert_eq!(stats, LossStats { received: 6, missing: 62 });
+    }
+
+    #[test]
+    fn receive_rejects_invalid_payload_before_reserving_a_sequence() {
+        let mut windows = HashMap::new();
+        let mut stats = LossStats::default();
+        let oversized = vec![0; MAX_PACKET_BYTES + 1];
+        for (seq, payload) in [(10, &[][..]), (10, &oversized[..]), (u64::MAX, &[1][..])] {
+            assert!(receive_audio_event(90, &[7], &mut windows, &mut stats, 7, seq, payload).is_none());
+        }
+        assert!(windows.is_empty());
+        assert_eq!(stats, LossStats::default());
+        let largest = vec![1; MAX_PACKET_BYTES];
+        assert!(receive_audio_event(90, &[7], &mut windows, &mut stats, 7, 10, &largest).is_some());
+        assert!(receive_audio_event(90, &[7], &mut windows, &mut stats, 7, 12, &[1]).is_some());
+        assert!(receive_audio_event(90, &[7], &mut windows, &mut stats, 7, 11, &[]).is_none());
+        assert_eq!(stats, LossStats { received: 2, missing: 1 });
+        assert!(receive_audio_event(90, &[7], &mut windows, &mut stats, 7, 11, &[1]).is_some());
+        assert_eq!(stats, LossStats { received: 3, missing: 0 });
+    }
+
+    #[test]
+    fn receive_readded_slot_gets_fresh_admission_and_keeps_retained_peer() {
+        let mut speakers = Vec::new();
+        let mut windows = HashMap::new();
+        let mut stats = LossStats::default();
+        replace_receive_roster(90, &mut speakers, &mut windows, &[7, 11]);
+        for (ssrc, seq) in [(7, 99), (7, 101), (11, 31), (11, 33)] {
+            assert!(receive_audio_event(90, &speakers, &mut windows, &mut stats, ssrc, seq, &[1]).is_some());
+        }
+        replace_receive_roster(90, &mut speakers, &mut windows, &[11]);
+        assert!(receive_audio_event(90, &speakers, &mut windows, &mut stats, 7, 100, &[1]).is_none());
+        replace_receive_roster(90, &mut speakers, &mut windows, &[11, 7, 11]);
+        // Under the new registration the first sequence cannot inherit
+        // the retired member's pending gaps or duplicate filter.
+        assert!(receive_audio_event(90, &speakers, &mut windows, &mut stats, 7, 101, &[2]).is_some());
+        assert!(receive_audio_event(90, &speakers, &mut windows, &mut stats, 7, 101, &[2]).is_none());
+        assert!(receive_audio_event(90, &speakers, &mut windows, &mut stats, 11, 33, &[1]).is_none());
+        assert_eq!(stats, LossStats { received: 5, missing: 2 });
+        assert!(receive_audio_event(90, &speakers, &mut windows, &mut stats, 11, 32, &[1]).is_some());
+        assert_eq!(stats, LossStats { received: 6, missing: 1 });
     }
 
     #[test]

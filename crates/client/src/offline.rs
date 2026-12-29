@@ -1268,45 +1268,116 @@ fn stats_path(steam_id: SteamId, app_id: AppId) -> PathBuf {
     dir(steam_id).join("stats").join(format!("{app_id}.json"))
 }
 
+// Serialize same-process read/modify/write edits, including the public
+// replacement entry's current-file gate. The view's unavailable default is
+// never write authorization. External replacement/receipt generations are
+// still the caller's responsibility.
+static STATS_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, PartialEq, Eq)]
+enum StatsReadBlocked {
+    Unreadable(std::io::ErrorKind),
+    InvalidUtf8,
+    InvalidSnapshot,
+}
+
+// Only actual NotFound means no prior ledger. GameStats has serde defaults
+// for backward-compatible object fields; do not accept positional arrays as
+// a valid empty snapshot, or any malformed/invalid UTF-8 source bytes.
+fn checked_stats_record(source: std::io::Result<Vec<u8>>) -> Result<Option<GameStats>, StatsReadBlocked> {
+    let bytes = match source {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(StatsReadBlocked::Unreadable(err.kind())),
+    };
+    let json = std::str::from_utf8(&bytes).map_err(|_| StatsReadBlocked::InvalidUtf8)?;
+    if !json.trim_start().starts_with('{') {
+        return Err(StatsReadBlocked::InvalidSnapshot);
+    }
+    serde_json::from_str(json).map(Some).map_err(|_| StatsReadBlocked::InvalidSnapshot)
+}
+
+#[derive(Clone, Copy)]
+enum StatsEdit<'a> {
+    Replace(&'a GameStats),
+    Remember(&'a Stats),
+    Store { values: &'a [(u32, u32)], reset: bool },
+    Sent,
+}
+
+// All four write entrances share this exact read gate. Test the production
+// edit and write callback on synthetic bytes/IO errors without a real path.
+fn apply_stats_edit(
+    source: std::io::Result<Vec<u8>>,
+    edit: StatsEdit<'_>,
+    persist: impl FnOnce(&GameStats),
+) -> Result<(), StatsReadBlocked> {
+    let existing = checked_stats_record(source)?;
+    // A receipt cannot consume changes in an absent ledger.
+    if matches!(edit, StatsEdit::Sent) && existing.is_none() {
+        return Ok(());
+    }
+    let mut g = existing.unwrap_or_default();
+    match edit {
+        StatsEdit::Replace(s) => g = s.clone(),
+        StatsEdit::Remember(stats) => g.stats = Some(stats.clone()),
+        StatsEdit::Store { values, reset } => {
+            if reset {
+                g.reset = true;
+                g.pending.clear();
+            }
+            for &(id, v) in values {
+                g.pending.insert(id, v);
+            }
+        }
+        StatsEdit::Sent => {
+            g.pending.clear();
+            g.reset = false;
+        }
+    }
+    persist(&g);
+    Ok(())
+}
+
+fn edit_stats(steam_id: SteamId, app_id: AppId, edit: StatsEdit<'_>) {
+    if steam_id == 0 || app_id == 0 || is_ephemeral(steam_id) {
+        return;
+    }
+    let _guard = STATS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // Preserve Remember-me refusal even if it changed while waiting.
+    if is_ephemeral(steam_id) { return; }
+    let path = stats_path(steam_id, app_id);
+    if let Err(reason) = apply_stats_edit(std::fs::read(&path), edit, |g| {
+        if !is_ephemeral(steam_id) { write(&path, g); }
+    }) {
+        // Do not include private stats contents or account paths in logs.
+        tracing::warn!("offline stats not saved: existing ledger unavailable ({reason:?})");
+    }
+}
+
 pub fn load_stats(steam_id: SteamId, app_id: AppId) -> GameStats {
     if steam_id == 0 || app_id == 0 {
         return GameStats::default();
     }
-    read(&stats_path(steam_id, app_id)).unwrap_or_default()
+    // The view retains the unavailable/default result, but no write entrance
+    // uses this lossy API to initialize a prior unreadable ledger.
+    checked_stats_record(std::fs::read(stats_path(steam_id, app_id)))
+        .ok().flatten().unwrap_or_default()
 }
 
 pub fn save_stats(steam_id: SteamId, app_id: AppId, s: &GameStats) {
-    if steam_id == 0 || app_id == 0 || is_ephemeral(steam_id) {
-        return;
-    }
-    write(&stats_path(steam_id, app_id), s);
+    edit_stats(steam_id, app_id, StatsEdit::Replace(s));
 }
 
 /// Remember stats Steam just sent (keeps pending offline changes).
 pub fn remember_stats(steam_id: SteamId, app_id: AppId, stats: &Stats) {
-    if steam_id == 0 || app_id == 0 || is_ephemeral(steam_id) {
-        return;
-    }
-    let mut g = load_stats(steam_id, app_id);
-    g.stats = Some(stats.clone());
-    save_stats(steam_id, app_id, &g);
+    edit_stats(steam_id, app_id, StatsEdit::Remember(stats));
 }
 
 /// The game stored stats while offline: keep them for later and show them
 /// to the game next time it starts offline.
 pub fn store_offline(steam_id: SteamId, app_id: AppId, values: &[(u32, u32)], reset: bool) {
-    if steam_id == 0 || app_id == 0 || is_ephemeral(steam_id) {
-        return;
-    }
-    let mut g = load_stats(steam_id, app_id);
-    if reset {
-        g.reset = true;
-        g.pending.clear();
-    }
-    for &(id, v) in values {
-        g.pending.insert(id, v);
-    }
-    save_stats(steam_id, app_id, &g);
+    edit_stats(steam_id, app_id, StatsEdit::Store { values, reset });
 }
 
 /// Cached stats with offline changes applied, for a game starting offline.
@@ -1361,13 +1432,7 @@ pub fn stats_pending(steam_id: SteamId) -> Vec<AppId> {
 
 /// The pending changes were sent: forget them.
 pub fn stats_sent(steam_id: SteamId, app_id: AppId) {
-    if steam_id == 0 || app_id == 0 || is_ephemeral(steam_id) {
-        return;
-    }
-    let mut g = load_stats(steam_id, app_id);
-    g.pending.clear();
-    g.reset = false;
-    save_stats(steam_id, app_id, &g);
+    edit_stats(steam_id, app_id, StatsEdit::Sent);
 }
 
 #[cfg(test)]
@@ -1423,6 +1488,118 @@ mod tests {
         assert_eq!(playtime_totals(&after), vec![(440, 180, 0), (730, 90, 90)]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn synthetic_stats(crc: u32) -> Stats {
+        Stats {
+            crc,
+            stats: vec![Stat { id: 1, name: "synthetic-stat".into(), kind: 1, value: 3, default: 1, ..Default::default() }],
+            achievements: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn w52_stats_all_write_entrances_preserve_bad_json_invalid_utf8_and_read_errors() {
+        use std::io::ErrorKind;
+        let baseline = synthetic_stats(7);
+        let replacement = GameStats { stats: Some(baseline.clone()), pending: [(1, 9)].into_iter().collect(), reset: true };
+        for edit in [
+            StatsEdit::Replace(&replacement),
+            StatsEdit::Remember(&baseline),
+            StatsEdit::Store { values: &[(1, 5)], reset: false },
+            StatsEdit::Store { values: &[(1, 5)], reset: true },
+            StatsEdit::Sent,
+        ] {
+            // Include positional, wrong field types, and an invalid UTF-8
+            // unknown field: serde defaults cannot launder malformed bytes.
+            for (bytes, expected) in [
+                (br#"{"stats":"#.to_vec(), StatsReadBlocked::InvalidSnapshot),
+                (b"[]".to_vec(), StatsReadBlocked::InvalidSnapshot),
+                (b"null".to_vec(), StatsReadBlocked::InvalidSnapshot),
+                (br#"{"pending":true}"#.to_vec(), StatsReadBlocked::InvalidSnapshot),
+                (b"{\"reset\":false,\"future\":\"\xff\"}".to_vec(), StatsReadBlocked::InvalidUtf8),
+                (Vec::new(), StatsReadBlocked::InvalidSnapshot),
+            ] {
+                let original = bytes.clone();
+                let mut storage = bytes;
+                let source = Ok(storage.clone());
+                let result = apply_stats_edit(source, edit, |next| {
+                    storage = serde_json::to_vec(next).unwrap();
+                });
+                assert_eq!(result, Err(expected));
+                assert_eq!(storage, original);
+            }
+            for kind in [ErrorKind::PermissionDenied, ErrorKind::InvalidData,
+                ErrorKind::Interrupted, ErrorKind::Other, ErrorKind::IsADirectory]
+            {
+                let mut writes = 0;
+                assert_eq!(apply_stats_edit(Err(kind.into()), edit, |_| writes += 1),
+                    Err(StatsReadBlocked::Unreadable(kind)));
+                assert_eq!(writes, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_stats_only_missing_initializes_and_absent_receipt_does_not_create() {
+        let baseline = synthetic_stats(12);
+        let replacement = GameStats { stats: Some(baseline.clone()), pending: [(6, 9)].into_iter().collect(), reset: true };
+        let edits = [
+            (StatsEdit::Replace(&replacement), replacement.clone()),
+            (StatsEdit::Remember(&baseline), GameStats { stats: Some(baseline.clone()), ..Default::default() }),
+        ];
+        for (edit, expected) in edits {
+            let mut saved = None;
+            assert_eq!(apply_stats_edit(Err(std::io::ErrorKind::NotFound.into()), edit, |next| saved = Some(next.clone())), Ok(()));
+            assert_eq!(serde_json::to_value(saved.unwrap()).unwrap(), serde_json::to_value(expected).unwrap());
+        }
+        let mut saved = None;
+        assert_eq!(apply_stats_edit(Err(std::io::ErrorKind::NotFound.into()),
+            StatsEdit::Store { values: &[(4, 7)], reset: true }, |next| saved = Some(next.clone())), Ok(()));
+        let saved = saved.unwrap();
+        assert!(saved.stats.is_none() && saved.reset);
+        assert_eq!(saved.pending, [(4, 7)].into_iter().collect());
+        assert_eq!(apply_stats_edit(Err(std::io::ErrorKind::NotFound.into()), StatsEdit::Sent,
+            |_| panic!("acknowledgement cannot create an absent ledger")), Ok(()));
+        // An older valid empty object is not corruption; retain compatibility.
+        let mut saved = None;
+        assert_eq!(apply_stats_edit(Ok(b"{}".to_vec()), StatsEdit::Store { values: &[(2, 8)], reset: false },
+            |next| saved = Some(next.clone())), Ok(()));
+        assert_eq!(saved.unwrap().pending, [(2, 8)].into_iter().collect());
+    }
+
+    fn apply_stats_fixture(storage: &mut Vec<u8>, edit: StatsEdit<'_>) -> GameStats {
+        apply_stats_edit(Ok(storage.clone()), edit, |next| {
+            *storage = serde_json::to_vec(next).unwrap();
+        }).unwrap();
+        checked_stats_record(Ok(storage.clone())).unwrap().unwrap()
+    }
+
+    #[test]
+    fn w52_stats_valid_incremental_edits_keep_baseline_pending_and_reset_until_ack() {
+        let first = synthetic_stats(8);
+        let second = synthetic_stats(9);
+        let g = GameStats { stats: Some(first), pending: [(1, 4), (2, 99)].into_iter().collect(), reset: true };
+        let mut storage = serde_json::to_vec(&g).unwrap();
+        let updated = apply_stats_fixture(&mut storage, StatsEdit::Remember(&second));
+        assert_eq!(updated.stats.unwrap().crc, 9);
+        assert_eq!(updated.pending, g.pending);
+        assert!(updated.reset);
+        let updated = apply_stats_fixture(&mut storage, StatsEdit::Store { values: &[(1, 5), (3, 7)], reset: false });
+        assert_eq!(updated.stats.as_ref().unwrap().crc, 9);
+        assert_eq!(updated.pending, [(1, 5), (2, 99), (3, 7)].into_iter().collect());
+        assert!(updated.reset);
+        assert_eq!(offline_view(&updated).unwrap().stats[0].value, 5);
+        let updated = apply_stats_fixture(&mut storage, StatsEdit::Store { values: &[(3, 10)], reset: true });
+        assert_eq!(updated.stats.as_ref().unwrap().crc, 9);
+        assert_eq!(updated.pending, [(3, 10)].into_iter().collect());
+        assert!(updated.reset);
+        let updated = apply_stats_fixture(&mut storage, StatsEdit::Sent);
+        assert_eq!(updated.stats.as_ref().unwrap().crc, 9);
+        assert!(updated.pending.is_empty() && !updated.reset);
+        let replacement = GameStats { stats: Some(synthetic_stats(10)), pending: [(1, 22)].into_iter().collect(), reset: true };
+        let updated = apply_stats_fixture(&mut storage, StatsEdit::Replace(&replacement));
+        assert_eq!(serde_json::to_value(updated).unwrap(), serde_json::to_value(replacement).unwrap());
     }
 
     #[test]
