@@ -1,5 +1,5 @@
 //! Aurora-only groups, separate from the Steam collection merge.
-use super::screens::library_search::{copy_titles, usable_title, LibraryFilterState, LibraryInstallScope, SteamOsFilter};
+use super::screens::library_search::{copy_titles, usable_title, LibraryFilterState, LibraryInstallScope, Query, SteamOsFilter};
 use super::steam_skin::SpPalette;
 use super::steam_ui::modals::zoo;
 use super::{BigPicture, Frame, Page, screens::{compact_row, heading}};
@@ -361,6 +361,11 @@ impl Local {
         target.confirmed_edit(visit, self.shelf.as_ref()?)
     }
 
+    fn finish_confirmed_rename(&mut self, key: u64) {
+        self.discard_editor();
+        self.reveal_group = Some(GroupReturn::Group(key));
+    }
+
     fn rename_pending(&self) -> bool {
         self.rename_editor.as_ref().is_some_and(|editor| editor.receipt.is_some())
     }
@@ -662,7 +667,16 @@ fn steam_collection_grid_cols(width: f32, s: f32) -> usize {
     }
 }
 
-// Share width and clip for both labels; the count always has its own row.
+// Share width and clip for both labels; if there is room for two lines but
+// not the nominal gap, keep the full count rather than clipping its baseline.
+struct SteamTileText {
+    area: Rect,
+    title: std::sync::Arc<egui::Galley>,
+    count: std::sync::Arc<egui::Galley>,
+    title_y: f32,
+    count_y: Option<f32>,
+}
+
 fn steam_collection_tile_text(
     p: &egui::Painter,
     rect: Rect,
@@ -672,7 +686,7 @@ fn steam_collection_tile_text(
     s: f32,
     member: bool,
     dynamic_badge: bool,
-) -> Option<(Rect, std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>, f32)> {
+) -> Option<SteamTileText> {
     let mut text = rect.shrink2(vec2(10.0 * s, 8.0 * s));
     if member {
         text.min.y = rect.top() + 30.0 * s;
@@ -697,9 +711,22 @@ fn steam_collection_tile_text(
     if title_galley.size().y + gap + count.size().y > text.height() {
         title_galley = layout(title, title_font, SpPalette::HIGH_EMPHASIS, 1);
     }
-    let total = title_galley.size().y + gap + count.size().y;
-    let y = (rect.center().y - total * 0.5).clamp(text.top(), (text.bottom() - total).max(text.top()));
-    Some((text, title_galley, count, y))
+    let title_h = title_galley.size().y;
+    let count_h = count.size().y;
+    let spare = text.height() - title_h - count_h;
+    // At less than two line heights, showing the name matters more than
+    // drawing a fragment of a count that cannot actually fit.
+    let count_gap = (spare >= 0.0).then_some(spare.min(gap));
+    let total = title_h + count_gap.map_or(0.0, |gap| gap + count_h);
+    let title_y = (rect.center().y - total * 0.5)
+        .clamp(text.top(), (text.bottom() - total).max(text.top()));
+    Some(SteamTileText {
+        area: text,
+        title: title_galley,
+        count,
+        title_y,
+        count_y: count_gap.map(|gap| title_y + title_h + gap),
+    })
 }
 
 /// Square `185×185` (`r=0px`) SteamOS `GamepadTabbedPage` collection tile
@@ -788,15 +815,16 @@ fn paint_steam_collection_tile(
         p.text(badge_r.center(), Align2::CENTER_CENTER, icons::CHECK, ui::widgets::font_bold(12.0 * s), SpPalette::HIGH_EMPHASIS);
     }
     let count_ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 };
-    if let Some((text, title_galley, count_galley, ty)) =
+    if let Some(text) =
         steam_collection_tile_text(&p, rect, title, count_label, count_ink, s, member, dynamic_badge)
     {
-        let text_p = p.with_clip_rect(text.intersect(clip));
-        let cy = ty + title_galley.size().y + 6.0 * s;
-        let tx = rect.center().x - title_galley.size().x * 0.5;
-        let cx = rect.center().x - count_galley.size().x * 0.5;
-        text_p.galley(pos2(tx, ty), title_galley, SpPalette::HIGH_EMPHASIS);
-        text_p.galley(pos2(cx, cy), count_galley, count_ink);
+        let text_p = p.with_clip_rect(text.area.intersect(clip));
+        let tx = rect.center().x - text.title.size().x * 0.5;
+        text_p.galley(pos2(tx, text.title_y), text.title, SpPalette::HIGH_EMPHASIS);
+        if let Some(cy) = text.count_y {
+            let cx = rect.center().x - text.count.size().x * 0.5;
+            text_p.galley(pos2(cx, cy), text.count, count_ink);
+        }
     }
     if dynamic_badge {
         let icon_pos = pos2(rect.right() - 14.0 * s, rect.bottom() - 14.0 * s);
@@ -1115,9 +1143,10 @@ fn apply_rename(bp: &mut BigPicture, f: &mut Frame, owner: SteamId, key: u64, dr
     }
     match bp.local_groups.submit_rename(owner, bp.page_focus_epoch, key, draft) {
         RenameStep::Confirmed => {
-            bp.local_groups.discard_editor();
-            bp.local_groups.reveal_group = Some(GroupReturn::Group(key));
+            bp.local_groups.finish_confirmed_rename(key);
             bp.library_search_open = false;
+            bp.focus.pause_frame();
+            bp.focus.suppress_drawer_pointer();
             bp.focus.current = Some(field);
             bp.focus.by_pointer = false;
             bp.library_cache = None;
@@ -1843,7 +1872,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         Align2::LEFT_CENTER, status, ui::widgets::font(14.0 * vs), SpPalette::FIELD_LABEL, field_rect.width());
                 }
                 canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs).activated
-                    || chrome.dismissed_outside) && !bp.library_search_open;
+                    || chrome.dismissed_outside || back_key) && !bp.library_search_open;
                 let available = valid_target && bp.local_groups.rename_editor.as_ref()
                     .is_some_and(|editor| editor.bound(owner, key, bp.page_focus_epoch));
                 let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip, Some(icons::CHECK), bp.local_groups.rename_label(), zoo::ZooButtonState::PrimaryBlue, false, available, vs);
@@ -1851,7 +1880,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     bp.local_groups.cancel();
                     bp.library_search_open = false;
                     ui.ctx().request_repaint();
-                } else if available && !bp.library_search_open && !field_requested
+                } else if available && first_draw && !repeated_confirm && !field_requested
+                    && membership_surface(bp, ui, f, visit)
                     && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
                 {
                     edit = Some(Edit::Rename(key, &draft));
@@ -3045,6 +3075,14 @@ impl AccountCreateEditor {
         if self.candidates.is_none() { self.error = Some(t!("Unavailable")); }
         self.page = 0;
     }
+    fn filtered_candidates(&self) -> Vec<&CollectionCatalogRow> {
+        // This is contextual library search, not the saved literal title rule.
+        // Keep members typed and retain the current catalog order.
+        let query = Query::new(&self.filter);
+        self.candidates.as_deref().unwrap_or_default().iter()
+            .filter(|row| query.matches(&row.title))
+            .collect()
+    }
     fn select(&mut self, row: &CollectionCatalogRow) {
         if !row.valid(self.owner) { return; }
         if self.selected.remove(&row.member) { return; }
@@ -3214,12 +3252,11 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
     let actions_y = card.bottom() - pad - h;
     let nav_y = actions_y - h - gap;
     let per_page = (((nav_y - gap - list_top) / (h + gap)).floor() as usize).clamp(1, 16);
-    let query = editor.filter.trim().to_lowercase();
-    let filtered: Vec<_> = editor.candidates.as_deref().unwrap_or_default().iter()
-        .filter(|row| query.is_empty() || row.title.to_lowercase().contains(&query)).collect();
+    let filtered = editor.filtered_candidates();
     let pages = filtered.len().div_ceil(per_page).max(1);
-    editor.page = editor.page.min(pages - 1);
-    let rows: Vec<_> = filtered.into_iter().skip(editor.page * per_page).take(per_page).cloned().collect();
+    let page = editor.page.min(pages - 1);
+    let rows: Vec<_> = filtered.into_iter().skip(page * per_page).take(per_page).cloned().collect();
+    editor.page = page;
     let mut changed_row = None;
     for (i, candidate) in rows.iter().enumerate() {
         let r = row(list_top + i as f32 * (h + gap));
@@ -4179,13 +4216,42 @@ mod tests {
             let long = "收藏超长名字 FavoriteMIXED".repeat(16);
             for s in [1.0, 1.25, 1.42, 1.5] {
                 let tile = Rect::from_min_size(pos2(50.0, 40.0), vec2(110.0 * s, 110.0 * s));
-                let (area, title, count, y) = steam_collection_tile_text(
+                let SteamTileText { area, title, count, title_y: y, count_y } = steam_collection_tile_text(
                     &p, tile, &long, "(0)", Color32::WHITE, s, true, false,
                 ).expect("wall-bounded text");
+                assert_eq!(count_y, Some(y + title.size().y + 6.0 * s));
                 assert!(tile.contains_rect(area));
                 assert!(title.rows.len() <= 2 && count.rows.len() == 1);
                 assert!(y >= area.top());
                 assert!(y + title.size().y + 6.0 * s + count.size().y <= area.bottom() + 0.01);
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_compact_collection_keeps_zero_count_and_long_title_on_separate_rows() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.ctx().layer_painter(egui::LayerId::background());
+            let long = "周末收藏 FavoriteMIXED".repeat(16);
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                let origin = pos2(50.0, 40.0);
+                let wide = Rect::from_min_size(origin, vec2(100.0 * s, 110.0 * s));
+                let one = steam_collection_tile_text(
+                    &p, wide, "周末 A", "(0)", Color32::WHITE, s, true, false,
+                ).expect("measured single lines");
+                let height = 41.0 * s + one.title.size().y + one.count.size().y;
+                let compact = Rect::from_min_size(origin, vec2(100.0 * s, height));
+                let text = steam_collection_tile_text(
+                    &p, compact, &long, "(0)", Color32::WHITE, s, true, false,
+                ).expect("compact text area");
+                let cy = text.count_y.expect("complete zero-count row");
+                assert!(compact.contains_rect(text.area));
+                assert_eq!((text.title.rows.len(), text.count.rows.len()), (1, 1));
+                assert!(text.title_y + text.title.size().y <= cy);
+                assert!(cy - (text.title_y + text.title.size().y) < 6.0 * s);
+                assert!(cy + text.count.size().y <= text.area.bottom() + 0.01);
             }
         });
         out.textures_delta.clear();
@@ -4347,6 +4413,29 @@ mod tests {
         insert_create_candidate(&mut map, owned);
         insert_create_candidate(&mut map, shortcut);
         assert!(map[&7].is_none());
+    }
+
+    #[test]
+    fn w52_contextual_collection_search_keeps_typed_selection_across_queries() {
+        let row = |id, title: &str| CollectionCatalogRow {
+            owner: 41, login: 1, facts: Default::default(), member: Member::Steam(id),
+            title: title.into(), route: CollectionMemberRoute::Steam(id),
+        };
+        let wanted = row(77, "周末独立 RPG 冒险");
+        let mut editor = AccountCreateEditor::new(41, 9);
+        editor.select(&wanted);
+        editor.candidates = Some(vec![
+            row(7, "周末策略"), row(9, "独立 RPG"), wanted.clone(),
+        ]);
+        editor.filter = "  周末　rpg  ".into();
+        assert_eq!(editor.filtered_candidates(), vec![&wanted]);
+        editor.filter = "策略".into();
+        assert_eq!(editor.filtered_candidates()[0].member, Member::Steam(7));
+        assert_eq!(editor.selected, BTreeSet::from([Member::Steam(77)]));
+        editor.filter = "不存在".into();
+        assert!(editor.filtered_candidates().is_empty());
+        editor.filter.clear();
+        assert_eq!(editor.filtered_candidates().len(), 3);
     }
 
     #[test]
@@ -5084,6 +5173,39 @@ mod tests {
         assert!(local.begin_rename(41, 10, 0, "A"));
         local.rebind_shelf_owner(42);
         assert!(local.rename_editor.is_none() && local.draft.is_empty() && local.shelf.is_none());
+    }
+
+    #[test]
+    fn w52_dynamic_rename_restores_empty_collection_by_key_after_reorder() {
+        // Simulate the two authoritative snapshots; never touch a shelf file.
+        let before: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":4,"ids":[73,14],"groups":[{"name":"A 收藏","games":[]},{"name":"Weekend 收藏","games":[7]}],"title_rules":{"73":"冒险"}}"#,
+        ).unwrap();
+        let after: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":5,"ids":[14,73],"groups":[{"name":"Weekend 收藏","games":[7]},{"name":"周末收藏","games":[]}],"title_rules":{"73":"冒险"}}"#,
+        ).unwrap();
+        let visit = member_card(73).target.visit;
+        let mut local = Local { owner: 41, edit_visit: Some(visit), shelf: Some(before.clone()), ..Default::default() };
+        assert!(local.begin_rename(41, visit.visit, 73, "A 收藏"));
+        assert_eq!(matching_shelf(&before, "　wEeKeNd  收藏 ").unwrap(), Some(1));
+        assert_ne!(before.id(0), after.id(0));
+        assert_eq!(before.title_rule(73), after.title_rule(73));
+        assert_eq!(after.title_rule(73).unwrap().query(), "冒险");
+        assert_eq!(after.member_count(73).unwrap(), 0);
+
+        let ordered = (0..after.groups().len()).map(|i| after.id(i)).collect::<Vec<_>>();
+        local.shelf = Some(after);
+        local.finish_confirmed_rename(73);
+        assert_eq!(local.take_group_return(false, ordered.iter().copied()), None);
+        assert_eq!(local.take_group_return(true, ordered.iter().copied()), Some(Some(73)));
+        assert_eq!(local.label(&local.key(73)).unwrap().split(" · ").last(), Some("周末收藏"));
+
+        assert!(local.deletion_edit(visit, 73).is_none());
+        assert!(local.begin_delete(visit, 73));
+        assert!(local.deletion_edit(visit, 14).is_none());
+        assert!(local.cancel(), "Back only retires the confirmation");
+        assert!(local.deletion_edit(visit, 73).is_none());
+        assert_eq!(local.take_group_return(true, ordered), Some(Some(73)));
     }
 
     #[test]
