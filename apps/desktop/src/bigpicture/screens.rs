@@ -9643,16 +9643,9 @@ pub(crate) fn build_game_detail_model(
                     )
                 })
                 .collect();
-            let mut sorted: Vec<_> = rows.iter().collect();
-            sorted.sort_by(|a, b| {
-                b.unlocked
-                    .cmp(&a.unlocked)
-                    .then(b.unlock_time.cmp(&a.unlock_time))
-                    .then(b.global_percent.total_cmp(&a.global_percent))
-            });
-            sorted
-                .into_iter()
-                .take(12)
+            // The full cache above still drives counts and read state. Only
+            // disclosed rows can spend one of the twelve teaser slots.
+            crate::builtin::achievement_summary::achievement_teaser(rows)
                 .map(|a| DetailAchievementItem::from_cached(id, a, online))
                 .collect()
         }
@@ -9685,7 +9678,10 @@ pub(crate) fn build_game_detail_model(
             });
         } else if let Some(rarest) = &ach_summary.rarest_unlocked {
             ach_activity_highlights.push(DetailActivityItem {
-                title: format!("{} ({:.1}%)", rarest.name, rarest.global_percent),
+                title: format!(
+                    "{} ({}%)", rarest.name,
+                    crate::builtin::achievement_summary::achievement_rarity_number(rarest.global_percent),
+                ),
                 subtitle: ach_summary.sync_badge().to_string(),
                 open_news_index: None,
                 news_focus: None,
@@ -11107,6 +11103,57 @@ fn w49_fallback_detail_family_wake_requires_current_owner_and_report() {
     assert!(wake(&state, id).is_none(), "new login cannot rearm an old report");
 }
 
+fn legacy_detail_achievement_copy(
+    row: Option<&model::Achievement>, rarity_is_current: bool,
+) -> (&str, String) {
+    use crate::builtin::achievement_summary::{
+        achievement_is_disclosed, achievement_rarity_number, achievement_unlock_date, model_global_percent,
+    };
+    let Some(row) = row.filter(|row| achievement_is_disclosed(row)) else {
+        return (t!("Hidden achievement"), t!("Hidden until you unlock it").to_owned());
+    };
+    let mut details = Vec::with_capacity(3);
+    if let Some(date) = achievement_unlock_date(row) {
+        details.push(t!("Unlocked {date}", date = ui::date(date)));
+    }
+    if rarity_is_current && let Some(pct) = model_global_percent(row.global_percent) {
+        details.push(t!("{pct}% of players have this", pct = achievement_rarity_number(pct)));
+    }
+    if !row.description.is_empty() {
+        details.push(row.description.clone());
+    }
+    (&row.name, details.join("   ·   "))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_detail_achievement_legacy_caption_never_reads_masked_or_unknown_rarity() {
+    let mut row = model::Achievement {
+        name: "Synthetic public-on-unlock".into(),
+        description: "Synthetic description".into(),
+        hidden: true,
+        unlock_time: 13,
+        global_percent: 98.0,
+        ..Default::default()
+    };
+    let hidden = (t!("Hidden achievement"), t!("Hidden until you unlock it").to_owned());
+    assert_eq!(legacy_detail_achievement_copy(None, true), hidden);
+    assert_eq!(legacy_detail_achievement_copy(Some(&row), true), hidden);
+    row.global_percent = 0.01;
+    assert_eq!(legacy_detail_achievement_copy(Some(&row), true), hidden);
+    assert_eq!(legacy_detail_achievement_copy(Some(&row), false), hidden);
+
+    row.unlocked = true;
+    row.unlock_time = 0;
+    assert_eq!(legacy_detail_achievement_copy(Some(&row), false), (row.name.as_str(), row.description.clone()));
+    let rare = t!("{pct}% of players have this", pct = "<0.1");
+    let (title, details) = legacy_detail_achievement_copy(Some(&row), true);
+    assert_eq!(title, row.name.as_str());
+    assert!(details.contains(rare.as_str()) && details.ends_with(row.description.as_str()));
+    row.global_percent = 0.0;
+    assert_eq!(legacy_detail_achievement_copy(Some(&row), true).1, row.description);
+}
+
 fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     if bp.is_steam_skin() {
         let model = build_game_detail_model(bp, ui, f, id);
@@ -11711,9 +11758,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     if !list.is_empty() {
         y += 10.0 * s;
         heading(ui, f, &mut y, t!("Achievements"));
-        let mut list = list;
-        // Unlocked first, newest first; then the rest, most common first.
-        list.sort_by(|a, b| b.unlocked.cmp(&a.unlocked).then(b.unlock_time.cmp(&a.unlock_time)).then(b.global_percent.total_cmp(&a.global_percent)));
+        let public = crate::builtin::achievement_summary::ordered_disclosed_achievements(&list);
+        // Retain the shelf's full count. Slots after the disclosed rows are
+        // identical anonymous placeholders, with no link to a secret row.
         let tile = vec2(120.0 * s, 120.0 * s);
         let tiles = shelf(bp, ui, f, &mut y, "achievements", list.len(), tile, |i| Id::unique(("bp-ach", i)));
         let mut focused = None;
@@ -11721,21 +11768,23 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         let steam_skin = is_steam_skin(ui.ctx());
         let tile_r = if steam_skin { 2.0 * s } else { 12.0 * s };
         for (i, r, hit) in tiles {
-            let a = &list[i];
+            let row = public.get(i).copied();
+            let unlocked = row.is_some_and(|a| a.unlocked);
             let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + (if steam_skin { 0.04 } else { 0.08 }) * hit.glow) };
             if !steam_skin {
                 paint::shadow(ui.painter(), shown, tile_r, s, 0.4 + 0.6 * hit.glow, Color32::from_black_alpha(200));
             }
-            let url = if a.unlocked { &a.icon } else { &a.icon_gray };
-            if !w::paint_cover(ui, shown, url, paint::radius(tile_r)) {
+            let url = row.map(|a| if unlocked { a.icon.as_str() } else { a.icon_gray.as_str() })
+                .unwrap_or_default();
+            if url.is_empty() || !w::paint_cover(ui, shown, url, paint::radius(tile_r)) {
                 if url.is_empty() || w::image_state(ui, url) == w::ImageState::Missing {
                     ui.painter().rect_filled(shown, paint::radius(tile_r), if steam_skin { super::steam_skin::SpPalette::GREYNEUTRAL_6 } else { f.t.raised });
-                    ui.painter().text(shown.center(), Align2::CENTER_CENTER, icons::TROPHY, w::font(48.0 * s), if a.unlocked { f.t.away } else { f.t.text_faint });
+                    ui.painter().text(shown.center(), Align2::CENTER_CENTER, icons::TROPHY, w::font(48.0 * s), if unlocked { f.t.away } else { f.t.text_faint });
                 } else {
                     paint::skeleton(ui, &f.t, shown, paint::radius(tile_r));
                 }
             }
-            if !a.unlocked {
+            if !unlocked {
                 ui.painter().rect_filled(shown, paint::radius(tile_r), Color32::from_black_alpha(90));
             }
             if hit.focused {
@@ -11750,18 +11799,16 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
                 } else {
                     bp.focus.ring_around(shown, 12.0 * s);
                 }
-                focused = Some(a.clone());
+                focused = Some(row);
             }
         }
         y += 22.0 * s;
-        if let Some(a) = focused {
-            let hidden = a.hidden && !a.unlocked;
-            let desc = if hidden { t!("Hidden until you unlock it").to_string() } else { a.description.clone() };
-            let rarity = t!("{pct}% of players have this", pct = format!("{:.1}", a.global_percent));
-            let when = if a.unlocked && a.unlock_time > 0 { format!("{}   ·   {rarity}", t!("Unlocked {date}", date = ui::date(a.unlock_time))) } else { rarity };
-            let title = if hidden { t!("Hidden achievement") } else { a.name.as_str() };
+        if let Some(row) = focused {
+            let (title, details) = legacy_detail_achievement_copy(row, f.app.state.online() && !failed);
             p.text(pos2(f.view.left() + f.pad, y), Align2::LEFT_TOP, title, w::font_bold(24.0 * s), f.t.text);
-            paint::line(&p, pos2(f.view.left() + f.pad, y + 34.0 * s), Align2::LEFT_TOP, &format!("{when}   ·   {desc}"), w::font(19.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
+            if !details.is_empty() {
+                paint::line(&p, pos2(f.view.left() + f.pad, y + 34.0 * s), Align2::LEFT_TOP, &details, w::font(19.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
+            }
         } else {
             let unlocked = list.iter().filter(|a| a.unlocked).count();
             p.text(pos2(f.view.left() + f.pad, y), Align2::LEFT_TOP, t!("{n} of {total} unlocked", n = unlocked, total = list.len()), w::font(19.0 * s), f.t.text_dim);
