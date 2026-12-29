@@ -172,6 +172,117 @@ impl PulseFeedback {
 /// hardware model. The stamp also fences late driver completion callbacks.
 pub(super) type PulseStamp = u64;
 
+/// The actual opened motor, not the UI route or hardware model, owns the last
+/// successful write. Legacy identify and game/UI writers are never test leases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MotorSource { Diagnostic(PulseStamp), Other }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MotorTransport { Sdl, Evdev, Hidraw }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MotorWrite { Blocked, Rejected, Accepted(Option<u64>) }
+
+impl MotorWrite {
+    pub(super) fn accepted(self) -> bool { matches!(self, Self::Accepted(_)) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MotorLease {
+    serial: u64,
+    source: MotorSource,
+    transport: MotorTransport,
+    deadline: Instant,
+    revoked: bool,
+}
+
+#[derive(Default)]
+pub(super) struct AcceptedMotor {
+    lease: Option<MotorLease>,
+    serial: u64,
+    route_generation: u64,
+    retired: bool,
+}
+
+impl AcceptedMotor {
+    fn expire(&mut self, now: Instant) {
+        // A bounded driver's natural expiry never authorizes another zero.
+        if self.lease.is_some_and(|lease| now >= lease.deadline) { self.lease = None; }
+    }
+
+    pub(super) fn write(&mut self, source: MotorSource, transport: MotorTransport,
+        motors: (u16, u16), ms: u32, now: Instant, deliver: impl FnOnce() -> Option<Instant>,
+    ) -> MotorWrite {
+        self.expire(now);
+        if self.retired || (matches!(source, MotorSource::Diagnostic(_)) && self.lease.is_some()) {
+            return MotorWrite::Blocked;
+        }
+        let Some(serial) = self.serial.checked_add(1) else { return MotorWrite::Blocked; };
+        // No receipt/ownership mutation from a failed driver submission.
+        let Some(accepted_at) = deliver() else { return MotorWrite::Rejected; };
+        self.serial = serial;
+        self.lease = if ms != 0 && motors != (0, 0) {
+            Some(MotorLease { serial, source, transport, revoked: false,
+                deadline: accepted_at + std::time::Duration::from_millis(u64::from(ms)) })
+        } else { None };
+        MotorWrite::Accepted(self.lease.map(|lease| lease.serial))
+    }
+
+    pub(super) fn release_sdl(&mut self, now: Instant, keep: impl FnOnce(PulseStamp) -> bool,
+        stop_exact: impl FnOnce() -> bool,
+    ) {
+        self.expire(now);
+        if let Some(MotorLease { source: MotorSource::Diagnostic(stamp), transport: MotorTransport::Sdl, .. }) = self.lease
+            && !keep(stamp) && stop_exact()
+        {
+            self.lease = None;
+        }
+    }
+
+    pub(super) fn retire(&mut self) { self.retired = true; }
+
+    pub(super) fn route_generation(&self) -> u64 { self.route_generation }
+
+    pub(super) fn route_is_current(&self, generation: u64) -> bool {
+        !self.retired && generation == self.route_generation
+    }
+
+    // Rebinding a composite target fences queued fallback work and retires
+    // only its test effect. The exact worker erases that effect, not another
+    // accepted driver's output. Preserve any real non-test owner.
+    pub(super) fn invalidate_route(&mut self) {
+        if let Some(next) = self.route_generation.checked_add(1) { self.route_generation = next; }
+        else { self.retire(); }
+        self.revoke_evdev(|_| false);
+    }
+
+    pub(super) fn revoke_evdev(&mut self, keep: impl FnOnce(PulseStamp) -> bool) {
+        if let Some(lease) = self.lease.as_mut()
+            && let MotorSource::Diagnostic(stamp) = lease.source
+            && lease.transport == MotorTransport::Evdev && !keep(stamp)
+        {
+            lease.revoked = true;
+        }
+    }
+
+    pub(super) fn owns_evdev(&self, serial: u64, now: Instant) -> bool {
+        !self.retired && self.lease.is_some_and(|lease| lease.serial == serial
+            && !lease.revoked && lease.transport == MotorTransport::Evdev && now < lease.deadline)
+    }
+
+    // The worker removes only its uploaded effect on its original open FD.
+    // A later accepted SDL/other effect must never have its ledger cleared.
+    pub(super) fn finish_evdev(&mut self, serial: u64) {
+        if self.lease.is_some_and(|lease| lease.serial == serial && lease.transport == MotorTransport::Evdev) {
+            self.lease = None;
+        }
+    }
+}
+
+/// Scoped to the actual reader-owned OS handle. An asynchronous fallback
+/// borrows this same lease, not a fresh lookup of a reused controller slot.
+pub(super) type MotorOwner = std::sync::Arc<std::sync::Mutex<AcceptedMotor>>;
+
 /// A capability for one admitted Settings pulse. The connection ID is the
 /// producer's per-open route, never a display name, VID/PID or virtual slot.
 /// The private stamp prevents one UI visit from reading/canceling another.
@@ -290,9 +401,9 @@ impl DiagnosticPulseTicket {
         }).flatten()
     }
 
-    /// Revoke starts/late receipts through the existing reader's active
-    /// checks. An effect already accepted by a driver cannot be stopped here:
-    /// doing so belongs to the loop that owns the actual motor/output lease.
+    /// Revoke this ticket only. The actual motor-owning reader/worker
+    /// observes the retired accepted receipt and releases only its own effect;
+    /// this UI path never writes hardware or resolves a replacement device.
     pub fn retire(&self) {
         super::TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).cancel_ticket(self);
     }
@@ -387,6 +498,32 @@ impl InstancePulses {
         self.entries.get(id).is_some_and(|entry| entry.stamp == stamp && entry.can_dispatch(id, now))
     }
 
+    pub(super) fn source_for(&self, id: &str, stamp: PulseStamp, now: Instant) -> Option<MotorSource> {
+        let entry = self.entries.get(id).filter(|e| e.stamp == stamp && e.can_dispatch(id, now))?;
+        Some(if entry.scope.is_some() { MotorSource::Diagnostic(stamp) } else { MotorSource::Other })
+    }
+
+    pub(super) fn source(&self, stamp: PulseStamp, now: Instant) -> Option<MotorSource> {
+        let (id, _) = self.entries.iter().find(|(_, entry)| entry.stamp == stamp)?;
+        self.source_for(id, stamp, now)
+    }
+
+    fn accepted_entry(&self, stamp: PulseStamp, now: Instant) -> Option<(&str, &DiagnosticPulseScope)> {
+        let (id, entry) = self.entries.iter().find(|(_, entry)| entry.stamp == stamp
+            && entry.state == PulseFeedback::DriverAccepted
+            && now.saturating_duration_since(entry.created).as_secs() < 8)?;
+        Some((id.as_str(), entry.scope.as_ref()?))
+    }
+
+    pub(super) fn accepted_endpoint(&self, stamp: PulseStamp, now: Instant) -> Option<&str> {
+        let (id, scope) = self.accepted_entry(stamp, now)?;
+        scope.is_current(id).then_some(id)
+    }
+
+    pub(super) fn accepted_current(&self, stamp: PulseStamp, now: Instant) -> bool {
+        self.accepted_endpoint(stamp, now).is_some()
+    }
+
     pub fn record(&mut self, stamp: PulseStamp, success: bool, now: Instant) {
         if let Some(entry) = self.entries.values_mut().find(|entry| entry.stamp == stamp && entry.pending(now)) {
             entry.state = if success { PulseFeedback::DriverAccepted } else { PulseFeedback::NotDelivered };
@@ -397,6 +534,107 @@ impl InstancePulses {
         let entry = self.entries.get(id)?;
         entry.state.observed(now.saturating_duration_since(entry.created))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_accepted_motor_stops_only_exact_test_after_rejection_or_revocation() {
+    use std::{cell::Cell, time::Duration};
+    let now = Instant::now();
+    let stops = Cell::new(0);
+    let stop = || { stops.set(stops.get() + 1); true };
+    let mut motor = AcceptedMotor::default();
+    let test = MotorSource::Diagnostic(12);
+    assert_eq!(motor.write(test, MotorTransport::Sdl, (1, 2), 150, now, || None), MotorWrite::Rejected);
+    motor.release_sdl(now, |_| false, stop);
+    assert_eq!(stops.get(), 0, "rejected test has no owned effect");
+    assert!(motor.write(test, MotorTransport::Sdl, (1, 2), 150, now, || Some(now)).accepted());
+    motor.release_sdl(now, |stamp| stamp == 12, stop);
+    assert_eq!(stops.get(), 0);
+    assert_eq!(motor.write(MotorSource::Other, MotorTransport::Sdl, (3, 4), 150, now, || None), MotorWrite::Rejected);
+    motor.release_sdl(now, |_| false, stop);
+    assert_eq!(stops.get(), 1, "rejected successor did not transfer ownership");
+    motor.release_sdl(now, |_| false, stop);
+    assert_eq!(stops.get(), 1, "exact successful stop is one shot");
+    assert!(motor.write(test, MotorTransport::Sdl, (1, 2), 150, now, || Some(now)).accepted());
+    motor.release_sdl(now + Duration::from_millis(150), |_| false, stop);
+    assert_eq!(stops.get(), 1, "natural expiry never issues a zero");
+}
+
+#[cfg(test)]
+#[test]
+fn w52_scoped_test_cannot_displace_or_stop_accepted_game_identify_or_ui() {
+    use std::time::Duration;
+    let now = Instant::now();
+    for transport in [MotorTransport::Sdl, MotorTransport::Hidraw, MotorTransport::Evdev] {
+        let mut motor = AcceptedMotor::default();
+        assert!(motor.write(MotorSource::Other, transport, (5, 6), 150, now, || Some(now)).accepted());
+        assert_eq!(motor.write(MotorSource::Diagnostic(4), MotorTransport::Sdl,
+            (1, 2), 150, now, || panic!("blocked diagnostic touched a driver")), MotorWrite::Blocked);
+        motor.release_sdl(now, |_| false, || panic!("test cancel stopped another source"));
+        let later = now + Duration::from_millis(151);
+        assert!(motor.write(MotorSource::Diagnostic(4), MotorTransport::Sdl,
+            (1, 2), 150, later, || Some(later)).accepted());
+        assert!(motor.write(MotorSource::Other, transport, (3, 4), 150, later, || Some(later)).accepted());
+        motor.release_sdl(later, |_| false, || panic!("old test stopped accepted successor"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_evdev_owner_serial_route_epoch_and_original_generation_fence_cleanup() {
+    let now = Instant::now();
+    let mut old = AcceptedMotor::default();
+    let generation = old.route_generation();
+    let MotorWrite::Accepted(Some(test)) = old.write(MotorSource::Diagnostic(10),
+        MotorTransport::Evdev, (1, 2), 150, now, || Some(now)) else { panic!("fixture accept"); };
+    assert!(old.owns_evdev(test, now));
+    old.release_sdl(now, |_| false, || panic!("evdev effect must not use SDL zero"));
+    old.invalidate_route();
+    assert!(!old.route_is_current(generation));
+    assert!(!old.owns_evdev(test, now), "original worker must erase its exact FD effect");
+    assert_eq!(old.write(MotorSource::Diagnostic(11), MotorTransport::Evdev, (1, 2), 150, now,
+        || panic!("old uploaded effect not yet erased")), MotorWrite::Blocked);
+    assert!(old.write(MotorSource::Other, MotorTransport::Sdl, (2, 3), 150, now, || Some(now)).accepted());
+    old.finish_evdev(test);
+    assert_eq!(old.write(MotorSource::Diagnostic(11), MotorTransport::Evdev, (1, 2), 150, now,
+        || panic!("old effect completion cleared a new SDL owner")), MotorWrite::Blocked);
+    old.retire();
+    assert!(!old.route_is_current(old.route_generation()));
+    let mut replacement = AcceptedMotor::default();
+    let MotorWrite::Accepted(Some(replacement_serial)) = replacement.write(MotorSource::Diagnostic(11),
+        MotorTransport::Evdev, (1, 2), 150, now, || Some(now)) else { panic!("fresh handle accept"); };
+    old.finish_evdev(test);
+    assert!(replacement.owns_evdev(replacement_serial, now));
+    replacement.revoke_evdev(|stamp| stamp != 11);
+    assert!(!replacement.owns_evdev(replacement_serial, now));
+    replacement.finish_evdev(replacement_serial);
+    assert!(replacement.write(MotorSource::Diagnostic(12), MotorTransport::Evdev,
+        (1, 2), 150, now, || Some(now)).accepted());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_motor_receipt_requires_exact_accepted_scoped_stamp_not_pending_or_legacy() {
+    use std::time::Duration;
+    let start = Instant::now();
+    let scope = || DiagnosticPulseScope { name: "Twin".into(), backend: "SDL3",
+        transport: super::ConnectionKind::Wired, ids: (1, 2), generation: Some((7, start)) };
+    let mut queue = InstancePulses::default();
+    let stamp = queue.request_inner("route", start, Some(scope())).unwrap();
+    let ticket = DiagnosticPulseTicket { id: "route".into(), stamp, requested_at: start };
+    assert!(queue.accepted_entry(stamp, start).is_none());
+    assert_eq!(queue.take(start)["route"], stamp);
+    queue.record(stamp, true, start);
+    assert_eq!(queue.accepted_entry(stamp, start).map(|(id, _)| id), Some("route"));
+    assert!(queue.cancel_ticket(&ticket));
+    assert!(queue.accepted_entry(stamp, start).is_none());
+    let later = start + Duration::from_millis(600);
+    let legacy = queue.request_inner("route", later, None).unwrap();
+    assert_eq!(queue.take(later)["route"], legacy);
+    queue.record(legacy, true, later);
+    assert!(queue.accepted_entry(legacy, later).is_none(), "unscoped Identify never becomes a cancellable test");
+    assert!(queue.accepted_entry(stamp, later).is_none());
 }
 
 #[cfg(test)]
