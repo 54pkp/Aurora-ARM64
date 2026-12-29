@@ -145,7 +145,12 @@ impl NewsSession {
     }
 
     fn retain_post_return(&mut self, owner: SteamId, app: AppId, visit: u64,
-        current: Option<Id>, abandon: bool) {
+        current: Option<Id>, abandon: bool, active: bool) {
+        // A covered or discarded visit can have no opener on its focus
+        // rail yet. It cannot erase the saved return before the live draw.
+        if !active {
+            return;
+        }
         let key=Some((owner,app,visit));
         let entered=self.list_visit!=key;
         self.list_visit=key;
@@ -569,9 +574,29 @@ impl FlowBlock {
 #[derive(Clone)]
 pub(super) struct ArticleFlow {
     scope:Id,frame:u64,blocks:Vec<FlowBlock>,
+    scroll_end: Option<f32>,
 }
 impl ArticleFlow {
-    pub(super) fn new(scope:Id,frame:u64)->Self{Self{scope,frame,blocks:Vec::new()}}
+    pub(super) fn new(scope:Id,frame:u64)->Self{Self{scope,frame,blocks:Vec::new(),scroll_end:None}}
+    fn set_view_end(&mut self, measured_height: f32, viewport_height: f32) {
+        self.scroll_end = (measured_height.is_finite() && measured_height > 0.0
+            && viewport_height.is_finite() && viewport_height > 0.0)
+            .then(|| (measured_height - viewport_height).max(0.0));
+    }
+    fn settled_end(&self, old: &Self, pos: f32, target: f32) -> Option<f32> {
+        let previous_end = old.scroll_end?;
+        let end = self.scroll_end?;
+        // Only a previously reached, genuinely scrollable end follows a
+        // reflow. Nothing is carried across article visits, text revisions,
+        // or a pending move. Other callers lack the measured host extent.
+        if self.scope != old.scope || self.frame <= old.frame || previous_end <= 0.0
+            || pos != previous_end || target != previous_end
+            || !self.blocks.last()?.same_reading_anchor(old.blocks.last()?)
+        {
+            return None;
+        }
+        Some(end)
+    }
     pub(super) fn text(&mut self,id:Id,start:f32,galley:Arc<egui::Galley>){
         let end=start+galley.size().y;
         if start.is_finite() && end>start && self.blocks.len()<1024 {
@@ -655,6 +680,9 @@ impl ArticleFlow {
     fn reflow_scroll(&self, old: &Self, pos: f32, target: f32) -> Option<(f32, f32)> {
         if !pos.is_finite() || !target.is_finite() {
             return None;
+        }
+        if let Some(end) = self.settled_end(old, pos, target) {
+            return (end != pos).then_some((end, end));
         }
         let shift = self.delta(old, pos).filter(|d| d.abs() > 0.5).unwrap_or(0.0);
         // A queued page/drag scroll can target a different paragraph than the
@@ -1257,8 +1285,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             ui.ctx().request_repaint();
             return 0.0;
         }
-        session.list_visit=None;
-        session.post_return=None;
+        if active {
+            session.list_visit = None;
+            session.post_return = None;
+        }
         ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
         // No selectable links in the text reader. Keep the fallback tab
         // from looking like the target of a controller press.
@@ -1297,8 +1327,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         flow.text(scope.with("body"),y-top,g.clone());
         painter.galley(pos2(left,y),g.clone(),c_dim);
         y+=g.size().y;
+        let content_height = y - top + 36.0 * s;
+        // Use the same measured content and reserved viewport as the host
+        // clamp, not the transient painter clip or the bottom paragraph alone.
+        flow.set_view_end(content_height, f.view.height());
         flow.apply(bp,ui.ctx(),Id::new("community-article-flow-paint"),active);
-        return y - top + 36.0 * s;
+        return content_height;
     }
     if let View::Headlines(id) = &view {
         let game = bp
@@ -1354,8 +1388,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     } else {
         None
     };
-    let mut reveal_return = bp.slide < 0.0 && bp.page_since == f.now;
-    if let Some((who, visit, target)) = session.pending_return_focus.take() {
+    let mut reveal_return = active && bp.slide < 0.0 && bp.page_since == f.now;
+    if active && let Some((who, visit, target)) = session.pending_return_focus.take() {
         if who == owner && visit==bp.page_focus_epoch && matches!(view, View::Games(_)) {
             reveal_news_anchor(bp, target);
             reveal_return = true;
@@ -1371,8 +1405,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let abandon=active && (bp.focus.last_dir.is_some() || pointer_down.is_some()
         || f.stick_scroll != 0.0 || ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO));
     if let View::Headlines(app)=&view {
-        session.retain_post_return(owner,*app,visit,bp.focus.current,abandon);
-    } else {
+        session.retain_post_return(owner,*app,visit,bp.focus.current,abandon,active);
+    } else if active {
         session.post_return=None;
         session.post_position=None;
         session.list_visit=None;
@@ -1454,7 +1488,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             }
             true
         });
-        if !restored && hit.focused && (reveal_now || (active && hit.activated)) && !visible {
+        if active && !restored && hit.focused && (reveal_now || hit.activated) && !visible {
             bp.scroller("page").reveal(y - top, y - top + rect.height(), height, 12.0 * s);
             ui.ctx().request_repaint();
         }
@@ -1538,7 +1572,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     let returning=active.then(||session.resolve_return(owner,app,visit,&gids)).flatten();
                     let return_gap=returning.and_then(|target|session.take_return_position(owner,app,target));
                     if let Some(target)=returning.or_else(||{
-                        (reveal_return || focused_vanished)
+                        (active && (reveal_return || focused_vanished))
                             .then(||resolve_post_focus(owner,app,&gids,session.post_anchor)).flatten()
                     }) {
                         reveal_news_anchor(bp, target);
@@ -1593,7 +1627,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
         _ => unreachable!(),
     }
-    if let Some((app, gid, neighbor)) = focused_post {
+    if active && let Some((app, gid, neighbor)) = focused_post {
         session.post_anchor = Some((owner, app, gid, neighbor));
     }
     if let Some(back_app) = go_back_for {
@@ -1615,6 +1649,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     }
     let first_pass=ui.ctx().current_pass_index()==0;
     ui.ctx().data_mut(|d| {
+        // Connection/readback bookkeeping is independent of which frame
+        // can consume or replace the real opener's return receipt.
         d.insert_temp(session_key(), session);
         if first_pass {d.insert_temp(rows_key, painted);}
     });
@@ -1780,21 +1816,89 @@ mod tests {
         let (owner, app, gid) = (7, 570, 31);
         let anchor = post_row_id(owner, app, gid);
         session.post_anchor = Some((owner, app, gid, Some(32)));
-        session.retain_post_return(owner, app, 11, Some(anchor), false);
+        session.retain_post_return(owner, app, 11, Some(anchor), false, true);
         assert_eq!(session.resolve_return(owner, app, 11, &[]), None);
         assert!(session.post_return.is_some());
         // A loading placeholder has displaced focus, but not the return receipt.
-        session.retain_post_return(owner, app, 11, None, false);
+        session.retain_post_return(owner, app, 11, None, false, true);
         assert_eq!(session.resolve_return(owner, app, 11, &[32, 34, 31]), Some(anchor));
-        session.retain_post_return(owner, app, 11, Some(anchor), false);
+        session.retain_post_return(owner, app, 11, Some(anchor), false, true);
         assert!(session.post_return.is_none());
-        session.retain_post_return(owner, app, 12, Some(anchor), false);
+        session.retain_post_return(owner, app, 12, Some(anchor), false, true);
         assert_eq!(session.resolve_return(owner, app, 12, &[34, 32]), Some(post_row_id(owner, app, 32)));
-        session.retain_post_return(owner, app, 13, Some(anchor), false);
+        session.retain_post_return(owner, app, 13, Some(anchor), false, true);
         assert_eq!(session.resolve_return(owner + 1, app, 13, &[31]), None);
-        session.retain_post_return(owner, app, 14, Some(anchor), false);
-        session.retain_post_return(owner, app, 14, Some(anchor), true);
+        session.retain_post_return(owner, app, 14, Some(anchor), false, true);
+        session.retain_post_return(owner, app, 14, Some(anchor), true, true);
         assert!(session.post_return.is_none());
+    }
+
+    #[test]
+    fn w52_back_ignores_covered_or_discarded_list_before_the_opener_returns() {
+        let (owner, app, gid) = (7, 570, 31);
+        let opener = post_row_id(owner, app, gid);
+        let mut session = NewsSession::default();
+        session.post_anchor = Some((owner, app, gid, Some(32)));
+        session.remember_post_position(owner, app, gid, 82.0);
+        // The first paint after B is not an admission: a cover/discard pass
+        // has neither the original focus nor a valid manual scroll.
+        session.retain_post_return(owner, app, 11, None, true, false);
+        assert!(session.list_visit.is_none());
+        assert!(session.post_position.is_some());
+        session.retain_post_return(owner, app, 11, Some(opener), false, true);
+        assert_eq!(session.resolve_return(owner, app, 11, &[]), None);
+        session.retain_post_return(owner, app, 11, None, true, false);
+        let target = session.resolve_return(owner, app, 11, &[32, 31]).unwrap();
+        assert_eq!(target, opener);
+        assert_eq!(session.take_return_position(owner, app, target), Some(82.0));
+    }
+
+    #[test]
+    fn w52_home_news_same_url_never_adopts_old_gid_and_back_restores_second_opener() {
+        use super::super::{select_news_event, NewsScope, NewsVisit, Tab};
+
+        const URL: &str = "https://example.invalid/unchanged-header";
+        let event = |gid: &str, title: &str| store::events::GameEvent {
+            gid: gid.into(), title: title.into(), kind: store::events::EventKind::News, time: 1,
+            capsule: None, header: Some(URL.into()), body: Vec::new(), summary: String::new(),
+            votes_up: 0, comments: 0,
+        };
+        let ticket = |gid: &str| NewsVisit {
+            scope: NewsScope { owner: 7, login_epoch: 23, country: "US".into(),
+                language: "english", online: true, session: Some(7) },
+            app: 11, index: 2, gid: gid.into(), published: None,
+        };
+        let mut bp = BigPicture::default();
+        let first = Id::new("fixture-news-opener-a");
+        let second = Id::new("fixture-news-opener-b");
+        bp.focus.current = Some(first);
+        bp.open_news_visit(ticket("old-gid"), 1.0);
+        let first_visit = bp.page_state_key();
+        bp.scroller("page").pos = 60.0;
+        bp.back(2.0);
+        assert_eq!(bp.focus.current, Some(first));
+        bp.focus.current = Some(second);
+        bp.scroller("page").pos = 200.0;
+        bp.scroller("page").target = 200.0;
+        bp.open_news_visit(ticket("new-gid"), 3.0);
+        assert_ne!(bp.page_state_key(), first_visit);
+        assert_eq!(bp.scroller("page").pos, 0.0);
+        let visit = bp.news_visit().unwrap();
+        let late = (11, 2, event("old-gid", "Old text"));
+        let current = (11, 2, event("new-gid", "New text"));
+        let wrong = [(11, 2, "old-gid".to_owned())];
+        let actual = [(11, 2, "new-gid".to_owned())];
+        assert!(select_news_event(vec![late.clone()], true, &wrong, visit).is_none());
+        assert!(select_news_event(vec![late.clone()], true, &actual, visit).is_none());
+        assert_eq!(select_news_event(vec![late, current], true, &actual, visit).unwrap().title, "New text");
+        assert!(select_news_event(Vec::new(), false, &[], visit).is_none());
+        // No network or input event is synthesized: this is the actual
+        // host Back operation used even when the article body is unavailable.
+        bp.news_body_unavailable = true;
+        bp.back(4.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Home));
+        assert_eq!(bp.focus.current, Some(second));
+        assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (200.0, 200.0));
     }
 
     #[test]
@@ -1804,7 +1908,7 @@ mod tests {
         let mut session=NewsSession::default();
         session.post_anchor=Some((owner,app,gid,Some(32)));
         session.remember_post_position(owner,app,gid,82.0);
-        session.retain_post_return(owner,app,11,Some(anchor),false);
+        session.retain_post_return(owner,app,11,Some(anchor),false,true);
         assert_eq!(session.resolve_return(owner,app,11,&[]),None);
         let target=session.resolve_return(owner,app,11,&[32,34,31]).unwrap();
         assert_eq!(target,anchor);
@@ -1820,13 +1924,13 @@ mod tests {
         assert_eq!(return_scroll(gap,large,view,200.0),Some(392.0));
         assert_eq!(return_scroll(f32::NAN,row,view,200.0),None);
         session.remember_post_position(owner,app,gid,82.0);
-        session.retain_post_return(owner,app,12,Some(anchor),false);
+        session.retain_post_return(owner,app,12,Some(anchor),false,true);
         let replacement=session.resolve_return(owner,app,12,&[32,34]).unwrap();
         assert_ne!(replacement,anchor);
         assert_eq!(session.take_return_position(owner,app,replacement),None);
         session.remember_post_position(owner,app,gid,82.0);
-        session.retain_post_return(owner,app,13,Some(anchor),false);
-        session.retain_post_return(owner,app,13,Some(anchor),true);
+        session.retain_post_return(owner,app,13,Some(anchor),false,true);
+        session.retain_post_return(owner,app,13,Some(anchor),true,true);
         assert!(session.post_position.is_none());
     }
 
@@ -1885,6 +1989,51 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn w52_community_long_article_preserves_true_end_only_across_its_own_reflow() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 450.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let scope = Id::new("synthetic-article-visit");
+            let id = scope.with("body");
+            let text = "Mixed_long_unbroken_article_".repeat(90) + "Final readable line";
+            let galley = |size, width| reader_galley(ui.painter(), &text,
+                egui::FontId::proportional(size), Color32::WHITE, width);
+            let wide = galley(20.0, 360.0);
+            let narrow = galley(30.0, 140.0);
+            assert!(!wide.elided && !narrow.elided);
+            assert!(narrow.rows.len() > wide.rows.len());
+            let mut old = ArticleFlow::new(scope, 7);
+            let mut new = ArticleFlow::new(scope, 8);
+            old.text(id, 60.0, wide);
+            new.text(id, 90.0, narrow);
+            let view = 320.0;
+            let wide_body_end = old.blocks.last().unwrap().end;
+            let narrow_body_end = new.blocks.last().unwrap().end;
+            old.set_view_end(wide_body_end + 36.0, view);
+            new.set_view_end(narrow_body_end + 54.0, view);
+            let old_end = old.scroll_end.unwrap();
+            let new_end = new.scroll_end.unwrap();
+            let ordinary = old_end + new.delta(&old, old_end).unwrap();
+            assert!(ordinary + view < narrow_body_end);
+            assert!(new_end + view >= narrow_body_end);
+            assert_eq!(new.reflow_scroll(&old, old_end, old_end), Some((new_end, new_end)));
+            assert_eq!(new.settled_end(&old, old_end - 1.0, old_end - 1.0), None);
+            assert_eq!(new.settled_end(&old, old_end, old_end - 35.0), None);
+            let mut next = new.clone();
+            next.scope = scope.with("other-gid-or-reopened-visit");
+            assert_eq!(next.reflow_scroll(&old, old_end, old_end), None);
+            let mut revised = ArticleFlow::new(scope, 8);
+            revised.text(id, 90.0, reader_galley(ui.painter(), "Replacement body",
+                egui::FontId::proportional(30.0), Color32::WHITE, 140.0));
+            revised.set_view_end(576.0, view);
+            assert_eq!(revised.reflow_scroll(&old, old_end, old_end), None);
+            old.set_view_end(250.0, view);
+            assert_eq!(new.reflow_scroll(&old, 0.0, 0.0), None);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

@@ -37,6 +37,23 @@ impl Art {
         self._owner.is_some()
             || crate::image_cache::retain_linear_still_for_pass(ctx, &self.uri, self.texture.id)
     }
+
+    fn same_source(&self, next: &Self) -> bool {
+        self.app == next.app && match (self._owner.is_some(), next._owner.is_some()) {
+            // The custom cache transfers its GPU handle only for equal URI
+            // and source digest. A changed version at the same path is new art.
+            (true, true) => self.uri == next.uri && self.texture.id == next.texture.id,
+            (false, false) => same_still_source(&self.uri, &next.uri),
+            _ => false,
+        }
+    }
+}
+
+fn same_still_source(old_uri: &str, new_uri: &str) -> bool {
+    old_uri == new_uri
+        || parse_sized(old_uri).zip(parse_sized(new_uri)).is_some_and(
+            |((old, old_cover, _, _), (new, new_cover, _, _))| !old_cover && !new_cover && old == new,
+        )
 }
 
 // A terminal miss must not show the previous app. Remember just enough to
@@ -60,10 +77,7 @@ impl FailedRetarget {
         if self.custom {
             return self.uri == art.uri && self.texture.id == art.texture.id;
         }
-        self.uri == art.uri
-            || parse_sized(&self.uri).zip(parse_sized(&art.uri)).is_some_and(
-                |((old, old_cover, _, _), (new, new_cover, _, _))| !old_cover && !new_cover && old == new,
-            )
+        same_still_source(&self.uri, &art.uri)
     }
 
     fn leased_still(&self, ctx: &Context, app: AppId) -> Option<Art> {
@@ -471,7 +485,11 @@ impl Scene {
         } else {
             0.0
         };
-        custom::Paint::Follow { elapsed, continuing: same_layer && !self.clip_reanchor }
+        custom::Paint::Follow {
+            elapsed,
+            continuing: same_layer && !self.clip_reanchor,
+            source: self.active.as_ref().filter(|a| a.app == app).map(|a| a.texture.id),
+        }
     }
 
     fn custom_keep(&self) -> [Option<AppId>; 2] {
@@ -595,6 +613,7 @@ impl Scene {
             let return_elapsed = self.failed_retarget.take()
                 .filter(|old| moving && self.active.is_none() && old.matches(&next))
                 .map_or(0.0, |old| old.elapsed);
+            let changed_source = self.active.as_ref().is_none_or(|old| !old.same_source(&next));
             if self.active.as_ref().is_none_or(|old| old.app != next.app) {
                 if self.active.is_some() && moving {
                     self.outgoing_elapsed = if self.sampled_motion { self.active_elapsed(now) } else { 0.0 };
@@ -602,6 +621,11 @@ impl Scene {
                     self.transition_at = now;
                     self.transition_direction = self.direction;
                 }
+            }
+            if changed_source {
+                // Same-app artwork replacement is not a carousel switch.
+                // Give its first frame a fresh clock without restarting any
+                // already-admitted cross-fade or treating a resize as new art.
                 self.focused_at = now - return_elapsed;
                 self.focus_away_at = None;
             }
@@ -855,9 +879,11 @@ pub(super) fn paint(
     // occlusion leaves sampled_motion intact and resumes the held pose.
     if !animate {
         scene.sampled_motion = false;
-    } else if moving && !scene.sampled_motion && scene.active.as_ref().is_some_and(|art| art.app == app) {
+    } else if moving && !scene.sampled_motion && let Some(active) = scene.active.as_ref() {
         scene.focused_at = now;
-        scene.focus_away_at = None;
+        // A pending selection can reveal the previously static resident as
+        // an animated exit. Its visible 1.0 pose is also a fresh anchor.
+        scene.focus_away_at = (active.app != app).then_some(now);
         scene.clip_reanchor = true;
     }
     // When reversing to the outgoing game, its last still can already be
@@ -868,10 +894,13 @@ pub(super) fn paint(
         .inactive
         .as_ref()
         .filter(|art| {
-            !hold
+            foreground && !boundary_blocked
                 && art.app == app
                 && art._owner.is_none()
-                && (!animate || now >= scene.transition_at + FADE)
+                // A visible neutral focus may turn motion off during an
+                // interrupted reversal. Keep the candidate through the snap,
+                // but only poll with the exact live lease and source below.
+                && (!animate || (!hold && now >= scene.transition_at + FADE))
         })
         .cloned();
     // Pin the exact visible IDs *before* a ready decode can allocate and
@@ -1727,6 +1756,80 @@ mod tests {
             assert_eq!(enlarged[0].1, 255);
             assert!(![aid, bid].contains(&enlarged[0].0));
         }
+    }
+
+    #[test]
+    fn w52_hero_reduced_motion_neutral_reverse_revalidates_selected_exit() {
+        for valid_lease in [true, false] {
+            let (ctx, fixture, cards, urls) = w28_still_fixture();
+            let old_size = vec2(640.0, 320.0);
+            let wide = vec2(1152.0, 300.0);
+            let density = ctx.pixels_per_point();
+            let a = home_hero_uri(&urls[0], old_size, density);
+            let b = home_hero_uri(&urls[1], old_size, density);
+            let grown = held_resize_uri(&a, wide, density).unwrap();
+            let pending_a = home_hero_uri(&urls[0], wide, density);
+            fixture.set(&a, true);
+            fixture.set(&b, true);
+            fixture.set(&pending_a, false);
+            fixture.set(&grown, false);
+
+            let aid = w28_paint_stills(&ctx, &cards, old_size, Some(0), 1.0).1[0].0;
+            w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.05);
+            let blend = w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.15).1;
+            assert_eq!(blend.len(), 2);
+            let bid = blend[1].0;
+            let reverse = w28_paint_stills(&ctx, &cards, wide, Some(0), 1.20).1;
+            assert_eq!(reverse.iter().map(|pair| pair.0).collect::<Vec<_>>(), [aid, bid]);
+            if !valid_lease {
+                ctx.forget_image(&a);
+                let TexturePoll::Ready { texture } = ctx
+                    .try_load_texture(&a, egui::TextureOptions::LINEAR, Default::default()).unwrap()
+                else { panic!("expected replacement fixture texture") };
+                assert_ne!(texture.id, aid);
+            }
+
+            // Neutral focus retains A as the latest selection, not B as the
+            // partly painted incoming card. A new sized decode is pending.
+            let (uri, result) = paint_stills_with_motion(&ctx, &cards, wide, None, 1.21, false);
+            if valid_lease {
+                assert_eq!(uri.as_deref(), Some(a.as_str()));
+                assert_eq!(result, vec![(aid, 255)]);
+            } else {
+                assert_eq!(uri.as_deref(), Some(pending_a.as_str()));
+                assert!(result.is_empty(), "never revive a stale A or paint B as A");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_hero_pending_neighbor_after_static_mode_starts_from_unit_zoom() {
+        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let size = vec2(640.0, 320.0);
+        let density = ctx.pixels_per_point();
+        let a = home_hero_uri(&urls[0], size, density);
+        let b = home_hero_uri(&urls[1], size, density);
+        fixture.set(&a, true);
+        fixture.set(&b, false);
+        let aid = w28_paint_stills(&ctx, &cards, size, Some(0), 1.0).1[0].0;
+        w28_paint_stills(&ctx, &cards, size, Some(0), 26.0);
+        let read_scene = || ctx.data(|d| d.get_temp::<Scene>(key()).unwrap());
+        let before = read_scene();
+        assert!((before.active_zoom(before.sample_time.unwrap()) - 1.1).abs() < 0.00001);
+
+        let still = paint_stills_with_motion(&ctx, &cards, size, Some(1), 26.1, false);
+        assert!(still.1.is_empty(), "a static pending B must not paint wrong-app A");
+        let resume = paint_stills_with_motion(&ctx, &cards, size, Some(1), 26.2, true);
+        assert_eq!(resume.1, vec![(aid, 255)]);
+        let resumed = read_scene();
+        assert_eq!(resumed.active_elapsed(resumed.sample_time.unwrap()), 0.0);
+        assert_eq!(resumed.active_zoom(resumed.sample_time.unwrap()), 1.0);
+
+        fixture.set(&b, true);
+        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(1), 26.3).1, vec![(aid, 255)]);
+        let cross = read_scene();
+        assert_eq!(cross.inactive.as_ref().unwrap().texture.id, aid);
+        assert_eq!(cross.outgoing_zoom(), 1.0);
     }
 
     #[test]

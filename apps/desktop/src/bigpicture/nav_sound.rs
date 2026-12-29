@@ -32,7 +32,7 @@ const BURST_WINDOW: Duration = Duration::from_millis(500);
 const MAX_FOCUS_CUES_PER_WINDOW: usize = 6;
 /// Maximum total UI cues (any kind) allowed within `BURST_WINDOW` (<= 20 cues/sec hard cap).
 const MAX_TOTAL_CUES_PER_WINDOW: usize = 10;
-/// Drop a queued cue if it waited too long behind an in-flight sound.
+/// Drop a cue past this age from admission, across both the retained frame and worker.
 const MAX_QUEUE_AGE: Duration = Duration::from_millis(120);
 /// Hard upper bound for a single short UI cue subprocess (all cues are <= 64 ms).
 const PLAYBACK_TIMEOUT: Duration = Duration::from_millis(600);
@@ -393,7 +393,14 @@ pub(super) fn finish_reader_feedback(ctx: &egui::Context, focused: bool, speech_
         return;
     }
     let frame = ctx.cumulative_frame_nr();
+    let epoch_id = input_epoch_id(ctx.viewport_id());
     let cues = ctx.data_mut(|data| {
+        // Early-return frames can reach this callback without publishing a
+        // new policy. Explicit blur must also revoke an earlier queued or
+        // already dequeued ROOT cue, not just this frame's staged cues.
+        if !focused && let Some(epoch) = data.get_temp::<InputEpoch>(epoch_id) {
+            epoch.revoke();
+        }
         let id = retained_feedback_id();
         let mut state = data.get_temp::<RetainedFeedback>(id)?;
         if state.frame != frame || state.settled {
@@ -405,12 +412,25 @@ pub(super) fn finish_reader_feedback(ctx: &egui::Context, focused: bool, speech_
         Some(cues)
     });
     if focused && !speech_claimed && let Some(cues) = cues {
+        let now = Instant::now();
+        let mut focus = None;
+        let mut action_admitted = false;
         for (cue, permit, at) in cues {
-            // The original master generation, mute/revocation and limiter
-            // still govern actual submission. Drop stale retained input.
-            if permit.current() && at.elapsed() <= MAX_QUEUE_AGE {
-                submit_cue(cue, Some(permit));
+            if !permit.current() || now.saturating_duration_since(at) > MAX_QUEUE_AGE {
+                continue;
             }
+            if cue == Cue::FocusMove {
+                focus = Some((permit, at));
+            } else {
+                action_admitted |= submit_cue_at(cue, Some(permit), at);
+            }
+        }
+        // A touch action and gamepad traversal can occupy the same ROOT frame.
+        // Give precedence to the action rather than race the worker with an
+        // incidental focus tick. An action rejected by the live gates does not
+        // reserve the slot or hide a different eligible tick.
+        if !action_admitted && let Some((permit, at)) = focus {
+            submit_cue_at(Cue::FocusMove, Some(permit), at);
         }
     }
 }
@@ -833,7 +853,7 @@ impl RateLimiter {
         *head = (*head + 1) % N;
     }
 
-    pub(crate) fn allow(&mut self, cue: Cue, now: Instant) -> bool {
+    fn can_allow(&self, cue: Cue, now: Instant) -> bool {
         // 1. Per-cue debounce prevents alternating-cue bursts from bypassing
         //    each cue's minimum interval.
         if let Some(prev_same_at) = self.last_per_cue[cue.index()] {
@@ -864,10 +884,13 @@ impl RateLimiter {
         if cue == Cue::FocusMove && Self::window_saturated(&self.focus_window, now) {
             return false;
         }
-        if Self::window_saturated(&self.total_window, now) {
+        !Self::window_saturated(&self.total_window, now)
+    }
+
+    pub(crate) fn allow(&mut self, cue: Cue, now: Instant) -> bool {
+        if !self.can_allow(cue, now) {
             return false;
         }
-
         self.last_played = Some((cue, now));
         self.last_per_cue[cue.index()] = Some(now);
         if cue == Cue::FocusMove {
@@ -913,7 +936,12 @@ impl Backend {
         None
     }
 
-    fn play_file(&self, path: &Path, still_authorized: impl Fn() -> bool) -> PlaybackOutcome {
+    fn play_file(
+        &self,
+        path: &Path,
+        admit_start: impl FnOnce() -> bool,
+        still_authorized: impl Fn() -> bool,
+    ) -> PlaybackOutcome {
         let mut cmd = Command::new(&self.bin);
         if self.kind == BackendKind::APlay {
             cmd.arg("-q");
@@ -922,7 +950,7 @@ impl Backend {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if !still_authorized() {
+        if !admit_start() || !still_authorized() {
             return PlaybackOutcome::Revoked;
         }
         let Ok(mut child) = cmd.spawn() else {
@@ -1079,17 +1107,28 @@ impl Mailbox {
         self.try_enqueue_owned(cue, now, None)
     }
 
+    #[cfg(test)]
+    fn try_enqueue_owned(&self, cue: Cue, now: Instant, owner: Option<InputPermit>) -> bool {
+        self.try_enqueue_at(cue, now, now, owner)
+    }
+
     /// Non-blocking enqueue for the UI thread: drops cleanly if no backend is
     /// available, PipeWire is in failure cooldown, rate-limited, or contended.
-    fn try_enqueue_owned(&self, cue: Cue, now: Instant, owner: Option<InputPermit>) -> bool {
+    fn try_enqueue_at(
+        &self,
+        cue: Cue,
+        admitted_at: Instant,
+        now: Instant,
+        owner: Option<InputPermit>,
+    ) -> bool {
         // An older owner's accepted input cannot borrow a post-mute generation
         // just because it reached the mailbox after another publisher's veto.
         let generation = owner.as_ref().map_or_else(
             || self.master_generation(),
             |owner| owner.master_generation,
         );
-        let item = QueuedCue { cue, queued_at: now, generation, owner };
-        if !self.available.load(Ordering::Acquire) {
+        let item = QueuedCue { cue, queued_at: admitted_at, generation, owner };
+        if !self.available.load(Ordering::Acquire) || !self.playable(&item, now) {
             return false;
         }
         match self.backoff.try_lock() {
@@ -1098,30 +1137,36 @@ impl Mailbox {
             Err(_) => return false,
         }
         if let Ok(mut pending) = self.pending.try_lock() {
-            // A destination page's automatic focus must not replace the pending
-            // confirm/back sound from the action that opened it.
+            // A waiting repeat must neither move the head's timestamp nor
+            // replace a live action. A stale or revoked slot holds no claim.
             if !self.authorized(&item)
-                || (cue == Cue::FocusMove && pending.as_ref().is_some_and(|old| {
-                    old.cue != Cue::FocusMove && self.playable(old, now)
-                }))
+                || pending.as_ref().is_some_and(|old| {
+                    self.playable(old, now) && (cue == Cue::FocusMove || cue == old.cue)
+                })
             {
                 return false;
             }
             match self.limiter.try_lock() {
-                Ok(mut limiter) => {
-                    if !limiter.allow(cue, now) {
-                        return false;
-                    }
-                }
-                Err(_) => return false,
+                Ok(limiter) if limiter.can_allow(cue, now) => {}
+                _ => return false,
             }
-            // Keep one pending cue; never build a backlog.
+            let notify = pending.is_none();
             *pending = Some(item);
-            self.wake.notify_one();
+            if notify {
+                self.wake.notify_one();
+            }
             true
         } else {
             false
         }
+    }
+
+    /// Only a live worker attempt spends the spawn budget. Discarded,
+    /// superseded, expired or revoked reservations do not debit the limiter.
+    fn admit_playback(&self, item: &QueuedCue, now: Instant) -> bool {
+        self.limiter
+            .lock()
+            .is_ok_and(|mut limiter| self.playable(item, now) && limiter.allow(item.cue, now))
     }
 }
 
@@ -1153,8 +1198,8 @@ impl Player {
             .as_ref()
     }
 
-    fn enqueue(&self, cue: Cue, now: Instant, owner: Option<InputPermit>) -> bool {
-        self.mailbox.try_enqueue_owned(cue, now, owner)
+    fn enqueue(&self, cue: Cue, admitted_at: Instant, owner: Option<InputPermit>) -> bool {
+        self.mailbox.try_enqueue_at(cue, admitted_at, Instant::now(), owner)
     }
 }
 
@@ -1204,9 +1249,11 @@ fn worker_loop(mailbox: &'static Mailbox) {
             if !mailbox.playable(&item, Instant::now()) {
                 continue;
             }
-            let outcome = backend.play_file(files.path(item.cue), || {
-                mailbox.authorized(&item)
-            });
+            let outcome = backend.play_file(
+                files.path(item.cue),
+                || mailbox.admit_playback(&item, Instant::now()),
+                || mailbox.authorized(&item),
+            );
             if let Ok(mut backoff) = mailbox.backoff.lock() {
                 match outcome {
                     PlaybackOutcome::Finished => backoff.record_success(),
@@ -1243,6 +1290,10 @@ pub fn play_with_policy(cue: Cue, policy: PlaybackPolicy) -> bool {
 }
 
 fn submit_cue(cue: Cue, owner: Option<InputPermit>) -> bool {
+    submit_cue_at(cue, owner, Instant::now())
+}
+
+fn submit_cue_at(cue: Cue, owner: Option<InputPermit>, admitted_at: Instant) -> bool {
     // The playback subprocess already mixes through the master sink.
     #[cfg(test)]
     if CAPTURED_CUES.with(|slot| {
@@ -1255,7 +1306,7 @@ fn submit_cue(cue: Cue, owner: Option<InputPermit>) -> bool {
         }
     }) { return true; }
     let Some(player) = Player::global() else { return false; };
-    player.enqueue(cue, Instant::now(), owner)
+    player.enqueue(cue, admitted_at, owner)
 }
 
 /// Temporary compatibility for the separate Odin migration: a bool alone
@@ -1271,6 +1322,133 @@ mod tests {
     fn audible() -> PlaybackPolicy {
         PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
             system_muted: false, volume_percent: Some(60) }
+    }
+
+    #[test]
+    fn retained_root_prefers_touch_action_over_same_frame_pad_tick_in_either_order() {
+        let ctx = egui::Context::default();
+        let (_, cues) = record_test_cues(|| {
+            for controller_first in [true, false] {
+                ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                    let ctx = ui.ctx();
+                    begin_reader_feedback(ctx);
+                    {
+                        let _frame = input_frame(ctx);
+                        let policy = set_input_policy(ctx, audible());
+                        let controller = || play_with_policy(Cue::FocusMove, policy);
+                        let touch = || play_input_cue(ctx, Cue::Confirm, true);
+                        if controller_first {
+                            assert!(controller());
+                            assert!(touch());
+                        } else {
+                            assert!(touch());
+                            assert!(controller());
+                        }
+                        assert!(!controller()); // nominally the same accepted focus change
+                    }
+                    finish_reader_feedback(ctx, true, false);
+                }).textures_delta.clear();
+            }
+            // A direction that did not move has no submitted cue at all.
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                begin_reader_feedback(ctx);
+                {
+                    let _frame = input_frame(ctx);
+                    set_input_policy(ctx, audible());
+                }
+                finish_reader_feedback(ctx, true, false);
+            }).textures_delta.clear();
+        });
+        assert_eq!(cues, [Cue::Confirm, Cue::Confirm]);
+    }
+
+    #[test]
+    fn root_blur_without_new_policy_retires_only_its_old_owner() {
+        let ctx = egui::Context::default();
+        let mailbox = Mailbox::new();
+        let unrelated_epoch = InputEpoch::default();
+        let t = Instant::now();
+        let (_, cues) = record_test_cues(|| {
+            let mut previous = None;
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                begin_reader_feedback(ctx);
+                {
+                    let _frame = input_frame(ctx);
+                    set_input_policy(ctx, audible());
+                    previous = current_input(ctx).map(|s| s.permit);
+                }
+                finish_reader_feedback(ctx, true, false);
+            }).textures_delta.clear();
+            let previous = previous.unwrap();
+            assert!(mailbox.try_enqueue_owned(Cue::Confirm, t, Some(previous.clone())));
+            let dequeued = mailbox.pending.lock().unwrap().take().unwrap();
+            assert!(mailbox.try_enqueue_owned(Cue::FocusMove, t, Some(previous)));
+            let unrelated = unrelated_epoch.permit(mailbox.master_generation());
+
+            ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                begin_reader_feedback(ctx);
+                finish_reader_feedback(ctx, false, false); // no set_input_policy on early exit
+            }).textures_delta.clear();
+
+            assert!(!mailbox.authorized(&dequeued));
+            assert!(!mailbox.authorized(mailbox.pending.lock().unwrap().as_ref().unwrap()));
+            assert!(unrelated.current());
+            assert_eq!(mailbox.master_generation(), unrelated.master_generation);
+        });
+        assert!(cues.is_empty());
+    }
+
+    #[test]
+    fn waiting_focus_repeats_do_not_refresh_age_or_spend_playback_budget() {
+        let mb = Mailbox::new();
+        let t = Instant::now();
+        assert!(mb.try_enqueue(Cue::FocusMove, t));
+        for frame in 1..=14 {
+            assert!(!mb.try_enqueue(Cue::FocusMove, t + Duration::from_micros(8_333 * frame)));
+        }
+        let head = mb.pending.lock().unwrap().take().unwrap();
+        assert_eq!(head.queued_at, t);
+        let next = t + MAX_QUEUE_AGE + Duration::from_millis(1);
+        assert!(!mb.admit_playback(&head, next));
+        assert!(mb.try_enqueue(Cue::FocusMove, next));
+        let fresh = mb.pending.lock().unwrap().take().unwrap();
+        assert!(mb.admit_playback(&fresh, next));
+        assert!(!mb.try_enqueue(Cue::FocusMove, next + FOCUS_DEBOUNCE - Duration::from_millis(1)));
+        assert!(mb.try_enqueue(Cue::FocusMove, next + FOCUS_DEBOUNCE));
+    }
+
+    #[test]
+    fn superseded_or_revoked_waiting_cues_do_not_suppress_first_action() {
+        let mb = Mailbox::new();
+        let owner = InputEpoch::default();
+        let t = Instant::now();
+        let permit = || owner.permit(mb.master_generation());
+        assert!(mb.try_enqueue_owned(Cue::Confirm, t, Some(permit())));
+        assert!(mb.try_enqueue_owned(Cue::Back, t + Duration::from_millis(3), Some(permit())));
+        owner.revoke();
+        assert!(mb.try_enqueue_owned(Cue::Confirm, t + Duration::from_millis(6), Some(permit())));
+        let fresh = mb.pending.lock().unwrap().take().unwrap();
+        assert_eq!(fresh.cue, Cue::Confirm);
+        assert!(mb.admit_playback(&fresh, t + Duration::from_millis(6)));
+        assert!(!mb.try_enqueue_owned(Cue::Confirm, t + Duration::from_millis(7), Some(permit())));
+        assert!(mb.try_enqueue_owned(Cue::Confirm, t + Duration::from_millis(6) + ACTION_DEBOUNCE, Some(permit())));
+    }
+
+    #[test]
+    fn retained_age_is_not_reset_on_mailbox_enqueue() {
+        let mb = Mailbox::new();
+        let t = Instant::now();
+        assert!(mb.try_enqueue_at(Cue::Confirm, t, t + Duration::from_millis(100), None));
+        let retained = mb.pending.lock().unwrap().take().unwrap();
+        assert_eq!(retained.queued_at, t);
+        assert!(mb.playable(&retained, t + MAX_QUEUE_AGE));
+        let expired = t + MAX_QUEUE_AGE + Duration::from_millis(1);
+        assert!(!mb.admit_playback(&retained, expired));
+        assert!(!mb.try_enqueue_at(Cue::Confirm, t, expired, None));
+        assert!(mb.try_enqueue_at(Cue::Confirm, expired, expired, None));
     }
 
     #[test]
