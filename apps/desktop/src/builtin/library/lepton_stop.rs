@@ -82,12 +82,21 @@ impl Binding {
         })
     }
 
-    fn matches(&self, owner: u64, key: egui::Id, current: RunningShortcut) -> bool {
+    fn matches(
+        &self,
+        owner: u64,
+        key: egui::Id,
+        current: RunningShortcut,
+        resolve: impl FnOnce() -> Option<ResolvedShortcutLaunch>,
+    ) -> bool {
         self.owner == owner
             && key == self.shortcut.key
             && current.launch_id == self.launch.launch_id
             && current.pid == self.launch.pid
             && current.app_id == Some(self.app)
+            // A live publisher refresh can reuse the key and AppID for a
+            // different launch definition while the original child is alive.
+            && resolve().as_ref() == Some(&self.shortcut)
     }
 
     fn command_matches(&self, bytes: &[u8]) -> bool {
@@ -236,7 +245,9 @@ mod linux {
                 return None;
             }
             let managed = state.lepton_stop.as_mut()?;
-            if !managed.binding.matches(owner, key, current) || managed.state != Stop::Ready {
+            if managed.state != Stop::Ready
+                || !managed.binding.matches(owner, key, current, || self.resolve_shortcut_launch_by_key(key))
+            {
                 return None;
             }
             let valid = match managed.last_check {
@@ -257,7 +268,8 @@ mod linux {
             let Ok(state) = self.running_shortcuts.lock() else { return false };
             let Some(current) = state.entries.get(&key) else { return false };
             state.lepton_stop.as_ref().is_some_and(|managed| {
-                managed.state == Stop::Requested && managed.binding.matches(owner, key, *current)
+                managed.state == Stop::Requested
+                    && managed.binding.matches(owner, key, *current, || self.resolve_shortcut_launch_by_key(key))
             })
         }
 
@@ -274,9 +286,8 @@ mod linux {
             }
             let managed = state.lepton_stop.as_mut().ok_or_else(unavailable)?;
             if managed.serial() != launch_id
-                || !managed.binding.matches(owner, key, current)
-                || managed.binding.shortcut != row
                 || managed.state != Stop::Ready
+                || !managed.binding.matches(owner, key, current, || Some(row))
                 || managed.verified().is_none()
             {
                 return Err(unavailable());
@@ -329,15 +340,16 @@ mod tests {
         let bind = |row: &ResolvedShortcutLaunch| Binding::new(7, launch, row, Path::new("/data"));
         let target = bind(&row).unwrap();
         assert_eq!(target.shortcut, row);
-        assert!(target.matches(7, row.key, launch));
-        assert!(!target.matches(8, row.key, launch));
-        assert!(!target.matches(7, egui::Id::unique("other"), launch));
+        let matches = |owner, key, current| target.matches(owner, key, current, || Some(row.clone()));
+        assert!(matches(7, row.key, launch));
+        assert!(!matches(8, row.key, launch));
+        assert!(!matches(7, egui::Id::unique("other"), launch));
         for stale in [
             RunningShortcut { launch_id: 28, ..launch },
             RunningShortcut { pid: 73, ..launch },
             RunningShortcut { app_id: Some(46), ..launch },
         ] {
-            assert!(!target.matches(7, row.key, stale));
+            assert!(!matches(7, row.key, stale));
         }
         let cmd = b"/bin/bash\0/tmp/test/lepton-armada/tool/lepton\0waitforexitandrun\0--\0/games/Test App.apk\0";
         assert!(target.command_matches(cmd));
@@ -359,6 +371,34 @@ mod tests {
         let plain =
             ResolvedShortcutLaunch { launch_options: "/usr/libexec/armada/armada-game-launch %command%".into(), ..row };
         assert_eq!(bind(&plain).unwrap().launcher, Path::new("/data/lepton-armada/tool/lepton"));
+    }
+
+    #[test]
+    fn w52_lepton_stop_controls_follow_the_bound_shortcut_definition() {
+        let (launch, row) = sample();
+        // No pidfd, platform filesystem, package or device access.
+        let target = Binding {
+            owner: 7,
+            launch,
+            app: launch.app_id.unwrap(),
+            shortcut: row.clone(),
+            launcher: PathBuf::from("fixture-lepton"),
+            apk: PathBuf::from("fixture.apk"),
+        };
+        assert!(target.matches(7, row.key, launch, || Some(row.clone())));
+        for refreshed in [
+            ResolvedShortcutLaunch { exe: "replacement.apk".into(), ..row.clone() },
+            ResolvedShortcutLaunch { start_dir: "replacement".into(), ..row.clone() },
+            ResolvedShortcutLaunch { launch_options: "%command%".into(), ..row.clone() },
+            ResolvedShortcutLaunch { compat_tool: None, ..row.clone() },
+        ] {
+            assert_eq!(refreshed.key, row.key);
+            assert_eq!(refreshed.steam_app_id, launch.app_id);
+            assert!(!target.matches(7, row.key, launch, || Some(refreshed)));
+        }
+        assert!(!target.matches(7, row.key, launch, || None));
+        let restarted = RunningShortcut { launch_id: launch.launch_id + 1, ..launch };
+        assert!(!target.matches(7, row.key, restarted, || panic!("stale launch must short circuit")));
     }
 
     #[test]
