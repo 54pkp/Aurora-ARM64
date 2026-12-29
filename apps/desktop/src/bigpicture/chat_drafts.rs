@@ -356,13 +356,29 @@ struct ComposerScope {
     viewport: egui::ViewportId,
     online: bool,
     focused: bool,
+    keyboard_open: bool,
+    keyboard_epoch: u64,
 }
+
+type ComposerFrame = (egui::ViewportId, u64);
 
 #[derive(Default)]
 struct ComposerInput {
     scope: Option<ComposerScope>,
-    frame: Option<(egui::ViewportId, u64)>,
+    frame: Option<ComposerFrame>,
+    observed: Option<ComposerFrame>,
+    next_paste: Option<ComposerFrame>,
     retired_ime: bool,
+}
+
+fn chat_paste_frame_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("bp-chat-physical-paste-frame", ctx.viewport_id()))
+}
+
+pub(super) fn mark_chat_paste_frame(ctx: &egui::Context, target: ChatTarget) {
+    let id = chat_paste_frame_id(ctx);
+    let mark = (ctx.cumulative_frame_nr(), target);
+    ctx.data_mut(|d| d.insert_temp(id, mark));
 }
 
 fn composer_wake_epoch() -> u64 {
@@ -394,6 +410,8 @@ pub(super) fn fence_composer_input(
         viewport: ctx.viewport_id(),
         online: state.online(),
         focused: super::handoff::focused(ctx),
+        keyboard_open: target.is_some() && bp.chat_keys,
+        keyboard_epoch: bp.osk.chat_keyboard_epoch(),
     };
     if bp.drafts.observe_composer_input(ctx, scope)
         && target.is_some_and(|target| super::typing_target_id(bp, &super::Page::Chat(target))
@@ -402,6 +420,7 @@ pub(super) fn fence_composer_input(
         // Clear the uncommitted Pinyin word, not the committed draft, mark, or
         // selection. The edit frame cannot be reinterpreted by overlay caps.
         bp.osk.retire_for_physical_text();
+        bp.osk.clear_chat_selection_surface();
         bp.osk.reserve_physical_draft_frame(ctx);
     }
 }
@@ -713,22 +732,40 @@ impl Drafts {
     fn observe_composer_input(&mut self, ctx: &egui::Context, scope: ComposerScope) -> bool {
         let old = self.composer_input.scope.replace(scope);
         let frame = (scope.viewport, ctx.cumulative_frame_nr());
-        let changed = old.is_some_and(|old| old != scope
+        let observed_this_frame = self.composer_input.observed.replace(frame) == Some(frame);
+        let changed = old.filter(|old| *old != scope
             && (old.target.is_some() || scope.target.is_some()));
-        if changed {
+        if let Some(old) = changed {
             self.composer_input.retired_ime |= self.system_preedit;
-            self.reader_needs_paint = true;
-            self.overlay_opener = None;
-            self.emoticon_search = Default::default();
-            self.quick_picker = None;
-            self.quick_undo = None;
-            self.sanitized_caret = None;
+            // Keep the opener when just the same chat's keyboard changed.
+            // Its committed draft and caret must survive a keyboard-only Back.
+            let old_owner = ComposerScope { keyboard_open: scope.keyboard_open,
+                keyboard_epoch: scope.keyboard_epoch, ..old };
+            if old_owner != scope {
+                self.reader_needs_paint = true;
+                self.overlay_opener = None;
+                self.emoticon_search = Default::default();
+                self.quick_picker = None;
+                self.quick_undo = None;
+                self.sanitized_caret = None;
+            }
             self.composer_input.frame = Some(frame);
+            if observed_this_frame && old.keyboard_open {
+                // eframe puts an already-requested Paste into the next raw
+                // input, after painting. A second observation this frame
+                // must not let that old clipboard result escape the fence.
+                self.composer_input.next_paste = frame.1.checked_add(1).map(|next| (frame.0, next));
+            }
         }
 
         let boundary = self.composer_input.frame == Some(frame);
         let retired = scope.target.is_some() && self.composer_input.retired_ime;
-        if !boundary && !retired { return false; }
+        let late_paste = self.composer_input.next_paste == Some(frame) && ctx.input_mut(|input| {
+            let before = input.events.len();
+            input.events.retain(|event| !matches!(event, egui::Event::Paste(_) | egui::Event::PasteImage(_)));
+            before != input.events.len()
+        });
+        if !boundary && !retired && !late_paste { return false; }
         // The compositor may deliver the terminal event on a later frame,
         // even after the draft object has been rebound. Retire that packet
         // together with its text and confirmation, not just the painted box.
@@ -762,10 +799,10 @@ impl Drafts {
                 }
                 false
             });
-            if boundary || late {
+            if boundary || late || late_paste {
                 input.events.retain(|event| !matches!(event,
-                    egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy
-                    | egui::Event::Cut | egui::Event::Key {
+                    egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::PasteImage(_)
+                    | egui::Event::Copy | egui::Event::Cut | egui::Event::Key {
                         key: egui::Key::Enter | egui::Key::Space | egui::Key::Backspace
                             | egui::Key::Delete | egui::Key::Home | egui::Key::End,
                         ..
@@ -774,7 +811,7 @@ impl Drafts {
             }
             late
         });
-        if !(boundary || late) { return false; }
+        if !(boundary || late || late_paste) { return false; }
         self.system_preedit = false;
         self.composer_input.frame = Some(frame);
         self.wake = Some(ctx.clone());
@@ -1409,8 +1446,16 @@ impl Drafts {
         }
     }
 
+    fn pasted_this_frame(&self, target: ChatTarget) -> bool {
+        self.wake.as_ref().is_some_and(|ctx| {
+            let id = chat_paste_frame_id(ctx);
+            ctx.data(|d| d.get_temp::<(u64, ChatTarget)>(id))
+                == Some((ctx.cumulative_frame_nr(), target))
+        })
+    }
+
     pub(super) fn request(&mut self, target: ChatTarget) {
-        if !self.emoticon_input_recent()
+        if !self.emoticon_input_recent() && !self.pasted_this_frame(target)
             && !self.offline && self.owner != 0 && self.target == Some(target)
             && self.suspended.is_none() && self.pending.is_none() && !self.navigation_blocked
             && !self.system_preedit && !self.reader_edge_retired()
@@ -1462,7 +1507,7 @@ impl Drafts {
     ) -> Option<(client::Command, String)> {
         let (confirmed_target, confirmed_text) = self.pending.take()?;
         let scope = DraftKey { owner, target };
-        if self.emoticon_input_recent()
+        if self.emoticon_input_recent() || self.pasted_this_frame(target)
             || self.offline || self.navigation_blocked || self.reader_edge_retired() || confirmed_target != scope
             || confirmed_text != self.text
             || self.system_preedit
@@ -1984,6 +2029,131 @@ mod tests {
     }
 
     #[test]
+    fn w52_chat_paste_cannot_request_or_confirm_send_on_the_edit_frame() {
+        use super::super::osk::{OskState, edit_chat_physical};
+        for target in [Friend(2), Group(3, 4)] {
+            let ctx = egui::Context::default();
+            let mut d = Drafts::default();
+            d.bind(1);
+            d.select(Some(target));
+            d.text = "甲👩‍💻\n乙".into();
+            d.rendered(target);
+            d.request(target);
+            assert!(d.pending.is_some());
+            let mut osk = OskState::default();
+            osk.sync_target(egui::Id::unique(("bp-osk-chat", target)), &d.text);
+
+            // Even an entirely filtered paste must not confirm a previously
+            // prepared, byte-identical draft. Never call the outbound API.
+            let mut receipt = None;
+            ctx.run_ui(egui::RawInput {
+                events: vec![egui::Event::Paste("\u{200b}\t".into())],
+                ..Default::default()
+            }, |ui| {
+                if receipt.is_some() { return; }
+                d.wake = Some(ui.ctx().clone());
+                edit_chat_physical(&mut osk, &mut d.text, ui.ctx(), false, target);
+                let no_confirm = d.take_send(1, target, true, false).is_none();
+                d.request(target);
+                receipt = Some((no_confirm, d.pending.is_none(), d.tracked.is_empty()));
+            }).textures_delta.clear();
+
+            assert_eq!(receipt, Some((true, true, true)));
+            assert_eq!(d.text, "甲👩‍💻\n乙");
+
+            // A clean later request is possible, but it is not sent here.
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                d.wake = Some(ui.ctx().clone());
+                d.request(target);
+            }).textures_delta.clear();
+            assert!(d.pending.is_some());
+        }
+    }
+
+    #[test]
+    fn w52_chat_os_key_close_retires_same_pass_paste_and_next_clipboard_and_ime() {
+        use super::super::osk::{OskState, edit_chat_physical};
+        use egui::{Event, ImeEvent, Key, Modifiers, RawInput, ViewportId};
+        for (switch_room, native_preedit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let ctx = egui::Context::default();
+            let old = Friend(2);
+            let target = if switch_room { Group(3, 4) } else { old };
+            let origin = egui::Id::unique("synthetic-keyboard-opener");
+            let mut d = Drafts::default();
+            d.bind(1);
+            d.select(Some(old));
+            d.text = "甲👨‍👩‍👧‍👦乙".into();
+            d.remember_overlay_opener(old, 2, ChatOverlay::Keyboard, Some(origin));
+            let mut scope = ComposerScope {
+                owner: 1, target: Some(old), login: 10, epoch: 3, visit: 2,
+                wake: composer_wake_epoch(), viewport: ViewportId::ROOT,
+                online: true, focused: true, keyboard_open: true, keyboard_epoch: 1,
+            };
+            let mut input = OskState::default();
+            let mut boundary = None;
+            ctx.run_ui(RawInput {
+                events: vec![Event::Paste("phase-boundary".into())],
+                ..Default::default()
+            }, |ui| {
+                if boundary.is_some() { return; }
+                let first = d.observe_composer_input(ui.ctx(), scope);
+                d.system_preedit(native_preedit);
+                scope.keyboard_open = false;
+                scope.keyboard_epoch += 1;
+                if switch_room {
+                    scope.target = Some(target);
+                    scope.visit += 1;
+                    d.select(Some(target));
+                    d.text = "另一频道".into();
+                }
+                input.sync_target(egui::Id::unique(("bp-osk-chat", target)), &d.text);
+                let retired = d.observe_composer_input(ui.ctx(), scope);
+                let events_empty = ui.ctx().input(|i| i.events.is_empty());
+                boundary = Some((first, retired, events_empty, d.composer_input.retired_ime));
+            }).textures_delta.clear();
+            assert_eq!(boundary, Some((false, true, true, native_preedit)));
+            if !switch_room {
+                assert_eq!(d.take_overlay_opener(target, 2, ChatOverlay::Keyboard), Some(origin));
+            }
+            let draft = d.text.clone();
+
+            let mut late = None;
+            // Cases without any IME event exercise the viewport paste fence
+            // itself rather than passing by the separate IME quarantine.
+            let mut events = vec![Event::Paste("late\r\nclipboard".into())];
+            if native_preedit {
+                events.push(Event::Ime(ImeEvent::Commit("old-composition".into())));
+                events.push(Event::Text("old-tail".into()));
+            }
+            events.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true,
+                repeat: false, modifiers: Modifiers::NONE });
+            ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                if late.is_some() { return; }
+                let retired = d.observe_composer_input(ui.ctx(), scope);
+                let edited = edit_chat_physical(&mut input, &mut d.text, ui.ctx(), false, target);
+                d.request(target);
+                late = Some((retired, edited, ui.ctx().input(|i| i.events.is_empty()),
+                    d.pending.is_none(), d.composer_input.retired_ime));
+            }).textures_delta.clear();
+            assert_eq!(late, Some((true, (false, 0), true, true, false)));
+            assert_eq!(d.text, draft);
+
+            let mut fresh = None;
+            ctx.run_ui(RawInput {
+                events: vec![Event::Paste("新\r\n行\n🎮".into())],
+                ..Default::default()
+            }, |ui| {
+                if fresh.is_some() { return; }
+                let blocked = d.observe_composer_input(ui.ctx(), scope);
+                let edited = edit_chat_physical(&mut input, &mut d.text, ui.ctx(), false, target);
+                fresh = Some((blocked, edited));
+            }).textures_delta.clear();
+            assert_eq!(fresh, Some((false, (true, 0))));
+            assert_eq!(d.text, format!("{draft}新\n行\n🎮"));
+        }
+    }
+
+    #[test]
     fn w52_composer_suspend_room_and_login_retire_only_the_old_input() {
         let ctx = egui::Context::default();
         let mut d = Drafts::default();
@@ -1996,7 +2166,7 @@ mod tests {
         let mut scope = ComposerScope {
             owner: 1, target: Some(first), login: 10, epoch: 3, visit: 2,
             wake: composer_wake_epoch(), viewport: egui::ViewportId::ROOT,
-            online: true, focused: true,
+            online: true, focused: true, keyboard_open: true, keyboard_epoch: 0,
         };
         ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(!d.observe_composer_input(ui.ctx(), scope));

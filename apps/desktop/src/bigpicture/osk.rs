@@ -793,6 +793,22 @@ mod w33_launcher_caret_tests {
     }
 }
 
+// A partial range is real only while the chat composer has published its
+// normal selection affordance. Offsets alone are never reused on new text.
+#[derive(Clone, Copy)]
+struct ChatSelection {
+    anchor: usize,
+    active: usize,
+    revision: Id,
+}
+
+#[derive(Clone, Copy)]
+struct ChatSelectionSurface {
+    target: Id,
+    viewport: egui::ViewportId,
+    frame: u64,
+}
+
 /// Keyboard mode, caret, focus, and touchpad state shared across Big Picture screens.
 pub struct OskState {
     pub cyrillic: bool,
@@ -811,6 +827,7 @@ pub struct OskState {
     // Physical chat edits run before pad dispatch. If they retire a
     // composition, Back still belongs to that frame's inner layer.
     chat_preedit_retired_on: Option<(egui::ViewportId, u64)>,
+    chat_keyboard_epoch: u64,
     // A discarded/replayed pass must not consume the inner layer's
     // Back, confirm or trigger again against the underlying keyboard.
     layer_back_on: Option<(egui::ViewportId, u64)>,
@@ -845,6 +862,8 @@ pub struct OskState {
     pub nav_sounds: bool,
     pub caret: usize,
     pub selected_all: bool,
+    chat_selection: Option<ChatSelection>,
+    chat_selection_surface: Option<ChatSelectionSurface>,
     active_target: Option<Id>,
     retired_steam_layer: RetiredSteamLayer,
     launcher_caret: LauncherCaretTap,
@@ -920,6 +939,7 @@ impl Default for OskState {
             pinyin: Default::default(),
             preedit_edit_frame: None,
             chat_preedit_retired_on: None,
+            chat_keyboard_epoch: 0,
             layer_back_on: None,
             physical_draft_frame: None,
             shift: false,
@@ -949,6 +969,8 @@ impl Default for OskState {
             nav_sounds: true,
             caret: 0,
             selected_all: false,
+            chat_selection: None,
+            chat_selection_surface: None,
             active_target: None,
             retired_steam_layer: RetiredSteamLayer::default(),
             launcher_caret: LauncherCaretTap::default(),
@@ -1308,6 +1330,7 @@ impl OskState {
         }
         self.cancel_preedit();
         self.selected_all = false;
+        self.clear_chat_selection_surface();
     }
 
     pub(super) fn accepts_input(&mut self, ctx: &egui::Context) -> bool {
@@ -1724,7 +1747,74 @@ impl OskState {
 
     // Closing or reopening this same composer keyboard resets only keyboard
     // focus and transient input, not a committed selection in its own draft.
+    pub(super) fn clear_chat_selection_surface(&mut self) {
+        self.chat_selection = None;
+        self.chat_selection_surface = None;
+    }
+
+    // Called by the authenticated chat composer, never by a plain/secret
+    // field. The previous frame's paint can authorize this frame's edit.
+    pub(super) fn observe_chat_selection_surface(
+        &mut self, ctx: &egui::Context, target: super::ChatTarget,
+    ) {
+        let target = Id::unique(("bp-osk-chat", target));
+        if self.active_target == Some(target) {
+            let v = ctx.viewport_id();
+            let frame = ctx.cumulative_frame_nr();
+            if self.chat_selection_surface.is_none_or(|prior| {
+                prior.target != target || prior.viewport != v || frame.saturating_sub(prior.frame) > 1
+            }) {
+                self.chat_selection = None;
+            }
+            self.chat_selection_surface = Some(ChatSelectionSurface { target, viewport: v, frame });
+        }
+    }
+
+    fn chat_selection_surface_current(&self, ctx: &egui::Context) -> bool {
+        self.chat_selection_surface.is_some_and(|surface|
+            Some(surface.target) == self.active_target && surface.viewport == ctx.viewport_id()
+            && ctx.cumulative_frame_nr().checked_sub(surface.frame).is_some_and(|age| age <= 1))
+    }
+
+    pub(super) fn chat_selection_range(&self, text: &str) -> Option<std::ops::Range<usize>> {
+        let selection = self.chat_selection?;
+        (selection.active == self.caret && self.caret != selection.anchor
+            && selection.revision == Id::new(text))
+            .then(|| selection.anchor.min(self.caret)..selection.anchor.max(self.caret))
+    }
+
+    fn extend_chat_selection(&mut self, text: &str, action: OverlayAction) {
+        let curr = osk_snap_caret(text, self.caret);
+        let anchor = if self.selected_all {
+            0
+        } else if self.chat_selection_range(text).is_some() {
+            self.chat_selection.map_or(curr, |selection| selection.anchor)
+        } else {
+            curr
+        };
+        let len = text.chars().count();
+        self.selected_all = false;
+        self.chat_selection = None;
+        self.caret = match action {
+            OverlayAction::CaretLeft => osk_cluster(text, curr, true)
+                .map_or_else(|| curr.saturating_sub(1), |(start, _)| start),
+            OverlayAction::CaretRight => osk_cluster(text, curr, false)
+                .map_or_else(|| (curr + 1).min(len), |(_, end)| end),
+            OverlayAction::Home => 0,
+            OverlayAction::End => len,
+            _ => return,
+        };
+        if self.caret != anchor {
+            self.chat_selection = Some(ChatSelection { anchor, active: self.caret, revision: Id::new(text) });
+        }
+    }
+
+    pub(super) fn chat_keyboard_epoch(&self) -> u64 {
+        self.chat_keyboard_epoch
+    }
+
     pub(super) fn reset_chat_focus(&mut self, target: Id) {
+        self.chat_keyboard_epoch = self.chat_keyboard_epoch.wrapping_add(1);
         let selected_all = self.active_target == Some(target) && self.selected_all && !self.composing();
         self.reset_focus();
         self.cancel_confirm();
@@ -2019,6 +2109,8 @@ pub struct EditOutcome {
 enum PhysicalEdit {
     Insert(String),
     ChatPaste(String),
+    CancelChatPreedit,
+    ExtendChatSelection(OverlayAction),
     // A Key+Text pair already claimed by the frame's visible candidate
     // page remains a candidate (or a retired event), never literal text.
     Candidate { slot: usize, repeat: bool },
@@ -2082,10 +2174,20 @@ pub(super) fn edit_chat_physical(
     if state.active_target != Some(Id::unique(("bp-osk-chat", target))) {
         return (false, 0);
     }
+    if !state.accepts_input(ctx) {
+        return (false, 0);
+    }
+    let has_paste = ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+    if has_paste {
+        // Pad/pointer Send and the later chat confirmation are separate from
+        // egui's physical keys. None can authorize the same paste frame.
+        super::chat_drafts::mark_chat_paste_frame(ctx, target);
+        state.reserve_physical_draft_frame(ctx);
+    }
     let composing = state.composing();
     let child_open = composing || state.extended_popup.is_some() || state.emoji_mode
         || state.steam_extra_page != SteamExtraPage::Keyboard;
-    if child_open && arrows_navigate && state.accepts_input(ctx) {
+    if arrows_navigate && (child_open || has_paste) {
         let cancel = ctx.input_mut(|input| {
             if !input.events.iter().any(draft_escape_edge) {
                 return false;
@@ -2177,6 +2279,11 @@ fn edit_physical_with_policy(
     let mut pairs = pairs.into_iter().peekable();
     let mut position = 0;
     let composing = state.composing();
+    let chat_selection_visible = chat_paste && state.chat_selection_surface_current(ctx);
+    let extend_selection = chat_selection_visible && !arrows_navigate && !composing;
+    if chat_paste && (!chat_selection_visible || arrows_navigate) {
+        state.clear_chat_selection_surface();
+    }
     ctx.input_mut(|input| input.events.retain(|event| {
         if tab != 0 {
             return true;
@@ -2212,6 +2319,19 @@ fn edit_physical_with_policy(
             }
             Event::Key { key, pressed: true, modifiers, repeat, .. } => {
                 let action = match key {
+                    Key::ArrowLeft | Key::ArrowRight | Key::Home | Key::End if extend_selection
+                        && modifiers.shift && !modifiers.alt && !modifiers.ctrl && !modifiers.command
+                        && !modifiers.mac_cmd =>
+                    {
+                        let movement = match key {
+                            Key::ArrowLeft => OverlayAction::CaretLeft,
+                            Key::ArrowRight => OverlayAction::CaretRight,
+                            Key::Home => OverlayAction::Home,
+                            _ => OverlayAction::End,
+                        };
+                        edits.push(PhysicalEdit::ExtendChatSelection(movement));
+                        return false;
+                    }
                     Key::PageUp | Key::PageDown | Key::Tab | Key::Escape => {
                         navigating = true;
                         return true;
@@ -2231,6 +2351,10 @@ fn edit_physical_with_policy(
                             word: modifiers.ctrl || modifiers.mac_cmd || modifiers.alt,
                             repeat: *repeat,
                         });
+                        return false;
+                    }
+                    Key::Z if chat_paste && composing && modifiers.command_only() => {
+                        if !*repeat { edits.push(PhysicalEdit::CancelChatPreedit); }
                         return false;
                     }
                     Key::Delete => OverlayAction::ForwardDelete,
@@ -2312,6 +2436,15 @@ fn edit_physical_with_policy(
             }
             continue;
         }
+        if matches!(edit, PhysicalEdit::CancelChatPreedit) {
+            // Undo the uncommitted word only; never synthesize a committed
+            // draft edit or replay the preceding candidate as plain text.
+            if state.composing() {
+                state.cancel_preedit();
+                ctx.request_repaint();
+            }
+            continue;
+        }
         if !state.pinyin.is_empty() {
             // Delete cancels the visible spelling without also erasing the
             // selection in the committed field.
@@ -2362,9 +2495,21 @@ fn edit_physical_with_policy(
             PhysicalEdit::Backspace { word, .. } => {
                 delete_before_caret(state, text, word);
             }
-            PhysicalEdit::BackspaceRelease => continue,
+            PhysicalEdit::BackspaceRelease | PhysicalEdit::CancelChatPreedit => continue,
+            PhysicalEdit::ExtendChatSelection(action) => state.extend_chat_selection(text, action),
             PhysicalEdit::Action(OverlayAction::Cut) if !copy_allowed => {}
             PhysicalEdit::Action(action) => {
+                if chat_selection_visible && matches!(action, OverlayAction::Copy | OverlayAction::Cut)
+                    && let Some(range) = state.chat_selection_range(text)
+                {
+                    if copy_allowed {
+                        ctx.copy_text(text[char_to_byte(text, range.start)..char_to_byte(text, range.end)].to_owned());
+                        if action == OverlayAction::Cut {
+                            delete_caret_span(state, text, range.start, range.end);
+                        }
+                    }
+                    continue;
+                }
                 let outcome = apply_overlay_action(state, text, action, max_chars, guard_code);
                 if outcome.copy && copy_allowed {
                     ctx.copy_text(text.clone());
@@ -2419,23 +2564,26 @@ pub(super) fn insert_text_at_caret_with_linebreaks(
     if cleaned.is_empty() {
         return false;
     }
-    let cur_chars = if state.selected_all { 0 } else { text.chars().count() };
-    let room = max_chars.map_or(usize::MAX, |m| m.saturating_sub(cur_chars));
-    let caret = if state.selected_all { 0 } else { osk_snap_caret(text, state.caret) };
-    let added = fitting_insert_prefix(text, caret, state.selected_all, &cleaned, room);
+    let len = text.chars().count();
+    let span = if state.selected_all {
+        0..len
+    } else {
+        state.chat_selection_range(text).unwrap_or_else(|| {
+            let caret = osk_snap_caret(text, state.caret);
+            caret..caret
+        })
+    };
+    let room = max_chars.map_or(usize::MAX, |m| m.saturating_sub(len - span.len()));
+    let added = fitting_insert_prefix(text, span.start, state.selected_all, &cleaned, room);
     // Do not erase a selection if even the first complete cluster cannot fit.
     if added == 0 {
         return false;
     }
-    if state.selected_all {
-        text.clear();
-        state.caret = 0;
-        state.selected_all = false;
-    }
-    state.caret = caret;
-    let byte = char_to_byte(text, state.caret);
-    text.insert_str(byte, &cleaned[..char_to_byte(&cleaned, added)]);
-    state.caret = osk_snap_caret(text, state.caret + added);
+    let bytes = char_to_byte(text, span.start)..char_to_byte(text, span.end);
+    text.replace_range(bytes, &cleaned[..char_to_byte(&cleaned, added)]);
+    state.selected_all = false;
+    state.chat_selection = None;
+    state.caret = osk_snap_caret(text, span.start + added);
     true
 }
 
@@ -2499,6 +2647,7 @@ pub(super) fn insert_owned_emoticon(state: &mut OskState, text: &mut String, nam
 }
 
 fn delete_caret_span(state: &mut OskState, text: &mut String, start: usize, end: usize) -> bool {
+    state.chat_selection = None;
     text.drain(char_to_byte(text, start)..char_to_byte(text, end));
     // The adjoining text can now form a new cluster, e.g. a pictograph
     // ending in ZWJ joins its suffix when the intervening scalar is removed.
@@ -2508,7 +2657,11 @@ fn delete_caret_span(state: &mut OskState, text: &mut String, start: usize, end:
 
 /// Delete one cluster (or one whitespace-delimited word if `word` is true) before `state.caret`.
 pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) -> bool {
+    if !state.selected_all && let Some(range) = state.chat_selection_range(text) {
+        return delete_caret_span(state, text, range.start, range.end);
+    }
     if state.selected_all {
+        state.chat_selection = None;
         state.selected_all = false;
         if text.is_empty() {
             state.caret = 0;
@@ -2551,7 +2704,11 @@ pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) 
 
 /// Delete the cluster at `state.caret` (forward Delete).
 pub fn delete_after_caret(state: &mut OskState, text: &mut String) -> bool {
+    if !state.selected_all && let Some(range) = state.chat_selection_range(text) {
+        return delete_caret_span(state, text, range.start, range.end);
+    }
     if state.selected_all {
+        state.chat_selection = None;
         state.selected_all = false;
         if text.is_empty() {
             state.caret = 0;
@@ -2614,6 +2771,7 @@ pub fn apply_overlay_action(
         state.shift = false;
         match ch.to_ascii_lowercase() {
             'a' | 'ф' | 'Ф' => {
+                state.chat_selection = None;
                 state.selected_all = !text.is_empty();
                 state.caret = text.chars().count();
             }
@@ -2663,29 +2821,40 @@ pub fn apply_overlay_action(
         OverlayAction::CaretLeft => {
             state.caret = if state.selected_all {
                 0
+            } else if let Some(range) = state.chat_selection_range(text) {
+                range.start
             } else {
                 osk_cluster(text, state.caret, true)
                     .map_or_else(|| state.caret.min(text.chars().count()).saturating_sub(1), |(start, _)| start)
             };
             state.selected_all = false;
+            state.chat_selection = None;
         }
         OverlayAction::CaretRight => {
             let len = text.chars().count();
             state.selected_all = false;
-            state.caret = osk_cluster(text, state.caret, false)
-                .map_or_else(|| (state.caret.min(len) + 1).min(len), |(_, end)| end);
+            state.caret = if let Some(range) = state.chat_selection_range(text) {
+                range.end
+            } else {
+                osk_cluster(text, state.caret, false)
+                    .map_or_else(|| (state.caret.min(len) + 1).min(len), |(_, end)| end)
+            };
+            state.chat_selection = None;
         }
         OverlayAction::Home => {
             state.selected_all = false;
+            state.chat_selection = None;
             state.caret = 0;
         }
         OverlayAction::End => {
             state.selected_all = false;
+            state.chat_selection = None;
             state.caret = text.chars().count();
         }
         OverlayAction::PageUp => out.scroll_page = -1,
         OverlayAction::PageDown => out.scroll_page = 1,
         OverlayAction::SelectAll => {
+            state.chat_selection = None;
             state.selected_all = !text.is_empty();
             state.caret = text.chars().count();
         }
@@ -8841,6 +9010,39 @@ mod tests {
     }
 
     #[test]
+    fn w52_chat_visible_unicode_range_replaces_either_selection_direction() {
+        use super::super::ChatTarget;
+        use egui::{Event, Key, Modifiers};
+        for (target, initial, direction) in [
+            (ChatTarget::Friend(2), 6, Key::ArrowLeft),
+            (ChatTarget::Group(3, 4), 1, Key::ArrowRight),
+        ] {
+            let ctx = egui::Context::default();
+            let mut osk = OskState::default();
+            let mut text = "甲e\u{301}👩‍💻乙".to_owned();
+            osk.sync_target(Id::unique(("bp-osk-chat", target)), &text);
+            osk.caret = initial;
+            let shift = Event::Key { key: direction, physical_key: None, pressed: true, repeat: false,
+                modifiers: Modifiers::SHIFT };
+            ctx.input_mut(|i| i.events.push(shift.clone()));
+            edit_chat_physical(&mut osk, &mut text, &ctx, false, target);
+            assert_eq!(osk.chat_selection_range(&text), None);
+            assert_eq!(osk.caret, initial);
+
+            osk.observe_chat_selection_surface(&ctx, target);
+            ctx.input_mut(|i| i.events = vec![shift.clone(), shift]);
+            edit_chat_physical(&mut osk, &mut text, &ctx, false, target);
+            assert_eq!(osk.chat_selection_range(&text), Some(1..6));
+
+            ctx.input_mut(|i| i.events.push(Event::Paste("新\r\n🧑🏽‍💻".into())));
+            edit_chat_physical(&mut osk, &mut text, &ctx, false, target);
+            assert_eq!(text, "甲新\n🧑🏽‍💻乙");
+            assert_eq!(osk.caret, 7);
+            assert_eq!(osk.chat_selection_range(&text), None);
+        }
+    }
+
+    #[test]
     fn w52_chat_policy_does_not_follow_background_page_into_single_line_fields() {
         let ctx = egui::Context::default();
         let mut state = OskState::default();
@@ -13405,6 +13607,60 @@ mod tests {
             output.textures_delta.clear();
             assert_eq!(draft, "draft");
             assert!(!state.composing());
+        }
+    }
+
+    #[test]
+    fn w52_chat_undo_retires_only_the_word_and_paste_is_never_overlay_submit() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        use super::super::ChatTarget;
+        for target in [ChatTarget::Friend(2), ChatTarget::Group(3, 4)] {
+            let ctx = m5_steam_context();
+            let mut state = OskState { instant_menus: true, nav_sounds: false, ..Default::default() };
+            let mut draft = "甲e\u{301}👩‍💻\n乙".to_owned();
+            let old = draft.clone();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            state.sync_target(Id::unique(("bp-osk-chat", target)), &draft);
+            state.selected_all = true;
+            preedit(&mut state, "ni");
+            w41_steam_synthetic_frame(&ctx, &mut state, 1.42, 1.0, vec![], OskInput::default());
+            let mut undo = None;
+            ctx.run_ui(RawInput {
+                screen_rect: Some(screen), time: Some(1.2),
+                events: vec![Event::Key { key: Key::Z, physical_key: None, pressed: true,
+                    repeat: false, modifiers: Modifiers::COMMAND }],
+                ..Default::default()
+            }, |ui| {
+                if undo.is_some() { return; }
+                edit_chat_physical(&mut state, &mut draft, ui.ctx(), true, target);
+                undo = Some(draw_overlay(&mut state, ui, &Theme::default(), 1.42, screen, 1.2, "Send",
+                    OskInput { rt: true, ..Default::default() }));
+            }).textures_delta.clear();
+            assert_eq!(undo, Some(vec![]));
+            assert_eq!(draft, old);
+            assert!(!state.composing());
+            assert!(state.selected_all);
+
+            let mut pasted = None;
+            ctx.run_ui(RawInput {
+                screen_rect: Some(screen), time: Some(1.4),
+                events: vec![
+                    Event::Paste("👩‍💻\r\n2\nSend\t\u{1b}".into()),
+                    Event::Key { key: Key::Enter, physical_key: None, pressed: true,
+                        repeat: false, modifiers: Modifiers::NONE },
+                ],
+                ..Default::default()
+            }, |ui| {
+                if pasted.is_some() { return; }
+                let result = edit_chat_physical(&mut state, &mut draft, ui.ctx(), true, target);
+                let actions = draw_overlay(&mut state, ui, &Theme::default(), 1.42, screen, 1.4, "Send",
+                    OskInput { confirm: true, rt: true, ..Default::default() });
+                pasted = Some((result, actions, ui.ctx().input(|i| i.events.is_empty())));
+            }).textures_delta.clear();
+            assert_eq!(pasted, Some(((true, 0), vec![], true)));
+            assert_eq!(draft, "👩‍💻\n2\nSend");
+            assert_eq!(state.caret, draft.chars().count());
+            assert!(!state.selected_all);
         }
     }
 
