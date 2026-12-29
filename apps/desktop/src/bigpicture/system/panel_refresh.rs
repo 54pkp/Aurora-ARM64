@@ -1042,7 +1042,9 @@ fn probe_live_odin3_refresh_rate_while(current: &impl Fn() -> bool) -> Option<Od
 /// validated `kscreen-doctor` fallback when running under Plasma/KWin.
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_odin3_refresh_rate(rate: OdinRefreshRate) -> Result<(), &'static str> {
+    let _ = poll_internal_resolution_lease();
     let _writer = REFRESH_APPLY_LOCK.lock().map_err(|_| "panel writer unavailable")?;
+    if internal_resolution_leased() { return Err("Internal resolution review in progress"); }
     let endpoint = BoundRefresh::open().ok_or("panel endpoint unavailable")?;
     let previous = endpoint.probe().ok_or("current panel mode unavailable; no write")?;
     switch_refresh(previous, rate, &mut |next| endpoint.apply(next), &mut || endpoint.probe())
@@ -1152,6 +1154,39 @@ pub(crate) struct PanelRefreshStore {
 
 static PANEL_REFRESH_STORE: OnceLock<Mutex<PanelRefreshStore>> = OnceLock::new();
 static REFRESH_APPLY_LOCK: Mutex<()> = Mutex::new(());
+
+// The independent internal resolution preview uses the same panel as this
+// writer, not the refresh preference. Hold a nonblocking exclusive lease
+// across the authenticated supervisor review; do not edit baseline/overrides.
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+static INTERNAL_RESOLUTION_LEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+pub(crate) struct InternalResolutionLease(());
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+impl Drop for InternalResolutionLease {
+    fn drop(&mut self) { INTERNAL_RESOLUTION_LEASE.store(false, Ordering::Release); }
+}
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+pub(crate) fn try_internal_resolution_lease() -> Option<InternalResolutionLease> {
+    let _writer = REFRESH_APPLY_LOCK.try_lock().ok()?;
+    INTERNAL_RESOLUTION_LEASE.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).ok()?;
+    Some(InternalResolutionLease(()))
+}
+fn internal_resolution_leased() -> bool {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    { INTERNAL_RESOLUTION_LEASE.load(Ordering::Acquire) }
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    { false }
+}
+#[cfg(target_os="linux")]
+fn poll_internal_resolution_lease() -> bool {
+    #[cfg(target_arch="aarch64")]
+    if internal_resolution_leased() {
+        let _ = crate::odin_sway::output_mode::internal::refresh_conflict();
+    }
+    internal_resolution_leased()
+}
 #[cfg(target_os = "linux")]
 static ACTIVE_REFRESH_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -1563,7 +1598,12 @@ pub(crate) fn apply_and_persist_refresh_global_checked(
     scope: PanelRefreshScope, request: PanelRefreshRequest, apply_hardware: bool,
     current_selection: impl Fn() -> bool,
 ) -> Result<PanelRefreshReceipt, PanelRefreshError> {
+    #[cfg(target_os="linux")]
+    if apply_hardware {let _=poll_internal_resolution_lease();}
     let _writer = REFRESH_APPLY_LOCK.lock().map_err(|_| PanelRefreshError::StoreLockPoisoned)?;
+    if apply_hardware && internal_resolution_leased() {
+        return Err(PanelRefreshError::ApplyFailed("Internal resolution review in progress"));
+    }
     let (path, current) = {
         let store = PanelRefreshStore::global().lock().map_err(|_| PanelRefreshError::StoreLockPoisoned)?;
         (store.path.clone(), store.config.clone())
@@ -1819,10 +1859,22 @@ fn reconcile_refresh_target(
 fn reconcile_active_refresh_request(request: ActiveRefreshRequest) {
     // Serialize with manual QAM switches; the actual request may have been
     // replaced while awaiting an in-flight command, so check again at entry.
-    let _writer = REFRESH_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let active_app = request.app;
     let current = || ACTIVE_REFRESH_GENERATION.load(Ordering::Acquire) == request.generation
         && Some(client::pads::active_game_app_id()).filter(|id| *id != 0) == active_app;
+    // Preserve the current game's 60/120 policy. The existing single worker
+    // waits without holding the writer/store while the guardian retires its
+    // preview, rechecking generation. No unbounded waiter/new worker.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let _writer = loop {
+        if !current() || std::time::Instant::now() >= until { return; }
+        if !poll_internal_resolution_lease() {
+            let writer = REFRESH_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if !internal_resolution_leased() { break writer; }
+            drop(writer);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    };
     if !current() { return; }
     let rate = {
         let store = PanelRefreshStore::global().lock().unwrap_or_else(|e| e.into_inner());
