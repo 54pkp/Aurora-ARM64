@@ -568,22 +568,35 @@ fn probe_process_start(
         .and_then(|stat| process_start(pid, stat))
 }
 
-fn sink_serials(raw: &str) -> BTreeMap<u32,u64> {
+fn sink_serials(raw: &str) -> BTreeMap<u32, u64> {
     let mut staging = BTreeMap::new();
-    for block in raw.split("Sink #").skip(1) {
-        let mut lines = block.lines();
-        let Some(id) = lines.next().and_then(|s| numeric_id(s.trim())) else { continue };
-        let mut serials = lines.filter_map(|l| l.trim().strip_prefix("object.serial = "));
-        let serial = serials.next().and_then(|v| v.trim_matches('"').parse::<u64>().ok())
-            .filter(|n| *n > 0 && serials.next().is_none());
-        staging.entry(id).and_modify(|value| *value = None).or_insert(serial);
+    let mut claims = BTreeMap::new();
+    let mut lines = raw.lines().peekable();
+    let mut row = 0;
+    while let Some(header) = lines.find_map(|line| line.strip_prefix("Sink #")) {
+        row += 1;
+        let mut serial = None;
+        let mut saw_serial = false;
+        while let Some(line) = lines.next_if(|line| !line.starts_with("Sink #")) {
+            let Some(value) = line.trim().strip_prefix("object.serial = ") else { continue };
+            let candidate = value.trim_matches('"').parse::<u64>().ok().filter(|n| *n != 0);
+            if let Some(candidate) = candidate {
+                // A torn row or a reused index cannot vouch for its own
+                // route, but its observed claims still contest other rows.
+                claims.entry(candidate).and_modify(|first| {
+                    if *first != Some(row) { *first = None; }
+                }).or_insert(Some(row));
+            }
+            serial = if saw_serial { None } else { candidate };
+            saw_serial = true;
+        }
+        if let Some(id) = numeric_id(header.trim()) {
+            staging.entry(id).and_modify(|prior| *prior = None).or_insert(serial.map(|s| (s, row)));
+        }
     }
-    let mut counts = BTreeMap::new();
-    for serial in staging.values().flatten() {
-        *counts.entry(*serial).or_insert(0_usize) += 1;
-    }
-    staging.into_iter().filter_map(|(id, serial)| {
-        serial.filter(|s| counts.get(s) == Some(&1)).map(|s| (id,s))
+    staging.into_iter().filter_map(|(id, candidate)| {
+        let (serial, row) = candidate?;
+        (claims.get(&serial) == Some(&Some(row))).then_some((id, serial))
     }).collect()
 }
 
@@ -3093,6 +3106,98 @@ mod tests {
         assert_eq!(rows[0].observed_pulse_volume(),Some(38)); // still general inventory
         assert!(rows[0].pulse_receipt.unwrap().track_owner.is_none());
         assert!(select(Some(42),w37_live_game(&rows)).is_none());
+    }
+
+
+    #[test]
+    fn w52_hotswap_sink_claims_survive_torn_and_duplicate_rows() {
+        const UNRELATED: &str = "Sink #11\n    Properties:\n        object.serial = \"502\"\n";
+        let stable = format!("{W15_SINK}{UNRELATED}");
+        for competing in [
+            "Sink #10\n    Properties:\n        object.serial = \"500\"\n        object.serial = \"501\"\n",
+            "Sink #10\n    Properties:\n        object.serial = \"500\"\n        object.serial = \"malformed\"\n",
+            "Sink #10\n    Properties:\n        object.serial = \"500\"\nSink #10\n    Properties:\n        object.serial = \"501\"\n",
+        ] {
+            assert_eq!(sink_serials(&format!("{stable}{competing}")), BTreeMap::from([(11, 502)]));
+            assert_eq!(sink_serials(&format!("{competing}{stable}")), BTreeMap::from([(11, 502)]));
+        }
+        let unrelated_torn = "Sink #10\n    Properties:\n        object.serial = \"501\"\n        object.serial = \"malformed\"\n";
+        assert_eq!(sink_serials(&format!("{stable}{unrelated_torn}")), BTreeMap::from([(9, 500), (11, 502)]));
+        assert_eq!(sink_serials(&stable.replace('\n', "\r\n")), BTreeMap::from([(9, 500), (11, 502)]));
+    }
+
+    #[test]
+    fn w52_hotswap_fake_worker_does_not_write_or_confirm_an_unproven_route() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
+        let picked = w37_secure_game_track(41, 74, 19, 38);
+        let sibling = w37_secure_game_track(42, 75, 19, 62).replace("Sink: 9\n", "Sink: 11\n");
+        let original = format!("{picked}{sibling}");
+        let switched_route = format!("{}{sibling}", picked.replace("Sink: 9\n", "Sink: 11\n"));
+        let stable = format!("{W15_SINK}Sink #11\n    Properties:\n        object.serial = \"502\"\n");
+        let torn = format!("{stable}Sink #10\n    Properties:\n        object.serial = \"500\"\n        object.serial = \"501\"\n");
+        let streams = observe_pulse_tracks(&mut |tool, args| match (tool, args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sink-inputs"]) => Some(original.clone()),
+            ("pactl", ["list", "sinks"]) => Some(stable.clone()),
+            ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+            _ => panic!("unexpected synthetic observation {tool} {args:?}"),
+        }, None).unwrap();
+        let latest = w37_live_game(&streams);
+        let group = steam_cohort(42, latest).expect("same live game and process, distinct routes");
+        assert_eq!(group.iter().map(|row| row.stream_id.as_str()).collect::<Vec<_>>(), ["41", "42"]);
+
+        for (change, kind, expected_args, updated) in [
+            (TrackChange::Volume(45), BindingKind::Steam(42),
+                ["set-sink-input-volume", "41", "29491"], w37_secure_game_track(41, 74, 19, 45)),
+            (TrackChange::Mute { was: false, set: true }, BindingKind::Mixer,
+                ["set-sink-input-mute", "41", "1"], picked.replace("Mute: no\n", "Mute: yes\n")),
+        ] {
+            let binding = select_bound(kind, latest, group[0]).expect("exact selected input");
+            let intent = Intent {
+                binding, visit: Arc::new(AtomicBool::new(true)),
+                owner_lease: None, visible_lease: None, change,
+            };
+            let after = format!("{updated}{sibling}");
+            for (label, bad_before, bad_after, switched, accepted, expected_writes) in [
+                ("unique stable selected route", false, false, false, true, 1),
+                ("both preflight inventories contested", true, false, false, false, 0),
+                ("input moved between inventories", false, false, true, false, 0),
+                ("both readback inventories contested", false, true, false, false, 1),
+            ] {
+                let (mut inputs, mut sinks, mut writes) = (0, 0, 0);
+                let result = execute_pulse(&intent, 80, || true, |tool, args| match (tool, args) {
+                    ("pactl", ["info"]) => Some(W15_INFO.into()),
+                    ("pactl", ["list", "sink-inputs"]) => {
+                        inputs += 1;
+                        Some(if writes != 0 { after.clone() }
+                            else if switched && inputs == 2 { switched_route.clone() }
+                            else { original.clone() })
+                    }
+                    ("pactl", ["list", "sinks"]) => {
+                        sinks += 1;
+                        Some(if (writes == 0 && bad_before) || (writes != 0 && bad_after) {
+                            torn.clone()
+                        } else {
+                            stable.clone()
+                        })
+                    }
+                    ("pactl", ["set-sink-input-volume" | "set-sink-input-mute", ..]) => {
+                        writes += 1;
+                        assert_eq!(args, expected_args.as_slice(), "{label}");
+                        assert_eq!((inputs, sinks, writes), (2, 2, 1), "{label}");
+                        Some(String::new())
+                    }
+                    ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                    _ => panic!("unexpected synthetic command {tool} {args:?}"),
+                });
+                assert_eq!((result, writes), (accepted, expected_writes), "{label}");
+                if expected_writes == 0 {
+                    assert_eq!((inputs, sinks), (2, 2), "{label}");
+                } else {
+                    assert_eq!((inputs, sinks), (4, 4), "{label}");
+                }
+            }
+        }
     }
 
     #[test]
