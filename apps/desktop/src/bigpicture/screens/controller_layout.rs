@@ -7317,13 +7317,33 @@ fn odin_motion_ticket(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId,
         format!("{wake:?}"), generation)), generation))
 }
 
-// Preview angular velocity directly. The host receipt orders updates only:
-// it cannot measure angle, supply a device clock or qualify calibration.
+use client::pads::{OdinGyroCalibration as OdinBias, OdinGyroCalibrationAction as BiasAction};
+
+// Calibration belongs to the client reader, never a layout or device setting.
+// Distinct IDs keep a held touch on Cancel from becoming Recalibrate on completion.
+fn bias_control(state: OdinBias) -> (BiasAction, &'static str, &'static str) {
+    match state {
+        OdinBias::Idle => (BiasAction::Start, "start", t!("Calibrate")),
+        OdinBias::Applied { .. } => (BiasAction::Start, "again", t!("Recalibrate")),
+        _ => (BiasAction::Cancel, "cancel", t!("Cancel")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MotionChoice {
+    Stay,
+    Close,
+    Bias(BiasAction),
+}
+
+// Preview angular velocity directly. A host receipt cannot measure angle or
+// supply a device clock. Only the reader can qualify a test-local offset.
 struct OdinMotion {
     generation: u64,
     login: (u64, u64),
     opened: std::time::Instant,
     last_event: u64,
+    bias: Option<OdinBias>,
     frame: Option<u64>,
     rates: Option<[f32; 3]>,
     release: fn(u64),
@@ -7336,7 +7356,18 @@ impl Drop for OdinMotion {
 impl OdinMotion {
     fn new(generation: u64, login: (u64, u64), release: fn(u64)) -> Self {
         Self { generation, login, opened: std::time::Instant::now(), last_event: 0,
-            frame: None, rates: None, release }
+            bias: None, frame: None, rates: None, release }
+    }
+
+    fn inspect_bias(&mut self, state: Option<OdinBias>) -> bool {
+        // Never pair a pre-transition rate with a newly applied/cleared offset.
+        let previous = self.bias;
+        self.bias = state;
+        if previous.map(|v| bias_control(v).1) != state.map(|v| bias_control(v).1) {
+            self.rates = None;
+            return false;
+        }
+        true
     }
 
     fn refresh(&mut self, frame: u64, login: (u64, u64), generation: impl Fn() -> Option<u64>,
@@ -7369,21 +7400,42 @@ fn motion_target([x, y, z]: [f32; 3]) -> (egui::Vec2, egui::Vec2) {
 }
 
 fn draw_odin_motion(ui: &Ui, focus: &mut crate::bigpicture::focus::Focus, screen: Rect,
-    scale: f32, close_id: Id, ready: bool, rates: Option<[f32; 3]>) -> bool {
+    scale: f32, close_id: Id, ready: bool, rates: Option<[f32; 3]>,
+    bias: Option<OdinBias>) -> MotionChoice {
     use crate::bigpicture::{steam_skin::SpPalette as P, steam_ui::primitives::{self, SpButtonKind}};
     let s = scale.min(screen.width() / 640.0).min(screen.height() / 500.0);
-    if !s.is_finite() || s <= 0.0 { return true; }
+    if !s.is_finite() || s <= 0.0 { return MotionChoice::Close; }
     let card = Rect::from_center_size(screen.center(), vec2(604.0, 468.0) * s);
     let chrome = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(t!("Test Odin gyro")), s);
     let inner = chrome.content_rect.shrink(16.0 * s);
     let close = Rect::from_min_max(pos2(inner.left(), inner.bottom() - (46.0 * s).max(paint::MIN_HIT_TARGET_PX)), inner.max);
     let p = ui.painter().with_clip_rect(inner);
-    let hint = paint::wrapped(&p, inner.min,
-        t!("Turn the handheld to move the target. This local test uses host timing and does not change game controls."),
+    let still = t!("Lay the handheld flat and still. Calibration only lasts for this test.");
+    let moving = t!("Turn the handheld to move the target. This local test uses host timing and does not change game controls.");
+    let primary = bias.map(bias_control);
+    let sampling = matches!(primary, Some((BiasAction::Cancel, ..)));
+    let hint = paint::wrapped(&p, inner.min, if sampling { still } else { moving },
         w::font(16.0 * s), P::HIGH_EMPHASIS, inner.width(), 4);
+    let status = match bias {
+        None => None,
+        Some(OdinBias::Idle) => Some(still.to_owned()),
+        Some(OdinBias::Waiting) => Some(t!("Waiting for steady samples…").to_owned()),
+        Some(OdinBias::Moving) => Some(t!("Motion detected. Keep the handheld still.").to_owned()),
+        Some(OdinBias::Sampling { collected, target }) =>
+            Some(t!("Calibrating {collected}/{target}", collected = collected, target = target)),
+        Some(OdinBias::Applied { offset_deg_s: [x, y, z] }) =>
+            Some(format!("{}   X {x:+.2}   Y {y:+.2}   Z {z:+.2}   °/s", t!("Test offset"))),
+    };
+    let status_top = close.top() - if status.is_some() { 58.0 * s } else { 0.0 };
     let field = Rect::from_min_max(pos2(inner.left(), hint.bottom() + 12.0 * s),
-        pos2(inner.right(), close.top() - 44.0 * s));
-    if !field.is_positive() { return true; }
+        pos2(inner.right(), status_top - 44.0 * s));
+    if field.height() < 48.0 * s || inner.width() < paint::MIN_HIT_TARGET_PX * 3.0 + 20.0 * s {
+        return MotionChoice::Close;
+    }
+    if let Some(status) = status {
+        paint::wrapped(&p, pos2(inner.left(), status_top), &status,
+            w::font(16.0 * s), P::HIGH_EMPHASIS, inner.width(), 2);
+    }
     p.rect_filled(field, paint::radius(4.0 * s), P::GREYNEUTRAL_6);
     let center = field.center();
     let radius = field.height().min(field.width()) * 0.46;
@@ -7404,10 +7456,41 @@ fn draw_odin_motion(ui: &Ui, focus: &mut crate::bigpicture::focus::Focus, screen
     } else { t!("No live gyro sample").to_owned() };
     paint::line(&p, pos2(center.x, field.bottom() + 21.0 * s), egui::Align2::CENTER_CENTER,
         &label, w::font(17.0 * s), P::HIGH_EMPHASIS, inner.width());
-    focus.current = Some(close_id);
-    let hit = primitives::sp_button(ui, focus, close_id, close, screen,
+    let primary_id = primary.map(|(_, key, _)| close_id.with(key));
+    let reset = matches!(bias, Some(OdinBias::Applied { .. })).then(|| close_id.with("reset"));
+    if focus.current.is_none() || (focus.current != primary_id && focus.current != reset
+        && focus.current != Some(close_id)) {
+        // Keep the primary action under the D-pad across Start/Cancel/Apply.
+        // An entry from the overview always lands on the safe Close button.
+        let primary_was_focused = ["start", "again", "cancel"].into_iter()
+            .any(|key| focus.current == Some(close_id.with(key)));
+        focus.current = Some(if primary_was_focused { primary_id.unwrap_or(close_id) } else { close_id });
+    }
+    let mut action = MotionChoice::Stay;
+    let mut end = close;
+    if let Some((command, key, caption)) = primary {
+        let gap = 10.0 * s;
+        let third = (close.width() - gap * 2.0) / 3.0;
+        end.min.x = close.right() - third;
+        let mut start = close;
+        start.max.x = if reset.is_some() { close.left() + third } else { end.left() - gap };
+        if primitives::sp_button(ui, focus, close_id.with(key), start, screen, None, caption,
+            SpButtonKind::Neutral, None, s).activated && ready {
+            action = MotionChoice::Bias(command);
+        }
+        if let Some(id) = reset {
+            let middle = start.translate(vec2(third + gap, 0.0));
+            if primitives::sp_button(ui, focus, id, middle, screen, None, t!("Reset"),
+                SpButtonKind::Neutral, None, s).activated && ready {
+                action = MotionChoice::Bias(BiasAction::Clear);
+            }
+        }
+    }
+    let hit = primitives::sp_button(ui, focus, close_id, end, screen,
         None, t!("Close"), SpButtonKind::Neutral, None, s);
-    chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) || (ready && hit.activated)
+    if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) || (ready && hit.activated) {
+        MotionChoice::Close
+    } else { action }
 }
 
 fn gyro_overview_state_label(status:&client::pads::GyroOverview,empty:bool)->&'static str{
@@ -8208,8 +8291,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         let live = !devices_changed && screen.is_positive() && odin_motion_surface(bp, ui, f, id)
             && picker.odin_motion.as_mut().is_some_and(|test| test.refresh(input_frame, login,
                 client::pads::odin_gyro_generation, client::pads::odin_gyro_sample));
-        let rates = picker.odin_motion.as_ref().and_then(|test| test.rates);
-        if !live || draw_odin_motion(ui, &mut bp.focus, screen, s, key(0), ready, rates) {
+        let mut close = !live;
+        if live && let Some(test) = picker.odin_motion.as_mut() {
+            let state = client::pads::odin_gyro_calibration(test.generation, BiasAction::Inspect);
+            let stable = test.inspect_bias(state);
+            match draw_odin_motion(ui, &mut bp.focus, screen, s, key(0), ready && stable, test.rates, state) {
+                MotionChoice::Stay => {}
+                MotionChoice::Close => close = true,
+                MotionChoice::Bias(command) => {
+                    // No optimistic state. Re-read the generation-bound result on the next frame.
+                    close = client::pads::odin_gyro_calibration(test.generation, command).is_none();
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if close {
             if !live { picker.overview_opener = None; }
             picker.back();
             bp.focus.take_press();
@@ -13122,7 +13218,7 @@ mod w25_native_card_tests {
                     focused: true, ..Default::default() }, |ui| {
                     focus.begin(ui, None, frame < 2);
                     dismissed |= draw_odin_motion(ui, &mut focus, view, s, close, frame != 0,
-                        (frame < 2).then_some([40.0, -60.0, 20.0]));
+                        (frame < 2).then_some([40.0, -60.0, 20.0]), None) == MotionChoice::Close;
                 });
                 out.textures_delta.clear();
                 assert_eq!(dismissed, frame == 1 || frame == 3);
@@ -13134,6 +13230,79 @@ mod w25_native_card_tests {
                         "X +40.0     Y -60.0     Z +20.0   °/s"
                     } else { t!("No live gyro sample") })));
             }
+        }
+    }
+
+    #[test]
+    fn w52_odin_test_calibration_requires_a_fresh_action_at_each_boundary() {
+        use crate::bigpicture::focus::{Dir, Focus};
+        let close = Id::new("motion-bias-close");
+        let applied = OdinBias::Applied { offset_deg_s: [0.12, -0.24, 0.33] };
+        let progress = OdinBias::Sampling { collected: 7, target: 12 };
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for s in [0.85, 1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut motion = OdinMotion::new(4, (1, 1), |_| {});
+            let mut frame = |state: OdinBias, dir: Option<Dir>, press: bool,
+                             touch: Option<(Id, bool)>| {
+                let mut events = Vec::new();
+                if let Some((id, pressed)) = touch {
+                    let pos = ctx.read_response(id).unwrap().rect.center();
+                    events.push(egui::Event::PointerMoved(pos));
+                    events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                        pressed, modifiers: egui::Modifiers::NONE });
+                }
+                motion.rates = Some([1.0; 3]);
+                let stable = motion.inspect_bias(Some(state));
+                assert_eq!(motion.rates.is_some(), stable);
+                let mut result = MotionChoice::Stay;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), events,
+                    focused: true, ..Default::default() }, |ui| {
+                    focus.begin(ui, dir, press);
+                    let ready = stable && !focus.moved;
+                    let choice = draw_odin_motion(ui, &mut focus, view, s, close, ready,
+                        motion.rates, Some(state));
+                    if choice != MotionChoice::Stay { result = choice; }
+                });
+                out.textures_delta.clear();
+                let primary = ctx.read_response(close.with(bias_control(state).1)).unwrap().rect;
+                let end = ctx.read_response(close).unwrap().rect;
+                assert!(view.contains_rect(primary) && view.contains_rect(end) && primary.right() < end.left());
+                assert!(primary.height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+                if matches!(state, OdinBias::Waiting | OdinBias::Moving | OdinBias::Sampling { .. }) {
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if !t.galley.elided && t.galley.text() == t!("Lay the handheld flat and still. Calibration only lasts for this test."))));
+                }
+                if state == applied {
+                    let reset = ctx.read_response(close.with("reset")).unwrap().rect;
+                    assert!(primary.right() < reset.left() && reset.right() < end.left());
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if !t.galley.elided && t.galley.text().contains("X +0.12   Y -0.24   Z +0.33"))));
+                }
+                result
+            };
+            use MotionChoice::{Stay, Bias};
+            assert_eq!(frame(OdinBias::Idle, None, true, None), Stay);
+            assert_eq!(frame(OdinBias::Idle, Some(Dir::Left), false, None), Stay);
+            assert_eq!(frame(OdinBias::Idle, None, true, None), Bias(BiasAction::Start));
+            assert_eq!(frame(OdinBias::Waiting, None, true, None), Stay);
+            assert_eq!(frame(OdinBias::Moving, None, true, None), Bias(BiasAction::Cancel));
+            assert_eq!(frame(OdinBias::Idle, None, false, None), Stay);
+            let tap = |key: &'static str, down| Some((close.with(key), down));
+            assert_eq!(frame(OdinBias::Idle, None, false, tap("start", true)), Stay);
+            assert_eq!(frame(OdinBias::Idle, None, false, tap("start", false)), Bias(BiasAction::Start));
+            assert_eq!(frame(progress, None, false, None), Stay);
+            assert_eq!(frame(progress, None, false, tap("cancel", true)), Stay);
+            assert_eq!(frame(applied, None, false, tap("cancel", false)), Stay);
+            assert_eq!(frame(applied, None, false, tap("again", true)), Stay);
+            assert_eq!(frame(applied, None, false, tap("again", false)), Bias(BiasAction::Start));
+            assert_eq!(frame(progress, None, false, None), Stay);
+            assert_eq!(frame(progress, None, false, tap("cancel", true)), Stay);
+            assert_eq!(frame(progress, None, false, tap("cancel", false)), Bias(BiasAction::Cancel));
+            assert_eq!(frame(applied, None, true, None), Stay);
+            assert_eq!(frame(applied, Some(Dir::Right), false, None), Stay);
+            assert_eq!(frame(applied, None, true, None), Bias(BiasAction::Clear));
         }
     }
 
