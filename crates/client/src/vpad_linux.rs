@@ -4,6 +4,7 @@ use std::{
     fs::{File, OpenOptions},
     io,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    time::{Duration, Instant},
 };
 
 const U: u32 = b'U' as u32;
@@ -78,10 +79,113 @@ fn feedback_read_result(n: isize, error: Option<io::Error>) -> Result<FeedbackRe
     }
 }
 
+const FF_SLOTS: usize = 16;
+// The unchanged physical feedback consumer sends a 30s command for nonzero
+// strengths. Refresh only a still-live composite before that command expires.
+const RUMBLE_REFRESH: Duration = Duration::from_secs(20);
+type Motors = (u16, u16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RumbleEffect {
+    motors: Motors,
+    delay_ms: u16,
+    length_ms: u16,
+}
+
+impl RumbleEffect {
+    // One repeat is a delay then a finite active interval. Compute the phase
+    // using elapsed time and the actual positive EV_FF count, not a loop,
+    // allocation, wall clock, or an arbitrary 30s actuator duration.
+    fn active_at(self, count: u32, elapsed: Duration) -> Option<bool> {
+        if count == 0 || self.length_ms == 0 { return None; }
+        let delay = u128::from(self.delay_ms);
+        let cycle = delay + u128::from(self.length_ms);
+        let elapsed = elapsed.as_millis();
+        if elapsed >= cycle * u128::from(count) { return None; }
+        Some(elapsed % cycle >= delay)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RumblePlay {
+    start: Instant,
+    count: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RumbleSlot {
+    uploaded: Option<RumbleEffect>,
+    play: Option<RumblePlay>,
+}
+
+#[derive(Default)]
+struct RumbleSchedule {
+    slots: [RumbleSlot; FF_SLOTS],
+    published: Motors,
+    last_publish: Option<Instant>,
+}
+
+impl RumbleSchedule {
+    fn upload(&mut self, id: usize, effect: RumbleEffect) {
+        if let Some(slot) = self.slots.get_mut(id) {
+            // Replacing an ID never inherits the old generation's timer.
+            *slot = RumbleSlot { uploaded: Some(effect), play: None };
+        }
+    }
+
+    fn erase(&mut self, id: usize) {
+        if let Some(slot) = self.slots.get_mut(id) {
+            *slot = RumbleSlot::default();
+        }
+    }
+
+    fn play(&mut self, id: usize, count: i32, now: Instant) {
+        if let Some(slot) = self.slots.get_mut(id) {
+            slot.play = (count > 0 && slot.uploaded.is_some_and(|e| e.length_ms > 0))
+                .then(|| RumblePlay { start: now, count: count as u32 });
+        }
+    }
+
+    // Effect cancellation is individual; neutralization/reconnect retire
+    // every timer/definition. Preserve the last published vector until the
+    // next poll can emit zero, unless the caller's reset owns the motor stop.
+    fn retire(&mut self) {
+        self.slots.fill(RumbleSlot::default());
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn output(&mut self, now: Instant) -> Option<Motors> {
+        let mut composite: Motors = (0, 0);
+        for slot in &mut self.slots {
+            let (Some(effect), Some(play)) = (slot.uploaded, slot.play) else { continue; };
+            let active = now.checked_duration_since(play.start)
+                .and_then(|elapsed| effect.active_at(play.count, elapsed));
+            match active {
+                None => slot.play = None, // expired; cannot resurrect on a subsequent poll
+                Some(false) => {}
+                Some(true) => {
+                    composite.0 = composite.0.saturating_add(effect.motors.0);
+                    composite.1 = composite.1.saturating_add(effect.motors.1);
+                }
+            }
+        }
+        let refresh = composite != (0, 0) && self.last_publish
+            .and_then(|at| now.checked_duration_since(at))
+            .is_some_and(|age| age >= RUMBLE_REFRESH);
+        if composite == self.published && !refresh { return None; }
+        self.published = composite;
+        self.last_publish = Some(now);
+        Some(composite)
+    }
+}
+
 pub struct VirtualXboxPad {
     file: File,
     previous: Option<VirtualPadState>,
-    effects: [(u16, u16); 16],
+    effects: RumbleSchedule,
 }
 
 impl VirtualXboxPad {
@@ -114,7 +218,7 @@ impl VirtualXboxPad {
         for (dst, src) in dev.name.iter_mut().zip(b"Microsoft X-Box 360 pad") {
             *dst = *src as _;
         }
-        dev.ff_effects_max = 16;
+        dev.ff_effects_max = FF_SLOTS as _;
         for axis in AXES {
             enable(103, axis)?;
             let i = usize::from(axis);
@@ -129,7 +233,7 @@ impl VirtualXboxPad {
         Ok(Self {
             file,
             previous: None, // First observation must write a complete current state.
-            effects: [(0, 0); 16],
+            effects: RumbleSchedule::default(),
         })
     }
     pub fn update(&mut self, state: VirtualPadState) -> Result<(), String> {
@@ -172,11 +276,17 @@ impl VirtualXboxPad {
     /// triggers centered/zeroed) to `/dev/uinput`, bypassing the delta cache so
     /// no button or axis stays stuck across suspend/resume boundaries.
     pub fn flush_neutral(&mut self) -> Result<(), String> {
+        self.effects.retire();
         self.previous = None;
         self.update(VirtualPadState::default())
     }
     pub fn poll_rumble(&mut self) -> Option<(u16, u16)> {
-        self.poll_rumble_checked().ok().flatten()
+        match self.poll_rumble_checked() {
+            Ok(motors) => motors,
+            // The legacy unchecked caller cannot consume a link error; never
+            // leave a previously emitted nonzero vector on its old timer.
+            Err(_) => self.effects.output(Instant::now()),
+        }
     }
 
     // A nonblocking empty queue is normal; EOF, partial records and real
@@ -196,29 +306,43 @@ impl VirtualXboxPad {
     }
 
     pub(crate) fn poll_rumble_checked(&mut self) -> Result<Option<(u16, u16)>, String> {
-        for _ in 0..32 {
-            let Some(ev) = self.read_feedback()? else { return Ok(None); };
-            if let Some(motors) = self.handle_feedback(ev)? { return Ok(Some(motors)); }
+        let drained = (|| {
+            for _ in 0..32 {
+                let Some(ev) = self.read_feedback()? else { break; };
+                self.handle_feedback(ev, Instant::now())?;
+            }
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = drained {
+            self.effects.retire();
+            return Err(error);
         }
-        Ok(None)
+        // An empty nonblocking read does not mean the motors stay unchanged:
+        // delay starts, repeat gaps and deadlines are clock-driven too.
+        Ok(self.effects.output(Instant::now()))
     }
 
     /// Discard old connection effects without forwarding them. A grace-window
     /// handle is reusable only after a bounded drain to an actual empty queue,
     /// not after an arbitrary prefix of queued feedback.
     pub(crate) fn reset_feedback(&mut self) -> Result<(), String> {
-        self.effects.fill((0, 0));
-        for _ in 0..128 {
-            let Some(ev) = self.read_feedback()? else {
-                self.effects.fill((0, 0));
-                return Ok(());
-            };
-            let _ = self.handle_feedback(ev)?;
-        }
-        Err("virtual pad feedback queue did not drain".into())
+        self.effects.reset();
+        let result = (|| {
+            for _ in 0..128 {
+                let Some(ev) = self.read_feedback()? else { return Ok(()); };
+                // Acknowledge kernel upload/erase but never publish an old
+                // connection's composite, including delayed plays.
+                self.handle_feedback(ev, Instant::now())?;
+            }
+            Err("virtual pad feedback queue did not drain".into())
+        })();
+        // Old uploaded definitions and timers must be gone even if draining
+        // failed. The caller retains its existing motor/lease retirement.
+        self.effects.reset();
+        result
     }
 
-    fn handle_feedback(&mut self, ev: input_event) -> Result<Option<(u16, u16)>, String> {
+    fn handle_feedback(&mut self, ev: input_event, now: Instant) -> Result<(), String> {
         let fd = self.file.as_raw_fd();
         match (ev.type_, ev.code) {
             (EV_UINPUT, 1) => {
@@ -226,36 +350,38 @@ impl VirtualXboxPad {
                 up.request_id = ev.value as u32;
                 checked(unsafe { libc::ioctl(fd, _IOWR::<uinput_ff_upload>(U, 200), &raw mut up) })
                     .map_err(|e|e.to_string())?;
-                up.retval = -libc::EINVAL;
-                if up.effect.type_ == FF_RUMBLE
-                    && let Some(entry) = self.effects.get_mut(up.effect.id as usize)
-                {
+                let id = up.effect.id as usize;
+                let effect = if up.effect.type_ == FF_RUMBLE && id < FF_SLOTS {
                     // libc represents the kernel union as a suitably aligned integer array.
-                    let effect = unsafe { &*up.effect.u.as_ptr().cast::<libc::ff_rumble_effect>() };
-                    *entry = (effect.strong_magnitude, effect.weak_magnitude);
-                    up.retval = 0;
-                }
+                    let rumble = unsafe { &*up.effect.u.as_ptr().cast::<libc::ff_rumble_effect>() };
+                    Some(RumbleEffect {
+                        motors: (rumble.strong_magnitude, rumble.weak_magnitude),
+                        delay_ms: up.effect.replay.delay,
+                        length_ms: up.effect.replay.length,
+                    })
+                } else { None };
+                up.retval = if effect.is_some() { 0 } else { -libc::EINVAL };
                 checked(unsafe { libc::ioctl(fd, _IOW::<uinput_ff_upload>(U, 201), &raw const up) })
                     .map_err(|e|e.to_string())?;
+                if let Some(effect) = effect { self.effects.upload(id, effect); }
             }
             (EV_UINPUT, 2) => {
                 let mut erase: uinput_ff_erase = unsafe { std::mem::zeroed() };
                 erase.request_id = ev.value as u32;
                 checked(unsafe { libc::ioctl(fd, _IOWR::<uinput_ff_erase>(U, 202), &raw mut erase) })
                     .map_err(|e|e.to_string())?;
-                erase.retval = if let Some(entry) = self.effects.get_mut(erase.effect_id as usize) {
-                    *entry = (0, 0);
-                    0
-                } else { -libc::EINVAL };
+                let id = erase.effect_id as usize;
+                erase.retval = if id < FF_SLOTS { 0 } else { -libc::EINVAL };
                 checked(unsafe { libc::ioctl(fd, _IOW::<uinput_ff_erase>(U, 203), &raw const erase) })
                     .map_err(|e|e.to_string())?;
+                if id < FF_SLOTS { self.effects.erase(id); }
             }
-            (EV_FF, id) if (id as usize) < self.effects.len() => {
-                return Ok(Some(if ev.value > 0 { self.effects[id as usize] } else { (0, 0) }));
+            (EV_FF, id) if (id as usize) < FF_SLOTS => {
+                self.effects.play(id as usize, ev.value, now);
             }
             _ => {}
         }
-        Ok(None)
+        Ok(())
     }
 }
 
@@ -330,6 +456,7 @@ fn write_records<T>(file: &File, records: &[T]) -> io::Result<()> {
 
 impl Drop for VirtualXboxPad {
     fn drop(&mut self) {
+        self.effects.retire();
         unsafe { libc::ioctl(self.file.as_raw_fd(), _IO(U, 2)) };
     }
 }
@@ -337,6 +464,122 @@ impl Drop for VirtualXboxPad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn effect(low: u16, high: u16, delay_ms: u16, length_ms: u16) -> RumbleEffect {
+        RumbleEffect { motors: (low, high), delay_ms, length_ms }
+    }
+
+    #[test]
+    fn w52_rumble_short_pulse_expires_on_empty_poll_at_exclusive_deadline() {
+        let mut schedule = RumbleSchedule::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        schedule.upload(0, effect(900, 250, 0, 80));
+        assert_eq!(schedule.output(t), None); // upload is not play
+        schedule.play(0, 1, t);
+        assert_eq!(schedule.output(t), Some((900, 250)));
+        assert_eq!(schedule.output(at(79)), None);
+        assert_eq!(schedule.output(at(80)), Some((0, 0))); // no EV_FF stop needed
+        assert_eq!(schedule.output(at(81)), None);
+        assert!(schedule.slots[0].play.is_none());
+    }
+
+    #[test]
+    fn w52_rumble_repeats_own_delay_gaps_and_exact_final_end() {
+        let mut schedule = RumbleSchedule::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        schedule.upload(1, effect(10, 20, 30, 80));
+        schedule.play(1, 2, t);
+        for (ms, expected) in [
+            (0, None), (29, None), (30, Some((10, 20))), (109, None),
+            (110, Some((0, 0))), (139, None), (140, Some((10, 20))),
+            (219, None), (220, Some((0, 0))), (221, None),
+        ] {
+            assert_eq!(schedule.output(at(ms)), expected, "at {ms}ms");
+        }
+        let extreme = effect(1, 1, u16::MAX, u16::MAX);
+        let count = i32::MAX as u32;
+        let total = 2 * u64::from(u16::MAX) * u64::from(count);
+        assert_eq!(extreme.active_at(count, Duration::from_millis(total - 1)), Some(true));
+        assert_eq!(extreme.active_at(count, Duration::from_millis(total)), None);
+        assert_eq!(effect(1, 1, 0, 0).active_at(count, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn w52_rumble_overlap_saturates_channels_and_stop_erase_only_own_slot() {
+        let mut schedule = RumbleSchedule::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        schedule.upload(0, effect(60_000, 500, 0, 200));
+        schedule.upload(15, effect(10_000, 40_000, 20, 80));
+        schedule.play(0, 1, t);
+        schedule.play(15, 1, t);
+        assert_eq!(schedule.output(t), Some((60_000, 500)));
+        assert_eq!(schedule.output(at(20)), Some((u16::MAX, 40_500)));
+        schedule.play(0, 0, at(30));
+        assert_eq!(schedule.output(at(30)), Some((10_000, 40_000)));
+        schedule.play(0, 1, at(40)); // restart this ID independently
+        assert_eq!(schedule.output(at(40)), Some((u16::MAX, 40_500)));
+        schedule.erase(15);
+        assert_eq!(schedule.output(at(50)), Some((60_000, 500)));
+        schedule.play(15, 1, at(60)); // erased ID cannot play
+        assert_eq!(schedule.output(at(60)), None);
+        assert_eq!(schedule.output(at(240)), Some((0, 0)));
+    }
+
+    #[test]
+    fn w52_rumble_reupload_zero_length_invalid_slot_and_retirement_never_resurrect() {
+        let mut schedule = RumbleSchedule::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        schedule.upload(16, effect(65535, 65535, 0, 80));
+        schedule.play(16, 1, t);
+        schedule.play(10, 1, t); // absent upload
+        assert_eq!(schedule.output(t), None);
+        schedule.upload(3, effect(100, 200, 0, 80));
+        schedule.play(3, 1, t);
+        assert_eq!(schedule.output(t), Some((100, 200)));
+        schedule.upload(3, effect(300, 400, 25, 10)); // retires old play
+        assert_eq!(schedule.output(at(5)), Some((0, 0)));
+        schedule.play(3, 1, at(6));
+        assert_eq!(schedule.output(at(30)), None);
+        assert_eq!(schedule.output(at(31)), Some((300, 400)));
+        schedule.retire(); // explicit neutralization / link-error
+        assert_eq!(schedule.output(at(32)), Some((0, 0)));
+        schedule.play(3, 2, at(33)); // retired upload absent
+        assert_eq!(schedule.output(at(100)), None);
+        schedule.upload(4, effect(1, 2, 0, 0)); // zero-length cannot latch
+        schedule.play(4, i32::MAX, at(100));
+        assert_eq!(schedule.output(at(100)), None);
+        schedule.upload(5, effect(22, 33, 50, 100));
+        schedule.play(5, 2, at(101));
+        schedule.reset(); // grace-window reconnect after caller's motor stop
+        assert_eq!(schedule.output(at(151)), None);
+        schedule.play(5, 1, at(151));
+        assert_eq!(schedule.output(at(300)), None);
+    }
+
+    #[test]
+    fn w52_rumble_refresh_only_while_proved_active_and_no_ordinary_no_event_churn() {
+        let mut schedule = RumbleSchedule::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        schedule.upload(0, effect(1000, 500, 0, 65_535));
+        schedule.play(0, 1, t);
+        assert_eq!(schedule.output(t), Some((1000, 500)));
+        assert_eq!(schedule.output(at(19_999)), None);
+        assert_eq!(schedule.output(at(20_000)), Some((1000, 500)));
+        assert_eq!(schedule.output(at(40_000)), Some((1000, 500)));
+        assert_eq!(schedule.output(at(60_000)), Some((1000, 500)));
+        assert_eq!(schedule.output(at(65_535)), Some((0, 0)));
+        assert_eq!(schedule.output(at(90_000)), None);
+        // Retiring an inactive delayed repeat cannot later activate it.
+        schedule.upload(8, effect(1, 2, 50, 80));
+        schedule.play(8, 3, at(90_001));
+        schedule.play(8, -1, at(90_025));
+        assert_eq!(schedule.output(at(90_100)), None);
+    }
+
     #[test]
     fn w52_vpad_feedback_empty_is_not_backend_loss() {
         assert_eq!(feedback_read_result(size_of::<input_event>() as isize,None),Ok(FeedbackRead::Record));

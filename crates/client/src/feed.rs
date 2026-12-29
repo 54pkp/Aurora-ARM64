@@ -102,45 +102,64 @@ pub struct RecordIdentity {
     action: String,
 }
 
-fn positive_id(value: &str) -> Option<u64> {
+fn decimal_id(value: &str) -> Option<u64> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    value.parse::<u64>().ok().filter(|id| *id != 0)
+    value.parse::<u64>().ok()
+}
+
+fn positive_id(value: &str) -> Option<u64> {
+    decimal_id(value).filter(|id| *id != 0)
 }
 
 impl Post {
     // Only resource-shaped links emitted by the parsed source. Generic app
     // links and arbitrary images are not record identities.
-    fn record_resource(&self) -> Option<String> {
+    fn record_resource(&self) -> Option<(String, model::AppId)> {
         let url = reqwest::Url::parse(&self.url).ok()?;
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
             || url.port().is_some() {
             return None;
         }
         let parts: Vec<_> = url.path().trim_end_matches('/').split('/').skip(1).collect();
-        let app_matches = |part: &str| positive_id(part)
-            .is_some_and(|id| self.app_id == 0 || id == u64::from(self.app_id));
+        // Numeric URL IDs identify resources, not their textual spelling.
+        // Resolve an explicit AppID even when a page omitted its metadata.
+        // A contradictory or overflowing AppID cannot witness an identity.
+        let linked_app = |part: &str| positive_id(part)
+            .and_then(|id| model::AppId::try_from(id).ok())
+            .filter(|&id| self.app_id == 0 || id == self.app_id);
         let community = url.host_str() == Some("steamcommunity.com");
         let store = url.host_str() == Some("store.steampowered.com");
         let resource = match (self.kind, parts.as_slice()) {
-            (PostKind::Status, ["profiles", owner, "status", id]) if community
-                && positive_id(owner).is_some_and(|n| self.author == 0 || self.author == n)
-                && positive_id(id).is_some() => format!("status/profile/{owner}/{id}"),
-            (PostKind::Status, ["id", owner, "status", id]) if community
-                && !owner.is_empty() && positive_id(id).is_some() => format!("status/id/{owner}/{id}"),
-            (PostKind::Review, ["profiles", owner, "recommended", app]) if community
-                && positive_id(owner).is_some_and(|n| self.author == 0 || self.author == n)
-                && app_matches(app) => format!("review/profile/{owner}/{app}"),
-            (PostKind::Review, ["id", owner, "recommended", app]) if community
-                && !owner.is_empty() && app_matches(app) => format!("review/id/{owner}/{app}"),
-            (PostKind::Announcement, ["news", "app", app, "view", id]) if store
-                && app_matches(app) && positive_id(id).is_some() => format!("news/{app}/{id}"),
-            (PostKind::Announcement, ["ogg", app, "announcements", "detail", id]) if community
-                && app_matches(app) && positive_id(id).is_some() => format!("announcement/ogg/{app}/{id}"),
-            (PostKind::Announcement, ["games", group, "announcements", "detail", id]) if community
-                && !group.is_empty() && positive_id(id).is_some() => format!("announcement/games/{group}/{id}"),
-            (PostKind::Discussion, ["app", app, "discussions", forum, id]) if community
-                && app_matches(app) && forum.parse::<u64>().is_ok()
-                && positive_id(id).is_some() => format!("discussion/{app}/{forum}/{id}"),
+            (PostKind::Status, ["profiles", owner, "status", id]) if community => {
+                let owner = positive_id(owner).filter(|&n| self.author == 0 || self.author == n)?;
+                (format!("status/profile/{owner}/{}", positive_id(id)?), self.app_id)
+            }
+            (PostKind::Status, ["id", owner, "status", id]) if community && !owner.is_empty() =>
+                (format!("status/id/{owner}/{}", positive_id(id)?), self.app_id),
+            (PostKind::Review, ["profiles", owner, "recommended", app]) if community => {
+                let owner = positive_id(owner).filter(|&n| self.author == 0 || self.author == n)?;
+                let app = linked_app(app)?;
+                (format!("review/profile/{owner}/{app}"), app)
+            }
+            (PostKind::Review, ["id", owner, "recommended", app]) if community && !owner.is_empty() => {
+                let app = linked_app(app)?;
+                (format!("review/id/{owner}/{app}"), app)
+            }
+            (PostKind::Announcement, ["news", "app", app, "view", id]) if store => {
+                let app = linked_app(app)?;
+                (format!("news/{app}/{}", positive_id(id)?), app)
+            }
+            (PostKind::Announcement, ["ogg", app, "announcements", "detail", id]) if community => {
+                let app = linked_app(app)?;
+                (format!("announcement/ogg/{app}/{}", positive_id(id)?), app)
+            }
+            (PostKind::Announcement, ["games", group, "announcements", "detail", id])
+                if community && !group.is_empty() =>
+                (format!("announcement/games/{group}/{}", positive_id(id)?), self.app_id),
+            (PostKind::Discussion, ["app", app, "discussions", forum, id]) if community => {
+                let app = linked_app(app)?;
+                (format!("discussion/{app}/{}/{}", decimal_id(forum)?, positive_id(id)?), app)
+            }
             (PostKind::Screenshot | PostKind::Artwork | PostKind::Video | PostKind::Workshop | PostKind::Guide,
                 ["sharedfiles", "filedetails"]) if community => {
                 let mut ids = url.query_pairs().filter(|(key, _)| key == "id");
@@ -149,7 +168,7 @@ impl Post {
                 if ids.next().is_some() || (self.file_id != 0 && self.file_id != id) {
                     return None;
                 }
-                format!("sharedfile/{id}")
+                (format!("sharedfile/{id}"), 0)
             }
             _ => return None,
         };
@@ -166,8 +185,9 @@ impl Post {
         if !matches!(self.kind, PostKind::Status | PostKind::Announcement) {
             return None;
         }
+        let (resource, app) = self.record_resource()?;
         Some(RecordIdentity {
-            resource: self.record_resource()?, app: self.app_id,
+            resource, app,
             actor: self.author, when: self.when.clone(), action: self.action.clone(),
         })
     }
@@ -175,8 +195,9 @@ impl Post {
     /// Stable resource witness for community cards. No title or image-only
     /// fallback, and no claim that unrelated feed scopes represent one visit.
     pub fn community_record_identity(&self) -> Option<RecordIdentity> {
+        let (resource, app) = self.record_resource()?;
         Some(RecordIdentity {
-            resource: self.record_resource()?, app: self.app_id, actor: 0,
+            resource, app, actor: 0,
             when: String::new(), action: String::new(),
         })
     }
@@ -207,6 +228,56 @@ impl Post {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn w52_feed_numeric_links_dedup_only_proven_same_resource_across_pages() {
+    let item = |app, url: &str| Post { kind: PostKind::Announcement, app_id: app,
+        title: "same title".into(), when: "same source day".into(), action: "posted".into(),
+        url: url.into(), ..Default::default() };
+    let first = item(42, "https://store.steampowered.com/news/app/42/view/101");
+    let pinned = item(0, "https://store.steampowered.com/news/app/00042/view/000101/?l=french");
+    let other = item(42, "https://store.steampowered.com/news/app/42/view/102");
+    let mismatch = item(43, "https://store.steampowered.com/news/app/42/view/101");
+    let overflow = item(0, "https://store.steampowered.com/news/app/4294967296/view/101");
+    let announcement = item(42, "https://steamcommunity.com/ogg/42/announcements/detail/101");
+    assert_eq!(first.community_record_identity(), pinned.community_record_identity());
+    assert_eq!(first.activity_record_identity(), pinned.activity_record_identity());
+    assert_ne!(first.community_record_identity(), other.community_record_identity());
+    assert_ne!(first.community_record_identity(), announcement.community_record_identity(),
+        "event and announcement namespaces need explicit source linkage");
+    assert!(mismatch.community_record_identity().is_none());
+    assert!(overflow.community_record_identity().is_none());
+    let mut later_day = pinned;
+    later_day.when = "another day".into();
+    assert_ne!(first.activity_record_identity(), later_day.activity_record_identity());
+
+    let file = |app| Post { kind: PostKind::Screenshot, app_id: app, file_id: 7,
+        url: "https://steamcommunity.com/sharedfiles/filedetails/?id=7".into(),
+        ..Default::default() };
+    assert_eq!(file(42).community_record_identity(), file(0).community_record_identity());
+    assert!(file(42).activity_record_identity().is_none());
+}
+
+#[test]
+fn w52_feed_review_offsets_and_details_timestamp_do_not_wrap_or_replace_localized_titles() {
+    assert_eq!(review_page_offset(0), Ok(0));
+    assert_eq!(review_page_offset(1), Ok(0));
+    assert_eq!(review_page_offset(2), Ok(3));
+    assert_eq!(review_page_offset(u32::MAX / 3 + 1), Ok(u32::MAX));
+    assert!(review_page_offset(u32::MAX / 3 + 2).is_err());
+    assert!(review_page_offset(u32::MAX).is_err());
+    let mut post = Post { title: "Current locale".into(), ..Default::default() };
+    fill_from_details(&mut post, 42, 5, "Old locale", u64::MAX);
+    assert_eq!(post.title, "Current locale");
+    assert_eq!(post.time, 0);
+    fill_from_details(&mut post, 42, 5, "Other title", u64::from(u32::MAX));
+    assert_eq!(post.time, u64::from(u32::MAX));
+    assert_eq!(post.title, "Current locale");
+    post.title = "  ".into();
+    fill_from_details(&mut post, 42, 5, "Current fallback", 101);
+    assert_eq!(post.title, "Current fallback");
+    assert_eq!(post.time, u64::from(u32::MAX), "do not replace known source time");
+}
 
 /// Sections of the community-wide feed, as on Steam's community home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -279,6 +350,10 @@ pub async fn activity(web: &Web, me: SteamId, start: u64, language: &str) -> Res
     Ok(feed)
 }
 
+fn review_page_offset(page: u32) -> Result<u32, String> {
+    (page.max(1) - 1).checked_mul(3).ok_or_else(|| "Invalid review page".into())
+}
+
 /// A page of Steam's community-wide feed, or of one game's hub.
 pub async fn explore(web: &Web, q: &ExploreQuery) -> Result<Feed, String> {
     let page = q.page.max(1).to_string();
@@ -299,7 +374,7 @@ pub async fn explore(web: &Web, q: &ExploreQuery) -> Result<Feed, String> {
         for counter in ["screenshotspage", "videospage", "artpage", "allguidepage", "webguidepage", "integratedguidepage", "discussionspage", "workshopitemspage", "readytouseitemspage", "mtxitemspage", "itemspage"] {
             url.query_pairs_mut().append_pair(counter, &page);
         }
-        url.query_pairs_mut().append_pair("userreviewsoffset", &((q.page.max(1) - 1) * 3).to_string());
+        url.query_pairs_mut().append_pair("userreviewsoffset", &review_page_offset(q.page)?.to_string());
     }
     let body = crate::market::page(web, url.as_str()).await?;
     Ok(Feed { posts: parse_explore(&body), next: 0 })
@@ -313,10 +388,14 @@ pub fn fill_from_details(p: &mut Post, creator: SteamId, file_type: u32, title: 
     if p.author == 0 {
         p.author = creator;
     }
-    if p.title.is_empty() {
+    // Details may fill missing display fields, never replace a nonblank
+    // title on a page already localized to the current request.
+    if p.title.trim().is_empty() && !title.trim().is_empty() {
         p.title = title.to_string();
     }
-    if p.time == 0 {
+    // PublishedFileDetails time_created is uint32; an out-of-range
+    // synthetic/malformed value is not a timestamp witness.
+    if p.time == 0 && u32::try_from(created).is_ok() {
         p.time = created;
     }
     let kind = match file_type {

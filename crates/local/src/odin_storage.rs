@@ -3,6 +3,7 @@
 //! Linux probes are blocking: run on discovery, user action or mount change,
 //! never in a render loop. Do not substitute a parent path or another library.
 
+pub use crate::storage_breakdown::VolumeCapacity;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -169,6 +170,16 @@ impl LibraryId {
             && self.apps_device.is_some() && self.apps_device == other.apps_device
     }
 
+    /// A capacity domain is a live mount, not a root pathname or the rename
+    /// domain of an individual Btrfs subvolume. Never use this key for writes.
+    pub(crate) fn accounting_mount(&self) -> Option<(String, u64, Option<u64>, PathBuf)> {
+        (self.check_requested_location(&self.root).is_ok()
+            && !self.boot.is_empty() && self.mount != 0
+            && (self.can_restore() || (self.session_only && self.unique_mount.is_none()))
+            && self.apps_device.is_some())
+            .then(|| (self.boot.clone(), self.mount, self.unique_mount, self.mount_point.clone()))
+    }
+
     /// Kernels without unique mount IDs can recycle a legacy mount ID.
     /// Require an explicit selection on restoring persisted jobs in that case.
     pub fn can_restore(&self) -> bool {
@@ -216,6 +227,25 @@ fn rename_budget_and_language_target_require_the_reviewed_volume() {
     #[cfg(unix)]
     assert!(LibraryId { canonical: root.join("home/internal"), mount_point: root.into(), ..id }
         .check_requested_location(&lib).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_accounting_mount_is_not_root_or_rename_domain() {
+    let root = Path::new(if cfg!(windows) { "X:/" } else { "/" }).join("run/media/Card");
+    let first = root.join("A");
+    let second = root.join("B");
+    let a = LibraryId { root: first.clone(), canonical: first, boot: "boot".into(),
+        mount: 20, unique_mount: Some(67), session_only: false, mount_point: root,
+        device: 17, root_inode: 1, apps_inode: 2, apps_device: Some(17) };
+    let b = LibraryId { root: second.clone(), canonical: second,
+        root_inode: 3, apps_inode: 4, apps_device: Some(87), ..a.clone() };
+    assert!(a.accounting_mount().is_some());
+    assert_eq!(a.accounting_mount(), b.accounting_mount());
+    assert!(!a.shares_rename_domain(&b));
+    assert_ne!(a.accounting_mount(), LibraryId { unique_mount: Some(68), ..b.clone() }.accounting_mount());
+    assert_ne!(a.accounting_mount(), LibraryId { boot: "other".into(), ..b.clone() }.accounting_mount());
+    assert_eq!(LibraryId { unique_mount: None, session_only: false, ..b }.accounting_mount(), None);
 }
 
 #[cfg(test)]

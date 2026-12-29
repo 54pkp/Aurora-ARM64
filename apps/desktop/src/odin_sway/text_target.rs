@@ -62,6 +62,7 @@ fn keyboard_view(node: &Value, demo: bool, app: Option<u32>) -> Option<View> {
     };
     if !matches!(node["type"].as_str(), Some("con" | "floating_con"))
         || !matches!(node["fullscreen_mode"].as_u64(), Some(0..=2))
+        || (shell == TargetShell::Wayland && focus::is_transient_or_placeholder_focus(node))
         || node["visible"] == false || node["sticky"] == true
         || node["scratchpad_state"].as_str().is_some_and(|v| v != "none")
         || [node["app_id"].as_str(), node["window_properties"]["class"].as_str()]
@@ -81,6 +82,10 @@ fn keyboard_view(node: &Value, demo: bool, app: Option<u32>) -> Option<View> {
 }
 
 fn focused_app(tree: &Value, demo: bool, app: Option<u32>) -> Option<View> {
+    focused_app_and_workspace(tree, demo, app).map(|(view, _)| view)
+}
+
+fn focused_app_and_workspace(tree: &Value, demo: bool, app: Option<u32>) -> Option<(View, Option<u64>)> {
     // An invalid second focused client makes the seat ambiguous too.
     let mut leaves = Vec::new();
     let mut nodes = vec![tree];
@@ -93,7 +98,15 @@ fn focused_app(tree: &Value, demo: bool, app: Option<u32>) -> Option<View> {
             nodes.extend(node[list].as_array().into_iter().flatten());
         }
     }
-    leaves.pop().flatten()
+    let view = leaves.pop().flatten()?;
+    let workspace = if view.shell == TargetShell::Wayland {
+        let (seat, scene) = focus::focused_native_view(tree)?;
+        if seat.id != view.con || seat.pid != view.pid { return None; }
+        scene.workspace
+    } else {
+        None
+    };
+    Some((view, workspace))
 }
 
 /// Layer configure units relative to the output actually entered by the surface.
@@ -341,7 +354,7 @@ impl Session {
         let mut socket = self.connect(&self.path).await?;
         let tree = ipc::window_tree(&mut socket).await?;
         let app = match self.owner { Owner::Game(id) => Some(id), _ => None };
-        let v = focused_app(&tree, matches!(self.owner, Owner::Demo), app)
+        let (v, native_workspace) = focused_app_and_workspace(&tree, matches!(self.owner, Owner::Demo), app)
             .ok_or("no unique focused game window")?;
         // A container/PID pair alone cannot distinguish two X11 clients
         // replaced in place. Keep geometry/focus discovery separate from
@@ -359,7 +372,7 @@ impl Session {
             return Err("wrong input owner".into());
         }
         if process_start(v.pid) != Some(started) { return Err("input process changed".into()); }
-        Ok(OwnedWindow { view: v, started })
+        Ok(OwnedWindow { view: v, started, native_workspace })
     }
 }
 
@@ -367,6 +380,7 @@ impl Session {
 struct OwnedWindow {
     view: View,
     started: u64,
+    native_workspace: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,12 +464,12 @@ fn owned_window_switch(
         if v.pid == std::process::id() && shell == TargetShell::Wayland
             && node["type"] == "con" && node["app_id"] == "SteamInRust"
         {
-            if home.replace(OwnedWindow { view, started: 0 }).is_some() { return None; }
+            if home.replace(OwnedWindow { view, started: 0, native_workspace: None }).is_some() { return None; }
         } else {
             let Some(role) = focus::surface_role(node) else { continue };
             if focus::steam_app_id(node).is_some_and(|id| id != app_id) { continue; }
             let Some(stamp) = started(v.pid) else { continue };
-            windows.push((OwnedWindow { view, started: stamp }, role));
+            windows.push((OwnedWindow { view, started: stamp, native_workspace: None }, role));
         }
         if node["fullscreen_mode"] == 1 && release.replace(v).is_some() { return None; }
     }
@@ -839,7 +853,8 @@ impl Guard {
                 // Bracket both trees, not just the first, with the output sample.
                 let after = ipc::outputs(&mut socket).await?;
                 let check = |scene: &Value| {
-                    if !self.observe_target(focused_app(scene, false, Some(app)) == Some(self.initial.view)) {
+                    if !self.observe_target(focused_app_and_workspace(scene, false, Some(app))
+                         == Some((self.initial.view, self.initial.native_workspace))) {
                         return None;
                     }
                     floating_placement_from_tree(self.initial.view, pid, layer_output, scene, &before, &after)
@@ -1011,7 +1026,7 @@ fn remember_focus(app: u32, compositor: i32, original: Option<OwnedWindow>) -> u
 #[cfg(test)]
 #[test]
 fn w36a_new_target_generation_or_ticket_rejects_queued_input() {
-    let w = OwnedWindow { view: View { con: 2, pid: 3, shell: TargetShell::XWayland, xid: Some(4) }, started: 5 };
+    let w = OwnedWindow { view: View { con: 2, pid: 3, shell: TargetShell::XWayland, xid: Some(4) }, started: 5, native_workspace: None };
     let mut r = ReturnFocus { ticket: 8, app: 1, compositor: 7, original: Some(w), retired: None };
     assert!(ticket_can_deliver(Some(&r), 8, w));
     assert!(!ticket_can_deliver(Some(&r), 9, w));
@@ -1088,19 +1103,32 @@ async fn focus_exact(socket: &mut UnixStream, view: View) -> Result<bool> {
 enum FocusReturn {
     NotKeyboard,
     LeaveUnchanged,
-    Exact { app: u32, compositor: i32, original: OwnedWindow },
+    Exact { ticket: u64, app: u32, compositor: i32, original: OwnedWindow },
 }
 
 fn take_focus_return(
     slot: &mut Option<ReturnFocus>, app_id: Option<u32>, now: std::time::Instant,
 ) -> FocusReturn {
-    let Some(r) = slot.take_if(|r| Some(r.app) == app_id) else { return FocusReturn::NotKeyboard };
-    // Expired or unverified keyboard tickets must not fall through to the
-    // generic app-wide picker: it can focus a different dialog of this game.
+    let Some(r) = *slot else { return FocusReturn::NotKeyboard; };
+    let legacy = r.original.is_some_and(|w| w.view.shell == TargetShell::XWayland);
+    let expired = r.retired.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(3));
+    if Some(r.app) != app_id {
+        return if !legacy && !expired { FocusReturn::LeaveUnchanged } else { FocusReturn::NotKeyboard };
+    }
+    if legacy || expired {
+        // Keep the established XWayland return path.
+        *slot = None;
+        if expired { return FocusReturn::LeaveUnchanged; }
+    } else {
+        // An old dismissal must not consume the current live keyboard's
+        // ticket. After a retired ticket is used, remember the consumed
+        // state for the return window instead of falling back to an AppID.
+        if r.retired.is_none() { return FocusReturn::LeaveUnchanged; }
+        *slot = Some(ReturnFocus { original: None, ..r });
+    }
     match r.original {
-        Some(original) if r.retired.is_none_or(|t| now.saturating_duration_since(t) <= Duration::from_secs(3)) =>
-            FocusReturn::Exact { app: r.app, compositor: r.compositor, original },
-        _ => FocusReturn::LeaveUnchanged,
+        Some(original) => FocusReturn::Exact { ticket: r.ticket, app: r.app, compositor: r.compositor, original },
+        None => FocusReturn::LeaveUnchanged,
     }
 }
 
@@ -1110,11 +1138,15 @@ pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
         let mut slot = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
         take_focus_return(&mut slot, app_id, std::time::Instant::now())
     };
-    let (app, compositor, original) = match plan {
+    let (ticket, app, compositor, original) = match plan {
         FocusReturn::NotKeyboard => return focus::restore_game_focus_via_sway(app_id),
         FocusReturn::LeaveUnchanged => return false,
-        FocusReturn::Exact { app, compositor, original } => (app, compositor, original),
+        FocusReturn::Exact { ticket, app, compositor, original } => (ticket, app, compositor, original),
     };
+    let native = original.view.shell == TargetShell::Wayland;
+    let still_current = move || !native || RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().is_some_and(|r| r.ticket == ticket && r.original.is_none()
+            && r.retired.is_some_and(|t| t.elapsed() <= Duration::from_secs(3)));
     // The host may call from its Tokio context. The bounded worker does not
     // nest block_on, emit keystrokes, promote windows or claim keyboard focus.
     let restored = std::thread::spawn(move || {
@@ -1123,18 +1155,35 @@ pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
         let Ok(rt) = Builder::new_current_thread().enable_io().enable_time().build() else { return false; };
         rt.block_on(async {
             timeout(Duration::from_millis(250), async {
-                if session.view().await.is_ok_and(|now| now == original) { return Ok(true); }
+                if !still_current() { return Ok(false); }
+                if session.view().await.is_ok_and(|now| now == original) { return Ok(still_current()); }
                 let mut s = session.connect(&session.path).await?;
-                // Do not focus an old dialog when the user selected another
-                // client between the first seat sample and the focus command.
+                let mut native_home = None;
+                // The exact Home and workspace must survive both samples.
                 for _ in 0..2 {
                     let tree = ipc::window_tree(&mut s).await?;
-                    if owned_window_start(original.view.pid, app) != Some(original.started) { return Ok(false); }
-                    if focused_app(&tree, false, Some(app)) == Some(original.view) { return Ok(true); }
-                    if !may_return_from_home(&tree, original.view, app, std::process::id()) { return Ok(false); }
+                    if !still_current() || owned_window_start(original.view.pid, app) != Some(original.started) {
+                        return Ok(false);
+                    }
+                    if focused_app_and_workspace(&tree, false, Some(app))
+                        == Some((original.view, original.native_workspace)) { return Ok(true); }
+                    if native {
+                        let target = focus::View { id: original.view.con, pid: original.view.pid };
+                        let Some(exact) = focus::exact_native_view(&tree, target) else { return Ok(false); };
+                        let Some((home, workspace)) = focus::native_return_from_home(&tree, target, std::process::id())
+                        else { return Ok(false); };
+                        if Some(workspace) != original.native_workspace
+                            || keyboard_view(exact.node, false, Some(app)) != Some(original.view)
+                            || native_home.replace(home).is_some_and(|before| before != home)
+                        {
+                            return Ok(false);
+                        }
+                    } else if !may_return_from_home(&tree, original.view, app, std::process::id()) {
+                        return Ok(false);
+                    }
                 }
-                if !focus_exact(&mut s, original.view).await? { return Ok(false); }
-                Ok::<_, Box<dyn std::error::Error>>(session.view().await.is_ok_and(|now| now == original))
+                if !still_current() || !focus_exact(&mut s, original.view).await? { return Ok(false); }
+                Ok::<_, Box<dyn std::error::Error>>(session.view().await.is_ok_and(|now| now == original) && still_current())
             }).await.is_ok_and(|r| r.unwrap_or(false))
         })
     }).join().unwrap_or(false);
@@ -1430,6 +1479,51 @@ mod tests {
     }
 
     #[test]
+    fn native_text_requires_a_unique_visible_toplevel_and_keeps_workspace_identity() {
+        let live = json!({"id":42,"pid":123,"focused":true,"visible":true,"shell":"xdg_shell",
+            "type":"con","fullscreen_mode":0,"app_id":"steam_app_7","name":"Same title"});
+        let make = |work, visible, nodes| json!({"type":"root","nodes":[{"type":"workspace",
+            "id":work,"visible":visible,"nodes":nodes}]});
+        let first = focused_app_and_workspace(&make(10, true, vec![live.clone()]), false, Some(7)).unwrap();
+        assert_eq!(first.0.con, 42);
+        assert_eq!(first.1, Some(10));
+        let moved = focused_app_and_workspace(&make(20, true, vec![live.clone()]), false, Some(7)).unwrap();
+        assert_eq!(moved.0, first.0);
+        assert_ne!(moved, first);
+        let mut popup = live.clone();
+        popup["shell_role"] = "xdg_popup".into();
+        assert!(focused_app(&make(10, true, vec![popup]), false, Some(7)).is_none());
+        assert!(focused_app(&make(10, false, vec![live.clone()]), false, Some(7)).is_none());
+        for other in [
+            json!({"id":42,"type":"con"}),
+            json!({"id":43,"type":"floating_con","focused":true,"popup":true}),
+        ] {
+            assert!(focused_app(&make(10, true, vec![live.clone(), other]), false, Some(7)).is_none());
+        }
+        let mut replacement = live.clone();
+        replacement["id"] = 43.into();
+        assert_ne!(focused_app(&make(10, true, vec![replacement]), false, Some(7)), Some(first.0));
+    }
+
+    #[test]
+    fn native_return_ticket_is_not_consumed_live_or_reused_after_take() {
+        let now = std::time::Instant::now();
+        let w = OwnedWindow { view: View { con: 2, pid: 3, shell: TargetShell::Wayland, xid: None },
+            started: 5, native_workspace: Some(10) };
+        let mut slot = Some(ReturnFocus { ticket: 8, app: 1, compositor: 7, original: Some(w), retired: None });
+        assert!(matches!(take_focus_return(&mut slot, Some(2), now), FocusReturn::LeaveUnchanged));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), now), FocusReturn::LeaveUnchanged));
+        assert!(ticket_can_deliver(slot.as_ref(), 8, w));
+        slot.as_mut().unwrap().retired = Some(now);
+        assert!(matches!(take_focus_return(&mut slot, Some(1), now),
+            FocusReturn::Exact { ticket: 8, original, .. } if original == w));
+        assert!(!ticket_can_deliver(slot.as_ref(), 8, w));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), now), FocusReturn::LeaveUnchanged));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), now + Duration::from_secs(4)), FocusReturn::LeaveUnchanged));
+        assert!(slot.is_none());
+    }
+
+    #[test]
     fn w12_restore_is_exact_only_from_our_home_on_the_same_workspace() {
         let target = View { con: 42, pid: 123, shell: TargetShell::XWayland, xid: None };
         let game = json!({"id":42,"pid":123,"type":"floating_con","shell":"xwayland",
@@ -1461,7 +1555,7 @@ mod tests {
             assert!(!may_return_from_home(&tree(replaced), original, 7, 58));
         }
         let now = std::time::Instant::now();
-        let own = OwnedWindow { view: original, started: 111 };
+        let own = OwnedWindow { view: original, started: 111, native_workspace: None };
         let ticket = ReturnFocus { ticket: 17, app: 7, compositor: 112, original: Some(own), retired: Some(now) };
         let mut slot = Some(ticket);
         assert!(matches!(take_focus_return(&mut slot, Some(8), now), FocusReturn::NotKeyboard));

@@ -143,38 +143,146 @@ fn decode_account(owner: SteamId, text: &str) -> Option<AccountCache> {
     cache.belongs_to(owner).then_some(cache)
 }
 
+// This is a wire-byte limit, not an app-count or freshness policy. Leave
+// headroom for large libraries with DLC, depots, artwork and launch metadata.
+// Never expose a valid prefix of an oversized or interrupted snapshot.
+const ACCOUNT_SNAPSHOT_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+fn read_account_snapshot(
+    mut source: impl std::io::Read,
+    budget: usize,
+    size_hint: usize,
+    steam_id: SteamId,
+    account: Option<&str>,
+) -> Result<AccountCache, OfflineUnavailable> {
+    use std::io::{ErrorKind, Read};
+    use OfflineUnavailable::{AccountMismatch, CorruptCache};
+
+    let mut text = String::new();
+    text.try_reserve_exact(size_hint.min(budget)).map_err(|_| CorruptCache)?;
+    let len = source.by_ref().take(budget as u64).read_to_string(&mut text)
+        .map_err(|_| CorruptCache)?;
+    if len == budget {
+        // EOF at the exact limit is valid; one extra byte rejects the whole
+        // input, including when metadata understated a growing file.
+        match source.read_exact(&mut [0_u8; 1]) {
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => {}
+            _ => return Err(CorruptCache),
+        }
+    }
+    if !text.trim_start().starts_with('{') {
+        return Err(CorruptCache);
+    }
+    let cache: AccountCache = serde_json::from_str(&text).map_err(|_| CorruptCache)?;
+    if !cache.belongs_to(cache.steam_id) {
+        return Err(CorruptCache);
+    }
+    // A valid snapshot for a full 64-bit owner or login name other than
+    // the expected one stays distinct from malformed input.
+    if cache.steam_id != steam_id || account.is_some_and(|expected| !cache.matches_name(expected)) {
+        return Err(AccountMismatch);
+    }
+    Ok(cache)
+}
+
+fn read_account_at(path: &Path, steam_id: SteamId, account: Option<&str>) -> Result<AccountCache, OfflineUnavailable> {
+    use OfflineUnavailable::{CorruptCache, NoCachedAccount};
+
+    let file = std::fs::File::open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound { NoCachedAccount } else { CorruptCache }
+    })?;
+    let metadata = file.metadata().map_err(|_| CorruptCache)?;
+    if !metadata.is_file() || metadata.len() > ACCOUNT_SNAPSHOT_MAX_BYTES as u64 {
+        return Err(CorruptCache);
+    }
+    read_account_snapshot(file, ACCOUNT_SNAPSHOT_MAX_BYTES, metadata.len() as usize, steam_id, account)
+}
+
 fn inspect_account_at(path: &Path, steam_id: SteamId, account: &str) -> Result<AccountCache, OfflineUnavailable> {
     if steam_id == 0 || account.trim().is_empty() {
         return Err(OfflineUnavailable::InvalidAccount);
     }
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(OfflineUnavailable::NoCachedAccount),
-        Err(_) => return Err(OfflineUnavailable::CorruptCache),
-    };
-    if let Some(cache) = decode_account(steam_id, &text) {
-        return if cache.matches_name(account) {
-            Ok(cache)
-        } else {
-            Err(OfflineUnavailable::AccountMismatch)
-        };
-    }
-    // Distinguish a valid cache belonging to another 64-bit owner sharing
-    // the same low 32-bit directory from a damaged file.
-    if text.trim_start().starts_with('{')
-        && let Ok(other) = serde_json::from_str::<AccountCache>(&text)
-        && other.belongs_to(other.steam_id)
-        && other.steam_id != steam_id
-    {
-        return Err(OfflineUnavailable::AccountMismatch);
-    }
-    Err(OfflineUnavailable::CorruptCache)
+    read_account_at(path, steam_id, Some(account))
 }
 
 pub fn load_account(steam_id: SteamId) -> Option<AccountCache> {
     if steam_id == 0 { return None; }
-    let text = std::fs::read_to_string(dir(steam_id).join("account.json")).ok()?;
-    decode_account(steam_id, &text)
+    read_account_at(&dir(steam_id).join("account.json"), steam_id, None).ok()
+}
+
+#[cfg(test)]
+mod account_snapshot_reader_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const OWNER: SteamId = 76_561_197_960_265_729;
+
+    fn fixture(owner: SteamId, name: &str) -> AccountCache {
+        AccountCache {
+            steam_id: owner,
+            account: name.into(),
+            saved: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exact_budget_accepts_eof_but_a_growing_snapshot_is_not_a_valid_prefix() {
+        let mut wire = serde_json::to_vec(&fixture(OWNER, "test")).unwrap();
+        let budget = wire.len();
+        let mut source = Cursor::new(wire.as_slice());
+        assert!(read_account_snapshot(&mut source, budget, 1, OWNER, Some("TEST")).is_ok());
+        assert_eq!(source.position(), budget as u64);
+
+        wire.extend_from_slice(b"   ");
+        let mut source = Cursor::new(wire.as_slice());
+        assert_eq!(
+            read_account_snapshot(&mut source, budget, 1, OWNER, Some("test")).unwrap_err(),
+            OfflineUnavailable::CorruptCache,
+        );
+        assert_eq!(source.position(), budget as u64 + 1);
+    }
+
+    #[test]
+    fn malformed_snapshot_is_not_a_cross_account_match_or_empty_library() {
+        let mut wire = serde_json::to_vec(&fixture(OWNER, "test")).unwrap();
+        let limit = 4096;
+        assert_eq!(
+            read_account_snapshot(wire.as_slice(), limit, 0, OWNER + (1_u64 << 32), Some("test")).unwrap_err(),
+            OfflineUnavailable::AccountMismatch,
+        );
+        assert_eq!(
+            read_account_snapshot(wire.as_slice(), limit, 0, OWNER, Some("other")).unwrap_err(),
+            OfflineUnavailable::AccountMismatch,
+        );
+        wire.pop();
+        for invalid in [wire.as_slice(), b"[]", b"{\xFF}", b"{\"steam_id\":0,\"account\":\"\",\"apps\":[],\"saved\":0}"] {
+            assert_eq!(
+                read_account_snapshot(invalid, limit, 0, OWNER, Some("test")).unwrap_err(),
+                OfflineUnavailable::CorruptCache,
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_valid_historical_library_loads_in_full_without_an_age_gate() {
+        let mut source = fixture(OWNER, "test");
+        source.apps = (1..=16_384)
+            .map(|app_id| OwnedApp {
+                app_id,
+                name: format!("Synthetic title {app_id}"),
+                kind: "game".into(),
+                supported_languages: vec!["english".into(), "schinese".into(), "french".into()],
+                ..Default::default()
+            })
+            .collect();
+        let wire = serde_json::to_vec(&source).unwrap();
+        let cache = read_account_snapshot(
+            wire.as_slice(), ACCOUNT_SNAPSHOT_MAX_BYTES, wire.len(), OWNER, None,
+        ).unwrap();
+        assert_eq!(cache.saved, 1);
+        assert!(cache.apps.iter().map(|app| app.app_id).eq(1..=16_384));
+    }
 }
 
 pub fn inspect_account_for(steam_id: SteamId, account: &str) -> Result<AccountCache, OfflineUnavailable> {

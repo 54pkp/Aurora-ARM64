@@ -67,8 +67,22 @@ pub(super) enum PickerOutcome {
     Canceled,
 }
 
-fn picker_intent(cancel: bool, dismissed: bool, intent: Option<PickerIntent>) -> Result<Option<PickerIntent>, ()> {
-    if cancel || dismissed { Err(()) } else { Ok(intent) }
+fn picker_intent(
+    cancel: bool,
+    dismissed: bool,
+    address: Option<PathBuf>,
+    row: Option<(bool, PathBuf)>,
+) -> Result<Option<PickerIntent>, ()> {
+    if cancel || dismissed {
+        return Err(());
+    }
+    // A text edit can lose focus when the user also clicks a row. If Enter
+    // and a row activation arrive together, neither path is safe to assume.
+    Ok(match (address, row) {
+        (Some(path), None) => Some(PickerIntent::Address(path)),
+        (None, Some((is_file, path))) => Some(PickerIntent::Row { is_file, path }),
+        _ => None,
+    })
 }
 
 impl ImagePicker {
@@ -92,7 +106,7 @@ impl ImagePicker {
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) => {
-                self.error = Some(error.to_string());
+                self.reject_directory_read(error.to_string());
                 return;
             }
         };
@@ -108,6 +122,13 @@ impl ImagePicker {
                 .then_some((!is_dir, path))
         }));
         self.entries.sort_unstable();
+    }
+
+    fn reject_directory_read(&mut self, error: String) {
+        // The retry address remains editable, but the previous directory's
+        // rows must not be actionable under the failed address.
+        self.entries.clear();
+        self.error = Some(error);
     }
 
     pub(super) fn show(self, ui: &mut Ui, t: &Theme, id: Id) -> Option<PathBuf> {
@@ -184,13 +205,13 @@ impl ImagePicker {
                 .inner;
             cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked();
             if cancel { ui.close(); }
-            destination.map(PickerIntent::Address)
-                .or_else(|| selected.map(|(is_file, path)| PickerIntent::Row { is_file, path }))
+            (destination, selected)
         });
         // Always observe dismissal, even with a candidate from the address
         // field or a row. A cancel never returns a file or opens a directory.
         let dismissed = modal.should_close();
-        let target = match picker_intent(cancel, dismissed, modal.inner) {
+        let (destination, row) = modal.inner;
+        let target = match picker_intent(cancel, dismissed, destination, row) {
             Err(()) => return PickerOutcome::Canceled,
             Ok(None) => return PickerOutcome::Pending(self),
             Ok(Some(intent)) => intent.resolve(Path::is_file),
@@ -231,17 +252,47 @@ mod tests {
     #[test]
     fn cancellation_beats_both_address_and_row_selection_without_filesystem_io() {
         let path = || PathBuf::from("synthetic.png");
-        assert!(picker_intent(true, false, Some(PickerIntent::Address(path()))).is_err());
-        assert!(picker_intent(false, true, Some(PickerIntent::Row {
-            is_file: true, path: path(),
-        })).is_err());
-        assert!(picker_intent(true, true, Some(PickerIntent::Row {
-            is_file: false, path: path(),
-        })).is_err());
+        assert!(picker_intent(true, false, Some(path()), None).is_err());
+        assert!(picker_intent(false, true, None, Some((true, path()))).is_err());
+        assert!(picker_intent(true, true, Some(path()), Some((false, path()))).is_err());
         assert!(matches!(
-            picker_intent(false, false, Some(PickerIntent::Address(path()))),
+            picker_intent(false, false, Some(path()), None),
             Ok(Some(PickerIntent::Address(_)))
         ));
+    }
+
+    #[test]
+    fn conflicting_address_and_row_require_a_fresh_unambiguous_choice() {
+        let address = PathBuf::from("typed/synthetic.png");
+        let row = PathBuf::from("listed/synthetic.png");
+        assert!(matches!(
+            picker_intent(false, false, Some(address), Some((true, row.clone()))),
+            Ok(None)
+        ));
+        assert!(matches!(
+            picker_intent(false, false, None, Some((true, row.clone()))),
+            Ok(Some(PickerIntent::Row { is_file: true, path })) if path == row
+        ));
+    }
+
+    #[test]
+    fn failed_directory_read_retires_rows_but_keeps_the_address_for_retry() {
+        let parent = PathBuf::from("fixture/previous");
+        let previous = parent.join("synthetic.png");
+        let retry_address = String::from("fixture/unreadable");
+        let mut picker = ImagePicker {
+            directory: parent.clone(),
+            address: retry_address.clone(),
+            entries: vec![(true, previous)],
+            error: None,
+        };
+
+        picker.reject_directory_read(String::from("synthetic read failure"));
+
+        assert!(picker.entries.is_empty());
+        assert_eq!(picker.directory, parent);
+        assert_eq!(picker.address, retry_address);
+        assert_eq!(picker.error.as_deref(), Some("synthetic read failure"));
     }
 
     #[test]

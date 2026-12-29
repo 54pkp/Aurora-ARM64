@@ -7,6 +7,7 @@
 use crate::market::Web;
 use model::{AppId, AppReview, AppReviews, ReviewFilter, ReviewKind, ReviewOrder, ReviewWindow, UserReview};
 use serde_json::Value;
+use std::collections::HashSet;
 
 const STORE: &str = "https://store.steampowered.com";
 const API: &str = "https://api.steampowered.com";
@@ -76,59 +77,101 @@ pub async fn load_filtered(app_id: AppId, language: &str, cursor: &str, filter: 
         return Err(format!("Steam said {}", resp.status()));
     }
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-    parse(&v)
+    let mut page = parse(&v)?;
+    // An echoed opaque cursor is not a continuation; do not request it again.
+    if page.cursor.as_deref() == Some(cursor) {
+        page.cursor = None;
+    }
+    Ok(page)
 }
 
 /// The Web API's answer (`{"response": {...}}`). The summary's totals come
 /// only with the first page; later pages leave them 0.
 pub fn parse(v: &Value) -> Result<AppReviews, String> {
     let v = v.get("response").unwrap_or(v);
-    if !v.is_object() || v.get("reviews").is_none() && v.get("query_summary").is_none() {
-        return Err("Steam didn't return reviews for this game".into());
-    }
+    let incomplete = || "Steam didn't return reviews for this game".to_string();
     let s = &v["query_summary"];
-    let num = |x: &Value| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
-    let items = v["reviews"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|r| AppReview {
-                    id: r["recommendationid"].as_str().map(String::from).unwrap_or_else(|| r["recommendationid"].to_string()),
-                    author: num(&r["author"]["steamid"]),
-                    minutes_played: num(&r["author"]["playtime_forever"]),
-                    minutes_at_review: num(&r["author"]["playtime_at_review"]),
-                    recommended: r["voted_up"].as_bool().unwrap_or(false),
-                    text: r["review"].as_str().unwrap_or_default().trim().to_string(),
-                    created: num(&r["timestamp_created"]),
-                    helpful: num(&r["votes_up"]) as u32,
-                    funny: num(&r["votes_funny"]) as u32,
-                    early_access: r["written_during_early_access"].as_bool().unwrap_or(false),
-                    free: r["received_for_free"].as_bool().unwrap_or(false),
-                })
-                .collect()
+    let number = |x: &Value| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok()));
+    let num = |x: &Value| number(x).unwrap_or(0);
+    let rows = match v.get("reviews") {
+        Some(Value::Array(rows)) => rows.as_slice(),
+        // A summary without rows is not proof of a filtered empty list unless
+        // its total explicitly says zero.
+        None if number(&s["total_reviews"]) == Some(0) => &[],
+        _ => return Err(incomplete()),
+    };
+    let mut seen = HashSet::new();
+    let items: Vec<_> = rows
+        .iter()
+        .filter_map(|r| {
+            let id = number(&r["recommendationid"]).filter(|id| *id != 0)?;
+            seen.insert(id).then(|| AppReview {
+                id: id.to_string(),
+                author: num(&r["author"]["steamid"]),
+                minutes_played: num(&r["author"]["playtime_forever"]),
+                minutes_at_review: num(&r["author"]["playtime_at_review"]),
+                recommended: r["voted_up"].as_bool().unwrap_or(false),
+                text: r["review"].as_str().unwrap_or_default().trim().to_string(),
+                created: num(&r["timestamp_created"]),
+                helpful: num(&r["votes_up"]).min(u64::from(u32::MAX)) as u32,
+                funny: num(&r["votes_funny"]).min(u64::from(u32::MAX)) as u32,
+                early_access: r["written_during_early_access"].as_bool().unwrap_or(false),
+                free: r["received_for_free"].as_bool().unwrap_or(false),
+            })
         })
-        .unwrap_or_default();
+        .collect();
+    if !rows.is_empty() && items.is_empty() {
+        return Err(incomplete());
+    }
     Ok(AppReviews {
         label: s["review_score_desc"].as_str().unwrap_or_default().to_string(),
-        positive: num(&s["total_positive"]) as u32,
-        negative: num(&s["total_negative"]) as u32,
-        total: num(&s["total_reviews"]) as u32,
+        positive: num(&s["total_positive"]).min(u64::from(u32::MAX)) as u32,
+        negative: num(&s["total_negative"]).min(u64::from(u32::MAX)) as u32,
+        total: num(&s["total_reviews"]).min(u64::from(u32::MAX)) as u32,
         items,
-        cursor: v["cursor"].as_str().map(String::from).filter(|c| !c.is_empty()),
+        cursor: v["cursor"].as_str().filter(|c| !c.trim().is_empty()).map(String::from),
     })
 }
 
 /// Your review of a game, if you wrote one: looked up on your profile's
 /// Reviews pages (newest first; at most 30 pages are read).
 pub async fn mine(web: &Web, app_id: AppId) -> Result<Option<UserReview>, String> {
+    let mut seen = HashSet::new();
+    let mut known_total = None;
     for page in 1..=30 {
         let list = crate::social::reviews(Some(web), web.me, page).await?;
+        record_profile_rows(&mut seen, &mut known_total, &list)?;
         if let Some(r) = list.items.iter().find(|r| r.app_id == app_id) {
             return Ok(Some(r.clone()));
         }
-        if page_complete(page, list.items.len(), list.total)? { return Ok(None); }
+        if page_complete(page, list.items.len(), known_total.unwrap_or(0))? { return Ok(None); }
     }
     Err("Couldn't verify all your reviews.".into())
+}
+
+/// A repeated page can contain ten parsed rows but establish no new coverage.
+/// Never promote it (or a changed count) to proof that a review is absent.
+fn record_profile_rows(
+    seen: &mut HashSet<AppId>,
+    known_total: &mut Option<u32>,
+    list: &model::UserReviews,
+) -> Result<(), String> {
+    let incomplete = || "Couldn't verify all your reviews.".to_string();
+    if list.total != 0 {
+        if known_total.is_some_and(|old| old != list.total) {
+            return Err(incomplete());
+        }
+        *known_total = Some(list.total);
+    }
+    for r in &list.items {
+        if r.app_id == 0 || !seen.insert(r.app_id) {
+            return Err(incomplete());
+        }
+    }
+    if known_total.is_some_and(|total| seen.len() > total as usize) {
+        return Err(incomplete());
+    }
+    Ok(())
 }
 
 // Do not mistake an incomplete listing for permission to replace a review.
@@ -240,6 +283,52 @@ mod tests {
         assert!(r.items[0].recommended && r.items[0].free);
         assert_eq!(r.cursor.as_deref(), Some("AoJ4"));
         assert!(super::parse(&serde_json::json!({"response": {}})).is_err());
+    }
+
+    #[test]
+    fn stable_review_id_is_unique_without_changing_service_totals() {
+        let json = serde_json::json!({"response": {
+            "query_summary": {"total_reviews": 41, "total_positive": 35, "total_negative": 6},
+            "reviews": [
+                {"recommendationid": "42", "review": "first"},
+                {"recommendationid": 42, "review": "duplicate"},
+                {"recommendationid": "00043", "review": "padded"},
+                {"recommendationid": 43, "review": "duplicate"},
+                {"review": "missing id"}, {"recommendationid": 0},
+                {"recommendationid": "bad"}
+            ],
+            "cursor": "next+opaque/value="
+        }});
+        let feed = super::parse(&json).unwrap();
+        assert_eq!((feed.total, feed.positive, feed.negative), (41, 35, 6));
+        assert_eq!(feed.items.iter().map(|r| (r.id.as_str(), r.text.as_str())).collect::<Vec<_>>(),
+            [("42", "first"), ("43", "padded")]);
+        assert_eq!(feed.cursor.as_deref(), Some("next+opaque/value="));
+        assert!(super::parse(&serde_json::json!({"reviews": [{}]})).is_err());
+        assert!(super::parse(&serde_json::json!({"query_summary": {"total_reviews": 1}})).is_err());
+        assert!(super::parse(&serde_json::json!({"query_summary": {"total_reviews": 0}, "reviews": null})).is_err());
+        assert!(super::parse(&serde_json::json!({"query_summary": {"total_reviews": "0"}})).unwrap().items.is_empty());
+        assert!(super::parse(&serde_json::json!({"reviews": []})).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn duplicate_profile_page_cannot_be_absence_evidence() {
+        use std::collections::HashSet;
+        let page = |ids: &[model::AppId], total| model::UserReviews {
+            total,
+            items: ids.iter().map(|&app_id| model::UserReview { app_id, ..Default::default() }).collect(),
+        };
+        let mut seen = HashSet::new();
+        let mut total = None;
+        let first = page(&[1,2,3,4,5,6,7,8,9,10], 13);
+        assert!(super::record_profile_rows(&mut seen, &mut total, &first).is_ok());
+        assert_eq!(total, Some(13));
+        assert_eq!(super::page_complete(1, 10, 13), Ok(false));
+        assert!(super::record_profile_rows(&mut seen.clone(), &mut total.clone(), &page(&[9,11,12], 13)).is_err());
+        assert!(super::record_profile_rows(&mut seen.clone(), &mut total.clone(), &page(&[11,11,12], 0)).is_err());
+        assert!(super::record_profile_rows(&mut seen.clone(), &mut total.clone(), &page(&[11,12,13], 12)).is_err());
+        assert!(super::record_profile_rows(&mut seen, &mut total, &page(&[11,12,13], 0)).is_ok());
+        assert_eq!(super::page_complete(2, 3, total.unwrap()), Ok(true));
     }
 
     /// Live check against Steam: `cargo test -p client live_review_feed -- --ignored`.

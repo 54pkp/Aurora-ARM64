@@ -95,6 +95,27 @@ pub async fn browse(conn: &Connection, app_id: AppId, filter: &str, max: u32) ->
     Ok(servers(&r))
 }
 
+/// Identity of a local browser row, not a network request or a saved-list key.
+/// In particular, addr can use the query port for multiple distinct game ports.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServerRowKey {
+    app_id: AppId,
+    addr: String,
+    game_port: u16,
+    query_port: u16,
+}
+
+impl From<&model::GameServerEntry> for ServerRowKey {
+    fn from(entry: &model::GameServerEntry) -> Self {
+        Self {
+            app_id: entry.app_id,
+            addr: entry.addr.clone(),
+            game_port: entry.game_port,
+            query_port: entry.query_port,
+        }
+    }
+}
+
 /// Convert a protocol [`GameServer`] row into a UI [`model::GameServerEntry`].
 pub fn entry_from_wire(s: GameServer) -> model::GameServerEntry {
     let port = if s.query_port != 0 { s.query_port } else { s.game_port };
@@ -123,6 +144,31 @@ pub fn entry_from_wire(s: GameServer) -> model::GameServerEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_row_key_distinguishes_same_address_across_games_and_ports() {
+        let original = model::GameServerEntry {
+            app_id: 42,
+            addr: "192.0.2.20:27015".into(),
+            game_port: 27016,
+            query_port: 27015,
+            ..Default::default()
+        };
+        let mut refreshed = original.clone();
+        refreshed.name = "Updated display name".into();
+        refreshed.players = 8;
+        assert_eq!(ServerRowKey::from(&original), ServerRowKey::from(&refreshed));
+
+        let base = ServerRowKey::from(&original);
+        for other in [
+            model::GameServerEntry { app_id: 43, ..original.clone() },
+            model::GameServerEntry { game_port: 27017, ..original.clone() },
+            model::GameServerEntry { query_port: 27018, ..original.clone() },
+            model::GameServerEntry { addr: "192.0.2.21:27015".into(), ..original.clone() },
+        ] {
+            assert_ne!(base, ServerRowKey::from(&other));
+        }
+    }
 
     #[test]
     fn strings_by_index_and_defaults() {

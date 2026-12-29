@@ -1227,10 +1227,10 @@ pub fn load_from(base_dir: &Path, app_id: AppId) -> AppRuntimeConfig {
 // Serialize read/modify/replace transactions so legacy resolution/tool writes
 // cannot clobber a concurrent driver/display update (and vice versa).
 fn update_file(base_dir: &Path, app_id: AppId, apply: impl FnOnce(&mut RuntimeFile)) -> std::io::Result<RuntimeFile> {
-    update_file_checked(base_dir, app_id, false, |file| { apply(file); Ok(()) })
+    update_file_checked(base_dir, app_id, |file| { apply(file); Ok(()) })
 }
 
-fn update_file_checked(base_dir: &Path, app_id: AppId, strict: bool, apply: impl FnOnce(&mut RuntimeFile) -> std::io::Result<()>) -> std::io::Result<RuntimeFile> {
+fn update_file_checked(base_dir: &Path, app_id: AppId, apply: impl FnOnce(&mut RuntimeFile) -> std::io::Result<()>) -> std::io::Result<RuntimeFile> {
     use std::io::{Error, ErrorKind};
     // Even an explicit-base save/reset must not become an alternate disk
     // route while the private parent owns this process.
@@ -1238,7 +1238,10 @@ fn update_file_checked(base_dir: &Path, app_id: AppId, strict: bool, apply: impl
     if app_id == 0 { return Err(Error::new(ErrorKind::InvalidInput, "invalid per-app config id")); }
     let _guard = FILE_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_path_in(base_dir, app_id);
-    let mut file = read_runtime_file_inner(&path, strict)?;
+    // Every writer preserves part of the current envelope, even a full
+    // runtime/display save (which preserves Wine). Only a missing file may
+    // start as defaults; never edit or delete a corrupt/oversized snapshot.
+    let mut file = read_runtime_file_inner(&path, true)?;
     apply(&mut file)?;
     file.runtime = file.runtime.sanitized();
     if file.runtime.is_default() && file.display.is_default() && file.wine_version.is_none() {
@@ -1832,14 +1835,24 @@ pub fn display_preferences(app_id: AppId) -> PerGameDisplayPreferences {
     *cache.entry(app_id).or_insert_with(|| load_runtime_display_from(&crate::store::config_dir(), app_id).1)
 }
 
+fn edit_display_file(
+    base_dir: &Path,
+    app_id: AppId,
+    cache: &mut BTreeMap<AppId, PerGameDisplayPreferences>,
+    edit: impl FnOnce(&mut PerGameDisplayPreferences),
+) -> std::io::Result<()> {
+    let file = update_file(base_dir, app_id, |file| edit(&mut file.display))?;
+    cache.insert(app_id, file.display);
+    Ok(())
+}
+
 /// Publish a successful *durable* edit to subsequent game-page/launch reads. No power effects.
 pub fn edit_display_preferences(app_id: AppId, edit: impl FnOnce(&mut PerGameDisplayPreferences)) -> std::io::Result<()> {
     if crate::store::qa_play_active() {
         return edit_private(app_id, |file| edit(&mut file.display)).map(|_| ());
     }
     let mut cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let file = update_file(&crate::store::config_dir(), app_id, |file| edit(&mut file.display))?;
-    cache.insert(app_id, file.display);
+    edit_display_file(&crate::store::config_dir(), app_id, &mut cache, edit)?;
     drop(cache);
     crate::preferences_changed();
     Ok(())
@@ -1906,7 +1919,7 @@ pub fn save(app_id: AppId, cfg: AppRuntimeConfig) -> std::io::Result<AppRuntimeC
 // Keep the cache publication in the same ordering as the durable write. A
 // field-specific setter edits the latest snapshot instead of replacing a stale copy.
 fn edit_live_runtime(app_id: AppId, edit: impl FnOnce(&mut RuntimeFile)) -> std::io::Result<AppRuntimeConfig> {
-    edit_live_runtime_checked(app_id, false, |file| {
+    edit_live_runtime_checked(app_id, |file| {
         edit(file);
         Ok(())
     })
@@ -1914,14 +1927,13 @@ fn edit_live_runtime(app_id: AppId, edit: impl FnOnce(&mut RuntimeFile)) -> std:
 
 fn edit_live_runtime_checked(
     app_id: AppId,
-    strict: bool,
     edit: impl FnOnce(&mut RuntimeFile) -> std::io::Result<()>,
 ) -> std::io::Result<AppRuntimeConfig> {
     if crate::store::qa_play_active() {
         return edit_private_checked(app_id, edit).map(|file| file.runtime);
     }
     let mut display_cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let file = update_file_checked(&crate::store::config_dir(), app_id, strict, |file| {
+    let file = update_file_checked(&crate::store::config_dir(), app_id, |file| {
         if file.runtime.compat_tool.is_none() {
             file.runtime.compat_tool = sanitize_tool_name(super::app_proton_in_memory(app_id).as_deref());
         }
@@ -2000,7 +2012,7 @@ pub fn set_wine_version_constraint(app: AppId, expected: &WineVersionSnapshot, v
         let mut file = runtime.lock().map_err(|_| ErrorKind::PermissionDenied)?;
         edit(&mut file)?;
     } else {
-        update_file_checked(&crate::store::config_dir(), app, true, edit)?;
+        update_file_checked(&crate::store::config_dir(), app, edit)?;
     }
     *super::MODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     crate::preferences_changed();
@@ -2047,7 +2059,7 @@ pub fn set_compat_tool_if_current_with_registration(
     scope_is_current: impl FnOnce() -> bool,
 ) -> std::io::Result<AppRuntimeConfig> {
     const NEED_ARM64: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
-    edit_live_runtime_checked(app_id, true, |file| {
+    edit_live_runtime_checked(app_id, |file| {
         apply_witnessed_compat_tool_choice(
             &mut file.runtime.compat_tool, expected, tool, registration, NEED_ARM64,
             || local::find_steam_root().as_deref().map(discover_tool_registry_at).unwrap_or_default(),
@@ -2113,7 +2125,7 @@ fn write_compat_tool(
     tool: Option<&str>,
 ) -> std::io::Result<AppRuntimeConfig> {
     const NEED_ARM64: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
-    edit_live_runtime_checked(app_id, true, |file| {
+    edit_live_runtime_checked(app_id, |file| {
         apply_compat_tool_choice(&mut file.runtime.compat_tool, expected, tool, NEED_ARM64, discovered_tools)
     })
 }
@@ -4570,9 +4582,122 @@ mod tests {
         assert_eq!(load_runtime_display_from(base, 10), Default::default());
         assert_eq!(std::fs::read(&path).unwrap(), b"{broken"); // Read never rewrites.
         assert!(save_runtime_display_to(base, 0, &cfg, disp).is_err());
+        let error = save_runtime_display_to(base, 10, &defaults, Default::default()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken"); // Save never masks corruption.
+        std::fs::write(&path, b"{}").unwrap(); // Restore a valid synthetic snapshot.
         save_runtime_display_to(base, 10, &defaults, Default::default()).unwrap();
         assert!(!path.exists());
         assert_eq!(std::fs::read(&neighbor).unwrap(), neighbor_bytes);
+    }
+
+    #[test]
+    fn runtime_display_edit_rejects_damaged_files_without_touching_disk_or_cache() {
+        use crate::perf_profile::ScalingMode;
+        use std::io::ErrorKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let app = 25;
+        let neighbor_app = 26;
+        let path = config_path_in(base, app);
+        let neighbor = config_path_in(base, neighbor_app);
+        let cached = PerGameDisplayPreferences {
+            proton_driver: Some(ProtonWaylandPreference::PreferWayland),
+            scaling: Some(ScalingMode::Fit),
+            ..Default::default()
+        };
+        save_runtime_display_to(base, neighbor_app, &AppRuntimeConfig::default(), cached)
+            .unwrap();
+        let neighbor_bytes = std::fs::read(&neighbor).unwrap();
+        let mut oversized = br#"{"compat_tool":"example-tool","wine_version":"11.0"}"#.to_vec();
+        oversized.resize(MAX_CONFIG_BYTES as usize + 1, b' '); // Valid JSON, invalid size.
+        let cases = [
+            ("truncated", br#"{"compat_tool":"example-tool","wine_version":"11.0""#.to_vec()),
+            ("oversized", oversized),
+            ("wrong type", br#"{"compat_tool":42,"wine_version":"11.0"}"#.to_vec()),
+            ("invalid UTF-8", vec![0xff, 0xfe, b'{']),
+        ];
+        for (label, original) in cases {
+            std::fs::write(&path, &original).unwrap();
+            assert_eq!(load_runtime_display_from(base, app), Default::default(), "{label}");
+            for (had_cache_entry, reset) in [(true, false), (true, true), (false, false)] {
+                let mut cache = BTreeMap::from([(neighbor_app, cached)]);
+                if had_cache_entry {
+                    cache.insert(app, cached);
+                }
+                let before = cache.clone();
+                let mut applied = false;
+                let error = edit_display_file(base, app, &mut cache, |display| {
+                    applied = true;
+                    *display = if reset {
+                        PerGameDisplayPreferences::default()
+                    } else {
+                        PerGameDisplayPreferences { scaling: Some(ScalingMode::Fit), ..Default::default() }
+                    };
+                })
+                .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidData, "{label}");
+                assert!(!applied, "{label} reached the editor");
+                assert_eq!(cache, before, "{label} changed cache");
+                assert_eq!(std::fs::read(&path).unwrap(), original, "{label} changed bytes");
+            }
+            let error = reset_compat_preference_in(base, app).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{label}");
+            assert_eq!(std::fs::read(&path).unwrap(), original, "{label} reset deleted bytes");
+        }
+        assert_eq!(std::fs::read(&neighbor).unwrap(), neighbor_bytes);
+        assert_eq!(std::fs::read_dir(base.join("app-config")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn runtime_display_edit_creates_missing_and_preserves_valid_envelope() {
+        use crate::perf_profile::ScalingMode;
+        use ProtonWaylandPreference::{PreferWayland, UseXwayland};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let app = 28;
+        let path = config_path_in(base, app);
+        let mut cache = BTreeMap::new();
+        assert!(!path.exists());
+        edit_display_file(base, app, &mut cache, |display| display.scaling = Some(ScalingMode::Fit))
+            .unwrap();
+        let first = read_runtime_file_inner(&path, true).unwrap();
+        assert_eq!(first.runtime, AppRuntimeConfig::default());
+        assert_eq!(first.display.scaling, Some(ScalingMode::Fit));
+        assert_eq!(cache.get(&app), Some(&first.display));
+
+        let original = RuntimeFile {
+            runtime: AppRuntimeConfig {
+                compat_tool: Some("example-tool".into()),
+                resolution_override: Some("1280x720".into()),
+                arm_guest_steamclient: true,
+                ..Default::default()
+            },
+            wine_version: Some("11.0".into()),
+            display: PerGameDisplayPreferences {
+                proton_driver: Some(UseXwayland),
+                fex_driver: Some(PreferWayland),
+                prefer_direct_scanout: Some(false),
+                ..Default::default()
+            },
+        };
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend(serde_json::to_vec(&original).unwrap());
+        bytes.resize(MAX_CONFIG_BYTES as usize, b' '); // Accept the exact inclusive bound with BOM.
+        std::fs::write(&path, bytes).unwrap();
+        edit_display_file(base, app, &mut cache, |display| display.scaling = Some(ScalingMode::Fit))
+            .unwrap();
+        let saved = read_runtime_file_inner(&path, true).unwrap();
+        assert_eq!(saved.runtime, original.runtime);
+        assert_eq!(saved.wine_version, original.wine_version);
+        assert_eq!(
+            saved.display,
+            PerGameDisplayPreferences { scaling: Some(ScalingMode::Fit), ..original.display }
+        );
+        assert_eq!(cache.get(&app), Some(&saved.display));
+        assert_eq!(load_runtime_display_from(base, app), (saved.runtime, saved.display));
     }
 
     #[cfg(windows)]
@@ -4603,13 +4728,13 @@ mod tests {
         let id = 110;
         let kept = AppRuntimeConfig { compat_tool: Some("explicit-arm64-host".into()), ..Default::default() };
         let path = config_path_in(base, id);
-        update_file_checked(base, id, true, |file| { file.wine_version = Some("11.0".into()); Ok(()) }).unwrap();
+        update_file_checked(base, id, |file| { file.wine_version = Some("11.0".into()); Ok(()) }).unwrap();
         save_to(base, id, &kept).unwrap();
         assert_eq!(read_runtime_file_inner(&path, true).unwrap().wine_version.as_deref(), Some("11.0"));
         let original = std::fs::read(&path).unwrap();
-        assert!(update_file_checked(base, id, true, |_| Err(std::io::ErrorKind::InvalidData.into())).is_err());
+        assert!(update_file_checked(base, id, |_| Err(std::io::ErrorKind::InvalidData.into())).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
-        update_file_checked(base, id, true, |file| { file.wine_version = None; Ok(()) }).unwrap();
+        update_file_checked(base, id, |file| { file.wine_version = None; Ok(()) }).unwrap();
         assert_eq!(load_from(base, id), kept);
         assert!(!std::fs::read_to_string(&path).unwrap().contains("wine_version"));
         assert!(!config_path_in(base, id + 1).exists());
