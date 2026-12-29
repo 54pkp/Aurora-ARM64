@@ -1337,6 +1337,40 @@ fn w52_install_storage_recovery_only_arms_actual_direct_pop() {
     assert!(bp.install_storage_return.is_none());
 }
 
+#[cfg(test)]
+mod w52_store_route_tests {
+    use super::*;
+
+    #[test]
+    fn store_family_change_retires_only_its_routes_including_embedded_and_video() {
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Library;
+        bp.stack.extend([Page::Game(440), Page::StoreApp(440), Page::Video(440, 0)]);
+        bp.store_handoff = Some((StoreHandoff::CartCheckout, 2));
+        let old = bp.page_focus_epoch;
+        assert!(bp.retire_store_routes(3.0, true, "Restricted"));
+        assert_eq!(bp.stack.as_slice(), &[Page::Game(440)]);
+        assert_ne!(bp.page_focus_epoch, old);
+        assert_eq!(bp.pin_pending_toast.as_deref(), Some("Restricted"));
+        assert!(bp.store_handoff.is_none() && bp.handoff_tap.is_none() && bp.queued.is_empty());
+        assert!(BigPicture::is_store_route(&Page::Embedded("store".into(), Some("search:test".into()))));
+        assert!(!BigPicture::is_store_route(&Page::Embedded("inventory".into(), None)));
+        assert!(!BigPicture::is_store_route(&Page::Search));
+    }
+
+    #[test]
+    fn offline_drops_remote_child_but_preserves_native_catalog_and_wishlist_routes() {
+        assert!(!BigPicture::is_store_online_only_route(&Page::Wishlist));
+        assert!(!BigPicture::is_store_online_only_route(&Page::Tab(Tab::Store)));
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Store;
+        bp.stack.extend([Page::StoreApp(440), Page::Video(440, 0)]);
+        assert!(bp.retire_store_routes(1.0, false, "Offline"));
+        assert_eq!(bp.stack.as_slice(), &[Page::StoreApp(440)]);
+        assert_eq!(bp.tab, Tab::Store);
+    }
+}
+
 #[derive(Default)]
 pub struct BigPicture {
     editor_footer_ime: EditorFooterIme,
@@ -1453,6 +1487,8 @@ pub struct BigPicture {
     gap6_keyboard_active: bool,
     support_pending: Option<((SteamId, Option<AppId>), u64)>,
     pub(crate) store_handoff: Option<(StoreHandoff, u64)>,
+    store_route_owner: Option<(SteamId, u64, u64, bool, bool)>,
+    store_route_online: Option<bool>,
     pub(crate) market_requested: Option<SteamId>,
     pub(crate) pads: usize,
     pub(crate) device: Device,
@@ -3917,20 +3953,95 @@ impl BigPicture {
         self.open_page(ticket.page(), now, Some(ticket));
     }
 
+    /// Native Store scope, including the child routes that are only opened
+    /// from Store product detail. Global Search and Library are independent.
+    pub(super) fn is_store_route(page: &Page) -> bool {
+        matches!(page, Page::Tab(Tab::Store) | Page::StoreApp(_) | Page::Shots(..)
+            | Page::Video(..) | Page::Review(..) | Page::Cart | Page::Wishlist
+            | Page::DiscoveryQueue(_) | Page::Market(_))
+            || matches!(page, Page::Embedded(name, _) if name == "store")
+    }
+
+    pub(super) fn is_store_online_only_route(page: &Page) -> bool {
+        // Preserve existing native offline readouts (in particular Wishlist).
+        // Embedded Store and streaming/remote review content require a link.
+        matches!(page, Page::Video(..) | Page::Review(..))
+            || matches!(page, Page::Embedded(name, _) if name == "store")
+    }
+
+    fn retire_store_routes(&mut self, now: f64, all: bool, reason: &'static str) -> bool {
+        let retire = |page: &Page| if all { Self::is_store_route(page) }
+            else { Self::is_store_online_only_route(page) };
+        let current = self.page();
+        let remove_current = retire(&current);
+        let lose_tab = all && self.tab == Tab::Store;
+        let mut old_keys = Vec::new();
+        for (depth, page) in self.stack.iter().enumerate() {
+            if retire(page) {
+                old_keys.push(self.page_state_key_at(page, depth));
+            }
+        }
+        if lose_tab {
+            old_keys.push(self.page_state_key_at(&Page::Tab(Tab::Store), 0));
+        }
+        if !old_keys.is_empty() || remove_current {
+            self.store_handoff = None;
+            self.store_shot_view = None;
+            for key in old_keys {
+                self.memory.remove(&key);
+                self.scroll.retain(|saved, _| !saved.starts_with(&key));
+            }
+            // Retain independent Library/Search parents even if they had a
+            // Store ancestor. No stale Store return or embedded visit survives.
+            let mut index = 0;
+            let mut retained = 0;
+            self.stack.retain(|page| {
+                let old_depth = index;
+                index += 1;
+                if retire(page) { false } else {
+                    if old_depth != retained
+                        && let Some(entry) = self.news_entries.remove(&old_depth)
+                    {
+                        self.news_entries.insert(retained, entry);
+                    }
+                    retained += 1;
+                    true
+                }
+            });
+            self.clear_controller_property_returns();
+            if lose_tab {
+                self.tab = Tab::Home;
+            }
+            if remove_current || lose_tab {
+                self.top_level_motion = Default::default();
+            }
+        }
+        if !remove_current {
+            return false;
+        }
+        if matches!(current, Page::Embedded(name, _) if name == "store") {
+            self.embedded = None;
+        }
+        self.retire_pin_input();
+        self.arrive(now, -1.0);
+        self.pin_pending_toast = Some(reason.to_owned());
+        true
+    }
+
+    fn retire_denied_store_visit(&mut self, now: f64) -> bool {
+        if self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Store) {
+            self.retire_store_routes(now, true, t!("Restricted by Family View PIN"))
+        } else {
+            false
+        }
+    }
+
     fn open_page(&mut self, page: Page, now: f64, news_ticket: Option<screens::NewsVisit>) {
         let gated_surface = match &page {
             Page::Settings | Page::ControllerCalibration(..) => Some(system::family_pin::RestrictedSurface::Settings),
             Page::Embedded(name, _) if name == "bp-family-management" => Some(system::family_pin::RestrictedSurface::Settings),
-            Page::Embedded(name,arg) if name=="store"&&arg.as_deref()==Some("points") =>
+            store if Self::is_store_route(store) =>
                 Some(system::family_pin::RestrictedSurface::Store),
-            Page::StoreApp(_)
-            | Page::Shots(..)
-            | Page::Cart
-            | Page::Wishlist
-            | Page::DiscoveryQueue(_)
-            | Page::Market(_) => {
-                Some(system::family_pin::RestrictedSurface::Store)
-            }
             _ => None,
         };
         if let Some(surface) = gated_surface
@@ -4136,6 +4247,9 @@ impl BigPicture {
             return;
         }
         if settings::consume_active_settings_back(self) {
+            return;
+        }
+        if self.retire_denied_store_visit(now) {
             return;
         }
         if !self.stack.is_empty() {
@@ -9876,6 +9990,43 @@ impl BigPicture {
         let ctx = ui.ctx().clone();
         self.sync_pin_session_scope(system::family_pin::PinSessionScope::new(
             crate::offline_ui::session_owner(&app.state), app.state.launch_epoch), pin_modal::current_unix_secs());
+        let store_now = ctx.input(|i| i.time);
+        let store_online = app.state.online();
+        let store_identity = (app.state.steam_id, app.state.launch_epoch, app.qam_identity_epochs().0,
+            crate::offline_ui::session_owner(&app.state).is_some(), app.demo);
+        let store_identity_changed = self.store_route_owner.replace(store_identity)
+            .is_some_and(|previous| previous != store_identity);
+        let store_link_changed = self.store_route_online.replace(store_online)
+            .is_some_and(|previous| previous != store_online);
+        if store_identity_changed || store_link_changed {
+            self.store_handoff = None;
+        }
+        let was_video = matches!(self.page(), Page::Video(..));
+        let store_route_retired = if self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Store) {
+            self.retire_denied_store_visit(store_now)
+        } else if store_identity_changed {
+            self.retire_store_routes(store_now, true, t!("Store unavailable"))
+        } else if !store_online {
+            let reason = if app.state.link == client::Link::Offline { t!("Offline") } else { t!("Reconnecting…") };
+            self.retire_store_routes(store_now, false, reason)
+        } else {
+            false
+        };
+        if store_route_retired {
+            if was_video || self.video_on {
+                screens::with_store(app, actions, |store, _| store.stop_trailer());
+                self.video_on = false;
+            }
+            if !self.pin_modal_open() {
+                // A removal during this frame cannot retarget a release to a
+                // newly uncovered parent; never consume a current PIN input.
+                ctx.input_mut(|input| {
+                    input.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
+                    input.raw.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
+                    input.pointer = Default::default();
+                });
+            }
+        }
         self.apply_pin_input_boundary(&ctx);
         let launch_menu_input = self.launch_menu_input_block(&ctx);
         let _nav_frame = nav_sound::input_frame(&ctx);
@@ -10379,8 +10530,9 @@ impl BigPicture {
         if settings::quick_chat_host::private_surface(self,&ctx) {
             presses.retain(|(press,_)|!matches!(press,Press::Screenshot|Press::SaveClip));
         }
-        if restoring_running_controller {
-            // No old child input may be replayed into the fresh drawer.
+        if restoring_running_controller || (store_route_retired && !pin_open) {
+            // Never transfer this retired Store page's edge to its safe parent.
+            // A current mandatory PIN remains routed only to its own modal.
             presses.clear();
         }
 

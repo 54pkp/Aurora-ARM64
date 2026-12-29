@@ -730,11 +730,14 @@ fn open_store_more(bp: &mut BigPicture, visit: &mut Visit, key: projection::Stor
         return false;
     }
     let page = Page::Embedded("store".into(), Some(format!("search:{query}")));
+    let previous = bp.page_focus_epoch;
+    bp.open(page.clone(), now);
+    if bp.page() != page || bp.page_focus_epoch == previous {
+        return false;
+    }
     visit.remember_focus(FocusAnchor::StoreMore(key));
-    // Even the same term is a new activation: the Store extension may have
-    // navigated within its previous embedded visit.
+    // The successful, fresh visit cannot adopt the old extension navigation.
     bp.embedded = None;
-    bp.open(page, now);
     true
 }
 
@@ -746,14 +749,89 @@ fn complete_empty_category<T>(rows: &Projection<T>) -> bool {
 
 /// The blank Store tab has no dispatched query, not a failed search. Its
 /// empty grid is neutral unless the current owner has a real access limit.
-fn idle_store_notice(owner: &Owner) -> Option<&'static str> {
-    if owner.current_offline() && owner.store_allowed {
-        Some(t!("Offline"))
+fn store_access_notice(owner: &Owner, link: client::Link) -> Option<&'static str> {
+    if !owner.store_allowed {
+        Some(t!("Restricted by Family View PIN"))
+    } else if owner.current_offline() {
+        match link {
+            client::Link::Offline => Some(t!("Offline")),
+            client::Link::Reconnecting { .. } => Some(t!("Reconnecting…")),
+            client::Link::Online => Some(t!("Store unavailable")),
+        }
     } else if !owner.can_read_store() {
         Some(t!("Store unavailable"))
     } else {
         None
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum StoreLibraryProvenance {
+    CurrentLicense,
+    BrowseOnly,
+    NotInCurrentCatalog,
+    Unknown,
+}
+
+/// Display and navigation evidence only; this is not a launch permit.
+/// A local installation, held display row, or an incomplete publication is
+/// not proof of a current license or a reason to offer a purchase.
+pub(super) fn store_library_provenance(
+    state: &client::State, app: AppId, installed: bool,
+) -> StoreLibraryProvenance {
+    use StoreLibraryProvenance::*;
+    if app == 0 {
+        return Unknown;
+    }
+    if state.has_current_catalog_license(app) {
+        return CurrentLicense;
+    }
+    if installed || state.apps.as_ref().and_then(|apps| apps.get(&app))
+        .is_some_and(|row| row.app_id == app)
+    {
+        return BrowseOnly;
+    }
+    if state.online() && state.launch_epoch != 0 && state.catalog_license_epoch == state.launch_epoch
+        && state.current_catalog_license.as_ref().is_some_and(|receipt|
+            crate::offline_ui::session_owner(state) == Some(receipt.owner)
+                && receipt.epoch == state.launch_epoch && receipt.turn != 0
+                && state.catalog_license_retired_turn != receipt.turn
+                && receipt.apps.as_ref().is_some_and(|apps| !apps.contains(&app)))
+    {
+        return NotInCurrentCatalog;
+    }
+    Unknown
+}
+
+#[test]
+fn w52_store_badges_use_live_complete_catalog_not_install_or_display_rows() {
+    use StoreLibraryProvenance::*;
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 42, account: "fixture".into() });
+    state.apply(&client::Event::LaunchEpoch { owner: 42, epoch: 8 });
+    state.apps = Some(std::collections::BTreeMap::from([(
+        440, model::OwnedApp { app_id: 440, ..Default::default() }
+    )]));
+    state.apply(&client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+        owner: 42, epoch: 8, turn: 2, apps: None,
+    }));
+    assert_eq!(store_library_provenance(&state, 440, false), BrowseOnly);
+    assert_eq!(store_library_provenance(&state, 441, false), Unknown);
+    assert_eq!(store_library_provenance(&state, 441, true), BrowseOnly);
+    state.apply(&client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+        owner: 42, epoch: 8, turn: 2,
+        apps: Some(std::sync::Arc::new(std::collections::BTreeSet::from([440]))),
+    }));
+    assert_eq!(store_library_provenance(&state, 440, false), CurrentLicense);
+    assert_eq!(store_library_provenance(&state, 441, false), NotInCurrentCatalog);
+    state.apply(&client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+        owner: 42, epoch: 8, turn: 2, apps: None,
+    }));
+    assert_eq!(store_library_provenance(&state, 440, false), BrowseOnly);
+    assert_eq!(store_library_provenance(&state, 441, false), Unknown);
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert_eq!(store_library_provenance(&state, 441, true), BrowseOnly);
+    assert_eq!(store_library_provenance(&state, 441, false), Unknown);
 }
 
 fn empty_store_results_label() -> String {
@@ -3141,9 +3219,9 @@ impl Entry {
             let aggregate = projection::all_sources_state([library_source, friends_source, store_source_state]);
             // A current signed-in offline owner is different from a missing
             // extension, unclassified rows, a restriction or an empty query.
-            let store_offline = !query_empty && self.owner.current_offline() && self.owner.store_allowed;
-            let friends_offline = !friend_ready && self.owner.current_offline();
-            let all_offline = friends_offline || store_offline;
+            let store_reason = store_access_notice(&self.owner, f.app.state.link);
+            let friends_offline = !friend_ready && self.owner.current_offline()
+                && f.app.state.link == client::Link::Offline;
 
             // 4. Build unified continuous card list for the actual paint tab.
             // When a transition really paints an outgoing body, ext.tab is
@@ -3297,14 +3375,13 @@ impl Entry {
                                 re5_paint_game_art(&p, card.art_rect, title, s, qa_covers.as_mut().map(|q| &mut q.counts), || {
                                     w::paint_cover_state(ui, card.art_rect, &model::art::header(id), CornerRadius::ZERO)
                                 });
-                                re5_paint_status(
-                                    &p,
-                                    card,
-                                    Some(SearchStatusIcon::Library),
-                                    &in_library_badge(i18n::language()),
-                                    hit.focused,
-                                    s,
-                                );
+                                let current = store_library_provenance(&f.app.state, id, false)
+                                    == StoreLibraryProvenance::CurrentLicense;
+                                let label = if current { in_library_badge(i18n::language()) }
+                                    else if f.app.state.link == client::Link::Offline { t!("Offline").to_owned() }
+                                    else { t!("License not confirmed").to_owned() };
+                                re5_paint_status(&p, card, current.then_some(SearchStatusIcon::Library),
+                                    &label, hit.focused, s);
                                 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
                                 if let (Some(q),Some(start))=(qa_tool.as_mut(),qa_start) {
                                     q.card(&p,start,card,focus_id(anchor),hit.focused,
@@ -3539,17 +3616,16 @@ impl Entry {
                                 bp.bg_want = Some(store_item.app_id);
                             }
                             if card.container.intersects(clip) {
-                                let owned = f
-                                    .app
-                                    .state
-                                    .apps
-                                    .as_ref()
-                                    .is_some_and(|a| a.contains_key(&store_item.app_id));
+                                let ownership = store_library_provenance(&f.app.state, store_item.app_id,
+                                    f.app.local.games.iter().any(|game| game.app_id == store_item.app_id));
+                                let owned = ownership == StoreLibraryProvenance::CurrentLicense;
                                 let price = store_tile_price(owned, &store_item.price);
                                 re5_paint_game_art(&p, card.art_rect, &store_item.name, s, qa_covers.as_mut().map(|q| &mut q.counts), || {
                                     w::paint_cover_state(ui, card.art_rect, store_item.header.as_str(), CornerRadius::ZERO)
                                 });
-                                if let Some(discount) = store_tile_discount(owned, &store_item.price) {
+                                if let Some(discount) = (ownership == StoreLibraryProvenance::NotInCurrentCatalog)
+                                    .then(|| store_tile_discount(false, &store_item.price)).flatten()
+                                {
                                     let badge = Rect::from_min_size(
                                         card.art_rect.right_bottom() - vec2(52.0 * s, 22.0 * s),
                                         vec2(48.0 * s, 18.0 * s),
@@ -3572,18 +3648,24 @@ impl Entry {
                                     &p,
                                     card,
                                     owned.then_some(SearchStatusIcon::Library),
-                                    if owned { owned_label.as_str() } else { price.as_str() },
+                                    if owned { owned_label.as_str() }
+                                    else if ownership == StoreLibraryProvenance::NotInCurrentCatalog { price.as_str() }
+                                    else { t!("License not confirmed") },
                                     hit.focused,
                                     s,
                                 );
                             }
                             if accepted && self.allowed(bp, f, identity, epoch)
                             {
-                                self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
-                                self.visit.remember_focus(anchor);
-                                bp.open(Page::StoreApp(store_item.app_id), f.now);
-                                self.save_exit(ui, f);
-                                return grid.bottom - top + 24.0 * s;
+                                let page = Page::StoreApp(store_item.app_id);
+                                let previous = bp.page_focus_epoch;
+                                bp.open(page.clone(), f.now);
+                                if bp.page() == page && bp.page_focus_epoch != previous {
+                                    self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
+                                    self.visit.remember_focus(anchor);
+                                    self.save_exit(ui, f);
+                                    return grid.bottom - top + 24.0 * s;
+                                }
                             }
                         }
                     }
@@ -3626,17 +3708,12 @@ impl Entry {
                         status => status_notice(ui, left, s, &mut y, status, false),
                     },
                     SearchTab::Store => {
-                        if query_empty {
-                            if let Some(text) = idle_store_notice(&self.owner) {
-                                notice(ui, left, s, &mut y, text, false);
-                            }
-                        } else if let Some(status) = store_rows.as_ref() {
+                        if let Some(text) = store_reason {
+                            notice(ui, left, s, &mut y, text, false);
+                        } else if !query_empty && let Some(status) = store_rows.as_ref() {
                             match status {
                                 Projection::Error(_) => {
                                     notice(ui, left, s, &mut y, t!("The store didn't load"), true);
-                                }
-                                Projection::Unavailable if store_offline => {
-                                    notice(ui, left, s, &mut y, t!("Offline"), false);
                                 }
                                 Projection::AwaitingSubmit => {
                                     notice(ui, left, s, &mut y, &store_submit_notice(&query), false);
@@ -3661,8 +3738,10 @@ impl Entry {
                         All::Loading => notice(ui, left, s, &mut y, t!("Loading…"), false),
                         All::Failed if store_source_state == All::Failed =>
                             notice(ui, left, s, &mut y, t!("The store didn't load"), true),
-                        All::Unknown if all_offline =>
+                        All::Unknown if friends_offline =>
                             notice(ui, left, s, &mut y, t!("Offline"), false),
+                        All::Unknown if store_reason.is_some()
+                            && ![library_source, friends_source].contains(&All::Unknown) => (),
                         All::Unknown if store_awaits_submit && library_source == All::Empty
                             && friends_source == All::Empty =>
                             notice(ui, left, s, &mut y, &store_submit_notice(&query), false),
@@ -3672,15 +3751,19 @@ impl Entry {
                 }
             }
 
+            if self.ext.tab == SearchTab::All && !query_empty && let Some(reason) = store_reason {
+                let text = format!("{} · {reason}", t!("Store"));
+                notice(ui, left, s, &mut y, &text, false);
+            }
             if self.ext.tab == SearchTab::All && !cards.is_empty()
                 && ([library_source, friends_source].contains(&All::Unknown)
-                    || (!store_awaits_submit && store_source_state == All::Unknown))
+                    || (store_reason.is_none() && !store_awaits_submit && store_source_state == All::Unknown))
             {
                 // A partial Library projection already paints its own literal
                 // offline reason below. Do not duplicate the status.
-                if !all_offline || lib_partial != Some(PartialStatus::Offline) {
+                if !friends_offline || lib_partial != Some(PartialStatus::Offline) {
                     notice(ui, left, s, &mut y,
-                        if all_offline { t!("Offline") } else { t!("Some search results are unavailable") }, false);
+                        if friends_offline { t!("Offline") } else { t!("Some search results are unavailable") }, false);
                 }
             }
 
@@ -5055,17 +5138,20 @@ mod search_idle_count_tests {
         assert!(visit.store_retry_key().is_none() && visit.store_more_key().is_none());
         // No provider response was requested. The online blank tab cannot
         // present that intentional idle state as unavailable or as failure.
-        assert_eq!(idle_store_notice(&owner), None);
+        assert_eq!(store_access_notice(&owner, client::Link::Online), None);
 
         owner.online = false;
-        assert_eq!(idle_store_notice(&owner), Some(t!("Offline")));
+        assert_eq!(store_access_notice(&owner, client::Link::Offline), Some(t!("Offline")));
+        let reconnect = client::Link::Reconnecting { attempt: 1, retry_in: 3 };
+        assert_eq!(store_access_notice(&owner, reconnect), Some(t!("Reconnecting…")));
         owner.store_allowed = false;
-        assert_eq!(idle_store_notice(&owner), Some(t!("Store unavailable")));
+        for link in [client::Link::Online, client::Link::Offline, reconnect] {
+            assert_eq!(store_access_notice(&owner, link), Some(t!("Restricted by Family View PIN")));
+        }
         owner.online = true;
-        assert_eq!(idle_store_notice(&owner), Some(t!("Store unavailable")));
         owner.store_allowed = true;
         owner.account = 0;
-        assert_eq!(idle_store_notice(&owner), Some(t!("Store unavailable")));
+        assert_eq!(store_access_notice(&owner, client::Link::Online), Some(t!("Store unavailable")));
 
         // Only a real nonblank empty projection uses the official result
         // label; changing an idle or rejected visit must not poll or enable
