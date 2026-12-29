@@ -663,17 +663,35 @@ fn paint_deck_lines(p: &egui::Painter, x: f32, top: f32, width: f32, s: f32,
     let width = width.max(1.0);
     let gap = (8.0 * s).min(width * 0.07).max(1.0);
     let cap = (24.0 * s).min(width * 0.26).max(1.0);
-    for row in rows {
-        let budget = if row.key.is_some() { cap + gap } else { 0.0 };
+    let font_size = (16.0 * s).max(1.0);
+    for (index, row) in rows.iter().enumerate() {
+        let budget = if row.key.is_some() || (align_right && row.heading) {
+            cap + gap
+        } else {
+            0.0
+        };
         let label_w = (width - budget).max(1.0);
         let ink = if row.heading { SpPalette::GREYNEUTRAL_11 } else { SpPalette::FIELD_LABEL };
-        let text = cfg_paint::summary_text(p, &row.text, label_w, (16.0 * s).max(1.0), ink);
+        let text = cfg_paint::summary_text(p, &row.text, label_w, font_size, ink);
         let height = text.size().y.max(if row.key.is_some() { cap } else { 0.0 });
         let row_rect = Rect::from_min_size(pos2(x, y), vec2(width, height));
         let clipped = p.with_clip_rect(p.clip_rect().intersect(row_rect));
-        let label_x = if align_right { x + label_w } else { x + budget };
-        let align = if align_right && !row.heading { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER };
-        let label_x = if align_right && row.heading { x } else { label_x };
+        let (label_x, align) = match (align_right, row.heading) {
+            (true, true) => {
+                // Start the heading at its own group's left edge, not at the
+                // outer column edge. Measure the laid-out labels so short or
+                // wrapped bindings and translated headings stay together.
+                let group_w = rows[index + 1..].iter()
+                    .take_while(|next| !next.heading)
+                    .map(|next| cfg_paint::summary_text(
+                        p, &next.text, label_w, font_size, SpPalette::FIELD_LABEL,
+                    ).size().x)
+                    .fold(text.size().x, f32::max);
+                (x + (label_w - group_w).max(0.0), egui::Align2::LEFT_CENTER)
+            }
+            (true, false) => (x + label_w, egui::Align2::RIGHT_CENTER),
+            _ => (x + budget, egui::Align2::LEFT_CENTER),
+        };
         paint::line_galley(&clipped, pos2(label_x, y + height * 0.5), align, &row.text, text, ink);
         if let Some(key) = row.key {
             let cap_x = if align_right { x + width - cap } else { x };
@@ -1415,6 +1433,54 @@ mod tests {
                     assert!(shape.clip_rect.left()>=9.9 && shape.clip_rect.right()<=350.1);
                     assert!(t.pos.x>=shape.clip_rect.left()-1.0);
                     assert!(t.pos.x+t.galley.size().x<=shape.clip_rect.right()+1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w51_left_trackpad_heading_follows_measured_group_at_wide_and_narrow_scales() {
+        let label = "Synthetic trackpad command";
+        let group = DocumentGroup {
+            title: "Synthetic layout".into(),
+            is_layer: None,
+            bindings: vec![DocumentBinding {
+                source: "left_trackpad".into(),
+                input: String::new(),
+                control: None,
+                label: label.into(),
+            }],
+        };
+        for scale in [1.0, 1.25, 1.5] {
+            for (width, wide) in [(1600.0, true), (310.0, false)] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 80.0, 4000.0));
+                let area = Rect::from_min_size(pos2(25.0, 20.0), vec2(width, 200.0));
+                let output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    paint_handheld_diagram(ui, area, scale, Some(&group));
+                });
+                let text_rect = |value: &str| {
+                    output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == value =>
+                            Some(text.galley.rect.translate(text.pos.to_vec2())),
+                        _ => None,
+                    }).expect("layout label painted")
+                };
+                let heading = text_rect(t!("Left Trackpad"));
+                let command = text_rect(label);
+                assert!(heading.bottom() < command.top());
+                assert!(area.left() - 0.5 <= heading.left());
+                assert!(heading.right() <= area.right() + 0.5);
+                if wide {
+                    let expected_x = command.right() - heading.width().max(command.width());
+                    assert!((heading.left() - expected_x).abs() < 0.75);
+                    assert!(heading.left() > area.left() + 10.0);
+                } else {
+                    assert!((heading.left() - area.left()).abs() < 0.75);
+                    assert!(command.left() > heading.left());
                 }
             }
         }
