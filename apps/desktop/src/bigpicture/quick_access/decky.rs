@@ -141,7 +141,8 @@ pub(super) struct Panel {
     detail: Option<(Option<PickerPluginIdentity>, SectionState)>,
     picker_input_fence: bool,
     picker_blocked_frame: Option<u64>,
-    picker_return_focus: Option<String>,
+    picker_return_focus: Option<PickerPluginIdentity>,
+    picker_wait_release: bool,
     collection_disclosure: Option<CollectionDisclosure>,
     tech_review: Option<TechPanel>,
     wine_versions: wine_versions::Picker,
@@ -215,8 +216,20 @@ fn picker_projection_key(p: &Plugin) -> (&str, Option<&str>, Option<u32>, bool, 
 
 fn same_picker_projection(old: &Inventory, new: &Inventory) -> bool {
     old.unavailable == new.unavailable
+        && old.hidden_count == new.hidden_count
         && old.plugins.iter().map(picker_projection_key)
             .eq(new.plugins.iter().map(picker_projection_key))
+}
+
+fn picker_footer_target(id: Id, inventory: &Inventory) -> Option<Id> {
+    let present = if id == qa_id("decky-disabled-footer") {
+        inventory.plugins.iter().any(|p| p.status == Status::Disabled)
+    } else if id == qa_id("decky-hidden-footer") {
+        inventory.hidden_count > 0
+    } else {
+        return None;
+    };
+    Some(if present && !inventory.unavailable { id } else { qa_id("decky-manage") })
 }
 
 fn withdraw_loaded_state(inventory: &mut Inventory) {
@@ -334,9 +347,9 @@ impl Panel {
         self.picker_input_fence || self.picker_blocked_frame == Some(frame)
     }
 
-    fn picker_return_target(&self, name: &str) -> Id {
+    fn picker_return_target(&self, identity: &PickerPluginIdentity) -> Id {
         self.snapshot.as_ref()
-            .and_then(|s| named_plugin(&s.local, name))
+            .and_then(|s| identity.resolve(&s.local))
             .filter(|p| p.status != Status::Disabled)
             .map(plugin_id).unwrap_or_else(|| qa_id("decky-refresh"))
     }
@@ -404,6 +417,7 @@ impl Panel {
         self.picker_input_fence = false;
         self.picker_blocked_frame = None;
         self.picker_return_focus = None;
+        self.picker_wait_release = false;
         self.collection_disclosure = None;
         self.tech_review = None;
         self.host = None;
@@ -567,6 +581,9 @@ impl Panel {
         let changed = self.snapshot.as_ref().is_none_or(|old| {
             !same_picker_projection(&old.local, &snapshot.local)
         });
+        // Even an unchanged order replaces the checking header and makes
+        // rows actionable again. Input aimed at the loading pass must expire.
+        self.picker_input_fence = true;
         self.snapshot = Some(snapshot);
         self.pending = None;
         changed
@@ -653,7 +670,15 @@ impl Panel {
         let projection_changed = self.collect();
         if returning || projection_changed {
             self.picker_input_fence = true;
-            if self.detail.is_none() && let Some(id) = prior_plugin_focus {
+            if steam_picker && self.detail.is_none()
+                && let Some(id) = rows.focus.current
+                && let Some(snapshot) = &self.snapshot
+                && let Some(target) = picker_footer_target(id, &snapshot.local)
+            {
+                rows.focus.current = Some(target);
+                rows.focus.by_pointer = false;
+                rows.focus.moved = true;
+            } else if self.detail.is_none() && let Some(id) = prior_plugin_focus {
                 let still_visible = self.snapshot.as_ref().is_some_and(|s| {
                     !s.local.unavailable
                         && s.local.plugins.iter().any(|p| plugin_id(p) == id && (!steam_picker || p.status != Status::Disabled))
@@ -855,11 +880,11 @@ impl Panel {
         // first painted frame that replaces the input's source list/detail.
         let active_picker_pass = rows.active && context_ready && !rows.ui.ctx().will_discard();
         if active_picker_pass && self.snapshot.is_some()
-            && let Some(name) = self.picker_return_focus.take()
+            && let Some(identity) = self.picker_return_focus.take()
         {
             // Context loading can temporarily remove every plugin row. Keep
             // the B destination until the real list can register it again.
-            rows.focus.current = Some(self.picker_return_target(&name));
+            rows.focus.current = Some(self.picker_return_target(&identity));
             rows.focus.by_pointer = false;
             rows.focus.moved = true;
             self.picker_input_fence = true;
@@ -867,8 +892,9 @@ impl Panel {
         let block_picker_action = self.picker_activation_blocked(
             rows.ui.ctx().cumulative_frame_nr(), active_picker_pass,
         );
-        if block_picker_action {
-            rows.focus.suppress_drawer_pointer();
+        if block_picker_action || self.picker_wait_release {
+            self.picker_wait_release = rows.ui.input(|i| i.pointer.primary_down());
+            rows.focus.retire_drawer_pointer_for_repaint();
         }
         if self.pending.is_some() || self.snapshot.is_none() {
             if steam_picker {
@@ -886,7 +912,7 @@ impl Panel {
                     actions: &actions,
                 };
                 return with_steam_decky_header(rows, "decky-root-loading", spec, |body, _| {
-                    let mut opened = None;
+                    // Cached rows remain navigable, but cannot queue a host open.
                     let mut visible_count = 0usize;
                     if let Some(snapshot) = self.snapshot.as_ref()
                         && context_ready
@@ -897,19 +923,13 @@ impl Panel {
                                 continue;
                             }
                             visible_count += 1;
-                            if plugin_row(body, plugin, true, self.row_cache.entry(plugin_id(plugin)).or_default())
-                                && !block_picker_action
-                                && opened.is_none()
-                            {
-                                self.bound = Some(current);
-                                opened = Some(Navigation::OpenPlugin(plugin.into()));
-                            }
+                            let _ = plugin_row(body, plugin, true, self.row_cache.entry(plugin_id(plugin)).or_default());
                         }
                     }
                     if visible_count == 0 {
                         body.note(t!("Checking installed plugins and Decky Loader…"));
                     }
-                    opened
+                    None
                 });
             }
             rows.heading(t!("Decky"));
@@ -919,10 +939,7 @@ impl Panel {
                 && !snapshot.local.unavailable
             {
                 for plugin in &snapshot.local.plugins {
-                    if plugin_row(rows, plugin, false, self.row_cache.entry(plugin_id(plugin)).or_default()) && !block_picker_action {
-                        self.bound = Some(current);
-                        return Some(Navigation::OpenPlugin(plugin.into()));
-                    }
+                    let _ = plugin_row(rows, plugin, false, self.row_cache.entry(plugin_id(plugin)).or_default());
                 }
             }
             return None;
@@ -1257,7 +1274,9 @@ impl Panel {
                 self.enter_plugin(expected, section);
             }
             Navigation::OpenPlugin(identity) => {
-                if self.snapshot.as_ref().is_some_and(|s| identity.resolve(&s.local).is_some()) {
+                if self.pending.is_none() && self.snapshot.as_ref().is_some_and(|s| {
+                    identity.resolve(&s.local).is_some_and(|p| p.status != Status::Disabled)
+                }) {
                     self.enter_plugin(Some(identity), section);
                 }
             }
@@ -1293,8 +1312,8 @@ impl Panel {
             *section = list;
             self.picker_input_fence = true;
             if let Some(expected) = expected {
-                let target = self.picker_return_target(&expected.name);
-                self.picker_return_focus = Some(expected.name);
+                let target = self.picker_return_target(&expected);
+                self.picker_return_focus = Some(expected);
                 // Retire stored positions and manual suppression from the old
                 // list, then follow this identity's current rect at first draw.
                 section.focus = Default::default();
@@ -1521,6 +1540,16 @@ fn disabled_plugins_footer_label(count: usize) -> String {
     }
 }
 
+// Reserve a title slot and one gap per button (including Back). A fixed
+// minimum width per action used to push the last action past the right edge.
+fn header_button_metrics(width: f32, s: f32, count: usize) -> (f32, f32) {
+    let gap = (STEAM_HEADER_BTN_GAP * s).min(width * 0.04);
+    let n = count.max(1) as f32;
+    let preferred = (STEAM_HEADER_BTN_WIDTH * s).min((width / (n + 1.5)).max(24.0 * s));
+    let title = (30.0 * s).min(width * 0.22);
+    (preferred.min((width - title) / n - gap), gap)
+}
+
 /// Paint the unified sticky 48px SteamOS Decky header (`44px` content + `4px`
 /// pad, `#0e141b` bg, zero 1px hard bottom hairline) pinned at `viewport.top()`,
 /// then run `body` inside an independently clipped child `DrawerRows` below the
@@ -1570,13 +1599,9 @@ pub(super) fn with_steam_decky_header<T>(
     let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
     let palette = crate::bigpicture::steam_skin_panels::SteamSkinPalette::steam_deck_dark();
     let btn_count = spec.actions.len() + usize::from(spec.back_id.is_some());
-    let btn_w = if btn_count > 0 {
-        (STEAM_HEADER_BTN_WIDTH * s).min((bar.width() / (btn_count as f32 + 1.5)).max(24.0 * s))
-    } else {
-        STEAM_HEADER_BTN_WIDTH * s
-    };
+    let (btn_w, gap) = header_button_metrics(bar.width(), s, btn_count);
+    let icon_scale = s.min(btn_w / 20.0);
     let btn_h = (STEAM_HEADER_BTN_HEIGHT * s).min((header_h - 4.0 * s).max(20.0 * s));
-    let gap = (STEAM_HEADER_BTN_GAP * s).min((bar.width() * 0.04).max(4.0 * s));
 
     let paint_icon_btn = |p: &egui::Painter, hit_rect: egui::Rect, glow: f32, glyph: &str, dimmed: bool, warn_dot: bool| {
         let vis = egui::Rect::from_center_size(hit_rect.center(), vec2(btn_w, btn_h));
@@ -1587,12 +1612,12 @@ pub(super) fn with_steam_decky_header<T>(
             vis.center(),
             Align2::CENTER_CENTER,
             glyph,
-            w::font(16.0 * s),
+            w::font(16.0 * icon_scale),
             w::mix(idle_fg, palette.focus_text, glow),
         );
         if warn_dot {
-            let radius = STEAM_HEADER_WARN_DOT_DIAMETER * 0.5 * s;
-            let dot_center = egui::pos2(vis.right() - radius - 1.0 * s, vis.top() + radius + 1.0 * s);
+            let radius = STEAM_HEADER_WARN_DOT_DIAMETER * 0.5 * icon_scale;
+            let dot_center = egui::pos2(vis.right() - radius - 1.0 * icon_scale, vis.top() + radius + 1.0 * icon_scale);
             p.circle_filled(dot_center, radius, crate::bigpicture::steam_skin::SpPalette::AMBER);
         }
     };
@@ -1693,12 +1718,13 @@ pub(super) fn with_steam_decky_header<T>(
             );
             title_right = (pill_rect.left() - 8.0 * s).max(title_left);
         }
-        let title_font = if spec.back_id.is_none() {
-            w::font_bold(21.0 * s)
-        } else {
-            w::font_bold(20.0 * s)
-        };
         let title_max_w = (title_right - title_left).max(1.0);
+        let title_scale = s.min(title_max_w / 22.0);
+        let title_font = if spec.back_id.is_none() {
+            w::font_bold(21.0 * title_scale)
+        } else {
+            w::font_bold(20.0 * title_scale)
+        };
         paint::line(
             p,
             egui::pos2(title_left, bar.center().y),
@@ -1780,7 +1806,7 @@ fn steam_muted_footer_row(
         if hit.focused {
             rows.focus.hide_ring();
         }
-        (hit.focused, hit.activated)
+        (hit.focused, hit.activated && rect.intersect(clip).is_positive() && !rows.ui.ctx().will_discard())
     } else {
         (false, false)
     };
@@ -2159,6 +2185,14 @@ struct RowMetrics {
     quarantined: Option<bool>,
 }
 
+// The puzzle, caret and optional quarantine dot occupy 48 + 34 (+16)
+// logical pixels. Preserve at least two glyphs when chrome would eat the label.
+fn plugin_row_scales(width: f32, s: f32, quarantined: bool) -> (f32, f32) {
+    let chrome = if quarantined { 98.0 } else { 82.0 };
+    let label_scale = s.min(width / 76.0);
+    (s.min((width - 36.0 * label_scale) / chrome), label_scale)
+}
+
 fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMetrics) -> bool {
     use crate::bigpicture::steam_skin::SpPalette;
     use crate::bigpicture::steam_ui::modals::zoo;
@@ -2192,35 +2226,36 @@ fn steam_plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin, item: &mut RowMe
         } else {
             (SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_11, SpPalette::GREYNEUTRAL_11)
         };
-        let pad_x = 16.0 * s;
+        let (chrome_scale, label_scale) = plugin_row_scales(r.width(), s, quarantined);
+        let pad_x = 16.0 * chrome_scale;
         let cy = r.center().y;
         p.text(
-            egui::pos2(r.left() + pad_x + 10.0 * s, cy),
+            egui::pos2(r.left() + pad_x + 10.0 * chrome_scale, cy),
             Align2::CENTER_CENTER,
             icons::PUZZLE,
-            w::font(18.0 * s),
+            w::font(18.0 * chrome_scale),
             icon_ink,
         );
         let chevron_x = r.right() - pad_x;
         p.text(
-            egui::pos2(chevron_x - 5.0 * s, cy),
+            egui::pos2(chevron_x - 5.0 * chrome_scale, cy),
             Align2::CENTER_CENTER,
             icons::CARET_RIGHT,
-            w::font(14.0 * s),
+            w::font(14.0 * chrome_scale),
             caret_ink,
         );
-        let mut text_right = chevron_x - 18.0 * s;
+        let mut text_right = chevron_x - 18.0 * chrome_scale;
         if quarantined {
-            let dot_r = 4.0 * s;
+            let dot_r = 4.0 * chrome_scale;
             let dot_x = text_right - dot_r;
             p.circle_filled(egui::pos2(dot_x, cy), dot_r, SpPalette::DESTRUCTIVE_RED);
-            text_right = dot_x - dot_r - 8.0 * s;
+            text_right = dot_x - dot_r - 8.0 * chrome_scale;
         }
-        let text_x = r.left() + pad_x + 32.0 * s;
+        let text_x = r.left() + pad_x + 32.0 * chrome_scale;
         let font = if hit.focused {
-            w::font_semibold(16.5 * s)
+            w::font_semibold(16.5 * label_scale)
         } else {
-            w::font_medium(16.5 * s)
+            w::font_medium(16.5 * label_scale)
         };
         paint::line(
             p,
@@ -5791,7 +5826,7 @@ mod tests {
         assert_eq!(identity.as_ref().unwrap().resolve(local).unwrap().name, "Second");
         assert!(panel.back(&mut section));
         assert_eq!(section.focus.current, Some(second_id));
-        assert_eq!(panel.picker_return_focus.as_deref(), Some("Second"));
+        assert_eq!(panel.picker_return_focus.as_ref().map(|id| id.name.as_str()), Some("Second"));
         assert_eq!(section.steam_manual_row, None);
         assert!(!section.focus.by_pointer);
         assert_eq!(section.scroll.pos, 50.0);
@@ -5838,6 +5873,76 @@ mod tests {
         latest.plugins.push(latest.plugins[1].clone());
         assert!(key.resolve(latest).is_none());
         assert!(key.resolve(&Inventory::default()).is_none());
+    }
+
+    #[tokio::test]
+    async fn w51_loading_and_disabled_rows_cannot_queue_an_open() {
+        let mut panel = Panel::default();
+        let mut section = SectionState::default();
+        let plugin = loaded_plugin("Updating");
+        let snapshot = || Snapshot {
+            local: Inventory { plugins: vec![plugin.clone()], ..Default::default() },
+            runtime: Ok(()),
+        };
+        panel.snapshot = Some(snapshot());
+        withdraw_loaded_state(&mut panel.snapshot.as_mut().unwrap().local);
+        let (tx, rx) = mpsc::channel();
+        panel.pending = Some((rx, tokio::spawn(async {})));
+        panel.navigate(Navigation::OpenPlugin((&plugin).into()), &mut section);
+        assert!(panel.detail.is_none());
+
+        assert!(tx.send((snapshot(), PanelAux::default())).is_ok());
+        assert!(!panel.collect()); // Same visible order, newly actionable.
+        assert!(panel.picker_activation_blocked(4, true));
+        assert!(!panel.picker_activation_blocked(5, true));
+        panel.snapshot.as_mut().unwrap().local.plugins[0].status = Status::Disabled;
+        panel.navigate(Navigation::OpenPlugin((&plugin).into()), &mut section);
+        assert!(panel.detail.is_none());
+        // Keep disconnected details available after checking finishes.
+        panel.snapshot.as_mut().unwrap().local.plugins[0].status = Status::Missing;
+        panel.navigate(Navigation::OpenPlugin((&plugin).into()), &mut section);
+        assert!(panel.detail.is_some());
+        panel.snapshot.as_mut().unwrap().local.plugins[0].version = Some("2.0".into());
+        assert!(panel.back(&mut section));
+        assert_eq!(section.focus.current, Some(qa_id("decky-refresh")));
+    }
+
+    #[test]
+    fn w51_last_enabled_or_unhidden_plugin_returns_to_management_button() {
+        let disabled = qa_id("decky-disabled-footer");
+        let hidden = qa_id("decky-hidden-footer");
+        let manage = qa_id("decky-manage");
+        let mut inv = Inventory { plugins: vec![loaded_plugin("A")], hidden_count: 1, ..Default::default() };
+        inv.plugins[0].status = Status::Disabled;
+        for id in [disabled, hidden] {
+            assert_eq!(picker_footer_target(id, &inv), Some(id));
+        }
+        inv.plugins[0].status = Status::Loaded;
+        assert_eq!(picker_footer_target(disabled, &inv), Some(manage));
+        assert_eq!(picker_footer_target(hidden, &inv), Some(hidden));
+        inv.hidden_count = 0;
+        assert_eq!(picker_footer_target(hidden, &inv), Some(manage));
+        assert_eq!(picker_footer_target(plugin_id(&inv.plugins[0]), &inv), None);
+    }
+
+    #[test]
+    fn w51_header_and_card_reserve_action_and_label_space_at_high_zoom() {
+        assert_eq!(header_button_metrics(320.0, 1.0, 3), (40.0, 10.0));
+        for width in [112.0, 144.0, 192.0, 320.0] {
+            for scale in [1.0, 1.42, 1.5, 2.0] {
+                for quarantined in [false, true] {
+                    let (chrome, label) = plugin_row_scales(width, scale, quarantined);
+                    let available = width - chrome * if quarantined { 98.0 } else { 82.0 };
+                    assert!(available >= 36.0 * label - 0.001);
+                }
+                for count in 1..=4 {
+                    let (button, gap) = header_button_metrics(width, scale, count);
+                    assert!(button > 0.0 && gap > 0.0);
+                    let title = width - (button + gap) * count as f32;
+                    assert!(title >= (30.0 * scale).min(width * 0.22) - 0.001);
+                }
+            }
+        }
     }
 
     #[test]
