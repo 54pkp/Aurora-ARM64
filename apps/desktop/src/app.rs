@@ -2109,7 +2109,7 @@ use crate::bigpicture::system::notif_rules::{
 
 // In-memory identity for an admitted, verified replay publication only.
 // No filename, receipt digest or display text is part of this key.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ReplayFeedbackKey {
     account: u64,
     app_id: u32,
@@ -2121,6 +2121,18 @@ pub(crate) struct ReplayFeedbackKey {
 impl ReplayFeedbackKey {
     pub(crate) fn new(account: u64, app_id: u32, session: u64, launch_epoch: u64, job_id: u64) -> Self {
         Self { account, app_id, session, launch_epoch, job_id }
+    }
+
+    pub(crate) fn launcher_target(self, state: &client::State, covered: bool) -> bool {
+        state.online() && state.playing.is_none() && self.still_visible(state, covered)
+    }
+
+    fn agrees_with(self, asset: &crate::bigpicture::system::recording::RecordingAssetReceipt) -> bool {
+        self.account != 0 && self.app_id != 0 && self.session != 0
+            && self.launch_epoch != 0 && self.job_id != 0
+            && asset.scope.account == self.account && asset.scope.app_id == self.app_id
+            && asset.scope.session == self.session && asset.job_id == self.job_id
+            && !asset.scope.output.is_empty() && asset.duration_ms > 0
     }
 
     // A terminal toast already proved before exit can finish its original
@@ -2140,6 +2152,14 @@ impl ReplayFeedbackKey {
                 None => state.playing_revision == self.session.wrapping_add(1),
             }
     }
+}
+
+// A single in-memory navigation witness of the actual admitted publication.
+// It is not a notification record, new capture grant, or guessed filename.
+#[derive(Clone)]
+pub(crate) struct ReplayNavigationProof {
+    pub(crate) key: ReplayFeedbackKey,
+    pub(crate) asset: crate::bigpicture::system::recording::RecordingAssetReceipt,
 }
 
 #[derive(Clone, Copy)]
@@ -3122,6 +3142,34 @@ mod popup_policy_tests {
         state.steam_id = 11;
         state.phase = Phase::LoggedOut;
         assert!(!visible(&state, false));
+    }
+
+    #[test]
+    fn w52_replay_navigation_requires_the_one_exit_and_online_original_login() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 11;
+        state.launch_epoch = 44;
+        state.playing = Some(22);
+        state.playing_revision = 33;
+        let key = ReplayFeedbackKey::new(11, 22, 33, 44, 55);
+        assert!(!key.launcher_target(&state, false));
+        state.apply(&client::Event::GameStopped { app_id: 22 });
+        assert!(key.launcher_target(&state, false));
+        assert!(!key.launcher_target(&state, true));
+        state.link = client::Link::Offline;
+        assert!(!key.launcher_target(&state, false));
+        state.link = client::Link::Online;
+        state.launch_epoch = 45;
+        assert!(!key.launcher_target(&state, false));
+        state.launch_epoch = 44;
+        state.launching = Some(22);
+        assert!(!key.launcher_target(&state, false));
+        state.launching = None;
+        state.apply(&client::Event::GameStarted { app_id: 22 });
+        state.apply(&client::Event::GameStopped { app_id: 22 });
+        assert!(!key.launcher_target(&state, false));
     }
 
     #[test]
@@ -4404,6 +4452,7 @@ pub struct SteamApp {
     pub ask_language: Option<i18n::Lang>,
     pub login: crate::login::LoginForm,
     pub toasts: Vec<Toast>,
+    replay_navigation: Option<ReplayNavigationProof>,
     friend_presence: FriendPresenceFeed,
     pub friend_filter: String,
     /// An open friend dialog (nickname, server info, remove, block) and the
@@ -5108,6 +5157,7 @@ impl SteamApp {
             ask_language,
             login: Default::default(),
             toasts: Vec::new(),
+            replay_navigation: None,
             friend_presence: FriendPresenceFeed::default(),
             friend_filter: String::new(),
             friend_dialog: None,
@@ -5217,8 +5267,29 @@ impl SteamApp {
         self.push_toast(ToastKind::Feedback, now, title, body);
     }
 
-    pub(crate) fn toast_verified_replay(&mut self, now: f64, key: ReplayFeedbackKey, title: impl Into<String>, body: impl Into<String>) {
+    pub(crate) fn toast_verified_replay(&mut self, now: f64, key: ReplayFeedbackKey,
+        asset: crate::bigpicture::system::recording::RecordingAssetReceipt,
+        title: impl Into<String>, body: impl Into<String>) {
+        if !key.agrees_with(&asset) { return; }
+        // The passive toast keeps its independent original TTL. Only the
+        // latest proven save can supply a dedicated local Media navigation row.
+        self.replay_navigation = Some(ReplayNavigationProof { key, asset });
         self.push_toast(ToastKind::ReplayFeedback(key), now, title, body);
+    }
+
+    // This is a pure in-memory read; the Gallery's existing worker must
+    // revalidate the exact publication before selecting its real row.
+    pub(crate) fn replay_navigation(&self) -> Option<&ReplayNavigationProof> {
+        let covered = self.demo || self.exiting || self.hidden || self.login.cancelling
+            || self.login.signing_in.is_some() || self.recording_private_surface();
+        self.replay_navigation.as_ref().filter(|proof|
+            proof.key.launcher_target(&self.state, covered) && proof.key.agrees_with(&proof.asset))
+    }
+
+    pub(crate) fn consume_replay_navigation(&mut self, key: ReplayFeedbackKey) {
+        if self.replay_navigation.as_ref().is_some_and(|proof| proof.key == key) {
+            self.replay_navigation = None;
+        }
     }
 
     fn push_toast(&mut self, kind: ToastKind, now: f64, title: impl Into<String>, body: impl Into<String>) {
@@ -5246,6 +5317,12 @@ impl SteamApp {
         self.toasts.retain(|toast| {
             toast.replay_feedback_key().is_none_or(|key| key.still_visible(state, covered))
         });
+        // Do not allow old proof to revive after a private cover, reconnect,
+        // re-login or different launch, even when no toast remains visible.
+        if self.replay_navigation.as_ref().is_some_and(|proof|
+            !state.online() || !proof.key.still_visible(state, covered)) {
+            self.replay_navigation = None;
+        }
     }
 
     // A controller may change the shared flags while the launcher is hidden.
@@ -5605,6 +5682,11 @@ impl SteamApp {
             // A fresh login/cancel retires the old visible notices and any
             // already queued account action, including a stale notification click.
             retire_login_notices(&mut self.toasts, actions, &e);
+            if matches!(&e, Event::LoggedIn { .. } | Event::LoginCancelled | Event::LoggedOut { .. }
+                | Event::LoginFailed(_) | Event::ConnectionError { .. })
+                || matches!(&e, Event::Link(link) if *link != client::Link::Online) {
+                self.replay_navigation = None;
+            }
             // Inbox's unseen check belongs to the pre-apply current
             // account. Recompute at this event, after earlier FIFO game/overlay
             // and account transitions, never against the pre-drain snapshot.
