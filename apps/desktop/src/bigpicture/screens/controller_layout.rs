@@ -1,6 +1,7 @@
 //! Per-game layout chooser and controller overview. The optional handheld
 //! motion preview consumes UI observations only and never drives game input.
 mod gap10_press;
+mod gyro_scope;
 #[path = "gap11_r5.rs"]
 mod gap11;
 use super::{BigPicture, Frame, Page, heading, paint, summary_caption, template_mode_label};
@@ -2738,7 +2739,7 @@ fn native_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:
     if let Some(i)=ctx.selected(cfg){return ctx.identity(i);}
     Some(ctx.scope)
 }
-/// The mode is an IMU endpoint preference, independent of action-set selection.
+/// Exact IMU endpoint preference, extended only by a proven unique selected base set.
 fn gyro_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,endpoint:&NativeEndpoint)->Option<serde_json::Value>{
     use sha2::{Digest,Sha256};
     if !client::STANDALONE_ARM || visit.game==0 || !editable_key_source(saved)
@@ -2754,7 +2755,25 @@ fn gyro_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,endpoi
         || (if f.app.state.online(){f.app.state.launch_epoch}else{0})!=actor_login
         || super::controller_view::selected_installation(bp,f,visit.game).as_ref()!=Some(&install)
         || client::app_binding(visit.game)!=*saved{return None;}
-    Some(identity)
+    gyro_scope::scope_for_document(identity,&doc,&controller_config(visit.game))
+}
+/// The View Layout successor can consume the exact original selected IMU
+/// identity plus saved tuning, never infer it from a layout caption.
+pub(super) fn gyro_saved_view_scope(bp:&BigPicture,f:&Frame,id:AppId)
+    ->Option<(serde_json::Value,ScopedAxisTuning)>{
+    let visit=visit(bp,f,id)?;
+    let saved=client::app_binding(id);
+    let endpoint=selected_gyro_endpoint(&client::poll_controllers(),bp.settings.layout.gyro_native_endpoint.as_ref())?;
+    let cfg=controller_config(id);
+    let stamp=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
+        client::ActionSetSummary::selection_revision(id));
+    let identity=gyro_ui_scope(bp,f,visit,&saved,&endpoint)?;
+    let tuning=NativeAxisGroup::desired(id,&cfg.native_axes,&identity)?;
+    if controller_config(id)!=cfg || stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,
+        client::preferences_revision(),client::ActionSetSummary::selection_revision(id)){
+        return None;
+    }
+    Some((identity,tuning))
 }
 fn scoped_gyro_saved(cfg:&GameControllerConfig,id:AppId,identity:Option<&serde_json::Value>)->Option<GyroBehaviorMode>{
     let identity=identity?;
@@ -2809,7 +2828,7 @@ struct NativeViewCache {
 }
 struct GyroEditorPaint {
     frame:u64,visit:Visit,saved:BindingChoice,endpoint:NativeEndpoint,identity:serde_json::Value,
-    stamp:(u64,u64,u64,u64),expected:GameControllerConfig,
+    stamp:(u64,u64,u64,u64),expected:GameControllerConfig,caps:client::pads::GyroEditorCapabilities,
 }
 struct ConfigReview {
     native_scope:Option<serde_json::Value>,
@@ -2952,13 +2971,14 @@ impl ConfigReview {
             }
             ReviewKind::Deadzone=>(t!("Stick deadzone"),STICK_DEADZONES.iter().map(|v|format!("{v}%")).collect(),STICK_DEADZONES.iter().position(|v|*v==c.stick_deadzone_pct).unwrap_or(usize::MAX)),
             ReviewKind::Gyro=>{
-                let mut labels:Vec<String>=GyroBehaviorMode::CHOICES.iter().map(|v|v.label().into()).collect();
-                let selected=if let Some(ticket)=self.axis_ticket.as_ref(){
-                    labels[0]=format!("{}: {}",t!("Inherit"),if c.gyro_behavior==GyroBehaviorMode::Inherit{t!("Follow global")}else{c.gyro_behavior.label()});
-                    GyroBehaviorMode::from_scoped(ticket.tuning.gyro_mode)
-                }else{c.gyro_behavior};
-                (if self.axis_ticket.is_some(){t!("Per-controller gyro mode (saved)")}else{t!("Gyro behavior")},
-                    labels,GyroBehaviorMode::CHOICES.iter().position(|v|*v==selected).unwrap_or(usize::MAX))
+                if let Some(ticket)=self.axis_ticket.as_ref(){
+                    let labels=gyro_scope::choices(ticket).into_iter().map(|(label,_)|label).collect();
+                    let selected=GyroBehaviorMode::from_scoped(ticket.tuning.gyro_mode);
+                    return (t!("Per-controller gyro mode (saved)"),labels,
+                        GyroBehaviorMode::CHOICES.iter().position(|v|*v==selected).unwrap_or(usize::MAX));
+                }
+                (t!("Gyro behavior"),GyroBehaviorMode::CHOICES.iter().map(|v|v.label().into()).collect(),
+                    GyroBehaviorMode::CHOICES.iter().position(|v|*v==c.gyro_behavior).unwrap_or(usize::MAX))
             }
             ReviewKind::Paddle(slot)=>{
                 let saved=match slot{0=>c.back_paddles.l4.as_str(),1=>c.back_paddles.r4.as_str(),2=>c.back_paddles.l5.as_str(),3=>c.back_paddles.r5.as_str(),_=>""};
@@ -3061,9 +3081,8 @@ impl ConfigReview {
         if self.kind==ReviewKind::Gyro && client::STANDALONE_ARM{
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
             let Some(ticket)=self.axis_ticket.as_ref().filter(|t|t.gyro)else{return false;};
-            let Some(&mode)=GyroBehaviorMode::CHOICES.get(index)else{return false;};
-            return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,
-                ScopedAxisTuning{gyro_mode:mode.scoped(),..ticket.tuning});
+            let Some(next)=gyro_scope::choices(ticket).get(index).and_then(|(_,next)|*next)else{return false;};
+            return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
         }
         if self.kind==ReviewKind::ActionSet {
             return self.action_indices().get(index).is_some_and(|&i|self.sets.as_ref().is_some_and(|ctx|save_real_action_set(bp, f, scope,saved,ctx,i)));
@@ -3786,11 +3805,13 @@ impl Picker {
         let ctx=display.ready()?;
         if ctx.browse_default { return None; }
         let identity=client::pads::scoped_gyro_editor_scope(visit.owner,ctx.actor_login,visit.game,saved,&ctx.digest,&ctx.install.as_ref()?.path,&endpoint)?;
+        let caps=client::pads::gyro_editor_capabilities(&endpoint)?;
+        let identity=gyro_scope::scope_for_document(identity,&ctx.document,cfg)?;
         let mode=scoped_gyro_saved(cfg,visit.game,Some(&identity))?;
         if stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
             client::ActionSetSummary::selection_revision(visit.game)){return None;}
         self.gyro_editor_paint=Some(GyroEditorPaint{frame:ui.ctx().cumulative_frame_nr(),visit,saved:saved.clone(),
-            endpoint,identity,stamp,expected:cfg.clone()});
+            endpoint,identity,stamp,expected:cfg.clone(),caps});
         Some(mode)
     }
     fn open_gyro_review(&mut self,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice){
@@ -3803,7 +3824,7 @@ impl Picker {
             self.record_controller_save(false);return;
         };
         if ticket.endpoint!=painted.endpoint||ticket.scope!=painted.identity||ticket.stamp!=painted.stamp
-            ||ticket.expected!=painted.expected||ticket.visit!=painted.visit{
+            ||ticket.expected!=painted.expected||ticket.visit!=painted.visit||ticket.gyro_caps!=Some(painted.caps){
             self.record_controller_save(false);return;
         }
         let Some(mut review)=ConfigReview::capture(ReviewKind::Gyro,origin,scope,saved,bp,f,Some(&ticket.endpoint))else{
@@ -6152,8 +6173,10 @@ fn draw_steam_configurator_editor(
                 let hit=mode.is_some().then(||bp.focus.item(ui,row_key("drop",0),control,body_clip,Place::Page));
                 let focused=hit.as_ref().is_some_and(|h|h.focused);
                 if focused{bp.focus.hide_ring();}
+                let readout=mode.zip(picker.gyro_editor_paint.as_ref()).map(|(mode,p)|gyro_scope::saved_label(mode,&p.identity,cfg,scope.game))
+                    .unwrap_or_else(||t!("Unavailable").into());
                 cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,t!("Per-controller gyro mode (saved)"),
-                    mode.map(GyroBehaviorMode::label).unwrap_or(t!("Unavailable")),
+                    &readout,
                     if mode.is_none(){State::Disabled}else if focused{State::Focused}else{State::Normal});
                 y+=card_h+card_gap;
                 if full && !bp.focus.moved && hit.as_ref().is_some_and(|h|editor_hit_ready(ui,f,ready,h,control,body_clip)){
@@ -7800,7 +7823,9 @@ fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
             let Some(install)=ctx.install.as_ref()else{return (label,None);};
             let Some(identity)=client::pads::scoped_gyro_editor_scope(scope.owner,ctx.actor_login,id,&saved,&ctx.digest,&install.path,endpoint)
                 else{return (label,None);};
-            let Some(mode)=scoped_gyro_saved(&controller_config(id),id,Some(&identity))else{return (label,None);};
+            let cfg=controller_config(id);
+            let Some(identity)=gyro_scope::scope_for_document(identity,&ctx.document,&cfg)else{return (label,None);};
+            let Some(mode)=scoped_gyro_saved(&cfg,id,Some(&identity))else{return (label,None);};
             (mode.label(),serde_json::to_string(&identity).ok())
         }
         G::SelectDevice | G::Stale=>{
@@ -7929,6 +7954,7 @@ fn w33_axis_choices_preserve_other_axes_and_native_modes(){
 pub(super) struct ScopedAxisEdit {
     visit:Visit,scope:serde_json::Value,endpoint:NativeEndpoint,
     stamp:(u64,u64,u64,u64),gyro:bool,
+    gyro_caps:Option<client::pads::GyroEditorCapabilities>,
     expected:GameControllerConfig,pub tuning:ScopedAxisTuning,
 }
 pub(super) fn scoped_axis_tuning_read(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
@@ -7954,7 +7980,8 @@ fn scoped_axis_tuning_read_domain(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     let tuning=NativeAxisGroup::desired(id,&expected.native_axes,&scope)?;
     if stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
         client::ActionSetSummary::selection_revision(id)){return None;}
-    Some(ScopedAxisEdit{visit,scope,endpoint,stamp,gyro,expected,tuning})
+    let gyro_caps=if gyro{Some(client::pads::gyro_editor_capabilities(&endpoint)?)}else{None};
+    Some(ScopedAxisEdit{visit,scope,endpoint,stamp,gyro,gyro_caps,expected,tuning})
 }
 pub(super) fn scoped_axis_tuning_compare_write(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     selected:Option<&NativeEndpoint>,ticket:&ScopedAxisEdit,next:ScopedAxisTuning)->bool{
@@ -7962,7 +7989,8 @@ pub(super) fn scoped_axis_tuning_compare_write(bp:&BigPicture,ui:&Ui,f:&Frame,id
     // selected device; a user selecting B while A's review is open revokes A.
     let Some(current)=scoped_axis_tuning_read_domain(bp,ui,f,id,selected,ticket.gyro)else{return false;};
     if current.visit!=ticket.visit || current.scope!=ticket.scope || current.expected!=ticket.expected
-        || current.endpoint!=ticket.endpoint || current.stamp!=ticket.stamp || current.tuning!=ticket.tuning || !next.valid(){return false;}
+        || current.endpoint!=ticket.endpoint || current.stamp!=ticket.stamp || current.tuning!=ticket.tuning
+        || current.gyro_caps!=ticket.gyro_caps || !next.valid() || (ticket.gyro && !gyro_scope::can_write(&current,next)){return false;}
     let mut store=controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
     if store.get(id)!=ticket.expected{return false;}
     let mut cfg=ticket.expected.clone();
@@ -8807,7 +8835,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         (observed.as_ref(), roster.as_ref(), stamp),
                         ticket.gyro && ticket.visit == scope && review.scope == scope
                         && review.saved == saved && ticket.expected == review.expected
-                        && controller_config(id) == review.expected && !overview_busy(f, id)));
+                        && controller_config(id) == review.expected && !overview_busy(f, id)
+                        && client::pads::gyro_editor_capabilities(&ticket.endpoint)==ticket.gyro_caps));
                 if !current {
                     picker.back();
                     bp.focus.moved = true;
@@ -9927,7 +9956,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         for (row,(_,act)) in spec.binding_rows.iter_mut().zip(row_actions.iter()){
                             if *act==SteamRowAction::CycleGyroBehavior{
                                 row.input_label=t!("Per-controller gyro mode (saved)").into();
-                                row.mapped_action=gyro_mode.map(GyroBehaviorMode::label).unwrap_or(t!("Unavailable")).into();
+                                row.mapped_action=gyro_mode.zip(picker.gyro_editor_paint.as_ref())
+                                    .map(|(mode,p)|gyro_scope::saved_label(mode,&p.identity,&cfg,scope.game))
+                                    .unwrap_or_else(||t!("Unavailable").into());
                                 row.is_modified=gyro_mode.is_some_and(|mode|mode!=GyroBehaviorMode::Inherit);
                             }
                         }

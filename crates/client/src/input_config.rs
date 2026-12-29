@@ -2348,12 +2348,69 @@ pub struct ScopedAxisTuning{
     // exactly the old per-app/global fallback, not another device's choice.
     #[serde(default,skip_serializing_if="GyroBehaviorMode::is_inherit")]
     pub gyro_mode:GyroBehaviorMode,
+    // Versioned gyro-only selected base set. Missing inherits the physical
+    // device's independently saved activation, never a guessed AlwaysOn.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub gyro_gate:Option<ScopedGyroGate>,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub struct ScopedGyroGate {
+    pub activation:crate::pads::gyro::GyroActivation,
+    pub button_mask:u16,
+}
+impl ScopedGyroGate {
+    pub fn valid(self)->bool {
+        use crate::pads::gyro::GyroActivation;
+        if self.activation==GyroActivation::ButtonHold {
+            crate::pads::gyro::activation_buttons().iter().any(|&(_,mask)|mask==self.button_mask)
+        } else { self.button_mask==0 }
+    }
+}
+/// The marker keeps old device-only V2 records and formerly invalid set/index
+/// records distinct. This identity cannot confer native binding authority.
+pub fn gyro_device_scope(scope:&serde_json::Value)->Option<serde_json::Value>{
+    scope.get("device")?.get("gyro_source")?.as_str()?;
+    let mut base=scope.clone();
+    let fields=base.as_object_mut()?;
+    fields.remove("gyro_set_version"); fields.remove("set"); fields.remove("index");
+    Some(base)
+}
+/// Derive a target only from the document's unique actual non-layer preset and
+/// the exact saved physical-device selection; never from its label or ordinal.
+pub fn selected_gyro_scope(base:&serde_json::Value,document:&LayoutDocument,
+    sets:&[ActionSetSummary],identities:&[serde_json::Value])->Option<serde_json::Value>{
+    let app=u32::try_from(base.get("game")?.as_u64()?).ok()?;
+    if !scoped_native_v2(app,base) || gyro_device_scope(base).as_ref()!=Some(base){return None;}
+    let mut physical=base.clone();
+    physical.get_mut("device")?.as_object_mut()?.remove("gyro_source")?;
+    // First narrow to an exact persisted physical source. Do not clone a
+    // candidate for every document set at the motion poll frequency.
+    let mut found=identities.iter().filter_map(|identity|{
+        let i=usize::try_from(identity.get("index")?.as_u64()?).ok()?;
+        let name=identity.get("set")?.as_str()?;
+        let mut candidate=physical.clone();candidate["set"]=serde_json::json!(name);candidate["index"]=serde_json::json!(i);
+        (candidate==*identity).then_some((i,name))
+    });
+    let (i,name)=found.next()?;
+    if found.next().is_some(){return None;}
+    let set=sets.get(i)?;
+    let mappings=document.mappings();
+    let presets:Vec<_>=mappings.iter().filter(|(key,_)|*key=="preset").filter_map(|(_,v)|v.as_obj()).collect();
+    if set.name!=name || set.is_layer || name.is_empty() || sets.iter().filter(|s|s.name==name).count()!=1
+        || presets.iter().filter(|p|p.str("name")==Some(name)).count()!=1
+        || presets.get(i).and_then(|p|p.str("name"))!=Some(name)
+        || mappings.iter().filter(|(key,_)|key.eq_ignore_ascii_case("action_layers"))
+            .filter_map(|(_,v)|v.as_obj()).any(|layers|layers.iter().any(|(layer,_)|layer==name)){return None;}
+    let mut result=base.clone();result["gyro_set_version"]=serde_json::json!(1);
+    result["set"]=serde_json::json!(name);result["index"]=serde_json::json!(i);Some(result)
 }
 impl Default for ScopedAxisTuning{
-    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,gyro_mode:GyroBehaviorMode::Inherit}}
+    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,gyro_mode:GyroBehaviorMode::Inherit,gyro_gate:None}}
 }
 impl ScopedAxisTuning{
-    pub fn valid(self)->bool{(25..=200).contains(&self.right_stick_gain_pct) && (25..=200).contains(&self.right_pad_gain_pct)}
+    pub fn valid(self)->bool{(25..=200).contains(&self.right_stick_gain_pct) && (25..=200).contains(&self.right_pad_gain_pct)
+        && self.gyro_gate.is_none_or(ScopedGyroGate::valid)}
     pub(crate) fn axis_adjusted(self)->bool{
         self.right_stick_gain_pct!=100 || self.right_pad_gain_pct!=100 || self.right_stick_invert_y || self.right_pad_invert_y
     }
@@ -2365,9 +2422,12 @@ impl NativeAxisGroup{
         groups.len()<=128 && groups.iter().enumerate().all(|(i,g)|scoped_native_v2(app,&g.scope)
             && g.tuning.valid() && !groups[..i].iter().any(|other|other.scope==g.scope)
             && if g.scope.get("device").and_then(|d|d.get("gyro_source")).is_some(){
-                g.scope.get("set").is_none() && g.scope.get("index").is_none() &&
-                    !g.tuning.axis_adjusted() && g.tuning.dpad_mode==NativeDpadMode::Unchanged
-            }else{g.tuning.gyro_mode==GyroBehaviorMode::Inherit})
+                let set_scope=g.scope.get("gyro_set_version").and_then(|v|v.as_u64())==Some(1)
+                    && g.scope.get("set").is_some() && g.scope.get("index").is_some();
+                let device_scope=g.scope.get("gyro_set_version").is_none() && g.scope.get("set").is_none()
+                    && g.scope.get("index").is_none() && g.tuning.gyro_gate.is_none();
+                (set_scope || device_scope) && !g.tuning.axis_adjusted() && g.tuning.dpad_mode==NativeDpadMode::Unchanged
+            }else{g.tuning.gyro_mode==GyroBehaviorMode::Inherit && g.tuning.gyro_gate.is_none() && g.scope.get("gyro_set_version").is_none()})
     }
     pub fn desired(app:AppId,groups:&[Self],scope:&serde_json::Value)->Option<ScopedAxisTuning>{
         if !scoped_native_v2(app,scope) || !Self::validate(app,groups){return None;}
@@ -2714,6 +2774,7 @@ struct CachedGameControllerConfigs {
     identities: BTreeMap<AppId, Vec<serde_json::Value>>,
     native_groups: BTreeMap<AppId,Vec<NativeBindingGroup>>,
     native_axes: BTreeMap<AppId,Vec<NativeAxisGroup>>,
+    invalid_gyro_sets:std::collections::BTreeSet<AppId>,
     readback_generation: u64,
     paddle_poll: Option<(AppId, u64, Instant)>,
 }
@@ -2767,6 +2828,18 @@ impl CachedGameControllerConfigs {
         self.native_groups=parsed.as_ref().filter(|doc|doc.get("schema_version").and_then(|v|v.as_u64())==Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION))).and_then(|doc|doc.get("games")?.as_object())
             .map(|games|games.iter().filter_map(|(key,v)|{let app=key.parse().ok()?;
                 let groups=NativeBindingGroup::from_entry(app,v)?;(!groups.is_empty()).then_some((app,groups))}).collect()).unwrap_or_default();
+        // A malformed selected-set program must not disappear into the old
+        // all-time path. Keep its app fail-closed until a readable replacement.
+        if let Some(games)=parsed.as_ref().filter(|doc|doc.get("schema_version").and_then(|v|v.as_u64())==Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION))).and_then(|doc|doc.get("games")?.as_object()){
+            self.invalid_gyro_sets=games.iter().filter_map(|(key,v)|{
+                let app=key.parse().ok()?;
+                let marked=v.get("native_axes")?.as_array()?.iter().any(|r|r.get("scope").and_then(|s|s.get("gyro_set_version")).is_some());
+                (marked && NativeAxisGroup::from_entry(app,v).is_none()).then_some(app)
+            }).collect();
+        }else{
+            self.invalid_gyro_sets.extend(self.native_axes.iter().filter_map(|(&app,groups)|
+                groups.iter().any(|g|g.scope.get("gyro_set_version").is_some()).then_some(app)));
+        }
         self.native_axes=parsed.as_ref().filter(|doc|doc.get("schema_version").and_then(|v|v.as_u64())==Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION))).and_then(|doc|doc.get("games")?.as_object())
             .map(|games|games.iter().filter_map(|(key,v)|{let app=key.parse().ok()?;
                 let groups=NativeAxisGroup::from_entry(app,v)?;(!groups.is_empty()).then_some((app,groups))}).collect()).unwrap_or_default();
@@ -2958,6 +3031,7 @@ impl NativeRoute {
         let generation=(current.active_epoch,current.launch.key.instance,current.proof.revision,readback);
         Self {current,scope,legacy_scope:None,legacy_sources:0,device_generation,generation,entries,tuning,menus:NativeMenus::new()}
     }
+    pub(crate) fn gyro_scope_identity(&self)->&serde_json::Value { &self.scope }
     fn device_id(&self)->Option<&str> {
         self.scope.get("device")?.get("id")?.as_str()
     }
@@ -3163,19 +3237,73 @@ pub(crate) fn scoped_native_route(app:AppId,device:&serde_json::Value)->Option<N
     route.menus=menus;
     Some(route)
 }
-/// Independent physical IMU setting lookup, before either native pad or
-/// companion relative output. Deliberately not an action-set/binding lookup.
+/// Merge only the same exact selected gyro set over the old device-only
+/// choice. An unverified set with a known per-set program is explicitly Off,
+/// not the global AlwaysOn default. No authority is given to layers.
+fn gyro_route_tuning(groups:&[NativeAxisGroup],base:&serde_json::Value,
+    selected:Option<&serde_json::Value>)->Option<ScopedAxisTuning>{
+    let inherited=groups.iter().find(|g|g.scope==*base).map(|g|g.tuning).unwrap_or_default();
+    let same_set_program=groups.iter().any(|g|g.scope.get("gyro_set_version").is_some()
+        && gyro_device_scope(&g.scope).as_ref()==Some(base));
+    if selected.is_none() && same_set_program {
+        return Some(ScopedAxisTuning{gyro_mode:GyroBehaviorMode::Off,..Default::default()});
+    }
+    let scoped=selected.and_then(|scope|groups.iter().find(|g|g.scope==*scope)).map(|g|g.tuning);
+    let mut tuning=scoped.unwrap_or_default();
+    if tuning.gyro_mode==GyroBehaviorMode::Inherit {tuning.gyro_mode=inherited.gyro_mode;}
+    (same_set_program || tuning.gyro_mode!=GyroBehaviorMode::Inherit || tuning.gyro_gate.is_some()).then_some(tuning)
+}
+/// An exact independent gyro route may use the same authenticated base-set
+/// selection without creating an R5 or native binding lease.
 pub(crate) fn scoped_gyro_route(app:AppId,device:&serde_json::Value)->Option<NativeRoute>{
     device.get("gyro_source")?.as_str()?;
     let current=current_action_publication(app)?;
-    let scope=scoped_native_base(current.launch.key.owner,current.launch.key.login_epoch,app,
+    let base=scoped_native_base(current.launch.key.owner,current.launch.key.login_epoch,app,
         &current.proof.choice,&current.proof.digest,&current.proof.install_dir,device)?;
     let guard=game_config_cache().lock().ok()?;
-    // Reload already validated all native_axes entries; avoid revalidating the
-    // catalog and deserializing every scope at input poll frequency.
-    let tuning=guard.native_axes.get(&app)?.iter().find(|g|g.scope==scope)?.tuning;
-    if tuning.gyro_mode==GyroBehaviorMode::Inherit{return None;}
-    Some(NativeRoute::new(current,scope,guard.readback_generation,BTreeMap::new(),Some(tuning),None))
+    let selected=selected_gyro_scope(&base,&current.proof.document,&current.proof.sets,
+        guard.identities.get(&app).map(Vec::as_slice).unwrap_or_default());
+    let tuning=gyro_route_tuning(guard.native_axes.get(&app)?,&base,selected.as_ref())?;
+    Some(NativeRoute::new(current,selected.unwrap_or(base),guard.readback_generation,BTreeMap::new(),Some(tuning),None))
+}
+/// If the authenticated foreground/endpoint is lost, a new set program must
+/// never silently become an all-time legacy route. The old device-only path
+/// remains compatible for files that have no such program.
+pub(crate) fn has_scoped_gyro_set(app:AppId,device:Option<&serde_json::Value>)->bool {
+    if app==0{return false;}
+    game_config_cache().lock().map_or(true,|g|g.invalid_gyro_sets.contains(&app) || g.native_axes.get(&app).is_some_and(|groups|
+        groups.iter().any(|group|group.scope.get("gyro_set_version").is_some()
+            && device.is_none_or(|d|group.scope.get("device")==Some(d)))))
+}
+
+
+#[test]
+fn w52_scoped_gyro_set_modes_and_gate_are_independent_and_inherit_only_exact_device(){
+    use crate::pads::gyro::GyroActivation;
+    let device=serde_json::json!({"id":"a","backend":"SDL3","vendor":1,"product":2,"generation":7,"epoch":"fixture","gyro_source":"sdl3:7"});
+    let base=scoped_native_base(76561197960265729,1,42,&BindingChoice::Auto,&"a".repeat(64),Path::new("fixture-copy"),&device).unwrap();
+    let make=|name:&str,index:u64|{let mut s=base.clone();s["gyro_set_version"]=1.into();s["set"]=name.into();s["index"]=index.into();s};
+    let a=make("A",0);let b=make("B",1);let c=make("C",2);
+    let default=ScopedAxisTuning::default();
+    let inherited=ScopedAxisTuning{gyro_mode:GyroBehaviorMode::AsMouse,..default};
+    let av=ScopedAxisTuning{gyro_mode:GyroBehaviorMode::AsMouse,gyro_gate:Some(ScopedGyroGate{activation:GyroActivation::ButtonHold,button_mask:0x0200}),..default};
+    let bv=ScopedAxisTuning{gyro_mode:GyroBehaviorMode::AsRightStick,gyro_gate:Some(ScopedGyroGate{activation:GyroActivation::ButtonHold,button_mask:0x0100}),..default};
+    let mut groups=vec![];
+    assert!(NativeAxisGroup::set(42,&mut groups,&base,default,inherited));
+    assert!(NativeAxisGroup::set(42,&mut groups,&a,default,av));
+    assert!(NativeAxisGroup::set(42,&mut groups,&b,default,bv));
+    assert_eq!(gyro_route_tuning(&groups,&base,Some(&a)),Some(av));
+    assert_eq!(gyro_route_tuning(&groups,&base,Some(&b)),Some(bv));
+    assert_eq!(gyro_route_tuning(&groups,&base,Some(&c)),Some(inherited));
+    assert_eq!(gyro_route_tuning(&groups,&base,None).unwrap().gyro_mode,GyroBehaviorMode::Off);
+    assert!(!NativeAxisGroup::set(42,&mut groups,&base,inherited,av));
+    let bad=ScopedAxisTuning{gyro_gate:Some(ScopedGyroGate{activation:GyroActivation::ButtonHold,button_mask:0x0300}),..av};
+    assert!(!NativeAxisGroup::set(42,&mut groups,&a,av,bad));
+    let mut other=base.clone();other["device"]["generation"]=8.into();
+    assert!(gyro_route_tuning(&groups,&other,None).is_none());
+    assert!(NativeAxisGroup::set(42,&mut groups,&a,av,default));
+    assert_eq!(gyro_route_tuning(&groups,&base,Some(&a)),Some(inherited));
+    assert!(NativeAxisGroup::validate(42,&groups));
 }
 
 #[test]
@@ -4059,6 +4187,27 @@ mod tests {
 	"preset" { "id" "1" "name" "Menu" "group_source_bindings" { "2" "button_diamond active" } }
 	"preset" { "id" "2" "name" "Aim" "group_source_bindings" { "2" "button_diamond active" } }
 }"##;
+
+    #[test]
+    fn w52_gyro_scope_requires_unique_exact_saved_non_layer_preset(){
+        let doc=LayoutDocument::parse(SAMPLE_VDF).unwrap();
+        let (_,sets)=parse_vdf_summary(SAMPLE_VDF);
+        let device=serde_json::json!({"id":"a","backend":"SDL3","vendor":1,"product":2,"generation":7,"epoch":"fixture","gyro_source":"sdl3:7"});
+        let base=scoped_native_base(76561197960265729,1,42,&BindingChoice::Auto,&"a".repeat(64),Path::new("fixture-copy"),&device).unwrap();
+        let choose=|name:&str,index:u64|{let mut s=base.clone();s["device"].as_object_mut().unwrap().remove("gyro_source");s["set"]=name.into();s["index"]=index.into();s};
+        let a=choose("InGame",0);let b=choose("Menu",1);let layer=choose("Aim",2);
+        let selected=selected_gyro_scope(&base,&doc,&sets,&[a.clone()]).unwrap();
+        assert_eq!(selected["set"],"InGame");
+        assert_eq!(selected["gyro_set_version"],1);
+        assert_eq!(gyro_device_scope(&selected),Some(base.clone()));
+        assert_eq!(selected_gyro_scope(&base,&doc,&sets,&[b.clone()]).unwrap()["set"],"Menu");
+        assert!(selected_gyro_scope(&base,&doc,&sets,&[a.clone(),b]).is_none());
+        assert!(selected_gyro_scope(&base,&doc,&sets,&[layer]).is_none());
+        let mut wrong=a.clone();wrong["device"]["generation"]=8.into();
+        assert!(selected_gyro_scope(&base,&doc,&sets,&[wrong]).is_none());
+        assert!(selected_gyro_scope(&base,&doc,&sets,&[choose("Menu",0)]).is_none());
+        assert!(selected_gyro_scope(&base,&doc,&sets,&[]).is_none());
+    }
 
     #[test]
     fn prefers_xbox_mappings() {
