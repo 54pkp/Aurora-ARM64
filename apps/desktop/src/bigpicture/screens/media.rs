@@ -748,16 +748,20 @@ struct Album {
     selected_id: Option<FileIdentity>,
 }
 
-// This module runs on Linux. ctime is inode status-change time, not creation
-// time; keep sorting by mtime but invalidate even if a writer restores it.
+// Only the Linux gallery is compiled (screens.rs). ctime is inode status-change
+// time, not creation time; a Windows length/mtime or creation time alone must
+// never be used as a version witness for this gallery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FileStamp(u64, u64, u64, i64, i64, (i64, i64));
 
 impl FileStamp {
-    fn read(meta: &std::fs::Metadata) -> Self {
+    fn read(meta: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        Self(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(),
-            (meta.ctime(), meta.ctime_nsec()))
+        let changed = (meta.ctime(), meta.ctime_nsec());
+        if meta.ino() == 0 || changed == (0, 0) || !(0..1_000_000_000).contains(&changed.1) {
+            return None; // no usable inode/change witness; do not fall back to mtime
+        }
+        Some(Self(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), changed))
     }
 }
 
@@ -765,8 +769,8 @@ impl FileStamp {
 struct FileIdentity(u64, u64);
 
 fn stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
-    (meta.is_file() && meta.len() > 0 && meta.len() <= 64 << 20)
-        .then(|| FileStamp::read(meta))
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 64 << 20 { return None; }
+    FileStamp::read(meta)
 }
 
 fn identity(meta: &std::fs::Metadata) -> Option<FileIdentity> {
@@ -1551,14 +1555,8 @@ fn resolve_validated_clip_path(
     let candidate = dir_path.join(name);
     let validated = recording::validate_clip_source_no_symlinks(&candidate).ok()?;
     let path_meta = std::fs::symlink_metadata(&validated).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (path_meta.dev(), path_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
-            return None;
-        }
-    }
-    Some(validated)
+    let expected = entry_stamp(name, opened_meta)?;
+    (entry_stamp(name, &path_meta) == Some(expected)).then_some(validated)
 }
 
 type DecodedEntry = (Option<egui::ColorImage>, FileStamp, Option<u64>);
@@ -1610,10 +1608,11 @@ fn decode_entry_checked(
         // The directory scan might have run before a trim was published or replaced.
         let duration = local::media_manager::clip_trim_limit_ms(&mut file);
         let thumb = thumbnail(&validated, clip_stamp);
-        if std::fs::symlink_metadata(&path).ok().and_then(|m| entry_stamp(name, &m)) != Some(clip_stamp)
+        if file.metadata().ok().and_then(|m| entry_stamp(name, &m)) != Some(clip_stamp)
+            || std::fs::symlink_metadata(&path).ok().and_then(|m| entry_stamp(name, &m)) != Some(clip_stamp)
             || resolve_validated_clip_path(dir_path, name, &meta).is_none()
         {
-            return (id, Err(ShotError::Missing));
+            return (None, Err(ShotError::Missing));
         }
         return (id, Ok((thumb, clip_stamp, duration)));
     }
@@ -1632,8 +1631,8 @@ fn decode_entry_checked(
 
 fn entry_stamp(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> Option<FileStamp> {
     if is_clip_file(Path::new(name)) {
-        (meta.is_file() && meta.len() > 0)
-            .then(|| FileStamp::read(meta))
+        if !meta.is_file() || meta.len() == 0 { return None; }
+        FileStamp::read(meta)
     } else {
         stamp(meta)
     }
@@ -1677,14 +1676,19 @@ impl Album {
         let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(fd(dir).join(name)).ok()?;
         let meta = file.metadata().ok()?;
+        let opened_stamp = entry_stamp(name, &meta)?;
         if resolve_validated_clip_path(root, name, &meta)?.as_path() != path
+            || recording::TrimSourceStamp::read(path).ok()? != expected
             || !local::media_manager::clip_has_media_payload(&mut file) { return None; }
         let duration = Some(local::media_manager::clip_trim_limit_ms(&mut file).filter(|ms|*ms>0)?);
         let modified = match ts {
             Some(ts) => SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(ts))?,
             None => meta.modified().ok()?,
         };
-        if recording::TrimSourceStamp::read(path).ok()? != expected { return None; }
+        if entry_stamp(name, &file.metadata().ok()?) != Some(opened_stamp)
+            || resolve_validated_clip_path(root, name, &meta)?.as_path() != path
+            || recording::TrimSourceStamp::read(path).ok()? != expected
+        { return None; }
         if let Some(i) = self.names.iter().enumerate().position(|(i, n)|
             self.sources[i] == EntrySource::Recordings && n.as_os_str() == name) {
             self.names.remove(i); self.thumb_stamps.remove(i); self.modified.remove(i); self.sizes.remove(i);
@@ -1693,11 +1697,50 @@ impl Album {
         let i = self.names.iter().enumerate().position(|(i, n)|
             compare_media(order, (modified, name), (self.modified[i], n)).is_lt())
             .unwrap_or(self.names.len());
-        self.names.insert(i, name.to_os_string()); self.thumb_stamps.insert(i, entry_stamp(name, &meta));
+        self.names.insert(i, name.to_os_string()); self.thumb_stamps.insert(i, Some(opened_stamp));
         self.modified.insert(i, modified);
         self.sizes.insert(i, meta.len()); self.durations.insert(i, duration);
         self.sources.insert(i, EntrySource::Recordings);
         Some(())
+    }
+
+    // A validated trim result may focus exactly its publication. If it was
+    // replaced while decoding, no same-name browse fallback inherits that focus.
+    fn load_published_trim_with(
+        &mut self, index: usize, expected: recording::TrimSourceStamp,
+        thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+    ) -> Result<Option<egui::ColorImage>, ShotError> {
+        self.inspected = None;
+        self.selected_id = None;
+        let origin = MediaD01Origin::capture(self, index).ok_or(ShotError::Missing)?;
+        let path = origin.path.as_deref().ok_or(ShotError::Missing)?;
+        let current = || recording::TrimSourceStamp::read(path).ok() == Some(expected);
+        if !current() { return Err(ShotError::Missing); }
+        let previous = self.at;
+        let image = self.load_d01_target_with(&origin, thumbnail)?;
+        if !current() || !origin.is_prepared(self) {
+            self.at = previous;
+            self.inspected = None;
+            self.selected_id = None;
+            return Err(ShotError::Missing);
+        }
+        Ok(image)
+    }
+
+    fn review_stamp(&self) -> Option<FileStamp> {
+        self.inspected.or_else(|| self.thumb_stamps.get(self.at).copied().flatten())
+    }
+
+    fn selected_clip_key(&self) -> Option<CardThumbKey> {
+        (self.current_kind()? == MediaKind::Clip).then_some(())?;
+        Some(CardThumbKey { path: self.entry_path(self.at)?, stamp: self.review_stamp()? })
+    }
+
+    fn publication_clip_current(&self) -> bool {
+        let Some(key) = self.selected_clip_key() else { return false; };
+        self.inspected == Some(key.stamp)
+            && self.recordings_path.as_deref().zip(self.recordings_dir.as_deref())
+                .is_some_and(|(root, dir)| current_clip_key(root, dir, &key))
     }
 
     fn current_root_path(&self) -> Option<&Path> {
@@ -1720,7 +1763,9 @@ impl Album {
 
     // Delete only a verified regular file anchored to this account's open album
     // (or Aurora's local recordings directory), along with its companion thumbnail.
-    fn delete_verified(&self, expected_name: &std::ffi::OsStr, expected_id: FileIdentity) -> bool {
+    fn delete_verified(
+        &self, expected_name: &std::ffi::OsStr, expected_id: FileIdentity, expected_stamp: Option<FileStamp>,
+    ) -> bool {
         use std::os::unix::fs::MetadataExt;
         let Some((dir_fd, dir_path)) = self.entry_dir(self.at) else {
             return false;
@@ -1734,21 +1779,29 @@ impl Album {
             return false;
         }
         let target = dir_path.join(expected_name);
-        let Ok(meta) = std::fs::symlink_metadata(&target) else { return false };
-        if identity(&meta) != Some(expected_id) {
+        // Preserve general path/extension/symlink authorization. Check the
+        // version again after that work and remove through the held album,
+        // not through a parent pathname that could have been redirected.
+        let Ok(validated) = local::media_manager::validate_scoped_media_path(
+            &[dir_path.to_path_buf()], &target,
+        ) else { return false; };
+        let clip = is_clip_file(Path::new(expected_name));
+        let reviewed = self.review_stamp();
+        let proof = if clip { expected_stamp } else { expected_stamp.or(reviewed) };
+        if !same_reviewed_media_stamp(proof, reviewed) {
             return false;
         }
-        let clip_stamp = entry_stamp(expected_name, &meta);
-        let reviewed = self.inspected.or_else(|| self.thumb_stamps.get(self.at).copied().flatten());
-        // An in-place write can retain the same inode. The confirmation is
-        // for the reviewed version, not whatever currently occupies its path.
-        if !same_reviewed_media_stamp(reviewed, clip_stamp) {
+        let anchored = fd(dir_fd).join(expected_name);
+        let check = |path: &Path| std::fs::symlink_metadata(path).ok().is_some_and(|meta|
+            identity(&meta) == Some(expected_id)
+                && same_reviewed_media_stamp(proof, entry_stamp(expected_name, &meta)));
+        if !check(&validated) || !check(&anchored) {
             return false;
         }
-        if local::media_manager::delete_media_item(std::slice::from_ref(&dir_path.to_path_buf()), &target).is_ok() {
-            let _ = remove_thumbnail_in(dir_path, expected_name);
-            if is_clip_file(Path::new(expected_name))
-                && let Some(st) = clip_stamp
+        if std::fs::remove_file(anchored).is_ok() {
+            if !clip { let _ = remove_thumbnail_in(dir_path, expected_name); }
+            if clip
+                && let Some(st) = proof
                 && let Some(cache_dir) = default_clip_thumb_cache_dir()
                 && let Some(thumb) = clip_thumbnail_cache_path(&cache_dir, st)
             {
@@ -1773,8 +1826,8 @@ impl Album {
         let name = self.names.get(self.at)?;
         let meta = std::fs::symlink_metadata(fd(dir_fd).join(name)).ok()?;
         let live = entry_stamp(name.as_os_str(), &meta)?;
-        if let Some(inspected) = self.inspected
-            && inspected != live
+        if (is_clip_file(Path::new(name)) || self.inspected.is_some())
+            && !same_reviewed_media_stamp(self.review_stamp(), Some(live))
         {
             return None;
         }
@@ -2612,7 +2665,8 @@ impl ConfirmState {
         }
         match kind {
             // Shared legacy screenshots are never deletable from this gallery.
-            ConfirmKind::Delete if shared || file_id.is_none() => return None,
+            ConfirmKind::Delete if shared || file_id.is_none()
+                || (entry.media == MediaKind::Clip && stamp.is_none()) => return None,
             ConfirmKind::Share if stamp.is_none() || file_id.is_none() => return None,
             _ => {}
         }
@@ -2654,6 +2708,8 @@ impl ConfirmState {
             return false;
         }
         match self.kind {
+            ConfirmKind::Delete if self.entry.media == MediaKind::Clip =>
+                !shared && same_reviewed_media_stamp(self.stamp, stamp),
             ConfirmKind::Delete => !shared && self.stamp.is_none_or(|old| Some(old) == stamp),
             ConfirmKind::Share => self.stamp.is_some() && self.stamp == stamp,
         }
@@ -3764,6 +3820,98 @@ struct CardThumbKey {
     stamp: FileStamp,
 }
 
+// Capture only the selected clip and the last visible shelf, not the whole
+// album. A single worker renews metadata on the authorized directory.
+const CLIP_VERSION_PERIOD: Duration = Duration::from_millis(650);
+const CLIP_VERSION_TTL: Duration = Duration::from_millis(1300);
+const CLIP_VERSION_CAPACITY: usize = 2 * CARD_THUMB_CAPACITY + 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipVersion { Pending, Current, Revoked }
+
+type ClipVersionBatch = Vec<(CardThumbKey, Option<Instant>)>;
+
+#[derive(Default)]
+struct ClipVersions {
+    visible: Vec<CardThumbKey>,
+    checked: ClipVersionBatch,
+    pending: Option<oneshot::Receiver<ClipVersionBatch>>,
+    next: Option<Instant>,
+}
+
+impl ClipVersions {
+    fn status(&self, key: &CardThumbKey, now: Instant) -> ClipVersion {
+        match self.checked.iter().find(|(seen, _)| seen == key) {
+            Some((_, None)) => ClipVersion::Revoked,
+            Some((_, Some(at))) if now.saturating_duration_since(*at) < CLIP_VERSION_TTL =>
+                ClipVersion::Current,
+            _ => ClipVersion::Pending,
+        }
+    }
+
+    fn note_visible(&mut self, key: &CardThumbKey) {
+        if self.visible.len() < CLIP_VERSION_CAPACITY - 1 && !self.visible.contains(key) {
+            self.visible.push(key.clone());
+        }
+    }
+
+    fn accept(&mut self, batch: ClipVersionBatch, wanted: &[CardThumbKey]) -> Vec<CardThumbKey> {
+        self.checked.retain(|(key, _)| wanted.contains(key));
+        let mut revoked = Vec::new();
+        for (key, at) in batch {
+            if !wanted.contains(&key) { continue; }
+            let known = self.checked.iter().position(|(previous, _)| previous == &key);
+            if known.is_some_and(|i| self.checked[i].1.is_none()) {
+                continue; // this snapshot's revoked ticket is never rearmed by a late result
+            }
+            if let Some(i) = known { self.checked.swap_remove(i); }
+            if at.is_none() { revoked.push(key.clone()); }
+            self.checked.push((key, at));
+        }
+        revoked
+    }
+
+    fn advance(
+        &mut self, selected: Option<CardThumbKey>, now: Instant, ctx: &egui::Context,
+        start: impl FnOnce(Vec<CardThumbKey>, oneshot::Sender<ClipVersionBatch>),
+    ) -> Vec<CardThumbKey> {
+        let mut wanted = std::mem::take(&mut self.visible);
+        if let Some(key) = selected.filter(|key| !wanted.contains(key)) { wanted.push(key); }
+        let batch = match self.pending.as_mut().map(|rx| rx.try_recv()) {
+            Some(Ok(batch)) => { self.pending = None; batch }
+            Some(Err(oneshot::error::TryRecvError::Closed)) => { self.pending = None; Vec::new() }
+            _ => Vec::new(),
+        };
+        let revoked = self.accept(batch, &wanted);
+        wanted.retain(|key| self.status(key, now) != ClipVersion::Revoked);
+        if !wanted.is_empty() {
+            if self.pending.is_none() && self.next.is_none_or(|next| now >= next) {
+                let (send, recv) = oneshot::channel();
+                self.pending = Some(recv);
+                self.next = Some(now + CLIP_VERSION_PERIOD);
+                start(wanted, send);
+            }
+            // Hidden/blocked workers cannot keep displaying expired evidence.
+            ctx.request_repaint_after(CLIP_VERSION_PERIOD);
+        }
+        revoked
+    }
+}
+
+fn current_clip_key(root: &Path, dir: &File, key: &CardThumbKey) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(name) = key.path.file_name() else { return false; };
+    if key.path.parent() != Some(root) || !is_clip_file(Path::new(name)) { return false; }
+    let Ok(held) = dir.metadata() else { return false; };
+    let Ok(live) = std::fs::symlink_metadata(root) else { return false; };
+    if !live.is_dir() || (held.dev(), held.ino()) != (live.dev(), live.ino()) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(fd(dir).join(name)) else { return false; };
+    entry_stamp(name, &meta) == Some(key.stamp)
+        && resolve_validated_clip_path(root, name, &meta).as_deref() == Some(key.path.as_path())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CardThumbError { Unreadable, Corrupt, NoPreview }
 
@@ -3812,7 +3960,7 @@ fn try_steam_shot_thumbnail(
     let meta = thumb.metadata().ok()?;
     let expected = stamp(&meta)?;
     if identity(&meta) == identity(original) || meta.modified().ok()? < original.modified().ok()?
-        || expected.5 < FileStamp::read(original).5
+        || expected.5 < FileStamp::read(original)?.5
     {
         return None;
     }
@@ -3865,6 +4013,13 @@ struct CardThumbCache {
 }
 
 impl CardThumbCache {
+    fn revoke(&mut self, key: &CardThumbKey) {
+        self.ready.retain(|(cached, _)| cached != key);
+        for job in &mut self.pending {
+            if job.key.as_ref() == Some(key) { job.key = None; }
+        }
+    }
+
     fn after_scan(&mut self) {
         // A rescan retries earlier failures, including replies still in flight.
         self.ready.retain(|(_, image)| image.is_ok());
@@ -3976,6 +4131,7 @@ pub(in crate::bigpicture) struct Gallery {
     album: Option<Album>,
     page_paint: Option<Arc<MediaPagePaint>>,
     card_thumbs: CardThumbCache,
+    clip_versions: ClipVersions,
     texture: Option<egui::TextureHandle>,
     shot_error: Option<ShotError>,
     failed: bool,
@@ -4504,12 +4660,62 @@ fn carousel_owns_arrow(delta: i8, count: usize, modal: bool, fullscreen: bool,
 }
 
 impl Gallery {
+    fn poll_clip_versions(&mut self, app: &SteamApp, ctx: &egui::Context) {
+        let selected = self.album.as_ref().and_then(Album::selected_clip_key);
+        let source = self.album.as_ref().and_then(|album|
+            album.recordings_path.clone().zip(album.recordings_dir.clone()));
+        let wake = ctx.clone();
+        let revoked = self.clip_versions.advance(selected.clone(), Instant::now(), ctx, |keys, tx| {
+            app._rt.spawn_blocking(move || {
+                let mut result = Vec::with_capacity(keys.len());
+                for key in keys {
+                    if tx.is_closed() { return; }
+                    let checked_at = Instant::now();
+                    let current = source.as_ref().is_some_and(|(root, dir)| current_clip_key(root, dir, &key));
+                    result.push((key, current.then_some(checked_at)));
+                }
+                if tx.send(result).is_ok() { wake.request_repaint(); }
+            });
+        });
+        for key in &revoked { self.card_thumbs.revoke(key); }
+        if !revoked.is_empty() { self.refresh = true; }
+        if selected.as_ref().is_some_and(|key| revoked.contains(key)) {
+            if let Some(album) = &mut self.album {
+                album.inspected = None;
+                album.selected_id = None;
+            }
+            self.texture = None;
+            self.shot_error = Some(ShotError::Missing);
+        }
+    }
+
+    fn presented_local_texture(&self) -> Option<&egui::TextureHandle> {
+        let texture = self.texture.as_ref()?;
+        if let Some(album) = &self.album && album.current_kind() == Some(MediaKind::Clip) {
+            let key = album.selected_clip_key()?;
+            if self.clip_versions.status(&key, Instant::now()) != ClipVersion::Current {
+                return None;
+            }
+        }
+        Some(texture)
+    }
+
     // Called only for rectangles intersecting the clipped Steam viewport. No filesystem I/O
     // on the paint thread and no fallback to the active full-screen texture or a neighbouring row.
     fn visible_card_thumb(&mut self, row: &SteamMediaRow, app: &SteamApp, ctx: &egui::Context) -> CardThumb {
         let Some(key) = &row.thumb else { return CardThumb::Failed(CardThumbError::NoPreview); };
+        let version = if is_clip_file(&key.path) {
+            self.clip_versions.note_visible(key);
+            let now = Instant::now();
+            let status = self.clip_versions.status(key, now);
+            if status == ClipVersion::Revoked { return CardThumb::Failed(CardThumbError::Unreadable); }
+            if self.clip_versions.pending.is_none() && self.clip_versions.next.is_none_or(|at| now >= at) {
+                ctx.request_repaint();
+            }
+            status
+        } else { ClipVersion::Current };
         let album = self.album.as_ref();
-        self.card_thumbs.get_or_request(key, |tx| {
+        let thumb = self.card_thumbs.get_or_request(key, |tx| {
             let dir = album.and_then(|a| a.entry_dir_handle(row.index)).map(|(dir, _)| Arc::clone(dir));
             let key = key.clone();
             let wake = ctx.clone();
@@ -4518,7 +4724,8 @@ impl Gallery {
                 let result = dir.ok_or(CardThumbError::Unreadable).and_then(|dir| decode_card_thumb(&dir, &key));
                 if tx.send(result).is_ok() { wake.request_repaint(); }
             });
-        })
+        });
+        if version == ClipVersion::Current { thumb } else { CardThumb::Pending }
     }
 
     fn page_paint(&mut self, same: bool, id: AppId, name: &str, window: PageWindow, count: usize) -> Arc<MediaPagePaint> {
@@ -5375,7 +5582,18 @@ impl Gallery {
         if let Some(rx) = &mut self.pending {
             match rx.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => return,
-                Ok(Ok(Some((album, image, focus_new_clip)))) => {
+                Ok(Ok(Some((mut album, mut image, mut focus_new_clip)))) => {
+                    // A real receipt can outlive its pathname. Rejoin at the
+                    // single delivery edge too, before scheduling output focus.
+                    if focus_new_clip && (self.pending_recording_focus || self.pending_trim_focus)
+                        && !album.publication_clip_current()
+                    {
+                        album.inspected = None;
+                        album.selected_id = None;
+                        image = Some(Err(ShotError::Missing));
+                        focus_new_clip = false;
+                        self.refresh = true;
+                    }
                     let returned=if self.asset_return_pending{
                         self.asset_return_pending=false;self.asset_return.take()
                     }else{None};
@@ -5523,7 +5741,8 @@ impl Gallery {
         let mut focus_clip = self.pending_focus_clip.take().filter(|_| {
             !tab_changed && !sort_changed && step == 0 && page_step == 0 && select_index.is_none()
         });
-        let snapshot = if trim_stamp.is_some() && focus_clip.is_some() && !fresh && !switch {
+        let trim_stamp = trim_stamp.filter(|_| focus_clip.is_some());
+        let snapshot = if trim_stamp.is_some() && !fresh && !switch {
             self.album.clone()
         } else { None };
         let root = root.clone();
@@ -5573,6 +5792,20 @@ impl Gallery {
                         recording::TrimSourceStamp::read(path).ok() == Some(expected));
                     let wanted = take_clip_focus_index(&mut focus_clip, (0..a.names.len()).map(|i| a.entry_path(i)))
                         .filter(|&i| a.entry_path(i).is_some_and(|p| verified_trim(&p)));
+                    if let Some(expected) = trim_stamp {
+                        // Failure may retain the ordinary browse position, but
+                        // must not adopt the current occupant of the output path.
+                        a.at = base;
+                        let image = if let Some(index) = wanted {
+                            a.load_published_trim_with(index, expected, extract_or_load_clip_thumbnail)
+                        } else {
+                            a.inspected = None;
+                            a.selected_id = None;
+                            Err(ShotError::Missing)
+                        };
+                        let focused = image.is_ok();
+                        return (a, Some(image), focused);
+                    }
                     let return_index=returning.as_ref().and_then(|anchor|
                         if refocus { anchor.resolve_after_action(&a, true) } else { anchor.resolve(&a) });
                     a.at = if let Some(i) = wanted {
@@ -5696,6 +5929,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             bp.media.page_paint=None;bp.media.refresh=true;
             bp.focus.take_press();
         }
+        bp.media.poll_clip_versions(f.app, ui.ctx());
         bp.media.apply_pending_focus(&mut bp.focus);
     }
     if !steam_skin { bp.media.d01_cancel_edge = false; }
@@ -5913,7 +6147,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     ConfirmKind::Delete => {
                         let deleted = !bp.media.shared
                             && target_id.is_some_and(|fid| {
-                                bp.media.album.as_ref().is_some_and(|a| a.delete_verified(target_name, fid))
+                                bp.media.album.as_ref().is_some_and(|a|
+                                    a.delete_verified(target_name, fid, confirm.stamp))
                             });
                         bp.media.confirm = None;
                         bp.media.refresh = true;
@@ -6478,7 +6713,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                             paint::line(&p, stage.center(), Align2::CENTER_CENTER, t!("Preview unavailable"), w::font(22.0 * s), steam_skin_views::STEAM_TEXT_SECONDARY, stage.width());
                         }
                     }
-                } else if let Some(tex) = &bp.media.texture {
+                } else if let Some(tex) = bp.media.presented_local_texture() {
                     let [w, h] = fit(tex.size(), stage.width(), stage.height() - 32.0 * s);
                     let dst = Rect::from_center_size(stage.center(), vec2(w, h));
                     p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -6784,7 +7019,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             }
         }
     }
-    if let Some(tex) = &gallery.texture {
+    if let Some(tex) = gallery.presented_local_texture() {
         let [w, h] = fit(tex.size(), center.width(), center.height());
         let dst = Rect::from_center_size(center.center(), vec2(w, h));
         p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -6927,6 +7162,8 @@ impl RecordingArrival {
             Some(image)
         } else {
             album.at = before; // ordinary browse selection, never substitute for the receipt
+            album.inspected = None;
+            album.selected_id = None;
             None
         }
     }
@@ -9477,6 +9714,74 @@ mod tests {
     }
 
     #[test]
+    fn w52_replaced_clip_never_inherits_cached_pixels_or_a_late_witness() {
+        let key = |ino, ns| CardThumbKey {
+            path: PathBuf::from("/fixture/clip.mp4"),
+            stamp: FileStamp(7, ino, 64, 12, 34, (15, ns)),
+        };
+        let original = key(11, 111);
+        let same_inode_edit = key(11, 112);
+        let replacement = key(12, 112);
+        let mut versions = ClipVersions::default();
+        let now = Instant::now();
+        let wanted = [original.clone(), same_inode_edit.clone(), replacement.clone()];
+        assert!(versions.accept(vec![(original.clone(), Some(now))], &wanted).is_empty());
+        assert_eq!(versions.status(&original, now), ClipVersion::Current);
+        assert_eq!(versions.status(&same_inode_edit, now), ClipVersion::Pending);
+        assert_eq!(versions.status(&replacement, now), ClipVersion::Pending);
+        assert_eq!(versions.status(&original, now + CLIP_VERSION_TTL), ClipVersion::Pending);
+        assert_eq!(versions.accept(vec![(original.clone(), None)], &wanted), vec![original.clone()]);
+        assert!(versions.accept(vec![(original.clone(), Some(now)), (replacement.clone(), Some(now))],
+            &wanted).is_empty());
+        assert_eq!(versions.status(&original, now), ClipVersion::Revoked);
+        assert_eq!(versions.status(&replacement, now), ClipVersion::Current);
+    }
+
+    #[test]
+    fn w52_clip_replacement_restoring_length_and_mtime_revokes_selection_and_delete_ticket() {
+        let root = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsStr::new("aurora_clip_42_100.mp4");
+        let path = root.path().join(name);
+        let next = root.path().join("other.mp4");
+        // Only synthetic bytes. This test exercises metadata, not a decoder or real media.
+        std::fs::write(&path, b"old fixture").unwrap();
+        let old_file = File::open(&path).unwrap();
+        let old_meta = old_file.metadata().unwrap();
+        let old_stamp = entry_stamp(name, &old_meta).unwrap();
+        let id = identity(&old_meta).unwrap();
+        let dir = File::open(root.path()).unwrap();
+        let key = CardThumbKey { path: path.clone(), stamp: old_stamp };
+        assert!(current_clip_key(root.path(), &dir, &key));
+        let entry = ConfirmEntry {
+            source: EntrySource::Recordings, media: MediaKind::Clip, app: 42,
+            root: root.path().to_path_buf(),
+        };
+        let confirm = |stamp| ConfirmState::open(ConfirmKind::Delete, 7, 42, false, entry.clone(),
+            name.to_owned(), "fixture".into(), None, Some(id), stamp, shot_focus_id());
+        assert!(confirm(None).is_none());
+        let ticket = confirm(Some(old_stamp)).unwrap();
+        assert!(ticket.matches_target(7, 42, false, Some(&entry), Some(name), Some(id), Some(old_stamp)));
+
+        std::fs::write(&next, b"new fixture").unwrap();
+        let times = std::fs::FileTimes::new().set_modified(old_meta.modified().unwrap());
+        File::open(&next).unwrap().set_times(times).unwrap();
+        std::fs::rename(next, &path).unwrap();
+        let new_meta = std::fs::symlink_metadata(&path).unwrap();
+        let new_stamp = entry_stamp(name, &new_meta).unwrap();
+        assert_eq!(new_meta.len(), old_meta.len());
+        assert_eq!(new_meta.modified().unwrap(), old_meta.modified().unwrap());
+        assert_ne!(identity(&new_meta), Some(id)); // the original inode is still held
+        assert!(!current_clip_key(root.path(), &dir, &key));
+        assert!(resolve_validated_clip_path(root.path(), name, &old_meta).is_none());
+        // Even a fabricated same inode is insufficient when only ctime changes.
+        let same_inode_edit = FileStamp(old_stamp.0, old_stamp.1, old_stamp.2, old_stamp.3, old_stamp.4,
+            (old_stamp.5.0.saturating_add(1), old_stamp.5.1));
+        assert!(!ticket.matches_target(7, 42, false, Some(&entry), Some(name), Some(id), Some(same_inode_edit)));
+        assert!(!ticket.matches_target(7, 42, false, Some(&entry), Some(name), identity(&new_meta), Some(new_stamp)));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), b"new fixture");
+    }
+
+    #[test]
     fn w52_gallery_same_inode_rewrite_retires_late_frames_and_retries_failures_on_scan() {
         let ctx = egui::Context::default();
         let mut cache = CardThumbCache::default();
@@ -10142,7 +10447,7 @@ mod tests {
         let fid = identity(&meta).unwrap();
         album.selected_id = Some(fid);
 
-        assert!(album.delete_verified(std::ffi::OsStr::new("test_shot.png"), fid));
+        assert!(album.delete_verified(std::ffi::OsStr::new("test_shot.png"), fid, None));
         assert!(!png_path.exists());
         assert!(!thumb_path.exists());
         let _ = std::fs::remove_dir_all(&root);
@@ -12001,6 +12306,36 @@ mod tests {
     }
 
     #[test]
+    fn w52_published_trim_replacement_cannot_claim_the_new_occupant() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = dir.path().join("recordings");
+        std::fs::create_dir(&rec).unwrap();
+        let output = rec.join("aurora_clip_42_100_trim_1_3.mp4");
+        let next = rec.join(".replacement.mp4");
+        std::fs::write(&output, synthetic_movie(2)).unwrap();
+        std::fs::write(&next, synthetic_movie(2)).unwrap();
+        let expected = recording::TrimSourceStamp::read(&output).unwrap();
+        let mut album = scan_filtered_with_recordings(&dir.path().join("steam"), 7, 42, false,
+            SortOrder::Name, MediaTab::Clips, Some(&rec)).unwrap().unwrap();
+        assert_eq!(album.names.len(), 1);
+        let before = std::fs::metadata(&output).unwrap();
+        File::open(&next).unwrap().set_times(
+            std::fs::FileTimes::new().set_modified(before.modified().unwrap()),
+        ).unwrap();
+        let result = album.load_published_trim_with(0, expected, |path, _| {
+            assert_eq!(path, output);
+            std::fs::rename(&next, path).unwrap();
+            Some(egui::ColorImage::filled([1, 1], Color32::RED))
+        });
+        assert!(matches!(result, Err(ShotError::Missing)));
+        assert!(album.inspected.is_none() && album.selected_id.is_none());
+        let after = std::fs::metadata(&output).unwrap();
+        assert_eq!((after.len(), after.modified().unwrap()), (before.len(), before.modified().unwrap()));
+        assert!(album.upsert_trim(&output, expected, 42, SortOrder::Name).is_none());
+        assert!(album.current_local_path().is_none());
+    }
+
+    #[test]
     fn published_trim_refreshes_selected_index_thumbnail_duration_and_source_digest_together() {
         use sha2::{Digest, Sha256};
         let dir = tempfile::tempdir().unwrap();
@@ -12035,6 +12370,7 @@ mod tests {
         assert_eq!(album.durations[0], Some(4_000));
         assert_eq!(album.current_local_path(), Some(output));
         assert_eq!(keyed, album.inspected.map(clip_thumbnail_cache_key));
+        assert!(album.publication_clip_current());
         assert_ne!(keyed, entry_stamp(source.file_name().unwrap(), &source.metadata().unwrap()).map(clip_thumbnail_cache_key));
         assert_eq!(Sha256::digest(std::fs::read(source).unwrap()), hash);
     }
