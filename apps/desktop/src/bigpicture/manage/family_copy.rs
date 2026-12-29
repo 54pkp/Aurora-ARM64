@@ -63,6 +63,7 @@ struct Catalog {
     // The connection scope alone does not identify a replacement catalogue.
     // Hold the existing actor-backed authority revision, not a new grant.
     authority: Option<family::ScopedValue<()>>,
+    launch_epoch: Option<u64>,
     key: Key,
     family: u64,
     // Membership/role/rejoin changes invalidate a reviewed preference even
@@ -86,6 +87,7 @@ impl Catalog {
         let mut catalog = Self::build(family, key)?;
         catalog.scope = Some(scope);
         catalog.authority = Some(family::ScopedValue::new(state, ())?);
+        catalog.launch_epoch = Some(state.launch_epoch);
         catalog.refresh_occupancy(state);
         Some(catalog)
     }
@@ -119,7 +121,8 @@ impl Catalog {
         // borrower with an occupied preference and a proven unused alternative
         // gets the re-selection hint; an unassigned owner isn't such proof.
         if self.copies.iter().any(|copy| copy.owner == self.key.0) {
-            return None;
+            return (pool.copy_use(self.key.0) == CopyUse::InUse)
+                .then_some(OccupancyRemedy::WaitForAvailability);
         }
         let preferred = self.preferred?;
         (pool.copy_use(preferred) == CopyUse::InUse
@@ -178,6 +181,7 @@ impl Catalog {
         Some(Self {
             scope: None,
             authority: None,
+            launch_epoch: None,
             key,
             family: family.id,
             roster: Self::roster(family),
@@ -209,6 +213,7 @@ impl Catalog {
     fn confirms_readback(&self, current: &Self, lender: SteamId) -> bool {
         self.scope.is_some()
             && self.scope == current.scope
+            && self.launch_epoch == current.launch_epoch
             && self.key == current.key
             && self.family == current.family
             && self.roster == current.roster
@@ -222,6 +227,47 @@ impl Catalog {
     fn target(&self, lender: SteamId) -> Option<Target> {
         (lender != 0 && Some(lender) != self.preferred && self.copies.iter().any(|c| c.owner == lender))
             .then_some(Target { key: self.key, family: self.family, lender })
+    }
+
+    /// A preference is not a launch grant. During a proven conflict do not
+    /// offer a busy or unidentified copy as a way out. Without such a conflict
+    /// this remains the existing settings editor for the saved preference.
+    fn review_target(&self, lender: SteamId) -> Option<Target> {
+        let target = self.target(lender)?;
+        let Some(pool) = &self.occupancy else { return Some(target); };
+        if pool.in_use_by_others() == self.copies.len() {
+            return None;
+        }
+        if self.copies.iter().any(|copy| copy.owner == self.key.0) {
+            return (pool.copy_use(self.key.0) != CopyUse::InUse).then_some(target);
+        }
+        if self.preferred.is_some_and(|owner| pool.copy_use(owner) == CopyUse::InUse) {
+            return (pool.copy_use(lender) == CopyUse::NotInUseByOther).then_some(target);
+        }
+        Some(target)
+    }
+}
+
+#[derive(Clone)]
+struct CopyFocus {
+    owner: SteamId,
+    key: Key,
+    family: u64,
+    scope: Option<family::FamilyGuardScope>,
+    launch_epoch: Option<u64>,
+    roster: Vec<(SteamId, i32, u64)>,
+}
+
+impl CopyFocus {
+    fn new(owner: SteamId, book: &Catalog) -> Self {
+        Self { owner, key: book.key, family: book.family, scope: book.scope.clone(),
+            launch_epoch: book.launch_epoch, roster: book.roster.clone() }
+    }
+
+    fn retained_by(&self, book: &Catalog) -> bool {
+        self.key == book.key && self.family == book.family && self.scope == book.scope
+            && self.launch_epoch == book.launch_epoch && self.roster == book.roster
+            && book.copies.iter().any(|copy| copy.owner == self.owner)
     }
 }
 
@@ -239,7 +285,7 @@ pub(super) struct Panel {
     catalog: Option<Catalog>,
     dlc_pages: std::collections::BTreeMap<SteamId, usize>,
     review: Option<Review>,
-    return_focus: Option<SteamId>,
+    return_focus: Option<CopyFocus>,
     // Event-driven replacement precedes the next paint. A previously queued
     // A/touch release must not arm the new rows on that first pass.
     retired_input: bool,
@@ -354,7 +400,7 @@ impl Panel {
     fn revisit(&mut self, enabled: bool, frame: u64, wake: Option<InputStamp>) -> bool {
         if let Some(r) = &mut self.review {
             if !enabled || r.wake != wake || frame < r.seen || frame > r.seen.saturating_add(1) {
-                self.return_focus = Some(r.lender);
+                self.return_focus = self.catalog.as_ref().map(|book| CopyFocus::new(r.lender, book));
                 self.review = None;
                 return true;
             } else {
@@ -369,7 +415,8 @@ impl Panel {
     fn refresh_roster(&mut self, state: &State) -> bool {
         let Some(book) = &self.catalog else { return false; };
         let key = book.key;
-        if book.authority.as_ref().is_some_and(|authority| authority.get(state).is_some())
+        if book.launch_epoch == Some(state.launch_epoch)
+            && book.authority.as_ref().is_some_and(|authority| authority.get(state).is_some())
             && identity::selectable_family(state, key.1)
                 .is_some_and(|family| Catalog::roster(family) == book.roster)
         {
@@ -377,10 +424,9 @@ impl Panel {
         }
         let previous = self.review.take();
         let live=Catalog::read(state,key);
-        self.return_focus=previous.map(|r|r.lender).or(self.return_focus).filter(|owner|
-            live.as_ref().is_some_and(|current|current.key==book.key && current.family==book.family
-                && current.scope==book.scope && current.roster==book.roster
-                && current.copies.iter().any(|copy|copy.owner==*owner)));
+        self.return_focus = previous.map(|r| CopyFocus::new(r.lender, book))
+            .or_else(|| self.return_focus.take())
+            .filter(|focus| live.as_ref().is_some_and(|current| focus.retained_by(current)));
         self.catalog=live;
         self.dlc_pages.clear();
         if previous.is_some() {
@@ -396,7 +442,7 @@ impl Panel {
             return false;
         }
         if let Some(previous) = self.review.take() {
-            self.return_focus = Some(previous.lender);
+            self.return_focus = self.catalog.as_ref().map(|book| CopyFocus::new(previous.lender, book));
             self.notice = Some(t!("Family copy use changed. Review the copies again."));
         }
         // A new observation also retires a press on a still-visible chooser
@@ -413,7 +459,7 @@ impl Panel {
     fn select(&mut self, lender: SteamId, frame: u64, wake: Option<InputStamp>) {
         if self.pending.is_none()
             && !self.loading
-            && self.catalog.as_ref().is_some_and(|c| self.fresh(c.key) && c.target(lender).is_some())
+            && self.catalog.as_ref().is_some_and(|c| self.fresh(c.key) && c.review_target(lender).is_some())
         {
             let difference = self.catalog.as_ref().and_then(|book| book.difference(lender));
             self.review = Some(Review { lender, difference, frame, seen: frame, wake });
@@ -437,7 +483,7 @@ impl Panel {
         {
             return None;
         }
-        let target = live?.target(review.lender)?;
+        let target = live?.review_target(review.lender)?;
         let request = (NEXT.fetch_add(1, Ordering::Relaxed), target);
         self.pending = Some(request);
         self.pending_catalog = live.cloned();
@@ -529,14 +575,16 @@ impl ManageState {
                 // catalogue domain; this is a focus hint, never a new review.
                 let details=self.family_details;
                 let return_owner = panel.catalog.as_ref().and_then(|book| {
-                    let owner = panel.review.map(|r|r.lender).or(panel.return_focus)?;
+                    let focus = panel.review.map(|r| CopyFocus::new(r.lender, book))
+                        .or_else(|| panel.return_focus.clone())?;
+                    if !focus.retained_by(book) { return None; }
                     let status = result.as_ref().ok()?;
                     let group = status.family.as_ref()?;
                     (details == Some(book.key)
                         && family::status_matches_viewer(me,status)
                         && group.id == book.family && Catalog::roster(group) == book.roster
-                        && group.copies(book.key.1,book.key.0).contains(&owner))
-                        .then_some(owner)
+                        && group.copies(book.key.1,book.key.0).contains(&focus.owner))
+                        .then_some(focus)
                 });
                 panel.clear_view();
                 panel.return_focus = return_owner;
@@ -618,7 +666,11 @@ impl BigPicture {
         if let Some(r) = self.manage.family_copy.review.take() {
             // A pointer cancellation occurs while owner rows are absent.
             // Request the restored row only when the layout registers it again.
-            self.manage.family_copy.return_focus = Some(r.lender);
+            let panel = &mut self.manage.family_copy;
+            panel.return_focus = panel.catalog.as_ref().map(|book| CopyFocus::new(r.lender, book));
+            // Focus::begin runs after controller B. Fence the first restored
+            // paint, including Refresh, even if focus.moved is reset there.
+            panel.retired_input = true;
             self.focus.current = Some(Id::unique(("family-source", key)));
         } else if self.focus.current == Some(Id::unique(("family-source", key)))
             || self.focus.current == Some(Id::unique(("family-refresh", key)))
@@ -1009,18 +1061,20 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         }
         return;
     }
-    if let Some(owner) = bp.manage.family_copy.return_focus.take()
-        && book.copies.iter().any(|c| c.owner == owner)
+    if let Some(restore) = bp.manage.family_copy.return_focus.take()
+        && restore.retained_by(&book)
     {
         bp.focus.current = None;
-        bp.preferred = Some(Id::unique(("family-owner", key, owner)));
+        bp.preferred = Some(Id::unique(("family-owner", key, restore.owner)));
         bp.focus.moved = true;
     }
     let mut choice = None;
     for copy in &book.copies {
         let current = Some(copy.owner) == book.preferred;
         let label = identity::label(&f.app.state, copy.owner);
-        let action = if current { t!("PREFERRED COPY") } else { t!("Select") };
+        let selectable = book.review_target(copy.owner).is_some();
+        let action = if current { t!("PREFERRED COPY") } else if selectable { t!("Select") }
+            else { t!("Unavailable") };
         let short_owner = copy.short_owner_label();
         let picked = family_action_row(bp, ui, f, y, left, width, Id::unique(("family-owner", key, copy.owner)),
             if current { icons::STAR } else { icons::USERS }, &label, action, &short_owner, current).activated;
@@ -1059,7 +1113,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             let text = if book.common.is_empty() { t!("Base game only") } else { t!("Only the common DLC") };
             note(ui, f, y, left, width, text);
         }
-        if picked && !current && !bp.focus.moved && !review_retired {
+        if picked && selectable && !bp.focus.moved && !review_retired {
             choice = Some(copy.owner);
         }
     }
@@ -1414,7 +1468,7 @@ mod tests {
         assert_eq!(state.family_copy.superseded.get(&request_id), Some(&target));
         let mut panel = ready();
         assert!(panel.revisit(false, 11, None));
-        assert!(panel.review.is_none() && panel.return_focus == Some(8));
+        assert!(panel.review.is_none() && panel.return_focus.as_ref().map(|focus| focus.owner) == Some(8));
         assert!(!panel.revisit(true, 12, None));
         assert!(panel.confirm(Catalog::build(&group(), (7, 91)).as_ref(), 12, None).is_none());
     }
@@ -1552,7 +1606,7 @@ mod tests {
         assert!(before.copies==current.copies && before.scope==current.scope);
         assert!(before.authority.as_ref().unwrap().get(&state).is_none());
         assert!(panel.refresh_roster(&state));
-        assert_eq!(panel.return_focus,Some(8));
+        assert_eq!(panel.return_focus.as_ref().map(|focus| focus.owner), Some(8));
         assert!(panel.review.is_none() && panel.confirm(Some(&current),11,None).is_none());
         panel.select(8,12,None);
         group.members[1].joined=group.members[1].joined.saturating_add(1);
@@ -1657,7 +1711,7 @@ mod tests {
         let mut chooser=Panel{catalog:Some(available.clone()),..Default::default()};
         assert!(chooser.refresh_occupancy(&state), "old chooser press retires even without armed review");
         assert!(!chooser.refresh_occupancy(&state), "same current report is stable");
-        assert_eq!(panel.return_focus, Some(8));
+        assert_eq!(panel.return_focus.as_ref().map(|focus| focus.owner), Some(8));
         assert!(panel.confirm(Some(&busy), 11, None).is_none());
 
         let mut occupied_card = arm(&busy);
@@ -1672,7 +1726,7 @@ mod tests {
         assert!(copy_use_detail(&state, &busy, 8).contains("#8"));
         assert!(expired.replace_occupancy(None));
         assert!(expired.review.is_none());
-        assert_eq!(expired.return_focus, Some(8));
+        assert_eq!(expired.return_focus.as_ref().map(|focus| focus.owner), Some(8));
         let stale = expired.catalog.as_ref().unwrap().clone();
         assert_eq!(stale.copy_use(8), CopyUse::Unknown);
         assert_eq!(copy_use_detail(&state, &stale, 8), t!("Copy use not verified"));
@@ -1708,22 +1762,56 @@ mod tests {
         state.apply(&report(vec![bound]));
         let partly_used = read(&state);
         assert_eq!(partly_used.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
-        assert_eq!(partly_used.occupancy.unwrap().reported_holder(8), Some(11));
+        assert_eq!(partly_used.occupancy.as_ref().unwrap().reported_holder(8), Some(11));
+        assert_eq!(partly_used.review_target(9).map(|target| target.lender), Some(9));
+        let mut panel = Panel { fresh_for: Some(key.0), catalog: Some(partly_used), ..Default::default() };
+        panel.select(9, 10, None);
+        assert!(panel.review.is_some());
         state.apply(&report(vec![bound, unknown]));
         let ambiguous = read(&state);
         assert_eq!(ambiguous.copy_use(10), CopyUse::Unknown);
         assert_eq!(ambiguous.occupancy_remedy(), None);
+        assert!(ambiguous.review_target(9).is_none() && ambiguous.review_target(10).is_none());
+        assert!(panel.replace_occupancy(ambiguous.occupancy.as_ref()));
+        assert!(panel.review.is_none() && panel.pending.is_none());
+        let restore = panel.return_focus.as_ref().unwrap();
+        assert_eq!(restore.owner, 9);
+        assert!(restore.retained_by(&ambiguous));
+        let mut other = ambiguous.clone();
+        other.launch_epoch = Some(other.launch_epoch.unwrap().wrapping_add(1));
+        assert!(!restore.retained_by(&other));
+        other = ambiguous.clone();
+        other.key.1 += 1;
+        assert!(!restore.retained_by(&other));
+        panel.select(9, 11, None);
+        assert!(panel.review.is_none());
+        assert!(panel.confirm(Some(&ambiguous), 12, None).is_none());
 
         state.apply(&report(vec![bound, unknown, model::FamilyPlayingMember { member: 10, owner: 0 }]));
         let full = read(&state);
         assert_eq!(full.occupancy_remedy(), Some(OccupancyRemedy::WaitForAvailability));
         assert_eq!(full.copy_use(9), CopyUse::InUse);
+        assert!(full.review_target(10).is_none());
         assert_eq!(full.occupancy.unwrap().reported_holder(9), None);
+
+        // Release updates the existing row in place; it does not execute
+        // anything or revive the confirmation from the prior report.
+        state.apply(&report(vec![]));
+        let released = read(&state);
+        assert!(panel.replace_occupancy(released.occupancy.as_ref()));
+        assert_eq!(released.copy_use(9), CopyUse::NotInUseByOther);
+        assert!(panel.confirm(Some(&released), 13, None).is_none());
+        panel.select(9, 14, None);
+        assert_eq!(panel.confirm(Some(&released), 15, None).unwrap().1.lender, 9);
 
         family.shared[0].owners = vec![7, 8, 9];
         state.apply(&catalogue(family));
         state.apply(&report(vec![model::FamilyPlayingMember { member: 11, owner: 7 }]));
-        assert_eq!(read(&state).occupancy_remedy(), None, "never suggest borrowing around a personal copy");
+        let personal = read(&state);
+        assert_eq!(personal.occupancy_remedy(), Some(OccupancyRemedy::WaitForAvailability));
+        assert!(personal.review_target(9).is_none(), "never suggest borrowing around a personal copy");
+        assert_eq!(personal.copy_use(9), CopyUse::NotInUseByOther,
+            "an unused alternative does not overcome occupation of the required personal copy");
     }
 
     #[test]
@@ -1983,7 +2071,8 @@ mod tests {
             bp.manage.family_copy = ready();
             assert!(bp.cancel_family_review());
             assert!(bp.manage.family_copy.pending.is_none());
-            assert_eq!(bp.manage.family_copy.return_focus, Some(8));
+            assert_eq!(bp.manage.family_copy.return_focus.as_ref().map(|focus| focus.owner), Some(8));
+            assert!(bp.manage.family_copy.retired_input, "B fences the restored paint before Refresh");
             assert_eq!(bp.focus.current, Some(Id::unique(("family-source", key))));
             assert!(bp.focus.moved);
             let live = Catalog::build(&group(), key);

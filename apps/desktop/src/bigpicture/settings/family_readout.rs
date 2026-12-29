@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime};
 
-use client::family::{FamilyGuardScope, copy_occupancy_with_lifetime, family_guard_scope, status_matches_viewer, viewer};
+use client::family::{CopyUse, FamilyGuardScope, copy_occupancy_with_lifetime, family_guard_scope, status_matches_viewer, viewer};
 use client::{Event, State};
 use model::{AppId, Family, FamilyRole, FamilyStatus, PersonaState, SharedApp, SteamId};
 
@@ -479,6 +479,14 @@ impl Catalog {
                 ctx.request_repaint_after(until_stale);
                 let used = t!("{used} in use by other family members", used = pool.in_use_by_others());
                 value.push_str(&used);
+                // The total still describes occupied capacity. An anonymous
+                // playing record cannot say which remaining copy is unused.
+                let unknown = title.owners.iter()
+                    .filter(|&&owner| pool.copy_use(owner) == CopyUse::Unknown)
+                    .count();
+                if unknown != 0 {
+                    value.push_str(&format!("\n{}: {unknown}", t!("Copy use not verified")));
+                }
             } else {
                 value.push_str(t!("Copy use not verified"));
             }
@@ -600,6 +608,14 @@ mod tests {
         assert!(read(&mut page, &state).contains(&none));
         apply(&mut page, &mut state, report(41, playing.clone()), None, now);
         assert!(read(&mut page, &state).contains(&occupied));
+        apply(&mut page, &mut state, report(41, vec![model::FamilyPlayingMember { member: 9, owner: 0 }]), None, now);
+        let ambiguous = ("Shared fixture".into(),
+            "2 copies · 1 in use by other family members\nCopy use not verified: 2".into());
+        assert!(read(&mut page, &state).contains(&ambiguous));
+        apply(&mut page, &mut state, report(41, vec![]), None, now);
+        assert!(read(&mut page, &state).contains(&(
+            "Shared fixture".into(), "2 copies · 0 in use by other family members".into())));
+        assert!(!read(&mut page, &state).contains(&ambiguous));
 
         // The replacement connection has its own valid report, but may not
         // reuse the previous stamped settings receipt for live display.
