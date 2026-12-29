@@ -1,7 +1,7 @@
 //! Pure projection of the AuroraDefault Internet root's Wi-Fi details.
 //! A NetworkManager profile label does not identify the broadcast SSID.
 
-use super::{HttpProxyState, ScopedWifiReadback, WifiConnectionDetail};
+use super::{HttpProxyState, ScopedWifiReadback, WifiConnectionDetail, WifiReachability};
 #[cfg(test)]
 use super::WifiNetworkDetails;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -37,6 +37,7 @@ pub(crate) struct RootWifiReadout<'a> {
     pub(crate) ipv4: Option<&'a str>,
     pub(crate) gateway: Option<&'a str>,
     pub(crate) dns: Vec<&'a str>,
+    pub(crate) reachability: WifiReachability,
     proxy_mode: Option<HttpProxyState>,
 }
 
@@ -81,6 +82,16 @@ pub(crate) fn with_system_proxy_hint(link: String) -> String {
     #[cfg(test)]
     let proxy = None;
     append_proxy_hint(link, proxy)
+}
+
+pub(crate) fn wifi_reachability_label(value: WifiReachability) -> &'static str {
+    match value {
+        WifiReachability::Unknown => i18n::t!("Unknown"),
+        WifiReachability::NoInternet => i18n::t!("No Internet access"),
+        WifiReachability::Portal => i18n::t!("Captive portal"),
+        WifiReachability::Limited => i18n::t!("Limited Internet access"),
+        WifiReachability::Full => i18n::t!("Connected"),
+    }
 }
 
 impl RootWifiReadout<'_> {
@@ -193,13 +204,16 @@ pub(crate) fn project_bound(
     // Preserve a legitimate "--" SSID while still rejecting invalid names.
     let ssid = observed.and_then(|group| group.ap.as_ref()).map(|ap| ap.ssid.as_str())
         .filter(|name| !name.trim().is_empty() && super::validate_wifi_ssid(name).is_ok());
-    let readout = project_readback(
+    let mut readout = project_readback(
         link,
         ssid,
         unsettled,
         observed.map(|group| &group.network.detail),
         Some(observed.map_or(HttpProxyState::Unknown, |group| group.network.proxy)),
     );
+    // Only the admitted, exact group provides reachability. Old routes,
+    // SSID, device health and the Steam connection supply no substitute.
+    readout.reachability = observed.map_or(WifiReachability::Unknown, |group| group.reachability);
     (readout, observed)
 }
 
@@ -247,6 +261,7 @@ fn project_readback<'a>(
         ipv4: details.and_then(|data| ipv4(&data.ip4_address, true)),
         gateway: details.and_then(|data| ipv4(&data.gateway, false)),
         dns,
+        reachability: WifiReachability::Unknown,
         proxy_mode: proxy_mode.map(|mode| if active&&details.is_some() { mode } else { HttpProxyState::Unknown }),
     }
 }
