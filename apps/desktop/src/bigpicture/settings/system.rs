@@ -577,7 +577,7 @@ pub(super) enum WifiOrigin {
     Hidden,
     Scan,
     AccessPoint { bssid: String, ssid: String, security: net_diag::WifiSecurity },
-    Forget(String),
+    Forget { uuid: String, name: String, active: bool },
     Reconnect(String),
 }
 
@@ -647,8 +647,11 @@ impl WifiOrigin {
     }
 
     fn forget(uuid: &str, profiles: &[net_diag::SavedWifiNetwork]) -> Self {
-        let origin = Self::Forget(uuid.to_owned());
-        if origin.profile_index(profiles).is_some() { origin } else { Self::Scan }
+        if !net_diag::is_valid_nmcli_uuid(uuid) { return Self::Scan; }
+        let Some(index) = unique_wifi_index(profiles, |p| p.uuid.eq_ignore_ascii_case(uuid))
+            else { return Self::Scan; };
+        let p = &profiles[index];
+        Self::Forget { uuid: p.uuid.to_ascii_lowercase(), name: p.name.clone(), active: p.active }
     }
 
     fn reconnect(uuid: &str, profiles: &[net_diag::SavedWifiNetwork]) -> Self {
@@ -657,14 +660,19 @@ impl WifiOrigin {
     }
 
     fn profile_index(&self, profiles: &[net_diag::SavedWifiNetwork]) -> Option<usize> {
-        let (uuid, reconnect) = match self {
-            Self::Forget(uuid) => (uuid, false),
-            Self::Reconnect(uuid) => (uuid, true),
+        let uuid = match self {
+            Self::Forget { uuid, .. } | Self::Reconnect(uuid) => uuid,
             _ => return None,
         };
         if !net_diag::is_valid_nmcli_uuid(uuid) { return None; }
         let index = unique_wifi_index(profiles, |p| p.uuid.eq_ignore_ascii_case(uuid))?;
-        (!reconnect || !profiles[index].active).then_some(index)
+        let live = &profiles[index];
+        match self {
+            Self::Forget { name, active, .. } =>
+                (live.name == *name && live.active == *active).then_some(index),
+            Self::Reconnect(_) => (!live.active).then_some(index),
+            _ => None,
+        }
     }
 
     fn resolve(&self, scan: &[net_diag::WifiNetwork], profiles: &[net_diag::SavedWifiNetwork]) -> Id {
@@ -673,7 +681,7 @@ impl WifiOrigin {
             Self::AccessPoint { .. } => self.ap_index(scan)
                 .map(|i| wifi_row(&wifi_ap_key(i, &scan[i].bssid)))
                 .unwrap_or_else(|| wifi_row("net-wifi-scan")),
-            Self::Forget(_) => self.profile_index(profiles)
+            Self::Forget { .. } => self.profile_index(profiles)
                 .map(|i| wifi_row(&wifi_saved_forget_key(i, &profiles[i].uuid)))
                 .unwrap_or_else(|| wifi_row("net-wifi-scan")),
             Self::Reconnect(_) => self.profile_index(profiles)
@@ -721,6 +729,8 @@ fn wifi_pressed_matches(pressed: Option<&WifiInventory>, id: Id, origin: &WifiOr
 struct WifiVisitInventory {
     scope: RadioSettingsVisit,
     rows: WifiInventory,
+    prior_rows: WifiInventory,
+    prior_frame: Option<u64>,
     pressed: Option<WifiInventory>,
     pressed_frame: Option<u64>,
     action_frame: u64,
@@ -734,6 +744,8 @@ struct WifiVisitInventory {
 struct WifiVisitActions {
     retry: Option<u64>,
     disconnect: Option<u64>,
+    forget_epoch: Option<u64>,
+    forget_active_ticket: Option<u64>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -764,7 +776,11 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
         .filter(|(visit, ticket)| *visit == scope && live.wifi_networks.iter().any(|net|
             live.wifi_saved_retry_available(*ticket, &net.bssid, Instant::now())))
         .map(|(_, ticket)| ticket);
-    let actions = WifiVisitActions { retry, disconnect: live.wifi_disconnect_ticket() };
+    let forget_epoch = wifi_forget_snapshot_ready(live, bp.sys_status.visible_wifi_link()).then_some(live.wifi_receipt_epoch);
+    let disconnect = live.wifi_disconnect_ticket();
+    let forget_active_ticket = forget_epoch.and_then(|_| unique_wifi_index(&live.saved_wifi, |p| p.active))
+        .and(disconnect);
+    let actions = WifiVisitActions { retry, disconnect, forget_epoch, forget_active_ticket };
     let explicit_return = bp.settings.last_row_index.is_none() &&
         bp.focus.current.is_some() && bp.preferred == bp.focus.current &&
         bp.settings.last_focus == bp.focus.current;
@@ -792,9 +808,15 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
     // data fetched while processing this frame. Preserve the initial press
     // across multi-pass frames and all later inventory refreshes.
     let frame = ctx.cumulative_frame_nr();
+    let prior_rows = old.as_ref().map_or_else(Vec::new, |v|
+        if v.action_frame == frame { v.prior_rows.clone() } else { v.rows.clone() });
     let prior_actions = old.as_ref().map_or(WifiVisitActions::default(), |v|
         if v.action_frame == frame { v.prior_actions } else { v.actions });
-    let (pressed, pressed_frame, pressed_actions) = if press {
+    let prior_frame = old.as_ref().and_then(|v|
+        if v.action_frame == frame { v.prior_frame } else { Some(v.action_frame) });
+    let continuous = old.as_ref().is_some_and(|v|
+        v.action_frame == frame || v.action_frame.checked_add(1) == Some(frame));
+    let (mut pressed, pressed_frame, pressed_actions) = if press {
         if old.as_ref().is_some_and(|v| v.pressed_frame == Some(frame)) {
             old.map(|v| (v.pressed, Some(frame), v.pressed_actions)).unwrap_or_default()
         } else {
@@ -803,9 +825,14 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
     } else if held || release {
         old.map(|v| (v.pressed, v.pressed_frame, v.pressed_actions)).unwrap_or_default()
     } else { (None, None, WifiVisitActions::default()) };
+    // A disappearing/replaced row or lost authorization during a held press
+    // cannot come back to life if the inventory later looks the same again.
+    if let Some(pressed) = pressed.as_mut() {
+        retain_wifi_forget_press(pressed, &rows, pressed_actions, actions, continuous);
+    }
     // Temp data is per viewport/visit and never saved or sent.
     ctx.data_mut(|d| d.insert_temp(key, WifiVisitInventory {
-        scope, rows, pressed, pressed_frame, action_frame: frame,
+        scope, rows, prior_rows, prior_frame, pressed, pressed_frame, action_frame: frame,
         actions, prior_actions, pressed_actions,
     }));
 }
@@ -841,6 +868,121 @@ fn wifi_current_gesture(
         .and_then(|v| wifi_gesture_ticket(&v, scope, release, select))
 }
 
+// Bind the saved profile and existing current-association lease, not a
+// scan's name-derived saved_uuid hint; receipt epoch cuts local changes.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct WifiForgetEvidence {
+    epoch: u64,
+    active_ticket: Option<u64>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_forget_evidence(
+    origin: &WifiOrigin, profiles: &[net_diag::SavedWifiNetwork],
+    ready: bool, epoch: u64, association: Option<u64>,
+) -> Option<WifiForgetEvidence> {
+    let WifiOrigin::Forget { active, .. } = origin else { return None; };
+    if !ready { return None; }
+    let index = origin.profile_index(profiles)?;
+    let active_ticket = if *active {
+        if unique_wifi_index(profiles, |p| p.active) != Some(index) { return None; }
+        Some(association?)
+    } else { None };
+    Some(WifiForgetEvidence { epoch, active_ticket })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_forget_link_authorized(link: default_network_details::Wifi) -> bool {
+    // Unknown/connecting observations project saved rows as inactive. They
+    // are not proof that a formerly active connection has been disconnected.
+    matches!(link, default_network_details::Wifi::Connected
+        | default_network_details::Wifi::Disconnected | default_network_details::Wifi::Blocked)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn wifi_forget_snapshot_ready(live: &crate::bigpicture::system::Controls, link: default_network_details::Wifi) -> bool {
+    !live.unavailable && !live.loading && !live.wifi_busy && !live.pending_radio
+        && !live.wifi_read_pending() && wifi_forget_link_authorized(link)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn observed_wifi_forget(origin: &WifiOrigin, live: &crate::bigpicture::system::Controls,
+    link: default_network_details::Wifi) -> Option<WifiForgetEvidence>
+{
+    wifi_forget_evidence(origin, &live.saved_wifi, wifi_forget_snapshot_ready(live, link),
+        live.wifi_receipt_epoch, live.wifi_disconnect_ticket())
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn retain_wifi_forget_press(pressed: &mut WifiInventory, live: &WifiInventory,
+    original: WifiVisitActions, current: WifiVisitActions, continuous: bool,
+) {
+    pressed.retain(|(id, origin)| {
+        let WifiOrigin::Forget { active, .. } = origin else { return true; };
+        continuous && original.forget_epoch.is_some() && original.forget_epoch == current.forget_epoch
+            && (!*active || original.forget_active_ticket.is_some()
+                && original.forget_active_ticket == current.forget_active_ticket)
+            && wifi_pressed_matches(Some(live), *id, origin)
+    });
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_forget_presented(
+    inventory: &WifiVisitInventory, scope: RadioSettingsVisit, pointer_release: bool,
+    id: Id, origin: &WifiOrigin, evidence: WifiForgetEvidence,
+) -> bool {
+    let presented = if pointer_release { inventory.pressed.as_ref() }
+        else { Some(&inventory.prior_rows) };
+    matches!(origin, WifiOrigin::Forget { .. })
+        && (pointer_release || inventory.prior_frame.and_then(|f| f.checked_add(1)) == Some(inventory.action_frame))
+        && inventory.scope == scope && wifi_pressed_matches(presented, id, origin)
+        && wifi_pressed_matches(Some(&inventory.rows), id, origin)
+        && wifi_gesture_ticket(inventory, scope, pointer_release, |a| a.forget_epoch)
+            == Some(evidence.epoch)
+        && evidence.active_ticket.is_none_or(|ticket|
+            wifi_gesture_ticket(inventory, scope, pointer_release, |a| a.forget_active_ticket) == Some(ticket))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn current_wifi_forget_presented(ctx: &egui::Context, scope: RadioSettingsVisit,
+    id: Id, origin: &WifiOrigin, evidence: WifiForgetEvidence,
+) -> bool {
+    let key = wifi_inventory_key(ctx);
+    let release = ctx.input(|i| i.pointer.primary_released());
+    ctx.data(|d| d.get_temp::<WifiVisitInventory>(key))
+        .is_some_and(|v| wifi_forget_presented(&v, scope, release, id, origin, evidence))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(super) struct WifiForgetInput {
+    prior: Option<(u64, Rect, bool)>,
+    pointer_idle: bool,
+    pointer_press: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiForgetInput {
+    fn confirm(&mut self, frame: u64, rect: Rect, focused: bool, controller: bool,
+        pressed: bool, down: bool, released: bool, inside: bool, clicked: bool) -> bool
+    {
+        // Opening/sizing/repeated pass is never fresh confirmation.
+        if self.prior.is_some_and(|(previous, _, _)| previous == frame) { return false; }
+        let continuous = self.prior.is_some_and(|(previous, bounds, _)|
+            previous.checked_add(1) == Some(frame) && bounds == rect);
+        let prior_focus = self.prior.is_some_and(|(_, _, focused)| focused);
+        if !continuous { self.pointer_idle = false; self.pointer_press = false; }
+        if pressed { self.pointer_press = continuous && self.pointer_idle && inside; }
+        let pointer = continuous && released && self.pointer_press && inside && clicked;
+        let pad = continuous && controller && focused && prior_focus && !pressed && !down && !released;
+        if released { self.pointer_press = false; }
+        if !pressed && !down && !released { self.pointer_idle = true; self.pointer_press = false; }
+        self.prior = Some((frame, rect, focused));
+        pointer || pad
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) enum WifiModalState {
     Connect {
@@ -863,9 +1005,10 @@ pub(super) enum WifiModalState {
         error: Option<String>,
     },
     ForgetConfirm {
-        name: String,
-        uuid: String,
         origin: WifiOrigin,
+        scope: RadioSettingsVisit,
+        evidence: WifiForgetEvidence,
+        input: WifiForgetInput,
         /// Default `false` (Cancel-default safety).
         focus_confirm: bool,
     },
@@ -5111,28 +5254,42 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             }
             let origin = WifiOrigin::forget(&saved.uuid, &ctrl.saved_wifi);
             let row_id = wifi_row(&wifi_saved_forget_key(idx, &saved.uuid));
+            let label = format!("{} · {}", t!("Forget"), saved.name);
+            let Some(evidence) = observed_wifi_forget(&origin, ctrl, bp.sys_status.visible_wifi_link()) else {
+                // No destructive target when the saved identity or current
+                // activity/association is ambiguous or temporarily unavailable.
+                out.push(Row::Info { label, value: if saved.active && ctrl.radios.ssh_active {
+                    t!("Wi-Fi changes blocked while SSH is active")
+                } else if ctrl.wifi_busy || ctrl.pending_radio {
+                    t!("Another Wi-Fi change is pending.")
+                } else { t!("Unavailable") }.into() });
+                continue;
+            };
             out.push(Row::Button {
                 key: wifi_saved_forget_key(idx, &saved.uuid),
                 icon: icons::TRASH,
-                label: format!("{} · {}", t!("Forget"), saved.name),
+                label,
                 danger: true,
                 checked: false,
                 act: act(move |bp, f, ctx| {
-                    if f.app.demo || f.app.exiting { return; }
+                    if !radio_settings_action(bp, f, ctx, INTERNET, scope)
+                        || ctx.will_discard() || bp.settings.wifi_modal.is_some() { return; }
                     let live = &bp.sys_status.controls;
-                    let Some(index) = origin.profile_index(&live.saved_wifi)
-                        .filter(|_| wifi_pointer_target(ctx, row_id, &origin)) else {
-                        restore_wifi_origin(bp, &WifiOrigin::Scan); return;
-                    };
-                    if live.wifi_busy || live.unavailable || live.loading || live.pending_radio { return; }
-                    let profile = &live.saved_wifi[index];
-                    let (name, uuid) = (profile.name.clone(), profile.uuid.clone());
+                    if observed_wifi_forget(&origin, live, bp.sys_status.visible_wifi_link()) != Some(evidence)
+                        || !current_wifi_forget_presented(ctx, scope, row_id, &origin, evidence)
+                    {
+                        bp.focus.take_press();
+                        restore_wifi_origin(bp, &WifiOrigin::Scan);
+                        f.actions.push(Action::Toast(t!("Wireless change not confirmed.").into()));
+                        return;
+                    }
                     bp.settings.wifi_card_attempt = None;
                     bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
-                        name, uuid,
-                        origin: origin.clone(),
+                        origin: origin.clone(), scope, evidence, input: WifiForgetInput::default(),
                         focus_confirm: false,
                     });
+                    bp.focus.take_press();
+                    ctx.request_repaint();
                 }),
             });
         }
@@ -7768,19 +7925,27 @@ pub(super) fn show_wifi_modal(
     let radius = if steam_skin { CornerRadius::same(4) } else { paint::radius(14.0 * s) };
 
     match &mut modal {
-        WifiModalState::ForgetConfirm { name, uuid, focus_confirm, origin } => {
-            let live = &bp.sys_status.controls;
-            let Some(index) = origin.profile_index(&live.saved_wifi) else {
+        WifiModalState::ForgetConfirm { origin, scope, evidence, input, focus_confirm } => {
+            if ui.ctx().will_discard() {
+                bp.settings.wifi_modal = Some(modal);
+                return true;
+            }
+            // Review is immutable. Even an otherwise valid reused UUID or
+            // an exact same-named reconnect needs a fresh explicit review.
+            if !radio_settings_action(bp, f, ui.ctx(), INTERNET, *scope)
+                || !ui.is_visible() || !ui.is_enabled()
+                || observed_wifi_forget(origin, &bp.sys_status.controls, bp.sys_status.visible_wifi_link()) != Some(*evidence)
+            {
+                bp.focus.take_press();
+                if matches!(bp.page(), Page::Settings) && bp.settings.section == INTERNET {
+                    restore_wifi_origin(bp, &WifiOrigin::Scan);
+                }
+                ui.ctx().request_repaint();
+                return true;
+            }
+            let WifiOrigin::Forget { name, .. } = origin else {
                 restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
             };
-            let profile = &live.saved_wifi[index];
-            if !profile.uuid.eq_ignore_ascii_case(uuid) {
-                restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
-            }
-            // Same UUID may be presented under a renamed profile. The
-            // confirmation label and subsequent action use the live name/id.
-            *name = profile.name.clone();
-            *uuid = profile.uuid.clone();
             let card_w = (520.0 * s).min(screen.width() - 48.0 * s);
             let card_h = (220.0 * s).min(screen.height() - 48.0 * s);
             let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
@@ -7811,10 +7976,15 @@ pub(super) fn show_wifi_modal(
             let forget_rect = Rect::from_min_size(pos2(cancel_rect.right() + 16.0 * s, btn_y), vec2(btn_w, btn_h));
             let cancel_id = Id::unique("bp-set-wifi-forget-cancel");
             let forget_id = Id::unique("bp-set-wifi-forget-confirm");
-            if bp.focus.current != Some(cancel_id) && bp.focus.current != Some(forget_id) {
+            let fresh = input.prior.is_none();
+            if fresh {
+                bp.focus.current = Some(cancel_id);
+                bp.focus.take_press();
+            } else if bp.focus.current != Some(cancel_id) && bp.focus.current != Some(forget_id) {
                 bp.focus.current = Some(if *focus_confirm { forget_id } else { cancel_id });
             }
             bp.preferred = Some(cancel_id);
+            let controller = bp.focus.controller_press_on(forget_id);
             let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, screen, Place::Bar);
             let forget_hit = bp.focus.item(ui, forget_id, forget_rect, screen, Place::Bar);
             *focus_confirm = forget_hit.focused;
@@ -7834,31 +8004,40 @@ pub(super) fn show_wifi_modal(
                 w::font_semibold(20.0 * s),
                 if forget_hit.focused { Color32::WHITE } else { f.t.danger },
             );
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            if esc || cancel_hit.activated {
+            let (pressed, down, released, inside, esc) = ui.input(|i| (
+                i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(),
+                i.pointer.interact_pos().is_some_and(|p| forget_rect.contains(p)),
+                i.key_pressed(egui::Key::Escape)));
+            if esc || (!fresh && cancel_hit.activated) {
                 restore_wifi_origin(bp, origin);
                 return true;
             }
-            if forget_hit.activated {
+            let clicked = forget_hit.response.as_ref().is_some_and(|r|
+                r.clicked_by(egui::PointerButton::Primary));
+            let complete = forget_rect.is_positive() && forget_rect.is_finite()
+                && screen.contains_rect(forget_rect) && ui.clip_rect().contains_rect(forget_rect);
+            if !complete { *input = WifiForgetInput::default(); }
+            let submit = complete && input.confirm(ui.ctx().cumulative_frame_nr(), forget_rect,
+                forget_hit.focused, controller && forget_hit.activated, pressed, down, released,
+                inside, clicked);
+            if submit {
+                // Consume the one-shot modal before passing the *current,
+                // exactly reviewed* persisted UUID to the existing command.
+                // Do not manufacture success from queue admission.
                 let live = &bp.sys_status.controls;
-                let Some(index) = origin.profile_index(&live.saved_wifi) else {
-                    restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
-                };
-                let target = &live.saved_wifi[index];
-                if !target.uuid.eq_ignore_ascii_case(uuid) || f.app.demo || f.app.exiting {
-                    restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
+                let allowed = radio_settings_action(bp, f, ui.ctx(), INTERNET, *scope)
+                    && !ui.ctx().will_discard()
+                    && observed_wifi_forget(origin, live, bp.sys_status.visible_wifi_link()) == Some(*evidence);
+                let uuid = allowed.then(|| origin.profile_index(&live.saved_wifi))
+                    .flatten().map(|index| live.saved_wifi[index].uuid.clone());
+                if let Some(uuid) = uuid {
+                    bp.settings.wifi_card_attempt = None;
+                    bp.system.forget_saved_wifi(uuid, ui.ctx());
+                } else {
+                    f.actions.push(Action::Toast(t!("Wireless change not confirmed.").into()));
                 }
-                if live.wifi_busy || live.unavailable || live.loading || live.pending_radio {
-                    f.actions.push(Action::Toast(t!("Another Wi-Fi change is pending.").into()));
-                    bp.settings.wifi_modal = Some(modal);
-                    return true;
-                }
-                let uuid = target.uuid.clone();
-                bp.settings.wifi_card_attempt = None;
-                bp.system.forget_saved_wifi(uuid, ui.ctx());
-                // The worker removes the row asynchronously; do not leave a
-                // dangerous index-based fallback behind after explicit Forget.
                 restore_wifi_origin(bp, &WifiOrigin::Scan);
+                ui.ctx().request_repaint();
                 return true;
             }
         }
@@ -9135,12 +9314,120 @@ mod wave8_settings_tests {
     }
 
     #[test]
+    fn w52_wifi_forget_persistent_profile_lifetime_never_borrows_a_same_name_row() {
+        use default_network_details::Wifi;
+        for link in [Wifi::Unknown, Wifi::Connecting, Wifi::Unavailable] {
+            assert!(!wifi_forget_link_authorized(link));
+        }
+        for link in [Wifi::Connected, Wifi::Disconnected, Wifi::Blocked] {
+            assert!(wifi_forget_link_authorized(link));
+        }
+        let a = net_diag::SavedWifiNetwork { name: "synthetic duplicate".into(),
+            uuid: "abcdef00-0000-4000-8000-000000000001".into(), active: false };
+        let b = net_diag::SavedWifiNetwork {
+            uuid: "abcdef00-0000-4000-8000-000000000002".into(), ..a.clone() };
+        let origin = WifiOrigin::forget(&a.uuid, &[a.clone(), b.clone()]);
+        let evidence = wifi_forget_evidence(&origin, &[a.clone(), b.clone()], true, 10, None).unwrap();
+        assert_eq!(wifi_forget_evidence(&origin, &[b.clone(), a.clone()], true, 10, None), Some(evidence));
+        let upper = net_diag::SavedWifiNetwork { uuid: a.uuid.to_ascii_uppercase(), ..a.clone() };
+        assert_eq!(wifi_forget_evidence(&origin, &[upper], true, 10, None), Some(evidence));
+        let renamed = net_diag::SavedWifiNetwork { name: "new label".into(), ..a.clone() };
+        let active = net_diag::SavedWifiNetwork { active: true, ..a.clone() };
+        for rows in [vec![b.clone()], vec![renamed], vec![active.clone()], vec![a.clone(), a.clone()]] {
+            assert_eq!(wifi_forget_evidence(&origin, &rows, true, 10, None), None);
+        }
+        assert_eq!(wifi_forget_evidence(&origin, &[a.clone()], false, 10, None), None);
+        assert_ne!(wifi_forget_evidence(&origin, &[a.clone()], true, 11, None), Some(evidence));
+        let active_origin = WifiOrigin::forget(&active.uuid, &[active.clone(), b.clone()]);
+        let live = [active.clone(), b.clone()];
+        let lease = wifi_forget_evidence(&active_origin, &live, true, 10, Some(21)).unwrap();
+        assert_eq!(wifi_forget_evidence(&active_origin, &live, true, 10, None), None);
+        assert_ne!(wifi_forget_evidence(&active_origin, &live, true, 10, Some(22)), Some(lease));
+        assert_eq!(wifi_forget_evidence(&active_origin, &[a], true, 10, Some(21)), None);
+        let other_active = net_diag::SavedWifiNetwork { active: true, ..b };
+        assert_eq!(wifi_forget_evidence(&active_origin, &[active, other_active], true, 10, Some(21)), None);
+    }
+
+    #[test]
+    fn w52_wifi_forget_presented_press_cannot_resurrect_after_observed_drift() {
+        let a = net_diag::SavedWifiNetwork { name: "synthetic duplicate".into(),
+            uuid: "abcdef00-0000-4000-8000-000000000001".into(), active: true };
+        let b = net_diag::SavedWifiNetwork {
+            uuid: "abcdef00-0000-4000-8000-000000000002".into(), active: false, ..a.clone() };
+        let rows = wifi_inventory(&[], &[a.clone(), b.clone()]);
+        let reordered = wifi_inventory(&[], &[b.clone(), a.clone()]);
+        let id = wifi_row(&wifi_saved_forget_key(0, &a.uuid));
+        let origin = WifiOrigin::forget(&a.uuid, &[a, b]);
+        let scope = wifi_synthetic_visit();
+        let actions = WifiVisitActions { forget_epoch: Some(10), forget_active_ticket: Some(21), ..Default::default() };
+        let evidence = WifiForgetEvidence { epoch: 10, active_ticket: Some(21) };
+        let mut inventory = WifiVisitInventory {
+            scope, rows: rows.clone(), prior_rows: rows.clone(), prior_frame: Some(6),
+            pressed: Some(rows.clone()), pressed_frame: Some(6), action_frame: 7,
+            actions, prior_actions: actions, pressed_actions: actions,
+        };
+        for pointer in [false, true] {
+            assert!(wifi_forget_presented(&inventory, scope, pointer, id, &origin, evidence));
+            assert!(!wifi_forget_presented(&inventory, RadioSettingsVisit { login_epoch: 1, ..scope },
+                pointer, id, &origin, evidence));
+        }
+        inventory.prior_frame = Some(4);
+        assert!(!wifi_forget_presented(&inventory, scope, false, id, &origin, evidence));
+        inventory.prior_frame = Some(6);
+        inventory.rows = reordered.clone();
+        assert!(!wifi_forget_presented(&inventory, scope, true, id, &origin, evidence));
+        for (live, current, continuous) in [
+            (&reordered, actions, true),
+            (&rows, WifiVisitActions { forget_epoch: Some(11), ..actions }, true),
+            (&rows, WifiVisitActions { forget_active_ticket: None, ..actions }, true),
+            (&rows, WifiVisitActions { forget_active_ticket: Some(22), ..actions }, true),
+            (&rows, actions, false),
+        ] {
+            let mut pressed = rows.clone();
+            retain_wifi_forget_press(&mut pressed, live, actions, current, continuous);
+            retain_wifi_forget_press(&mut pressed, &rows, actions, actions, true);
+            assert!(!wifi_pressed_matches(Some(&pressed), id, &origin));
+        }
+        inventory.rows = rows;
+        inventory.actions.forget_active_ticket = Some(22);
+        assert!(!wifi_forget_presented(&inventory, scope, true, id, &origin, evidence));
+    }
+
+    #[test]
+    fn w52_wifi_forget_requires_a_fresh_independent_review_contact_or_controller_press() {
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 40.0));
+        let shifted = rect.translate(vec2(1.0, 0.0));
+        let mut gate = WifiForgetInput::default();
+        assert!(!gate.confirm(1, rect, false, true, false, false, false, false, false));
+        assert!(!gate.confirm(1, rect, true, true, false, false, false, false, false));
+        assert!(!gate.confirm(2, rect, true, true, false, false, false, false, false));
+        assert!(gate.confirm(3, rect, true, true, false, false, false, false, false));
+        assert!(!gate.confirm(3, rect, true, true, false, false, false, false, false));
+        assert!(!gate.confirm(5, rect, true, true, false, false, false, false, false));
+
+        for (release_rect, release_frame, inside, clicked, expected) in [
+            (rect, 13, true, true, true), (shifted, 13, true, true, false),
+            (rect, 14, true, true, false), (rect, 13, false, true, false),
+            (rect, 13, true, false, false),
+        ] {
+            let mut gate = WifiForgetInput::default();
+            assert!(!gate.confirm(10, rect, true, false, false, false, true, true, true));
+            assert!(!gate.confirm(11, rect, true, false, false, false, false, true, false));
+            assert!(!gate.confirm(12, rect, true, false, true, true, false, true, false));
+            assert_eq!(gate.confirm(release_frame, release_rect, true, false,
+                false, false, true, inside, clicked), expected);
+            assert!(!gate.confirm(release_frame, release_rect, true, false,
+                false, false, true, inside, clicked));
+        }
+    }
+
+    #[test]
     fn w52_wifi_gesture_rejects_a_retry_or_disconnect_replaced_since_press() {
         let scope = wifi_synthetic_visit();
-        let earlier = WifiVisitActions { retry: Some(11), disconnect: Some(21) };
-        let refreshed = WifiVisitActions { retry: Some(12), disconnect: Some(22) };
+        let earlier = WifiVisitActions { retry: Some(11), disconnect: Some(21), ..Default::default() };
+        let refreshed = WifiVisitActions { retry: Some(12), disconnect: Some(22), ..Default::default() };
         let mut inventory = WifiVisitInventory {
-            scope, rows: Vec::new(), pressed: None, pressed_frame: Some(6), action_frame: 7,
+            scope, rows: Vec::new(), prior_rows: Vec::new(), prior_frame: Some(6), pressed: None, pressed_frame: Some(6), action_frame: 7,
             actions: refreshed, prior_actions: earlier, pressed_actions: earlier,
         };
         for pointer in [false, true] {
@@ -9186,7 +9473,7 @@ mod wave8_settings_tests {
             let key=wifi_inventory_key(ctx);
             assert_eq!(key,Id::unique(("bp-wifi-visit-inventory",egui::ViewportId::ROOT)));
             let frame=ctx.cumulative_frame_nr();
-            let snapshot=WifiVisitInventory{scope,rows:rows.clone(),pressed:Some(rows.clone()),
+            let snapshot=WifiVisitInventory{scope,rows:rows.clone(),prior_rows:rows.clone(),pressed:Some(rows.clone()),
                 pressed_frame:Some(frame), action_frame: frame, actions: WifiVisitActions::default(),
                 prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default()};
             ctx.data_mut(|d|d.insert_temp(key,snapshot));
@@ -9205,7 +9492,7 @@ mod wave8_settings_tests {
             ambiguous.extend(rows.clone());
             let frame=ctx.cumulative_frame_nr();
             ctx.data_mut(|d|d.insert_temp(key,WifiVisitInventory {
-                scope,rows:rows.clone(),pressed:Some(ambiguous),pressed_frame:Some(frame),
+                scope,rows:rows.clone(),prior_rows:rows.clone(),prior_frame:frame.checked_sub(1),pressed:Some(ambiguous),pressed_frame:Some(frame),
                 action_frame: frame, actions: WifiVisitActions::default(),
                 prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default(),
             }));
@@ -9281,9 +9568,10 @@ mod wave8_settings_tests {
             active: false,
         }];
         bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
-            name: saved[0].name.clone(),
-            uuid: saved[0].uuid.clone(),
             origin: WifiOrigin::forget(&saved[0].uuid, &saved),
+            scope: wifi_synthetic_visit(),
+            evidence: WifiForgetEvidence { epoch: 1, active_ticket: None },
+            input: WifiForgetInput::default(),
             focus_confirm: true,
         });
         bp.focus.current = Some(Id::unique("bp-set-wifi-forget-confirm"));
