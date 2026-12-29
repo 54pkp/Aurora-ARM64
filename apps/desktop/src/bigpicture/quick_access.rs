@@ -10707,7 +10707,14 @@ impl SteamQamRecording {
                     return true;
                 }
             }
-            match request_recording_control(f.app, surface, intent) {
+            let result = match intent {
+                // The real native draw temporarily owns BigPicture outside
+                // SteamApp. Only this fresh gesture has the live bp/ctx.
+                RecordingUiAction::SaveCoveredReplay(ticket) =>
+                    super::request_qam_covered_replay(f.app, bp, &ctx, ticket),
+                _ => request_recording_control(f.app, surface, intent),
+            };
+            match result {
                 Ok(()) => {
                     self.review = if intent == RecordingUiAction::Review {
                         target.map(|scope| SteamQamRecordingReview { scope, page_epoch, frame, deadline: now + 10.0 })
