@@ -2807,7 +2807,7 @@ pub(super) fn show_with_picture_scale(
     });
     if let Some(source)=settings_source
         && menu.admit_settings_power(source,bp.page_focus_epoch,f.app.state.steam_id,f.app.state.launch_epoch,ui.ctx().cumulative_frame_nr(),from_settings) {
-        if !f.app.demo {bp.power.probe();}
+        if !f.app.demo {bp.power.probe_on_open();}
     }
     if menu.settings_power_origin.is_some_and(|origin|!origin.current(bp.page_focus_epoch,f.app.state.steam_id,f.app.state.launch_epoch,menu.opened,from_settings)){
         // No refocus on a different page/account; dropping the open review revokes.
@@ -3338,7 +3338,7 @@ pub(super) fn show_with_picture_scale(
             // Both skins refresh on entry, even if a pre-sleep capability
             // snapshot exists. A probe never acknowledges an uncertain action.
             if view == View::SystemPower || (steam_skin && !bp.in_game() && view == View::Power) {
-                bp.power.probe();
+                bp.power.probe_on_open();
             }
             let scoped=if let View::ConfirmSystem(kind)=view{
                 let Some(ticket)=bp.power.review_power(kind)else{

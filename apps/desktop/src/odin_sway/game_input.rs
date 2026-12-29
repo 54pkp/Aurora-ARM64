@@ -8,11 +8,12 @@ use client::pads::{
     GyroTargetRelativeSink,
 };
 use std::{
-    io, os::fd::{AsFd, AsRawFd},
+    io::{self, Read, Write}, os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release, AcqRel}}, mpsc},
     thread, time::{Duration, Instant},
 };
 use tokio::runtime::Builder;
+use std::{fs::File, sync::Weak};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle,
     protocol::{wl_callback, wl_registry}};
 
@@ -33,13 +34,51 @@ const OBSERVE_DEADLINE: Duration=Duration::from_millis(45);
 const FOCUS_MAX_AGE: Duration=Duration::from_millis(80);
 const ROOT_MAX_AGE: Duration=Duration::from_millis(90);
 const MOVE_BUDGET: Duration=Duration::from_millis(12);
-const TICK: Duration=Duration::from_millis(1);
 const RETRY: Duration=Duration::from_millis(150);
 const START_TIMEOUT: Duration=Duration::from_secs(1);
 const MAX_DELTA: u32=2048;
 // Covers revoke before waiting on the observer/lease lock. Old workers and
 // sink clones cannot reacquire after any root revocation.
 static ROOT_REVOCATION:AtomicU64=AtomicU64::new(0);
+// Independent of the observer/lease mutex: root invalidation wakes the exact
+// worker before waiting for any pad cleanup. Neither a signal nor a timeout
+// is a grant, receipt, heartbeat, or new deadline.
+static ROOT_WAKE: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
+
+struct Wake(File);
+impl Wake {
+    fn new() -> io::Result<Self> {
+        // SAFETY: a successful eventfd returns a new, owned Linux fd.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 { return Err(io::Error::last_os_error()); }
+        Ok(Self(unsafe { File::from_raw_fd(fd) }))
+    }
+
+    fn notify(&self) -> io::Result<()> {
+        loop {
+            match (&self.0).write(&1u64.to_ne_bytes()) {
+                Ok(8) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()), // already readable
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+                Ok(_) => return Err(invalid()),
+            }
+        }
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        let mut buf = [0; 8];
+        loop {
+            match (&self.0).read(&mut buf) {
+                Ok(8) => return Ok(()), // coalesced notifications; the queue/gates carry state
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+                Ok(_) => return Err(invalid()),
+            }
+        }
+    }
+}
+
 
 fn invalid()->io::Error{io::Error::other("managed game input unavailable or revoked")}
 fn recent(at:Instant,now:Instant,max:Duration)->bool{
@@ -94,6 +133,7 @@ impl Observations {
 
 struct Shared {
     live:AtomicBool,
+    wake:Wake,
     root_generation:u64,
     started:Instant,
     heartbeat_ns:AtomicU64,
@@ -104,9 +144,12 @@ struct Shared {
     cursor_query: AtomicU64,
 }
 impl Shared {
-    fn new()->Self{Self{live:AtomicBool::new(true),root_generation:ROOT_REVOCATION.load(Acquire),
+    fn new()->io::Result<Self>{Ok(Self{live:AtomicBool::new(true),wake:Wake::new()?,root_generation:ROOT_REVOCATION.load(Acquire),
         started:Instant::now(),heartbeat_ns:AtomicU64::new(0),focus:Mutex::new(None),
-        cursor_peer: OnceLock::new(),cursor_process:OnceLock::new(),cursor_lifetime:Arc::new(()), cursor_query: AtomicU64::new(0)}}
+        cursor_peer: OnceLock::new(),cursor_process:OnceLock::new(),cursor_lifetime:Arc::new(()), cursor_query: AtomicU64::new(0)})}
+    fn heartbeat_deadline(&self) -> Instant {
+        self.started + Duration::from_nanos(self.heartbeat_ns.load(Acquire)) + ROOT_MAX_AGE
+    }
     fn ns(&self,now:Instant)->Option<u64>{u64::try_from(now.checked_duration_since(self.started)?.as_nanos()).ok()}
     fn live(&self,now:Instant)->bool{
         let last=self.heartbeat_ns.load(Acquire);
@@ -121,10 +164,15 @@ impl Shared {
     fn touch(&self){
         if self.live.load(Acquire) && let Some(ns)=self.ns(Instant::now()){self.heartbeat_ns.store(ns,Release);}
     }
+    fn close_gate(&self, gate: &AtomicBool) {
+        gate.store(false, Release);
+        if self.wake.notify().is_err() { self.retire(); }
+    }
     fn retire(&self){
         // Irreversible atomic cancellation even if a metadata lock is held.
         // The sampler may be under its own lock; never wait on this one.
         self.live.store(false,Release);
+        let _ = self.wake.notify();
         if let Ok(mut focus)=self.focus.try_lock(){*focus=None;}
     }
     fn current(&self,now:Instant)->Option<FocusReceipt>{
@@ -153,7 +201,7 @@ impl Shared {
         if !self.live(Instant::now()){return;}
         if let Ok(mut focus)=self.focus.lock(){
             if self.live(Instant::now()){*focus=observation;}
-        }else{self.live.store(false,Release);}
+        }else{self.retire();}
     }
 }
 
@@ -181,7 +229,7 @@ fn relative_sink(shared:Arc<Shared>,sender:mpsc::SyncSender<Motion>,target:Targe
         let deadline = now.checked_add(MOVE_BUDGET)?;
         let (reply, proof) = mpsc::sync_channel(1);
         let motion = Motion { target: target.clone(), dx, dy, deadline, gate: gate.clone(), reply };
-        if !motion.allowed(&shared, now) || sender.try_send(motion).is_err() {
+        if !motion.allowed(&shared, now) || sender.try_send(motion).is_err() || shared.wake.notify().is_err() {
             gate.store(false, Release); shared.retire(); return None;
         }
         Some(GyroRelativePending::new(deadline, proof, gate.clone()))
@@ -299,32 +347,81 @@ impl Dispatch<Input,()> for Wire{
     }
 }
 
-fn pump(conn:&Connection,queue:&mut EventQueue<Wire>,state:&mut Wire)->io::Result<()>{
-    queue.dispatch_pending(state).map_err(|_|invalid())?;
-    state.settle()?;
-    // A move can be queued but not yet written. Recheck revocation/grant
-    // immediately before flushing the transport; on failure drop the socket
-    // and buffered requests instead of trying to flush a final release.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Ready { display: bool, wake: bool }
+impl Ready {
+    fn before_local(self, read_display: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
+        if self.display { read_display()?; }
+        Ok(self.wake)
+    }
+}
+
+fn wait_ready(display: BorrowedFd<'_>, wake: &Wake, until: Instant) -> io::Result<Ready> {
+    let mut fds = [
+        libc::pollfd { fd: display.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: wake.0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    loop {
+        let remaining = until.saturating_duration_since(Instant::now());
+        let timeout = libc::timespec { tv_sec: remaining.as_secs() as _, tv_nsec: remaining.subsec_nanos() as _ };
+        // SAFETY: both borrowed fds stay open, fds/timeout live for this call.
+        let ready = unsafe { libc::ppoll(fds.as_mut_ptr(), 2, &timeout, std::ptr::null()) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted { continue; } // same absolute deadline
+            return Err(error);
+        }
+        if fds.iter().any(|fd| fd.revents & !libc::POLLIN != 0) { return Err(invalid()); }
+        return Ok(Ready { display: fds[0].revents != 0, wake: fds[1].revents != 0 });
+    }
+}
+
+impl Wire {
+    fn wait_deadline(&self, next: Instant) -> Instant {
+        let mut at = self.observations.pending
+            .map_or(next, |sent| sent + OBSERVE_DEADLINE)
+            .min(self.shared.heartbeat_deadline());
+        if self.published_serial != 0 && let Some(focus) = &self.observations.current {
+            at = at.min(focus.sent_at + FOCUS_MAX_AGE);
+        }
+        if let Some(p) = &self.pending { at = at.min(p.motion.deadline); }
+        at
+    }
+}
+
+// Dispatch wire events (including revocations) before acting on any local
+// command, even if both fds become readable together. Only settle after the
+// entire batch; clearing the counter does not consume or authorize a motion.
+fn receive_until(conn:&Connection, queue:&mut EventQueue<Wire>, state:&mut Wire, until:Instant)->io::Result<bool>{
+    let mut activity = false;
+    loop {
+        activity |= queue.dispatch_pending(state).map_err(|_|invalid())? != 0;
+        if !state.shared.live(Instant::now()) { return Err(invalid()); }
+        let Some(guard) = queue.prepare_read() else { continue };
+        let ready = wait_ready(conn.as_fd(), &state.shared.wake, if activity { Instant::now() } else { until })?;
+        if ready.before_local(|| {
+            guard.read().map_err(|_|invalid())?;
+            queue.dispatch_pending(state).map_err(|_|invalid())?;
+            Ok(())
+        })? { state.shared.wake.clear()?; }
+        state.settle()?;
+        return Ok(activity || ready.wake || ready.display);
+    }
+}
+
+fn pump(conn:&Connection,queue:&mut EventQueue<Wire>,state:&mut Wire,next:Instant)->io::Result<()>{
+    // Read already-available revokes before flushing even buffered moves.
+    let active = receive_until(conn, queue, state, Instant::now())?;
     let now=Instant::now();
     if !state.shared.live(now) || state.pending.as_ref().is_some_and(|p|!p.motion.allowed(&state.shared,now)){
         state.fail();return Err(invalid());
     }
     queue.flush().map_err(|_|invalid())?;
-    let Some(guard)=queue.prepare_read() else{return Ok(())};
-    let mut fd=libc::pollfd{fd:conn.as_fd().as_raw_fd(),events:libc::POLLIN,revents:0};
-    // SAFETY: valid live Wayland fd, one pollfd, bounded 1ms.
-    let ready=unsafe{libc::poll(&mut fd,1,TICK.as_millis() as i32)};
-    if ready<0{
-        let e=io::Error::last_os_error();
-        if e.kind()==io::ErrorKind::Interrupted{return Ok(());}
-        return Err(e);
+    if !active {
+        let until = state.wait_deadline(next);
+        receive_until(conn, queue, state, until)?;
     }
-    if ready>0{
-        if fd.revents!=libc::POLLIN{return Err(invalid());}
-        guard.read().map_err(|_|invalid())?;
-        queue.dispatch_pending(state).map_err(|_|invalid())?;
-    }
-    state.settle()
+    Ok(())
 }
 
 /// The detached worker owns this guard from its entry until the end of
@@ -346,7 +443,8 @@ struct Worker {
 }
 impl Worker {
     fn spawn(key:Key)->io::Result<Self>{
-        let shared=Arc::new(Shared::new());
+        let shared=Arc::new(Shared::new()?);
+        *ROOT_WAKE.lock().unwrap_or_else(|e|e.into_inner()) = Arc::downgrade(&shared);
         let (commands,incoming)=mpsc::sync_channel(1);
         let work=shared.clone();
         thread::Builder::new().name("odin-game-input".into()).spawn(move||{
@@ -383,26 +481,27 @@ fn run(key:Key,shared:&Arc<Shared>,incoming:mpsc::Receiver<Motion>)->io::Result<
     let limit=Instant::now()+START_TIMEOUT;
     while !wire.registry_done{
         if Instant::now()>=limit{return Err(invalid());}
-        pump(&conn,&mut queue,&mut wire)?;
+        pump(&conn,&mut queue,&mut wire,limit)?;
     }
     let proxy=wire.proxy.clone().ok_or_else(invalid)?;
     let mut next=Instant::now();
     let outcome=(||{
         while shared.live(Instant::now()){
-            // Revoke notices always processed before queued motion.
-            pump(&conn,&mut queue,&mut wire)?;
-            let now=Instant::now();
-            if now>=next && wire.observations.pending.is_none(){
-                if !wire.observations.begin(now){return Err(invalid());}
-                proxy.observe(key.app,pid,wire.observations.instance.clone());
-                next=now+OBSERVE_EVERY;
-            }
+            pump(&conn,&mut queue,&mut wire,next)?;
+            // A command signal interrupts the full idle wait. Drain wire
+            // revocations first, then submit without waiting for an observe.
             if wire.pending.is_none(){
                 match incoming.try_recv(){
                     Ok(motion)=>wire.submit(motion)?,
                     Err(mpsc::TryRecvError::Empty)=>{},
                     Err(mpsc::TryRecvError::Disconnected)=>break,
                 }
+            }
+            let now=Instant::now();
+            if now>=next && wire.observations.pending.is_none(){
+                if !wire.observations.begin(now){return Err(invalid());}
+                proxy.observe(key.app,pid,wire.observations.instance.clone());
+                next=now+OBSERVE_EVERY;
             }
         }
         Ok(())
@@ -424,9 +523,10 @@ pub(crate) enum Availability{
 struct Active {
     target:Target,device:GyroInputEndpoint,serial:u32,gate:Arc<AtomicBool>,
     lease:GyroForegroundLease,
+    shared:Arc<Shared>,
 }
 impl Drop for Active{
-    fn drop(&mut self){self.gate.store(false,Release);}
+    fn drop(&mut self){self.shared.close_gate(&self.gate);}
 }
 struct Observer{
     key:Option<Key>,worker:Option<Worker>,active:Option<Active>,used_serial:u32,next:Instant,
@@ -461,6 +561,9 @@ fn observer()->&'static Mutex<Observer>{
 /// account or launch replacement, logout, suspend, or owning root exit.
 pub(crate) fn revoke(){
     let _=ROOT_REVOCATION.fetch_update(AcqRel,Acquire,|n|n.checked_add(1));
+    if let Some(shared) = ROOT_WAKE.lock().unwrap_or_else(|e|e.into_inner()).upgrade() {
+        shared.retire();
+    }
     if let Ok(mut observer)=observer().lock(){observer.reset();}
 }
 
@@ -744,12 +847,12 @@ fn poll_gyro(
         client::pads::authorize_gyro_foreground(app_id,key.launch,device.device_generation,&device.id,Some(sink))
     };
     let Some(lease)=lease else{
-        gate.store(false,Release);return Availability::WaitingDevice.into();
+        shared.close_gate(&gate);return Availability::WaitingDevice.into();
     };
     if !shared.same(&receipt.target,Instant::now()){
-        gate.store(false,Release);drop(lease);return Availability::Checking.into();
+        shared.close_gate(&gate);drop(lease);return Availability::Checking.into();
     }
-    state.active=Some(Active{target:receipt.target.clone(),device,serial:receipt.serial,gate,lease});
+    state.active=Some(Active{target:receipt.target.clone(),device,serial:receipt.serial,gate,lease,shared:shared.clone()});
     Availability::Checking.into()
 }
 
@@ -758,12 +861,89 @@ mod tests{
     use super::*;
     fn target()->Target{Target{epoch:4,surface:7,seat:3,instance:"fixture".into()}}
 
+    fn idle_wire(shared: Arc<Shared>) -> Wire {
+        Wire { shared, global: None, proxy: None, registry_done: true,
+            observations: Observations::new("fixture".into()), pending: None,
+            next_seq: 0, published_serial: 0 }
+    }
+
+    #[test]
+    fn w52_waiting_device_uses_original_observe_receipt_and_root_deadlines() {
+        // No pad, socket, compositor, or host input. The observer still serves
+        // display-only foreground proofs; do not skip it just for WaitingDevice.
+        let shared = Arc::new(Shared::new().unwrap());
+        let base = shared.started;
+        let mut wire = idle_wire(shared.clone());
+        let next = base + OBSERVE_EVERY;
+        assert_eq!(wire.wait_deadline(next), base + Duration::from_millis(25));
+        assert!(wire.observations.begin(base));
+        // Once sent, an overdue next-observe tick must not cause a hot loop.
+        assert_eq!(wire.wait_deadline(next), base + OBSERVE_DEADLINE);
+        assert!(wire.observations.accept(4,7,3,1,"fixture".into(),base + Duration::from_millis(5)));
+        wire.published_serial = 1;
+        assert_eq!(wire.wait_deadline(next), next);
+        assert_eq!(wire.wait_deadline(base + START_TIMEOUT), base + FOCUS_MAX_AGE);
+        // No stale-zero spin after settle unpublishes an expired display ticket.
+        wire.published_serial = 0;
+        assert_eq!(wire.wait_deadline(base + START_TIMEOUT), base + ROOT_MAX_AGE);
+        let (reply, _rx) = mpsc::sync_channel(1);
+        let deadline = base + MOVE_BUDGET;
+        wire.pending = Some(PendingMove { motion: Motion { target: target(), dx: 1, dy: 0,
+            gate: Arc::new(AtomicBool::new(true)), deadline, reply }, seq: 1, ack: None });
+        assert_eq!(wire.wait_deadline(next), deadline);
+        assert_eq!(wire.wait_deadline(base + START_TIMEOUT), deadline);
+        assert!(!wire.pending.as_ref().unwrap().motion.allowed(&shared, deadline));
+        assert!(!shared.live(base + ROOT_MAX_AGE));
+    }
+
+    #[test]
+    fn w52_first_motion_interrupts_idle_and_simultaneous_revoke_wins() {
+        // The display stand-in and wake below are unnamed in-process counters.
+        // Readiness is tested with a zero-time poll; no wall-time sleeps.
+        let display = Wake::new().unwrap();
+        let shared = Arc::new(Shared::new().unwrap());
+        let now = Instant::now();
+        shared.publish(Some(FocusReceipt { target: target(), serial: 1, sent_at: now }));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let gate = Arc::new(AtomicBool::new(true));
+        let sink = relative_sink(shared.clone(), tx, target(), gate);
+        let poll = || wait_ready(display.0.as_fd(), &shared.wake, Instant::now()).unwrap();
+        assert_eq!(poll(), Ready { display: false, wake: false });
+        let _receipt = sink(2, -1).expect("first motion queued without waiting");
+        assert_eq!(poll(), Ready { display: false, wake: true });
+        display.notify().unwrap();
+        let ready = poll();
+        assert_eq!(ready, Ready { display: true, wake: true });
+        assert!(ready.before_local(|| { display.clear()?; shared.retire(); Ok(()) }).unwrap());
+        shared.wake.clear().unwrap();
+        let old = rx.try_recv().unwrap();
+        assert_eq!((old.dx, old.dy), (2, -1));
+        assert!(!old.allowed(&shared, now));
+        assert_eq!(poll(), Ready { display: false, wake: false });
+    }
+
+    #[test]
+    fn w52_local_gate_drop_and_root_retirement_wake_without_display_traffic() {
+        let display = Wake::new().unwrap();
+        let shared = Shared::new().unwrap();
+        let gate = AtomicBool::new(true);
+        shared.close_gate(&gate);
+        assert!(!gate.load(Acquire));
+        let poll = || wait_ready(display.0.as_fd(), &shared.wake, Instant::now()).unwrap();
+        assert_eq!(poll(), Ready { display: false, wake: true });
+        shared.wake.clear().unwrap();
+        assert_eq!(poll(), Ready { display: false, wake: false });
+        shared.retire();
+        assert_eq!(poll(), Ready { display: false, wake: true });
+        assert!(!shared.live(Instant::now()));
+    }
+
     #[test]
     fn w52_observer_worker_exit_retires_even_on_error_or_unwind() {
         // Exercise the entry guard used by Worker::spawn without opening a
         // Wayland connection or enumerating a device.
         for outcome in [Ok(()), Err(invalid())] {
-            let shared = Shared::new();
+            let shared = Shared::new().unwrap();
             let now = Instant::now();
             shared.publish(Some(FocusReceipt { target: target(), serial: 1, sent_at: now }));
             assert!(shared.current(now).is_some());
@@ -774,7 +954,7 @@ mod tests{
             assert!(shared.current(Instant::now()).is_none());
         }
 
-        let shared = Shared::new();
+        let shared = Shared::new().unwrap();
         shared.publish(Some(FocusReceipt { target: target(), serial: 1, sent_at: Instant::now() }));
         // Retirement must invalidate atomically even when the metadata can't
         // be removed immediately. Keep the guard outside the caught unwind.
@@ -794,7 +974,7 @@ mod tests{
     fn w52_observer_unwind_fences_late_receipts_and_allows_fresh_worker_after_retry() {
         let key = Key::new(41, 7, 42, 12).unwrap();
         let scope = (41, 7, 42, 12);
-        let old = Arc::new(Shared::new());
+        let old = Arc::new(Shared::new().unwrap());
         let (tx, old_rx) = mpsc::sync_channel(1);
         let mut state = Observer::new();
         state.key = Some(key);
@@ -842,7 +1022,7 @@ mod tests{
         // Simulate the original retry reaching its new worker, without a
         // thread/device. A fresh Arc and queue have no old ticket or motion;
         // a new observation can begin again at serial 1 for the same game.
-        let fresh = Arc::new(Shared::new());
+        let fresh = Arc::new(Shared::new().unwrap());
         let (tx, fresh_rx) = mpsc::sync_channel(1);
         state.worker = Some(Worker { shared: fresh.clone(), commands: tx });
         assert!(fresh.current(Instant::now()).is_none());
@@ -886,7 +1066,7 @@ mod tests{
         let key = Key::new(41, 7, 42, 12).unwrap();
         let scope = (41, 7, 42, 12);
         let now = Instant::now();
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new().unwrap());
         let ticket = FocusReceipt { target: target(), serial: 1, sent_at: now };
         shared.publish(Some(ticket.clone()));
         shared.cursor_query.store(1, Release);
@@ -909,7 +1089,7 @@ mod tests{
     fn w22_foreground_readback_needs_no_pad_and_does_not_upgrade_idle() {
         // No worker thread, device enumeration, vpad, or Wayland socket.
         let key = Key::new(41, 7, 42, 12).unwrap();
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new().unwrap());
         let now = Instant::now();
         let ticket = FocusReceipt { target: target(), serial: 1, sent_at: now };
         shared.publish(Some(ticket.clone()));
@@ -938,7 +1118,7 @@ mod tests{
     fn w22_foreground_requires_same_live_ticket_key_target_and_revoke_generation() {
         let key = Key::new(41, 7, 42, 12).unwrap();
         let now = Instant::now();
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new().unwrap());
         let ticket = FocusReceipt { target: target(), serial: 1, sent_at: now };
         assert!(ForegroundProof::verified(key, Some(key), shared.clone(), ticket.clone(), now).is_none());
         shared.publish(Some(ticket.clone()));
@@ -964,7 +1144,7 @@ mod tests{
 
         // Exercise stale root generation without touching the process-global
         // revocation counter or influencing another test's live projection.
-        let fenced = Arc::new(Shared { root_generation: shared.root_generation ^ 1, ..Shared::new() });
+        let fenced = Arc::new(Shared { root_generation: shared.root_generation ^ 1, ..Shared::new().unwrap() });
         *fenced.focus.lock().unwrap() = Some(ticket.clone());
         assert!(ForegroundProof::verified(key, Some(key), fenced, ticket, now).is_none());
     }
@@ -995,7 +1175,7 @@ mod tests{
         assert_ne!(key.instance(200,50),Key::new(41,7,42,13).unwrap().instance(200,50));
         assert!(Key::new(0,7,42,12).is_none());
         assert!(Key::new(41,0,42,12).is_none());
-        let shared=Shared::new();let now=Instant::now();
+        let shared=Shared::new().unwrap();let now=Instant::now();
         shared.publish(Some(FocusReceipt{target:target(),serial:1,sent_at:now}));
         let gate=Arc::new(AtomicBool::new(true));let (reply,_rx)=mpsc::sync_channel(1);
         let motion=Motion{target:target(),dx:1,dy:-2,deadline:now+MOVE_BUDGET,gate:gate.clone(),reply};
@@ -1015,7 +1195,7 @@ mod tests{
     #[test]
     fn w17_sampler_enqueue_never_waits_for_ack_and_revocation_fences_late_wire() {
         // Pure synthetic channel; receiver cannot ACK before enqueue returns.
-        let shared=Arc::new(Shared::new());let now=Instant::now();
+        let shared=Arc::new(Shared::new().unwrap());let now=Instant::now();
         shared.publish(Some(FocusReceipt{target:target(),serial:1,sent_at:now}));
         let (tx,rx)=mpsc::sync_channel(1);
         let gate=Arc::new(AtomicBool::new(true));

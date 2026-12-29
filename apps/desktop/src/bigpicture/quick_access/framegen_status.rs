@@ -769,6 +769,9 @@ fn valid_launch(&(app, revision): &Launch) -> bool {
 
 const HUD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 const HUD_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+// Ordinary slew, sample aging and small corrections keep the existing
+// monotonic seal. Only a large wall-vs-monotonic setback rotates the window.
+const HUD_CLOCK_SETBACK: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct StandaloneMetrics {
@@ -780,15 +783,19 @@ pub(crate) struct StandaloneMetrics {
 #[derive(Clone, Copy)]
 struct Observed {
     launch: Launch,
+    output_generation: Option<u64>,
     at: std::time::Instant,
     layer: Option<(std::time::SystemTime, LayerReport)>,
     direct: Option<bool>,
 }
 
 impl Observed {
-    fn expires(self, launch: Launch, now: std::time::Instant) -> Option<std::time::Instant> {
+    fn expires(self, launch: Launch, output_generation: Option<u64>,
+        since: Option<std::time::Instant>, now: std::time::Instant) -> Option<std::time::Instant> {
         let expires = self.at.checked_add(HUD_MAX_AGE)?;
-        (self.launch == launch && self.at <= now && now < expires).then_some(expires)
+        (self.launch == launch && self.output_generation == output_generation
+            && since.is_none_or(|start| self.at >= start)
+            && self.at <= now && now < expires).then_some(expires)
     }
 }
 
@@ -890,6 +897,54 @@ impl StandaloneRead {
     }
 }
 
+/// Post-setback proof is local to the standalone reader. The producer has
+/// wall timestamps, not a clock epoch, so require two distinct, still-fresh
+/// receipts in the new observation window before restoring its rates.
+#[derive(Default)]
+struct ClockRecovery {
+    owner: Option<Launch>,
+    rotated: bool,
+    confirmed: bool,
+    first: Option<(std::time::SystemTime, std::time::Instant)>,
+    // Known pre-reset receipts remain ineligible even if the wall clock
+    // eventually catches their old timestamps. Keep them for this launch.
+    retired: Vec<(Launch, std::time::SystemTime)>,
+}
+
+impl ClockRecovery {
+    fn retire_stamp(&mut self, launch: Launch, stamp: std::time::SystemTime) {
+        if !self.retired.contains(&(launch, stamp)) {
+            self.retired.push((launch, stamp));
+        }
+    }
+
+    fn reset_scope(&mut self) {
+        self.first = None;
+        self.confirmed = false;
+    }
+
+    fn accept(&mut self, sample: Option<(std::time::SystemTime, std::time::Instant)>,
+        now: std::time::Instant) -> bool {
+        if !self.rotated { return true; }
+        let Some((stamp, until)) = sample else {
+            self.reset_scope();
+            return false;
+        };
+        if self.confirmed { return true; }
+        match self.first {
+            Some((previous, deadline)) if stamp > previous && now < deadline => {
+                self.confirmed = true;
+                self.first = None;
+            }
+            Some((previous, deadline)) if stamp == previous => {
+                self.first = Some((previous, deadline.min(until)));
+            }
+            _ => self.first = Some((stamp, until)),
+        }
+        self.confirmed
+    }
+}
+
 /// Enforce a single in-flight read and a global rate limit, including when
 /// visibility or a launch changes rapidly. Replacing a scope retires its
 /// receiver before any result from the previous scope can be consumed.
@@ -899,6 +954,10 @@ pub(crate) struct StandaloneHudSampler {
     output_generation: Option<u64>,
     read: StandaloneRead,
     scope_started: Option<std::time::SystemTime>,
+    scope_started_mono: Option<std::time::Instant>,
+    // Retained across hide/reopen so a clock step while hidden is observable.
+    clock_pair: Option<(std::time::Instant, std::time::SystemTime)>,
+    clock_recovery: ClockRecovery,
     last_poll: Option<std::time::Instant>,
     observed: Option<Observed>,
     report_lifetime: ReportLifetime,
@@ -911,10 +970,51 @@ impl StandaloneHudSampler {
         self.scope = None;
         self.output_generation = None;
         self.scope_started = None;
+        self.scope_started_mono = None;
+        self.clock_recovery.reset_scope();
+        self.retire_observation();
+    }
+
+    fn retire_observation(&mut self) {
         self.observed = None;
         self.report_lifetime.retire();
         self.counter = QamCounterWindow::default();
         if let Some((_, task)) = self.pending.take() { task.abort(); }
+    }
+
+    fn observe_clock(&mut self, now: std::time::Instant, wall: std::time::SystemTime) {
+        let setback = if let Some((previous_mono, previous_wall)) = self.clock_pair {
+            let Some(elapsed) = now.checked_duration_since(previous_mono) else { return; };
+            previous_wall.checked_add(elapsed)
+                .and_then(|expected| expected.duration_since(wall).ok())
+                .is_some_and(|skew| skew > HUD_CLOCK_SETBACK)
+        } else { false };
+        self.clock_pair = Some((now, wall));
+        if !setback { return; }
+
+        if let Some((launch, stamp, _)) = self.report_lifetime.rates {
+            self.clock_recovery.retire_stamp(launch, stamp);
+        }
+        if let Some((launch, stamp, _)) = self.report_lifetime.last {
+            self.clock_recovery.retire_stamp(launch, stamp);
+        }
+        if let Some(observed) = self.observed
+            && let Some((stamp, _)) = observed.layer {
+            self.clock_recovery.retire_stamp(observed.launch, stamp);
+        }
+        // Retire the old receiver before another worker tick can be consumed.
+        // A fresh wall origin may be smaller than old rates; don't keep that
+        // epoch's ordering watermark, but retain its explicit tombstones.
+        self.clock_recovery.owner = self.scope
+            .or(self.report_lifetime.rates.map(|(owner, _, _)| owner))
+            .or(self.clock_recovery.owner);
+        self.retire_observation();
+        self.report_lifetime = ReportLifetime::default();
+        self.clock_recovery.rotated = self.clock_recovery.owner.is_some();
+        self.clock_recovery.reset_scope();
+        self.scope_started = self.scope.map(|_| wall);
+        self.scope_started_mono = self.scope.map(|_| now);
+        // Do not refund the existing monotonic polling budget.
     }
 
     pub(crate) fn sample(&mut self, launch: Option<Launch>, rt: &tokio::runtime::Runtime,
@@ -939,35 +1039,55 @@ impl StandaloneHudSampler {
     }
 
     fn select_scope(&mut self, launch: Option<Launch>, output_generation: Option<u64>,
-        read: StandaloneRead, wall: std::time::SystemTime) {
+        read: StandaloneRead, wall: std::time::SystemTime, now: std::time::Instant) {
+        self.observe_clock(now, wall);
         if (self.scope, self.output_generation, self.read) != (launch, output_generation, read) {
             self.hide();
+            if let Some(key) = launch
+                && self.clock_recovery.owner.is_some_and(|owner| owner != key) {
+                // A genuinely new launch has its own scope-start proof and
+                // must not inherit the previous launch's recovery gate.
+                self.clock_recovery = ClockRecovery::default();
+            }
             self.scope = launch;
             self.output_generation = output_generation;
             self.read = read;
             self.scope_started = launch.map(|_| wall);
+            self.scope_started_mono = launch.map(|_| now);
         }
     }
 
     fn readout_at(&mut self, launch: Launch, now: std::time::Instant, wall: std::time::SystemTime)
         -> (StandaloneMetrics, Option<LayerReport>, Option<std::time::Instant>)
     {
-        let observed_until = self.observed.and_then(|value| value.expires(launch, now));
-        let sample = self.observed.and_then(|value| value.layer).filter(|(stamp, _)| {
-            // A launch revision is not an output/visibility revision. At a
-            // coincident wall stamp we cannot prove this sample followed the
-            // current scope, even if the AppID and launch still match.
-            self.scope_started.is_none_or(|since| *stamp > since)
-        });
+        // Recheck after receiving/spawning: a setback can land within this
+        // paint. Old workers and already-sealed old observations cannot cross.
+        self.observe_clock(now, wall);
+        let observed_until = self.observed.and_then(|value|
+            value.expires(launch, self.output_generation, self.scope_started_mono, now));
+        let sample = observed_until.and(self.observed.and_then(|value| value.layer))
+            .filter(|(stamp, report)| {
+                // A launch revision is not an output/visibility revision.
+                // Reject future/stale samples before they can poison the new
+                // rates watermark, and do not renew known old wall stamps.
+                self.scope_started.is_none_or(|since| *stamp > since)
+                    && !self.clock_recovery.retired.contains(&(launch, *stamp))
+                    && self.scope_started_mono.is_none_or(|since| {
+                        report.sample_window.map_or(cfg!(test), |(sampled, _)| sampled >= since)
+                    })
+                    && report.fresh_at(*stamp, wall, now)
+            });
         let layer = self.report_lifetime.read(sample, launch, now, wall, observed_until);
         let advancing = self.counter.observe(layer.and_then(|(report, _)|
             sample.map(|(stamp, _)| (stamp, report))));
+        let recovered = self.clock_recovery.accept(
+            layer.and_then(|(_, until)| sample.map(|(stamp, _)| (stamp, until))), now);
         let direct = observed_until.and(self.observed.and_then(|value| value.direct));
         let expires = layer.map(|(_, until)| until).into_iter()
             .chain(observed_until.filter(|_| direct.is_some())).min();
         // Like QAM, only distinct, advancing counter receipts may label
         // current FG output. Keep independently measured rates and real zero.
-        let report = layer.map(|(mut report, _)| {
+        let report = layer.filter(|_| recovered).map(|(mut report, _)| {
             if !advancing && report.generated_count != Some(0) {
                 report.generated_count = None;
             }
@@ -996,13 +1116,17 @@ impl StandaloneHudSampler {
         use crate::bigpicture::perf_hud_layout::{HudObservation, stage_standalone_observation};
         stage_standalone_observation(ctx, None);
         let launch = launch.filter(valid_launch);
-        self.select_scope(launch, output_generation, read, std::time::SystemTime::now());
-        let Some(key) = launch else { return StandaloneMetrics::default() };
-        if !cfg!(target_os = "linux") { return StandaloneMetrics::default(); }
         let now = std::time::Instant::now();
+        self.select_scope(launch, output_generation, read, std::time::SystemTime::now(), now);
+        let Some(key) = launch else { return StandaloneMetrics::default(); };
+        if !cfg!(target_os = "linux") { return StandaloneMetrics::default(); }
         if let Some((rx, _)) = &mut self.pending {
             match rx.try_recv() {
-                Ok(value) => { self.pending = None; self.observed = (value.launch == key).then_some(value); }
+                Ok(value) => {
+                    self.pending = None;
+                    self.observed = (value.launch == key && value.output_generation == output_generation
+                        && self.scope_started_mono.is_none_or(|since| value.at >= since)).then_some(value);
+                }
                 Err(TryRecvError::Closed) => { self.pending = None; self.observed = None; }
                 Err(TryRecvError::Empty) => {}
             }
@@ -1014,7 +1138,7 @@ impl StandaloneHudSampler {
             let viewport = ctx.viewport_id();
             let Some(since) = self.scope_started else { return StandaloneMetrics::default() };
             let task = rt.spawn(async move {
-                let observed = collect_standalone(key, now, since, read).await;
+                let observed = collect_standalone(key, output_generation, now, since, read).await;
                 if tx.send(observed).is_ok() { ctx.request_repaint_of(viewport); }
             });
             self.pending = Some((rx, task));
@@ -1041,8 +1165,8 @@ impl Drop for StandaloneHudSampler {
     fn drop(&mut self) { self.hide(); }
 }
 
-async fn collect_standalone(launch: Launch, at: std::time::Instant, since: std::time::SystemTime,
-    read: StandaloneRead) -> Observed {
+async fn collect_standalone(launch: Launch, output_generation: Option<u64>,
+    at: std::time::Instant, since: std::time::SystemTime, read: StandaloneRead) -> Observed {
     #[cfg(target_os = "linux")]
     let layer = tokio::task::spawn_blocking(move || read_layer_report(launch, since)).await.ok().flatten();
     #[cfg(not(target_os = "linux"))]
@@ -1059,7 +1183,7 @@ async fn collect_standalone(launch: Launch, at: std::time::Instant, since: std::
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         { None }
     } else { None };
-    Observed { launch, at, layer, direct }
+    Observed { launch, output_generation, at, layer, direct }
 }
 
 /// Read the bounded *live* physical panel snapshot, not pre-menu history
@@ -1139,7 +1263,7 @@ mod standalone_tests {
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
         let layer = LayerReport { launch: (7, 2), native_mfps: Some(41000), output_mfps: Some(82500),
             generated_count: Some(9), ..Default::default() };
-        let sample = Observed { launch: (7, 2), at: now, layer: Some((wall, layer)), direct: Some(false) };
+        let sample = Observed { launch: (7, 2), output_generation: None, at: now, layer: Some((wall, layer)), direct: Some(false) };
         let read = |launch, now, wall| {
             let mut sampler = StandaloneHudSampler::default();
             sampler.observed = Some(sample);
@@ -1159,12 +1283,12 @@ mod standalone_tests {
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         let launch = (7, 2);
         let mut hud = StandaloneHudSampler::default();
-        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, wall);
+        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, wall, now);
         let base = LayerReport { launch, native_mfps: Some(41300),
             output_mfps: Some(81700), generated_count: Some(900), ..Default::default() };
         let read = |hud: &mut StandaloneHudSampler, tick, stamp, report: LayerReport| {
             let at = now + Duration::from_secs(tick);
-            hud.observed = Some(Observed { launch: report.launch, at,
+            hud.observed = Some(Observed { launch: report.launch, output_generation: hud.output_generation, at,
                 layer: Some((wall + Duration::from_secs(stamp), report)), direct: Some(false) });
             let (metrics, staged, _) = hud.readout_at(report.launch, at, wall + Duration::from_secs(tick));
             let staged = staged.unwrap();
@@ -1201,11 +1325,11 @@ mod standalone_tests {
         assert_eq!(read(&mut hud, 19, 19, LayerReport { generated_count: Some(0), ..base }), Some(0));
         // Switching output generation or launch cannot inherit the old counter.
         hud.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly,
-            wall + Duration::from_secs(20));
+            wall + Duration::from_secs(20), now + Duration::from_secs(20));
         assert_eq!(read(&mut hud, 21, 21, resumed), None);
         let other = LayerReport { launch: (7, 3), generated_count: Some(1000), ..base };
         hud.select_scope(Some(other.launch), Some(5), StandaloneRead::ReportOnly,
-            wall + Duration::from_secs(22));
+            wall + Duration::from_secs(22), now + Duration::from_secs(22));
         assert_eq!(read(&mut hud, 23, 23, other), None);
         assert_eq!(read(&mut hud, 24, 24, LayerReport { generated_count: Some(1001), ..other }), Some(1001));
     }
@@ -1263,24 +1387,24 @@ mod standalone_tests {
         let check = |sampler: &mut StandaloneHudSampler, stamp, tick, count| {
             let at = mono + tick * sec;
             sampler.observed = Some(Observed {
-                launch, at, direct: None,
+                launch, output_generation: sampler.output_generation, at, direct: None,
                 layer: Some((base_time + stamp * sec,
                     LayerReport { generated_count: Some(count), ..report })),
             });
             sampler.readout_at(launch, at, base_time + tick * sec).0
         };
-        sampler.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, base_time);
+        sampler.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, base_time, mono);
         assert_eq!(check(&mut sampler, 0, 0, 100), StandaloneMetrics::default());
         assert_eq!(check(&mut sampler, 1, 1, 101).generated, None);
         assert_eq!(check(&mut sampler, 2, 2, 102).generated, Some(102));
-        sampler.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly, base_time + 3 * sec);
+        sampler.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly, base_time + 3 * sec, mono + 3 * sec);
         assert_eq!(check(&mut sampler, 2, 3, 102), StandaloneMetrics::default());
         assert_eq!(check(&mut sampler, 3, 3, 103), StandaloneMetrics::default());
         assert_eq!(check(&mut sampler, 4, 4, 104).output_fps, Some(120.0));
         assert_eq!(check(&mut sampler, 4, 4, 104).generated, None);
         assert_eq!(check(&mut sampler, 5, 5, 105).generated, Some(105));
         sampler.hide();
-        sampler.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly, base_time + 6 * sec);
+        sampler.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly, base_time + 6 * sec, mono + 6 * sec);
         assert_eq!(check(&mut sampler, 6, 6, 106), StandaloneMetrics::default());
         assert_eq!(check(&mut sampler, 7, 7, 107).generated, None);
         assert_eq!(check(&mut sampler, 8, 8, 108).generated, Some(108));
@@ -1339,9 +1463,9 @@ mod standalone_tests {
         let four = Duration::from_secs(4);
         let launch = (7, 2);
         let report = LayerReport { launch, native_mfps: Some(60_000), output_mfps: Some(60_000), ..Default::default() };
-        let original = Observed { launch, at: now, layer: Some((wall - three, report)), direct: None };
+        let original = Observed { launch, output_generation: Some(4), at: now, layer: Some((wall - three, report)), direct: None };
         let mut hud = StandaloneHudSampler::default();
-        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, wall - four);
+        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, wall - four, now);
         hud.last_poll = Some(now);
         hud.observed = Some(original);
         let (first, _, deadline) = hud.readout_at(launch, now, wall);
@@ -1351,15 +1475,180 @@ mod standalone_tests {
         // Same file but a new worker tick, and the wall clock moved back.
         hud.observed = Some(Observed { at: now + three, ..original });
         assert_eq!(hud.readout_at(launch, now + three, wall - three).0, StandaloneMetrics::default());
+        assert!(!hud.clock_recovery.rotated); // a small correction is not a reset
         // A truly newer file with the exact same rate is a new observation.
         hud.observed = Some(Observed { at: now + four, layer: Some((wall, report)), ..original });
         assert_eq!(hud.readout_at(launch, now + four, wall).0.output_fps, Some(60.0));
         let retired = hud.observed.unwrap();
         hud.hide();
         assert_eq!(hud.readout_at(launch, now + four, wall).0, StandaloneMetrics::default());
-        hud.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly, wall);
+        hud.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly, wall, now + four);
         hud.observed = Some(retired);
         assert_eq!(hud.readout_at(launch, now + four, wall).0, StandaloneMetrics::default());
+    }
+
+    #[test]
+    fn w52_framegen_clock_reset_recovers_only_on_ordered_current_output_samples() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+        let start = Instant::now();
+        let second = Duration::from_secs;
+        let wall = UNIX_EPOCH + second(7200);
+        let launch = (7, 2);
+        let base = LayerReport {
+            launch, native_mfps: Some(60_000), output_mfps: Some(120_000),
+            generated_count: Some(100), ..Default::default()
+        };
+        let observation = |generation, at, stamp, report: LayerReport| Observed {
+            launch: report.launch, output_generation: generation, at,
+            layer: Some((stamp, report.seal_sample(stamp, stamp, at).unwrap())),
+            direct: None,
+        };
+        let mut hud = StandaloneHudSampler::default();
+        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, wall, start);
+        let before = observation(Some(4), start + second(1), wall + second(1), base);
+        hud.observed = Some(before);
+        assert_eq!(hud.readout_at(launch, before.at, wall + second(1)).0.output_fps, Some(120.0));
+        let old = observation(Some(4), start + second(2), wall + second(2),
+            LayerReport { generated_count: Some(101), ..base });
+        hud.observed = Some(old);
+        assert_eq!(hud.readout_at(launch, old.at, wall + second(2)).0.generated, Some(101));
+        hud.last_poll = Some(old.at);
+        // Pure channel fixture: the old job never performs a file or device read.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (late_tx, late_rx) = tokio::sync::oneshot::channel();
+        hud.pending = Some((late_rx, rt.spawn(std::future::pending::<()>())));
+
+        let reset_mono = start + second(3);
+        let reset_wall = wall + second(3) - second(3600);
+        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, reset_wall, reset_mono);
+        assert_eq!(hud.scope_started, Some(reset_wall));
+        assert_eq!(hud.scope_started_mono, Some(reset_mono));
+        assert_eq!(hud.last_poll, Some(old.at)); // no poll-budget refund
+        assert!(hud.observed.is_none() && hud.pending.is_none());
+        assert!(late_tx.send(old).is_err(), "retired receiver rejects the late completion");
+        assert!(hud.report_lifetime.rates.is_none() && hud.counter.last.is_none());
+        assert!(hud.clock_recovery.retired.contains(&(launch, wall + second(2))));
+        hud.observed = Some(old); // old worker cannot cross the monotonic boundary
+        assert_eq!(hud.readout_at(launch, reset_mono, reset_wall).0, StandaloneMetrics::default());
+
+        let wrong = observation(Some(3), reset_mono + second(1), reset_wall + second(1), base);
+        hud.observed = Some(wrong);
+        assert_eq!(hud.readout_at(launch, wrong.at, reset_wall + second(1)).0, StandaloneMetrics::default());
+        let other_launch = observation(Some(4), reset_mono + second(2), reset_wall + second(2),
+            LayerReport { launch: (7, 3), ..base });
+        hud.observed = Some(other_launch);
+        assert_eq!(hud.readout_at(launch, other_launch.at, reset_wall + second(2)).0, StandaloneMetrics::default());
+
+        let first = observation(Some(4), reset_mono + second(3), reset_wall + second(3), base);
+        hud.observed = Some(first);
+        assert_eq!(hud.readout_at(launch, first.at, reset_wall + second(3)).0, StandaloneMetrics::default());
+        // Even a newly sealed worker receipt with the same file timestamp
+        // cannot become a second observation or extend the initial expiry.
+        let same = observation(Some(4), reset_mono + second(4), reset_wall + second(3), base);
+        hud.observed = Some(same);
+        assert_eq!(hud.readout_at(launch, same.at, reset_wall + second(4)).0, StandaloneMetrics::default());
+        assert_eq!(hud.clock_recovery.first, Some((reset_wall + second(3), first.at + HUD_MAX_AGE)));
+        let changed = observation(Some(4), reset_mono + second(5), reset_wall + second(3),
+            LayerReport { output_mfps: Some(90_000), ..base });
+        hud.observed = Some(changed);
+        assert_eq!(hud.readout_at(launch, changed.at, reset_wall + second(5)).0, StandaloneMetrics::default());
+        hud.observed = Some(observation(Some(4), reset_mono + second(6), reset_wall + second(3), base));
+        assert_eq!(hud.readout_at(launch, reset_mono + second(6), reset_wall + second(6)).0, StandaloneMetrics::default());
+
+        let new = |tick, count| observation(Some(4), reset_mono + second(tick), reset_wall + second(tick),
+            LayerReport { generated_count: Some(count), ..base });
+        hud.observed = Some(new(7, 105));
+        assert_eq!(hud.readout_at(launch, reset_mono + second(7), reset_wall + second(7)).0, StandaloneMetrics::default());
+        hud.observed = Some(new(8, 106));
+        let metrics = hud.readout_at(launch, reset_mono + second(8), reset_wall + second(8)).0;
+        assert_eq!((metrics.output_fps, metrics.generated), (Some(120.0), Some(106)));
+        // Expiration again requires a distinct fresh pair, never resurrection.
+        assert_eq!(hud.readout_at(launch, reset_mono + second(14), reset_wall + second(14)).0,
+            StandaloneMetrics::default());
+        hud.observed = Some(new(15, 107));
+        assert_eq!(hud.readout_at(launch, reset_mono + second(15), reset_wall + second(15)).0,
+            StandaloneMetrics::default());
+        hud.observed = Some(new(16, 108));
+        assert_eq!(hud.readout_at(launch, reset_mono + second(16), reset_wall + second(16)).0.generated, Some(108));
+    }
+
+    #[test]
+    fn w52_framegen_clock_reset_hidden_reopen_never_revives_old_stamp() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+        let start = Instant::now();
+        let sec = Duration::from_secs;
+        let wall = UNIX_EPOCH + sec(7200);
+        let launch = (8, 4);
+        let report = LayerReport { launch, output_mfps: Some(81_000), ..Default::default() };
+        let sample = |generation, now, stamp| Observed {
+            launch, output_generation: Some(generation), at: now,
+            layer: Some((stamp, report.seal_sample(stamp, stamp, now).unwrap())),
+            direct: None,
+        };
+        let mut hud = StandaloneHudSampler::default();
+        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, wall, start);
+        let retired_stamp = wall + sec(1);
+        hud.observed = Some(sample(4, start + sec(1), retired_stamp));
+        assert_eq!(hud.readout_at(launch, start + sec(1), retired_stamp).0.output_fps, Some(81.0));
+        hud.hide();
+        let reset_mono = start + sec(2);
+        let reset_wall = wall + sec(2) - sec(3600);
+        hud.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly, reset_wall, reset_mono);
+        assert!(hud.clock_recovery.rotated);
+        assert!(hud.clock_recovery.retired.contains(&(launch, retired_stamp)));
+        let first = reset_wall + sec(1);
+        let second = reset_wall + sec(2);
+        hud.observed = Some(sample(5, reset_mono + sec(1), first));
+        assert_eq!(hud.readout_at(launch, reset_mono + sec(1), first).0.output_fps, None);
+        hud.observed = Some(sample(5, reset_mono + sec(2), second));
+        assert_eq!(hud.readout_at(launch, reset_mono + sec(2), second).0.output_fps, Some(81.0));
+        // A former file timestamp eventually falls inside the new wall window.
+        // Re-sealing that same old receipt cannot renew it in this launch.
+        let caught_up = reset_mono + sec(3599);
+        hud.observed = Some(sample(5, caught_up, retired_stamp));
+        assert_eq!(hud.readout_at(launch, caught_up, retired_stamp).0, StandaloneMetrics::default());
+        assert!(!hud.clock_recovery.confirmed);
+        hud.select_scope(Some(launch), Some(6), StandaloneRead::ReportOnly,
+            retired_stamp, caught_up);
+        let first = retired_stamp + sec(1);
+        let second = retired_stamp + sec(2);
+        hud.observed = Some(sample(5, caught_up + sec(1), first));
+        assert_eq!(hud.readout_at(launch, caught_up + sec(1), first).0, StandaloneMetrics::default());
+        hud.observed = Some(sample(6, caught_up + sec(1), first));
+        assert_eq!(hud.readout_at(launch, caught_up + sec(1), first).0, StandaloneMetrics::default());
+        hud.observed = Some(sample(6, caught_up + sec(2), second));
+        assert_eq!(hud.readout_at(launch, caught_up + sec(2), second).0.output_fps, Some(81.0));
+        // A new launch does not inherit the old launch's recovery penalty.
+        let next_launch = (8, 5);
+        let next_mono = caught_up + sec(3);
+        let next_wall = retired_stamp + sec(3);
+        hud.select_scope(Some(next_launch), Some(6), StandaloneRead::ReportOnly, next_wall, next_mono);
+        assert!(!hud.clock_recovery.rotated && hud.clock_recovery.retired.is_empty());
+        let stamp = next_wall + sec(1);
+        let at = next_mono + sec(1);
+        hud.observed = Some(Observed {
+            launch: next_launch, output_generation: Some(6), at, direct: None,
+            layer: Some((stamp, LayerReport { launch: next_launch, ..report }.seal_sample(stamp, stamp, at).unwrap())),
+        });
+        assert_eq!(hud.readout_at(next_launch, at, stamp).0.output_fps, Some(81.0));
+    }
+
+    #[test]
+    fn w52_framegen_clock_reset_rebased_file_window_preserves_launch_and_legacy_rules() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let sec = Duration::from_secs;
+        let launch = (7, 2);
+        let before = UNIX_EPOCH + sec(7200);
+        let after = before - sec(3600);
+        let explicit = br#"{"app_id":"7","launch_revision":2,"fg_active":true,"output_fps":120}"#;
+        let legacy = br#"{"app_id":"7","fg_active":true,"output_fps":120}"#;
+        assert!(parse_current_file(explicit, launch, before, before, before).is_some());
+        assert!(parse_current_file(explicit, launch, before, after + sec(1), after + sec(1)).is_none());
+        assert!(parse_current_file(explicit, launch, after, before, after + sec(1)).is_none());
+        assert!(parse_current_file(explicit, launch, after, after + sec(1), after + sec(1)).is_some());
+        assert!(parse_current_file(explicit, (7, 3), after, after + sec(1), after + sec(1)).is_none());
+        assert!(parse_current_file(legacy, launch, after, after, after).is_none());
+        assert!(parse_current_file(legacy, launch, after, after + sec(1), after + sec(1)).is_some());
     }
 
     #[test]
@@ -1370,7 +1659,7 @@ mod standalone_tests {
         let launch = (7, 2);
         let report = LayerReport { launch, output_mfps: Some(60_000), ..Default::default() }
             .seal_sample(wall, wall + Duration::from_secs(4), now).unwrap();
-        let sample = Observed { launch, at: now, layer: Some((wall, report)), direct: None };
+        let sample = Observed { launch, output_generation: None, at: now, layer: Some((wall, report)), direct: None };
         let mut hud = StandaloneHudSampler::default();
         hud.observed = Some(sample);
         let (metrics, _, deadline) = hud.readout_at(launch, now, wall + Duration::from_secs(1));
@@ -1394,18 +1683,18 @@ mod standalone_tests {
         let low = StandaloneRead::ReportOnly;
         assert!(high.probes_scanout());
         assert!(!low.probes_scanout());
-        sampler.select_scope(Some((7, 2)), Some(3), high, wall);
+        sampler.select_scope(Some((7, 2)), Some(3), high, wall, now);
         sampler.last_poll = Some(now);
-        sampler.observed = Some(Observed { launch: (7, 2), at: now, layer: None, direct: Some(true) });
-        sampler.select_scope(Some((7, 2)), Some(3), low, wall);
+        sampler.observed = Some(Observed { launch: (7, 2), output_generation: Some(3), at: now, layer: None, direct: Some(true) });
+        sampler.select_scope(Some((7, 2)), Some(3), low, wall, now);
         assert!(sampler.observed.is_none());
         assert_eq!(sampler.last_poll, Some(now));
-        let measured = Observed { launch: (7, 2), at: now, layer: None, direct: None };
+        let measured = Observed { launch: (7, 2), output_generation: Some(3), at: now, layer: None, direct: None };
         sampler.observed = Some(measured);
-        sampler.select_scope(Some((7, 2)), Some(4), low, wall);
+        sampler.select_scope(Some((7, 2)), Some(4), low, wall, now);
         assert!(sampler.observed.is_none());
         sampler.observed = Some(measured);
-        sampler.select_scope(Some((7, 3)), Some(4), low, wall);
+        sampler.select_scope(Some((7, 3)), Some(4), low, wall, now);
         assert!(sampler.observed.is_none());
         sampler.observed = Some(Observed { launch: (7, 3), ..measured });
         sampler.hide();

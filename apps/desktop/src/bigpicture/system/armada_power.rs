@@ -1544,7 +1544,7 @@ impl ProfileDispatch {
 /// write. The two ownership hints distinguish a failed transition from an
 /// unrelated user change; they are never substituted for a live sample.
 #[cfg(any(test, target_os = "linux"))]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct GamePowerState {
     pre_game_baseline: Option<ArmadaPowerProfile>,
     last_owned: Option<ArmadaPowerProfile>,
@@ -1600,6 +1600,41 @@ impl GamePowerState {
             *self = Self::default();
         }
         Ok((reason, Some(target)))
+    }
+
+    // A queued QAM edit is an intent from one wake epoch, not a fresh
+    // lifecycle transition. A slow first read can return after resume.
+    // Reject that observation before adopting a baseline or issuing a Set.
+    // If retirement races an unsubmitted setter, keep the prior owner exactly;
+    // an already attempted Set retains its ambiguous/restoration witness.
+    fn reconcile_edit(
+        &mut self,
+        per_game: Option<ArmadaPowerProfile>,
+        global: Option<ArmadaPowerProfile>,
+        dispatch: &mut ProfileDispatch,
+        current: &dyn Fn() -> bool,
+        mut read: impl FnMut() -> Option<ArmadaPowerProfile>,
+        mut write: impl FnMut(ArmadaPowerProfile, &mut ProfileDispatch, &dyn Fn() -> bool) -> bool,
+    ) -> Result<(&'static str, Option<ArmadaPowerProfile>), &'static str> {
+        if !current() { return Err("game power edit retired"); }
+        let before = *self;
+        let attempted_before = dispatch.attempted;
+        let result = self.reconcile(per_game, global, || {
+            if !current() { return None; }
+            let live = read();
+            if current() { live } else { None }
+        }, |target| {
+            current() && write(target, dispatch, current)
+        });
+        if !current() {
+            if dispatch.attempted == attempted_before {
+                // No additional Set was admitted on this attempt. Do not
+                // claim pending ownership of a value that was never sent.
+                *self = before;
+            }
+            return Err("game power edit retired");
+        }
+        result
     }
 }
 
@@ -1696,6 +1731,12 @@ impl TransitionJournal {
         true
     }
 
+    fn work_current(&self, game: Option<u32>, generation: u64, edit_wake: Option<u64>,
+        live_wake: u64) -> bool {
+        (self.game, self.generation) == (game, generation)
+            && edit_wake.is_none_or(|wake| wake == live_wake)
+    }
+
     fn for_game(&self, game: Option<u32>, wake: u64, now: std::time::Instant) -> Option<GamePowerReadout> {
         let scope = self.scope?;
         self.receipt.filter(|_| self.game == game && scope.wake == wake
@@ -1725,29 +1766,35 @@ pub(crate) fn game_power_readout(game: Option<u32>) -> Option<GamePowerReadout> 
 #[cfg(target_os = "linux")]
 fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
     use std::sync::{OnceLock, mpsc};
-    type Work = (Option<u32>, Option<u32>, u64, Option<GameTargets>);
+    type Work = (Option<u32>, Option<u32>, u64, Option<GameTargets>, Option<u64>);
     static QUEUE: OnceLock<Option<mpsc::Sender<Work>>> = OnceLock::new();
-    let (from, ticket) = {
+    let (from, ticket, edit_wake) = {
         let mut journal = GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
         if edit.is_some() && journal.game != game { return; }
         // Bound the entire request, including queue time. A callback after
         // suspend does not make a pre-wake or late observation fresh.
-        journal.advance(game, ProfileReadbackScope {
-            issued: std::time::Instant::now(),
-            wake: game_profile_wake_epoch(),
-        })
+        let wake = game_profile_wake_epoch();
+        let (from, ticket) = journal.advance(game, ProfileReadbackScope {
+            issued: std::time::Instant::now(), wake,
+        });
+        // Only explicit queued edits expire across wake. Lifecycle transfers
+        // and restorations still use their existing game/ticket ownership.
+        (from, ticket, edit.is_some().then_some(wake))
     };
     let sender = QUEUE.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Work>();
         std::thread::Builder::new().name("aurora-game-profile".into()).spawn(move || {
             let mut state = GamePowerState::default();
-            while let Ok((previous, game, ticket, edit)) = rx.recv() {
+            while let Ok((previous, game, ticket, edit, edit_wake)) = rx.recv() {
                 let current = || {
                     let j = GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
-                    (j.game, j.generation) == (game, ticket)
+                    j.work_current(game, ticket, edit_wake, game_profile_wake_epoch())
                 };
-                let publish = |receipt| GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner())
-                    .publish(game, ticket, receipt);
+                let publish = |receipt| {
+                    let mut j = GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
+                    j.work_current(game, ticket, edit_wake, game_profile_wake_epoch())
+                        && j.publish(game, ticket, receipt)
+                };
                 if !current() { continue; }
                 let (per_game, global) = edit.unwrap_or_else(|| {
                     let (store, _) = client::perf_profile::load_from_path(&client::perf_profile::default_profiles_path());
@@ -1758,10 +1805,23 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
                     if !current() { break; }
                     let (reason, requested) = state.plan(per_game, global);
                     let before = state.pre_game_baseline;
-                    let result = state.reconcile(per_game, global, live_game_power_profile, |target| {
-                        dispatch.send(current(), || profile_command(target).to_std_command().ok()
-                            .and_then(|mut cmd| cmd.status().ok()).is_some_and(|s| s.success()))
-                    });
+                    let write = |target, dispatch: &mut ProfileDispatch, current: &dyn Fn() -> bool| {
+                        // Construct the command without recording or sending it,
+                        // and check the same ticket + edit wake immediately
+                        // before the sole actual invocation.
+                        let Ok(mut cmd) = profile_command(target).to_std_command() else { return false; };
+                        dispatch.send(current(), || cmd.status().ok().is_some_and(|s| s.success()))
+                    };
+                    let result = if edit_wake.is_some() {
+                        state.reconcile_edit(per_game, global, &mut dispatch, &current,
+                            live_game_power_profile, write)
+                    } else {
+                        state.reconcile(per_game, global, live_game_power_profile, |target| {
+                            dispatch.send(current(), || profile_command(target).to_std_command().ok()
+                                .and_then(|mut cmd| cmd.status().ok()).is_some_and(|s| s.success()))
+                        })
+                    };
+                    if !current() { break; }
                     let baseline = before.or(state.pre_game_baseline);
                     match result {
                         Ok((detail, observed)) => {
@@ -1769,7 +1829,9 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
                             // Idle plans need no write but still deserve an actual readback, not a default.
                             let active_profile = observed.or_else(live_game_power_profile);
                             if !publish(GamePowerReadout { reason: detail, active_profile, baseline_profile: baseline }) { break; }
-                            if requested.is_some() && let Some(live) = observed { record_last_requested_profile(live); }
+                            if requested.is_some() && let Some(live) = observed && current() {
+                                record_last_requested_profile(live);
+                            }
                             tracing::info!(from_app = ?previous, to_app = ?game, reason = detail, plan = reason, ?requested,
                                 ?active_profile, baseline_profile = ?baseline, remaining_baseline = ?state.pre_game_baseline, "game power transition");
                             break;
@@ -1788,7 +1850,7 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
         }).map_err(|err| tracing::warn!(%err, "could not start game profile worker")).ok()?;
         Some(tx)
     });
-    if let Some(tx) = sender && tx.send((from, game, ticket, edit)).is_err() {
+    if let Some(tx) = sender && tx.send((from, game, ticket, edit, edit_wake)).is_err() {
         tracing::warn!("game profile worker stopped");
     }
 }
@@ -1956,6 +2018,131 @@ mod game_transition_tests {
         assert_eq!(writes.get(), 2);
         assert_eq!(state.pre_game_baseline, None);
         assert!(!ProfileDispatch::default().send(false, || panic!("stale ticket")));
+    }
+
+    #[test]
+    fn w52_queued_game_edit_retires_after_wake_without_owning_an_unsubmitted_set() {
+        use super::{ProfileReadbackScope, TransitionJournal};
+        let issued = std::time::Instant::now();
+        for blocked_read in [true, false] {
+            // A real earlier override established the restoration pair.
+            // The next explicit edit is from the same game but old wake.
+            let mut state = GamePowerState::default();
+            let live = Cell::new(P::Balanced);
+            let writes = Cell::new(0);
+            state.reconcile(Some(P::Performance), None, || Some(live.get()), |target| {
+                writes.set(writes.get() + 1);
+                live.set(target);
+                true
+            }).unwrap();
+            let mut journal = TransitionJournal::default();
+            let scope = ProfileReadbackScope { issued, wake: 3 };
+            let (_, ticket) = journal.advance(Some(7), scope);
+            let wake = Cell::new(3);
+            let current = || journal.work_current(Some(7), ticket, Some(scope.wake), wake.get());
+            assert!(current());
+            assert!(!journal.work_current(Some(7), ticket, Some(3), 4),
+                "an old queued edit is skipped even before its first read");
+            assert!(journal.work_current(Some(7), ticket, None, 4),
+                "normal lifecycle transitions are not wake-bound edits");
+            let mut dispatch = ProfileDispatch::default();
+            let result = state.reconcile_edit(Some(P::Eco), None, &mut dispatch, &current,
+                || {
+                    let observed = live.get();
+                    if blocked_read { wake.set(4); } // fake wake while first read was blocked
+                    Some(observed)
+                }, |target, dispatch, allowed| {
+                    assert!(!blocked_read, "a retired read must not reach the setter");
+                    wake.set(4); // fake wake at final admission, before invoking the setter
+                    dispatch.send(allowed(), || {
+                        writes.set(writes.get() + 1);
+                        live.set(target);
+                        true
+                    })
+                });
+            assert_eq!(result, Err("game power edit retired"));
+            assert!(!dispatch.attempted && !current());
+            assert_eq!(writes.get(), 1, "the stale edit performs zero writes");
+            assert_eq!((live.get(), state.pre_game_baseline, state.last_owned, state.pending),
+                (P::Performance, Some(P::Balanced), Some(P::Performance), None));
+
+            let (_, fresh) = journal.advance(Some(7), ProfileReadbackScope { issued, wake: 4 });
+            assert!(journal.work_current(Some(7), fresh, Some(4), 4));
+            assert!(!journal.work_current(Some(7), ticket, Some(3), 4));
+            let (_, exit) = journal.advance(None, ProfileReadbackScope { issued, wake: 4 });
+            assert!(journal.work_current(None, exit, None, 5));
+            let mut restore = ProfileDispatch::default();
+            assert_eq!(state.reconcile(None, None, || Some(live.get()), |target|
+                restore.send(true, || {
+                    writes.set(writes.get() + 1);
+                    live.set(target);
+                    true
+                })), Ok(("pre_game_restore", Some(P::Balanced))));
+            assert_eq!((writes.get(), live.get(), state.pre_game_baseline), (2, P::Balanced, None));
+        }
+    }
+
+    #[test]
+    fn w52_cold_queued_edit_cannot_create_a_baseline_after_wake() {
+        use super::{ProfileReadbackScope, TransitionJournal};
+        let mut state = GamePowerState::default();
+        let mut dispatch = ProfileDispatch::default();
+        let mut journal = TransitionJournal::default();
+        let (_, ticket) = journal.advance(Some(7), ProfileReadbackScope {
+            issued: std::time::Instant::now(), wake: 3,
+        });
+        let wake = Cell::new(3);
+        let current = || journal.work_current(Some(7), ticket, Some(3), wake.get());
+        assert_eq!(state.reconcile_edit(Some(P::Eco), None, &mut dispatch, &current,
+            || { wake.set(4); Some(P::Balanced) },
+            |_, _, _| panic!("retired first observation cannot Set")),
+            Err("game power edit retired"));
+        assert!(!dispatch.attempted);
+        assert_eq!((state.pre_game_baseline, state.last_owned, state.pending), (None, None, None));
+        assert_eq!(state.plan(None, None), ("idle", None));
+    }
+
+    #[test]
+    fn w52_already_dispatched_edit_keeps_original_restoration_pair_across_wake() {
+        use super::{ProfileReadbackScope, TransitionJournal};
+        let mut state = GamePowerState::default();
+        let live = Cell::new(P::Balanced);
+        let writes = Cell::new(0);
+        state.reconcile(Some(P::Performance), None, || Some(live.get()), |target| {
+            writes.set(writes.get() + 1);
+            live.set(target);
+            true
+        }).unwrap();
+        let issued = std::time::Instant::now();
+        let mut journal = TransitionJournal::default();
+        let (_, ticket) = journal.advance(Some(7), ProfileReadbackScope { issued, wake: 3 });
+        let wake = Cell::new(3);
+        let current = || journal.work_current(Some(7), ticket, Some(3), wake.get());
+        let mut dispatch = ProfileDispatch::default();
+        let result = state.reconcile_edit(Some(P::Eco), None, &mut dispatch, &current,
+            || Some(live.get()), |target, dispatch, allowed| {
+                dispatch.send(allowed(), || {
+                    writes.set(writes.get() + 1);
+                    live.set(target);
+                    wake.set(4); // the actual admitted write may have applied before wake
+                    true
+                })
+            });
+        assert_eq!(result, Err("game power edit retired"));
+        assert!(dispatch.attempted);
+        assert_eq!((writes.get(), live.get(), state.pre_game_baseline, state.pending),
+            (2, P::Eco, Some(P::Balanced), Some(P::Eco)));
+        assert_eq!(state.reconcile_edit(Some(P::Eco), None, &mut dispatch, &current,
+            || panic!("retired edit cannot read again"), |_, _, _| panic!("no repeated write")),
+            Err("game power edit retired"));
+        let (_, exit) = journal.advance(None, ProfileReadbackScope { issued, wake: 4 });
+        assert!(journal.work_current(None, exit, None, 4));
+        assert_eq!(state.reconcile(None, None, || Some(live.get()), |target| {
+            writes.set(writes.get() + 1);
+            live.set(target);
+            true
+        }), Ok(("pre_game_restore", Some(P::Balanced))));
+        assert_eq!((writes.get(), live.get(), state.pre_game_baseline), (3, P::Balanced, None));
     }
 
     #[test]
