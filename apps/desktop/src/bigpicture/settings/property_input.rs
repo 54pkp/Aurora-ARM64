@@ -2,6 +2,7 @@
 use client::FamilyToggles;
 use i18n::t;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use crate::bigpicture::{GameRecordingPolicy, system::recording::RecordingMode};
 
@@ -169,6 +170,36 @@ impl PropertyInputPolicy {
 /// Per-game status only: do not add a mapped runtime family for Valve pads.
 pub(in crate::bigpicture) const PROPERTY_INPUT_STEAM_INDEX: usize = PROPERTY_INPUT_FAMILIES.len();
 pub(in crate::bigpicture) const PROPERTY_INPUT_STATUS_LEN: usize = PROPERTY_INPUT_STEAM_INDEX + 1;
+
+/// The complete connection column comes from one passive producer frame, not
+/// a mixture of an inspection cache and a separately timed Steam row.
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) struct PropertyConnectionSample {
+    stamp: egui::Id,
+    observed_at: Instant,
+    counts: [Option<usize>; PROPERTY_INPUT_STATUS_LEN],
+}
+
+impl PropertyConnectionSample {
+    pub(in crate::bigpicture) fn from_producer(
+        previous: Option<Self>, snapshot: &client::DetectionSnapshot, observed_at: Instant,
+    ) -> Self {
+        // The scope stays in memory and never stores rendered device names,
+        // raw endpoint strings, axes or other irrelevant input reports.
+        let stamp = snapshot.controllers.iter().fold(
+            egui::Id::new((snapshot.backend, snapshot.note.is_none())),
+            |key, pad| key.with((pad.backend, pad.id.trim(), pad.family.bit(), pad.vendor_id, pad.product_id)),
+        );
+        let counts = previous.filter(|sample| sample.stamp == stamp)
+            .map_or_else(|| property_input_status_counts(Some(snapshot)), |sample| sample.counts);
+        Self { stamp, observed_at, counts }
+    }
+
+    pub(in crate::bigpicture) fn counts_at(self, now: Instant) -> Option<[Option<usize>; PROPERTY_INPUT_STATUS_LEN]> {
+        let age = now.checked_duration_since(self.observed_at)?;
+        (age < Duration::from_millis(900)).then_some(self.counts)
+    }
+}
 
 pub(in crate::bigpicture) fn property_input_connections(
     observation: Option<&client::DetectionSnapshot>,
@@ -365,6 +396,42 @@ mod property_input_tests {
             pad("ambiguous", Family::Xbox), pad("ambiguous", Family::PlayStation),
             pad("", Family::Generic)], ..snap };
         assert_eq!(property_input_connections(Some(&ambiguous)), [None, None, Some(0), None]);
+    }
+
+    #[test]
+    fn w52_property_connection_source_replaces_all_rows_without_overriding_the_game() {
+        let now = Instant::now();
+        let mut valve = pad("steam-unit-a", Family::Generic);
+        (valve.vendor_id, valve.product_id, valve.backend) = (0x28de, 0x1102, "SDL3");
+        let mut twin = valve.clone();
+        twin.id = "steam-unit-b".into();
+        let sdl = DetectionSnapshot {
+            backend: "SDL3", controllers: vec![valve, twin], note: None,
+        };
+        let first = PropertyConnectionSample::from_producer(None, &sdl, now);
+        assert_eq!(first.counts_at(now), Some([Some(0), Some(0), Some(0), Some(0), Some(2)]));
+
+        let fallback = DetectionSnapshot {
+            backend: "Linux evdev/js",
+            controllers: vec![pad("ps-a", Family::PlayStation), pad("ps-b", Family::PlayStation)],
+            note: Some("fixture: fallback cannot prove absent families".into()),
+        };
+        let second = PropertyConnectionSample::from_producer(Some(first), &fallback, now + Duration::from_millis(1));
+        assert_eq!(
+            second.counts_at(now + Duration::from_millis(1)),
+            Some([None, Some(2), None, None, None]),
+        );
+        assert_eq!(second.counts_at(now + Duration::from_millis(901)), None);
+
+        let restarted = DetectionSnapshot { backend: "SDL3", ..Default::default() };
+        let third = PropertyConnectionSample::from_producer(Some(second), &restarted, now + Duration::from_secs(1));
+        assert_eq!(third.counts_at(now + Duration::from_secs(1)), Some([Some(0); 5]));
+        for state in [first, second, third] {
+            let policy = PropertyInputPolicy::from_raw(Some(2));
+            assert_eq!(policy, PropertyInputPolicy::DisabledForGame);
+            assert_eq!(policy.family_enabled(Family::PlayStation, Some(&FamilyToggles::default())), Some(false));
+            assert!(state.counts_at(state.observed_at).is_some());
+        }
     }
 
     #[test]
