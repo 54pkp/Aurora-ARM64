@@ -731,7 +731,7 @@ pub(crate) fn locations(
         }
     }
     let selected_readout = install_location_readout(app, platform, picker, chosen,
-        f.app.local.incomplete_scans.contains(chosen));
+        f.app.local.incomplete_scans.iter().any(|path| path.as_path() == chosen));
     let estimated_bytes = selected_readout.estimated_bytes;
     let review = (f.app.state.launch_epoch, bp.page_focus_epoch, platform, estimated_bytes);
     let rows = picker.rows.clone();
