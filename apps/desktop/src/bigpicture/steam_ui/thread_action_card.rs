@@ -75,9 +75,11 @@ impl Actions {
         presses.clear();
         editor.input = Some((ctx.cumulative_frame_nr(), input));
     }
-    pub(in crate::bigpicture) fn draw_editor(&mut self, bp: &mut BigPicture, ui: &Ui, f: &Frame, scope: Id) {
+    pub(in crate::bigpicture) fn draw_editor(&mut self, bp: &mut BigPicture, ui: &mut Ui, f: &Frame, scope: Id) {
         let Some(ed) = self.editor.as_mut() else { return; };
-        let ctx = ui.ctx();
+        // Keep the same context without retaining a borrow of the parent UI
+        // across new_child's mutable access.
+        let ctx = &ui.ctx().clone();
         let frame = ctx.cumulative_frame_nr();
         let bounds = f.view.intersect(ui.clip_rect());
         let stable = ctx.current_pass_index() == 0 && !ctx.will_discard();
