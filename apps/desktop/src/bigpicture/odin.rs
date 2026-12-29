@@ -2557,15 +2557,32 @@ impl Drawer {
                 || self.keys.iter().any(|&press| press != Press::QuickAccess);
             let mut presses: Vec<_> = physical.into_iter().map(|p| (p, true)).collect();
             presses.extend(self.keys.drain(..).map(|p| (p, false)));
+            let decky_back_scope = bp.quick_access.as_ref()
+                .is_some_and(quick_access::QuickAccess::native_decky_back_scope);
             if let Some(qa) = bp.quick_access.as_ref() {
                 qa.filter_web_shield_presses(ui.ctx(), shield_now, &mut presses);
-                if qa.native_decky_back_scope() && let Some(back) = presses.iter().position(|&(press, _)| press == Press::B) {
+                if decky_back_scope && let Some(back) = presses.iter().position(|&(press, _)| press == Press::B) {
                     // Keyboard and bridge inputs are separate drains. Back in
                     // either drain retires the old page before any native suffix.
                     presses[..=back].rotate_right(1);
                 }
             }
             presses.retain(|&(press, keyboard)| self.native_decky_input.permits(press, keyboard, shield_now));
+            // The controller drain alone cannot see the stamped seat Escape.
+            // Snapshot the ordinary owner's eligibility after both shields, not
+            // after another edge has switched the panel or retired the visit.
+            let ordinary_back_scope = !shielded && !decky_back_scope
+                && !battery_owner && !shortcut_battery_owner
+                && self.mapped && self.input_epoch != 0 && qa_front && drawer_focus
+                && bp.surface == PictureSurface::Drawer && !probe && !app.demo && !app.exiting
+                && root.active && !root.pin_modal_open() && !root.is_lock_screen_active()
+                && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+                && match bp.playback {
+                    Playback::Steam(id) => app.state.playing == Some(id),
+                    Playback::Idle => false,
+                    _ => true,
+                };
+            prioritize_native_drawer_frame_back(&mut presses, bp, ordinary_back_scope);
             if let Some((_, from_keyboard)) = presses.last() {
                 bp.device = if *from_keyboard { Device::Keyboard } else { Device::Pad };
             }
@@ -5216,6 +5233,32 @@ fn native_drawer_side(has_menu: bool, has_qam: bool) -> Option<NativeDrawerSide>
     }
 }
 
+// A still-retracting panel does not accept ordinary Back. Keep existing
+// reopen/reversal semantics and do not borrow a temporary child or another side.
+fn prioritize_native_drawer_frame_back(
+    presses: &mut Vec<(Press, bool)>,
+    sheet: &BigPicture,
+    ordinary_scope: bool,
+) {
+    if !ordinary_scope {
+        return;
+    }
+    let owns_back = match (sheet.menu.as_ref(), sheet.quick_access.as_ref()) {
+        (Some(guide), None) => !guide.wants_guide_reopen(&[(Press::Guide, false)]),
+        (None, Some(qam)) => !qam.is_closing(),
+        _ => false,
+    };
+    if owns_back
+        && let Some(back) = presses.iter().copied().find(|&(press, _)| press == Press::B)
+    {
+        // Back belongs to this owner and this drain only, whether translated
+        // from Esc or supplied by the bridge. Do not re-target the suffix to
+        // a newly revealed panel (or reopen one while this Back retracts it).
+        presses.clear();
+        presses.push(back);
+    }
+}
+
 // A fresh timestamp belongs to an accepted new object, not to a press, a
 // repeated same-side input, or the previous side's animation.
 fn commit_drawer_open(
@@ -5681,6 +5724,118 @@ fn paint_ingame_toasts_scoped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn w52_live_frame_back_sheet(side: NativeDrawerSide) -> BigPicture {
+        let mut sheet = BigPicture::game_drawer();
+        match side {
+            NativeDrawerSide::Guide => sheet.open_menu(0.0),
+            NativeDrawerSide::Qam => {
+                sheet.quick_access = Some(quick_access::QuickAccess::new(
+                    0.0,
+                    quick_access::Section::System,
+                ));
+            }
+        }
+        sheet
+    }
+
+    #[test]
+    fn w52_native_frame_back_matches_bridge_batch_on_both_drawers() {
+        for (side, opener) in [
+            (NativeDrawerSide::Guide, Press::QuickAccess),
+            (NativeDrawerSide::Qam, Press::Guide),
+        ] {
+            let sheet = w52_live_frame_back_sheet(side);
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut checked = false;
+            let mut output = Context::default().run_ui(raw, |ui| {
+                let keys = input::keyboard(ui.ctx(), false);
+                assert_eq!(keys, [Press::B]);
+                let mut mixed: Vec<_> = keys.into_iter().map(|press| (press, true)).collect();
+                mixed.extend([(Press::A, false), (opener, false), (Press::B, false)]);
+                prioritize_native_drawer_frame_back(&mut mixed, &sheet, true);
+                assert_eq!(mixed, [(Press::B, true)]);
+                checked = true;
+            });
+            output.textures_delta.clear();
+            assert!(checked);
+
+            let mut bridge = vec![(opener, false), (Press::B, false), (Press::B, false)];
+            prioritize_native_drawer_frame_back(&mut bridge, &sheet, true);
+            assert_eq!(bridge, [(Press::B, false)]);
+        }
+    }
+
+    #[test]
+    fn w52_native_frame_back_cannot_claim_an_exempt_or_missing_owner() {
+        let mut sheet = w52_live_frame_back_sheet(NativeDrawerSide::Qam);
+        let blocked = [(Press::B, true), (Press::Guide, false)];
+        // Shielded Decky, battery and missing-focus paths keep their own routing.
+        let mut presses = blocked.to_vec();
+        prioritize_native_drawer_frame_back(&mut presses, &sheet, false);
+        assert_eq!(presses, blocked);
+
+        // A shield/guard that already consumed Back must not lose the lone opener.
+        let mut opener_only = vec![(Press::Guide, false)];
+        prioritize_native_drawer_frame_back(&mut opener_only, &sheet, true);
+        assert_eq!(opener_only, [(Press::Guide, false)]);
+
+        // An ambiguous or not-yet-open shell cannot claim Back.
+        sheet.menu = Some(menu::Menu::open_from(None, 0.0, true));
+        prioritize_native_drawer_frame_back(&mut presses, &sheet, true);
+        assert_eq!(presses, blocked);
+        sheet.menu = None;
+        sheet.quick_access = None;
+        prioritize_native_drawer_frame_back(&mut presses, &sheet, true);
+        assert_eq!(presses, blocked);
+    }
+
+    #[test]
+    fn w52_native_frame_back_does_not_own_a_retracting_side_or_new_epoch() {
+        for (side, opener) in [
+            (NativeDrawerSide::Guide, Press::QuickAccess),
+            (NativeDrawerSide::Qam, Press::Guide),
+        ] {
+            let mut drawer = test_drawer(None);
+            *drawer.sheet = w52_live_frame_back_sheet(side);
+            drawer.input_epoch = 4;
+            let mut first = vec![(Press::B, true), (opener, false)];
+            prioritize_native_drawer_frame_back(&mut first, &drawer.sheet, true);
+            assert_eq!(first, [(Press::B, true)]);
+
+            if let Some(guide) = drawer.sheet.menu.as_mut() {
+                guide.input(&first, 1.0);
+            }
+            if let Some(qam) = drawer.sheet.quick_access.as_mut() {
+                qam.close(1.0);
+            }
+            let reopen = [(Press::B, true), (opener, false)];
+            let mut next_frame = reopen.to_vec();
+            prioritize_native_drawer_frame_back(&mut next_frame, &drawer.sheet, true);
+            assert_eq!(next_frame, reopen);
+
+            // Configure/focus retirement is upstream of the merge. An old
+            // batch is cleared, and no Back claim carries to the new stamp.
+            drawer.keys.extend([Press::B, opener]);
+            drawer.revoke_input();
+            assert_eq!(drawer.input_epoch, 0);
+            assert!(drawer.keys.is_empty());
+            drawer.input_epoch = 5;
+            *drawer.sheet = w52_live_frame_back_sheet(side);
+            let mut fresh = vec![(opener, false)];
+            prioritize_native_drawer_frame_back(&mut fresh, &drawer.sheet, true);
+            assert_eq!(fresh, [(opener, false)]);
+        }
+    }
 
     #[test]
     fn w52_native_replay_notice_requires_fully_painted_settled_exact_card() {
