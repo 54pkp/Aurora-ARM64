@@ -145,15 +145,20 @@ fn paint_calibration_header_bar(p: &Painter, view: Rect, header: Rect, title: &s
     p.rect_filled(Rect::from_min_max(header.min, pos2(x_a, header.bottom())), CornerRadius::ZERO, left_col);
     paint_h_grad_rect(p, Rect::from_min_max(pos2(x_a, header.top()), pos2(x_b, header.bottom())), left_col, right_col);
     p.rect_filled(Rect::from_min_max(pos2(x_b, header.top()), header.max), CornerRadius::ZERO, right_col);
-    paint::line(
-        p,
-        pos2(view.left() + 38.0 * s, header.center().y - 0.8 * s),
-        Align2::LEFT_CENTER,
-        title,
-        w::font_medium(16.0 * s),
-        SpPalette::FIELD_LABEL,
-        (view.width() - 76.0 * s).max(1.0),
-    );
+    let pad = (38.0 * s).min(header.width() * 0.15);
+    let width = (header.width() - 2.0 * pad).max(1.0);
+    let x = header.left() + pad;
+    let font = w::font_medium(16.0 * s);
+    let ink = SpPalette::FIELD_LABEL;
+    if paint::text_width(p, title, font.clone()) <= width {
+        paint::line(p, pos2(x, header.center().y - 0.8 * s), Align2::LEFT_CENTER, title, font, ink, width);
+    } else {
+        // Narrow translated titles may need two rows at higher UI scales.
+        // Keep the original single line on the reference geometry.
+        let slot = Rect::from_min_max(pos2(x, header.top() + 3.0 * s),
+            pos2(header.right() - pad, header.bottom() - 3.0 * s));
+        paint_cal_text_box(p, slot, Align2::LEFT_CENTER, title, font, ink);
+    }
 }
 
 /// Paint the smooth `#151619 -> #0D0E10` translucent 40.5 CSS footer backdrop across
@@ -790,6 +795,9 @@ pub(crate) fn paint_calibration_page(
     }
 
     paint_stick_deadzone_gauge(&p, &gauge, active_side, deadzone_raw, stick_xy);
+    if !stick_xy.0.is_finite() || !stick_xy.1.is_finite() {
+        paint_missing_stick_notice(&p, &layout, &gauge, i18n::t!("No live stick sample"));
+    }
     paint_calibration_slider_card(
         &p,
         layout.slider_card,
@@ -811,6 +819,20 @@ pub(crate) fn paint_calibration_page(
     paint_calibration_footer_backdrop(&p, view, s);
 
     (layout, gauge)
+}
+
+// Keep the no-sample explanation after the real rings and before the slider.
+// A wider localized label may wrap in this slot without masking either.
+fn paint_missing_stick_notice(
+    p: &Painter, layout: &CalibrationPageLayout, gauge: &StickDeadzoneGaugeLayout, text: &str,
+) {
+    let s = layout.scale;
+    let pad = (11.0 * s).min(gauge.stage.width() * 0.08);
+    let top = gauge.center.y + gauge.outer_radius + 4.0 * s;
+    let bottom = (top + 42.0 * s).min(gauge.stage.bottom()).min(layout.slider_card.top() - 6.0 * s);
+    let slot = Rect::from_min_max(pos2(gauge.stage.left() + pad, top),
+        pos2(gauge.stage.right() - pad, bottom));
+    paint_cal_text_box(p, slot, Align2::CENTER_CENTER, text, w::font_medium(14.0 * s), SpPalette::GREYNEUTRAL_12);
 }
 
 // The existing global readback remains distinct. TC-7 deep screens share
@@ -1233,6 +1255,88 @@ mod tests {
             }).expect("bounded slider instruction");
             assert!(text.galley.elided && text.galley.rows.len() > 1);
             assert!(clip.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+        }
+    }
+
+    #[test]
+    fn w52_nearby_localized_calibration_header_instructions_and_footer_stay_separate() {
+        use egui::{FontData, FontDefinitions};
+        let view = Rect::from_min_size(pos2(17.0, 11.0), vec2(480.0, 960.0));
+        let cases = [
+            ("Calibration & Advanced Settings", ["Left Stick", "Right Stick"], "Left Joystick Deadzone",
+                "Adjust the deadzone, then save. Back discards unsaved changes.",
+                ["Menu", "Select", "Back"], "No live stick sample"),
+            ("校准与高级设置", ["左摇杆", "右摇杆"], "左摇杆死区",
+                "调整死区后保存。返回将丢弃未保存的更改。", ["菜单", "选择", "后退"], "暂无实时摇杆采样"),
+            ("Калибровка и расширенные настройки", ["Левый стик", "Правый стик"], "Мёртвая зона левого стика",
+                "Настройте мёртвую зону и сохраните. При возврате несохранённые изменения будут отменены.",
+                ["Меню", "Выбрать", "Назад"], "Нет текущих данных стика"),
+        ];
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for (header, tabs, title, desc, footer, no_sample) in cases {
+                let ctx = egui::Context::default();
+                let mut fonts = FontDefinitions::default();
+                let mut fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                fonts.font_data.insert("test-inter".into(), FontData::from_static(include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Medium.ttf",
+                ))).into());
+                fallback.insert(0, "test-inter".into());
+                for family in [w::font(1.0).family, w::font_medium(1.0).family, w::font_bold(1.0).family] {
+                    fonts.families.insert(family, fallback.clone());
+                }
+                ctx.set_fonts(fonts);
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    paint_calibration_page(ui.painter(), view, scale, header, StickCalibrationSide::Left,
+                        true, false, &tabs, 4915, (f32::NAN, f32::NAN), title, desc);
+                    paint_calibration_footer_prompts(ui.painter(), view, scale, paint::GlyphFamily::Xbox,
+                        footer[0], footer[1], footer[2]);
+                });
+                let layout = CalibrationPageLayout::compute_for_side(view, StickCalibrationSide::Left, scale);
+                let gauge = StickDeadzoneGaugeLayout::compute(layout.stage, StickCalibrationSide::Left, scale);
+                // Text/geometry test with a disposable context, not a raster oracle.
+                let mut textures = std::mem::take(&mut output.textures_delta);
+                assert!(!textures.set.is_empty());
+                textures.clear();
+                assert!(!output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+                    if c.fill == CALIBRATION_DOT_FILL && c.center == gauge.center)));
+                let footer_box = Rect::from_min_max(pos2(view.left(),
+                    view.bottom() - CALIBRATION_FOOTER_H_CSS * scale), view.max);
+                let bounds = |label: &str, slot: Rect| {
+                    let (shape, clip) = output.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label => Some((t, s.clip_rect)),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("missing {label}, scale {scale}"));
+                    assert!(!shape.galley.elided, "truncated {label}, scale {scale}");
+                    let measured = shape.galley.rect.translate(shape.pos.to_vec2());
+                    assert!(slot.expand(0.5).contains_rect(measured), "out of slot: {label}, {measured:?}");
+                    assert!(clip.expand(0.5).contains_rect(measured), "clipped {label}, scale {scale}");
+                    measured
+                };
+                let header_rect = bounds(header, layout.header);
+                let left_tab = bounds(tabs[0], layout.tab_rect(0));
+                let right_tab = bounds(tabs[1], layout.tab_rect(1));
+                assert!(!header_rect.intersects(left_tab) && !left_tab.intersects(right_tab));
+                let heading = bounds(title, layout.slider_card);
+                let explanation = bounds(desc, layout.slider_card);
+                assert!(heading.bottom() < explanation.top());
+                let [menu, select, back] = footer.map(|label| bounds(&label.to_uppercase(), footer_box));
+                assert!(menu.right() < select.left() && select.right() < back.left());
+
+                // Exact translated explanation in the same production slot,
+                // without switching the process-wide language during tests.
+                let mut notice = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    paint_missing_stick_notice(ui.painter(), &layout, &gauge, no_sample);
+                });
+                notice.textures_delta.clear();
+                let (shape, clip) = notice.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == no_sample => Some((t, s.clip_rect)),
+                    _ => None,
+                }).expect("missing bounded no-sample explanation");
+                let measured = shape.galley.rect.translate(shape.pos.to_vec2());
+                assert!(!shape.galley.elided && clip.expand(0.5).contains_rect(measured));
+                assert!(measured.top() > gauge.center.y + gauge.outer_radius);
+                assert!(measured.bottom() < layout.slider_card.top());
+            }
         }
     }
 

@@ -1544,12 +1544,21 @@ fn wizard_disconnect_exit(read_only:bool,host:Option<TestOrigin>,disconnected:bo
     disconnected && (read_only || host==Some(TestOrigin::WizardGyro))
 }
 
+fn same_gyro_controller(presented: &View, current: &View) -> bool {
+    current.host == presented.host && !presented.disconnected && !current.disconnected
+        && presented.generation == current.generation && presented.transport == current.transport
+        && presented.bound.as_ref().zip(current.bound.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+}
+
 fn wizard_gyro_selection_current(presented:&View,current:&View)->bool{
     if presented.host!=Some(TestOrigin::WizardGyro){return true;}
-    current.host==presented.host && !presented.disconnected && !current.disconnected
-        && presented.generation==current.generation && presented.transport==current.transport
-        && presented.bound.as_ref().zip(current.bound.as_ref()).is_some_and(|(a,b)|Arc::ptr_eq(a,b))
+    same_gyro_controller(presented, current)
         && presented.gyro_report.zip(current.gyro_report).is_some_and(|(a,b)|a.same_stream(b))
+}
+
+fn gyro_interruption(capture: &super::controller_wizard::MotionCapture, now: Instant, replaced: bool) -> MotionFailure {
+    if replaced { MotionFailure::Lost }
+    else { capture.failure_at(now).unwrap_or(MotionFailure::Lost) }
 }
 
 impl From<&DetectedController> for ProbeAddress {
@@ -1857,18 +1866,22 @@ impl View {
                     && pad.live.raw_gyro.iter().all(|v| v.is_finite()));
             let scope = self.gyro_report.filter(|_| !self.selected_back_only)
                 .and_then(|_| gyro_calibration_snapshot(&pad.id).map(|(scope, _)| scope));
-            if self.gyro_scope != scope {
-                if self.motion_capture.started() || self.motion_capture.failure_at(now).is_some() {
-                    self.motion_capture.retire(MotionFailure::Lost);
-                } else { self.motion_capture.stop(); }
-                self.gyro_scope = scope;
-            }
+            let scope_replaced = self.gyro_scope.as_ref().zip(scope.as_ref())
+                .is_some_and(|(previous, current)| previous != current);
+            self.gyro_scope = scope;
             // A B press wins even if it was released before the next UI frame.
             self.motion_back |= !self.exact_gyro_instance && pad.live.raw_buttons & back != 0;
             if self.motion_back {
                 self.motion_capture.stop();
-            } else if self.gyro_scope.is_some() {
-                self.motion_capture.publish(self.gyro_report, pad.live.raw_gyro, now);
+            } else if scope_replaced
+                && (self.motion_capture.started() || self.motion_capture.failure_at(now).is_some()) {
+                self.motion_capture.retire(MotionFailure::Lost);
+            } else {
+                // The runtime drops its bias scope when reports expire. That
+                // absence is not evidence that the still bound pad changed.
+                self.motion_capture.publish_scoped(
+                    self.gyro_report, self.gyro_scope.is_some(), pad.live.raw_gyro, now,
+                );
             }
             if let Some(details) = &mut self.details {
                 let motion_capable = pad.has_gyro && self.bound.as_deref()
@@ -2464,16 +2477,20 @@ impl LayoutGyroCalibration {
         let mut lock = self.source.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let (view, observed) = &mut *lock;
-        let same_source = view.gyro_scope.as_ref() == Some(&self.scope)
+        let failure = view.motion_capture.failure_at(now);
+        let same_source = view.gyro_scope.as_ref().is_none_or(|scope| scope == &self.scope)
             && virtual_target == self.virtual_target
-            && view.generation == reader_generation(&self.device.id);
+            && view.generation == reader_generation(&self.device.id)
+            && failure != Some(MotionFailure::Lost);
         let prior=self.cal.bias();
         self.status = if let Some(reason) = layout_gyro_invalid_at(
             now, self.started, *observed, same_source, view.disconnected,
         ) {
             reason
-        } else if !view.motion_capture.is_live_at(now) {
-            layout_motion_failure(view.motion_capture.failure_at(now))
+        } else if let Some(failure) = failure {
+            layout_motion_failure(Some(failure))
+        } else if view.gyro_scope.as_ref() != Some(&self.scope) || !view.motion_capture.is_live_at(now) {
+            LayoutGyroState::Lost
         } else if let Some(bias) = finish_gyro_sample(&mut self.cal, view.motion_capture.take(now), false) {
             let mut attempted=false;
             let mut verified=false;
@@ -2503,7 +2520,7 @@ impl LayoutGyroCalibration {
             self.subscription = None;
             ctx.request_repaint();
         } else {
-            ctx.request_repaint_after(LAYOUT_GYRO_SAMPLE_AGE);
+            ctx.request_repaint_after(view.motion_capture.remaining_at(now).unwrap_or_default());
         }
     }
 
@@ -2673,6 +2690,18 @@ fn w39_gyro_candidate_requires_prior_and_exact_authoritative_readback() {
         assert_eq!(writes.get(),3);
     }
 
+fn gyro_test_receipt(
+    calibrator: &GyroCalibrator, bias: GyroBias, can_calibrate: bool, failure: Option<MotionFailure>,
+) -> display::GyroCalUi {
+    let state = if failure.is_some() { CalibrationState::Cancelled } else { calibrator.state() };
+    let progress = if matches!(state, CalibrationState::Sampling { .. }) {
+        calibrator.progress()
+    } else {
+        0.0
+    };
+    display::GyroCalUi { state, progress, bias, can_calibrate, failure }
+}
+
 fn finish_input_test(bp: &mut BigPicture, ui: &Ui) {
     bp.settings.controller_cache = None;
     bp.settings.stop_input_test();
@@ -2745,6 +2774,8 @@ fn input_test_at_with_clock(
     }
     let test = bp.settings.input_test.as_mut().unwrap();
     let current_calibration = client::controller_settings().calibration;
+    let presented_report = view.gyro_report;
+    let previous_scope = test.gyro_scope.clone();
     if test._subscription.is_some() {
         if let Some(delay) = view.refresh_motion_display(observation_now) {
             ui.ctx().request_repaint_after(delay);
@@ -2757,9 +2788,11 @@ fn input_test_at_with_clock(
     }
     // Only the actual currently matching backend scope may supply a bias.
     // In particular, a candidate rejected on the final write is not readback.
-    let active=(!test.read_only && view.gyro_scope.is_some()).then(||view.bound.as_ref()
-        .and_then(|pad|gyro_calibration_snapshot(&pad.id))).flatten()
-        .filter(|(scope,_)|view.gyro_scope.as_ref()==Some(scope));
+    let backend = (!test.read_only && view.gyro_scope.is_some()).then(||view.bound.as_ref()
+        .and_then(|pad|gyro_calibration_snapshot(&pad.id))).flatten();
+    let scope_replaced = previous_scope.as_ref().zip(backend.as_ref())
+        .is_some_and(|(previous, (current, _))| previous != current);
+    let active = backend.filter(|(scope, _)| view.gyro_scope.as_ref() == Some(scope));
     let (scope, actual_bias)=active.map_or((None,GyroBias::default()),|(scope,bias)|(Some(scope),bias));
     let scope_lost=test.gyro_scope.is_some() && test.gyro_scope!=scope;
     let was_sampling=matches!(test.gyro_calibrator.state(),CalibrationState::Sampling{..});
@@ -2769,23 +2802,16 @@ fn input_test_at_with_clock(
     }
     let back_key = presses.iter().any(|(p, key)| *p == Press::B && *key);
     test.leaving |= view.exit || back_key || wizard_disconnect_exit(test.read_only,view.host,view.disconnected);
+    let mut failure = view.motion_capture.failure_at(observation_now);
+    if was_sampling && (scope_lost || !view.motion_capture.is_live_at(observation_now)) {
+        let replaced = view.disconnected || scope_replaced || (scope_lost && test.gyro_scope.is_some());
+        failure = Some(gyro_interruption(&view.motion_capture, observation_now, replaced));
+    }
     let can_calibrate = !test.read_only && !test.leaving && !pad_back && !view.disconnected
         && view.held.is_none() && test.gyro_scope.is_some()
         && view.gyro_report.is_some_and(|stamp| stamp.is_fresh_at(observation_now));
-    let mut state=test.gyro_calibrator.state();
-    let mut failure=view.motion_capture.failure_at(observation_now);
-    if scope_lost && was_sampling { failure=Some(MotionFailure::Lost); }
-    if matches!(state,CalibrationState::Sampling{..}) && !view.motion_capture.is_live_at(observation_now) {
-        state=CalibrationState::Cancelled;
-        failure=Some(failure.unwrap_or(MotionFailure::Lost));
-    }
-    let gyro_ui = (!test.read_only).then(|| display::GyroCalUi {
-        state,
-        progress: if state==test.gyro_calibrator.state(){test.gyro_calibrator.progress()}else{0.},
-        bias: actual_bias,
-        can_calibrate,
-        failure,
-    });
+    let gyro_ui = (!test.read_only).then(||
+        gyro_test_receipt(&test.gyro_calibrator, actual_bias, can_calibrate, failure));
     // Never authorize a pulse from the calibration snapshot captured on entry.
     let enabled = current_calibration.rumble_enabled;
     let endpoint = !view.disconnected && view.has_rumble && view.live.is_some()
@@ -2854,18 +2880,26 @@ fn input_test_at_with_clock(
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
         let now = observation_clock();
         let report = reader.gyro_report;
+        let generation_current = reader.bound.as_ref().is_some_and(|b| reader.generation == reader_generation(&b.id));
         let current = test.gyro_scope.is_some() && reader.gyro_scope == test.gyro_scope
             && wizard_gyro_selection_current(&view,&reader)
-            && reader.bound.as_ref().is_some_and(|b| reader.generation == reader_generation(&b.id))
-            && !reader.disconnected && reader.held.is_none() && !reader.exit
+            && generation_current && !reader.disconnected && reader.held.is_none() && !reader.exit
             && report.is_some_and(|stamp| stamp.is_fresh_at(now));
         let cancel = test.leaving || pad_back || reader.motion_back || !current;
         if cancel {
             let had_attempt=reader.motion_capture.started()
                 || matches!(test.gyro_calibrator.state(),CalibrationState::Sampling{..});
             _ = finish_gyro_sample(&mut test.gyro_calibrator, None, true);
-            if test.leaving || pad_back || reader.motion_back { reader.motion_capture.stop(); }
-            else if had_attempt { reader.motion_capture.retire(MotionFailure::Lost); }
+            if test.leaving || pad_back || reader.motion_back {
+                reader.motion_capture.stop();
+            } else if had_attempt {
+                let replaced = !generation_current || !same_gyro_controller(&view, &reader)
+                    || previous_scope.as_ref().zip(reader.gyro_scope.as_ref()).is_some_and(|(a, b)| a != b)
+                    || presented_report.zip(report).is_some_and(|(a, b)| b.is_fresh_at(now) && !a.same_stream(b));
+                let reason = gyro_interruption(&reader.motion_capture, now, replaced);
+                reader.motion_capture.retire(reason);
+                ui.ctx().request_repaint();
+            }
         } else if calibrate_clicked && can_calibrate {
             // An explicit retry seeds from the live scope, never from a local
             // candidate or the last generation. Recheck under the reader lock.
@@ -3299,6 +3333,68 @@ mod selection_tests {
         stamp.timestamp_ns += 1;
         stamp.received_at = now + ttl;
         assert!(reader.ingest_pads(&chosen, &[pad], false, now + ttl));
+    }
+
+    #[test]
+    fn w52_nearby_gyro_receipt_requires_stationary_reports_and_drops_full_bar_on_loss_or_reentry() {
+        use client::pads::{GyroReportSource, GyroReportStamp, GYRO_REPORT_MAX_AGE};
+        let now = Instant::now();
+        let prior = GyroBias::default();
+        let mut cal = GyroCalibrator::with_params(true, 2, 2.0);
+        let mut cap = super::super::controller_wizard::MotionCapture::default();
+        let stamp = |seq: u64| GyroReportStamp { source: GyroReportSource::OdinEvdev,
+            generation: 17, timestamp_ns: seq, received_at: now + Duration::from_millis(seq - 1) };
+
+        assert!(!cap.start(None, now));
+        let unavailable = gyro_test_receipt(&cal, prior, false, cap.failure_at(now));
+        assert_eq!(unavailable.progress, 0.0);
+        assert!(!unavailable.can_calibrate);
+        assert!(cap.start(Some(stamp(1)), now));
+        assert!(cal.start().is_ok());
+        assert!(finish_gyro_sample(&mut cal, cap.take(now), false).is_none()); // no count on click
+        for (seq, sample) in [(2, [0.2, -0.3, 0.1]), (3, [75.0, 0.0, 0.0])] {
+            let report = stamp(seq);
+            cap.publish_scoped(Some(report), true, sample, report.received_at);
+            assert!(finish_gyro_sample(&mut cal, cap.take(report.received_at), false).is_none());
+            cap.publish_scoped(Some(report), true, sample, report.received_at);
+            assert!(cap.take(report.received_at).is_none()); // duplicate must not complete
+        }
+        let sampling = gyro_test_receipt(&cal, prior, false, None);
+        assert!(matches!(sampling.state, CalibrationState::Sampling { collected: 1, rejected_spikes: 1, .. }));
+        assert_eq!(sampling.progress, 0.5);
+
+        let expired = stamp(3).received_at + GYRO_REPORT_MAX_AGE;
+        assert_eq!(gyro_interruption(&cap, expired, false), MotionFailure::TimedOut);
+        assert_eq!(gyro_interruption(&cap, expired, true), MotionFailure::Lost);
+        let expired_view = gyro_test_receipt(&cal, prior, false, Some(MotionFailure::TimedOut));
+        assert_eq!((expired_view.state, expired_view.progress), (CalibrationState::Cancelled, 0.0));
+        assert!(cap.take(expired).is_none());
+        assert_eq!(cal.bias(), prior);
+
+        // A new explicit attempt needs both new reports and exact runtime readback.
+        let restart = GyroReportStamp { received_at: expired, timestamp_ns: 4, ..stamp(3) };
+        assert!(cap.start(Some(restart), expired));
+        assert!(cal.start().is_ok());
+        let mut candidate = None;
+        for step in 1..=2 {
+            let at = expired + Duration::from_millis(step);
+            cap.publish_scoped(Some(GyroReportStamp { timestamp_ns: 4 + step, received_at: at, ..restart }),
+                true, [0.2, -0.3, 0.1], at);
+            candidate = finish_gyro_sample(&mut cal, cap.take(at), false);
+        }
+        let candidate = candidate.expect("two independent stationary synthetic reports");
+        let readback = std::cell::Cell::new(prior);
+        assert!(!verified_gyro_candidate(prior, candidate, || Some(readback.get()), || true));
+        assert!(verified_gyro_candidate(prior, candidate, || Some(readback.get()), || { readback.set(candidate); true }));
+        let completed = gyro_test_receipt(&cal, readback.get(), true, None);
+        assert_eq!(completed.state, CalibrationState::Completed);
+        assert_eq!(completed.bias, candidate);
+        let disconnected = gyro_test_receipt(&cal, prior, false, Some(MotionFailure::Lost));
+        assert_eq!((disconnected.state, disconnected.progress), (CalibrationState::Cancelled, 0.0));
+        let reentered = GyroCalibrator::with_prior_bias(true, readback.get());
+        let next_visit = gyro_test_receipt(&reentered, readback.get(), true, None);
+        assert_eq!((next_visit.state, next_visit.progress), (CalibrationState::Idle, 0.0));
+        assert_eq!(next_visit.bias, candidate);
     }
 
     #[test]
