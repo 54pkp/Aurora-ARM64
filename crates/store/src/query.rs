@@ -225,6 +225,48 @@ pub struct SearchPage {
     pub store_total: Option<u64>,
     pub tag_ids: Vec<u32>,
     pub spellcheck_suggestions: Vec<String>,
+    // Only the SearchSuggestions response can attest this ordered prefix.
+    // Other Store services and synthetic/default pages do not mint it.
+    pub suggestion_window: Option<SuggestionWindow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SuggestionWindow {
+    requested: u32,
+    raw_apps: Vec<(AppId, AppId)>,
+    decoded_apps: Vec<AppId>,
+    raw_total: Option<u64>,
+}
+
+impl SearchPage {
+    /// Expand the actual bounded suggestion limit, never invent an offset.
+    pub fn next_suggestion_limit(&self) -> Option<u32> {
+        let window = self.suggestion_window.as_ref()?;
+        (window.requested > 0 && window.requested < MAX_QUERY_COUNT
+            && !window.raw_apps.is_empty()
+            && window.raw_total.map_or(window.raw_apps.len() == window.requested as usize,
+                |total| total > window.raw_apps.len() as u64))
+            .then(|| window.requested.saturating_add(19).min(MAX_QUERY_COUNT))
+    }
+
+    /// Exact raw ordered app prefix (including duplicates), decoded unique
+    /// prefix, and current platform-filtered result prefix must all survive.
+    /// Some(true) means a real visible-provider increment; Some(false) means
+    /// a valid but exhausted extension. None forbids concatenating the replies.
+    pub fn verified_suggestion_growth(&self, expanded: &Self, requested: u32) -> Option<bool> {
+        let old = self.suggestion_window.as_ref()?;
+        let new = expanded.suggestion_window.as_ref()?;
+        if self.next_suggestion_limit() != Some(requested) || new.requested != requested
+            || !new.raw_apps.starts_with(&old.raw_apps)
+            || !new.decoded_apps.starts_with(&old.decoded_apps)
+            || expanded.items.len() < self.items.len()
+            || !self.items.iter().zip(&expanded.items).all(|(a,b)| a.app_id == b.app_id)
+        {
+            return None;
+        }
+        Some(new.raw_apps.len() > old.raw_apps.len()
+            && expanded.items.len() > self.items.len())
+    }
 }
 
 #[derive(Serialize)]
@@ -275,15 +317,38 @@ impl StoreClient {
         let Some(term) = crate::sanitize_search_term(term).filter(|_| limit > 0) else {
             return Ok((SearchPage::default(), Default::default()));
         };
-        let envelope: Envelope = self.suggestions_request(term, limit, excluded)?
-            .send().await?.error_for_status()?.json().await?;
-        Ok(decode_suggestions_with_platforms(envelope.response))
+        let requested = clamp_limit(limit);
+        let body = self.suggestions_request(term, requested, excluded)?
+            .send().await?.error_for_status()?.bytes().await?;
+        decode_suggestion_response(&body, requested)
     }
 }
 
 #[cfg(test)]
 fn decode_suggestions(r: RawResponse) -> SearchPage {
     decode_suggestions_with_platforms(r).0
+}
+
+/// Decode the exact wire response for the caller's actual requested
+/// suggestion limit. Also useful for offline replay of the same contract.
+pub fn decode_suggestion_response(body: &[u8], requested: u32) -> Result<SearchPlatformEvidence> {
+    let envelope: Envelope = serde_json::from_slice(body)?;
+    Ok(decode_suggestion_window(envelope.response, requested))
+}
+
+fn decode_suggestion_window(r: RawResponse, requested: u32) -> SearchPlatformEvidence {
+    // Capture raw app identity before decode drops invalid/duplicate rows,
+    // before PlatformCatalog projects the current platform entitlement.
+    let raw_apps: Vec<_> = r.store_items.iter().filter(|item| item.item_type == 0)
+        .map(|item| (item.id, item.appid)).collect();
+    let (mut page, evidence) = decode_suggestions_with_platforms(r);
+    if requested > 0 && requested <= MAX_QUERY_COUNT && raw_apps.len() <= requested as usize {
+        page.suggestion_window = Some(SuggestionWindow {
+            requested, raw_apps, decoded_apps: page.items.iter().map(|item| item.app_id).collect(),
+            raw_total: page.store_total,
+        });
+    }
+    (page, evidence)
 }
 
 fn decode_suggestions_with_platforms(mut r: RawResponse) -> SearchPlatformEvidence {
@@ -301,7 +366,7 @@ fn decode_suggestions_with_platforms(mut r: RawResponse) -> SearchPlatformEviden
     let items = decode_store_items(r.store_items).into_iter().filter(|i| seen.insert(i.app_id))
         .map(|i| crate::Item { app_id: i.app_id, name: i.name, header: i.header, large: i.capsule,
             price: i.price, windows: evidence.get(&i.app_id).is_some_and(|p| p.windows == Some(true)) }).collect();
-    (SearchPage { items, store_total, tag_ids, spellcheck_suggestions }, evidence)
+    (SearchPage { items, store_total, tag_ids, spellcheck_suggestions, suggestion_window: None }, evidence)
 }
 
 fn decode_query_response(resp: Envelope) -> (Vec<QueryItem>, Option<u64>) {
@@ -1100,6 +1165,48 @@ mod package_tests {
         for (raw, expected) in [(serde_json::json!({"metadata":{}}), None), (serde_json::json!({"metadata":{"total_matching_records":0}}), Some(0))] {
             assert_eq!(super::decode_suggestions(serde_json::from_value(raw).unwrap()).store_total, expected);
         }
+    }
+
+    #[test]
+    fn w52_suggestions_only_expand_verified_raw_dedup_and_platform_prefix() {
+        let page = |requested, ids: &[u32], visible: &[u32]| {
+            let body = serde_json::json!({"response":{"metadata":{"total_matching_records":250},
+                "store_items":ids.iter().map(|id|serde_json::json!({"item_type":0,"id":id,"name":"Fixture"})).collect::<Vec<_>>() }});
+            let (mut page, _) = decode_suggestion_response(&serde_json::to_vec(&body).unwrap(), requested).unwrap();
+            page.items.retain(|item| visible.contains(&item.app_id)); // established platform projection
+            page.store_total = None; // platform projection can withhold total
+            page
+        };
+        let first = page(19,&[1,1,2,3],&[1,3]);
+        assert_eq!(first.next_suggestion_limit(),Some(38));
+        let second = page(38,&[1,1,2,3,4,5,5],&[1,3,5]);
+        assert_eq!(first.verified_suggestion_growth(&second,38),Some(true));
+        assert_eq!(second.items.iter().map(|item|item.app_id).collect::<Vec<_>>(),[1,3,5]);
+        // Same unique set and filtered prefix, but raw duplicate order changed.
+        let reordered = page(38,&[1,2,1,3,4,5],&[1,3,5]);
+        assert_eq!(first.verified_suggestion_growth(&reordered,38),None);
+        // New platform visibility inserts a previously hidden old row.
+        let projected = page(38,&[1,1,2,3,4,5],&[1,2,3,5]);
+        assert_eq!(first.verified_suggestion_growth(&projected,38),None);
+        let filtered_no_growth = page(38,&[1,1,2,3,4,5],&[1,3]);
+        assert_eq!(first.verified_suggestion_growth(&filtered_no_growth,38),Some(false));
+        let duplicate_only = page(38,&[1,1,2,3,3,3],&[1,3]);
+        assert_eq!(first.verified_suggestion_growth(&duplicate_only,38),Some(false));
+        let empty = page(38,&[],&[]);
+        assert_eq!(first.verified_suggestion_growth(&empty,38),None);
+        assert_eq!(first.verified_suggestion_growth(&second,57),None);
+        assert_eq!(page(95,&[1],&[1]).next_suggestion_limit(),Some(100));
+        assert_eq!(page(100,&[1],&[1]).next_suggestion_limit(),None);
+        assert_eq!(SearchPage::default().next_suggestion_limit(),None);
+        // The actual wire definition holds the text/filter/locale and only
+        // changes its bounded maximum, no synthetic start/cursor field.
+        let api=crate::test_locale_client("english");
+        let req=api.suggestions_request("portal",38,&[3,4]).unwrap().build().unwrap();
+        let q:serde_json::Value=serde_json::from_str(&crate::test_request_query(&req)["input_json"]).unwrap();
+        assert_eq!(q["search_term"],"portal");
+        assert_eq!(q["max_results"],38);
+        assert_eq!(q["filters"]["content_descriptors_excluded"],serde_json::json!([3,4]));
+        assert!(q.get("start").is_none() && q.get("cursor").is_none());
     }
 
     #[test]

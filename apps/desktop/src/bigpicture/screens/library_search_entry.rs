@@ -25,7 +25,7 @@ use crate::bigpicture::steam_ui::chrome::top_search_id;
 use crate::bigpicture::steam_ui::content_transition::{self, BodyPaint};
 use crate::bigpicture::steam_ui::primitives::{SpButtonKind, sp_button};
 use crate::bigpicture::system::family_pin::RestrictedSurface;
-use crate::builtin::{library::ShortcutRow, store::Store};
+use crate::builtin::{library::ShortcutRow, store::{Store, NativeSearchNext, NativeSearchNextKind}};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::SteamId;
@@ -344,6 +344,7 @@ struct SearchTabExt {
     transition_frame: Option<u64>,
     keyboard_return_pending: bool,
     scroll_repaint: Option<(u32, u32)>,
+    continuation_focus: Option<StoreContinuationFocus>,
     library_games_count: Option<usize>,
     friends_count: Option<usize>,
     tools_count: Option<usize>,
@@ -397,6 +398,7 @@ impl SearchTabExt {
     fn clear_counts(&mut self) {
         self.library_partition = None;
         self.grid_focus = None;
+        self.continuation_focus = None;
         self.library_games_count = None;
         self.friends_count = None;
         self.tools_count = None;
@@ -475,6 +477,7 @@ enum UnifiedCard<'a> {
     Friend(&'a FriendSearchHit),
     Store(&'a store::Item),
     GoToStore(projection::StoreRetryKey),
+    ContinueStore(projection::StoreRetryKey, NativeSearchNext),
 }
 
 impl UnifiedCard<'_> {
@@ -484,10 +487,19 @@ impl UnifiedCard<'_> {
             Self::Shortcut(row) => visit.shortcut_key(row.key).map(FocusAnchor::Shortcut),
             Self::Store(item) => Some(FocusAnchor::Row(visit.key(Source::Store, item.app_id))),
             Self::GoToStore(key) => Some(FocusAnchor::StoreMore(key)),
+            Self::ContinueStore(key, _) => Some(FocusAnchor::StoreContinue(key)),
             // Friends already resolve by SteamID with same-source fallback.
             Self::Friend(_) => None,
         }
     }
+}
+
+#[derive(Clone)]
+struct StoreContinuationFocus {
+    tab: SearchTab,
+    key: projection::StoreRetryKey,
+    provider_generation: u64,
+    previous: HashSet<AppId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,8 +532,13 @@ fn grid_focus_change(
 }
 
 fn append_store_more(cards: &mut Vec<UnifiedCard<'_>>, tab: SearchTab, visit: &Visit) {
-    if matches!(tab, SearchTab::All | SearchTab::Store) && let Some(key) = visit.store_more_key() {
-        cards.push(UnifiedCard::GoToStore(key));
+    if matches!(tab, SearchTab::All | SearchTab::Store) {
+        if let Some(key) = visit.store_more_key() {
+            cards.push(UnifiedCard::GoToStore(key));
+        }
+        if let Some((key, ticket)) = visit.store_continue() {
+            cards.push(UnifiedCard::ContinueStore(key, ticket));
+        }
     }
 }
 
@@ -688,6 +705,7 @@ fn focus_id(anchor: FocusAnchor) -> Id {
         FocusAnchor::Friend { key, .. } => Id::unique(("bp-search-friend-row", key)),
         FocusAnchor::Retry(key) => Id::unique(("bp-search-store-retry", key)),
         FocusAnchor::StoreMore(key) => Id::unique(("bp-search-store-more", key)),
+        FocusAnchor::StoreContinue(key) => Id::unique(("bp-search-store-continue", key)),
     }
 }
 
@@ -1310,6 +1328,7 @@ enum SearchActionAnchor {
     Result(FocusAnchor),
     Shortcut(projection::ShortcutKey, Id),
     Pill(SearchTab, u64),
+    StoreContinue(projection::StoreRetryKey, NativeSearchNext),
 }
 
 impl From<FocusAnchor> for SearchActionAnchor {
@@ -1322,6 +1341,7 @@ impl SearchActionAnchor {
             Self::Result(anchor) => focus_id(anchor),
             Self::Shortcut(key, _) => focus_id(FocusAnchor::Shortcut(key)),
             Self::Pill(tab, _) => tab_focus_id(tab),
+            Self::StoreContinue(key, _) => focus_id(FocusAnchor::StoreContinue(key)),
         }
     }
 }
@@ -1835,6 +1855,53 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn w52_continuation_touch_requires_fresh_ticket_and_same_visible_contact() {
+        use egui::{Event,Modifiers,PointerButton};
+        let mut visit=visit();
+        visit.store_polled();
+        let first=NativeSearchNext::fixture(1,0,38,NativeSearchNextKind::Load);
+        let second=NativeSearchNext::fixture(1,1,38,NativeSearchNextKind::Retry);
+        visit.set_native_store_actions(true,Some(first),Some(1));
+        let mut cards=vec![];
+        append_store_more(&mut cards,SearchTab::All,&visit);
+        assert!(matches!(cards.as_slice(),[UnifiedCard::GoToStore(_),UnifiedCard::ContinueStore(_,ticket)] if *ticket==first));
+        let (key,_)=visit.store_continue().unwrap();
+        let anchor=FocusAnchor::StoreContinue(key);
+        let id=focus_id(anchor);
+        let prior=tab_focus_id(SearchTab::All);
+        let clip=Rect::from_min_size(pos2(0.0,0.0),vec2(300.0,200.0));
+        let rect=Rect::from_min_size(pos2(40.0,40.0),vec2(100.0,60.0));
+        let ptr=rect.center();
+        let button=|pressed|Event::PointerButton{pos:ptr,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        let ctx=egui::Context::default();
+        let now=std::time::Instant::now();
+        let mut bp=BigPicture::default();
+        let mut previous:Option<SearchCardPaint>=None;
+        for (tick,(ticket,events,click,opens)) in [
+            (first,vec![Event::PointerMoved(ptr)],false,false),
+            (first,vec![button(true)],false,false),
+            (second,vec![button(false)],true,false),
+            (second,vec![button(true)],false,false),
+            (second,vec![button(false)],true,true),
+        ].into_iter().enumerate() {
+            ctx.run_ui(egui::RawInput{screen_rect:Some(clip),events,..Default::default()},|ui| {
+                bp.focus.begin(ui,None,false);
+                bp.focus.current=Some(prior);
+                bp.focus.by_pointer=false;
+                let current=SearchCardPaint{frame:tick as u64,visit:1,tab:SearchTab::All,clip,pad_tap:None,cards:Vec::new()};
+                let mut gate=SearchCardActivation{previous:previous.take().filter(|old|old.continuous_with(&current)),
+                    current,active:true,settled:true,controller_owner:Some(prior),repeated_confirm:false,pad_release:None,sampled_at:now};
+                let (hit,accepted)=gate.focus_hit(&mut bp,ui,SearchActionAnchor::StoreContinue(key,ticket),rect,|bp|
+                    bp.focus.item(ui,id,rect,clip,Place::Page));
+                assert_eq!(hit.response.as_ref().is_some_and(egui::Response::clicked),click,"tick {tick}");
+                assert_eq!(accepted,opens,"tick {tick}");
+                if click { assert_eq!(bp.focus.current,Some(if opens{id}else{prior})); }
+                previous=Some(gate.current);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w39_search_late_sources_reveal_exact_key_not_old_slot_or_same_app_other_source() {
         let visit = visit();
         let library = FocusAnchor::Row(visit.key(Source::Library, 42));
@@ -2207,12 +2274,15 @@ impl Entry {
         }
 
         // 3. Poll the exact typed Store query for live counts on every tab.
+        let mut store_provider_generation = None;
         let store_rows: Option<Projection<Vec<store::Item>>> =
             if !query_empty {
                 // Observe the existing provider poll; never dispatch a second QA request.
                 use crate::bigpicture::qa_state::{self, SearchStoreStage as Stage};
                 let mut stage = Stage::Unavailable;
                 let mut total = None;
+                let mut next = None;
+                let mut full_entry = false;
                 let (polled, rows) = store_source(self.owner.can_read_store()
                     && self.visit.session_current(session) && self.owner == live_owner, || {
                     with_store(f.app, f.actions, |st, cx| {
@@ -2220,10 +2290,18 @@ impl Entry {
                             // Neither an editor-owned edge nor an old submission
                             // can advance the Store slot. Short explicit queries
                             // are still issued once their live submission matches.
+                            if self.editor_fenced { st.cancel_native_search_next(); }
                             if super::store_auto_query(&query) { stage = Stage::Debounce; }
                             return (false, store_before_poll(&query, self.editor_fenced));
                         };
                         let result = search_store(st, cx, &query, fresh);
+                        if let Some(Ok(page)) = &result {
+                            store_provider_generation = st.native_search_provider_generation();
+                            if page.suggestion_window.is_some() {
+                                next = st.native_search_next();
+                                full_entry = st.native_search_has_full_entry();
+                            }
+                        }
                         let waiting_for_locale = result.is_none() && self.owner.country.is_none();
                         let (rows, server_total) = counted_store_projection(result, |id| st.shown(id));
                         stage = projected_store_stage(waiting_for_locale, &rows);
@@ -2233,6 +2311,7 @@ impl Entry {
                 });
                 qa_state::record_search_store(bp, stage, total);
                 counts_changed |= self.visit.update_store_response(polled, &rows, total);
+                counts_changed |= self.visit.set_native_store_actions(full_entry, next, store_provider_generation);
                 Some(rows)
             } else {
                 None
@@ -2344,7 +2423,7 @@ impl Entry {
             self.owner.language, self.owner.country.as_deref(), self.owner.online, self.owner.demo,
             self.owner.store_allowed, bp.page_since.to_bits(), epoch, &query,
             (visibility.as_ref().map(|v| (v.owner, v.revision)),
-                self.visit.key(Source::Store, 0),
+                self.visit.key(Source::Store, 0), self.visit.store_continue(),
                 store_motion_witness(store_rows.as_ref(), self.visit.pill_count(Scope::Store), |item| item.app_id)))));
         let interrupt = bp.focus.moved
             || bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
@@ -2357,6 +2436,9 @@ impl Entry {
             f.now, self.ext.tab as u32, switch, interrupt);
         let outgoing = switched && transition.as_ref().is_some_and(BodyPaint::is_start);
         if switched {
+            with_store(f.app, f.actions, |st, _| st.cancel_native_search_next());
+            self.visit.cancel_native_store_next();
+            self.ext.continuation_focus = None;
             // Redirect after capturing the transition's input state. The old
             // pill is still registered, so a preferred fallback alone cannot
             // dislodge it (and A on the next frame would select it again).
@@ -2474,6 +2556,33 @@ impl Entry {
             }
 
             append_store_more(&mut cards, self.ext.tab, &self.visit);
+
+            // An explicitly requested continuation keeps the old visible
+            // grid while loading. Once a genuine appended card is present,
+            // reveal the first new Store identity if (and only if) the
+            // user still selected the continuation control. No old index.
+            if browse && let Some(pending) = self.ext.continuation_focus.as_ref() {
+                if pending.tab != self.ext.tab || store_provider_generation != Some(pending.provider_generation)
+                    || bp.focus.current != Some(focus_id(FocusAnchor::StoreContinue(pending.key))) {
+                    self.ext.continuation_focus = None;
+                } else if !self.visit.store_continue().is_some_and(|(_, ticket)| ticket.kind == NativeSearchNextKind::Loading) {
+                    let pending = self.ext.continuation_focus.take().expect("current continuation focus");
+                    let target = cards.iter().find_map(|card| match card {
+                        UnifiedCard::Store(item) if !pending.previous.contains(&item.app_id) =>
+                            Some(FocusAnchor::Row(self.visit.key(Source::Store, item.app_id))),
+                        _ => None,
+                    }).or_else(|| {
+                        self.visit.store_continue().is_none()
+                            .then(|| self.visit.store_more_key().map(FocusAnchor::StoreMore)).flatten()
+                    });
+                    if let Some(anchor) = target {
+                        let _ = bp.focus.take_press();
+                        bp.focus.suppress_drawer_pointer();
+                        bp.focus.redirect_direction(focus_id(anchor));
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
 
             let unchanged_slot = self.ext.grid_focus.is_some_and(|old|
                 cards.get(old.slot).and_then(|card| card.retained_grid_anchor(&self.visit)) == Some(old.anchor));
@@ -2697,6 +2806,54 @@ impl Entry {
                                 bp.open(page, f.now);
                                 self.save_exit(ui, f);
                                 return grid.bottom - top + 24.0 * s;
+                            }
+                        }
+                        UnifiedCard::ContinueStore(key, ticket) => {
+                            let anchor = FocusAnchor::StoreContinue(key);
+                            let (hit, accepted) = card_activation.focus_hit(bp, ui,
+                                SearchActionAnchor::StoreContinue(key, ticket), card.container, |bp| {
+                                    shelf_hit(browse, || bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page))
+                                });
+                            if browse && bp.focus.current == Some(focus_id(anchor)) {
+                                focus_candidates[1] = Some(anchor);
+                                painted_grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
+                            }
+                            if hit.focused { bp.focus.hide_ring(); }
+                            if card.container.intersects(clip) {
+                                let label = match ticket.kind {
+                                    NativeSearchNextKind::Load => t!("Load more"),
+                                    NativeSearchNextKind::Loading => t!("Loading…"),
+                                    NativeSearchNextKind::Retry => t!("Try again"),
+                                    NativeSearchNextKind::Refresh => t!("Refresh"),
+                                };
+                                re5_paint_store_link(&p, card.art_rect, label, s, None);
+                                re5_paint_status(&p, card, None, "", hit.focused, s);
+                            }
+                            if accepted && ticket.kind != NativeSearchNextKind::Loading
+                                && bp.page() == Page::Search && !bp.osk_open()
+                                && self.visit.session_current(search_session(f))
+                                && bp.submitted == bp.query.trim()
+                                && self.visit.continue_current(key, ticket, &owner(bp,f),
+                                    bp.query.trim(), bp.query_changed.to_bits())
+                                && with_store(f.app, f.actions, |st, cx|
+                                    st.start_native_search_next(cx, &query, ticket)).unwrap_or(false)
+                            {
+                                if ticket.kind == NativeSearchNextKind::Refresh {
+                                    self.visit.refresh_native_store();
+                                    self.ext.continuation_focus = None;
+                                    *bp.scroller("page") = Default::default();
+                                    bp.focus.redirect_direction(tab_focus_id(self.ext.tab));
+                                } else {
+                                    self.visit.remember_focus(anchor);
+                                    self.ext.continuation_focus = Some(StoreContinuationFocus {
+                                        tab: self.ext.tab, key, provider_generation: ticket.generation,
+                                        previous: cards.iter().filter_map(|row| match row {
+                                            UnifiedCard::Store(item) => Some(item.app_id),
+                                            _ => None,
+                                        }).collect(),
+                                    });
+                                }
+                                ui.ctx().request_repaint();
                             }
                         }
                         UnifiedCard::GoToStore(key) => {
