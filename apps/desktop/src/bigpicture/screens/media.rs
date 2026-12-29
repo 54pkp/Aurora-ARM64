@@ -995,6 +995,65 @@ fn open_dir_no_symlinks(target: &Path) -> std::io::Result<Option<File>> {
     Ok(Some(dir))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ViewerScope {
+    owner: u64,
+    game: AppId,
+    root: PathBuf,
+    login: u64,
+    visit: u64,
+    shared: bool,
+    sort: SortOrder,
+    tab: MediaTab,
+    publication: u64,
+}
+
+#[derive(Default)]
+struct ViewerDirs {
+    enabled: bool,
+    primary: Option<FileStamp>,
+    remote: Option<(Arc<File>, PathBuf, FileStamp)>,
+    games: Vec<Option<FileStamp>>,
+    recordings: Option<FileStamp>,
+}
+
+impl ViewerDirs {
+    fn opened(&self, dir: &File) -> Option<FileStamp> {
+        self.enabled.then(|| dir.metadata().ok()).flatten().as_ref().and_then(viewer_dir_stamp)
+    }
+
+    fn unchanged(&self, dir: &File, before: Option<FileStamp>) -> Option<FileStamp> {
+        before.filter(|expected| self.opened(dir) == Some(*expected))
+    }
+}
+
+fn viewer_dir_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
+    if !meta.is_dir() { return None; }
+    FileStamp::read(meta)
+}
+
+fn viewer_named_dir(path: &Path) -> Option<FileStamp> {
+    viewer_dir_stamp(&std::fs::symlink_metadata(path).ok()?)
+}
+
+fn viewer_held_dir(path: &Path, dir: &File, expected: FileStamp) -> bool {
+    viewer_named_dir(path) == Some(expected)
+        && dir.metadata().ok().as_ref().and_then(viewer_dir_stamp) == Some(expected)
+}
+
+fn viewer_checkpoint(current: &impl Fn() -> bool) -> std::io::Result<()> {
+    if current() { Ok(()) } else { Err(std::io::ErrorKind::Interrupted.into()) }
+}
+
+struct ViewerIndex {
+    scope: ViewerScope,
+    dirs: ViewerDirs,
+    // The album stores the ordered rows. Only keep existing receipts needed
+    // for targeted revalidation; never turn the index into authorization.
+    assets: std::collections::BTreeMap<PathBuf, recording::RecordingAssetReceipt>,
+    receipt_dir: Option<(PathBuf, FileStamp)>,
+}
+
 fn scan_filtered(
     root: &Path,
     owner: u64,
@@ -1002,20 +1061,65 @@ fn scan_filtered(
     shared: bool,
     order: SortOrder,
     tab: MediaTab,
-) -> std::io::Result<Option<Album>> {
+    viewer: Option<ViewerScope>,
+    foreground: bool,
+    current: &impl Fn() -> bool,
+) -> std::io::Result<Option<(Album, Option<ViewerIndex>)>> {
+    viewer_checkpoint(current)?;
     let rec_dir = recording::default_recordings_dir();
-    // Never infer the owner from a clip's AppID or a shared OS user directory.
-    // A legacy/unindexed clip stays on disk but is not admitted to any account.
-    let assets=rec_dir.as_ref().map_or_else(Default::default,|dir|recording::owned_recording_assets(dir,owner));
-    scan_filtered_impl(root, owner, game, shared, order, tab, rec_dir.as_deref(), Some(&assets))
+    // Only a version witness, not a manifest parser or permission. Exact
+    // author/job/path validation stays with the recording owner.
+    let receipt_before = viewer.as_ref().and_then(|_| {
+        let path = rec_dir.as_ref()?.join(".assets-v1");
+        let stamp = viewer_named_dir(&path)?;
+        Some((path, stamp))
+    });
+    // The existing cancellable receipt reader uses the same authorization and
+    // ambiguity checks; use it only in the fullscreen worker. No disk work
+    // for a shared view or screenshot-only fullscreen step's recording side.
+    let mut assets = if foreground {
+        if !shared && tab != MediaTab::Screenshots {
+            match rec_dir.as_deref() {
+                Some(dir) => match recording::storage_owned_recording_assets(dir, owner, current,
+                    |path| path.starts_with(dir))
+                {
+                    Ok(assets) => assets,
+                    Err(()) if !current() => return Err(std::io::ErrorKind::Interrupted.into()),
+                    // Fail closed for recordings; the independent screenshot
+                    // directory is still allowed, as in the original scanner.
+                    Err(()) => Default::default(),
+                },
+                None => Default::default(),
+            }
+        } else { Default::default() }
+    } else {
+        rec_dir.as_ref().map_or_else(Default::default, |dir| recording::owned_recording_assets(dir, owner))
+    };
+    viewer_checkpoint(current)?;
+    let mut dirs = ViewerDirs { enabled: viewer.is_some(), ..Default::default() };
+    let result = scan_filtered_while(root, owner, game, shared, order, tab,
+        rec_dir.as_deref(), Some(&assets), &mut dirs, current)?;
+    viewer_checkpoint(current)?;
+    let proof = viewer.map(|scope| {
+        let receipt_dir = receipt_before.filter(|(path, stamp)| viewer_named_dir(path) == Some(*stamp));
+        if receipt_dir.is_none() || shared || tab == MediaTab::Screenshots {
+            assets.clear();
+        } else if game != 0 {
+            assets.retain(|_, asset| asset.scope.app_id == game);
+        }
+        ViewerIndex { scope, dirs, assets, receipt_dir }
+    });
+    Ok(result.map(|album| (album, proof)))
 }
 
 // Historical isolated parser fixtures may exercise the raw directory scanner
 // directly; the production entry point always supplies a non-optional owner index.
 #[cfg(test)]
 fn scan_filtered_with_recordings(root:&Path,owner:u64,game:AppId,shared:bool,order:SortOrder,tab:MediaTab,recordings_root:Option<&Path>)->std::io::Result<Option<Album>>{
-    scan_filtered_impl(root,owner,game,shared,order,tab,recordings_root,None)
+    scan_filtered_impl(root, owner, game, shared, order, tab, recordings_root, None)
 }
+
+#[cfg(test)]
 fn scan_filtered_impl(
     root: &Path,
     owner: u64,
@@ -1024,8 +1128,25 @@ fn scan_filtered_impl(
     order: SortOrder,
     tab: MediaTab,
     recordings_root: Option<&Path>,
-    owner_assets:Option<&std::collections::BTreeMap<PathBuf,recording::RecordingAssetReceipt>>,
+    owner_assets: Option<&std::collections::BTreeMap<PathBuf, recording::RecordingAssetReceipt>>,
 ) -> std::io::Result<Option<Album>> {
+    scan_filtered_while(root, owner, game, shared, order, tab, recordings_root, owner_assets,
+        &mut ViewerDirs::default(), &|| true)
+}
+
+fn scan_filtered_while(
+    root: &Path,
+    owner: u64,
+    game: AppId,
+    shared: bool,
+    order: SortOrder,
+    tab: MediaTab,
+    recordings_root: Option<&Path>,
+    owner_assets:Option<&std::collections::BTreeMap<PathBuf,recording::RecordingAssetReceipt>>,
+    dirs: &mut ViewerDirs,
+    current: &impl Fn() -> bool,
+) -> std::io::Result<Option<Album>> {
+    viewer_checkpoint(current)?;
     let (base, path) = source(root, owner, game, shared, || {
         directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
             .map(|dirs| dirs.config_dir().to_owned()).unwrap_or_else(client::store::config_dir)
@@ -1040,6 +1161,7 @@ fn scan_filtered_impl(
     if let Some(mut dir) = primary_dir.take() {
         let mut found = true;
         for part in path.strip_prefix(root).map_err(|_| std::io::ErrorKind::InvalidInput)?.components() {
+            viewer_checkpoint(current)?;
             let Component::Normal(name) = part else { return Err(std::io::ErrorKind::InvalidInput.into()) };
             match OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(fd(&dir).join(name))
             {
@@ -1062,21 +1184,26 @@ fn scan_filtered_impl(
         // Only enumerate the active account's numeric app directories. Keep the open
         // dir alongside its absolute path: two games may have the same basename.
         if let Some(remote) = primary_dir.take().filter(|_| tab != MediaTab::Clips) {
+            let remote_before = dirs.opened(&remote);
             let mut games = Vec::new();
             for entry in std::fs::read_dir(fd(&remote))?.flatten() {
+                viewer_checkpoint(current)?;
                 let name = entry.file_name();
                 let Some(id) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue; };
                 if id != 0 && name == std::ffi::OsString::from(id.to_string()) { games.push(name); }
             }
             games.sort();
             for game_name in games {
+                viewer_checkpoint(current)?;
                 let open_child = |p: PathBuf| OpenOptions::new().read(true)
                     .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(p);
                 let Ok(app_dir) = open_child(fd(&remote).join(&game_name)) else { continue; };
                 let Ok(shots) = open_child(fd(&app_dir).join("screenshots")) else { continue; };
                 let Ok(entries) = std::fs::read_dir(fd(&shots)) else { continue; };
                 let first = files.len();
+                let before = dirs.opened(&shots);
                 for entry in entries.flatten() {
+                    viewer_checkpoint(current)?;
                     let name = entry.file_name();
                     if !supported(Path::new(&name)) { continue; }
                     let Ok(meta) = entry.metadata() else { continue; };
@@ -1089,12 +1216,19 @@ fn scan_filtered_impl(
                         source: EntrySource::GameShots(game_shots.len()),
                     });
                 }
-                if files.len() > first { game_shots.push((Arc::new(shots), path.join(game_name).join("screenshots"))); }
+                if files.len() > first {
+                    if dirs.enabled { dirs.games.push(dirs.unchanged(&shots, before)); }
+                    game_shots.push((Arc::new(shots), path.join(game_name).join("screenshots")));
+                }
             }
+            dirs.remote = dirs.unchanged(&remote, remote_before)
+                .map(|stamp| (Arc::new(remote), path.clone(), stamp));
         }
     }
     if let Some(ref dir) = primary_dir {
+        let before = dirs.opened(dir);
         for entry in std::fs::read_dir(fd(dir))? {
+            viewer_checkpoint(current)?;
             let Ok(entry) = entry else { continue };
             if !matches_media_tab(&entry.path(), tab) {
                 continue;
@@ -1116,7 +1250,9 @@ fn scan_filtered_impl(
                         || !local::media_manager::clip_has_media_payload(&mut file) {
                         continue;
                     }
+                    viewer_checkpoint(current)?;
                     let duration = local::media_manager::clip_trim_limit_ms(&mut file);
+                    viewer_checkpoint(current)?;
                     if std::fs::symlink_metadata(fd(dir).join(&name)).ok()
                         .and_then(|m| entry_stamp(&name, &m)) != Some(expected) {
                         continue;
@@ -1130,6 +1266,7 @@ fn scan_filtered_impl(
                 });
             }
         }
+        dirs.primary = dirs.unchanged(dir, before);
     }
 
     // Merge Aurora local recordings (`$XDG_DATA_HOME/aurora/recordings/`) under
@@ -1142,11 +1279,18 @@ fn scan_filtered_impl(
         && rec_root.is_absolute()
         && let Ok(Some(rec_fd)) = open_dir_no_symlinks(rec_root)
     {
-        if let Ok(entries) = std::fs::read_dir(fd(&rec_fd)) {
-            let mut entries: Vec<_> = entries.flatten().collect();
+        let before = dirs.opened(&rec_fd);
+        if let Ok(iter) = std::fs::read_dir(fd(&rec_fd)) {
+            let mut entries = Vec::new();
+            for entry in iter.flatten() {
+                viewer_checkpoint(current)?;
+                entries.push(entry);
+            }
+            viewer_checkpoint(current)?;
             entries.sort_unstable_by_key(|entry| entry.file_name());
             let mut seen = std::collections::HashSet::new();
             for entry in entries {
+                viewer_checkpoint(current)?;
                 let name = entry.file_name();
                 let name_path = Path::new(&name);
                 let publication = match owner_assets {
@@ -1186,7 +1330,9 @@ fn scan_filtered_impl(
                 if !still_owned(&file) || !local::media_manager::clip_has_media_payload(&mut file) {
                     continue;
                 }
+                viewer_checkpoint(current)?;
                 let duration_ms = local::media_manager::clip_trim_limit_ms(&mut file);
+                viewer_checkpoint(current)?;
                 if !still_owned(&file) || !seen.insert((meta.dev(), meta.ino())) { continue; }
                 let modified = if let Some(parsed_ts) = parsed_ts {
                     SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(parsed_ts))
@@ -1205,6 +1351,7 @@ fn scan_filtered_impl(
                 });
             }
         }
+        dirs.recordings = dirs.unchanged(&rec_fd, before);
         recordings_dir = Some(rec_fd);
         recordings_path = Some(rec_root.to_path_buf());
     }
@@ -1213,7 +1360,9 @@ fn scan_filtered_impl(
         return Ok(None);
     }
 
+    viewer_checkpoint(current)?;
     sort_entries(&mut files, order);
+    viewer_checkpoint(current)?;
     let modified = files.iter().map(|entry| entry.modified).collect();
     let display_times = files.iter().map(|entry| entry.display_time).collect();
     let thumb_stamps = files.iter().map(|entry| entry.thumb_stamp).collect();
@@ -1301,7 +1450,11 @@ fn run_ffmpeg_thumb_once(
     tmp_path: &Path,
     seek_arg: &str,
     timeout: std::time::Duration,
+    current: &impl Fn() -> bool,
 ) -> bool {
+    if !current() {
+        return false;
+    }
     let Ok(mut child) = recording::media_command(ffmpeg)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file",
                "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", "-ss", seek_arg, "-i"])
@@ -1319,12 +1472,13 @@ fn run_ffmpeg_thumb_once(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                return status.success()
+                return current() && status.success()
                     && std::fs::symlink_metadata(tmp_path)
                         .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0);
             }
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                if !current() || std::time::Instant::now() >= deadline {
+                    // Only this decoder's own child. Keep its slot through reap.
                     let _ = child.kill();
                     let _ = child.wait();
                     return false;
@@ -1344,7 +1498,26 @@ fn extract_or_load_clip_thumbnail(
     clip_path: &Path,
     clip_stamp: FileStamp,
 ) -> Option<egui::ColorImage> {
-    let still_current = || std::fs::symlink_metadata(clip_path).ok()
+    extract_or_load_clip_thumbnail_while(clip_path, clip_stamp, &|| true)
+}
+
+fn viewer_thumb_attempts(
+    current: &impl Fn() -> bool,
+    mut attempt: impl FnMut(&str, Duration) -> bool,
+) -> bool {
+    for (seek, seconds) in [("0.5", 3), ("0", 2)] {
+        if !current() { return false; }
+        if attempt(seek, Duration::from_secs(seconds)) { return current(); }
+    }
+    false
+}
+
+fn extract_or_load_clip_thumbnail_while(
+    clip_path: &Path,
+    clip_stamp: FileStamp,
+    current: &impl Fn() -> bool,
+) -> Option<egui::ColorImage> {
+    let still_current = || current() && std::fs::symlink_metadata(clip_path).ok()
         .and_then(|m| entry_stamp(clip_path.file_name()?, &m)) == Some(clip_stamp);
     if !still_current() { return None; }
     let cache_dir = default_clip_thumb_cache_dir()?;
@@ -1355,19 +1528,8 @@ fn extract_or_load_clip_thumbnail(
         let ffmpeg = recording::ffmpeg_binary()?;
         let tmp_dir = tempfile::tempdir_in(&cache_dir).ok()?;
         let tmp_path = tmp_dir.path().join("frame.jpg");
-        let ok = run_ffmpeg_thumb_once(
-            &ffmpeg,
-            clip_path,
-            &tmp_path,
-            "0.5",
-            std::time::Duration::from_secs(3),
-        ) || run_ffmpeg_thumb_once(
-            &ffmpeg,
-            clip_path,
-            &tmp_path,
-            "0",
-            std::time::Duration::from_secs(2),
-        );
+        let ok = viewer_thumb_attempts(current, |seek, timeout|
+            run_ffmpeg_thumb_once(&ffmpeg, clip_path, &tmp_path, seek, timeout, current));
         if ok && still_current() {
             if std::fs::rename(&tmp_path, &thumb_path).is_err() {
                 let _ = std::fs::remove_file(&tmp_path);
@@ -1378,6 +1540,7 @@ fn extract_or_load_clip_thumbnail(
             return None;
         }
     }
+    if !current() { return None; }
     let thumb_file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1630,6 +1793,18 @@ fn decode_entry_checked(
     expected: Option<FileStamp>,
     thumbnail: &mut impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
 ) -> (Option<FileIdentity>, Result<DecodedEntry, ShotError>) {
+    decode_entry_checked_while(dir, dir_path, name, expected, thumbnail, &|| true)
+}
+
+fn decode_entry_checked_while(
+    dir: &File,
+    dir_path: &Path,
+    name: &std::ffi::OsStr,
+    expected: Option<FileStamp>,
+    thumbnail: &mut impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+    current: &impl Fn() -> bool,
+) -> (Option<FileIdentity>, Result<DecodedEntry, ShotError>) {
+    if !current() { return (None, Err(ShotError::Missing)); }
     let path = fd(dir).join(name);
     let mut id = std::fs::symlink_metadata(&path).ok().and_then(|meta| identity(&meta));
     let mut file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
@@ -1643,7 +1818,7 @@ fn decode_entry_checked(
     id = identity(&meta);
     // The Options witness must match the very handle we opened, before any
     // media body is read. Never inspect a same-name replacement on its behalf.
-    if expected.is_some_and(|stamp| entry_stamp(name, &meta) != Some(stamp)) {
+    if !current() || expected.is_some_and(|stamp| entry_stamp(name, &meta) != Some(stamp)) {
         return (None, Err(ShotError::Missing));
     }
     if is_clip_file(Path::new(name)) {
@@ -1658,9 +1833,11 @@ fn decode_entry_checked(
         };
         // Keep preview, measured duration and size tied to the one selected inode.
         // The directory scan might have run before a trim was published or replaced.
+        if !current() { return (None, Err(ShotError::Missing)); }
         let duration = local::media_manager::clip_trim_limit_ms(&mut file);
+        if !current() { return (None, Err(ShotError::Missing)); }
         let thumb = thumbnail(&validated, clip_stamp);
-        if file.metadata().ok().and_then(|m| entry_stamp(name, &m)) != Some(clip_stamp)
+        if !current() || file.metadata().ok().and_then(|m| entry_stamp(name, &m)) != Some(clip_stamp)
             || std::fs::symlink_metadata(&path).ok().and_then(|m| entry_stamp(name, &m)) != Some(clip_stamp)
             || resolve_validated_clip_path(dir_path, name, &meta).is_none()
         {
@@ -1671,8 +1848,9 @@ fn decode_entry_checked(
     let Some(file_stamp) = stamp(&meta) else {
         return (id, Err(ShotError::Corrupt));
     };
+    if !current() { return (None, Err(ShotError::Missing)); }
     let decoded = Screenshots::decode_file(file, Some((1920, 1200)));
-    if std::fs::symlink_metadata(&path).ok().and_then(|m| stamp(&m)) != Some(file_stamp) {
+    if !current() || std::fs::symlink_metadata(&path).ok().and_then(|m| stamp(&m)) != Some(file_stamp) {
         return (None, Err(ShotError::Missing));
     }
     match decoded {
@@ -1910,12 +2088,19 @@ impl Album {
     fn load_gallery_selection(&mut self, target: Option<&MediaD01Origin>)
         -> (Option<Result<Option<egui::ColorImage>, ShotError>>, bool)
     {
+        self.load_gallery_selection_while(target, &|| true)
+    }
+
+    fn load_gallery_selection_while(&mut self, target: Option<&MediaD01Origin>, current: &impl Fn() -> bool)
+        -> (PreviewImage, bool)
+    {
         self.inspected = None;
         self.selected_id = None;
         if self.names.is_empty() { return (None, false); }
         self.label = display_name(&self.names, self.at);
         let image = target.ok_or(ShotError::Missing).and_then(|origin|
-            self.load_d01_target(origin));
+            self.load_d01_target_with_while(origin,
+                |path, stamp| extract_or_load_clip_thumbnail_while(path, stamp, current), current));
         let prepared = image.is_ok() && target.is_some_and(|origin| origin.is_prepared(self));
         (Some(image), prepared)
     }
@@ -1930,11 +2115,20 @@ impl Album {
 
     fn load_d01_target_with(
         &mut self, target: &MediaD01Origin,
+        thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+    ) -> Result<Option<egui::ColorImage>, ShotError> {
+        self.load_d01_target_with_while(target, thumbnail, &|| true)
+    }
+
+    fn load_d01_target_with_while(
+        &mut self, target: &MediaD01Origin,
         mut thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+        current: &impl Fn() -> bool,
     ) -> Result<Option<egui::ColorImage>, ShotError> {
         use std::os::unix::fs::MetadataExt;
         self.inspected = None;
         self.selected_id = None;
+        if !current() { return Err(ShotError::Missing); }
         let expected = target.stamp.ok_or(ShotError::Missing)?;
         let index = target.requested_index(self).ok_or(ShotError::Missing)?;
         let (dir, root) = self.entry_dir(index).ok_or(ShotError::Missing)?;
@@ -1944,8 +2138,8 @@ impl Album {
             return Err(ShotError::Missing);
         }
 
-        let (file_id, result) = decode_entry_checked(
-            dir, root, &self.names[index], Some(expected), &mut thumbnail,
+        let (file_id, result) = decode_entry_checked_while(
+            dir, root, &self.names[index], Some(expected), &mut thumbnail, current,
         );
         let (image, measured, duration) = result?;
         if measured != expected || file_id != Some(FileIdentity(expected.0, expected.1)) {
@@ -1980,14 +2174,22 @@ impl Album {
         self.load_current_inner(thumbnail,false)
     }
 
-    fn load_current_inner(&mut self,mut thumbnail:impl FnMut(&Path,FileStamp)->Option<egui::ColorImage>,nearby:bool)
+    fn load_current_inner(&mut self,thumbnail:impl FnMut(&Path,FileStamp)->Option<egui::ColorImage>,nearby:bool)
         ->Option<Result<Option<egui::ColorImage>,ShotError>>
     {
+        self.load_current_inner_while(thumbnail, nearby, &|| true)
+    }
+
+    fn load_current_inner_while(&mut self,
+        mut thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+        nearby: bool, current: &impl Fn() -> bool,
+    ) -> PreviewImage {
         self.inspected=None;
         self.selected_id = None;
         let mut last_id = None;
         let mut attempts = 0usize;
         let outcome = loop {
+            if !current() { return Some(Err(ShotError::Missing)); }
             if self.names.is_empty() {
                 break (attempts > 0).then_some(Err(ShotError::Missing));
             }
@@ -1998,8 +2200,8 @@ impl Album {
             let res = match self.entry_dir(self.at) {
                 Some((dir_fd, dir_path)) => {
                     let expected = self.thumb_stamps.get(self.at).copied().flatten();
-                    let (id, result) = decode_entry_checked(dir_fd, dir_path,
-                        self.names[self.at].as_os_str(), expected, &mut thumbnail);
+                    let (id, result) = decode_entry_checked_while(dir_fd, dir_path,
+                        self.names[self.at].as_os_str(), expected, &mut thumbnail, current);
                     last_id = id;
                     result
                 }
@@ -4026,7 +4228,112 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
     }
 }
 
-type Reply = std::io::Result<Option<(Album, Option<Result<Option<egui::ColorImage>, ShotError>>, bool)>>;
+type PreviewImage = Option<Result<Option<egui::ColorImage>, ShotError>>;
+type AlbumReply = std::io::Result<Option<(Album, PreviewImage, bool)>>;
+enum Reply {
+    Scan(AlbumReply, Option<ViewerIndex>),
+    Adjacent(ViewerItem, Result<DecodedEntry, ShotError>),
+}
+
+#[derive(Clone)]
+struct ViewerDestination {
+    index: usize,
+    origin: Option<MediaD01Origin>,
+}
+struct PendingViewer {
+    scope: ViewerScope,
+    destination: Option<ViewerDestination>,
+}
+
+// Only the one selected item crosses to the existing worker. No Album clone,
+// speculative decode, independent cache, or extra worker is needed.
+struct ViewerItem {
+    index: usize,
+    source: EntrySource,
+    dir: Arc<File>,
+    parent: PathBuf,
+    parent_version: FileStamp,
+    remote: Option<(Arc<File>, PathBuf, FileStamp)>,
+    key: CardThumbKey,
+    asset: Option<recording::RecordingAssetReceipt>,
+    receipts: Option<(PathBuf, FileStamp)>,
+}
+
+impl ViewerIndex {
+    fn item(&self, album: &Album, index: usize) -> Option<ViewerItem> {
+        let source = *album.sources.get(index)?;
+        let (dir, parent) = album.entry_dir_handle(index)?;
+        let path = album.entry_path(index)?;
+        let stamp = album.thumb_stamps.get(index).copied().flatten()?;
+        let (parent_version, remote) = match source {
+            EntrySource::Primary => (self.dirs.primary?, None),
+            EntrySource::GameShots(i) => (*self.dirs.games.get(i)?.as_ref()?, Some(self.dirs.remote.clone()?)),
+            EntrySource::Recordings => (self.dirs.recordings?, None),
+        };
+        let receipts = self.receipt_dir.clone();
+        let asset = if source == EntrySource::Recordings {
+            let asset = self.assets.get(&path)?;
+            if asset.scope.account != self.scope.owner
+                || self.scope.game != 0 && asset.scope.app_id != self.scope.game
+            {
+                return None;
+            }
+            receipts.as_ref()?;
+            Some(asset.clone())
+        } else { None };
+        Some(ViewerItem {
+            index, source, dir: Arc::clone(dir), parent: parent.to_owned(), parent_version,
+            remote, key: CardThumbKey { path, stamp }, asset, receipts,
+        })
+    }
+}
+
+impl ViewerItem {
+    fn current(&self) -> bool {
+        viewer_held_dir(&self.parent, &self.dir, self.parent_version)
+            && self.remote.as_ref().is_none_or(|(dir,path,stamp)| viewer_held_dir(path,dir,*stamp))
+            && self.receipts.as_ref().is_none_or(|(path,stamp)| viewer_named_dir(path) == Some(*stamp))
+            && current_card_key(&self.parent, &self.dir, &self.key)
+    }
+
+    fn matches_album(&self, album: &Album) -> bool {
+        album.sources.get(self.index) == Some(&self.source)
+            && album.thumb_stamps.get(self.index).copied().flatten() == Some(self.key.stamp)
+            && album.entry_path(self.index).as_ref() == Some(&self.key.path)
+            && album.entry_dir_handle(self.index).is_some_and(|(dir,parent)|
+                Arc::ptr_eq(dir,&self.dir) && parent == self.parent.as_path())
+    }
+
+    fn decode(&self, current: &impl Fn() -> bool) -> Option<Result<DecodedEntry, ShotError>> {
+        self.decode_with(current, |name| {
+            let mut thumb = |path: &Path, stamp| extract_or_load_clip_thumbnail_while(path, stamp, current);
+            decode_entry_checked_while(&self.dir, &self.parent, name, Some(self.key.stamp),
+                &mut thumb, current)
+        })
+    }
+
+    fn decode_with(
+        &self, current: &impl Fn() -> bool,
+        decode: impl FnOnce(&std::ffi::OsStr) -> (Option<FileIdentity>, Result<DecodedEntry, ShotError>),
+    ) -> Option<Result<DecodedEntry, ShotError>> {
+        if !current() || !self.current() { return None; }
+        if let Some(asset) = &self.asset {
+            let exact = recording::checked_recording_publication(
+                &self.parent, &asset.scope, asset.job_id, &self.key.path, current,
+            );
+            if exact.as_ref() != Some(asset) || !self.current() { return None; }
+        }
+        let name = self.key.path.file_name()?;
+        let (id, result) = decode(name);
+        if !current() || !self.current() { return None; }
+        match result {
+            Ok((image, stamp, duration)) if stamp == self.key.stamp
+                && id == Some(FileIdentity(stamp.0, stamp.1)) => Some(Ok((image, stamp, duration))),
+            Err(ShotError::Corrupt) => Some(Err(ShotError::Corrupt)),
+            _ => None, // missing, changed, or ambiguous: rebuild by the old permitted route
+        }
+    }
+}
 
 // Unlike ordinary browsing, a pending native replay launch cannot display
 // another item when the exact selected publication is gone or revoked.
@@ -4573,6 +4880,8 @@ pub(in crate::bigpicture) struct Gallery {
     sort: SortOrder,
     view_mode: steam_skin_views::MediaViewMode,
     pending: Option<oneshot::Receiver<Reply>>,
+    pending_viewer: Option<PendingViewer>,
+    viewer_index: Option<ViewerIndex>,
     pending_passive_scan: bool,
     pending_recording_focus: bool,
     pending_trim_focus: bool,
@@ -4872,6 +5181,11 @@ fn advance(i: usize, len: usize, step: i8) -> usize {
         1 => (i + 1) % len,
         _ => i,
     }
+}
+
+fn viewer_destination_index(from: usize, len: usize, step: i8, page: i8) -> usize {
+    let adjacent = advance(from, len, step);
+    if page == 0 { adjacent } else { step_page(adjacent, len, PAGE_SIZE, page) }
 }
 
 fn neighbor_index(i: usize, len: usize, step: i8) -> usize {
@@ -5299,6 +5613,7 @@ impl Gallery {
     }
 
     fn open_fullscreen(&mut self, focus: &mut super::super::focus::Focus, origin: Id) {
+        self.retire_viewer_preview();
         self.trim_focus_job = None;
         self.asset_return = None;
         self.asset_return_pending = false;
@@ -5320,6 +5635,7 @@ impl Gallery {
     }
 
     fn leave_fullscreen(&mut self) -> Id {
+        self.retire_viewer_preview();
         let local = self.cloud_fullscreen.take().is_none();
         self.fullscreen = false;
         self.step = 0;
@@ -5874,6 +6190,11 @@ impl Gallery {
     fn observe_recording_revision(&mut self, revision: u64) -> bool {
         if self.recording_revision == revision { return false; }
         self.recording_revision = revision;
+        if self.retire_viewer_preview().is_some() {
+            self.viewer_index = None;
+            self.texture = None;
+            self.refresh = true;
+        }
         self.recording_arrival = None;
         self.revoke_explicit_replay();
         if self.tab != MediaTab::Screenshots {
@@ -6002,6 +6323,8 @@ impl Gallery {
     }
 
     fn reset_for_scope_change(&mut self, focus: &mut super::super::focus::Focus) {
+        self.retire_viewer_preview();
+        self.viewer_index = None;
         let was_modal = self.fullscreen
             || self.confirm.is_some()
             || self.crop.is_some()
@@ -6079,6 +6402,57 @@ impl Gallery {
         {
             restore_focus(focus, shot_focus_id());
         }
+    }
+
+    fn viewer_scope(&self, steam: bool) -> Option<ViewerScope> {
+        if !steam || self.scope_login_epoch == 0 { return None; }
+        let (owner, game, root) = self.scope.as_ref()?;
+        if *owner as u32 == 0 { return None; }
+        Some(ViewerScope {
+            owner: *owner, game: *game, root: root.clone(), login: self.scope_login_epoch,
+            visit: self.preview_visit.filter(|&visit| visit != 0)?,
+            shared: self.shared, sort: self.sort, tab: self.tab, publication: self.recording_revision,
+        })
+    }
+
+    fn retire_viewer_preview(&mut self) -> Option<PendingViewer> {
+        let intent = self.pending_viewer.take()?;
+        // Dropping this receiver revokes both queued and running reads. The
+        // blocking worker still owns the sole permit until actually stopped.
+        self.pending = None;
+        self.pending_passive_scan = false;
+        self.pending_recording_focus = false;
+        self.pending_trim_focus = false;
+        Some(intent)
+    }
+
+    fn install_adjacent(&mut self, ctx: &egui::Context, item: ViewerItem,
+        decoded: Result<DecodedEntry, ShotError>) -> bool
+    {
+        let Some(album) = self.album.as_mut() else { return false; };
+        if !item.matches_album(album) || !item.current() { return false; }
+        album.at = item.index;
+        album.label = display_name(&album.names, album.at);
+        album.inspected = None;
+        album.selected_id = None;
+        self.page_paint = None;
+        self.failed = false;
+        match decoded {
+            Ok((image, stamp, duration)) => {
+                album.inspected = Some(stamp);
+                album.selected_id = Some(FileIdentity(stamp.0, stamp.1));
+                album.sizes[album.at] = stamp.2;
+                album.durations[album.at] = duration;
+                self.shot_error = None;
+                self.texture = image.map(|im| ctx.load_texture("local-shot", im, egui::TextureOptions::LINEAR));
+            }
+            Err(error) => {
+                self.shot_error = Some(error);
+                self.texture = None;
+            }
+        }
+        ctx.request_repaint();
+        true
     }
 
     fn update(
@@ -6175,6 +6549,8 @@ impl Gallery {
             sort_changed = true;
         }
         if tab_changed || sort_changed {
+            self.retire_viewer_preview();
+            self.viewer_index = None;
             self.cloud_projection.clear();
             // A prior scan must not override a more recent controller choice.
             self.pending = None;
@@ -6193,10 +6569,53 @@ impl Gallery {
         let shared = self.shared;
         let tab = self.tab;
         let order = self.sort;
-        if let Some(rx) = &mut self.pending {
-            match rx.try_recv() {
-                Err(oneshot::error::TryRecvError::Empty) => return,
-                Ok(Ok(Some((mut album, mut image, mut focus_new_clip)))) => {
+        let front = steam && self.fullscreen && self.cloud_fullscreen.is_none() && !self.media_modal_open();
+        let front_scope = if front && self.pending_viewer.is_some() { self.viewer_scope(steam) } else { None };
+        let mut previous_intent = None;
+        if self.pending.is_none() {
+            self.pending_viewer = None;
+        }
+        if let Some(owned) = &self.pending_viewer {
+            let same = front_scope.as_ref() == Some(&owned.scope);
+            if !same || self.refresh || self.step != 0 || self.page_step != 0 || self.select_index.is_some() {
+                let retired = self.retire_viewer_preview();
+                previous_intent = retired.filter(|_| same).and_then(|p| p.destination);
+                if self.refresh || !same {
+                    self.texture = None;
+                    self.viewer_index = None;
+                }
+            }
+        }
+        let mut force_rescan = false;
+        let delivery = self.pending.as_mut().map(oneshot::Receiver::try_recv);
+        let scan = match delivery {
+            Some(Err(oneshot::error::TryRecvError::Empty)) => return,
+            Some(Ok(Reply::Scan(result, proof))) => Some((result, proof)),
+            Some(Ok(Reply::Adjacent(item, decoded))) => {
+                self.pending = None;
+                let intent = self.pending_viewer.take();
+                let exact = intent.as_ref().is_some_and(|p| Some(&p.scope) == front_scope.as_ref()
+                    && p.destination.as_ref().is_some_and(|d| d.index == item.index))
+                    && self.viewer_index.as_ref().is_some_and(|index| Some(&index.scope) == front_scope.as_ref());
+                if exact && self.install_adjacent(ctx, item, decoded) { return; }
+                // A late metadata/authorization change is a real refresh;
+                // don't present the completion or adopt a same-name replacement.
+                previous_intent = intent.and_then(|p| p.destination);
+                self.viewer_index = None;
+                self.texture = None;
+                self.refresh = true;
+                force_rescan = true;
+                None
+            }
+            Some(Err(oneshot::error::TryRecvError::Closed)) =>
+                Some((Err(std::io::ErrorKind::Interrupted.into()), None)),
+            None => None,
+        };
+        if let Some((result, proof)) = scan {
+            self.pending_viewer = None;
+            self.viewer_index = proof.filter(|index| Some(&index.scope) == self.viewer_scope(steam).as_ref());
+            match result {
+                Ok(Some((mut album, mut image, mut focus_new_clip))) => {
                     // A real receipt can outlive its pathname. Rejoin at the
                     // single delivery edge too, before scheduling output focus.
                     if focus_new_clip && (self.pending_recording_focus || self.pending_trim_focus)
@@ -6280,7 +6699,7 @@ impl Gallery {
                         }
                     }
                 }
-                Ok(Ok(None)) => {
+                Ok(None) => {
                     if self.asset_return_pending{
                         self.asset_return_pending = false;
                         if let Some(anchor) = self.asset_return.take() {
@@ -6352,6 +6771,7 @@ impl Gallery {
             && step == 0
             && page_step == 0
             && select_index.is_none()
+            && !force_rescan
         {
             return;
         }
@@ -6412,8 +6832,35 @@ impl Gallery {
             return;
         }
         let arrival = self.recording_arrival.take().filter(|_| passive && self.can_follow_recording_arrival());
+        let viewer_scope = self.viewer_scope(steam);
+        let destination = if front && !prepare && option_target.is_none() && returning.is_none()
+            && focus_clip.is_none() && !refocus && select_index.is_none()
+        {
+            if step == 0 && page_step == 0 {
+                previous_intent
+            } else {
+                self.album.as_ref().filter(|a| !a.names.is_empty()).map(|a| {
+                    let prior = previous_intent.as_ref().map_or(a.at, |d| d.index);
+                    let index = viewer_destination_index(prior, a.names.len(), step, page_step);
+                    ViewerDestination { index, origin: MediaD01Origin::capture(a, index) }
+                })
+            }
+        } else { None };
+        let fast = if !refresh && !force_rescan && !fresh && !switch && !tab_changed && !sort_changed {
+            destination.as_ref().and_then(|dest| {
+                let album = self.album.as_ref()?;
+                let index = self.viewer_index.as_ref()?;
+                if Some(&index.scope) != viewer_scope.as_ref() { return None; }
+                let shown = index.item(album, album.at)?;
+                if album.inspected != Some(shown.key.stamp) { return None; }
+                Some((shown, index.item(album, dest.index)?))
+            })
+        } else { None };
         let (tx, rx) = oneshot::channel::<Reply>();
         self.pending = Some(rx);
+        self.pending_viewer = if front {
+            viewer_scope.clone().map(|scope| PendingViewer { scope, destination: destination.clone() })
+        } else { None };
         self.pending_passive_scan = passive;
         self.pending_recording_focus = explicit.is_some() || arrival.is_some();
         self.pending_trim_focus = trim_stamp.is_some() && focus_clip.is_some();
@@ -6435,13 +6882,27 @@ impl Gallery {
             if tx.is_closed() || explicit.as_ref().is_some_and(|p| !p.live()) {
                 return;
             }
+            // Preemption is cooperative. An in-progress syscall can finish, but
+            // a retired request may not start the next read, process, or fallback.
+            let current = || !front || !tx.is_closed();
+            if let Some((shown, target)) = fast
+                && current() && shown.current()
+                && let Some(decoded) = target.decode(&current)
+                && shown.current() && current()
+            {
+                if tx.send(Reply::Adjacent(target, decoded)).is_ok() { ctx.request_repaint(); }
+                return;
+            }
+            if !current() { return; }
             let updated = snapshot.and_then(|mut a| {
                 a.upsert_trim(focus_clip.as_deref()?, trim_stamp?, id, order)?;
                 Some(a)
             });
+            let mut proof = None;
             let album = match updated.or(option_snapshot) {
                 Some(a) => Ok(Some(a)),
-                None => scan_filtered(&root, owner, id, shared, order, tab),
+                None => scan_filtered(&root, owner, id, shared, order, tab, viewer_scope, front, &current)
+                    .map(|album| album.map(|(a, p)| { proof = p; a })),
             };
             if tx.is_closed() {
                 return;
@@ -6518,6 +6979,15 @@ impl Gallery {
                         let (image, _) = a.load_gallery_selection(selected_origin.as_ref());
                         return (a, image, false);
                     }
+                    if let Some(target) = destination.as_ref() {
+                        // Rebuilt order is only a navigation hint. Exclude a
+                        // same-path replacement; an alternative must prove
+                        // its own version on the very opened source.
+                        let exact = target.origin.as_ref()
+                            .and_then(|origin| origin.exact_or_distinct(&a, target.index));
+                        let (image, _) = a.load_gallery_selection_while(exact.as_ref(), &current);
+                        return (a, image, false);
+                    }
                     // Passive refresh cannot re-arm a previously rejected
                     // replacement; a real new click still reaches the branch above.
                     if steam && passive && wanted.is_none() && !fresh && !switch && !tab_changed
@@ -6525,18 +6995,24 @@ impl Gallery {
                     {
                         let target = passive_origin.as_ref().and_then(|origin|
                             origin.exact_or_distinct(&a, prev_at));
-                        let (image, _) = a.load_gallery_selection(target.as_ref());
+                        let (image, _) = if front {
+                            a.load_gallery_selection_while(target.as_ref(), &current)
+                        } else { a.load_gallery_selection(target.as_ref()) };
                         return (a, image, false);
                     }
                     let target_path = wanted.and_then(|i| a.entry_path(i));
-                    let image=if refocus{a.load_current_nearby()}else{a.load_current()};
+                    let image=if refocus{a.load_current_nearby()}else if front {
+                        a.load_current_inner_while(
+                            |path, stamp| extract_or_load_clip_thumbnail_while(path, stamp, &current),
+                            false, &current)
+                    }else{a.load_current()};
                     let focus_new_clip=(refocus&&(a.inspected.is_some()||a.names.is_empty()))
                         ||(a.inspected.is_some()&&target_path.as_deref().is_some_and(verified_trim)
                             &&a.entry_path(a.at)==target_path);
                     (a, image, focus_new_clip)
                 })
             });
-            if tx.send(result).is_ok() {
+            if current() && tx.send(Reply::Scan(result, proof)).is_ok() {
                 ctx.request_repaint();
             }
             });
@@ -6644,6 +7120,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let visit_changed = gallery.preview_visit.replace(bp.page_focus_epoch)
         .is_some_and(|old| old != bp.page_focus_epoch);
     if visit_changed {
+        gallery.retire_viewer_preview();
+        gallery.viewer_index = None;
         gallery.crop = None;
         gallery.cloud_projection.clear();
     }
@@ -7462,6 +7940,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         if cloud.is_some() && (!steam_skin || !bp.media.cloud_viewer_current(f.app, id, same)
             || bp.media.steam_cloud_return.is_some_and(|plan| !plan.live_for(bp.page_focus_epoch)))
             || cloud.is_none() && same && bp.media.pending.is_none() && bp.media.texture.is_none()
+                && !bp.media.refresh
         {
             bp.media.close_fullscreen(&mut bp.focus);
             ui.ctx().request_repaint();
@@ -9732,6 +10211,166 @@ mod tests {
         assert!(!explicit_replay_delivery_admitted(true, true, false), "expired/revoked after worker");
         assert!(!explicit_replay_delivery_admitted(true, false, false));
         assert!(explicit_replay_delivery_admitted(false, false, false), "ordinary Gallery unchanged");
+    }
+
+    use super::{
+        Album, FileIdentity, Gallery, MediaD01Origin, MediaTab, PAGE_SIZE, PendingViewer, Reply,
+        SortOrder, ViewerDestination, ViewerDirs, ViewerIndex, ViewerScope, location, scan_filtered,
+        scan_filtered_while, viewer_destination_index, viewer_thumb_attempts,
+    };
+    use std::path::{Path, PathBuf};
+    use tokio::sync::oneshot;
+
+    fn w52_viewer_fixture(root: &Path) -> (PathBuf, Album, ViewerIndex) {
+        let scope = ViewerScope {
+            owner: 7, game: 42, root: root.to_owned(), login: 8, visit: 9, shared: false,
+            sort: SortOrder::Name, tab: MediaTab::Screenshots, publication: 11,
+        };
+        let path = location(root, scope.owner, scope.game).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            // Only file metadata participates in these fixtures. Never read a
+            // user's library and never call a real decoder or external tool.
+            std::fs::write(path.join(name), name.as_bytes()).unwrap();
+        }
+        let mut dirs = ViewerDirs { enabled: true, ..Default::default() };
+        let album = scan_filtered_while(root, scope.owner, scope.game, scope.shared, scope.sort,
+            scope.tab, None, None, &mut dirs, &|| true).unwrap().unwrap();
+        let index = ViewerIndex { scope, dirs, assets: Default::default(), receipt_dir: None };
+        (path, album, index)
+    }
+
+    #[test]
+    fn w52_viewer_adjacent_reuses_the_order_and_only_decodes_the_exact_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, album, index) = w52_viewer_fixture(tmp.path());
+        let pos = viewer_destination_index(0, album.names.len(), -1, 0);
+        let item = index.item(&album, pos).unwrap();
+        assert!(item.matches_album(&album));
+        let mut decoded = Vec::new();
+        let stamp = item.key.stamp;
+        let result = item.decode_with(&|| true, |name| {
+            decoded.push(name.to_owned());
+            (Some(FileIdentity(stamp.0, stamp.1)), Ok((None, stamp, None)))
+        });
+        assert!(matches!(result, Some(Ok((None, _, None)))));
+        assert_eq!(decoded, [std::ffi::OsString::from("c.png")]);
+        assert_eq!(viewer_destination_index(0, 0, 1, 1), 0);
+        assert_eq!(viewer_destination_index(0, PAGE_SIZE * 2, 0, -1), PAGE_SIZE);
+    }
+
+    #[test]
+    fn w52_viewer_adjacent_replaced_name_retreats_without_decoding_the_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, album, index) = w52_viewer_fixture(tmp.path());
+        let wanted = MediaD01Origin::capture(&album, 1).unwrap();
+        let item = index.item(&album, 1).unwrap();
+        std::fs::write(path.join("b.png"), b"replacement with a different stamp").unwrap();
+        assert!(item.decode_with(&|| true, |_| panic!("old ticket touched replacement")).is_none());
+        let (fresh, _) = scan_filtered(tmp.path(), 7, 42, false, SortOrder::Name,
+            MediaTab::Screenshots, None, true, &|| true).unwrap().unwrap();
+        let safe = wanted.exact_or_distinct(&fresh, 1).unwrap();
+        assert_ne!(safe.path, wanted.path);
+        assert!(safe.requested_index(&fresh).is_some());
+    }
+
+    #[test]
+    fn w52_viewer_adjacent_late_decode_cannot_survive_revoked_receiver_or_changed_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, album, index) = w52_viewer_fixture(tmp.path());
+        let item = index.item(&album, 1).unwrap();
+        let active = std::cell::Cell::new(true);
+        let stamp = item.key.stamp;
+        let fake = || (Some(FileIdentity(stamp.0, stamp.1)), Ok((None, stamp, None)));
+        assert!(item.decode_with(&|| active.get(), |_| { active.set(false); fake() }).is_none());
+        active.set(true);
+        assert!(item.decode_with(&|| active.get(), |_| {
+            std::fs::write(path.join("new.png"), b"directory revision").unwrap();
+            fake()
+        }).is_none());
+    }
+
+    #[test]
+    fn w52_viewer_admission_covers_visit_identity_projection_and_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, _, index) = w52_viewer_fixture(tmp.path());
+        let key = index.scope;
+        let mut g = Gallery {
+            scope: Some((key.owner,key.game,key.root.clone())), scope_login_epoch: key.login,
+            preview_visit: Some(key.visit), shared: key.shared, sort: key.sort, tab: key.tab,
+            recording_revision: key.publication, fullscreen: true, ..Default::default()
+        };
+        assert_eq!(g.viewer_scope(true).as_ref(), Some(&key));
+        assert_eq!(g.viewer_scope(false), None);
+        let (tx, rx) = oneshot::channel::<Reply>();
+        g.pending = Some(rx);
+        g.pending_viewer = Some(PendingViewer {
+            scope: key.clone(), destination: Some(ViewerDestination { index: 1, origin: None }),
+        });
+        let retired = g.retire_viewer_preview().unwrap().destination.unwrap();
+        assert_eq!(viewer_destination_index(retired.index, 3, -1, 0), 0);
+        assert!(tx.is_closed(), "B cannot install after A -> B -> A");
+        let (tx, rx) = oneshot::channel::<Reply>();
+        g.pending = Some(rx);
+        g.pending_viewer = Some(PendingViewer { scope: key.clone(), destination: None });
+        g.leave_fullscreen();
+        assert!(tx.is_closed());
+        let (tx, rx) = oneshot::channel::<Reply>();
+        g.pending = Some(rx);
+        g.pending_viewer = Some(PendingViewer { scope: key.clone(), destination: None });
+        assert!(g.observe_recording_revision(key.publication + 1));
+        assert!(tx.is_closed() && g.refresh);
+        assert_ne!(g.viewer_scope(true).as_ref(), Some(&key));
+        g.recording_revision = key.publication;
+        g.preview_visit = Some(key.visit + 1);
+        assert_ne!(g.viewer_scope(true).as_ref(), Some(&key));
+        g.preview_visit = Some(key.visit);
+        g.scope_login_epoch += 1;
+        assert_ne!(g.viewer_scope(true).as_ref(), Some(&key));
+        g.scope_login_epoch = key.login;
+        g.shared = !key.shared;
+        assert_ne!(g.viewer_scope(true).as_ref(), Some(&key));
+        g.shared = key.shared;
+        g.sort = SortOrder::Oldest;
+        assert_ne!(g.viewer_scope(true).as_ref(), Some(&key));
+        g.sort = key.sort;
+        g.tab = MediaTab::Clips;
+        assert_ne!(g.viewer_scope(true).as_ref(), Some(&key));
+    }
+
+    #[test]
+    fn w52_viewer_cancelled_cold_attempt_does_not_try_the_second_seek() {
+        let active = std::cell::Cell::new(true);
+        let mut tried = Vec::new();
+        assert!(!viewer_thumb_attempts(&|| active.get(), |seek, timeout| {
+            tried.push((seek.to_owned(), timeout.as_secs()));
+            active.set(false);
+            false
+        }));
+        assert_eq!(tried, [("0.5".to_owned(), 3)]);
+        assert!(!viewer_thumb_attempts(&|| false, |_, _| panic!("revoked before spawn")));
+        let mut tried = Vec::new();
+        assert!(viewer_thumb_attempts(&|| true, |seek, timeout| {
+            tried.push((seek.to_owned(), timeout.as_secs()));
+            seek == "0"
+        }));
+        assert_eq!(tried, [("0.5".to_owned(), 3), ("0".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn w52_viewer_revocation_interrupts_the_existing_scanner_not_a_second_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, _, _) = w52_viewer_fixture(tmp.path());
+        for i in 0..32 { std::fs::write(path.join(format!("synthetic-{i}.png")), b"fake").unwrap(); }
+        let calls = std::cell::Cell::new(0);
+        let current = || {
+            calls.set(calls.get() + 1);
+            calls.get() < 15
+        };
+        let result = scan_filtered_while(tmp.path(), 7, 42, false, SortOrder::Name,
+            MediaTab::Screenshots, None, None, &mut ViewerDirs::default(), &current);
+        assert!(matches!(result, Err(e) if e.kind() == std::io::ErrorKind::Interrupted));
+        assert_eq!(calls.get(), 15);
     }
 
     #[test]
