@@ -1,6 +1,59 @@
 //! Portable portion of the native Decky file picker contract.
 //! Linux scope/read-permission validation is still performed by the caller.
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+// Presentation receipts are scoped to one native picker visit and load.
+// No filesystem authority is conferred by a successful queue completion.
+#[derive(Default)]
+pub(super) struct PickerEpoch {
+    generation: u64,
+}
+impl PickerEpoch {
+    pub(super) fn next(&mut self) -> Option<u64> {
+        self.generation = self.generation.checked_add(1)?;
+        Some(self.generation)
+    }
+    pub(super) fn accepts(&self, ticket: u64) -> bool {
+        ticket != 0 && ticket == self.generation
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ObjectProof {
+    pub(super) mount: u64,
+    pub(super) device: u64,
+    pub(super) inode: u64,
+    pub(super) directory: bool,
+    // File changes invalidate a displayed selection; directory contents
+    // changing do not invent a new directory identity.
+    pub(super) file_stamp: Option<(u64, i64, i64, i64, i64)>,
+}
+
+pub(super) fn mount_point_for(table: &str, mount: u64) -> Option<PathBuf> {
+    if mount == 0 { return None; }
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = None;
+    for line in table.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let id = fields.next()?.parse::<u64>().ok()?;
+        let _parent = fields.next()?.parse::<u64>().ok()?;
+        let (major, minor) = fields.next()?.split_once(':')?;
+        major.parse::<u32>().ok()?;
+        minor.parse::<u32>().ok()?;
+        let root = fields.next()?;
+        let point = fields.next()?;
+        if id == 0 || !seen.insert(id) || !root.starts_with('/') || !point.starts_with('/') { return None; }
+        fields.next()?;
+        fields.by_ref().find(|f| *f == "-")?;
+        fields.next()?; fields.next()?; fields.next()?;
+        if fields.next().is_some() { return None; }
+        if id == mount {
+            selected = Some(PathBuf::from(point.replace("\\040", " ").replace("\\011", "\t")
+                .replace("\\012", "\n").replace("\\134", "\\")));
+        }
+    }
+    selected
+}
 
 /// Keep the pointer retired through release, even if the row layout becomes
 /// stable again while the same button stays down. Gamepad navigation keeps its
@@ -120,6 +173,25 @@ mod tests {
             allow_all_files: false,
             extensions: ext,
         }
+    }
+
+    #[test]
+    fn w52_picker_mount_proof_distinguishes_unmount_replacement_and_escaped_name() {
+        let old = r"1 0 8:1 / / rw - ext4 /dev/fake rw
+20 1 8:2 / /mnt/My\040Drive rw - ext4 /dev/fake rw";
+        let next = r"1 0 8:1 / / rw - ext4 /dev/fake rw
+21 1 8:2 / /mnt/My\040Drive rw - ext4 /dev/fake rw";
+        let path=PathBuf::from("/mnt/My Drive");
+        assert_eq!(mount_point_for(old,20),Some(path.clone()));
+        assert_eq!(mount_point_for(next,20),None);
+        assert_eq!(mount_point_for(next,21),Some(path));
+        assert_eq!(mount_point_for("1 0 8:1 / / rw - ext4 /dev/fake rw",20),None);
+        assert_eq!(mount_point_for(&format!("{next}\n{next}"),21),None);
+        assert_eq!(mount_point_for("21 1 invalid / /mnt/old rw - ext4 /dev/fake rw",21),None);
+        let mut visit=PickerEpoch::default();
+        let first=visit.next().unwrap();
+        let second=visit.next().unwrap();
+        assert!(!visit.accepts(first) && visit.accepts(second));
     }
 
     #[test]
