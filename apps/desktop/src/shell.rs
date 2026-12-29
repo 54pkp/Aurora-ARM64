@@ -2034,8 +2034,8 @@ pub(crate) fn painted_keyboard_rect(ctx: &egui::Context) -> Option<Rect> {
         .map(|(_, rect)| rect)
 }
 
-/// Actual paint only. Viewport and both frame/pass counters prevent a
-/// previous surface or another native window from reserving ROOT space.
+/// Actual paint only. Viewport and both frame/pass counters isolate surfaces
+/// within their lifetime; the input hook also retires recreated viewport IDs.
 #[derive(Clone, Copy)]
 struct ToastPaintFootprint {
     frame: u64,
@@ -2043,14 +2043,44 @@ struct ToastPaintFootprint {
     rect: Rect,
 }
 
-fn qam_panel_key(ctx: &egui::Context) -> egui::Id {
-    egui::Id::unique(("w50-painted-qam-panel", ctx.viewport_id()))
+fn qam_panel_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("w50-painted-qam-panel", viewport))
+}
+
+fn controller_notice_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("w50-protected-controller-row", viewport))
+}
+
+/// egui may remove a dead non-root viewport and later reuse its ID, resetting
+/// both counters while the Context's typed data survives. Retire only the
+/// incoming viewport's receipts at the actual start of every pass (including
+/// discarded paint passes), before that viewport can consume any old geometry.
+struct ToastPaintLifecycle;
+
+impl egui::plugin::Plugin for ToastPaintLifecycle {
+    fn debug_name(&self) -> &'static str {
+        "toast-paint-footprints"
+    }
+
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let qam = qam_panel_key(input.viewport_id);
+        let controller = controller_notice_key(input.viewport_id);
+        ctx.data_mut(|data| {
+            data.remove::<ToastPaintFootprint>(qam);
+            data.remove::<ToastPaintFootprint>(controller);
+        });
+    }
 }
 
 fn reserve_toast_paint_rect(ctx: &egui::Context, key: egui::Id, rect: Rect) {
     if !rect.is_finite() || !rect.is_positive() { return; }
     let rect = rect.intersect(ctx.content_rect());
     if !rect.is_finite() || !rect.is_positive() { return; }
+    // Register before the first publication. begin_pass takes a fresh plugin
+    // snapshot, so even the next layout pass of this frame retires this receipt.
+    if ctx.plugin_opt::<ToastPaintLifecycle>().is_none() {
+        ctx.add_plugin(ToastPaintLifecycle);
+    }
     let frame = ctx.cumulative_frame_nr();
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| {
@@ -2070,25 +2100,21 @@ fn current_toast_paint_rect(ctx: &egui::Context, key: egui::Id) -> Option<Rect> 
 }
 
 pub(crate) fn reserve_qam_panel_rect(ctx: &egui::Context, rect: Rect) {
-    reserve_toast_paint_rect(ctx, qam_panel_key(ctx), rect);
+    reserve_toast_paint_rect(ctx, qam_panel_key(ctx.viewport_id()), rect);
 }
 
 pub(crate) fn painted_qam_panel_rect(ctx: &egui::Context) -> Option<Rect> {
-    current_toast_paint_rect(ctx, qam_panel_key(ctx))
-}
-
-fn controller_notice_key(ctx: &egui::Context) -> egui::Id {
-    egui::Id::unique(("w50-protected-controller-row", ctx.viewport_id()))
+    current_toast_paint_rect(ctx, qam_panel_key(ctx.viewport_id()))
 }
 
 /// Called by the actual visible controller row painter, including unavailable
 /// rows which must not fabricate a focus response merely to avoid a notice.
 pub(crate) fn protect_visible_controller_row(ctx: &egui::Context, clipped: egui::Rect) {
-    reserve_toast_paint_rect(ctx, controller_notice_key(ctx), clipped);
+    reserve_toast_paint_rect(ctx, controller_notice_key(ctx.viewport_id()), clipped);
 }
 
 pub(crate) fn painted_controller_notice_row(ctx: &egui::Context) -> Option<Rect> {
-    current_toast_paint_rect(ctx, controller_notice_key(ctx))
+    current_toast_paint_rect(ctx, controller_notice_key(ctx.viewport_id()))
 }
 
 pub(crate) fn qam_notice_left_region(viewport: Rect, panel: Rect, gap: f32) -> Option<Rect> {
@@ -2444,6 +2470,79 @@ fn w50_toast_paint_receipts_isolate_same_context_viewports_and_retire_after_pass
         });
         out.textures_delta.clear();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w50_toast_paint_receipts_both_surfaces_retire_on_recreated_viewport() {
+    let ctx = egui::Context::default();
+    let root = egui::ViewportId::ROOT;
+    let other = egui::ViewportId::from_hash_of("w50-toast-recreated-viewport");
+    let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
+    let panel = Rect::from_min_max(egui::pos2(540.0, 0.0), egui::pos2(960.0, 500.0));
+    let row = Rect::from_min_max(egui::pos2(20.0, 350.0), egui::pos2(700.0, 430.0));
+    for (vp, paint) in [(root, false), (other, true), (root, false), (other, false)] {
+        let mut raw = egui::RawInput {
+            viewport_id: vp,
+            screen_rect: Some(view),
+            ..Default::default()
+        };
+        if vp != root {
+            raw.viewports.insert(vp, egui::ViewportInfo {
+                parent: Some(root), ..Default::default()
+            });
+        }
+        let mut out = ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx();
+            assert_eq!(ctx.viewport_id(), vp);
+            assert!(painted_qam_panel_rect(ctx).is_none());
+            assert!(painted_controller_notice_row(ctx).is_none());
+            if paint {
+                reserve_qam_panel_rect(ctx, panel);
+                protect_visible_controller_row(ctx, row);
+                assert_eq!(painted_qam_panel_rect(ctx), Some(panel));
+                assert_eq!(painted_controller_notice_row(ctx), Some(row));
+            }
+        });
+        out.textures_delta.clear();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w50_toast_paint_receipts_retire_across_actual_multipass_but_union_within_pass() {
+    let ctx = egui::Context::default();
+    ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+    let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
+    let panel = Rect::from_min_max(egui::pos2(540.0, 0.0), egui::pos2(960.0, 500.0));
+    let panel_suffix = Rect::from_min_max(egui::pos2(500.0, 20.0), egui::pos2(750.0, 480.0));
+    let row = Rect::from_min_max(egui::pos2(20.0, 350.0), egui::pos2(700.0, 430.0));
+    let mut passes = 0;
+    let mut out = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(view), ..Default::default()
+    }, |ui| {
+        let ctx = ui.ctx();
+        assert_eq!(ctx.current_pass_index(), passes);
+        assert!(painted_qam_panel_rect(ctx).is_none());
+        assert!(painted_controller_notice_row(ctx).is_none());
+        if passes == 0 {
+            reserve_qam_panel_rect(ctx, panel);
+            reserve_qam_panel_rect(ctx, panel_suffix);
+            protect_visible_controller_row(ctx, row);
+            assert_eq!(painted_qam_panel_rect(ctx), Some(panel.union(panel_suffix)));
+            assert_eq!(painted_controller_notice_row(ctx), Some(row));
+            ctx.request_discard("verify discarded toast paint receipts retire");
+        } else {
+            reserve_qam_panel_rect(ctx, panel_suffix);
+            assert_eq!(painted_qam_panel_rect(ctx), Some(panel_suffix));
+            assert!(painted_controller_notice_row(ctx).is_none());
+        }
+        passes += 1;
+    });
+    out.textures_delta.clear();
+    assert_eq!(passes, 2);
+    assert!(painted_qam_panel_rect(&ctx).is_none());
+    assert!(painted_controller_notice_row(&ctx).is_none());
 }
 
 #[cfg(test)]
