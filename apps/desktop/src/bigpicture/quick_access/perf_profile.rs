@@ -595,14 +595,15 @@ fn performance_scope_toggle(
 // Preserve the proportional rail, existing focus key and independent observed
 // Hz label. Only a settled same-scope gesture may edit a visible tick.
 fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
-    selected: FpsLimit, enabled: bool, refresh_mhz: Option<u32>) -> Option<FpsLimit> {
+    selected: FpsLimit, enabled: bool, refresh_mhz: Option<u32>,
+    idle_missing: Option<QamNominalMissing>) -> Option<FpsLimit> {
     let min = limits.first()?.as_u32()?;
     let max = limits.last()?.as_u32()?;
     let current = selected.as_u32()?;
     if min >= max { return None; }
     let item = qa_id("perf-profile-fps-limit");
     let title = t!("FPS limit");
-    let caption = fps_and_observed_refresh(selected, enabled, refresh_mhz);
+    let caption = fps_and_nominal_status(selected, enabled, refresh_mhz, idle_missing);
     let width = rows.span.span() + 2.0 * QAM_CONTENT_PAD_X * rows.s;
     let height = super::super::steam_ui::qam::performance::paired_performance_row_height(
         rows.ui.painter(), width, rows.s, title, &caption);
@@ -2952,6 +2953,59 @@ fn nominal_output_caption(mode: Option<&QamNominalOutputMode>) -> String {
         .unwrap_or_else(|| format!("{label}: {}", t!("Unknown")))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QamNominalMissing {
+    #[default]
+    Unknown,
+    Waiting,
+    NoManagedChannel,
+    NoUniqueOutput,
+    MissingMode,
+    Unavailable,
+}
+
+impl QamNominalMissing {
+    fn label(self) -> String {
+        match self {
+            Self::Unknown => t!("Unknown").into(),
+            Self::Waiting => t!("Checking…").into(),
+            Self::NoManagedChannel => t!("Unavailable").into(),
+            Self::NoUniqueOutput => format!("{} · {}", t!("Display"), t!("Not confirmed")),
+            Self::MissingMode => format!("{} · {}", t!("Display mode"), t!("Unknown")),
+            Self::Unavailable => t!("Not confirmed").into(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct QamNominalReadback {
+    mode: Option<QamNominalOutputMode>,
+    missing: QamNominalMissing,
+}
+
+impl QamNominalReadback {
+    fn missing(reason: QamNominalMissing) -> Self { Self { mode: None, missing: reason } }
+    fn caption(&self) -> String {
+        if self.mode.is_some() || self.missing == QamNominalMissing::Unknown {
+            return nominal_output_caption(self.mode.as_ref());
+        }
+        format!("{}: {}", t!("Display refresh rate"), self.missing.label())
+    }
+}
+
+// Only an idle native profile may pair a physical mode with its cap. An
+// unavailable/pending rate is not a frequency; do not append an invented Hz.
+fn fps_and_nominal_status(limit: FpsLimit, enabled: bool, refresh_mhz: Option<u32>,
+    idle_missing: Option<QamNominalMissing>) -> String {
+    if refresh_mhz.is_none() && let Some(reason) = idle_missing
+        && reason != QamNominalMissing::Unknown
+    {
+        let fps = if enabled { fps_limit_label(limit) } else { t!("Off").to_owned() };
+        return format!("{fps} ({})", reason.label());
+    }
+    fps_and_observed_refresh(limit, enabled, refresh_mhz)
+}
+
 // The completion time is a validity check, not the sample's age. The first
 // read in the worker is the conservative clock for this multi-property sample.
 const ARMADA_VALID: Duration = Duration::from_secs(15);
@@ -4435,7 +4489,7 @@ impl Panel {
     }
 
     fn current_panel_mode(&mut self, isolated: bool, scope: ProfileScope, active: Option<AppId>,
-        frame: &Frame<'_>, ctx: egui::Context) -> Option<QamNominalOutputMode> {
+        frame: &Frame<'_>, ctx: egui::Context) -> QamNominalReadback {
         let now = Instant::now();
         let live = !isolated && self.refresh_apply_pending.is_none() && self.store.scope_applies_live(scope, active);
         let observation_scope = live.then_some(PanelModeScope {
@@ -4449,22 +4503,37 @@ impl Panel {
         // has withdrawn its watched physical-output proof.
         self.panel_mode.sample = None;
         if !live {
-            return None;
+            return QamNominalReadback::default();
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
+            use crate::odin_sway::feedback::{self, NominalOutputReadback};
             let wake = super::current_wake_epoch();
+            let floor = self.panel_mode.refresh_observation_floor.unwrap_or(now);
             // Reuse the existing bounded, authenticated output worker and
             // event watch; do not start a parallel DSI-only GET_OUTPUTS.
-            crate::odin_sway::feedback::schedule_display_feedback(&ctx, wake);
+            feedback::schedule_nominal_output_feedback(&ctx, wake, floor);
             // The shared query may be scheduled two seconds apart. Maintain
             // the existing shorter QAM repaint cadence so a continuously open
             // drawer is not mistaken for a reopened view between samples.
             ctx.request_repaint_after(Duration::from_millis(650));
-            let current = crate::odin_sway::feedback::live_current_output_mode(wake)?;
-            if wake != super::current_wake_epoch() || current.observed_generation == 0 {
-                return None;
+            let readback = feedback::live_current_output_mode(wake, floor);
+            if wake != super::current_wake_epoch() {
+                return QamNominalReadback::missing(QamNominalMissing::Waiting);
             }
+            let current = match readback {
+                NominalOutputReadback::Current(current) if current.observed_generation != 0 => current,
+                NominalOutputReadback::Waiting | NominalOutputReadback::Current(_) =>
+                    return QamNominalReadback::missing(QamNominalMissing::Waiting),
+                NominalOutputReadback::NoManagedChannel =>
+                    return QamNominalReadback::missing(QamNominalMissing::NoManagedChannel),
+                NominalOutputReadback::NoUniqueOutput =>
+                    return QamNominalReadback::missing(QamNominalMissing::NoUniqueOutput),
+                NominalOutputReadback::MissingMode =>
+                    return QamNominalReadback::missing(QamNominalMissing::MissingMode),
+                NominalOutputReadback::Unavailable =>
+                    return QamNominalReadback::missing(QamNominalMissing::Unavailable),
+            };
             let now = Instant::now();
             // Preserve both exact broker query start and completion stamps,
             // never this paint/receive time. Keep the original view/floor gate.
@@ -4472,14 +4541,17 @@ impl Panel {
                 began: current.began, observed_at: current.observed_at,
                 mhz: Some(current.mode.refresh_mhz),
             }, now);
-            let mhz = self.observed_panel_refresh(scope, LiveProfileContext::from_state(&frame.app.state), now)?;
-            Some(QamNominalOutputMode { connector: current.mode.connector, mhz,
-                observed_generation: current.observed_generation })
+            let Some(mhz) = self.observed_panel_refresh(scope, LiveProfileContext::from_state(&frame.app.state), now) else {
+                return QamNominalReadback::missing(QamNominalMissing::Waiting);
+            };
+            QamNominalReadback { mode: Some(QamNominalOutputMode {
+                connector: current.mode.connector, mhz, observed_generation: current.observed_generation,
+            }), missing: QamNominalMissing::Unknown }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         {
             let _ = ctx;
-            None
+            QamNominalReadback::missing(QamNominalMissing::NoManagedChannel)
         }
     }
 
@@ -4944,16 +5016,17 @@ impl Panel {
                 // Idle may pair the sole physical display with the saved cap.
                 // Running: explicitly report nominal display Hz separately.
                 let refresh = if running.is_none() {
-                    output_mode.as_ref().map(|mode| mode.mhz)
+                    output_mode.mode.as_ref().map(|mode| mode.mhz)
                 } else { None };
-                output_mode_note = Some(nominal_output_caption(output_mode.as_ref()));
+                let idle_missing = running.is_none().then_some(output_mode.missing);
+                output_mode_note = Some(output_mode.caption());
                 let limits = finite_fps_limits();
                 let current = profile.fps_limit.as_u32().map(|_| profile.fps_limit);
                 let scope_key = fps_scope_key(scope);
                 let remembered = self.store.remembered_fps(active_app).or_else(|| self.last_limited_fps.get(&scope_key).copied());
                 let chosen = current.or(remembered).or_else(|| limits.last().copied());
                 if let Some(chosen) = chosen {
-                    if let Some(next) = paired_fps_slider(rows, step, &limits, chosen, current.is_some(), refresh) {
+                    if let Some(next) = paired_fps_slider(rows, step, &limits, chosen, current.is_some(), refresh, idle_missing) {
                         self.last_limited_fps.insert(scope_key, next);
                         if self.store.update_active(active_app, |p| p.fps_limit = next) {
                             changed = true;
@@ -7232,6 +7305,37 @@ mod w20_panel_mode_readback_tests {
         assert_eq!(panel.panel_mode.observed_mhz(at(1440)), Some(59_940));
         assert_eq!(panel.store.active_profile(app).fps_limit, FpsLimit::Fps24);
         assert_eq!(panel.store.active_profile(None).fps_limit, FpsLimit::Off);
+    }
+
+    #[test]
+    fn w52_qam_basic_restore_never_pairs_old_mode_and_off_uses_confirmed_new_mode() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut cache = PanelModeReadback::default();
+        let key = Some(scope(42, 3));
+        cache.begin_draw(key, at(0));
+        cache.accept(observe(at(0), at(10), Some(59_940)), at(10));
+        assert_eq!(cache.observed_mhz(at(10)), Some(59_940));
+        cache.begin_draw(None, at(20)); // actual basic view
+        cache.begin_draw(key, at(30)); // actual restored advanced view
+        cache.accept(observe(at(0), at(40), Some(59_940)), at(40));
+        assert_eq!(cache.observed_mhz(at(40)), None);
+        let waiting = fps_and_nominal_status(FpsLimit::Fps120, false, None, Some(QamNominalMissing::Waiting));
+        assert_eq!(waiting, format!("{} ({})", t!("Off"), t!("Checking…")));
+        assert!(!waiting.contains("59.94") && !waiting.contains("Hz"));
+        cache.accept(observe(at(31), at(45), Some(120_000)), at(45));
+        assert_eq!(fps_and_nominal_status(FpsLimit::Fps120, false, cache.observed_mhz(at(45)), None),
+            format!("{} (120 Hz)", t!("Off")));
+        assert_eq!(cache.observed_mhz(at(2045)), None);
+        for reason in [QamNominalMissing::NoManagedChannel, QamNominalMissing::NoUniqueOutput,
+            QamNominalMissing::MissingMode, QamNominalMissing::Unavailable] {
+            let caption = QamNominalReadback::missing(reason).caption();
+            assert!(!caption.contains("120 Hz") && !caption.contains("59.94 Hz"));
+            assert_ne!(caption, QamNominalReadback::missing(QamNominalMissing::Waiting).caption());
+        }
+        // A running game's cap never borrows this nominal mode or idle status.
+        assert_eq!(fps_and_nominal_status(FpsLimit::Fps120, true, None, None),
+            fps_and_observed_refresh(FpsLimit::Fps120, true, None));
     }
 
     #[test]
@@ -10856,7 +10960,7 @@ mod tests {
                         active: true, place: Place::Page, open_style: true,
                     };
                     next = paired_fps_slider(&mut rows, Step { item: Some(item), delta },
-                        limits, FpsLimit::Fps90, enabled, Some(119_880));
+                        limits, FpsLimit::Fps90, enabled, Some(119_880), None);
                     bar = rows.ui.ctx().data(|d| d.get_temp::<qa::QamPerfEditGate>(qa::qam_perf_edit_key()))
                         .and_then(|gate| gate.current.and_then(|frame| frame.fps.map(|paint| paint.bar)));
                     let _ = qa::end_qam_perf_edits(rows.ui.ctx());
@@ -10947,7 +11051,7 @@ mod tests {
                 };
                 if !basic {
                     next = paired_fps_slider(&mut rows, Step { item: Some(item), delta },
-                        &limits, selected, true, Some(119_880));
+                        &limits, selected, true, Some(119_880), None);
                     if let Some(saved) = next.filter(|_| save) {
                         remember_fps_rail_edit(rows.ui.ctx(), saved);
                     }
@@ -11033,7 +11137,7 @@ mod tests {
                 };
                 if !basic {
                     result = paired_fps_slider(&mut rows, Step { item: Some(item), delta },
-                        &limits, selected, true, Some(119_880));
+                        &limits, selected, true, Some(119_880), None);
                     if let Some(saved) = result { remember_fps_rail_edit(rows.ui.ctx(), saved); }
                 }
                 let _ = qa::end_qam_perf_edits(rows.ui.ctx());

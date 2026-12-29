@@ -158,6 +158,41 @@ fn current_output_mode(data: &Value) -> Option<CurrentOutputMode> {
     Some(CurrentOutputMode { connector: name.to_owned(), width_px, height_px, refresh_mhz: refresh_mhz? })
 }
 
+/// Negative nominal-mode evidence is distinct from a failed query. Only a
+/// complete, explicitly classified topology can say why no Hz is available.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MissingNominalMode {
+    NoUniqueOutput,
+    MissingMode { connector: String, node_id: Option<u64> },
+}
+
+fn missing_nominal_mode(data: &Value) -> Option<MissingNominalMode> {
+    let outputs = data.as_array()?;
+    // A malformed or unknown lifecycle is not proof of a missing output.
+    if outputs.iter().any(|o| o["active"].as_bool().is_none()) { return None; }
+    let mut active = outputs.iter().filter(|o| o["active"] == true);
+    let Some(selected) = active.next() else { return Some(MissingNominalMode::NoUniqueOutput); };
+    if active.next().is_some() { return Some(MissingNominalMode::NoUniqueOutput); }
+    if !selected["power"].as_bool()? { return Some(MissingNominalMode::NoUniqueOutput); }
+    let name = selected["name"].as_str().filter(|name| sane_output_name(name))?;
+    if !["DSI-", "eDP-", "DP-", "HDMI-", "DVI-", "VGA-"].iter().any(|p| name.starts_with(p))
+        || outputs.iter().filter(|o| o["name"].as_str() == Some(name)).count() != 1
+    { return Some(MissingNominalMode::NoUniqueOutput); }
+    if current_mode_fields(selected).and_then(|(_, _, rate)| rate).is_none() {
+        return Some(MissingNominalMode::MissingMode { connector: name.to_owned(),
+            node_id: selected.get("id").and_then(Value::as_u64) });
+    }
+    None
+}
+
+fn joined_missing_nominal_mode(before: &Value, after: &Value,
+    before_ns: u64, after_ns: u64, floor_ns: u64) -> Option<MissingNominalMode> {
+    if after_ns < before_ns || before_ns < floor_ns { return None; }
+    let first = missing_nominal_mode(before)?;
+    let second = missing_nominal_mode(after)?;
+    (first == second).then_some(second)
+}
+
 /// Displayed physical axis order for the Properties resolution readout only.
 /// Keep CurrentOutputMode in native KMS order for every other consumer.
 fn property_display_size(data: &Value) -> Option<(u32, u32)> {
@@ -553,6 +588,11 @@ struct ScopedDisplayReceipt {
     direct_expires: Option<std::time::Instant>,
 }
 
+enum ScopedDisplayQuery {
+    Observed(ScopedDisplayReceipt),
+    Missing { connection: SocketInstance, reason: MissingNominalMode },
+}
+
 /// A subscription ACK from the same verified process and socket inode as the
 /// query. The time floor retires observations from before an OUTPUT event.
 #[derive(Clone, Debug)]
@@ -661,6 +701,28 @@ impl LiveDisplayFeedback {
     }
 }
 
+/// Negative evidence has no positive output authority. Its watch/sequence
+/// and query-start floor still require the exact authenticated scope.
+struct MissingNominalReceipt<P = super::recording_scope::ManagedPeer> {
+    scope: DisplayScope,
+    request: u64,
+    context_revision: u64,
+    watch: DisplayWatch<P>,
+    began: std::time::Instant,
+    received: std::time::Instant,
+    reason: MissingNominalMode,
+}
+
+impl<P: PartialEq> MissingNominalReceipt<P> {
+    fn current(&self, scope: &DisplayScope, request: u64, revision: u64, watch: Option<&DisplayWatch<P>>,
+        after: std::time::Instant, now: std::time::Instant) -> Option<&MissingNominalMode> {
+        (&self.scope == scope && self.request == request && self.context_revision == revision
+            && watch == Some(&self.watch) && !*self.watch.retired.borrow()
+            && self.began >= after && now.checked_duration_since(self.received).is_some_and(|age| age < DISPLAY_TTL))
+            .then_some(&self.reason)
+    }
+}
+
 #[derive(Default)]
 struct FeedbackCache {
     scope: Option<DisplayScope>,
@@ -679,6 +741,10 @@ struct FeedbackCache {
     pending: Option<DisplayTicket>,
     next_due: Option<std::time::Instant>,
     failures: u32,
+    // A requested QAM observation floor is not a new output authority. The
+    // same bounded shared worker fulfils all requests for this scope.
+    nominal_after: Option<std::time::Instant>,
+    missing_nominal: Option<MissingNominalReceipt>,
 }
 
 impl FeedbackCache {
@@ -687,12 +753,14 @@ impl FeedbackCache {
         // normally (or reach its existing timeout); its receipt cannot publish.
         // Saturation permanently fails closed instead of reusing a revision.
         self.context_revision = self.context_revision.saturating_add(1);
+        self.missing_nominal = None;
     }
 
     fn observe_scope(&mut self, scope: &DisplayScope, now: std::time::Instant) {
         if self.scope.as_ref() == Some(scope) { return; }
         self.invalidate_context();
         self.scope = Some(scope.clone());
+        self.nominal_after = None;
         self.scope_floor_ns = monotonic_ns().unwrap_or(u64::MAX);
         self.mode_hint = None;
         self.mode_hint_at = None;
@@ -726,6 +794,24 @@ impl FeedbackCache {
         self.failures = 0;
     }
 
+    fn request_nominal_after(&mut self, scope: &DisplayScope, after: std::time::Instant, now: std::time::Instant) {
+        self.observe_scope(scope, now);
+        if after > now || self.nominal_after.is_some_and(|previous| after <= previous) { return; }
+        self.nominal_after = Some(after);
+        self.expedite_nominal_after(now);
+    }
+
+    fn expedite_nominal_after(&mut self, now: std::time::Instant) {
+        if self.pending.is_some() || self.failures != 0 { return; }
+        let (Some(after), Some(accepted)) = (self.nominal_after, self.accepted.as_ref()) else { return; };
+        if accepted.began >= after { return; }
+        // A successful but pre-visit observation may advance the normal TTL
+        // deadline once; never bypass a failure retry, event debounce, or an
+        // in-flight query. Rapid reopens still obey the minimum spacing.
+        let due = now.max(accepted.received + DISPLAY_RETRY_MIN);
+        self.next_due = Some(self.next_due.map_or(due, |old| old.min(due)));
+    }
+
     fn begin(&mut self, scope: &DisplayScope, now: std::time::Instant) -> Option<DisplayTicket> {
         self.observe_scope(scope, now);
         // External selector observations expire when that view closes; stale
@@ -756,11 +842,13 @@ impl FeedbackCache {
             scope: scope.clone(), mode_hint: self.mode_hint.clone(), watch: self.watch.clone(), floor_ns, began: now };
         self.pending = Some(ticket.clone());
         self.accepted = None;
+        self.missing_nominal = None;
         Some(ticket)
     }
 
     fn failed(&mut self, now: std::time::Instant) {
         self.accepted = None;
+        self.missing_nominal = None;
         self.failures = self.failures.saturating_add(1);
         let exponent = self.failures.saturating_sub(1).min(4);
         let delay = (DISPLAY_RETRY_MIN * (1u32 << exponent)).min(DISPLAY_RETRY_MAX);
@@ -827,6 +915,26 @@ impl FeedbackCache {
             observed_generation: self.observed_generation, began: ticket.began, received: now, receipt });
         self.failures = 0;
         self.next_due = Some(next_due);
+        // A query already underway at view entry may finish successfully
+        // for other consumers, but cannot satisfy the newer QAM floor.
+        self.expedite_nominal_after(now);
+    }
+
+    fn finish_missing_nominal(&mut self, ticket: &DisplayTicket, now: std::time::Instant,
+        connection: SocketInstance, reason: MissingNominalMode) {
+        if self.pending.as_ref() != Some(ticket) { return; }
+        self.pending = None;
+        if self.context_revision == u64::MAX || self.context_revision != ticket.context_revision
+            || self.scope.as_ref() != Some(&ticket.scope) || self.mode_hint != ticket.mode_hint
+            || self.watch != ticket.watch { return; }
+        let Some(watch) = ticket.watch.as_ref() else { self.failed(now); return; };
+        if now.saturating_duration_since(ticket.began) >= DISPLAY_PENDING_LIMIT
+            || *watch.retired.borrow() || watch.connection != connection || ticket.mode_hint.is_some()
+        { self.failed(now); return; }
+        // No positive mode/HDR/flip can be obtained from this result.
+        self.failed(now);
+        self.missing_nominal = Some(MissingNominalReceipt { scope: ticket.scope.clone(), request: ticket.request,
+            context_revision: ticket.context_revision, watch: watch.clone(), began: ticket.began, received: now, reason });
     }
 
     fn current_receipt(&self, scope: &DisplayScope, now: std::time::Instant) -> Option<&AcceptedDisplay> {
@@ -891,6 +999,24 @@ impl FeedbackCache {
             observed_at: accepted.received,
         })
     }
+
+    fn nominal_status(&self, scope: &DisplayScope, after: std::time::Instant,
+        now: std::time::Instant) -> NominalOutputReadback {
+        use NominalOutputReadback::*;
+        if scope.connection.is_none() { return NoManagedChannel; }
+        if self.scope.as_ref() != Some(scope) || self.pending.is_some() { return Waiting; }
+        if let Some(mode) = self.current_mode_with_watch(scope, now, self.watch.as_ref()) {
+            return if mode.began >= after { Current(mode) } else { Waiting };
+        }
+        if self.mode_hint.is_none() && let Some(reason) = self.missing_nominal.as_ref().and_then(|receipt|
+            receipt.current(scope, self.seq, self.context_revision, self.watch.as_ref(), after, now)) {
+            return match reason {
+                MissingNominalMode::NoUniqueOutput => NoUniqueOutput,
+                MissingNominalMode::MissingMode { .. } => MissingMode,
+            };
+        }
+        if self.failures != 0 { Unavailable } else { Waiting }
+    }
 }
 
 /// A read-only sample of the broker's exact unique powered output mode.
@@ -902,6 +1028,19 @@ pub(crate) struct ObservedCurrentOutputMode {
     pub(crate) observed_generation: u64,
     pub(crate) began: std::time::Instant,
     pub(crate) observed_at: std::time::Instant,
+}
+
+/// Only authenticated bracketed absence can distinguish an unusable topology
+/// from a unique display with missing mode metadata; transport/cache misses
+/// are not negative topology evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NominalOutputReadback {
+    Current(ObservedCurrentOutputMode),
+    Waiting,
+    NoManagedChannel,
+    NoUniqueOutput,
+    MissingMode,
+    Unavailable,
 }
 
 static DISPLAY_FEEDBACK: std::sync::LazyLock<std::sync::Mutex<FeedbackCache>> =
@@ -919,10 +1058,11 @@ pub(crate) fn live_display_feedback(wake: u64) -> LiveDisplayFeedback {
 
 /// Passive same-scope read: no additional IPC, hardware or process inspection.
 /// The existing worker/watch, peer checks and output retirement own freshness.
-pub(crate) fn live_current_output_mode(wake: u64) -> Option<ObservedCurrentOutputMode> {
-    let scope = display_scope(wake)?;
-    let cache = DISPLAY_FEEDBACK.try_lock().ok()?;
-    cache.current_mode_with_watch(&scope, std::time::Instant::now(), cache.watch.as_ref())
+pub(crate) fn live_current_output_mode(wake: u64, after: std::time::Instant) -> NominalOutputReadback {
+    let Some(scope) = display_scope(wake) else { return NominalOutputReadback::NoManagedChannel; };
+    if scope.connection.is_none() { return NominalOutputReadback::NoManagedChannel; }
+    let Ok(cache) = DISPLAY_FEEDBACK.try_lock() else { return NominalOutputReadback::Waiting; };
+    cache.nominal_status(&scope, after, std::time::Instant::now())
 }
 
 /// Current read-only subscription and the private foreground Wayland observer
@@ -1068,7 +1208,12 @@ fn deliver_display_work(work: DisplayWork) -> Result<(), DisplayWork> {
                         }.await;
                         let now = std::time::Instant::now();
                         if let Ok(mut cache) = DISPLAY_FEEDBACK.lock() {
-                            cache.finish(&work.ticket, now, receipt);
+                            match receipt {
+                                Some(ScopedDisplayQuery::Observed(receipt)) => cache.finish(&work.ticket, now, Some(receipt)),
+                                Some(ScopedDisplayQuery::Missing { connection, reason }) =>
+                                    cache.finish_missing_nominal(&work.ticket, now, connection, reason),
+                                None => cache.finish(&work.ticket, now, None),
+                            }
                         }
                         work.repaint.request_repaint();
                     }
@@ -1103,9 +1248,21 @@ pub(crate) fn observe_display_mode_hint(wake: u64, generation: u64, connector: &
 /// finite read time and bounded failure backoff. A stale request can never
 /// publish a result after its scope/sequence changes.
 pub(crate) fn schedule_display_feedback(ctx: &egui::Context, wake: u64) {
+    schedule_display_feedback_inner(ctx, wake, None);
+}
+
+/// Same worker and bounded mailbox, with a view's minimum query-start stamp.
+/// A blocked cache/mailbox follows the existing retry path, not a second query.
+pub(crate) fn schedule_nominal_output_feedback(ctx: &egui::Context, wake: u64, after: std::time::Instant) {
+    schedule_display_feedback_inner(ctx, wake, Some(after));
+}
+
+fn schedule_display_feedback_inner(ctx: &egui::Context, wake: u64, after: Option<std::time::Instant>) {
     let Some(scope) = display_scope(wake) else { return; };
+    if after.is_some() && scope.connection.is_none() { return; }
     let now = std::time::Instant::now();
     let ticket = if let Ok(mut cache) = DISPLAY_FEEDBACK.try_lock() {
+        if let Some(after) = after { cache.request_nominal_after(&scope, after, now); }
         let ticket = cache.begin(&scope, now);
         let delay = cache.pending.as_ref().map(|p| (p.began + DISPLAY_PENDING_LIMIT).saturating_duration_since(now))
             .or_else(|| cache.next_due.map(|due| due.saturating_duration_since(now)))
@@ -1303,13 +1460,13 @@ impl Request {
         DisplayConnection { socket: self.socket.clone(), pid: self.pid }
     }
 
-    async fn read_scoped_display(self, ticket: &DisplayTicket) -> Option<ScopedDisplayReceipt> {
+    async fn read_scoped_display(self, ticket: &DisplayTicket) -> Option<ScopedDisplayQuery> {
         if self.demo { return None; }
         let watch = ticket.watch.as_ref()?;
         let peer = super::recording_scope::ManagedPeer::current()?;
         let instance = socket_instance(&self.socket)?;
         if *watch.retired.borrow() { return None; }
-        let (mut observation, direct_expires) = timeout(Duration::from_millis(400), async {
+        let result = timeout(Duration::from_millis(400), async {
             let mut socket = UnixStream::connect(&self.socket).await.ok()?;
             let credential = socket.peer_cred().ok()?;
             if credential.pid() != Some(self.pid) || credential.uid() != unsafe { libc::geteuid() } {
@@ -1325,16 +1482,26 @@ impl Request {
             let before_ns = monotonic_ns()?;
             let after = ipc::outputs(&mut socket).await.ok()?;
             let after_ns = monotonic_ns()?;
-            timed_display_observation(&before, &after, before_ns, after_ns,
-                ticket.floor_ns, std::time::Instant::now())
+            if let Some((observation, direct_expires)) = timed_display_observation(&before, &after,
+                before_ns, after_ns, ticket.floor_ns, std::time::Instant::now()) {
+                Some(ScopedDisplayQuery::Observed(ScopedDisplayReceipt {
+                    connection: instance.clone(), observation, direct_expires,
+                }))
+            } else {
+                let reason = joined_missing_nominal_mode(&before, &after, before_ns, after_ns, ticket.floor_ns)?;
+                Some(ScopedDisplayQuery::Missing { connection: instance.clone(), reason })
+            }
         }).await.ok().flatten()?;
         if super::recording_scope::ManagedPeer::current().as_ref() != Some(&peer)
-            || socket_instance(&self.socket).as_ref() != Some(&instance)
+            || socket_instance(&self.socket).as_ref() != Some(&instance) || *watch.retired.borrow()
         { return None; }
-        if direct_expires.is_none_or(|expires| std::time::Instant::now() >= expires) {
-            observation.direct_scanout = None;
+        let mut result = result;
+        if let ScopedDisplayQuery::Observed(receipt) = &mut result {
+            if receipt.direct_expires.is_none_or(|expires| std::time::Instant::now() >= expires) {
+                receipt.observation.direct_scanout = None;
+            }
         }
-        Some(ScopedDisplayReceipt { connection: instance, observation, direct_expires })
+        Some(result)
     }
 
     pub(crate) async fn read_summary(self) -> Option<OutputSummary> {
@@ -2100,6 +2267,106 @@ mod tests {
         cache.observe_scope(&other, due);
         assert!(cache.current_mode_with_watch(&scope, due, Some(&new_watch)).is_none());
         assert!(cache.current_mode_with_watch(&other, due, Some(&new_watch)).is_none());
+    }
+
+    #[test]
+    fn w52_qam_nominal_floor_coalesces_and_preserves_failure_backoff() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let scope = fixture_scope(7, 41);
+        let other = fixture_scope(8, 42);
+        let old = fixture_receipt(&fixture_output("DSI-1", Some(false), 1920, 59_940), 10);
+        let refreshed = fixture_receipt(&fixture_output("DSI-1", Some(false), 1920, 120_000), 10);
+        let (watch, _) = DisplayWatch::acknowledged(41u32, old.connection.clone(), 10);
+        let mut cache = FeedbackCache::default();
+        let first = cache.begin(&scope, at(0)).unwrap();
+        cache.finish(&first, at(20), Some(old.clone()));
+        assert_eq!(cache.current_mode_with_watch(&scope, at(20), Some(&watch)).unwrap().mode.refresh_mhz, 59_940);
+        assert_eq!(cache.next_due, Some(at(20) + DISPLAY_TTL));
+        // A restored advanced visit asks for a new query, not the old value.
+        let restored = at(100);
+        cache.request_nominal_after(&scope, restored, restored);
+        let due = at(20) + DISPLAY_RETRY_MIN;
+        assert_eq!(cache.next_due, Some(due));
+        assert!(cache.begin(&scope, at(101)).is_none());
+        let second = cache.begin(&scope, due).unwrap();
+        assert!(second.began >= restored);
+        let reopened = due + Duration::from_millis(1);
+        cache.request_nominal_after(&scope, restored, due);
+        cache.request_nominal_after(&scope, reopened, reopened);
+        assert!(cache.begin(&scope, reopened).is_none());
+        let done = due + Duration::from_millis(20);
+        cache.finish(&second, done, Some(old));
+        let third_due = done + DISPLAY_RETRY_MIN;
+        assert_eq!(cache.next_due, Some(third_due));
+        let third = cache.begin(&scope, third_due).unwrap();
+        assert!(third.began >= reopened);
+        cache.finish(&third, third_due, Some(refreshed));
+        let current = cache.current_mode_with_watch(&scope, third_due, Some(&watch)).unwrap();
+        assert_eq!((current.mode.refresh_mhz, current.began), (120_000, third_due));
+        let regular = cache.next_due;
+        cache.request_nominal_after(&scope, reopened, third_due);
+        assert_eq!(cache.next_due, regular, "same floor is already fulfilled");
+        assert!(cache.current_mode_with_watch(&scope, third_due + DISPLAY_TTL, Some(&watch)).is_none());
+
+        // Failure or bounded-mailbox rejection must not spin on new visits.
+        let fourth_due = third_due + DISPLAY_RETRY_MIN;
+        cache.request_nominal_after(&scope, fourth_due, fourth_due);
+        let fourth = cache.begin(&scope, fourth_due).unwrap();
+        cache.finish(&fourth, fourth_due, None);
+        let retry = cache.next_due.unwrap();
+        let next_floor = fourth_due + Duration::from_millis(1);
+        cache.request_nominal_after(&scope, next_floor, next_floor);
+        assert_eq!(cache.next_due, Some(retry));
+        assert_eq!(cache.nominal_status(&scope, next_floor, next_floor), NominalOutputReadback::Unavailable);
+        assert!(cache.begin(&scope, next_floor).is_none());
+        watch.retired.send_replace(true);
+        assert!(cache.current_mode_with_watch(&scope, retry, Some(&watch)).is_none());
+        cache.observe_scope(&other, retry);
+        assert_eq!(cache.nominal_after, None);
+        assert_eq!(cache.nominal_status(&scope, restored, retry), NominalOutputReadback::Waiting);
+        let no_channel = DisplayScope { connection: None, ..other };
+        assert_eq!(cache.nominal_status(&no_channel, restored, retry), NominalOutputReadback::NoManagedChannel);
+    }
+
+    #[test]
+    fn w52_qam_negative_nominal_reason_requires_matching_brackets_watch_and_age() {
+        let now = std::time::Instant::now();
+        let p = fixture_output("DSI-1", Some(false), 1920, 120_000);
+        let receipt = fixture_receipt(&p, 10);
+        let mut dual = p.clone();
+        dual.as_array_mut().unwrap().push(fixture_output("DP-1", Some(false), 1920, 59_940)[0].clone());
+        let mut missing = p.clone();
+        missing[0]["current_mode"]["refresh"] = Value::Null;
+        let reason = MissingNominalMode::MissingMode { connector: "DSI-1".into(), node_id: Some(17) };
+        assert_eq!(joined_missing_nominal_mode(&missing, &missing, 11, 12, 10), Some(reason.clone()));
+        assert_eq!(joined_missing_nominal_mode(&dual, &dual, 11, 12, 10), Some(MissingNominalMode::NoUniqueOutput));
+        for (a, b, t0, t1, floor) in [
+            (&p, &missing, 11, 12, 10), (&missing, &dual, 11, 12, 10),
+            (&missing, &missing, 9, 12, 10), (&missing, &missing, 12, 11, 10),
+        ] { assert!(joined_missing_nominal_mode(a, b, t0, t1, floor).is_none()); }
+        let mut malformed = p.clone();
+        malformed[0]["active"] = Value::Null;
+        assert!(joined_missing_nominal_mode(&malformed, &malformed, 11, 12, 10).is_none());
+        let mut replaced = missing.clone();
+        replaced[0]["id"] = json!(18);
+        assert!(joined_missing_nominal_mode(&missing, &replaced, 11, 12, 10).is_none());
+
+        let scope = fixture_scope(7, 41);
+        let other = fixture_scope(8, 42);
+        let (watch, _) = DisplayWatch::acknowledged(41u32, receipt.connection.clone(), 10);
+        let (replacement, _) = DisplayWatch::acknowledged(41u32, receipt.connection.clone(), 10);
+        let negative = MissingNominalReceipt { scope: scope.clone(), request: 2, context_revision: 3,
+            watch: watch.clone(), began: now, received: now, reason: reason.clone() };
+        assert_eq!(negative.current(&scope, 2, 3, Some(&watch), now, now), Some(&reason));
+        assert!(negative.current(&scope, 2, 3, Some(&watch), now, now + DISPLAY_TTL).is_none());
+        assert!(negative.current(&scope, 2, 3, Some(&watch), now + Duration::from_millis(1), now).is_none());
+        assert!(negative.current(&scope, 3, 3, Some(&watch), now, now).is_none());
+        assert!(negative.current(&scope, 2, 4, Some(&watch), now, now).is_none());
+        assert!(negative.current(&other, 2, 3, Some(&watch), now, now).is_none());
+        assert!(negative.current(&scope, 2, 3, Some(&replacement), now, now).is_none());
+        watch.retired.send_replace(true);
+        assert!(negative.current(&scope, 2, 3, Some(&watch), now, now).is_none());
     }
 
     #[test]
