@@ -1268,8 +1268,11 @@ pub mod local {
     }
 
     /// V1 supports exact PICS category IDs, language keys and installation
-    /// state. OR within each field, AND between nonempty fields. A missing fact
-    /// is not a negative observation. Unknown schema versions fail on load.
+    /// state. OR within each field, AND between nonempty fields.
+    /// V2 is explicitly created from the native Library filter: all selected
+    /// categories must match, with one language and one install scope at most.
+    /// The same serialized fields retain V1 semantics; never migrate it.
+    /// Missing facts are not negative observations; unknown versions fail.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
     pub enum FacetInstall { Local, NotInstalled }
 
@@ -1300,8 +1303,18 @@ pub mod local {
             rule.validate()?;
             Ok(rule)
         }
+        /// Persist the native library's AND-category semantics without
+        /// changing any previously saved V1 (OR-category) rules.
+        pub fn new_library(categories: BTreeSet<u32>, install: BTreeSet<FacetInstall>,
+            languages: BTreeSet<String>) -> Result<Self, Error> {
+            let rule = Self { version: 2, categories, install,
+                languages: languages.into_iter().map(|s| s.trim().to_ascii_lowercase()).collect() };
+            rule.validate()?;
+            Ok(rule)
+        }
         fn validate(&self) -> Result<(), Error> {
-            if self.version != 1 || self.categories.len() > 128 || self.languages.len() > 64
+            if !matches!(self.version, 1 | 2) || self.categories.len() > 128 || self.languages.len() > 64
+                || (self.version == 2 && (self.install.len() > 1 || self.languages.len() > 1))
                 || self.categories.contains(&0)
                 || self.languages.iter().any(|s| s.is_empty() || s.len() > 64
                     || !s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c,b'_'|b'-')))
@@ -1320,9 +1333,17 @@ pub mod local {
                 self.install_matches(Some(l.unwrap_or(lv)),Some(r.unwrap_or(rv)))))
         }
         fn metadata_matches(&self, facts: &FacetFacts) -> bool {
-            (self.categories.is_empty() || facts.categories.iter().any(|c| self.categories.contains(c)))
-                && (self.languages.is_empty() || facts.languages.iter().any(|l|
-                    self.languages.iter().any(|w| w.eq_ignore_ascii_case(l))))
+            match self.version {
+                1 => (self.categories.is_empty() || facts.categories.iter().any(|c| self.categories.contains(c)))
+                    && (self.languages.is_empty() || facts.languages.iter().any(|l|
+                        self.languages.iter().any(|w| w.eq_ignore_ascii_case(l)))),
+                // Match Gap16's actual native predicate, including trimmed
+                // catalog language values. Never broaden a V2 category set.
+                2 => self.categories.iter().all(|c| facts.categories.contains(c))
+                    && (self.languages.is_empty() || facts.languages.iter().any(|l|
+                        self.languages.iter().any(|w| w.eq_ignore_ascii_case(l.trim())))),
+                _ => false,
+            }
         }
         fn install_matches(&self, local: Option<bool>, remote: Option<bool>) -> bool {
             self.install.is_empty() || self.install.iter().any(|i| match i {
@@ -1342,7 +1363,7 @@ pub mod local {
             for (member, facts) in rows {
                 if !member.valid(owner) || matches!(member, Member::Legacy(_)) || !seen.insert(member)
                 { return Err(Error::Stale); }
-                // V1 has no shortcut metadata provider. A recycled AppID
+                // Neither version has a shortcut metadata provider. A recycled AppID
                 // must not transfer a Steam row's facts to a different member.
                 if matches!(member, Member::Steam(_)) && self.matches(facts) {
                     members.insert(member.clone());
@@ -2056,13 +2077,58 @@ pub mod local {
             let persisted=serde_json::to_vec(&next).unwrap();
             assert_eq!(Shelf::decode(41,Ok(persisted)).unwrap(),next);
             let mut bad=next.clone();
-            bad.facet_rules.get_mut(&id).unwrap().version=2;
+            bad.facet_rules.get_mut(&id).unwrap().version=3;
             assert!(Shelf::decode(41,Ok(serde_json::to_vec(&bad).unwrap())).is_err());
             next.title_rules.insert(id,TitleRule::new("Cat").unwrap());
             assert!(Shelf::decode(41,Ok(serde_json::to_vec(&next).unwrap())).is_err());
             assert!(FacetRule::new(Default::default(),Default::default(),Default::default()).is_err());
             // No production account paths or installs touched in this fixture.
             assert!(shelf.facet_rule(id).is_none());
+        }
+
+        #[test]
+        fn w52_library_facet_v2_roundtrip_preserves_v1_and_distinguishes_empty_predicates() {
+            let categories = [2, 29].into();
+            let install = [FacetInstall::Local].into();
+            let language = ["schinese".to_owned()].into();
+            let v1 = FacetRule::new(categories, install, language).unwrap();
+            let v2 = FacetRule::new_library(v1.categories.clone(), v1.install.clone(),
+                v1.languages.clone()).unwrap();
+            assert_eq!(v1.version, 1);
+            assert_eq!(v2.version, 2);
+            let partial = Member::Steam(7);
+            let all = Member::Steam(8);
+            let unknown = Member::Steam(9);
+            let shortcut = Member::Shortcut { owner: 41, app_id: 10,
+                source: ShortcutSource::UserImport, entity: "e".repeat(64) };
+            let facts = |categories, language: &str, installed_local| FacetFacts {
+                categories, languages: vec![language.into()], installed_local, installed_remote: None,
+            };
+            let first = facts(vec![29], "schinese", Some(true));
+            let second = facts(vec![2,29], " SCHINESE ", Some(true));
+            let third = facts(vec![2,29], "schinese", None);
+            let rows = [(&partial,&first),(&all,&second),(&unknown,&third),(&shortcut,&second)];
+            // V1 OR and its exact language handling are not silently migrated.
+            assert_eq!(v1.project(41,rows).unwrap(), [partial.clone()].into());
+            assert_eq!(v2.project(41,rows).unwrap(), [all.clone()].into());
+            assert!(v2.install_unconfirmed(&third));
+            assert!(!v2.install_unconfirmed(&facts(vec![29], "schinese", None)));
+            assert!(v2.project(41,[(&partial,&first)]).unwrap().is_empty());
+            assert!(v2.project(41,std::iter::empty()).unwrap().is_empty());
+            assert!(FacetRule::new_library(Default::default(),Default::default(),Default::default()).is_err());
+            assert!(FacetRule::new_library([2].into(),[FacetInstall::Local,FacetInstall::NotInstalled].into(),Default::default()).is_err());
+            let shelf = empty(41);
+            let first_shelf = shelf.facet_snapshot(41,shelf.generation(),"V1",&v1).unwrap();
+            let second_shelf = first_shelf.facet_snapshot(41,first_shelf.generation(),"V2",&v2).unwrap();
+            let decoded = Shelf::decode(41,Ok(serde_json::to_vec(&second_shelf).unwrap())).unwrap();
+            assert_eq!(decoded.facet_rule(decoded.id(0)),Some(&v1));
+            assert_eq!(decoded.facet_rule(decoded.id(1)),Some(&v2));
+            assert_eq!(decoded.facet_rule(decoded.id(0)).unwrap().project(41,rows).unwrap(),[partial.clone()].into());
+            assert_eq!(decoded.facet_rule(decoded.id(1)).unwrap().project(41,rows).unwrap(),[all.clone()].into());
+            // Unknown new versions still fail at the entire shelf boundary.
+            let mut bad=decoded.clone();
+            bad.facet_rules.get_mut(&decoded.id(1)).unwrap().version=3;
+            assert!(Shelf::decode(41,Ok(serde_json::to_vec(&bad).unwrap())).is_err());
         }
 
         #[test]
