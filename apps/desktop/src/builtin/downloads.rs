@@ -1048,15 +1048,35 @@ pub(crate) fn cancelled_result(text: &str) -> bool {
     ["cancelled", "canceled", "download cancelled", "download canceled"].iter().any(|v| t.eq_ignore_ascii_case(v))
 }
 
-// A path or depot ID containing 401/403 is not an HTTP rejection.
+// Recognize the fixed terminal notice and the existing legacy HTTP status
+// envelopes, not a matching number or phrase inside a path or request URL.
 pub(crate) fn http_access_code(text: &str) -> Option<u16> {
-    let message = text.split(" for url").next()?.split("://").next()?.to_ascii_lowercase();
-    for prefix in ["http status client error (", "http status ", "http ", "status code: "] {
-        let Some((_, tail)) = message.split_once(prefix) else { continue };
-        let token = tail.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
-        if matches!(token, "401" | "403") { return token.parse().ok(); }
+    let text = text.trim();
+    if text == CDN_AUTH_TERMINAL_NOTICE {
+        return Some(403);
     }
-    None
+    let lower = text.to_ascii_lowercase();
+    let message = legacy_http_message(&lower);
+    let status = match message.split_once(" for url (") {
+        Some((status, url)) if url.ends_with(')') => status,
+        Some(_) => return None,
+        None => message,
+    };
+    let token = status
+        .strip_prefix("http status client error (")
+        .and_then(|code| code.strip_suffix(')'))
+        .or_else(|| status.strip_prefix("http status "))
+        .or_else(|| status.strip_prefix("http "))
+        .or_else(|| status.strip_prefix("status code: "))?;
+    match token {
+        "401" | "401 unauthorized" => Some(401),
+        "403" | "403 forbidden" => Some(403),
+        _ => None,
+    }
+}
+
+fn legacy_http_message(lower: &str) -> &str {
+    lower.strip_prefix("download failed: ").unwrap_or(lower)
 }
 
 /// The local choice suppresses repeat sends. Only a current, exact worker
@@ -1331,12 +1351,43 @@ fn record_rates(
 /// Translate raw download, network, HTTP/CDN, or filesystem error strings into
 /// localized, path-redacted user messages.
 pub(crate) fn format_download_error(error: &str) -> String {
-    format_download_error_with(error, super::library::format_generic_io_error)
+    format_download_error_with(error, redacted_download_error)
+}
+
+// Keep known I/O reasons, but do not surface an unknown transport or storage
+// string in either the paused card or the terminal row/notification.
+fn redacted_download_error(error: &str) -> String {
+    super::library::format_known_io_or(error, |_| t!("The last download did not finish.").to_owned())
 }
 
 // Exact fixed backend message (client/src/session.rs: MANUAL_METADATA_FAILURE_MESSAGE).
 // The client constant is private; never treat arbitrary matching substrings as trusted text.
 const MANUAL_METADATA_FAILURE_MESSAGE: &str = "Could not fetch current app metadata from Steam. Retry in Downloads.";
+
+// Canonical messages projected from typed failures by client/download/failure.rs.
+// Display the special guidance only for the whole receipt, never a substring.
+// The producer's proxy constant is crate-private; desktop has no depot dependency.
+const PROXY_AUTH_NOTICE: &str =
+    "Proxy authentication required (HTTP 407). Check your proxy settings and retry.";
+const CDN_AUTH_TERMINAL_NOTICE: &str =
+    "Steam content server refused authorization (HTTP 403). Your partial progress is saved; retry when ready.";
+
+fn proxy_auth_failure_text(lang: i18n::Lang) -> &'static str {
+    use i18n::Lang::*;
+    let text = t!("Proxy authentication required (HTTP 407). Check your proxy settings and retry.", @lang lang);
+    if text != PROXY_AUTH_NOTICE {
+        return text;
+    }
+    // The catalogs are outside this change. Until this key is added to them,
+    // keep the actionable guidance in the same language as the Downloads UI.
+    match lang {
+        English => text,
+        SimplifiedChinese => "代理服务器要求身份验证（HTTP 407）。请检查代理设置后重试。",
+        French => "Le proxy exige une authentification (HTTP 407). Vérifiez vos paramètres de proxy, puis réessayez.",
+        Spanish => "El proxy requiere autenticación (HTTP 407). Comprueba la configuración del proxy y vuelve a intentarlo.",
+        Russian => "Прокси-сервер требует аутентификации (HTTP 407). Проверьте настройки прокси и повторите попытку.",
+    }
+}
 
 fn manual_metadata_failure_text(lang: i18n::Lang) -> &'static str {
     use i18n::Lang::*;
@@ -1361,7 +1412,7 @@ pub(super) fn download_finish_notice(error: &client::DownloadFinishError, name: 
     match error {
         client::DownloadFinishError::Cancelled => t!("Download canceled.").to_owned(),
         client::DownloadFinishError::Failed(message) => {
-            let detail = format_download_failure_with(message, super::library::format_generic_io_error);
+            let detail = format_download_failure_with(message, redacted_download_error);
             match name.filter(|n| !n.is_empty()) {
                 Some(name) => t!("{name}: download failed. {error}", name = name, error = detail),
                 None => t!("Download failed: {error}", error = detail),
@@ -1375,15 +1426,32 @@ fn format_download_failure_with(error: &str, otherwise: impl FnOnce(&str) -> Str
     if trimmed == MANUAL_METADATA_FAILURE_MESSAGE {
         return manual_metadata_failure_text(i18n::language()).to_owned();
     }
+    if trimmed == PROXY_AUTH_NOTICE {
+        return proxy_auth_failure_text(i18n::language()).to_owned();
+    }
+    if trimmed == CDN_AUTH_TERMINAL_NOTICE {
+        return t!(
+            "Steam content server refused authorization (HTTP 403). Your partial progress is saved; retry when ready."
+        )
+        .to_owned();
+    }
     if trimmed.is_empty() {
         return t!("The last download did not finish.").to_owned();
     }
     let lower = trimmed.to_ascii_lowercase();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let storage = super::library::install_storage::failure(trimmed);
-        if storage != trimmed {
-            return i18n::tr_dyn(&storage);
+        // The shared storage formatter also parses HTTP status strings.
+        // Do not let its loose match turn an arbitrary path into a status.
+        let message = legacy_http_message(&lower);
+        if !lower.contains("http status ")
+            || message.starts_with("http status client error (")
+            || message.starts_with("http status server error (")
+        {
+            let storage = super::library::install_storage::failure(trimmed);
+            if storage != trimmed {
+                return i18n::tr_dyn(&storage);
+            }
         }
     }
     if trimmed == client::download::PAUSED_FAILURE_NOTICE {
@@ -1403,16 +1471,6 @@ fn format_download_failure_with(error: &str, otherwise: impl FnOnce(&str) -> Str
     }
     if let Some(code) = http_access_code(trimmed) {
         return t!("The download server refused access (HTTP {code}). Retry later from Downloads.", code = code).to_owned();
-    }
-    if lower.contains("refused authorization")
-        || lower.contains("cdn authorization")
-        || lower.contains("forbidden")
-        || lower.contains("unauthorized")
-    {
-        return t!(
-            "Steam content server refused authorization (HTTP 403). Your partial progress is saved; retry when ready."
-        )
-        .to_owned();
     }
     if lower.contains("http status")
         || lower.contains("http ")
@@ -3502,9 +3560,7 @@ pub(crate) mod held_ui {
     /// identifier. They are not user-facing reasons. Known failures retain
     /// the existing localized, structured classification and safe parameters.
     fn held_error(raw: &str) -> String {
-        super::format_download_error_with(raw, |value| {
-            super::super::library::format_known_io_or(value, |_| t!("The last download did not finish.").to_owned())
-        })
+        super::format_download_error(raw)
     }
 
     pub(crate) fn hold_reason(reason: &Reason) -> String {
@@ -3557,6 +3613,31 @@ pub(crate) mod held_ui {
 
     pub(crate) fn failure_detail(error: &str) -> String {
         super::format_download_error(error)
+    }
+
+    #[test]
+    fn w52_held_and_paused_use_exact_auth_notices_and_hide_near_matches() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            for receipt in [super::PROXY_AUTH_NOTICE, super::CDN_AUTH_TERMINAL_NOTICE] {
+                let expected = super::format_download_error(receipt);
+                assert_eq!(hold_reason(&Reason::Transfer(receipt.into())), expected);
+                let prefix = t!("Download failed while paused. Review before resuming.");
+                assert_eq!(
+                    hold_reason(&Reason::PausedFailure(Some(receipt.into()))),
+                    format!("{prefix}  {expected}")
+                );
+                for raw in [
+                    format!("{receipt} opaque-proxy-addr"),
+                    format!("C:/staging/opaque-proxy-addr/{receipt}"),
+                ] {
+                    for reason in [Reason::Transfer(raw.clone()), Reason::PausedFailure(Some(raw))] {
+                        let shown = hold_reason(&reason);
+                        assert!(!shown.contains(expected.as_str()), "{shown}");
+                        assert!(!shown.contains("opaque-proxy-addr"), "{shown}");
+                    }
+                }
+            }
+        });
     }
 
     #[test]
@@ -3790,8 +3871,12 @@ mod download_policy_tests {
     fn w3_result_keys_do_not_turn_a_path_or_game_id_into_an_auth_failure() {
         for (raw, expected) in [("HTTP 401", Some(401)), ("HTTP status 403", Some(403)),
             ("HTTP status client error (403 Forbidden) for url (https://example.invalid/401)", Some(403)),
+            ("download failed: HTTP status client error (403 Forbidden)", Some(403)),
+            (CDN_AUTH_TERMINAL_NOTICE, Some(403)),
             ("HTTP 4030", None), ("id 40103", None), ("disk path /tmp/403", None),
-            ("request for url (https://example.invalid/403)", None)] {
+            ("request for url (https://example.invalid/403)", None),
+            ("disk path /tmp/HTTP 403", None), ("HTTP 403/opaque", None),
+            ("disk path /tmp/HTTP status client error (403 Forbidden)", None)] {
             assert_eq!(http_access_code(raw), expected, "{raw}");
         }
         assert!(cancelled_result(" Download CANCELLED. "));
@@ -4456,6 +4541,58 @@ mod download_policy_tests {
             });
         }
         assert_eq!(manual_metadata_failure_text(SimplifiedChinese), "无法从 Steam 获取当前应用元数据。请在下载页面重试。");
+    }
+
+    #[test]
+    fn w52_terminal_407_and_confirmed_cdn_403_preserve_exact_localized_guidance() {
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let proxy = proxy_auth_failure_text(lang);
+                let cdn = t!(
+                    "Steam content server refused authorization (HTTP 403). Your partial progress is saved; retry when ready."
+                );
+                assert!(proxy.contains("407"));
+                assert_eq!(proxy == PROXY_AUTH_NOTICE, lang == i18n::Lang::English);
+                for (receipt, expected) in [(PROXY_AUTH_NOTICE, proxy), (CDN_AUTH_TERMINAL_NOTICE, cdn)] {
+                    assert_eq!(format_download_error(&format!("  {receipt}  ")), expected);
+                    assert!(download_finish_notice(&client::DownloadFinishError::Failed(receipt.into()), None).contains(expected));
+                    assert!(download_finish_notice(&client::DownloadFinishError::Failed(receipt.into()), Some("Example")).contains(expected));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w52_unverified_detail_never_promises_saved_progress_or_displays_raw_text() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let proxy = proxy_auth_failure_text(i18n::Lang::English);
+            let cdn = format_download_error(CDN_AUTH_TERMINAL_NOTICE);
+            for raw in [
+                "forbidden".to_owned(),
+                "unauthorized".to_owned(),
+                "opaque-proxy-addr:8123".to_owned(),
+                "C:/staging/opaque-proxy-addr/HTTP status client error (403 Forbidden)".to_owned(),
+                "download failed: HTTP status client error (403 Forbidden) for url (https://opaque-proxy-addr/path)".to_owned(),
+                format!("{CDN_AUTH_TERMINAL_NOTICE} opaque-proxy-addr"),
+                format!("C:/staging/opaque-proxy-addr/{PROXY_AUTH_NOTICE}"),
+            ] {
+                for shown in [
+                    format_download_error(&raw),
+                    download_finish_notice(&client::DownloadFinishError::Failed(raw.clone()), None),
+                ] {
+                    assert!(!shown.contains(proxy) && !shown.contains(cdn.as_str()), "{shown}");
+                    assert!(!shown.contains("opaque-proxy-addr"), "{shown}");
+                    assert!(!shown.contains(raw.as_str()), "{shown}");
+                    if raw.starts_with("C:/staging/") {
+                        assert!(!shown.contains("HTTP 403"), "{shown}");
+                    }
+                }
+            }
+            assert_eq!(
+                format_download_error("HTTP 403"),
+                t!("The download server refused access (HTTP {code}). Retry later from Downloads.", code = 403)
+            );
+        });
     }
 
     #[test]
