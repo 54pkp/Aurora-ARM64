@@ -1031,6 +1031,106 @@ fn restore_properties_destination(
     false
 }
 
+// A detail row opens a new Properties visit. This token carries just that
+// destination, never the navigation input or permission to make DLC changes.
+#[derive(Clone, Copy)]
+struct DetailDlcDestination {
+    owner: model::SteamId,
+    epoch: u64,
+    app: AppId,
+    source_visit: u64,
+    destination_visit: u64,
+    arrived: u64,
+    depth: usize,
+    frame: u64,
+    viewport: egui::ViewportId,
+}
+
+fn detail_dlc_destination_key() -> Id {
+    Id::unique("detail-dlc-property-destination")
+}
+
+fn detail_dlc_fence_key(ctx: &egui::Context) -> Id {
+    Id::unique(("detail-dlc-arrival-fence", ctx.viewport_id()))
+}
+
+pub(super) fn open_detail_dlc_properties(
+    bp: &mut BigPicture, ui: &Ui, owner: model::SteamId, epoch: u64, app: AppId,
+    source_visit: u64, source_arrived: u64, now: f64,
+) {
+    let ctx = ui.ctx();
+    ctx.data_mut(|d| d.remove::<DetailDlcDestination>(detail_dlc_destination_key()));
+    if owner == 0 || epoch == 0 || app == 0 || bp.page() != Page::Game(app)
+        || bp.page_focus_epoch != source_visit || bp.page_since.to_bits() != source_arrived
+        || bp.steam_detail_tab != super::detail::DetailTab::YourStuff
+        || !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99
+        || !super::super::handoff::focused(ctx) || ctx.will_discard()
+    {
+        return;
+    }
+    let depth = bp.stack.len();
+    bp.open(Page::GameManage(app), now);
+    if bp.stack.len() != depth + 1 || bp.page() != Page::GameManage(app)
+        || bp.page_focus_epoch != source_visit.wrapping_add(1)
+    {
+        return;
+    }
+    let request = DetailDlcDestination {
+        owner, epoch, app, source_visit, destination_visit: bp.page_focus_epoch,
+        arrived: bp.page_since.to_bits(), depth: bp.stack.len(),
+        frame: ctx.cumulative_frame_nr(), viewport: ctx.viewport_id(),
+    };
+    ctx.data_mut(|d| d.insert_temp(detail_dlc_destination_key(), request));
+    ctx.request_repaint();
+}
+
+fn take_detail_dlc_destination(ctx: &egui::Context) -> Option<DetailDlcDestination> {
+    ctx.data_mut(|d| {
+        let key = detail_dlc_destination_key();
+        let request = d.get_temp::<DetailDlcDestination>(key);
+        d.remove::<DetailDlcDestination>(key);
+        request
+    })
+}
+
+fn detail_dlc_destination_current(
+    request: DetailDlcDestination, ctx: &egui::Context, bp: &BigPicture,
+    owner: model::SteamId, epoch: u64, app: AppId, fresh: bool, visible: bool,
+) -> bool {
+    fresh && visible && owner != 0 && epoch != 0 && app != 0
+        && (request.owner, request.epoch, request.app) == (owner, epoch, app)
+        && bp.page() == Page::GameManage(app) && bp.stack.len() == request.depth
+        && bp.stack.iter().rev().nth(1) == Some(&Page::Game(app))
+        && bp.page_focus_epoch == request.destination_visit
+        && request.destination_visit == request.source_visit.wrapping_add(1)
+        && bp.page_since.to_bits() == request.arrived && ctx.viewport_id() == request.viewport
+        && ctx.cumulative_frame_nr().checked_sub(request.frame).is_some_and(|n| n <= 2)
+}
+
+type DetailDlcFence = (model::SteamId, u64, AppId, u64, u64, u64);
+
+fn restore_detail_dlc_destination(
+    ctx: &egui::Context, bp: &mut BigPicture, request: Option<DetailDlcDestination>,
+    owner: model::SteamId, epoch: u64, app: AppId, fresh: bool, visible: bool,
+) -> bool {
+    let fence: DetailDlcFence = (owner, epoch, app, bp.page_focus_epoch,
+        bp.page_since.to_bits(), ctx.cumulative_frame_nr());
+    let key = detail_dlc_fence_key(ctx);
+    if request.is_some_and(|r| detail_dlc_destination_current(r, ctx, bp, owner, epoch, app, fresh, visible)) {
+        ctx.data_mut(|d| d.insert_temp(key, fence));
+    }
+    // Discarded/repeated layout passes in this same arrival frame must not
+    // transfer the detail opener's confirm, shoulder or touch edge.
+    let arrived = visible && ctx.data(|d| d.get_temp::<DetailDlcFence>(key) == Some(fence));
+    if arrived {
+        bp.manage.property_tab = GamePropertiesTab::Dlc;
+        bp.focus.take_press();
+        bp.focus.set_first_page_entry(false);
+        bp.focus.redirect_direction(GamePropertiesTab::Dlc.id());
+    }
+    arrived
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PropertyLanguageAccess {
     Hidden,
@@ -6230,6 +6330,42 @@ fn dlc_content_identity(
     key
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DlcEditCopy {
+    None,
+    Unverified,
+    Verified,
+}
+
+// The edit surface needs the same current selected installation and baseline
+// that the actual freeze/submit path can later recheck. Merely being listed
+// in a catalogue or showing a preferred value does not prove a usable copy.
+fn dlc_edit_copy(
+    app: AppId, selected: Option<&model::InstalledGame>, copies: &[model::InstalledGame],
+    scan_complete: bool, build: u64, depots: &[local::manage::InstalledDepot],
+) -> DlcEditCopy {
+    let Some(game) = selected else {
+        return if scan_complete && !copies.iter().any(|g| g.app_id == app) {
+            DlcEditCopy::None
+        } else {
+            DlcEditCopy::Unverified
+        };
+    };
+    let mut matching = copies.iter().filter(|g| g.app_id == app && g.library == game.library);
+    let exact = matching.next().is_some_and(|g| g.install_dir == game.install_dir
+        && g.last_updated == game.last_updated && g.size_on_disk == game.size_on_disk
+        && g.state == game.state) && matching.next().is_none();
+    let mut seen = std::collections::HashSet::with_capacity(depots.len());
+    let valid_depots = !depots.is_empty() && depots.iter().all(|d|
+        d.depot != 0 && d.manifest != 0 && seen.insert(d.depot));
+    if app != 0 && game.app_id == app && scan_complete && exact && build != 0 && valid_depots
+        && matches!(game.state, model::InstallState::Installed | model::InstallState::UpdateRequired) {
+        DlcEditCopy::Verified
+    } else {
+        DlcEditCopy::Unverified
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct DlcPayloadReadout {
     installed: bool,
@@ -7805,6 +7941,9 @@ fn draw_properties_inner(
     let screen = ui.ctx().content_rect();
     let ppp = ui.ctx().pixels_per_point();
     let steam_launcher = bp.is_steam_skin() && !bp.in_game();
+    // Even a read-only/modal/early return retires the one-shot. A later
+    // Properties visit must never inherit this source row's destination.
+    let detail_dlc_request = take_detail_dlc_destination(ui.ctx());
     // Retire the previous game before soundtrack/install early returns too.
     let quota_visit = (bp.page_focus_epoch, bp.page_since.to_bits());
     if !steam_launcher || bp.manage.property_tab != GamePropertiesTab::General
@@ -8681,6 +8820,35 @@ fn draw_properties_inner(
     let show_feedback = super::compat_feedback::prepare_properties(bp, ui, f, id, feedback_clear);
     drawn.feedback = feedback_clear;
     let tabs = visible_property_tabs_for_capabilities(show_dlc, show_workshop, show_feedback);
+    // Recheck the real owned parent/child catalogue after normal refresh and
+    // only at the visible capability-filtered rail, not on an early modal exit.
+    let host_input_retired = bp.top_level_input.unsettled_frame == Some(frame)
+        || bp.top_level_input.pointer_frame == Some(frame) || bp.top_level_input.key_frame == Some(frame);
+    // A retired opener can disable only input while retaining full authored
+    // paint. This is still the visible rail; an actual cover is not.
+    let paint_only_arrival = !ui.is_enabled() && host_input_retired
+        && bp.page() == Page::GameManage(id) && super::super::handoff::focused(ui.ctx())
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+        && !bp.launch_dialog && !bp.osk_open() && !has_inline_confirm && bp.manage.launch.is_none()
+        && !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && bp.library_filter_drawer.is_none() && bp.shortcut_picker.is_none()
+        && !chrome::footer_cover_owns_input(bp, ui.ctx());
+    let detail_dlc_visible = steam_launcher && !f.app.demo && !f.app.exiting && f.app.state.online()
+        && properties_owner == Some(f.app.state.steam_id)
+        && (property_view_clear(bp, ui, id, has_inline_confirm) || paint_only_arrival)
+        && ui.is_visible() && ui.opacity() >= 0.99
+        && !controller_handoff && !family_handoff && !scoped_family_panel_open
+        && !private_beta_input_fenced(ui.ctx()) && tabs.contains(&GamePropertiesTab::Dlc)
+        && layout.nav_rect.intersect(ui.clip_rect()).is_positive()
+        && f.app.state.apps.as_ref().is_some_and(|apps| {
+            apps.get(&id).is_some_and(|parent| parent.app_id == id && !parent.is_dlc())
+                && apps.iter().any(|(&child_id, child)| child_id != 0 && child.app_id == child_id
+                    && child.is_dlc() && child.parent == Some(id))
+        });
+    let detail_dlc_handoff = restore_detail_dlc_destination(
+        ui.ctx(), bp, detail_dlc_request, f.app.state.steam_id, f.app.state.launch_epoch,
+        id, fresh_visit, detail_dlc_visible,
+    );
     let focus_rebased = reconcile_property_focus(
         &mut bp.focus, &mut bp.manage.property_tab, tabs, language_row, language_access,
     );
@@ -8689,7 +8857,7 @@ fn draw_properties_inner(
     let private_beta_blocks_rail = private_beta_input_fenced(ui.ctx())
         || private_beta_editor_active(bp, ui.ctx(), properties_owner, f.app.state.launch_epoch);
     // Shoulder / trigger tab stepping when no inline confirmation or OSK launch edit is open.
-    if !private_beta_blocks_rail && !controller_handoff && !has_inline_confirm
+    if !private_beta_blocks_rail && !controller_handoff && !detail_dlc_handoff && !has_inline_confirm
         && returning_opener.is_none() && bp.manage.launch.is_none()
     {
         if f.lb || f.lt || f.rb || f.rt {
@@ -8714,7 +8882,7 @@ fn draw_properties_inner(
         chrome::launcher_detail_high_contrast(bp, ui, steam_launcher),
     );
     let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, tabs,
-        private_beta_blocks_rail || controller_handoff || focus_rebased || retired_dropdown
+        private_beta_blocks_rail || controller_handoff || detail_dlc_handoff || focus_rebased || retired_dropdown
             || returning_opener.is_some() || compat_focus_retired || has_inline_confirm || bp.manage.launch.is_some()
             || f.lb || f.lt || f.rb || f.rt);
     bp.focus.set_first_page_entry(enter_body);
@@ -8734,11 +8902,19 @@ fn draw_properties_inner(
     ) {
         // When the selected tab is unchanged, the rail reports only actual
         // activation, not a directional focus preview.
-        feedback_reopen = selected_tab == GamePropertiesTab::Feedback && selected_tab == bp.manage.property_tab;
-        if selected_tab != bp.manage.property_tab || enter_body {
-            bp.manage.property_tab = selected_tab;
-            ui.ctx().request_repaint();
+        if !detail_dlc_handoff {
+            feedback_reopen = selected_tab == GamePropertiesTab::Feedback && selected_tab == bp.manage.property_tab;
+            if selected_tab != bp.manage.property_tab || enter_body {
+                bp.manage.property_tab = selected_tab;
+                ui.ctx().request_repaint();
+            }
         }
+    }
+    if detail_dlc_handoff {
+        bp.focus.take_press();
+        bp.focus.set_first_page_entry(false);
+        bp.focus.redirect_direction(GamePropertiesTab::Dlc.id());
+        ui.ctx().request_repaint();
     }
 
     if f.lb || f.lt || f.rb || f.rt {
@@ -10254,7 +10430,29 @@ fn draw_properties_inner(
         GamePropertiesTab::Controller => include!("properties_controller.rs"),
         GamePropertiesTab::Dlc => {
             let was_reviewing = bp.manage.dlc_plan.is_some();
-            manage::sync_dlc_draft(bp,f,id,installed.as_ref(),&snap,true,frame);
+            let previous_scope = bp.manage.dlc_draft.as_ref().map(|d| d.scope.clone());
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            let copies = if f.app.local.installations.iter().any(|g| g.app_id == id) {
+                &f.app.local.installations
+            } else { &f.app.local.games };
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+            let copies = &f.app.local.games;
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            let scan_complete = installed.as_ref().map_or_else(
+                || f.app.local.incomplete_scans.is_empty() && !bp.slot.active(id),
+                |g| !f.app.local.incomplete_scans.contains(&g.library),
+            );
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+            let scan_complete = true;
+            let edit_copy = dlc_edit_copy(id, installed.as_ref(), copies, scan_complete,
+                bp.manage.installed_build.0, &bp.manage.installed_depots);
+            if edit_copy == DlcEditCopy::Verified {
+                manage::sync_dlc_draft(bp,f,id,installed.as_ref(),&snap,true,frame);
+            } else {
+                bp.manage.clear_dlc_draft();
+            }
+            let copy_reset = previous_scope.is_some()
+                && bp.manage.dlc_draft.as_ref().map(|d| &d.scope) != previous_scope.as_ref();
             let dlcs = f
                 .app
                 .state
@@ -10266,7 +10464,21 @@ fn draw_properties_inner(
             // refreshed catalog. Do not transfer an old press to the new copy.
             let content = dlc_content_identity(&bp.manage, &dlcs, owned.as_ref());
             let review_key = Id::new(("properties-dlc-reviewed", ui.ctx().viewport_id(), id));
-            if was_reviewing && (bp.manage.dlc_plan.is_none() || dlcs.is_empty()) {
+            let review_retired = copy_reset || edit_copy != DlcEditCopy::Verified
+                || (was_reviewing && (bp.manage.dlc_plan.is_none() || dlcs.is_empty()));
+            let action_ids = ["bp-manage-dlc-apply", "bp-manage-dlc-confirm", "bp-manage-dlc-cancel"]
+                .map(|tag| Id::unique((tag, id)));
+            if review_retired {
+                ui.ctx().data_mut(|d| d.remove::<Id>(review_key));
+                for (child, _) in &dlcs {
+                    retire_dlc_payload_input(ui.ctx(), dlc_payload_row_id(id, *child));
+                }
+                for action in action_ids {
+                    retire_dlc_payload_input(ui.ctx(), action);
+                }
+            }
+            if copy_reset || (was_reviewing && (bp.manage.dlc_plan.is_none() || dlcs.is_empty()))
+                || (review_retired && bp.focus.current.is_some_and(|focus| action_ids.contains(&focus))) {
                 // A copy reset drops the review, and an empty catalog leaves
                 // no Cancel button. Neither may transfer A to a new row.
                 if dlcs.is_empty() { bp.manage.clear_dlc_draft(); }
@@ -10276,6 +10488,8 @@ fn draw_properties_inner(
                 bp.focus.by_pointer = false;
                 pending_focus = None;
                 ui.ctx().request_repaint();
+            } else if review_retired && pending_focus.is_some_and(|focus| action_ids.contains(&focus)) {
+                pending_focus = None;
             } else if bp.manage.dlc_plan.is_some() && !snap.dlc_pending && bp.manage.frozen_dlc.is_some()
                 && ui.ctx().data(|d| d.get_temp::<Id>(review_key)) != Some(content)
             {
@@ -10292,10 +10506,10 @@ fn draw_properties_inner(
             let dlc_busy = snap.dlc_pending || op_busy || defer_copy;
             let online = f.app.state.online();
             let owner = identity::viewer(&f.app.state).filter(|_| has_manage_snapshot && !f.app.demo);
-            let rows_read_only = dlc_busy || owner.is_none();
+            let rows_read_only = dlc_busy || owner.is_none() || edit_copy != DlcEditCopy::Verified;
             let apply_locked = rows_read_only || !online;
             let presentation = content.with((bp.page_focus_epoch, ui.ctx().viewport_id(),
-                i18n::language().code(), online, dlc_busy));
+                i18n::language().code(), online, dlc_busy, edit_copy as u8));
             if odin_body {
                 y = paint_properties_subheading(ui, clip, left, y, width, &t!("DLC ({n})", n = dlcs.len()), card_sub_h, s);
             } else {
@@ -10337,25 +10551,54 @@ fn draw_properties_inner(
                     let has_content = owned
                         .as_ref()
                         .is_some_and(|o| o.depots.iter().any(|x| x.dlc_app == Some(dlc_id)));
-                    let readout = dlc_payload_readout(dlc_id, installed.is_some(), has_content,
+                    let readout = dlc_payload_readout(dlc_id, edit_copy == DlcEditCopy::Verified, has_content,
                         &bp.manage.installed_depots, &snap);
                     let sub = readout.disk_bytes.map(|bytes| format!("{}: {}", t!("Size on disk"), ui::bytes(bytes)));
                     if rows_read_only {
                         retire_dlc_payload_input(ui.ctx(), target);
                         // A pending preference is neither saved nor installed. Keep
                         // the read-back for this child distinct from the parent task.
-                        let status = if owner.is_none() { t!("Unknown") }
-                            else if readout.saved_enabled { t!("Enabled") }
-                            else { t!("Disabled") };
-                        let label = sub.as_deref().map_or_else(|| status.to_owned(), |size| format!("{status} · {size}"));
-                        paint_locked_property(ui, &mut bp.focus, target, rect, clip,
-                            dlc_name, &label, odin_body, s);
+                        let known = if owner.is_none() { None }
+                            else if edit_copy != DlcEditCopy::Verified {
+                                match (snap.enabled_dlc.contains(&dlc_id), snap.disabled_dlc.contains(&dlc_id)) {
+                                    (true, false) => Some(true),
+                                    (false, true) => Some(false),
+                                    _ => None,
+                                }
+                            } else { Some(readout.saved_enabled) };
+                        let status = match known {
+                            Some(true) => t!("Enabled"),
+                            Some(false) => t!("Disabled"),
+                            None => t!("Unknown"),
+                        };
+                        let reason = match edit_copy {
+                            DlcEditCopy::None => t!("Game is not installed"),
+                            DlcEditCopy::Unverified => t!("Not verified"),
+                            DlcEditCopy::Verified if owner.is_none() => t!("Unavailable"),
+                            DlcEditCopy::Verified => t!("Busy"),
+                        };
+                        let label = sub.as_deref().map_or_else(|| format!("{reason} · {status}"),
+                            |size| format!("{reason} · {status} · {size}"));
+                        if odin_body {
+                            if bp.focus.current == Some(target) {
+                                bp.focus.take_press();
+                                bp.focus.current = None;
+                            }
+                            // Preserve the formal card/neutral unknown track without
+                            // ever making it a focusable or effective toggle.
+                            paint_properties_card_toggle_mode(ui, &mut bp.focus, target, rect, clip,
+                                dlc_name, Some(&label), known, false, s);
+                        } else {
+                            paint_locked_property(ui, &mut bp.focus, target, rect, clip,
+                                dlc_name, &label, false, s);
+                        }
                         y += item_step;
                         continue;
                     }
                     let on = bp.manage.dlc_draft.as_ref().map_or(readout.saved_enabled,
                         |d| d.desired(dlc_id, readout.installed, has_content, installed.is_some()));
-                    let row_scope = owner.filter(|_| property_view_clear(bp, ui, id, false))
+                    let row_scope = owner.filter(|_| !detail_dlc_handoff && !copy_reset
+                        && property_view_clear(bp, ui, id, false))
                         .map(|owner| presentation.with((owner, f.app.state.launch_epoch, id,
                             bp.page_since.to_bits(), dlc_id, on)));
                     let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,clip,row_scope,|ui,focus| if odin_body {
@@ -10375,7 +10618,7 @@ fn draw_properties_inner(
                     y += item_step;
                 }
 
-                if let Some(g) = &installed {
+                if let Some(g) = installed.as_ref().filter(|_| edit_copy == DlcEditCopy::Verified) {
                     let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
                     let can_confirm=bp.manage.frozen_dlc.as_ref().is_some_and(|r|r.has_choices());
                     let local_only=can_confirm && bp.manage.frozen_dlc.as_ref().is_some_and(|r|!r.has_file_changes());
@@ -10462,6 +10705,7 @@ fn draw_properties_inner(
                         );
                         let confirm_id=Id::unique(("bp-manage-dlc-confirm",id));
                         let review_scope=bp.manage.frozen_dlc.as_ref().filter(|_|!apply_locked
+                            && !detail_dlc_handoff && !copy_reset
                             &&property_view_clear(bp,ui,id,false)).map(|frozen|presentation.with((frozen.draft.scope.owner,frozen.draft.scope.epoch,
                             frozen.draft.scope.visit,id,&frozen.target_depots,&frozen.installed_depots,&frozen.choices,
                             &frozen.request.branch,&frozen.request.language,&frozen.request.platform,frozen.release)));
@@ -10506,7 +10750,8 @@ fn draw_properties_inner(
                             pos2(left, y),
                             vec2(width.min(280.0 * s), paint::row_height(48.0, s)),
                         );
-                        let apply_scope = owner.filter(|_| !apply_locked && property_view_clear(bp, ui, id, false))
+                        let apply_scope = owner.filter(|_| !apply_locked && !detail_dlc_handoff
+                            && !copy_reset && property_view_clear(bp, ui, id, false))
                             .map(|owner| presentation.with((owner, id, bp.page_since.to_bits(), f.app.state.launch_epoch)));
                         if apply_locked {
                             retire_dlc_payload_input(ui.ctx(), dlc_apply_id);
@@ -10962,6 +11207,99 @@ fn draw_properties_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_detail_dlc_destination_survives_refresh_once_without_replaying_input() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let (owner, epoch, app) = (8, 3, 42);
+        let opener = Id::new("fixture-detail-dlc-row");
+        bp.open(Page::Game(app), 1.0);
+        bp.steam_detail_tab = super::super::detail::DetailTab::YourStuff;
+        bp.focus.current = Some(opener);
+        let source_visit = bp.page_focus_epoch;
+        let source_arrived = bp.page_since.to_bits();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
+        ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
+            open_detail_dlc_properties(&mut bp, ui, owner, epoch, app, source_visit, source_arrived, 2.0);
+        }).textures_delta.clear();
+        assert_eq!(bp.page(), Page::GameManage(app));
+        assert_eq!(bp.page_focus_epoch, source_visit.wrapping_add(1));
+        let mut witnessed = None;
+        ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let request = take_detail_dlc_destination(&ctx).expect("real source opens a single destination");
+            witnessed = Some(request);
+            assert!(take_detail_dlc_destination(&ctx).is_none());
+            assert!(!detail_dlc_destination_current(request, &ctx, &bp, owner+1, epoch, app, true, true));
+            assert!(!detail_dlc_destination_current(request, &ctx, &bp, owner, epoch+1, app, true, true));
+            assert!(!detail_dlc_destination_current(request, &ctx, &bp, owner, epoch, app+1, true, true));
+            assert!(!detail_dlc_destination_current(request, &ctx, &bp, owner, epoch, app, true, false));
+            assert!(!detail_dlc_destination_current(request, &ctx, &bp, owner, epoch, app, false, true));
+            let future = DetailDlcDestination { frame: request.frame.saturating_add(100), ..request };
+            assert!(!detail_dlc_destination_current(future, &ctx, &bp, owner, epoch, app, true, true));
+            // No installed source: this is a synthetic, IO-free normal refresh.
+            bp.manage.refresh_if_needed(app, None, &[], false);
+            assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
+            bp.focus.begin(ui, None, true);
+            assert!(restore_detail_dlc_destination(&ctx, &mut bp, Some(request), owner, epoch, app, true, true));
+            assert_eq!(bp.manage.property_tab, GamePropertiesTab::Dlc);
+            assert_eq!(bp.focus.current, Some(GamePropertiesTab::Dlc.id()));
+            assert!(!bp.focus.take_press());
+            assert!(restore_detail_dlc_destination(&ctx, &mut bp, None, owner, epoch, app, false, true));
+            assert!(bp.manage.dlc_draft.is_none() && bp.manage.dlc_plan.is_none());
+            let tabs = visible_property_tabs(true, false);
+            let layout = compute_properties_layout(screen, 1.0);
+            let profile = RailProfile::for_view(screen.size().into(), screen.size().into(), 1.0,
+                ctx.pixels_per_point(), false);
+            assert!(paint_properties_left_rail(ui, &mut bp.focus, layout, (app, "Fixture"),
+                bp.manage.property_tab, tabs, false, (1.0, 1.0), profile).is_none());
+        }).textures_delta.clear();
+        let request = witnessed.unwrap();
+        for _ in 0..3 {
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        }
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            assert!(!detail_dlc_destination_current(request, &ctx, &bp, owner, epoch, app, true, true));
+            assert!(!restore_detail_dlc_destination(&ctx, &mut bp, None, owner, epoch, app, false, true));
+        }).textures_delta.clear();
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Game(app));
+        assert_eq!(bp.focus.current, Some(opener));
+        bp.open(Page::GameManage(app), 4.0); // Ordinary Properties entry.
+        bp.manage.refresh_if_needed(app, None, &[], false);
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            assert!(!detail_dlc_destination_current(request, &ctx, &bp, owner, epoch, app, true, true));
+            assert!(!restore_detail_dlc_destination(&ctx, &mut bp, None, owner, epoch, app, true, true));
+        }).textures_delta.clear();
+        assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
+    }
+
+    #[test]
+    fn w52_dlc_edit_requires_current_copy_and_manifest_baseline() {
+        use DlcEditCopy::{None as Missing, Unverified, Verified};
+        let original = model::InstalledGame {
+            app_id: 42, name: "fixture".into(), library: "fixture/A".into(),
+            install_dir: "fixture/A/steamapps/common/game".into(), size_on_disk: 32,
+            state: model::InstallState::Installed, last_updated: Some(1), last_update_bytes: None,
+            last_played: None, playtime_minutes: None,
+        };
+        let depots = [local::manage::InstalledDepot { depot: 1, manifest: 2, size: 20, dlc_app: None }];
+        let copies = [original.clone()];
+        assert_eq!(dlc_edit_copy(42, None, &[], true, 0, &[]), Missing);
+        assert_eq!(dlc_edit_copy(42, None, &[], false, 0, &[]), Unverified);
+        assert_eq!(dlc_edit_copy(42, None, &copies, true, 0, &[]), Unverified);
+        assert_eq!(dlc_edit_copy(42, Some(&original), &copies, true, 2, &depots), Verified);
+        assert_eq!(dlc_edit_copy(42, Some(&original), &copies, false, 2, &depots), Unverified);
+        assert_eq!(dlc_edit_copy(42, Some(&original), &copies, true, 0, &depots), Unverified);
+        assert_eq!(dlc_edit_copy(42, Some(&original), &copies, true, 2, &[]), Unverified);
+        assert_eq!(dlc_edit_copy(42, Some(&original), &[original.clone(), original.clone()], true, 2, &depots), Unverified);
+        let mut changed = original.clone();
+        changed.last_updated = Some(4);
+        assert_eq!(dlc_edit_copy(42, Some(&original), &[changed], true, 2, &depots), Unverified);
+        assert_eq!(dlc_edit_copy(43, Some(&original), &copies, true, 2, &depots), Unverified);
+        let invalid = [local::manage::InstalledDepot { depot: 1, manifest: 0, size: 20, dlc_app: None }];
+        assert_eq!(dlc_edit_copy(42, Some(&original), &copies, true, 2, &invalid), Unverified);
+    }
+
     #[test]
     fn w52_dlc_revealed_input_requires_same_copy_choices_and_catalog() {
         use crate::builtin::library::{DlcDraft, DlcDraftScope};

@@ -1460,10 +1460,14 @@ pub(crate) fn draw(
                         DetailNavTarget::Cards if detail_has_cards(f, model, steam_launcher) =>
                             Some(Page::ProfileCards(intent.scope.owner, model.app_id, false)),
                         DetailNavTarget::Dlc if detail_has_dlc(f, model, steam_launcher) => {
-                            // Read-only navigation into the existing authorized DLC draft.
-                            // The properties panel still owns all edits and confirmations.
-                            bp.manage.property_tab = super::game_menus::GamePropertiesTab::Dlc;
-                            Some(Page::GameManage(model.app_id))
+                            // The exact current detail opener owns a destination token,
+                            // not the stale Properties state that refresh will reset.
+                            game_notes::clear_game_notes(ui.ctx());
+                            super::game_menus::open_detail_dlc_properties(
+                                bp, ui, intent.scope.owner, intent.scope.epoch, model.app_id,
+                                intent.scope.visit, intent.scope.arrived, f.now,
+                            );
+                            None
                         },
                         _ => None,
                     };
