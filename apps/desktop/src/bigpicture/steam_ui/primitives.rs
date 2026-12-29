@@ -4958,6 +4958,28 @@ mod tests {
             });
             out.textures_delta.clear();
             let calls = loader.calls.lock().unwrap().clone();
+            // The image rectangle owns the sampling UV, before epaint
+            // expands transparent feather vertices and insets opaque ones.
+            // Inspect only the actual source texture and preserve an exact
+            // full UV assertion rather than loosening the old epsilon.
+            let source_art = flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|shape| match shape {
+                egui::Shape::Rect(r) => {
+                    let brush = r.brush.as_ref()?;
+                    Some((brush.fill_texture_id, r.rect, brush.uv, r.fill.a()))
+                }
+                egui::Shape::Mesh(mesh) => {
+                    let mut bounds=Rect::NOTHING;
+                    let mut uv=Rect::NOTHING;
+                    let mut alpha=0;
+                    for item in &mesh.vertices {
+                        bounds=bounds.union(Rect::from_min_max(item.pos,item.pos));
+                        uv=uv.union(Rect::from_min_max(item.uv,item.uv));
+                        alpha=alpha.max(item.color.a());
+                    }
+                    Some((mesh.texture_id,bounds,uv,alpha))
+                }
+                _ => None,
+            }).filter(|(id,_,_,_)| *id==BANNER_ID || *id==PORTRAIT_ID).collect::<Vec<_>>();
             let paints = ctx.tessellate(out.shapes, out.pixels_per_point);
             let layer = |id| {
                 let mut a = 0;
@@ -4973,6 +4995,27 @@ mod tests {
                         a = a.max(v.color.a());
                         bounds = bounds.union(Rect::from_min_max(v.pos, v.pos));
                         u0 = u0.min(v.uv.x); u1 = u1.max(v.uv.x);
+                        if id==BANNER_ID {
+                            let expected_u=(v.pos.x-slot.left())/slot.width();
+                            assert!((v.uv.x-expected_u).abs()<0.001,
+                                "actual banner mesh must sample affinely across the whole slot");
+                        }
+                    }
+                }
+                let active=source_art.iter().filter(|(source,_,_,alpha)| *source==id && *alpha!=0).collect::<Vec<_>>();
+                if a==0 {
+                    assert!(active.is_empty(), "no hidden extra image layer before a fade starts");
+                } else {
+                    assert_eq!(active.len(),1,"exactly one current texture layer per source");
+                    let (_, rect, uv, alpha)=*active[0];
+                    assert_eq!(alpha,a);
+                    if id==BANNER_ID {
+                        assert_eq!(uv,Rect::from_min_max(Pos2::ZERO,pos2(1.0,1.0)),
+                            "horizontal fallback requests both full texture ends, no crop");
+                        assert_eq!(rect.left(),slot.left());
+                        assert_eq!(rect.right(),slot.right());
+                        assert!((rect.height()-slot.width()*215.0/460.0).abs()<0.001);
+                        assert!((rect.center().y-slot.center().y).abs()<0.001);
                     }
                 }
                 (a, bounds, u0, u1)
@@ -4986,7 +5029,12 @@ mod tests {
             assert!((bounds.width() - slot.width()).abs() <= 2.0);
             assert!((bounds.height() - slot.width() * 215.0 / 460.0).abs() <= 2.0);
             assert!((bounds.center().y - slot.center().y).abs() <= 1.0);
-            assert!(u0.abs() < 0.001 && (u1 - 1.0).abs() < 0.001);
+            // Opaque tessellated vertices are inset by the raster feather;
+            // UV endpoints here belong at the corresponding opaque positions,
+            // whereas the source rectangle above must still request [0,1].
+            assert!((bounds.left()-slot.left()).abs()<=1.0 && (bounds.right()-slot.right()).abs()<=1.0);
+            assert!((u0-(bounds.left()-slot.left())/slot.width()).abs()<0.001
+                && (u1-(bounds.right()-slot.left())/slot.width()).abs()<0.001);
         };
         let (p, b, calls) = frame(0, 0.0);
         assert_eq!((p.0, b.0), (0, 0));
