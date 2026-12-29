@@ -3032,8 +3032,50 @@ fn w52_detail_footer_changes_only_select_at_a_retired_action_row() {
     }
 }
 
+// Both live Library drawers accept Guide before their own A/B input in
+// ROOT. This is a footer admission only: unlike overlay_shows_menu_prompt
+// it does not alter the modal material or grant any new input path.
+fn library_drawer_menu_prompt(bp: &BigPicture, ui: &Ui, page: &Page) -> bool {
+    bp.active && bp.is_steam_skin() && !bp.in_game()
+        && *page == Page::Tab(Tab::Library) && bp.library_filter_drawer.as_ref()
+            .is_some_and(|drawer| drawer.is_sort_menu() || drawer.cancels(Press::X))
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+        && bp.force_quit.is_none()
+        && bp.shortcut_picker.is_none() && !bp.cloud_conflict.is_open()
+        && !bp.activate_product.is_open() && !bp.pin_modal_open()
+        && !bp.launch_dialog && !bp.launch_modal_owns_input()
+        && !footer_cover_owns_input(bp, ui.ctx())
+        && !super::super::settings::settings_dropdown_visible(bp)
+        && !super::super::settings::quick_chat_host::fenced(ui.ctx())
+        && !super::super::input::menu_chords::modal_fenced(ui.ctx())
+        && !super::game_menus::private_beta_input_fenced(ui.ctx())
+        && ui.is_enabled() && ui.is_visible() && super::super::handoff::focused(ui.ctx())
+}
+
+fn library_drawer_keyboard_cap(pair: Option<&super::super::input::menu_chords::MenuChords>) -> &'static str {
+    use super::super::input::menu_chords::Which;
+    // Shift+Tab is the reference chord, but it is user-configurable. Never
+    // advertise it if it is unbound/replaced or the current root cannot
+    // admit that chord. The existing physical Home -> Guide remains valid.
+    if pair.is_some_and(|p| p.valid()
+        && p.get(Which::Guide).is_some_and(|chord| chord.label() == "Shift+Tab"))
+    { "Shift+Tab" } else { "Home" }
+}
+
+fn live_library_drawer_keyboard_cap(bp: &BigPicture, ui: &Ui, f: &Frame<'_>,
+    page: &Page) -> &'static str {
+    let ctx = ui.ctx();
+    let owner = (library_drawer_menu_prompt(bp, ui, page)
+        && !f.app.demo && !f.app.exiting && f.app.state.playing.is_none()
+        && f.app.state.launching.is_none() && ctx.viewport_id() == egui::ViewportId::ROOT
+        && !ctx.egui_wants_keyboard_input())
+        .then(|| crate::app::ScreenshotUiScope::current(&f.app.state)).flatten();
+    let current = owner.map(|owner| f.app.prefs.menu_chord_view(Some(owner)));
+    library_drawer_keyboard_cap(current.as_ref().map(|view| &view.pair))
+}
+
 fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect,
-    page: &Page) -> bool {
+    page: &Page, library_menu_cap: Option<&'static str>) -> bool {
     use footer_flow::Key;
     // Overlay owners still receive A/B/Guide from their existing input paths;
     // they must never reveal the covered grid's options or sort action.
@@ -3050,7 +3092,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let profile = if sort {
         // Only a genuine keyboard edge/explicit keyboard preference gets keycaps;
         // the controller legend and other modals/OSK stay on their normal paths.
-        if !keyboard || !ui.is_enabled() { return false; }
+        if !keyboard || library_menu_cap.is_none() { return false; }
         super::library::w201_sort_chrome_unit(ui, screen, f.s)
     } else { gap6_keyboard_unit(bp, ui, screen, f.s, keyboard) };
     let Some(u) = profile else { return false; };
@@ -3074,7 +3116,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let bar = launcher_footer_rect(screen, bar_h);
     let p = ui.painter().with_clip_rect(bar);
     let command = |key| match key {
-            Key::Menu => ("Home", t!("Menu"), Some(Press::Guide)),
+            Key::Menu => (library_menu_cap.unwrap_or("Home"), t!("Menu"), Some(Press::Guide)),
             Key::Filter => ("F3", t!("Filters"), Some(Press::X)),
             Key::Sort => ("F4", t!("Sort by"), Some(Press::Y)),
             Key::Options => ("F9", t!("Options"), (!library).then_some(Press::Start)),
@@ -3342,6 +3384,8 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         && !drawer_open && !modal_open && !footer_cover_owns_input(bp, ui.ctx())
         && !bp.launch_dialog && bp.shortcut_picker.is_none() && bp.gap6_keyboard_hints(hints_mode);
     let pad_mode = bp.effective_pad_mode(hints_mode) && !editor_keyboard;
+    let library_guide = library_drawer_menu_prompt(bp, ui, &page);
+    let library_menu_cap = library_guide.then(|| live_library_drawer_keyboard_cap(bp, ui, f, &page));
     // This is the Power menu itself, not a confirmation or a retiring
     // drawer. Only this foreground menu receives the Guide dismissal hint.
     let power_guide = !bp.in_game() && !modal_open && !osk_open
@@ -3353,7 +3397,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     // branches; never use it for a different covered root (including QAM).
     if !power_guide && !conflict_open && !activate_open && !pin_open
         && bp.quick_access.is_none() && !properties_subsheet_open(bp, ui, &page)
-        && draw_gap6_keyboard_footer(bp, ui, f, screen, &page) { return; }
+        && draw_gap6_keyboard_footer(bp, ui, f, screen, &page, library_menu_cap) { return; }
     let hints = steam_page_footer_prompts(
         &page,
         drawer_open,
@@ -3382,7 +3426,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     // Do not loosen the separate background/overlay paint or focus gates.
     add_launcher_guide_prompt(
         &mut hints,
-        power_guide || overlay_shows_menu_prompt(bp, group, high_contrast),
+        power_guide || library_guide || overlay_shows_menu_prompt(bp, group, high_contrast),
     );
 
     if !drawer_open && !modal_open {
@@ -3423,7 +3467,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         }
     }
 
-    draw_footer_items(bp, ui, f.s, screen, pad_mode, f.now, &hints);
+    draw_footer_items_with_menu_cap(bp, ui, f.s, screen, pad_mode, f.now, &hints, library_menu_cap);
 }
 
 #[derive(Clone, Copy)]
@@ -3477,6 +3521,19 @@ pub(crate) fn draw_footer_items(
     now: f64,
     hints: &[(Press, String)],
 ) {
+    draw_footer_items_with_menu_cap(bp, ui, s, screen, pad_mode, now, hints, None);
+}
+
+fn draw_footer_items_with_menu_cap(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    s: f32,
+    screen: Rect,
+    pad_mode: bool,
+    now: f64,
+    hints: &[(Press, String)],
+    library_menu_cap: Option<&'static str>,
+) {
     let steam_skin = bp.is_steam_skin();
     let high_contrast = chrome_high_contrast(bp);
     let standard_footer_s = launcher_footer_view_scale(bp, ui, screen, s, steam_skin, high_contrast);
@@ -3516,7 +3573,9 @@ pub(crate) fn draw_footer_items(
         .iter()
         .enumerate()
         .map(|(idx, (press, label))| {
-            let glyph = if let Some(keycap) = editor_footer_keycap(&page, *press, base_bindings && steam_skin && !pad_mode)
+            let glyph = if !pad_mode && *press == Press::Guide && let Some(cap) = library_menu_cap {
+                SteamGlyph::KeyCap(cap)
+            } else if let Some(keycap) = editor_footer_keycap(&page, *press, base_bindings && steam_skin && !pad_mode)
                 .or_else(|| settings_storage_keycap(*press, storage_ticket, base_bindings && steam_skin && !pad_mode)) {
                 SteamGlyph::KeyCap(keycap)
             } else if !pad_mode && matches!(press, Press::Move(Dir::Left | Dir::Right))
@@ -4325,6 +4384,106 @@ mod tests {
             assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(_))));
             assert_eq!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(text)
                 if text.galley.job.text == "0%")), has_zero);
+        }
+    }
+
+    #[test]
+    fn w52_library_drawer_menu_hint_only_while_its_real_foreground_owns_guide() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use super::super::super::input::menu_chords::{MenuChords, Which};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        let page = Page::Tab(Tab::Library);
+        bp.stack.push(page.clone());
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            assert!(!library_drawer_menu_prompt(&bp, ui, &page));
+            for sort in [false, true] {
+                bp.library_filter_drawer = Some(if sort {
+                    super::super::library::LibraryFilterDrawerState::sort_menu(1.0)
+                } else {
+                    super::super::library::LibraryFilterDrawerState::new(1.0)
+                });
+                assert!(library_drawer_menu_prompt(&bp, ui, &page));
+                assert!(!library_drawer_menu_prompt(&bp, ui, &Page::Settings));
+                let right = steam_page_footer_prompts(&page, true, false, false,
+                    (Some("Parent filter".into()), Some("Parent sort".into())), "Existing back", None);
+                assert_eq!(right.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [Press::A, Press::B]);
+                let mut hints = right.clone();
+                add_launcher_guide_prompt(&mut hints, library_drawer_menu_prompt(&bp, ui, &page));
+                assert_eq!(hints[0].0, Press::Guide);
+                assert_eq!(&hints[1..], right.as_slice());
+                bp.quick_access = Some(quick_access::QuickAccess::new(2.0, quick_access::Section::System));
+                assert!(!library_drawer_menu_prompt(&bp, ui, &page));
+                bp.quick_access = None;
+                bp.guide_chord_sheet = true;
+                assert!(!library_drawer_menu_prompt(&bp, ui, &page));
+                bp.guide_chord_sheet = false;
+                bp.launch_dialog = true;
+                assert!(!library_drawer_menu_prompt(&bp, ui, &page));
+                bp.launch_dialog = false;
+                let mut disabled = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+                disabled.disable();
+                assert!(!library_drawer_menu_prompt(&bp, &disabled, &page));
+            }
+        });
+        out.textures_delta.clear();
+        let mut pair = MenuChords::default();
+        assert_eq!(library_drawer_keyboard_cap(Some(&pair)), "Shift+Tab");
+        pair.set(Which::Guide, None);
+        assert_eq!(library_drawer_keyboard_cap(Some(&pair)), "Home");
+        assert_eq!(library_drawer_keyboard_cap(None), "Home");
+        // The displayed default is not a guessed binding: verify the
+        // existing ROOT chord extractor for a fresh exact synthetic edge.
+        let event = egui::Event::Key { key: egui::Key::Tab, physical_key: Some(egui::Key::Tab),
+            pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
+        let mut frame = egui::Context::default().run_ui(egui::RawInput {
+            events: vec![event], ..Default::default()
+        }, |ui| {
+            assert_eq!(super::super::super::input::menu_chords::take_press(
+                ui.ctx(), &MenuChords::default(), true), Some(Press::Guide));
+        });
+        frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_library_drawer_menu_cap_keeps_right_hints_and_real_hit_indices() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for scale in [1.0_f32, 1.42, 1.5] {
+            for (family, menu, select, back) in [
+                (GlyphFamily::Keyboard, "Menu", "Select", "Back"),
+                (GlyphFamily::Keyboard, "菜单", "选择", "返回"),
+                (GlyphFamily::SteamDeck, "Menu", "Select", "Back"),
+                (GlyphFamily::Xbox, "菜单", "选择", "返回"),
+            ] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let bar = launcher_footer_rect(screen, footer_height(screen, scale));
+                let glyph = if family == GlyphFamily::Keyboard { SteamGlyph::KeyCap("Shift+Tab") }
+                    else { SteamGlyph::from_press(Press::Guide, family) };
+                let right = [
+                    FooterPrompt { glyph: SteamGlyph::from_press(Press::A, family), label: select,
+                        align_left: false, flashed: false, hint_index: 1 },
+                    FooterPrompt { glyph: SteamGlyph::from_press(Press::B, family), label: back,
+                        align_left: false, flashed: false, hint_index: 2 },
+                ];
+                let all = [
+                    FooterPrompt { glyph, label: menu, align_left: true, flashed: false, hint_index: 0 },
+                    right[0].clone(), right[1].clone(),
+                ];
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let p = ui.painter();
+                    let before = paint_footer_chrome_with_text(p, bar, &right, family, scale,
+                        true, false, Some(PageChrome::Library), None, 1.0);
+                    let after = paint_footer_chrome_with_text(p, bar, &all, family, scale,
+                        true, false, Some(PageChrome::Library), None, 1.0);
+                    assert_eq!(after.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
+                    assert_eq!(&after[1..], before.as_slice());
+                    assert!(bar.contains_rect(after[0].1) && after[0].1.right() < after[1].1.left());
+                });
+                out.textures_delta.clear();
+            }
         }
     }
 
