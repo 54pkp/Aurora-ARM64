@@ -128,6 +128,11 @@ impl Source {
                 }
             }
         }
+        if self.retired_scan && self.scan.is_some() {
+            // A focused revisit/recheck still owes a fresh observation, but
+            // may not create a second read worker while the retired one runs.
+            self.due.get_or_insert(now);
+        }
         if self.scan.is_none() && self.due.is_none_or(|due| due <= now) {
             self.start_scan(target, now);
         }
@@ -188,8 +193,13 @@ impl NativePort {
         })
     }
 
-    pub(super) fn discovery_pending(&self, target: Target) -> bool {
-        self.sources[target.index()].discovery_pending()
+    pub(super) fn pending_phase(&self, target: Target) -> Option<Lookup> {
+        let source = &self.sources[target.index()];
+        if source.retired_scan && source.scan.is_some() && source.due.is_some() {
+            Some(Lookup::WaitingForReader)
+        } else {
+            source.discovery_pending().then_some(Lookup::Checking)
+        }
     }
 
     pub(super) fn reprobe(&mut self, target: Target, now: Instant) {
@@ -269,6 +279,35 @@ mod lifecycle_tests {
         assert!(source.scan.is_none());
         assert_eq!(source.absent, Some(Lookup::Paused));
         assert!(source.verified.is_none() && source.reply.is_none());
+    }
+
+    #[test]
+    fn w52_recheck_shows_waiting_for_retiring_reader_without_claiming_another_lane() {
+        let now = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Verified, Lookup>>();
+        let mut port = NativePort::default();
+        let target = Target::Os;
+        port.sources[target.index()].scan = Some((now, rx));
+        port.sources[target.index()].absent = Some(Lookup::TimedOut);
+        let retry = now + TIMEOUT;
+        port.reprobe(target, retry);
+        assert_eq!(port.pending_phase(target), Some(Lookup::WaitingForReader));
+        assert_eq!(port.pending_phase(Target::Client), None);
+        assert!(port.sources[target.index()].request.is_none());
+
+        // Leaving clears the wait presentation. A focused revisit while the
+        // same worker drains re-enters the wait, not a second request.
+        port.suspend();
+        assert_eq!(port.pending_phase(target), None);
+        port.refresh(retry + Duration::from_millis(200));
+        assert_eq!(port.pending_phase(target), Some(Lookup::WaitingForReader));
+        assert_eq!(port.sources[target.index()].scan.as_ref().map(|(start, _)| *start), Some(now));
+        tx.send(Err(Lookup::Invalid)).map_err(|_| ()).unwrap();
+        port.refresh(retry + Duration::from_millis(400));
+        assert_eq!(port.pending_phase(target), None);
+        let source = &port.sources[target.index()];
+        assert_eq!(source.absent, Some(Lookup::Paused));
+        assert!(source.scan.is_none() && source.verified.is_none() && source.reply.is_none());
     }
 
     #[test]
