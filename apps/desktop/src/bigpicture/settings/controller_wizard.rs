@@ -123,29 +123,46 @@ impl MotionCapture {
     }
 
     pub(super) fn retire(&mut self, reason: MotionFailure) {
+        // Keep only the stream identity for an expired receipt. No pending
+        // sample or start time survives and recovery cannot resume the attempt.
+        let receipt = (reason == MotionFailure::TimedOut)
+            .then_some(self.watermark).flatten();
         self.stop();
+        self.watermark = receipt;
         self.failure = Some(reason);
     }
 
     pub(super) fn started(&self) -> bool { self.started_at.is_some() }
 
+    pub(super) fn remaining_at(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        let deadline = MOTION_CAPTURE_TIMEOUT.checked_sub(now.checked_duration_since(self.started_at?)?)?;
+        let stamp = self.watermark.filter(|stamp| stamp.is_fresh_at(now))?;
+        let freshness = client::pads::GYRO_REPORT_MAX_AGE - now.duration_since(stamp.received_at);
+        let remaining = deadline.min(freshness);
+        (!remaining.is_zero()).then_some(remaining)
+    }
+
     pub(super) fn failure_at(&self, now: std::time::Instant) -> Option<MotionFailure> {
-        if let Some(started) = self.started_at {
-            if now.checked_duration_since(started).is_none_or(|age| age >= MOTION_CAPTURE_TIMEOUT)
-                || self.watermark.is_none_or(|stamp| !stamp.is_fresh_at(now)) {
-                return Some(MotionFailure::TimedOut);
-            }
+        if self.started() && self.remaining_at(now).is_none() {
+            return Some(MotionFailure::TimedOut);
         }
         self.failure
     }
 
     pub(super) fn is_live_at(&self, now: std::time::Instant) -> bool {
-        self.started() && self.failure_at(now).is_none()
-            && self.watermark.is_some_and(|stamp| stamp.is_fresh_at(now))
+        self.remaining_at(now).is_some()
     }
 
-    pub(super) fn publish(
+    #[cfg(test)]
+    fn publish(
         &mut self, report: Option<client::pads::GyroReportStamp>, rate: [f32; 3], now: std::time::Instant,
+    ) {
+        self.publish_scoped(report, true, rate, now);
+    }
+
+    pub(super) fn publish_scoped(
+        &mut self, report: Option<client::pads::GyroReportStamp>, scope_available: bool,
+        rate: [f32; 3], now: std::time::Instant,
     ) {
         let Some(previous) = self.watermark else { return; };
         // An observed replacement is stronger evidence than a stale old
@@ -154,11 +171,15 @@ impl MotionCapture {
             self.retire(MotionFailure::Lost);
             return;
         }
+        if !self.started() { return; }
         if let Some(reason) = self.failure_at(now) {
             self.retire(reason);
             return;
         }
-        let Some(stamp) = report.filter(|stamp| stamp.is_fresh_at(now) && stamp.same_stream(previous)) else {
+        // A report may identify a replacement even when no write scope exists,
+        // but it cannot supply a calibration sample without that scope.
+        let Some(stamp) = report.filter(|stamp| scope_available
+            && stamp.is_fresh_at(now) && stamp.same_stream(previous)) else {
             self.retire(MotionFailure::Lost);
             return;
         };
@@ -555,6 +576,39 @@ mod tests {
         let later=expired+Duration::from_millis(10);
         cap.publish(Some(gyro_report(92,2,later)),[0.;3],later);
         assert_eq!(cap.take(later),Some([0.;3]));
+    }
+
+    #[test]
+    fn w52_nearby_motion_timeout_receipt_survives_same_stream_recovery() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let ttl = client::pads::GYRO_REPORT_MAX_AGE;
+        let mut cap = MotionCapture::default();
+        assert!(cap.start(Some(gyro_report(11, 1, now)), now));
+        assert_eq!(cap.remaining_at(now), Some(ttl));
+        assert_eq!(cap.remaining_at(now + ttl - Duration::from_millis(1)), Some(Duration::from_millis(1)));
+        let expired = now + ttl;
+        cap.publish_scoped(None, false, [0.; 3], expired);
+        assert_eq!(cap.remaining_at(expired), None);
+        assert_eq!(cap.failure_at(expired), Some(MotionFailure::TimedOut));
+        assert!(!cap.started() && cap.take(expired).is_none());
+
+        let recovered = expired + Duration::from_millis(4);
+        let same = gyro_report(11, 2, recovered);
+        cap.publish_scoped(Some(same), true, [0.; 3], recovered);
+        assert_eq!(cap.failure_at(recovered), Some(MotionFailure::TimedOut));
+        assert!(cap.take(recovered).is_none()); // no implicit retry
+        let new = gyro_report(12, 1, recovered);
+        cap.publish_scoped(Some(new), false, [0.; 3], recovered);
+        assert_eq!(cap.failure_at(recovered), Some(MotionFailure::Lost));
+        assert!(cap.take(recovered).is_none());
+
+        assert!(cap.start(Some(new), recovered)); // explicit Start does not count the baseline
+        assert!(cap.take(recovered).is_none());
+        let next = recovered + Duration::from_millis(4);
+        cap.publish_scoped(Some(gyro_report(12, 2, next)), false, [0.; 3], next);
+        assert_eq!(cap.failure_at(next), Some(MotionFailure::Lost));
+        assert!(cap.take(next).is_none()); // no scope, no counted sample
     }
 
     #[test]

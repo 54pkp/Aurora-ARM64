@@ -90,6 +90,9 @@ pub(super) struct BatteryTelemetry {
     /// Battery pack temperature in tenths of °C (e.g. 342 = 34.2 °C).
     pub temp_tenths_c: Option<i16>,
     pub fault: bool,
+    /// Explicit readback only: charging state by itself does not measure an external supply.
+    pub ac: Option<bool>,
+    pub low: bool,
 }
 
 impl BatteryTelemetry {
@@ -765,6 +768,7 @@ fn parse_system_battery_candidate(uevent: &str) -> Option<((bool, bool, bool, bo
             remaining_secs,
             temp_tenths_c,
             fault,
+            ..Default::default()
         },
     ))
 }
@@ -1296,12 +1300,29 @@ pub(super) fn format_temp_tenths(tenths_c: i16) -> String {
 }
 
 pub(super) fn format_battery_summary(battery: &BatteryTelemetry) -> String {
+    format_battery_summary_for(battery, false)
+}
+
+fn steam_battery_hero(battery: &BatteryTelemetry) -> super::super::steam_ui::qam::performance::BatteryHero {
+    super::super::steam_ui::qam::performance::BatteryHero {
+        percent: battery.percent,
+        full: battery.state == ChargeState::Full,
+        charging: battery.state == ChargeState::Charging,
+        fault: battery.fault,
+        low: battery.low,
+        ac: battery.ac.or_else(|| battery.ac_input_mw.map(|_| true)),
+    }
+}
+
+fn format_battery_summary_for(battery: &BatteryTelemetry, steam: bool) -> String {
+    use super::super::steam_ui::qam::performance::battery_full_label;
     if battery.percent.is_none()
         && battery.state == ChargeState::Unknown
         && battery.power_mw.is_none()
         && battery.remaining_secs.is_none()
         && battery.temp_tenths_c.is_none()
         && !battery.fault
+        && !(steam && (battery.low || battery.ac == Some(true) || battery.ac_input_mw.is_some()))
     {
         return t!("Unavailable").to_owned();
     }
@@ -1309,22 +1330,45 @@ pub(super) fn format_battery_summary(battery: &BatteryTelemetry) -> String {
     if let Some(pct) = battery.percent {
         parts.push(format!("{pct}%"));
     }
+    let hero = steam.then(|| steam_battery_hero(battery));
     let state_label = match battery.state {
-        ChargeState::Charging => Some(t!("Charging")),
-        ChargeState::Discharging => Some(t!("Discharging")),
-        ChargeState::Full => Some(t!("Fully charged")),
-        ChargeState::NotCharging => Some(t!("Not charging")),
+        ChargeState::Charging => Some(t!("Charging").to_owned()),
+        ChargeState::Discharging => Some(t!("Discharging").to_owned()),
+        ChargeState::Full if hero.as_ref().is_some_and(|h| h.shows_full()) => Some(battery_full_label()),
+        ChargeState::Full if steam => None,
+        ChargeState::Full => Some(t!("Fully charged").to_owned()),
+        ChargeState::NotCharging => Some(t!("Not charging").to_owned()),
         ChargeState::Unknown => None,
     };
-    if let Some(label) = state_label {
-        parts.push(label.to_owned());
+    parts.extend(state_label);
+    let mut metrics = battery.detail_readout();
+    if steam {
+        // Battery terminal power and metered charger input have separate
+        // labels. An explicitly online but unmetered supply has no watts.
+        if metrics.system_power_watts.is_some() {
+            metrics.terminal_watts = None;
+        }
+        metrics.system_power_watts = None;
     }
-    if let Some(metrics) = battery.detail_readout().text() {
-        parts.push(metrics);
+    if let Some(text) = metrics.text() {
+        parts.push(text);
+    }
+    if steam && !battery.fault && battery.ac != Some(false) {
+        if let Some(ac_watts) = metrics.ac_input_watts {
+            use super::super::perf_hud_layout::format_watts;
+            parts.push(format!("{}: {}", t!("AC"), format_watts(Some(ac_watts))));
+        } else if battery.ac == Some(true) {
+            parts.push(t!("AC").to_owned());
+        }
+    }
+    if !battery.fault && hero.as_ref().is_some_and(|h| h.is_low()) {
+        parts.push(t!("Low battery").to_owned());
     }
     if battery.fault {
         parts.push(t!("Battery fault").to_owned());
-    } else if let Some(secs) = battery.remaining_secs {
+    } else if let Some(secs) = battery.remaining_secs
+        && (!steam || matches!(battery.state, ChargeState::Charging | ChargeState::Discharging))
+    {
         let compact = format_duration_compact(secs);
         let eta = match battery.state {
             ChargeState::Charging => t!("{time} to full", time = compact),
@@ -1946,10 +1990,16 @@ fn collect_linux_drm_topology() -> DisplayTopology {
     }))
 }
 
+fn qam_uses_system_battery(steam_skin: bool, compositor: CompositorKind) -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && steam_skin && compositor == CompositorKind::SwayVulkan
+}
+
 fn collect_snapshot_blocking(
     isolated: bool,
     playing: Option<model::AppId>,
     scope: Option<((model::AppId, u64), std::time::SystemTime)>,
+    steam_skin: bool,
 ) -> TelemetrySnapshot {
     let compositor = detect_compositor_from_env();
     if isolated {
@@ -1986,7 +2036,13 @@ fn collect_snapshot_blocking(
             #[cfg(target_arch = "aarch64")]
             plane_observed_at: None,
             armada: read_armada_sample(),
-            battery: collect_linux_battery(),
+            // Native Steam QAM consumes the existing SystemStatus worker's
+            // battery ticket. Do not independently poll the pack here.
+            battery: if qam_uses_system_battery(steam_skin, compositor) {
+                BatteryTelemetry::default()
+            } else {
+                collect_linux_battery()
+            },
             thermals: collect_linux_thermals(),
             display: DisplayTelemetry {
                 topology,
@@ -2000,7 +2056,7 @@ fn collect_snapshot_blocking(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = playing;
+        let _ = (playing, steam_skin);
         let topology = if virtual_env {
             DisplayTopology::Virtual
         } else {
@@ -2325,9 +2381,10 @@ impl Panel {
         let scope = self.framegen_visit.as_ref().map(|visit| (visit.key.launch, visit.since));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut evidence = self.framegen_visit.as_ref().map(|visit| visit.counter).unwrap_or_default();
+        let steam_skin = super::is_steam_skin(&ctx);
         let task = frame.app._rt.spawn(async move {
             #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_mut))]
-            let Ok(mut snap) = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, playing, scope))
+            let Ok(mut snap) = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, playing, scope, steam_skin))
                 .await else {
                     // Dropping the sender selects the explicit failure path.
                     // A fabricated default would claim there was no request.
@@ -2433,12 +2490,39 @@ impl Panel {
             compositor: detect_compositor_from_env(),
             ..Default::default()
         });
-        view.battery = merge_sys_battery(view.battery, bp.sys_status.battery_percent, bp.sys_status.battery_charging);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if !view.battery.fault
-            && let Some(eta_secs) = bp.sys_status.charging_eta_secs(Some(rows.ui.ctx()))
-        {
-            view.battery.remaining_secs = Some(eta_secs);
+        let steam_battery = qam_uses_system_battery(super::is_steam_skin(&ctx), view.compositor);
+        if steam_battery {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if active && diagnostic_allowed {
+                use super::super::system::SystemStatus;
+                view.battery = SystemStatus::latest_qam_battery_readback().map(|pack| BatteryTelemetry {
+                    percent: pack.percent,
+                    state: match (pack.full, pack.stopped, pack.direction) {
+                        (true, _, _) => ChargeState::Full,
+                        (_, true, _) => ChargeState::NotCharging,
+                        (_, _, Some(true)) => ChargeState::Charging,
+                        (_, _, Some(false)) => ChargeState::Discharging,
+                        _ => ChargeState::Unknown,
+                    },
+                    power_mw: pack.power_mw,
+                    ac_input_mw: pack.ac_input_mw,
+                    remaining_secs: pack.seconds,
+                    temp_tenths_c: pack.temp_tenths_c,
+                    fault: pack.fault,
+                    ac: pack.ac,
+                    low: pack.low,
+                }).unwrap_or_default();
+            } else {
+                view.battery = BatteryTelemetry::default();
+            }
+        } else {
+            view.battery = merge_sys_battery(view.battery, bp.sys_status.battery_percent, bp.sys_status.battery_charging);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !view.battery.fault
+                && let Some(eta_secs) = bp.sys_status.charging_eta_secs(Some(rows.ui.ctx()))
+            {
+                view.battery.remaining_secs = Some(eta_secs);
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -2485,7 +2569,11 @@ impl Panel {
         }
         let _ = &live;
 
-        let battery_text = format_battery_summary(&view.battery);
+        let battery_text = if steam_battery {
+            format_battery_summary_for(&view.battery, true)
+        } else {
+            format_battery_summary(&view.battery)
+        };
         let battery_eta_note = format_battery_eta_note(&view.battery);
         let display_text = format_display_summary(&view.display);
         let compositor_text = compositor_label(view.compositor);
@@ -2813,7 +2901,9 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
             assert_eq!(profile_calls, draws, "real profile callback appears once per pass");
             // The actual host receives diagnostic text for its hover response,
             // but the idle Steam primary painter must never emit it.
-            assert!(out.shapes.iter().any(|s| painted(&s.shape, t!("Fully charged"))));
+            assert!(out.shapes.iter().any(|s| painted(
+                &s.shape, &super::super::steam_ui::qam::performance::battery_full_label(),
+            )));
             assert!(!out.shapes.iter().any(|s| painted(&s.shape, power) || painted(&s.shape, temperature)));
             let hud_y = y("perf-profile-overlay").expect("existing steppable overlay focus ID");
             assert!(battery_y < hud_y && hud_y < thermal_y);
@@ -2827,20 +2917,81 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Id, Rangef, Rect};
+    use super::super::steam_ui::qam::panel_paint::qam_calibrated_scale;
+
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let span = Rangef::new(1370.0, 1820.0);
+    let viewport = Rect::from_min_max(pos2(1340.0, 50.0), pos2(1840.0, 930.0));
+    let battery = BatteryTelemetry {
+        percent: Some(6), state: ChargeState::Discharging,
+        remaining_secs: Some(1440), ..Default::default()
+    };
+    let detail = format_battery_summary_for(&battery, true);
+    let live_eta = format_battery_eta_note(&battery).expect("directional sample");
+    for (dpr, text_pct, note) in [
+        (1.0, 100, live_eta.as_str()),
+        (1.25, 125, "Autonomie estimée de la batterie restante : 24 minutes"),
+        (1.42, 100, "预计剩余电量的使用时间：24 分钟"),
+        (1.5, 150, "Приблизительное оставшееся время работы от аккумулятора: 24 минуты"),
+    ] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let s = qam_calibrated_scale(screen, dpr, dpr, text_pct, false);
+        let theme = ui::Theme::daylight();
+        let mut focus = Focus::default();
+        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+        let mut out = ctx.run_ui(raw, |ui| {
+            focus.begin(ui, None, false);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: viewport,
+                span, y: 100.0, s, active: true, place: Place::Page, open_style: true,
+            };
+            render_performance_heading(&mut rows, &battery, &detail, Some(note), |rows| {
+                let labels = [t!("Off"), "1", "2", "3", "4"];
+                let change = super::perf_profile::profile_notch_slider(
+                    rows, super::Step { item: None, delta: 0 },
+                    super::perf_profile::ProfileNotch::OverlayLevel,
+                    t!("Performance overlay level"), "2", 5, 2, Some(&labels),
+                );
+                assert_eq!(change, None);
+                false
+            });
+        });
+        out.textures_delta.clear();
+        let rect = |key| ctx.read_response(qa_id(key)).expect(key).interact_rect;
+        let battery_hit = rect("perf-battery");
+        let hud_hit = rect("perf-profile-overlay");
+        let eta = out.shapes.iter().find_map(|entry| match &entry.shape {
+            egui::Shape::Text(text) if text.galley.text() == note => Some(text),
+            _ => None,
+        }).expect("actual wrapped ETA galley");
+        let eta_bounds = eta.galley.mesh_bounds.translate(eta.pos.to_vec2());
+        assert!(!eta.galley.elided && viewport.contains_rect(eta_bounds), "{dpr} {note}");
+        assert!(battery_hit.bottom() <= eta_bounds.top() && eta_bounds.bottom() < hud_hit.top(),
+            "energy line overlaps battery or HUD hit: {dpr} {note}");
+        assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(text)
+            if text.galley.text() == "6%" && battery_hit.contains_rect(
+                text.galley.mesh_bounds.translate(text.pos.to_vec2())))));
+    }
+}
+
 fn render_battery_hero(rows: &mut DrawerRows<'_>, battery: &BatteryTelemetry, detail: &str) {
-    use super::super::steam_ui::qam::performance::{BatteryHero, draw_battery_hero};
+    use super::super::steam_ui::qam::performance::draw_battery_hero;
     let rect = rows.next_rect(66.0);
     let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, qa_id("perf-battery"), rect, clip, rows.place);
     if let Some(response) = hit.response {
         let _ = response.on_hover_text(detail);
     }
-    draw_battery_hero(rows.ui, rect, rows.clip, rows.s, hit.focused, &BatteryHero {
-        percent: battery.percent,
-        full: battery.state == ChargeState::Full,
-        charging: battery.state == ChargeState::Charging,
-        fault: battery.fault,
-    });
+    draw_battery_hero(rows.ui, rect, rows.clip, rows.s, hit.focused, &steam_battery_hero(battery));
 }
 
 fn render_thermals(rows: &mut DrawerRows<'_>, thermals: &ThermalTelemetry) {
@@ -4814,7 +4965,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
     #[test]
     fn telemetry_snapshot_integrates_readonly_framegen_status_and_direct_scanout_guard() {
         use super::super::framegen_status::{FrameGenEnv, FrameGenState, detect_framegen_from};
-        let isolated = collect_snapshot_blocking(true, None, None);
+        let isolated = collect_snapshot_blocking(true, None, None, false);
         assert_eq!(isolated.framegen, FrameGenSnapshot::default());
         assert_eq!(isolated.framegen.report, None);
         let cfg = FrameGenEnv { enable_lsfg_vk: Some("1".into()), ..Default::default() };
@@ -4990,6 +5141,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
                 remaining_secs: Some(5_400),
                 temp_tenths_c: Some(350),
                 fault: false,
+                ..Default::default()
             },
             thermals: ThermalTelemetry {
                 cpu_tenths_c: Some(645),
@@ -5037,6 +5189,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
             remaining_secs: Some(2700),
             temp_tenths_c: None,
             fault: false,
+            ..Default::default()
         };
         assert_eq!(
             format_battery_eta_note(&charging),
@@ -5058,6 +5211,41 @@ POWER_SUPPLY_POWER_NOW=72433729";
 
         let full = BatteryTelemetry { state: ChargeState::Full, ..charging };
         assert_eq!(format_battery_eta_note(&full), None);
+    }
+
+    #[test]
+    fn w52_native_battery_detail_keeps_eta_low_and_external_meter_separate() {
+        let charging = BatteryTelemetry {
+            percent: Some(46), state: ChargeState::Charging, remaining_secs: Some(2700),
+            ac: Some(true), ac_input_mw: Some(4853), power_mw: Some(1300),
+            temp_tenths_c: Some(320), ..Default::default()
+        };
+        let detail = format_battery_summary_for(&charging, true);
+        assert!(detail.contains(t!("Charging")) && detail.contains("45m"));
+        assert!(detail.contains("↑1.3") && detail.contains(&format!("{}: 4.9", t!("AC"))));
+        let draining = BatteryTelemetry {
+            state: ChargeState::Discharging, ac: Some(false), low: true, ..charging
+        };
+        let detail = format_battery_summary_for(&draining, true);
+        assert!(detail.contains(t!("Low battery")) && detail.contains("↓1.3"));
+        assert!(!detail.contains(&format!("{}: 4.9", t!("AC"))));
+        assert!(detail.contains(&t!("{time} left", time = "45m")));
+        assert!(!detail.contains(&t!("{time} to full", time = "45m")));
+        let unknown = BatteryTelemetry {
+            percent: None, state: ChargeState::Unknown, remaining_secs: Some(2700),
+            ..Default::default()
+        };
+        assert_eq!(format_battery_summary_for(&unknown, true), t!("Unavailable"));
+        let external_only = BatteryTelemetry { ac: Some(true), ..Default::default() };
+        assert_eq!(format_battery_summary_for(&external_only, true), t!("AC"));
+        let full = BatteryTelemetry {
+            percent: Some(100), state: ChargeState::Full, power_mw: None, ..charging
+        };
+        let detail = format_battery_summary_for(&full, true);
+        assert!(detail.contains(&super::super::super::steam_ui::qam::performance::battery_full_label()));
+        assert!(detail.contains(&format!("{}: 4.9", t!("AC"))));
+        assert_eq!(detail.matches("4.9").count(), 1);
+        assert!(format_battery_eta_note(&full).is_none());
     }
 
     #[test]

@@ -1374,8 +1374,80 @@ fn hud_pack_at(sample: Option<(Instant, PackReadout)>, now: Instant)
     Some((pack, remaining))
 }
 
+/// Keep the accepted observation whole: the QAM must not combine an ETA
+/// with direction or power from a different sampling ticket.
+#[derive(Clone, Copy)]
+struct BatteryReadback {
+    stamp: HostReadStamp,
+    battery: Battery,
+}
+
+pub(crate) struct QamBatteryReadback {
+    pub(crate) percent: Option<u8>,
+    pub(crate) direction: Option<bool>,
+    pub(crate) full: bool,
+    pub(crate) stopped: bool,
+    pub(crate) low: bool,
+    pub(crate) fault: bool,
+    pub(crate) seconds: Option<u32>,
+    pub(crate) power_mw: Option<u32>,
+    pub(crate) ac_input_mw: Option<u32>,
+    pub(crate) ac: Option<bool>,
+    pub(crate) temp_tenths_c: Option<i16>,
+}
+
+impl BatteryReadback {
+    fn qam_at(self, now: Instant, wake_epoch: u64) -> Option<QamBatteryReadback> {
+        if self.stamp.wake_epoch != wake_epoch {
+            return None;
+        }
+        let age = now.checked_duration_since(self.stamp.started)?;
+        if age >= HUD_PACK_TICKET_AGE {
+            return None;
+        }
+        let Battery::Present { percent, charge, details } = self.battery else {
+            return None;
+        };
+        let direction = match charge {
+            Charge::Charging if details.vpower_ac != Some(false) => Some(true),
+            Charge::Discharging => Some(false),
+            _ => None,
+        };
+        let power_mw = details.power_mw.and_then(watts_mw).filter(|_| !details.fault);
+        let ac_input_mw = details.ac_input_mw.and_then(watts_mw)
+            .filter(|&mw| mw >= 50 && details.vpower_ac != Some(false) && !details.fault);
+        Some(QamBatteryReadback {
+            percent,
+            direction,
+            full: charge == Charge::Full,
+            stopped: charge == Charge::Stopped,
+            low: details.low,
+            fault: details.fault,
+            seconds: details.seconds.filter(|_| direction.is_some() && !details.fault),
+            power_mw,
+            ac_input_mw,
+            ac: details.vpower_ac.or_else(|| ac_input_mw.map(|_| true)),
+            temp_tenths_c: details.tenths,
+        })
+    }
+}
+
 #[cfg(not(test))]
-static PACK_CACHE: Mutex<Option<(Instant, PackReadout)>> = Mutex::new(None);
+static PACK_CACHE: Mutex<Option<BatteryReadback>> = Mutex::new(None);
+
+impl SystemStatus {
+    /// Copy the original worker sample, never start a probe or consult the
+    /// directionless legacy ETA helper. Its age and resume epoch cannot renew.
+    pub(crate) fn latest_qam_battery_readback() -> Option<QamBatteryReadback> {
+        #[cfg(not(test))]
+        {
+            let sample = (*PACK_CACHE.try_lock().ok()?)?;
+            sample.qam_at(Instant::now(), crate::odin_resume::recovery::global_wake_epoch())
+        }
+        #[cfg(test)]
+        { None }
+    }
+}
 
 #[cfg(not(test))]
 impl SystemStatus {
@@ -1387,8 +1459,9 @@ impl SystemStatus {
     /// reading if it stops. This path only copies a sample and never touches sysfs.
     pub(crate) fn latest_pack_readout() -> Option<PackReadout> {
         let now = Instant::now();
-        PACK_CACHE.try_lock().ok()?.as_ref().and_then(|(started, pack)| {
-            sample_age(now, *started, Duration::from_secs(30)).map(|_| *pack)
+        PACK_CACHE.try_lock().ok()?.as_ref().and_then(|sample| {
+            sample_age(now, sample.stamp.started, Duration::from_secs(30))
+                .map(|_| sample.battery.pack_readout())
         })
     }
 
@@ -1397,7 +1470,9 @@ impl SystemStatus {
     /// device query, or cache mutation is performed here.
     pub(crate) fn latest_hud_pack_readout() -> Option<(PackReadout, Duration)> {
         let now = Instant::now();
-        hud_pack_at(*PACK_CACHE.try_lock().ok()?, now)
+        let original = (*PACK_CACHE.try_lock().ok()?)
+            .map(|sample| (sample.stamp.started, sample.battery.pack_readout()));
+        hud_pack_at(original, now)
     }
 }
 
@@ -1526,8 +1601,9 @@ pub(super) fn publish_battery_readback(started: Instant, battery: Battery) {
     #[cfg(not(test))]
     {
         let mut cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.as_ref().is_none_or(|(old, _)| started >= *old) {
-            *cache = Some((started, battery.pack_readout()));
+        if cache.as_ref().is_none_or(|old| started >= old.stamp.started) {
+            let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
+            *cache = Some(BatteryReadback { stamp: HostReadStamp { started, wake_epoch }, battery });
         }
     }
     #[cfg(test)]
@@ -1986,6 +2062,50 @@ mod pack_power_tests {
         // Only a genuinely newer observation can re-arm this lifetime.
         let next = start + Duration::from_secs(16);
         assert_eq!(super::hud_pack_at(Some((next, pack)), next), Some((pack, Duration::from_secs(15))));
+    }
+
+    #[test]
+    fn w52_qam_battery_keeps_one_original_direction_ticket() {
+        use super::{Battery, BatteryReadback, Charge, Details, HostReadStamp};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let stamp = HostReadStamp { started: now, wake_epoch: 2 };
+        let before = now + Duration::from_secs(15) - Duration::from_nanos(1);
+        let expired = now + Duration::from_secs(15);
+        let make = |charge, ac, seconds, fault| BatteryReadback {
+            stamp,
+            battery: Battery::Present {
+                percent: None,
+                charge,
+                details: Details {
+                    seconds: Some(seconds), vpower_ac: ac, fault,
+                    power_mw: Some(1400), ac_input_mw: Some(4800),
+                    low: charge == Charge::Discharging, ..Default::default()
+                },
+            },
+        };
+        let charging = make(Charge::Charging, Some(true), 2420, false);
+        assert!(charging.qam_at(now - Duration::from_nanos(1), 2).is_none());
+        assert!(charging.qam_at(now, 3).is_none(), "other wake generation");
+        let readback = charging.qam_at(before, 2).expect("current ticket");
+        assert_eq!(readback.direction, Some(true));
+        assert_eq!(readback.seconds, Some(2420));
+        assert!(charging.qam_at(expired, 2).is_none(), "reading does not renew a ticket");
+
+        let draining = make(Charge::Discharging, Some(false), 1190, false)
+            .qam_at(now, 2).unwrap();
+        assert_eq!((draining.direction, draining.seconds), (Some(false), Some(1190)));
+        assert!(draining.low);
+        assert_eq!((draining.ac, draining.ac_input_mw), (Some(false), None));
+        let invalid = make(Charge::Charging, Some(false), 123, false).qam_at(now, 2).unwrap();
+        assert_eq!((invalid.direction, invalid.seconds), (None, None));
+        let unknown = make(Charge::Unknown, None, 3600, false).qam_at(now, 2).unwrap();
+        assert_eq!((unknown.direction, unknown.seconds), (None, None));
+        let full = make(Charge::Full, Some(true), 3600, false).qam_at(now, 2).unwrap();
+        assert!(full.full && full.direction.is_none() && full.seconds.is_none());
+        let fault = make(Charge::Discharging, None, 3600, true).qam_at(now, 2).unwrap();
+        assert!(fault.fault && fault.seconds.is_none() && fault.ac_input_mw.is_none());
+        assert!(BatteryReadback { stamp, battery: Battery::Unknown }.qam_at(now, 2).is_none());
     }
 
     #[test]

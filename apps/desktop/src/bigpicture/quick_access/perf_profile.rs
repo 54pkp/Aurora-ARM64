@@ -485,11 +485,25 @@ fn observed_refresh_for_scope(
 
 fn fps_and_observed_refresh(limit: FpsLimit, enabled: bool, refresh_mhz: Option<u32>) -> String {
     let fps = if enabled { fps_limit_label(limit) } else { t!("Off").to_owned() };
-    let hz = refresh_mhz.map(|mhz| {
-        if mhz % 1000 == 0 { format!("{} Hz", mhz / 1000) }
-        else { format!("{:.2} Hz", f64::from(mhz) / 1000.0) }
-    }).unwrap_or_else(|| format!("{} Hz", t!("Unknown")));
-    format!("{fps} ({hz})")
+    let Some(mhz) = refresh_mhz.filter(|&mhz| valid_refresh_mhz(mhz)) else {
+        return format!("{fps} ({} Hz)", t!("Unknown"));
+    };
+    // Preserve the reported millihertz rather than rounding up a lower
+    // output ceiling. This is the panel mode, not measured renderer FPS.
+    let frac = mhz % 1000;
+    let hz = if frac == 0 {
+        format!("{} Hz", mhz / 1000)
+    } else {
+        let digits = format!("{frac:03}");
+        format!("{}.{} Hz", mhz / 1000, digits.trim_end_matches('0'))
+    };
+    if enabled && limit.as_u32().is_some_and(|desired| desired * 1000 > mhz) {
+        // Keep the selected cap and the rail at the desired value. A lower
+        // display mode is a readout, never an edit or a limiter receipt.
+        format!("{fps} ({} ≤{hz})", t!("Display"))
+    } else {
+        format!("{fps} ({hz})")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -6012,6 +6026,32 @@ mod uiw07_native_performance_tests {
     }
 
     #[test]
+    fn w52_panel_ceiling_changes_neither_the_preference_nor_the_managed_receipt() {
+        let mut store = ProfileStore::default();
+        assert!(store.update_active(None, |p| p.fps_limit = FpsLimit::Fps120));
+        let snapshot = store.clone();
+        let wanted = store.active_profile(None).fps_limit;
+        let now = Instant::now();
+        let native = NativePerfUi::default();
+        for (mhz, expected) in [
+            (Some(120_000), "120 FPS (120 Hz)".to_owned()),
+            (Some(60_000), format!("120 FPS ({} ≤60 Hz)", t!("Display"))),
+            (Some(59_999), format!("120 FPS ({} ≤59.999 Hz)", t!("Display"))),
+            (None, format!("120 FPS ({} Hz)", t!("Unknown"))),
+            (Some(120_000), "120 FPS (120 Hz)".to_owned()),
+        ] {
+            assert_eq!(fps_and_observed_refresh(wanted, true, mhz), expected);
+            assert_eq!(native.frame_limit_at(wanted, now).1, NativePerfPhase::Unavailable);
+            assert_eq!(store, snapshot);
+        }
+        assert!(store.update_active(None, |p| p.fps_limit = FpsLimit::Off));
+        let last = store.remembered_fps(None).unwrap();
+        assert_eq!(last, FpsLimit::Fps120);
+        assert_eq!(fps_and_observed_refresh(last, false, Some(60_000)), format!("{} (60 Hz)", t!("Off")));
+        assert_eq!(fps_and_observed_refresh(last, true, Some(0)), format!("120 FPS ({} Hz)", t!("Unknown")));
+    }
+
+    #[test]
     fn uiw07_launcher_hud_commit_readback_and_timeout_are_distinct() {
         let start = Instant::now();
         let mut policy = LauncherHudPolicy::default();
@@ -6147,6 +6187,47 @@ mod uiw07_native_performance_tests {
             assert_eq!(frame_limit_caption(desired, resolved, phase), expected);
             assert_eq!(store.active_profile(None).fps_limit, FpsLimit::Off);
         }
+    }
+
+    #[test]
+    fn w52_failed_cap_cannot_be_revived_by_an_old_ack_or_a_disable_toggle() {
+        use LaunchFrameLimitSource::NoKnownProcessRequest;
+        use NativePerfPhase::{Applied, Rejected, Restored, Unavailable};
+        let (context, scope) = w35_frame_limit_scope();
+        let ui = egui::Context::default();
+        begin_native_perf_drawer(&ui, 3);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let select = |fps_limit| select_native_perf_scoped(&ui, Some(context), Some(12),
+            Some(PerformanceProfile { fps_limit, ..Default::default() }));
+        let send = |feedback, observed, now| publish_native_frame_limit_with(
+            &ui, scope, 12, Some(3), Some((feedback, observed)), now, || Some(NoKnownProcessRequest));
+        let view = |cap, n| native_perf_state(&ui).frame_limit_at(cap, at(n)).1;
+        let cap = FpsLimit::Fps120;
+        let applied = NativePerfFeedback { ticket: w18_ticket(context, scope.output_generation, 1),
+            desired: cap, phase: Applied { sequence: 7 } };
+        select(cap);
+        send(applied, at(0), at(0));
+        assert_eq!(view(cap, 0), applied.phase);
+        send(NativePerfFeedback { phase: Rejected, ..applied }, at(1), at(1));
+        assert_eq!(view(cap, 1), Rejected);
+        send(applied, at(0), at(2));
+        assert_eq!(view(cap, 2), Rejected);
+
+        select(FpsLimit::Off);
+        send(applied, at(0), at(3));
+        assert_eq!(view(FpsLimit::Off, 3), Unavailable);
+        let released = NativePerfFeedback { ticket: w18_ticket(context, scope.output_generation, 2),
+            desired: FpsLimit::Off, phase: Restored };
+        send(released, at(4), at(4));
+        assert_eq!(view(FpsLimit::Off, 4), Restored);
+        select(cap);
+        send(applied, at(0), at(5));
+        assert_eq!(view(cap, 5), Unavailable);
+        let fresh = NativePerfFeedback { ticket: w18_ticket(context, scope.output_generation, 3),
+            phase: Applied { sequence: 8 }, ..applied };
+        send(fresh, at(6), at(6));
+        assert_eq!(view(cap, 6), fresh.phase);
     }
 
     #[test]
