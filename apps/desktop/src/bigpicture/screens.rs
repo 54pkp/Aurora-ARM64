@@ -2847,9 +2847,8 @@ fn home_friends_activity(
         Some(HomeFriendActivityRow {
             focus_id, author: post.author, date, name: name.to_owned(),
             action: action.to_owned(), title: title.to_owned(), body: body.to_owned(),
-            // The feed parser uses zero for "not supplied" as well as zero.
-            // Don't turn absent/localization-missed metadata into a count.
-            comments: std::num::NonZeroU32::new(post.comments),
+            // Counts are mutable metadata, never part of the event or object IDs.
+            comments: post.comment_count(),
             objects: home_activity_objects(focus_id, post,state.launch_epoch!=0&&reader_counts.get(&focus_id)==Some(&1)),
         })
     }).collect();
@@ -2923,6 +2922,21 @@ fn w52_shared_post_reader_revalidates_exact_unique_current_event() {
     assert!(current_home_shared_post(&state,41,4,"english",event).is_none());
     assert!(current_home_shared_post(&state,42,3,"english",event).is_none());
     assert!(current_home_shared_post(&state,41,3,"schinese",event).is_none());
+    // A new count must update the visible card and the open reader without
+    // changing either the event or the scoped reader target.
+    for (comments, comments_reported, expected) in [
+        (0, false, None), (0, true, Some(0)), (7, false, Some(7)), (u32::MAX, true, Some(u32::MAX)),
+    ] {
+        let refreshed = load(vec![Post { comments, comments_reported, ..post.clone() }]);
+        let current = current_home_shared_post(&refreshed, 41, 3, "english", event).unwrap();
+        assert_eq!(current.comment_count(), expected);
+        let super::steam_ui::home::HomeFriendActivity::Ready(rows) =
+            home_friends_activity(&refreshed, Some(41), "english") else { panic!("scoped feed") };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].focus_id, event);
+        assert_eq!(rows[0].comments, expected);
+        assert!(rows[0].objects.iter().any(|o| o.target == super::steam_ui::home::HomeActivityTarget::Post));
+    }
     let duplicate=load(vec![post.clone(),post.clone()]);
     assert!(current_home_shared_post(&duplicate,41,3,"english",event).is_none());
     let deleted=load(vec![]);
@@ -2963,7 +2977,7 @@ fn steam_home_friends_activity_uses_real_dates_and_exact_owner_locale() {
     assert_ne!(rows[1].objects[0].focus_id, rows[1].objects[1].focus_id);
     assert_ne!(rows[0].focus_id, rows[1].focus_id);
     assert_eq!(rows[0].comments, None);
-    assert_eq!(rows[1].comments.map(std::num::NonZeroU32::get), Some(1));
+    assert_eq!(rows[1].comments, Some(1));
     assert_eq!(rows[1].action, "Fixture action");
     assert_eq!(rows[1].title, "Fixture headline");
     assert_eq!(rows[1].body.lines().collect::<Vec<_>>(), ["First line", "Second line"]);
@@ -2979,7 +2993,7 @@ fn steam_home_friends_activity_uses_real_dates_and_exact_owner_locale() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].focus_id, retained);
     assert_eq!(rows[0].objects[0].focus_id, retained_object);
-    assert_eq!(rows[0].comments.map(std::num::NonZeroU32::get), Some(2));
+    assert_eq!(rows[0].comments, Some(2));
     assert!(matches!(home_friends_activity(&state, Some(41), "schinese"), HomeFriendActivity::Loading));
     assert!(matches!(home_friends_activity(&state, Some(42), "english"), HomeFriendActivity::Offline));
     state.apply(&client::Event::Link(client::Link::Offline));

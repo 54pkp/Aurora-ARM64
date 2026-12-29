@@ -261,7 +261,7 @@ pub(crate) struct HomeFriendActivityRow {
     pub action: String,
     pub title: String,
     pub body: String,
-    pub comments: Option<std::num::NonZeroU32>,
+    pub comments: Option<u32>,
     pub objects: Vec<HomeActivityObject>,
 }
 
@@ -4624,12 +4624,16 @@ struct HomeActivityLine {
     ink: Color32,
 }
 
+pub(crate) fn activity_comment_label(count: u32) -> String {
+    format!("{}: {count}", t!("Comments"))
+}
+
 fn home_activity_card_text(
     p: &Painter, row: &HomeFriendActivityRow, meta: &str, width: f32, s: f32,
 ) -> (f32, Vec<HomeActivityLine>) {
     let inset = (14.0 * s).min(((width - 1.0) / 2.0).max(0.0));
     let text_w = (width - inset * 2.0).max(1.0);
-    let comments = row.comments.map(|count| format!("{}: {count}", t!("Comments")));
+    let comments = row.comments.map(activity_comment_label);
     let mut lines = Vec::with_capacity(5);
     let mut y = 9.0 * s;
     for (text, font, ink, max_rows) in [
@@ -4637,7 +4641,8 @@ fn home_activity_card_text(
         (&row.action, w::font(16.0 * s), Color32::WHITE, 1),
         (&row.title, w::font_medium(16.0 * s), Color32::WHITE, 2),
         (&row.body, w::font(15.0 * s), Color32::WHITE, 3),
-        (comments.as_deref().unwrap_or_default(), w::font(12.0 * s), SpPalette::FIELD_LABEL, 1),
+        // Localized captions and all ten digits must fit even on narrow cards.
+        (comments.as_deref().unwrap_or_default(), w::font(12.0 * s), SpPalette::FIELD_LABEL, usize::MAX),
     ] {
         let text = text.trim();
         if text.is_empty() {
@@ -4654,7 +4659,7 @@ fn home_activity_card_text(
         };
         let mut job = egui::text::LayoutJob::simple(summary, font, ink, text_w);
         job.wrap.max_rows = max_rows;
-        job.wrap.break_anywhere = max_rows == 1;
+        job.wrap.break_anywhere = max_rows == 1 || max_rows == usize::MAX;
         job.wrap.overflow_character = Some('…');
         let galley = p.layout_job(job);
         let offset = vec2(inset, y);
@@ -5573,6 +5578,30 @@ mod tests {
     }
 
     #[test]
+    fn w52_home_comment_digits_survive_narrow_activity_cards() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let row = HomeFriendActivityRow {
+            focus_id: Id::unique("narrow-post"), author: 17, date: String::new(),
+            name: String::new(), action: String::new(), title: String::new(),
+            body: "Post".into(), comments: Some(u32::MAX), objects: Vec::new(),
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [1.0, 1.25, 1.42, 1.5, 2.0] {
+                for width in [124.0, 175.0] {
+                    let (height, lines) = home_activity_card_text(ui.painter(), &row, "", width, s);
+                    let count = &lines[1];
+                    assert_eq!(count.galley.text(), format!("{}: 4294967295", t!("Comments")));
+                    assert!(!count.galley.elided);
+                    assert!(count.offset.x * 2.0 + count.galley.size().x <= width + 1.0);
+                    assert!(count.offset.y + count.galley.size().y < height);
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn w52_home_activity_body_and_comment_refresh_keep_one_stable_focus_rect() {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let owner = 7;
@@ -5586,7 +5615,7 @@ mod tests {
                 bp.steam_home_tab = HomeTab::Friends;
                 bp.focus.current = Some(event);
                 let mut previous = None;
-                for (i, count) in [0, 1, 2].into_iter().enumerate() {
+                for (i, count) in [None, Some(0), Some(1), Some(2), Some(u32::MAX)].into_iter().enumerate() {
                     let row = HomeFriendActivityRow {
                         focus_id: event,
                         author,
@@ -5595,7 +5624,7 @@ mod tests {
                         action: "Fixture action".into(),
                         title: "A considerably longer translated heading ".repeat(4),
                         body: "First line\nSecond line\nThird line\nThe tail must not overlap".into(),
-                        comments: std::num::NonZeroU32::new(count),
+                        comments: count,
                         objects: vec![HomeActivityObject {
                             focus_id: object,
                             label: "Fixture game".into(),
@@ -5610,12 +5639,13 @@ mod tests {
                     }, |ui| {
                         ui.set_clip_rect(view);
                         let (height, lines) = home_activity_card_text(ui.painter(), &row, "12 Sep · Fixture", width, s);
-                        assert_eq!(lines.len(), if count == 0 { 4 } else { 5 });
+                        assert_eq!(lines.len(), if count.is_none() { 4 } else { 5 });
                         assert!(lines[2].galley.rows.len() <= 2);
                         assert_eq!(lines[3].galley.rows.len(), 3);
                         assert!(lines[3].galley.text().starts_with("First line\nSecond line"));
-                        if count > 0 {
+                        if let Some(count) = count {
                             assert_eq!(lines[4].galley.text(), format!("{}: {count}", t!("Comments")));
+                            assert!(!lines[4].galley.elided);
                         }
                         for pair in lines.windows(2) {
                             assert!(pair[0].offset.y + pair[0].galley.size().y < pair[1].offset.y);
@@ -5638,9 +5668,9 @@ mod tests {
                     let card = ctx.read_response(event).expect("real activity hit").rect;
                     let tile = ctx.read_response(object).expect("real associated game hit").rect;
                     assert!(card.bottom() < tile.top());
-                    if count == 1 {
+                    if count == Some(0) {
                         previous = Some((card, tile));
-                    } else if count == 2 {
+                    } else if matches!(count, Some(1 | 2)) {
                         assert_eq!(previous, Some((card, tile)));
                     }
                 }

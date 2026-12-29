@@ -660,8 +660,9 @@ fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,ev
     let mut sections:Vec<(&str,String,egui::FontId,Color32)>=vec![("title",heading,w::font_bold(30.0*s),SpPalette::HIGH_EMPHASIS)];
     if !action.is_empty()&&action!=header{sections.push(("action",feed_plain_text(action),w::font(18.0*s),SpPalette::GREYNEUTRAL_12));}
     if !text.is_empty()&&text!=header&&text!=action{sections.push(("body",feed_plain_text(text),w::font(22.0*s),SpPalette::HIGH_EMPHASIS));}
-    if let Some(comments)=std::num::NonZeroU32::new(post.comments){
-        sections.push(("comments",format!("{}: {comments}",t!("Comments")),w::font(17.0*s),SpPalette::GREYNEUTRAL_12));
+    if let Some(comments) = post.comment_count() {
+        sections.push(("comments", super::super::steam_ui::home::activity_comment_label(comments),
+            w::font(17.0 * s), SpPalette::GREYNEUTRAL_12));
     }
     let mut first=None;
     for (label,text,font,ink) in sections{
@@ -703,6 +704,26 @@ fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,ev
     if let Some(id)=first {bp.preferred=Some(id);}
     flow.apply(bp,ui.ctx(),Id::new("friend-feed-reader-flow"),active);
     (y-top+36.0*s).max(f.view.height())
+}
+
+#[cfg(test)]
+#[test]
+fn w52_friend_reader_wraps_exact_comment_counts() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for s in [1.0, 1.25, 1.42, 1.5, 2.0] {
+            for width in [110.0, 240.0, 720.0] {
+                for count in [0, 1, u32::MAX] {
+                    let label = super::super::steam_ui::home::activity_comment_label(count);
+                    let g = reader_galley(ui.painter(), &label, w::font(17.0 * s), SpPalette::GREYNEUTRAL_12, width);
+                    assert_eq!(g.text(), format!("{}: {count}", t!("Comments")));
+                    assert!(!g.elided && g.size().x <= width + 1.0);
+                }
+            }
+        }
+    });
+    out.textures_delta.clear();
 }
 
 #[cfg(test)]
