@@ -31,6 +31,14 @@ pub(crate) struct QuickSet {
     stamp: Stamp,
 }
 
+#[cfg(test)]
+pub(in crate::bigpicture) fn synthetic_snapshot(owner: u64, revision: u64, value: &str) -> QuickSet {
+    QuickSet {
+        stamp: Stamp { owner, epoch: 1, revision, language: i18n::Lang::English },
+        slots: std::array::from_fn(|_| value.to_owned()),
+    }
+}
+
 impl fmt::Debug for QuickSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("QuickSet([redacted])")

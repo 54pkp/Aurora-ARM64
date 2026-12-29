@@ -165,20 +165,22 @@ pub(in crate::bigpicture) fn prepare_state(bp: &mut BigPicture, state: &client::
         if identity::viewer(state).is_none() { let _ = prefs::snapshot(0); }
         return;
     };
-    let previous = read(ctx).filter(|v| v.scope == scope && pass.follows(v.pass));
-    if previous.as_ref().is_some_and(|v| v.pass == pass) { return; }
-    let current = prefs::snapshot(scope.owner);
-    let mut changed = previous.as_ref().is_some_and(|v| v.changed);
-    let draft = previous.and_then(|v| v.draft).and_then(|draft| {
-        if draft_witness(&draft.before, current.as_ref()) == DraftWitness::Superseded {
-            changed = true;
-            restore(bp, ctx, draft.slot);
-            None
-        } else {
-            Some(draft)
-        }
-    });
-    write(ctx, Visit { scope, pass, current, draft, changed });
+    let previous = read(ctx);
+    if previous.as_ref().is_some_and(|v| v.scope == scope && v.pass == pass) { return; }
+    write(ctx, refresh_visit(scope, pass, prefs::snapshot(scope.owner), previous));
+}
+
+fn refresh_visit(scope: Scope, pass: Pass, current: Option<QuickSet>, previous: Option<Visit>) -> Visit {
+    let (draft, changed) = previous.filter(|v| v.scope == scope && pass.follows(v.pass))
+        .map_or((None, false), |v| {
+            let changed = v.changed || v.draft.as_ref().is_some_and(|d|
+                draft_witness(&d.before, current.as_ref()) == DraftWitness::Superseded);
+            // A failed explicit CAS can be followed by a successful read of a
+            // different revision. Keep the user's local edit visible for this
+            // live visit; never update its before-image or reauthorize Save.
+            (v.draft, changed)
+        });
+    Visit { scope, pass, current, draft, changed }
 }
 
 pub(in crate::bigpicture) fn is_field_key(key: &str) -> bool {
@@ -391,7 +393,7 @@ fn save_draft(view: &Visit, draft: &Draft) -> std::io::Result<()> {
     }
     // Preserve the local draft during a transient miss, but never publish it
     // without a fresh matching version. prefs::save still does the disk CAS.
-    if draft_witness(&draft.before, view.current.as_ref()) != DraftWitness::Current {
+    if view.changed || draft_witness(&draft.before, view.current.as_ref()) != DraftWitness::Current {
         return Err(std::io::ErrorKind::WouldBlock.into());
     }
     let mut after = draft.before.clone();
@@ -426,25 +428,73 @@ fn draft_card_rect(screen: Rect, keyboard: Rect, dock_top: bool, scale: f32) -> 
     (free.contains_rect(card) && !card.intersect(keyboard).is_positive()).then_some(card)
 }
 
-fn paint_draft_card(ui: &Ui, f: &Frame, screen: Rect, keyboard: Rect, top: bool,
-    slot: usize, text: &str, caret: usize, selected_all: bool)
-{
-    let Some(card) = draft_card_rect(screen, keyboard, top, f.s) else { return; };
-    let painter = ui.painter().with_clip_rect(card.intersect(screen));
+/// Only the live editor has left the page. The Settings body is clipped
+/// before its footer; passing that clip to a bottom-docked keyboard can
+/// cut off live keys, or hide a top-docked editor's small preview band.
+fn draft_surface(ui: &Ui, screen: Rect) -> Ui {
+    let ctx = ui.ctx();
+    let id = Id::unique(("w52-quick-chat-draft-surface", ctx.viewport_id()));
+    let mut surface = egui::Ui::new(ctx.clone(), id, egui::UiBuilder::new()
+        .max_rect(screen).layer_id(egui::LayerId::new(egui::Order::Foreground, id)));
+    surface.set_clip_rect(screen);
+    surface
+}
+
+#[derive(Clone, Copy)]
+struct DraftCardContent {
+    label: Rect,
+    field: Rect,
+    stacked: bool,
+}
+
+fn draft_card_content(card: Rect, scale: f32, label_width: f32) -> Option<DraftCardContent> {
+    let inset = card.shrink2(vec2((12.0 * scale).min(card.width() * 0.08),
+        (4.0 * scale).min(card.height() * 0.1)));
+    if inset.width() < 8.0 || inset.height() < 4.0 { return None; }
+    let stacked = inset.height() >= 39.0 * scale;
+    let (label, field) = if stacked {
+        let field_top = inset.top() + 17.0 * scale;
+        (Rect::from_min_max(inset.min, pos2(inset.right(), field_top)),
+         Rect::from_min_max(pos2(inset.left(), field_top), inset.max))
+    } else {
+        // A two-line stack cannot fit when compacted by zoom or a candidate
+        // bar. Keep the public option label beside the private edit value,
+        // as in the Settings rows, instead of making its identity vanish.
+        let gap = (6.0 * scale).min(inset.width() * 0.08);
+        let width = (label_width + 2.0).min((inset.width() - gap) * 0.38);
+        let label_right = inset.left() + width;
+        (Rect::from_min_max(inset.min, pos2(label_right, inset.bottom())),
+         Rect::from_min_max(pos2(label_right + gap, inset.top()), inset.max))
+    };
+    (label.is_positive() && field.width() >= 4.0 && field.height() >= 4.0
+        && inset.contains_rect(label) && inset.contains_rect(field)
+        && !label.intersect(field).is_positive())
+        .then_some(DraftCardContent { label, field, stacked })
+}
+
+fn paint_draft_card(painter: &egui::Painter, theme: &Theme, now: f64, scale: f32,
+    card: Rect, label: &str, text: &str, caret: usize, selected_all: bool,
+) -> Option<DraftCardContent> {
+    let painter = painter.with_clip_rect(card);
+    let label_px = (13.0 * scale).min(card.height() * 0.55);
+    let label_width = painter.layout_no_wrap(label.to_owned(),
+        egui::FontId::proportional(label_px), theme.text_faint).size().x;
+    let layout = draft_card_content(card, scale, label_width)?;
     painter.rect_filled(card, 3.0, Color32::from_rgb(45,48,56));
-    let inset = card.shrink2(vec2((12.0*f.s).min(card.width()*0.08), (4.0*f.s).min(card.height()*0.1)));
-    let label = option_label(slot);
-    // Keep the edited Option number visible even with a long nonempty draft.
-    // The actual value stays in the exclusively clipped, caret-following field.
-    let field = if inset.height() >= 39.0*f.s {
-        let label_h = 17.0*f.s;
-        painter.text(inset.left_top(), Align2::LEFT_TOP, &label,
-            egui::FontId::proportional(13.0*f.s), f.t.text_faint);
-        Rect::from_min_max(pos2(inset.left(), inset.top()+label_h), inset.max)
-    } else { inset };
-    osk::paint_single_line_field(&painter, field, text, &label,
-        egui::FontId::proportional((16.0*f.s).min(field.height()*0.85)),
-        &f.t, f.now, true, caret, selected_all);
+    let label_px = label_px * (layout.label.width() / label_width.max(1.0)).min(1.0);
+    let (anchor, align) = if layout.stacked {
+        (layout.label.left_top(), Align2::LEFT_TOP)
+    } else {
+        (layout.label.left_center(), Align2::LEFT_CENTER)
+    };
+    painter.with_clip_rect(layout.label).text(anchor, align, label,
+        egui::FontId::proportional(label_px), theme.text_faint);
+    let font_px = (16.0 * scale).min(layout.field.height() * if layout.stacked { 0.85 } else { 0.72 });
+    // The shared renderer keeps scalar caret offsets visible and expands its
+    // ink clip slightly for the caret. The owner's hard clip still applies.
+    osk::paint_single_line_field(&painter.with_clip_rect(layout.field), layout.field, text, "",
+        egui::FontId::proportional(font_px), theme, now, true, caret, selected_all);
+    Some(layout)
 }
 
 /// Host calls with the exclusive OSK input, after row content paint and
@@ -453,7 +503,7 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     nav: osk::OskInput, preedit_back_draining: bool) {
     let ctx = ui.ctx();
     let Some(mut view) = prepared(bp, ctx) else { return; };
-    if !ui.is_enabled() || scope(bp, f, ctx) != Some(view.scope) {
+    if !ui.is_enabled() || !ui.is_visible() || scope(bp, f, ctx) != Some(view.scope) {
         retire(ctx);
         return;
     }
@@ -496,7 +546,8 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     let keyboard = Rect::from_min_size(
         pos2(screen.left(), if top {screen.top()} else {screen.bottom()-height}),
         vec2(screen.width(),height));
-    let actions = osk::draw_overlay(&mut state, ui, &f.t, f.s, screen, f.now, t!("Save"),
+    let surface = draft_surface(ui, screen);
+    let actions = osk::draw_overlay(&mut state, &surface, &f.t, f.s, screen, f.now, t!("Save"),
         if can_input { nav } else { osk::OskInput::default() });
     let keyboard = osk::painted_keyboard_rect(ctx).map_or(keyboard, |painted| keyboard.union(painted));
     if can_input && actions.iter().any(|a| matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape)) {
@@ -526,7 +577,10 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     let (caret, selected_all) = (state.caret, state.selected_all);
     drop(state);
-    paint_draft_card(ui, f, screen, keyboard, top, draft.slot, &draft.text, caret, selected_all);
+    if let Some(card) = draft_card_rect(screen, keyboard, top, f.s) {
+        let _ = paint_draft_card(surface.painter(), &f.t, f.now, f.s, card,
+            &option_label(draft.slot), &draft.text, caret, selected_all);
+    }
     if submit {
         // Recheck the actual live owner and pass after the local edit. The
         // PREFS CAS also revalidates the private version witness and returns
@@ -547,7 +601,9 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     if draft.failed && (submit || draft.text == prior) {
         // No phrase, raw error or account identifier in feedback or logs.
-        f.actions.push(Action::Toast(t!("Quick chat option was not saved. Try again.").into()));
+        let message = if view.changed { t!("Quick chat options changed. Reopen to edit.") }
+            else { t!("Quick chat option was not saved. Try again.") };
+        f.actions.push(Action::Toast(message.into()));
         draft.failed = false;
     }
     view.draft = Some(draft);
@@ -780,6 +836,151 @@ mod tests {
                 }
                 assert!(draft_card_rect(screen,screen,top,s).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn w52_quick_chat_full_dock_and_compact_preview_keep_visible_ink() {
+        use crate::bigpicture::{
+            osk_prefs::{OskPositionMode, OskPreferences},
+            steam_skin_switch,
+        };
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+        let body = Rect::from_min_max(screen.min, pos2(screen.right(), screen.bottom() - 62.0));
+        let scale = 1.42 * 1.5;
+        let theme = Theme::default();
+        let letter = Id::unique(("bp-osk-k", 1usize, 3usize)); // e
+        let value = format!("{}e\u{301}\u{1f469}\u{200d}\u{1f4bb}\u{5c3e}", "\u{5408}".repeat(245));
+        assert!(valid_phrase(&value));
+
+        for position in [OskPositionMode::DockBottom, OskPositionMode::DockTop] {
+            let top = position == OskPositionMode::DockTop;
+            let ctx = egui::Context::default();
+            steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
+            let mut keyboard = osk::OskState::local_draft();
+            keyboard.nav_sounds = false;
+            keyboard.apply_preferences(OskPreferences { position, scale_pct: 125, ..Default::default() });
+            keyboard.configure_private_field_pinyin(true, true);
+            keyboard.sync_target(field_id(7), &value);
+            keyboard.caret = value.chars().count();
+
+            let render = |now, state: &mut osk::OskState, nav, expect_settled, top, scale| {
+                let mut first = true;
+                let mut boxes = None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                    ..Default::default() }, |ui| {
+                    if !std::mem::take(&mut first) { return; }
+                    ui.set_clip_rect(body);
+                    let surface = draft_surface(ui, screen);
+                    assert_eq!(surface.clip_rect(), screen);
+                    let real_top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, scale, state);
+                    assert_eq!(real_top, top);
+                    let height = osk::overlay_height_for_ctx(ui.ctx(), screen, scale, state)
+                        .clamp(0.0, screen.height());
+                    let plan = Rect::from_min_size(
+                        pos2(screen.left(), if top { screen.top() } else { screen.bottom() - height }),
+                        vec2(screen.width(), height));
+                    let actions = osk::draw_overlay(
+                        state, &surface, &theme, scale, screen, now, "Save", nav,
+                    );
+                    assert!(actions.is_empty(), "testing a real Pinyin cap must not save or insert");
+                    if !expect_settled { return; }
+                    let painted = osk::painted_keyboard_rect(ui.ctx()).expect("same-pass keyboard paint");
+                    if top {
+                        assert!((painted.top() - screen.top()).abs() < 1.0);
+                    } else {
+                        assert!((painted.bottom() - screen.bottom()).abs() < 1.0,
+                            "page clip must not remove the keyboard's last row");
+                    }
+                    for key in [Id::unique(("bp-osk-k", 2usize, 12usize)),
+                        Id::unique(("bp-osk-k", 4usize, 6usize))] {
+                        assert!(state.focus.exists(key), "the current keyboard registers Save and Cancel");
+                    }
+                    let occupied = plan.union(painted);
+                    let card = draft_card_rect(screen, occupied, top, scale).expect("reserved preview band");
+                    assert!(screen.contains_rect(card) && !card.intersect(occupied).is_positive());
+                    let layout = paint_draft_card(surface.painter(), &theme, now, scale,
+                        card, "Synthetic option 8", &value, state.caret, true).expect("both ink regions");
+                    assert!(!layout.stacked);
+                    if top {
+                        assert!(!body.contains_rect(layout.field), "reproduces former body-clipped preview");
+                    }
+                    assert!(card.contains_rect(layout.label) && card.contains_rect(layout.field));
+                    assert!(!layout.label.intersect(layout.field).is_positive());
+                    assert_eq!(state.caret, value.chars().count());
+                    boxes = Some(layout);
+                });
+                if let Some(layout) = boxes {
+                    for region in [layout.label, layout.field] {
+                        assert!(output.shapes.iter().any(|shape|
+                            shape.clip_rect == region && matches!(&shape.shape, egui::Shape::Text(_))),
+                            "each actually painted text shape has its own disjoint clip");
+                    }
+                    assert!(output.shapes.iter().any(|shape| shape.clip_rect == layout.field
+                        && matches!(&shape.shape, egui::Shape::Rect(_))), "selection stays within the field clip");
+                    assert!(output.shapes.iter().any(|shape| shape.clip_rect == layout.field
+                        && matches!(&shape.shape, egui::Shape::LineSegment { .. })), "visible tail caret uses the same clip");
+                } else {
+                    assert!(!expect_settled);
+                }
+                output.textures_delta.clear();
+            };
+
+            render(1.0, &mut keyboard, osk::OskInput::default(), false, top, scale);
+            render(1.34, &mut keyboard, osk::OskInput::default(), false, top, scale);
+            keyboard.focus.current = Some(letter);
+            render(1.36, &mut keyboard, osk::OskInput::default(), true, top, scale);
+            assert_eq!(keyboard.focus.current, Some(letter));
+            render(1.4, &mut keyboard, osk::OskInput { confirm: true, ..Default::default() }, true, top, scale);
+            render(1.48, &mut keyboard, osk::OskInput::default(), true, top, scale);
+            assert!(keyboard.composing(), "settled pass must include the live candidate strip");
+
+            let flipped = if top { OskPositionMode::DockBottom } else { OskPositionMode::DockTop };
+            keyboard.apply_preferences(OskPreferences { position: flipped, scale_pct: 125, ..Default::default() });
+            // Redock and change text scale during the same draft and preedit.
+            render(1.55, &mut keyboard, osk::OskInput::default(), true, !top, 1.42 * 1.35);
+            assert!(keyboard.composing());
+        }
+    }
+
+    #[test]
+    fn w52_quick_chat_failed_save_and_conflict_preserve_only_same_visit_draft() {
+        let scope = Scope { owner: 7, epoch: 3, visit: 9, viewport: egui::ViewportId::ROOT };
+        let before = prefs::synthetic_snapshot(scope.owner, 41, "synthetic original");
+        let next = prefs::synthetic_snapshot(scope.owner, 42, "synthetic newer");
+        let pass = |frame: u64| Pass { frame, pass: frame };
+        for edit in ["synthetic rename \u{5408}\u{5c3e}", ""] {
+            let mut view = refresh_visit(scope, pass(1), Some(before.clone()), None);
+            view.draft = Some(Draft {
+                slot: 7, before: before.clone(), text: edit.to_owned(),
+                keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())), opened_frame: 0,
+                preedit_back_frame: None, failed: false,
+            });
+            assert_eq!(save_draft(&view, view.draft.as_ref().unwrap()).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied, "the test preference writer fails without disk I/O");
+            let view = refresh_visit(scope, pass(2), None, Some(view));
+            assert_eq!(view.draft.as_ref().unwrap().text, edit);
+            assert!(!view.changed);
+            let view = refresh_visit(scope, pass(3), Some(next.clone()), Some(view));
+            let kept = view.draft.as_ref().expect("new revision must not erase the local draft");
+            assert_eq!(kept.text, edit);
+            assert!(view.changed);
+            assert_eq!(save_draft(&view, kept).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            let mut view = refresh_visit(scope, pass(4), Some(before.clone()), Some(view));
+            // Even if a later read looks like the prior snapshot, there is no
+            // silent rebase or implicit authorization to retry a stale Save.
+            assert_eq!(save_draft(&view, view.draft.as_ref().unwrap()).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock);
+            let new_scope = Scope { epoch: 4, ..scope };
+            assert!(refresh_visit(new_scope, pass(5), None, Some(view.clone())).draft.is_none());
+            assert!(refresh_visit(scope, pass(6), None, Some(view.clone())).draft.is_none());
+            // Cancel detaches the draft. A later same-owner frame observes
+            // the real current value and cannot revive the renamed/cleared text.
+            assert_eq!(view.draft.take().unwrap().text, edit);
+            let view = refresh_visit(scope, pass(5), Some(next.clone()), Some(view));
+            assert!(view.draft.is_none());
+            assert_eq!(view.current.as_ref().unwrap().slots[7], "synthetic newer");
         }
     }
 
