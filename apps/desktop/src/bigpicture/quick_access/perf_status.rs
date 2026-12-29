@@ -2958,6 +2958,32 @@ fn draw_with_current_hud_selection<R>(ctx: &egui::Context, draw: impl FnOnce() -
     (shown, selected)
 }
 
+/// The native battery ETA is measured data, not an optional four-line
+/// description. Preserve the full directional value at the user's scale,
+/// then reserve the actual text/ink height before the next HUD control.
+fn render_native_battery_eta(rows: &mut DrawerRows<'_>, text: &str) {
+    let s = rows.s;
+    let font = w::font(17.5 * s);
+    let width = (rows.span.span() - 8.0 * s).max(1.0);
+    let ink = rows.theme.text_dim;
+    let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
+    let painter = rows.ui.painter().with_clip_rect(clip);
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), ink, width);
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    // Keep ordinary word wrapping unless an unbroken piece is too wide.
+    job.wrap.break_anywhere = text.split_whitespace().any(|word|
+        paint::text_width(&painter, word, font.clone()) > width);
+    let galley = painter.layout_job(job);
+    // Both the logical line box and actual ink contribute to the flow.
+    let bounds = galley.rect.union(galley.mesh_bounds);
+    let origin = pos2(rows.span.min + 4.0 * s, rows.y) - bounds.min.to_vec2();
+    let bottom = origin.y + bounds.bottom();
+    paint::line_galley(&painter, origin + galley.rect.min.to_vec2(),
+        Align2::LEFT_TOP, text, galley, ink);
+    rows.y = bottom + 16.0 * s;
+}
+
 fn render_performance_heading<'rows>(
     rows: &mut DrawerRows<'rows>,
     battery: &BatteryTelemetry,
@@ -2976,7 +3002,11 @@ fn render_performance_heading<'rows>(
         false
     };
     if let Some(note) = eta_note {
-        rows.note(note);
+        if steam_hero {
+            render_native_battery_eta(rows, note);
+        } else {
+            rows.note(note);
+        }
     }
     if steam_hero {
         // Keep the launcher/game profile controls in the first screen,
@@ -3079,6 +3109,8 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
     use egui::{Id, Rangef, Rect};
     use super::super::steam_ui::qam::panel_paint::qam_calibrated_scale;
+    use super::super::steam_ui::qam::performance::{hud_overlay_row_height, paint_hud_overlay_slider};
+    use super::super::steam_skin_panels::QAM_CONTENT_PAD_X;
 
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
     let span = Rangef::new(1370.0, 1820.0);
@@ -3089,11 +3121,11 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
     };
     let detail = format_battery_summary_for(&battery, true);
     let live_eta = format_battery_eta_note(&battery).expect("directional sample");
-    for (dpr, text_pct, note) in [
-        (1.0, 100, live_eta.as_str()),
-        (1.25, 125, "Autonomie estimée de la batterie restante : 24 minutes"),
-        (1.42, 100, "预计剩余电量的使用时间：24 分钟"),
-        (1.5, 150, "Приблизительное оставшееся время работы от аккумулятора: 24 минуты"),
+    for (dpr, text_pct, note, title) in [
+        (1.0, 100, live_eta.as_str(), t!("Performance overlay level")),
+        (1.25, 125, "Autonomie estimée de la batterie restante : 24 minutes", "Niveau de l'overlay de performances"),
+        (1.42, 100, "预计剩余电量的使用时间：24 分钟", "性能叠加界面等级"),
+        (1.5, 150, "Приблизительное оставшееся время работы от аккумулятора: 24 минуты", "Уровень оверлея производительности"),
     ] {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
@@ -3103,6 +3135,7 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
         let mut focus = Focus::default();
         let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+        let mut rail = Rect::NOTHING;
         let mut out = ctx.run_ui(raw, |ui| {
             focus.begin(ui, None, false);
             let mut rows = DrawerRows {
@@ -3110,13 +3143,21 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
                 span, y: 100.0, s, active: true, place: Place::Page, open_style: true,
             };
             render_performance_heading(&mut rows, &battery, &detail, Some(note), None, |rows| {
+                // The native live host uses the measured HUD row and returned
+                // rail, not the old generic notch fixture's fixed height.
+                // Exercise exactly those production geometry primitives;
+                // this layout-only fixture never supplies an edit gate.
                 let labels = [t!("Off"), "1", "2", "3", "4"];
-                let change = super::perf_profile::profile_notch_slider(
-                    rows, super::Step { item: None, delta: 0 },
-                    super::perf_profile::ProfileNotch::OverlayLevel,
-                    t!("Performance overlay level"), "2", 5, 2, Some(&labels),
-                );
-                assert_eq!(change, None);
+                let item = qa_id("perf-profile-overlay");
+                let width = rows.span.span() + 2.0 * QAM_CONTENT_PAD_X * rows.s;
+                let height = hud_overlay_row_height(rows.ui.painter(), width, rows.s, title);
+                let field = super::steam_qam_field_rect(rows, height);
+                let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
+                rows.focus.mark_steppable(item);
+                let hit = rows.focus.item(rows.ui, item, field, clip, rows.place);
+                assert!(!hit.activated, "layout-only fixture has no edit intent");
+                rail = paint_hud_overlay_slider(&rows.ui.painter().with_clip_rect(clip),
+                    field, title, "2", 0.5, &labels, hit.focused, rows.s, None);
                 false
             });
         });
@@ -3125,17 +3166,76 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
         let battery_hit = rect("perf-battery");
         let hud_hit = rect("perf-profile-overlay");
         let eta = out.shapes.iter().find_map(|entry| match &entry.shape {
-            egui::Shape::Text(text) if text.galley.text() == note => Some(text),
+            egui::Shape::Text(text) if text.galley.text() == note => Some((entry.clip_rect, text)),
             _ => None,
         }).expect("actual wrapped ETA galley");
-        let eta_bounds = eta.galley.mesh_bounds.translate(eta.pos.to_vec2());
-        assert!(!eta.galley.elided && viewport.contains_rect(eta_bounds), "{dpr} {note}");
+        let eta_bounds = eta.1.galley.mesh_bounds.translate(eta.1.pos.to_vec2());
+        assert!(!eta.1.galley.elided, "elided ETA: {dpr} {note}");
+        assert!(viewport.contains_rect(eta_bounds) && eta.0.contains_rect(eta_bounds),
+            "clipped ETA: {dpr} {eta_bounds:?} {note}");
         assert!(battery_hit.bottom() <= eta_bounds.top() && eta_bounds.bottom() < hud_hit.top(),
             "energy line overlaps battery or HUD hit: {dpr} {note}");
+        let hud_title = out.shapes.iter().find_map(|entry| match &entry.shape {
+            egui::Shape::Text(text) if text.galley.text() == title => Some(text),
+            _ => None,
+        }).expect("actual native HUD title");
+        let title_bounds = hud_title.galley.mesh_bounds.translate(hud_title.pos.to_vec2());
+        assert!(!hud_title.galley.elided && viewport.contains_rect(title_bounds));
+        assert!(rail.is_positive() && viewport.contains_rect(rail) && hud_hit.contains_rect(rail),
+            "native rail lost its complete hit geometry: {dpr} {rail:?}");
+        assert!(eta_bounds.bottom() < title_bounds.top() && title_bounds.bottom() < rail.top(),
+            "battery ETA, native HUD title and rail must remain separate: {dpr}");
         assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(text)
             if text.galley.text() == "6%" && battery_hit.contains_rect(
                 text.galley.mesh_bounds.translate(text.pos.to_vec2())))));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_native_battery_eta_narrow_200_percent_keeps_every_line_and_reserves_ink() {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Id, Rangef, Rect};
+    use super::super::steam_ui::qam::panel_paint::qam_calibrated_scale;
+
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let span = Rangef::new(1320.0, 1630.0);
+    let viewport = Rect::from_min_max(pos2(1300.0, 50.0), pos2(1650.0, 1030.0));
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    let s = qam_calibrated_scale(screen, 1.5, 1.5, 200, false);
+    let note = "Приблизительное оставшееся время работы от аккумулятора: 24 минуты";
+    let theme = ui::Theme::daylight();
+    let mut focus = Focus::default();
+    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.5);
+    let mut following = Rect::NOTHING;
+    let mut out = ctx.run_ui(raw, |ui| {
+        focus.begin(ui, None, false);
+        let mut rows = DrawerRows {
+            ui, theme: &theme, focus: &mut focus, clip: viewport, span,
+            y: 100.0, s, active: true, place: Place::Page, open_style: true,
+        };
+        let lane = rows.span.span() - 8.0 * s;
+        let word = note.split_whitespace().next().unwrap();
+        assert!(paint::text_width(rows.ui.painter(), word, w::font(17.5 * s)) > lane,
+            "fixture must exercise oversized-word wrapping");
+        render_native_battery_eta(&mut rows, note);
+        following = rows.next_rect(1.0);
+    });
+    out.textures_delta.clear();
+    let (clip, text) = out.shapes.iter().find_map(|entry| match &entry.shape {
+        egui::Shape::Text(text) if text.galley.text() == note => Some((entry.clip_rect, text)),
+        _ => None,
+    }).expect("complete native battery ETA");
+    let bounds = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+    assert!(text.galley.rows.len() > 4 && !text.galley.elided,
+        "native ETA must retain all lines beyond the old four-line ceiling");
+    assert!(viewport.contains_rect(bounds) && clip.contains_rect(bounds));
+    assert!(bounds.bottom() + 16.0 * s <= following.top() + 0.01,
+        "following row starts only after all ETA ink plus the existing gap");
 }
 
 fn render_battery_hero(
