@@ -6,7 +6,7 @@ use super::settings::property_input::{PropertyCommit, commit_property_value};
 use super::steam_ui::game_menus::begin_complete_property_row;
 use super::steam_skin::SpPalette;
 use super::{BigPicture, Frame, Page};
-use client::game_language::{choices, in_game_only};
+use client::game_language::{ContentPhase, choices, in_game_only};
 use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, InstallState, InstalledGame, OwnedApp};
@@ -332,9 +332,21 @@ fn next_update(bp: &BigPicture, f: &Frame, id: AppId, language: &str, busy: bool
         return None;
     }
     let scope = preference_scope(f, id)?;
+    // The actor may have received the request before the queue is visible.
+    // Replacing that receipt would retire the first request's live binding.
+    // This check also runs on the fresh plan read at final confirmation.
+    if LANGUAGE_RECEIPT.with_borrow(|slot| {
+        slot.get(&scope).is_some_and(|view| language_request_active(view.signal.phase()))
+    }) {
+        return None;
+    }
     let game = bp.installation(f.app, id)?;
     let app = f.app.state.apps.as_ref()?.get(&id)?;
     Update::plan(app, game, language, &bp.manage, scope)
+}
+
+fn language_request_active(phase: ContentPhase) -> bool {
+    matches!(phase, ContentPhase::Submitted | ContentPhase::Accepted)
 }
 
 // Native held/review/paused plans can exist without a raw queued or working
@@ -537,7 +549,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         let step = row_h + (10.0 * s).max(6.0);
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let update_id = Id::unique(("language-update", id, &update.language, update.target_build));
-        let already_focused = bp.focus.current == Some(update_id);
+        // The visible row ID survives a catalog reorder or copy replacement.
+        // A press on the old plan cannot open the new one on release.
+        let gesture = begin_complete_property_row(ui, &mut bp.focus, update_id, rect, clip,
+            ready.then_some(rows));
         let hit = lang_row(
             bp,
             ui,
@@ -549,8 +564,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             t!("Preview"),
             true,
         );
-        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        if presented_apply(ready, rect, ui.clip_rect(), hit.activated, bp.focus.moved, already_focused, clicked) {
+        if gesture.accept(ui, update_id, hit.activated) {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let update = {
                 let mut selected = update;
@@ -771,7 +785,7 @@ fn language_progress(bp:&BigPicture,f:&Frame<'_>,ui:&Ui,app:AppId,selected:&str)
         // Recheck source/target, branch and physical placement before drawing a
         // transition. A receipt alone cannot make a switched installation active.
         let phase=view.signal.phase();
-        if matches!(phase,Submitted|Accepted) {ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));}
+        if language_request_active(phase) {ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));}
         if phase==view.shown {return None;}
         view.shown=phase;
         if matches!(phase,Accepted|Mounted) && !view.signal.current_mount(phase==Mounted) {
@@ -803,7 +817,7 @@ fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Op
             update.scope.login,update.source.clone(),update.depots.clone(),update.target_build,update.target_depots.clone(),update.copy.clone()) else {return false;};
         LANGUAGE_RECEIPT.with_borrow_mut(|slot| {
             use client::game_language::ContentPhase::*;
-            slot.retain(|_,v| matches!(v.signal.phase(),Submitted|Accepted));
+            slot.retain(|_,v| language_request_active(v.signal.phase()));
             if let Some(old)=slot.insert(update.scope,LanguageView{update:update.clone(),signal,shown:Submitted}) {
                 old.signal.retire();
             }
@@ -1249,6 +1263,61 @@ mod tests {
             installed_build: 1, target_build: 2, previous: None, depots: vec![(7, 9)],
             platform:"linux".into(),target_depots:vec![(7,10)],
             copy:None, source:client::ipc::LanguageContent {app_id:42,owner:Some(11),install_dir:"card-a/steamapps/common/Original".into(),branch:"public".into(),build:1,mounted:None,platform:Some("linux".into()),depots:vec![(7,9)]},
+        }
+    }
+
+    #[test]
+    fn w51_language_preview_drops_a_held_press_when_the_presented_plan_changes() {
+        use super::super::focus::{Focus, Place};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 450.0));
+        let rect = Rect::from_center_size(screen.center(), vec2(600.0, 80.0));
+        let mut focus = Focus::default();
+        let mut plan = reviewed_language_update();
+        let row = Id::unique(("language-update", plan.id, &plan.language, plan.target_build));
+        let visit = Id::unique("language-list-fixture");
+        let first = plan.presentation_id(visit);
+        plan.target_depots = vec![(7, 11)];
+        let second = plan.presentation_id(visit);
+        assert_ne!(first, second);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: rect.center(), pressed, button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut paint = |scope, events, press| {
+            let mut preview = false;
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, events, ..Default::default()
+            }, |ui| {
+                focus.current = Some(row);
+                focus.begin(ui, None, press);
+                let gesture = begin_complete_property_row(ui, &mut focus, row, rect, screen, scope);
+                let hit = focus.item(ui, row, rect, screen, Place::Page);
+                preview |= gesture.accept(ui, row, hit.activated);
+            }).textures_delta.clear();
+            preview
+        };
+        assert!(!paint(Some(first), vec![], false));
+        assert!(!paint(Some(first), vec![egui::Event::PointerMoved(rect.center()), button(true)], false));
+        assert!(!paint(None, vec![], false));
+        assert!(!paint(Some(second), vec![], false));
+        assert!(!paint(Some(second), vec![button(false)], false));
+        assert!(!paint(Some(second), vec![], false));
+        assert!(!paint(Some(second), vec![button(true)], false));
+        assert!(paint(Some(second), vec![button(false)], false));
+        assert!(paint(Some(second), vec![], true));
+    }
+
+    #[test]
+    fn w51_language_request_stays_busy_before_queue_projection_and_until_terminal_receipt() {
+        use ContentPhase::*;
+        for phase in [Submitted, Accepted] {
+            let result = submit_review(ReviewAction::Apply, !language_request_active(phase),
+                || panic!("a second request would invalidate the live receipt"));
+            assert_eq!(result, Some(ReviewNotice::Ineligible));
+        }
+        for phase in [Rejected, Failed, Cancelled, Unverified, Mounted] {
+            assert!(!language_request_active(phase));
         }
     }
 
