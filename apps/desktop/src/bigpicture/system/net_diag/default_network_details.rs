@@ -1,7 +1,7 @@
 //! Pure projection of the AuroraDefault Internet root's Wi-Fi details.
 //! A NetworkManager profile label does not identify the broadcast SSID.
 
-use super::{HttpProxyState, ScopedWifiReadback, WifiConnectionDetail, WifiReachability};
+use super::{HttpProxyState, ScopedWifiReadback, WifiConnectionDetail, WifiLinkRates, WifiReachability};
 #[cfg(test)]
 use super::WifiNetworkDetails;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -15,6 +15,88 @@ pub(crate) enum Wifi {
     Unknown, Connected, Disconnected, Connecting, Blocked, Unavailable,
 }
 use std::net::{IpAddr, Ipv4Addr};
+
+/// A peer address taken only from the witnessed NetworkManager AP or an
+/// exact kernel station header. Not a profile name or scanned SSID.
+pub(in crate::bigpicture::system) fn station_peer(value: &str) -> Option<&str> {
+    if value.len() != 17 {
+        return None;
+    }
+    let mut bytes = value.split(':').map(|pair| {
+        (pair.len() == 2 && pair.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| u8::from_str_radix(pair, 16).ok()).flatten()
+    });
+    let first = bytes.next()??;
+    if first & 1 != 0 {
+        return None; // no multicast or broadcast station
+    }
+    let mut nonzero = first != 0;
+    for _ in 1..6 {
+        nonzero |= bytes.next()?? != 0;
+    }
+    (nonzero && bytes.next().is_none()).then_some(value)
+}
+
+fn station_rate(value: &str) -> Option<u64> {
+    let mut fields = value.split_ascii_whitespace();
+    let number = fields.next()?;
+    if fields.next()? != "MBit/s" {
+        return None;
+    }
+    // iw may append modulation/channel-width metadata. Parse only the
+    // defined decimal rate prefix; no float rounding, sign or exponent.
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if whole.is_empty() || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || fraction.len() > 3 || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        || (fraction.is_empty() && number.contains('.'))
+    {
+        return None;
+    }
+    let kbps = whole.parse::<u64>().ok()?.checked_mul(1_000)?;
+    let fraction = fraction.bytes().fold(0, |n, byte| n * 10 + u64::from(byte - b'0'))
+        * 10_u64.pow(3 - fraction.len() as u32);
+    let rate = kbps.checked_add(fraction)?;
+    (rate > 0 && rate <= u64::from(u32::MAX)).then_some(rate)
+}
+
+/// Decode exactly one physical local station. Never pick the first record
+/// of a dump, stitch directions from different peers or aggregate MLO links.
+/// A duplicate/malformed direction retires just that direction.
+pub(in crate::bigpicture::system) fn parse_station_rates(raw: &str, device: &str, peer: &str) -> Option<WifiLinkRates> {
+    let mut lines = raw.lines();
+    let mut header = lines.next()?.split_ascii_whitespace();
+    if header.next()? != "Station" || !station_peer(header.next()?)?.eq_ignore_ascii_case(peer)
+        || header.next()? != "(on" || header.next()?.strip_suffix(')')? != device
+        || header.next().is_some()
+    {
+        return None;
+    }
+    let mut rates = [None; 2];
+    let mut seen = [false; 2];
+    for line in lines {
+        let text = line.trim_start();
+        let first = text.split_ascii_whitespace().next().unwrap_or_default();
+        if first.eq_ignore_ascii_case("Station") || first.eq_ignore_ascii_case("link") {
+            return None;
+        }
+        let (index, value) = if let Some(value) = text.strip_prefix("tx bitrate:") {
+            (0, value)
+        } else if let Some(value) = text.strip_prefix("rx bitrate:") {
+            (1, value)
+        } else {
+            continue;
+        };
+        // The top-level iw attributes use one tab. A nested rate can be a
+        // per-link MLO attribute; never publish its neighbour's aggregate.
+        if line.strip_prefix('\t') != Some(text) {
+            return None;
+        }
+        rates[index] = if seen[index] { None } else { station_rate(value) };
+        seen[index] = true;
+    }
+    let [tx_kbps, rx_kbps] = rates;
+    (tx_kbps.is_some() || rx_kbps.is_some()).then_some(WifiLinkRates { tx_kbps, rx_kbps })
+}
 
 /// Real association/lease provenance from a producer that observed the
 /// interface and retired every old receipt on disconnect/replace/reconnect.
@@ -285,6 +367,34 @@ mod tests {
         let (link, details) = resolve_wifi(Some("wifi:connected\nethernet:connected"), None, Some("yes:Guest Air:91"));
         assert_eq!(link, Wifi::Connected);
         assert_eq!(details.ssid.as_deref(), Some("Guest Air"));
+    }
+
+    #[test]
+    fn w52_wifi_link_detail_station_parses_only_independent_phy_directions() {
+        let header = "Station 02:12:34:56:78:9A (on wlan1)\n";
+        let tx = "\ttx bitrate:\t866.7 MBit/s VHT-MCS 9\n";
+        let rx = "\trx bitrate:\t100.125 MBit/s 40MHz\n";
+        let pair = format!("{header}\ttx bytes:\t999999\n\tsignal:\t-43 dBm\n{tx}{rx}");
+        let read = |raw: &str| parse_station_rates(raw, "wlan1", "02:12:34:56:78:9a");
+        assert_eq!(read(&pair), Some(WifiLinkRates { tx_kbps: Some(866_700), rx_kbps: Some(100_125) }));
+        assert_eq!(read(&format!("{header}{tx}{tx}{rx}")),
+            Some(WifiLinkRates { tx_kbps: None, rx_kbps: Some(100_125) }));
+        assert_eq!(read(&format!("{header}{tx}\trx bitrate:\tNaN MBit/s\n")),
+            Some(WifiLinkRates { tx_kbps: Some(866_700), rx_kbps: None }));
+        for invalid in [
+            pair.replace("wlan1", "wlan2"),
+            pair.replace("02:12:34:56:78:9A", "02:12:34:56:78:9b"),
+            format!("{pair}{header}{rx}"),
+            format!("{header}\tlink ID: 1\n\t{tx}"),
+            format!("{header}\trx bytes:\t900\n\ttx bitrate:\t0 MBit/s\n"),
+            format!("{header}\ttx bitrate:\t1 GBit/s\n"),
+            format!("{header}\trx bitrate:\t1e2 MBit/s\n"),
+        ] {
+            assert_eq!(read(&invalid), None, "{invalid}");
+        }
+        for invalid in ["00:00:00:00:00:00","ff:ff:ff:ff:ff:ff","01:12:34:56:78:9a","02:12:34:56:78:gg"] {
+            assert!(station_peer(invalid).is_none());
+        }
     }
 
     #[test]

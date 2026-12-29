@@ -1733,6 +1733,7 @@ fn wifi_ssh_guard_blocks_switching_disconnecting_or_forgetting_active_wifi() {
                     ip4_address: "192.168.1.50/24".into(),
                     gateway: "192.168.1.1".into(),
                     dns: vec!["1.1.1.1".into()],
+                    ..Default::default()
                 }),
                 scan_device: None,
                 scoped_details: None,

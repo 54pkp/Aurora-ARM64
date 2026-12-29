@@ -7840,7 +7840,7 @@ fn draw_cached_network_details_with_ipv6(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>, ipv6: Option<network_details::CachedIpv6>,
     ethernet: Option<&crate::bigpicture::system::net_diag::EthernetReadback>,
-    route_readouts: Option<(Option<u64>, [Option<String>; 2])>,
+    route_readouts: Option<(Option<u64>, Option<net_diag::WifiLinkRates>, [Option<String>; 2])>,
 ) {
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
@@ -7863,12 +7863,13 @@ fn draw_cached_network_details_with_ipv6(
     let pos = bp.scroller("network-details").pos;
     let origin = body.top() - pos;
     // Global route evidence is independent of the selected Wi-Fi readout.
-    let wifi_rate_kbps = route_readouts.as_ref().and_then(|(rate, _)| *rate);
+    let (wifi_rate_kbps, wifi_directional_rates) = route_readouts.as_ref()
+        .map(|(legacy, directions, _)| (*legacy, *directions)).unwrap_or_default();
     let default_interfaces = route_readouts.as_ref()
-        .map(|(_, interfaces)| interfaces.each_ref().map(Option::as_deref));
+        .map(|(_, _, interfaces)| interfaces.each_ref().map(Option::as_deref));
     let body_result = network_details::draw_with_default_route_interfaces(ui, &mut bp.focus, body,
         egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page,
-        snapshot, ipv6, ethernet, wifi_rate_kbps, default_interfaces);
+        snapshot, ipv6, ethernet, wifi_rate_kbps, wifi_directional_rates, default_interfaces);
     if body_result.action == Some(network_details::DetailsAction::Back) {
         if close_network_details(bp) {
             ui.ctx().request_repaint();
@@ -7957,8 +7958,9 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
             None
         };
         let wifi_rate_kbps = readback.and_then(|group| group.link_rate_kbps);
+        let wifi_directional_rates = readback.and_then(|group| group.network.detail.directional_link_rates);
         let route_readouts = (!f.app.demo && !f.app.exiting).then(|| (
-            wifi_rate_kbps,
+            wifi_rate_kbps, wifi_directional_rates,
             control.default_route_interfaces().map(|iface| iface.map(str::to_owned)),
         ));
         draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &snapshot,
@@ -7990,6 +7992,9 @@ mod w41_network_settings_tests {
                     device: "wlan-fixture".into(),
                     ssid: "Profile Alias Must Not Leak".into(),
                     ip4_address: "192.0.2.34/24".into(),
+                    directional_link_rates: Some(net_diag::WifiLinkRates {
+                        tx_kbps: Some(866_700), rx_kbps: Some(600_000),
+                    }),
                     ..Default::default()
                 },
                 proxy: net_diag::HttpProxyState::Unknown,
@@ -8002,6 +8007,9 @@ mod w41_network_settings_tests {
         let (ready, group) = scoped_default_network(Wifi::Connected, false, Some(&sample));
         let signal = group.unwrap().ap.as_ref().unwrap().signal;
         assert_eq!(group.unwrap().link_rate_kbps, Some(866_700));
+        assert_eq!(group.unwrap().network.detail.directional_link_rates, Some(net_diag::WifiLinkRates {
+            tx_kbps: Some(866_700), rx_kbps: Some(600_000),
+        }));
         assert_eq!(ready.ssid, Some("Fixture Broadcast"));
         assert_eq!(ready.ipv4, Some("192.0.2.34/24"));
         assert!(scoped_wifi_status(ready.link, ready.ssid, signal).contains("Fixture Broadcast (23%)"));
