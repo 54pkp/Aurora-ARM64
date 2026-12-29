@@ -77,7 +77,7 @@ impl CloudCapacity {
 
 /// Pure account metadata: neither request nor response contains a filesystem path.
 /// Missing fields are not zero. Available bytes are derived only from the same reply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PropertiesQuota {
     pub used: Option<u64>,
     pub limit: Option<u64>,
@@ -115,7 +115,7 @@ impl PropertiesQuotaTicket {
 
 /// Optional fields reported together by the same quota response. File counts
 /// do not stand in for byte telemetry, and absence is not zero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PropertiesQuotaReadout {
     pub bytes: PropertiesQuota,
     pub existing_files: Option<u32>,
@@ -124,7 +124,7 @@ pub struct PropertiesQuotaReadout {
 
 /// Result of one scoped quota read, not a cache or permission receipt. The
 /// actor must still admit the ticket and permit before publishing any result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PropertiesQuotaOutcome {
     /// Both byte fields are present; the optional file-count pair may be absent.
     Complete(PropertiesQuotaReadout),
@@ -138,6 +138,9 @@ pub enum PropertiesQuotaOutcome {
     TimedOut,
     ServerUnavailable,
     TransportUnavailable,
+    /// Local catalog or QA admission prevented sending or publishing a read.
+    ScopeUnavailable,
+    PermissionDenied,
     IdentityLost,
     InvalidReply,
     RequestFailed,
@@ -150,6 +153,10 @@ impl PropertiesQuotaOutcome {
             max_files: reply.max_num_files,
             bytes: reply.into(),
         };
+        Self::from_readout(readout)
+    }
+
+    fn from_readout(readout: PropertiesQuotaReadout) -> Self {
         let bytes = (readout.bytes.used, readout.bytes.limit);
         let files = (readout.existing_files, readout.max_files);
         if (bytes, files) == ((None, None), (None, None)) {
@@ -167,11 +174,44 @@ impl PropertiesQuotaOutcome {
         }
     }
 
+    pub(crate) fn from_legacy(quota: Option<PropertiesQuota>) -> Self {
+        match quota {
+            Some(bytes) => Self::from_readout(PropertiesQuotaReadout {
+                bytes, existing_files: None, max_files: None,
+            }),
+            None => Self::RequestFailed,
+        }
+    }
+
     fn legacy(self) -> Option<PropertiesQuota> {
         match self {
             Self::Complete(r) | Self::Partial(r) | Self::Conflict(r) => Some(r.bytes),
             Self::Empty => Some(PropertiesQuota { used: None, limit: None }),
             _ => None,
+        }
+    }
+}
+
+/// Visit-local typed state. Pending is not a transport result. The legacy
+/// projection is kept for existing consumers, but never drives the real page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PropertiesQuotaReadStatus {
+    Pending,
+    Finished(PropertiesQuotaOutcome),
+}
+impl PropertiesQuotaReadStatus {
+    pub fn can_retry(self) -> bool {
+        !matches!(self, Self::Pending | Self::Finished(
+            PropertiesQuotaOutcome::Complete(_) | PropertiesQuotaOutcome::PermissionDenied
+                | PropertiesQuotaOutcome::IdentityLost
+        ))
+    }
+
+    pub(crate) fn legacy(self) -> PropertiesQuotaStatus {
+        match self {
+            Self::Pending => PropertiesQuotaStatus::Pending,
+            Self::Finished(outcome) => outcome.legacy()
+                .map_or(PropertiesQuotaStatus::Failed, PropertiesQuotaStatus::Ready),
         }
     }
 }
@@ -205,6 +245,7 @@ fn properties_quota_error(error: net::Error) -> PropertiesQuotaOutcome {
     // alone is not evidence that the currently held identity changed.
     match error {
         Error::EResult(ERESULT_TIMEOUT, _) => TimedOut,
+        Error::EResult(eresult::ACCESS_DENIED | eresult::ACCOUNT_LOGON_DENIED, _) => PermissionDenied,
         Error::EResult(eresult::EXPIRED | eresult::LOGGED_IN_ELSEWHERE
             | eresult::LOGON_SESSION_REPLACED, _) => IdentityLost,
         other => match other.classify() {
@@ -257,8 +298,9 @@ pub(crate) async fn properties_quota_rpc_outcome(
     ).await
 }
 
-/// Compatibility projection for the existing Option-based actor and State.
-/// Successful empty replies remain ready-but-unknown, not failed.
+/// Legacy projection retained for Option-based callers. Do not send this
+/// alongside the typed route: successful empty remains ready-but-unknown.
+#[allow(dead_code)]
 pub(crate) async fn properties_quota_rpc(
     conn: &Connection,
     ticket: &PropertiesQuotaTicket,
@@ -336,7 +378,8 @@ mod w52_properties_quota_outcome_tests {
             (Some(16), TimedOut),
             (Some(net::eresult::EXPIRED), IdentityLost),
             (Some(net::eresult::LOGON_SESSION_REPLACED), IdentityLost),
-            (Some(net::eresult::ACCESS_DENIED), RequestFailed),
+            (Some(net::eresult::ACCESS_DENIED), PermissionDenied),
+            (Some(net::eresult::ACCOUNT_LOGON_DENIED), PermissionDenied),
             (None, RequestFailed),
         ] {
             let result = fake_packet(&[], code).await;

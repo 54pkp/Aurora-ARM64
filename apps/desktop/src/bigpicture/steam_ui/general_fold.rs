@@ -119,7 +119,13 @@ impl Fold {
     }
 }
 
-/// The actual measured retry band, not the passive 22u quota caption.
+/// Preserve the compact official band for a short readout; let long, passive
+/// localized reasons grow before applying the common Launch Options translation.
+pub(super) fn quota_passive_row(base: Rect, wrapped_info_h: f32) -> Rect {
+    Rect::from_min_size(base.min, vec2(base.width(), wrapped_info_h.max(base.height())))
+}
+
+/// The actual measured retry band, not a passive quota caption.
 pub(super) struct QuotaRetryRow {
     pub(super) rect: Rect,
     pub(super) info: Rect,
@@ -137,7 +143,7 @@ pub(super) fn quota_retry_row(
     // The button cannot register an inflated touch region outside its row.
     // A pane narrower than even one minimum target has only passive copy.
     if width < min {
-        let rect = Rect::from_min_size(base.min, vec2(width, wrapped_info_h.max(base.height())));
+        let rect = quota_passive_row(base, wrapped_info_h);
         return QuotaRetryRow { rect, info: rect, button: None };
     }
     let button_w = preferred.min(width);
@@ -149,7 +155,7 @@ pub(super) fn quota_retry_row(
     } else {
         // Keep the same full-size Retry/Confirm target below the text when
         // the two localized labels cannot coexist. The pane owns scrolling.
-        let info = Rect::from_min_size(base.min, vec2(width, wrapped_info_h.max(base.height())));
+        let info = quota_passive_row(base, wrapped_info_h);
         let button = Rect::from_min_size(pos2(base.right() - button_w, info.bottom() + gap),
             vec2(button_w, button_h));
         QuotaRetryRow { rect: info.union(button), info, button: Some(button) }

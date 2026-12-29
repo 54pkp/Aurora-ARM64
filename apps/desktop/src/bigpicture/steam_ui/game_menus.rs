@@ -6232,24 +6232,41 @@ fn properties_cloud_quota(state: &client::State, app: AppId) -> Option<(u64, u64
     .then_some((used, limit.saturating_sub(used)))
 }
 
-fn properties_quota_caption_job(status: client::cloud::PropertiesQuotaStatus, s: f32) -> egui::text::LayoutJob {
-    use client::cloud::PropertiesQuotaStatus::*;
+fn properties_quota_caption_job(status: client::cloud::PropertiesQuotaReadStatus, s: f32) -> egui::text::LayoutJob {
+    use client::cloud::{PropertiesQuotaOutcome::*, PropertiesQuotaReadStatus::*};
     let mut job = egui::text::LayoutJob::default();
     let font = w::font(13.0 * s);
     let muted = SpPalette::GREYNEUTRAL_11;
-    match status {
-        Ready(quota) => {
-            let display = |v: Option<u64>| v.map(ui::bytes).unwrap_or_else(|| "—".to_owned());
-            let used = t!("Used: {size}", size = display(quota.used));
-            let available = t!("Available: {size}", size = display(quota.available()));
-            job.append(&used, 0.0, egui::TextFormat::simple(font.clone(), muted));
-            job.append(" / ", 0.0, egui::TextFormat::simple(font.clone(), muted));
-            job.append(&available, 0.0, egui::TextFormat::simple(font, SpPalette::BLUE_8));
+    let (bytes, available, note) = match status {
+        Pending => (None, None, Some(t!("Loading…"))),
+        Finished(Complete(r)) => (Some(r.bytes), r.bytes.available(), None),
+        Finished(Partial(r)) => (Some(r.bytes), r.bytes.available(), Some(t!("Not confirmed"))),
+        // A quota disagreement is not a cloud save conflict. Do not advertise
+        // available capacity even if the inconsistency is in its file counts.
+        Finished(Conflict(r)) => (Some(r.bytes), None, Some(t!("Not verified"))),
+        Finished(Empty) => (None, None, Some(t!("Unknown"))),
+        Finished(TimedOut) => (None, None, Some(t!("request timed out"))),
+        Finished(ServerUnavailable) => (None, None, Some(t!("Steam is temporarily unavailable"))),
+        Finished(TransportUnavailable | ScopeUnavailable) => (None, None, Some(t!("Unavailable"))),
+        Finished(PermissionDenied) => (None, None, Some(t!("Permission denied"))),
+        Finished(IdentityLost) => (None, None, Some(t!("Steam could not confirm the selected account. Sign in again."))),
+        Finished(InvalidReply) => (None, None, Some(t!("Readback unavailable"))),
+        Finished(RequestFailed) => (None, None, Some(t!("Failed"))),
+    };
+    if let Some(quota) = bytes {
+        let display = |v: Option<u64>| v.map(ui::bytes).unwrap_or_else(|| "—".to_owned());
+        let used = t!("Used: {size}", size = display(quota.used));
+        let free = t!("Available: {size}", size = display(available));
+        job.append(&used, 0.0, egui::TextFormat::simple(font.clone(), muted));
+        job.append(" / ", 0.0, egui::TextFormat::simple(font.clone(), muted));
+        let ink = if available.is_some() { SpPalette::BLUE_8 } else { muted };
+        job.append(&free, 0.0, egui::TextFormat::simple(font.clone(), ink));
+        if note.is_some() {
+            job.append(" · ", 0.0, egui::TextFormat::simple(font.clone(), muted));
         }
-        Pending | Failed => {
-            let label = if status == Pending { t!("Loading…") } else { t!("Failed") };
-            job.append(label, 0.0, egui::TextFormat::simple(font, muted));
-        }
+    }
+    if let Some(note) = note {
+        job.append(note, 0.0, egui::TextFormat::simple(font, muted));
     }
     job
 }
@@ -6273,14 +6290,10 @@ fn paint_properties_cloud_quota(ui: &Ui, rect: Rect, clip: Rect,
     paint::line_galley(&painter, rect.right_center(), Align2::RIGHT_CENTER, &label, galley, SpPalette::GREYNEUTRAL_11);
 }
 
-fn properties_quota_layout_key(key: Id, status: Option<client::cloud::PropertiesQuotaStatus>) -> Id {
-    use client::cloud::PropertiesQuotaStatus::*;
-    match status {
-        None => key.with("quota-unavailable"),
-        Some(Pending) => key.with("quota-pending"),
-        Some(Failed) => key.with("quota-failed"),
-        Some(Ready(q)) => key.with(("quota-ready", q.used, q.limit)),
-    }
+fn properties_quota_layout_key(key: Id, status: Option<client::cloud::PropertiesQuotaReadStatus>) -> Id {
+    // Confirmation, released touch and downstream reflow all track the exact
+    // typed observation, even between different failures with the same shape.
+    key.with(("quota-observation", status))
 }
 
 fn paint_properties_card_info(ui: &Ui, rect: Rect, clip: Rect, label: &str, value: &str, s: f32) {
@@ -7551,7 +7564,7 @@ fn draw_properties_inner(
     // Retire the previous game before soundtrack/install early returns too.
     let quota_visit = (bp.page_focus_epoch, bp.page_since.to_bits());
     if !steam_launcher || bp.manage.property_tab != GamePropertiesTab::General
-        || bp.page() != Page::GameManage(id) || f.app.state.properties_quota_status(id, quota_visit).is_none() {
+        || bp.page() != Page::GameManage(id) || f.app.state.properties_quota_read_status(id, quota_visit).is_none() {
         f.app.state.retire_properties_quota();
     }
     let standard_props = {
@@ -8997,7 +9010,7 @@ fn draw_properties_inner(
                     f.app.state.retire_properties_quota();
                     ui.ctx().data_mut(|d| d.remove::<bool>(quota_key));
                 }
-                let quota = f.app.state.properties_quota_status(id, quota_visit);
+                let quota = f.app.state.properties_quota_read_status(id, quota_visit);
                 quota_layout_key = properties_quota_layout_key(quota_key, quota);
                 // A new displayed status cannot inherit a confirmation or an
                 // old pointer release, even if both states have a Retry row.
@@ -9066,49 +9079,58 @@ fn draw_properties_inner(
                 let summary = if install_absent {
                     format!("{} · {summary}",t!("Not installed"))
                 } else { summary };
+                let quota_retry = quota_key.with("retry");
+                let mut retry_present = false;
                 if let Some(status) = quota {
-                    use client::cloud::PropertiesQuotaStatus::*;
-                    let retryable = matches!(status, Failed) || matches!(status, Ready(q) if q.used.is_none() || q.limit.is_none());
                     let base = if compact { form.rect(Band::Quota) }
                         else { Rect::from_min_size(pos2(left, y), vec2(width, 22.0 * s)) };
                     let job = properties_quota_caption_job(status, s);
-                    let (rect, mut info, button) = if retryable {
-                        let p = ui.painter();
-                        let info_width = properties_quota_caption_galley(p, job.clone(), f32::INFINITY, false).size().x;
-                        let wrapped_h = properties_quota_caption_galley(p, job.clone(), base.width(), true).size().y + 4.0 * s;
+                    // Measure against the actual wrapped quota width, including
+                    // the compact non-installed label. Long passive short reasons
+                    // may reflow too, never clipping into Launch Options.
+                    let label_w = if compact && install_absent { (base.width()*0.32).max(0.0) } else { 0.0 };
+                    let inset = if label_w > 0.0 { label_w + 6.0*s } else { 0.0 };
+                    let p = ui.painter();
+                    let wrapped_h = properties_quota_caption_galley(p, job.clone(),
+                        (base.width() - inset).max(1.0), true).size().y + 4.0*s;
+                    let (rect, mut info, button) = if status.can_retry() {
+                        let info_width = inset
+                            + properties_quota_caption_galley(p, job.clone(), f32::INFINITY, false).size().x;
                         let button_width = [t!("Retry"), t!("Confirm")].into_iter().map(|label|
                             paint::text_width(p, label, w::font_bold(SpTypography::FIELD_LABEL * s)))
                             .fold(0.0_f32, f32::max);
                         let row = general_fold::quota_retry_row(base, row_h, info_width, wrapped_h, button_width, s);
                         (row.rect, row.info, row.button)
-                    } else { (base, base, None) };
+                    } else {
+                        let rect = general_fold::quota_passive_row(base, wrapped_h);
+                        (rect, rect, None)
+                    };
                     if compact {
                         launch_form = form.after_quota(rect);
                         compact_extra_h = (launch_form.top - form.top).max(0.0);
                     } else {
                         y += rect.height();
                     }
-                    if compact && install_absent {
-                        // The noninstalled title can still have measured remote
-                        // bytes. Show both facts without claiming local saves
-                        // were inspected or exposing copy actions.
-                        let label_w = (info.width()*0.32).max(0.0);
-                        let label = Rect::from_min_size(info.min,vec2(label_w,info.height()));
+                    if label_w > 0.0 {
+                        // Account usage says nothing about local saved files.
+                        let label = Rect::from_min_size(info.min,vec2(label_w.min(info.width()),info.height()));
                         let visible=label.intersect(clip);
                         if visible.is_positive() {
                             paint::line(&ui.painter().with_clip_rect(visible),label.left_center(),
                                 Align2::LEFT_CENTER,t!("Not installed"),w::font(13.0*s),
                                 SpPalette::GREYNEUTRAL_11,label.width());
                         }
-                        info.min.x=(info.min.x+label_w+6.0*s).min(info.max.x);
+                        info.min.x=(info.min.x+inset).min(info.max.x);
                     }
-                    paint_properties_cloud_quota(ui, info, clip, job, retryable);
-                    if status == Pending { ui.ctx().request_repaint_after(std::time::Duration::from_millis(300)); }
-                    if retryable && quota_allowed && let Some(button) = button {
+                    paint_properties_cloud_quota(ui, info, clip, job, true);
+                    if status == client::cloud::PropertiesQuotaReadStatus::Pending {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                    }
+                    if quota_allowed && let Some(button) = button {
+                        retry_present = true;
                         let confirm = ui.ctx().data(|d| d.get_temp::<bool>(quota_key)).unwrap_or(false);
-                        let action = quota_key.with("retry");
                         let label = if confirm { t!("Confirm") } else { t!("Retry") };
-                        if paint_properties_quota_retry(ui, &mut bp.focus, action, button, clip,
+                        if paint_properties_quota_retry(ui, &mut bp.focus, quota_retry, button, clip,
                             quota_layout_key.with(confirm), label, s) {
                             ui.ctx().data_mut(|d| d.insert_temp(quota_key, !confirm));
                             if confirm && let Some(ticket) = f.app.state.begin_properties_quota(id, quota_visit, true)
@@ -9118,6 +9140,14 @@ fn draw_properties_inner(
                             ui.ctx().request_repaint();
                         }
                     }
+                }
+                if !retry_present && bp.focus.current == Some(quota_retry) {
+                    // Do not deliver the press that outlived a lost Retry target
+                    // to the reflowed launch or cloud file actions.
+                    bp.focus.take_press();
+                    bp.focus.current = Some(GamePropertiesTab::General.id());
+                    ui.ctx().data_mut(|d| d.remove::<bool>(quota_key));
+                    ui.ctx().request_repaint();
                 }
                 if !compact {
                     if odin_body {
@@ -11840,7 +11870,10 @@ mod tests {
             self.bp.focus.current = Some(GamePropertiesTab::General.id());
             self.scroll = Scroller::default();
             let state = &mut self.app.state;
-            state.apps.as_mut().unwrap().get_mut(&id).unwrap().cloud.as_mut().unwrap().quota = 65_536;
+            let game = state.apps.as_mut().unwrap().get_mut(&id).unwrap();
+            let long_title = "Very long localized game title · 像素与焦点 · ".repeat(5);
+            let previous_title = std::mem::replace(&mut game.name, long_title);
+            game.cloud.as_mut().unwrap().quota = 65_536;
             w43_quota_begin(state, id, 700);
             w43_quota_report(state, id, 32_768);
             w43_quota_finish(state, id, 700, Some(65_536));
@@ -11852,8 +11885,12 @@ mod tests {
             assert!(!self.last_labels.iter().any(|text| text == &old), "no old file/PICS values");
             self.frame(None, false, 0);
             assert!(request(rx).is_none());
-            self.app.state.apply(&client::Event::PropertiesQuotaResult { ticket: first.clone(), result: None });
+            use client::cloud::{PropertiesQuotaOutcome as Quota, PropertiesQuotaReadout as Readout};
+            self.app.state.apply(&client::Event::PropertiesQuotaTypedResult {
+                ticket: first.clone(), outcome: Quota::TimedOut,
+            });
             self.frame(None, false, 0);
+            assert!(self.last_labels.iter().any(|text| text == t!("request timed out")));
             let visit = (self.bp.page_focus_epoch, self.bp.page_since.to_bits());
             let key = Id::unique(("game-properties-quota", self.app.state.steam_id, self.app.state.launch_epoch, id, visit));
             let retry = key.with("retry");
@@ -11863,9 +11900,10 @@ mod tests {
             self.frame(None, false, 0); self.frame(None, false, 0); self.frame(None, true, 0);
             let next = request(rx).expect("one explicitly confirmed retry");
             let zero = client::cloud::PropertiesQuota { used: Some(0), limit: Some(0) };
-            self.app.state.apply(&client::Event::PropertiesQuotaResult { ticket: first, result: Some(zero) });
+            let typed_zero = Quota::Complete(Readout { bytes: zero, existing_files: None, max_files: None });
+            self.app.state.apply(&client::Event::PropertiesQuotaTypedResult { ticket: first, outcome: typed_zero });
             assert_eq!(self.app.state.properties_quota_status(id, visit), Some(client::cloud::PropertiesQuotaStatus::Pending));
-            self.app.state.apply(&client::Event::PropertiesQuotaResult { ticket: next, result: Some(zero) });
+            self.app.state.apply(&client::Event::PropertiesQuotaTypedResult { ticket: next, outcome: typed_zero });
             self.frame(None, false, 0);
             let used = t!("Used: {size}", size = ui::bytes(0));
             let available = t!("Available: {size}", size = ui::bytes(0));
@@ -11913,6 +11951,7 @@ mod tests {
             assert!(self.app.state.properties_quota_status(id,off_visit).is_none());
             assert!(!self.last_labels.iter().any(|text| text==&off_label));
             assert!(request(rx).is_none());
+            self.app.state.apps.as_mut().unwrap().get_mut(&id).unwrap().name = previous_title;
         }
 
         fn at(&self, tab: GamePropertiesTab, place: Place) {
@@ -15906,21 +15945,91 @@ mod tests {
     }
 
     #[test]
+    fn w52_properties_quota_typed_caption_has_scoped_truth_and_full_retry_rect() {
+        use client::cloud::{PropertiesQuota, PropertiesQuotaOutcome as Quota,
+            PropertiesQuotaReadout, PropertiesQuotaReadStatus::{Finished, Pending}};
+        let readout = |used, limit, existing_files, max_files| PropertiesQuotaReadout {
+            bytes: PropertiesQuota { used, limit }, existing_files, max_files,
+        };
+        let zero = Finished(Quota::Complete(readout(Some(0), Some(0), None, None)));
+        let partial = Finished(Quota::Partial(readout(Some(0), None, None, None)));
+        // A valid byte pair alone does not mask conflicting file counts.
+        let conflict = Finished(Quota::Conflict(readout(Some(0), Some(0), Some(2), Some(1))));
+        let bytes_zero = ui::bytes(0);
+        let stored_zero = t!("Used: {size}", size = bytes_zero.clone());
+        let available_zero = t!("Available: {size}", size = bytes_zero);
+        let no_avail = t!("Available: {size}", size = "—");
+        assert_eq!(properties_quota_caption_job(zero, 1.0).text, format!("{stored_zero} / {available_zero}"));
+        let incomplete = properties_quota_caption_job(partial, 1.0).text;
+        assert!(incomplete.contains(&stored_zero) && incomplete.contains(&no_avail));
+        assert!(incomplete.ends_with(t!("Not confirmed")));
+        let disagreement = properties_quota_caption_job(conflict, 1.0).text;
+        assert!(disagreement.contains(&no_avail) && !disagreement.contains(&available_zero));
+        assert!(disagreement.ends_with(t!("Not verified")));
+        let reason = [
+            (Pending, t!("Loading…"), false),
+            (Finished(Quota::Empty), t!("Unknown"), true),
+            (Finished(Quota::TimedOut), t!("request timed out"), true),
+            (Finished(Quota::ServerUnavailable), t!("Steam is temporarily unavailable"), true),
+            (Finished(Quota::TransportUnavailable), t!("Unavailable"), true),
+            (Finished(Quota::ScopeUnavailable), t!("Unavailable"), true),
+            (Finished(Quota::PermissionDenied), t!("Permission denied"), false),
+            (Finished(Quota::IdentityLost), t!("Steam could not confirm the selected account. Sign in again."), false),
+            (Finished(Quota::InvalidReply), t!("Readback unavailable"), true),
+            (Finished(Quota::RequestFailed), t!("Failed"), true),
+        ];
+        let key = Id::new("typed-quota");
+        let mut identities = std::collections::HashSet::new();
+        for (status, label, retry) in reason {
+            assert_eq!(properties_quota_caption_job(status, 1.0).text, label);
+            assert_eq!(status.can_retry(), retry);
+            assert!(identities.insert(properties_quota_layout_key(key, Some(status))));
+        }
+
+        for scale in [1.0, 1.15, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let form = general_fold::Fold { left: 38.0, top: 0.0, width: 138.0 * scale, s: scale };
+                let base = form.rect(general_fold::Band::Quota);
+                let p = ui.painter();
+                let long = properties_quota_caption_job(Finished(Quota::IdentityLost), scale);
+                let short = properties_quota_caption_job(Finished(Quota::Empty), scale);
+                let measured = |job: egui::text::LayoutJob| properties_quota_caption_galley(
+                    p, job, base.width(), true).size().y + 4.0 * scale;
+                let long_h = measured(long);
+                assert!(long_h > measured(short), "actual localized label wraps");
+                let passive = general_fold::quota_passive_row(base, long_h);
+                assert!(passive.height() + 0.01 >= long_h);
+                assert!(form.after_quota(passive).rect(general_fold::Band::Launch).top() > passive.bottom());
+                let retry = general_fold::quota_retry_row(base, 38.0 * scale, base.width() * 2.0,
+                    long_h, 91.0 * scale, scale);
+                let hit = retry.button.expect("narrow pane stacks, does not hide Retry");
+                assert!(retry.rect.contains_rect(hit) && hit.top() > retry.info.bottom());
+                assert!(hit.width() >= 44.0 && hit.height() >= 44.0);
+                assert!(form.after_quota(retry.rect).rect(general_fold::Band::Launch).top() > hit.bottom());
+            });
+            frame.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w52_cloud_retry_row_gesture_tracks_state_and_visible_geometry() {
-        use client::cloud::{PropertiesQuota, PropertiesQuotaStatus::*};
+        use client::cloud::{PropertiesQuota, PropertiesQuotaOutcome as Quota,
+            PropertiesQuotaReadout, PropertiesQuotaReadStatus::Finished};
         for s in [1.0, 1.15, 1.42, 1.5] {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0));
             let clip = Rect::from_min_max(pos2(20.0, 20.0), pos2(940.0, 600.0));
             let id = Id::new("fixture-cloud-retry");
-            let failed = properties_quota_layout_key(id, Some(Failed)).with(false);
-            let incomplete = properties_quota_layout_key(id, Some(Ready(PropertiesQuota {
-                used: Some(0), limit: None,
-            }))).with(false);
-            let confirm = properties_quota_layout_key(id, Some(Ready(PropertiesQuota {
-                used: Some(0), limit: None,
-            }))).with(true);
+            let failed = properties_quota_layout_key(id, Some(Finished(Quota::TimedOut))).with(false);
+            let partial = Finished(Quota::Partial(PropertiesQuotaReadout {
+                bytes: PropertiesQuota { used: Some(0), limit: None }, existing_files: None, max_files: None,
+            }));
+            let incomplete = properties_quota_layout_key(id, Some(partial)).with(false);
+            let confirm = properties_quota_layout_key(id, Some(partial)).with(true);
             assert_ne!(failed, incomplete);
             assert_ne!(incomplete, confirm);
             let label = "Подтвердить";
@@ -15974,7 +16083,8 @@ mod tests {
 
     #[test]
     fn w52_cloud_retry_reflow_retires_a_held_launch_press() {
-        use client::cloud::{PropertiesQuota, PropertiesQuotaStatus::*};
+        use client::cloud::{PropertiesQuota, PropertiesQuotaOutcome as Quota,
+            PropertiesQuotaReadout, PropertiesQuotaReadStatus::Finished};
         for s in [1.0, 1.15, 1.42, 1.5] {
             let ctx = egui::Context::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
@@ -15987,10 +16097,10 @@ mod tests {
             let overlap = launch.intersect(shifted);
             assert!(overlap.is_positive() && screen.contains_rect(launch) && screen.contains_rect(shifted));
             let id = Id::new("fixture-cloud-launch");
-            let passive = properties_quota_layout_key(id, Some(Ready(PropertiesQuota {
-                used: Some(0), limit: Some(0),
-            }))).with(("launch", true, true));
-            let failed = properties_quota_layout_key(id, Some(Failed)).with(("launch", true, true));
+            let passive = properties_quota_layout_key(id, Some(Finished(Quota::Complete(PropertiesQuotaReadout {
+                bytes: PropertiesQuota { used: Some(0), limit: Some(0) }, existing_files: None, max_files: None,
+            })))).with(("launch", true, true));
+            let failed = properties_quota_layout_key(id, Some(Finished(Quota::TransportUnavailable))).with(("launch", true, true));
             let mut focus = Focus::default();
             let mut draw = |rect: Rect, scope: Id, press: bool, events: Vec<egui::Event>| {
                 let mut acted = false;

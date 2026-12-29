@@ -349,6 +349,7 @@ fn account_event(event: &Event) -> bool {
             | CloudQuotaReadStarted { .. }
             | CloudQuotaReadFinished { .. }
             | PropertiesQuotaResult { .. }
+            | PropertiesQuotaTypedResult { .. }
     )
 }
 
@@ -364,6 +365,29 @@ fn a_retired_activation_result_cannot_complete_a_new_dialog() {
     assert!(rx.try_recv().is_err());
     (live.events)(Event::KeyActivated(Ok(Vec::new())));
     assert!(matches!(rx.try_recv(), Ok(Event::KeyActivated(Ok(_)))));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_properties_quota_typed_and_legacy_events_retire_with_the_same_login_sink() {
+    use crate::cloud::{PropertiesQuotaOutcome, PropertiesQuotaTicket};
+    let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let ticket = PropertiesQuotaTicket { owner: 7, epoch: 20, app: 10, lease: Arc::downgrade(&lease) };
+    let legacy = || Event::PropertiesQuotaResult { ticket: ticket.clone(), result: None };
+    let typed = || Event::PropertiesQuotaTypedResult {
+        ticket: ticket.clone(), outcome: PropertiesQuotaOutcome::Empty,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let output: Sink = Arc::new(move |event| { tx.send(event).unwrap(); });
+    let old = LoginEvents::new(&output).events.clone();
+    let live = LoginEvents::new(&output);
+    old(legacy());
+    old(typed());
+    assert!(rx.try_recv().is_err());
+    (live.events)(legacy());
+    (live.events)(typed());
+    assert!(matches!(rx.try_recv(), Ok(Event::PropertiesQuotaResult { .. })));
+    assert!(matches!(rx.try_recv(), Ok(Event::PropertiesQuotaTypedResult { .. })));
 }
 
 #[cfg(test)]

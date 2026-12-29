@@ -2609,7 +2609,10 @@ pub enum Event {
     CloudSourceRead { source: CloudReportSource, read: u64, request: Option<u64>, report: model::CloudReport },
     /// The selected read did not yield a verified result for this copy.
     CloudSourceReadRejected { source: CloudReportSource, request: u64, busy: bool },
+    /// Compatibility observation for older quota producers.
     PropertiesQuotaResult { ticket: cloud::PropertiesQuotaTicket, result: Option<cloud::PropertiesQuota> },
+    /// Actual single Properties Cloud quota readback, scoped to the same read ticket.
+    PropertiesQuotaTypedResult { ticket: cloud::PropertiesQuotaTicket, outcome: cloud::PropertiesQuotaOutcome },
     /// Same actor read as CloudSyncing / CloudReport; optional quota is not a sentinel.
     CloudQuotaReadStarted { owner: SteamId, epoch: u64, app_id: AppId, read: u64 },
     CloudQuotaReadFinished { owner: SteamId, epoch: u64, app_id: AppId, read: u64, limit: Option<u64> },
