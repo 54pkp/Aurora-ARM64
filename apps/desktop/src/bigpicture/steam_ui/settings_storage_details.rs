@@ -1198,9 +1198,9 @@ struct RootLegendItem {
     size: egui::Vec2,
 }
 
-// The value columns are a property of the viewport and font, not the free
-// space on whichever drive happens to be selected. Reserve the full B..TB
-// display range and the unknown state; the samples are never drawn.
+// Use compact, stable value slots for ordinary labels. Exceptional amounts
+// and long translations wrap in the same slots, with their height reserved
+// up front so a refreshed drive cannot shift the existing Info target.
 fn root_legend_items(
     p: &Painter, labels: [String; 6], values: [Option<u64>; 6],
     font: FontId, inner: f32, prefix: f32, dot: f32, scale: f32,
@@ -1221,26 +1221,35 @@ fn root_legend_items(
     let fraction = digit.repeat(2);
     let pad_value = |digits: usize, unit: &str|
         format!("{}.{fraction} {unit}", digit.repeat(digits));
+    let byte_unit = t!("B");
+    let units = [t!("KB"), t!("MB"), t!("GB"), t!("TB")];
+    let compact_width = std::iter::once(format!("{} {byte_unit}", digit.repeat(3)))
+        .chain(units.iter().map(|unit| pad_value(3, unit)))
+        .map(|sample| measure(&sample).size().x)
+        .fold(0.0_f32, f32::max)
+        .ceil();
     let probes = [
-        format!("{} {}", digit.repeat(4), t!("B")),
-        pad_value(4, t!("KB")),
-        pad_value(4, t!("MB")),
-        pad_value(4, t!("GB")),
-        pad_value(8, t!("TB")), // u64::MAX rounds to 16777216.00 TB.
+        format!("{} {byte_unit}", digit.repeat(4)),
+        pad_value(4, units[0]),
+        pad_value(4, units[1]),
+        pad_value(4, units[2]),
+        pad_value(8, units[3]), // u64::MAX rounds to 16777216.00 TB.
         unknown.to_owned(),
     ];
-    let amount_width = probes.iter().map(|s| measure(s).size().x)
-        .fold(0.0_f32, f32::max).ceil();
-    let amount_height = probes.iter().map(|s|
-        storage_text_galley(p, s, font.clone(), text_width).size().y
-    ).fold(0.0_f32, f32::max);
+    let fit_amount = |value: &str, width: f32| {
+        storage_text_galley(p, value, font.clone(), width)
+    };
+    let height_at = |width| {
+        probes.iter().map(|s| fit_amount(s, width).size().y).fold(0.0_f32, f32::max)
+    };
+    let inline_amount_height = height_at(compact_width);
+    let stacked_amount_height = height_at(text_width);
     let inline_gap = (4.0 * scale).min(text_width * 0.12);
     let stack_gap = 2.0 * scale;
 
     std::array::from_fn(|i| {
         let value = values[i].map(usage_bytes).unwrap_or_else(|| unknown.to_owned());
         let title = measure(&labels[i]);
-        let amount = measure(&value);
         // Always reserve the same icon slot for this category, even for an
         // unknown/zero observation. Only an observed positive usage paints
         // and registers the disclosure.
@@ -1252,10 +1261,10 @@ fn root_legend_items(
                 title.size().y.min(font.size * 1.2).max(badge) / 2.0),
             badge / 2.0,
         ));
-        let reserved = amount_width.max(amount.size().x.ceil());
-        let natural = title.size().x.ceil() + info_width + inline_gap + reserved;
+        let natural = title.size().x.ceil() + info_width + inline_gap + compact_width;
         if natural <= text_width {
-            let height = title.size().y.max(amount.size().y).max(dot);
+            let amount = fit_amount(&value, compact_width);
+            let height = title.size().y.max(inline_amount_height).max(amount.size().y).max(dot);
             RootLegendItem {
                 info_mark: marker(&title),
                 amount_offset: vec2(title.size().x.ceil() + info_width + inline_gap, 0.0),
@@ -1266,13 +1275,12 @@ fn root_legend_items(
             let title_width = (text_width - info_width).max(1.0);
             let title = if title.size().x.ceil() <= title_width { title }
                 else { storage_text_galley(p, &labels[i], font.clone(), title_width) };
-            let amount = if amount.size().x <= text_width { amount }
-                else { storage_text_galley(p, &value, font.clone(), text_width) };
+            let amount = fit_amount(&value, text_width);
             let offset = title.size().y.max(dot) + stack_gap;
             RootLegendItem {
                 info_mark: marker(&title),
                 amount_offset: vec2(0.0, offset),
-                size: vec2(inner, (offset + amount_height.max(amount.size().y)).max(min_target)),
+                size: vec2(inner, (offset + stacked_amount_height.max(amount.size().y)).max(min_target)),
                 title, amount,
             }
         }
@@ -1332,6 +1340,7 @@ pub(super) fn paint_root_capacity(
     let before_text = dot + (4.0 * s).min(inner * 0.12);
     let items = root_legend_items(p, usage_labels(), model.values, font.clone(),
         inner, before_text, dot, s);
+    // Left-pack the measured cells, leaving unused space after the final cell.
     let sizes = items.each_ref().map(|item| item.size);
     let (positions, height) = root_legend_positions(&sizes, inner, 10.0 * s, 4.0 * s);
     let legend = pos2(left, bar.bottom() + 8.0 * s);
@@ -2981,6 +2990,66 @@ mod tests {
                         egui::Shape::Text(text) if text.galley.job.text == amount)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w52_storage_root_legend_packs_normal_figures_and_wraps_long_translations() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let gib = 1_u64 << 30;
+        let values = [Some(147 * gib), Some(2 * gib), Some(24 * gib), Some(33 << 20),
+            Some(92 * gib), Some(39 * gib)];
+        for (width, text_scale, wide) in [(1008.0, 1.0, true), (190.0, 1.5, false)] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter();
+                let labels = if wide {
+                    ["\u{6e38}\u{620f}", "DLC", "\u{7740}\u{8272}\u{5668}",
+                        "\u{5a92}\u{4f53}", "\u{975e} Steam", "\u{53ef}\u{7528}\u{7a7a}\u{95f4}"]
+                } else {
+                    ["Biblioth\u{e8}que de jeux install\u{e9}s", "Contenido descargable",
+                        "ShadingCacheWithAnUnbrokenLocalizedLabel", "Fichiers multim\u{e9}dias",
+                        "Stockage hors de Steam", "Espace disponible sur ce lecteur"]
+                }.map(str::to_owned);
+                let inner = width - 16.0_f32;
+                let prefix = 12.0;
+                let font = settings_paint::with_text_scale(w::font_semibold(10.0), text_scale);
+                let items = root_legend_items(p, labels.clone(), values, font.clone(),
+                    inner, prefix, 8.0, 1.0);
+                let sizes = items.each_ref().map(|item| item.size);
+                let (positions, height) = root_legend_positions(&sizes, inner, 10.0, 4.0);
+                let long_tb = usage_bytes(u64::MAX);
+                let long_tb_width = p.layout_no_wrap(long_tb, font, Color32::PLACEHOLDER).size().x;
+                let mut cells = Vec::new();
+                for (i, item) in items.iter().enumerate() {
+                    let position = positions[i];
+                    let cell = Rect::from_min_size(position, item.size);
+                    let text = position + egui::vec2(prefix, 0.0);
+                    let title = Rect::from_min_size(text, item.title.size());
+                    let amount = Rect::from_min_size(text + item.amount_offset, item.amount.size());
+                    assert!(cells.iter().all(|previous: &Rect| !previous.intersect(cell).is_positive()));
+                    assert!(cell.contains_rect(title) && cell.contains_rect(amount));
+                    assert!(!title.intersect(amount).is_positive());
+                    assert!(cell.right() <= inner && cell.bottom() <= height);
+                    assert!(!item.title.elided && !item.amount.elided);
+                    assert_eq!(item.title.job.text, labels[i]);
+                    assert_eq!(item.amount.job.text, usage_bytes(values[i].unwrap()));
+                    if wide {
+                        assert_eq!(position.y, 0.0);
+                        assert_eq!(item.amount_offset.y, 0.0);
+                        assert!(cell.right() - amount.left() < long_tb_width,
+                            "each inline value slot must not reserve the largest TB string");
+                    }
+                    cells.push(cell);
+                }
+                if wide {
+                    assert!(cells[5].right() < inner * 0.78, "leave the trailing strip unoccupied");
+                } else {
+                    assert!(positions[5].y > 0.0);
+                    assert!(items.iter().any(|item| item.title.rows.len() > 1));
+                }
+            });
+            out.textures_delta.clear();
         }
     }
 

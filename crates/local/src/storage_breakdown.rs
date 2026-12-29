@@ -108,7 +108,7 @@ fn measure_games(common: &Path, installed: &[AppId]) -> (u64, Option<u64>) {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     if installed.is_empty() { return (dir_size_no_symlinks(common), None); }
-    let mut folders = std::collections::BTreeMap::<std::ffi::OsString, u64>::new();
+    let mut folders = GameFolders::<u64>::new();
     let (games, complete) = measure_files(common, |path, size| {
         if let Ok(rel) = path.strip_prefix(common)
             && let Some(folder) = rel.iter().next().filter(|_| rel.components().nth(1).is_some())
@@ -125,9 +125,7 @@ fn measure_games(common: &Path, installed: &[AppId]) -> (u64, Option<u64>) {
         let parent = openat2(CWD, common.parent()?, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(), ResolveFlags::NO_SYMLINKS).ok()?;
         let mut seen = HashSet::new();
-        let mut claimed = HashSet::new();
-        let mut total = 0_u64;
-        let mut matched = false;
+        let mut ownership = GameFolders::<FolderDepotEvidence>::new();
         for &id in installed {
             if id == 0 || !seen.insert(id) { return None; }
             let name = format!("appmanifest_{id}.acf");
@@ -148,18 +146,12 @@ fn measure_games(common: &Path, installed: &[AppId]) -> (u64, Option<u64>) {
             let folder = app.str("installdir")?;
             if !crate::is_valid_folder_name(folder) || app.u64("appid")? != u64::from(id) { return None; }
             if crate::manifest_has_music_config(app) { continue; }
-            let Some(&bytes) = folders.get(std::ffi::OsStr::new(folder)) else { continue; };
-            if !claimed.insert(folder.to_owned()) { return None; }
-            // An untagged game (including externally modified content) is
-            // not evidence of zero DLC, nor a veto on another exact folder.
-            if !single_key(app, "InstalledDepots") { return None; }
-            if !app.obj("InstalledDepots").is_some_and(|depots| depots.iter().any(|(_, value)|
-                value.as_obj().is_some_and(|d| d.get("dlcappid").is_some()))) { continue; }
-            let part = installed_dlc_subset(app, bytes)?;
-            matched = true;
-            total = total.checked_add(part)?;
+            let folder = std::ffi::OsStr::new(folder);
+            if folders.contains_key(folder) {
+                ownership.entry(folder.to_owned()).or_default().observe(app)?;
+            }
         }
-        (matched && total <= games).then_some(total)
+        reconcile_library_dlc(games, &folders, &ownership)
     })();
     (games, observed)
 }
@@ -170,28 +162,128 @@ fn single_key(o: &vdf::Obj, key: &str) -> bool {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn installed_dlc_subset(app: &vdf::Obj, measured: u64) -> Option<u64> {
-    if measured == 0 || !single_key(app, "SizeOnDisk") || app.u64("SizeOnDisk")? != measured
-        || !single_key(app, "InstalledDepots") || !single_key(app, "StateFlags") || app.u64("StateFlags")? != 4 {
-        return None;
-    }
-    let mut tagged = false;
-    let mut seen = std::collections::HashSet::new();
-    let (mut total, mut dlc) = (0_u64, 0_u64);
-    for (id, value) in app.obj("InstalledDepots")?.iter() {
-        let id = id.parse::<u32>().ok()?;
-        let depot = value.as_obj()?;
-        if id == 0 || !seen.insert(id) || !single_key(depot, "manifest")
-            || depot.u64("manifest")? == 0 || !single_key(depot, "size") { return None; }
-        let size = depot.u64("size")?;
-        total = total.checked_add(size)?;
-        if depot.get("dlcappid").is_some() {
-            if !single_key(depot, "dlcappid") || u32::try_from(depot.u64("dlcappid")?).ok()? == 0 { return None; }
-            tagged = true;
-            dlc = dlc.checked_add(size)?;
+type GameFolders<T> = std::collections::BTreeMap<std::ffi::OsString, T>;
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DlcDepotEvidence {
+    manifest: u64,
+    bytes: u64,
+    dlc_app: Option<AppId>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct FolderDepotEvidence {
+    depots: std::collections::BTreeMap<u32, DlcDepotEvidence>,
+    largest_claim: (u64, usize),
+    tagged: bool,
+    ambiguous: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl FolderDepotEvidence {
+    fn observe(&mut self, app: &vdf::Obj) -> Option<()> {
+        // Keep the original rejection for absent/duplicate inventories, and
+        // don't let a malformed alias turn a previously observed tag into zero.
+        if !single_key(app, "InstalledDepots") {
+            return None;
         }
+        let depots = app.obj("InstalledDepots");
+        self.tagged |= depots.is_some_and(|rows| {
+            rows.iter().any(|(_, value)| value.get("dlcappid").is_some())
+        });
+        if !self.ambiguous {
+            self.ambiguous = self.merge_manifest(app, depots).is_none();
+        }
+        Some(())
     }
-    (tagged && total == measured).then_some(dlc)
+
+    fn merge_manifest(&mut self, app: &vdf::Obj, rows: Option<&vdf::Obj>) -> Option<()> {
+        if !single_key(app, "SizeOnDisk")
+            || !single_key(app, "StateFlags")
+            || app.u64("StateFlags")? != 4
+        {
+            return None;
+        }
+        let mut local = std::collections::HashSet::new();
+        let mut declared = 0_u64;
+        for (id, value) in rows?.iter() {
+            let id = id.parse::<u32>().ok()?;
+            let depot = value.as_obj()?;
+            if id == 0
+                || !local.insert(id)
+                || !single_key(depot, "manifest")
+                || !single_key(depot, "size")
+            {
+                return None;
+            }
+            let manifest = depot.u64("manifest").filter(|&id| id != 0)?;
+            let bytes = depot.u64("size")?;
+            let dlc_app = if depot.get("dlcappid").is_some() {
+                if !single_key(depot, "dlcappid") {
+                    return None;
+                }
+                Some(AppId::try_from(depot.u64("dlcappid")?).ok().filter(|&id| id != 0)?)
+            } else {
+                None
+            };
+            declared = declared.checked_add(bytes)?;
+            let proof = DlcDepotEvidence { manifest, bytes, dlc_app };
+            // Repeated installed records for one folder are aliases *only*
+            // when all physical and attribution evidence agrees.
+            if *self.depots.entry(id).or_insert(proof) != proof {
+                return None;
+            }
+        }
+        if app.u64("SizeOnDisk")? != declared {
+            return None;
+        }
+        self.largest_claim = self.largest_claim.max((declared, local.len()));
+        Some(())
+    }
+
+    fn verified_dlc(&self, measured: u64) -> Option<u64> {
+        // One complete manifest must attest the independently walked folder.
+        // Summing several partial lists that happen to equal the size would
+        // not establish that their files are disjoint. Exact matching subsets
+        // of that complete inventory may be repeated by another app manifest.
+        if self.ambiguous
+            || !self.tagged
+            || measured == 0
+            || self.largest_claim != (measured, self.depots.len())
+        {
+            return None;
+        }
+        self.depots
+            .values()
+            .filter(|proof| proof.dlc_app.is_some())
+            .try_fold(0_u64, |n, proof| n.checked_add(proof.bytes))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn reconcile_library_dlc(
+    games: u64,
+    folders: &GameFolders<u64>,
+    evidence: &GameFolders<FolderDepotEvidence>,
+) -> Option<u64> {
+    let mut total = None::<u64>;
+    for (folder, proof) in evidence {
+        if !proof.tagged {
+            continue;
+        }
+        let contribution = proof.verified_dlc(*folders.get(folder)?)?;
+        total = Some(total.unwrap_or(0).checked_add(contribution)?);
+    }
+    total.filter(|&bytes| bytes <= games)
+}
+
+#[cfg(test)]
+fn installed_dlc_subset(app: &vdf::Obj, measured: u64) -> Option<u64> {
+    let mut evidence = FolderDepotEvidence::default();
+    evidence.observe(app)?;
+    evidence.verified_dlc(measured)
 }
 
 // Never present the underlying internal volume as a removed card just because
@@ -939,6 +1031,113 @@ mod tests {
         assert_eq!(check(&text.replace("\"17\"", "\"17\" \"DlcAppID\" \"18\""), 100), None);
         let sample = LibraryStorageBreakdown { games_bytes: 100, dlc_bytes: Some(28), ..Default::default() };
         assert_eq!(sample.used_bytes(), 100);
+    }
+
+    const FULL_DLC_CLAIM: &str = r#""StateFlags" "4" "SizeOnDisk" "100" "InstalledDepots" {
+        "11" { "manifest" "88" "size" "72" }
+        "12" { "manifest" "89" "size" "28" "dlcappid" "17" }
+    }"#;
+
+    const DLC_ALIAS_CLAIM: &str = r#""StateFlags" "4" "SizeOnDisk" "28" "InstalledDepots" {
+        "12" { "manifest" "89" "size" "28" "dlcappid" "17" }
+    }"#;
+
+    #[test]
+    fn w52_storage_dlc_counts_only_one_copy_of_each_matching_depot_in_a_folder() {
+        let check = |claims: &[&str]| {
+            let mut proof = FolderDepotEvidence::default();
+            for claim in claims {
+                proof.observe(&vdf::parse(claim).unwrap()).unwrap();
+            }
+            assert_eq!(proof.verified_dlc(100), Some(28));
+            assert_eq!(proof.verified_dlc(128), None);
+        };
+        check(&[FULL_DLC_CLAIM, DLC_ALIAS_CLAIM, FULL_DLC_CLAIM]);
+        check(&[DLC_ALIAS_CLAIM, FULL_DLC_CLAIM]);
+    }
+
+    #[test]
+    fn w52_storage_dlc_keeps_conflicting_or_incomplete_same_folder_claims_unknown() {
+        let base_only = r#""StateFlags" "4" "SizeOnDisk" "72" "InstalledDepots" {
+            "11" { "manifest" "88" "size" "72" }
+        }"#;
+        let no_metadata = r#""StateFlags" "4" "SizeOnDisk" "0" "InstalledDepots" {}
+            "SharedDepots" { "12" "1" }"#;
+        let conflicting_claims = [
+            DLC_ALIAS_CLAIM.replace("\"89\"", "\"91\""),
+            DLC_ALIAS_CLAIM.replace("\"17\"", "\"18\""),
+            DLC_ALIAS_CLAIM.replace("\"28\"", "\"29\""),
+            DLC_ALIAS_CLAIM.replace(" \"dlcappid\" \"17\"", ""),
+            DLC_ALIAS_CLAIM.replace("\"SizeOnDisk\" \"28\"", "\"SizeOnDisk\" \"100\""),
+            DLC_ALIAS_CLAIM.replace("\"StateFlags\" \"4\"", "\"StateFlags\" \"6\""),
+        ];
+        for conflict in &conflicting_claims {
+            let mut proof = FolderDepotEvidence::default();
+            proof.observe(&vdf::parse(conflict).unwrap()).unwrap();
+            proof.observe(&vdf::parse(FULL_DLC_CLAIM).unwrap()).unwrap();
+            assert_eq!(proof.verified_dlc(100), None);
+        }
+        let mut partial = FolderDepotEvidence::default();
+        partial.observe(&vdf::parse(base_only).unwrap()).unwrap();
+        partial.observe(&vdf::parse(DLC_ALIAS_CLAIM).unwrap()).unwrap();
+        assert_eq!(partial.verified_dlc(100), None, "no complete folder witness");
+
+        let mut reference_only = FolderDepotEvidence::default();
+        reference_only.observe(&vdf::parse(no_metadata).unwrap()).unwrap();
+        assert_eq!(reference_only.verified_dlc(100), None);
+    }
+
+    #[test]
+    fn w52_storage_dlc_does_not_pool_evidence_across_folders_or_volumes() {
+        let directory = |manifest: &str| {
+            let mut proof = FolderDepotEvidence::default();
+            proof.observe(&vdf::parse(manifest).unwrap()).unwrap();
+            proof
+        };
+        let main = "Game".into();
+        let other = "DifferentHome".into();
+        let primary = GameFolders::from([(main, directory(FULL_DLC_CLAIM))]);
+        let sibling = GameFolders::from([(other, directory(DLC_ALIAS_CLAIM))]);
+        // Same numeric depot in physically separate folders is not a duplicate
+        // and a partial alias cannot make another library's folder measurable.
+        assert_eq!(reconcile_library_dlc(
+            100, &GameFolders::from([("Game".into(), 100)]), &primary,
+        ), Some(28));
+        assert_eq!(reconcile_library_dlc(
+            28, &GameFolders::from([("DifferentHome".into(), 28)]), &sibling,
+        ), Some(28));
+        assert_eq!(reconcile_library_dlc(
+            100, &GameFolders::from([("DifferentHome".into(), 100)]), &sibling,
+        ), None);
+        let mut both = primary;
+        both.extend(sibling);
+        assert_eq!(reconcile_library_dlc(
+            128, &GameFolders::from([("Game".into(), 100), ("DifferentHome".into(), 28)]), &both,
+        ), Some(56));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_storage_dlc_native_scan_uses_only_each_librarys_matching_manifests() {
+        let temp = TempDir::new("verified-dlc-ownership");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let fixture = |library: &Path, id, folder, claim| {
+            fs::write(
+                library.join("steamapps").join(format!("appmanifest_{id}.acf")),
+                format!(r#""AppState" {{ "appid" "{id}" "installdir" "{folder}" {claim} }}"#),
+            )
+            .unwrap();
+        };
+        write_bytes(&first.join("steamapps/common/title/payload.bin"), 100);
+        fixture(&first, 1, "title", FULL_DLC_CLAIM);
+        fixture(&first, 2, "title", DLC_ALIAS_CLAIM);
+        write_bytes(&second.join("steamapps/common/title/payload.bin"), 100);
+        fixture(&second, 2, "title", DLC_ALIAS_CLAIM);
+        let a = library_detailed_storage(&first, &[1, 2]).breakdown;
+        let b = library_detailed_storage(&second, &[2]).breakdown;
+        assert_eq!((a.games_bytes, a.dlc_bytes, a.used_bytes()), (100, Some(28), 100));
+        assert_eq!((b.games_bytes, b.dlc_bytes, b.used_bytes()), (100, None, 100));
     }
 
     #[test]
