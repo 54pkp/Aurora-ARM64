@@ -390,6 +390,7 @@ pub(crate) enum ControllerOverviewAction {
     EditLayout,
     ViewLayout,
     OpenOverviewHelp,
+    // Some is a current document-bound review proof; None is catalog navigation only.
     SelectActionSet(Option<Id>),
     ToggleExtendedButtons(bool), // expected saved value
     OpenPaddle(usize, PaddleSource),
@@ -2094,6 +2095,58 @@ mod tests {
             if edge!=Some(false){assert_eq!(intent,None);}
         }
         assert_eq!(intent,Some(ControllerOverviewAction::SelectActionSet(None)));
+    }
+
+    #[test]
+    fn w51_missing_source_browse_pill_accepts_a_only_on_registered_visible_recovery() {
+        use ControllerOverviewAction as Action;
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx=egui::Context::default();
+            let mut focus=Focus::default();
+            let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1800.0));
+            let mut fixture=ControllerOverviewModel {
+                app_id:42,game_title:"Synthetic game",steam_input_preference:ControllerInputPreference::Enabled,
+                virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,
+                observed:None,layout_name:"Synthetic layout",can_edit:true,can_view:true,can_open_input:false,
+                can_open_calibration:false,rumble_enabled:false,
+                quick:Some(ControllerQuickSummary{extended_buttons_enabled:false,
+                    rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
+                    action_set_reason:Some(t!("No source layout")),gyro_mode:t!("Checking…"),gyro_proof:None,
+                    action_sets:vec![],active_action_set:None,saved_layout:None,axes:None}),
+            };
+            let id=overview_action_set_id(fixture.app_id,None);
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                assert_eq!(draw_controller_overview_mode(ui,&mut focus,view,0.0,s,&fixture,None).1,None);
+                let response=ui.ctx().read_response(id).expect("registered real recovery pill");
+                assert!(response.interact_rect.is_positive() && view.contains_rect(response.interact_rect));
+                // Focus the real registered row, not a test-only action dispatch.
+                focus.current=Some(response.id);
+                let quick=fixture.quick.as_ref().unwrap();
+                assert_eq!(action_set_labels(quick),vec![t!("Browse Action Sets")]);
+                assert!(quick.active_action_set.is_none());
+            });
+            out.textures_delta.clear();
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui|{
+                focus.begin(ui,None,true);
+                assert_eq!(draw_controller_overview_mode(ui,&mut focus,view,0.0,s,&fixture,None).1,Some(Action::SelectActionSet(None)));
+            });
+            out.textures_delta.clear();
+            // Readback supersedes recovery: the old action cannot remain a hit
+            // target when the actual source supplies selectable identities.
+            fixture.quick.as_mut().unwrap().action_sets=test_action_sets();
+            fixture.quick.as_mut().unwrap().action_set_reason=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                assert_eq!(draw_controller_overview_mode(ui,&mut focus,view,0.0,s,&fixture,None).1,None);
+                assert!(!action_set_browse_needed(fixture.quick.as_ref().unwrap()));
+                for pill in &fixture.quick.as_ref().unwrap().action_sets {
+                    let proof = pill.proof.expect("actual fixture source proof");
+                    assert!(ui.ctx().read_response(overview_action_set_id(fixture.app_id,Some(proof))).is_some());
+                }
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

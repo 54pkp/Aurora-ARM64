@@ -883,6 +883,12 @@ type DisplayResult=std::sync::Arc<Mutex<Option<DisplayRead>>>;
 #[derive(Clone)]
 enum DisplayState { Checking, Missing, Failed, Ready(std::sync::Arc<DisplaySnapshot>) }
 impl DisplayState {
+    // Only an unqualified Auto read can truthfully mean no source. A saved
+    // explicit choice (or a current Auto publication) without readable bytes
+    // remains unavailable, not proof that no layout exists.
+    fn absent(choice: &BindingChoice, published_auto: bool) -> Self {
+        if *choice == BindingChoice::Auto && !published_auto { Self::Missing } else { Self::Failed }
+    }
     fn ready(&self)->Option<&DisplaySnapshot>{match self{Self::Ready(v)=>Some(v),_=>None}}
     fn caption(&self)->&'static str{match self{Self::Checking=>t!("Checking layout"),Self::Missing=>t!("No source layout"),Self::Failed=>t!("Source layout unavailable"),Self::Ready(ctx) if ctx.browse_default=>t!("Read only"),Self::Ready(_)=>t!("Saved")}}
     // Auto's real source can arrive later (e.g. installed mapping or actor
@@ -928,7 +934,7 @@ fn display_context(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoi
                             .map(|context|DisplayState::Ready(std::sync::Arc::new(DisplaySnapshot{context,shared_document,browse_default})))
                             .unwrap_or(DisplayState::Failed)
                     },
-                    Ok(None)=>DisplayState::Missing,
+                    Ok(None)=>DisplayState::absent(&job.choice, job.auto_source.is_some()),
                     Err(_)=>DisplayState::Failed,
                 };
                 lane.cached=Some(DisplayEntry{key:job.clone(),state,at:std::time::Instant::now()});
@@ -3016,6 +3022,20 @@ struct EditorCatalogOrigin {
     button: EditorCatalogButton,
 }
 
+/// Direct overview recovery is a navigation bookmark only. It can restore the
+/// Browse Action Sets pill, never authorize any source read/write or selection.
+struct OverviewCatalogOrigin {
+    visit: Visit,
+    login: (u64, u64),
+    saved: BindingChoice,
+    scroll: f32,
+}
+impl OverviewCatalogOrigin {
+    fn current(&self, visit: Visit, login: (u64, u64)) -> bool {
+        self.visit == visit && self.login == login && login.0 != 0 && login.1 != 0
+    }
+}
+
 /// A focus/scroll return only; never authorizes a layout save.
 struct CatalogOpener {
     choice: BindingChoice,
@@ -3132,6 +3152,7 @@ pub(in crate::bigpicture) struct Picker {
     return_keep: Option<client::LayoutRequest>,
     return_to_entry: bool,
     overview_opener: Option<Id>,
+    overview_catalog_origin: Option<OverviewCatalogOrigin>,
     rear_anchor: Option<RearOverviewAnchor>,
     start_in_catalog: bool,
     displayed_request: Option<client::LayoutRequest>,
@@ -3485,6 +3506,25 @@ impl Picker {
         self.switch(View::ConfigChoice);
         self.config_review = Some(review);
         true
+    }
+
+    fn open_overview_catalog(&mut self, visit: Visit, login: (u64, u64), saved: BindingChoice, scroll: f32) {
+        self.overview_catalog_origin = Some(OverviewCatalogOrigin { visit, login, saved, scroll });
+        // Templates tab is a descriptive snapshot browser. Local Layouts is
+        // the existing genuine managed catalog (built-in + installed + local).
+        // Community remains independently accessible and retains read-only policy.
+        self.after_catalog_tab = Some(1);
+        self.start_in_catalog = false;
+        self.editor_catalog_origin = None;
+        self.selection.preview = None;
+        self.document = None;
+        self.preview_origin = None;
+        self.verified_preview_document = None;
+        self.catalog_opener = None;
+        self.return_catalog = None;
+        self.return_choice = None;
+        self.community_review = None;
+        self.return_to_entry = false;
     }
 
     fn open_editor_catalog(
@@ -3999,7 +4039,7 @@ impl Picker {
             self.switch(View::Browse);
             return true;
         }
-        if self.view == View::Templates {
+        if self.view == View::Templates && self.overview_catalog_origin.is_none() {
             self.switch(View::Browse);
             return true;
         }
@@ -4007,7 +4047,7 @@ impl Picker {
             View::Keep(request) => Some(request),
             _ => None,
         };
-        let next = if self.view == View::Browse || self.selection.items.is_empty() {
+        let next = if self.view == View::Browse || self.view == View::Templates || self.selection.items.is_empty() {
             View::Closed
         } else {
             View::Browse
@@ -6908,7 +6948,9 @@ fn gyro_chooser_identity(status:&client::pads::GyroOverview,mut candidates:Vec<S
 fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     observed:Option<&client::DetectionSnapshot>)->(&'static str,Option<Id>){
     use client::pads::GyroOverview as G;
-    let Some(snapshot)=observed else{return (t!("Input unavailable"),None);};
+    // This caller is the authenticated non-demo overview. The host supplies
+    // None while its bounded detection burst has not settled, not a read error.
+    let Some(snapshot)=observed else{return (t!("Checking…"),None);};
     let selected=bp.settings.layout.gyro_native_endpoint.as_ref();
     let status=client::pads::gyro_overview(snapshot,selected);
     let label=gyro_overview_state_label(&status,snapshot.controllers.is_empty());
@@ -7210,7 +7252,15 @@ pub(super) fn overview_control(
         Action::SelectActionSet(proof) => {
             let opener = controller::overview_action_set_id(id, proof);
             let Some(proof) = proof else {
-                open_from_overview(bp, ui, f, id, opener, Some(ControllerBindingSection::ActionSets), false);
+                if ui.ctx().will_discard() || bp.pin_modal_open() || bp.osk_open()
+                    || bp.cloud_conflict.is_open() || bp.activate_product.is_open() { return; }
+                let saved = client::app_binding(id);
+                let display = display_context(bp, ui, f, scope, &saved, bp.settings.layout.native_endpoint.as_ref());
+                // A newly verified selectable set supersedes the recovery pill.
+                if display.ready().is_some_and(|ctx| ctx.has_selectable()) { return; }
+                let login = catalog_login(f);
+                if login.0 == 0 || login.1 == 0 { return; }
+                open_from_overview(bp, ui, f, id, opener, None, true);
                 return;
             };
             let saved = client::app_binding(id);
@@ -7383,6 +7433,17 @@ pub(super) fn open_from_overview(
     }
     let root = f.app.local.steam_root.clone();
     let steam_skin = bp.is_steam_skin();
+    let direct_overview_catalog = steam_skin && start_in_catalog && section.is_none()
+        && opener == super::super::steam_ui::controller::overview_action_set_id(id, None);
+    let login = catalog_login(f);
+    if direct_overview_catalog && (login.0 == 0 || login.1 == 0) { return; }
+    let opener_scroll = if direct_overview_catalog { bp.scroller("page").pos.max(0.0) } else { 0.0 };
+    if direct_overview_catalog {
+        *bp.scroller("page") = Default::default();
+        bp.focus.current = None;
+        bp.focus.moved = true;
+        bp.preferred = None;
+    }
     let open_gyro = !client::STANDALONE_ARM && section == Some(ControllerBindingSection::Gyro)
         && bp.is_steam_skin() && !bp.in_game() && f.view.intersect(ui.clip_rect()).is_positive();
     let gyro_intro = open_gyro && controller_sheet_unit(bp, ui, f.view, f.s).is_some();
@@ -7395,6 +7456,8 @@ pub(super) fn open_from_overview(
         picker.rear_anchor = None;
         picker.overview_r5 = false;
         picker.start_in_catalog = start_in_catalog;
+        picker.overview_catalog_origin = None;
+        picker.after_catalog_tab = None;
         if let Some(section) = section {
             picker.steam_section = section;
             picker.steam_nav_tab = Some(nav_tab_for_section(section));
@@ -7405,8 +7468,12 @@ pub(super) fn open_from_overview(
     picker.wake = wake;
     picker.pads = Some(bp.pads);
     picker.input_roster = Some(editor_input_roster(&client::poll_controllers()));
-    picker.selection.bind(scope, &client::app_binding(id));
+    let saved = client::app_binding(id);
+    picker.selection.bind(scope, &saved);
     picker.selection.items.clear();
+    if direct_overview_catalog {
+        picker.open_overview_catalog(scope, login, saved, opener_scroll);
+    }
     if open_gyro {
         picker.gyro_from_overview = true;
         picker.switch(if gyro_intro { View::GyroIntro } else { View::GyroChoices });
@@ -7434,6 +7501,27 @@ fn with_settings<R>(
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: AppId) -> Option<f32> {
     let mut picker = std::mem::take(&mut bp.settings.layout);
     if picker.view == View::Closed {
+        if let Some(origin) = picker.overview_catalog_origin.take() {
+            let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
+            let wake = input.as_ref().map(Input::stamp);
+            let current_scope = visit(bp, f, id).is_some_and(|scope| origin.current(scope, catalog_login(f)))
+                && picker.root == f.app.local.steam_root && picker.wake == wake && interactive(bp, ui)
+                && input.as_ref().zip(wake).is_none_or(|(source, stamp)| source.accepts(stamp));
+            let same_choice = current_scope && client::app_binding(id) == origin.saved;
+            let browse_still_needed = same_choice && !display_context(bp,ui,f,origin.visit,&origin.saved,
+                picker.native_endpoint.as_ref()).ready().is_some_and(|ctx|ctx.has_selectable());
+            if picker.return_to_entry && browse_still_needed {
+                let scroll = bp.scroller("page");
+                *scroll = Default::default();
+                scroll.pos = origin.scroll;
+                scroll.target = origin.scroll;
+                ui.ctx().request_repaint();
+            } else {
+                // The old recovery pill may no longer exist after applying a
+                // source, or another visit/login owns the page. No old bookmark.
+                picker.overview_opener = None;
+            }
+        }
         bp.settings.layout = picker;
         return None;
     }
@@ -7444,6 +7532,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let wake = input.as_ref().map(Input::stamp);
     let login = catalog_login(f);
     if picker.selection.bind(scope, &saved)
+        || picker.overview_catalog_origin.as_ref().is_some_and(|origin| !origin.current(scope, login))
         || picker.catalog_opener.as_ref().is_some_and(|opener| !opener.current(scope, login))
         || picker.return_catalog.as_ref().is_some_and(|opener| !opener.current(scope, login))
         || picker.template_opener.as_ref().is_some_and(|opener| !opener.current(scope, login))
@@ -11075,6 +11164,51 @@ mod tests {
         picker.open_editor_catalog(visit, login, 0, EditorCatalogButton::SavedLayouts);
         picker.finish_layout_commit(Some(BindingChoice::Auto));
         assert_eq!(picker.take_editor_catalog_return(visit, login, 0), Some(EditorCatalogButton::SavedLayouts));
+    }
+
+    #[test]
+    fn w51_overview_recovery_loads_real_catalog_and_back_returns_to_overview() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let login = (5, 6);
+        let mut picker = Picker::default();
+        picker.selection.bind(visit, &BindingChoice::Auto);
+        picker.overview_opener = Some(crate::bigpicture::steam_ui::controller::overview_action_set_id(42, None));
+        picker.open_overview_catalog(visit, login, BindingChoice::Auto, 240.0);
+        // Synthetic result from the real local catalog ABI, not a fabricated
+        // action-set document, and no selected item or write ticket.
+        let (tx, rx) = mpsc::channel();
+        picker.switch(View::Loading);
+        picker.pending = Some(rx);
+        tx.send(Reply::Items(game_input::catalog(Vec::new()), game_input::CommunityCache::Empty)).unwrap();
+        picker.poll();
+        assert!(picker.view == View::Templates);
+        assert_eq!(picker.choose_tab, 1);
+        assert!(picker.selection.preview.is_none() && picker.document.is_none());
+        assert!(!picker.verifying && picker.preview_origin.is_none());
+        let origin = picker.overview_catalog_origin.as_ref().unwrap();
+        assert!(origin.current(visit, login));
+        assert!(!origin.current(visit, (5, 7)));
+        assert!(!origin.current(Visit { opened: 4, ..visit }, login));
+        assert!(!origin.current(Visit { owner: 8, ..visit }, login));
+        assert_eq!(origin.scroll, 240.0);
+        assert!(picker.back() && picker.view == View::Closed && picker.return_to_entry);
+        assert!(picker.pending.is_none() && picker.selection.preview.is_none() && picker.selection.items.is_empty());
+        assert_eq!(picker.overview_opener,Some(crate::bigpicture::steam_ui::controller::overview_action_set_id(42,None)));
+        assert!(picker.overview_catalog_origin.as_ref().unwrap().current(visit,login));
+        // Existing editor→catalog return remains in the editor, not overview.
+        let mut editor = Picker { view: View::Browse, ..Default::default() };
+        editor.open_editor_catalog(visit, login, 7, EditorCatalogButton::ActionSets);
+        assert!(editor.back() && editor.view == View::Browse && !editor.return_to_entry);
+    }
+
+    #[test]
+    fn w51_absent_auto_and_unreadable_known_source_are_not_the_same() {
+        assert!(matches!(DisplayState::absent(&BindingChoice::Auto, false),DisplayState::Missing));
+        assert!(matches!(DisplayState::absent(&BindingChoice::Auto, true),DisplayState::Failed));
+        let explicit = BindingChoice::Template(client::TemplateChoice::BuiltIn(client::BuiltInTemplate::Gamepad));
+        assert!(matches!(DisplayState::absent(&explicit, false),DisplayState::Failed));
+        assert_eq!(DisplayState::absent(&explicit,false).caption(),t!("Source layout unavailable"));
+        assert_eq!(DisplayState::absent(&BindingChoice::Auto,false).caption(),t!("No source layout"));
     }
 
     #[test]
