@@ -2182,8 +2182,6 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let now = Instant::now();
     let key = AudioVisitKey::current(bp, f, ctx);
     let graph_allowed = !f.app.demo && bp.page() == Page::Settings && bp.settings.section == AUDIO;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if graph_allowed { bp.system.request_settings_mixer(ctx); }
     let readback = &mut bp.settings.audio_readback;
     if graph_allowed {
         readback.observe_visit(key, ctx.cumulative_frame_nr(), now);
@@ -2220,6 +2218,11 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let ready = !busy && live.is_some() && graph_allowed;
     let output = live.and_then(|s| s.current(SettingsAudioKind::Output));
     let input = live.and_then(|s| s.current(SettingsAudioKind::Input));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if graph_allowed {
+        let observed = snapshot.zip(input).filter(|_| ready).map(|(s, node)| (s.observed_at, node));
+        bp.system.request_settings_mixer(ctx, observed);
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let output_ready = ready && settings_master_volume_available(
         bp.sys_status.can_set_volume, bp.sys_status.volume_percent, output,

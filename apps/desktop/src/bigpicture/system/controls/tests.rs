@@ -2217,23 +2217,87 @@ fn w16_monitor(now: Instant, mic: MixerSnapshot) -> SystemMonitor {
 fn w50_settings_mic_read_recheck_uses_original_age_and_never_overlaps_active_mixer() {
     let now = Instant::now();
     let mut state = State::default();
-    assert_eq!(state.queue_settings_mixer(now), SETTINGS_MIXER_RECHECK);
+    assert_eq!(state.queue_settings_mixer(now, None), SETTINGS_MIXER_RECHECK);
     assert!(state.queued.read_mixer);
-    assert_eq!(state.queue_settings_mixer(now), SETTINGS_MIXER_RECHECK);
+    assert_eq!(state.queue_settings_mixer(now, None), SETTINGS_MIXER_RECHECK);
     assert!(state.mixer_at.is_none());
     state.queued.read_mixer = false;
     state.active.read_mixer = true;
-    assert_eq!(state.queue_settings_mixer(now), SETTINGS_MIXER_RECHECK);
+    assert_eq!(state.queue_settings_mixer(now, None), SETTINGS_MIXER_RECHECK);
     assert!(!state.queued.read_mixer);
     state.active.read_mixer = false;
     let job = Job { read_mixer: true, ..Default::default() };
     state.complete_mixer(&job, None, Some(MixerSnapshot::default()), Some(now), None);
-    assert_eq!(state.queue_settings_mixer(now + Duration::from_millis(500)), Duration::from_millis(1500));
+    assert_eq!(state.queue_settings_mixer(now + Duration::from_millis(500), None), Duration::from_millis(1500));
     assert!(!state.queued.read_mixer);
-    assert_eq!(state.queue_settings_mixer(now + SETTINGS_MIXER_RECHECK), SETTINGS_MIXER_RECHECK);
+    assert_eq!(state.queue_settings_mixer(now + SETTINGS_MIXER_RECHECK, None), SETTINGS_MIXER_RECHECK);
     assert!(state.queued.read_mixer);
     assert_eq!(state.mixer_at, Some(now), "requesting repaint never renews an observation");
     assert!(state.fresh_mixer_sample(now + MIXER_SAMPLE_VALID).is_none());
+}
+
+#[test]
+fn w52_new_default_input_rechecks_once_without_promoting_the_settings_graph() {
+    use super::audio_mixer::{SettingsAudioKind, SettingsAudioNode, SettingsAudioServer, SettingsAudioTarget};
+    let start = Instant::now();
+    let graph_at = start + Duration::from_millis(30);
+    let now = graph_at + Duration::from_millis(10);
+    let mut state = State::default();
+    state.refresh.last = Some(start);
+    let job = Job { read_mixer: true, ..Default::default() };
+    state.complete_mixer(&job, None, Some(w16_mic(40, Some(35), Some(true))), Some(start), None);
+    let mut input = SettingsAudioNode {
+        target: SettingsAudioTarget { server: SettingsAudioServer { cookie: 7, socket_device: 1, socket_inode: 2 },
+            kind: SettingsAudioKind::Input, index: 999, serial: 40, name: "synthetic-mic".into() },
+        label: "Fixture".into(), volume: Some(73), mute: Some(false), is_default: true,
+        active_profile: None, profiles: Vec::new(),
+    };
+    // Same identity, even with a different Pulse index and levels, stays on cadence.
+    state.queue_settings_mixer(now, Some((graph_at, &input)));
+    assert!(!state.queued.read_mixer);
+    input.target.serial = 41;
+    for at in [start, now + Duration::from_millis(1)] {
+        state.queue_settings_mixer(now, Some((at, &input)));
+        assert!(!state.queued.read_mixer);
+    }
+    for case in 0..4 {
+        let mut invalid = input.clone();
+        match case {
+            0 => invalid.target.kind = SettingsAudioKind::Output,
+            1 => invalid.target.serial = 0,
+            2 => invalid.target.name.push_str(".monitor"),
+            _ => invalid.is_default = false,
+        }
+        state.queue_settings_mixer(now, Some((graph_at, &invalid)));
+        assert!(!state.queued.read_mixer);
+    }
+    state.queue_settings_mixer(now, Some((graph_at, &input)));
+    assert!(state.queued.read_mixer && state.queued.passive_read());
+    assert_eq!(state.mixer_at, Some(start));
+    let before = state.cached_at(now).controls;
+    assert!(!before.settings_mic_source_matches(&input));
+    assert_eq!((before.mic_volume_pct, before.mic_muted), (Some(35), Some(true)));
+    let (_, audio, light) = state.next_slow();
+    state.queue_settings_mixer(now, Some((graph_at, &input)));
+    assert!(!state.queued.read_mixer);
+    state.complete_slow(Report { mixer: Some(MixerSnapshot::default()), mixer_sampled_at: Some(now),
+        ..Default::default() }, audio, light);
+    state.queue_settings_mixer(now, Some((graph_at, &input)));
+    assert!(!state.queued.read_mixer, "a failed read cannot loop on the same graph");
+    assert!(!state.cached_at(now).can_set_mic);
+    let newer = now + Duration::from_millis(20);
+    state.queue_settings_mixer(newer, Some((newer, &input)));
+    assert!(state.queued.read_mixer);
+    let (_, audio, light) = state.next_slow();
+    state.complete_slow(Report { mixer: Some(w16_mic(41, Some(61), Some(true))),
+        mixer_sampled_at: Some(newer), ..Default::default() }, audio, light);
+    let after = state.cached_at(newer).controls;
+    assert!(after.settings_mic_source_matches(&input));
+    assert_eq!((after.mic_volume_pct, after.mic_muted), (Some(61), Some(true)));
+    state.active.read_mixer = true;
+    let remaining = Duration::from_millis(25);
+    assert_eq!(state.queue_settings_mixer(newer + MIXER_SAMPLE_VALID - remaining, None), remaining);
+    assert!(!state.cached_at(newer + MIXER_SAMPLE_VALID).can_set_mic);
 }
 
 #[test]
