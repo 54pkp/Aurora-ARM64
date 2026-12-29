@@ -2623,7 +2623,7 @@ mod w43_image_scale_scope_tests {
             "transform":"normal","scale":2.0});
         let cache = |rows: serde_json::Value| OutputCache {
             at:Some(now),began:Some(now),wake_epoch:12,
-            outputs:display_ergonomics::live_output::parse(&rows),..Default::default()
+            outputs:display_ergonomics::live_output::parse(&rows),..std::default::Default::default()
         };
         let internal = cache(serde_json::json!([panel.clone()]));
         let expected = launcher_game_cap_context(Some(&internal),None,now,12,None,false);
