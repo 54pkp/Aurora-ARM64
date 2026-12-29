@@ -97,6 +97,23 @@
         fn installed_panel_available(base_enabled: bool, copy_live: bool, busy: bool) -> bool {
             base_enabled && copy_live && !busy
         }
+        // The same path, verify ticket and widget can survive a scanner publish.
+        // Disarm the previous gesture before a fresh presentation may arm it.
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        fn installed_verify_inventory_current(previous: Option<Id>, current: Id) -> bool {
+            previous.is_none_or(|presented| presented == current)
+        }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        fn installed_verify_status_galley(p: &egui::Painter, status: &str, width: f32, scale: f32)
+            -> std::sync::Arc<egui::Galley>
+        {
+            let mut layout = egui::text::LayoutJob::simple(
+                status.to_owned(), w::font(SpTypography::FIELD_LABEL*scale),
+                Color32::PLACEHOLDER, width.max(1.0),
+            );
+            layout.wrap.break_anywhere = true;
+            p.layout_job(layout)
+        }
         fn installed_verify_needs_reveal(target: Rect, viewport: Rect) -> bool {
             target.is_finite() && target.is_positive() && viewport.is_finite()
                 && target.height() <= viewport.height()
@@ -186,6 +203,17 @@
         }
         #[cfg(test)]
         {
+            let scope = Id::new(("installed-verify", 12_u64, 91_u32));
+            let first = scope.with((10_u64, InstalledScanState::Idle));
+            let pending = scope.with((10_u64, InstalledScanState::Requested));
+            let new = scope.with((11_u64, InstalledScanState::Idle));
+            assert!(installed_verify_inventory_current(None, first));
+            assert!(installed_verify_inventory_current(Some(first), first));
+            assert!(!installed_verify_inventory_current(Some(first), pending));
+            assert!(!installed_verify_inventory_current(Some(first), new));
+            assert!(!installed_verify_inventory_current(Some(pending), new));
+            assert!(installed_verify_inventory_current(Some(new), new));
+            assert!(!installed_verify_inventory_current(Some(new), new.with("other-visit")));
             let move_id=Id::new("w37-move");
             let verify_id=Id::new("w37-verify");
             let manage_id=Id::new("w37-manage");
@@ -283,6 +311,11 @@
                 let long = "Confirmer le nettoyage des fichiers de compatibilité";
                 for scale in [1.0, 1.42, 1.5] {
                     let width = 160.0 * scale;
+                    let status = format!("/fixture/{} · 120.4 MiB / 210.9 MiB",
+                        "оченьдлинноеназвание".repeat(8));
+                    let wrapped = installed_verify_status_galley(p, &status, width, scale);
+                    assert!(!wrapped.elided && wrapped.rows.len() > 2);
+                    assert!(wrapped.size().x <= width + 1.0);
                     let (inset, g) = installed_warning_text(p, &warning, width, scale);
                     assert!(g.rows.len() > 3);
                     assert!(!g.elided);
@@ -342,8 +375,9 @@
                 // An old Library report is never consulted on this route.
                 if let Some(row) = scoped.as_ref().filter(|row| row.has_job) {
                     let p = ui.painter().with_clip_rect(clip);
-                    *y = paint::wrapped(&p, pos2(left, *y + 4.0*s), &row.status,
-                        w::font(SpTypography::FIELD_LABEL*s), SpPalette::HIGH_EMPHASIS, width, usize::MAX).bottom() + 8.0*s;
+                    let galley = installed_verify_status_galley(&p, &row.status, width, s);
+                    *y = paint::line_galley(&p, pos2(left, *y + 4.0*s), Align2::LEFT_TOP,
+                        &row.status, galley, SpPalette::HIGH_EMPHASIS).bottom() + 8.0*s;
                     if let Some(fraction) = row.fraction {
                         let track = Rect::from_min_size(pos2(left, *y), vec2(width, 6.0*s));
                         p.rect_filled(track, paint::radius(2.0*s), SpPalette::GREYNEUTRAL_6);
@@ -841,6 +875,12 @@
                         #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
                         FilePanel::Review(_)=>move_id,
                     })).or(stale_root);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if old.as_ref().is_some_and(|v| matches!(&v.panel, FilePanel::Move)) {
+                    // A replacement retires the hidden modal's Back receipt too.
+                    // It cannot be replayed on a later opening of this picker.
+                    bp.retire_installed_move_picker_return(ui.ctx());
+                }
                 restore_installed_root(bp,&mut pending_focus,return_to(original));
                 ui.ctx().request_repaint();
             }
@@ -895,7 +935,15 @@
                 let available = base_enabled && copy_live && has_manage_snapshot && !bp.pin_modal_open()
                     && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
                     && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet;
-                let live = available && fresh && !ui.ctx().will_discard();
+                let ctx = ui.ctx();
+                let inventory_key = panel_key.with("verify-inventory");
+                let current_inventory = scan_scope.with((scan_revision, scan_state));
+                let prior_inventory = ctx.data(|d| d.get_temp::<Id>(inventory_key));
+                let inventory_current = installed_verify_inventory_current(prior_inventory, current_inventory);
+                if ctx.current_pass_index() == 0 && !ctx.will_discard() {
+                    ctx.data_mut(|d| d.insert_temp(inventory_key, current_inventory));
+                }
+                let live = available && fresh && inventory_current && !ctx.will_discard();
                 let intent = scoped.as_ref().and_then(|row| manage::install::properties_integrity_intent(row,
                     available && !busy && !running && !op_busy, available));
                 let cancelling = matches!(intent.as_ref(), Some(PropertiesIntegrityIntent::Cancel(..)));

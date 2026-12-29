@@ -588,11 +588,15 @@ struct MoveReturn {
     origin: Id,
     selection: Selection,
     wake: Option<InputStamp>,
+    inventory: u64,
 }
 
 impl MoveReturn {
-    fn matches(&self, origin: Id, wake: Option<InputStamp>, selectable: bool, selection: Option<&Selection>) -> bool {
-        selectable && self.origin == origin && self.wake == wake && selection == Some(&self.selection)
+    fn matches(&self, origin: Id, wake: Option<InputStamp>, inventory: u64,
+        selectable: bool, selection: Option<&Selection>) -> bool
+    {
+        selectable && self.origin == origin && self.wake == wake
+            && self.inventory == inventory && selection == Some(&self.selection)
     }
 }
 
@@ -611,6 +615,7 @@ fn take_move_return(ctx: &egui::Context) -> Option<MoveReturn> {
 
 pub(super) struct StartMoveReview {
     visit: Visit,
+    inventory: u64,
     opened_frame: u64,
     copy: ReviewedCopy,
     destination: PathBuf,
@@ -653,6 +658,10 @@ impl StartMoveReview {
 
     fn matches_origin(&self, visit: Visit, game: &model::InstalledGame) -> bool {
         visit.same_context(self.visit) && self.copy.still_current(game)
+    }
+
+    fn follows_inventory(&self, visit: Visit, game: &model::InstalledGame, inventory: u64) -> bool {
+        self.inventory == inventory && visit.follows(self.visit) && self.copy.still_current(game)
     }
 }
 
@@ -721,6 +730,10 @@ fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Fram
     g: &model::InstalledGame, r: StartMoveReview, visit: Visit, input: Option<&Input>,
 ) {
     let changed = || t!("Storage or session changed. Review the move again.").to_string();
+    if !r.follows_inventory(visit, g, f.app.local_rev) {
+        show_move_failure(bp, ctx, f, &r, visit, t!("Storage changed"), changed());
+        return;
+    }
     if !r.consent_current(std::time::Instant::now()) {
         show_move_failure(bp, ctx, f, &r, visit, t!("Recheck storage"), expired_space_label().into());
         return;
@@ -1288,6 +1301,13 @@ impl BigPicture {
             && self.manage.next_focus.is_some()
     }
 
+    // Properties retired the original picker before it could take its Back receipt.
+    pub(in crate::bigpicture) fn retire_installed_move_picker_return(&mut self, ctx: &egui::Context) {
+        self.manage.next_focus = None;
+        let key = move_return_key(ctx);
+        ctx.data_mut(|d| d.remove::<MoveReturn>(key));
+    }
+
     // Shared by the Cancel row and the controller Back handler.
     pub(in crate::bigpicture) fn cancel_move_review(&mut self) -> bool {
         let Page::GameManage(id) = self.page() else { return false };
@@ -1534,6 +1554,7 @@ struct ReadyTarget<T> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TargetListStamp {
+    inventory: u64,
     displayed: Vec<PathBuf>,
     scanned: Vec<PathBuf>,
 }
@@ -1630,15 +1651,43 @@ fn target_interaction(activated: bool, visible: bool, moved: bool, pass: usize, 
 #[derive(Clone)]
 struct RescanVisit {
     scope: TargetScope,
+    inventory: u64,
     frame: u64,
     first: u64,
     requested_at: Option<f64>,
+    rect: Option<Rect>,
+    contact: Option<super::super::RecordingContactDown>,
 }
 
-fn rescan_fresh(old: Option<&RescanVisit>, scope: &TargetScope, frame: u64, now: f64) -> bool {
-    old.is_some_and(|old| old.scope == *scope && frame > old.first
-        && (old.frame..=old.frame.saturating_add(1)).contains(&frame)
-        && old.requested_at.is_none_or(|at| now >= at + 1.0))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerScan { Idle, Requested, Unconfirmed }
+
+fn rescan_key(ctx: &egui::Context) -> Id {
+    Id::unique(("manage-move-rescan-visit", ctx.viewport_id()))
+}
+
+fn picker_scan(old: Option<&RescanVisit>, scope: &TargetScope, inventory: u64, now: f64) -> PickerScan {
+    if let Some(at) = old.filter(|old| old.scope == *scope && old.inventory == inventory)
+        .and_then(|old| old.requested_at)
+    {
+        // Equal paths are not a scanner receipt. Match Properties' bounded
+        // pending state; timeout means unconfirmed, not a fresh inventory.
+        if now.is_finite() && now >= at && now < at + 15.0 {
+            PickerScan::Requested
+        } else {
+            PickerScan::Unconfirmed
+        }
+    } else {
+        PickerScan::Idle
+    }
+}
+
+fn rescan_fresh(old: Option<&RescanVisit>, scope: &TargetScope, inventory: u64,
+    frame: u64, now: f64) -> bool
+{
+    now.is_finite() && old.is_some_and(|old| old.scope == *scope && old.inventory == inventory
+        && frame > old.first && old.frame.checked_add(1) == Some(frame)
+        && picker_scan(Some(old), scope, inventory, now) != PickerScan::Requested)
 }
 
 fn authenticated_move(f: &Frame) -> bool {
@@ -1657,31 +1706,55 @@ fn draw_move_rescan(
 ) {
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
-    let key = Id::unique(("manage-move-rescan-visit", ctx.viewport_id()));
-    let old = ctx.data(|d| d.get_temp::<RescanVisit>(key)).filter(|p| p.scope == *scope);
+    let key = rescan_key(ctx);
+    let inventory = f.app.local_rev;
+    let old = ctx.data(|d| d.get_temp::<RescanVisit>(key))
+        .filter(|p| p.scope == *scope && p.inventory == inventory);
     let mut visit = old.clone().filter(|v| (v.frame..=v.frame.saturating_add(1)).contains(&frame))
-        .unwrap_or(RescanVisit { scope: scope.clone(), frame, first: frame, requested_at: None });
-    let cooldown = visit.requested_at.is_some_and(|at| f.now < at + 1.0);
+        .unwrap_or_else(|| RescanVisit { scope: scope.clone(), inventory, frame, first: frame,
+            requested_at: old.as_ref().and_then(|p| p.requested_at), rect: None, contact: None });
+    let scan = picker_scan(old.as_ref(), scope, inventory, f.now);
+    if scan == PickerScan::Requested {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
     let visible = ui.is_enabled() && !bp.launch_dialog && bp.menu.is_none()
         && bp.quick_access.is_none() && super::super::handoff::focused(ctx);
     let id = move_rescan_id(scope);
     let (h, gap) = move_row_metrics(f.is_steam_skin(), f.s);
     let rect = Rect::from_min_size(pos2(left, *y), vec2(width, h));
-    let status = if busy { t!("Busy") } else if cooldown { t!("Scan requested") } else { "" };
+    let status = if busy { t!("Busy") } else {
+        match scan {
+            PickerScan::Idle => "",
+            PickerScan::Requested => t!("Scan requested"),
+            PickerScan::Unconfirmed => t!("Not confirmed"),
+        }
+    };
     let hit = super::steam_or_aurora_row(bp, ui, f, id, rect, icons::DRIVES,
         t!("Rescan libraries"), status, false, false);
     *y = rect.bottom() + gap;
-    let allowed = visible && !busy && !inhibit && authenticated_move(f);
-    let activated = target_interaction(hit.activated, hit.response.is_some(), bp.focus.moved,
-        ctx.current_pass_index(), allowed);
-    let fresh = rescan_fresh(old.as_ref(), scope, frame, f.now);
+    let current = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let entire_row = ui.clip_rect().intersect(f.view).intersect(ctx.content_rect()).contains_rect(rect)
+        && hit.response.as_ref().is_some_and(|r| r.enabled() && r.rect == rect && r.interact_rect == rect);
+    let allowed = current && visible && entire_row && !busy && !inhibit
+        && scan != PickerScan::Requested && authenticated_move(f);
+    let fresh = rescan_fresh(old.as_ref(), scope, inventory, frame, f.now)
+        && old.as_ref().is_some_and(|p| p.rect == Some(rect));
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let (contact, released) = ui.input(|input| super::super::recording_contact_edges(
+        &input.events, rect, old.as_ref().filter(|_| fresh).and_then(|p| p.contact),
+        allowed && fresh && !bp.focus.moved,
+    ));
+    let activated = target_interaction(hit.activated && (!clicked || released), entire_row,
+        bp.focus.moved, ctx.current_pass_index(), allowed);
     if let Some(action) = rescan_requested(activated, fresh, allowed) {
         if !f.actions.iter().any(|a| matches!(a, extensions::Action::ReloadLocal)) {
             super::super::screens::forget_folder_check(ctx);
             f.actions.push(action);
             visit.requested_at = Some(f.now);
             let key = target_key(ctx);
+            let ready = ready_key(ctx);
             ctx.data_mut(|d| {
+                d.remove::<std::sync::Arc<TargetReadiness>>(ready);
                 if let Some(mut targets) = d.get_temp::<TargetVisit>(key).filter(|p| p.scope == *scope) {
                     targets.refresh_config = true;
                     d.insert_temp(key, targets);
@@ -1693,9 +1766,13 @@ fn draw_move_rescan(
             ctx.request_repaint();
         }
     }
-    if cooldown { ctx.request_repaint_after(std::time::Duration::from_secs(1)); }
-    visit.frame = frame;
-    ctx.data_mut(|d| d.insert_temp(key, visit));
+    if current {
+        let waiting = picker_scan(Some(&visit), scope, inventory, f.now) == PickerScan::Requested;
+        visit.frame = frame;
+        visit.rect = (allowed && !waiting).then_some(rect);
+        visit.contact = if waiting { None } else { contact };
+        ctx.data_mut(|d| d.insert_temp(key, visit));
+    }
 }
 
 fn missing_source_row(
@@ -2273,8 +2350,7 @@ pub(super) fn show_modal(
                 source_lib.as_ref().map(LibraryId::canonical_root),
                 Some(r.selection.destination()),
             )
-            && visit.follows(r.visit)
-            && r.copy.still_current(&g)
+            && r.follows_inventory(visit, &g, f.app.local_rev)
             && f.app.local.libraries.contains(&r.destination)
             && !contains_copy(&f.app.local.installations, id, &r.destination, r.selection.destination())
             && !folder_claimed(&f.app.local.installations, &g, &r.destination, r.selection.destination())
@@ -2370,8 +2446,7 @@ pub(super) fn show(
                 source_lib.as_ref().map(LibraryId::canonical_root),
                 Some(r.selection.destination()),
             )
-            && visit.follows(r.visit)
-            && r.copy.still_current(g)
+            && r.follows_inventory(visit, g, f.app.local_rev)
             && f.app.local.libraries.contains(&r.destination)
             && !contains_copy(&f.app.local.installations, id, &r.destination, r.selection.destination())
             && !folder_claimed(&f.app.local.installations, g, &r.destination, r.selection.destination())
@@ -2554,8 +2629,12 @@ pub(super) fn show(
     }
     let mut focused_note: Option<String> = None;
     let scope = TargetScope::new(bp, f, id, &g.library);
+    let inventory = f.app.local_rev;
+    let scan_key = rescan_key(ui.ctx());
+    let last_rescan = ui.ctx().data(|d| d.get_temp::<RescanVisit>(scan_key));
+    let scan = picker_scan(last_rescan.as_ref(), &scope, inventory, f.now);
     let targets = move_targets(ui.ctx(), &scope, f, None);
-    let current_list = TargetListStamp { displayed: targets.clone(),
+    let current_list = TargetListStamp { inventory, displayed: targets.clone(),
         scanned: f.app.local.libraries.iter().cloned().collect() };
     let ready_id = ready_key(ui.ctx());
     let previous_ready = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<TargetReadiness>>(ready_id));
@@ -2629,12 +2708,14 @@ pub(super) fn show(
                 missing_destination = true;
                 t!("Storage changed").to_string()
             }
+            (_, MoveTargetState::Ready) if scan == PickerScan::Requested => t!("Scan requested").to_string(),
+            (_, MoveTargetState::Ready) if scan == PickerScan::Unconfirmed => t!("Not confirmed").to_string(),
             (_, MoveTargetState::Ready) if replacement => t!("Storage changed").to_string(),
             (_, MoveTargetState::Ready) if notice.is_some() =>
                 notice.map_or_else(|| move_target_status(state), |notice| notice.short.to_string()),
             (_, state) => move_target_status(state),
         };
-        let selectable = enabled && state == MoveTargetState::Ready;
+        let selectable = enabled && scan == PickerScan::Idle && state == MoveTargetState::Ready;
         let continuing = choice.as_ref().ok().filter(|_| selectable).and_then(|selection|
             continuous_target(old_ready.as_deref(), &copy, visit, &dest, selection));
         // Preserve the stable navigation row used by Properties. Pointer
@@ -2642,7 +2723,7 @@ pub(super) fn show(
         let action_row = Id::unique(("bp-manage-move", id, &dest));
         if next == Some(origin)
             && return_anchor.as_ref().is_some_and(|anchor|
-                anchor.matches(origin, visit.wake, selectable, choice.as_ref().ok()))
+                anchor.matches(origin, visit.wake, inventory, selectable, choice.as_ref().ok()))
         {
             bp.preferred = Some(action_row);
             bp.focus.current = Some(action_row);
@@ -2680,7 +2761,7 @@ pub(super) fn show(
             && row_clip.contains_rect(row_rect) && hit.response.as_ref().is_some_and(|r|
                 r.enabled() && r.rect == row_rect && r.interact_rect == row_rect);
         let input_allowed = !list_changed && !had_review && next.is_none() && bp.manage.review.is_none()
-            && interactable && !ui.ctx().will_discard() && authenticated_move(f);
+            && scan == PickerScan::Idle && interactable && !ui.ctx().will_discard() && authenticated_move(f);
         let activated = target_interaction(hit.activated, visible, bp.focus.moved,
             ui.ctx().current_pass_index(), input_allowed);
         if !selectable {
@@ -2717,6 +2798,7 @@ pub(super) fn show(
                 confirming: None,
                 presented_space_action: None,
                 visit,
+                inventory,
                 opened_frame: visit.frame,
                 copy: copy.clone(),
                 destination: dest,
@@ -2728,6 +2810,7 @@ pub(super) fn show(
                 origin: review.origin(),
                 selection: review.selection.clone(),
                 wake: visit.wake,
+                inventory,
             };
             ui.ctx().data_mut(|data| data.insert_temp(return_key, anchor));
             bp.manage.next_focus = Some(review.button("cancel"));
@@ -2866,24 +2949,47 @@ fn w47_move_return_refuses_same_path_on_a_replacement_mount() {
     let origin = move_origin(visit, &copy, path);
     let (input, transition) = Input::test_pair();
     let wake = Some(input.stamp());
-    let return_anchor = MoveReturn { origin, selection: select(20), wake };
-    assert!(return_anchor.matches(origin, wake, true, Some(&select(20))));
-    assert!(!return_anchor.matches(origin, wake, true, Some(&select(21))));
-    assert!(!return_anchor.matches(origin, wake, true, None));
-    assert!(!return_anchor.matches(origin, wake, false, Some(&select(20))));
+    let return_anchor = MoveReturn { origin, selection: select(20), wake, inventory: 27 };
+    assert!(return_anchor.matches(origin, wake, 27, true, Some(&select(20))));
+    assert!(!return_anchor.matches(origin, wake, 28, true, Some(&select(20))));
+    assert!(!return_anchor.matches(origin, wake, 27, true, Some(&select(21))));
+    assert!(!return_anchor.matches(origin, wake, 27, true, None));
+    assert!(!return_anchor.matches(origin, wake, 27, false, Some(&select(20))));
     let other_visit = move_origin(Visit { epoch: visit.epoch + 1, ..visit }, &copy, path);
-    assert!(!return_anchor.matches(other_visit, wake, true, Some(&select(20))));
+    assert!(!return_anchor.matches(other_visit, wake, 27, true, Some(&select(20))));
 
     transition(crate::odin_resume::Action::PrepareForSleep);
     transition(crate::odin_resume::Action::Resume);
-    assert!(!return_anchor.matches(origin, Some(input.stamp()), true, Some(&select(20))));
+    assert!(!return_anchor.matches(origin, Some(input.stamp()), 27, true, Some(&select(20))));
 
     let ctx = egui::Context::default();
     let key = move_return_key(&ctx);
     ctx.data_mut(|data| data.insert_temp(key, return_anchor));
     assert!(take_move_return(&ctx).expect("first Back receipt")
-        .matches(origin, wake, true, Some(&select(20))));
+        .matches(origin, wake, 27, true, Some(&select(20))));
     assert!(take_move_return(&ctx).is_none(), "Back receipt is consumed once");
+
+    // The confirmation path, not just its Back focus, must expire on a new
+    // published inventory even if mount, game, capacity and paths are equal.
+    let game = model::InstalledGame {
+        app_id: visit.account as AppId, name: "Fixture".into(), library: "/fixture/source".into(),
+        install_dir: "/fixture/source/steamapps/common/Fixture".into(), size_on_disk: 11,
+        last_updated: Some(4), last_update_bytes: None, last_played: None,
+        playtime_minutes: None, state: model::InstallState::Installed,
+    };
+    let now = std::time::Instant::now();
+    let capacity = ReviewedSpace { bytes: 8_192, valid_until: now + std::time::Duration::from_secs(20) };
+    let review = StartMoveReview { visit, inventory: 27, opened_frame: visit.frame,
+        copy: ReviewedCopy::new(&game), destination: path.to_owned(), selection: select(20),
+        same_mount: false, space: SpaceProbe::Ready(Ok(capacity)),
+        shader_cache: ShaderSlot::default(), confirming: Some(capacity), presented_space_action: None };
+    let painted = Visit { frame: visit.frame + 1, ..visit };
+    assert!(review.consent_current(now));
+    assert!(review.follows_inventory(painted, &game, 27));
+    assert!(!review.follows_inventory(painted, &game, 28));
+    let replacement = model::InstalledGame { library: "/fixture/new-source".into(), ..game };
+    assert!(!review.follows_inventory(painted, &replacement, 27));
+    assert_eq!(review_step(true, Some(capacity.bytes), Some(&Ok(capacity.bytes))), ReviewStep::Cancel);
 }
 
 #[cfg(test)]
@@ -2958,7 +3064,7 @@ fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
     };
     let (down, _) = super::super::recording_contact_edges(&[pointer(true)], rect, None, true);
     assert!(down.is_some());
-    let list = TargetListStamp { displayed: vec![card.to_owned()], scanned: vec![card.to_owned()] };
+    let list = TargetListStamp { inventory: 5, displayed: vec![card.to_owned()], scanned: vec![card.to_owned()] };
     let old = TargetReadiness { copy: copy.clone(), visit: before, list: list.clone(), ready: vec![
         ReadyTarget { destination: card.to_owned(), selection: 41u8, rect, fully_visible: true, contact: down },
     ] };
@@ -2977,6 +3083,9 @@ fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
         &[pointer(false)], rect, prior.and_then(|target| target.contact), prior.is_some()
     ).1;
     assert!(release(same));
+    let republished = TargetListStamp { inventory: 6, ..list };
+    assert!(!release(continuous_target(readiness_for_list(Some(&old), &republished),
+        &copy, after, card, &41)));
     assert!(!release(continuous_target(Some(&old), &copy, after, card, &42)));
     assert!(shown_in_previous_frame(Some(before.frame), after.frame, true));
     assert!(!shown_in_previous_frame(Some(before.frame), before.frame, true));
@@ -3000,14 +3109,20 @@ fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
 #[test]
 fn ui_w09_move_rescan_not_first_frame_duplicate_or_wrong_visit() {
     let scope = fixture_target_scope();
-    let v = RescanVisit { scope: scope.clone(), frame: 20, first: 20, requested_at: None };
-    assert!(!rescan_fresh(Some(&v), &scope, 20, 60.0));
-    assert!(rescan_fresh(Some(&v), &scope, 21, 60.0));
-    assert!(!rescan_fresh(Some(&v), &scope, 22, 60.0));
-    assert!(!rescan_fresh(Some(&v), &TargetScope { page: 12, ..scope.clone() }, 21, 60.0));
+    let v = RescanVisit { scope: scope.clone(), inventory: 4, frame: 20, first: 20,
+        requested_at: None, rect: None, contact: None };
+    assert!(!rescan_fresh(Some(&v), &scope, 4, 20, 60.0));
+    assert!(rescan_fresh(Some(&v), &scope, 4, 21, 60.0));
+    assert!(!rescan_fresh(Some(&v), &scope, 4, 22, 60.0));
+    assert!(!rescan_fresh(Some(&v), &TargetScope { page: 12, ..scope.clone() }, 4, 21, 60.0));
     let requested = RescanVisit { requested_at: Some(60.0), frame: 21, ..v };
-    assert!(!rescan_fresh(Some(&requested), &scope, 22, 60.2));
-    assert!(rescan_fresh(Some(&requested), &scope, 22, 61.0));
+    assert!(!rescan_fresh(Some(&requested), &scope, 4, 22, 60.2));
+    assert!(!rescan_fresh(Some(&requested), &scope, 4, 22, 61.0));
+    assert_eq!(picker_scan(Some(&requested), &scope, 4, 61.0), PickerScan::Requested);
+    assert_eq!(picker_scan(Some(&requested), &scope, 4, 75.0), PickerScan::Unconfirmed);
+    assert!(rescan_fresh(Some(&requested), &scope, 4, 22, 75.0)); // only a new explicit rescan
+    assert_eq!(picker_scan(Some(&requested), &scope, 5, 61.0), PickerScan::Idle);
+    assert!(!rescan_fresh(Some(&requested), &scope, 5, 22, 61.0)); // publication retires earlier gesture
 }
 
 #[cfg(test)]
