@@ -274,6 +274,7 @@ pub(super) fn message(notice: Notice) -> Option<&'static str> {
     Some(match notice {
         Notice::Expired => t!("Refresh to check the plugin list again."),
         Notice::Verified => t!("Decky Loader confirmed the change."),
+        Notice::OrderChanged => t!("Plugin order updated in Aurora."),
         Notice::ReadbackMismatch => t!("The plugin or its settings could not be verified. Refresh the list."),
         Notice::Queued => t!("Reload queued. Refresh manually to check the result."),
         Notice::Unknown => t!("The change may have taken effect. Refresh before trying again."),
@@ -711,6 +712,73 @@ fn paint_button_text_with_colors(
     }
 }
 
+// Measure complete bounded plugin text before the drawer allocates its
+// focus/reveal row. A wide row keeps the native one-line label/value;
+// narrow rows move the value beneath the title instead of obscuring it.
+struct MeasuredDeckyPair {
+    label: std::sync::Arc<egui::Galley>,
+    value: std::sync::Arc<egui::Galley>,
+    stacked: bool,
+    pad: f32,
+    left: f32,
+    height: f32,
+    value_y: f32,
+}
+
+fn decky_wrap(p: &egui::Painter, text: &str, font: egui::FontId, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.break_anywhere = text.split_whitespace().any(|part|
+        paint::text_width(p, part, font.clone()) > job.wrap.max_width);
+    job.append(text, 0.0, egui::text::TextFormat { font_id: font,
+        color: Color32::PLACEHOLDER, ..Default::default() });
+    p.layout_job(job)
+}
+
+impl MeasuredDeckyPair {
+    fn measure(p: &egui::Painter, width: f32, s: f32, open: bool,
+        label: &str, value: &str, minimum_css: f32) -> Self {
+        let pad = ((if open { 18.0 } else { 16.0 }) * s).min(width * 0.10);
+        let left = (pad + 36.0 * s).min(width * 0.39);
+        let avail = (width - left - pad).max(1.0);
+        let label_font = w::font_semibold(20.5 * s);
+        let value_font = w::font_medium(18.0 * s);
+        let l = p.layout_no_wrap(label.to_owned(), label_font.clone(), Color32::PLACEHOLDER);
+        let v = p.layout_no_wrap(value.to_owned(), value_font.clone(), Color32::PLACEHOLDER);
+        let gap = if value.is_empty() { 0.0 } else { 12.0 * s };
+        let stacked = label.contains('\n') || value.contains('\n')
+            || l.size().x + v.size().x + gap > avail;
+        let (label, value) = if stacked {
+            (decky_wrap(p, label, label_font, avail), decky_wrap(p, value, value_font, avail))
+        } else { (l, v) };
+        let value_y = 6.0 * s + label.size().y + 4.0 * s;
+        let content_h = if stacked {
+            if value.text().is_empty() { 12.0 * s + label.size().y }
+            else { value_y + value.size().y + 6.0 * s }
+        } else { label.size().y.max(value.size().y) + 12.0 * s };
+        Self { label, value, stacked, pad, left, height: (minimum_css*s).max(content_h), value_y }
+    }
+
+    fn paint(&self, p: &egui::Painter, row: Rect, icon: &str, s: f32, ink: Color32, dim: Color32) {
+        let p = p.with_clip_rect(row.intersect(p.clip_rect()));
+        let top = row.top() + 6.0 * s;
+        let icon_y = if self.stacked {
+            top + p.fonts_mut(|fonts| fonts.row_height(&w::font_semibold(20.5 * s))) * 0.5
+        } else { row.center().y };
+        let icon_span = (self.left - self.pad).max(1.0);
+        p.text(pos2(row.left() + self.pad, icon_y), Align2::LEFT_CENTER,
+            icon, w::font((23.0 * s).min(icon_span * 0.8)), ink);
+        let x = row.left() + self.left;
+        let label_y = if self.stacked { top } else { row.center().y - self.label.size().y * 0.5 };
+        p.galley(pos2(x, label_y), self.label.clone(), ink);
+        if !self.value.text().is_empty() {
+            let (vx, vy) = if self.stacked { (x, row.top() + self.value_y) }
+                else { (row.right() - self.pad - self.value.size().x, row.center().y - self.value.size().y * 0.5) };
+            p.galley(pos2(vx, vy), self.value.clone(), dim);
+        }
+    }
+}
+
 fn action_button(
     rows: &mut DrawerRows<'_>,
     id: Id,
@@ -720,8 +788,10 @@ fn action_button(
     danger: bool,
 ) -> bool {
     let h = if rows.open_style { 56.0 } else { 50.0 };
-    let rect = rows.next_rect(h);
     let steam = super::mgmt_is_steam(rows);
+    let measured = steam.then(|| MeasuredDeckyPair::measure(
+        rows.ui.painter(), rows.span.span(), rows.s, rows.open_style, label, value, h));
+    let rect = rows.next_rect(measured.as_ref().map_or(h, |m| m.height / rows.s));
     let hit = if steam {
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
@@ -754,7 +824,11 @@ fn action_button(
     } else {
         (rows.theme.text, rows.theme.text_dim)
     };
-    paint_button_text_with_colors(rows, rect, icon, label, value, ink, val_ink);
+    if let Some(measured) = measured {
+        measured.paint(&rows.ui.painter().with_clip_rect(rows.clip), rect, icon, rows.s, ink, val_ink);
+    } else {
+        paint_button_text_with_colors(rows, rect, icon, label, value, ink, val_ink);
+    }
     // The input fence must still lay out every row, even if Focus consumed A.
     rows.active && hit.activated
 }
@@ -768,8 +842,22 @@ fn summary(
     text: &str,
     record_label: bool,
 ) -> bool {
-    let rect = rows.next_rect(82.);
     let steam = super::mgmt_is_steam(rows);
+    let label = if displayable(name) { name } else { t!("Unknown") };
+    // Plugin catalog cards need their distinct full name and status, even
+    // when the same name has a long version/author. Existing grant summary
+    // remains unchanged.
+    let measured = (steam && record_label).then(|| {
+        let pair = MeasuredDeckyPair::measure(rows.ui.painter(), rows.span.span(), rows.s,
+            rows.open_style, label, state, 44.);
+        let x = (54.0 * rows.s).min(rows.span.span() * 0.39);
+        let detail = decky_wrap(rows.ui.painter(), text, w::font_medium(16.0 * rows.s),
+            (rows.span.span() - x - 16.0 * rows.s).max(1.0));
+        let detail_y = (pair.height + 6.0 * rows.s).max(49.0 * rows.s);
+        let height = (82.0 * rows.s).max(detail_y + detail.size().y + 8.0 * rows.s);
+        (pair, x, detail, detail_y, height)
+    });
+    let rect = rows.next_rect(measured.as_ref().map_or(82., |(_, _, _, _, h)| *h / rows.s));
     let hit = if steam {
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
@@ -791,7 +879,6 @@ fn summary(
     };
     let mut top = rect;
     top.max.y = rect.top() + 44. * rows.s;
-    let label = if displayable(name) { name } else { t!("Unknown") };
     if record_label {
         record_qa_focus_label(rows, id, rect, hit.focused, label);
     }
@@ -800,16 +887,23 @@ fn summary(
     } else {
         (rows.theme.text, rows.theme.text_dim)
     };
-    paint_button_text_with_colors(rows, top, icon, label, state, ink, dim_ink);
-    paint::line(
-        rows.ui.painter(),
-        pos2(rect.left() + 54. * rows.s, rect.top() + 59. * rows.s),
-        Align2::LEFT_CENTER,
-        text,
-        w::font_medium(16. * rows.s),
-        dim_ink,
-        (rect.width() - 70. * rows.s).max(0.),
-    );
+    if let Some((pair, x, detail, detail_y, _)) = measured {
+        top.max.y = rect.top() + pair.height;
+        let p = rows.ui.painter().with_clip_rect(rect.intersect(rows.clip));
+        pair.paint(&p, top, icon, rows.s, ink, dim_ink);
+        p.galley(pos2(rect.left() + x, rect.top() + detail_y), detail, dim_ink);
+    } else {
+        paint_button_text_with_colors(rows, top, icon, label, state, ink, dim_ink);
+        paint::line(
+            rows.ui.painter(),
+            pos2(rect.left() + 54. * rows.s, rect.top() + 59. * rows.s),
+            Align2::LEFT_CENTER,
+            text,
+            w::font_medium(16. * rows.s),
+            dim_ink,
+            (rect.width() - 70. * rows.s).max(0.),
+        );
+    }
     rows.active && hit.activated
 }
 
@@ -1073,6 +1167,26 @@ pub(super) fn validate_rollback_target(
 }
 
 impl Catalog {
+    pub(super) fn visible_plugin_row(&self, selected: Selection, filter: &SearchTerms) -> Option<Id> {
+        match selected {
+            Selection::Loader(i) => {
+                let entry = self.entries().get(i)?;
+                let data = self.facts(entry);
+                (unique_row(self.entries(), selected_id(entry))
+                    && filter.matches([entry.name.as_str()].into_iter().chain(entry.version.as_deref()).chain(data.author)))
+                    .then(|| selected_id(entry))
+            }
+            Selection::Local(i) => {
+                let plugin = self.local.plugins.get(i)?;
+                let data = self.local_facts(plugin);
+                (!self.entries().iter().any(|entry| entry.name == plugin.name)
+                    && self.local.plugins.iter().filter(|p| local_id(p) == local_id(plugin)).count() == 1
+                    && filter.matches([plugin.name.as_str()].into_iter().chain(plugin.version.as_deref()).chain(data.author)))
+                    .then(|| local_id(plugin))
+            }
+        }
+    }
+
     pub(super) fn complete(&self) -> bool {
         inventory_complete(&self.local)
     }
@@ -1122,7 +1236,7 @@ impl Catalog {
                         action == Action::MoveUp,
                     )
                     .ok_or(Failure::Unavailable)?;
-                    return Ok(PendingChange::AuroraOrder(next_order));
+                    return Ok(PendingChange::AuroraOrder { expected: saved_order.to_vec(), next: next_order });
                 }
                 let (_, plugin) = self.plugin(index)?;
                 self.state.prepare(plugin, action).map(PendingChange::Loader)
@@ -1791,6 +1905,64 @@ mod tests {
             version: Some("1.0.0".into()),
             hidden: false,
             disabled,
+        }
+    }
+
+    #[test]
+    fn w52_decky_plugin_long_name_state_and_action_use_measured_real_focus_row() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_size(pos2(0., 0.), egui::vec2(1600., 1200.));
+        let theme = ui::Theme::daylight();
+        let name = "SyntheticLongPluginNameWithNoSpaceForSeveralCharacters and continued package name";
+        let status = "Disabled and hidden";
+        let detail = "1.2.3 · Author Synthetic test author with a long metadata identity";
+        let action = "Review a long operation description for the same package";
+        let value = "LongRollbackVersionIdentifier12345678901234567890";
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let span = egui::Rangef::new(80.0, 80.0 + 240.0 * scale);
+            for focus_action in [false, true] {
+                let mut focus = Focus::default();
+                let plugin_id = qa_id("fixture-plugin");
+                let action_id = qa_id("fixture-action");
+                focus.current = Some(if focus_action { action_id } else { plugin_id });
+                let mut plugin_row = Rect::NOTHING;
+                let mut action_row = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, false, |_| false, false);
+                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen, span,
+                        y: 80., s: scale, active: true, place: Place::Page, open_style: true };
+                    assert!(!summary(&mut rows, plugin_id, icons::PUZZLE, name, status, detail, true));
+                    if !focus_action { plugin_row = rows.focus.focused().unwrap().0; }
+                    assert!(!action_button(&mut rows, action_id, icons::RESTORE, action, value, false));
+                    if focus_action { action_row = rows.focus.focused().unwrap().0; }
+                });
+                let bounds = |expected: &str| {
+                    out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == expected => {
+                            let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                            assert!(!t.galley.elided, "complete actual manifest/operation text");
+                            assert!(shape.clip_rect.expand(0.01).contains_rect(bounds));
+                            Some(bounds)
+                        }
+                        _ => None,
+                    }).expect("complete drawn text")
+                };
+                let (a,b,c,d,e) = (bounds(name), bounds(status), bounds(detail), bounds(action), bounds(value));
+                assert!(a.bottom() <= b.top() && b.bottom() <= c.top());
+                assert!(d.bottom() <= e.top() && c.bottom() < d.top());
+                if focus_action {
+                    assert!(action_row.height() > 56.0 * scale);
+                    assert!(action_row.expand(0.01).contains_rect(d) && action_row.expand(0.01).contains_rect(e));
+                } else {
+                    assert!(plugin_row.height() > 82.0 * scale);
+                    assert!(plugin_row.expand(0.01).contains_rect(a) && plugin_row.expand(0.01).contains_rect(b)
+                        && plugin_row.expand(0.01).contains_rect(c));
+                }
+                out.textures_delta.clear();
+            }
         }
     }
 
