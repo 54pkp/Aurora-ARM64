@@ -4573,7 +4573,7 @@ mod platform {
     use super::{
         ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FLUSH_NEUTRAL,
         FORCE_RESCAN, FamilyToggles, LauncherPadFrame, SOFT_REPROBE, SettingsCache, build_launcher_sample,
-        build_live_input_runtime, build_virtual_pad_state, device_calibration_key, emit_launcher_frame,
+        build_live_input_runtime_with_deadzone, build_virtual_pad_state_with_deadzone, device_calibration_key, emit_launcher_frame,
         has_launcher_subscriber, publish_summary_if_changed,
         sdl_dyn::{self, Gp, Sdl},
         take_test_rumble, ui_active, vpad_active, vpad_include_xbox,
@@ -5856,7 +5856,7 @@ mod platform {
     use super::{
         ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FLUSH_NEUTRAL,
         FORCE_RESCAN, FamilyToggles, LauncherPadFrame, LiveInput, SOFT_REPROBE, SettingsCache,
-        adaptive_sdl_interval_ms, build_launcher_sample, build_live_input_runtime, build_virtual_pad_state,
+        adaptive_sdl_interval_ms, build_launcher_sample, build_live_input_runtime_with_deadzone, build_virtual_pad_state_with_deadzone,
         device_calibration_key, emit_launcher_frame, has_active_launcher_input, has_launcher_subscriber,
         haptics_pending, publish_summary_if_changed,
         sdl_dyn::{self, Gp, Sdl},
