@@ -1143,6 +1143,66 @@ fn voice_review_fit_scale(ui: &Ui, width: f32, height: f32, scale: f32,
     }
 }
 
+// Room review fits the channel and full disclosure before considering
+// optional group context. Height alone is not proof that a candidate fits:
+// a font with wider glyphs can make the row-limited heading elide first.
+struct RoomReviewLayout {
+    scale: f32,
+    text_step: f32,
+    title: VoiceGalley,
+    disclosure: VoiceGalley,
+    group: Option<VoiceGalley>,
+}
+
+fn room_review_required_height(scale: f32, text_step: f32, title: f32, disclosure: f32) -> f32 {
+    let button = (56.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+    title + disclosure + 2.0 * (text_step * scale) + 2.0 * button + 5.0 * scale
+}
+
+impl RoomReviewLayout {
+    fn new(ui: &Ui, width: f32, height: f32, scale: f32,
+        channel: &str, description: &str, group: Option<&str>) -> Self {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let floor = scale.min(0.75);
+        // A point of slack covers independent galley and row-position
+        // rounding at fractional UI scales.
+        let budget = (height - 1.0).max(0.0);
+        let mut s = scale;
+        loop {
+            let measure = |rows| voice_wrapped_text(ui, channel, w::font_bold(24.0 * s), width, rows);
+            let disclosure = voice_wrapped_text(ui, description, w::font_medium(17.0 * s), width, usize::MAX);
+            let mut rows = 8;
+            let mut title = measure(rows);
+            let fits = |heading: &VoiceGalley, step| {
+                heading.size().x <= width && disclosure.size().x <= width
+                    && room_review_required_height(s, step, heading.size().y, disclosure.size().y) <= budget
+            };
+            // Reduce spacing before font size, never by eliding an otherwise
+            // reachable channel or by shrinking the two action hit targets.
+            let step = [22.0, 12.0].into_iter()
+                .find(|&step| !title.elided && !disclosure.elided && fits(&title, step));
+            if let Some(text_step) = step {
+                let group = group.map(|label| voice_wrapped_text(ui, label, w::font_medium(17.0 * s), width, 1))
+                    .filter(|g| g.size().x <= width && room_review_required_height(
+                        s, text_step, title.size().y, disclosure.size().y) + g.size().y + 3.0 * s <= budget);
+                return Self { scale: s, text_step, title, disclosure, group };
+            }
+            if s <= floor {
+                let text_step = 12.0;
+                // Only a physically unfit heading may elide, at the readable
+                // floor. The complete disclosure is still laid out, and the
+                // existing visibility gate denies clipped Apply input.
+                while rows > 1 && !fits(&title, text_step) {
+                    rows -= 1;
+                    title = measure(rows);
+                }
+                return Self { scale: s, text_step, title, disclosure, group: None };
+            }
+            s = (s * 0.9).max(floor);
+        }
+    }
+}
+
 // Measure the invitation as one block. An oversized identity may elide,
 // but should not consume the space needed for either decision. Use the
 // full aperture so scrolling does not change the hit geometry.
@@ -1564,10 +1624,15 @@ impl Panel {
             self.scale, title, description);
         let group = voice_review_group_line(ui, self.width, self.clip.height(), self.scale,
             &title, &description, group);
+        self.paint_review_content(ui, title, description, group, 22.0)
+    }
+
+    fn paint_review_content(&mut self, ui: &Ui, title: VoiceGalley, description: VoiceGalley,
+        group: Option<VoiceGalley>, text_step: f32) -> Rect {
         let painter = ui.painter().with_clip_rect(self.clip);
         let title_pos = pos2(self.left, self.y + 7.0 * self.scale);
         let mut review = Rect::from_min_size(title_pos, title.size());
-        self.y += title.size().y + 22.0 * self.scale;
+        self.y += title.size().y + text_step * self.scale;
         painter.galley(title_pos, title, SpPalette::HIGH_EMPHASIS);
         if let Some(group) = group {
             let group_pos = review.left_bottom() + vec2(0.0, 3.0 * self.scale);
@@ -1577,7 +1642,7 @@ impl Panel {
         }
         let desc_pos = pos2(self.left, self.y + 7.0 * self.scale);
         let desc_bounds = Rect::from_min_size(desc_pos, description.size());
-        self.y += desc_bounds.height() + 22.0 * self.scale;
+        self.y += desc_bounds.height() + text_step * self.scale;
         painter.galley(desc_pos, description, SpPalette::GREYNEUTRAL_11);
         review.union(desc_bounds)
     }
@@ -2107,8 +2172,20 @@ impl Controls {
                 t!("Allow others in this call to hear your microphone?")),
         };
         let normal_scale = panel.scale;
-        panel.scale = voice_review_fit_scale(ui, panel.width, panel.clip.height(), normal_scale, &title, description);
-        let review = panel.review_content(ui, &title, description, group.as_deref());
+        let (left, width) = (panel.left, panel.width);
+        let review = if matches!(p.action, Confirm::JoinRoom(_)) {
+            // Measure the visible width and a stable full scroll aperture,
+            // reserving the panel's own top inset. Do not refit as it scrolls.
+            panel.left = left.max(panel.clip.left());
+            panel.width = ((left + width).min(panel.clip.right()) - panel.left).max(1.0);
+            let layout = RoomReviewLayout::new(ui, panel.width, panel.clip.height() - 12.0 * normal_scale,
+                normal_scale, &title, description, group.as_deref());
+            panel.scale = layout.scale;
+            panel.paint_review_content(ui, layout.title, layout.disclosure, layout.group, layout.text_step)
+        } else {
+            panel.scale = voice_review_fit_scale(ui, panel.width, panel.clip.height(), normal_scale, &title, description);
+            panel.review_content(ui, &title, description, group.as_deref())
+        };
         let cancel = panel.row(bp, ui, confirmation_id(p.action, "confirm-cancel"), t!("Cancel"), None, None, false, true);
         let label = match p.action {
             Confirm::Start(_) | Confirm::JoinRoom(_) => t!("Confirm and start listening"),
@@ -2126,6 +2203,8 @@ impl Controls {
             bp.focus.current = bp.preferred;
         }
         panel.scale = normal_scale;
+        panel.left = left;
+        panel.width = width;
     }
 
     fn feedback_place(&self) -> Option<FeedbackPlace> {
@@ -2932,7 +3011,11 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     let mut controls = Controls::new(bp, ui, f, view);
     let mut panel = Panel::new(bp, ui, f, top, &controls);
     let state = &f.app.state;
-    panel.text(ui, match view { View::Friend(_) => t!("Voice chat"), View::Group(_) => t!("Voice channels") }, true);
+    // The reviewed channel is this transient room page's heading. A second
+    // generic heading would spend vertical room reserved for its decisions.
+    if !controls.pending.is_some_and(|p| matches!(p.action, Confirm::JoinRoom(_))) {
+        panel.text(ui, match view { View::Friend(_) => t!("Voice chat"), View::Group(_) => t!("Voice channels") }, true);
+    }
     if session_scope(state).is_none() || f.app.demo {
         if !f.app.demo {
             match state.link {
@@ -3292,13 +3375,13 @@ mod tests {
             for width in [200.0, 254.0, 480.0] {
                 for height in [220.0, 360.0, 480.0] {
                     for scale in [1.0, 1.25, 1.42, 1.5] {
-                        let s = voice_review_fit_scale(ui, width, height, scale, channel, description);
-                        let (title, disclosure) = voice_review_galleys(ui, width, height, s, channel, description);
-                        let group = voice_review_group_line(ui, width, height, s, &title, &disclosure, Some(&group));
+                        let RoomReviewLayout { scale: s, text_step, title, disclosure, group } =
+                            RoomReviewLayout::new(ui, width, height, scale, channel, description, Some(&group));
                         let button = (56.0 * s).max(paint::MIN_HIT_TARGET_PX);
-                        let usable = title.size().y + disclosure.size().y + 2.0 * button + 49.0 * s;
+                        let usable = room_review_required_height(s, text_step, title.size().y, disclosure.size().y);
                         assert_eq!(title.text(), channel);
-                        assert!(!title.elided && !disclosure.elided && usable <= height);
+                        assert!(!title.elided && !disclosure.elided && usable <= height,
+                            "room review at {width}x{height}, requested {scale}, fitted {s}, needs {usable}");
                         assert!(button >= paint::MIN_HIT_TARGET_PX);
                         if height == 480.0 { assert!(group.is_some()); }
                         if let Some(group) = group {
@@ -3308,6 +3391,39 @@ mod tests {
                         }
                     }
                 }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_room_review_reserves_whole_channel_and_both_actions_in_clipped_aperture() {
+        let ctx = egui::Context::default();
+        let group = "SyntheticVeryLongGroupName".repeat(40);
+        let channel = "Squad 08 – Workshop North Annex / Salle vocale 2";
+        let disclosure = "Start voice in listening mode? Your microphone stays off.";
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (width, outer_height, requested) in [(200.0, 240.0, 1.5), (236.0, 270.0, 1.42), (480.0, 420.0, 1.25)] {
+                let inset = 12.0 * requested;
+                let clip = Rect::from_min_size(pos2(18.0, 31.0), vec2(width, outer_height));
+                let RoomReviewLayout { scale: s, text_step, title, disclosure: desc, group } =
+                    RoomReviewLayout::new(ui, width, outer_height - inset, requested, channel, disclosure, Some(&group));
+                assert_eq!(title.text(), channel);
+                assert_eq!(desc.text(), disclosure);
+                assert!(!title.elided && !desc.elided);
+                let group_height = group.map_or(0.0, |line| line.size().y + 3.0 * s);
+                let y = clip.top() + inset;
+                let heading = Rect::from_min_size(pos2(clip.left(), y + 7.0 * s), title.size());
+                let text = Rect::from_min_size(pos2(clip.left(),
+                    heading.bottom() + text_step * s + group_height), desc.size());
+                let button_size = vec2(width, (56.0 * s).max(paint::MIN_HIT_TARGET_PX));
+                let cancel = Rect::from_min_size(
+                    pos2(clip.left(), text.bottom() + (text_step - 7.0) * s), button_size);
+                let apply = Rect::from_min_size(pos2(clip.left(), cancel.bottom() + 5.0 * s), button_size);
+                assert!(heading.bottom() < text.top() && text.bottom() < cancel.top());
+                assert!(clip.contains_rect(cancel));
+                assert!(VoicePaint { rect: apply, clip, review: Some(heading.union(text)) }.fully_visible());
+                assert!(cancel.height() >= paint::MIN_HIT_TARGET_PX && !cancel.intersects(apply));
             }
         });
         output.textures_delta.clear();
