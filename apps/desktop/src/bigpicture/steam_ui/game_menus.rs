@@ -3728,7 +3728,8 @@ fn dismiss_general_fold_on_back(
     let key = general_fold_back_key(ctx);
     let frame = ctx.cumulative_frame_nr();
     let back = ctx.data_mut(|d| {
-        let back = d.remove_temp::<GeneralFoldBack>(key)?;
+        let back = d.get_temp::<GeneralFoldBack>(key)?;
+        d.remove::<GeneralFoldBack>(key);
         if !back.origin.current_parent(Some(scope), bp.page_focus_epoch, ctx.viewport_id(), frame)
             || d.get_temp::<bool>(back.expansion) != Some(true)
         {
@@ -3762,7 +3763,7 @@ fn w52_general_disclosure_back_is_one_shot_and_visit_bound() {
         let expansion = general_fold_expansion_key(&ctx, row, 3, visit);
         let file_controls = Id::new("w52-fixture-file-controls");
         let key = general_fold_back_key(&ctx);
-        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             let origin = PropertiesPickerReturn::capture(&bp, &ctx, scope, 3, row);
             ctx.data_mut(|d| {
                 d.insert_temp(expansion, true);
@@ -3786,6 +3787,7 @@ fn w52_general_disclosure_back_is_one_shot_and_visit_bound() {
             assert_eq!(bp.focus.current, Some(row));
             assert!(bp.focus.moved && !bp.focus.take_press());
         });
+        out.textures_delta.clear();
     }
 }
 
