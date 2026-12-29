@@ -1519,17 +1519,39 @@ diff --git a/sway/input/seat.c b/sway/input/seat.c
 diff --git a/include/sway/output.h b/include/sway/output.h
 --- a/include/sway/output.h
 +++ b/include/sway/output.h
-@@ -41,6 +41,9 @@
+@@ -32,43 +32,48 @@
+ 		struct wlr_scene_tree *session_lock;
+ 	} layers;
+ 
+ 	// when a container is fullscreen, in case the fullscreen surface is
+ 	// translucent (can see behind) we must make sure that the background is a
+ 	// solid color in order to conform to the wayland protocol. This rect
+ 	// ensures that when looking through a surface, all that will be seen
+ 	// is black.
+ 	struct wlr_scene_rect *fullscreen_background;
  
  	struct wlr_output *wlr_output;
  	struct wlr_scene_output *scene_output;
 +	bool odin_game_selected;
++	bool odin_menu_glass_selected;
 +	// Only while the existing repaint timer delays a verified-safe busy retry.
 +	bool odin_busy_retry_pending;
  	struct sway_server *server;
  	struct wl_list link;
  
-@@ -60,6 +63,7 @@
+ 	struct wlr_box usable_area;
+ 
+ 	int lx, ly; // layout coords
+ 	int width, height; // transformed buffer size
+ 	enum wl_output_subpixel detected_subpixel;
+ 	enum scale_filter_mode scale_filter;
+ 
+ 	bool enabled;
+ 	list_t *workspaces;
+ 	struct wl_list layer_surfaces; // sway_layer_surface.link
+ 
+ 	struct sway_output_state current;
+ 
  	struct wl_listener layout_destroy;
  	struct wl_listener destroy;
  	struct wl_listener present;
@@ -1537,10 +1559,54 @@ diff --git a/include/sway/output.h b/include/sway/output.h
  	struct wl_listener frame;
  	struct wl_listener request_state;
  
+ 	struct wlr_color_transform *color_transform;
+ 	struct wlr_ext_workspace_group_handle_v1 *ext_workspace_group;
+ 
+ 	struct odin_present odin;
+ 	struct sway_layer_surface *odin_menu;
+ 	struct timespec last_presentation;
+ 	uint32_t refresh_nsec;
+ 	int max_render_time; // In milliseconds
+ 	struct wl_event_source *repaint_timer;
 diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 --- a/sway/desktop/output.c
 +++ b/sway/desktop/output.c
-@@ -270,8 +270,22 @@
+@@ -16,24 +16,25 @@
+ #include <wlr/types/wlr_output.h>
+ #include <wlr/types/wlr_presentation_time.h>
+ #include <wlr/types/wlr_compositor.h>
+ #include <wlr/util/region.h>
+ #include <wlr/util/transform.h>
+ #include "config.h"
+ #include "log.h"
+ #include "sway/config.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/seat.h"
+ #include "sway/ipc-server.h"
++#include "sway/odin_menu.h"
+ #include "sway/layers.h"
+ #include "sway/output.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/server.h"
+ #include "sway/tree/arrange.h"
+ #include "sway/tree/container.h"
+ #include "sway/tree/root.h"
+ #include "sway/tree/view.h"
+ #include "sway/tree/workspace.h"
+ 
+ #if WLR_HAS_DRM_BACKEND
+ #include <wlr/backend/drm.h>
+@@ -261,73 +262,174 @@
+ 		fullscreen_con = workspace->current.fullscreen;
+ 	}
+ 	if (fullscreen_con && fullscreen_con->view) {
+ 		return (output->allow_tearing && view_can_tear(fullscreen_con->view));
+ 	}
+ 
+ 	return false;
+ }
+ 
  static int output_repaint_timer_handler(void *data) {
  	struct sway_output *output = data;
  
@@ -1564,7 +1630,9 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		return 0;
  	}
  
-@@ -281,6 +295,19 @@
+ 	output_configure_scene(output, &root->root_scene->tree.node, 1.0f);
+ 
+ 	struct wlr_scene_output_state_options opts = {
  		.color_transform = output->color_transform,
  	};
  
@@ -1574,6 +1642,12 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 +	opts.odin_native_game_surface = ipc_odin_game_surface(output,
 +		&opts.odin_native_untagged_sdr, &opts.odin_native_g22_apply_after);
 +	ipc_odin_g22_options(&opts);
++	bool glass = odin_menu_glass_surfaces(output, &opts.odin_menu_glass_game,
++		&opts.odin_menu_glass_menu);
++	if (output->odin_menu_glass_selected != glass) {
++		output->odin_menu_glass_selected = glass;
++		wlr_damage_ring_add_whole(&output->scene_output->damage_ring);
++	}
 +	bool selected = opts.odin_native_game_surface != NULL;
 +	if (output->odin_game_selected != selected) {
 +		output->odin_game_selected = selected;
@@ -1584,14 +1658,17 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	struct wlr_scene_output *scene_output = output->scene_output;
  	if (!wlr_scene_output_needs_frame(scene_output)) {
  		return 0;
-@@ -289,11 +316,22 @@
+ 	}
+ 
  	struct wlr_output_state pending;
  	wlr_output_state_init(&pending);
  	if (!wlr_scene_output_build_state(output->scene_output, &pending, &opts)) {
 +		ipc_odin_headroom_fault(output);
  		wlr_output_state_finish(&pending);
  		return 0;
-+	}
+ 	}
+-
+-	if (output_can_tear(output)) {
 +	// An ordinary buffer, including composition fallback, must not retain
 +	// headroom from a previously compensated game. The private scene flag
 +	// is used only to reject, never to announce a successful LUT.
@@ -1600,15 +1677,16 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 +			!scene_output->WLR_PRIVATE.prev_scanout ||
 +			!scene_output->WLR_PRIVATE.odin_native_last_flag)) {
 +		ipc_odin_headroom_uncompensated(output);
- 	}
- 
++	}
++
 +	uint64_t tear_ticket = ipc_odin_tear_candidate(output, &pending);
--	if (output_can_tear(output)) {
 +	if (output_can_tear(output) || tear_ticket) {
  		pending.tearing_page_flip = true;
  
  		if (!wlr_output_test_state(output->wlr_output, &pending)) {
-@@ -303,15 +341,66 @@
+ 			sway_log(SWAY_DEBUG, "Output test failed on '%s', retrying without tearing page-flip",
+ 				output->wlr_output->name);
+ 			pending.tearing_page_flip = false;
  		}
  	}
  
@@ -1676,7 +1754,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	return 0;
  }
  
-@@ -319,6 +408,12 @@
+ static void handle_frame(struct wl_listener *listener, void *user_data) {
  	struct sway_output *output =
  		wl_container_of(listener, output, frame);
  	if (!output->enabled || !output->wlr_output->enabled) {
@@ -1689,7 +1767,25 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		return;
  	}
  
-@@ -434,6 +529,11 @@
+ 	// Compute predicted milliseconds until the next refresh. It's used for
+ 	// delaying both output rendering and surface frame callbacks.
+ 	int msec_until_refresh = 0;
+ 
+ 	if (output->max_render_time != 0) {
+ 		struct timespec now;
+ 		clock_gettime(CLOCK_MONOTONIC, &now);
+ 
+ 		const long NSEC_IN_SECONDS = 1000000000;
+@@ -425,24 +527,29 @@
+ 	return server.delayed_modeset != NULL;
+ }
+ 
+ void force_modeset(void) {
+ 	if (server.delayed_modeset != NULL) {
+ 		wl_event_source_remove(server.delayed_modeset);
+ 		server.delayed_modeset = NULL;
+ 	}
+ 	apply_stored_output_configs();
  }
  
  static void begin_destroy(struct sway_output *output) {
@@ -1701,7 +1797,25 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  
  	wl_list_remove(&output->layout_destroy.link);
  	wl_list_remove(&output->destroy.link);
-@@ -480,6 +580,16 @@
+ 	wl_list_remove(&output->present.link);
+ 	wl_list_remove(&output->frame.link);
+ 	wl_list_remove(&output->request_state.link);
+ 
+ 	// Remove the scene_output first to ensure that the scene does not emit
+ 	// events for this output.
+ 	wlr_scene_output_destroy(output->scene_output);
+ 	output->scene_output = NULL;
+ 
+@@ -471,36 +578,58 @@
+ 	begin_destroy(output);
+ }
+ 
+ static void handle_present(struct wl_listener *listener, void *data) {
+ 	struct sway_output *output = wl_container_of(listener, output, present);
+ 	struct wlr_output_event_present *output_event = data;
+ 
+ 	bool physical = false;
+ #if WLR_HAS_DRM_BACKEND
  	physical = wlr_output_is_drm(output->wlr_output);
  #endif
  	const uint32_t flags = WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION;
@@ -1718,7 +1832,12 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	odin_complete(&output->odin, output_event->commit_seq,
  		(uint64_t)output_event->when.tv_sec * 1000000000ull + output_event->when.tv_nsec,
  		output->enabled && output_event->presented,
-@@ -492,6 +602,18 @@
+ 		physical && (output_event->flags & flags) == flags,
+ 		(output_event->flags & WLR_OUTPUT_PRESENT_ZERO_COPY) != 0);
+ 	if (!output->enabled || !output_event->presented) {
+ 		return;
+ 	}
+ 	output->odin_drm_flip = (struct odin_drm_flip){ output_event->commit_seq, physical ? output_event->flags : 0 };
  	output->last_presentation = output_event->when;
  	output->refresh_nsec = output_event->refresh;
  }
@@ -1737,7 +1856,25 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  
  static void handle_request_state(struct wl_listener *listener, void *data) {
  	struct sway_output *output =
-@@ -600,6 +722,12 @@
+ 		wl_container_of(listener, output, request_state);
+ 	const struct wlr_output_event_request_state *event = data;
+ 	const struct wlr_output_state *state = event->state;
+ 
+ 	// Store the requested changes so that the active configuration is
+ 	// consistent with the current state, and to avoid duplicate logic to apply
+ 	// the changes.
+ 	struct output_config *oc = new_output_config(output->wlr_output->name);
+ 	if (!oc) {
+@@ -591,24 +720,30 @@
+ 		return;
+ 	}
+ 
+ 	output->server = server;
+ 	output->scene_output = scene_output;
+ 
+ 	wl_signal_add(&root->output_layout->events.destroy, &output->layout_destroy);
+ 	output->layout_destroy.notify = handle_layout_destroy;
+ 	wl_signal_add(&wlr_output->events.destroy, &output->destroy);
  	output->destroy.notify = handle_destroy;
  	wl_signal_add(&wlr_output->events.present, &output->present);
  	output->present.notify = handle_present;
@@ -1750,23 +1887,63 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	wl_signal_add(&wlr_output->events.frame, &output->frame);
  	output->frame.notify = handle_frame;
  	wl_signal_add(&wlr_output->events.request_state, &output->request_state);
+ 	output->request_state.notify = handle_request_state;
+ 
+ 	output->repaint_timer = wl_event_loop_add_timer(server->wl_event_loop,
+ 		output_repaint_timer_handler, output);
+ 
+ 	if (server->session_lock.lock) {
+ 		sway_session_lock_add_output(server->session_lock.lock, output);
+ 	}
+ 
 diff --git a/include/sway/odin_menu.h b/include/sway/odin_menu.h
 --- a/include/sway/odin_menu.h
 +++ b/include/sway/odin_menu.h
-@@ -17,6 +17,9 @@
+@@ -8,24 +8,31 @@
+ struct wlr_keyboard_key_event;
+ 
+ struct sway_seat;
+ struct sway_seat_device;
+ struct wlr_input_device;
+ struct wlr_pointer_axis_event;
+ struct wlr_pointer_button_event;
+ void odin_menu_mouse_button(struct sway_seat *seat, struct wlr_pointer_button_event *event);
+ void odin_menu_mouse_leave(struct sway_seat *seat);
  struct wlr_surface;
  enum odin_stream_kind { ODIN_BUTTON, ODIN_GESTURE, ODIN_TOUCH };
  enum odin_edge { ODIN_BEGIN, ODIN_UPDATE, ODIN_END };
 +// Side-effect-free; color selection must not route input or revoke a grant.
 +bool odin_menu_active(void);
 +struct sway_layer_surface *odin_menu_candidate(void);
++struct sway_output;
++// Borrowed roots for the immediate scene build only, no input side effects.
++bool odin_menu_glass_surfaces(struct sway_output *output,
++	struct wlr_surface **game, struct wlr_surface **menu);
  bool odin_menu_shields(struct sway_seat *seat);
  bool odin_menu_accepts(struct sway_seat *seat, struct wlr_surface *surface);
  bool odin_menu_default_op(struct sway_seat *seat);
+ bool odin_menu_axis(struct sway_seat *seat, struct wlr_pointer_axis_event *event);
+ bool odin_menu_pointer_drain(struct sway_seat *seat, struct wlr_input_device *device);
+ bool odin_menu_input(struct sway_seat *seat, struct wlr_input_device *device,
+ 		enum odin_stream_kind kind, uint32_t code, enum odin_edge edge);
+ bool odin_menu_touch(struct sway_seat *seat, struct wlr_input_device *device,
+ 		int32_t id, enum odin_edge edge, bool cancel, uint32_t time, double x, double y);
+ bool odin_menu_defer_tablet(struct sway_seat_device *dev);
+ void odin_menu_forget_device(struct sway_seat_device *dev);
+ void odin_menu_forget_seat(struct sway_seat *seat);
 diff --git a/sway/odin_menu.c b/sway/odin_menu.c
 --- a/sway/odin_menu.c
 +++ b/sway/odin_menu.c
-@@ -15,6 +15,7 @@
+@@ -6,24 +6,25 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ #include <wlr/types/wlr_cursor.h>
+ #include <wlr/types/wlr_pointer.h>
+ #include <wlr/types/wlr_input_method_v2.h>
+ #include <wlr/types/wlr_keyboard.h>
+ #include <wlr/types/wlr_xdg_shell.h>
  #include "aurora-odin-menu-v1-protocol.h"
  #include "log.h"
  #include "sway/odin_menu.h"
@@ -1774,7 +1951,25 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
  #include "sway/input/cursor.h"
  #include "sway/input/input-manager.h"
  #include "sway/input/keyboard.h"
-@@ -306,6 +307,8 @@
+ #include "sway/layers.h"
+ #include "sway/output.h"
+ #include "sway/server.h"
+ #include "sway/tree/workspace.h"
+ 
+ static struct stat launcher;
+ static bool enabled;
+ 
+ struct navigation {
+@@ -297,24 +298,26 @@
+ 		wlr_seat_client_for_wl_client(seat, wl_resource_get_client(nav->resource));
+ 	if (client) {
+ 		wlr_seat_touch_notify_cancel(seat, client);
+ 	}
+ }
+ 
+ static void finish(struct navigation *nav, bool revoke) {
+ 	if (active != nav) {
+ 		return;
  	}
  	odin_menu_mouse_leave(nav->seat);
  	active = NULL;
@@ -1783,7 +1978,25 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
  	cancel_touch(nav);
  	wl_list_remove(&nav->game_destroy.link);
  	nav->game = NULL;
-@@ -341,6 +344,7 @@
+ 	wl_list_remove(&nav->focus.link);
+ 	wl_list_remove(&nav->destroy.link);
+ 	if (revoke && !nav->revoked) {
+ 		aurora_odin_menu_v1_send_revoked(nav->resource);
+ 	}
+ 	if (!nav->seat_dying) {
+ 		struct sway_seat_device *dev;
+ 		wl_list_for_each(dev, &nav->seat->devices, link) {
+ 			if (dev->odin_tablet_deferred) {
+@@ -332,38 +335,81 @@
+ 
+ static void lose_game(struct wl_listener *listener, void *data) {
+ 	struct navigation *nav = wl_container_of(listener, nav, game_destroy);
+ 	finish(nav, true);
+ }
+ 
+ static void lose_seat(struct wl_listener *listener, void *data) {
+ 	struct navigation *nav = wl_container_of(listener, nav, destroy);
+ 	finish(nav, true);
  }
  
  void odin_menu_end(struct sway_layer_surface *layer) {
@@ -1791,10 +2004,51 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
  	if (active && active->layer == layer) {
  		finish(active, false);
  	}
-@@ -355,6 +359,14 @@
+ }
+ 
+ // If a grant becomes unusable, stop sending immediately. While the layer
+ // is closing, do not reroute its keys to the still focused game.
+ static void revoke_menu(void) {
+ 	if (!active->revoked) {
+ 		active->revoked = true;
++		// Retire an already painted glass frame even before the layer unmaps.
++		struct sway_output *output = active->layer->output;
++		if (output && output->odin_menu_glass_selected) {
++			wlr_output_schedule_frame(output->wlr_output);
++		}
+ 		odin_menu_mouse_leave(active->seat);
  		cancel_touch(active);
  		aurora_odin_menu_v1_send_revoked(active->resource);
  	}
++}
++
++// This is not a new grant. Recheck current authority without routing an
++// input event or retaining either borrowed root beyond the next scene build.
++bool odin_menu_glass_surfaces(struct sway_output *output,
++		struct wlr_surface **game, struct wlr_surface **menu) {
++	*game = *menu = NULL;
++	struct navigation *nav = active;
++	if (!nav || !nav->used || !nav->mapped || nav->revoked ||
++			!nav->resource || !nav->game || !nav->game->resource ||
++			!nav->layer || nav->layer->output != output ||
++			!nav->layer->layer_surface || !nav->seat || !server.input) {
++		return false;
++	}
++	struct wlr_layer_surface_v1 *ls = nav->layer->layer_surface;
++	struct wlr_surface *front = ls->surface;
++	struct wl_client *client = wl_resource_get_client(nav->resource);
++	if (!front || !front->resource || !front->mapped || front == nav->game ||
++			wlr_surface_get_root_surface(front) != front ||
++			wlr_surface_get_root_surface(nav->game) != nav->game ||
++			wl_resource_get_client(front->resource) != client ||
++			peer(client) != nav->owner || !odin_menu_trusted(client) ||
++			ls->current.keyboard_interactive != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE ||
++			ineligible(nav) || !in_scope(nav)) {
++		return false;
++	}
++	*game = nav->game;
++	*menu = front;
++	return true;
 +}
 +
 +struct sway_layer_surface *odin_menu_candidate(void) {
@@ -1806,7 +2060,25 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
  }
  
  bool odin_menu_shields(struct sway_seat *seat) {
-@@ -818,6 +830,15 @@
+ 	if (!active || active->seat != seat) {
+ 		return false;
+ 	}
+ 	if (server.session_lock.lock || seat->focused_layer ||
+ 			seat->wlr_seat->keyboard_state.focused_surface != active->game) {
+ 		finish(active, true);
+ 		return false; // never steal fresh input from the lock or a different seat owner
+ 	}
+ 	return true;
+@@ -809,24 +855,33 @@
+ 		goto deny;
+ 	}
+ 	nav->seat->odin_check_drain = false; // all_up proved there are no tails
+ 	nav->game_destroy.notify = lose_game;
+ 	wl_signal_add(&nav->game->events.destroy, &nav->game_destroy);
+ 	nav->focus.notify = lose_focus;
+ 	nav->destroy.notify = lose_seat;
+ 	wl_signal_add(&nav->seat->wlr_seat->keyboard_state.events.focus_change, &nav->focus);
+ 	wl_signal_add(&nav->seat->wlr_seat->events.destroy, &nav->destroy);
  	nav->locked_at_acquire = nav->seat->cursor->active_constraint != NULL;
  	active = nav;
  	nav->used = true;
@@ -1822,6 +2094,15 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
  	aurora_odin_menu_v1_send_granted(resource);
  	return;
  deny:
+ 	nav->used = true;
+ 	if (reason) {
+ 		sway_log(SWAY_ERROR, "odin-menu: acquire denied (%s)", reason);
+ 	}
+ 	aurora_odin_menu_v1_send_denied(resource);
+ }
+ 
+ static void destroy_request(struct wl_client *client, struct wl_resource *resource) {
+ 	wl_resource_destroy(resource);
 diff --git a/sway/tree/output.c b/sway/tree/output.c
 --- a/sway/tree/output.c
 +++ b/sway/tree/output.c

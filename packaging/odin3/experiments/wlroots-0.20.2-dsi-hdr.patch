@@ -1920,7 +1920,16 @@ diff --git a/include/render/color.h b/include/render/color.h
 diff --git a/include/render/vulkan.h b/include/render/vulkan.h
 --- a/include/render/vulkan.h
 +++ b/include/render/vulkan.h
-@@ -161,6 +161,7 @@
+@@ -152,24 +152,25 @@
+ 
+ 	struct wl_list link; // struct wlr_vk_renderer.pipeline_layouts
+ };
+ 
+ // Constants used to pick the color transform for the texture drawing
+ // fragment shader. Must match those in shaders/texture.frag
+ enum wlr_vk_texture_transform {
+ 	WLR_VK_TEXTURE_TRANSFORM_IDENTITY = 0,
+ 	WLR_VK_TEXTURE_TRANSFORM_SRGB = 1,
  	WLR_VK_TEXTURE_TRANSFORM_ST2084_PQ = 2,
  	WLR_VK_TEXTURE_TRANSFORM_GAMMA22 = 3,
  	WLR_VK_TEXTURE_TRANSFORM_BT1886 = 4,
@@ -1928,6 +1937,41 @@ diff --git a/include/render/vulkan.h b/include/render/vulkan.h
  };
  
  enum wlr_vk_shader_source {
+ 	WLR_VK_SHADER_SOURCE_TEXTURE,
+ 	WLR_VK_SHADER_SOURCE_SINGLE_COLOR,
+ };
+ 
+ // Constants used to pick the color transform for the blend-to-output
+ // fragment shader. Must match those in shaders/output.frag
+ enum wlr_vk_output_transform {
+ 	WLR_VK_OUTPUT_TRANSFORM_IDENTITY = 0,
+ 	WLR_VK_OUTPUT_TRANSFORM_INVERSE_SRGB = 1,
+@@ -177,24 +178,25 @@
+ 	WLR_VK_OUTPUT_TRANSFORM_LUT3D = 3,
+ 	WLR_VK_OUTPUT_TRANSFORM_INVERSE_GAMMA22 = 4,
+ 	WLR_VK_OUTPUT_TRANSFORM_INVERSE_BT1886 = 5,
+ };
+ 
+ struct wlr_vk_pipeline_key {
+ 	struct wlr_vk_pipeline_layout_key layout;
+ 	enum wlr_vk_shader_source source;
+ 	enum wlr_render_blend_mode blend_mode;
+ 
+ 	// only used if source is texture
+ 	enum wlr_vk_texture_transform texture_transform;
++	bool odin_menu_glass;
+ };
+ 
+ struct wlr_vk_pipeline {
+ 	struct wlr_vk_pipeline_key key;
+ 
+ 	VkPipeline vk;
+ 	const struct wlr_vk_pipeline_layout *layout;
+ 	struct wlr_vk_render_format_setup *setup;
+ 	struct wl_list link; // struct wlr_vk_render_format_setup
+ };
+ 
+ // For each format we want to render, we need a separate renderpass
 diff --git a/include/types/odin_native_source.h b/include/types/odin_native_source.h
 new file mode 100644
 --- /dev/null
@@ -2057,7 +2101,16 @@ diff --git a/include/wlr/types/wlr_output.h b/include/wlr/types/wlr_output.h
 diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
 --- a/include/wlr/types/wlr_scene.h
 +++ b/include/wlr/types/wlr_scene.h
-@@ -117,6 +117,9 @@
+@@ -108,42 +108,46 @@
+ 	bool restack_xwayland_surfaces;
+ 
+ 	struct {
+ 		struct wl_listener linux_dmabuf_v1_destroy;
+ 		struct wl_listener gamma_control_manager_v1_destroy;
+ 		struct wl_listener gamma_control_manager_v1_set_gamma;
+ 		struct wl_listener color_manager_v1_destroy;
+ 
+ 		enum wlr_scene_debug_damage_option debug_damage_option;
  		bool direct_scanout;
  		bool calculate_visibility;
  		bool highlight_transparent_region;
@@ -2067,7 +2120,18 @@ diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
  	} WLR_PRIVATE;
  };
  
-@@ -135,6 +138,7 @@
+ /** A scene-graph node displaying a single surface. */
+ struct wlr_scene_surface {
+ 	struct wlr_scene_buffer *buffer;
+ 	struct wlr_surface *surface;
+ 
+ 	struct {
+ 		struct wlr_box clip;
+ 
+ 		struct wlr_addon addon;
+ 
+ 		struct wl_listener outputs_update;
+ 		struct wl_listener output_sample;
  		struct wl_listener frame_done;
  		struct wl_listener surface_destroy;
  		struct wl_listener surface_commit;
@@ -2075,16 +2139,53 @@ diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
  	} WLR_PRIVATE;
  };
  
-@@ -270,6 +274,8 @@
+ /** A scene-graph node displaying a solid-colored rectangle */
+ struct wlr_scene_rect {
+ 	struct wlr_scene_node node;
+ 	int width, height;
+ 	float color[4];
+ };
+ 
+ struct wlr_scene_outputs_update_event {
+ 	struct wlr_scene_output **active;
+@@ -261,24 +265,27 @@
+ 		struct wl_listener output_commit;
+ 		struct wl_listener output_damage;
+ 		struct wl_listener output_needs_frame;
+ 
+ 		struct wl_list damage_highlight_regions;
+ 
+ 		struct wl_array render_list;
+ 
+ 		struct wlr_drm_syncobj_timeline *in_timeline;
  		uint64_t in_point;
  		struct wlr_drm_syncobj_timeline *out_timeline;
  		uint64_t out_point;
 +		bool odin_hdr_had_base;
++		bool odin_menu_glass_had_base;
 +		uint32_t odin_native_last_flag;
  	} WLR_PRIVATE;
  };
  
-@@ -597,6 +603,19 @@
+ struct wlr_scene_timer {
+ 	int64_t pre_render_duration;
+ 	struct wlr_render_timer *render_timer;
+ };
+ 
+ /** A layer shell scene helper */
+ struct wlr_scene_layer_surface_v1 {
+ 	struct wlr_scene_tree *tree;
+ 	struct wlr_layer_surface_v1 *layer_surface;
+@@ -588,24 +595,40 @@
+ /**
+  * Destroy a scene-graph output.
+  */
+ void wlr_scene_output_destroy(struct wlr_scene_output *scene_output);
+ /**
+  * Set the output's position in the scene-graph.
+  */
+ void wlr_scene_output_set_position(struct wlr_scene_output *scene_output,
+ 	int lx, int ly);
  
  struct wlr_scene_output_state_options {
  	struct wlr_scene_timer *timer;
@@ -2094,6 +2195,9 @@ diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
 +	 * The compositor must damage/schedule output on eligibility changes.
 +	 * Never use a client title, app_id or fullscreen alone as authorization. */
 +	struct wlr_surface *odin_native_game_surface;
++	// Both exact roots are borrowed only for this build; either NULL disables glass.
++	struct wlr_surface *odin_menu_glass_game;
++	struct wlr_surface *odin_menu_glass_menu;
 +	// Explicit per-launch user selection only; NULL current description
 +	// is not proof of SDR or HDR. The default (false) never infers a tag.
 +	bool odin_native_untagged_sdr;
@@ -2104,10 +2208,28 @@ diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
  
  	/**
  	 * Color transform to apply before the output's color transform. Cannot be
+ 	 * used when the output has a non-NULL image description set.
+ 	 */
+ 	struct wlr_color_transform *color_transform;
+ 
+ 	/**
+ 	 * Allows use of a custom swapchain. This can be useful when trying out an
+ 	 * output configuration. The swapchain dimensions must match the respective
+ 	 * wlr_output_state or output size if not specified.
+ 	 */
 diff --git a/render/vulkan/pass.c b/render/vulkan/pass.c
 --- a/render/vulkan/pass.c
 +++ b/render/vulkan/pass.c
-@@ -835,7 +835,9 @@
+@@ -826,25 +826,27 @@
+ 			src_box.height / options->texture->height,
+ 		},
+ 	};
+ 	encode_proj_matrix(matrix, vert_pcr_data.mat4);
+ 
+ 	enum wlr_color_transfer_function tf = options->transfer_function;
+ 	if (tf == 0) {
+ 		tf = WLR_COLOR_TRANSFER_FUNCTION_GAMMA22;
+ 	}
  
  	bool srgb_image_view = false;
  	enum wlr_vk_texture_transform tex_transform = 0;
@@ -2118,10 +2240,83 @@ diff --git a/render/vulkan/pass.c b/render/vulkan/pass.c
  	case WLR_COLOR_TRANSFER_FUNCTION_SRGB:
  		if (texture->using_mutable_srgb) {
  			tex_transform = WLR_VK_TEXTURE_TRANSFORM_IDENTITY;
+ 			srgb_image_view = true;
+ 		} else {
+ 			tex_transform = WLR_VK_TEXTURE_TRANSFORM_SRGB;
+ 		}
+ 		break;
+ 	case WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR:
+ 		tex_transform = WLR_VK_TEXTURE_TRANSFORM_IDENTITY;
+ 		break;
+ 	case WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ:
+@@ -860,37 +862,45 @@
+ 
+ 	enum wlr_color_encoding color_encoding = options->color_encoding;
+ 	bool is_ycbcr = vulkan_format_is_ycbcr(texture->format);
+ 	if (is_ycbcr && color_encoding == WLR_COLOR_ENCODING_NONE) {
+ 		color_encoding = WLR_COLOR_ENCODING_BT601;
+ 	}
+ 
+ 	enum wlr_color_range color_range = options->color_range;
+ 	if (is_ycbcr && color_range == WLR_COLOR_RANGE_NONE) {
+ 		color_range = WLR_COLOR_RANGE_LIMITED;
+ 	}
+ 
++	// Even a caller-supplied opt-in must describe the complete current RGB
++	// texture. A cropped, non-SDR, or YCbCr view follows the normal path.
++	bool glass = options->odin_menu_glass && !is_ycbcr && alpha == 1.0f &&
++		(tf == WLR_COLOR_TRANSFER_FUNCTION_GAMMA22 || tf == WLR_COLOR_TRANSFER_FUNCTION_SRGB) &&
++		src_box.x == 0 && src_box.y == 0 &&
++		src_box.width == options->texture->width &&
++		src_box.height == options->texture->height;
+ 	struct wlr_vk_pipeline *pipe = setup_get_or_create_pipeline(
+ 		pass->render_setup,
+ 		&(struct wlr_vk_pipeline_key) {
+ 			.source = WLR_VK_SHADER_SOURCE_TEXTURE,
+ 			.layout = {
+ 				.ycbcr = {
+ 					.format = is_ycbcr ? texture->format : NULL,
+ 					.encoding = color_encoding,
+ 					.range = color_range,
+ 				},
+-				.filter_mode = options->filter_mode,
++				.filter_mode = glass ? WLR_SCALE_FILTER_NEAREST : options->filter_mode,
+ 			},
+ 			.texture_transform = tex_transform,
++			.odin_menu_glass = glass,
+ 			.blend_mode = !texture->has_alpha && alpha == 1.0 ?
+ 				WLR_RENDER_BLEND_MODE_NONE : options->blend_mode,
+ 		});
+ 	if (!pipe) {
+ 		pass->failed = true;
+ 		return;
+ 	}
+ 
+ 	struct wlr_vk_texture_view *view =
+ 		vulkan_texture_get_or_create_view(texture, pipe->layout, srgb_image_view);
+ 	if (!view) {
+ 		pass->failed = true;
 diff --git a/render/vulkan/shaders/texture.frag b/render/vulkan/shaders/texture.frag
 --- a/render/vulkan/shaders/texture.frag
 +++ b/render/vulkan/shaders/texture.frag
-@@ -20,6 +20,23 @@
+@@ -4,31 +4,49 @@
+ 
+ layout(location = 0) in vec2 uv;
+ layout(location = 0) out vec4 out_color;
+ 
+ // struct wlr_vk_frag_texture_pcr_data
+ layout(push_constant, row_major) uniform UBO {
+ 	layout(offset = 80) mat4 matrix;
+ 	float alpha;
+ 	float luminance_multiplier;
+ } data;
+ 
+ layout (constant_id = 0) const int TEXTURE_TRANSFORM = 0;
++layout (constant_id = 1) const int ODIN_MENU_GLASS = 0;
+ 
+ // Matches enum wlr_vk_texture_transform
+ #define TEXTURE_TRANSFORM_IDENTITY 0
+ #define TEXTURE_TRANSFORM_SRGB 1
  #define TEXTURE_TRANSFORM_ST2084_PQ 2
  #define TEXTURE_TRANSFORM_GAMMA22 3
  #define TEXTURE_TRANSFORM_BT1886 4
@@ -2145,7 +2340,47 @@ diff --git a/render/vulkan/shaders/texture.frag b/render/vulkan/shaders/texture.
  
  float srgb_channel_to_linear(float x) {
  	return mix(x / 12.92,
-@@ -78,6 +95,8 @@
+ 		pow((x + 0.055) / 1.055, 2.4),
+ 		x > 0.04045);
+ }
+ 
+ vec3 srgb_color_to_linear(vec3 color) {
+ 	return vec3(
+ 		srgb_channel_to_linear(color.r),
+ 		srgb_channel_to_linear(color.g),
+ 		srgb_channel_to_linear(color.b)
+@@ -48,46 +66,68 @@
+ 
+ vec3 bt1886_color_to_linear(vec3 color) {
+ 	float Lmin = 0.01;
+ 	float Lmax = 100.0;
+ 	float lb = pow(Lmin, 1.0 / 2.4);
+ 	float lw = pow(Lmax, 1.0 / 2.4);
+ 	float a  = pow(lw - lb, 2.4);
+ 	float b  = lb / (lw - lb);
+ 	vec3 L = a * pow(color + vec3(b), vec3(2.4));
+ 	return (L - Lmin) / (Lmax - Lmin);
+ }
+ 
+-void main() {
+-	vec4 in_color = textureLod(tex, uv, 0);
++vec4 odin_texture_linear(vec4 in_color) {
+ 
+ 	// Convert from pre-multiplied alpha to straight alpha
+ 	float alpha = in_color.a;
+ 	vec3 rgb;
+ 	if (alpha == 0) {
+ 		rgb = vec3(0);
+ 	} else {
+ 		rgb = in_color.rgb / alpha;
+ 	}
+ 
+ 	if (TEXTURE_TRANSFORM != TEXTURE_TRANSFORM_IDENTITY) {
+ 		rgb = max(rgb, vec3(0));
+ 	}
+ 	if (TEXTURE_TRANSFORM == TEXTURE_TRANSFORM_SRGB) {
+ 		rgb = srgb_color_to_linear(rgb);
+ 	} else if (TEXTURE_TRANSFORM == TEXTURE_TRANSFORM_ST2084_PQ) {
  		rgb = pq_color_to_linear(rgb);
  	} else if (TEXTURE_TRANSFORM == TEXTURE_TRANSFORM_GAMMA22) {
  		rgb = pow(rgb, vec3(2.2));
@@ -2154,6 +2389,39 @@ diff --git a/render/vulkan/shaders/texture.frag b/render/vulkan/shaders/texture.
  	} else if (TEXTURE_TRANSFORM == TEXTURE_TRANSFORM_BT1886) {
  		rgb = bt1886_color_to_linear(rgb);
  	}
+ 
+ 	rgb *= data.luminance_multiplier;
+ 
+ 	rgb = mat3(data.matrix) * rgb;
+ 
+ 	// Back to pre-multiplied alpha
+-	out_color = vec4(rgb * alpha, alpha);
++	return vec4(rgb * alpha, alpha);
++}
+ 
+-	out_color *= data.alpha;
++void main() {
++	if (ODIN_MENU_GLASS == 0) {
++		out_color = odin_texture_linear(textureLod(tex, uv, 0)) * data.alpha;
++		return;
++	}
++	// The current full game texture only: symmetric separable Gaussian
++	// product in one pass, normalized in linear premultiplied light.
++	// Screen derivatives include the actual viewport scale and rotation.
++	const float weights[5] = float[5](1.0, 4.0, 6.0, 4.0, 1.0);
++	vec2 dx = 4.0 * dFdx(uv);
++	vec2 dy = 4.0 * dFdy(uv);
++	vec2 edge = 0.5 / vec2(textureSize(tex, 0));
++	vec4 sum = vec4(0.0);
++	for (int y = -2; y <= 2; y++) {
++		for (int x = -2; x <= 2; x++) {
++			vec2 tap = clamp(uv + float(x) * dx + float(y) * dy, edge, vec2(1.0) - edge);
++			sum += odin_texture_linear(textureLod(tex, tap, 0)) *
++				(weights[x + 2] * weights[y + 2]);
++		}
++	}
++	out_color = (sum / 256.0) * data.alpha;
+ }
 diff --git a/tests/odin-dsi-hdr-policy.c b/tests/odin-dsi-hdr-policy.c
 new file mode 100644
 --- /dev/null
@@ -2406,7 +2674,16 @@ diff --git a/types/scene/surface.c b/types/scene/surface.c
 diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
 --- a/types/scene/wlr_scene.c
 +++ b/types/scene/wlr_scene.c
-@@ -17,12 +17,19 @@
+@@ -8,30 +8,37 @@
+ #include <wlr/types/wlr_color_management_v1.h>
+ #include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_damage_ring.h>
+ #include <wlr/types/wlr_gamma_control_v1.h>
+ #include <wlr/types/wlr_linux_dmabuf_v1.h>
+ #include <wlr/types/wlr_presentation_time.h>
+ #include <wlr/types/wlr_scene.h>
+ #include <wlr/util/log.h>
+ #include <wlr/util/region.h>
  #include <wlr/util/transform.h>
  #include "render/color.h"
  #include "types/wlr_output.h"
@@ -2426,21 +2703,121 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  
  #if WLR_HAS_XWAYLAND
  #include <wlr/xwayland/xwayland.h>
-@@ -329,6 +336,10 @@
+ #endif
+ 
+ #define DMABUF_FEEDBACK_DEBOUNCE_FRAMES  30
+ #define HIGHLIGHT_DAMAGE_FADEOUT_TIME   250
+ 
+ struct wlr_scene_tree *wlr_scene_tree_from_node(struct wlr_scene_node *node) {
+ 	assert(node->type == WLR_SCENE_NODE_TREE);
+ 	struct wlr_scene_tree *tree = wl_container_of(node, tree, node);
+ 	return tree;
+@@ -320,24 +327,29 @@
+ 	if (round_up && floor(scale) != scale) {
+ 		wlr_region_expand(region, region, 1);
+ 	}
+ }
+ 
+ struct render_data {
+ 	enum wl_output_transform transform;
+ 	float scale;
+ 	struct wlr_box logical;
  	int trans_width, trans_height;
  
  	struct wlr_scene_output *output;
 +	struct wlr_scene_node *odin_hdr_base; // non-owning within this render pass
++	struct wlr_scene_node *odin_menu_glass_base; // same current render list only
 +	enum odin_native_kind odin_scanout_source; // real, verified source, independent of the LUT
 +	uint32_t odin_native_flag; // output LUT for the sole verified direct-scanout entry
 +	uint64_t odin_native_g22_revision;
  
  	struct wlr_render_pass *render_pass;
  	pixman_region32_t damage;
-@@ -1443,6 +1454,129 @@
+ };
+ 
+ static void logical_to_buffer_coords(pixman_region32_t *region, const struct render_data *data,
+ 		bool round_up) {
+ 	enum wl_output_transform transform = wlr_output_transform_invert(data->transform);
+ 	scale_region(region, data->scale, round_up);
+ 	wlr_region_transform(region, region, transform, data->trans_width, data->trans_height);
+ }
+ 
+@@ -1434,24 +1446,210 @@
+ 		return data.node;
+ 	}
+ 
+ 	return NULL;
+ }
+ 
+ struct render_list_entry {
+ 	struct wlr_scene_node *node;
+ 	bool highlight_transparent_region;
  	int x, y;
  };
  
++// The render list is top-to-bottom; normal scene drawing below is reversed.
++// Require two real root buffers, no foreign windows, popups or scene ambiguity.
++static struct wlr_scene_node *odin_menu_glass_base(const struct render_data *data,
++		struct render_list_entry *list, int count,
++		struct wlr_surface *game, struct wlr_surface *menu) {
++#if WLR_HAS_DRM_BACKEND && WLR_HAS_VULKAN_RENDERER
++	if (!game || !menu || game == menu || count != 2 ||
++			!wlr_renderer_is_vk(data->output->output->renderer) ||
++			!game->mapped || !menu->mapped || !game->resource || !menu->resource ||
++			wlr_surface_get_root_surface(game) != game ||
++			wlr_surface_get_root_surface(menu) != menu ||
++			wl_resource_get_client(game->resource) == wl_resource_get_client(menu->resource)) {
++		return NULL;
++	}
++	if (list[0].node->type != WLR_SCENE_NODE_BUFFER ||
++			list[1].node->type != WLR_SCENE_NODE_BUFFER) {
++		return NULL;
++	}
++	struct wlr_scene_buffer *front = wlr_scene_buffer_from_node(list[0].node);
++	struct wlr_scene_buffer *back = wlr_scene_buffer_from_node(list[1].node);
++	struct wlr_scene_surface *front_surface = wlr_scene_surface_try_from_buffer(front);
++	struct wlr_scene_surface *back_surface = wlr_scene_surface_try_from_buffer(back);
++	if (!front_surface || front_surface->surface != menu ||
++			!back_surface || back_surface->surface != game ||
++			!front->buffer || !back->buffer || front->is_single_pixel_buffer ||
++			back->is_single_pixel_buffer || back->opacity != 1.0f ||
++			back->primary_output != data->output ||
++			front->primary_output != data->output ||
++			back->primaries != WLR_COLOR_NAMED_PRIMARIES_SRGB ||
++			(back->transfer_function != WLR_COLOR_TRANSFER_FUNCTION_GAMMA22 &&
++			 back->transfer_function != WLR_COLOR_TRANSFER_FUNCTION_SRGB)) {
++		return NULL;
++	}
++	if (!((back->color_encoding == WLR_COLOR_ENCODING_NONE &&
++			back->color_range == WLR_COLOR_RANGE_NONE) ||
++			(back->color_encoding == WLR_COLOR_ENCODING_IDENTITY &&
++			back->color_range == WLR_COLOR_RANGE_FULL))) {
++		return NULL;
++	}
++	int width, height;
++	scene_node_get_size(list[1].node, &width, &height);
++	pixman_box32_t box = {0, 0, width, height};
++	if (width <= 0 || height <= 0 || width != data->logical.width ||
++			height != data->logical.height ||
++			list[1].x != data->logical.x || list[1].y != data->logical.y ||
++			(!back->buffer_is_opaque &&
++			 pixman_region32_contains_rectangle(&back->opaque_region, &box) != PIXMAN_REGION_IN)) {
++		return NULL;
++	}
++	struct wlr_fbox whole = {0, 0, back->buffer->width, back->buffer->height};
++	struct wlr_dmabuf_attributes fb;
++	if (whole.width <= 0 || whole.height <= 0 ||
++			(!wlr_fbox_empty(&back->src_box) && !wlr_fbox_equal(&back->src_box, &whole)) ||
++			!wlr_buffer_get_dmabuf(back->buffer, &fb) ||
++			(fb.format != DRM_FORMAT_XRGB8888 && fb.format != DRM_FORMAT_ARGB8888)) {
++		return NULL;
++	}
++	return list[1].node;
++#else
++	return NULL;
++#endif
++}
++
 +// Only one full-output, opaque, explicitly tagged SDR client may be converted.
 +static struct wlr_scene_node *odin_hdr_base(const struct render_data *data,
 +		struct render_list_entry *list, int count, const struct wlr_output_state *state) {
@@ -2567,7 +2944,25 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  static float get_luminance_multiplier(const struct wlr_color_luminances *src_lum,
  		const struct wlr_color_luminances *dst_lum) {
  	return (dst_lum->reference / src_lum->reference) * (src_lum->max / dst_lum->max);
-@@ -1537,6 +1671,13 @@
+ }
+ 
+ static void scene_entry_render(struct render_list_entry *entry, const struct render_data *data) {
+ 	struct wlr_scene_node *node = entry->node;
+ 
+ 	pixman_region32_t render_region;
+ 	pixman_region32_init(&render_region);
+ 	pixman_region32_copy(&render_region, &node->visible);
+ 	pixman_region32_translate(&render_region, -data->logical.x, -data->logical.y);
+@@ -1528,37 +1726,45 @@
+ 
+ 		struct wlr_color_primaries primaries = {0};
+ 		if (scene_buffer->primaries != 0) {
+ 			wlr_color_primaries_from_named(&primaries, scene_buffer->primaries);
+ 		}
+ 
+ 		struct wlr_color_luminances src_lum, srgb_lum;
+ 		wlr_color_transfer_function_get_default_luminance(
+ 			scene_buffer->transfer_function, &src_lum);
  		wlr_color_transfer_function_get_default_luminance(
  			WLR_COLOR_TRANSFER_FUNCTION_SRGB, &srgb_lum);
  		float luminance_multiplier = get_luminance_multiplier(&src_lum, &srgb_lum);
@@ -2581,7 +2976,13 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  
  		wlr_render_pass_add_texture(data->render_pass, &(struct wlr_render_texture_options) {
  			.texture = texture,
-@@ -1549,7 +1690,7 @@
++			.odin_menu_glass = data->odin_menu_glass_base == node,
+ 			.src_box = scene_buffer->src_box,
+ 			.dst_box = dst_box,
+ 			.transform = transform,
+ 			.clip = &render_region,
+ 			.alpha = &scene_buffer->opacity,
+ 			.filter_mode = scene_buffer->filter_mode,
  			.blend_mode = !data->output->scene->calculate_visibility ||
  					!pixman_region32_empty(&opaque) ?
  				WLR_RENDER_BLEND_MODE_PREMULTIPLIED : WLR_RENDER_BLEND_MODE_NONE,
@@ -2590,7 +2991,26 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  			.primaries = scene_buffer->primaries != 0 ? &primaries : NULL,
  			.color_encoding = scene_buffer->color_encoding,
  			.color_range = scene_buffer->color_range,
-@@ -1704,9 +1845,31 @@
+ 			.luminance_multiplier = &luminance_multiplier,
+ 			.wait_timeline = scene_buffer->wait_timeline,
+ 			.wait_point = scene_buffer->wait_point,
+ 		});
+ 
+ 		struct wlr_scene_output_sample_event sample_event = {
+ 			.output = data->output,
+ 			.direct_scanout = false,
+ 			.release_timeline = data->output->in_timeline,
+@@ -1694,28 +1900,50 @@
+ 	scene_output_damage_whole(scene_output);
+ 
+ 	scene_node_output_update(&scene_output->scene->tree.node,
+ 			&scene_output->scene->outputs, NULL, force_update ? scene_output : NULL);
+ }
+ 
+ static void scene_output_handle_commit(struct wl_listener *listener, void *data) {
+ 	struct wlr_scene_output *scene_output = wl_container_of(listener,
+ 		scene_output, output_commit);
+ 	struct wlr_output_event_commit *event = data;
  	const struct wlr_output_state *state = event->state;
  
 +	// No TEST_ONLY or failed commit reaches this event. Retain a request
@@ -2622,7 +3042,25 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  		if (state->committed & WLR_OUTPUT_STATE_DAMAGE) {
  			pixman_region32_subtract(&scene_output->pending_commit_damage,
  				&scene_output->pending_commit_damage, &state->damage);
-@@ -2149,7 +2312,8 @@
+ 		} else {
+ 			pixman_region32_fini(&scene_output->pending_commit_damage);
+ 			pixman_region32_init(&scene_output->pending_commit_damage);
+ 		}
+ 	}
+ 
+ 	bool force_update = state->committed & (
+ 		WLR_OUTPUT_STATE_TRANSFORM |
+ 		WLR_OUTPUT_STATE_SCALE |
+@@ -2140,25 +2368,26 @@
+ 		wlr_output_effective_resolution(scene_output->output, &out_w, &out_h);
+ 		bool covers_output = width == out_w && height == out_h;
+ 		if (!buffer->buffer_is_opaque && !covers_output &&
+ 				pixman_region32_contains_rectangle(&buffer->opaque_region, &rect) != PIXMAN_REGION_IN) {
+ 			return SCANOUT_INELIGIBLE;
+ 		}
+ #else
+ 		return SCANOUT_INELIGIBLE;
+ #endif
  	}
  
  	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
@@ -2632,7 +3070,25 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  		return SCANOUT_INELIGIBLE;
  	}
  
-@@ -2200,6 +2364,9 @@
+ 	bool is_color_repr_none = buffer->color_encoding == WLR_COLOR_ENCODING_NONE &&
+ 			buffer->color_range == WLR_COLOR_RANGE_NONE;
+ 	bool is_color_repr_identity_full = buffer->color_encoding == WLR_COLOR_ENCODING_IDENTITY &&
+ 			buffer->color_range == WLR_COLOR_RANGE_FULL;
+ 
+ 	if (!(is_color_repr_none || is_color_repr_identity_full)) {
+ 		return SCANOUT_INELIGIBLE;
+ 	}
+ 
+@@ -2191,24 +2420,27 @@
+ 	pending.buffer_dst_box.y = entry->y - scene_output->y;
+ 
+ 	scene_node_get_size(node, &pending.buffer_dst_box.width, &pending.buffer_dst_box.height);
+ 	transform_output_box(&pending.buffer_dst_box, data);
+ 
+ 	struct wlr_buffer *wlr_buffer = buffer->buffer;
+ 	struct wlr_client_buffer *client_buffer = wlr_client_buffer_get(wlr_buffer);
+ 	if (client_buffer != NULL && client_buffer->source != NULL && client_buffer->source->n_locks > 0) {
+ 		wlr_buffer = client_buffer->source;
  	}
  
  	wlr_output_state_set_buffer(&pending, wlr_buffer);
@@ -2642,7 +3098,25 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  	if (odin_rotation) {
  		// transform_output_box already produced the physical KMS rectangle.
  		// Accept native 1:1 and TEST_ONLY-validated hardware-scaled
-@@ -2458,6 +2625,49 @@
+ 		// fullscreen quarter turns within SM8750 msm_dpu inline-rotation
+ 		// height limits (pre-rotation height <= 1088).
+ 		const struct wlr_box *dst = &pending.buffer_dst_box;
+ 		if (dst->x || dst->y || dst->width != scene_output->output->width ||
+ 				dst->height != scene_output->output->height ||
+ 				wlr_buffer->width <= 0 || wlr_buffer->height <= 0 ||
+ 				wlr_buffer->height > 1088 || wlr_buffer->width > dst->height) {
+ 			wlr_output_state_finish(&pending);
+ 			return SCANOUT_INELIGIBLE;
+@@ -2449,24 +2681,89 @@
+ 		.calculate_visibility = scene_output->scene->calculate_visibility,
+ 		.highlight_transparent_region = scene_output->scene->highlight_transparent_region,
+ 		.fractional_scale = floor(render_data.scale) != render_data.scale,
+ 	};
+ 
+ 	list_con.render_list->size = 0;
+ 	scene_nodes_in_box(&scene_output->scene->tree.node, &list_con.box,
+ 		construct_render_list_iterator, &list_con);
+ 	array_realloc(list_con.render_list, list_con.render_list->size);
  
  	struct render_list_entry *list_data = list_con.render_list->data;
  	int list_len = list_con.render_list->size / sizeof(*list_data);
@@ -2650,6 +3124,28 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
 +			!(state->committed & WLR_OUTPUT_STATE_LAYERS)) {
 +		render_data.odin_hdr_base = odin_hdr_base(&render_data, list_data, list_len, state);
 +	}
++	// Color expansion/LUT selection stays independent; only ordinary SDR
++	// composition gets the spatial filter. Never change output signaling.
++	const struct wlr_output_image_description *glass_desc =
++		output_pending_image_description(output, state);
++	if (!render_data.odin_hdr_base && !options->color_transform &&
++			!scene_output->gamma_lut_color_transform &&
++			!(state->committed & WLR_OUTPUT_STATE_LAYERS) &&
++			(!glass_desc || (glass_desc->primaries == WLR_COLOR_NAMED_PRIMARIES_SRGB &&
++			 (glass_desc->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_GAMMA22 ||
++			  glass_desc->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_SRGB)))) {
++		render_data.odin_menu_glass_base = odin_menu_glass_base(&render_data,
++			list_data, list_len, options->odin_menu_glass_game, options->odin_menu_glass_menu);
++	}
++	bool glass = render_data.odin_menu_glass_base != NULL;
++	if (glass || glass != scene_output->odin_menu_glass_had_base) {
++		// Every *already requested* glass build needs the spatial halo (and
++		// transitions must erase it). Do not schedule a perpetual repaint.
++		wlr_damage_ring_add_whole(&scene_output->damage_ring);
++		pixman_region32_union_rect(&scene_output->pending_commit_damage,
++			&scene_output->pending_commit_damage, 0, 0, resolution_width, resolution_height);
++	}
++	scene_output->odin_menu_glass_had_base = glass;
 +	bool hdr_base = render_data.odin_hdr_base != NULL;
 +	if (hdr_base != scene_output->odin_hdr_had_base) scene_output_damage_whole(scene_output);
 +	scene_output->odin_hdr_had_base = hdr_base;
@@ -2692,3 +3188,119 @@ diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
  
  	if (debug_damage == WLR_SCENE_DEBUG_DAMAGE_RERENDER) {
  		scene_output_damage_whole(scene_output);
+ 	}
+ 
+ 	struct timespec now;
+ 	if (debug_damage == WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
+ 		struct wl_list *regions = &scene_output->damage_highlight_regions;
+ 		clock_gettime(CLOCK_MONOTONIC, &now);
+ 
+ 		// add the current frame's damage if there is damage
+ 		if (!pixman_region32_empty(&scene_output->damage_ring.current)) {
+diff --git a/include/wlr/render/pass.h b/include/wlr/render/pass.h
+--- a/include/wlr/render/pass.h
++++ b/include/wlr/render/pass.h
+@@ -78,24 +78,26 @@
+  * Filter modes.
+  */
+ enum wlr_scale_filter_mode {
+ 	/* bilinear texture filtering (default) */
+ 	WLR_SCALE_FILTER_BILINEAR,
+ 	/* nearest texture filtering */
+ 	WLR_SCALE_FILTER_NEAREST,
+ };
+ 
+ struct wlr_render_texture_options {
+ 	/* Source texture */
+ 	struct wlr_texture *texture;
++	/* Private compositor opt-in, only for the current verified game root. */
++	bool odin_menu_glass;
+ 	/* Source coordinates, leave empty to render the whole texture */
+ 	struct wlr_fbox src_box;
+ 	/* Destination coordinates, width/height default to the texture size */
+ 	struct wlr_box dst_box;
+ 	/* Opacity between 0 (transparent) and 1 (opaque), leave NULL for opaque */
+ 	const float *alpha;
+ 	/* Clip region, leave NULL to disable clipping */
+ 	const pixman_region32_t *clip;
+ 	/* Transform applied to the source texture */
+ 	enum wl_output_transform transform;
+ 	/* Filtering */
+ 	enum wlr_scale_filter_mode filter_mode;
+diff --git a/render/vulkan/renderer.c b/render/vulkan/renderer.c
+--- a/render/vulkan/renderer.c
++++ b/render/vulkan/renderer.c
+@@ -1676,25 +1676,26 @@
+ 		return false;
+ 	}
+ 
+ 	if (a->blend_mode != b->blend_mode) {
+ 		return false;
+ 	}
+ 
+ 	if (a->source != b->source) {
+ 		return false;
+ 	}
+ 
+ 	if (a->source == WLR_VK_SHADER_SOURCE_TEXTURE &&
+-			a->texture_transform != b->texture_transform) {
++			(a->texture_transform != b->texture_transform ||
++			 a->odin_menu_glass != b->odin_menu_glass)) {
+ 		return false;
+ 	}
+ 
+ 	return true;
+ }
+ 
+ // Initializes the pipeline for rendering textures and using the given
+ // VkRenderPass and VkPipelineLayout.
+ struct wlr_vk_pipeline *setup_get_or_create_pipeline(
+ 		struct wlr_vk_render_format_setup *setup,
+ 		const struct wlr_vk_pipeline_key *key) {
+ 	struct wlr_vk_pipeline *pipeline;
+@@ -1715,37 +1716,35 @@
+ 	pipeline = calloc(1, sizeof(*pipeline));
+ 	if (!pipeline) {
+ 		return NULL;
+ 	}
+ 
+ 	pipeline->setup = setup;
+ 	pipeline->key = *key;
+ 	pipeline->layout = pipeline_layout;
+ 
+ 	VkResult res;
+ 	VkDevice dev = renderer->dev->dev;
+ 
+-	uint32_t color_transform_type = key->texture_transform;
+-
+-	VkSpecializationMapEntry spec_entry = {
+-		.constantID = 0,
+-		.offset = 0,
+-		.size = sizeof(uint32_t),
++	uint32_t texture_constants[] = { key->texture_transform, key->odin_menu_glass };
++	VkSpecializationMapEntry texture_entries[] = {
++		{ .constantID = 0, .offset = 0, .size = sizeof(uint32_t) },
++		{ .constantID = 1, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
+ 	};
+ 
+ 	VkSpecializationInfo specialization = {
+-		.mapEntryCount = 1,
+-		.pMapEntries = &spec_entry,
+-		.dataSize = sizeof(uint32_t),
+-		.pData = &color_transform_type,
++		.mapEntryCount = 2,
++		.pMapEntries = texture_entries,
++		.dataSize = sizeof(texture_constants),
++		.pData = texture_constants,
+ 	};
+ 
+ 	VkPipelineShaderStageCreateInfo stages[2];
+ 	stages[0] = (VkPipelineShaderStageCreateInfo) {
+ 		.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+ 		.stage = VK_SHADER_STAGE_VERTEX_BIT,
+ 		.module = renderer->vert_module,
+ 		.pName = "main",
+ 	};
+ 
+ 	switch (key->source) {
+ 	case WLR_VK_SHADER_SOURCE_SINGLE_COLOR:

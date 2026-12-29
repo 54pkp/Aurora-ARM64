@@ -632,5 +632,147 @@ class DefaultRotationTearTests(unittest.TestCase):
         self.assertIn("grep -aFq 'AURORA_ODIN_MANAGED_TEARING' \"$name/sway\"", workflow)
 
 
+class NativeMenuGlassTests(unittest.TestCase):
+    """Archived source contract only; no GPU, scanout, device or screenshots."""
+
+    @classmethod
+    def setUpClass(cls):
+        import hashlib
+        import tarfile
+
+        cls.sway = parse_patch(b"".join(
+            line for line in (PATCH.parent / "sway-1.12-odin-native-color.patch").read_bytes().splitlines(True)
+            if not line.startswith(b"diff --git ")))
+        archive = PATCH.parent / "vendor" / "wlroots-0.20.2.tar.gz"
+        assert hashlib.sha256(archive.read_bytes()).hexdigest() == (
+            "972c7ac44b17828f4702bfae7cd8347346a3fb5b2c1076cfa2c3fcedac5ec343")
+        cls.wlr = {}
+        # Like the pinned Sway test, apply the actual pair strictly in memory.
+        # Include newly-created private helpers, without relaxing zero fuzz.
+        with tarfile.open(archive, "r:gz") as tar:
+            for patch in (PATCH, PATCH.parent / "wlroots-0.20.2-dsi-hdr.patch"):
+                lines = patch.read_bytes().splitlines(True)
+                i = 0
+                while i < len(lines):
+                    if not lines[i].startswith(b"--- "):
+                        i += 1
+                        continue
+                    old, new = lines[i][4:].strip(), lines[i + 1][4:].strip()
+                    path = new.removeprefix(b"b/").decode()
+                    if path not in cls.wlr:
+                        cls.wlr[path] = ([] if old == b"/dev/null" else
+                                         tar.extractfile("wlroots-0.20.2/" + path).read().splitlines(True))
+                    orig, post, pos = cls.wlr[path], [], 0
+                    i += 2
+                    while i < len(lines) and lines[i].startswith(b"@@ "):
+                        m = HUNK.fullmatch(lines[i].decode().rstrip("\n"))
+                        assert m, (patch.name, path)
+                        a, n = int(m[1]), int(m[2] or 1)
+                        b, k = int(m[3]), int(m[4] or 1)
+                        start, dest = a - bool(n), b - bool(k)
+                        i += 1
+                        before, after = [], []
+                        while len(before) < n or len(after) < k:
+                            line = lines[i]
+                            i += 1
+                            assert line[:1] in (b" ", b"+", b"-")
+                            if line[:1] != b"+":
+                                before.append(line[1:])
+                            if line[:1] != b"-":
+                                after.append(line[1:])
+                        assert (len(before), len(after)) == (n, k)
+                        assert start >= pos and orig[start:start + n] == before, (patch.name, path, a)
+                        post.extend(orig[pos:start])
+                        assert len(post) == dest, (patch.name, path, b)
+                        post.extend(after)
+                        pos = start + n
+                    cls.wlr[path] = post + orig[pos:]
+        cls.wlr = {p: b"".join(lines).decode() for p, lines in cls.wlr.items()}
+
+    def test_live_grant_and_exact_scene_only(self):
+        menu = compact_c(self.sway["sway/odin_menu.c"])
+        proof = menu.split("bool odin_menu_glass_surfaces(", 1)[1].split(
+            "struct sway_layer_surface *odin_menu_candidate(", 1)[0]
+        self.assertIn("*game = *menu = NULL", proof)
+        for guard in ("!nav->used", "!nav->mapped", "nav->revoked",
+                      "nav->layer->output != output", "!front->mapped",
+                      "front == nav->game", "wlr_surface_get_root_surface(front) != front",
+                      "wl_resource_get_client(front->resource) != client",
+                      "peer(client) != nav->owner", "!odin_menu_trusted(client)",
+                      "ineligible(nav)", "!in_scope(nav)"):
+            self.assertIn(guard, proof)
+        self.assertNotIn("odin_menu_accepts(", proof)
+        self.assertLess(proof.index("!in_scope(nav)"), proof.index("*game = nav->game"))
+        self.assertIn("wlr_output_schedule_frame(output->wlr_output)",
+                      menu.split("static void revoke_menu(", 1)[1].split("bool odin_menu_glass_surfaces(", 1)[0])
+        paint = compact_c(self.sway["sway/desktop/output.c"])
+        self.assertLess(paint.index("odin_menu_glass_surfaces(output,"),
+                        paint.index("wlr_scene_output_build_state("))
+        scene = compact_c(self.wlr["types/scene/wlr_scene.c"])
+        guard = scene.split("static struct wlr_scene_node *odin_menu_glass_base(", 1)[1].split(
+            "static struct wlr_scene_node *odin_hdr_base(", 1)[0]
+        for token in ("count != 2", "game == menu", "!wlr_renderer_is_vk(",
+                      "!game->mapped", "!menu->mapped", "front_surface->surface != menu",
+                      "back_surface->surface != game", "back->primary_output != data->output",
+                      "front->primary_output != data->output", "back->opacity != 1.0f",
+                      "list[1].x != data->logical.x", "list[1].y != data->logical.y",
+                      "width != data->logical.width", "height != data->logical.height",
+                      "pixman_region32_contains_rectangle", "!wlr_fbox_equal(&back->src_box, &whole)",
+                      "!wlr_buffer_get_dmabuf(back->buffer, &fb)", "WLR_COLOR_NAMED_PRIMARIES_SRGB",
+                      "return list[1].node;"):
+            self.assertIn(token, guard)
+        self.assertEqual(scene.count(".odin_menu_glass = data->odin_menu_glass_base == node"), 1)
+        self.assertIn("for (int i = list_len - 1; i >= 0; i--)", scene)
+
+    def test_damage_transition_and_no_hdr_or_direct_scanout_override(self):
+        scene = compact_c(self.wlr["types/scene/wlr_scene.c"])
+        setup = scene.split("const struct wlr_output_image_description *glass_desc =", 1)[1].split(
+            "bool hdr_base = render_data.odin_hdr_base != NULL;", 1)[0]
+        for token in ("!render_data.odin_hdr_base", "!options->color_transform",
+                      "!scene_output->gamma_lut_color_transform", "WLR_OUTPUT_STATE_LAYERS",
+                      "glass_desc->primaries == WLR_COLOR_NAMED_PRIMARIES_SRGB",
+                      "glass_desc->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_SRGB",
+                      "glass || glass != scene_output->odin_menu_glass_had_base",
+                      "wlr_damage_ring_add_whole(", "pending_commit_damage"):
+            self.assertIn(token, setup)
+        self.assertNotIn("wlr_output_schedule_frame", setup)
+        self.assertIn("list_len == 1", scene.split("enum scene_direct_scanout_result scanout_result =", 1)[1])
+        self.assertLess(scene.index("const struct wlr_output_image_description *glass_desc"),
+                        scene.index("wlr_output_state_set_damage(state, &scene_output->pending_commit_damage)"))
+        self.assertNotIn(b"odin_menu_glass", PATCH.read_bytes())
+        self.assertNotIn(b"odin_menu_glass", (PATCH.parent / "sway-1.12-odin-sdr-tear.patch").read_bytes())
+
+    def test_current_texture_specialization_and_normalized_spatial_kernel(self):
+        p = compact_c(self.wlr["render/vulkan/pass.c"])
+        self.assertIn("options->odin_menu_glass && !is_ycbcr && alpha == 1.0f", p)
+        self.assertIn("src_box.width == options->texture->width", p)
+        self.assertIn("src_box.height == options->texture->height", p)
+        self.assertIn(".odin_menu_glass = glass", p)
+        renderer = compact_c(self.wlr["render/vulkan/renderer.c"])
+        self.assertIn("a->odin_menu_glass != b->odin_menu_glass", renderer)
+        self.assertIn("texture_constants[] = { key->texture_transform, key->odin_menu_glass }", renderer)
+        shader = compact_c(self.wlr["render/vulkan/shaders/texture.frag"])
+        self.assertIn("if (ODIN_MENU_GLASS == 0) { out_color = odin_texture_linear(textureLod(tex, uv, 0)) * data.alpha; return; }", shader)
+        self.assertIn("dFdx(uv)", shader)
+        self.assertIn("dFdy(uv)", shader)
+        self.assertIn("0.5 / vec2(textureSize(tex, 0))", shader)
+        self.assertIn("clamp(uv + float(x) * dx + float(y) * dy, edge, vec2(1.0) - edge)", shader)
+        self.assertIn("odin_texture_linear(textureLod(tex, tap, 0))", shader)
+        self.assertIn("out_color = (sum / 256.0) * data.alpha", shader)
+        match = re.search(r"weights\[5\] = float\[5\]\(([^)]+)\)", shader)
+        self.assertIsNotNone(match)
+        weights = [float(x.strip()) for x in match[1].split(",")]
+        kernel = [[x * y / 256 for x in weights] for y in weights]
+        self.assertEqual(sum(map(sum, kernel)), 1)
+        self.assertEqual(kernel, [row[::-1] for row in kernel[::-1]])
+        # Pure scalar checks of the actual selected coefficients: preserve a
+        # constant, spread one impulse, and do not simulate gamma-space dimming.
+        self.assertAlmostEqual(sum(w * 0.42 for row in kernel for w in row), 0.42)
+        self.assertGreater(kernel[2][2], kernel[2][1])
+        self.assertGreater(kernel[2][1], 0)
+        linear_step = sum(kernel[y][x] for y in range(5) for x in range(2))
+        self.assertGreater(linear_step ** (1 / 2.2), linear_step)
+
+
 if __name__ == "__main__":
     unittest.main()
