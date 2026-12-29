@@ -918,14 +918,31 @@ mod tests {
         assert_eq!(bp.focus.current, Some(review_row)); // Covered: never steal focus.
 
         let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0));
+        let bounds = Rect::from_min_size(pos2(40.0, 180.0), vec2(500.0, 62.0));
+        let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        // New visits first reveal the focused row and fence any opening
+        // press. Only the next frame can own a fresh confirmation.
+        let mut revealed = ctx.run_ui(input.clone(), |ui| {
             bp.focus.begin(ui, None, true);
+            assert!(!bp.focus.controller_press_on(review_row));
+            assert!(ui.clip_rect().contains_rect(bounds));
+            assert!(!bp.focus.item(ui, review_row, bounds, ui.clip_rect(), Place::Page).activated);
+        });
+        revealed.textures_delta.clear();
+        input.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+            pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        let mut out = ctx.run_ui(input, |ui| {
+            let press = crate::bigpicture::input::keyboard(ui.ctx(), false).contains(&Press::A);
+            assert!(press);
+            bp.focus.begin(ui, None, press);
             assert!(bp.focus.controller_press_on(review_row));
             assert!(restore_unlatched_review(&mut bp, review, scope, 13, true, false));
             assert_eq!(bp.focus.current, Some(back));
             assert!(bp.focus.moved);
             assert!(!bp.focus.controller_press_on(back));
             assert!(!restore_unlatched_review(&mut bp, review, scope, 13, true, false));
+            assert!(!bp.focus.item(ui, back, bounds, ui.clip_rect(), Place::Page).activated);
         });
         out.textures_delta.clear();
     }
