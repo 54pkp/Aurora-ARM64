@@ -5744,6 +5744,119 @@ mod tests {
     }
 
     #[test]
+    fn w52_home_first_confirm_uses_this_visit_and_the_presented_recent() {
+        use crate::bigpicture::{Page, Tab, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton};
+
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let css = home_calibrated_css_unit(screen, view, 1.42, 1.0, 100).unwrap();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        // The first card is installed and idle, not a launch/running shortcut.
+        model.carousel[0].running = false;
+        model.carousel[0].action = Some(crate::builtin::library::MainAction::Play);
+        for app_id in 40..46_u32 {
+            let mut card = model.carousel[1].clone();
+            card.app_id = app_id;
+            card.focus_id = Id::unique(("bp-recent", app_id));
+            model.carousel.push(card);
+        }
+        let id = model.carousel[0].focus_id;
+        let original = model.carousel[0].app_id;
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Home;
+        bp.focus.current = Some(id);
+
+        // Use the calibrated production registration, not a hand-primed HomeOpenState.
+        // 'press' is the host Focus edge; 'fresh' is its independent physical-edge proof.
+        let draw = |bp: &mut BigPicture, model: &HomeModel, now: f64, press, fresh, events| {
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, press);
+                let top = view.top() - bp.scroller("page").pos;
+                (_, action) = draw_inner_with_open_scope(bp, ui, HomeDrawInput {
+                    view, top, scale: 1.42, now, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
+                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh);
+                bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
+            });
+            out.textures_delta.clear();
+            action
+        };
+        let click = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        assert_eq!(draw(&mut bp, &model, 1.0, false, false, vec![]), None);
+        let rect = ctx.read_response(id).expect("registered original recent").rect;
+        assert!(view.contains_rect(rect));
+        assert_eq!(draw(&mut bp, &model, 1.1, false, false,
+            vec![Event::PointerMoved(rect.center()), click(rect.center(), true)]), None);
+
+        let old_visit = bp.page_focus_epoch;
+        bp.switch_tab(Tab::Library, 1.2, true);
+        bp.back(1.4);
+        assert!(matches!(bp.page(), Page::Tab(Tab::Home)));
+        assert_ne!(bp.page_focus_epoch, old_visit);
+        assert_eq!(bp.focus.current, Some(id), "the real return restores the same logical card");
+        assert_eq!(draw(&mut bp, &model, 1.5, true, false, vec![click(rect.center(), false)]),
+            None, "neither an old A nor the previous visit's release opens on return");
+        assert_eq!(draw(&mut bp, &model, 1.55, true, false, vec![]), None, "an unproven edge is still not a new A");
+        assert_eq!(draw(&mut bp, &model, 1.6, true, true, vec![]),
+            Some(HomeAction::OpenGame(original)), "the very first new settled A opens the actual installed game");
+        assert_eq!(draw(&mut bp, &model, 1.7, false, false, vec![]), None, "no replay");
+
+        // A genuine A on the very first return pass is not a settled, witnessed
+        // action either. Its release/neutral successor cannot replay it.
+        bp.switch_tab(Tab::Library, 1.71, true);
+        bp.back(1.72);
+        assert_eq!(draw(&mut bp, &model, 1.73, true, true, vec![]), None);
+        assert_eq!(draw(&mut bp, &model, 1.74, false, false, vec![]), None);
+        assert_eq!(draw(&mut bp, &model, 1.75, true, true, vec![]),
+            Some(HomeAction::OpenGame(original)));
+
+        // A dynamic model can reuse the slot/geometry. A press from its old
+        // presentation must not silently open the replacement AppId.
+        let replacement = 482_u32;
+        model.carousel[0].app_id = replacement;
+        assert_eq!(draw(&mut bp, &model, 1.8, true, true, vec![]), None);
+        assert_eq!(draw(&mut bp, &model, 1.9, false, false, vec![]), None);
+        assert_eq!(draw(&mut bp, &model, 2.0, true, true, vec![]),
+            Some(HomeAction::OpenGame(replacement)));
+
+        // Two ordinary portrait entries keep their actual production IDs
+        // (unlike a promotion to the featured slot). Focus the original,
+        // observe it in place, then move it under a same-frame A.
+        model.carousel[0].app_id = original;
+        let moved = model.carousel[1].focus_id;
+        let moved_app = model.carousel[1].app_id;
+        bp.focus.redirect_direction(moved);
+        assert_eq!(draw(&mut bp, &model, 2.05, false, false, vec![]), None);
+        let before = ctx.read_response(moved).expect("original portrait").rect;
+        model.carousel.swap(1, 2);
+        assert_eq!(draw(&mut bp, &model, 2.1, true, true, vec![]), None);
+        assert_eq!(bp.focus.current, Some(moved));
+        assert_ne!(ctx.read_response(moved).unwrap().rect, before);
+        assert_eq!(draw(&mut bp, &model, 2.15, false, false, vec![]), None);
+        assert_eq!(draw(&mut bp, &model, 2.2, true, true, vec![]),
+            Some(HomeAction::OpenGame(moved_app)));
+
+        // The actual rail owner is revealing. The A used while moving is
+        // consumed; even the first stationary paint cannot replay that edge.
+        bp.scroller("steam-home-carousel").target = 25.0;
+        assert_eq!(draw(&mut bp, &model, 2.3, true, true, vec![]), None);
+        assert_eq!(bp.scroller("steam-home-carousel").pos, 25.0, "rail reached its real target");
+        assert_eq!(draw(&mut bp, &model, 2.4, false, false, vec![]), None);
+        assert_eq!(draw(&mut bp, &model, 2.5, true, true, vec![]),
+            Some(HomeAction::OpenGame(moved_app)));
+    }
+
+    #[test]
     fn w26_home_recents_hidden_a_reveals_without_replaying_on_game_or_library_tail() {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let mut model = sample_home_model(HomeTab::WhatsNew);
