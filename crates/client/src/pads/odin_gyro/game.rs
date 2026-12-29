@@ -247,6 +247,64 @@ fn retire(arm: &mut Option<Arm>) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ArmTune {
+    Replace,
+    Unchanged,
+    CalibrationOwnsArm,
+}
+
+fn arm_tune(current: Option<&Arm>, generation: u64, key: Key, config: GyroConfig) -> ArmTune {
+    let Some(current) = current.filter(|arm| arm.selection.matches(generation, key)) else {
+        // Never migrate a calibration across a different owner/connection.
+        return ArmTune::Replace;
+    };
+    if current.selection.config == config {
+        return ArmTune::Unchanged;
+    }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if !matches!(current.bias.state(), BiasState::Idle) {
+        // The old explicit calibration owns this arm until Inspect expires it
+        // or the user deliberately cancels/clears it. No re-arm or deadline
+        // renewal is performed by a numerical setting.
+        return ArmTune::CalibrationOwnsArm;
+    }
+    ArmTune::Replace
+}
+
+#[cfg(test)]
+#[test]
+fn w52_game_tuning_cannot_replace_or_extend_the_exact_pending_arm() {
+    use std::time::Duration;
+    let now = Instant::now();
+    let cfg = GyroConfig::default();
+    let mut next = cfg;
+    next.sensitivity = cfg.sensitivity + 0.25;
+    let key = (1, 2, 3, 4);
+    let mut arm = Arm {
+        selection: Selection { key, generation: 5, config: cfg },
+        live: None, target: None, bias: GameBias::default(),
+    };
+    assert_eq!(arm_tune(Some(&arm), 5, key, next), ArmTune::Replace);
+    assert_eq!(arm.bias.control(BiasAction::Start, None, now), BiasState::Waiting);
+    assert_eq!(arm_tune(Some(&arm), 5, key, next), ArmTune::CalibrationOwnsArm);
+    assert_eq!(arm_tune(Some(&arm), 5, key, cfg), ArmTune::Unchanged);
+    assert_eq!(arm.selection.config, cfg);
+    let GameBias::Waiting { until } = &arm.bias else { panic!("original request preserved"); };
+    assert_eq!(*until, now + Duration::from_secs(15));
+    assert_eq!(arm_tune(Some(&arm), 6, key, next), ArmTune::Replace,
+        "a new source never borrows the old request");
+    arm.bias.reconcile(Some(10), now + Duration::from_secs(14), true);
+    assert!(matches!(&arm.bias, GameBias::Bound { until, .. } if *until == now + Duration::from_secs(15)));
+    assert_eq!(arm_tune(Some(&arm), 5, key, next), ArmTune::CalibrationOwnsArm);
+    arm.bias.report(true, now + Duration::from_secs(15)); // isolate the deadline from the report-age guard
+    arm.bias.reconcile(Some(10), now + Duration::from_secs(15), false);
+    assert_eq!(arm_tune(Some(&arm), 5, key, next), ArmTune::Replace, "original deadline not renewed");
+    arm.bias.control(BiasAction::Start, None, now + Duration::from_secs(30));
+    assert_eq!(arm.bias.control(BiasAction::Cancel, None, now + Duration::from_secs(31)), BiasState::Idle);
+    assert_eq!(arm_tune(Some(&arm), 5, key, next), ArmTune::Replace, "explicit cancel restores editing");
+}
+
 /// Explicit, non-persistent selection. No game report is processed until
 /// the launcher separately grants a current target-bound foreground lease.
 pub fn odin_gyro_game_enable(generation: u64, key: Key, config: GyroConfig) -> bool {
@@ -255,6 +313,13 @@ pub fn odin_gyro_game_enable(generation: u64, key: Key, config: GyroConfig) -> b
     };
     if !supported(config) || !odin_gyro_game_available(generation, key) {
         return false;
+    }
+    // Check the actual arm while the same lock protects retirement. A UI
+    // Inspect can race a new Start, so a painter-side check is not enough.
+    match arm_tune(arm.as_ref(), generation, key, config) {
+        ArmTune::CalibrationOwnsArm => return false,
+        ArmTune::Unchanged => return true,
+        ArmTune::Replace => {}
     }
     retire(&mut arm);
     *arm = Some(Arm {
