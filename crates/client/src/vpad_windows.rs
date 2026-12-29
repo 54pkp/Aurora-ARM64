@@ -88,6 +88,7 @@ mod bus {
         ptr::{null, null_mut},
     };
     type Handle = isize;
+    const INVALID_HANDLE_VALUE: Handle = -1;
     #[repr(C)]
     struct Guid(u32, u16, u16, [u8; 8]);
     const BUS: Guid = Guid(
@@ -154,7 +155,7 @@ mod bus {
             initial: i32,
             name: *const u16,
         ) -> Handle;
-        fn CloseHandle(handle: Handle) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
         fn DeviceIoControl(
             handle: Handle,
             code: u32,
@@ -174,10 +175,33 @@ mod bus {
         fn CancelIoEx(handle: Handle, overlapped: *mut Overlapped) -> i32;
     }
 
+    fn close_handle_arg(handle: Handle) -> *mut c_void {
+        // Preserve the opaque handle bits (and the integer storage of the owner).
+        // The Kernel32 declaration uses HANDLE (void *), as in the launch module.
+        handle as *mut c_void
+    }
+
     struct Owned(Handle);
     impl Drop for Owned {
         fn drop(&mut self) {
-            unsafe { CloseHandle(self.0) };
+            unsafe { CloseHandle(close_handle_arg(self.0)) };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // A pointer-sized integer would pass a size check but still clash with
+        // other declarations. Compile-check the full function type instead.
+        const _: unsafe extern "system" fn(*mut c_void) -> i32 = CloseHandle;
+
+        #[test]
+        fn w52_close_handle_arg_preserves_handle_bits() {
+            // Synthetic tokens only: never call Kernel32 or create an owner.
+            for token in [4, isize::MIN | 4] {
+                assert_eq!(close_handle_arg(token).addr(), token as usize);
+            }
         }
     }
     struct List(Handle);
@@ -197,7 +221,7 @@ mod bus {
     }
     fn open() -> io::Result<Owned> {
         let list = unsafe { SetupDiGetClassDevsW(&BUS, null(), 0, 0x12) };
-        if list == -1 {
+        if list == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
         let list = List(list);
@@ -246,7 +270,7 @@ mod bus {
             }
             let path = detail[1..].as_ptr().cast::<u16>();
             let h = unsafe { CreateFileW(path, 0xc0000000, 3, null(), 3, 0x40000000, 0) };
-            if h != -1 {
+            if h != INVALID_HANDLE_VALUE {
                 return Ok(Owned(h));
             }
             last = Some(io::Error::last_os_error());
