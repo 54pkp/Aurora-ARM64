@@ -216,7 +216,10 @@ pub(in crate::bigpicture) fn voice_room_member_count(group: &model::ChatGroup) -
 // notices. Incoming is independent from an actually scoped call generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VoiceNoticeKey {
+    // Aggregate incoming identity belongs to the header/navigation only.
     Incoming(VoiceSessionScope),
+    // A transient notice belongs to exactly one actor-issued invitation.
+    IncomingTicket(model::voice::VoiceInviteTicket),
     Call(model::voice::VoiceCallScope, model::voice::CallPhase, bool),
 }
 
@@ -224,7 +227,7 @@ impl VoiceNoticeKey {
     pub(crate) fn label(self) -> &'static str {
         use model::voice::CallPhase;
         match self {
-            Self::Incoming(_) => "Incoming voice call",
+            Self::Incoming(_) | Self::IncomingTicket(_) => "Incoming voice call",
             Self::Call(_, CallPhase::Connecting, _) => "Connecting voice",
             Self::Call(_, CallPhase::Ringing, _) => "Ringing",
             Self::Call(_, CallPhase::Reconnecting, _) => "Reconnecting voice (listen only)",
@@ -241,6 +244,7 @@ pub(crate) struct VoiceProjection {
 }
 
 impl VoiceProjection {
+    #[cfg(test)]
     pub(crate) fn contains(self, key: VoiceNoticeKey) -> bool {
         self.incoming == Some(key) || self.call == Some(key)
     }
@@ -279,10 +283,54 @@ pub(crate) fn voice_projection(state: &client::State) -> VoiceProjection {
     let Some(session) = voice_session(state) else { return VoiceProjection::default(); };
     let incoming = current_incoming_voice_tickets(state, session).next()
         .map(|_| VoiceNoticeKey::Incoming(session));
-    let call = scoped_voice_call(state).map(|(call, scope)| {
-        VoiceNoticeKey::Call(scope, call.phase, call.muted || call.mic_problem.is_some())
-    });
+    let call = scoped_call_notice(state);
     VoiceProjection { incoming, call }
+}
+
+fn scoped_call_notice(state: &client::State) -> Option<VoiceNoticeKey> {
+    scoped_voice_call(state).map(|(call, scope)| {
+        VoiceNoticeKey::Call(scope, call.phase, call.muted || call.mic_problem.is_some())
+    })
+}
+
+/// The passive header stays a Copy, session-keyed projection. The FIFO
+/// toast owner alone snapshots all admitted tickets, so a second invitation
+/// never replaces the header or coalesces with one already ringing.
+#[derive(Default)]
+pub(crate) struct VoiceToastProjection {
+    session: Option<VoiceSessionScope>,
+    incoming_tickets: Vec<model::voice::VoiceInviteTicket>,
+    call: Option<VoiceNoticeKey>,
+}
+impl VoiceToastProjection {
+    pub(crate) fn contains(&self, key: VoiceNoticeKey) -> bool {
+        match key {
+            VoiceNoticeKey::IncomingTicket(ticket) => self.incoming_tickets.contains(&ticket),
+            VoiceNoticeKey::Call(..) => self.call == Some(key),
+            // A mere session badge is not a live individual toast.
+            VoiceNoticeKey::Incoming(_) => false,
+        }
+    }
+
+    pub(crate) fn new_since<'a>(&'a self, before: &'a Self)
+        -> impl Iterator<Item = VoiceNoticeKey> + 'a
+    {
+        let same_session = self.session.is_some() && self.session == before.session;
+        self.incoming_tickets.iter().copied().map(VoiceNoticeKey::IncomingTicket)
+            .chain(self.call)
+            .filter(move |key| same_session && !before.contains(*key))
+    }
+}
+
+pub(crate) fn voice_toast_projection(state: &client::State) -> VoiceToastProjection {
+    let Some(session) = voice_session(state) else { return VoiceToastProjection::default(); };
+    // Preserve producer order, deduplicating full ticket identity (never
+    // peer, display string or aggregate session). No bare roster peer can
+    // enter this set; current relationship and exact scope are rechecked.
+    let mut seen = std::collections::HashSet::new();
+    let incoming_tickets = current_incoming_voice_tickets(state, session)
+        .filter(|ticket| seen.insert(*ticket)).collect();
+    VoiceToastProjection { session: Some(session), incoming_tickets, call: scoped_call_notice(state) }
 }
 
 #[cfg(test)]
@@ -423,6 +471,46 @@ mod w08_voice_route_tests {
         s.voice_session_scope.as_mut().unwrap().account = s.steam_id;
         assert!(voice_projection(&s).label().is_none());
         assert!(voice_header_link(&s).is_none());
+    }
+
+    #[test]
+    fn w52_voice_notice_snapshot_keeps_all_current_tickets_and_call_independent() {
+        let mut s=state();
+        let a=incoming_ticket(&mut s,model::account_to_steam_id(3),1);
+        let b=incoming_ticket(&mut s,model::account_to_steam_id(4),2);
+        let before=voice_toast_projection(&s);
+        s.voice.incoming_tickets=vec![b,a,b];
+        let after=voice_toast_projection(&s);
+        let key=VoiceNoticeKey::IncomingTicket;
+        assert_eq!(after.new_since(&before).collect::<Vec<_>>(),[key(b),key(a)],
+            "the same accepted snapshot may introduce two distinct invitations");
+        assert!(!after.contains(VoiceNoticeKey::Incoming(a.session)),
+            "only the header is a session-level incoming badge");
+        assert_eq!(voice_projection(&s).incoming,Some(VoiceNoticeKey::Incoming(a.session)));
+
+        let target=CallTarget::Friend(model::account_to_steam_id(2));
+        s.voice.call=Some(Call { target,phase:CallPhase::Ringing,people:vec![],
+            muted:true,deaf:false,mic_problem:None,speaker_problem:None });
+        let call=VoiceCallScope {session:a.session,generation:81,target};
+        s.voice_call_scope=Some(call);
+        let active=voice_toast_projection(&s);
+        let call_key=VoiceNoticeKey::Call(call,CallPhase::Ringing,true);
+        assert_eq!(active.new_since(&after).collect::<Vec<_>>(),[call_key]);
+        assert!(active.contains(key(a)) && active.contains(key(b)) && active.contains(call_key));
+        s.voice.incoming_tickets.retain(|ticket|*ticket!=b);
+        let revoked=voice_toast_projection(&s);
+        assert!(!revoked.contains(key(b)) && revoked.contains(key(a)) && revoked.contains(call_key));
+        assert!(revoked.new_since(&active).next().is_none());
+
+        // A populated new session is not a same-login FIFO difference.
+        let next=VoiceSessionScope {epoch:a.session.epoch+1,..a.session};
+        s.voice_session_scope=Some(next);
+        let next_a=model::voice::VoiceInviteTicket {session:next,..a};
+        s.voice.incoming_tickets=vec![next_a];
+        let next_snapshot=voice_toast_projection(&s);
+        assert!(next_snapshot.contains(key(next_a)));
+        assert!(!next_snapshot.contains(key(a)) && !next_snapshot.contains(call_key));
+        assert!(next_snapshot.new_since(&revoked).next().is_none());
     }
 
     #[test]
