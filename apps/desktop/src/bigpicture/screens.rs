@@ -1153,6 +1153,46 @@ fn shelf(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, y: &mut f32, key: &str, n:
     shelf_with_input(bp, ui, f, y, key, n, tile, true, id)
 }
 
+/// The two small detail shelves keep their layout/hit rect when effective
+/// Reduce Motion is active, but still draw their existing focused ring/stroke.
+fn achievement_review_focus_rect(
+    ctx: &egui::Context, instant_menus: bool, rect: Rect, growth: f32, glow: f32,
+) -> Rect {
+    if instant_menus || paint::is_reduced_motion_ctx(ctx) {
+        rect
+    } else {
+        paint::grow(rect, 1.0 + growth * glow)
+    }
+}
+
+#[test]
+fn w52_small_shelves_snap_geometry_on_either_motion_preference() {
+    let ctx = egui::Context::default();
+    for scale in [1.0_f32, 1.25, 1.5] {
+        for (size, growth) in [(vec2(120.0, 120.0), 0.04),
+            (vec2(120.0, 120.0), 0.08), (vec2(560.0, 230.0), 0.03)] {
+            let rect = Rect::from_min_size(pos2(56.0, 40.0), size * scale);
+            for raw in [false, true] {
+                for accessible in [false, true] {
+                    // Match the root's effective context publication.
+                    paint::set_reduced_motion_ctx(&ctx, raw || accessible);
+                    assert_eq!(achievement_review_focus_rect(&ctx, raw, rect, growth, 0.0), rect);
+                    for glow in [0.25, 0.5, 1.0] {
+                        let shown = achievement_review_focus_rect(&ctx, raw, rect, growth, glow);
+                        let expected = if raw || accessible { rect } else { paint::grow(rect, 1.0 + growth * glow) };
+                        assert_eq!(shown, expected);
+                        assert!(shown.center().distance(rect.center()) < 0.001);
+                    }
+                }
+            }
+            // The existing raw flag still snaps if a surface has no context
+            // publication yet (e.g. an opening frame).
+            paint::set_reduced_motion_ctx(&ctx, false);
+            assert_eq!(achievement_review_focus_rect(&ctx, true, rect, growth, 1.0), rect);
+        }
+    }
+}
+
 fn shelf_hit(interactive: bool, register: impl FnOnce() -> Hit) -> Hit {
     if interactive { register() }
     else { Hit { activated: false, focused: false, glow: 0.0, response: None } }
@@ -12187,13 +12227,14 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         let tile = vec2(120.0 * s, 120.0 * s);
         let tiles = shelf(bp, ui, f, &mut y, "achievements", list.len(), tile, |i| Id::unique(("bp-ach", i)));
         let mut focused = None;
-        let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+        let instant_menus = f.app.prefs.bigpicture_instant_menus;
         let steam_skin = is_steam_skin(ui.ctx());
         let tile_r = if steam_skin { 2.0 * s } else { 12.0 * s };
         for (i, r, hit) in tiles {
             let row = public.get(i).copied();
             let unlocked = row.is_some_and(|a| a.unlocked);
-            let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + (if steam_skin { 0.04 } else { 0.08 }) * hit.glow) };
+            let shown = achievement_review_focus_rect(ui.ctx(), instant_menus, r,
+                if steam_skin { 0.04 } else { 0.08 }, hit.glow);
             if !steam_skin {
                 paint::shadow(ui.painter(), shown, tile_r, s, 0.4 + 0.6 * hit.glow, Color32::from_black_alpha(200));
             }
@@ -16961,11 +17002,11 @@ fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: 
     };
     if !summary.items.is_empty() {
         let steam_skin = is_steam_skin(ui.ctx());
-        let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+        let instant_menus = f.app.prefs.bigpicture_instant_menus;
         let tiles = shelf(bp, ui, f, y, "reviews", summary.items.len(), vec2(560.0 * s, 230.0 * s), |i| Id::unique(("bp-review", &summary.items[i].id)));
         for (i, r, hit) in tiles {
             let review = &summary.items[i];
-            let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.03 * hit.glow) };
+            let shown = achievement_review_focus_rect(ui.ctx(), instant_menus, r, 0.03, hit.glow);
             let card_r = if steam_skin { 2.0 * s } else { 12.0 * s };
             if !steam_skin {
                 paint::shadow(ui.painter(), shown, card_r, s, 0.4 + 0.6 * hit.glow, Color32::from_black_alpha(200));
@@ -25636,6 +25677,28 @@ fn chat_editor_origin(clip: Rect, local_caret: Rect, caret_width: f32) -> egui::
     clip.min - vec2(x, y)
 }
 
+fn chat_editor_caret_alpha(ctx: &egui::Context, instant_menus: bool, now: f64, focused: bool) -> f32 {
+    chat_history::caret_alpha(now, focused, instant_menus || paint::is_reduced_motion_ctx(ctx))
+}
+
+#[test]
+fn w52_chat_caret_uses_effective_motion_and_preserves_focus() {
+    let ctx = egui::Context::default();
+    for raw in [false, true] {
+        for accessible in [false, true] {
+            paint::set_reduced_motion_ctx(&ctx, raw || accessible);
+            for now in [0.3, 0.8, 1.3, 1.8, 2.5] {
+                let expected = if raw || accessible { 1.0 } else { chat_history::caret_alpha(now, true, false) };
+                assert_eq!(chat_editor_caret_alpha(&ctx, raw, now, true), expected);
+                assert_eq!(chat_editor_caret_alpha(&ctx, raw, now, false), 0.0);
+            }
+        }
+    }
+    paint::set_reduced_motion_ctx(&ctx, false);
+    assert_eq!(chat_editor_caret_alpha(&ctx, true, 0.3, true), 1.0);
+    assert_eq!(chat_editor_caret_alpha(&ctx, false, 0.3, true), chat_history::caret_alpha(0.3, true, false));
+}
+
 fn chat_editor_caret(clip: Rect, caret: Rect, stroke: f32) -> (f32, std::ops::RangeInclusive<f32>) {
     let half = 0.5 * stroke;
     let x = (caret.right() + half).clamp(clip.left() + half, (clip.right() - half).max(clip.left() + half));
@@ -26392,7 +26455,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         text_painter.galley(at, galley, input_fg);
         cursor.translate(at.to_vec2())
     };
-    let blink = chat_history::caret_alpha(f.now, hit.focused || bp.chat_keys, f.app.prefs.bigpicture_instant_menus);
+    let blink = chat_editor_caret_alpha(ui.ctx(), f.app.prefs.bigpicture_instant_menus, f.now, hit.focused || bp.chat_keys);
     if blink > 0.01 {
         let caret_col = if steam_skin { chat_history::STEAM_ACCENT_BLUE } else { f.t.accent };
         let (x, visible_y) = chat_editor_caret(inner, caret, caret_width);

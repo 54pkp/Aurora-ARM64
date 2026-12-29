@@ -1007,6 +1007,53 @@ mod w33_launcher_caret_tests {
     }
 
     #[test]
+    fn w52_shared_field_caret_is_steady_only_with_effective_reduced_motion() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0));
+        for text in ["synthetic draft repeated long field", "\u{4f60}\u{597d}abc\u{4e16}\u{754c}"] {
+            for scale in [1.0_f32, 1.25, 1.5] {
+                let inner = Rect::from_min_size(pos2(36.0, 44.0), vec2(108.0, 26.0) * scale);
+                let mut geometry = None;
+                for (reduced, now, active, expected_alpha) in [
+                    (false, 1.0, true, Some(1.0)),
+                    (false, 1.5, true, Some(0.25)),
+                    (true, 1.5, true, Some(1.0)),
+                    (true, 2.0, true, Some(1.0)),
+                    (true, 2.5, true, Some(1.0)),
+                    (true, 2.5, false, None),
+                    (false, 2.5, true, Some(0.25)),
+                    (false, 3.0, false, None),
+                ] {
+                    paint::set_reduced_motion_ctx(&ctx, reduced);
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        let p = ui.painter().with_clip_rect(inner.expand(12.0));
+                        paint_single_line_selection(&p, inner, text, "", FontId::proportional(18.0 * scale),
+                            &theme, now, active, text.chars().count(), Some(0..1));
+                    });
+                    out.textures_delta.clear();
+                    let caret = out.shapes.iter().find_map(|shape| {
+                        let egui::Shape::LineSegment { points, stroke } = &shape.shape else { return None };
+                        (stroke.width == 2.5).then_some((*points, *stroke, shape.clip_rect))
+                    });
+                    match expected_alpha {
+                        Some(alpha) => {
+                            let (points, stroke, clip) = caret.expect("active shared field paints its caret");
+                            assert_eq!(stroke.color, theme.accent.gamma_multiply(alpha));
+                            assert_eq!(clip, inner);
+                            assert!(points.iter().all(|p| inner.shrink(stroke.width * 0.5).expand(0.001).contains(*p)));
+                            assert_eq!(*geometry.get_or_insert(points), points, "paint preference does not move the caret");
+                        }
+                        None => assert!(caret.is_none(), "inactive field never paints a caret"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w33_launcher_caret_uses_shaped_scrolled_text_and_keeps_preedit() {
         let ctx = egui::Context::default();
         let mut state = OskState::default();
@@ -3550,7 +3597,11 @@ pub(super) fn paint_single_line_selection(
         (pos.x + local_x).clamp(inner.left(), inner.right())
     };
     if active {
-        let blink = if ((now * 2.0) as u64).is_multiple_of(2) { 1.0 } else { 0.25 };
+        let blink = if paint::is_reduced_motion_ctx(p.ctx()) || ((now * 2.0) as u64).is_multiple_of(2) {
+            1.0
+        } else {
+            0.25
+        };
         // The field may be a very short, clipped preview inside a larger
         // parent (e.g. Decky drawer or scaled game draft). Never paint the
         // caret into a neighbouring row, even at a right/left edge.
