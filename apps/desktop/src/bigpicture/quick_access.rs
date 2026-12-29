@@ -36,6 +36,8 @@ use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -2342,6 +2344,8 @@ pub struct QuickAccess {
     mic_gain_request: Option<u64>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     qam_output: QamOutputUi,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    qam_radio: QamRadioUi,
     opened: f64,
     slide: DrawerOpen,
     closing: Option<f64>,
@@ -2465,6 +2469,8 @@ impl QuickAccess {
             mic_gain_request: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             qam_output: QamOutputUi::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            qam_radio: QamRadioUi::default(),
             opened: now,
             slide: DrawerOpen::new(now),
             closing: None,
@@ -2554,6 +2560,7 @@ impl QuickAccess {
         {
             self.controls.cancel();
             self.controls.reset_app_volume();
+            self.qam_radio = QamRadioUi::default();
         }
         self.perf_status.leave();
         self.perf_profile.preset_preview.dismiss();
@@ -5329,6 +5336,8 @@ fn show_with_geometry(
                         audio_ready,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.qam_output,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        &mut drawer.qam_radio,
                         drawer.instance, drawer.visit, login,
                         input_clear,
                         &mut system_action_admitted,
@@ -9319,6 +9328,152 @@ fn observed_mic_mute(source: Option<&str>, muted: Option<bool>) -> Option<(&str,
     source.filter(|name| !name.is_empty()).zip(muted)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QamRadioKind { Wifi, Bluetooth }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const QAM_RADIO_WAIT: Duration = Duration::from_secs(10);
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const QAM_RADIO_NOTICE: Duration = Duration::from_secs(5);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QamRadioFeedback {
+    Pending { kind: QamRadioKind, id: u64, target: bool, until: Instant },
+    Rejected { kind: QamRadioKind, reason: super::system::RadioError, until: Instant },
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct QamRadioUi {
+    // Same drawer across tab visits, but never over a different account,
+    // login, or suspend generation. Dismissing the drawer clears the witness.
+    scope: Option<(u64, u64, u64)>,
+    feedback: Option<QamRadioFeedback>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl QamRadioUi {
+    fn set_scope(&mut self, scope: (u64, u64, u64)) {
+        if self.scope != Some(scope) {
+            self.scope = Some(scope);
+            self.feedback = None;
+        }
+    }
+
+    fn submitted(&mut self, kind: QamRadioKind, target: bool, result: Result<u64, super::system::RadioError>, now: Instant) {
+        self.feedback = Some(match result {
+            Ok(id) => QamRadioFeedback::Pending { kind, id, target, until: now + QAM_RADIO_WAIT },
+            Err(reason) => QamRadioFeedback::Rejected { kind, reason, until: now + QAM_RADIO_NOTICE },
+        });
+    }
+
+    fn pending(&self) -> Option<QamRadioKind> {
+        match self.feedback {
+            Some(QamRadioFeedback::Pending { kind, .. }) => Some(kind),
+            _ => None,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        now: Instant,
+        receipt: impl FnOnce(u64) -> Option<Result<Option<bool>, super::system::RadioError>>,
+    ) {
+        use super::system::RadioError;
+        match self.feedback {
+            Some(QamRadioFeedback::Pending { kind, id, target, until }) => {
+                if now >= until {
+                    // Do not renew or resurrect an obsolete notice on tab return.
+                    let retire = until + QAM_RADIO_NOTICE;
+                    self.feedback = (now < retire)
+                        .then_some(QamRadioFeedback::Rejected { kind, reason: RadioError::Unconfirmed, until: retire });
+                    return;
+                }
+                let reason = match receipt(id) {
+                    None | Some(Ok(None)) => return,
+                    Some(Ok(Some(observed))) if observed == target => {
+                        self.feedback = None;
+                        return;
+                    }
+                    Some(Ok(Some(_))) => RadioError::Unconfirmed,
+                    Some(Err(reason)) => reason,
+                };
+                self.feedback = Some(QamRadioFeedback::Rejected { kind, reason, until: now + QAM_RADIO_NOTICE });
+            }
+            Some(QamRadioFeedback::Rejected { until, .. }) if now >= until => self.feedback = None,
+            _ => {}
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn paint_notice(&self, rows: &mut DrawerRows<'_>, now: Instant) {
+        use super::system::RadioError;
+        match self.feedback {
+            Some(QamRadioFeedback::Rejected { kind, reason, until }) if now < until => {
+                let name = match kind { QamRadioKind::Wifi => t!("Wi-Fi"), QamRadioKind::Bluetooth => t!("Bluetooth") };
+                let reason = match reason {
+                    RadioError::SshSessionActive => t!("Wi-Fi changes blocked while SSH is active"),
+                    RadioError::Unavailable => t!("Unavailable"),
+                    _ => t!("Wireless change not confirmed."),
+                };
+                rows.note(&format!("{name} / {reason}"));
+                rows.ui.ctx().request_repaint_after(until.saturating_duration_since(now));
+            }
+            Some(QamRadioFeedback::Pending { until, .. }) if now < until =>
+                rows.ui.ctx().request_repaint_after(until.saturating_duration_since(now)),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_qam_radio_feedback_waits_for_exact_receipt_and_keeps_rejection_separate() {
+    use super::system::RadioError;
+    let mut ui = QamRadioUi::default();
+    let now = Instant::now();
+    ui.set_scope((12, 34, 56));
+    ui.submitted(QamRadioKind::Bluetooth, true, Ok(4), now);
+    ui.observe(now, |id| {
+        assert_eq!(id, 4);
+        None // stale snapshot, no other radio's readback may complete it
+    });
+    assert_eq!(ui.pending(), Some(QamRadioKind::Bluetooth));
+    ui.set_scope((12, 34, 56)); // tab return, same owning generation
+    ui.observe(now, |id| {
+        assert_eq!(id, 4);
+        Some(Err(RadioError::Unavailable))
+    });
+    assert_eq!(ui.pending(), None);
+    assert!(matches!(ui.feedback, Some(QamRadioFeedback::Rejected { kind: QamRadioKind::Bluetooth, reason: RadioError::Unavailable, .. })));
+    ui.submitted(QamRadioKind::Wifi, false, Ok(5), now);
+    ui.observe(now, |id| {
+        assert_eq!(id, 5);
+        Some(Ok(Some(false)))
+    });
+    assert!(ui.feedback.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_qam_radio_feedback_expires_without_replaying_and_drops_old_scope() {
+    use super::system::RadioError;
+    let mut ui = QamRadioUi::default();
+    let now = Instant::now();
+    ui.set_scope((1, 2, 3));
+    ui.submitted(QamRadioKind::Wifi, true, Ok(6), now);
+    ui.observe(now + QAM_RADIO_WAIT, |_| panic!("expired request cannot accept a late receipt"));
+    assert!(matches!(ui.feedback, Some(QamRadioFeedback::Rejected { reason: RadioError::Unconfirmed, .. })));
+    ui.set_scope((1, 2, 4)); // resume changed
+    ui.observe(now, |_| panic!("retired scope cannot accept a receipt"));
+    assert!(ui.feedback.is_none());
+    ui.submitted(QamRadioKind::Wifi, true, Ok(7), now);
+    ui.observe(now + QAM_RADIO_WAIT + QAM_RADIO_NOTICE, |_| panic!("must not replay an old notice"));
+    assert!(ui.feedback.is_none());
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn qam_wifi_radio_readback(
     snapshot: &super::system::SystemStatus,
@@ -9723,6 +9878,8 @@ fn steam_quick_settings_rows(
     audio_ready: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     qam_output: &mut QamOutputUi,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    qam_radio: &mut QamRadioUi,
     drawer_instance: u64,
     drawer_visit: u64,
     login: u64,
@@ -9806,6 +9963,16 @@ fn steam_quick_settings_rows(
         else if !accepts_quick_writes { Some(t!("Read-only")) } else { None };
     let sys = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let radio_now = Instant::now();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let radio_pending = {
+        qam_radio.set_scope((f.app.state.steam_id, login, current_wake_epoch()));
+        if rows.active && !ctx.will_discard() {
+            qam_radio.observe(radio_now, |id| sys.controls.qam_radio_result(id));
+        }
+        qam_radio.pending()
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let wifi_radio = qam_wifi_radio_readback(sys, f.app.demo);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (
@@ -9870,7 +10037,15 @@ fn steam_quick_settings_rows(
             } else { None },
             output_levels.map(|(v, _)| v.min(100) as u8),
             output_levels.is_some_and(|(_, muted)| muted),
-            if readable { sys.bluetooth_toggle_target().map(|next| !next) } else { None },
+            // Readback paints the pill; write authority is checked separately.
+            // Pending or denied does not synthesize a new checked value.
+            if readable && !c.loading {
+                match c.radios.bluetooth {
+                    super::system::RadioState::On => Some(true),
+                    super::system::RadioState::Off => Some(false),
+                    _ => None,
+                }
+            } else { None },
         )
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -9891,23 +10066,28 @@ fn steam_quick_settings_rows(
     let (airplane_disabled, wifi_disabled, bluetooth_disabled) = {
         use super::system::RadioState;
         let c = &sys.controls;
-        let denied = |unknown, busy, ssh_block| {
+        let denied = |unknown, busy_reason: Option<&'static str>, ssh_block| {
             if f.app.demo || f.app.exiting || c.unavailable { Some(t!("Unavailable")) }
             else if ssh_block { Some(t!("Wi-Fi changes blocked while SSH is active")) }
-            else if busy { Some(t!("Wi-Fi operation pending")) }
+            else if busy_reason.is_some() { busy_reason }
             else if unknown { Some(t!("Unknown")) }
             else if !accepts_quick_writes { Some(t!("Read-only")) } else { None }
         };
-        let busy = c.pending_radio || c.wifi_busy || c.loading;
+        let busy = (c.pending_radio || c.wifi_busy || c.loading || radio_pending.is_some())
+            .then(|| t!("Busy"));
+        let wifi_wait = if radio_pending == Some(QamRadioKind::Wifi) || c.wifi_read_pending() {
+            Some(t!("Wi-Fi operation pending"))
+        } else { busy };
         let restricted = f.app.demo || f.app.exiting || c.unavailable;
         (
             denied(airplane_mode.is_none() || !matches!(c.radios.airplane_mode, RadioState::On | RadioState::Off),
                 busy, airplane_mode == Some(false) && c.radios.ssh_active),
-            denied(false, busy, wifi_enabled == Some(true) && c.radios.ssh_active)
+            denied(false, wifi_wait, wifi_enabled == Some(true) && c.radios.ssh_active)
                 .or_else(|| wifi_radio.disabled_reason())
-                .or_else(|| denied(c.wifi_toggle_target().is_none() || wifi_radio.target().is_none(), false, false)),
+                .or_else(|| denied(c.wifi_toggle_target().is_none() || wifi_radio.target().is_none(), None, false)),
             if restricted || c.radios.bluetooth == RadioState::Unavailable { Some(t!("Unavailable")) }
-            else if c.pending_radio || c.loading { Some(t!("Busy")) }
+            else if radio_pending == Some(QamRadioKind::Bluetooth) { Some(t!("Operation pending")) }
+            else if c.pending_radio || c.loading || radio_pending.is_some() { Some(t!("Busy")) }
             else if bluetooth_enabled.is_none() || !matches!(c.radios.bluetooth, RadioState::On | RadioState::Off) { Some(t!("Unknown")) }
             else if !accepts_quick_writes { Some(t!("Read-only")) } else { None },
         )
@@ -9998,6 +10178,9 @@ fn steam_quick_settings_rows(
     if revealing { rows.focus.take_press(); }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
+        if !f.app.demo && !f.app.exiting {
+            qam_radio.paint_notice(rows, radio_now);
+        }
         if !f.app.demo && !sys.controls.pending_light && sys.controls.light_error {
             rows.note(t!("Brightness change not confirmed."));
         }
@@ -10176,8 +10359,9 @@ fn steam_quick_settings_rows(
                     && qam_wifi_radio_readback(snapshot, f.app.demo).target() == Some(desired)
                     && controls.wifi_toggle_target() == Some(desired)
                 {
-                    bp.system.set_wifi(desired, &ctx);
-                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
+                    // Submission alone is not a hardware result.
+                    let result = bp.system.set_qam_wifi(desired, &ctx);
+                    qam_radio.submitted(QamRadioKind::Wifi, desired, result, radio_now);
                     ctx.request_repaint();
                 }
             }
@@ -10188,12 +10372,13 @@ fn steam_quick_settings_rows(
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 let controls = &bp.sys_status.controls;
-                if accepts_quick_writes && !controls.unavailable && !controls.pending_radio && !controls.loading
+                if accepts_quick_writes && input_clear && rows.active && !ctx.will_discard()
+                    && !controls.unavailable && !controls.pending_radio && !controls.loading
                     && availability.bluetooth_disabled.is_none()
                     && bp.sys_status.bluetooth_toggle_target() == Some(desired)
                 {
-                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-                    bp.system.set_bluetooth(desired, &ctx);
+                    let result = bp.system.set_qam_bluetooth(desired, &ctx);
+                    qam_radio.submitted(QamRadioKind::Bluetooth, desired, result, radio_now);
                     ctx.request_repaint();
                 }
             }

@@ -14,7 +14,7 @@ use super::net_diag::{
 use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
 use super::telemetry::{Battery, BluetoothPower, Health, Refresh, Wifi, minute};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
+use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 
 // The Odin repaint policy needs a borrowed route, not an allocated page copy.
@@ -45,6 +45,7 @@ const ETHERNET_RECHECK: Duration = Duration::from_secs(5);
 const ETHERNET_VALID: Duration = Duration::from_secs(7);
 const ETHERNET_PROBE_BUDGET: Duration = Duration::from_millis(1200);
 const RADIO_FRESH_WINDOW: Duration = Duration::from_secs(4);
+static NEXT_QAM_RADIO_ID: AtomicU64 = AtomicU64::new(1);
 const NETWORK_OBSERVATION_VALID: Duration = Duration::from_secs(15);
 const WIFI_LINK_VALID: Duration = Duration::from_secs(4);
 const WIFI_LINK_RECHECK: Duration = Duration::from_secs(2);
@@ -205,6 +206,26 @@ pub enum RadioError {
     Unconfirmed,
     Unavailable,
     SshSessionActive,
+}
+
+/// Only a QAM radio power command creates this receipt. Passive refreshes,
+/// association/scan jobs and commands from other surfaces do not replace it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct QamRadioReceipt {
+    id: u64,
+    deadline: Instant,
+    // Ok(None) is accepted and pending, never confirmation.
+    result: Result<Option<bool>, RadioError>,
+}
+
+impl QamRadioReceipt {
+    fn current(self, now: Instant) -> Self {
+        if self.result == Ok(None) && now >= self.deadline {
+            Self { result: Err(RadioError::Unconfirmed), ..self }
+        } else {
+            self
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -440,6 +461,7 @@ pub struct Controls {
     pending_wifi_radio: bool,
     pending_bluetooth_radio: bool,
     pub radio_error: RadioError,
+    qam_radio_receipt: Option<QamRadioReceipt>,
     pub app_streams: Vec<AppAudioStream>,
     pub(in crate::bigpicture) app_stream_backend: Option<StreamBackend>,
     pub mic_source_id: Option<String>,
@@ -531,6 +553,12 @@ impl Controls {
 
     pub(in crate::bigpicture) fn qam_mixer_receipt(&self) -> Option<&QamMixerReceipt> {
         self.qam_mixer_receipt.as_ref()
+    }
+
+    /// Read only the receipt issued for this exact submission. Current radio
+    /// bits remain readback, not evidence that a particular write took effect.
+    pub(in crate::bigpicture) fn qam_radio_result(&self, id: u64) -> Option<Result<Option<bool>, RadioError>> {
+        self.qam_radio_receipt.filter(|receipt| receipt.id == id).map(|receipt| receipt.result)
     }
 
     /// Only a real write can retire the visible association while in flight.
@@ -744,6 +772,7 @@ struct Job {
     audio: Option<Request>,
     light: Option<(Backlight, u8)>,
     radio: Option<RadioRequest>,
+    qam_radio_id: Option<u64>,
     mixer: Option<MixerRequest>,
     qam_mixer_ticket: Option<QamMixerTicket>,
     wifi: Option<WifiRequest>,
@@ -906,6 +935,8 @@ struct Report {
     audio_error: bool,
     light_error: bool,
     radio_error: RadioError,
+    // Exact command result, unaffected by a subsequent association or sample.
+    qam_radio_result: Option<(u64, Result<bool, RadioError>)>,
 }
 
 impl Request {
@@ -1694,6 +1725,9 @@ fn execute_onboard<E: host::Executor>(
     let mut report = execute_host(host, job, running);
     if let Some(reason) = host.exec.refusal.take() {
         report.radio_error = reason;
+        if let Some((_, result)) = report.qam_radio_result.as_mut() {
+            *result = Err(reason);
+        }
     }
     host.exec.request = None;
     report
@@ -1762,6 +1796,15 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         report.radios = Some(radios);
         report.radio_sampled_at = Some(sample_at);
         report.radio_error = if ok { RadioError::None } else { err };
+        if let Some(id) = job.qam_radio_id {
+            let result = match req.current_state(&radios) {
+                RadioState::On if ok => Ok(true),
+                RadioState::Off if ok => Ok(false),
+                _ if err != RadioError::None => Err(err),
+                _ => Err(RadioError::Unconfirmed),
+            };
+            report.qam_radio_result = Some((id, result));
+        }
     } else if job.read_radios && running() {
         let sample_at = Instant::now();
         backend.begin(sample_at + Duration::from_millis(1200));
@@ -1905,6 +1948,7 @@ struct State {
     radios_at: Option<Instant>,
     network_generation: u64,
     radio_observation: Option<NetworkObservation>,
+    qam_radio_receipt: Option<QamRadioReceipt>,
     health_observation: Option<NetworkObservation>,
     battery_observation: Option<NetworkObservation>,
     bluetooth_observation: Option<NetworkObservation>,
@@ -2422,6 +2466,7 @@ impl State {
     fn next_slow(&mut self) -> (Job, u64, u64) {
         let job = Job {
             radio: self.queued.radio.take(),
+            qam_radio_id: self.queued.qam_radio_id.take(),
             wifi: self.queued.wifi.take(),
             read_audio: std::mem::take(&mut self.queued.read_audio),
             read_radios: std::mem::take(&mut self.queued.read_radios),
@@ -2465,9 +2510,66 @@ impl State {
         self.complete_job(job, report, Some((started_audio_gen, started_light_gen)));
     }
 
+    fn admit_radio(&mut self, req: RadioRequest, with_receipt: bool, now: Instant)
+        -> Result<Option<u64>, RadioError>
+    {
+        if self.active.radio.is_some() || self.queued.radio.is_some()
+            || with_receipt && matches!(req, RadioRequest::Wifi(_))
+                && (self.active.wifi.is_some() || self.queued.wifi.is_some())
+        {
+            return Err(RadioError::Unconfirmed);
+        }
+        let (_, radios) = self.network_readback(now);
+        if req.disables_wifi() && radios.ssh_active {
+            return Err(RadioError::SshSessionActive);
+        }
+        // UI health can prove connectivity but cannot replace the explicit
+        // radio preflight required to admit a mutation.
+        let explicit_is_current = self.radio_observation.is_some_and(|stamp| stamp.fresh(now))
+            || cfg!(test) && self.radio_observation.is_none();
+        if !explicit_is_current || !self.report.radios.is_some_and(|sample| req.current_state(&sample) == req.current_state(&radios)) {
+            self.queue_radio_snapshot(true, now);
+            return Err(RadioError::Unconfirmed);
+        }
+        match req.current_state(&radios) {
+            RadioState::Unavailable => return Err(RadioError::Unavailable),
+            RadioState::Unknown => return Err(RadioError::Unconfirmed),
+            RadioState::On | RadioState::Off => {}
+        }
+        // A press captured against an opposite readback must not replay once
+        // the target is already current. Legacy setters retain their contract.
+        if with_receipt && req.satisfied_by(&radios) {
+            return Err(RadioError::Unconfirmed);
+        }
+        self.queued.radio = Some(req);
+        let id = with_receipt.then(|| NEXT_QAM_RADIO_ID.fetch_add(1, Ordering::Relaxed));
+        self.queued.qam_radio_id = id;
+        if let Some(id) = id {
+            self.qam_radio_receipt = Some(QamRadioReceipt {
+                id, deadline: now + RADIO_FRESH_WINDOW + RADIO_JOB_DEADLINE, result: Ok(None),
+            });
+        }
+        Ok(id)
+    }
+
+    fn finish_qam_radio(&mut self, id: u64, result: Result<bool, RadioError>, now: Instant) {
+        if let Some(receipt) = self.qam_radio_receipt.as_mut()
+            .filter(|receipt| receipt.id == id && receipt.result == Ok(None))
+        {
+            receipt.result = if now >= receipt.deadline { Err(RadioError::Unconfirmed) } else { result.map(Some) };
+        }
+    }
+
     fn complete_job(&mut self, job: Job, mut report: Report, started_gens: Option<(u64, u64)>) {
         if !self.current() {
             return;
+        }
+        if let Some(id) = job.qam_radio_id {
+            let exact = report.qam_radio_result
+                .filter(|(reply, _)| *reply == id && report.network_generation == job.network_generation)
+                .map(|(_, result)| result)
+                .unwrap_or(Err(RadioError::Unconfirmed));
+            self.finish_qam_radio(id, exact, Instant::now());
         }
         let prior_levels = self.level_fields();
         if job.read_sysfs && job.independent_health {
@@ -2698,6 +2800,9 @@ impl State {
                 if let Some(reason) = cancel {
                     self.queued.radio = None;
                     self.queued.radio_queued_at = None;
+                    if let Some(id) = self.queued.qam_radio_id.take() {
+                        self.finish_qam_radio(id, Err(reason), Instant::now());
+                    }
                     err = reason;
                 }
             }
@@ -3009,6 +3114,7 @@ impl State {
             status.health.wifi_details.signal = None;
         }
         state.radio_error = self.report.radio_error;
+        state.qam_radio_receipt = self.qam_radio_receipt.map(|receipt| receipt.current(now));
         if let Some(a) = &self.report.audio {
             state.current = Some(a.current.clone());
             state.outputs = a.outputs.clone();
@@ -4220,45 +4326,37 @@ impl SystemMonitor {
         });
     }
 
-    fn queue_radio(&mut self, req: RadioRequest, ctx: &egui::Context) {
+    fn queue_radio(&mut self, req: RadioRequest, with_receipt: bool, ctx: &egui::Context)
+        -> Result<Option<u64>, RadioError>
+    {
+        let mut result = Err(RadioError::Unavailable);
         self.update(Some(ctx), |s| {
-            if s.active.radio.is_some() || s.queued.radio.is_some() {
-                s.report.radio_error = RadioError::Unconfirmed;
-                return;
-            }
-            let now = Instant::now();
-            let (_, radios) = s.network_readback(now);
-            if req.disables_wifi() && radios.ssh_active {
-                s.report.radio_error = RadioError::SshSessionActive;
-                return;
-            }
-            // UI health can prove connectivity but cannot replace the
-            // explicit radio preflight required to admit a mutation.
-            let explicit_is_current = s.radio_observation.is_some_and(|stamp| stamp.fresh(now))
-                || cfg!(test) && s.radio_observation.is_none();
-            if !explicit_is_current || !s.report.radios.is_some_and(|sample| req.current_state(&sample) == req.current_state(&radios)) {
-                s.report.radio_error = RadioError::Unconfirmed;
-                s.queue_radio_snapshot(true, now);
-                return;
-            }
-            match req.current_state(&radios) {
-                RadioState::Unavailable => s.report.radio_error = RadioError::Unavailable,
-                RadioState::Unknown => s.report.radio_error = RadioError::Unconfirmed,
-                RadioState::On | RadioState::Off => s.queued.radio = Some(req),
+            result = s.admit_radio(req, with_receipt, Instant::now());
+            if !with_receipt && let Err(reason) = result {
+                s.report.radio_error = reason;
             }
         });
+        result
     }
 
     pub fn set_wifi(&mut self, enable: bool, ctx: &egui::Context) {
-        self.queue_radio(RadioRequest::Wifi(enable), ctx);
+        let _ = self.queue_radio(RadioRequest::Wifi(enable), false, ctx);
     }
 
     pub fn set_bluetooth(&mut self, enable: bool, ctx: &egui::Context) {
-        self.queue_radio(RadioRequest::Bluetooth(enable), ctx);
+        let _ = self.queue_radio(RadioRequest::Bluetooth(enable), false, ctx);
     }
 
     pub fn set_airplane_mode(&mut self, enable: bool, ctx: &egui::Context) {
-        self.queue_radio(RadioRequest::Airplane(enable), ctx);
+        let _ = self.queue_radio(RadioRequest::Airplane(enable), false, ctx);
+    }
+
+    pub(in crate::bigpicture) fn set_qam_wifi(&mut self, enable: bool, ctx: &egui::Context) -> Result<u64, RadioError> {
+        self.queue_radio(RadioRequest::Wifi(enable), true, ctx)?.ok_or(RadioError::Unconfirmed)
+    }
+
+    pub(in crate::bigpicture) fn set_qam_bluetooth(&mut self, enable: bool, ctx: &egui::Context) -> Result<u64, RadioError> {
+        self.queue_radio(RadioRequest::Bluetooth(enable), true, ctx)?.ok_or(RadioError::Unconfirmed)
     }
 
     /// Triggers a bounded, strictly `hci*`-only Bluetooth quick-connect off-thread
@@ -6070,4 +6168,65 @@ mod w41_scoped_wifi_publication_tests {
         assert!(state.report.wifi_route_details.is_none());
         assert!(state.cached_at(now).controls.scoped_wifi_readback().is_none());
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_qam_radio_receipt_survives_other_results_and_never_confirms_old_token() {
+    use RadioState::{Off, On};
+    let now = Instant::now();
+    let mut state = State::default();
+    state.report.radios = Some(Radios { wifi: On, bluetooth: Off, airplane_mode: Off, ssh_active: false });
+    let id = state.admit_radio(RadioRequest::Wifi(false), true, now).unwrap().unwrap();
+    assert_eq!(state.cached_at(now).controls.qam_radio_result(id), Some(Ok(None)));
+    assert_eq!(state.admit_radio(RadioRequest::Bluetooth(true), true, now), Err(RadioError::Unconfirmed));
+    assert_eq!(state.cached_at(now).controls.qam_radio_result(id), Some(Ok(None)));
+
+    let (job, a, l) = state.next_slow();
+    let generation = job.network_generation;
+    assert_eq!(job.qam_radio_id, Some(id));
+    state.complete_slow(Report {
+        network_generation: generation,
+        // An unrelated operation may override the shared diagnostic.
+        radio_error: RadioError::Unavailable,
+        qam_radio_result: Some((id, Ok(false))),
+        ..Report::default()
+    }, a, l);
+    assert_eq!(state.cached_at(now).controls.qam_radio_result(id), Some(Ok(Some(false))));
+
+    let next = state.admit_radio(RadioRequest::Bluetooth(true), true, now).unwrap().unwrap();
+    assert_ne!(next, id);
+    state.complete_job(job, Report {
+        network_generation: generation,
+        qam_radio_result: Some((id, Ok(false))),
+        ..Report::default()
+    }, None);
+    assert_eq!(state.cached_at(now).controls.qam_radio_result(id), None);
+    assert_eq!(state.cached_at(now).controls.qam_radio_result(next), Some(Ok(None)));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_qam_radio_revocation_and_expiry_keep_exact_negative_receipts() {
+    use RadioState::{Off, On};
+    let now = Instant::now();
+    let mut state = State::default();
+    state.report.radios = Some(Radios { wifi: On, bluetooth: Off, airplane_mode: Off, ssh_active: true });
+    assert_eq!(state.admit_radio(RadioRequest::Wifi(false), true, now), Err(RadioError::SshSessionActive));
+    assert!(state.queued.radio.is_none());
+    assert_eq!(state.admit_radio(RadioRequest::Bluetooth(false), true, now), Err(RadioError::Unconfirmed));
+
+    state.queue_radio_snapshot(true, now);
+    let (_, a, l) = state.next_slow();
+    let id = state.admit_radio(RadioRequest::Bluetooth(true), true, now).unwrap().unwrap();
+    state.complete_slow(Report { radio_error: RadioError::Unavailable, ..Report::default() }, a, l);
+    assert!(state.queued.radio.is_none());
+    assert_eq!(state.cached_at(now).controls.qam_radio_result(id), Some(Err(RadioError::Unavailable)));
+
+    let next = state.admit_radio(RadioRequest::Bluetooth(true), true, now).unwrap().unwrap();
+    let late = now + RADIO_FRESH_WINDOW + RADIO_JOB_DEADLINE;
+    assert_eq!(state.cached_at(late).controls.qam_radio_result(next), Some(Err(RadioError::Unconfirmed)));
+    state.finish_qam_radio(next, Ok(true), late);
+    assert_eq!(state.cached_at(late).controls.qam_radio_result(next), Some(Err(RadioError::Unconfirmed)));
 }
