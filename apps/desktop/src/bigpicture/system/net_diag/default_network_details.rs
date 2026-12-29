@@ -115,6 +115,14 @@ fn known(value: &str) -> Option<&str> {
     (!value.is_empty() && value != "--" && !value.chars().any(char::is_control)).then_some(value)
 }
 
+// SSIDs are exact broadcast bytes, not labels or trimmed status text.
+// Reject absent/sentinel/invalid values, but retain intentional edge spaces
+// (and the byte limit) of an otherwise valid broadcast name.
+fn broadcast_name(value:&str)->Option<&str>{
+    let text=value.trim();
+    (!text.is_empty()&&text!="--"&&super::validate_wifi_ssid(value).is_ok()).then_some(value)
+}
+
 fn ipv4(value: &str, allow_cidr: bool) -> Option<&str> {
     let text = known(value)?;
     let literal = if let Some((ip, prefix)) = text.split_once('/') {
@@ -137,8 +145,10 @@ pub(crate) fn project<'a>(
     cached: Option<CachedRoutes<'a>>,
 ) -> RootWifiReadout<'a> {
     let details = cached
-        .filter(|data| current.is_some() && data.association == current
-            && current.is_some_and(|identity| identity.device == data.detail.device.as_str()))
+        .filter(|data| data.association == current
+            && current.is_some_and(|identity|identity.generation!=0
+                &&known(identity.device).is_some()
+                &&identity.device == data.detail.device.as_str()))
         .map(|data| data.detail);
     project_readback(link, observed_ssid, unsettled, details, None)
 }
@@ -172,8 +182,11 @@ fn project_readback<'a>(
     proxy_mode: Option<HttpProxyState>,
 ) -> RootWifiReadout<'a> {
     let active = link == Wifi::Connected && !unsettled;
-    let ssid = active.then(|| observed_ssid.and_then(known)).flatten();
-    let details = if active { details } else { None };
+    let ssid = active.then(|| observed_ssid.and_then(broadcast_name)).flatten();
+    // A scoped receipt must still identify an actual interface. This is not
+    // a new probe; reject a malformed/empty receipt rather than fabricating
+    // a route for the active health label.
+    let details = if active { details.filter(|data|known(&data.device).is_some()) } else { None };
     let dns = details.into_iter().flat_map(|data| &data.dns)
         .filter_map(|value| {
             let text = known(value)?;
@@ -192,7 +205,7 @@ fn project_readback<'a>(
         ipv4: details.and_then(|data| ipv4(&data.ip4_address, true)),
         gateway: details.and_then(|data| ipv4(&data.gateway, false)),
         dns,
-        proxy_mode: proxy_mode.map(|mode| if active { mode } else { HttpProxyState::Unknown }),
+        proxy_mode: proxy_mode.map(|mode| if active&&details.is_some() { mode } else { HttpProxyState::Unknown }),
     }
 }
 
@@ -240,6 +253,32 @@ mod tests {
 
     fn association(generation: u64) -> Association<'static> {
         Association { device: "wlan-test", generation }
+    }
+
+    #[test]
+    fn w51_broadcast_identity_preserves_exact_spaces_and_rejects_bad_receipt(){
+        let detail=worker();
+        let current=association(7);
+        let named="  Example WiFi  ";
+        let shown=project(Wifi::Connected,Some(named),false,Some(current),Some(CachedRoutes{
+            association:Some(current),detail:&detail,
+        }));
+        assert_eq!(shown.ssid,Some(named));
+        assert!(shown.detail_value().starts_with(&format!("{named} · ")));
+        let zero=association(0);
+        let retired=project(Wifi::Connected,Some(named),false,Some(zero),Some(CachedRoutes{
+            association:Some(zero),detail:&detail,
+        }));
+        assert_eq!(retired.ipv4,None);
+        assert!(retired.dns.is_empty());
+        for bad in ["   ","--","123456789012345678901234567890123","bad\nname"]{
+            assert_eq!(project(Wifi::Connected,Some(bad),false,None,None).ssid,None);
+        }
+        let malformed=WifiNetworkDetails{detail:WifiConnectionDetail{device:String::new(),..detail},proxy:HttpProxyState::Automatic};
+        let invalid=project_scoped(Wifi::Connected,Some(named),false,Some(&malformed));
+        assert_eq!((invalid.ssid,invalid.ipv4,invalid.gateway),(None,None,None));
+        assert_eq!(invalid.proxy_mode,Some(HttpProxyState::Unknown));
+        assert!(invalid.dns.is_empty());
     }
 
     #[test]
