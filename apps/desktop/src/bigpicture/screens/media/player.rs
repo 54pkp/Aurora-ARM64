@@ -315,6 +315,50 @@ impl FrameProof {
     }
 }
 
+// Index-version reproof is not permission to reuse an uploaded picture or
+// a paused PCM sink. Keep only the same session's already authorized anchor
+// and requested transport, separate from the old frame/gesture evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProofTransport { Playing, Paused, Ended }
+
+impl ProofTransport {
+    fn capture(paused: bool, ended: bool, pending_play: bool, held_eof: bool,
+        positioned_after_eof: bool) -> Self
+    {
+        if held_eof { Self::Ended }
+        else if pending_play { Self::Playing }
+        else if ended && !positioned_after_eof { Self::Ended }
+        else if paused { Self::Paused }
+        else { Self::Playing }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProofRetirement {
+    transport: ProofTransport,
+    anchor: f64,
+    retired_epoch: Option<u64>,
+    seek_issued: bool,
+}
+
+impl ProofRetirement {
+    fn new(transport: ProofTransport, anchor: f64, retired_epoch: Option<u64>) -> Option<Self> {
+        (anchor.is_finite() && anchor >= 0.0).then_some(Self {
+            transport, anchor, retired_epoch, seek_issued: false,
+        })
+    }
+
+    fn retain_epoch(&mut self, epoch: Option<u64>) {
+        self.retired_epoch = self.retired_epoch.max(epoch);
+    }
+
+    fn accepts(self, ticket: u64, frame: &video::LocalDecodedFrame) -> bool {
+        self.seek_issued && ticket != 0 && frame.ticket == ticket && frame.sequence != 0
+            && self.retired_epoch.is_none_or(|old| frame.decode_epoch > old)
+            && frame.pts_seconds.is_finite() && frame.pts_seconds >= 0.0
+    }
+}
+
 // Navigation can retire a loading player before any decoded frame exists.
 // Scope the Back gesture to this exact session and painted geometry instead
 // of inventing a FrameProof or accepting the preceding layout's egui release.
@@ -542,6 +586,7 @@ impl OrdinaryReadback {
         player: &video::Player,
         tail: &mut Option<ProvedPlaybackTail>,
         presented: Option<(FrameProof, f64, Option<f64>)>,
+        held_eof: bool,
     ) -> Self {
         let nominal = player.duration();
         let ended = player.status() == video::Status::Ended;
@@ -550,7 +595,9 @@ impl OrdinaryReadback {
             ProvedPlaybackTail::timeline(tail, proof.verified, pts, nominal, terminal)
                 .map(|rail| rail.with_presentable_end(end))
         });
-        let window = SeekWindow::new(ButtonIntent::transport(player.is_paused(), ended), nominal, timeline);
+        // Reproof seeks a paused picture, not the terminal audio clock.
+        // Preserve Replay as an obligation without inventing an EOF timestamp.
+        let window = SeekWindow::new(ButtonIntent::transport(player.is_paused(), ended || held_eof), nominal, timeline);
         Self { timeline, window }
     }
 }
@@ -813,6 +860,12 @@ pub(super) struct Session {
     initial: Option<InitialCheck>,
     verified: Option<Version>,
     recheck: Option<Recheck>,
+    reproof: Option<ProofRetirement>,
+    last_submitted_epoch: Option<u64>,
+    held_eof: bool,
+    // A seek from Ended is positioning, even before Player::poll updates
+    // the cached status to Paused. Reproof must not turn it into Replay.
+    positioned_after_eof: bool,
     play_on_frame: bool,
     // The last rendered presentation or explicit authorized seek target.
     // The interpolated audio clock is not a resumable picture witness.
@@ -977,7 +1030,8 @@ impl Session {
             player, lease, origin, origin_is_tile, scope, view_epoch, uid,
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
-            recheck: None, play_on_frame: selection.is_none(),
+            recheck: None, reproof: None, last_submitted_epoch: None, held_eof: false,
+            positioned_after_eof: false, play_on_frame: selection.is_none(),
             resume_anchor: selection.as_ref().map_or(0.0,|p| p.key.range.start_ms as f64/1000.0),
             proved_tail: None,
             selection_played: false, closing: None, notice: None,
@@ -1014,11 +1068,120 @@ impl Session {
             })
     }
 
+    fn retire_picture_intents(&mut self) {
+        self.seek_draft = None;
+        self.volume_draft = None;
+        self.seek_pointer = Default::default();
+        self.volume_pointer = Default::default();
+        self.button_gestures = Default::default();
+        // RailFocusRecovery and the separately scoped Back gesture deliberately
+        // survive a proof wait. They preserve focus only, never a media action.
+    }
+
+    fn retire_publication(&mut self) -> Result<(), PlaybackNotice> {
+        let previous = self.reproof;
+        let phase = previous.map_or_else(|| ProofTransport::capture(
+            self.player.is_paused(), self.player.status() == video::Status::Ended,
+            self.play_on_frame, self.held_eof, self.positioned_after_eof,
+        ), |old| old.transport);
+        let anchor = previous.map_or(self.resume_anchor, |old| old.anchor);
+        let mut retirement = ProofRetirement::new(phase, anchor, self.last_submitted_epoch)
+            .ok_or(PlaybackNotice::SourceChanged)?;
+        retirement.retain_epoch(previous.and_then(|old| old.retired_epoch));
+        retirement.retain_epoch(self.player.local_decoded_frame().map(|frame| frame.decode_epoch));
+        if let Some(preview) = &self.selection {
+            if !preview.bounds_ok(anchor) {
+                return Err(PlaybackNotice::SourceChanged);
+            }
+            // Retain only the already-proved legal EOF obligation. This is
+            // not permission to display the old endpoint or borrow sound.
+            if previous.is_none() && phase == ProofTransport::Ended
+                && selection_step(preview.key.range, self.lease.ticket(), self.player.position(), true,
+                    self.player.local_decoded_frame().map(|f| (f.ticket, f.pts_seconds)),
+                    self.verified.is_some(), self.selection_played) != SelectionStep::RewindPaused
+            {
+                return Err(PlaybackNotice::SourceChanged);
+            }
+        }
+
+        // Stop audio immediately, even if the player says Paused or Ended:
+        // ordinary pause can retain buffered PCM, and a selection's grant
+        // cannot be carried into a fresh verification epoch.
+        self.verified = None;
+        self.play_on_frame = false;
+        self.player.pause();
+        if self.selection.is_some() {
+            self.player.set_muted(true);
+            self.player.set_volume(0.0);
+        }
+        self.proved_tail = None;
+        self.retire_picture_intents();
+        self.reproof = Some(retirement);
+        self.prepare_reproof_seek()
+    }
+
+    fn prepare_reproof_seek(&mut self) -> Result<(), PlaybackNotice> {
+        let Some(mut retirement) = self.reproof else { return Ok(()); };
+        if self.player.status() == video::Status::Failed || self.player.error().is_some() {
+            // Player::seek does not clear a terminal decoder error. Do not
+            // relabel a retired error as failure of a newly authorized file.
+            return Err(PlaybackNotice::CheckUnavailable);
+        }
+        if retirement.seek_issued { return Ok(()); }
+        // Native local_seek_target accepts the normal initial zero target
+        // before duration readback. Once a real picture was submitted, do
+        // not silently restore an anchor outside the known immutable source.
+        let duration = self.player.duration();
+        if self.selection.is_none() && (
+            (!duration.is_finite() || duration <= 0.0)
+                && (retirement.retired_epoch.is_some() || retirement.anchor != 0.0)
+            || duration.is_finite() && duration > 0.0 && retirement.anchor > duration
+        ) {
+            return Err(PlaybackNotice::CheckUnavailable);
+        }
+        retirement.retain_epoch(self.player.local_decoded_frame().map(|frame| frame.decode_epoch));
+        self.player.seek(retirement.anchor);
+        // A successful seek invalidates the old uploaded picture immediately.
+        // Only Player::poll can publish a successor frame.
+        if self.player.local_decoded_frame().is_some() {
+            return Err(PlaybackNotice::CheckUnavailable);
+        }
+        retirement.seek_issued = true;
+        self.reproof = Some(retirement);
+        Ok(())
+    }
+
+    fn proof_ready(&self) -> Authorization {
+        if self.reproof.is_some_and(|r| !r.seek_issued) { Authorization::Pending }
+        else { Authorization::Ready }
+    }
+
+    fn authorized_frame(&self) -> Option<video::LocalDecodedFrame> {
+        self.verified?;
+        let frame = self.player.local_decoded_frame()?;
+        self.reproof.is_none_or(|r| r.accepts(self.lease.ticket(), &frame)).then_some(frame)
+    }
+
+    fn picture_current(&mut self, ctx: &egui::Context, proof: FrameProof) -> bool {
+        if self.closing.is_some() { return false; }
+        match self.check_publication(ctx, Instant::now()) {
+            Authorization::Ready => self.authorized_frame().zip(self.verified)
+                .is_some_and(|(frame, version)| FrameProof::from_frame(&frame, version) == proof),
+            Authorization::Pending => false,
+            Authorization::Revoked(reason) => { self.stop(Some(reason)); false }
+        }
+    }
+
     fn check_publication(&mut self, ctx: &egui::Context, now: Instant) -> Authorization {
         use std::sync::mpsc::TryRecvError;
-        use Authorization::{Pending, Ready, Revoked};
+        use Authorization::{Pending, Revoked};
         use PlaybackNotice::{CheckUnavailable, SourceChanged};
 
+        // Explicit Back/cancel is final for this ticket, even if a prior
+        // picture was submitted earlier in this pass.
+        if self.closing.is_some() || self.cancelled.load(Ordering::Acquire) {
+            return Revoked(SourceChanged);
+        }
         let Some(current) = self.publication.current_version() else {
             return Revoked(SourceChanged);
         };
@@ -1032,6 +1195,7 @@ impl Session {
                 Err(TryRecvError::Disconnected) => return Revoked(SourceChanged),
             }
         }
+        if let Err(reason) = self.prepare_reproof_seek() { return Revoked(reason); }
         let deadline = if let Some(active) = &self.recheck {
             if let Err(reason) = proof_before_deadline(now, active.deadline) {
                 return Revoked(reason);
@@ -1047,28 +1211,16 @@ impl Session {
             };
             if self.publication.current_version() == Some(version) {
                 self.verified = Some(version);
-                return Ready;
+                return self.proof_ready();
             }
             // The evidence raced another index version before the UI consumed
             // it. Keep audio/frame gated; reuse the deadline, never the proof.
             active.deadline
         } else {
             if self.verified == Some(current) {
-                return Ready;
+                return self.proof_ready();
             }
-            self.proved_tail = None;
-            // A pause alone can keep buffered audio from the retired proof.
-            // Advance the decode epoch on active playback so no old PCM plays.
-            if !self.player.is_paused() && self.player.status() != video::Status::Ended {
-                let pos = self.resume_anchor;
-                if !pos.is_finite() || pos < 0.0 { return Revoked(SourceChanged); }
-                if self.selection.as_ref().is_some_and(|p| !p.bounds_ok(pos)) {
-                    return Revoked(SourceChanged);
-                }
-                self.player.pause();
-                self.player.seek(pos);
-                self.play_on_frame = true;
-            }
+            if let Err(reason) = self.retire_publication() { return Revoked(reason); }
             now + RECHECK_LIMIT
         };
         if let Err(reason) = proof_before_deadline(Instant::now(), deadline) {
@@ -1079,6 +1231,11 @@ impl Session {
     }
 
     fn stop(&mut self, notice: Option<PlaybackNotice>) {
+        self.verified = None;
+        self.reproof = None;
+        self.play_on_frame = false;
+        self.held_eof = false;
+        self.positioned_after_eof = false;
         self.proved_tail = None;
         self.seek_draft = None;
         self.volume_draft = None;
@@ -1105,7 +1262,7 @@ impl Session {
     fn button_intent(&self, slot: usize) -> Option<ButtonIntent> {
         match slot {
             0 => Some(ButtonIntent::transport(
-                self.player.is_paused(), self.player.status() == video::Status::Ended,
+                self.player.is_paused(), self.player.status() == video::Status::Ended || self.held_eof,
             )),
             1 => Some(ButtonIntent::SkipBack),
             2 => Some(ButtonIntent::SkipForward),
@@ -1126,14 +1283,27 @@ impl Session {
                 match intent {
                     ButtonIntent::Play => self.player.play(),
                     ButtonIntent::Replay => {
+                        // A re-proved EOF is paused on a new epoch's picture,
+                        // not the native terminal status. Explicit Replay
+                        // always restarts at zero, waits for a fresh picture,
+                        // and only then makes the requested sound eligible.
+                        self.player.pause();
+                        self.held_eof = false;
+                        self.positioned_after_eof = false;
                         self.resume_anchor = 0.0;
-                        self.player.play();
+                        self.player.seek(self.resume_anchor);
+                        if self.player.local_decoded_frame().is_some() {
+                            self.stop(Some(PlaybackNotice::CheckUnavailable));
+                        } else {
+                            self.play_on_frame = true;
+                        }
                     }
                     ButtonIntent::Pause => {
                         if let Some(timeline) = timeline {
                             // Freeze the submitted picture, not the interpolated
                             // audio clock. A seek still retires old buffered PCM.
                             self.player.pause();
+                            self.play_on_frame = false;
                             self.resume_anchor = timeline.position;
                             self.player.seek(self.resume_anchor);
                         }
@@ -1162,10 +1332,19 @@ impl Session {
     }
 
     fn position_ordinary(&mut self, timeline: RailRange, requested: f64) {
-        let Some(seek) = timeline.seek_request(requested, self.player.status()) else { return; };
-        if seek.pause_before_seek { self.player.pause(); }
+        let status = if self.held_eof { video::Status::Ended } else { self.player.status() };
+        let Some(seek) = timeline.seek_request(requested, status) else { return; };
+        if seek.pause_before_seek {
+            self.player.pause();
+            self.play_on_frame = false;
+            self.positioned_after_eof = true;
+        }
+        self.held_eof = false;
         self.resume_anchor = seek.position;
         self.player.seek(self.resume_anchor);
+        if self.player.local_decoded_frame().is_some() {
+            self.stop(Some(PlaybackNotice::CheckUnavailable));
+        }
     }
 
     fn selection_rewind(&mut self) {
@@ -1493,30 +1672,38 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     let mut authorized = false;
     if s.closing.is_none() {
         let verdict = s.check_publication(ui.ctx(), Instant::now());
-        s.player.poll(ui.ctx());
-        match verdict {
-            Authorization::Revoked(reason) => s.stop(Some(reason)),
-            _ if s.player.status() == video::Status::Failed => s.stop(Some(PlaybackNotice::DecodeFailed)),
-            Authorization::Ready => {
-                // The decoder poll is not part of the authorization snapshot.
-                match s.check_publication(ui.ctx(), Instant::now()) {
-                    Authorization::Ready => authorized = true,
-                    Authorization::Pending => {}
-                    Authorization::Revoked(reason) => s.stop(Some(reason)),
+        if let Authorization::Revoked(reason) = verdict {
+            s.stop(Some(reason));
+        } else {
+            s.player.poll(ui.ctx());
+            if s.player.status() == video::Status::Failed {
+                // A frame/worker from the retired proof cannot become an
+                // error receipt for its replacement. Leave the session closed.
+                let reason = if s.reproof.is_some() { PlaybackNotice::CheckUnavailable }
+                    else { PlaybackNotice::DecodeFailed };
+                s.stop(Some(reason));
+            } else {
+                // The decoder poll is outside the proof snapshot. Never
+                // publish a picture without a fresh check after polling.
+                if verdict == Authorization::Ready {
+                    match s.check_publication(ui.ctx(), Instant::now()) {
+                        Authorization::Ready => authorized = true,
+                        Authorization::Pending => {}
+                        Authorization::Revoked(reason) => s.stop(Some(reason)),
+                    }
                 }
             }
-            Authorization::Pending => {}
         }
     }
     // Check the actual decoded presentation coordinate, not a requested
     // seek target or playback clock. The native worker can clip a proved
     // source picture spanning the selection start; no outside picture may
     // be presented merely because that packet was a decode predecessor.
-    let mut frame = authorized.then(|| s.player.local_decoded_frame()).flatten();
+    let mut frame = authorized.then(|| s.authorized_frame()).flatten();
     if let Some(preview) = &s.selection && s.closing.is_none() {
         if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
             s.stop(Some(PlaybackNotice::SourceChanged));
-        } else {
+        } else if s.reproof.is_none() {
             let range = preview.key.range;
             let clock = s.player.position();
             let ended = s.player.status() == video::Status::Ended;
@@ -1630,23 +1817,55 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         let ratio = (stage.width() / frame.size.x).min(stage.height() / frame.size.y);
         let dest = Rect::from_center_size(stage.center(), frame.size * ratio);
         if dest.intersect(clip).is_positive() {
-            painter.image(frame.texture, dest,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            if s.lease.mark_view_frame(&frame) {
-                proof = Some(FrameProof::from_frame(&frame, verified));
-                presented_pts = Some(frame.pts_seconds);
-                presentable_end = s.player.local_presentable_end(&frame);
-                s.resume_anchor = frame.pts_seconds;
-                if s.play_on_frame {
-                    s.play_on_frame = false;
-                    if s.player.status() != video::Status::Ended { s.player.play(); }
+            let candidate = FrameProof::from_frame(&frame, verified);
+            // Revalidate immediately before publishing the texture or making
+            // the audio epoch paint-eligible. No relabel of a retired frame.
+            if s.picture_current(ui.ctx(), candidate)
+                && s.authorized_frame().as_ref() == Some(&frame)
+            {
+                painter.image(frame.texture, dest,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if s.lease.mark_view_frame(&frame) {
+                    proof = Some(candidate);
+                    presented_pts = Some(frame.pts_seconds);
+                    presentable_end = s.player.local_presentable_end(&frame);
+                    s.last_submitted_epoch = Some(frame.decode_epoch);
+                    s.positioned_after_eof = false;
+                    s.resume_anchor = frame.pts_seconds;
+                    if let Some(retired) = s.reproof.take() {
+                        s.held_eof = retired.transport == ProofTransport::Ended && s.selection.is_none();
+                        s.play_on_frame = retired.transport == ProofTransport::Playing;
+                        if retired.transport == ProofTransport::Ended && s.selection.is_some() {
+                            // Restore the bounded preview's normal EOF rewind,
+                            // but only after a new proof and actual decoded frame.
+                            s.selection_rewind();
+                            proof = None;
+                            presented_pts = None;
+                            presentable_end = None;
+                            painter.rect_filled(stage, 0.0, Color32::BLACK);
+                        }
+                    }
+                    // The explicit/previous play obligation is retained until
+                    // the last authorization check succeeds for this picture.
+                    if proof.is_some() && s.play_on_frame {
+                        if s.picture_current(ui.ctx(), candidate) {
+                            s.play_on_frame = false;
+                            if s.player.status() != video::Status::Ended { s.player.play(); }
+                        } else {
+                            proof = None;
+                            presented_pts = None;
+                            presentable_end = None;
+                            painter.rect_filled(stage,0.0,Color32::BLACK);
+                        }
+                    }
+                } else {
+                    painter.rect_filled(stage, 0.0, Color32::BLACK);
+                    s.stop(Some(PlaybackNotice::SourceChanged));
                 }
             } else {
-                // The lease must acknowledge the submitted image. Obscure
-                // the rejected draw in this very frame in either player;
-                // a retired lease grants neither picture nor control proof.
+                // The proof changed before submission; keep the fresh recheck
+                // pending, never cancel the successor merely for a stale frame.
                 painter.rect_filled(stage, 0.0, Color32::BLACK);
-                s.stop(Some(PlaybackNotice::SourceChanged));
             }
         }
     }
@@ -1749,7 +1968,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             } else {
                 match s.check_publication(ui.ctx(),Instant::now()) {
                     Authorization::Ready => {
-                        if let Some((frame,version))=s.player.local_decoded_frame().zip(s.verified)
+                        if let Some((frame,version))=s.authorized_frame().zip(s.verified)
                             && proof==Some(FrameProof::from_frame(&frame,version))
                         {
                             if slot==10 && intent==ButtonIntent::SelectionSound {
@@ -1786,7 +2005,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 }
             }
         }
-        if retired_picture {
+        if !retired_picture && let Some(presented) = proof {
+            if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
+                s.close();
+                retired_picture = true;
+            } else if !s.picture_current(ui.ctx(), presented) {
+                retired_picture = true;
+            }
+        }
+        if retired_picture || s.closing.is_some() {
             painter.rect_filled(stage,0.0,Color32::BLACK);
             paint_header(&s,None);
             s.button_gestures=Default::default();
@@ -1801,6 +2028,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     let OrdinaryReadback { timeline, window } = OrdinaryReadback::from_submitted(
         &s.player, &mut s.proved_tail,
         proof.zip(presented_pts).map(|(proof, pts)| (proof, pts, presentable_end)),
+        s.held_eof,
     );
     let audio = proof.is_some() && s.player.has_audio();
     let center_y = layout.ordinary_buttons_top();
@@ -1943,19 +2171,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             } else {
                 match s.check_publication(ui.ctx(), Instant::now()) {
                     Authorization::Ready => {
-                        let latest = s.player.local_decoded_frame().zip(s.verified);
+                        let latest = s.authorized_frame().zip(s.verified);
                         let latest_proof = latest.map(|(frame, version)| FrameProof::from_frame(&frame, version));
                         let latest_window = action.uses_ordinary_seek_window().then(|| {
                             let mut witness = s.proved_tail;
                             OrdinaryReadback::from_submitted(&s.player, &mut witness,
                                 latest.zip(latest_proof).map(|((frame, _), proof)|
-                                    (proof, frame.pts_seconds, s.player.local_presentable_end(&frame)))).window
+                                    (proof, frame.pts_seconds, s.player.local_presentable_end(&frame))),
+                                s.held_eof).window
                         });
                         let current = action.receipt_current(proof, latest_proof, window, latest_window);
                         if current {
                             s.playback_action(action, timeline);
                         }
-                        let after = s.player.local_decoded_frame().zip(s.verified)
+                        let after = s.authorized_frame().zip(s.verified)
                             .map(|(frame, version)| FrameProof::from_frame(&frame, version));
                         if after != proof || !current {
                             // Both a committed seek/restart and an independently
@@ -1987,8 +2216,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     // The picture was submitted earlier in this pass. Back or a late
     // selected-scope retirement must erase it in that *same* pass, just as
     // selection preview does. Never leave it on the 120ms live cadence.
+    if !retired_picture && s.closing.is_none() && let Some(presented) = proof {
+        if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
+            s.close();
+            retired_picture = true;
+        } else if !s.picture_current(ui.ctx(), presented) {
+            retired_picture = true;
+        }
+    }
     let closing = s.closing.is_some();
     if closing || retired_picture {
+        s.retire_picture_intents();
         painter.rect_filled(stage, 0.0, Color32::BLACK);
         // The same submitted-pass retirement also retires its visible time
         // and slider readback, not just the old texture above them.
@@ -2022,6 +2260,80 @@ mod tests{
             rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(60.0, 30.0)),
             seek_window: None,
         }
+    }
+
+    fn synthetic_local_frame(ticket: u64, epoch: u64, sequence: u64, pts_seconds: f64) -> video::LocalDecodedFrame {
+        video::LocalDecodedFrame {
+            ticket, decode_epoch: epoch, sequence, pts_seconds,
+            texture: egui::TextureId::Managed(0), size: vec2(32.0, 18.0),
+        }
+    }
+
+    #[test]
+    fn w52_media_reproof_paused_playing_eof_require_new_decode_epoch() {
+        let old_version = Version(1,2,3,4,5);
+        let new_version = Version(1,2,3,4,6);
+        let old = synthetic_local_frame(7,3,8,2.5);
+        let fresh = synthetic_local_frame(7,4,9,2.5);
+        assert_ne!(FrameProof::from_frame(&old,old_version), FrameProof::from_frame(&old,new_version));
+        for (paused,ended,pending,held,positioned,mode) in [
+            (true,false,false,false,false,ProofTransport::Paused),
+            (false,false,false,false,false,ProofTransport::Playing),
+            (false,true,false,false,false,ProofTransport::Ended),
+            (true,false,false,true,false,ProofTransport::Ended),
+            (true,true,true,false,false,ProofTransport::Playing), // explicit replay awaiting new frame
+            (true,true,false,false,true,ProofTransport::Paused), // second seek after EOF, stale backend status
+        ] {
+            let mut retired = ProofRetirement::new(ProofTransport::capture(paused,ended,pending,held,positioned),
+                old.pts_seconds,Some(old.decode_epoch)).unwrap();
+            assert_eq!(retired.transport,mode);
+            assert_eq!(retired.anchor,2.5);
+            assert!(!retired.accepts(7,&fresh), "no accepted reset yet");
+            retired.seek_issued=true;
+            assert!(!retired.accepts(7,&old), "same old epoch cannot acquire new proof");
+            assert!(retired.accepts(7,&fresh));
+            assert!(!retired.accepts(7,&synthetic_local_frame(7,4,0,2.5)));
+            assert!(!retired.accepts(7,&synthetic_local_frame(7,4,9,f64::NAN)));
+            assert!(!retired.accepts(7,&synthetic_local_frame(8,4,9,2.5)));
+        }
+        assert!(ProofRetirement::new(ProofTransport::Paused,f64::NAN,Some(3)).is_none());
+        let mut repeated = ProofRetirement::new(ProofTransport::Paused,3.0,Some(3)).unwrap();
+        repeated.retain_epoch(Some(4));
+        repeated.retain_epoch(Some(2)); // older result cannot lower the barrier
+        repeated.retain_epoch(None);
+        repeated.seek_issued=true;
+        assert_eq!(repeated.retired_epoch,Some(4));
+        assert!(!repeated.accepts(7,&fresh));
+        assert!(repeated.accepts(7,&synthetic_local_frame(7,5,10,3.0)));
+        assert_eq!(repeated.transport,ProofTransport::Paused);
+        assert_eq!(ButtonIntent::transport(true,true),ButtonIntent::Replay);
+        assert_eq!(ButtonIntent::transport(true,false),ButtonIntent::Play);
+    }
+
+    #[test]
+    fn w52_media_reproof_late_button_and_rail_recovery_do_not_autoplay() {
+        let prior = button_view(7,3,2.5,8,ButtonIntent::Play);
+        let mut successor = button_view(7,4,2.5,9,ButtonIntent::Play);
+        successor.proof.verified=Version(1,2,3,4,6);
+        let focus = Some(Id::new("reproof-transport"));
+        let idle=mouse_button(false,false);
+        let press=mouse_button(true,true);
+        let release=mouse_button(false,false);
+        let mut gesture=ButtonGesture::default();
+        assert_eq!(gesture.observe(1,Some(prior),idle,(false,false),focus,focus),None);
+        assert_eq!(gesture.observe(2,Some(prior),press,(false,true),focus,focus),None);
+        assert_eq!(gesture.observe(3,None,idle,(false,false),focus,focus),None);
+        assert_eq!(gesture.observe(4,Some(successor),release,(true,false),focus,focus),None);
+        assert_eq!(gesture.observe(5,Some(successor),idle,(false,false),focus,focus),None);
+        assert_eq!(gesture.observe(6,Some(successor),press,(false,true),focus,focus),None);
+        assert_eq!(gesture.observe(7,Some(successor),release,(true,false),focus,focus),Some(ButtonIntent::Play));
+        let mut recovery=RailFocusRecovery::default();
+        let rail=Id::new("reproof-seek"); let volume=Id::new("reproof-volume");
+        let back=Id::new("reproof-back");
+        assert_eq!(recovery.observe(Some(rail),back,[(rail,false),(volume,false)],true,false,false),None);
+        assert_eq!(recovery.observe(Some(back),back,[(rail,true),(volume,true)],false,true,false),None);
+        assert_eq!(recovery.observe(Some(back),back,[(rail,true),(volume,true)],false,false,false),Some(rail));
+        assert_eq!(recovery.observe(Some(back),back,[(rail,true),(volume,true)],false,false,false),None);
     }
 
     #[test]
@@ -2945,6 +3257,32 @@ mod tests{
         std::fs::rename(&f.a, f.root.join("old-A")).unwrap();
         private_bytes(&f.a, b"synthetic A");
         assert_eq!(f.publication.current_version(), None);
+    }
+
+    #[test]
+    fn w52_media_reproof_same_name_replacement_and_failed_reopen_cannot_reuse_frame() {
+        let f=Fixture::new();
+        let original=f.verify().unwrap();
+        let old=synthetic_local_frame(7,3,8,0.5);
+        let mut retired=ProofRetirement::new(ProofTransport::Paused,old.pts_seconds,Some(old.decode_epoch)).unwrap();
+        retired.seek_issued=true;
+        // An unrelated index publication can refresh the same pinned content.
+        private_bytes(&f.root.join(".assets-v1/.synthetic-stage"),b"unpublished");
+        let refreshed=f.verify().unwrap();
+        assert_ne!(original,refreshed);
+        assert!(!retired.accepts(7,&old));
+        assert!(retired.accepts(7,&synthetic_local_frame(7,4,9,0.5)));
+        // Identical path, bytes and apparent name still replace the inode.
+        std::fs::rename(&f.a,f.root.join("old-A")).unwrap();
+        private_bytes(&f.a,b"synthetic A");
+        assert_eq!(f.publication.current_version(),None);
+        assert_eq!(f.verify(),None);
+        // A fresh attempt has a different playback ticket, not this old
+        // upload, even if its filename/range and sequence numbers repeat.
+        assert!(!retired.accepts(8,&old));
+        assert!(!retired.accepts(7,&synthetic_local_frame(8,4,9,0.5)));
+        let deadline=Instant::now();
+        assert_eq!(proof_before_deadline(deadline,deadline), Err(PlaybackNotice::CheckTimedOut));
     }
 
     #[test]
