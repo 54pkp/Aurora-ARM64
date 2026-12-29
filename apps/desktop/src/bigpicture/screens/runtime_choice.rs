@@ -525,6 +525,79 @@ fn review_return_row(opener: Id, refresh: Id, registered: impl Fn(Id) -> bool) -
     }
 }
 
+// Geometry only. A witness-specific row ID and the picker visit scope
+// the anchor; neither an unchanged name nor this receipt authorizes Apply.
+#[derive(Clone, Copy)]
+struct ReviewOrigin {
+    visit: Id,
+    row: Id,
+    fraction: f32,
+}
+
+impl ReviewOrigin {
+    fn capture(visit: Id, row: Id, rect: Rect, clip: Rect) -> Option<Self> {
+        if !rect.is_finite() || !rect.is_positive() || !clip.is_finite() || !clip.contains_rect(rect) {
+            return None;
+        }
+        let travel = (clip.height() - rect.height()).max(0.0);
+        let fraction = if travel > 0.0 { ((rect.top() - clip.top()) / travel).clamp(0.0, 1.0) } else { 0.0 };
+        Some(Self { visit, row, fraction })
+    }
+
+    fn target(self, visit: Id, row: Id, rect: Rect, clip: Rect, painted_offset: f32) -> Option<f32> {
+        if self.visit != visit || self.row != row || !rect.is_finite() || !rect.is_positive()
+            || !clip.is_finite() || !clip.is_positive() || rect.height() > clip.height()
+            || rect.left() < clip.left() || rect.right() > clip.right() || !painted_offset.is_finite()
+        {
+            return None;
+        }
+        let top = clip.top() + self.fraction * (clip.height() - rect.height());
+        let offset = painted_offset + rect.top() - top;
+        offset.is_finite().then_some(offset.max(0.0))
+    }
+}
+
+fn take_review_origin(ui: &Ui, key: Id) -> Option<ReviewOrigin> {
+    ui.ctx().data_mut(|d| {
+        let origin = d.get_temp::<ReviewOrigin>(key);
+        d.remove::<ReviewOrigin>(key);
+        origin
+    })
+}
+
+fn restore_review_origin(
+    bp: &mut BigPicture, ui: &Ui, visit: Id, opener: Id, refresh: Id, origin_key: Id, clip: Rect,
+) {
+    let origin = take_review_origin(ui, origin_key);
+    let Some(row) = review_return_row(opener, refresh, |row| bp.focus.exists(row)) else { return; };
+    restore_picker_focus(bp, ui, row);
+    if let Some(origin) = origin
+        && let Some((rect, Place::Page)) = bp.focus.focused()
+        && let Some(target) = origin.target(visit, row, rect, clip, bp.scroller("page").pos)
+    {
+        // Restore the content coordinate from actual registration. Do not
+        // also apply the host's generic focus-follow margin this frame.
+        bp.scroller("page").target = target;
+        bp.focus.moved = false;
+    }
+}
+
+fn picker_controls_visible(bp: &BigPicture, ui: &Ui) -> bool {
+    ui.is_enabled() && ui.is_visible() && !ui.is_sizing_pass() && !ui.ctx().will_discard()
+        && ui.ctx().current_pass_index() == 0 && !bp.launch_dialog
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+        && !bp.osk_open() && super::super::handoff::focused(ui.ctx())
+}
+
+// The suspended list must not receive the review's wheel/stick intent
+// after this page yields back to the host. Returns can use the same fence.
+fn take_review_scroll(ui: &Ui, f: &mut Frame) -> (f32, f32) {
+    (
+        std::mem::take(&mut f.stick_scroll),
+        ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y)),
+    )
+}
+
 #[derive(Clone, Copy)]
 struct ReviewLayout {
     card: Rect,
@@ -961,9 +1034,12 @@ fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, I
 // No mutable application preference is touched until a separate Apply.
 // Reopening the page, switching copies or changing the saved choice drops
 // any pending edit. A different tool under the old name also needs review.
-pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Path, y: &mut f32) -> bool {
+pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: &Path, y: &mut f32) -> bool {
     let key = Id::unique(("bp-runtime-picker", ui.ctx().viewport_id()));
     let catalog_key = key.with("read-catalog");
+    let origin_key = key.with("review-origin");
+    let clip = ui.clip_rect().intersect(f.view);
+    let return_visible = clip.is_positive() && picker_controls_visible(bp, ui);
     catalog::observe_page(ui.ctx(), catalog_key);
     let frame = ui.ctx().cumulative_frame_nr();
     if id == 0 || f.app.state.steam_id == 0 || f.app.state.launch_epoch == 0
@@ -975,6 +1051,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         ui.ctx().data_mut(|d| {
             d.remove::<Picker>(key);
             d.remove::<catalog::Job>(catalog_key);
+            d.remove::<ReviewOrigin>(origin_key);
         });
         note(ui, f, y, t!("The saved compatibility choice is unavailable for this installation."));
         return false;
@@ -986,6 +1063,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         ui.ctx().data_mut(|d| {
             d.remove::<Picker>(key);
             d.remove::<catalog::Job>(catalog_key);
+            d.remove::<ReviewOrigin>(origin_key);
         });
         bp.focus.take_press();
         note(ui, f, y, issue_text(issue));
@@ -1017,6 +1095,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         let mut job = match previous_job {
             Some(job) => job,
             None if may_start => {
+                if opener.is_none() { take_review_origin(ui, origin_key); }
                 // Snapshot the existing live copy witness once, never issue a
                 // registry/compat-tools/script scan from a UI paint.
                 let request = catalog::Request {
@@ -1054,7 +1133,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 note(ui, f, y, issue_text(issue));
                 let refresh_id = visit.with("refresh");
                 bp.preferred = Some(refresh_id);
-                let ready = may_start && frame > failed_frame;
+                let returning = job.opener.is_some();
+                if returning && return_visible {
+                    let _ = bp.focus.take_press();
+                    bp.focus.retire_drawer_pointer_for_repaint();
+                    let _ = take_review_scroll(ui, f);
+                }
+                let ready = may_start && frame > failed_frame && !returning;
                 if row(bp, ui, f, y, refresh_id, icons::REFRESH, t!("Refresh"), "", ready) {
                     // Explicit retry; a later frame owns a fresh request.
                     ui.ctx().data_mut(|d| {
@@ -1062,6 +1147,11 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                     });
                     ui.ctx().request_repaint();
                     return false;
+                }
+                if return_visible && let Some(opener) = job.opener.take() {
+                    // The failed catalog has only its real Retry row. Never
+                    // leave focus on the retired review's Refresh/Cancel ID.
+                    restore_review_origin(bp, ui, visit, opener, refresh_id, origin_key, clip);
                 }
             } else {
                 // No applyable or stale rows while waiting. B remains owned
@@ -1090,10 +1180,16 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
 
     let mut refresh = false;
     let editing = picker.draft.is_some();
-    let return_to = if editing { None } else { picker.opener.take() };
+    let returning = !editing && picker.opener.is_some();
+    let return_to = if returning && return_visible { picker.opener.take() } else { None };
+    if return_to.is_some() {
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        let _ = take_review_scroll(ui, f);
+    }
     let aux_return = picker.aux_return.take();
     let input_ready = !ui.ctx().will_discard() && picker_input_ready(
-        ui.ctx().current_pass_index(), picker.first_frame, frame, return_to.is_some() || aux_return.is_some(),
+        ui.ctx().current_pass_index(), picker.first_frame, frame, returning || aux_return.is_some(),
     );
     if let Some(draft) = &picker.draft {
         let cancel = visit.with("cancel");
@@ -1113,7 +1209,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         if f.is_steam_skin() {
             use crate::bigpicture::steam_ui::modals::zoo;
             let s = f.s;
-            let view = f.view.intersect(ui.clip_rect());
+            let view = clip;
+            // Don't take input away from a higher layer while covered.
+            let (stick_scroll, wheel_scroll) = if return_visible {
+                take_review_scroll(ui, f)
+            } else {
+                (0.0, 0.0)
+            };
             if !view.is_positive() {
                 bp.compat_cache = None;
                 bp.odin_display_cache = None;
@@ -1154,11 +1256,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 && !bp.osk_open() && super::super::handoff::focused(ui.ctx());
             let chrome = zoo::paint_d01_modal_shell(ui, view, layout.card, 1.0, s, can_interact);
             let scroll_delta = if can_interact && layout.body.is_positive() && text_h > layout.body.height() {
-                let wheel = if ui.rect_contains_pointer(layout.body) {
-                    ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
-                } else {
-                    0.0
-                };
+                let wheel = if ui.rect_contains_pointer(layout.body) { wheel_scroll } else { 0.0 };
                 // Touch/mouse dragging belongs only to this review's body.
                 // The separate footer retains its Cancel/Apply hit targets.
                 let drag = ui.interact(
@@ -1166,7 +1264,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                     visit.with(("review-body-scroll", picker.review_opened)),
                     egui::Sense::drag(),
                 );
-                f.stick_scroll - wheel - drag.drag_delta().y
+                stick_scroll - wheel - drag.drag_delta().y
             } else {
                 0.0
             };
@@ -1355,6 +1453,15 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 && !selected {
                 let fresh = Check::read(id, source(bp, f, id, dir), choice.map(String::from));
                 picker.opener = Some(item);
+                let origin = match bp.focus.focused() {
+                    Some((rect, Place::Page)) if bp.focus.current == Some(item) =>
+                        ReviewOrigin::capture(visit, item, rect, clip),
+                    _ => None,
+                };
+                ui.ctx().data_mut(|d| {
+                    d.remove::<ReviewOrigin>(origin_key);
+                    if let Some(origin) = origin { d.insert_temp(origin_key, origin); }
+                });
                 let same_source = source_still_current(picker.saved.source.as_ref(), fresh.source.as_ref());
                 if selection_still_shown(shown, &fresh, same_source) {
                     picker.changed = false;
@@ -1378,12 +1485,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             picker.changed = false;
             refresh = true;
         }
-        if let Some(opener) = return_to
-            && let Some(row) = review_return_row(opener, refresh_id, |row| bp.focus.exists(row))
-        {
-            // Close on the first list paint, after the actual opener (or the
-            // visible recovery action) has been registered. No stale A.
-            restore_picker_focus(bp, ui, row);
+        if let Some(opener) = return_to {
+            // The exact opener or the recovery action must register in the
+            // actual new list. The retired review's input cannot reach it.
+            restore_review_origin(bp, ui, visit, opener, refresh_id, origin_key, clip);
         }
         if picker.draft.is_none() && !refresh && picker.saved.source.is_some() {
             // Both input methods arm the same row against the preset it painted.
@@ -1683,6 +1788,73 @@ mod tests {
         assert_eq!(review_return_row(opener, refresh, |_| true), Some(opener));
         assert_eq!(review_return_row(opener, refresh, |r| r == refresh), Some(refresh));
         assert_eq!(review_return_row(opener, refresh, |_| false), None);
+    }
+
+    #[test]
+    fn w52_runtime_returns_to_long_list_row_after_short_review_and_catalog_repaint() {
+        let ctx = egui::Context::default();
+        let key = Id::new("runtime-origin-test");
+        let visit = key.with(("copy", 7, 12));
+        let opener = visit.with("last-catalog-choice");
+        let retry = visit.with("refresh");
+        let bounds = Rect::from_min_size(pos2(24.0, 70.0), vec2(360.0, 200.0));
+        let initial = Rect::from_min_size(pos2(24.0, 194.0), vec2(360.0, 40.0));
+        let origin = ReviewOrigin::capture(visit, opener, initial, bounds).unwrap();
+        let reloaded = Rect::from_min_size(pos2(24.0, 884.0), vec2(360.0, 70.0));
+        let expected_top = bounds.top() + 124.0 / 160.0 * 130.0;
+        let input = egui::RawInput { screen_rect: Some(bounds), ..Default::default() };
+        let mut bp = BigPicture::default();
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.ctx().data_mut(|d| d.insert_temp(key, origin));
+            let canceled = visit.with("cancel");
+            bp.focus.current = Some(canceled);
+            bp.focus.begin(ui, None, true);
+            assert!(bp.focus.controller_press_on(canceled));
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            assert!(!bp.focus.item(ui, opener, reloaded, bounds, Place::Page).activated);
+            restore_review_origin(&mut bp, ui, visit, opener, retry, key, bounds);
+            assert_eq!(bp.focus.current, Some(opener));
+            assert_eq!(bp.preferred, Some(opener));
+            assert!(!bp.focus.moved);
+            let sc = bp.scroller("page");
+            assert_eq!(sc.pos, 0.0);
+            assert!((sc.target - (reloaded.top() - expected_top)).abs() < 0.01);
+            assert!(bounds.contains_rect(reloaded.translate(vec2(0.0, -sc.target))));
+            assert!(take_review_origin(ui, key).is_none());
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_runtime_failed_catalog_falls_back_to_retry_without_using_old_geometry() {
+        let ctx = egui::Context::default();
+        let key = Id::new("runtime-failed-origin-test");
+        let visit = key.with("session");
+        let opener = visit.with("old registration");
+        let retry = visit.with("refresh");
+        let bounds = Rect::from_min_size(pos2(24.0, 70.0), vec2(360.0, 200.0));
+        let rect = Rect::from_min_size(pos2(24.0, 140.0), vec2(360.0, 44.0));
+        let origin = ReviewOrigin::capture(visit, opener, rect, bounds).unwrap();
+        assert!(origin.target(visit.with("relogin"), opener, rect, bounds, 0.0).is_none());
+        assert!(origin.target(visit, retry, rect, bounds, 0.0).is_none());
+        assert!(origin.target(visit, opener, rect, bounds, f32::NAN).is_none());
+        let mut bp = BigPicture::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+            ui.ctx().data_mut(|d| d.insert_temp(key, origin));
+            bp.scroller("page").target = 75.0;
+            bp.focus.current = Some(visit.with("review-refresh"));
+            bp.focus.begin(ui, None, true);
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            assert!(!bp.focus.item(ui, retry, rect, bounds, Place::Page).activated);
+            restore_review_origin(&mut bp, ui, visit, opener, retry, key, bounds);
+            assert_eq!(bp.focus.current, Some(retry));
+            assert!(bp.focus.moved);
+            assert_eq!(bp.scroller("page").target, 75.0);
+            assert!(!bp.focus.controller_press_on(retry));
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

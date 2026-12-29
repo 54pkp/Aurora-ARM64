@@ -334,6 +334,12 @@ impl Focus {
             projection.retired = projection.retired.or_else(||
                 (!window_live && (self.primary_contact_active || projection.down_edge || projection.up_edge))
                     .then_some(projection.last.unwrap_or(self.primary_contact_active)));
+            // A newly opened popup/returned owner did not observe the old
+            // down. An isolated raw up can clear egui state, never activate
+            // its first row or let competing A act in the same frame.
+            if !self.primary_contact_active && isolated_primary_release(projection) {
+                projection.retired = Some(false);
+            }
             self.primary_contact_active = projection.held_after;
             self.primary_projection = projection;
         }
@@ -2022,6 +2028,46 @@ mod tests {
     }
 
     #[test]
+    fn w52_new_popup_owner_cannot_inherit_same_frame_release_or_confirm() {
+        use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+        let row = Rect::from_min_size(pos2(30.0, 40.0), vec2(180.0, 45.0));
+        // Both layers deliberately reuse the logical control ID and location.
+        let id = Id::new("w52-reused-popup-row");
+        let edge = |pressed| Event::PointerButton {
+            pos: row.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut old = Focus { current: Some(id), ..Default::default() };
+        for events in [vec![], vec![Event::PointerMoved(row.center()), edge(true)]] {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                old.begin(ui, None, false);
+                assert!(!old.item(ui, id, row, screen, Place::Page).activated);
+            }).textures_delta.clear();
+        }
+        old.pause_frame();
+        let mut popup = Focus { current: Some(id), ..Default::default() };
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![edge(false)], ..Default::default() }, |ui| {
+            // Opening owner sees an orphaned up and competing flattened A.
+            // Repeat painting this exact frame is still not an authorization.
+            for _ in 0..2 {
+                popup.begin(ui, None, true);
+                let hit = popup.item(ui, id, row, screen, Place::Page);
+                assert!(!hit.activated && hit.response.is_none());
+                assert!(popup.drawer_pointer_blocked);
+            }
+        }).textures_delta.clear();
+        for (events, expected) in [(vec![edge(true)], false), (vec![edge(false)], true)] {
+            let mut activated = 0;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                popup.begin(ui, None, false);
+                activated += usize::from(popup.item(ui, id, row, screen, Place::Page).activated);
+            }).textures_delta.clear();
+            assert_eq!(activated, usize::from(expected), "fresh independent gesture");
+        }
+    }
+
+    #[test]
     fn w52_drawer_first_touch_after_momentum_holds_visible_scroll_and_single_action() {
         use egui::{Event, Modifiers, PointerButton, TouchPhase, MouseWheelSource, pos2, vec2};
         let ctx = egui::Context::default();
@@ -3494,6 +3540,28 @@ mod drawer_drag_contract {
         assert!(changed.update(&[left(p, true)], new_bounds, true).blocked);
         assert!(changed.update(&[left(p, false)], new_bounds, true).blocked);
         assert!(!changed.update(&[left(p, true), left(p, false)], new_bounds, true).blocked);
+    }
+
+    #[test]
+    fn w52_drawer_multifinger_and_missing_up_retire_before_fresh_tap() {
+        use egui::TouchPhase;
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 300.0));
+        let p = pos2(30.0, 70.0);
+        let touch = |id, phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: p, force: None,
+        };
+        for ambiguous in [
+            vec![touch(2, TouchPhase::Start), Event::PointerMoved(p + vec2(0.0, 40.0))],
+            vec![touch(1, TouchPhase::End), Event::PointerGone],
+        ] {
+            let mut drag = DrawerPointerDrag::default();
+            assert!(drag.update(&[touch(1, TouchPhase::Start), left(p, true)], bounds, true).started);
+            let retired = drag.update(&ambiguous, bounds, true);
+            assert!(retired.blocked && retired.scroll == 0.0);
+            assert!(drag.update(&[left(p, false)], bounds, true).blocked);
+            let fresh = drag.update(&[touch(3, TouchPhase::Start), left(p, true), left(p, false)], bounds, true);
+            assert!(fresh.started && fresh.ended && !fresh.blocked);
+        }
     }
 
     #[test]

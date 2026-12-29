@@ -10,8 +10,12 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    time::Duration,
 };
-use tokio::io::{Interest, unix::AsyncFd};
+use tokio::{
+    io::{Interest, unix::AsyncFd},
+    time::{Instant, sleep_until},
+};
 
 const EV_KEY: u16 = 1;
 const EV_SYN: u16 = 0;
@@ -26,6 +30,9 @@ const BTN_SOUTH: u16 = 0x130;
 const BTN_TR: u16 = 0x137;
 const IOC_EVDEV: u32 = b'E' as u32;
 const WORD_BITS: usize = libc::c_ulong::BITS as usize;
+// Also retire an idle fd if virtual-device teardown does not wake the reader.
+// Edges and snapshots are checked regardless of this timer.
+const BINDING_RECHECK: Duration = Duration::from_millis(250);
 type KeyMap = [libc::c_ulong; 0x300 / WORD_BITS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,11 +99,34 @@ fn sysfs_has_key(bitmap: &str, code: u16) -> bool {
         .is_some_and(|word| word & (1 << (bit % WORD_BITS)) != 0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl From<&fs::Metadata> for FileIdentity {
+    fn from(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+}
+
+fn char_node_identity(meta: &fs::Metadata, rdev: u64) -> Option<FileIdentity> {
+    (meta.file_type().is_char_device() && meta.rdev() == rdev).then(|| meta.into())
+}
+
+fn named_node_identity(path: &Path, rdev: u64) -> Option<FileIdentity> {
+    // Do not follow a replacement symlink.
+    char_node_identity(&fs::symlink_metadata(path).ok()?, rdev)
+}
+
 struct Candidate {
     class: PathBuf,
     event: PathBuf,
-    inode: u64,
-    dev: u64,
+    sysfs: FileIdentity,
     rdev: u64,
 }
 
@@ -141,34 +171,36 @@ impl Candidate {
         Some(Self {
             class: class.to_path_buf(),
             event,
-            inode: identity.ino(),
-            dev: identity.dev(),
+            sysfs: (&identity).into(),
             rdev,
         })
     }
 
     fn same_generation(&self) -> bool {
         fs::canonicalize(&self.class).is_ok_and(|p| p == self.event)
-            && fs::metadata(&self.event).is_ok_and(|m| m.ino() == self.inode && m.dev() == self.dev)
+            && fs::metadata(&self.event).is_ok_and(|m| FileIdentity::from(&m) == self.sysfs)
     }
 
     fn open(self) -> Option<TargetEvdev> {
         let path = Path::new("/dev/input").join(self.class.file_name()?);
-        let valid = |m: &fs::Metadata| m.file_type().is_char_device() && m.rdev() == self.rdev;
-        if !self.same_generation() || !valid(&fs::symlink_metadata(&path).ok()?) {
+        let node = named_node_identity(&path, self.rdev)?;
+        if !self.same_generation() {
             return None;
         }
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(path)
+            .open(&path)
             .ok()?;
-        if !valid(&file.metadata().ok()?) || !self.same_generation() {
+        if char_node_identity(&file.metadata().ok()?, self.rdev) != Some(node) {
             return None;
         }
         // Validate key support again on the actual descriptor, not just sysfs.
         let keys = read_bitmap(&file, 0x20 + u32::from(EV_KEY)).ok()?;
-        if !key_bit(&keys, BTN_X) || !key_bit(&keys, BTN_SOUTH) {
+        if !key_bit(&keys, BTN_X)
+            || !key_bit(&keys, BTN_SOUTH)
+            || !binding_matches(self.same_generation(), node, named_node_identity(&path, self.rdev))
+        {
             return None;
         }
         // SAFETY: the owned std::fs::File has a stable, live descriptor for
@@ -176,6 +208,10 @@ impl Candidate {
         let fd = unsafe { AsyncFd::register_with_interest(file, Interest::READABLE) }.ok()?;
         Some(TargetEvdev {
             fd,
+            candidate: self,
+            node_path: path,
+            node,
+            recheck_at: Instant::now() + BINDING_RECHECK,
             supports_tr: key_bit(&keys, BTN_TR),
             pending: VecDeque::new(),
             dropping: false,
@@ -193,6 +229,10 @@ pub(super) enum Sample {
 
 pub(super) struct TargetEvdev {
     fd: AsyncFd<File>,
+    candidate: Candidate,
+    node_path: PathBuf,
+    node: FileIdentity,
+    recheck_at: Instant,
     supports_tr: bool,
     pending: VecDeque<Sample>,
     dropping: bool,
@@ -234,8 +274,26 @@ impl TargetEvdev {
         None
     }
 
+    pub(super) fn verify_current(&self) -> io::Result<()> {
+        let current = binding_matches(
+            self.candidate.same_generation(),
+            self.node,
+            named_node_identity(&self.node_path, self.candidate.rdev),
+        );
+        if current {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "virtual controller binding retired",
+            ))
+        }
+    }
+
     pub(super) fn chord_snapshot(&self) -> io::Result<(bool, bool, bool)> {
+        self.verify_current()?;
         let bits = read_bitmap(self.fd.get_ref(), 0x18)?;
+        self.verify_current()?;
         Ok(chord_state(&bits, self.supports_tr))
     }
 
@@ -243,6 +301,7 @@ impl TargetEvdev {
     // actually been delivered to the gate (not just queued in this reader).
     pub(super) fn synced_chord_snapshot(&self) -> io::Result<Option<(bool, bool, bool)>> {
         if self.dropping || self.pending.iter().any(|s| matches!(s, Sample::Baseline(_))) {
+            self.verify_current()?;
             Ok(None)
         } else {
             self.chord_snapshot().map(Some)
@@ -251,11 +310,19 @@ impl TargetEvdev {
 
     pub(super) async fn next(&mut self) -> io::Result<Sample> {
         loop {
-            if let Some(sample) = self.pending.pop_front() {
-                return Ok(sample);
+            if !self.pending.is_empty() || Instant::now() >= self.recheck_at {
+                let evidence = self.verify_current();
+                if let Some(sample) = take_verified_sample(&mut self.pending, &mut self.dropping, evidence)? {
+                    return Ok(sample);
+                }
+                self.recheck_at = Instant::now() + BINDING_RECHECK;
             }
             let result = {
-                let mut guard = self.fd.readable().await?;
+                let mut guard = tokio::select! {
+                    biased;
+                    _ = sleep_until(self.recheck_at) => continue,
+                    result = self.fd.readable() => result?,
+                };
                 guard.try_io(|fd| read_batch(fd.get_ref(), self.supports_tr, &mut self.dropping, &mut self.pending))
             };
             match result {
@@ -268,6 +335,25 @@ impl TargetEvdev {
             }
         }
     }
+}
+
+fn binding_matches(
+    same_sysfs: bool, original_node: FileIdentity, named_node: Option<FileIdentity>,
+) -> bool {
+    same_sysfs && named_node == Some(original_node)
+}
+
+fn take_verified_sample(
+    pending: &mut VecDeque<Sample>, dropping: &mut bool, evidence: io::Result<()>,
+) -> io::Result<Option<Sample>> {
+    if let Err(error) = evidence {
+        pending.clear();
+        *dropping = false;
+        // The lease already drops this fd and resets all shadow chord levels
+        // on an error. Do not fabricate a physical release or a new baseline.
+        return Err(error);
+    }
+    Ok(pending.pop_front())
 }
 
 fn key_bit(bits: &KeyMap, code: u16) -> bool {
@@ -377,6 +463,66 @@ fn read_batch(file: &File, supports_tr: bool, dropping: &mut bool, pending: &mut
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn w52_same_name_or_rdev_cannot_keep_a_replaced_binding() {
+        let original = FileIdentity { dev: 11, ino: 20 };
+        assert!(binding_matches(true, original, Some(original)));
+        assert!(!binding_matches(false, original, Some(original)));
+        assert!(!binding_matches(true, original, None));
+        assert!(!binding_matches(true, original, Some(FileIdentity { dev: 11, ino: 21 })));
+        assert!(!binding_matches(true, original, Some(FileIdentity { dev: 12, ino: 20 })));
+    }
+
+    #[test]
+    fn w52_only_live_binding_dequeues_and_disconnect_retires_pending_levels() {
+        let mut pending = VecDeque::from([
+            Sample::X(true),
+            Sample::South(true),
+            Sample::Tr(true),
+            Sample::Baseline((true, true, true)),
+        ]);
+        let mut dropping = true;
+        assert_eq!(
+            take_verified_sample(&mut pending, &mut dropping, Ok(()))
+                .expect("same binding"),
+            Some(Sample::X(true))
+        );
+        let retired = Err(io::Error::from(io::ErrorKind::NotConnected));
+        assert_eq!(
+            take_verified_sample(&mut pending, &mut dropping, retired)
+                .expect_err("retired binding")
+                .kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert!(!dropping);
+        assert_eq!(
+            take_verified_sample(&mut pending, &mut dropping, Ok(())).expect("no replay"),
+            None
+        );
+    }
+
+    #[test]
+    fn w52_retired_shadow_levels_cannot_hold_an_existing_drain_past_its_deadline() {
+        use super::super::gate::{Gate, Key, Step};
+        let now = std::time::Instant::now();
+        let mut gate = Gate::default();
+        assert_eq!(
+            gate.profile_event_with_target_chords("ui_guide", 1.0, now, Some((false, false, true))),
+            Step::Acquire
+        );
+        assert_eq!(gate.captured_chord(now), Step::Key(Key::Screenshot));
+        assert!(gate.draining());
+        assert_eq!(gate.profile_event("ui_guide", 0.0, now), Step::Ignore);
+        let deadline = gate.deadline().expect("existing release limit");
+        // This is the neutral reset used on a retired fd, not a fake key-up.
+        gate.reset_target_chords((false, false, false));
+        assert_eq!(gate.deadline(), Some(deadline));
+        assert_eq!(gate.due(deadline - Duration::from_millis(1)), Step::Ignore);
+        assert_eq!(gate.due(deadline), Step::Release);
+        assert_eq!(gate.due(deadline), Step::Ignore);
+        assert!(!gate.is_captured());
+    }
 
     #[test]
     fn w11a_shadow_codes_and_optional_rb_capability() {

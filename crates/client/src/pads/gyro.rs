@@ -56,6 +56,11 @@ pub const DEFAULT_CALIBRATION_SAMPLES: usize = 120;
 /// Default angular-rate threshold (`deg/s`) above which a calibration frame is rejected as a motion spike.
 pub const DEFAULT_MOTION_SPIKE_THRESHOLD_DEG_S: f32 = 15.0;
 
+/// Maximum three-axis span of an accepted calibration window, independent of
+/// the user's output deadzone. Bound the total excursion by the default deadzone
+/// so a changing rate cannot train a mean that produces stationary drift.
+const MAX_CALIBRATION_WINDOW_SPAN_DEG_S: f64 = DEFAULT_DEADZONE_DEG_S as f64;
+
 /// Steam Deck Game Mode gyro output behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum GyroBehavior {
@@ -454,11 +459,11 @@ pub enum CalibrationState {
 /// Result of submitting one IMU frame to [`GyroCalibrator::push_sample`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CalibrationSampleOutcome {
-    /// Stationary sample accepted; continue collecting until `collected == target`.
+    /// Candidate sample accepted; continue collecting until the full window is verified.
     Accepted { collected: usize, target: usize },
-    /// Frame rejected because angular velocity exceeded the stationary spike threshold.
+    /// Frame rejected as a motion spike, or a full unstable window discarded.
     RejectedSpike { rejected_spikes: usize },
-    /// Target stationary sample count reached; new zero-drift bias committed.
+    /// Target stationary sample count and stability requirements met; new bias committed.
     Completed(GyroBias),
 }
 
@@ -475,6 +480,8 @@ pub struct GyroCalibrator {
     spike_threshold_deg_s: f32,
     state: CalibrationState,
     sum: [f64; 3],
+    min_rate: [f64; 3],
+    max_rate: [f64; 3],
     collected: usize,
     rejected_spikes: usize,
 }
@@ -509,6 +516,8 @@ impl GyroCalibrator {
                 CalibrationState::Unavailable
             },
             sum: [0.0; 3],
+            min_rate: [0.0; 3],
+            max_rate: [0.0; 3],
             collected: 0,
             rejected_spikes: 0,
         }
@@ -609,7 +618,7 @@ impl GyroCalibrator {
         };
 
         if mag > threshold || deviation_spike {
-            self.rejected_spikes += 1;
+            self.rejected_spikes = self.rejected_spikes.saturating_add(1);
             self.state = CalibrationState::Sampling {
                 collected: self.collected,
                 target: self.target_samples,
@@ -620,12 +629,46 @@ impl GyroCalibrator {
             });
         }
 
-        self.sum[0] += x;
-        self.sum[1] += y;
-        self.sum[2] += z;
+        let rate = [x, y, z];
+        for (axis, value) in rate.into_iter().enumerate() {
+            self.sum[axis] += value;
+            if self.collected == 0 {
+                self.min_rate[axis] = value;
+                self.max_rate[axis] = value;
+            } else {
+                self.min_rate[axis] = self.min_rate[axis].min(value);
+                self.max_rate[axis] = self.max_rate[axis].max(value);
+            }
+        }
         self.collected += 1;
 
         if self.collected >= self.target_samples {
+            // The running-mean spike guard alone admits slow sweeps and mixed
+            // stationary/moving segments. The bounding-box diagonal is a
+            // conservative upper bound on every pairwise rate excursion, using
+            // constant memory. Test it before publishing ANY new bias.
+            let span_sq: f64 = (0..3)
+                .map(|axis| {
+                    let span = self.max_rate[axis] - self.min_rate[axis];
+                    span * span
+                })
+                .sum();
+            let max_span = MAX_CALIBRATION_WINDOW_SPAN_DEG_S.min(threshold);
+            if span_sq > max_span * max_span {
+                self.reset_sample_window();
+                self.rejected_spikes = self.rejected_spikes.saturating_add(1);
+                self.state = CalibrationState::Sampling {
+                    collected: 0,
+                    target: self.target_samples,
+                    rejected_spikes: self.rejected_spikes,
+                };
+                return Ok(CalibrationSampleOutcome::RejectedSpike {
+                    rejected_spikes: self.rejected_spikes,
+                });
+            }
+            // A constant angular rate cannot be distinguished from a constant
+            // sensor bias by gyro-only samples. This check establishes stability,
+            // not physical stationarity: the caller still requires a still pad.
             let n = self.collected as f64;
             let bias = GyroBias {
                 offset_deg_s: [
@@ -662,9 +705,15 @@ impl GyroCalibrator {
         self.committed_bias
     }
 
-    fn reset_working_buffer(&mut self) {
+    fn reset_sample_window(&mut self) {
         self.sum = [0.0; 3];
+        self.min_rate = [0.0; 3];
+        self.max_rate = [0.0; 3];
         self.collected = 0;
+    }
+
+    fn reset_working_buffer(&mut self) {
+        self.reset_sample_window();
         self.rejected_spikes = 0;
     }
 }
@@ -2217,6 +2266,117 @@ mod tests {
             proc.step([1.0, -2.0, 0.5], GyroTriggerState::default(), 0.016),
             GyroOutput::RightStick { x: 0.0, y: 0.0 }
         );
+    }
+
+    #[test]
+    fn calibration_mixed_stationary_and_subthreshold_motion_restarts_without_bias() {
+        let prior = GyroBias { offset_deg_s: [0.25, -0.5, 0.75], calibrated: true };
+        let mut cal = GyroCalibrator::with_prior_bias(true, prior);
+        cal.start().unwrap();
+        // All 120 samples also satisfy the old running-mean spike test, which
+        // would have committed a 6 deg/s bias despite the 1.5 deg/s deadzone.
+        for i in 0..DEFAULT_CALIBRATION_SAMPLES {
+            let rate = if i < 60 { [0.0; 3] } else { [12.0, 0.0, 0.0] };
+            let got = cal.push_sample(rate).unwrap();
+            if i + 1 < DEFAULT_CALIBRATION_SAMPLES {
+                assert_eq!(got, CalibrationSampleOutcome::Accepted {
+                    collected: i + 1, target: DEFAULT_CALIBRATION_SAMPLES,
+                });
+            } else {
+                assert_eq!(got, CalibrationSampleOutcome::RejectedSpike { rejected_spikes: 1 });
+            }
+            assert_eq!(cal.bias(), prior);
+        }
+        assert_eq!(cal.state(), CalibrationState::Sampling {
+            collected: 0, target: DEFAULT_CALIBRATION_SAMPLES, rejected_spikes: 1,
+        });
+        assert_eq!(cal.progress(), 0.0);
+
+        // Fresh stable samples must start from zero, not the old mixed sum/extrema.
+        let rate = [0.5, -1.0, 0.25];
+        for _ in 1..DEFAULT_CALIBRATION_SAMPLES {
+            assert!(matches!(cal.push_sample(rate).unwrap(), CalibrationSampleOutcome::Accepted { .. }));
+            assert_eq!(cal.bias(), prior);
+        }
+        assert_eq!(cal.push_sample(rate).unwrap(), CalibrationSampleOutcome::Completed(
+            GyroBias { offset_deg_s: rate, calibrated: true },
+        ));
+        assert_eq!(cal.progress(), 1.0);
+        let proc = GyroProcessor::with_bias(GyroConfig {
+            behavior: GyroBehavior::AsRightStick, ..GyroConfig::default()
+        }, cal.bias(), true);
+        assert_eq!(proc.step(rate, GyroTriggerState::default(), 0.016),
+            GyroOutput::RightStick { x: 0.0, y: 0.0 });
+    }
+
+    #[test]
+    fn calibration_gradual_or_multi_axis_motion_cannot_finish_and_cancel_preserves_prior() {
+        let prior = GyroBias { offset_deg_s: [0.5, 0.25, -0.75], calibrated: true };
+        let mut cal = GyroCalibrator::with_prior_bias(true, prior);
+        cal.start().unwrap();
+        for pass in 0..3 {
+            for i in 0..DEFAULT_CALIBRATION_SAMPLES {
+                let rate = match pass {
+                    0 => [12.0 * i as f32 / 119.0, 0.0, 0.0], // gradual sweep
+                    1 => if i % 2 == 0 { [0.0; 3] } else { [12.0, 0.0, 0.0] },
+                    _ => if i % 2 == 0 { [0.0; 3] } else { [1.0; 3] },
+                };
+                let got = cal.push_sample(rate).unwrap();
+                assert!(!matches!(got, CalibrationSampleOutcome::Completed(_)));
+                assert_eq!(cal.bias(), prior);
+            }
+            assert_eq!(cal.state(), CalibrationState::Sampling {
+                collected: 0, target: DEFAULT_CALIBRATION_SAMPLES, rejected_spikes: pass + 1,
+            });
+            assert_eq!(cal.progress(), 0.0);
+        }
+        assert!(matches!(cal.push_sample([0.25; 3]).unwrap(), CalibrationSampleOutcome::Accepted { collected: 1, .. }));
+        assert_eq!(cal.cancel(), prior);
+        assert_eq!(cal.bias(), prior);
+        assert_eq!(cal.state(), CalibrationState::Cancelled);
+        assert_eq!(cal.progress(), 0.0);
+    }
+
+    #[test]
+    fn calibration_stationary_noisy_window_ignores_single_rejected_spike() {
+        let mut cal = GyroCalibrator::new(true);
+        cal.start().unwrap();
+        let expected = [0.5, -1.0, 0.25];
+        for i in 0..DEFAULT_CALIBRATION_SAMPLES {
+            if i == 60 {
+                assert_eq!(cal.push_sample([42.0, 0.0, 0.0]).unwrap(),
+                    CalibrationSampleOutcome::RejectedSpike { rejected_spikes: 1 });
+                assert_eq!(cal.state(), CalibrationState::Sampling {
+                    collected: i, target: DEFAULT_CALIBRATION_SAMPLES, rejected_spikes: 1,
+                });
+            }
+            let d = if i % 2 == 0 { 0.125 } else { -0.125 };
+            let got = cal.push_sample([expected[0] + d, expected[1] - d, expected[2] + d]).unwrap();
+            if i + 1 == DEFAULT_CALIBRATION_SAMPLES {
+                assert_eq!(got, CalibrationSampleOutcome::Completed(
+                    GyroBias { offset_deg_s: expected, calibrated: true },
+                ));
+            } else {
+                assert!(matches!(got, CalibrationSampleOutcome::Accepted { .. }));
+                assert_eq!(cal.bias(), GyroBias::default());
+            }
+        }
+    }
+
+    #[test]
+    fn calibration_single_subthreshold_outlier_invalidates_full_window() {
+        let prior = GyroBias { offset_deg_s: [0.5, 0.25, -0.75], calibrated: true };
+        let mut cal = GyroCalibrator::with_prior_bias(true, prior);
+        cal.start().unwrap();
+        for i in 0..DEFAULT_CALIBRATION_SAMPLES {
+            let rate = if i == 60 { [12.0, 0.0, 0.0] } else { [0.0; 3] };
+            assert!(!matches!(cal.push_sample(rate).unwrap(), CalibrationSampleOutcome::Completed(_)));
+        }
+        assert_eq!(cal.state(), CalibrationState::Sampling {
+            collected: 0, target: DEFAULT_CALIBRATION_SAMPLES, rejected_spikes: 1,
+        });
+        assert_eq!(cal.bias(), prior);
+        assert_eq!(cal.progress(), 0.0);
     }
 
     #[test]

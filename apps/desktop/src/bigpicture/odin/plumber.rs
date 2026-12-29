@@ -837,6 +837,13 @@ async fn confirm_capture(
             }
         }
     }
+    // An ACK can win the biased select over a simultaneously retired
+    // optional fd. Retire its levels before that ACK can emit a latched
+    // shadow chord. Leave the confirmed D-Bus lease and direct keys alone.
+    if let Some(error) = pad.as_ref().and_then(|pad| pad.verify_current().err()) {
+        let pending = apply_shadow_sample(Err(error), enabled, gate, pad, retry, Instant::now());
+        debug_assert_eq!(pending, Step::Ignore);
+    }
     eprintln!("aurora-menu-input: InterceptMode=3 confirmed");
     Ok(gate.captured_chord(Instant::now()))
 }
@@ -1390,6 +1397,36 @@ impl Lease {
             }
         }
     }
+}
+
+#[test]
+fn w52_fake_retired_shadow_before_capture_publish_drops_only_shadow() {
+    let now = Instant::now();
+    let make_pending = || {
+        let mut gate = Gate::default();
+        assert_eq!(
+            gate.profile_event_with_target_chords("ui_guide", 1.0, now, None),
+            Step::Acquire
+        );
+        assert_eq!(gate.target_south_shadow(true, now), Step::Ignore);
+        gate
+    };
+    assert_eq!(make_pending().captured_chord(now), Step::Key(Key::Quick));
+
+    let mut gate = make_pending();
+    let mut pad = None; // fake retirement, no devices are opened
+    let mut retry = None;
+    assert_eq!(
+        apply_shadow_sample(
+            Err(std::io::Error::from(std::io::ErrorKind::NotConnected)),
+            true, &mut gate, &mut pad, &mut retry, now,
+        ),
+        Step::Ignore
+    );
+    assert!(pad.is_none());
+    assert_eq!(retry, Some((now + SHADOW_RETRY_DELAY, SHADOW_RETRY_COUNT)));
+    assert_eq!(gate.captured_chord(now), Step::Ignore);
+    assert!(gate.is_captured());
 }
 
 #[test]
