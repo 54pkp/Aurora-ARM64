@@ -463,6 +463,9 @@ impl Drop for MediaAdmission<'_> {
 struct Signal {
     stop: AtomicBool,
     media_admission: AtomicU8,
+    // A receive-policy cut may invalidate a frame after Pull has returned.
+    // This is local per pipe; a retired handle cannot touch a replacement.
+    playback_epoch: AtomicU64,
     // Complete pipe transfer may be startup silence or pre-proof input.
     // Only a frame started and completed after route proof qualifies ready.
     io_pulse: AtomicU64,
@@ -505,6 +508,15 @@ impl Signal {
         self.media_admission.compare_exchange(
             MEDIA_OPEN, MEDIA_IN_FLIGHT, Ordering::AcqRel, Ordering::Acquire,
         ).ok().map(|_| MediaAdmission(&self.media_admission))
+    }
+
+    fn discard_playback_pcm(&self) {
+        if !self.stopping() && self.playback_epoch.fetch_update(
+            Ordering::AcqRel, Ordering::Acquire, |epoch| epoch.checked_add(1),
+        ).is_err() {
+            // Never wrap into an older permitted PCM epoch.
+            self.retire();
+        }
     }
 
     fn failure(&self) -> Option<String> {
@@ -555,6 +567,17 @@ impl PcmContinuity {
 
     fn transferred(&mut self, checked_at: Instant) {
         self.0 = Some(checked_at);
+    }
+
+    fn frame_finished(&mut self, checked_at: Instant, measured_after_proof: bool) {
+        if measured_after_proof {
+            self.transferred(checked_at);
+        } else {
+            // Startup silence/discarded input never ran the post-proof
+            // time witness. Its pre-read clock is not a continuity receipt:
+            // a slow proof-crossing frame may finish hundreds of ms later.
+            self.0 = None;
+        }
     }
 }
 
@@ -629,11 +652,12 @@ fn capture(mut pipe: impl Read, mut on_frame: OnFrame, signal: &Signal) -> io::R
     while !signal.stopping() {
         let mut checked_at = Instant::now();
         let deadline = continuity.deadline(checked_at);
+        let mut measured = false;
         if !capture_one_frame(&mut pipe, &mut on_frame, signal, &mut bytes, &mut frame,
-            || pcm_expired(&mut checked_at, deadline))? {
+            || { measured = true; pcm_expired(&mut checked_at, deadline) })? {
             break;
         }
-        continuity.transferred(checked_at);
+        continuity.frame_finished(checked_at, measured);
     }
     Ok(())
 }
@@ -648,15 +672,22 @@ fn encode(samples: &[f32; FRAME], bytes: &mut [u8; FRAME_BYTES]) {
 // Do not use Write::write_all: its internal short-write and Interrupted loops
 // cannot see retirement or a stale PCM suffix. Every attempted syscall gets its
 // own same-stream permit, released immediately on return.
-fn write_playback_frame_before(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES],
-    signal: &Signal, mut expired: impl FnMut() -> bool) -> io::Result<bool> {
+fn write_playback_frame_epoch(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES],
+    signal: &Signal, epoch: u64, mut expired: impl FnMut() -> bool) -> io::Result<bool> {
+    let silence = [0; FRAME_BYTES];
     let mut written = 0;
     while written < bytes.len() {
         if signal.stopping() { return Ok(false); }
         if expired() { return Err(frame_timeout("playback")); }
         let result = {
             let Some(_admission) = signal.admit_media() else { return Ok(false); };
-            pipe.write(&bytes[written..])
+            // A mute, roster or connection cut may happen after Pull,
+            // including between odd short writes. Preserve sample alignment
+            // with zero bytes, never send an unadmitted old-frame suffix.
+            // The single syscall admitted before a concurrent cut may finish.
+            let fresh = signal.playback_epoch.load(Ordering::Acquire) == epoch;
+            let data = if fresh { bytes } else { &silence };
+            pipe.write(&data[written..])
         };
         if signal.stopping() {
             // In-flight bytes may have reached the consumer and hardware
@@ -679,6 +710,12 @@ fn write_playback_frame_before(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES],
 }
 
 #[cfg(test)]
+fn write_playback_frame_before(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES],
+    signal: &Signal, expired: impl FnMut() -> bool) -> io::Result<bool> {
+    write_playback_frame_epoch(pipe, bytes, signal, signal.playback_epoch.load(Ordering::Acquire), expired)
+}
+
+#[cfg(test)]
 fn write_playback_frame(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES], signal: &Signal) -> io::Result<bool> {
     write_playback_frame_before(pipe, bytes, signal, || false)
 }
@@ -690,6 +727,7 @@ fn playback_one_frame(pipe: &mut impl Write, pull: &mut Pull, signal: &Signal,
     // Before proof the sink must still receive silence to establish its link,
     // but cannot consume the mixer/cue queue or count as post-proof media.
     let began_verified = signal.verified.load(Ordering::Acquire);
+    let epoch = signal.playback_epoch.load(Ordering::Acquire);
     frame.fill(0.0);
     let mut pulled = false;
     if began_verified && signal.live() {
@@ -703,7 +741,7 @@ fn playback_one_frame(pipe: &mut impl Write, pull: &mut Pull, signal: &Signal,
     }
     if signal.stopping() { return Ok(false); }
     encode(frame, bytes);
-    if !write_playback_frame_before(pipe, bytes, signal, || began_verified && expired())?
+    if !write_playback_frame_epoch(pipe, bytes, signal, epoch, || began_verified && expired())?
         || signal.stopping()
     {
         return Ok(false);
@@ -724,11 +762,12 @@ fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result
         let next = started + PERIOD;
         let deadline = continuity.deadline(started);
         let mut checked_at = started;
+        let mut measured = false;
         if !playback_one_frame(&mut pipe, &mut pull, signal, &mut bytes, &mut frame,
-            || pcm_expired(&mut checked_at, deadline))? {
+            || { measured = true; pcm_expired(&mut checked_at, deadline) })? {
             break;
         }
-        continuity.transferred(checked_at);
+        continuity.frame_finished(checked_at, measured);
         // Do not use a pipe's free capacity to drain the mixer ahead of time.
         // Missed ticks are discarded rather than replayed in a burst.
         while !signal.stopping() && Instant::now() < next {
@@ -826,11 +865,13 @@ impl Stream for Running {
         // This closure owns precisely the current pipe's irreversible Signal,
         // not a global flag, a pipe lock, or a future replacement backend.
         let signal=self.signal.clone();
+        let live=signal.clone();
+        let pcm=signal.clone();
         let supervisor=self.supervisor.as_ref().map(|t|t.thread().clone());
-        Some(OutputRetirement::new(move||{
+        Some(OutputRetirement::with_frame_control(move||{
             signal.retire();
             if let Some(thread)=&supervisor{thread.unpark();}
-        }))
+        }, move||live.live(), move||pcm.discard_playback_pcm()))
     }
 }
 
@@ -1665,6 +1706,62 @@ mod tests {
     }
 
     #[test]
+    fn w51_pipewire_policy_cut_after_pull_and_odd_short_write_never_reuses_old_suffix() {
+        let signal = Arc::new(Signal::default());
+        assert!(signal.verify());
+        let stream = synthetic_output(signal.clone(), None);
+        let handle = stream.output_retirement().unwrap();
+        assert!(handle.is_live());
+        let from_pull = handle.clone();
+        let mut pull: Pull = Box::new(move |out| {
+            out.fill(0.25);
+            from_pull.discard_pcm(); // no backend/device operation
+        });
+        let mut bytes = [0; FRAME_BYTES];
+        let mut frame = [0.0; FRAME];
+        let mut first = Vec::new();
+        assert!(playback_one_frame(&mut first, &mut pull, &signal, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(first, vec![0; FRAME_BYTES]);
+
+        struct CutWriter { handle: OutputRetirement, data: Vec<u8>, writes: usize }
+        impl Write for CutWriter {
+            fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                let n = if self.writes == 1 { src.len().min(17) } else { src.len() };
+                self.data.extend_from_slice(&src[..n]);
+                if self.writes == 1 { self.handle.discard_pcm(); }
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("PCM cut never flushes the backend"); }
+        }
+        let mut sink = CutWriter { handle: handle.clone(), data: Vec::new(), writes: 0 };
+        let epoch = signal.playback_epoch.load(Ordering::Acquire);
+        encode(&[0.25; FRAME], &mut bytes);
+        assert!(write_playback_frame_epoch(&mut sink, &bytes, &signal, epoch, || false).unwrap());
+        assert_eq!(&sink.data[..17], &bytes[..17]); // bytes admitted before the cut
+        assert_eq!(sink.data.len(), FRAME_BYTES); // alignment is preserved
+        assert!(sink.data[17..].iter().all(|&byte| byte == 0));
+        assert!(handle.is_live(), "a policy cut does not fake a device disconnect");
+
+        // A fresh frame from the new epoch is allowed. Old handle lifetime
+        // still has no authority over any separate replacement signal.
+        let mut fresh = Vec::new();
+        assert!(write_playback_frame(&mut fresh, &bytes, &signal).unwrap());
+        assert_eq!(fresh, bytes.to_vec());
+        signal.fail("synthetic route loss".into());
+        assert!(!handle.is_live());
+        assert!(stream.route().is_none());
+        let next = Arc::new(Signal::default());
+        assert!(next.verify());
+        let replacement = synthetic_output(next.clone(), None);
+        let next_handle = replacement.output_retirement().unwrap();
+        handle.discard_pcm();
+        handle.retire();
+        assert!(next_handle.is_live());
+        assert_eq!(next.playback_epoch.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn w31_output_retirement_handle_seals_after_pull_before_first_or_next_short_write(){
         let old_signal=Arc::new(Signal::default());
         let old=synthetic_output(old_signal.clone(),None);
@@ -1969,6 +2066,43 @@ mod tests {
         ).unwrap());
         assert_eq!(source.position(), FRAME_BYTES as u64);
         assert_eq!(replacement_input.pulse.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn w51_preproof_frame_never_backdates_first_verified_pcm_continuity() {
+        let old = Instant::now();
+        let slow = old + PCM_CONTINUITY_LIMIT + PERIOD;
+        let signal = Signal::default();
+        let mut clock_calls = 0;
+        let mut pulled = false;
+        let mut pull: Pull = Box::new(|_| panic!("unverified startup must not consume the mixer"));
+        let mut bytes = [0; FRAME_BYTES];
+        let mut frame = [0.0; FRAME];
+        let mut sink = Vec::new();
+        let mut continuity = PcmContinuity::default();
+        assert!(playback_one_frame(&mut sink, &mut pull, &signal, &mut bytes, &mut frame, || {
+            clock_calls += 1;
+            false
+        }).unwrap());
+        assert_eq!(clock_calls, 0);
+        continuity.frame_finished(old, clock_calls != 0);
+        assert!(signal.verify());
+        assert_eq!(continuity.deadline(slow), slow + PCM_CONTINUITY_LIMIT);
+        drop(pull);
+        let flag = Arc::new(AtomicBool::new(false));
+        let observed = flag.clone();
+        let mut pull: Pull = Box::new(move |out| { observed.store(true, Ordering::Release); out.fill(0.125); });
+        let mut sink = Vec::new();
+        assert!(playback_one_frame(&mut sink, &mut pull, &signal, &mut bytes, &mut frame, || {
+            clock_calls += 1;
+            slow >= continuity.deadline(slow)
+        }).unwrap());
+        pulled |= flag.load(Ordering::Acquire);
+        assert!(pulled && clock_calls > 0 && sink.iter().any(|&byte| byte != 0));
+        continuity.frame_finished(slow, clock_calls != 0);
+        // Once measured, later elapsed time must not rebase the existing
+        // continuity deadline, including an inter-frame scheduler stall.
+        assert_eq!(continuity.deadline(slow + PCM_CONTINUITY_LIMIT), slow + PCM_CONTINUITY_LIMIT);
     }
 
     #[test]
