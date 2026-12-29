@@ -280,7 +280,7 @@ pub(crate) fn project_bound(
 ) -> (RootWifiReadout<'_>, Option<&ScopedWifiReadback>) {
     let observed = observed.filter(|group| {
         visible_link(link, unsettled) == Wifi::Connected
-            && known(&group.network.detail.device).is_some()
+            && super::is_valid_net_device(&group.network.detail.device)
     });
     // The AP object supplies broadcast bytes, not nmcli's display sentinel.
     // Preserve a legitimate "--" SSID while still rejecting invalid names.
@@ -575,6 +575,26 @@ mod tests {
             assert!(text.contains("2001:db8::53"));
             assert!(!text.contains(label) && !text.contains("Profile alias"));
         }
+    }
+
+    #[test]
+    fn w52_bound_network_group_never_keeps_an_invalid_interface_scope() {
+        let mut group = ScopedWifiReadback {
+            network: WifiNetworkDetails { detail: worker(), proxy: HttpProxyState::Unknown },
+            ap: Some(super::super::WifiBroadcast { ssid: "Synthetic AP".into(), signal: Some(50) }),
+            ipv6: super::super::WifiIpv6Readback {
+                address: Some(("2001:db8::17".parse().unwrap(), 64)),
+                gateway: Some("fe80::1".parse().unwrap()),
+            },
+            link_rate_kbps: Some(1000), reachability: WifiReachability::Full,
+        };
+        assert!(project_bound(Wifi::Connected, false, Some(&group)).1.is_some());
+        group.network.detail.device = "other%fixture".into();
+        let (shown, admitted) = project_bound(Wifi::Connected, false, Some(&group));
+        assert!(admitted.is_none());
+        assert_eq!((shown.ssid, shown.ipv4, shown.gateway), (None, None, None));
+        assert!(shown.dns.is_empty());
+        assert_eq!(shown.reachability, WifiReachability::Unknown);
     }
 
     #[test]
