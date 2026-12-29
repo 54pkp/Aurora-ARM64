@@ -40,6 +40,8 @@ type NativeGyroSnapshot=(ActionDeviceInstant,Vec<NativeEndpoint>,Vec<GyroActivat
 static NATIVE_GYRO_ENDPOINTS:OnceLock<Mutex<NativeGyroSnapshot>>=OnceLock::new();
 
 mod gyro_overview;
+mod odin_gyro;
+pub use odin_gyro::{OdinGyroStatus, odin_gyro_status};
 pub use gyro_overview::{gyro_overview, GyroOverview};
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -4973,7 +4975,7 @@ mod deck_uhid_identity {
 
     #[derive(Debug, PartialEq, Eq)]
     pub(super) struct DeckTarget {
-        owner: String,
+        pub(super) owner: String,
         object: String,
     }
 
@@ -5561,7 +5563,7 @@ mod platform {
 
     // InputPlumber v0.83 exposes types, not devnodes. Pin the read-only lookup to one
     // daemon owner and one composite, with bounded calls off the controller sampling thread.
-    fn inputplumber_read(args: &[&str]) -> Option<String> {
+    pub(super) fn inputplumber_read(args: &[&str]) -> Option<String> {
         let output = std::process::Command::new("/usr/bin/busctl").args([
             "--system", "--no-pager", "--auto-start=no", "--allow-interactive-authorization=no", "--timeout=300ms",
         ]).args(args).output().ok()?;
@@ -5631,7 +5633,7 @@ mod platform {
 
     // event3/event6 are observations, not stable identifiers. Only use one named
     // platform endpoint, never a USB namesake, virtual device or recycled event.
-    fn named_platform_event(class: &Path, dev: &Path, wanted: &str) -> Option<(PathBuf, PathBuf)> {
+    pub(super) fn named_platform_event(class: &Path, dev: &Path, wanted: &str) -> Option<(PathBuf, PathBuf)> {
         let mut found = None;
         for entry in std::fs::read_dir(class).ok()?.flatten() {
             let name = entry.file_name();
@@ -5955,7 +5957,7 @@ mod platform {
     }
 
     #[cfg(target_os = "linux")]
-    fn probe_deck_hidraw(device: &Path) -> Option<DeckHidraw> {
+    pub(super) fn probe_deck_hidraw(device: &Path) -> Option<DeckHidraw> {
         use std::os::unix::{ffi::OsStrExt, fs::{FileTypeExt, MetadataExt}};
         let name = device.file_name()?.to_str()?;
         if device.parent()? != Path::new("/dev") || !numbered(name, "hidraw") { return None; }
@@ -6569,6 +6571,8 @@ mod platform {
         let mut pads: Vec<SdlPad> = Vec::new();
         let mut pair = OdinPair::default();
         let mut deck_uhid = DeckUhidLease::default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut gyro_monitor = super::odin_gyro::managed::Monitor::default();
         let odin_session = cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"));
         let mut parked_vpads: Vec<ParkedVpad> = Vec::new();
@@ -6591,6 +6595,8 @@ mod platform {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    gyro_monitor.reset();
                     super::publish_native_gyro_endpoints(Vec::new());
                     parked_vpads.clear();
                     let mut retired_receipts=Vec::new();
@@ -6856,6 +6862,10 @@ mod platform {
             let virtual_on = vpad_active();
             let virtual_include_xbox = vpad_include_xbox();
             let ui_on = ui_active();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            gyro_monitor.tick(ui_on && odin_session && !force && !soft_reprobe && !flush_neutral
+                && cfg.families.generic && pair.primary.is_none()
+                && !pads.iter().any(|p| p.deck_proof_required || (p.vendor, p.product) == (0x28de, 0x12f0)));
             let imu_frame = if (ui_on || virtual_on) && pair.source_bound && !flush_neutral {
                 pair.aux.imu.as_mut().and_then(OdinMotion::sample)
             } else { None };
@@ -7743,6 +7753,8 @@ mod platform {
                 if let Some(uev) = &uevent {
                     if uev.wait_or_sleep(interval) {
                         deck_uhid.select(None);
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        gyro_monitor.reset();
                         scanned = None;
                     }
                 } else {
@@ -8434,6 +8446,8 @@ mod platform {
     }
 
     fn run_native_linux() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut gyro_monitor = super::odin_gyro::managed::Monitor::default();
         let mut launcher_serial = 0;
         let mut pair = OdinPair::default();
         let mut companion_ff: Option<(PathBuf, u16, u16)> = None;
@@ -8459,6 +8473,8 @@ mod platform {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    gyro_monitor.reset();
                     *running = false;
                     return;
                 }
@@ -8500,6 +8516,8 @@ mod platform {
                 summary_dirty = true;
             }
             let ui_on = ui_active();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            gyro_monitor.tick(ui_on && !force && !flush_neutral && cfg.families.generic && pair.primary.is_none());
             let imu_frame = if ui_on && pair.source_bound && !flush_neutral {
                 pair.aux.imu.as_mut().and_then(OdinMotion::sample)
             } else { None };
@@ -8741,6 +8759,8 @@ mod platform {
                         && (pollfds[idx].revents & libc::POLLIN) != 0
                         && uev.drain_hotplug()
                     {
+                        #[cfg(target_arch = "aarch64")]
+                        gyro_monitor.reset();
                         scanned = None;
                     }
                     let mut dead_nodes: Vec<usize> = Vec::new();
