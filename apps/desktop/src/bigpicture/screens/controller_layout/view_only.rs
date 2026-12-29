@@ -7,7 +7,7 @@ mod view_device;
 use super::{ViewConfig, ViewMenu, ViewVisit, paint, w};
 use super::{EffectiveRearView,SavedGyroView};
 use client::pads::ScopedGyroMode;
-use super::gyro_scope::activation_label;
+use super::activation_label;
 use crate::bigpicture::{
     focus::{Focus, Place},
     steam_skin::SpPalette,

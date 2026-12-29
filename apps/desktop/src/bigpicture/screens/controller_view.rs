@@ -10,6 +10,8 @@ use crate::odin_resume::{Input, InputStamp};
 use client::{BindingChoice, LayoutDocument, pads::templates::GameControllerLayout};
 use egui::{Context, Id, Rect, Ui};
 use model::{AppId, SteamId};
+use client::pads::{ScopedGyroGate, gyro::{GyroActivation, activation_buttons}};
+use i18n::t;
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::{Duration, Instant};
@@ -39,6 +41,27 @@ impl ResolvedGyroViewDocument {
     }
 }
 
+// Shared pure presentation for both the editable native controller layout
+// and the read-only sheet compiled on headless hosts. No editor authority
+// crosses this module boundary.
+// The persisted StickTouch gate is driven by physical SDL trackpad contact.
+fn activation_caption_key(activation: GyroActivation) -> &'static str {
+    match activation {
+        GyroActivation::StickTouch => "Trackpad Touch",
+        other => other.label(),
+    }
+}
+
+pub(super) fn activation_label(gate:Option<ScopedGyroGate>)->String {
+    match gate {
+        None=>t!("Inherit").into(),
+        Some(g) if g.activation==GyroActivation::ButtonHold=>{
+            let button=activation_buttons().iter().find(|(_,mask)|*mask==g.button_mask).map(|(label,_)|i18n::tr(label)).unwrap_or(t!("Unknown"));
+            format!("{}: {}",t!("Button Hold"),button)
+        }
+        Some(g)=>i18n::tr(activation_caption_key(g.activation)).into(),
+    }
+}
 /// Typed projection of the saved record, never of actual applied output.
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(super) struct SavedGyroView {
@@ -970,6 +993,29 @@ mod tests {
     use crate::bigpicture::focus::Place;
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
     use egui::{Event, Modifiers, Pos2, RawInput, Shape, pos2, vec2};
+
+    #[test]
+    fn w52_scoped_gyro_trackpad_caption_reuses_existing_locales() {
+        let key = activation_caption_key(GyroActivation::StickTouch);
+        for (locale, caption) in [
+            ("en", "Trackpad Touch"),
+            ("zh-CN", "触控板触摸"),
+            ("es", "Toque del panel táctil"),
+            ("fr", "Contact sur le pavé tactile"),
+            ("ru", "Касание трекпада"),
+        ] {
+            assert_eq!(i18n::tr_for_code(locale, key), caption);
+        }
+        for activation in [
+            GyroActivation::AlwaysOn,
+            GyroActivation::LeftTriggerPull,
+            GyroActivation::RightTriggerPull,
+            GyroActivation::BackPaddle,
+            GyroActivation::ButtonHold,
+        ] {
+            assert_eq!(activation_caption_key(activation), activation.label());
+        }
+    }
 
     fn virtual_host(ctx: &Context, skin: ActiveSkin) -> (BigPicture, ViewOrigin) {
         let mut bp = BigPicture::default();
