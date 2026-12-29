@@ -194,6 +194,7 @@ struct Editor {
     last_pass: u64,
     viewport: egui::ViewportId,
     invalid: bool,
+    keyboard_shown: Option<PropertiesInputShown>,
 }
 
 impl Editor {
@@ -213,7 +214,16 @@ impl Editor {
             last_pass: 0,
             viewport,
             invalid: false,
+            keyboard_shown: None,
         }
+    }
+
+    // Preserve the draft across a resize or reconnect, but never forward
+    // an old confirm or a held touch into the newly positioned keyboard.
+    fn keyboard_ready(&mut self, geometry: Id, frame: u64, pointer: bool) -> bool {
+        let shown = PropertiesInputShown::observe(self.keyboard_shown, geometry, frame, pointer);
+        self.keyboard_shown = Some(shown);
+        shown.ready && !shown.wait_pointer_up
     }
 
     fn current(&self, scope: Binding, viewport: egui::ViewportId, frame: u64) -> bool {
@@ -318,6 +328,15 @@ fn handle(ctx: &egui::Context) -> Handle {
     handle
 }
 
+/// Stacked selectors normally accept the whole card. When wrapped copy
+/// makes a complete paint impossible, focus and hit-test the value field
+/// like the custom name editor. Never arm a clipped fragment of a control.
+pub(super) fn selector_hit_rect(row: Rect, local_field: Option<Rect>, clip: Rect) -> Rect {
+    local_field
+        .filter(|_| row.height() > clip.height())
+        .map_or(row, |field| field.translate(row.min.to_vec2()))
+}
+
 struct Layout {
     row: Rect,
     field: Rect,
@@ -420,6 +439,7 @@ pub(super) fn draw(
     let frame = ctx.cumulative_frame_nr();
     let viewport = ctx.viewport_id();
     let scope = visible_binding(bp, ui, f, app, owner, inline_confirm);
+    let pads = bp.pads;
     let base = scope.map(|scope| Baseline::read(&f.app.prefs, scope));
     let title = i18n::steam_loc_or("#AppProperties_Customization_SortOrder", "Custom Sort Name");
     let desc = i18n::steam_loc_or(
@@ -471,7 +491,7 @@ pub(super) fn draw(
     if let (Some(scope), Some(base), Some(field)) = (scope, base.as_ref(), field) {
         bp.preferred = Some(field);
         if !was_editing {
-            let signature = Id::new((scope, base, viewport));
+            let signature = Id::new((scope, base, viewport, pads));
             let hit = guarded_complete_property_row(
                 ui,
                 &mut bp.focus,
@@ -580,7 +600,16 @@ pub(super) fn draw(
         ed.last_pass = ctx.cumulative_pass_nr();
         publish(&ctx, ed, &h, frame);
         let bounds = ctx.content_rect();
-        let armed = stable_pass
+        let geometry = Id::new((
+            pads,
+            s.to_bits(),
+            [bounds.min, bounds.max, l.field.min, l.field.max]
+                .map(|p| (p.x.to_bits(), p.y.to_bits())),
+        ));
+        let touching = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
+        let armed = ed.keyboard_ready(geometry, frame, touching)
+            && stable_pass
             && fully_visible
             && bounds.is_positive()
             && !opened
@@ -611,7 +640,6 @@ pub(super) fn draw(
             // frame, not the same event that selected a Pinyin candidate.
             let physical_changed =
                 ed.draft != before || (ed.keyboard.caret, ed.keyboard.selected_all) != before_caret;
-            let touching = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
             apply = enter
                 && !was_composing
                 && !ed.keyboard.composing()
@@ -706,16 +734,19 @@ pub(super) fn draw(
         if ed.invalid && !close && !apply {
             // A rejected edit leaves the prior draft intact. No writer ran.
             // Keep the reason in the actual visible field's vicinity.
-            paint::line(
-                &ui.painter().with_clip_rect(clip),
-                pos2(left, y + 10.0 * s),
-                Align2::LEFT_CENTER,
-                t!("Use up to 127 characters without control characters."),
+            let warning = ui.painter().layout(
+                t!("Use up to 127 characters without control characters.").to_owned(),
                 w::font(SpTypography::FIELD_DESC * s),
                 SpPalette::FIELD_LABEL,
-                width,
+                width.max(1.0),
             );
-            y += 22.0 * s;
+            let height = (warning.size().y + 4.0 * s).max(22.0 * s);
+            ui.painter().with_clip_rect(clip).galley(
+                pos2(left, y + (height - warning.size().y) / 2.0),
+                warning,
+                SpPalette::FIELD_LABEL,
+            );
+            y += height;
         }
     }
     if apply {
@@ -769,7 +800,7 @@ pub(super) fn draw(
             reset,
             rect,
             clip,
-            stable_pass.then_some(Id::new((scope, base, viewport, "reset"))),
+            stable_pass.then_some(Id::new((scope, base, viewport, pads, "reset"))),
             |ui, focus| {
                 if odin_body {
                     paint_properties_card_action(
@@ -851,6 +882,70 @@ mod tests {
         assert!(binding(&bp, Some(7), 3).is_none());
         assert!(binding(&bp, None, 3).is_none());
     }
+    #[test]
+    fn w51_sort_name_reflow_and_reconnect_require_a_fresh_gesture() {
+        let base = Baseline { name: Some("Draft".into()), revision: 2 };
+        let mut ed = Editor::new((7, 3, 42, 1, 0), base, 1, egui::ViewportId::ROOT);
+        let original = Id::new((1, 100));
+        let resized = Id::new((1, 150));
+        let unplugged = Id::new((0, 150));
+        assert!(!ed.keyboard_ready(original, 1, false));
+        assert!(ed.keyboard_ready(original, 2, true));
+        assert!(!ed.keyboard_ready(resized, 3, true));
+        assert!(!ed.keyboard_ready(resized, 3, false));
+        assert!(!ed.keyboard_ready(resized, 4, true));
+        assert!(ed.keyboard_ready(resized, 5, false));
+        assert!(!ed.keyboard_ready(unplugged, 6, false));
+        assert!(ed.keyboard_ready(unplugged, 7, false));
+        assert_eq!(ed.draft, "Draft");
+    }
+
+    #[test]
+    fn w51_oversized_controller_selector_requires_a_complete_value() {
+        use crate::bigpicture::steam_ui::controller::controller_calibration_paint::controller_deep_bridge::stacked_property_controller;
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [0.85, 1.0, 1.25, 1.5] {
+                let title = "Long localized game title ".repeat(40);
+                let layout = stacked_property_controller(
+                    ui.painter(),
+                    [&title, "Requires a restart", "Use default settings"],
+                    [w::font(16.0 * scale), w::font(14.0 * scale), w::font(16.0 * scale)],
+                    320.0, scale, true,
+                ).unwrap();
+                let clip = Rect::from_min_size(pos2(20.0, 40.0), vec2(320.0, 180.0));
+                let row = Rect::from_min_size(
+                    pos2(20.0, clip.bottom() - layout.height), vec2(320.0, layout.height));
+                let field = Some(layout.well);
+                let hit = selector_hit_rect(row, field, clip);
+                assert!(!complete_row_clip(row, clip));
+                assert!(complete_row_clip(hit, clip));
+                assert!(!complete_row_clip(hit, hit.shrink(1.0)));
+                assert_eq!(selector_hit_rect(row, field, row), row);
+            }
+        });
+    }
+
+    #[test]
+    fn w51_sort_name_field_stays_reachable_under_wrapped_copy() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [0.85, 1.0, 1.25, 1.5] {
+                for width in [320.0, 640.0, 1000.0] {
+                    let l = layout(ui, 16.0, 24.0, width, scale, 44.0,
+                        "Personnaliser le nom pour le tri", &"Long localized description ".repeat(14));
+                    assert!(l.row.contains_rect(l.field));
+                    assert!(l.field.height() >= 43.99);
+                    let note_end = l.text_left + l.note.size().x;
+                    let copy_bottom = l.row.top() + (l.text_left - l.row.left())
+                        + l.title.size().y + 3.0 * scale + l.note.size().y;
+                    assert!(note_end <= l.field.left() || copy_bottom <= l.field.top());
+                }
+            }
+        });
+    }
+
     #[test]
     fn w50_sort_name_limit_empty_restore_and_controls_match_prefs() {
         assert_eq!(expected_value("   "), Some(None));
