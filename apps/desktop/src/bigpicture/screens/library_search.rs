@@ -144,7 +144,7 @@ impl LibrarySortMode {
             Self::Title => tiebreak(),
             Self::Recent => b.last_played.cmp(&a.last_played).then_with(tiebreak),
             Self::Playtime => b.playtime_mins.cmp(&a.playtime_mins).then_with(tiebreak),
-            Self::Size => b.size_bytes.cmp(&a.size_bytes).then_with(tiebreak),
+            Self::Size => b.size.cmp(&a.size).then_with(tiebreak),
             Self::ReleaseDate => b.release_date.cmp(&a.release_date).then_with(tiebreak),
             Self::ReviewScore => b.review_score.cmp(&a.review_score).then_with(tiebreak),
         }
@@ -168,6 +168,51 @@ pub(crate) struct LibraryFacetEntry<'a> {
     pub genres_and_tags: &'a [&'a str],
 }
 
+/// A zero or missing manifest size is not a verified byte count. Installed
+/// evidence is independent of a known count; no installed copy is last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LibrarySizeFact {
+    #[default]
+    NotInstalled,
+    InstalledUnknown,
+    Known(u64),
+}
+
+impl LibrarySizeFact {
+    pub(crate) fn from_observation(installed: bool, bytes: Option<u64>) -> Self {
+        if !installed { return Self::NotInstalled; }
+        bytes.filter(|n| *n > 0).map_or(Self::InstalledUnknown, Self::Known)
+    }
+}
+
+/// A zero or future timestamp is not proof of a past event.
+pub(crate) fn validated_past_timestamp(raw: Option<u64>, now: Option<u64>) -> Option<u64> {
+    let now = now?;
+    raw.filter(|&ts| ts != 0 && ts <= now)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SortClockWindow {
+    built_at: Option<u64>,
+    future_at: Option<u64>,
+}
+
+impl SortClockWindow {
+    pub(crate) fn new(built_at: Option<u64>, raw: impl Iterator<Item=u64>) -> Self {
+        let future_at = built_at.and_then(|now| raw.filter(|ts| *ts > now).min());
+        Self { built_at, future_at }
+    }
+
+    pub(crate) fn matches(self, now: Option<u64>) -> bool {
+        match (self.built_at, now) {
+            (None, None) => true,
+            (Some(built_at), Some(now)) => now >= built_at
+                && self.future_at.is_none_or(|future| now < future),
+            _ => false,
+        }
+    }
+}
+
 /// Borrowed per-game sort keys evaluated by [`LibrarySortMode::cmp_entries`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LibrarySortKey<'a> {
@@ -175,7 +220,7 @@ pub(crate) struct LibrarySortKey<'a> {
     pub title: &'a str,
     pub last_played: u64,
     pub playtime_mins: u32,
-    pub size_bytes: u64,
+    pub size: LibrarySizeFact,
     pub release_date: u64,
     pub review_score: Option<u8>,
     pub metacritic: Option<u8>,
@@ -1461,7 +1506,7 @@ mod tests {
             title: "Alpha",
             last_played: 100,
             playtime_mins: 50,
-            size_bytes: 5_000,
+            size: LibrarySizeFact::Known(5_000),
             release_date: 1_700_000_000,
             review_score: Some(88),
             ..Default::default()
@@ -1471,7 +1516,7 @@ mod tests {
             title: "Beta",
             last_played: 200,
             playtime_mins: 120,
-            size_bytes: 2_000,
+            size: LibrarySizeFact::Known(2_000),
             release_date: 1_750_000_000,
             review_score: Some(95),
             ..Default::default()
@@ -1481,7 +1526,7 @@ mod tests {
             title: "Gamma",
             last_played: 0,
             playtime_mins: 0,
-            size_bytes: 1_000,
+            size: LibrarySizeFact::Known(1_000),
             release_date: 1_600_000_000,
             review_score: None,
             ..Default::default()
@@ -1561,4 +1606,33 @@ mod w27b_filter {
         assert_eq!(anchor.replacement(Some(2), new.len(), |i| new[i]), Some(3));
         assert_eq!(anchor.replacement(None, new.len(), |i| new[i]), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_library_size_and_past_facts_do_not_fabricate_zero_or_future() {
+    use LibrarySizeFact::*;
+    let key = |app_id, size| LibrarySortKey { app_id, title: "Same", size,
+        ..Default::default() };
+    let mut keys = [
+        key(5, NotInstalled),
+        key(4, LibrarySizeFact::from_observation(true, Some(0))),
+        key(3, Known(7)),
+        key(2, Known(u64::MAX)),
+        key(1, LibrarySizeFact::from_observation(true, None)),
+    ];
+    keys.sort_by(|a,b| LibrarySortMode::Size.cmp_entries(a,b));
+    assert_eq!(keys.map(|k| k.app_id), [2,3,1,4,5]);
+    assert_eq!(LibrarySizeFact::from_observation(false, Some(99)), NotInstalled);
+    assert_eq!(validated_past_timestamp(Some(0), Some(100)), None);
+    assert_eq!(validated_past_timestamp(Some(101), Some(100)), None);
+    assert_eq!(validated_past_timestamp(Some(100), Some(100)), Some(100));
+    assert_eq!(validated_past_timestamp(Some(2), None), None);
+    let gate = SortClockWindow::new(Some(100), [0, 99, 101, u64::MAX].into_iter());
+    assert!(gate.matches(Some(100)));
+    assert!(!gate.matches(Some(101)));
+    assert!(!gate.matches(Some(99)));
+    assert!(!gate.matches(None));
+    assert!(SortClockWindow::new(None, [101].into_iter()).matches(None));
+    assert!(!SortClockWindow::new(None, [101].into_iter()).matches(Some(100)));
 }

@@ -1012,6 +1012,16 @@ impl Default for DisplayResolutionPrefs {
     }
 }
 
+/// Stable, owner-local Library display preferences only. Unknown numeric
+/// codes are treated as defaults by the native Library projection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct LibrarySortReadback {
+    pub(crate) steam: Option<u8>,
+    pub(crate) nonsteam: Option<u8>,
+    pub(crate) collections: Option<u8>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -1164,6 +1174,8 @@ pub struct Prefs {
     bp_library_sort_revisions: std::collections::BTreeMap<model::SteamId, u64>,
     #[serde(skip)]
     bp_library_sort_demo: bool,
+    #[serde(default)]
+    bp_library_sort_readback_by_owner: std::collections::BTreeMap<model::SteamId, LibrarySortReadback>,
     /// Open an account- and session-scoped screenshot manager at game exit.
     #[serde(default)]
     pub bp_manage_screenshots_after_game: bool,
@@ -1938,6 +1950,22 @@ impl Prefs {
         true
     }
 
+    /// Only a verified caller may supply an owner. The existing Prefs save
+    /// lifecycle persists this local preference, not Steam account settings.
+    pub(crate) fn bp_library_sort_readback(&self, owner: model::SteamId) -> Option<LibrarySortReadback> {
+        if self.bp_library_sort_demo || owner == 0 { return None; }
+        self.bp_library_sort_readback_by_owner.get(&owner).copied()
+    }
+
+    pub(crate) fn set_bp_library_sort_readback(&mut self, owner: model::SteamId, next: LibrarySortReadback) -> bool {
+        if self.bp_library_sort_demo || owner == 0 { return false; }
+        if next.steam.is_some_and(|v|v>9) || next.nonsteam.is_some_and(|v|v>2)
+            || next.collections.is_some_and(|v|v>3) { return false; }
+        if self.bp_library_sort_readback(owner).unwrap_or_default() == next { return false; }
+        self.bp_library_sort_readback_by_owner.insert(owner,next);
+        true
+    }
+
     /// Owner-local revision, paired with the caller's actual session identity.
     /// Runtime-only: a fresh Prefs instance and fresh projection start together.
     pub(crate) fn bp_library_sort_revision(&self, owner: model::SteamId) -> u64 {
@@ -2070,6 +2098,7 @@ impl Default for Prefs {
             bp_library_sort_names_by_owner: Default::default(),
             bp_library_sort_revisions: Default::default(),
             bp_library_sort_demo: false,
+            bp_library_sort_readback_by_owner: Default::default(),
             bp_manage_screenshots_after_game: false,
             bp_screenshot_include_ui: false,
             bp_screenshot_include_ui_owner: 0,

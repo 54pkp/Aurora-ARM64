@@ -238,6 +238,8 @@ pub(crate) struct LibraryCapsuleItem {
     pub soundtrack: bool,
     /// Already scoped to the selected account by the Library model builder.
     pub last_played_unix: Option<u64>,
+    pub acquired_unix: Option<u64>,
+    pub size_fact: super::super::screens::library_search::LibrarySizeFact,
     /// True only for confirmed zero playtime, never for missing account history.
     pub never_played: bool,
     pub deck_badge: CapsuleDeckBadge,
@@ -423,6 +425,8 @@ pub(crate) struct LibraryShortcutItem {
     pub index: usize,
     pub focus_id: Id,
     pub name: String,
+    /// Source title, before a display-only duplicate ordinal is applied.
+    pub sort_name: String,
     pub cover_path: Option<String>,
     pub has_custom_cover: bool,
     pub stop: Option<ShortcutStop>,
@@ -467,7 +471,10 @@ pub(crate) struct ShortcutView {
 impl ShortcutView {
     pub(crate) fn project(self, items: &mut Vec<LibraryShortcutItem>) {
         items.retain(|item| self.scope.includes(item.needs_import));
-        if self.sort == ShortcutSort::Alphabetical { items.sort_by_cached_key(|item| item.name.to_lowercase()); }
+        if self.sort == ShortcutSort::Alphabetical {
+            items.sort_by_cached_key(|item| (item.sort_name.to_lowercase(), item.sort_name.clone(),
+                item.needs_import, item.owner, item.focus_id.value()));
+        }
         // Recent needs the authenticated owner and the current UI wall time;
         // apply it once in the grid plan, not in the cached host model.
     }
@@ -578,7 +585,7 @@ impl LibraryModel {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum CollectionSort {
+pub(crate) enum CollectionSort {
     #[default]
     NameAscending,
     NameDescending,
@@ -605,7 +612,7 @@ fn root_collection_sort(ctx: &egui::Context, owner: model::SteamId) -> Collectio
     ctx.data(|d| d.get_temp(root_collection_sort_id(owner))).unwrap_or_default()
 }
 
-fn set_root_collection_sort(ctx: &egui::Context, owner: model::SteamId, sort: CollectionSort) {
+pub(crate) fn set_root_collection_sort(ctx: &egui::Context, owner: model::SteamId, sort: CollectionSort) {
     ctx.data_mut(|d| d.insert_temp(root_collection_sort_id(owner), sort));
 }
 
@@ -1063,6 +1070,7 @@ pub(crate) enum LibraryAction {
     CloseSearch,
     UpdateSearchQuery(String),
     SetSort(LibrarySortMode),
+    SetCollectionSort(CollectionSort),
     ToggleDeckFilter(DeckFilter),
     SetSteamOsFilter(SteamOsFilter),
     ToggleControllerFull,
@@ -4214,6 +4222,10 @@ fn draw_capsule_grid(
     let today = calendar.map(|(day, _)| day);
     let date_h = recent_date_strip_height(metrics.card_w, metrics.row_gap);
     let timestamp = |idx: usize| recent_card_timestamp(model.games[idx].last_played_unix, recent_now);
+    let metric_mode = (model.explicit_search_sort.is_some() || model.search_query.trim().is_empty()).then(|| model.current_sort())
+        .filter(|mode| matches!(mode, LibrarySortMode::Size | LibrarySortMode::AddedDate));
+    let metric_caption = |idx: usize| metric_mode.and_then(|mode|
+        library_metric_caption(&model.games[idx], mode, input.wall_unix));
 
     // Focus::end assigns the default after this grid paints. On that first frame do not
     // decorate the combined cover-and-caption hit box; the next frame draws the cover rim.
@@ -4313,7 +4325,8 @@ fn draw_capsule_grid(
         };
         Rect::from_min_size(pos2(left + x, top + y), card_size)
     };
-    let tile = |index: usize| recent_tile_target(card(index), date_h, timestamp(index).is_some());
+    let tile = |index: usize| recent_tile_target(card(index), date_h,
+        metric_mode.is_some() || timestamp(index).is_some());
     // Keep the saved identity while physical scrolling or its tail owns the
     // offset. An off-screen returned card reveals only after motion settles.
     let (recovering, manual_owner) = if interactive {
@@ -4506,7 +4519,9 @@ fn draw_capsule_grid(
                     focused: false, rim: None, badges: badges.standard,
                     date: None, reserve_date_strip: false,
                 }, None, badges.demo, false);
-            if let Some(unix) = timestamp(item_idx) {
+            if let Some(text) = metric_caption(item_idx) {
+                paint_library_metric_strip(ui.painter(), shown, date_h, &text, false, s);
+            } else if let Some(unix) = timestamp(item_idx) {
                 if let Some(unit) = measured {
                     let date = format_recent_card_date(unix, today);
                     gallery_paint::paint_recent_date_strip(ui.painter(), shown, false, unit, Some(&date));
@@ -4606,6 +4621,10 @@ fn draw_capsule_grid(
                         reference.is_some() && quiet_portrait_edge && ui.is_enabled());
                 }
             }
+            if let Some(text) = metric_caption(item_idx) {
+                // Keep the metric within this row's existing caption budget.
+                paint_library_metric_strip(ui.painter(), shown, date_h, &text, true, s);
+            }
             if ready_material.is_none() {
                 // Fallback, accessibility and unsettled focus retain the ordinary ring.
                 paint_cover_focus(ui.painter(), painted, clip, s,
@@ -4691,8 +4710,7 @@ fn recent_tile_target(cover: Rect, height: f32, has_date: bool) -> Rect {
 }
 
 fn recent_card_timestamp(last: Option<u64>, now: Option<u64>) -> Option<u64> {
-    let now = now?;
-    last.filter(|&ts| ts != 0 && ts <= now)
+    super::super::screens::library_search::validated_past_timestamp(last, now)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4801,6 +4819,35 @@ fn format_recent_card_date(unix: u64, today: Option<RecentCalendarDay>) -> std::
     }
     let RecentCalendarDay { year, month, day } = played;
     format_recent_calendar_date(i64::from(year), u32::from(month), u32::from(day), year != today.year).into()
+}
+
+fn library_metric_caption(item: &LibraryCapsuleItem, mode: LibrarySortMode,
+    now: Option<u64>) -> Option<std::borrow::Cow<'static, str>>
+{
+    use super::super::screens::library_search::LibrarySizeFact;
+    Some(match mode {
+        LibrarySortMode::Size => match item.size_fact {
+            LibrarySizeFact::Known(bytes) => ui::bytes(bytes).into(),
+            LibrarySizeFact::InstalledUnknown => t!("Unknown").into(),
+            LibrarySizeFact::NotInstalled => t!("Not installed").into(),
+        },
+        LibrarySortMode::AddedDate => match recent_card_timestamp(item.acquired_unix, now) {
+            Some(unix) => format_recent_card_date(unix, None),
+            None => t!("Unknown").into(),
+        },
+        _ => return None,
+    })
+}
+
+fn paint_library_metric_strip(p: &Painter, cover: Rect, height: f32,
+    text: &str, focused: bool, s: f32)
+{
+    let rect = recent_date_strip_rect(cover, height);
+    let clip = rect.intersect(p.clip_rect());
+    if clip.is_positive() {
+        super::library_material_paint::paint_recent_date_face(
+            &p.with_clip_rect(clip), rect, s, focused, Some(text));
+    }
 }
 
 fn paint_recent_date_strip(
@@ -7512,7 +7559,7 @@ fn w11_drawer_cover_target_rejects_stale_foreign_or_duplicate_key() {
         shortcut_opener: Some(key),
     };
     let row = LibraryShortcutItem {
-        owner: 7, needs_import: false, import_source: None, index: 4, focus_id: key, name: "fixture".into(),
+        owner: 7, needs_import: false, import_source: None, index: 4, focus_id: key, name: "fixture".into(), sort_name: "fixture".into(),
         cover_path: None, has_custom_cover: false, stop: None, history: None,
     };
     assert_eq!(shortcut_options_target(std::slice::from_ref(&row), view).map(|r| (r.owner, r.focus_id)), Some((7, key)));
@@ -7791,12 +7838,12 @@ pub(crate) fn draw_library_overlay(
             let (picked, close) = draw_sort_picker(
                 state, ui, screen, scale, current, &COLLECTION_SORT_MENU_ENTRIES, true,
             );
-            if let Some(SortMenuEntry::Collection(sort)) = picked {
-                // This preference belongs to the active account's root card
-                // shelf only; do not emit the host's game SetSort action.
-                set_root_collection_sort(ui.ctx(), root_scope.owner, sort);
-            }
-            (None, close)
+            // Only the host's live ScopedFilter receipt can change the
+            // owner-local root shelf preference. Cancel performs no write.
+            (picked.and_then(|entry| match entry {
+                SortMenuEntry::Collection(sort) => Some(LibraryAction::SetCollectionSort(sort)),
+                _ => None,
+            }), close)
         } else {
             draw_sort_menu(state, ui, screen, scale, model.current_sort(), true)
         }
@@ -9575,6 +9622,7 @@ mod tests {
                 title: titles.get(idx).map_or_else(|| long_title.clone(), |title| (*title).to_owned()),
                 installed: false, update_pending: false, running: false, soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::None,
                 full_controller: false,
@@ -9874,6 +9922,7 @@ mod tests {
                 title: format!("Anonymous multirow game {idx}"),
                 installed: false, update_pending: false, running: false, soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::None,
                 full_controller: false,
@@ -10207,7 +10256,7 @@ mod tests {
     #[test]
     fn w19_nonsteam_projection_preserves_owner_key_and_source_index() {
         let item=|index,key,name:&str,needs_import:bool|LibraryShortcutItem{
-            owner:7,index,focus_id:Id::new(key),name:name.into(),needs_import,
+            owner:7,index,focus_id:Id::new(key),name:name.into(),sort_name:name.into(),needs_import,
             import_source: needs_import.then(|| import_fixture_key(index, name)),
             cover_path:None,has_custom_cover:false,stop:None,history:None
         };
@@ -10522,6 +10571,7 @@ mod tests {
                 running: true,
                 soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::Verified,
                 full_controller: false,
@@ -10535,6 +10585,7 @@ mod tests {
                 running: false,
                 soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::Playable,
                 full_controller: false,
@@ -10548,6 +10599,7 @@ mod tests {
                 running: false,
                 soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::Unsupported,
                 full_controller: false,
@@ -10561,6 +10613,7 @@ mod tests {
                 running: false,
                 soundtrack: false,
                 never_played: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 deck_badge: CapsuleDeckBadge::None,
                 full_controller: false,
@@ -10819,7 +10872,7 @@ mod tests {
             owner: 7,
             index,
             focus_id: Id::new(id),
-            name: name.into(),
+            name: name.into(), sort_name: name.into(),
             needs_import,
             import_source: needs_import.then(|| import_fixture_key(index, name)),
             has_custom_cover: false,
@@ -10926,7 +10979,7 @@ mod tests {
                 import_source: None,
                 index: 0,
                 focus_id: Id::unique(("bp-shortcut", 0_usize)),
-                name: "RetroArch".into(),
+                name: "RetroArch".into(), sort_name: "RetroArch".into(),
                 cover_path: Some("file:///tmp/retroarch.png".into()),
                 has_custom_cover: true,
                 stop: None,
@@ -11594,7 +11647,7 @@ mod tests {
         model.shortcut_view.sort = sort;
         model.shortcuts = (0..count).map(|index| LibraryShortcutItem {
             index, focus_id: Id::new(("w52-nonsteam-dense", index)),
-            name: format!("Fixture {index:05}"), cover_path: None,
+            name: format!("Fixture {index:05}"), sort_name: format!("Fixture {index:05}"), cover_path: None,
             history: match index % 4 {
                 0 => Some(H::LastLaunch(1_790_000_000 - index as u64 * 60)),
                 1 => Some(H::LastLaunch(1_780_000_000 - index as u64 * 60)),
@@ -11765,7 +11818,7 @@ mod tests {
         let mut big = compact_shortcut_fixture();
         let prototype = big.shortcuts.remove(0);
         big.shortcuts = (0..1200).map(|index| LibraryShortcutItem {
-            index, focus_id: Id::new(("w52-shortcut-live", index)), name: format!("Fixture {index}"),
+            index, focus_id: Id::new(("w52-shortcut-live", index)), name: format!("Fixture {index}"), sort_name: format!("Fixture {index}"),
             ..prototype.clone()
         }).collect();
         let model = std::sync::Arc::new(big);
@@ -12147,6 +12200,7 @@ mod tests {
             model.games = (0..59u32).map(|i| LibraryCapsuleItem {
                 app_id: 9000+i, focus_id: Id::new(("w196-fixture",i)),
                 title: format!("item {i}"), soundtrack: album, installed: !album,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None, never_played: true, ..proto.clone()
             }).collect();
             model.sort_mode = LibrarySortMode::Recent;
@@ -15250,7 +15304,12 @@ mod tests {
         assert!(SORT_MENU_ENTRIES.iter().all(|entry| !menu.focus.exists(entry.id())));
         menu.focus.current = Some(desired.id());
         assert!(!menu.handle_press(Press::A, 0.2));
-        assert_eq!(paint(&mut menu, &root), (None, true));
+        assert_eq!(paint(&mut menu, &root), (Some(LibraryAction::ScopedFilter {
+            scope: root.filter_scope.unwrap(), change: Box::new(LibraryAction::SetCollectionSort(CollectionSort::CountDescending)),
+        }), true));
+        // The real host consumes this scoped action, never the painter.
+        assert_eq!(root_collection_sort(&ctx, 7), CollectionSort::NameAscending);
+        set_root_collection_sort(&ctx, 7, CollectionSort::CountDescending);
         assert_eq!(root_collection_sort(&ctx, 7), CollectionSort::CountDescending);
         assert_eq!(root_collection_sort(&ctx, 71), CollectionSort::NameAscending);
         assert_eq!(root.current_sort(), LibrarySortMode::Recent);
@@ -15751,6 +15810,7 @@ mod tests {
             running: false,
             soundtrack: true,
             never_played: false,
+            acquired_unix: None, size_fact: Default::default(),
             last_played_unix: None,            deck_badge: CapsuleDeckBadge::None,
             full_controller: false,
         }];
@@ -15806,6 +15866,7 @@ mod tests {
                 update_pending: false,
                 running: false,
                 soundtrack: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 never_played: false,
                 deck_badge: CapsuleDeckBadge::Verified,
@@ -15819,6 +15880,7 @@ mod tests {
                 update_pending: false,
                 running: false,
                 soundtrack: false,
+                acquired_unix: None, size_fact: Default::default(),
                 last_played_unix: None,
                 never_played: false,
                 deck_badge: CapsuleDeckBadge::Verified,
@@ -16044,4 +16106,52 @@ fn w50_focus_raster_reuses_exact_source_across_scale_without_readmitting_stale_j
     cache.bind(other_owner);
     assert!(!cache.accepts(owner, key, &source));
     assert!(cache.take_reusable_source(source_key, &source).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_library_size_added_caption_uses_same_verified_facts() {
+    use super::super::screens::library_search::LibrarySizeFact;
+    let mut item = LibraryCapsuleItem {
+        app_id: 8_752_001, focus_id: Id::new("w52-metric-caption"), title: "Synthetic".into(),
+        installed: true, update_pending: false, running: false, soundtrack: false,
+        never_played: false, last_played_unix: Some(88), acquired_unix: Some(100),
+        size_fact: LibrarySizeFact::Known(4096), full_controller: false, deck_badge: CapsuleDeckBadge::None,
+    };
+    assert_eq!(library_metric_caption(&item, LibrarySortMode::Size, Some(150)).as_deref(),
+        Some(ui::bytes(4096).as_str()));
+    assert_eq!(library_metric_caption(&item, LibrarySortMode::AddedDate, Some(150)),
+        Some(format_recent_card_date(100, None)));
+    assert_eq!(library_metric_caption(&item, LibrarySortMode::AddedDate, Some(99)).as_deref(),
+        Some(t!("Unknown")));
+    item.size_fact = LibrarySizeFact::InstalledUnknown;
+    assert_eq!(library_metric_caption(&item, LibrarySortMode::Size, Some(150)).as_deref(),
+        Some(t!("Unknown")));
+    item.size_fact = LibrarySizeFact::NotInstalled;
+    assert_eq!(library_metric_caption(&item, LibrarySortMode::Size, Some(150)).as_deref(),
+        Some(t!("Not installed")));
+    assert!(library_metric_caption(&item, LibrarySortMode::Recent, Some(150)).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_nonsteam_alphabetical_uses_source_name_not_numbered_label() {
+    let item = |id, label: &str, raw: &str| LibraryShortcutItem {
+        owner: 7, index: 0, focus_id: Id::new(id), name: label.into(), sort_name: raw.into(),
+        needs_import: false, import_source: None, cover_path: None, has_custom_cover: false,
+        stop: None, history: None,
+    };
+    let alpha = item(1, "Alpha", "Alpha");
+    let first = item(2, "#1 · Zulu", "Zulu");
+    let second = item(3, "#2 · Zulu", "Zulu");
+    let mut rows = vec![second.clone(), alpha.clone(), first.clone()];
+    let view = ShortcutView { scope: ShortcutScope::All, sort: ShortcutSort::Alphabetical };
+    view.project(&mut rows);
+    assert_eq!(rows[0].focus_id, alpha.focus_id);
+    let ids: Vec<_> = rows.iter().map(|r| r.focus_id).collect();
+    rows.reverse();
+    // The display ordinals can change without changing the source identity or order.
+    for row in &mut rows { if row.sort_name == "Zulu" { row.name = "Changed label".into(); } }
+    view.project(&mut rows);
+    assert_eq!(rows.iter().map(|r| r.focus_id).collect::<Vec<_>>(), ids);
 }

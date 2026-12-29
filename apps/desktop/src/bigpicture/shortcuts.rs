@@ -1359,7 +1359,7 @@ mod w20_shortcut_import_tests {
             import_source: Some(key),
             index: 0,
             focus_id: ImportOrigin::Card(key).opener(owner),
-            name: "Same Title".into(),
+            name: "Same Title".into(), sort_name: "Same Title".into(),
             cover_path: None,
             has_custom_cover: false,
             stop: None,
@@ -3019,11 +3019,11 @@ fn apply_cover_update(
     lib.set_shortcut_cover(key, raw_path)
 }
 
-fn disambiguate_and_filter_rows(
+fn disambiguate_and_filter_rows_with_names(
     mut rows: Vec<crate::builtin::library::ShortcutRow>,
     raw: &str,
-) -> Vec<crate::builtin::library::ShortcutRow> {
-    rows.sort_by_cached_key(|g| g.name.to_lowercase());
+) -> Vec<(crate::builtin::library::ShortcutRow, String)> {
+    rows.sort_by_cached_key(|g| (g.name.to_lowercase(), g.name.clone(), g.key.value()));
     let mut labels = vec![String::new(); rows.len()];
     let mut offset = 0;
     for group in rows.chunk_by(|a, b| same_display_name(&a.name, &b.name)) {
@@ -3039,21 +3039,41 @@ fn disambiguate_and_filter_rows(
     let mut by_index: Vec<_> = rows.into_iter().map(Some).collect();
     order.into_iter().map(|i| {
         let mut row = by_index[i].take().expect("rank returns unique row indices");
+        let sort_name = row.name.clone();
         if !labels[i].is_empty() { row.name = std::mem::take(&mut labels[i]); }
-        row
+        (row, sort_name)
     }).collect()
 }
 
+#[cfg(test)]
+fn disambiguate_and_filter_rows(
+    rows: Vec<crate::builtin::library::ShortcutRow>, raw: &str,
+) -> Vec<crate::builtin::library::ShortcutRow> {
+    disambiguate_and_filter_rows_with_names(rows, raw).into_iter().map(|(row,_)| row).collect()
+}
+
 pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::builtin::library::ShortcutRow>, bool) {
+    let (rows, no_games, _) = matching_rows_with_sort_names(bp, f);
+    (rows, no_games)
+}
+
+pub(super) fn matching_rows_with_sort_names(bp: &BigPicture, f: &mut Frame)
+    -> (Vec<crate::builtin::library::ShortcutRow>, bool, std::collections::HashMap<Id, String>)
+{
     let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) else {
-        return (Vec::new(), true);
+        return (Vec::new(), true, Default::default());
     };
     // A cached/offline viewer alone does not identify the library's active
     // owner while its account-switch event is in flight.
     let rows = with_library(f.app, f.actions, |lib, ctx|
         active_shortcut_count(lib, ctx.state, owner).map(|_| lib.shortcut_rows(ctx))).flatten().unwrap_or_default();
     let no_games = rows.is_empty();
-    (disambiguate_and_filter_rows(rows, &bp.library_query), no_games)
+    let mut sort_names = std::collections::HashMap::new();
+    let rows = disambiguate_and_filter_rows_with_names(rows, &bp.library_query).into_iter().map(|(row, name)| {
+        sort_names.insert(row.key, name);
+        row
+    }).collect();
+    (rows, no_games, sort_names)
 }
 
 /// Native shortcut pages live on the normal Page stack, never under a fake
@@ -5425,8 +5445,17 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].key, rows[1].key);
 
+        let mut reverse = lib.shortcut_rows(&ctx); reverse.reverse();
+        let facts = disambiguate_and_filter_rows_with_names(reverse, "kzgj");
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0].1, facts[1].1);
         let shown = disambiguate_and_filter_rows(rows, "kzgj");
         assert_eq!(shown.len(), 2);
+        for (row, raw) in &facts {
+            assert!(row.name.ends_with(raw.as_str()));
+            assert_eq!(shown.iter().find(|s| s.key == row.key).unwrap().name, row.name);
+            assert_ne!(&row.name, raw);
+        }
         assert_ne!(shown[0].name, shown[1].name);
         assert!(shown[0].name.contains("空之轨迹") && shown[1].name.contains("空之轨迹"));
     }
