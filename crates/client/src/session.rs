@@ -8859,6 +8859,12 @@ async fn online(
             let turn = st.cloud_turn;
             // Preserve the local-only decision through delayed setup and shader jobs.
             let args = if st.auto_cloud.enabled(app_id) { args } else { args.without_automatic_cloud() };
+            if store::qa_play_active() && !private_launch_metadata_matches(app_id, st.apps.get(&app_id).map(|app| app.app_id)) {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                preparations.finish(app_id);
+                st.launch_failed(app_id, crate::LaunchPhase::Spawn, "Private QA play requires current game metadata.".into(), sink);
+                continue;
+            }
             let local_only_guard = if args.skip_cloud_upload && !st.running.contains_key(&app_id) {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Err(e) = args.check_selected_copy(app_id, &install_dir) {
@@ -9226,6 +9232,12 @@ async fn online(
     macro_rules! launch_cloud {
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
+            if store::qa_play_active() && !private_launch_metadata_matches(app_id, st.apps.get(&app_id).map(|app| app.app_id)) {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                preparations.finish(app_id);
+                st.launch_failed(app_id, crate::LaunchPhase::Cloud, "Private QA play requires current game metadata.".into(), sink);
+                continue;
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if prefix_cleanup_blocks_copy(&install_dir) {
                 preparations.finish(app_id);
@@ -9987,6 +9999,8 @@ async fn online(
                     }
                     st.cloud_turn += 1;
                     let _ = st.launch(app_id, &request.dir, &request.args, sink, &exit_tx, Some((&request.reason, request.by_preference))).await;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if store::qa_play_active() && !st.running.contains_key(&app_id) { preparations.finish(app_id); }
                 }
                 Some(Command::LaunchWithoutCloud { app_id, install_dir, args }) => {
                     // Legacy local-only routes must not consume a held cloud
@@ -14935,6 +14949,11 @@ impl Online {
             if !matches!(&mode, crate::LaunchMode::Aurora) {
                 return Err("Private QA play cannot use a different launch mode.".into());
             }
+            // Preflight before cloud, prefix or shader preparation. No live
+            // game or stop ticket exists yet; this only proves the managed
+            // route is eligible to be selected, never that it has started.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { prepare_private_native_probe(app.app_id, app.app_id, &mode)?; }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&mode, crate::LaunchMode::NoSteam { .. } | crate::LaunchMode::Aurora) {
@@ -15027,6 +15046,11 @@ impl Online {
             sink(Event::Error(format!("{} is already running", app.name)));
             return Ok(());
         }
+        let private_play = store::qa_play_active();
+        if private_play && !private_launch_metadata_matches(app_id, Some(app.app_id)) {
+            sink(Event::Error("Private QA play requires current game metadata.".into()));
+            return Ok(());
+        }
         let mode = match self.game_launch_mode(app, dir, args) {
             Ok(mode) => mode,
             Err(e) => {
@@ -15081,15 +15105,20 @@ impl Online {
         sink(Event::LaunchMode { app_id, mode: mode.clone() });
         sink(Event::GameLaunching { app_id });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let probe = if matches!(&mode, crate::LaunchMode::Aurora | crate::LaunchMode::NoSteam { .. }) {
-            match LaunchProbe::prepare(app_id) {
+        let probe = {
+            let prepared = if private_play {
+                prepare_private_native_probe(app_id, app.app_id, &mode).map(Some)
+            } else if matches!(&mode, crate::LaunchMode::Aurora | crate::LaunchMode::NoSteam { .. }) {
+                LaunchProbe::prepare(app_id).map_err(str::to_owned)
+            } else { Ok(None) };
+            match prepared {
                 Ok(probe) => probe,
                 Err(reason) => {
                     odin_observer::report_unverified(app_id, false, false, Some(reason.into()), |event| sink(event));
                     return Ok(());
                 }
             }
-        } else { None };
+        };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let probe = None;
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -15108,6 +15137,28 @@ impl Online {
             let permit = self.auto_cloud.preflight(app_id);
             (crate::cloud::ownership::Run::begin(target).await, permit)
         } else { (None, None) };
+        // A private launch cannot downgrade to the historical observer-free
+        // path across the cloud await. Revalidate the same existing scope,
+        // current native route and actual prepared probe before any spawn.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let probe = if private_play {
+            let verified = match probe {
+                Some(original) => original.verify_private_peer(app_id).await.map_err(str::to_owned),
+                None => Err("Cannot verify this game's private display or launch scope.".into()),
+            };
+            match verified.and_then(|current| {
+                // QA identity is read again after the bounded local peer
+                // check; a missing/revoked root cannot become normal mode.
+                if qa_play_client_data(app_id)?.is_some() { Ok(current) }
+                else { Err("Private QA client-data scope could not be verified.".into()) }
+            }) {
+                Ok(current) => Some(current),
+                Err(reason) => {
+                    odin_observer::report_unverified(app_id, false, false, Some(reason.into()), |event| sink(event));
+                    return Ok(());
+                }
+            }
+        } else { probe };
         // Ownership preparation may await; check again before any real route.
         if let Some(reason) = self.family_play_block(app_id) {
             sink(Event::Error(reason.into()));
@@ -16217,6 +16268,38 @@ impl Online {
     }
 }
 
+fn private_launch_metadata_matches(requested: AppId, metadata: Option<AppId>) -> bool {
+    requested != 0 && metadata == Some(requested)
+}
+
+// The caller enters this path only under the store's existing private-play
+// scope. A missing observer is a refusal, not a legacy route. The prepared
+// value itself is carried to the caller; no synthetic witness is created.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn require_private_native_probe<T>(
+    requested: AppId, metadata: AppId, private_root: bool, mode: &crate::LaunchMode,
+    native_sway: bool, prepare: impl FnOnce() -> Result<Option<T>, &'static str>,
+) -> Result<T, &'static str> {
+    if !private_launch_metadata_matches(requested, Some(metadata)) || !private_root {
+        return Err("Private QA client-data scope could not be verified.");
+    }
+    if !matches!(mode, crate::LaunchMode::Aurora) {
+        return Err("Private QA play cannot use a different launch mode.");
+    }
+    if !native_sway {
+        return Err("Cannot verify this game's private display or launch scope.");
+    }
+    prepare()?.ok_or("Cannot verify this game's private display or launch scope.")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn prepare_private_native_probe(requested: AppId, metadata: AppId, mode: &crate::LaunchMode)
+    -> Result<LaunchProbe, String> {
+    let private_root = store::qa_play_active() && qa_play_client_data(requested)?.is_some();
+    require_private_native_probe(requested, metadata, private_root, mode,
+        launch::odin_sway_direct_resolution(), || LaunchProbe::prepare(requested)).map_err(str::to_owned)
+}
+
 // The store owns scope/identity admission. Never infer normal mode from a
 // missing private path, a wrong app or any resolver error.
 fn qa_client_data_path(active: bool, scope: std::io::Result<Option<std::path::PathBuf>>) -> Result<Option<std::path::PathBuf>, String> {
@@ -16284,6 +16367,30 @@ mod w114_private_qa_session_tests {
         let resolve=|id| if id==17 { Ok(Some(root.clone())) } else { Err(io::ErrorKind::PermissionDenied.into()) };
         assert!(qa_client_data_path(true,resolve(17)).unwrap().is_some());
         assert!(qa_client_data_path(true,resolve(18)).is_err());
+    }
+
+    #[test]
+    fn w51_private_launch_admits_only_exact_root_native_aurora_and_actual_probe() {
+        use crate::LaunchMode::*;
+        let calls = std::cell::Cell::new(0);
+        let prepare = || { calls.set(calls.get() + 1); Ok(Some(17_u64)) };
+        for (requested, metadata, scope, sway, mode) in [
+            (17, 18, true, true, Aurora),
+            (0, 0, true, true, Aurora),
+            (17, 17, false, true, Aurora),
+            (17, 17, true, false, Aurora),
+            (17, 17, true, true, OfficialSteam { anti_cheat: "fixture".into() }),
+            (17, 17, true, true, HeadlessHost { steam_drm: false }),
+            (17, 17, true, true, NoSteam { reason: "fixture".into() }),
+        ] {
+            assert!(require_private_native_probe(requested, metadata, scope, &mode, sway, prepare).is_err());
+        }
+        assert_eq!(calls.get(), 0, "no prepare after an invalid private plan");
+        assert!(require_private_native_probe(17, 17, true, &Aurora, true, || Ok(None::<u64>)).is_err());
+        assert_eq!(require_private_native_probe(17, 17, true, &Aurora, true, || Err::<Option<u64>, _>("busy")), Err("busy"));
+        assert_eq!(require_private_native_probe(17, 17, true, &Aurora, true, prepare), Ok(17));
+        assert_eq!(calls.get(), 1);
+        assert!(!private_launch_metadata_matches(17, None));
     }
 
     #[test]

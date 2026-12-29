@@ -1132,7 +1132,7 @@ pub struct BigPicture {
     /// Controller presses waiting for the next frame.
     pub(crate) queued: Vec<Press>,
     // One ROOT frame only. Never feed a failure-card confirm to the library tile.
-    failure_pad: Option<(i8, bool)>,
+    failure_pad: Option<(i8, bool, i8)>,
     handoff_tap: Option<std::time::Instant>,
     pointer_hint: Option<Press>,
     // An actual page-local F-key edge, not a connected keyboard or mouse move.
@@ -2344,12 +2344,42 @@ impl BigPicture {
     // The error belongs to the root viewport. Never replay its dismissal
     // as Enter on the next page or let a second press reach the game tile.
     pub(crate) fn take_launch_failure(&mut self, focused: bool) -> bool {
-        let (direction, accept, back) = self.take_launch_progress_pad();
-        self.failure_pad = Some(if focused && !back { (direction, accept) } else { (0, false) });
+        self.take_launch_failure_batch(focused, client::STANDALONE_ARM && self.is_steam_skin())
+    }
+
+    fn take_launch_failure_batch(&mut self, focused: bool, split_axes: bool) -> bool {
+        let (direction, accept, scroll, back) = if split_axes {
+            let (mut direction, mut accept, mut scroll, mut back) = (0, false, 0, false);
+            for press in self.queued.drain(..) {
+                match press {
+                    Press::Move(Dir::Right) => direction = 1,
+                    Press::Move(Dir::Left) => direction = -1,
+                    Press::Move(Dir::Down) => scroll = 1,
+                    Press::Move(Dir::Up) => scroll = -1,
+                    Press::A => accept = true,
+                    Press::B => back = true,
+                    _ => {}
+                }
+            }
+            // Same root input retirement as the preparation-card drain;
+            // only the failure reader splits horizontal actions from body scrolling.
+            self.modal_keys.clear();
+            self.pointer_hint = None;
+            self.handoff_tap = None;
+            self.osk.discard_presses();
+            self.osk.set_confirm_down(false);
+            // Reading takes precedence over simultaneous action selection or A.
+            if scroll != 0 { direction = 0; accept = false; }
+            (direction, accept, scroll, back)
+        } else {
+            let (direction, accept, back) = self.take_launch_progress_pad();
+            (direction, accept, 0, back)
+        };
+        self.failure_pad = Some(if focused && !back { (direction, accept, scroll) } else { (0, false, 0) });
         focused && back
     }
 
-    pub(crate) fn take_launch_failure_pad(&mut self) -> (i8, bool) {
+    pub(crate) fn take_launch_failure_pad(&mut self) -> (i8, bool, i8) {
         self.failure_pad.take().unwrap_or_default()
     }
 
@@ -11790,11 +11820,34 @@ mod guide_tests {
             bp.modal_keys.push((egui::Key::Enter, egui::Modifiers::NONE));
             bp.pointer_hint = Some(Press::A);
             assert_eq!(bp.take_launch_failure(focused), expected);
-            assert_eq!(bp.take_launch_failure_pad(), (0, focused && press == Press::A));
-            assert_eq!(bp.take_launch_failure_pad(), (0, false));
+            assert_eq!(bp.take_launch_failure_pad(), (0, focused && press == Press::A, 0));
+            assert_eq!(bp.take_launch_failure_pad(), (0, false, 0));
             assert!(bp.modal_keys.is_empty());
             assert!(bp.drain_presses(Vec::new(), 1.0).is_empty());
         }
+    }
+
+    #[test]
+    fn w51_launch_failure_split_axes_reading_vetoes_accept_without_leaking_root() {
+        let mut bp = BigPicture::default();
+        for (focused, presses, expected, back) in [
+            (true, vec![Press::Move(Dir::Right), Press::A], (1, true, 0), false),
+            (true, vec![Press::Move(Dir::Down), Press::Move(Dir::Left), Press::A], (0, false, 1), false),
+            (true, vec![Press::Move(Dir::Up)], (0, false, -1), false),
+            (true, vec![Press::Move(Dir::Down), Press::B, Press::A], (0, false, 0), true),
+            (false, vec![Press::Move(Dir::Down), Press::A, Press::B], (0, false, 0), false),
+        ] {
+            bp.queued.extend(presses);
+            bp.modal_keys.push((egui::Key::Enter, egui::Modifiers::NONE));
+            bp.pointer_hint = Some(Press::A);
+            assert_eq!(bp.take_launch_failure_batch(focused, true), back);
+            assert_eq!(bp.take_launch_failure_pad(), expected);
+            assert_eq!(bp.take_launch_failure_pad(), (0, false, 0));
+            assert!(bp.modal_keys.is_empty() && bp.pointer_hint.is_none());
+            assert!(bp.drain_presses(Vec::new(), 1.0).is_empty());
+        }
+        bp.queued.extend([Press::Move(Dir::Down), Press::A]);
+        assert_eq!(bp.take_launch_progress_pad(), (1, true, false));
     }
 
     #[test]

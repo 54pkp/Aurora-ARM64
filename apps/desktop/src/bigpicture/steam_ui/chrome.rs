@@ -1703,6 +1703,41 @@ fn capsule_status(phase: CapsulePhase) -> &'static str {
     }
 }
 
+fn capsule_rate_detail(phase: CapsulePhase, rate: Option<&str>) -> Option<String> {
+    if phase != CapsulePhase::Network { return None; }
+    rate.filter(|rate| !rate.is_empty()).map(|rate| {
+        let network = t!("network {rate}", rate = rate);
+        format!("{} · {network}", capsule_status(phase))
+    })
+}
+
+/// An inspected capsule may show a rate outside the measured header rail.
+/// This is passive paint, not an Area, response, focus item or second link.
+/// Its geometry cannot increase the capsule width or steal a pointer.
+fn paint_capsule_rate_detail(ctx: &egui::Context, screen: Rect, anchor: Rect,
+    bar: Rect, host_scale: f32, text: &str) -> Option<Rect> {
+    if !screen.is_finite() || !screen.is_positive() || !anchor.is_positive()
+        || !anchor.is_finite() || !bar.is_finite() || text.is_empty() { return None; }
+    let s = primitives::sanitize_scale(host_scale);
+    let margin = 6.0 * s;
+    let pad = 9.0 * s;
+    let room = (screen.width() - 2.0 * margin).min(320.0 * s);
+    if room <= 2.0 * pad { return None; }
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip,
+        top_download_id().with("rate-disclosure"))).with_clip_rect(screen);
+    let ink = SpPalette::HIGH_EMPHASIS;
+    let galley = painter.layout(text.to_owned(), w::font(14.0 * s), ink, room - 2.0 * pad);
+    let size = galley.size() + vec2(2.0 * pad, 2.0 * pad);
+    let min_x = screen.left() + margin;
+    let max_x = screen.right() - margin - size.x;
+    let y = bar.bottom().max(anchor.bottom()) + margin;
+    if max_x < min_x || y + size.y > screen.bottom() - margin { return None; }
+    let rect = Rect::from_min_size(pos2((anchor.center().x - size.x * 0.5).clamp(min_x, max_x), y), size);
+    painter.rect_filled(rect, paint::radius(4.0 * s), Color32::from_rgb(35, 38, 46));
+    painter.galley(rect.min + vec2(pad, pad), galley, ink);
+    Some(rect)
+}
+
 #[derive(Clone, Default)]
 struct DownloadLinkGate {
     frame: Option<u64>,
@@ -2008,6 +2043,19 @@ fn current_header_cloud(state: &client::State) -> HeaderCloud {
     HeaderCloud::from_current(state.header_cloud_presentation())
 }
 
+// Both status marks keep their separate real rail cells. A direct hover on
+// the cloud cell already has a native hover label, so do not lay a passive
+// focus-only download popup under it in the Tooltip layer. A held contact
+// in the independent download cell retains its rate disclosure.
+fn cloud_badge_hovered(layout: &TopBarLayout, cloud: HeaderCloud, clip: Rect,
+    pointer: Option<Pos2>) -> bool {
+    cloud.is_visible() && pointer.is_some_and(|pos| {
+        layout.live.and_then(|cells| cells.cloud_sync)
+            .and_then(|rect| header_clipped_cell(rect, clip))
+            .is_some_and(|rect| rect.is_positive() && rect.contains(pos))
+    })
+}
+
 #[cfg(test)]
 fn current_header_cloud_sync(state: &client::State) -> bool {
     current_header_cloud(state) == HeaderCloud::Syncing
@@ -2037,19 +2085,62 @@ fn header_recording_save_for(
 #[test]
 fn w44_header_cloud_sync_requires_current_paired_receipt() {
     let mut state = client::State::default();
+    // W50 establishes an authenticated epoch only through LaunchEpoch.
+    // A manually assigned numeric epoch is not the paired authority.
     state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
     state.apply(&client::Event::Link(client::Link::Online));
-    state.launch_epoch = 11;
     state.cloud_syncing.insert(42);
     assert!(!current_header_cloud_sync(&state), "an unpaired active-looking cache is not a status");
     state.apply(&client::Event::CloudSyncing { app_id: 42 });
     assert!(current_header_cloud_sync(&state));
-    state.launch_epoch = 12;
+    state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 12 });
     assert!(!current_header_cloud_sync(&state), "old login receipt must disappear");
     state.apply(&client::Event::CloudSyncing { app_id: 42 });
     assert!(current_header_cloud_sync(&state));
     state.apply(&client::Event::Link(client::Link::Offline));
     assert!(!current_header_cloud_sync(&state));
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.apply(&client::Event::CloudSyncing { app_id: 42 });
+    assert_eq!(current_header_cloud(&state), HeaderCloud::Hidden,
+        "online alone cannot resurrect the authenticated epoch");
+    state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 13 });
+    assert_eq!(current_header_cloud(&state), HeaderCloud::Hidden, "a fresh epoch is not a new begin");
+    state.apply(&client::Event::CloudSyncing { app_id: 42 });
+    assert!(current_header_cloud_sync(&state));
+    state.apply(&client::Event::CloudReport {
+        report: model::CloudReport { app_id: 42, finished: 10, up_to_date: 1,
+            errors: vec![(String::new(), "Cloud operation was cancelled before I/O".into())],
+            ..Default::default() },
+        held_launch: None,
+    });
+    assert_eq!(current_header_cloud(&state), HeaderCloud::Hidden, "cancelled is not sync or conflict");
+    state.apply(&client::Event::CloudSyncing { app_id: 42 });
+    assert!(current_header_cloud_sync(&state));
+    state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture-b".into() });
+    state.apply(&client::Event::LaunchEpoch { owner: 8, epoch: 14 });
+    state.apply(&client::Event::Link(client::Link::Online));
+    assert_eq!(current_header_cloud(&state), HeaderCloud::Hidden, "other owner cannot inherit pending");
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 15 });
+    state.apply(&client::Event::Link(client::Link::Online));
+    assert_eq!(current_header_cloud(&state), HeaderCloud::Hidden, "A-B-A cannot resume an old pair");
+    state.apply(&client::Event::CloudSyncing { app_id: 42 });
+    assert!(current_header_cloud_sync(&state));
+}
+
+#[cfg(test)]
+#[test]
+fn w51_header_cloud_numeric_epoch_without_accepted_launch_event_is_hidden() {
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.launch_epoch = 11;
+    state.apply(&client::Event::CloudSyncing { app_id: 42 });
+    // There really is a legacy current-looking begin stamp, but no accepted
+    // authenticated epoch. The header must remain hidden.
+    assert!(state.cloud_pending_readout_stamp(42).is_some());
+    assert_eq!(current_header_cloud(&state), HeaderCloud::Hidden);
 }
 
 #[cfg(test)]
@@ -2257,6 +2348,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut search_focused = false;
     let mut gear_focused = None;
     let mut dl_focused = false;
+    let mut rate_tip: Option<(Rect, String, bool)> = None;
     let mut bell_focused = false;
     let mut avatar_focused = false;
     let mut voice_focused = None;
@@ -2392,16 +2484,35 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             dl_focused = dl_hit.focused;
             if dl_hit.focused { bp.focus.hide_ring(); }
             let pointer_click = dl_hit.response.as_ref().is_some_and(|r| r.clicked());
-            if let Some(response) = &dl_hit.response {
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t!("Downloads")));
-                if contacts.stable(Status::Download) && pointer_at.is_some_and(|p| dl_rect.contains(p)) {
-                    let _ = response.clone().on_hover_text(capsule_status(phase));
-                }
-                super::super::qa_state::record_focus_label(top_download_id(), dl_rect, t!("Downloads"));
+            let stable = contacts.stable(Status::Download) && gate.accepts(worker, false);
+            let pointer_inside = pointer_at.is_some_and(|p| dl_rect.contains(p));
+            let rate = if stable && f.app.state.online() {
+                dl_summary.filter(|capsule| capsule.worker == worker)
+                    .and_then(|capsule| capsule.current_network_rate(f.app.state.steam_id,
+                        f.app.state.launch_epoch, std::time::Instant::now()))
+            } else { None };
+            if let Some((_, remaining)) = rate.as_ref() {
+                // Retire an expired accessible label even without another
+                // Download event. This deadline belongs to the real sample.
+                ui.ctx().request_repaint_after((*remaining).max(std::time::Duration::from_millis(1)));
             }
-            if contacts.activates(Status::Download, &dl_hit, pointer_at)
+            let detail = capsule_rate_detail(phase, rate.as_ref().map(|(text, _)| text.as_str()));
+            let contact = stable && primary_down && pointer_inside
+                && gate.pointer == Some(worker) && contacts.pointer == Some(Status::Download);
+            let focused_or_contact = stable && (dl_hit.focused || contact);
+            if let Some(response) = &dl_hit.response {
+                let accessible = detail.as_ref().map(|detail| format!("{} · {detail}", t!("Downloads")))
+                    .unwrap_or_else(|| t!("Downloads").to_owned());
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, accessible.clone()));
+                if stable && pointer_inside && (!focused_or_contact || detail.is_none()) {
+                    let _ = response.clone().on_hover_text(detail.as_deref().unwrap_or_else(|| capsule_status(phase)));
+                }
+                super::super::qa_state::record_focus_label(top_download_id(), dl_rect, &accessible);
+            }
+            let navigate = contacts.activates(Status::Download, &dl_hit, pointer_at)
                 && gate.accepts(worker, pointer_click)
-                && header_download(f).and_then(|r| r.focus_target()) == Some(worker)
+                && header_download(f).and_then(|r| r.focus_target()) == Some(worker);
+            if navigate
             {
                 register_right = false;
                 bp.switch_tab(Tab::Downloads, f.now, true);
@@ -2412,6 +2523,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
                     bp.focus.by_pointer = false;
                     nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, bp.nav_sound_policy(f.app));
                 }
+            } else if focused_or_contact && let Some(detail) = detail {
+                // Defer passive paint until *all* bar actions have resolved
+                // the current page/group/focus and the final actual geometry.
+                rate_tip = Some((dl_rect, detail, contact));
             }
         }
 
@@ -2493,6 +2608,19 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         adjust_launcher_search_field(bp, &frame_ctx, screen, s, &page, group, &mut next);
         next
     };
+    if let Some((anchor, detail, contact)) = rate_tip
+        && register_right && !suppressed && page == route_page && group == initial_group
+        && bp.page_focus_epoch == visit
+        && (contact || (bp.focus.current == Some(top_download_id())
+            && !cloud_badge_hovered(&paint_layout, cloud, ui.clip_rect(),
+                ui.input(|i| i.pointer.hover_pos()))))
+        && paint_layout.download_rect.and_then(|rect| visible_header_target(
+            rect, paint_layout.bar_rect, paint_layout.bar_rect.intersect(ui.clip_rect()).intersect(screen)))
+            == Some(anchor)
+        && !ui.ctx().will_discard()
+    {
+        let _ = paint_capsule_rate_detail(ui.ctx(), screen, anchor, paint_layout.bar_rect, chrome_s, &detail);
+    }
     appearance.expanded_search = matches!(paint_layout.live.map(|c| c.left), Some(Re5Left::Expanded));
     let search_active =
         (search_focused || (page == Page::Search && bp.search_osk_open)) && !suppressed;
@@ -3788,6 +3916,83 @@ mod tests {
                     if t.galley.job.text.contains("IMPOSSIBLE"))));
             }
         }
+    }
+
+    #[test]
+    fn w51_capsule_rate_disclosure_is_network_only_and_outside_the_header_hit() {
+        let rate = "1.0 Mbps";
+        let detail = capsule_rate_detail(CapsulePhase::Network, Some(rate)).unwrap();
+        assert!(detail.contains(rate));
+        assert!(capsule_rate_detail(CapsulePhase::Network, None).is_none());
+        for phase in [CapsulePhase::Preparing, CapsulePhase::Disk, CapsulePhase::Checking,
+            CapsulePhase::Finishing, CapsulePhase::Unknown, CapsulePhase::Paused,
+            CapsulePhase::Failed, CapsulePhase::Offline]
+        {
+            assert!(capsule_rate_detail(phase, Some(rate)).is_none());
+        }
+        for s in [1.0_f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 220.0));
+            let bar = Rect::from_min_size(Pos2::ZERO, vec2(screen.width(), 40.0*s));
+            let anchor = Rect::from_min_size(pos2(320.0, 4.0*s), vec2(72.0*s, 28.0*s));
+            let mut pop = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                pop = paint_capsule_rate_detail(ui.ctx(), screen, anchor, bar, s, &detail);
+            });
+            out.textures_delta.clear();
+            let pop = pop.expect("focused current rate is readable within viewport");
+            assert!(screen.contains_rect(pop) && pop.top() > bar.bottom());
+            assert!(!pop.intersects(anchor));
+            assert!((anchor.width() - 72.0*s).abs() < 0.001);
+            assert_eq!(paint_capsule_rate_detail(&ctx, screen, Rect::NOTHING, bar, s, &detail), None);
+        }
+    }
+
+    #[test]
+    fn w51_header_cloud_and_network_rate_keep_separate_live_cells_and_disclosures() {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::CloudSyncing { app_id: 42 });
+        let cloud = current_header_cloud(&state);
+        assert_eq!(cloud, HeaderCloud::Syncing);
+        let detail = capsule_rate_detail(CapsulePhase::Network, Some("1.0 Mbps")).unwrap();
+        for s in [1.0_f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(1353.5, 761.5));
+            let layout = re5_header_layout_with_activity(
+                screen, s, Re5Left::Icon,
+                Re5Indicators { download: true, battery: true, avatar: true, ..Default::default() },
+                true, None, Re5Activity { cloud_sync: cloud.is_visible(), recording_save: false, clock_ink_width: None },
+            );
+            let dl = layout.download_rect.expect("real download cell");
+            let cloud_rect = layout.live.unwrap().cloud_sync.expect("separate paired cloud cell");
+            assert!(layout.bar_rect.contains_rect(dl) && layout.bar_rect.contains_rect(cloud_rect));
+            assert!(!dl.intersect(cloud_rect).is_positive());
+            assert!(cloud_badge_hovered(&layout, cloud, screen, Some(cloud_rect.center())));
+            assert!(!cloud_badge_hovered(&layout, cloud, screen, Some(dl.center())));
+            assert!(!cloud_badge_hovered(&layout, cloud, Rect::NOTHING, Some(cloud_rect.center())));
+            assert!(!cloud_badge_hovered(&layout, HeaderCloud::Hidden, screen, Some(cloud_rect.center())));
+            let mut pop = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                // Real shared badge painter and real passive rate geometry,
+                // no fabricated transfer or extra actionable cell.
+                paint_header_activity_badges(ui.painter(), &layout, cloud, false, 1.0, false, false);
+                pop = paint_capsule_rate_detail(ui.ctx(), screen, dl, layout.bar_rect, s, &detail);
+            });
+            out.textures_delta.clear();
+            let pop = pop.expect("rate text has room below both status marks");
+            assert!(screen.contains_rect(pop) && pop.top() > layout.bar_rect.bottom());
+            assert!(!pop.intersect(cloud_rect).is_positive() && !pop.intersect(dl).is_positive());
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == detail)));
+        }
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert_eq!(current_header_cloud(&state), HeaderCloud::Hidden);
+        assert!(capsule_rate_detail(CapsulePhase::Offline, Some("1.0 Mbps")).is_none());
     }
 
     #[test]

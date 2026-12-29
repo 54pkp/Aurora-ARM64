@@ -93,35 +93,83 @@ fn picture_only_count(pieces: &[Piece]) -> Option<usize> {
     })).then_some(count)
 }
 
-/// Minimum bubble `(width, height)` for a chat message containing inline media,
-/// ensuring enlarged `pic_only` emoji/emoticon bubbles never clip or wrap prematurely.
-pub(super) fn media_bubble_min_size(pieces: &[Piece], font_size: f32, s: f32, wrap: f32) -> egui::Vec2 {
-    let media_count = pieces
-        .iter()
-        .filter(|p| matches!(p, Piece::Emoticon(..) | Piece::Emoji(..)))
-        .count();
-    let has_sticker = pieces.iter().any(|p| matches!(p, Piece::Sticker(..)));
-    let pad_x = 36.0 * s;
-    let pad_y = 24.0 * s;
-    let max_w = wrap + pad_x;
-    if let Some(media_count) = picture_only_count(pieces) {
-        let side = (font_size * 2.6).round();
-        // show_pieces uses a wrapped row and a two-point vertical gap.
-        // Reserving the width but only one row's height used to clip row two.
-        let per_row = ((wrap / side.max(1.0)).floor() as usize).max(1);
-        let rows = media_count.div_ceil(per_row);
-        let min_w = (side * media_count as f32 + pad_x).min(max_w.max(side + pad_x));
-        vec2(min_w, rows as f32 * side + (rows - 1) as f32 * 2.0 + pad_y)
-    } else if has_sticker {
-        let min_w = (128.0 + pad_x).min(max_w);
-        vec2(min_w, 128.0 + pad_y)
-    } else if media_count > 0 {
-        let side = (font_size * 1.35).round();
-        let min_w = (side * media_count.min(3) as f32 + pad_x).min(max_w);
-        vec2(min_w, side + pad_y)
-    } else {
-        egui::Vec2::ZERO
+// The rich renderer uses zero horizontal spacing and two points between rows.
+// Reserve the picture geometry independently of the raw-text galley: UTF-8
+// glyph advances alone cannot describe the loaded (or placeholder) image size.
+#[derive(Default)]
+struct MediaRows {
+    row_width: f32,
+    row_height: f32,
+    width: f32,
+    height: f32,
+}
+
+impl MediaRows {
+    fn finish_row(&mut self) {
+        if self.row_height > 0.0 {
+            self.width = self.width.max(self.row_width);
+            if self.height > 0.0 {
+                self.height += 2.0;
+            }
+            self.height += self.row_height;
+        }
+        self.row_width = 0.0;
+        self.row_height = 0.0;
     }
+
+    fn picture(&mut self, side: f32, wrap: f32) {
+        if self.row_width > 0.0 && self.row_width + side > wrap {
+            self.finish_row();
+        }
+        self.row_width += side;
+        self.row_height = self.row_height.max(side);
+    }
+}
+
+/// Minimum bubble (width, height) for fixed-size inline media and explicit rows.
+/// The caller still measures text separately; mixed text may consume additional
+/// rows not predictable from the picture dimensions alone.
+pub(super) fn media_bubble_min_size(pieces: &[Piece], font_size: f32, s: f32, wrap: f32) -> egui::Vec2 {
+    if !has_preview_media(pieces) {
+        return egui::Vec2::ZERO;
+    }
+    let large = picture_only_count(pieces).is_some();
+    let line_h = (font_size * 1.35).round();
+    let large_side = (font_size * 2.6).round();
+    let emoji_side = if large { large_side } else { (font_size * 1.2).round() };
+    let emoticon_side = if large { large_side } else { line_h };
+    let mut rows = MediaRows::default();
+    for piece in pieces {
+        match piece {
+            Piece::Emoticon(..) => rows.picture(emoticon_side, wrap),
+            Piece::Emoji(..) => rows.picture(emoji_side, wrap),
+            Piece::Sticker(..) => {
+                rows.finish_row();
+                rows.picture(128.0, wrap);
+                rows.finish_row();
+            }
+            Piece::Break => {
+                if rows.row_height == 0.0 {
+                    rows.row_height = line_h * 0.6;
+                }
+                rows.finish_row();
+            }
+            Piece::Rule => {
+                rows.finish_row();
+                rows.row_height = 9.0;
+                rows.row_width = wrap;
+                rows.finish_row();
+            }
+            // Text's exact width/height is the caller's font measurement.
+            // A nonempty text piece owns at least a line on explicit breaks.
+            Piece::Text(text, _) if !text.is_empty() => {
+                rows.row_height = rows.row_height.max(font_size);
+            }
+            Piece::Text(..) => {}
+        }
+    }
+    rows.finish_row();
+    vec2(rows.width + 36.0 * s, rows.height + 24.0 * s)
 }
 
 fn is_valid_emoticon_name(name: &str) -> bool {
@@ -1602,6 +1650,36 @@ mod tests {
         let min = media_bubble_min_size(&pieces, 22.0, 1.0, side * 1.5);
         assert_eq!(min.y, side * 3.0 + 4.0 + 24.0);
         assert!(min.x >= side + 36.0);
+    }
+
+    #[test]
+    fn w51_many_emoji_reserve_every_fixed_media_row_at_all_scales() {
+        let pieces = steam_text::parse("🎮😊🎮😊🎮😊", Mode::Chat);
+        assert_eq!(pieces.iter().filter(|p| matches!(p, Piece::Emoji(..))).count(), 6);
+        for s in [1.0_f32, 1.25, 1.5] {
+            let font = 22.0 * s;
+            let side = (font * 1.2).round();
+            let min = media_bubble_min_size(&pieces, font, s, 2.5 * side);
+            assert_eq!(min.x, side * 2.0 + 36.0 * s);
+            assert_eq!(min.y, side * 3.0 + 4.0 + 24.0 * s);
+        }
+    }
+
+    #[test]
+    fn w51_mixed_media_explicit_rows_and_multiple_stickers_do_not_overlap() {
+        let pieces = [
+            Piece::Text("合成 message".into(), Default::default()),
+            Piece::Emoji("fixture".into(), "🎮".into(), Default::default()),
+            Piece::Break,
+            Piece::Emoticon("fixture".into(), Default::default()),
+            Piece::Sticker("synthetic-one".into()),
+            Piece::Sticker("synthetic-two".into()),
+        ];
+        let min = media_bubble_min_size(&pieces, 22.0, 1.0, 240.0);
+        assert_eq!(min.x, 128.0 + 36.0);
+        assert_eq!(min.y, 26.0 + 30.0 + 256.0 + 6.0 + 24.0);
+        let text_only = [Piece::Text("合成".into(), Default::default())];
+        assert_eq!(media_bubble_min_size(&text_only, 22.0, 1.0, 240.0), egui::Vec2::ZERO);
     }
 
     #[test]

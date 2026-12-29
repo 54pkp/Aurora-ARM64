@@ -367,7 +367,51 @@ pub(crate) struct ExtendedKeysPopup {
     pub(crate) base_char: char,
     pub(crate) variants: &'static [char],
     pub(crate) selected: usize,
-    pointer_origin: Option<Pos2>,
+    pointer_capture: Option<ExtendedPointerCapture>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ExtendedPointerCapture {
+    origin: Pos2,
+    popup: Rect,
+    clip: Rect,
+    pills: Vec<Rect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtendedPointerRelease {
+    Variant(usize),
+    Dismiss,
+}
+
+impl ExtendedPointerCapture {
+    fn begin(origin: Pos2, popup: Rect, clip: Rect, pills: &[Rect]) -> Option<Self> {
+        (clip.contains(origin) && popup.is_positive() && !pills.is_empty()).then(|| Self {
+            origin, popup, clip, pills: pills.to_vec(),
+        })
+    }
+
+    fn same_geometry(&self, popup: Rect, clip: Rect, pills: &[Rect]) -> bool {
+        self.popup == popup && self.clip == clip && self.pills.as_slice() == pills
+    }
+
+    fn finish(self, to: Pos2, popup: Rect, clip: Rect, pills: &[Rect]) -> Option<ExtendedPointerRelease> {
+        if !self.same_geometry(popup, clip, pills) || !clip.contains(to) {
+            return None;
+        }
+        let region = |pos| {
+            let mut hits = pills.iter().enumerate().filter(|(_, r)| complete_cap(**r, clip) && r.contains(pos));
+            let (index, _) = hits.next()?;
+            hits.next().is_none().then_some(index)
+        };
+        if let Some(index) = region(self.origin).filter(|&index| region(to) == Some(index)) {
+            Some(ExtendedPointerRelease::Variant(index))
+        } else if !popup.contains(self.origin) && !popup.contains(to) {
+            Some(ExtendedPointerRelease::Dismiss)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1007,7 +1051,7 @@ impl OskState {
             base_char,
             variants,
             selected: 0,
-            pointer_origin: None,
+            pointer_capture: None,
         });
         true
     }
@@ -4259,19 +4303,15 @@ fn draw_panel(
     // Snapshot the original batch before taking the direction. Even an
     // Up/Down that does not change selection revokes this batch's commit.
     let popup_navigation_batch = popup_at_start && input.dir.is_some();
+    // Do not confirm a choice until the current frame has produced the actual
+    // visible popup geometry; a stale anchor cannot authorize a character.
+    let popup_confirm = popup_at_start && input.confirm && !popup_navigation_batch;
     let modifier_transition = !popup_at_start && state.steam_extra_page == SteamExtraPage::Keyboard
         && (input.lt || input.l3);
     if popup_at_start {
         if let Some(dir) = input.dir.take() {
             if state.extended_popup_step(dir) {
                 play_osk_cue(state, ui, super::nav_sound::Cue::FocusMove);
-                ui.ctx().request_repaint();
-            }
-        }
-        if input.confirm && !popup_navigation_batch {
-            if let Some(ch) = state.extended_popup_confirm() {
-                play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
-                extended_chosen = Some(ch);
                 ui.ctx().request_repaint();
             }
         }
@@ -5778,7 +5818,8 @@ fn draw_panel(
         let (popup_rect, pill_rects) = if let Some(metrics) = steam_metrics {
             // Use the visible key's current rect after a preference/viewport
             // change, not the position remembered when its hold started.
-            if let Some(cap) = caps.iter().find(|cap| cap.id == popup.anchor_id) {
+            if let Some(cap) = caps.iter().find(|cap| cap.id == popup.anchor_id
+                && complete_cap(cap.rect, panel_ui.clip_rect())) {
                 steam_osk::paint_extended_row(
                     &p, screen, cap.rect, popup.variants, popup.selected, metrics.scale,
                     cap.rect.top() == first_key_row_y, &popup_colors,
@@ -5798,39 +5839,65 @@ fn draw_panel(
                 t!("Hold A for accented characters"),
             )
         };
+        let clip = p.clip_rect().intersect(screen);
         if steam_metrics.is_some() && pill_rects.is_empty() {
             state.extended_popup = None;
         } else if popup_at_start {
-            let (pointer_pos, clicked) = ui.input(|i| {
-                (i.pointer.interact_pos(), i.pointer.primary_clicked())
-            });
-            let clip = p.clip_rect().intersect(screen);
-            if let Some(live) = state.extended_popup.as_mut() {
-                if popup_navigation_batch {
-                    // A held contact cannot select a pill after controller
-                    // navigation takes over, even if it releases later.
-                    live.pointer_origin = None;
-                } else if pressed && !released {
-                    live.pointer_origin = pointer_pos.filter(|&pos| clip.contains(pos));
+            if popup_confirm && !pointer_scrolled {
+                // The selected cell must still be fully present in this
+                // viewport. The confirmation batch remains popup-owned even
+                // when the old anchor vanished during a resize or reflow.
+                if pill_rects.get(popup.selected).is_some_and(|&rect| complete_cap(rect, clip)) {
+                    if let Some(ch) = state.extended_popup_confirm() {
+                        play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
+                        extended_chosen = Some(ch);
+                        ui.ctx().request_repaint();
+                    }
+                } else {
+                    state.extended_popup_cancel();
+                    ui.ctx().request_repaint();
                 }
-                if released && !popup_navigation_batch {
-                    let origin = live.pointer_origin.take();
-                    if !pressed && clicked
-                        && let (Some(from), Some(to)) = (origin, pointer_pos.filter(|&pos| clip.contains(pos)))
+            } else {
+                let (pointer_pos, clicked) = ui.input(|i| {
+                    (i.pointer.interact_pos(), i.pointer.primary_clicked())
+                });
+                let mut resolved = None;
+                if let Some(live) = state.extended_popup.as_mut() {
+                    // A controller step, scroll, mixed edge, or geometry
+                    // change retires the press even if the same absolute
+                    // coordinate has become a different valid pill.
+                    if popup_navigation_batch || pointer_scrolled || (pressed && released)
+                        || live.pointer_capture.as_ref().is_some_and(|capture|
+                            !capture.same_geometry(popup_rect, clip, &pill_rects))
                     {
-                        let region = |pos| pill_rects.iter().position(|r| complete_cap(*r, clip) && r.contains(pos));
-                        if let Some(idx) = region(from).filter(|&idx| region(to) == Some(idx)) {
-                            if let Some(&ch) = popup.variants.get(idx) {
-                                play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
-                                extended_chosen = Some(ch);
-                                state.extended_popup = None;
-                                ui.ctx().request_repaint();
-                            }
-                        } else if !popup_rect.contains(from) && !popup_rect.contains(to) {
+                        live.pointer_capture = None;
+                    } else if pressed {
+                        live.pointer_capture = pointer_pos.and_then(|pos|
+                            ExtendedPointerCapture::begin(pos, popup_rect, clip, &pill_rects));
+                    } else if released {
+                        if clicked && let (Some(capture), Some(to)) = (live.pointer_capture.take(), pointer_pos) {
+                            resolved = capture.finish(to, popup_rect, clip, &pill_rects);
+                        } else {
+                            live.pointer_capture = None;
+                        }
+                    } else if !down {
+                        live.pointer_capture = None;
+                    }
+                }
+                match resolved {
+                    Some(ExtendedPointerRelease::Variant(idx)) => {
+                        if let Some(&ch) = popup.variants.get(idx) {
+                            play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
+                            extended_chosen = Some(ch);
                             state.extended_popup = None;
                             ui.ctx().request_repaint();
                         }
                     }
+                    Some(ExtendedPointerRelease::Dismiss) => {
+                        state.extended_popup = None;
+                        ui.ctx().request_repaint();
+                    }
+                    None => {}
                 }
             }
         }
@@ -10849,12 +10916,12 @@ mod tests {
                     assert!(w18_osk_accent_frame(
                         &ctx, &mut state, scale, 1.8, &[], w18_osk_pointer_edge(pos, true),
                     ).is_empty());
-                    assert_eq!(state.extended_popup().unwrap().pointer_origin, Some(pos));
+                    assert_eq!(state.extended_popup().unwrap().pointer_capture.as_ref().map(|capture| capture.origin), Some(pos));
 
                     let mixed = [Press::Move(Dir::Right), Press::A, Press::Rt];
                     let ev = if release_same_batch { w18_osk_pointer_edge(pos, false) } else { vec![] };
                     assert!(w18_osk_accent_frame(&ctx, &mut state, scale, 1.9, &mixed, ev).is_empty());
-                    assert_eq!(state.extended_popup().unwrap().pointer_origin, None);
+                    assert!(state.extended_popup().unwrap().pointer_capture.is_none());
                     if !release_same_batch {
                         assert!(w18_osk_accent_frame(
                             &ctx, &mut state, scale, 2.0, &[], w18_osk_pointer_edge(pos, false),
@@ -10879,6 +10946,64 @@ mod tests {
     }
 
     #[test]
+    fn w51_osk_real_accent_release_after_scale_reflow_needs_fresh_touch() {
+        let ctx = m5_steam_context();
+        let mut state = w18_osk_open_accent(&ctx, OskPositionMode::DockBottom, 1.5, 'e', false);
+        let old = w18_osk_pill_point(&ctx, &state, 1.5, 1);
+        let mut draft = "sample".to_owned();
+        state.caret = 3;
+        state.selected_all = true;
+        assert!(w18_osk_accent_frame(&ctx, &mut state, 1.5, 1.8, &[],
+            w18_osk_pointer_edge(old, true)).is_empty());
+        assert!(state.extended_popup().unwrap().pointer_capture.is_some());
+        // The host scale can reflow without changing persisted OSK preferences.
+        assert!(w18_osk_accent_frame(&ctx, &mut state, 1.0, 1.9, &[],
+            w18_osk_pointer_edge(old, false)).is_empty());
+        assert_eq!((draft.as_str(), state.caret, state.selected_all), ("sample", 3, true));
+        assert!(state.extended_popup().unwrap().pointer_capture.is_none());
+        let pos = w18_osk_pill_point(&ctx, &state, 1.0, 1);
+        let chosen = state.extended_popup().unwrap().variants[1];
+        assert!(w18_osk_accent_frame(&ctx, &mut state, 1.0, 2.0, &[],
+            w18_osk_pointer_edge(pos, true)).is_empty());
+        let actions = w18_osk_accent_frame(&ctx, &mut state, 1.0, 2.1, &[],
+            w18_osk_pointer_edge(pos, false));
+        assert_eq!(actions, [OverlayAction::Char(chosen)]);
+        assert!(apply_overlay_action(&mut state, &mut draft, actions[0], None, false).changed);
+        assert_eq!(draft, chosen.to_string());
+        assert!(state.extended_popup().is_none());
+    }
+
+    #[test]
+    fn w51_osk_accent_reflow_retires_original_pill_or_outside_press() {
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 140.0));
+        let strip = Rect::from_min_size(pos2(20.0, 30.0), vec2(100.0, 36.0));
+        let pills = [
+            Rect::from_min_size(strip.min, vec2(50.0, 36.0)),
+            Rect::from_min_size(pos2(70.0, 30.0), vec2(50.0, 36.0)),
+        ];
+        let p = pos2(80.0, 48.0);
+        let capture = ExtendedPointerCapture::begin(p, strip, clip, &pills).unwrap();
+        assert_eq!(capture.clone().finish(p, strip, clip, &pills), Some(ExtendedPointerRelease::Variant(1)));
+        // With a wider 150%-style row, the same point is now inside pill 0;
+        // the old origin+release-only hit calculation would choose that pill.
+        let reflow = Rect::from_min_size(strip.min, vec2(150.0, 54.0));
+        let wider = [
+            Rect::from_min_size(reflow.min, vec2(75.0, 54.0)),
+            Rect::from_min_size(pos2(95.0, 30.0), vec2(75.0, 54.0)),
+        ];
+        assert!(wider[0].contains(p));
+        assert_eq!(capture.clone().finish(p, reflow, clip, &wider), None);
+        let smaller_clip = Rect::from_min_size(Pos2::ZERO, vec2(250.0, 140.0));
+        assert_eq!(capture.finish(p, strip, smaller_clip, &pills), None);
+        let fresh = ExtendedPointerCapture::begin(p, reflow, clip, &wider).unwrap();
+        assert_eq!(fresh.finish(p, reflow, clip, &wider), Some(ExtendedPointerRelease::Variant(0)));
+        let outside = pos2(200.0, 48.0);
+        let capture = ExtendedPointerCapture::begin(outside, strip, clip, &pills).unwrap();
+        assert_eq!(capture.clone().finish(outside, strip, clip, &pills), Some(ExtendedPointerRelease::Dismiss));
+        assert_eq!(capture.finish(outside, reflow, clip, &wider), None);
+    }
+
+    #[test]
     fn w18_osk_accent_cancel_blur_or_owner_change_revokes_old_contact() {
         use super::super::input::Press;
         use OskPositionMode::{DockBottom, DockTop};
@@ -10891,7 +11016,7 @@ mod tests {
                 assert!(w18_osk_accent_frame(
                     &ctx, &mut state, scale, 1.8, &[], w18_osk_pointer_edge(pos, true),
                 ).is_empty());
-                assert_eq!(state.extended_popup().unwrap().pointer_origin, Some(pos));
+                assert_eq!(state.extended_popup().unwrap().pointer_capture.as_ref().map(|capture| capture.origin), Some(pos));
                 let mixed = [Press::Move(Dir::Left), Press::A, Press::Rt];
                 match revoke {
                     0 => assert!(w18_osk_accent_frame(

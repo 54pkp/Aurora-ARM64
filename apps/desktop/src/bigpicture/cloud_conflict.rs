@@ -264,7 +264,18 @@ pub(crate) fn timestamp_label(unix: u64) -> String {
     if unix == 0 {
         "—".to_string()
     } else {
-        ui::date_time(unix)
+        // The compared versions can differ by seconds. Both timestamps are
+        // observed Unix/UTC values; do not silently present them as local time
+        // or round distinct versions down to the same minute.
+        let seconds = unix % 86_400;
+        let (h, m, sec) = (seconds / 3600, (seconds / 60) % 60, seconds % 60);
+        let time = if i18n::language().code() == "en" {
+            format!("{}:{m:02}:{sec:02} {}", if h % 12 == 0 { 12 } else { h % 12 },
+                if h < 12 { "AM" } else { "PM" })
+        } else {
+            format!("{h:02}:{m:02}:{sec:02}")
+        };
+        format!("{}, {time} UTC", ui::date(unix))
     }
 }
 
@@ -988,6 +999,17 @@ impl ReviewSession {
         self.confirm_latched = false;
     }
 
+    fn cancel_presented_choice(&mut self) -> Option<ConflictAction> {
+        // Cancel also owns the staged UI choice. If sending a held-launch
+        // cancellation fails and this review remains visible, Continue must
+        // not retain an affirmative selection the user just abandoned.
+        self.pending_source = None;
+        // set_focus preserves the existing one-shot latch if A already
+        // owned Cancel; repeated A isn't a new cancellation request.
+        self.set_focus(ReviewControl::Action(ConflictAction::Cancel));
+        Some(ConflictAction::Cancel)
+    }
+
     /// A covering blocker may omit this renderer entirely. Do not carry a
     /// staged overwrite or focus into a resumed presentation after that gap.
     fn observe_presentation(&mut self, frame: u64, visible: bool) -> bool {
@@ -1106,6 +1128,7 @@ impl ReviewSession {
                 None
             }
             ReviewControl::Continue => self.pending_source.take(),
+            ReviewControl::Action(ConflictAction::Cancel) => self.cancel_presented_choice(),
             ReviewControl::Action(action) => Some(action),
         }
     }
@@ -1155,9 +1178,8 @@ impl ReviewSession {
             Press::B if self.armed(frame)
                 && self.control_enabled(ReviewControl::Action(ConflictAction::Cancel)) =>
             {
-                self.pending_source = None;
-                self.reset_focus();
-                Some(ConflictAction::Cancel)
+                self.confirm_latched = false;
+                self.cancel_presented_choice()
             },
             Press::Move(dir) => {
                 if !self.retire_stale_source(frame) && self.armed(frame) { self.move_focus(dir); }
@@ -1756,7 +1778,7 @@ fn apply_review_pointer(
     if clicked == Some(ReviewControl::Action(ConflictAction::Cancel)) && session.armed(frame)
         && session.control_enabled(ReviewControl::Action(ConflictAction::Cancel))
     {
-        return Some(ConflictAction::Cancel);
+        return session.cancel_presented_choice();
     }
     if hardware.is_some() || hardware_activation {
         return hardware;
@@ -3360,6 +3382,47 @@ mod tests {
     }
 
     #[test]
+    fn w51_cloud_compared_seconds_and_utc_are_distinct_and_fully_measured() {
+        let midnight = 1_767_225_600u64;
+        let before = timestamp_label(midnight - 1);
+        let local = timestamp_label(midnight + 1);
+        let cloud = timestamp_label(midnight + 2);
+        assert_ne!(local, cloud, "same-minute versions need distinct comparisons");
+        assert!(local.contains(":00:01") && local.ends_with(" UTC"));
+        assert!(cloud.contains(":00:02") && cloud.ends_with(" UTC"));
+        assert!(before.contains(":59:59") && before.ends_with(" UTC"));
+        assert!(before.starts_with(ui::date(midnight - 1).as_str())
+            && local.starts_with(ui::date(midnight).as_str()));
+        assert_eq!(timestamp_label(0), "\u{2014}");
+
+        for steam in [false, true] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let theme = ui::Theme::daylight();
+            let s = 1.5;
+            let mut card = Rect::ZERO;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rows = layout_meta_rows(ui.painter(), &theme, s, 250.0,
+                    &[("Local modified", local.clone()), ("Cloud modified", cloud.clone())]);
+                card = Rect::from_min_size(pos2(8.0, 8.0), vec2(250.0, meta_card_height(s, &rows)));
+                paint_meta_card(ui.painter(), &theme, s, steam, card, "", "Compare", &rows, theme.accent);
+            });
+            out.textures_delta.clear();
+            let bounds = |wanted: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text.as_str() == wanted => {
+                    assert!(!t.galley.elided);
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            }).expect("complete UTC timestamp painted");
+            let first = bounds(&local);
+            let second = bounds(&cloud);
+            assert!(card.contains_rect(first) && card.contains_rect(second));
+            assert!(first.bottom() <= second.top());
+        }
+    }
+
+    #[test]
     fn w50_cloud_compare_wraps_long_localized_device_and_timestamp_without_overlap() {
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
@@ -3497,6 +3560,44 @@ mod tests {
         assert_eq!(hardware, Some(UseCloudWithBackup));
         assert_eq!(apply_review_pointer(modal.session.as_mut().unwrap(), hardware, true,
             Some(Action(Cancel)), 12), Some(Cancel));
+    }
+
+    #[test]
+    fn w51_cancel_via_a_b_or_pointer_retires_source_even_if_review_is_retained() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        for input in 0..3 {
+            let mut modal = inert_launch_review();
+            let session = modal.session.as_mut().unwrap();
+            assert_eq!(session.click_control(Action(UseCloudWithBackup), 11), None);
+            assert_eq!(session.selected_source(), Some(UseCloudWithBackup));
+            assert!(session.control_enabled(Continue));
+            let chosen = match input {
+                0 => {
+                    session.set_focus(Action(Cancel));
+                    session.handle_press(Press::A, 12)
+                }
+                1 => session.handle_press(Press::B, 12),
+                2 => apply_review_pointer(session, None, false, Some(Action(Cancel)), 12),
+                _ => unreachable!(),
+            };
+            assert_eq!(chosen, Some(Cancel));
+            assert_eq!(session.focused_control(), Action(Cancel));
+            assert!(session.pending_source.is_none());
+            assert!(!session.control_enabled(Continue));
+
+            // A failed cancellation send keeps the held review open. It may
+            // offer the same choices, but cannot reuse the abandoned source.
+            session.hold_cancel_failed = true;
+            assert_eq!(session.click_control(Continue, 13), None);
+            assert!(session.pending_source.is_none());
+            assert!(session.held_launch.is_some() && session.resolving.is_none());
+            if input == 0 {
+                assert_eq!(session.handle_press(Press::A, 14), None,
+                    "A-only Cancel retains the existing confirm latch");
+            }
+            assert_eq!(inert_request_sink(&modal, chosen), [Cancel]);
+        }
     }
 
     #[test]

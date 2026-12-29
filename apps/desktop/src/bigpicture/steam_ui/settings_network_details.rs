@@ -163,7 +163,8 @@ fn readout(key: &'static str, label: &'static str, value: Option<&str>) -> Reado
 fn scoped_ssid<'a>(input: &CachedNetwork<'a>) -> Option<&'a str> {
     input.observed_ssid
         .filter(|_| input.link == Link::Connected && !input.cache_unsettled)
-        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+        // Preserve exact broadcast bytes; do not trim a valid space-bearing SSID.
+        .filter(|value| !value.trim().is_empty() && value.len()<=32 && !value.chars().any(char::is_control))
 }
 
 fn current_routes<'a, 'b>(input: &'a CachedNetwork<'b>) -> Option<&'a CachedAddresses<'b>> {
@@ -175,12 +176,55 @@ fn current_routes<'a, 'b>(input: &'a CachedNetwork<'b>) -> Option<&'a CachedAddr
     })
 }
 
+fn usable_ipv6(ip:Ipv6Addr)->bool{
+    !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback()
+}
+
+fn ipv6_cidr(address:Option<(Ipv6Addr,u8)>)->Option<String>{
+    address.filter(|&(ip,bits)|bits<=128&&usable_ipv6(ip)).map(|(ip,bits)|format!("{ip}/{bits}"))
+}
+
+fn ipv6_gateway(gateway:Option<Ipv6Addr>)->Option<String>{
+    gateway.filter(|&ip|usable_ipv6(ip)).map(|ip|ip.to_string())
+}
+
+fn dns_text(values:&[String])->Option<String>{
+    let values:Vec<_>=values.iter().filter_map(|address|{
+        let value=known_text(address)?;
+        let parsed=value.parse::<IpAddr>().ok()?;
+        (!parsed.is_unspecified()).then_some(value)
+    }).take(8).collect();
+    (!values.is_empty()).then(||values.join(", "))
+}
+
+// A host status is presentation, not an identity receipt. Accept only its
+// closed native formatting for this exact AP (with a bracketed route group)
+// or the anonymous route's separately scoped proxy mode. Never reuse a
+// free-form old SSID, signal or proxy after disconnection/replacement.
+fn current_connected_status(label:&str,ssid:Option<&str>,receipt:bool)->bool{
+    let connected=t!("Connected");
+    if label==connected{return true;}
+    if !receipt{return false;}
+    let named=ssid.map(|name|format!("{connected} · {name}"));
+    let matches_base=|value:&str|{
+        value==connected || named.as_deref().is_some_and(|prefix|{
+            value==prefix || value.strip_prefix(prefix)
+                .and_then(|suffix|suffix.strip_prefix(" ("))
+                .and_then(|suffix|suffix.strip_suffix("%)"))
+                .is_some_and(|digits|!digits.is_empty()&&digits.bytes().all(|b|b.is_ascii_digit())
+                    &&digits.parse::<u8>().is_ok_and(|signal|signal<=100))
+        })
+    };
+    matches_base(label) || [t!("None"),t!("Automatic"),t!("Unknown")].into_iter().any(|mode|{
+        let suffix=format!(" · {}: {mode}",t!("Configured proxy"));
+        label.strip_suffix(suffix.as_str()).is_some_and(|base|matches_base(base))
+    })
+}
+
 fn project_ipv6(input: &CachedNetwork<'_>, sample: CachedIpv6) -> [Readout; 2] {
     let admitted = current_routes(input).is_some();
-    let usable = |ip: Ipv6Addr| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback();
-    let address = sample.address.filter(|&(ip, bits)| admitted && bits <= 128 && usable(ip))
-        .map(|(ip, bits)| format!("{ip}/{bits}"));
-    let gateway = sample.gateway.filter(|&ip| admitted && usable(ip)).map(|ip| ip.to_string());
+    let address = admitted.then(||ipv6_cidr(sample.address)).flatten();
+    let gateway = admitted.then(||ipv6_gateway(sample.gateway)).flatten();
     [
         readout("ipv6", "IPv6", address.as_deref()),
         readout("gw6", "IPv6 GW", gateway.as_deref()),
@@ -201,11 +245,8 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
         Link::Unknown => t!("Unknown"),
     };
     let ssid = scoped_ssid(input);
-    // An anonymous scoped group can still have valid routes, but cannot inherit
-    // a name or strength from another observation.
-    let anonymous = input.observed_ssid.is_none() && input.cache_active_ssid.is_none();
     let routes = current_routes(input);
-    let label = input.status_label.and_then(known_text);
+    let label = input.status_label.filter(|value|!value.is_empty()&&!value.chars().any(char::is_control));
     let label = if input.cache_unsettled {
         // The upstream formatted string can include an old network name and
         // strength. Only exact non-identifying, current transition labels survive.
@@ -213,22 +254,17 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
             t!("Wi-Fi operation pending"), t!("Connecting…"),
             t!("Off"), t!("Adapter unavailable"),
         ].contains(value)).unwrap_or_else(|| t!("Unknown"))
-    } else if anonymous && routes.is_some() {
-        status
+    } else if input.link==Link::Connected {
+        label.filter(|value|current_connected_status(value,ssid,routes.is_some())).unwrap_or(status)
     } else {
-        label.unwrap_or(status)
+        // The production host folds non-connected radio states into Link::Unknown
+        // and supplies their exact current translated label. Never admit a prior
+        // "Connected · name (RSSI)" or an unrelated/free-form status here.
+        label.filter(|value|(*value==status||input.link==Link::Unknown)
+            &&[t!("Disconnected"),t!("Connecting…"),t!("Off"),t!("Adapter unavailable"),
+                t!("Unknown"),t!("Wi-Fi operation pending")].contains(value)).unwrap_or(status)
     };
-    let dns_values: Vec<_> = routes
-        .iter()
-        .flat_map(|routes| routes.dns.iter())
-        .filter_map(|address| {
-            let value = known_text(address)?;
-            let parsed = value.parse::<IpAddr>().ok()?;
-            (!parsed.is_unspecified()).then_some(value)
-        })
-        .take(8)
-        .collect();
-    let dns = (!dns_values.is_empty()).then(|| dns_values.join(", "));
+    let dns = routes.and_then(|routes|dns_text(routes.dns));
     [
         readout("status", t!("Wi-Fi status"), Some(label)),
         readout("ssid", "SSID", ssid),
@@ -253,17 +289,24 @@ pub(super) fn ethernet_status(status: EthernetStatus) -> &'static str {
     }
 }
 
+fn ethernet_has_link(status:EthernetStatus)->bool{
+    matches!(status,EthernetStatus::Connected|EthernetStatus::NoInternet)
+}
+
 fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
     let mut rows = vec![readout("wired-status", t!("Ethernet"), Some(ethernet_status(sample.status)))];
-    if let Some(routes) = sample.routes.as_ref()
-        .filter(|_| matches!(sample.status, EthernetStatus::Connected | EthernetStatus::NoInternet))
-    {
-        let v6 = routes.ipv6.map(|(address, bits)| format!("{address}/{bits}"));
-        let gateway6 = routes.gateway6.map(|gateway| gateway.to_string());
-        let dns = (!routes.dns.is_empty()).then(|| routes.dns.join(", "));
+    if ethernet_has_link(sample.status) {
+        // A link may have several usable ports but no single admitted route.
+        // Keep its own fields explicitly Unknown rather than borrowing Wi-Fi
+        // or hiding an ambiguous/missing readback. Validate both families
+        // and bound DNS exactly as in the independent wireless projection.
+        let routes=sample.routes.as_ref();
+        let v6=routes.and_then(|r|ipv6_cidr(r.ipv6));
+        let gateway6=routes.and_then(|r|ipv6_gateway(r.gateway6));
+        let dns=routes.and_then(|r|dns_text(&r.dns));
         rows.extend([
-            readout("wired-ipv4", "IPv4", ipv4(&routes.ipv4, true)),
-            readout("wired-gw4", "GW", ipv4(&routes.gateway4, false)),
+            readout("wired-ipv4", "IPv4",routes.and_then(|r|ipv4(&r.ipv4,true))),
+            readout("wired-gw4", "GW",routes.and_then(|r|ipv4(&r.gateway4,false))),
             readout("wired-ipv6", "IPv6", v6.as_deref()),
             readout("wired-gw6", "IPv6 GW", gateway6.as_deref()),
             readout("wired-dns", "DNS", dns.as_deref()),
@@ -486,6 +529,22 @@ fn info_id(key: &'static str) -> Id {
     Id::unique(("bp-settings-network-details", key))
 }
 
+fn retired_route_focus(current:Option<Id>,ipv6_present:bool,ethernet:Option<&EthernetReadback>)->Option<Id>{
+    let current=current?;
+    let is_wired_route=["wired-ipv4","wired-gw4","wired-ipv6","wired-gw6","wired-dns"]
+        .into_iter().any(|key|current==info_id(key));
+    if ethernet.is_none()&&(is_wired_route||current==info_id("wired-status")){
+        return Some(back_id());
+    }
+    if is_wired_route&&ethernet.is_some_and(|sample|!ethernet_has_link(sample.status)){
+        return Some(info_id("wired-status"));
+    }
+    if !ipv6_present&&[info_id("ipv6"),info_id("gw6")].contains(&current){
+        return Some(info_id("status"));
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DetailsAction {
     Back,
@@ -533,6 +592,12 @@ pub(super) fn draw_with_ipv6(
     // clip gates pointer input only; a covered page must not consume controller A.
     let mut passive = Focus::default();
     let focus = if active { focus } else { &mut passive };
+    if active && let Some(target)=retired_route_focus(focus.current,ipv6.is_some(),ethernet){
+        // Drop the press aimed at a vanished readout; the safe fallback is
+        // navigation only and does not activate Back or any network operation.
+        focus.take_press();
+        focus.redirect_direction(target);
+    }
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
     let row = |y, height| super::settings_detail_row(span, y, height, s);
@@ -710,6 +775,102 @@ mod tests {
 
     use super::super::super::{BigPicture, Page};
     use super::*;
+
+    #[test]
+    fn w51_wireless_status_rejects_old_identity_and_keeps_only_current_proxy() {
+        let dns=vec!["2001:db8::53".to_owned()];
+        let mut cached=fixture(&dns);
+        let connected=t!("Connected");
+        let named=format!("{connected} · ExampleWiFi (74%)");
+        let old=format!("{connected} · OldNetwork (99%)");
+        let proxy=format!("{connected} · {}: {}",t!("Configured proxy"),t!("Automatic"));
+        cached.status_label=Some(&named);
+        assert_eq!(project(&cached)[0].value,named);
+        let invalid_signal=format!("{connected} · ExampleWiFi (101%)");
+        cached.status_label=Some(&invalid_signal);
+        assert_eq!(project(&cached)[0].value,connected);
+        cached.status_label=Some(&old);
+        assert_eq!(project(&cached)[0].value,connected);
+        cached.status_label=Some(&named);
+        cached.address_receipt_current=false;
+        assert_eq!(project(&cached)[0].value,connected);
+        cached.link=Link::Unknown;
+        assert_eq!(project(&cached)[0].value,t!("Unknown"));
+        cached.status_label=Some(t!("Disconnected"));
+        assert_eq!(project(&cached)[0].value,t!("Disconnected"));
+        cached.link=Link::Connected;
+        cached.observed_ssid=None;
+        cached.cache_active_ssid=None;
+        cached.address_receipt_current=true;
+        cached.status_label=Some(&proxy);
+        assert_eq!(project(&cached)[0].value,proxy);
+        cached.cache_unsettled=true;
+        assert_eq!(project(&cached)[0].value,t!("Unknown"));
+        assert!(project(&cached)[1..5].iter().all(|field|field.value==t!("Unknown")));
+    }
+
+    #[test]
+    fn w51_wired_routes_validate_both_families_and_rebind_only_retired_focus(){
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        let invalid=EthernetReadback{status:EthernetStatus::Connected,routes:Some(EthernetRoutes{
+            ipv4:"0.0.0.0/24".into(),gateway4:"not-an-ip".into(),
+            ipv6:Some(("2001:db8::1".parse().unwrap(),129)),
+            gateway6:Some("::".parse().unwrap()),
+            dns:vec!["bad".into(),"::".into(),"2001:db8::53".into(),"192.0.2.53".into()],
+        })};
+        let fields=ethernet_readouts(&invalid);
+        assert!(fields[1..5].iter().all(|field|field.value==t!("Unknown")));
+        assert_eq!(fields[5].value,"2001:db8::53, 192.0.2.53");
+        let ambiguous=EthernetReadback{status:EthernetStatus::NoInternet,routes:None};
+        let fields=ethernet_readouts(&ambiguous);
+        assert_eq!(fields.len(),6);
+        assert_eq!(fields[0].value,t!("Connected without Internet"));
+        assert!(fields[1..].iter().all(|field|field.value==t!("Unknown")));
+        let stale=EthernetReadback{status:EthernetStatus::Disconnected,..invalid};
+        assert_eq!(ethernet_readouts(&stale).len(),1);
+        assert_eq!(retired_route_focus(Some(info_id("wired-dns")),true,Some(&stale)),Some(info_id("wired-status")));
+        assert_eq!(retired_route_focus(Some(info_id("wired-dns")),true,None),Some(back_id()));
+        assert_eq!(retired_route_focus(Some(info_id("wired-dns")),true,Some(&ambiguous)),None);
+        assert_eq!(retired_route_focus(Some(info_id("dns")),true,None),None);
+        assert_eq!(retired_route_focus(Some(info_id("gw6")),false,None),Some(info_id("status")));
+    }
+
+    #[test]
+    fn w51_expired_ethernet_rebind_does_not_activate_back_or_network(){
+        let dns=Vec::new();
+        let cached=fixture(&dns);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,640.0));
+        let ctx=egui::Context::default();
+        let mut focus=Focus::default();
+        for scale in [1.0,1.25,1.42,1.5]{
+            for pct in [100_u8,125,150]{
+                settings_paint::publish_native_text_scale(&ctx,pct);
+                focus.current=Some(info_id("wired-dns"));
+                ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    focus.begin(ui,None,true);
+                    let body=draw(ui,&mut focus,screen,Rangef::new(240.0,800.0),screen.top(),scale,true,Place::Page,&cached);
+                    assert_eq!(body.action,None,"press belongs to the vanished readout, never Back");
+                    assert_eq!(focus.current,Some(back_id()));
+                    assert!(focus.moved);
+                }).textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w51_wired_long_dns_wraps_in_the_same_read_only_row(){
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        let dns:Vec<_>=(1..=8).map(|i|format!("2001:db8:ffff:abcf:1234:5678:9abc:{i:04x}")).collect();
+        let value=dns.join(", ");
+        let wired=EthernetReadback{status:EthernetStatus::Connected,routes:Some(EthernetRoutes{dns,..Default::default()})};
+        let wifi_dns=Vec::new();
+        let cached=fixture(&wifi_dns);
+        check_long_cached_readout(info_id("wired-dns"),"DNS",&value,3,|ui,focus,pane,span,origin,s|{
+            let body=draw_with_ipv6(ui,focus,pane,span,origin,s,true,Place::Page,&cached,None,Some(&wired));
+            assert_eq!(body.action,None);
+            body.next_y
+        });
+    }
 
     #[test]
     fn w49_wired_section_has_distinct_keys_and_never_uses_wireless_addresses() {

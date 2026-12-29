@@ -44,6 +44,7 @@ struct Draft {
     text: String,
     keyboard: Arc<Mutex<osk::OskState>>,
     opened_frame: u64,
+    preedit_back_frame: Option<u64>,
     failed: bool,
 }
 
@@ -191,7 +192,7 @@ fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, slot: usize) {
     view.draft = Some(Draft {
         slot, text: before.slots[slot].clone(), before,
         keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
-        opened_frame: view.pass.frame, failed: false,
+        opened_frame: view.pass.frame, preedit_back_frame: None, failed: false,
     });
     view.changed = false;
     write(ctx, view);
@@ -229,15 +230,66 @@ fn restore(bp: &mut BigPicture, ctx: &egui::Context, slot: usize) {
     ctx.request_repaint();
 }
 
-/// First Back consumer when editing. Do not let the same B reach the rail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BackDisposition { AlreadyConsumed, ClearPreedit, Close }
+
+fn back_disposition(frame: u64, previous: Option<u64>, composing: bool, force: bool) -> BackDisposition {
+    if force { BackDisposition::Close }
+    else if previous == Some(frame) { BackDisposition::AlreadyConsumed }
+    else if composing { BackDisposition::ClearPreedit }
+    else { BackDisposition::Close }
+}
+
+/// The first B/Escape cancels an uncommitted spelling, as on the ordinary
+/// OSK. Another independent Back cancels the entire local draft. Neither
+/// branch ever saves or lets the initiating edge reach the Settings rail.
 pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture, ctx: &egui::Context) -> bool {
+    consume_draft_back(bp, ctx, false)
+}
+
+/// Higher layer transitions never keep a draft, even during composition.
+pub(in crate::bigpicture) fn cancel_editor(bp: &mut BigPicture, ctx: &egui::Context) -> bool {
+    consume_draft_back(bp, ctx, true)
+}
+
+pub(in crate::bigpicture) fn preedit_back_this_frame(bp: &BigPicture, ctx: &egui::Context) -> bool {
+    prepared(bp, ctx).and_then(|v| v.draft)
+        .is_some_and(|d| d.preedit_back_frame == Some(ctx.cumulative_frame_nr()))
+}
+
+fn consume_draft_back(bp: &mut BigPicture, ctx: &egui::Context, force: bool) -> bool {
     let Some(mut view) = read(ctx) else { return false; };
-    let Some(draft) = view.draft.take() else { return false; };
-    if prepared(bp, ctx).is_some() {
-        write(ctx, view);
-        restore(bp, ctx, draft.slot);
-    } else {
+    let Some(mut draft) = view.draft.take() else { return false; };
+    if prepared(bp, ctx).is_none() {
         retire(ctx);
+        return true;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let keyboard = draft.keyboard.clone();
+    let mut state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
+    match back_disposition(frame, draft.preedit_back_frame, state.composing(), force) {
+        BackDisposition::AlreadyConsumed => {
+            // ROOT and the editor can see the same Escape/re-pass.
+            drop(state);
+            view.draft = Some(draft);
+            write(ctx, view);
+        }
+        BackDisposition::ClearPreedit => {
+            state.retire_for_physical_text();
+            state.discard_presses();
+            state.reserve_physical_draft_frame(ctx);
+            drop(state);
+            draft.preedit_back_frame = Some(frame);
+            view.draft = Some(draft);
+            write(ctx, view);
+            bp.focus.pause_frame();
+            ctx.request_repaint();
+        }
+        BackDisposition::Close => {
+            drop(state);
+            write(ctx, view);
+            restore(bp, ctx, draft.slot);
+        }
     }
     true
 }
@@ -246,7 +298,8 @@ pub(in crate::bigpicture) fn keyboard_input(bp: &mut BigPicture, f: &Frame, ctx:
     let view = prepared(bp, ctx)?;
     let draft = view.draft.as_ref()?;
     if scope(bp, f, ctx) != Some(view.scope) { retire(ctx); return None; }
-    let nav = if view.pass.frame > draft.opened_frame && !ctx.will_discard() && ctx.current_pass_index() == 0 {
+    let nav = if view.pass.frame > draft.opened_frame && draft.preedit_back_frame != Some(view.pass.frame)
+        && !ctx.will_discard() && ctx.current_pass_index() == 0 {
         osk::OskInput { dir: bp.focus.last_dir, confirm: bp.focus.take_press(),
             x: f.x, y: f.y, lt: f.lt, rt: f.rt, lb: f.lb, rb: f.rb, ..Default::default() }
     } else { osk::OskInput::default() };
@@ -273,37 +326,105 @@ fn save_draft(view: &Visit, draft: &Draft) -> std::io::Result<()> {
     prefs::save(view.scope.owner, &draft.before, &after)
 }
 
+/// Fit only in the free band next to the current keyboard. Never clamp a
+/// desired card into the occupied candidate/Save strip at large scale.
+fn draft_card_rect(screen: Rect, keyboard: Rect, dock_top: bool, scale: f32) -> Option<Rect> {
+    if !screen.is_finite() || !screen.is_positive() || !keyboard.is_finite()
+        || !scale.is_finite() || scale <= 0.0 { return None; }
+    let keyboard = keyboard.intersect(screen);
+    let free = if dock_top {
+        Rect::from_min_max(pos2(screen.left(), keyboard.bottom()), screen.max)
+    } else {
+        Rect::from_min_max(screen.min, pos2(screen.right(), keyboard.top()))
+    };
+    if !free.is_positive() { return None; }
+    let gap = (8.0 * scale).min(free.height() * 0.12);
+    let h = (54.0 * scale).min(free.height() - gap);
+    if h < 16.0 || screen.width() < 48.0 { return None; }
+    let x = screen.left() + screen.width() * 0.1;
+    let (y,end) = if dock_top {
+        let y = free.top()+gap;
+        (y, (y+h).min(free.bottom()))
+    } else {
+        let end = free.bottom()-gap;
+        ((end-h).max(free.top()),end)
+    };
+    let card = Rect::from_min_max(pos2(x,y), pos2(screen.right()-screen.width()*0.1,end));
+    (free.contains_rect(card) && !card.intersect(keyboard).is_positive()).then_some(card)
+}
+
+fn paint_draft_card(ui: &Ui, f: &Frame, screen: Rect, keyboard: Rect, top: bool,
+    slot: usize, text: &str, caret: usize, selected_all: bool)
+{
+    let Some(card) = draft_card_rect(screen, keyboard, top, f.s) else { return; };
+    let painter = ui.painter().with_clip_rect(card.intersect(screen));
+    painter.rect_filled(card, 3.0, Color32::from_rgb(45,48,56));
+    let inset = card.shrink2(vec2((12.0*f.s).min(card.width()*0.08), (4.0*f.s).min(card.height()*0.1)));
+    let label = option_label(slot);
+    // Keep the edited Option number visible even with a long nonempty draft.
+    // The actual value stays in the exclusively clipped, caret-following field.
+    let field = if inset.height() >= 39.0*f.s {
+        let label_h = 17.0*f.s;
+        painter.text(inset.left_top(), Align2::LEFT_TOP, &label,
+            egui::FontId::proportional(13.0*f.s), f.t.text_faint);
+        Rect::from_min_max(pos2(inset.left(), inset.top()+label_h), inset.max)
+    } else { inset };
+    osk::paint_single_line_field(&painter, field, text, &label,
+        egui::FontId::proportional((16.0*f.s).min(field.height()*0.85)),
+        &f.t, f.now, true, caret, selected_all);
+}
+
 /// Host calls with the exclusive OSK input, after row content paint and
 /// before dispatching any underlying row/rail/chrome input. Never send text.
-pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, nav: osk::OskInput) {
+pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame,
+    nav: osk::OskInput, preedit_back_draining: bool) {
     let ctx = ui.ctx();
     let Some(mut view) = prepared(bp, ctx) else { return; };
-    let Some(mut draft) = view.draft.take() else { return; };
     if !ui.is_enabled() || scope(bp, f, ctx) != Some(view.scope) {
         retire(ctx);
         return;
     }
     // Cancel beats simultaneous confirmation, even before the OSK paints.
-    if nav.back || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        write(ctx, view);
-        restore(bp, ctx, draft.slot);
+    // ROOT may already have consumed this exact preedit Back.
+    if !preedit_back_draining && (nav.back || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+        consume_back(bp, ctx);
         return;
     }
+    let Some(mut draft) = view.draft.take() else { return; };
 
     let keyboard = draft.keyboard.clone();
     let mut state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
     let screen = ctx.content_rect();
+    if !screen.is_finite() || !screen.is_positive() {
+        state.discard_presses();
+        drop(state);
+        view.draft = Some(draft);
+        write(ctx,view);
+        return;
+    }
     let prior = draft.text.clone();
     state.configure_private_field_pinyin(true, i18n::language() == i18n::Lang::SimplifiedChinese);
     state.sync_target(field_id(draft.slot), &draft.text);
-    let can_input = view.pass.frame > draft.opened_frame && !ctx.will_discard()
-        && ctx.current_pass_index() == 0;
+    let can_input = !preedit_back_draining && view.pass.frame > draft.opened_frame
+        && draft.preedit_back_frame != Some(view.pass.frame)
+        && !ctx.will_discard() && ctx.current_pass_index() == 0;
     // Local composition without external clipboard or chat assets.
     if can_input {
         osk::edit_template_search_physical(&mut state, &mut draft.text, ctx,
             i18n::language() == i18n::Lang::SimplifiedChinese);
     }
-    let actions = osk::draw_overlay(&mut state, ui, &f.t, f.s, screen, f.now, t!("Save"), nav);
+    // Reserve the same live context geometry the actual OSK will use,
+    // including custom top docking and Pinyin candidates. Captured paint
+    // can extend that reserve if an input changes the candidate geometry.
+    state.sync_prefs(ctx);
+    let top = osk::overlay_dock_at_top_for_ctx(ctx, screen, f.s, &state);
+    let height = osk::overlay_height_for_ctx(ctx, screen, f.s, &state).clamp(0.0, screen.height());
+    let keyboard = Rect::from_min_size(
+        pos2(screen.left(), if top {screen.top()} else {screen.bottom()-height}),
+        vec2(screen.width(),height));
+    let actions = osk::draw_overlay(&mut state, ui, &f.t, f.s, screen, f.now, t!("Save"),
+        if can_input { nav } else { osk::OskInput::default() });
+    let keyboard = osk::painted_keyboard_rect(ctx).map_or(keyboard, |painted| keyboard.union(painted));
     if can_input && actions.iter().any(|a| matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape)) {
         drop(state);
         write(ctx, view);
@@ -324,6 +445,9 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         // Render-only/discarded passes cannot leave a press or deferred
         // release armed for a later editable pass.
         state.discard_presses();
+        if preedit_back_draining || draft.preedit_back_frame == Some(view.pass.frame) {
+            state.retire_for_physical_text();
+        }
     }
     // Entire attempted edit is rejected rather than truncating a Unicode
     // sequence or accepting a prefix. Do not submit it in the same frame.
@@ -333,18 +457,13 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         submit = false;
         drop(state);
         draft.keyboard = new_keyboard();
+        paint_draft_card(ui, f, screen, keyboard, top, draft.slot, &draft.text,
+            draft.text.chars().count(), false);
     } else {
-        let h = (54.0*f.s).min(screen.height());
-        let bottom = (screen.bottom()-osk::overlay_height(screen,f.s,&state)-8.0*f.s)
-            .clamp(screen.top()+h,screen.bottom());
-        let card = Rect::from_min_max(pos2(screen.left()+screen.width()*0.1,bottom-h),
-            pos2(screen.right()-screen.width()*0.1,bottom));
-        let painter = ui.painter().with_clip_rect(card.intersect(screen));
-        painter.rect_filled(card, 3.0, Color32::from_rgb(45,48,56));
-        osk::paint_single_line_field(&painter, card.shrink2(vec2(12.0*f.s,4.0*f.s)),
-            &draft.text, &option_label(draft.slot), egui::FontId::proportional(16.0*f.s),
-            &f.t, f.now, true, state.caret, state.selected_all);
+        let caret = state.caret;
+        let selected_all = state.selected_all;
         drop(state);
+        paint_draft_card(ui, f, screen, keyboard, top, draft.slot, &draft.text, caret, selected_all);
     }
     if submit {
         // Recheck the actual live owner and pass after the local edit. The
@@ -399,6 +518,33 @@ mod tests {
         assert!(!valid_phrase(&"a".repeat(257)));
         for invalid in ["a\nb", "a\u{0085}", "a\u{2028}b", "a\u{202e}b", "a\u{2066}b"] {
             assert!(!valid_phrase(invalid));
+        }
+    }
+
+    #[test]
+    fn w51_quick_chat_back_clears_spelling_once_and_force_close_cannot_save() {
+        assert_eq!(back_disposition(4,None,true,false), BackDisposition::ClearPreedit);
+        assert_eq!(back_disposition(4,Some(4),false,false), BackDisposition::AlreadyConsumed);
+        assert_eq!(back_disposition(5,Some(4),false,false), BackDisposition::Close);
+        assert_eq!(back_disposition(4,Some(4),true,true), BackDisposition::Close);
+        assert_eq!(back_disposition(5,Some(4),true,false), BackDisposition::ClearPreedit);
+        assert_ne!(field_id(0),field_id(7));
+    }
+
+    #[test]
+    fn w51_quick_chat_editor_card_never_overlaps_top_or_bottom_save_panel() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0,540.0));
+        for s in [1.0,1.25,1.5] {
+            for top in [false,true] {
+                for height in [300.0,480.0,518.0] {
+                    let panel = Rect::from_min_size(pos2(0.0,if top {0.0} else {540.0-height}),
+                        vec2(960.0,height));
+                    let card = draft_card_rect(screen,panel,top,s).unwrap();
+                    assert!(screen.contains_rect(card) && !card.intersect(panel).is_positive());
+                    assert!(if top {card.top()>=panel.bottom()} else {card.bottom()<=panel.top()});
+                }
+                assert!(draft_card_rect(screen,screen,top,s).is_none());
+            }
         }
     }
 

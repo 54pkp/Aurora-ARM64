@@ -2539,6 +2539,36 @@ pub(crate) fn paint_choose_config_pill_bar(
     layout
 }
 
+// The chooser uses this exact measured card for paint, touch/pad hit and
+// its scroll extent. Preserve the original 64 CSS card for ordinary text.
+fn choose_config_card_text(p: &Painter, width: f32, s: f32, title: &str, subtitle: &str,
+    author: Option<&str>) -> (f32, f32, String, std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>) {
+    let pad = (EDITOR_CARD_PAD_CSS*s).min(width*0.24);
+    let text_w = (width-2.0*pad).max(1.0);
+    let title_g = summary_galley(p,title,text_w,TextFormat {
+        font_id:w::font_semibold(16.0*s),color:Color32::PLACEHOLDER,..Default::default()
+    });
+    let meta = author.map_or_else(|| subtitle.to_owned(),|a| format!("{a} · {subtitle}"));
+    let meta_g = summary_galley(p,&meta,text_w,TextFormat {
+        font_id:w::font(12.0*s),color:Color32::PLACEHOLDER,..Default::default()
+    });
+    (pad,(24.0*s).max(title_g.size().y),meta,title_g,meta_g)
+}
+
+pub(crate) fn choose_config_card_rect(p: &Painter, layout: &ChooseConfigLayout, y: f32,
+    title: &str, subtitle: &str, author: Option<&str>) -> Rect {
+    let s = layout.scale;
+    let (_,title_h,_,_,meta_g) = choose_config_card_text(p,layout.content_w,s,title,subtitle,author);
+    let h = (EDITOR_CARD_H_CSS*s).max(EDITOR_CARD_PAD_CSS*s+title_h+meta_g.size().y+4.0*s);
+    Rect::from_min_size(pos2(layout.content_x,y),vec2(layout.content_w,h))
+}
+
+pub(crate) fn choose_config_empty_height(p: &Painter, layout: &ChooseConfigLayout, text: &str) -> f32 {
+    summary_text(p,text,layout.content_w,12.0*layout.scale,SpPalette::GREYNEUTRAL_12).size().y
+}
+
+// The original painter remains the fixed-viewport API for independent
+// previews. Native scrolling separates content geometry from visible bounds.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_choose_config_page(
     p: &Painter,
@@ -2553,10 +2583,31 @@ pub(crate) fn paint_choose_config_page(
     cards: &[ChooseConfigCard<'_>],
     empty_message: &str,
 ) -> ChooseConfigLayout {
+    paint_choose_config_page_in_view(p,view,view,scale,header_title,tabs,active_tab,
+        focused_tab,family,section_heading,cards,empty_message)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_choose_config_page_in_view(
+    p: &Painter,
+    view: Rect,
+    viewport: Rect,
+    scale: f32,
+    header_title: &str,
+    tabs: &[&str],
+    active_tab: usize,
+    focused_tab: Option<usize>,
+    family: paint::GlyphFamily,
+    section_heading: &str,
+    cards: &[ChooseConfigCard<'_>],
+    empty_message: &str,
+) -> ChooseConfigLayout {
     let s = primitives::sanitize_scale(scale);
-    let clip = p.clip_rect().intersect(view);
+    let clip = p.clip_rect().intersect(viewport);
     let p = p.with_clip_rect(clip);
-    paint_choose_config_backdrop(&p, view);
+    // Content can be taller than the viewport. Do not clip its scroll-tail
+    // against the translated first-screen view or move the background with it.
+    paint_choose_config_backdrop(&p, viewport);
 
     let layout = paint_choose_config_pill_bar(&p, view, s, tabs, active_tab, focused_tab, family);
     let s = layout.scale;
@@ -2582,23 +2633,21 @@ pub(crate) fn paint_choose_config_page(
     );
 
     if cards.is_empty() {
-        paint::line(
-            &p,
-            pos2(layout.content_x, layout.body_y - 0.7 * s),
-            Align2::LEFT_TOP,
-            empty_message,
-            w::font(12.0 * s),
-            SpPalette::GREYNEUTRAL_12,
-            layout.content_w,
-        );
+        let g = summary_text(&p,empty_message,layout.content_w,12.0*s,SpPalette::GREYNEUTRAL_12);
+        let pos = pos2(layout.content_x,layout.body_y-0.7*s);
+        if g.rows.len()<=1 {
+            paint::line(&p,pos,Align2::LEFT_TOP,empty_message,w::font(12.0*s),
+                SpPalette::GREYNEUTRAL_12,layout.content_w);
+        } else {
+            paint::line_galley(&p,pos,Align2::LEFT_TOP,empty_message,g,SpPalette::GREYNEUTRAL_12);
+        }
     } else {
-        let card_h = EDITOR_CARD_H_CSS * s;
         let gap = EDITOR_CARD_GAP_CSS * s;
         let cr = primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s);
         let pad = EDITOR_CARD_PAD_CSS * s;
         let mut y = layout.body_y;
         for card in cards {
-            let rect = Rect::from_min_size(pos2(layout.content_x, y), vec2(layout.content_w, card_h));
+            let rect = choose_config_card_rect(&p,&layout,y,card.title,card.subtitle,card.author);
             let (bg, title_ink, sub_ink) = if card.focused {
                 (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK, SpPalette::GREYNEUTRAL_6)
             } else if card.selected {
@@ -2614,38 +2663,32 @@ pub(crate) fn paint_choose_config_page(
                 let bar = Rect::from_min_size(rect.min, vec2((3.0 * s).max(2.0), rect.height()));
                 p.rect_filled(bar, CornerRadius::ZERO, SpPalette::BLUE_8);
             }
-            let text_pad = pad.min(rect.width() * 0.24);
-            let title_rect = Rect::from_min_max(pos2(rect.left() + text_pad, rect.top() + pad),
-                pos2(rect.right() - text_pad, rect.top() + pad + 24.0 * s));
-            let subtitle_rect = Rect::from_min_max(pos2(title_rect.left(), title_rect.bottom()),
-                pos2(title_rect.right(), rect.bottom() - 4.0 * s));
-            let text_w = title_rect.width().max(1.0);
-            let title_p = p.with_clip_rect(title_rect.intersect(p.clip_rect()));
-            paint::line(
-                &title_p,
-                title_rect.min,
-                Align2::LEFT_TOP,
-                card.title,
-                w::font_semibold(16.0 * s),
-                title_ink,
-                text_w,
-            );
-            let meta = if let Some(author) = card.author {
-                format!("{author} · {}", card.subtitle)
+            let (text_pad,title_h,meta,title_g,meta_g) =
+                choose_config_card_text(&p,rect.width(),s,card.title,card.subtitle,card.author);
+            let card_p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+            let x = rect.left()+text_pad;
+            let title_y = rect.top()+pad;
+            // Keep the exact original short-text paint lane. Only actual
+            // overflow uses the expanded, already measured card's galleys.
+            if title_g.rows.len()<=1 && meta_g.rows.len()<=1
+                && rect.height()<=EDITOR_CARD_H_CSS*s+0.01 {
+                let title_box = Rect::from_min_max(pos2(x,title_y),
+                    pos2(rect.right()-text_pad,title_y+24.0*s));
+                let meta_box = Rect::from_min_max(pos2(x,title_box.bottom()),
+                    pos2(title_box.right(),rect.bottom()-4.0*s));
+                paint::line(&card_p.with_clip_rect(title_box.intersect(card_p.clip_rect())),
+                    title_box.min,Align2::LEFT_TOP,card.title,w::font_semibold(16.0*s),
+                    title_ink,title_box.width().max(1.0));
+                paint::line(&card_p.with_clip_rect(meta_box.intersect(card_p.clip_rect())),
+                    meta_box.min,Align2::LEFT_TOP,&meta,w::font(12.0*s),sub_ink,
+                    meta_box.width().max(1.0));
             } else {
-                card.subtitle.to_owned()
-            };
-            let subtitle_p = p.with_clip_rect(subtitle_rect.intersect(p.clip_rect()));
-            paint::line(
-                &subtitle_p,
-                subtitle_rect.min,
-                Align2::LEFT_TOP,
-                &meta,
-                w::font(12.0 * s),
-                sub_ink,
-                text_w,
-            );
-            y += card_h + gap;
+                paint::line_galley(&card_p,pos2(x,title_y),Align2::LEFT_TOP,
+                    card.title,title_g,title_ink);
+                paint::line_galley(&card_p,pos2(x,title_y+title_h),Align2::LEFT_TOP,
+                    &meta,meta_g,sub_ink);
+            }
+            y = rect.bottom()+gap;
         }
     }
 
@@ -2754,6 +2797,77 @@ mod tests {
                 assert!(text.galley.job.wrap.max_width <= rect.width());
             }
         }
+    }
+
+    #[test]
+    fn w51_choose_long_card_and_scroll_tail_share_actual_paint_hit_rects() {
+        let ctx = egui::Context::default();
+        let title = format!("{} END", "Disposition communautaire раскладка ".repeat(9));
+        let meta = format!("{} END", "Synthetic long status ".repeat(7));
+        for s in [1.0_f32,1.42,1.5] {
+            let viewport = Rect::from_min_size(pos2(0.0,0.0),vec2(660.0,540.0));
+            let content_view = viewport.translate(vec2(0.0,-200.0*s));
+            let mut captured=None;
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(viewport),..Default::default()},|ui| {
+                let cards=[
+                    ChooseConfigCard{title:&title,subtitle:&meta,author:None,selected:false,focused:false},
+                    ChooseConfigCard{title:"Later exact template",subtitle:"Fixture",author:None,selected:true,focused:false},
+                ];
+                let layout=paint_choose_config_page_in_view(ui.painter(),content_view,viewport,s,
+                    "Choose Layout",&["Templates","Community"],0,None,paint::GlyphFamily::Xbox,
+                    "Templates",&cards,"Empty");
+                let first=choose_config_card_rect(ui.painter(),&layout,layout.body_y,&title,&meta,None);
+                let next=choose_config_card_rect(ui.painter(),&layout,first.bottom()+EDITOR_CARD_GAP_CSS*s,
+                    cards[1].title,cards[1].subtitle,None);
+                assert!(first.height()>EDITOR_CARD_H_CSS*s);
+                assert!(first.bottom()<next.top());
+                captured=Some((first,next));
+            });
+            out.textures_delta.clear();
+            let (first,next)=captured.unwrap();
+            let title_shape=out.shapes.iter().find_map(|sh|match &sh.shape {
+                Shape::Text(t) if t.galley.job.text==title => Some(t),_=>None
+            }).expect("full real title");
+            assert!(!title_shape.galley.elided && title_shape.galley.rows.len()>1);
+            assert!(title_shape.pos.y+title_shape.galley.size().y <= first.bottom()+0.5);
+            let marker=out.shapes.iter().find_map(|sh|match &sh.shape {
+                Shape::Rect(r) if r.fill==SpPalette::BLUE_8 && r.rect.min==next.min=>Some(r.rect),_=>None
+            }).expect("exact selected next-card paint geometry");
+            assert_eq!(marker.height(),next.height());
+        }
+    }
+
+    #[test]
+    fn w51_choose_scrolled_final_card_is_painted_beyond_translated_first_screen() {
+        let ctx=egui::Context::default();
+        let viewport=Rect::from_min_size(pos2(0.0,0.0),vec2(660.0,540.0));
+        let content=viewport.translate(vec2(0.0,-300.0));
+        let cards:Vec<_>=(0..8).map(|i| ChooseConfigCard {
+            title:if i==7 {"Final exact card"} else {"Earlier card"},
+            subtitle:"Fixture",author:None,selected:i==7,focused:false,
+        }).collect();
+        let mut last=None;
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(viewport),..Default::default()},|ui| {
+            let layout=paint_choose_config_page_in_view(ui.painter(),content,viewport,1.0,
+                "Choose Layout",&["Templates","Community"],0,None,paint::GlyphFamily::Xbox,
+                "Templates",&cards,"Empty");
+            let mut y=layout.body_y;
+            for card in &cards {
+                let rect=choose_config_card_rect(ui.painter(),&layout,y,card.title,card.subtitle,None);
+                y=rect.bottom()+EDITOR_CARD_GAP_CSS;
+                last=Some(rect);
+            }
+        });
+        out.textures_delta.clear();
+        let last=last.unwrap();
+        assert!(last.top()>content.bottom(),"old moving first-screen clip would hide last card");
+        assert!(viewport.contains_rect(last));
+        let shape=out.shapes.iter().find(|sh|matches!(&sh.shape,Shape::Text(t)
+            if t.galley.job.text=="Final exact card")).expect("visible final card title");
+        assert!(viewport.contains_rect(shape.clip_rect) && shape.clip_rect.is_positive()
+            && shape.clip_rect.top()>=last.top() && shape.clip_rect.bottom()<=last.bottom());
+        assert!(out.shapes.iter().any(|sh|matches!(&sh.shape,Shape::Rect(r)
+            if r.fill==SpPalette::BLUE_8 && r.rect.min==last.min)));
     }
 
     #[test]

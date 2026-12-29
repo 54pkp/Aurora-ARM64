@@ -1214,15 +1214,23 @@ mod tests {
 
     #[test]
     fn w50_resolved_layout_paints_source_name_and_distinct_layer_without_preview_leak() {
-        let layout_title = format!("Fixture {} end", "Long layout name 界 ".repeat(8));
+        let requested_title = format!("Fixture {} end", "Long layout name 界 ".repeat(8));
+        // LayoutDocument::set_title persists at most 128 Unicode scalar values.
+        // This fixture must exercise the display of the *stored* title, not
+        // invent a longer identity or relax that storage boundary.
+        let layout_title = requested_title.chars().take(128).collect::<String>().trim().to_owned();
+        assert_eq!(layout_title.chars().count(), 128);
+        assert!(layout_title.len() > 128 && !layout_title.ends_with(" end"));
         let raw = W26_LAYOUT.replace(
             r#""actions" { "one" { "title" "First group" } "two" { "title" "Second group" } }"#,
             r#""actions" { "one" { "title" "First group" } }
                 "action_layers" { "two" { "title" "Second group" } }"#,
         );
         let mut doc = LayoutDocument::parse(&raw).unwrap();
-        doc.set_title(&layout_title);
+        doc.set_title(&requested_title);
+        assert_eq!(doc.title(), Some(layout_title.as_str()));
         let before = doc.write();
+        assert_eq!(LayoutDocument::parse(&before).unwrap().title(), Some(layout_title.as_str()));
         let sheet = ViewLayoutSnapshot::from_resolved_snapshot(
             visit(), "Fixture", &BindingChoice::Auto, Some(&doc), None, None, None, "en",
         ).unwrap();
@@ -1235,6 +1243,7 @@ mod tests {
         assert_eq!(sheet.document.as_ref().unwrap().group(layer).unwrap().bindings[0].control, Some(Control::B));
         assert_eq!(sheet.resolved_identity.as_deref(),
             Some(format!("{} · {layout_title}", t!("Automatic")).as_str()));
+        assert!(sheet.preview_identity.is_none() && sheet.preview_document.is_none());
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 900.0));
         let mut focus = Focus::default();
@@ -1252,6 +1261,7 @@ mod tests {
             _ => None,
         }).expect("actual resolved layout title painted");
         assert!(title.galley.rows.len() > 1);
+        assert!(!title.galley.text().contains(&requested_title));
         assert!(title.pos.x >= 0.0 && title.pos.x + title.galley.size().x <= screen.right()+0.5);
         assert!(rendered.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
             if text.galley.text().contains(&format!("{}: Second group",t!("Action layer"))))));
@@ -1294,6 +1304,32 @@ mod tests {
         });
         selected.textures_delta.clear();
         assert_eq!(picked,Some(ViewLayoutIntent::SelectSurface(ViewSurface::Gamepad)));
+        assert_eq!(doc.write(), before);
+    }
+
+    #[test]
+    fn w51_resolved_title_preserves_multibyte_128th_scalar_but_not_unsaved_tail() {
+        // Deliberately put a three-byte character on the exact character limit.
+        // A byte slice or the original editor entry would both fail this test.
+        let stored = format!("{}界", "a".repeat(127));
+        let requested = format!("{stored}UNSAVED_SUFFIX");
+        let mut doc = LayoutDocument::parse(W26_LAYOUT).unwrap();
+        doc.set_title(&requested);
+        let before = doc.write();
+        let parsed = LayoutDocument::parse(&before).unwrap();
+        assert_eq!(stored.chars().count(), 128);
+        assert_eq!(stored.len(), 130);
+        assert_eq!(parsed.title(), Some(stored.as_str()));
+        let sheet = ViewLayoutSnapshot::from_resolved_snapshot(
+            visit(), "Fixture", &BindingChoice::Auto, Some(&parsed), Some(&doc), None, None, "en",
+        ).unwrap();
+        assert_eq!(sheet.resolved_identity.as_deref(),
+            Some(format!("{} · {stored}", t!("Automatic")).as_str()));
+        assert!(sheet.preview_identity.is_none() && sheet.preview_document.is_none());
+        let unknown = ViewLayoutSnapshot::from_snapshot(
+            visit(), "Fixture", &BindingChoice::Auto, Some(&doc), None, None, "en",
+        ).unwrap();
+        assert!(unknown.resolved_identity.is_none() && unknown.preview_identity.is_none());
         assert_eq!(doc.write(), before);
     }
 
