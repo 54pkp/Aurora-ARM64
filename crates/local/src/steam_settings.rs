@@ -6,7 +6,8 @@
 //! result before it replaces the file. Steam must not be running: it
 //! rewrites the file from memory.
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 const STEAM: &[&str] = &["InstallConfigStore", "Software", "Valve", "Steam"];
 const SHADERS: &[&str] = &["InstallConfigStore", "Software", "Valve", "Steam", "ShaderCacheManager"];
@@ -151,39 +152,183 @@ fn import_bool(raw: &str) -> Option<bool> {
     }
 }
 
-fn read_preference(text: &str, s: Setting) -> Option<bool> {
-    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let doc = vdf::parse(body).ok()?;
-    // Confirm the actual install-wide Steam object before using defaults.
-    // Never fall back to another vendor, a userdata account, or any similarly
-    // named branch when the install document is missing or ambiguous.
-    let steam = STEAM.iter().try_fold(&doc, |parent, name|
-        import_field(parent, name)?.and_then(|v| v.as_obj()))?;
-    let (section, key) = s.place();
-    let mut parent = steam;
-    for name in section.strip_prefix(STEAM)? {
-        parent = match import_field(parent, name)? {
-            Some(value) => value.as_obj()?,
-            None => return Some(s.default()),
-        };
-    }
-    match import_field(parent, key)? {
-        Some(value) => import_bool(value.as_str()?),
-        None => Some(s.default()),
+/// Three install-wide preferences projected from one confirmed configuration.
+/// Unavailable or ambiguous fields remain individually unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Preferences {
+    pub downloads_during_gameplay: Option<bool>,
+    pub shader_pre_caching: Option<bool>,
+    pub shader_background_processing: Option<bool>,
+}
+
+impl Preferences {
+    pub fn get(self, s: Setting) -> Option<bool> {
+        match s {
+            Setting::DownloadsDuringGameplay => self.downloads_during_gameplay,
+            Setting::ShaderPreCaching => self.shader_pre_caching,
+            Setting::ShaderBackgroundProcessing => self.shader_background_processing,
+        }
     }
 }
 
+fn read_preference_field(parent: &vdf::Obj, setting: Setting) -> Option<bool> {
+    let (_, key) = setting.place();
+    match import_field(parent, key)? {
+        Some(value) => import_bool(value.as_str()?),
+        None => Some(setting.default()),
+    }
+}
+
+fn project_preferences(doc: &vdf::Obj) -> Preferences {
+    // Confirm the actual install-wide Steam object before using defaults.
+    // Never fall back to another vendor, a userdata account, or any similarly
+    // named branch when the install document is missing or ambiguous.
+    let Some(steam) = STEAM.iter().try_fold(doc, |parent, name|
+        import_field(parent, name)?.and_then(|v| v.as_obj())) else {
+            return Preferences::default();
+        };
+    let downloads_during_gameplay = read_preference_field(steam, Setting::DownloadsDuringGameplay);
+    let (shader_pre_caching, shader_background_processing) = match import_field(steam, "ShaderCacheManager") {
+        // A genuinely absent shader subsection uses each setting's default.
+        Some(None) => (Some(Setting::ShaderPreCaching.default()), Some(Setting::ShaderBackgroundProcessing.default())),
+        // An ambiguous or non-object shader subsection cannot grant defaults.
+        Some(Some(value)) => value.as_obj().map_or((None, None), |shaders| (
+            read_preference_field(shaders, Setting::ShaderPreCaching),
+            read_preference_field(shaders, Setting::ShaderBackgroundProcessing),
+        )),
+        None => (None, None),
+    };
+    Preferences { downloads_during_gameplay, shader_pre_caching, shader_background_processing }
+}
+
+fn preferences_from_bytes_with(
+    bytes: &[u8],
+    decode: impl FnOnce(&[u8]) -> Option<String>,
+    parse_and_project: impl FnOnce(&str) -> Option<Preferences>,
+) -> Preferences {
+    let Some(text) = decode(bytes) else { return Preferences::default(); };
+    let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    parse_and_project(body).unwrap_or_default()
+}
+
+fn preferences_from_bytes(bytes: &[u8]) -> Preferences {
+    preferences_from_bytes_with(bytes, decode_vdf_lossy, |text|
+        vdf::parse(text).ok().map(|doc| project_preferences(&doc)))
+}
+
+#[cfg(test)]
 fn get_from_bytes(bytes: &[u8], s: Setting) -> Option<bool> {
-    let text = decode_vdf_lossy(bytes)?;
-    read_preference(&text, s)
+    preferences_from_bytes(bytes).get(s)
+}
+
+/// A stamp from an *opened, readable* configuration file. The identity plus
+/// size and last-write/change times detect normal in-place writes and atomic
+/// replacements. This is not a digest or a guarantee against deliberately
+/// preserved/coarse metadata. Never use an unavailable stamp for reuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreferenceStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64, u32, u32, u32),
+    #[cfg(windows)]
+    windows: (u64, [u8; 16], i64, i64, i64, u32),
+}
+
+#[cfg(windows)]
+fn windows_preference_stamp(file: &std::fs::File) -> Option<(u64, [u8; 16], i64, i64, i64, u32)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileIdInfo { volume: u64, file: [u8; 16] }
+    #[repr(C)]
+    struct FileBasicInfo {
+        creation: i64, access: i64, write: i64, change: i64, attributes: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(file: *mut c_void, class: i32,
+            info: *mut c_void, size: u32) -> i32;
+    }
+    let mut id = FileIdInfo { volume: 0, file: [0; 16] };
+    let mut basic = FileBasicInfo { creation: 0, access: 0, write: 0, change: 0, attributes: 0 };
+    // SAFETY: live file handle and ABI-sized writable Win32 info structures.
+    let id_ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(),
+        18, std::ptr::from_mut(&mut id).cast(), std::mem::size_of::<FileIdInfo>() as u32) };
+    let basic_ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(),
+        0, std::ptr::from_mut(&mut basic).cast(), std::mem::size_of::<FileBasicInfo>() as u32) };
+    if id_ok == 0 || basic_ok == 0 || id.file == [0; 16] || basic.change == 0 { return None; }
+    Some((id.volume, id.file, basic.creation, basic.write, basic.change, basic.attributes))
+}
+
+fn preference_stamp(file: &std::fs::File, meta: &std::fs::Metadata) -> Option<PreferenceStamp> {
+    if !meta.is_file() { return None; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.ino() == 0 { return None; }
+        Some(PreferenceStamp { len: meta.len(), modified: meta.modified().ok()?,
+            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec(), meta.mode(), meta.uid(), meta.gid()) })
+    }
+    #[cfg(windows)]
+    {
+        Some(PreferenceStamp { len: meta.len(), modified: meta.modified().ok()?,
+            windows: windows_preference_stamp(file)? })
+    }
+    #[cfg(not(any(unix, windows)))]
+    { None }
+}
+
+/// One logical read, owns a read-only file handle. Opening it on every
+/// operation ensures revoked/unreadable files cannot use an old cache.
+/// The root and handle are never cached by this type.
+pub struct PreferenceRead {
+    path: PathBuf,
+    file: std::fs::File,
+    stamp: Option<PreferenceStamp>,
+}
+
+impl PreferenceRead {
+    fn open(path: PathBuf) -> Option<Self> {
+        let file = std::fs::File::open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() { return None; }
+        let stamp = preference_stamp(&file, &meta);
+        Some(Self { path, file, stamp })
+    }
+
+    pub fn stamp(&self) -> Option<&PreferenceStamp> { self.stamp.as_ref() }
+
+    /// Read/decode/parse once on a cache miss. If the named file or the
+    /// opened object changed during the read, do not publish that snapshot.
+    /// No stable stamp means a one-shot read only, never a cached receipt.
+    pub fn read(mut self) -> Option<Preferences> {
+        let mut bytes = Vec::new();
+        self.file.read_to_end(&mut bytes).ok()?;
+        if let Some(expected) = self.stamp.as_ref() {
+            let after = preference_stamp(&self.file, &self.file.metadata().ok()?);
+            if after.as_ref() != Some(expected) { return None; }
+            let current = Self::open(self.path.clone())?;
+            if !same_preference_generation(expected, after.as_ref(), current.stamp.as_ref()) { return None; }
+        }
+        Some(preferences_from_bytes(&bytes))
+    }
+}
+
+fn same_preference_generation<S: PartialEq>(expected: &S, opened_after: Option<&S>, named_now: Option<&S>) -> bool {
+    opened_after == Some(expected) && named_now == Some(expected)
+}
+
+/// Probe the actual configuration; no global root discovery or persistence.
+pub fn open_preferences(root: &Path) -> Option<PreferenceRead> {
+    PreferenceRead::open(config(root))
 }
 
 /// The setting's value, `None` for unreadable or ambiguous import evidence.
 /// Steam's default is returned only for a genuinely absent setting in a
 /// confirmed install-wide Steam section.
 pub fn get(root: &Path, s: Setting) -> Option<bool> {
-    let bytes = std::fs::read(config(root)).ok()?;
-    get_from_bytes(&bytes, s)
+    open_preferences(root)?.read()?.get(s)
 }
 
 /// Change the setting. `Ok(false)` if it already had that value.
@@ -592,6 +737,53 @@ mod tests {
     fn preference_doc(steam: &str) -> String {
         [r#""InstallConfigStore" { "Software" { "Valve" { "Steam" { "#,
             steam, " } } } }"].concat()
+    }
+
+    #[test]
+    fn w52_steam_pref_opened_and_named_generation_must_both_match() {
+        // Synthetic identities only; replacement, mutation, revoked or
+        // unavailable stamps cannot publish a known-generation snapshot.
+        assert!(same_preference_generation(&1, Some(&1), Some(&1)));
+        assert!(!same_preference_generation(&1, Some(&2), Some(&1)));
+        assert!(!same_preference_generation(&1, Some(&1), Some(&2)));
+        assert!(!same_preference_generation(&1, None, Some(&1)));
+        assert!(!same_preference_generation(&1, Some(&1), None));
+    }
+
+    #[test]
+    fn w52_steam_pref_batch_decodes_and_parses_once_with_same_field_rules() {
+        use std::cell::Cell;
+        let decodes = Cell::new(0);
+        let parses = Cell::new(0);
+        let bytes = preference_doc(r#""AllowDownloadsDuringGameplay" "1"
+            "ShaderCacheManager" { "EnableShaderManagement" "0" "EnableShaderBackgroundProcessing" "1" }"#);
+        let values = preferences_from_bytes_with(bytes.as_bytes(), |bytes| {
+            decodes.set(decodes.get() + 1);
+            decode_vdf_lossy(bytes)
+        }, |text| {
+            parses.set(parses.get() + 1);
+            vdf::parse(text).ok().map(|doc| project_preferences(&doc))
+        });
+        assert_eq!(decodes.get(), 1);
+        assert_eq!(parses.get(), 1);
+        assert_eq!(values.get(Setting::DownloadsDuringGameplay), Some(true));
+        assert_eq!(values.get(Setting::ShaderPreCaching), Some(false));
+        assert_eq!(values.get(Setting::ShaderBackgroundProcessing), Some(true));
+        assert_eq!(preferences_from_bytes(preference_doc("").as_bytes()), Preferences {
+            downloads_during_gameplay: Some(false),
+            shader_pre_caching: Some(true),
+            shader_background_processing: Some(true),
+        });
+        let mixed = preference_doc(r#""AllowDownloadsDuringGameplay" "1"
+            "ShaderCacheManager" { "EnableShaderManagement" "0" "enableshadermanagement" "1"
+                "EnableShaderBackgroundProcessing" "off" }"#);
+        assert_eq!(preferences_from_bytes(mixed.as_bytes()), Preferences {
+            downloads_during_gameplay: Some(true),
+            shader_pre_caching: None,
+            shader_background_processing: Some(false),
+        });
+        assert_eq!(preferences_from_bytes(b"\"Other\" {}"), Preferences::default());
+        assert_eq!(preferences_from_bytes(b"\"InstallConfigStore\" { bad"), Preferences::default());
     }
 
     #[test]
