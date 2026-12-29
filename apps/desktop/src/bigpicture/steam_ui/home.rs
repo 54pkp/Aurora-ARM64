@@ -262,6 +262,7 @@ pub(crate) struct HomeFriendActivityRow {
     pub title: String,
     pub body: String,
     pub comments: Option<u32>,
+    pub likes: Option<String>,
     pub objects: Vec<HomeActivityObject>,
 }
 
@@ -4634,7 +4635,7 @@ fn home_activity_card_text(
     let inset = (14.0 * s).min(((width - 1.0) / 2.0).max(0.0));
     let text_w = (width - inset * 2.0).max(1.0);
     let comments = row.comments.map(activity_comment_label);
-    let mut lines = Vec::with_capacity(5);
+    let mut lines = Vec::with_capacity(6);
     let mut y = 9.0 * s;
     for (text, font, ink, max_rows) in [
         (meta, w::font(12.0 * s), SpPalette::FIELD_LABEL, 1),
@@ -4643,6 +4644,7 @@ fn home_activity_card_text(
         (&row.body, w::font(15.0 * s), Color32::WHITE, 3),
         // Localized captions and all ten digits must fit even on narrow cards.
         (comments.as_deref().unwrap_or_default(), w::font(12.0 * s), SpPalette::FIELD_LABEL, usize::MAX),
+        (row.likes.as_deref().unwrap_or_default(), w::font(12.0 * s), SpPalette::FIELD_LABEL, usize::MAX),
     ] {
         let text = text.trim();
         if text.is_empty() {
@@ -5584,7 +5586,7 @@ mod tests {
         let row = HomeFriendActivityRow {
             focus_id: Id::unique("narrow-post"), author: 17, date: String::new(),
             name: String::new(), action: String::new(), title: String::new(),
-            body: "Post".into(), comments: Some(u32::MAX), objects: Vec::new(),
+            body: "Post".into(), comments: Some(u32::MAX), likes: Some(format!("{} 4294967295", icons::THUMBS_UP)), objects: Vec::new(),
         };
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0, 1.25, 1.42, 1.5, 2.0] {
@@ -5595,6 +5597,10 @@ mod tests {
                     assert!(!count.galley.elided);
                     assert!(count.offset.x * 2.0 + count.galley.size().x <= width + 1.0);
                     assert!(count.offset.y + count.galley.size().y < height);
+                    let likes = &lines[2];
+                    assert!(likes.galley.text().ends_with("4294967295") && !likes.galley.elided);
+                    assert!(likes.offset.x * 2.0 + likes.galley.size().x <= width + 1.0);
+                    assert!(likes.offset.y + likes.galley.size().y < height);
                 }
             }
         });
@@ -5624,7 +5630,7 @@ mod tests {
                         action: "Fixture action".into(),
                         title: "A considerably longer translated heading ".repeat(4),
                         body: "First line\nSecond line\nThird line\nThe tail must not overlap".into(),
-                        comments: count,
+                        comments: count, likes: None,
                         objects: vec![HomeActivityObject {
                             focus_id: object,
                             label: "Fixture game".into(),
@@ -5689,7 +5695,7 @@ mod tests {
         let activity = HomeFriendActivity::Ready(vec![HomeFriendActivityRow {
             focus_id: activity_id, author, date: "12 Sep".into(), name: "Fixture".into(),
             action: "Fixture activity".into(), title: String::new(), body: String::new(),
-            comments: None, objects: Vec::new(),
+            comments: None, likes: None, objects: Vec::new(),
         }]);
         let model = sample_home_model(HomeTab::Recommended);
         for (id, expected) in [
@@ -11156,7 +11162,7 @@ mod tests {
                 let row = HomeFriendActivityRow {
                     focus_id: Id::unique("fixture-dated-feed-row"), author, date: "12 Sep".into(),
                     name: "Fixture".into(), action: "Fixture activity".into(), title: String::new(),
-                    body: String::new(), comments: None, objects: Vec::new(),
+                    body: String::new(), comments: None, likes: None, objects: Vec::new(),
                 };
                 let id = if favorite { favorites[0].id() } else { row.focus_id };
                 let activity = HomeFriendActivity::Ready(vec![row]);
