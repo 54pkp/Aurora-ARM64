@@ -878,9 +878,8 @@ impl Gate {
             );
             let gate = self.group_rows.entry(binding.numeric_id).or_default();
             gate.group_member = true;
-            let bound = (usable && rows.active).then_some(binding);
-            let next = gate.draw_stream(rows, step, stream, latest.backend, &name, bound,
-                pending || intent.is_some(), false);
+            let next = gate.draw_stream(rows, step, stream, latest.backend, &name, Some(binding),
+                usable, "app-volume-readonly:cohort", pending || intent.is_some(), false);
             if intent.is_none() {
                 intent = next;
             }
@@ -1042,8 +1041,9 @@ impl Gate {
         // Only a receipt for this exact row may be described as applying by
         // the host. An unrelated pending operation merely blocks input.
         let permitted = self.track_births.permits(&binding);
-        let binding = (usable && rows.active && permitted).then_some(binding);
-        let result = self.draw_stream(rows, step, stream, latest.backend, &name, binding, pending, false);
+        let presentation = permitted.then_some(binding);
+        let result = self.draw_stream(rows, step, stream, latest.backend, &name, presentation,
+            usable, "app-volume-readonly:shortcut", pending, false);
         if !permitted {
             rows.note(super::t!("Unavailable"));
         }
@@ -1077,9 +1077,7 @@ impl Gate {
             self.reset();
             return None;
         };
-        let binding = (usable && rows.active)
-            .then(|| select(playing, latest))
-            .flatten()
+        let presentation = select(playing, latest)
             .filter(|binding| self.track_births.permits(binding))
             .filter(|binding| self.game_processes.permits(binding, latest));
         let name = if has_label(stream) {
@@ -1091,7 +1089,8 @@ impl Gate {
         } else {
             super::t!("Per-app volume").to_owned()
         };
-        self.draw_stream(rows, step, stream, latest.backend, &name, binding, pending, false)
+        self.draw_stream(rows, step, stream, latest.backend, &name, presentation,
+            usable, "app-volume-readonly:game", pending, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1102,16 +1101,22 @@ impl Gate {
         stream: &AppAudioStream,
         backend: StreamBackend,
         name: &str,
-        binding: Option<Binding>,
+        presentation: Option<Binding>,
+        usable: bool,
+        readonly_key: &str,
         pending: bool,
         show_mute: bool,
     ) -> Option<Intent> {
         let ctx = rows.ui.ctx().clone();
         let frame = ctx.cumulative_frame_nr();
-        let key = binding.as_ref().map_or_else(
-            || "app-volume-readonly".to_owned(),
+        // A transient action budget is not loss of the exact observed row.
+        // Keep its focus registration and readout separate from the live
+        // execution binding: no gesture or receipt may survive this gate.
+        let key = presentation.as_ref().map_or_else(
+            || readonly_key.to_owned(),
             Binding::row_key,
         );
+        let binding = presentation.as_ref().filter(|_| usable && rows.active).cloned();
         let current = backend.is_pulse().then(|| stream.observed_pulse_volume()).flatten();
         let (pressed, down, released, pointer) = ctx.input(|i| {
             (
@@ -1123,7 +1128,7 @@ impl Gate {
         });
         // Pointer ownership and controller direction must not be combined.
         // Keep capture possible while this same stream has pending readback.
-        let level_step = if pressed || down || released
+        let level_step = if !usable || pressed || down || released
             || (step.delta > 0 && current.is_some_and(|pct| pct > 100))
         {
             Step {
@@ -1138,11 +1143,12 @@ impl Gate {
         let same_surface = self.surface == Some(surface);
         let label_overflows = track_label_overflows(rows, name, steam_skin);
         let gain_geometry = control_geometry(rows, if steam_skin { 64.0 } else { 80.0 });
-        let dedicated_shortcut = binding.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Shortcut(_)) || self.group_member);
+        let dedicated_shortcut = presentation.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Shortcut(_)) || self.group_member);
         let shortcut_visible = !dedicated_shortcut || gain_geometry.is_some();
         // Both independent facts are necessary: an observed current gain
         // and the complete dedicated shortcut control in this frame.
-        let gain_enabled = current.is_some() && binding.is_some() && shortcut_visible;
+        let gain_present = current.is_some() && presentation.is_some() && shortcut_visible && rows.active;
+        let gain_enabled = gain_present && binding.is_some();
         let proposed = level(
             rows,
             level_step,
@@ -1151,7 +1157,7 @@ impl Gate {
             name,
             current,
             0,
-            gain_enabled,
+            gain_present,
         );
         // A retained egui response from a previously actionable slider
         // is not a current gain observation. Retire the gain lease even
@@ -1170,9 +1176,11 @@ impl Gate {
             Some(false) => super::t!("Off"),
             None => super::t!("Unavailable"),
         };
-        let mute_enabled = mute.is_some() && binding.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Mixer));
+        let mute_present = mute.is_some() && rows.active
+            && presentation.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Mixer));
+        let mute_enabled = mute_present && binding.is_some();
         let mute_geometry = control_geometry(rows, if steam_skin { 48.0 } else if rows.open_style { 56.0 } else { 50.0 });
-        let mute_activated = if show_mute && mute_enabled {
+        let mute_activated = if show_mute && mute_present {
             super::qa_button(rows, mute_id, super::icons::SPEAKER_HIGH, mute_label, mute_value, false)
         } else {
             if show_mute {
@@ -1418,11 +1426,12 @@ impl Mixer {
         }
         let mut ordinals = BTreeMap::new();
         let mut intent = None;
-        for stream in tracks {
-            let binding = (usable && rows.active)
-                .then(|| select_stream(None, latest, stream))
-                .flatten()
+        for (index, stream) in tracks.into_iter().enumerate() {
+            let presentation = select_stream(None, latest, stream)
                 .filter(|binding| self.track_births.permits(binding));
+            // Ordinals distinguish only non-actionable drawing; they can
+            // never be used as a stream identity or acquire a write lease.
+            let readonly_key = format!("app-volume-readonly:{index}");
             let name = if !has_label(stream) {
                 std::borrow::Cow::Borrowed(super::t!("Per-app volume"))
             } else if let Some(total) = duplicates.get(stream.app_name.as_str()).filter(|n| **n > 1) {
@@ -1440,7 +1449,7 @@ impl Mixer {
                 .unwrap_or(&mut temporary);
             let next = gate.draw_stream(
                 rows, step, stream, latest.backend, &name,
-                binding, pending || intent.is_some(), true,
+                presentation, usable, &readonly_key, pending || intent.is_some(), true,
             );
             if intent.is_none() {
                 intent = next;
@@ -3026,6 +3035,65 @@ mod tests {
     }
 
     #[test]
+    fn w51_action_budget_preserves_exact_mixer_focus_but_retires_old_lease() {
+        let first = w33_track(41, Some(74), 20, Some(19), 38);
+        let second = w33_track(42, Some(75), 19, Some(20), 21);
+        let streams = w33_observed(&format!("{first}{second}"));
+        let publication = w33_publication(&streams);
+        let a = select_stream(None, publication, &streams[0]).unwrap();
+        let b = select_stream(None, publication, &streams[1]).unwrap();
+        assert_ne!(a.row_id(), b.row_id());
+        assert_eq!(a.app_name, b.app_name);
+        let a_id = a.row_id();
+        let b_id = b.row_id();
+        let b_mute = qa_id(&format!("{}:mute", b.row_key()));
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut focus = Focus::default();
+        focus.current = Some(b_id);
+        let mut mixer = Mixer::default();
+        let mut frame = |usable: bool, delta: i32, select: Option<Id>| {
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                if let Some(id) = select {
+                    focus.current = Some(id);
+                }
+                let previous = focus.current;
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(160.0, 620.0), y: 90.0, s: 1.0,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                result = mixer.draw(&mut rows, Step { item: previous, delta },
+                    Some(publication), usable, false);
+                assert!(rows.focus.exists(a_id));
+                assert!(rows.focus.exists(b_id));
+                assert!(rows.focus.exists(b_mute));
+                assert!(!rows.focus.end(&[a_id], a_id));
+                assert_eq!(rows.focus.current, previous);
+            });
+            output.textures_delta.clear();
+            result
+        };
+        assert!(frame(true, 0, None).is_none());
+        let old = frame(true, 1, None).expect("same exact second stream");
+        assert_eq!(old.authorize(publication), Some(("42", TrackChange::Volume(22))));
+        // A master action elsewhere closes the dispatch budget for one pass,
+        // but must not redirect focus to the adjacent identical-name app.
+        assert!(frame(false, 1, None).is_none());
+        assert!(old.authorize(publication).is_none());
+        assert!(frame(true, 1, None).is_none(), "new visible visit required");
+        assert_eq!(frame(true, 1, None).unwrap().authorize(publication),
+            Some(("42", TrackChange::Volume(22))));
+        assert!(frame(false, 0, Some(b_mute)).is_none());
+        assert!(frame(true, 0, None).is_none());
+    }
+
+    #[test]
     fn w33_shortcut_only_unique_secure_birth_owns_the_track_not_the_name_or_self_report() {
         let live = Arc::new(AtomicBool::new(true));
         let lease = w33_lease(7, &live);
@@ -3108,7 +3176,8 @@ mod tests {
                     span: Rangef::new(160.0, 620.0), y: 90.0, s: 1.0,
                     active: true, place: Place::Page, open_style: true };
                 issued = gate.draw_stream(&mut rows, Step { item: Some(id), delta: 1 },
-                    &gain_only[0], StreamBackend::ObservedPulseSinkInput, "Fixture", Some(gain.clone()), false, false);
+                    &gain_only[0], StreamBackend::ObservedPulseSinkInput, "Fixture", Some(gain.clone()), true,
+                    "fixture-readonly", false, false);
                 rows.focus.end(&[id], id);
             });
             output.textures_delta.clear();
