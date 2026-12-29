@@ -808,6 +808,12 @@ pub struct OskState {
     // Physical edits precede pad dispatch. Keep only the affected frame,
     // never the spelling or the contents of the edited field.
     preedit_edit_frame: Option<u64>,
+    // Physical chat edits run before pad dispatch. If they retire a
+    // composition, Back still belongs to that frame's inner layer.
+    chat_preedit_retired_on: Option<(egui::ViewportId, u64)>,
+    // A discarded/replayed pass must not consume the inner layer's
+    // Back, confirm or trigger again against the underlying keyboard.
+    layer_back_on: Option<(egui::ViewportId, u64)>,
     physical_draft_frame: Option<u64>,
     pub shift: bool,
     pub caps: bool,
@@ -913,6 +919,8 @@ impl Default for OskState {
             game_layer_back: false,
             pinyin: Default::default(),
             preedit_edit_frame: None,
+            chat_preedit_retired_on: None,
+            layer_back_on: None,
             physical_draft_frame: None,
             shift: false,
             caps: false,
@@ -1229,7 +1237,11 @@ impl OskState {
         self.discard_presses();
         self.cancel_confirm();
         self.last_caps.clear();
-        if ChatAssetKind::category(self.steam_emoji_category).is_some() {
+        // A disappearing asset view on Back belongs to the closed Emoji
+        // page, not the keyboard's restored opening key.
+        if self.steam_extra_page == SteamExtraPage::Emoji
+            && ChatAssetKind::category(self.steam_emoji_category).is_some()
+        {
             self.steam_emoji_page = 0;
             self.focus.current = Some(emoji_category_id(self.steam_emoji_category));
             self.focus.by_pointer = false;
@@ -2061,12 +2073,35 @@ pub(super) fn edit_chat_physical(
     if state.active_target != Some(Id::unique(("bp-osk-chat", target))) {
         return (false, 0);
     }
-    edit_physical_with_policy(state, text, ctx, arrows_navigate, false, PhysicalFieldPolicy {
+    let composing = state.composing();
+    let child_open = composing || state.extended_popup.is_some() || state.emoji_mode
+        || state.steam_extra_page != SteamExtraPage::Keyboard;
+    if child_open && arrows_navigate && state.accepts_input(ctx) {
+        let cancel = ctx.input_mut(|input| {
+            if !input.events.iter().any(draft_escape_edge) {
+                return false;
+            }
+            // Leave the fresh Escape to the existing OSK Back dispatcher.
+            // The closing candidate cannot also insert literal text or paste.
+            input.events.retain(|event| draft_escape_edge(event) || !matches!(event,
+                egui::Event::Key { .. } | egui::Event::Ime(_) | egui::Event::Text(_)
+                | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut));
+            true
+        });
+        if cancel {
+            return (false, 0);
+        }
+    }
+    let result = edit_physical_with_policy(state, text, ctx, arrows_navigate, false, PhysicalFieldPolicy {
         guard_code: false,
         copy_allowed: true,
         composition_allowed: true,
         chat_paste: true,
-    })
+    });
+    if composing && !state.composing() && state.preedit_edit_frame == Some(ctx.cumulative_frame_nr()) {
+        state.chat_preedit_retired_on = Some((ctx.viewport_id(), ctx.cumulative_frame_nr()));
+    }
+    result
 }
 
 /// The controller template filter is a visit-local draft, not a protected
@@ -3986,7 +4021,9 @@ fn draw_overlay_pass(
     // Draw/position the new owner's shell as usual. This one frame, including
     // any egui re-pass, is paint-only: the old sublayer's B, A, RT, or touch
     // release must not dismiss, edit, or submit the new field.
-    let draining_layer = state.draining_steam_layer(ui.ctx(), owner_visible);
+    let overlay_frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
+    let replayed_back = state.layer_back_on == Some(overlay_frame);
+    let draining_layer = state.draining_steam_layer(ui.ctx(), owner_visible) || replayed_back;
     let paint_armed = owner_visible && steam_progress.is_none_or(|progress| {
         progress >= 1.0 && steam_panel.is_some_and(|panel| panel.intersect(surface_clip).is_positive())
     });
@@ -4034,13 +4071,13 @@ fn draw_overlay_pass(
         // An active game-layer overlay must still honor immediate B/ToggleOsk
         // dismissal during its 160ms slide-in animation so focus returns cleanly
         // to the game without stalling, while blocking all edits/submits.
-        let dismiss_back = state.game_layer_back_cancels() && input.back;
-        let dismiss_toggle = state.game_layer_back_cancels() && input.toggle;
+        let dismiss_back = !replayed_back && state.game_layer_back_cancels() && input.back;
+        let dismiss_toggle = !replayed_back && state.game_layer_back_cancels() && input.toggle;
         input = OskInput { back: dismiss_back, toggle: dismiss_toggle, ..Default::default() };
         state.discard_presses();
         state.cancel_confirm();
     }
-    if input.toggle {
+    if input.toggle && (!input.back || state.cancel_owner || state.game_layer_back_cancels()) {
         play_osk_cue(state, ui, super::nav_sound::Cue::Back);
         state.reset_focus();
         return vec![OverlayAction::Hide];
@@ -4054,12 +4091,19 @@ fn draw_overlay_pass(
             state.cancel_confirm();
             return vec![OverlayAction::Hide];
         }
+        state.layer_back_on = Some(overlay_frame);
         if state.extended_popup_cancel() {
             ui.ctx().request_repaint();
             return Vec::new();
         }
-        if !state.pinyin.is_empty() {
+        if !state.pinyin.is_empty() || state.chat_preedit_retired_on == Some(overlay_frame) {
             state.cancel_preedit();
+            state.cancel_confirm();
+            let focus = state.focus.current.filter(|id| {
+                *id != submit_key_id()
+                    && !(1usize..=7).any(|slot| *id == Id::unique(("bp-osk-pinyin", slot)))
+            });
+            state.reanchor_layout_navigation(focus);
             ui.ctx().request_repaint();
             return Vec::new();
         }
@@ -4070,7 +4114,9 @@ fn draw_overlay_pass(
         }
         if !steam_extra_pages && state.emoji_mode {
             state.emoji_mode = false;
-            state.focus.current = None;
+            state.discard_presses();
+            state.cancel_confirm();
+            state.reanchor_layout_navigation(None);
             ui.ctx().request_repaint();
             return Vec::new();
         }
@@ -13113,6 +13159,116 @@ mod tests {
         assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
         assert_eq!(frame(&mut state, 1.7, OskInput { rt: true, ..Default::default() }),
             [OverlayAction::Submit], "an independent fresh Done still edits the actual owner");
+    }
+
+    #[test]
+    fn w52_global_osk_back_does_not_replay_after_closing_a_sublayer() {
+        for scale in [0.85, 1.0, 1.25, 1.42, 1.5] {
+            for emoji in [false, true] {
+                let ctx = m5_steam_context();
+                let mut state = w41_steam_fixture();
+                let target = super::super::ChatTarget::Friend(42);
+                state.sync_target(Id::unique(("bp-osk-chat", target)), "draft");
+                if emoji {
+                    state.select_emoji_category(EMOJI_OWNED_EMOTICONS);
+                } else {
+                    preedit(&mut state, "nihao");
+                    state.focus.current = Some(Id::unique(("bp-osk-pinyin", 2usize)));
+                }
+                w41_steam_synthetic_frame(&ctx, &mut state, scale, 1.0, vec![], OskInput::default());
+
+                let screen = Rect::from_min_size(pos2(23.0, 17.0), vec2(940.0, 610.0));
+                let back = OskInput {
+                    back: true,
+                    confirm: true,
+                    rt: true,
+                    ..Default::default()
+                };
+                let assets = emoji.then_some(ChatOskAssets {
+                    scope: Id::unique("synthetic-emoji-owner"),
+                    inventory: Some((&[], &[])),
+                });
+                let mut passes = 0;
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(1.2), ..Default::default() },
+                    |ui| {
+                        let (actions, picked) = draw_overlay_for_chat(
+                            &mut state, ui, &Theme::default(), scale, screen, 1.2, "Send", back, assets,
+                        );
+                        assert!(actions.is_empty(), "sublayer Back must consume the batch: {actions:?}");
+                        assert!(picked.is_none());
+                        if passes == 0 {
+                            ui.ctx().request_discard("synthetic OSK re-layout after Back");
+                        }
+                        passes += 1;
+                    },
+                );
+                output.textures_delta.clear();
+                assert!(passes >= 2, "the input was actually replayed");
+                assert!(!state.composing());
+                assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
+                assert_ne!(state.focus.current, Some(submit_key_id()));
+                if emoji {
+                    assert!(state.owned_asset_view.is_none());
+                    assert_eq!(state.focus.current, Some(SteamExtraPage::Emoji.entry_id()));
+                }
+                assert_eq!(
+                    w41_steam_synthetic_frame(
+                        &ctx, &mut state, scale, 1.3, vec![],
+                        OskInput { back: true, ..Default::default() },
+                    ).0,
+                    [OverlayAction::Hide],
+                    "a fresh Back may close the keyboard",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w52_chat_back_owns_the_candidate_when_physical_editing_runs_first() {
+        for escape in [false, true] {
+            let ctx = m5_steam_context();
+            let mut state = w41_steam_fixture();
+            let target = super::super::ChatTarget::Friend(42);
+            let mut draft = "draft".to_owned();
+            state.sync_target(Id::unique(("bp-osk-chat", target)), &draft);
+            preedit(&mut state, "n");
+            w41_steam_synthetic_frame(&ctx, &mut state, 1.5, 1.0, vec![], OskInput::default());
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(940.0, 610.0));
+            let mut events = vec![egui::Event::Key {
+                key: if escape { egui::Key::Escape } else { egui::Key::Backspace },
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            if escape {
+                events.push(egui::Event::Paste("must not enter the draft".to_owned()));
+            }
+            let mut ran = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(1.2), events, ..Default::default() },
+                |ui| {
+                    if std::mem::replace(&mut ran, true) {
+                        return;
+                    }
+                    edit_chat_physical(&mut state, &mut draft, ui.ctx(), true, target);
+                    let back = if escape {
+                        ui.ctx().input(|i| i.events.iter().any(draft_escape_edge))
+                    } else {
+                        assert!(!state.composing(), "physical Backspace cleared the last syllable");
+                        true
+                    };
+                    assert!(back);
+                    let actions = draw_overlay(&mut state, ui, &Theme::default(), 1.5, screen, 1.2, "Send",
+                        OskInput { back, rt: true, ..Default::default() });
+                    assert!(actions.is_empty(), "Back is neither Send nor Hide: {actions:?}");
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(draft, "draft");
+            assert!(!state.composing());
+        }
     }
 
     #[test]
