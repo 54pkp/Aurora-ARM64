@@ -3703,6 +3703,92 @@ fn dismiss_ordinary_properties_dropdown_on_back(
     true
 }
 
+#[derive(Clone, Copy)]
+struct GeneralFoldBack {
+    origin: PropertiesPickerReturn,
+    expansion: Id,
+    file_controls: Id,
+}
+
+fn general_fold_back_key(ctx: &egui::Context) -> Id {
+    Id::unique(("general-fold-back", ctx.viewport_id()))
+}
+
+fn general_fold_expansion_key(ctx: &egui::Context, row: Id, login: u64, visit: (u64, u64)) -> Id {
+    row.with(("expanded", ctx.viewport_id(), login, visit))
+}
+
+fn dismiss_general_fold_on_back(
+    bp: &mut BigPicture, ctx: &egui::Context, viewer: Option<model::SteamId>,
+) -> bool {
+    let Some(scope) = properties_back_scope(bp, viewer).filter(|scope| {
+        scope.tab == GamePropertiesTab::General && bp.is_steam_skin()
+            && super::super::handoff::focused(ctx)
+    }) else { return false; };
+    let key = general_fold_back_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let back = ctx.data_mut(|d| {
+        let back = d.remove_temp::<GeneralFoldBack>(key)?;
+        if !back.origin.current_parent(Some(scope), bp.page_focus_epoch, ctx.viewport_id(), frame)
+            || d.get_temp::<bool>(back.expansion) != Some(true)
+        {
+            return None;
+        }
+        d.remove::<bool>(back.expansion);
+        d.remove::<bool>(back.file_controls);
+        d.remove::<u64>(back.file_controls.with("focus-refresh"));
+        Some(back.origin)
+    });
+    if let Some(origin) = back {
+        // The compact parent revalidates login/visit and restores the opener
+        // with no stale A, direction or pointer edge, then the host reveals it.
+        return_properties_picker_on_back(bp, ctx, origin);
+        true
+    } else {
+        false
+    }
+}
+
+#[test]
+fn w52_general_disclosure_back_is_one_shot_and_visit_bound() {
+    for wrong_visit in [false, true] {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.open(Page::GameManage(42), 1.0);
+        let scope = properties_back_scope(&bp, Some(7)).unwrap();
+        let row = Id::unique(("general-fold-advanced", 7, 42));
+        let visit = (bp.page_focus_epoch, bp.page_since.to_bits());
+        let expansion = general_fold_expansion_key(&ctx, row, 3, visit);
+        let file_controls = Id::new("w52-fixture-file-controls");
+        let key = general_fold_back_key(&ctx);
+        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let origin = PropertiesPickerReturn::capture(&bp, &ctx, scope, 3, row);
+            ctx.data_mut(|d| {
+                d.insert_temp(expansion, true);
+                d.insert_temp(file_controls, true);
+                d.insert_temp(key, GeneralFoldBack { origin, expansion, file_controls });
+            });
+            if wrong_visit { bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1); }
+            assert_eq!(consume_properties_physical_back(&mut bp, &ctx, Some(7)), !wrong_visit);
+            let returning = properties_picker_return_opener(&bp, &ctx, Some(scope), 3);
+            if wrong_visit {
+                assert!(returning.is_none());
+                assert_eq!(ctx.data(|d| d.get_temp::<bool>(expansion)), Some(true));
+                return;
+            }
+            assert_eq!(returning, Some(row));
+            assert_eq!(ctx.data(|d| d.get_temp::<bool>(expansion)), None);
+            assert_eq!(ctx.data(|d| d.get_temp::<bool>(file_controls)), None);
+            assert!(!consume_properties_physical_back(&mut bp, &ctx, Some(7)));
+            bp.focus.begin(ui, None, true);
+            restore_properties_picker_opener(&mut bp.focus, row);
+            assert_eq!(bp.focus.current, Some(row));
+            assert!(bp.focus.moved && !bp.focus.take_press());
+        });
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn compat_picker_back_key(ctx: &egui::Context) -> Id {
     Id::unique(("properties-compat-picker-back", ctx.viewport_id()))
@@ -4061,7 +4147,8 @@ fn w15_installed_back_receipt_take_is_exact_once_and_missing_is_not_authority() 
 }
 
 /// Native B arbitration before page pop. Danger first, then the current text
-/// draft, then the strictly same-visit installed files child, then a choice.
+/// draft, then the strictly same-visit installed files child, then a choice,
+/// then the current General disclosure.
 pub(crate) fn consume_properties_physical_back(
     bp: &mut BigPicture, ctx: &egui::Context, owner: Option<model::SteamId>,
 ) -> bool {
@@ -4103,6 +4190,7 @@ pub(crate) fn consume_properties_physical_back(
         return true;
     }
     dismiss_ordinary_properties_dropdown_on_back(bp, ctx, owner)
+        || dismiss_general_fold_on_back(bp, ctx, owner)
 }
 
 fn live_properties_dropdown_scope(
@@ -7740,6 +7828,7 @@ fn draw_properties_inner(
         && !f.app.state.cloud_pending.contains(&id)
         && !f.app.state.cloud.get(&id).is_some_and(|r| !r.conflicts.is_empty());
     let advanced_key = Id::unique(("general-fold-advanced", f.app.state.steam_id, id));
+    let expansion_key = general_fold_expansion_key(ui.ctx(), advanced_key, f.app.state.launch_epoch, quota_visit);
     let edit_key = advanced_key.with("active-draft");
     if bp.manage.launch.is_none() { ui.ctx().data_mut(|d| d.remove::<bool>(edit_key)); }
     let own_draft = bp.manage.launch.is_some() && ui.ctx().data(|d| d.get_temp::<bool>(edit_key)).unwrap_or(false);
@@ -7748,7 +7837,7 @@ fn draw_properties_inner(
     let form = general_fold::Fold { left, top, width, s: unit };
     // The existing secondary action stays reachable after the official form.
     let enter_controls = bp.focus.take_first_page_entry();
-    let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
+    let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(expansion_key)).unwrap_or(false);
     let overlay_id = Id::unique(("bp-manage-overlay", id));
     let cloud_id = Id::unique(("bp-manage-cloud-toggle", id));
     // Keep the inline language and switches in the first fold. Down from its
@@ -7764,7 +7853,7 @@ fn draw_properties_inner(
         bp.focus.take_press();
         let unfolded_frame = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| {
-            d.insert_temp(advanced_key, true);
+            d.insert_temp(expansion_key, true);
             d.insert_temp(file_controls_key, true);
             d.insert_temp(file_controls_key.with("focus-refresh"), unfolded_frame);
         });
@@ -8844,21 +8933,45 @@ fn draw_properties_inner(
                 let bottom = if compact { form.rect(Band::Launch).bottom() } else { y };
                 let advanced_h = (32.0 * unit).max(paint::MIN_HIT_TARGET_PX);
                 let heading = Rect::from_min_size(pos2(left, bottom + 10.0 * unit), vec2(width, advanced_h));
-                if general_fold::advanced(ui, &mut bp.focus, clip, heading, advanced_key, expanded, unit) {
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(advanced_key, !expanded);
-                        d.insert_temp(file_controls_key, !expanded);
-                    });
+                let button = general_fold::advanced_rect(heading, unit);
+                let scope = live_properties_dropdown_scope(bp, ui, id, properties_owner, has_inline_confirm);
+                let activated = guarded_complete_property_row(
+                    ui, &mut bp.focus, advanced_key, button, clip,
+                    scope.map(|_| expansion_key.with(expanded)),
+                    |ui, focus| general_fold::advanced(ui, focus, clip, button, advanced_key, expanded, unit),
+                );
+                let opened = if activated { !expanded } else { expanded };
+                let back_key = general_fold_back_key(ui.ctx());
+                let previous = ui.ctx().data(|d| d.get_temp::<GeneralFoldBack>(back_key));
+                let opener = if activated && !expanded {
+                    Some(advanced_key)
+                } else if unfold_on_down {
+                    Some(unfold_from)
+                } else {
+                    previous.filter(|back| back.expansion == expansion_key).map(|back| back.origin.opener)
+                };
+                let back = if opened && let (Some(scope), Some(opener)) = (scope, opener) {
+                    let origin = PropertiesPickerReturn::capture(bp, ui.ctx(), scope, f.app.state.launch_epoch, opener);
+                    Some(GeneralFoldBack { origin, expansion: expansion_key, file_controls: file_controls_key })
+                } else { None };
+                ui.ctx().data_mut(|d| {
+                    if let Some(back) = back { d.insert_temp(back_key, back); }
+                    else { d.remove::<GeneralFoldBack>(back_key); }
+                    if activated {
+                        d.insert_temp(expansion_key, opened);
+                        d.insert_temp(file_controls_key, opened);
+                        d.remove::<u64>(file_controls_key.with("focus-refresh"));
+                    }
+                });
+                if activated {
                     bp.focus.take_press();
                     bp.focus.redirect_direction(overlay_id);
                     ui.ctx().request_repaint();
                 }
-                // Same actual right-aligned button geometry as general_fold::advanced.
-                let hit_width = (112.0 * unit).min(heading.width() * 0.32);
-                let button = Rect::from_center_size(
-                    pos2(heading.right() - hit_width * 0.5, heading.center().y), vec2(hit_width, advanced_h));
-                record_qa_focus_label(advanced_key, button, clip,
-                    bp.focus.current == Some(advanced_key), if expanded { t!("General") } else { t!("More options") });
+                if complete_row_clip(button, clip) {
+                    record_qa_focus_label(advanced_key, button, clip,
+                        bp.focus.current == Some(advanced_key), if expanded { t!("General") } else { t!("More options") });
+                }
                 if compact {
                     compact_extra_h = (heading.bottom() + 12.0 * unit - (form.top + form.height())).max(0.0);
                 } else { y = heading.bottom() + 12.0 * unit; }
@@ -10926,7 +11039,9 @@ mod tests {
             assert_eq!(overlay_on(self.app), before, "A on the rail must not toggle Overlay");
             if tab == GamePropertiesTab::General {
                 let advanced_key = Id::unique(("general-fold-advanced", self.app.state.steam_id, id));
-                let expanded = self.ctx.data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
+                let visit = (self.bp.page_focus_epoch, self.bp.page_since.to_bits());
+                let expansion = general_fold_expansion_key(self.ctx, advanced_key, self.app.state.launch_epoch, visit);
+                let expanded = self.ctx.data(|d| d.get_temp::<bool>(expansion)).unwrap_or(false);
                 assert_eq!(compact, installed && !expanded, "compact remains the initial form; navigating can unfold it");
                 let overlay = Id::unique(("bp-manage-overlay", id));
                 let advanced = Id::unique(("general-fold-advanced", self.app.state.steam_id, id));
