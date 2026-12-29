@@ -1,6 +1,7 @@
 //! Owner-local phrase chooser for the real friend and group composers.
 //! Shares the existing picker Back/input owner; no command or input injection.
 use super::{chat_emoticons::{VisibleTap, current_popup_activation, native_popup_release, popup_fully_visible}, *};
+use crate::bigpicture::focus::Dir;
 use crate::bigpicture::osk_prefs::quick_chat::QuickSet;
 
 pub(super) fn button_id(target: ChatTarget) -> Id {
@@ -248,6 +249,7 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Pos2;
 
     #[test]
     fn w52_quick_chat_discards_old_geometry_and_uses_one_final_owner() {
