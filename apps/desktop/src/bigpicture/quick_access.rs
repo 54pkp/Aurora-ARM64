@@ -5363,6 +5363,7 @@ fn show_with_geometry(
                 let perf_app = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
                     perf_profile_app_for_playback(playing, &bp.page(), bp.playback)
                 } else { perf_profile_app(playing, &bp.page()) };
+                let launch = perf_profile::launch_preference(&rows, bp, f, perf_app);
                 // A visible QAM covers the actual game: an old presented
                 // receipt cannot remain a current success under that cover.
                 let shortcut_hud = bp.managed_shortcut_hud_observation(f.app,
@@ -5423,7 +5424,7 @@ fn show_with_geometry(
                     let profile = &mut drawer.perf_profile;
                     drawer.perf_status.show(&mut rows, bp, f, live, |rows| {
                         if early_profile {
-                            profile.show(rows, f, perf_app, step, shortcut_hud);
+                            profile.show(rows, f, perf_app, step, shortcut_hud, &launch);
                         }
                         !early_profile || profile.diagnostics_open()
                     });
@@ -5444,7 +5445,7 @@ fn show_with_geometry(
                     );
                 }
                 if !early_profile {
-                    drawer.perf_profile.show(&mut rows, f, perf_app, step, shortcut_hud);
+                    drawer.perf_profile.show(&mut rows, f, perf_app, step, shortcut_hud, &launch);
                 }
                 let close_performance = if steam_skin && drawer.perf_profile.steam_basic_view() {
                     false

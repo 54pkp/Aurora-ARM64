@@ -105,6 +105,32 @@ pub(super) fn dedicated_session() -> bool {
     *ENABLED.get_or_init(|| cfg!(target_arch = "aarch64") && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1"))
 }
 
+/// The performance page uses the same owner-bound in-memory book and
+/// sanitizer. Do not expose Library or a disk-backed fallback to the drawer.
+pub(super) fn performance_launch_options(f: &mut Frame<'_>, app: model::AppId) -> Option<String> {
+    context::read_launch_options(f, Some(app))
+}
+
+// Management only consumes the app ID. Preserve its tuple type without
+// retaining any launch command in the UI context.
+fn publish_management_app(ctx: &egui::Context, app: Option<model::AppId>) {
+    ctx.data_mut(|d| d.insert_temp(
+        Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY), (app, None::<String>),
+    ));
+}
+
+#[test]
+fn w52_management_fallback_retains_only_the_app() {
+    let ctx = egui::Context::default();
+    let key = Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY);
+    ctx.data_mut(|d| d.insert_temp(key, (Some(42_u32), Some(String::from("old")))));
+    for app in [Some(42), Some(43), None] {
+        publish_management_app(&ctx, app);
+        let cached = ctx.data(|d| d.get_temp::<(Option<model::AppId>, Option<String>)>(key));
+        assert_eq!(cached, Some((app, None)));
+    }
+}
+
 fn isolated_probe() -> bool {
     static ISOLATED: OnceLock<bool> = OnceLock::new();
     *ISOLATED.get_or_init(|| std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1"))
@@ -975,8 +1001,6 @@ impl Panel {
         }
         if self.overlap_key != Some(key) || preference_refresh {
             let options = context::read_launch_options(f, active_app);
-            // Keep the legacy consumer's existing ABI unchanged until its owner
-            // migrates. The new scoped publication stores no command text.
             publish_pipeline_preference(rows.ui.ctx(),preference_scope,
                 options.as_deref().map(game_pipeline_intent),preference_now);
             let snap = self.snapshot.as_ref()?;
@@ -987,9 +1011,7 @@ impl Panel {
                     armada_tweaks_active: self.aux.armada_tweaks_active,
                 })
             } else { Vec::new() };
-            rows.ui.ctx().data_mut(|d| d.insert_temp(
-                Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY), (active_app, options),
-            ));
+            publish_management_app(rows.ui.ctx(), active_app);
             self.overlap_key = Some(key);
         }
         let snapshot = self.snapshot.as_ref()?;
