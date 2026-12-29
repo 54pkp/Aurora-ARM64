@@ -149,15 +149,23 @@ trait StoreWire {
     fn change(&self, req: &ChangeRequest) -> impl Future<Output = Result<(), String>> + Send;
 }
 
-struct AuthenticatedStore {
+pub(super) struct AuthenticatedStore {
     conn: Connection,
     owner: SteamId,
 }
 
 impl AuthenticatedStore {
-    fn is_live(&self) -> bool {
+    pub(super) fn new(conn: Connection, owner: SteamId) -> Self { Self { conn, owner } }
+
+    pub(super) fn is_live(&self) -> bool {
         self.owner != 0 && self.conn.steam_id() == self.owner
             && self.conn.is_logged_on() && !self.conn.is_closed()
+    }
+
+    /// The sibling global Store preference reader has only this dedicated
+    /// read-only capability; the general authenticated request stays private.
+    pub(super) async fn read_account_preferences(&self) -> Result<Packet, String> {
+        self.request("Store.GetStorePreferences#1", &proto::CStoreGetStorePreferencesRequest::default()).await
     }
 
     async fn request(&self, method: &str, req: &impl Message) -> Result<Packet, String> {
