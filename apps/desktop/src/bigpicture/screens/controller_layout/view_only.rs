@@ -305,7 +305,9 @@ impl ViewLayoutSnapshot {
         let preview_projection = preview_source.map(DocumentView::from_document).filter(|preview|
             preview.gamepad_groups.iter().any(|&idx| preview.groups.get(idx)
                 .is_some_and(|group| !group.bindings.is_empty())));
-        let preview_identity = preview_projection.as_ref().and_then(|_| preview_source)
+        // Exact parsed provenance does not depend on having renderable bindings.
+        // A mapping-free preview can still have a real title and named sets.
+        let preview_identity = preview_source
             .map(|doc| doc.title().and_then(metadata_caption).map_or_else(
                 || selected_source.to_owned(), |name| format!("{selected_source} · {name}")));
         let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
@@ -330,12 +332,16 @@ impl ViewLayoutSnapshot {
             out.row(super::layout_unresolved());
             out.section(t!("Preview"));
         }
-        let document_start = out.rows.len();
+        let mut detail_start = out.rows.len();
         match local_doc {
             None => out.row(super::layout_unresolved()),
             Some(doc) => {
                 if let Some(name) = doc.title().and_then(metadata_caption) {
                     out.row(name);
+                    if out.preview_identity.is_some() {
+                        // The Gamepad preview header already paints this identity.
+                        detail_start = out.rows.len();
+                    }
                 }
                 if let Some(author) = doc.mappings().str("author_name")
                     .or_else(|| doc.mappings().str("author"))
@@ -348,10 +354,15 @@ impl ViewLayoutSnapshot {
                 let native_count = doc.native_actions().len();
                 if native_count > 0 {
                     out.row(format!("{} · {native_count}", t!("Game actions")));
+                }
+                if resolved_document.is_none() && (preview_source.is_some() || native_count > 0) {
+                    // A named preset is real even if it contributes no bindings.
+                    // Only show parsed sets/layers, not guessed default contexts.
                     let (_, sets) = client::parse_vdf_summary(&doc.write());
-                    for set in sets.into_iter().filter(|_| resolved_document.is_none()) {
-                        if let Some(title) = metadata_caption(&set.title) {
-                            out.section(title);
+                    for set in sets {
+                        if let Some(title) = metadata_caption(&set.title).or_else(|| metadata_caption(&set.name)) {
+                            let kind = if set.is_layer { t!("Action layer") } else { t!("Action set") };
+                            out.section(format!("{kind}: {title}"));
                         }
                         for (group, control, actions) in set.bindings {
                             if !actions.is_empty() {
@@ -386,8 +397,10 @@ impl ViewLayoutSnapshot {
             // Unprojectable/legacy preview stays an explicitly labeled text
             // fallback. A real selectable group uses its own command rows
             // instead of flattening every other action set beneath it.
-            out.details.push(Row { section: true, text: t!("Preview").into() });
-            out.details.extend(out.rows[document_start..].iter().cloned());
+            if out.preview_identity.is_none() {
+                out.details.push(Row { section: true, text: t!("Preview").into() });
+            }
+            out.details.extend(out.rows[detail_start..].iter().cloned());
         }
         let template_start = out.rows.len();
         out.section(t!("Template"));
@@ -998,12 +1011,9 @@ pub(super) fn draw_selected(
     y += pill_h+gap;
     let doc = snapshot.displayed_document(selection);
     let group = doc.and_then(|doc| doc.group(selection));
-    let preview = snapshot.document.is_none() && group.is_some();
-    let status = if preview {
-        let status = format!("{} · {} · {}", t!("Read-only"), t!("Preview"), super::layout_unresolved());
-        if let Some(identity)=snapshot.preview_identity.as_ref() {
-            format!("{status}\n{identity}")
-        } else { status }
+    let preview_identity = snapshot.preview_identity.as_ref().filter(|_| selection.surface == ViewSurface::Gamepad);
+    let status = if let Some(identity) = preview_identity {
+        format!("{}\n{identity}", t!("Preview only. No settings will be written."))
     } else if group.is_some() {
         let status = format!("{} · {}",t!("Read-only"),t!("Saved layout. Runtime bindings not verified."));
         if let Some(identity)=snapshot.resolved_identity.as_ref() {
@@ -1310,6 +1320,75 @@ mod tests {
             assert!(unknown.preview_document.is_none() && unknown.preview_identity.is_none());
         }
         assert_eq!(doc.write(),original);
+    }
+
+    #[test]
+    fn w52_metadata_only_template_preview_paints_exact_source_and_sets() {
+        let mut doc = LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_neptune"
+            "actions" {
+                "rescue" { "title" "Rescue operations" }
+                "orphan" { "title" "Not a preset" }
+            }
+            "action_layers" { "inspection" { "title" "Inspection layer" } }
+            "preset" { "name" "rescue" "group_source_bindings" {} }
+            "preset" { "name" "inspection" "group_source_bindings" {} }
+        }"#).unwrap();
+        doc.set_title("Document-owned layout title");
+        let original = doc.write();
+        assert!(doc.native_actions().is_empty() && doc.legacy_map().0.is_empty());
+        let installed = BindingChoice::Template(TemplateChoice::Installed(
+            "metadata-only.vdf".to_owned().try_into().unwrap(),
+        ));
+        let expected_sets = [
+            format!("{}: Rescue operations", t!("Action set")),
+            format!("{}: Inspection layer", t!("Action layer")),
+        ];
+        let scope = visit();
+        for (choice, source) in [(installed, t!("Template")), (BindingChoice::Community(71), t!("Community"))] {
+            let sheet = ViewLayoutSnapshot::from_snapshot(scope, "Fixture", &choice, Some(&doc), None, None, "en").unwrap();
+            let identity = format!("{source} · Document-owned layout title");
+            assert_eq!(sheet.preview_identity.as_deref(), Some(identity.as_str()));
+            assert!(sheet.preview_document.is_none() && sheet.resolved_identity.is_none());
+            assert_eq!(sheet.details.iter().filter(|row| row.section).map(|row| row.text.as_str()).collect::<Vec<_>>(),
+                vec![expected_sets[0].as_str(), expected_sets[1].as_str()]);
+
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(660.0, 1400.0));
+            let mut focus = Focus::default();
+            for surface in [ViewSurface::Gamepad, ViewSurface::Desktop] {
+                let selection = ViewSelection { surface, group: 0 };
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    let (_, intent) = draw_selected(ui, &mut focus, 12.0, 0.0, 880.0, 1.5, scope,
+                        &sheet, &choice, selection, false, true);
+                    assert_eq!(intent, None);
+                });
+                output.textures_delta.clear();
+                let painted = |label: &str| output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text().contains(label)));
+                let gamepad = surface == ViewSurface::Gamepad;
+                assert_eq!(painted(&identity), gamepad);
+                assert_eq!(painted(t!("Preview only. No settings will be written.")), gamepad);
+                for caption in &expected_sets {
+                    assert_eq!(painted(caption), gamepad);
+                }
+                assert!(!painted("Not a preset") && !painted(t!("Apply Layout")));
+                assert!(!painted(t!("Saved layout. Runtime bindings not verified.")));
+            }
+
+            let retired = ReadOnlyVisit { visit: ViewVisit { game: scope.visit.game + 1, ..scope.visit }, ..scope };
+            let newer = ReadOnlyVisit { generation: scope.generation + 1, ..scope };
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, true);
+                for (current, expected) in [(scope, Some(ViewLayoutIntent::Back)), (retired, None), (newer, None)] {
+                    let (_, intent) = draw_selected(ui, &mut focus, 12.0, 0.0, 620.0, 1.5, current,
+                        &sheet, &choice, ViewSelection::default(), true, true);
+                    assert_eq!(intent, expected);
+                }
+            }).textures_delta.clear();
+        }
+        assert_eq!(doc.write(), original);
     }
 
     #[test]
