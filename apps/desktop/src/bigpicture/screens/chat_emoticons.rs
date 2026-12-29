@@ -260,6 +260,17 @@ fn normalize_query(query: &str) -> String {
     query.trim().trim_matches(|ch| matches!(ch, ':' | 'ː' | '：')).trim().to_lowercase()
 }
 
+// A complete successful Community inventory is the current collection
+// for this tray. The separate, once-per-login OSK list can fill only an
+// unknown/partial read; it must not revive a removed item after a complete read.
+fn supplemental_osk_items<'a>(inv: Option<&model::Inventory>, confirmed: &'a [String]) -> &'a [String] {
+    if inv.is_some_and(|inv| inv.error.is_none() && inv.items.len() >= inv.total as usize) {
+        &[]
+    } else {
+        confirmed
+    }
+}
+
 fn matching_items(
     inv: Option<&model::Inventory>, confirmed: &[String], raw_query: &str,
 ) -> Vec<PickerItem> {
@@ -273,24 +284,27 @@ fn matching_items(
         PickerItem::Emoticon { name } => Some(name.to_ascii_lowercase()),
         PickerItem::Emoji { .. } => None,
     }).collect();
-    // The client API only exposes this list for the current confirmed login.
-    // Search can find a known name beyond the tray's first-page inventory cap.
-    for name in confirmed {
-        if is_valid_emoticon_name(name) && seen.insert(name.to_ascii_lowercase()) {
-            items.push(PickerItem::Emoticon { name: name.clone() });
-        }
-    }
-
-    // Only names already authenticated by the existing inventory parser can
-    // contribute display aliases. Neither alias is ever returned as a token.
+    // All keeps its bounded default strip. Search can match an authenticated
+    // inventory token beyond that strip, with aliases used only to match.
     let mut alias_matches = HashSet::new();
     if let Some(inv) = inv.filter(|inv| inv.error.is_none()) {
         for item in &inv.items {
-            if [&item.name, &item.market_hash_name].into_iter().any(|alias| {
+            let Some(name) = extract_inventory_emoticon_name(item) else { continue; };
+            let key = name.to_ascii_lowercase();
+            let alias = [&item.name, &item.market_hash_name].into_iter().any(|alias| {
                 alias.chars().take(256).collect::<String>().to_lowercase().contains(&query)
-            }) && let Some(name) = extract_inventory_emoticon_name(item)
-            {
-                alias_matches.insert(name.to_ascii_lowercase());
+            });
+            if alias { alias_matches.insert(key.clone()); }
+            if (alias || key.contains(&query)) && seen.insert(key) {
+                items.push(PickerItem::Emoticon { name });
+            }
+        }
+    }
+    for name in supplemental_osk_items(inv, confirmed) {
+        if is_valid_emoticon_name(name) {
+            let key = name.to_ascii_lowercase();
+            if (key.contains(&query) || alias_matches.contains(&key)) && seen.insert(key) {
+                items.push(PickerItem::Emoticon { name: name.clone() });
             }
         }
     }
@@ -606,6 +620,18 @@ pub(super) fn current_popup_activation(
             || released == Some(id))
 }
 
+/// A witnessed native-only release may select its live control without an
+/// egui click. A projected primary event instead follows the ordinary click
+/// path; both event families never act on the same physical contact.
+pub(super) fn native_popup_release(released: Option<Id>, events: &[egui::Event]) -> Option<Id> {
+    use egui::{Event, PointerButton, TouchPhase};
+    released.filter(|_| {
+        events.iter().any(|event| matches!(event, Event::Touch { phase: TouchPhase::End, .. }))
+            && !events.iter().any(|event| matches!(event,
+                Event::PointerButton { button: PointerButton::Primary, .. }))
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TrayLayout {
     bounds: Rect,
@@ -622,6 +648,10 @@ fn tray_fixed_height(s: f32, search: bool) -> f32 {
     90.0 * s + if search { search_header_height(s) + 6.0 * s } else { 0.0 }
 }
 
+fn tray_cell_height(s: f32) -> f32 {
+    (52.0 * s).max(paint::MIN_HIT_TARGET_PX)
+}
+
 fn tray_layout(bounds: Rect, s: f32) -> Option<TrayLayout> {
     if !s.is_finite() || s <= 0.0 || !bounds.is_positive() {
         return None;
@@ -629,11 +659,12 @@ fn tray_layout(bounds: Rect, s: f32) -> Option<TrayLayout> {
     let pad_x = (14.0 * s).min(bounds.width() * 0.1);
     let grid_w = bounds.width() - pad_x * 2.0;
     let gap = 6.0 * s;
-    let row_h = 52.0 * s;
+    let row_h = tray_cell_height(s);
+    let min_cell_w = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let body = bounds.height() - tray_fixed_height(s, false);
     let preferred = body - 100.0 * s;
     let base_avail = if preferred >= row_h { preferred } else { body - 16.0 * s };
-    if grid_w < 44.0 * s || base_avail < row_h {
+    if grid_w < min_cell_w || base_avail < row_h {
         return None;
     }
     let row_count = |h: f32| (((h + gap) / (row_h + gap)).floor() as usize).clamp(1, 5);
@@ -648,7 +679,7 @@ fn tray_layout(bounds: Rect, s: f32) -> Option<TrayLayout> {
     let search = grid_w >= (176.0 * s).max(3.0 * paint::MIN_HIT_TARGET_PX + 2.0 * gap)
         && search_avail >= row_h;
     let avail = if search { search_avail } else { base_avail };
-    let cols = (((grid_w + gap) / (50.0 * s)).floor() as usize).clamp(1, TRAY_COLS);
+    let cols = (((grid_w + gap) / (min_cell_w + gap)).floor() as usize).clamp(1, TRAY_COLS);
     let max_rows = row_count(avail);
     Some(TrayLayout { bounds, cols, max_rows, search })
 }
@@ -699,6 +730,41 @@ impl TrayHistory {
             TrayTab::All => return available.to_vec(),
         };
         source.iter().filter(|item| available.contains(item)).cloned().collect()
+    }
+
+    // Recent/Favorites are projections of currently valid items, not of
+    // the first 24 owned tiles used by the unfiltered All strip. Look up only
+    // saved names absent from that bounded strip, never a full extra grid.
+    fn inventory_extras(
+        &self, available: &[PickerItem], inv: Option<&model::Inventory>, confirmed: &[String],
+    ) -> Vec<PickerItem> {
+        let mut missing: HashSet<&str> = self.favorites.iter().chain(&self.recent)
+            .filter_map(|item| match item {
+                PickerItem::Emoticon { name } if !available.contains(item) => Some(name.as_str()),
+                _ => None,
+            }).collect();
+        let mut extras = Vec::new();
+        if !missing.is_empty()
+            && let Some(inv) = inv.filter(|inv| inv.error.is_none())
+        {
+            for row in &inv.items {
+                if let Some(name) = extract_inventory_emoticon_name(row)
+                    && missing.remove(name.as_str())
+                {
+                    extras.push(PickerItem::Emoticon { name });
+                }
+                if missing.is_empty() { break; }
+            }
+        }
+        if !missing.is_empty() {
+            for name in supplemental_osk_items(inv, confirmed) {
+                if is_valid_emoticon_name(name) && missing.remove(name.as_str()) {
+                    extras.push(PickerItem::Emoticon { name: name.clone() });
+                }
+                if missing.is_empty() { break; }
+            }
+        }
+        extras
     }
 
     fn remember(&mut self, item: &PickerItem) {
@@ -812,7 +878,9 @@ fn picker_scale(base: f32, width: f32, height: f32) -> Option<f32> {
     if !base.is_finite() || !width.is_finite() || !height.is_finite()
         || width < 108.0 || height < 80.0 || base <= 0.0
     { return None; }
-    Some(base.min(height / 160.0).min(width / 168.0))
+    // On a short viewport, the hit target does not shrink with typography.
+    let height_scale = (height - paint::MIN_HIT_TARGET_PX) / 108.0;
+    Some(base.min(height / 160.0).min(height_scale).min(width / 168.0))
 }
 
 fn inventory_read(inv: Option<&model::Inventory>, pending: bool) -> InventoryRead {
@@ -1103,26 +1171,35 @@ pub(super) fn draw_tray(
     if read == InventoryRead::Pending {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
     }
-    let available = if normalize_query(&query).is_empty() {
+    let confirmed = f.app.state.owned_osk_assets().map_or(&[][..], |(names, _)| names);
+    let default_query = normalize_query(&query).is_empty();
+    let available = if default_query {
         collect_items(&f.app.state)
     } else {
-        let confirmed = f.app.state.owned_osk_assets().map_or(&[][..], |(names, _)| names);
         matching_items(inv, confirmed, &query)
     };
-    let draft = tray_input_stamp(composition, &query, editing, &available, layout.search);
+    let history_available = if default_query {
+        let extras = history.inventory_extras(&available, inv, confirmed);
+        (!extras.is_empty()).then(|| available.iter().cloned().chain(extras).collect::<Vec<_>>())
+    } else { None };
+    let for_tab = |tab| -> &[PickerItem] {
+        if tab == TrayTab::All { &available } else { history_available.as_deref().unwrap_or(&available) }
+    };
+    let draft = tray_input_stamp(composition.with(history_available.as_deref()),
+        &query, editing, &available, layout.search);
     let mut tab = prior.as_ref().map_or(TrayTab::All, |c| c.tab);
     let pad_x = (14.0 * s).min((right - left).max(0.0) * 0.1);
     let pad_y = 8.0 * s;
     let gap = 6.0 * s;
     let header_h = 28.0 * s;
     let tabs_h = 34.0 * s;
-    let cell_h = 52.0 * s;
+    let cell_h = tray_cell_height(s);
     let fixed_h = tray_fixed_height(s, layout.search);
     let grid_w = right - left - pad_x * 2.0;
     let cols = layout.cols;
     let capacity = layout.max_rows * cols;
     let restore_id = if browse && first_pass && search {
-        let exact_ids: Vec<_> = history.items(tab, &available).iter()
+        let exact_ids: Vec<_> = history.items(tab, for_tab(tab)).iter()
             .map(|item| cell_id(scope, tab, item)).collect();
         bp.drafts.emoticon_search.take_restore(scope, frame, &exact_ids, search_id)
     } else { None };
@@ -1135,7 +1212,7 @@ pub(super) fn draw_tray(
         let _ = bp.focus.take_press();
         bp.focus.redirect_direction(tab_id(scope, tab));
     }
-    let mut items = history.items(tab, &available);
+    let mut items = history.items(tab, for_tab(tab));
     let mut selected = prior.as_ref().and_then(|c| c.item.as_ref())
         .filter(|item| items.contains(item)).cloned().or_else(|| items.first().cloned());
     let mut index = selected.as_ref().and_then(|item| items.iter().position(|i| i == item)).unwrap_or(0);
@@ -1169,7 +1246,7 @@ pub(super) fn draw_tray(
             match dir {
                 Dir::Left | Dir::Right => {
                     tab = focused_tab.step(dir == Dir::Left);
-                    items = history.items(tab, &available);
+                    items = history.items(tab, for_tab(tab));
                     selected = items.first().cloned();
                     index = 0;
                     bp.focus.redirect_direction(tab_id(scope, tab));
@@ -1177,7 +1254,7 @@ pub(super) fn draw_tray(
                 Dir::Down => {
                     if focused_tab != tab {
                         tab = focused_tab;
-                        items = history.items(tab, &available);
+                        items = history.items(tab, for_tab(tab));
                         selected = items.first().cloned();
                         index = 0;
                     }
@@ -1324,10 +1401,18 @@ pub(super) fn draw_tray(
         tap = VisibleTap::default();
         None
     };
-    let register = |bp: &mut BigPicture, id: Id, rect: Rect| {
+    let native_release = ui.input(|input| native_popup_release(released, &input.raw.events));
+    if native_release.is_some() {
+        let _ = bp.focus.take_press();
+    }
+    let mut native_target = None;
+    let mut register = |bp: &mut BigPicture, id: Id, rect: Rect| {
         if !controls.contains(&(id, rect)) { return false; }
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-        can_input && !restored && current_popup_activation(&hit, id, released)
+        let exact_native = native_release == Some(id)
+            && hit.response.as_ref().is_some_and(|response| response.enabled());
+        if exact_native { native_target = Some(id); }
+        can_input && !restored && (exact_native || current_popup_activation(&hit, id, released))
     };
     let favorite = favorite.map(|(id, rect, item)| (id, rect, register(bp, id, rect), item));
     let tab_controls = tab_rects.into_iter().map(|(t, id, rect)| (t, id, rect, register(bp, id, rect)))
@@ -1336,8 +1421,9 @@ pub(super) fn draw_tray(
         (id, rect, label, enabled, register(bp, id, rect))).collect::<Vec<_>>();
     let cells = cell_rects.into_iter().map(|(id, rect, item)| (id, rect, register(bp, id, rect), item))
         .collect::<Vec<_>>();
-    // A physical pointer from this pass cannot override a just-restored target.
-    if let Some(id) = restore_id.or(reflowed) {
+    // A just-restored focus has priority. Otherwise, seal the focus of the
+    // exact native target after registration, not a later hover elsewhere.
+    if let Some(id) = restore_id.or(reflowed).or(native_target) {
         bp.focus.redirect_direction(id);
     }
     let final_focus = browse.then_some(bp.focus.current).flatten();
@@ -1433,7 +1519,7 @@ pub(super) fn draw_tray(
             label, w::font(16.0 * s), hint_col, grid_w);
     }
     if changed_tab || favorite_changed {
-        let projected = history.items(tab, &available);
+        let projected = history.items(tab, for_tab(tab));
         selected = selected.filter(|item| projected.contains(item)).or_else(|| projected.first().cloned());
         controls.clear(); // newly selected model has not painted its rows yet
         bp.focus.current = Some(tab_id(scope, tab));
@@ -1639,7 +1725,7 @@ mod tests {
                 },
                 model::InventoryItem { name: "机甲猫饰品".into(), kind: "Trading Card".into(), ..Default::default() },
             ],
-            total: 2,
+            total: 3, // a partial read can use the scoped CM fallback
             error: None,
         };
         let confirmed = vec!["Only_Client".to_owned(), "mech_cat".to_owned(), "坏值".to_owned()];
@@ -2146,6 +2232,118 @@ mod tests {
         assert!(current_tray_cursor(Some(old), scope, 18, true).is_some());
     }
 
+
+    #[test]
+    fn w52_quick_emote_scale_owned_beyond_strip_and_explicit_removal() {
+        let rows = (0..=MAX_OWNED_EMOTICONS).map(|i| model::InventoryItem {
+            name: format!(":synthetic_inventory_{i}:"),
+            kind: "Emoticon".into(),
+            ..Default::default()
+        }).collect::<Vec<_>>();
+        let mut inventory = model::Inventory {
+            total: rows.len() as u32, items: rows, ..Default::default()
+        };
+        let removed_name = format!("synthetic_inventory_{MAX_OWNED_EMOTICONS}");
+        let picked = PickerItem::Emoticon { name: removed_name.clone() };
+        let confirmed_before_removal = vec![removed_name.clone()];
+        let base = collect_items_from_inventory(Some(&inventory));
+        assert!(!base.contains(&picked));
+        assert_eq!(matching_items(Some(&inventory), &[], &removed_name), vec![picked.clone()]);
+        let mut history = TrayHistory::default();
+        history.bind(Some(Id::new("synthetic-owner")));
+        history.remember(&picked);
+        history.toggle_favorite(&picked);
+        let extras = history.inventory_extras(&base, Some(&inventory), &[]);
+        assert_eq!(extras, vec![picked.clone()]);
+        assert_eq!(history.items(TrayTab::Recent, &extras), vec![picked.clone()]);
+        assert_eq!(history.items(TrayTab::Favorites, &extras), vec![picked.clone()]);
+
+        let _ = inventory.items.pop();
+        inventory.total = inventory.items.len() as u32;
+        assert!(matching_items(Some(&inventory), &confirmed_before_removal, &removed_name).is_empty());
+        assert!(history.inventory_extras(&base, Some(&inventory), &confirmed_before_removal).is_empty());
+        let empty = model::Inventory::default();
+        assert!(matching_items(Some(&empty), &confirmed_before_removal, &removed_name).is_empty());
+        let failed = model::Inventory { error: Some("fixture".into()), ..Default::default() };
+        assert_eq!(matching_items(Some(&failed), &confirmed_before_removal, &removed_name), vec![picked]);
+        history.bind(Some(Id::new("other-owner")));
+        assert!(history.inventory_extras(&base, None, &confirmed_before_removal).is_empty());
+    }
+
+    #[test]
+    fn w52_quick_emote_scale_native_touch_selects_one_final_cell() {
+        use egui::{Event, TouchPhase};
+        let ctx = egui::Context::default();
+        let scope = Id::new("synthetic-friend-visit");
+        let other_scope = Id::new("synthetic-other-visit");
+        let steam = PickerItem::Emoticon { name: "synthetic_long_steam_name".into() };
+        let emoji = PickerItem::Emoji { glyph: "❤️", file: "fixture".into() };
+        let a = cell_id(scope, TrayTab::All, &steam);
+        let b = cell_id(scope, TrayTab::All, &emoji);
+        let other = cell_id(other_scope, TrayTab::All, &emoji);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0));
+        let ar = Rect::from_min_size(pos2(20.0, 30.0), vec2(70.0, 52.0));
+        let br = ar.translate(vec2(80.0, 0.0));
+        let exact = [(a, ar), (b, br)];
+        let switched = [(a, ar), (other, br)];
+        let removed = [(a, ar)];
+        let touch = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(7), id: egui::TouchId(13), phase, pos, force: None,
+        };
+        let projected = Event::PointerButton {
+            pos: br.center(), button: egui::PointerButton::Primary,
+            pressed: false, modifiers: egui::Modifiers::NONE,
+        };
+        let mut tap = VisibleTap::default();
+        for (events, targets, expected) in [
+            (vec![touch(TouchPhase::Start, br.center())], exact.as_slice(), None),
+            (vec![touch(TouchPhase::End, ar.center())], exact.as_slice(), None),
+            (vec![touch(TouchPhase::Start, br.center())], exact.as_slice(), None),
+            (vec![touch(TouchPhase::End, br.center())], switched.as_slice(), None),
+            (vec![touch(TouchPhase::Start, br.center())], exact.as_slice(), None),
+            (vec![touch(TouchPhase::End, br.center())], removed.as_slice(), None),
+            (vec![touch(TouchPhase::Start, br.center())], exact.as_slice(), None),
+            (vec![touch(TouchPhase::End, br.center()), projected], exact.as_slice(), None),
+            (vec![touch(TouchPhase::Start, br.center())], exact.as_slice(), None),
+            (vec![touch(TouchPhase::End, br.center())], exact.as_slice(), Some(b)),
+        ] {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                let release = tap.release(ui, targets);
+                let native = ui.input(|input| native_popup_release(release, &input.raw.events));
+                assert_eq!(native, expected);
+                if let Some(id) = native {
+                    assert!(chosen_cell(Some(id), b, true, true).1);
+                    assert!(!chosen_cell(Some(id), a, true, true).1);
+                    assert!(!chosen_cell(Some(id), b, true, false).1);
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_quick_emote_scale_grid_keeps_usable_hits_and_partial_tail() {
+        for base in [1.0, 1.42, 1.5] {
+            for (w, h) in [(620.0, 340.0), (430.0, 225.0), (190.0, 120.0)] {
+                let bounds = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+                let s = picker_scale(base, w, h).unwrap();
+                let layout = tray_layout(bounds, s).unwrap();
+                let gap = 6.0 * s;
+                let grid_w = w - 2.0 * (14.0 * s).min(w * 0.1);
+                let width = (grid_w - gap * (layout.cols - 1) as f32) / layout.cols as f32;
+                assert!(width + 0.001 >= paint::MIN_HIT_TARGET_PX);
+                assert!(tray_cell_height(s) >= paint::MIN_HIT_TARGET_PX);
+                if w == 620.0 { assert_eq!(layout.cols, TRAY_COLS); }
+                let end = layout.cols * 2;
+                let count = end + 1;
+                assert_eq!(tray_next(end, count, layout.cols, Dir::Down), Some(0));
+                assert_eq!(tray_next(0, count, layout.cols, Dir::Up), Some(end));
+                assert_eq!(tray_next(end, count, layout.cols, Dir::Right), Some(0));
+            }
+        }
+    }
 
     #[test]
     fn w37_picker_recent_is_admitted_only_if_atomic_caret_insert_fits() {

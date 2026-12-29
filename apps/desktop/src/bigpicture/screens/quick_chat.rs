@@ -1,6 +1,6 @@
 //! Owner-local phrase chooser for the real friend and group composers.
 //! Shares the existing picker Back/input owner; no command or input injection.
-use super::{chat_emoticons::{VisibleTap, current_popup_activation, popup_fully_visible}, *};
+use super::{chat_emoticons::{VisibleTap, current_popup_activation, native_popup_release, popup_fully_visible}, *};
 use crate::bigpicture::osk_prefs::quick_chat::QuickSet;
 
 pub(super) fn button_id(target: ChatTarget) -> Id {
@@ -72,18 +72,6 @@ fn picked_slot(current: Option<Id>, id: Id, activated: bool, stable: bool) -> bo
     stable && activated && current == Some(id)
 }
 
-/// A native touch need not produce an egui primary-button response. Only an
-/// already witnessed VisibleTap release can substitute, and never when the
-/// same contact also has a primary-button projection in this pass.
-fn unprojected_touch(released: Option<Id>, events: &[egui::Event]) -> Option<Id> {
-    use egui::{Event, PointerButton, TouchPhase};
-    released.filter(|_| {
-        events.iter().any(|event| matches!(event, Event::Touch { phase: TouchPhase::End, .. }))
-            && !events.iter().any(|event| matches!(event,
-                Event::PointerButton { button: PointerButton::Primary, .. }))
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     bp: &mut BigPicture, ui: &mut Ui, f: &Frame, target: ChatTarget, set: &QuickSet,
@@ -142,7 +130,7 @@ pub(super) fn draw(
     let mut tap = if stable { prior.map_or_else(VisibleTap::default, |previous| previous.tap) }
         else { VisibleTap::default() };
     let released = if stable { tap.release(ui, &targets) } else { None };
-    let native_release = ctx.input(|input| unprojected_touch(released, &input.raw.events));
+    let native_release = ctx.input(|input| native_popup_release(released, &input.raw.events));
     if native_release.is_some() {
         let _ = bp.focus.take_press();
     }
@@ -256,7 +244,7 @@ mod tests {
                 screen_rect: Some(screen), events: vec![event], ..Default::default()
             }, |ui| {
                 let released = tap.release(ui, &targets);
-                let exact = ui.input(|input| unprojected_touch(released, &input.raw.events));
+                let exact = ui.input(|input| native_popup_release(released, &input.raw.events));
                 assert_eq!(exact, expected);
                 if let Some(id) = exact {
                     assert!(picked_slot(Some(id), second, true, true));
@@ -271,7 +259,7 @@ mod tests {
             pos: b.center(), button: egui::PointerButton::Primary, pressed: false,
             modifiers: egui::Modifiers::NONE,
         };
-        assert!(unprojected_touch(Some(second), &[native_end, projected_end]).is_none());
+        assert!(native_popup_release(Some(second), &[native_end, projected_end]).is_none());
     }
 
     #[test]
