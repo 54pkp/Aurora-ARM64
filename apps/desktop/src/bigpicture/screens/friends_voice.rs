@@ -934,6 +934,29 @@ fn voice_review_galleys(ui: &Ui, width: f32, view_height: f32, s: f32,
     (title, description)
 }
 
+// Keep the full disclosure and both controls at minimum hit height. Only
+// compact an otherwise physically unreachable review, never omit the
+// disclaimer or allow a clipped confirmation. The ordinary scale remains
+// unchanged whenever its measured content fits.
+fn voice_review_fit_scale(ui: &Ui, width: f32, height: f32, scale: f32,
+    title: &str, description: &str) -> f32 {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return scale;
+    }
+    let mut fitted = scale;
+    let floor = scale.min(0.75);
+    loop {
+        let (heading, disclosure) = voice_review_galleys(ui, width, height, fitted, title, description);
+        let buttons = 2.0 * (56.0 * fitted).max(paint::MIN_HIT_TARGET_PX) + 5.0 * fitted;
+        if heading.size().y + disclosure.size().y + buttons + 44.0 * fitted <= height
+            || fitted <= floor {
+            return fitted;
+        }
+        fitted = (fitted * 0.9).max(floor);
+    }
+}
+
 struct VoiceCardLayout {
     title: VoiceGalley,
     detail: Option<VoiceGalley>,
@@ -1381,6 +1404,13 @@ fn return_to_row(bp: &mut BigPicture, origin: Id) {
     bp.focus.current = bp.preferred;
 }
 
+fn restore_dismissed_origin(bp: &mut BigPicture, origin: Id) {
+    bp.preferred = Some(origin);
+    // The host scrolls a moved page target into view, even if the origin
+    // had been far below the short confirmation view that just closed.
+    bp.focus.redirect_direction(origin);
+}
+
 /// Physical Back runs before the panel reads the latest actor snapshot. Its
 /// old opener is only a provisional bookmark until that exact operation is
 /// confirmed still current in the receiving paint.
@@ -1393,6 +1423,19 @@ enum DismissedReview {
 impl DismissedReview {
     fn origin(self) -> Id {
         match self { Self::Confirmation(p) => p.origin, Self::Picker(p) => p.origin }
+    }
+
+    // B runs before body registration; even a valid origin may be absent in
+    // the fenced dismissal frame. Allow exactly one fresh receiving paint.
+    fn dismissed_at(self, frame: u64) -> Self {
+        match self {
+            Self::Confirmation(mut p) => { p.seen_frame = frame; Self::Confirmation(p) }
+            Self::Picker(mut p) => { p.seen = frame; Self::Picker(p) }
+        }
+    }
+
+    fn retained(dismissed: u64, frame: u64) -> bool {
+        frame == dismissed || frame == dismissed.saturating_add(1)
     }
 
     fn current(self, view: View, session: Option<VoiceSessionScope>, visit: u64, frame: u64,
@@ -1455,7 +1498,7 @@ pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
         if !p.same_visit(view, Some(owner), visit, frame) { return None; }
         d.remove::<DevicePicker>(key);
         d.insert_temp(voice_id("device-picker-dismissed"), frame);
-        d.insert_temp(voice_id("dismissed-review-origin"), (frame, DismissedReview::Picker(p)));
+        d.insert_temp(voice_id("dismissed-review-origin"), (frame, DismissedReview::Picker(p).dismissed_at(frame)));
         Some(p)
     });
     if let Some(picker) = picker {
@@ -1468,12 +1511,12 @@ pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
         if !p.valid(view, Some(owner), visit, frame) { return None; }
         d.remove::<Pending>(key);
         d.insert_temp(voice_id("confirmation-dismissed"), frame);
-        d.insert_temp(voice_id("dismissed-review-origin"), (frame, DismissedReview::Confirmation(p)));
+        d.insert_temp(voice_id("dismissed-review-origin"), (frame, DismissedReview::Confirmation(p).dismissed_at(frame)));
         Some(p)
     });
     let Some(p) = pending else { return false; };
-    bp.preferred = Some(p.origin);
-    bp.focus.current = bp.preferred;
+    return_to_row(bp, p.origin);
+    ctx.request_repaint();
     true
 }
 
@@ -1495,21 +1538,25 @@ impl Controls {
             d.insert_temp(request_key, requests.clone());
         });
         let request_transition = ui.ctx().data(|d| d.get_temp::<u64>(transition_key)) == Some(frame);
-        let dismissed = ui.ctx().data_mut(|d| {
+        let dismissed_review = ui.ctx().data_mut(|d| {
             let key = voice_id("dismissed-review-origin");
             let witness = d.get_temp::<(u64, DismissedReview)>(key);
-            if witness.is_some_and(|(old, _)| old != frame) {
+            if witness.is_some_and(|(old, _)| !DismissedReview::retained(old, frame)) {
                 d.remove::<(u64, DismissedReview)>(key);
                 None
-            } else { witness.map(|(_, review)| review) }
-        });
-        if let Some(dismissed) = dismissed
-            && !dismissed.current(view, session, visit, frame, &f.app.state, &requests,
+            } else { witness }
+        }).and_then(|(at, review)| {
+            if review.current(view, session, visit, frame, &f.app.state, &requests,
                 |ticket| current_room_ticket(&f.app.state, &f.app.client, ticket)) {
-            // Leave ordinary focus recovery to the current list, instead of
-            // assigning a retired Accept/Join row to the replacement view.
-            clear_old_origin(bp, dismissed.origin());
-        }
+                Some((at, review))
+            } else {
+                // Once stale, it cannot reclaim focus even if an old label or
+                // selection happens to reappear before the next paint.
+                clear_old_origin(bp, review.origin());
+                ui.ctx().data_mut(|d| d.remove::<(u64, DismissedReview)>(voice_id("dismissed-review-origin")));
+                None
+            }
+        });
         let previous = ui.ctx().data(|d| d.get_temp::<Pending>(key));
         let mut pending = previous.filter(|p| p.valid(view, session, visit, frame)
             && requests.allows_confirm(p.action)
@@ -1546,6 +1593,15 @@ impl Controls {
         let retired_confirmation = pending.is_none() && previous.is_some();
         let block_panel = panel_input_fence(ui.ctx(), frame, old_picker.is_some(),
             old_picker.is_some() && device_picker.is_none(), retired_confirmation) || dismissed || request_transition;
+        if let Some((at, review)) = dismissed_review {
+            if at == frame {
+                // The host may reconcile away this provisional focus because
+                // its real rows are not registered through the dismissal fence.
+                ui.ctx().request_repaint();
+            } else if !block_panel && pending.is_none() && device_picker.is_none() {
+                restore_dismissed_origin(bp, review.origin());
+            }
+        }
         Self { view, session, frame, visit, key, pending, device_picker, requests, block_panel, intent: None, enabled }
     }
 
@@ -1592,6 +1648,8 @@ impl Controls {
             Confirm::Microphone(..) => (t!("Microphone permission").to_owned(),
                 t!("Allow others in this call to hear your microphone?")),
         };
+        let normal_scale = panel.scale;
+        panel.scale = voice_review_fit_scale(ui, panel.width, panel.clip.height(), normal_scale, &title, description);
         let review = panel.review_content(ui, &title, description);
         let cancel = panel.row(bp, ui, confirmation_id(p.action, "confirm-cancel"), t!("Cancel"), None, None, false, true);
         let label = match p.action {
@@ -1609,6 +1667,7 @@ impl Controls {
             bp.preferred = Some(p.origin);
             bp.focus.current = bp.preferred;
         }
+        panel.scale = normal_scale;
     }
 
     fn feedback_place(&self) -> Option<FeedbackPlace> {
@@ -1986,18 +2045,10 @@ fn device_row(bp: &mut BigPicture, ui: &Ui, panel: &mut Panel, controls: &mut Co
     let origin = voice_id((session, if input { "input" } else { "output" }));
     let row_enabled = enabled && !matches!(feedback.status, DeviceRouteStatus::Pending(_))
         && !list.is_empty();
-    if panel.row(bp, ui, origin, title, Some(&detail), Some(feedback.selection), false, row_enabled) {
+    // Use the measured card so a long endpoint name or a pending/unavailable
+    // reason gets its own text width, including on non-actionable rows.
+    if panel.card(bp, ui, origin, title, Some(&detail), Some(feedback.selection), false, row_enabled) {
         controls.open_devices(ui, state, input, origin);
-    }
-    // The existing disabled row paints its title/value, but not the subtitle.
-    // Keep progress/verification readable without adding an actionable control.
-    if !row_enabled || !ui.is_enabled() || panel.input_blocked {
-        // Use the subtitle space already reserved by row(Some(detail)), so
-        // pending/disabled does not grow the selector or shift its neighbors.
-        let s = panel.scale;
-        paint::line(ui.painter(), pos2(panel.left + 14.0 * s, panel.y - 19.0 * s),
-            egui::Align2::LEFT_CENTER, &detail, w::font_medium(14.0 * s),
-            SpPalette::GREYNEUTRAL_10, (panel.width * 0.54).max(1.0));
     }
     if feedback.problem {
         panel.text(ui, if input { t!("Microphone unavailable") } else { t!("Speakers unavailable") }, false);
@@ -2028,15 +2079,65 @@ fn device_option(panel: &mut Panel, bp: &mut BigPicture, ui: &Ui, rect: Rect, cl
         p.rect_filled(rect, 0.0, SpPalette::GREYNEUTRAL_5);
         SpPalette::GREYNEUTRAL_11
     };
-    let pad = 14.0 * scale;
+    let pad = (14.0 * scale).min(rect.width() * 0.18);
     let font = w::font_medium(16.0 * scale);
-    paint::line(&p, rect.left_center() + vec2(pad, 0.0), egui::Align2::LEFT_CENTER,
-        text, font.clone(), color, (rect.width() - (if selected { 3.5 } else { 2.0 }) * pad).max(1.0));
+    let text_width = (rect.width() - (if selected { 3.5 } else { 2.0 }) * pad).max(1.0);
+    let line_height = p.layout_no_wrap("Mg".into(), font.clone(), color).size().y.max(1.0);
+    let rows = ((rect.height() - 4.0) / line_height).floor().clamp(1.0, 3.0) as usize;
+    let galley = voice_wrapped_text(ui, text, font.clone(), text_width, rows);
+    p.galley(pos2(rect.left() + pad, rect.center().y - galley.size().y * 0.5), galley, color);
     if selected {
         paint::line(&p, rect.right_center() - vec2(pad, 0.0), egui::Align2::RIGHT_CENTER,
             "✓", font, color, pad.max(1.0));
     }
     panel.guard_hit(bp, ui, id.with((text, selected)), VoicePaint { rect, clip, review: None }, hit, None).is_some()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DevicePickerLayout {
+    step: f32,
+    gap: f32,
+    width: f32,
+    per_page: usize,
+    compact_nav: bool,
+}
+
+impl DevicePickerLayout {
+    fn new(clip: Rect, scale: f32, count: usize) -> Option<Self> {
+        let min = paint::MIN_HIT_TARGET_PX;
+        if !clip.is_finite() || !scale.is_finite() || scale <= 0.0
+            || clip.width() < min || clip.height() < 2.0 * min || count == 0 {
+            return None;
+        }
+        // Interior pages need a previous target, an endpoint, a next target
+        // and Cancel, not just a single endpoint. Only combine the navigation
+        // row when the full vertical shape cannot fit at minimum hit size.
+        let vertical_min = count.min(3) + 1;
+        let width = (420.0 * scale).min(clip.width() * 0.94).max(min);
+        let compact_nav = count > 1 && clip.height() < min * vertical_min as f32;
+        if compact_nav && width < 2.0 * min { return None; }
+        let required = if compact_nav { 3 } else { vertical_min };
+        if clip.height() < min * required as f32 { return None; }
+        // Keep a pixel of centering slack whenever possible. Strict
+        // fully-visible witnesses must not lose edge rows to float rounding.
+        let budget = (clip.height() - 1.0).max(min * required as f32);
+        let gap = (2.0 * scale).min((budget - min * required as f32).max(0.0));
+        let step = (48.0 * scale).max(min).min((budget - gap) / required as f32);
+        let rows = (((budget - gap) / step).floor() as usize).max(required);
+        let reserve = if compact_nav { 2 } else { 3 };
+        let per_page = if count + 1 <= rows {
+            count.min(8)
+        } else {
+            rows.saturating_sub(reserve).clamp(1, 8)
+        };
+        Some(Self { step, gap, width, per_page, compact_nav })
+    }
+
+    fn height(self, items: usize, previous: bool, next: bool) -> f32 {
+        let nav = if self.compact_nav { (previous || next) as usize }
+            else { previous as usize + next as usize };
+        self.step * (items + nav + 1) as f32 + self.gap
+    }
 }
 
 fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mut Controls, panel: &mut Panel) {
@@ -2048,19 +2149,33 @@ fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mu
     let current = if picker.input { &state.voice_settings.input } else { &state.voice_settings.output };
     let clip = frame.view.intersect(ui.clip_rect());
     if !clip.is_positive() { return; }
-    let step = (48.0 * scale).max(paint::MIN_HIT_TARGET_PX);
-    let per_page = ((clip.height() / step).floor() as usize).saturating_sub(4).clamp(1, 8);
+    let Some(layout) = DevicePickerLayout::new(clip, scale, options.len()) else {
+        // An impossibly short aperture must not trap the user or admit a
+        // clipped endpoint. Return to the real selector; it can be reopened
+        // after geometry changes. The existing physical Back still works.
+        controls.device_picker = None;
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(voice_id("device-picker-dismissed"), controls.frame);
+            d.insert_temp(voice_id("dismissed-review-origin"),
+                (controls.frame, DismissedReview::Picker(picker).dismissed_at(controls.frame)));
+        });
+        return_to_row(bp, picker.origin);
+        ui.ctx().request_repaint();
+        return;
+    };
+    let DevicePickerLayout { step, gap, width, per_page, compact_nav } = layout;
     let pages = options.len().div_ceil(per_page);
     let current_index = options.iter().position(|(id, _)| id == current).unwrap_or(0);
     let first = picker.page.is_none();
-    let page = picker.page.unwrap_or(current_index / per_page).min(pages - 1);
-    if picker.page.is_some_and(|old| old != page) { picker.armed = controls.frame; }
+    let focused_index = bp.focus.current.and_then(|focus| options.iter().position(|(id, _)|
+        picker.id(("endpoint", id)) == focus));
+    let page = focused_index.map(|index| index / per_page)
+        .or(picker.page).unwrap_or(current_index / per_page).min(pages - 1);
+    let changed_page = picker.page.is_some_and(|old| old != page);
+    if changed_page { picker.armed = controls.frame; }
     picker.page = Some(page);
     let items = &options[page * per_page..((page + 1) * per_page).min(options.len())];
-    let nav = (page > 0) as usize + (page + 1 < pages) as usize;
-    let gap = 2.0 * scale;
-    let height = step * (items.len() + nav + 1) as f32 + gap;
-    let width = (280.0 * scale).min(clip.width() * 0.85);
+    let height = layout.height(items.len(), page > 0, page + 1 < pages);
     let rect = Rect::from_center_size(clip.center(), vec2(width, height));
     ui.painter_at(clip).rect_filled(clip, 0.0, egui::Color32::from_black_alpha(190));
     let mut top = rect.top();
@@ -2069,14 +2184,25 @@ fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mu
         top += step;
         row
     };
-    if first {
-        let index = current_index.saturating_sub(page * per_page).min(items.len() - 1);
+    if first || changed_page {
+        let index = focused_index.unwrap_or(current_index).saturating_sub(page * per_page).min(items.len() - 1);
         return_to_row(bp, picker.id(("endpoint", &items[index].0)));
     }
     let mut selected = None;
     let mut move_page = None;
     let accept = picker.can_apply(controls.frame, state);
-    if page > 0 && device_option(panel, bp, ui, next_rect(), clip, picker.id("previous"), t!("Previous"), false, scale) {
+    if compact_nav && (page > 0 || page + 1 < pages) {
+        let row = next_rect();
+        let split = row.center().x;
+        let previous = Rect::from_min_max(row.min, pos2(split, row.bottom()));
+        let next = Rect::from_min_max(pos2(split, row.top()), row.max);
+        if page > 0 && device_option(panel, bp, ui, previous, clip, picker.id("previous"), t!("Previous"), false, scale) {
+            move_page = Some(page - 1);
+        }
+        if page + 1 < pages && device_option(panel, bp, ui, next, clip, picker.id("next"), t!("Next"), false, scale) {
+            move_page = Some(page + 1);
+        }
+    } else if page > 0 && device_option(panel, bp, ui, next_rect(), clip, picker.id("previous"), t!("Previous"), false, scale) {
         move_page = Some(page - 1);
     }
     for (id, name) in items {
@@ -2085,14 +2211,20 @@ fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mu
             selected = Some(id.clone());
         }
     }
-    if page + 1 < pages && device_option(panel, bp, ui, next_rect(), clip, picker.id("next"), t!("Next"), false, scale) {
+    if !compact_nav && page + 1 < pages && device_option(panel, bp, ui, next_rect(), clip, picker.id("next"), t!("Next"), false, scale) {
         move_page = Some(page + 1);
     }
     let cancel = device_option(panel, bp, ui, next_rect().translate(vec2(0.0, gap)), clip,
         picker.id("cancel"), t!("Cancel"), false, scale);
     if accept && cancel {
         controls.device_picker = None;
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(voice_id("device-picker-dismissed"), controls.frame);
+            d.insert_temp(voice_id("dismissed-review-origin"),
+                (controls.frame, DismissedReview::Picker(picker).dismissed_at(controls.frame)));
+        });
         return_to_row(bp, picker.origin);
+        ui.ctx().request_repaint();
     } else if let Some(next) = move_page.filter(|_| accept) {
         picker.page = Some(next);
         picker.armed = controls.frame;
@@ -2404,6 +2536,87 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w50_voice_device_picker_keeps_every_endpoint_and_cancel_in_short_aperture() {
+        // The previous fixed 72px rows needed 291px for an interior page
+        // at 150%, even when the viewport was only 220px high.
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for width in [200.0, 320.0, 684.0] {
+                for height in [132.0, 149.0, 175.0, 176.0, 220.0, 291.0, 480.0] {
+                    let clip = Rect::from_min_size(pos2(21.0, 38.0), vec2(width, height));
+                    for count in [1usize, 2, 3, 9, 27] {
+                        let layout = DevicePickerLayout::new(clip, scale, count).expect("usable aperture");
+                        assert!(layout.step >= paint::MIN_HIT_TARGET_PX);
+                        assert!(layout.width <= width && layout.per_page > 0);
+                        if layout.compact_nav { assert!(layout.width * 0.5 >= paint::MIN_HIT_TARGET_PX); }
+                        let pages = count.div_ceil(layout.per_page);
+                        let mut reached = 0;
+                        for page in 0..pages {
+                            let items = (count - page * layout.per_page).min(layout.per_page);
+                            let card_height = layout.height(items, page > 0, page + 1 < pages);
+                            assert!(card_height <= height + 0.01, "{layout:?}: {count} options at {width}x{height}");
+                            reached += items;
+                        }
+                        assert_eq!(reached, count);
+                    }
+                }
+            }
+        }
+        assert!(DevicePickerLayout::new(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0)), 1.5, 27).is_none());
+    }
+
+    #[test]
+    fn w50_voice_review_compacts_without_eliding_disclosure_or_shrinking_hit_targets() {
+        let ctx = egui::Context::default();
+        let name = "SyntheticChannelLongUnbrokenTitle".repeat(30);
+        let description = "Start voice in listening mode? Your microphone stays off.";
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for measured_height in [220.0, 280.0, 480.0] {
+                let width = 254.0;
+                let requested = 1.5;
+                let fitted = voice_review_fit_scale(ui, width, measured_height, requested, &name, description);
+                let (title, disclosure) = voice_review_galleys(ui, width, measured_height, fitted, &name, description);
+                let button = (56.0 * fitted).max(paint::MIN_HIT_TARGET_PX);
+                let total = title.size().y + disclosure.size().y + 2.0 * button + 49.0 * fitted;
+                assert!(!disclosure.elided && total <= measured_height && button >= paint::MIN_HIT_TARGET_PX);
+                if measured_height == 480.0 { assert_eq!(fitted, requested); }
+                if measured_height == 220.0 { assert!(fitted < requested); }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w50_voice_restore_bookmark_survives_fenced_registration_and_reveals_real_origin() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let origin = voice_id(("fixture", "origin"));
+        let fallback = voice_id(("fixture", "fallback"));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0));
+        let first = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 52.0));
+        let later = Rect::from_min_size(pos2(10.0, 280.0), vec2(100.0, 52.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            bp.focus.item(ui, fallback, first, screen, Place::Page);
+            return_to_row(&mut bp, origin);
+            bp.focus.end(&[origin], fallback);
+            assert_eq!(bp.focus.current, Some(fallback)); // origin is fenced from this paint
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.preferred = None; // same frame reset as the host
+            bp.focus.begin(ui, None, false);
+            restore_dismissed_origin(&mut bp, origin);
+            bp.focus.item(ui, fallback, first, screen, Place::Page);
+            bp.focus.item(ui, origin, later, screen, Place::Page);
+            bp.focus.end(&[origin], fallback);
+            assert_eq!(bp.focus.current, Some(origin));
+            assert!(bp.focus.moved, "host must scroll the restored offscreen target");
+        });
+        out.textures_delta.clear();
+    }
 
     #[test]
     fn w44_voice_card_keeps_identity_member_count_and_action_in_the_measured_rect() {
@@ -3161,9 +3374,15 @@ mod tests {
         let requests = VoiceRequests::default();
         assert_eq!(dismissed.origin(), origin);
         assert!(dismissed.current(view, Some(session), 5, 12, &state, &requests, |_| false));
+        let receiving = dismissed.dismissed_at(12);
+        assert!(DismissedReview::retained(12, 12) && DismissedReview::retained(12, 13));
+        assert!(!DismissedReview::retained(12, 14));
+        assert!(receiving.current(view, Some(session), 5, 13, &state, &requests, |_| false));
+        assert!(!receiving.current(view, Some(session), 6, 13, &state, &requests, |_| false));
         assert!(!dismissed.current(View::Group(22), Some(session), 5, 12, &state, &requests, |_| false));
         assert!(!dismissed.current(view, Some(session), 6, 12, &state, &requests, |_| false));
         state.voice.incoming_tickets = vec![b];
+        assert!(!receiving.current(view, Some(session), 5, 13, &state, &requests, |_| false));
         assert!(!dismissed.current(view, Some(session), 5, 12, &state, &requests, |_| false));
         assert_ne!(dismissed.origin(), voice_id((b, "accept")));
         assert!(confirm_allowed(&state, Confirm::Accept(b), |_| false));
