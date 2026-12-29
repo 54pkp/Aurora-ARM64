@@ -22,6 +22,8 @@ pub use crate::input_config::{NativeActivator, NativeCommand, NativeCommandBank,
     NativeCommandProgram, MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
 mod native_commands;
 mod trigger_stages;
+mod axis_controls;
+pub use crate::input_config::{NativeStickMode, NativeStickOptions, NativeStickSide};
 /// Exact single connection, supplied by the native SDL producer. A slot/name
 /// alone is not an address; a new hot-plug generation must be selected again.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -2294,8 +2296,11 @@ fn gyro_trigger(
 /// or revoked route emits neutral on affected axes once, and reacquisition
 /// awaits a genuine centered stick/released pad, not an idle timeout.
 #[derive(Default)]
-struct NativeAxisGate { lease:Option<(u64,u64,u64,u64)>,armed:bool }
+struct NativeAxisGate { lease:Option<(u64,u64,u64,u64)>,armed:bool, sticks:axis_controls::StickGate }
 impl NativeAxisGate {
+    fn revoke(&mut self) {
+        self.lease=None; self.armed=false; self.sticks.revoke();
+    }
     fn project(&mut self,route:Option<((u64,u64,u64,u64),ScopedAxisTuning)>,
         state:&mut crate::vpad::VirtualPadState,pads:&mut [TouchpadFinger;2]){
         let Some((lease,tuning))=route.filter(|(_,t)|t.valid()) else{
@@ -2311,8 +2316,12 @@ impl NativeAxisGate {
             let v=i32::from(v)*i32::from(pct)*(if invert{-1}else{1})/100;
             v.clamp(-32767,32767) as i16
         };
-        state.rx=gain(state.rx,tuning.right_stick_gain_pct,false);
-        state.ry=gain(state.ry,tuning.right_stick_gain_pct,tuning.right_stick_invert_y);
+        // Dual-stick routes project from the original physical vector once,
+        // after actual menu reservation; legacy right tuning remains here.
+        if !tuning.stick_adjusted() {
+            state.rx=gain(state.rx,tuning.right_stick_gain_pct,false);
+            state.ry=gain(state.ry,tuning.right_stick_gain_pct,tuning.right_stick_invert_y);
+        }
         // Apply only to the real paired right touch contact used by the
         // existing directional native sources. No invented analog/mouse mode.
         let p=&mut pads[1];
@@ -7512,7 +7521,7 @@ mod platform {
                     o.gyro_mode_ticket=None;
                     super::revoke_gyro_device(o.launcher_id);
                     o.native_source_gate=Default::default();
-                    o.native_axis_gate=Default::default();
+                    o.native_axis_gate.revoke();
                     o.native_dpad_gate.revoke();
                     return true; // Keep the verified output handle for rumble, not input.
                 }
@@ -7919,6 +7928,8 @@ mod platform {
                             && (!r.menus.is_empty() || o.native_source_gate.menu.claimed!=0))
                             .and_then(|r|native_endpoint.map(|e|((r.generation,e.generation()),&r.menus)));
                         let menu=o.native_source_gate.menu.project(menu_route,raw,menu_held,sticks,native_pads);
+                        o.native_axis_gate.sticks.project(tune_route.and_then(|r|r.tuning.map(|t|(r.generation,t))),
+                            sticks,&pad_cal,&ergo,game_deadzone,menu.sticks,&untuned_physical_base,&mut physical_base);
                         let mut native=o.native_source_gate.project_programs(program_route,
                             raw,menu.reserved | trigger_blocked,source_now);
                         native.consumed_buttons|=menu.consumed;
@@ -7926,6 +7937,7 @@ mod platform {
                             build_virtual_pad_state_with_deadzone(physical_buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
                                 game_cfg.as_ref(),game_deadzone,paddle_mapping,None)
                         }else{physical_base};
+                        base.lx=physical_base.lx;base.ly=physical_base.ly;
                         base.rx=physical_base.rx;base.ry=physical_base.ry;
                         menu.neutralize_sticks(&mut base);
                         native.apply(&mut base);
@@ -7958,13 +7970,15 @@ mod platform {
                         if revoked{
                             let tuned=tune_route.is_some();
                             let neutral_dpad=o.native_dpad_gate.has_boundary();
-                            native_route=None;o.native_source_gate=Default::default();o.native_axis_gate=Default::default();
+                            let dual=o.native_axis_gate.sticks.has_boundary();
+                            native_route=None;o.native_source_gate=Default::default();o.native_axis_gate.revoke();
                             o.native_dpad_gate.revoke();
                             vstate=if !unsafe{(sdl.connected)(o.gp)}{Default::default()}else if neutral_dpad{
                                 build_virtual_pad_state_with_deadzone(buttons & !super::NATIVE_DPAD_MASK,paddles,sticks,triggers,&pad_cal,&ergo,
                                     game_cfg.as_ref(),game_deadzone,paddle_mapping,None)
                             }else{untuned_physical_base};
-                            if tuned{vstate.rx=0;vstate.ry=0;}
+                            if tuned || dual{vstate.rx=0;vstate.ry=0;}
+                            if dual{vstate.lx=0;vstate.ly=0;}
                         }
                         let connected = unsafe { (sdl.connected)(o.gp) };
                         let gyro_now = Instant::now();
@@ -8132,7 +8146,7 @@ mod platform {
                         o.r5_scope=None;
                         o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                         o.native_source_gate=Default::default();
-                        o.native_axis_gate=Default::default();
+                        o.native_axis_gate.revoke();
                         o.native_dpad_gate.revoke();
                         o.last_action_vpad_buttons = None;
                         super::revoke_gyro_device(o.launcher_id);
@@ -8145,7 +8159,7 @@ mod platform {
                     o.r5_scope=None;
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     o.native_source_gate=Default::default();
-                    o.native_axis_gate=Default::default();
+                    o.native_axis_gate.revoke();
                     o.native_dpad_gate.revoke();
                     o.last_action_vpad_buttons = None;
                     if o.vpad_link.disabled() {

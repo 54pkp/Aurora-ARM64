@@ -1,0 +1,167 @@
+//! Dual physical stick output using the existing calibrated radial pipeline.
+//! This never tunes IMU or synthesizes a menu, button, or input permission.
+use super::{apply_stick_ergonomics, haptics, NativeStickSide, PadCalibration, ScopedAxisTuning};
+use crate::vpad::VirtualPadState;
+type Route = ((u64,u64,u64,u64), ScopedAxisTuning);
+
+#[derive(Default)]
+pub(super) struct StickGate {
+    route: Option<Route>,
+    // Source-specific release witnesses, not a timeout or the zeroed output.
+    armed: [bool; 2],
+    retired: [bool; 2],
+}
+impl StickGate {
+    pub(super) fn has_boundary(&self) -> bool {
+        self.route.is_some() || self.retired.iter().any(|&v| v)
+    }
+    pub(super) fn revoke(&mut self) {
+        if self.route.take().is_some() { self.retired=[true;2]; }
+        self.armed=[false;2];
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project(&mut self, route: Option<Route>, raw: [i16;4],
+        calibration: &PadCalibration, ergonomics: &haptics::ControllerErgonomicsProfile,
+        game_deadzone: Option<f32>, menu: u8, original: &VirtualPadState, output: &mut VirtualPadState) {
+        let route=route.filter(|(_,t)|t.valid() && t.stick_adjusted());
+        let original_pairs=[[original.lx,original.ly],[original.rx,original.ry]];
+        let cal=calibration.clamped();
+        let centered=core::array::from_fn::<_,2,_>(|i| {
+            let (dead,curve)=if i==0 {(cal.left_deadzone,ergonomics.left_stick)}
+                else {(cal.right_deadzone,ergonomics.right_stick)};
+            let base=game_deadzone.unwrap_or_else(||dead.max(curve.clamped().inner_deadzone));
+            // A newly smaller explicit deadzone cannot make an old held
+            // deflection look centered merely because the old curve zeroed it.
+            let side=if i==0{NativeStickSide::Left}else{NativeStickSide::Right};
+            let selected=route.and_then(|(_,t)|t.stick(side).deadzone_pct)
+                .map_or(base,|pct|base.min(f32::from(pct)/100.0));
+            let magnitude=(f32::from(raw[2*i])/32767.0).hypot(f32::from(raw[2*i+1])/32767.0);
+            original_pairs[i]==[0,0] && magnitude<=selected.clamp(0.0,0.5)
+        });
+        let mut out=[[output.lx,output.ly],[output.rx,output.ry]];
+        let Some(route)=route else {
+            self.revoke();
+            for i in 0..2 {
+                if self.retired[i] {
+                    out[i]=[0,0];
+                    self.retired[i]=!centered[i] || menu&(1<<i)!=0;
+                }
+            }
+            put(output,out);
+            return;
+        };
+        if self.route!=Some(route) {
+            self.route=Some(route);self.armed=[false;2];self.retired=[false;2];
+        }
+        let tuning=route.1;
+        out=[[0;2];2];
+        for side in [NativeStickSide::Left,NativeStickSide::Right] {
+            let i=side.index();
+            let config=tuning.stick(side);
+            let Some(target)=config.mode.target(side) else { self.armed[i]=false; continue; };
+            // Menu captures the physical source and reserves its own output
+            // axis: swapping cannot leak either into/out of the menu.
+            if menu & ((1<<i)|(1<<target)) != 0 {
+                self.armed[i]=false;continue;
+            }
+            if !self.armed[i] {
+                self.armed[i]=centered[i];continue;
+            }
+            let (dead,mut curve)=if i==0 {(cal.left_deadzone,ergonomics.left_stick)}
+                else {(cal.right_deadzone,ergonomics.right_stick)};
+            if let Some(c)=config.curve { curve.curve=c; }
+            let dz=config.deadzone_pct.map(|pct| f32::from(pct)/100.0).or(game_deadzone);
+            // With no explicit curve/deadzone, retain exact old quantized pair
+            // and old right gain/Y arithmetic. A changed source is shaped once
+            // from raw, never through a second radial curve.
+            let input=if config.curve.is_none() && config.deadzone_pct.is_none() {
+                original_pairs[i]
+            } else {
+                let (x,y)=apply_stick_ergonomics(
+                    (f32::from(raw[2*i])/32767.0).clamp(-1.0,1.0),
+                    (f32::from(raw[2*i+1])/32767.0).clamp(-1.0,1.0),dead,curve,dz);
+                let q=|v:f32| (v.clamp(-1.0,1.0)*32767.0).round() as i16;
+                [q(x),q(y)]
+            };
+            let transform=|value:i16,invert:bool| {
+                let n=i32::from(value)*i32::from(tuning.stick_gain(side))*(if invert{-1}else{1})/100;
+                n.clamp(-32767,32767) as i16
+            };
+            out[target]=[transform(input[0],config.invert_x),transform(input[1],tuning.stick_invert_y(side))];
+        }
+        put(output,out);
+    }
+}
+fn put(state:&mut VirtualPadState,pairs:[[i16;2];2]) {
+    [state.lx,state.ly]=pairs[0];[state.rx,state.ry]=pairs[1];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input_config::NativeStickMode;
+
+    #[test]
+    fn w52_analog_swap_disable_menu_revoke_and_held_generation() {
+        let mut t=ScopedAxisTuning::default();
+        t.left_stick.mode=NativeStickMode::OtherStick;
+        t.right_stick.mode=NativeStickMode::OtherStick;
+        t.left_stick.invert_x=true;
+        t.right_stick_gain_pct=150;t.right_stick_invert_y=true;
+        let held=VirtualPadState{lx:4000,ly:2000,rx:10000,ry:-5000,buttons:8,..Default::default()};
+        let center=VirtualPadState::default();
+        let mut out=held;
+        let mut gate=StickGate::default();
+        let cal=PadCalibration::default();let ergo=haptics::ControllerErgonomicsProfile::default();
+        let sample=|route,base:&VirtualPadState,menu,gate:&mut StickGate,out:&mut VirtualPadState| {
+            *out=*base;
+            gate.project(route,[base.lx,base.ly,base.rx,base.ry],&cal,&ergo,None,menu,base,out);
+            [out.lx,out.ly,out.rx,out.ry]
+        };
+        let lease=Some(((1,2,3,4),t));
+        assert_eq!(sample(lease,&held,0,&mut gate,&mut out),[0;4]);
+        assert_eq!(sample(lease,&center,0,&mut gate,&mut out),[0;4]);
+        assert_eq!(sample(lease,&held,0,&mut gate,&mut out),[15000,7500,-4000,2000]);
+        assert_eq!(out.buttons,8);
+        assert_eq!(sample(lease,&held,1,&mut gate,&mut out),[0;4]);
+        assert_eq!(sample(lease,&held,0,&mut gate,&mut out),[0;4]);
+        sample(lease,&center,0,&mut gate,&mut out);
+        assert_eq!(sample(lease,&held,0,&mut gate,&mut out),[15000,7500,-4000,2000]);
+        assert_eq!(sample(Some(((1,2,3,5),t)),&held,0,&mut gate,&mut out),[0;4]);
+        assert_eq!(sample(None,&held,0,&mut gate,&mut out),[0;4]);
+        assert_eq!(sample(None,&held,0,&mut gate,&mut out),[0;4]);
+        sample(None,&center,0,&mut gate,&mut out);
+        assert_eq!(sample(None,&held,0,&mut gate,&mut out),[4000,2000,10000,-5000]);
+        t.right_stick.mode=NativeStickMode::Disabled;
+        let lease=Some(((1,2,3,6),t));
+        sample(lease,&center,0,&mut gate,&mut out);
+        assert_eq!(sample(lease,&held,0,&mut gate,&mut out),[0,0,-4000,2000]);
+    }
+
+    #[test]
+    fn w52_analog_radial_curve_and_deadzone_from_raw_not_double_gain() {
+        use haptics::StickResponseCurve;
+        let mut t=ScopedAxisTuning::default();
+        t.right_stick.curve=Some(StickResponseCurve::Linear);
+        t.left_stick.deadzone_pct=Some(50);
+        t.left_stick_gain_pct=200;
+        t.right_stick_gain_pct=200;
+        let cal=PadCalibration::default(); let ergo=haptics::ControllerErgonomicsProfile::default();
+        let raw=[10000,10000,23000,23000];
+        let old=VirtualPadState{lx:8000,ly:8000,rx:18000,ry:18000,..Default::default()};
+        let mut gate=StickGate::default(); let mut out=VirtualPadState::default();
+        let lease=Some(((1,1,1,1),t));
+        let mut no_dead=t;
+        no_dead.left_stick.deadzone_pct=Some(0);
+        let no_dead_lease=Some(((1,1,1,2),no_dead));
+        let apparent_center=VirtualPadState::default();
+        gate.project(no_dead_lease,[200,0,0,0],&cal,&ergo,None,0,&apparent_center,&mut out);
+        gate.project(no_dead_lease,[10000,0,0,0],&cal,&ergo,None,0,&old,&mut out);
+        assert_eq!([out.lx,out.ly],[0,0]);
+        gate.project(lease,[0;4],&cal,&ergo,None,0,&VirtualPadState::default(),&mut out);
+        gate.project(lease,raw,&cal,&ergo,None,0,&old,&mut out);
+        assert_eq!([out.lx,out.ly],[0,0]); // radial 0.431 < 0.50
+        assert_eq!([out.rx,out.ry],[32767,32767]);
+    }
+}

@@ -116,6 +116,100 @@ pub(super) fn paint_trigger_axis(p: &Painter, card: Rect, s: f32, axis: &str, av
     }
 }
 
+// Each gear expands only its own physical source. All proposals travel
+// through the same immutable native-axis CAS ticket as the legacy controls.
+use client::pads::{NativeStickMode, NativeStickSide, ScopedAxisTuning};
+use client::pads::haptics::StickResponseCurve;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StickField {
+    Mode(NativeStickSide), Deadzone(NativeStickSide), Curve(NativeStickSide),
+    Gain(NativeStickSide), InvertX(NativeStickSide), InvertY(NativeStickSide),
+}
+impl StickField {
+    pub(super) fn parameters(side: NativeStickSide) -> [Self;5] {
+        [Self::Deadzone(side),Self::Curve(side),Self::Gain(side),Self::InvertX(side),Self::InvertY(side)]
+    }
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Mode(_) => t!("Behavior"),
+            Self::Deadzone(_) => t!("Stick deadzone"),
+            Self::Curve(_) => t!("Response curve"),
+            Self::Gain(_) => t!("Sensitivity"),
+            Self::InvertX(_) => t!("Invert X"),
+            Self::InvertY(_) => t!("Invert Y"),
+        }
+    }
+    fn side(self) -> NativeStickSide {
+        match self { Self::Mode(s)|Self::Deadzone(s)|Self::Curve(s)|Self::Gain(s)|Self::InvertX(s)|Self::InvertY(s)=>s }
+    }
+    fn curve_label(curve:StickResponseCurve)->&'static str{
+        match curve{
+            StickResponseCurve::Linear=>t!("Linear"),StickResponseCurve::Relaxed=>t!("Relaxed"),
+            StickResponseCurve::Aggressive=>t!("Aggressive"),StickResponseCurve::Wide=>t!("Wide"),
+            StickResponseCurve::ExtraWide=>t!("Extra Wide"),
+        }
+    }
+    pub(super) fn current(self,t:ScopedAxisTuning)->String {
+        let side=self.side();let v=t.stick(side);
+        match self {
+            Self::Mode(_) => match v.mode{
+                NativeStickMode::Inherit=>t!("Inherit").into(),NativeStickMode::Disabled=>t!("Off").into(),
+                NativeStickMode::OtherStick=>t!("Other stick").into(),
+            },
+            Self::Deadzone(_) => v.deadzone_pct.map_or_else(||t!("Inherit").into(),|p|format!("{p}%")),
+            Self::Curve(_) => v.curve.map_or_else(||t!("Inherit").into(),|c|Self::curve_label(c).into()),
+            Self::Gain(_) => format!("{}%",t.stick_gain(side)),
+            Self::InvertX(_) => if v.invert_x{t!("On")}else{t!("Off")}.into(),
+            Self::InvertY(_) => if t.stick_invert_y(side){t!("On")}else{t!("Off")}.into(),
+        }
+    }
+    fn choices(self,t:ScopedAxisTuning)->Vec<(String,ScopedAxisTuning)> {
+        let side=self.side();
+        let mut out=Vec::new();
+        let mut push=|label:String,change:ScopedAxisTuning|{if change.valid(){out.push((label,change));}};
+        match self {
+            Self::Mode(_) => {
+                for (label,mode) in [(t!("Inherit"),NativeStickMode::Inherit),(t!("Off"),NativeStickMode::Disabled),
+                    (t!("Other stick"),NativeStickMode::OtherStick)] {
+                    let mut n=t;n.stick_mut(side).mode=mode;push(label.into(),n);
+                }
+                // A second source may already own that output. Never merge
+                // vectors or silently rewrite the other source: the pair swap
+                // is an explicitly labelled, atomic two-source proposal.
+                let mut n=t;
+                n.left_stick.mode=NativeStickMode::OtherStick;n.right_stick.mode=NativeStickMode::OtherStick;
+                push(t!("Swap sticks").into(),n);
+                let mut n=t;n.left_stick.mode=NativeStickMode::Inherit;n.right_stick.mode=NativeStickMode::Inherit;
+                push(t!("Restore both sticks").into(),n);
+            }
+            Self::Deadzone(_) => {
+                let mut n=t;n.stick_mut(side).deadzone_pct=None;push(t!("Inherit").into(),n);
+                for v in 0..=50 {let mut n=t;n.stick_mut(side).deadzone_pct=Some(v);push(format!("{v}%"),n);}
+            }
+            Self::Curve(_) => {
+                let mut n=t;n.stick_mut(side).curve=None;push(t!("Inherit").into(),n);
+                for c in StickResponseCurve::ALL{let mut n=t;n.stick_mut(side).curve=Some(c);push(Self::curve_label(c).into(),n);}
+            }
+            Self::Gain(_) => for v in 25..=200 {let mut n=t;n.set_stick_gain(side,v);push(format!("{v}%"),n);},
+            Self::InvertX(_) | Self::InvertY(_) => for inv in [false,true] {
+                let mut n=t;
+                if matches!(self,Self::InvertX(_)){n.stick_mut(side).invert_x=inv;}else{n.set_stick_invert_y(side,inv);}
+                push(if inv{t!("On")}else{t!("Off")}.into(),n);
+            },
+        }
+        out
+    }
+    pub(super) fn options(self,t:ScopedAxisTuning)->(Vec<String>,usize) {
+        let rows=self.choices(t);
+        let selected=rows.iter().position(|(_,n)|*n==t).unwrap_or(usize::MAX);
+        (rows.into_iter().map(|(label,_)|label).collect(),selected)
+    }
+    pub(super) fn next(self,t:ScopedAxisTuning,index:usize)->Option<ScopedAxisTuning> {
+        self.choices(t).get(index).map(|(_,n)|*n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +217,66 @@ mod tests {
         commit_controller_config_at, native_card, cfg_paint::ConfiguratorNavTab, Picker, View, Visit,
         ConfigReview, ReviewKind, BindingChoice, ReviewOrigin};
     use client::pads::NativeCommand;
+
+    #[test]
+    fn w52_analog_sparse_readback_real_config_cas() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("synthetic-controller-config.json");
+        let old=GameControllerConfigStore::default();
+        let mut candidate=old.clone();
+        let app=42;let mut cfg=candidate.get(app);
+        cfg.action_set_only=true;
+        let scope=serde_json::json!({"scope_version":2,"owner":76561197960265729u64,"login_epoch":7,
+            "account":1,"game":42,"choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64),
+            "copy_sha256":"b".repeat(64),"device":{"id":"sdl-fixture","backend":"SDL3",
+            "vendor":1,"product":2,"generation":7,"epoch":"fixture"}});
+        let prior=ScopedAxisTuning::default();
+        let next=StickField::Deadzone(NativeStickSide::Left).next(prior,11).unwrap();
+        assert!(client::pads::NativeAxisGroup::set(app,&mut cfg.native_axes,&scope,prior,next));
+        assert!(candidate.set(app,cfg));
+        save_controller_config_to_path(&path,&old).unwrap();
+        commit_controller_config_at(&path,&old,&candidate).unwrap();
+        let observed=read_controller_config_strict(&path).unwrap();
+        assert_eq!(observed,candidate);
+        assert_eq!(client::pads::NativeAxisGroup::desired(app,&observed.get(app).native_axes,&scope),Some(next));
+        let raw:serde_json::Value=serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry=&raw["games"]["42"];
+        assert_eq!(entry["native_axes"][0]["tuning"]["left_stick"]["deadzone_pct"],10);
+        assert!(entry["native_axes"][0]["tuning"].get("right_stick").is_none());
+        for field in ["stick_deadzone_pct","gyro_behavior","trigger_curve","back_paddles"]{assert!(entry.get(field).is_none(),"{field}");}
+        assert!(commit_controller_config_at(&path,&old,&old).is_err());
+    }
+
+    #[test]
+    fn w52_analog_stick_choices_exact_sides_and_distinct_controls() {
+        use NativeStickSide::{Left,Right};
+        let old=ScopedAxisTuning{right_stick_gain_pct:150,right_stick_invert_y:true,..Default::default()};
+        let field=StickField::Mode(Left);
+        let (labels,selected)=field.options(old);
+        assert_eq!(labels[selected],t!("Inherit"));
+        assert!(!labels.iter().any(|v|v==t!("Other stick"))); // occupied
+        let swap=field.next(old,labels.iter().position(|v|v==t!("Swap sticks")).unwrap()).unwrap();
+        assert_eq!(swap.left_stick.mode,NativeStickMode::OtherStick);
+        assert_eq!(swap.right_stick.mode,NativeStickMode::OtherStick);
+        assert_eq!(swap.right_stick_gain_pct,150);
+        let off=StickField::Mode(Right);
+        let (labels,_)=off.options(swap);
+        let only_left=off.next(swap,labels.iter().position(|v|v==t!("Off")).unwrap()).unwrap();
+        assert_eq!(only_left.left_stick,swap.left_stick);
+        assert_eq!(only_left.right_stick.mode,NativeStickMode::Disabled);
+        let edited=StickField::Deadzone(Left).next(only_left,11).unwrap();
+        assert_eq!(edited.left_stick.deadzone_pct,Some(10));
+        assert_eq!(edited.right_stick,only_left.right_stick);
+        assert_eq!(edited.right_stick_gain_pct,150);
+        assert_eq!(StickField::Deadzone(Left).next(edited,0).unwrap(),only_left);
+        assert!(StickField::Gain(Right).next(old,176).is_none());
+        for scale in [1.0,1.25,1.42,1.5] {
+            let card=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1007.0*scale,64.0*scale));
+            let controls=cfg_paint::BindingRowControlLayout::compute(card,scale);
+            assert!(card.contains_rect(controls.primary_btn) && card.contains_rect(controls.gear_btn));
+            assert!(controls.primary_btn.right() < controls.gear_btn.left());
+        }
+    }
 
     #[test]
     fn w52_stick_override_same_ten_does_not_materialize_other_inheritance() {
