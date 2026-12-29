@@ -1,7 +1,7 @@
 //! Local recording of an explicitly approved managed game surface.
 //! The transport is the private v1 compositor game stream; there is no
 //! output, desktop, window-title, portal, microphone, or default-sink fallback.
-use super::{CaptureGrant, LIVE_SEGMENT_SECS, RecordingQuality, RecordingVideo, ReplayLedger, VideoEncoder, media_command};
+use super::{CaptureGrant, HeldSurfaceFrame, LIVE_SEGMENT_SECS, RecordingQuality, RecordingVideo, ReplayLedger, VideoEncoder, media_command};
 use crate::bigpicture::system::recording_audio::{self, GameAudio, WakeFence};
 use crate::odin_sway::game_capture::{AR24, GameFrame, GameFrames, StreamStatus, XR24, open_game_frames};
 use std::{
@@ -210,6 +210,14 @@ impl FrameOrder {
             epoch!=e||seq<=s||commit<=c||pts<=p){return false;}
         self.0=Some((epoch,seq,commit,pts));true
     }
+    fn admitted_size(&mut self, baseline: Option<Spec>, spec: Spec, id: (u64, u64, u64, u64)) -> Result<usize> {
+        if !self.accept(id.0, id.1, id.2, id.3) { return Err(io::Error::other("game stream identity changed")); }
+        let size = spec.size()?;
+        if baseline.is_some_and(|initial| !initial.geometry(spec)) {
+            return Err(io::Error::other("approved game changed layout"));
+        }
+        Ok(size)
+    }
 }
 fn now_monotonic_ns()->Result<u64>{
     let mut value=libc::timespec{tv_sec:0,tv_nsec:0};
@@ -224,41 +232,19 @@ impl GameStream {
         self.0.lock().map_or(StreamStatus::Lost, |game| game.status())
     }
     fn is_live(&self) -> bool { self.status() == StreamStatus::Live }
-    fn cancel(&self) { self.0.lock().unwrap_or_else(|e| e.into_inner()).cancel(); }
+    fn can_recycle(&self, stop: &AtomicBool, wake: WakeFence) -> bool {
+        !stop.load(Ordering::Acquire) && wake.epoch_current() && self.is_live()
+    }
     fn close(&self) -> StreamStatus {
         match self.0.lock() {
             Ok(game) => game.close(),
-            Err(error) => { error.into_inner().cancel(); StreamStatus::Lost }
+            Err(error) => { error.into_inner().close(); StreamStatus::Lost }
         }
     }
     fn next_frame(&self)->Result<Option<GameFrame>>{
         self.0.lock().map_err(|_|io::Error::other("game stream unavailable"))?.next_frame(TICK)
     }
 }
-// An admitted descriptor is not automatically permission to request the next
-// one. Cancel before its RAII drop on a failed write/read/fence or cover drain;
-// only an intentionally skipped or fully delivered current frame can recycle.
-struct HeldFrame<'a> {
-    game: &'a GameStream,
-    frame: GameFrame,
-    recycle: bool,
-}
-
-impl HeldFrame<'_> {
-    fn recycle(mut self, grant: &CaptureGrant, stop: &AtomicBool, wake: WakeFence) {
-        self.recycle = !stop.load(Ordering::Acquire) && grant.valid() && wake.epoch_current();
-    }
-}
-impl std::ops::Deref for HeldFrame<'_> {
-    type Target = GameFrame;
-    fn deref(&self) -> &GameFrame { &self.frame }
-}
-impl Drop for HeldFrame<'_> {
-    fn drop(&mut self) {
-        if !self.recycle { self.game.cancel(); }
-    }
-}
-
 fn input_current(game:&GameStream,grant:&CaptureGrant,stop:&AtomicBool,pts:u64)->Result<()>{
     let status = game.status();
     if status == StreamStatus::Lost { return Err(status.frame_error()); }
@@ -1458,7 +1444,8 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     ready:&AtomicBool,grant:&CaptureGrant,wake:WakeFence)->Result<u64>{
     if !grant.valid(){return Err(cancelled());}
     wake.ensure_current()?;
-    let game=GameStream(Arc::new(Mutex::new(open_game_frames(&grant.scope)?)));
+    let frames = grant.claim_game_source(open_game_frames)?;
+    let game = GameStream(Arc::new(Mutex::new(frames)));
     let startup=Instant::now()+STARTUP;
     let mut order=FrameOrder::default();
     let mut codec=None;
@@ -1498,7 +1485,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             if let Target::Manual(p)=&target && std::fs::metadata(p).is_ok_and(|m|m.len()>=grant.budget()){break;}
             let tick=Instant::now();
             let frame=match game.next_frame(){
-                Ok(Some(frame)) => HeldFrame { game: &game, frame, recycle: false },
+                // A forced retirement cannot blindly latch Closed: it would
+                // mask a replacement before the outer finalizer checks Lost.
+                Ok(Some(frame)) => HeldSurfaceFrame::new(frame, || { game.close(); }),
                 Ok(None) => continue,
                 Err(e) => {
                     let status = game.status();
@@ -1511,12 +1500,11 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             // CLOCK_MONOTONIC PTS and frame serials can still look current
             // before the compositor processes a wake. Do not read that frame.
             wake.ensure_current()?;
-            if !order.accept(frame.epoch,frame.seq,frame.commit,frame.pts_ns){return Err(io::Error::other("game stream identity changed"));}
-            let spec=Spec::of(&frame);let size=spec.size()?;
-            if let Some(initial)=admitted && !initial.geometry(spec) {return Err(io::Error::other("approved game changed layout"));}
+            let spec = Spec::of(&frame);
+            let size = order.admitted_size(admitted, spec, (frame.epoch, frame.seq, frame.commit, frame.pts_ns))?;
             match input_current(&game,grant,&stop,frame.pts_ns) {
                 Ok(())=>{},
-                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant,&stop,wake); continue; }
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant, || game.can_recycle(&stop, wake)); continue; }
                 Err(e)=>return Err(e),
             }
             if codec.is_none(){
@@ -1524,7 +1512,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 // Do NOT redeem audio on the metadata/probe frame: negotiation
                 // can outlive that frame. First real video must independently
                 // pass epoch/order, scope, freshness and layout again.
-                frame.recycle(grant,&stop,wake);
+                frame.recycle(grant, || game.can_recycle(&stop, wake));
                 admitted=Some(spec);
                 let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
                 let plan = VideoPlan::new(video, spec)?;
@@ -1556,14 +1544,14 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             }
             pixels.resize(size,0);
             match input_current(&game,grant,&stop,frame.pts_ns){
-                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant,&stop,wake); continue; }
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant, || game.can_recycle(&stop, wake)); continue; }
                 result=>result?,
             }
             wake.ensure_current()?;
             frame.file().read_exact_at(&mut pixels,0)?; // exact immutable read-only snapshot supplied by 02
             wake.ensure_current()?;
             match input_current(&game,grant,&stop,frame.pts_ns){
-                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant,&stop,wake); continue; }
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant, || game.can_recycle(&stop, wake)); continue; }
                 result=>result?,
             }
             let captured_at=Instant::now();
@@ -1637,7 +1625,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             if let Some(ledger)=target.replay(){ledger.note_source_frame(captured_at,frame.pts_ns).map_err(io::Error::other)?;}
             clock.complete(frame.pts_ns);
             prior_ms=Some(ms);
-            frame.recycle(grant,&stop,wake);
+            frame.recycle(grant, || game.can_recycle(&stop, wake));
             last_frame=Instant::now();
             if manual_tail {break;}
             let admitted=encoder.as_mut().ok_or_else(||io::Error::other("missing video encoder"))?
@@ -2641,6 +2629,97 @@ mod tests{
             assert!(pair.video.try_wait()?.is_some());
             assert!(pair.remux.as_mut().unwrap().try_wait()?.is_some());
             assert!(capture_end(Ok(()), false, pair.report.video_written, false).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn w52_surface_rotation_fake_ffmpeg_ring_preserves_only_the_bound_30s() -> Result<()> {
+        // Same shell-backed child/receipt boundary as the Iris abort fixture.
+        // Opaque synthetic blocks, not decodable media. No device or codec.
+        let fake = r#"
+set -eu
+i=0
+while [ "$i" -lt 15 ]; do
+  name=$(printf 'ring_syn_%06d.ts' "$i")
+  dd bs=1 count=320 of="$1/$name" 2>/dev/null
+  i=$((i + 1))
+done
+dd bs=1 count=16 of=/dev/null 2>/dev/null
+IFS= read -r ready
+[ "$ready" = "close" ]
+i=0
+while [ "$i" -lt 15 ]; do
+  printf 'ring_syn_%06d.ts,%d,%d\n' "$i" "$((i * 2))" "$(((i + 1) * 2))"
+  i=$((i + 1))
+done
+cat >/dev/null
+"#;
+        for lost in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), "ring_syn_".into()));
+            let mut cmd = media_command(Path::new("/bin/sh"));
+            cmd.args(["-c", fake, "--"]).arg(dir.path()).stdin(Stdio::piped()).stderr(Stdio::null());
+            let mut children = EncodeChildren::spawn_managed(cmd, None, OutputEvidence::SegmentReceipts)?;
+            let pipe = children.take_receipt_pipe()?;
+            let read = ledger.clone();
+            let reader = thread::spawn(move || read_segment_receipts(pipe, &read));
+            let mut encoder = Encoder { children, finalized: None, receipts: Some(reader), replay: Some(ledger.clone()) };
+            let out = encoder.children.video.stdin.as_mut().unwrap();
+            let baseline = Spec { format: XR24, width: 2, height: 2, stride: 8 };
+            let pts0 = 1_000_000_000;
+            let mut order = FrameOrder::default();
+            // Probe metadata is released; its pixels are never the first encoded frame.
+            order.admitted_size(None, baseline, (7, 1, 1, pts0 - 100_000_000))?;
+            let mut expected = Vec::new();
+            let mut at = Instant::now();
+            for i in 0..=300u64 {
+                let rotated = i >= 150;
+                let spec = Spec { stride: if rotated { 12 } else { 8 }, ..baseline };
+                let corners = if rotated { [4u8, 3, 2, 1] } else { [1u8, 2, 3, 4] };
+                let pts = pts0 + i * 100_000_000;
+                let bytes = order.admitted_size(Some(baseline), spec, (7, i + 2, i + 2, pts))?;
+                let mut surface = vec![0xfa; bytes]; // distinguish row padding from content
+                for (k, tag) in corners.into_iter().enumerate() {
+                    let offset = (k / 2) * spec.stride as usize + (k % 2) * 4;
+                    surface[offset..offset + 4].fill(tag);
+                    if i < 300 { expected.extend_from_slice(&[tag; 4]); }
+                }
+                for row in frame_payload_chunks(&surface, spec.stride as usize, spec.row()?)? {
+                    out.write_all(row)?;
+                }
+                at = Instant::now();
+                ledger.note_source_frame(at, pts).map_err(io::Error::other)?;
+            }
+            out.write_all(b"close\n")?;
+            // Wait for the real CSV reader; do not race a 30s Save against
+            // an unfinished synthetic mux or rely on fixed scheduling sleeps.
+            let state = ledger.state.lock().unwrap();
+            let (state, _) = ledger.changed.wait_timeout_while(state, Duration::from_secs(8),
+                |s| s.next_seq < 15 && !s.ended && s.error.is_none()).unwrap();
+            assert_eq!((state.error, state.next_seq), (None, 15));
+            drop(state);
+            // Freeze before EOF; the last sample is the excluded half-open edge.
+            let read = ledger.admit_at(30, at).map_err(io::Error::other)?;
+            assert_eq!((read.begin, read.end), (0, 30_000));
+            if lost {
+                let err = order.admitted_size(Some(baseline), baseline, (8, 303, 303, pts0 + 30_100_000_000)).unwrap_err();
+                let result = capture_stream_result(Err(err), true, true, StreamStatus::Lost);
+                latch_capture_fault(Some(&ledger), &AtomicBool::new(true), !clean_capture_stop(&result, true), "synthetic replacement");
+                encoder.abort();
+                assert!(read.wait_closed().is_err());
+                assert!(capture_end(result, true, true, true).is_err());
+            } else {
+                let segments = read.wait_closed().map_err(io::Error::other)?;
+                assert_eq!(segments.len(), 15);
+                let mut saved = Vec::new();
+                for segment in segments { saved.extend_from_slice(&std::fs::read(segment.path)?); }
+                assert_eq!(saved, expected); // first frame, row order, padding, and excluded tail
+                let stop = capture_stream_result(Err(cancelled()), true, true, StreamStatus::Occluded);
+                capture_end(stop, true, true, encoder.finish(|| Ok(())))?;
+            }
+            assert!(encoder.children.video.try_wait()?.is_some());
+            assert!(encoder.receipts.is_none());
         }
         Ok(())
     }

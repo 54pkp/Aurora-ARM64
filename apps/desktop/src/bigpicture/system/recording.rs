@@ -50,6 +50,41 @@ pub(crate) struct RecordingSaveAdmission {
     pub expected_path: PathBuf,
     pub scope: RecordingScope,
 }
+// The descriptor's own Drop can request another producer frame. Retire the
+// original stream *before* dropping an uncredited descriptor; allow release
+// only after the caller has rechecked both authorization and source identity.
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
+struct HeldSurfaceFrame<F, R: FnOnce()> {
+    frame: F,
+    retire: Option<R>,
+}
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
+impl<F, R: FnOnce()> HeldSurfaceFrame<F, R> {
+    fn new(frame: F, retire: R) -> Self { Self { frame, retire: Some(retire) } }
+    fn recycle(self, grant: &CaptureGrant, source_current: impl FnOnce() -> bool) {
+        // Returning the fd may enqueue a new buffer request. Keep that actual
+        // Drop inside the same lease lock as revocation, not after a bool check.
+        let _ = grant.submit_if_current(|| {
+            let mut held = self;
+            if source_current() { held.retire = None; }
+            drop(held);
+            Ok(())
+        });
+        // If admission failed, dropping the uninvoked closure retires first.
+    }
+}
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
+impl<F, R: FnOnce()> std::ops::Deref for HeldSurfaceFrame<F, R> {
+    type Target = F;
+    fn deref(&self) -> &F { &self.frame }
+}
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
+impl<F, R: FnOnce()> Drop for HeldSurfaceFrame<F, R> {
+    fn drop(&mut self) {
+        if let Some(retire) = self.retire.take() { retire(); }
+    }
+}
+
 #[derive(Clone)]
 struct CaptureGrant {
     scope: RecordingScope,
@@ -83,14 +118,23 @@ impl CaptureGrant {
         audio_intent:None,
     } }
     fn valid(&self) -> bool { self.seen.lock().is_ok_and(|s| s.is_some_and(|t| t.elapsed().as_millis() <= CAPTURE_LEASE_MS as u128)) }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn submit_if_current<T>(&self, submit: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let last = self.seen.lock().map_err(|_|io::Error::other("recording lease unavailable"))?;
         if self.budget()==0 || !last.is_some_and(|t| t.elapsed().as_millis() <= CAPTURE_LEASE_MS as u128) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        // The lease lock spans ONE nonblocking first-byte write, not a frame.
+        // Keep the lock across only the nonblocking admission, never a frame
+        // read, codec probe, pipe wait or child shutdown.
         submit()
+    }
+    #[cfg(any(all(target_os = "linux", target_arch = "aarch64"), test))]
+    fn claim_game_source<T>(&self, open: impl FnOnce(&RecordingScope) -> io::Result<T>) -> io::Result<T> {
+        // The observer emits None before a replacement can reuse this scope.
+        // Serialize the single native claim with that revocation: a worker
+        // delayed since confirmation must never request even the first buffer
+        // from a new same-sized window under the old grant.
+        self.submit_if_current(|| open(&self.scope))
     }
     fn renew(&self, now: Instant) -> bool {
         let Ok(mut last) = self.seen.lock() else { return false; };
@@ -6432,6 +6476,74 @@ fn stop_child_gracefully(child: &mut std::process::Child) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w52_surface_rotation_delayed_claim_cannot_acquire_a_replacement() {
+        use super::*;
+        use std::cell::Cell;
+        let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "SYNTHETIC".into() };
+        let old = CaptureGrant::new(scope.clone(), Instant::now());
+        let window = Cell::new((7_u64, 2, 2));
+        let claims = Cell::new(0);
+        let open = |s: &RecordingScope| {
+            assert_eq!(s, &scope);
+            claims.set(claims.get() + 1);
+            Ok(window.get())
+        };
+        assert!(old.valid()); // worker already passed its outer startup check
+        old.revoke(); // mandatory None observation before a new worker
+        window.set((8, 2, 2)); // identical app, output and dimensions
+        assert_eq!(old.claim_game_source(open).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(claims.get(), 0); // never requested even the replacement's first fd
+        let fresh = CaptureGrant::new(scope.clone(), Instant::now());
+        assert_eq!(fresh.claim_game_source(open).unwrap(), (8, 2, 2));
+        assert_eq!(claims.get(), 1);
+    }
+
+    #[test]
+    fn w52_surface_rotation_retires_before_drop_and_only_recycles_under_consent() {
+        use super::*;
+        use std::cell::Cell;
+        struct Buffer<'a> {
+            live: &'a Cell<bool>,
+            releases: &'a Cell<usize>,
+            gate: &'a CaptureGrant,
+        }
+        impl Drop for Buffer<'_> {
+            fn drop(&mut self) {
+                if self.live.get() {
+                    // Mirrors the descriptor's drop-triggered request for a new frame.
+                    assert!(matches!(self.gate.seen.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                    self.releases.set(self.releases.get() + 1);
+                }
+            }
+        }
+        let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "SYNTHETIC".into() };
+        // Active source, ordinary Stop with same source, same-size replacement
+        // with or without a racing Stop, and failure before explicit recycle.
+        for (same, authorized, recycle, expected_close, expected_release) in [
+            (true, true, true, None, 1), (true, false, true, Some("closed"), 0),
+            (false, true, true, Some("lost"), 0), (false, false, true, Some("lost"), 0),
+            (false, true, false, Some("lost"), 0),
+        ] {
+            let grant = CaptureGrant::new(scope.clone(), Instant::now());
+            let live = Cell::new(true);
+            let releases = Cell::new(0);
+            let close = Cell::new(None);
+            let held = HeldSurfaceFrame::new(Buffer { live: &live, releases: &releases, gate: &grant }, || {
+                assert!(live.replace(false));
+                close.set(Some(if same { "closed" } else { "lost" }));
+            });
+            if !authorized { grant.revoke(); }
+            if recycle {
+                held.recycle(&grant, || { assert!(authorized); same });
+            } else {
+                drop(held);
+            }
+            assert_eq!(close.get(), expected_close);
+            assert_eq!(releases.get(), expected_release);
+        }
+    }
 
     #[cfg(target_os="linux")]
     #[test]
