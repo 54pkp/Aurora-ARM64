@@ -105,6 +105,36 @@ enum Load<T> {
     Failed(String),
 }
 type Shared<T> = Arc<Mutex<Load<T>>>;
+
+// The native Search grid requests one ranked, typed SearchSuggestions result.
+// Query's offset service does not accept this text; don't use it as page two.
+const NATIVE_SEARCH_LIMIT: u32 = 19;
+
+struct NativeSearchRead {
+    query: String,
+    excluded: Vec<u32>,
+    slot: Shared<store::query::SearchPage>,
+    worker: tokio::task::AbortHandle,
+    drawn: bool,
+    published: bool,
+}
+
+impl NativeSearchRead {
+    fn result(&self) -> Option<Result<store::query::SearchPage, String>> {
+        match &*self.slot.lock().unwrap() {
+            Load::Loading => None,
+            Load::Ready(page) => Some(Ok(page.clone())),
+            Load::Failed(error) => Some(Err(error.clone())),
+        }
+    }
+}
+
+impl Drop for NativeSearchRead {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct StoreShotKey {
     pub(crate) full: String,
@@ -361,8 +391,9 @@ pub struct Store {
     price_log_dirty: bool,
     cart_pending: bool,
     cart_browser: Option<Arc<()>>,
-    /// Big Picture's search, kept apart from the store page's own.
-    tv_search: Option<(String, Vec<u32>, Shared<store::query::SearchPage>)>,
+    /// AuroraDefault's search, kept apart from native Search and the Store page.
+    tv_search: Option<(String, Shared<Vec<Item>>)>,
+    native_search: Option<NativeSearchRead>,
     /// Bumped on locale reset, account switch, or offline transition so stale HTTP replies drop silently.
     fetch_epoch: Arc<AtomicU64>,
     /// Bumped when cart names, details, or content filters change.
@@ -462,6 +493,7 @@ impl Store {
             cart_pending: false,
             cart_browser: None,
             tv_search: None,
+            native_search: None,
             search: None,
             view: View::Home,
             hero: 0,
@@ -509,6 +541,7 @@ impl Store {
         self.page_filters = None;
         self.search = None;
         self.tv_search = None;
+        self.retire_native_search();
         let open = self.suggest.open;
         self.suggest.close(&mut self.bar_query);
         self.suggest = Default::default();
@@ -522,13 +555,19 @@ impl Store {
     }
 
     fn fetch<T: Send + 'static>(&self, fut: impl Future<Output = store::Result<T>> + Send + 'static) -> Shared<T> {
+        self.fetch_abortable(fut).0
+    }
+
+    fn fetch_abortable<T: Send + 'static>(
+        &self, fut: impl Future<Output = store::Result<T>> + Send + 'static,
+    ) -> (Shared<T>, tokio::task::AbortHandle) {
         let slot = Arc::new(Mutex::new(Load::Loading));
         let out = Arc::downgrade(&slot);
         let epoch_ref = self.fetch_epoch.clone();
         let epoch = epoch_ref.load(Ordering::Acquire);
         let cart_titles_rev = self.cart_titles_rev.clone();
         let ctx = self.egui.clone();
-        self.rt.spawn(async move {
+        let worker = self.rt.spawn(async move {
             let r = fut.await;
             if epoch_ref.load(Ordering::Acquire) != epoch {
                 return;
@@ -543,7 +582,7 @@ impl Store {
             cart_titles_rev.fetch_add(1, Ordering::Release);
             ctx.request_repaint();
         });
-        slot
+        (slot, worker.abort_handle())
     }
 
     /// Keep `id`'s page data; forget the game shown longest ago.
@@ -782,6 +821,7 @@ impl Store {
         self.page_starts = vec![0];
         self.page_filters = None;
         self.tv_search = None;
+        self.retire_native_search();
         self.search = None;
         let open = self.suggest.open;
         self.suggest.close(&mut self.bar_query);
@@ -840,9 +880,10 @@ impl Store {
         if self.search.as_ref().is_some_and(|(_, s)| is_loading(s)) {
             self.search = None;
         }
-        if self.tv_search.as_ref().is_some_and(|(_, _, s)| is_loading(s)) {
+        if self.tv_search.as_ref().is_some_and(|(_, s)| is_loading(s)) {
             self.tv_search = None;
         }
+        self.retire_native_search();
         if self.query.as_ref().is_some_and(|(_, _, s)| is_loading(s)) {
             self.query = None;
         }
@@ -1096,57 +1137,82 @@ impl Store {
         self.front_data()
     }
 
-    /// The native view can retire an earlier generation even when the
-    /// query text returns to the same value before debounce dispatches B.
-    /// Count and ranked items come from the same descriptor-scoped response.
+    /// A fresh visit replaces any earlier native generation, even for the
+    /// same text. One ranked response supplies both rows and any server total.
     pub(crate) fn search_for_view(&mut self, ctx: &Ctx, query: &str, fresh: bool)
         -> Option<Result<store::query::SearchPage, String>>
     {
-        // Retire immediately even when the account's country is temporarily
-        // unavailable. A later poll must not recover an old same-text slot.
+        // Do this before checking locale availability: returning to the same
+        // locale or text must not resurrect the retired request.
         if fresh {
-            self.tv_search = None;
+            self.retire_native_search();
         }
         if !self.sync_locale(ctx) {
             return None;
         }
         let excluded = self.hidden.iter().copied().collect();
-        self.search_page_for(query, excluded, fresh)
+        self.poll_native_search(query, excluded, |api, term, limit, filter| async move {
+            api.search_suggestions(&term, limit, &filter).await
+        })
     }
 
-    /// AuroraDefault's existing list-only API remains unfiltered at the HTTP
-    /// boundary; it continues to apply its own per-row visibility checks.
+    fn poll_native_search<F>(
+        &mut self, query: &str, excluded: Vec<u32>,
+        read: impl FnOnce(PlatformCatalog, String, u32, Vec<u32>) -> F,
+    ) -> Option<Result<store::query::SearchPage, String>>
+    where
+        F: Future<Output = store::Result<store::query::SearchPage>> + Send + 'static,
+    {
+        if self.native_search.as_ref().is_none_or(|current| {
+            current.query != query || current.excluded != excluded
+        }) {
+            self.retire_native_search();
+            let (slot, worker) = self.fetch_abortable(read(
+                self.api.clone(), query.to_owned(), NATIVE_SEARCH_LIMIT, excluded.clone(),
+            ));
+            self.native_search = Some(NativeSearchRead {
+                query: query.to_owned(), excluded, slot, worker, drawn: false, published: false,
+            });
+        }
+        let current = self.native_search.as_mut()?;
+        current.drawn = true;
+        let result = current.result();
+        current.published |= result.is_some();
+        result
+    }
+
+    pub(crate) fn retire_native_search(&mut self) {
+        self.native_search = None;
+    }
+
+    /// Leaving via a local result must not accept a not-yet-painted reply.
+    /// Preserve an already observed response for exact same-view Back focus.
+    pub(crate) fn retire_unpublished_native_search(&mut self) {
+        if self.native_search.as_ref().is_some_and(|read| !read.published) {
+            self.retire_native_search();
+        }
+    }
+
+    fn finish_native_search_frame(&mut self) {
+        if self.native_search.as_mut().is_some_and(|read| !std::mem::take(&mut read.drawn)) {
+            self.retire_unpublished_native_search();
+        }
+    }
+
+    /// AuroraDefault keeps the existing list-only lookup and visibility checks.
     pub(crate) fn search_for(&mut self, ctx: &Ctx, query: &str) -> Option<Result<Vec<Item>, String>> {
         if !self.sync_locale(ctx) {
             return None;
         }
-        self.search_page_for(query, Vec::new(), false)
-            .map(|page| page.map(|page| page.items))
-    }
-
-    fn search_page_for(&mut self, query: &str, excluded: Vec<u32>, fresh: bool)
-        -> Option<Result<store::query::SearchPage, String>>
-    {
-        if fresh || self.tv_search.as_ref().is_none_or(|(q, old_excluded, _)| {
-            q != query || *old_excluded != excluded
-        }) {
-            let (api, q, filter) = (self.api.clone(), query.to_string(), excluded.clone());
-            let slot = self.fetch(async move {
-                if filter.is_empty() {
-                    api.search_with_total(&q).await
-                } else {
-                    // Never downgrade an explicitly filtered search to the legacy
-                    // unfiltered endpoint. The server count must match this scope.
-                    api.search_suggestions(&q, 50, &filter).await
-                }
-            });
-            self.tv_search = Some((query.to_string(), excluded, slot));
+        if self.tv_search.as_ref().is_none_or(|(q, _)| q != query) {
+            let (api, term) = (self.api.clone(), query.to_owned());
+            self.tv_search = Some((query.to_owned(), self.fetch(async move { api.search(&term).await })));
         }
-        let (_, _, slot) = self.tv_search.as_ref()?;
+        let (_, slot) = self.tv_search.as_ref()?;
         match &*slot.lock().unwrap() {
             Load::Loading => None,
-            Load::Ready(v) => Some(Ok(v.clone())),
-            Load::Failed(e) => Some(Err(e.clone())),
+            Load::Ready(items) => Some(Ok(items.clone())),
+            Load::Failed(error) => Some(Err(error.clone())),
         }
     }
 
@@ -1497,6 +1563,7 @@ impl Extension for Store {
             self.home_platforms.attach(ids, slot);
         }
         // Registry ticks follow both desktop and Big Picture rendering.
+        self.finish_native_search_frame();
         self.tick_micro_preferences(ctx);
         self.micro_end_frame();
         if !std::mem::take(&mut self.trailer_drawn) {
@@ -1719,6 +1786,7 @@ impl Extension for Store {
                 } else {
                     self.hidden.insert(*id);
                 }
+                self.retire_native_search();
                 self.bump_cart_titles();
             }
         }
@@ -1747,6 +1815,7 @@ impl Extension for Store {
     }
 
     fn load(&mut self, data: &str) {
+        let excluded = self.hidden.clone();
         if let Ok(saved) = serde_json::from_str::<Saved>(data) {
             self.hidden = saved.hidden.into_iter().collect();
             self.set_platform_selection(PlatformSelection::from_mask(saved.platform_mask));
@@ -1758,6 +1827,9 @@ impl Extension for Store {
             self.hidden = h;
             self.set_platform_selection(PlatformSelection::default());
             self.bump_cart_titles();
+        }
+        if self.hidden != excluded {
+            self.retire_native_search();
         }
     }
 }
@@ -3426,6 +3498,7 @@ impl Store {
     pub(crate) fn bp_toggle_descriptor(&mut self, id: u32) {
         if DESCRIPTORS.iter().any(|&(allowed, _)| id == allowed) {
             if !self.hidden.remove(&id) { self.hidden.insert(id); }
+            self.retire_native_search();
             self.bump_cart_titles();
         }
     }
@@ -3593,8 +3666,8 @@ mod tests {
     use super::{View, view_arg};
 
     fn offline_store() -> (tokio::runtime::Runtime, super::Store) {
-        // The current-thread runtime is never driven. Requests must remain
-        // pending for the duration of these deterministic interleavings.
+        // No worker can run until a test explicitly drives this runtime.
+        // Tests that drive it attach synthetic futures, not transport reads.
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let store = super::Store::new(rt.handle().clone(), egui::Context::default());
         (rt, store)
@@ -3620,13 +3693,30 @@ mod tests {
         assert!(restored.bp_platform_rows().iter().all(|row| !row.2));
     }
 
+    fn poll_synthetic_search(
+        store: &mut super::Store, term: &str, excluded: Vec<u32>,
+    ) -> Option<Result<store::query::SearchPage, String>> {
+        store.poll_native_search(term, excluded, |_, _, _, _| std::future::pending())
+    }
+
+    fn synthetic_search_page(total: u64) -> store::query::SearchPage {
+        store::query::SearchPage { store_total: Some(total), ..Default::default() }
+    }
+
+    fn seed_synthetic_search(
+        store: &mut super::Store, term: &str, excluded: Vec<u32>, page: store::query::SearchPage,
+    ) -> super::Shared<store::query::SearchPage> {
+        assert!(poll_synthetic_search(store, term, excluded).is_none());
+        let read = store.native_search.as_ref().unwrap();
+        *read.slot.lock().unwrap() = super::Load::Ready(page);
+        read.slot.clone()
+    }
+
     #[test]
     fn store_platform_toggle_replaces_old_search_and_browse_scopes_even_after_rollback() {
         let (_rt, mut store) = offline_store();
         let prior_catalog = store.api.clone();
-        let prior = super::Shared::new(std::sync::Mutex::new(super::Load::Ready(
-            store::query::SearchPage { store_total: Some(81), ..Default::default() })));
-        store.tv_search = Some(("same".into(), vec![4], prior.clone()));
+        let prior = seed_synthetic_search(&mut store, "same", vec![4], synthetic_search_page(81));
         store.browse_page = 3;
         store.page_starts = vec![0, 48, 96, 144];
         store.query = Some((store.filters.clone(), 3, super::Shared::new(
@@ -3634,18 +3724,16 @@ mod tests {
         store.query_view = Some(View::Browse);
         store.bp_toggle_platform(1);
         assert!(store.api.selection.active() && !prior_catalog.selection.active());
-        assert!(store.query.is_none() && store.query_view.is_none() && store.tv_search.is_none());
+        assert!(store.query.is_none() && store.query_view.is_none() && store.native_search.is_none());
         assert_eq!(store.browse_page, 0);
         assert_eq!(store.page_starts, [0]);
-        assert!(store.search_page_for("same", vec![4], false).is_none());
-        let filtered = store.tv_search.as_ref().unwrap().2.clone();
+        assert!(poll_synthetic_search(&mut store, "same", vec![4]).is_none());
+        let filtered = store.native_search.as_ref().unwrap().slot.clone();
         store.bp_toggle_platform(1);
         assert!(!store.api.selection.active());
-        *prior.lock().unwrap() = super::Load::Ready(store::query::SearchPage {
-            store_total: Some(999), ..Default::default()
-        });
-        assert!(store.search_page_for("same", vec![4], false).is_none());
-        let back = &store.tv_search.as_ref().unwrap().2;
+        *prior.lock().unwrap() = super::Load::Ready(synthetic_search_page(999));
+        assert!(poll_synthetic_search(&mut store, "same", vec![4]).is_none());
+        let back = &store.native_search.as_ref().unwrap().slot;
         assert!(!std::sync::Arc::ptr_eq(back, &prior) && !std::sync::Arc::ptr_eq(back, &filtered));
     }
 
@@ -3653,22 +3741,19 @@ mod tests {
     fn library_search_empty_filter_does_not_starve_suggestions_and_active_filter_fails_closed() {
         let (_rt, mut store) = offline_store();
         store.hidden.clear();
-        // Start with an actual completed SearchSuggestions slot. Server totals
-        // and an explicit excluded-descriptor scope are not per-item proof.
-        let current = |excluded: Vec<u32>| {
-            let item = store::Item { app_id: 42, name: "Result".into(), price: Default::default(),
-                header: String::new(), large: None, windows: false };
-            let page = store::query::SearchPage { items: vec![item], store_total: Some(54), ..Default::default() };
-            ("portal".into(), excluded, super::Shared::new(std::sync::Mutex::new(super::Load::Ready(page))))
-        };
-        store.tv_search = Some(current(vec![]));
-        let page = store.search_page_for("portal", vec![], false).unwrap().unwrap();
-        assert_eq!(page.store_total, Some(54));
-        assert_eq!(store.shown(page.items[0].app_id), Some(true));
+        // A server total and an explicit excluded-descriptor scope do not
+        // establish each item's local visibility.
+        let item = store::Item { app_id: 42, name: "Result".into(), price: Default::default(),
+            header: String::new(), large: None, windows: false };
+        let page = store::query::SearchPage { items: vec![item], ..synthetic_search_page(54) };
+        seed_synthetic_search(&mut store, "portal", vec![], page.clone());
+        let result = poll_synthetic_search(&mut store, "portal", vec![]).unwrap().unwrap();
+        assert_eq!(result.store_total, Some(54));
+        assert_eq!(store.shown(result.items[0].app_id), Some(true));
         assert!(store.ratings_pending.is_empty() && !*store.ratings_busy.lock().unwrap());
         store.hidden.insert(3);
-        store.tv_search = Some(current(vec![3]));
-        let filtered = store.search_page_for("portal", vec![3], false).unwrap().unwrap();
+        seed_synthetic_search(&mut store, "portal", vec![3], page);
+        let filtered = poll_synthetic_search(&mut store, "portal", vec![3]).unwrap().unwrap();
         assert_eq!(store.safe(filtered.items[0].app_id), None);
         assert_eq!(store.ratings_pending, [42]);
         store.ratings.lock().unwrap().insert(42, vec![3]);
@@ -3682,24 +3767,86 @@ mod tests {
     #[test]
     fn native_search_keeps_total_and_retires_old_filter_or_query_generation() {
         let (_rt, mut store) = offline_store();
-        let page = store::query::SearchPage { store_total: Some(81), ..Default::default() };
-        let first = super::Shared::new(std::sync::Mutex::new(super::Load::Ready(page)));
-        store.tv_search = Some(("portal".into(), vec![3, 4], first.clone()));
-        assert_eq!(store.search_page_for("portal", vec![3, 4], false).unwrap().unwrap().store_total, Some(81));
+        let first = seed_synthetic_search(&mut store, "portal", vec![3, 4], synthetic_search_page(81));
+        assert_eq!(poll_synthetic_search(&mut store, "portal", vec![3, 4]).unwrap().unwrap().store_total, Some(81));
 
         // A changed descriptor scope cannot reuse the previous query's total.
-        assert!(store.search_page_for("portal", vec![4], false).is_none());
-        let (_, _, second) = store.tv_search.as_ref().unwrap();
-        assert!(!std::sync::Arc::ptr_eq(second, &first));
-        *first.lock().unwrap() = super::Load::Ready(store::query::SearchPage {
-            store_total: Some(999), ..Default::default()
-        });
-        assert!(store.search_page_for("portal", vec![4], false).is_none());
+        assert!(poll_synthetic_search(&mut store, "portal", vec![4]).is_none());
+        let second = store.native_search.as_ref().unwrap().slot.clone();
+        assert!(!std::sync::Arc::ptr_eq(&second, &first));
+        *first.lock().unwrap() = super::Load::Ready(synthetic_search_page(999));
+        assert!(poll_synthetic_search(&mut store, "portal", vec![4]).is_none());
 
         // A -> B -> A during debounce still retires an earlier same-text slot.
-        let second = store.tv_search.as_ref().unwrap().2.clone();
-        assert!(store.search_page_for("portal", vec![4], true).is_none());
-        assert!(!std::sync::Arc::ptr_eq(&second, &store.tv_search.as_ref().unwrap().2));
+        store.retire_native_search();
+        assert!(poll_synthetic_search(&mut store, "portal", vec![4]).is_none());
+        assert!(!std::sync::Arc::ptr_eq(&second, &store.native_search.as_ref().unwrap().slot));
+    }
+
+    #[test]
+    fn native_search_aborts_in_flight_edit_locale_relogin_and_exit_without_transport() {
+        use std::time::Duration;
+        for retire in [
+            super::Store::retire_native_search as fn(&mut super::Store),
+            |store| { assert!(store.sync_locale_to("ca".into())); },
+            |store| {
+                let mut state = client::State::default();
+                state.steam_id = 42;
+                state.launch_epoch = 1;
+                store.sync_detail_session(&state);
+            },
+            super::Store::retire_unpublished_native_search,
+            super::Store::finish_native_search_frame,
+        ] {
+            let (rt, mut store) = offline_store();
+            assert!(store.sync_locale_to("us".into()));
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            assert!(store.poll_native_search("portal", vec![3], |_, term, limit, excluded| async move {
+                assert_eq!((term.as_str(), limit, excluded.as_slice()), ("portal", 19, &[3][..]));
+                started_tx.send(()).unwrap();
+                reply_rx.await.map_err(|_| store::Error::OfflinePreview)
+            }).is_none());
+            rt.block_on(started_rx).unwrap();
+            store.finish_native_search_frame(); // still drawn in this frame
+            let pending = store.native_search.as_ref().unwrap();
+            let worker = pending.worker.clone();
+            let stale = pending.slot.clone();
+            retire(&mut store);
+            assert!(store.native_search.is_none());
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !worker.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                }).await.expect("retiring the slot must abort the in-flight worker");
+            });
+            assert!(reply_tx.send(synthetic_search_page(999)).is_err());
+            assert!(super::is_loading(&stale));
+            assert!(poll_synthetic_search(&mut store, "portal", vec![3]).is_none());
+        }
+    }
+
+    #[test]
+    fn native_search_outgoing_and_back_only_reuse_published_responses() {
+        let (_rt, mut store) = offline_store();
+        store.hidden.clear();
+        let old = seed_synthetic_search(&mut store, "portal", vec![], synthetic_search_page(99));
+        // The worker has answered, but the active view has not consumed the
+        // result. An outgoing frame must not retain it for later Back.
+        assert!(!store.native_search.as_ref().unwrap().published);
+        store.finish_native_search_frame();
+        store.finish_native_search_frame();
+        assert!(store.native_search.is_none());
+
+        let current = seed_synthetic_search(&mut store, "portal", vec![], synthetic_search_page(54));
+        assert!(!std::sync::Arc::ptr_eq(&current, &old));
+        assert_eq!(poll_synthetic_search(&mut store, "portal", vec![]).unwrap().unwrap().store_total, Some(54));
+        store.retire_unpublished_native_search();
+        store.finish_native_search_frame();
+        store.finish_native_search_frame();
+        assert_eq!(poll_synthetic_search(&mut store, "portal", vec![]).unwrap().unwrap().store_total, Some(54));
+        assert!(std::sync::Arc::ptr_eq(&current, &store.native_search.as_ref().unwrap().slot));
     }
 
     #[test]

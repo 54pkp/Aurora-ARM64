@@ -1893,6 +1893,8 @@ pub(in crate::bigpicture::screens) struct Entry {
     ext: SearchTabExt,
     transitioned: bool,
     editor_fenced: bool,
+    store_scope_changed: bool,
+    prepared_edit_epoch: u64,
 }
 
 impl Entry {
@@ -1953,10 +1955,11 @@ impl Entry {
                 && stamp.tab == ext.tab
                 && bp.focus.current == Some(focus_id(stamp.anchor))
         });
+        let prepared_edit_epoch = bp.query_changed.to_bits();
         let (changed, return_from_result, retained_local) = visit.sync_with_local_focus(
             owner.clone(),
             bp.query.trim(),
-            bp.query_changed.to_bits(),
+            prepared_edit_epoch,
             bp.page_since.to_bits(),
             bp.slide < 0.0,
             focused_grid.map(|stamp| stamp.anchor),
@@ -2009,6 +2012,8 @@ impl Entry {
             ext,
             transitioned,
             editor_fenced,
+            store_scope_changed: changed,
+            prepared_edit_epoch,
         }
     }
 
@@ -2063,9 +2068,21 @@ impl Entry {
         }
         let browse = browse && !forced_switch && !self.editor_fenced;
         let epoch = bp.query_changed.to_bits();
-        let store_poll_current = self.visit.store_poll(
-            &owner(bp, f), search_session(f), &query, epoch, &bp.submitted, self.editor_fenced,
-        ).is_some();
+        let active_search = bp.page() == Page::Search;
+        let live_owner = owner(bp, f);
+        let session = search_session(f);
+        if active_search && (self.store_scope_changed || self.prepared_edit_epoch != epoch
+            || self.owner != live_owner || !self.visit.session_current(session))
+        {
+            // Invalidate the provider before the debounce, including a clear
+            // to blank. A first admitted response must never recover old A on
+            // an A → B → A edit for which no B was dispatched.
+            with_store(f.app, f.actions, |st, _| st.retire_native_search());
+        }
+        let poll = self.visit.store_poll(
+            &live_owner, session, &query, epoch, &bp.submitted, self.editor_fenced,
+        ).filter(|_| active_search);
+        let store_poll_current = poll.is_some();
         let shortcut_rows = current_shortcut_rows(&self.owner, f, &query);
         // Demo intentionally has no private shortcuts. On a real account an
         // unavailable owner/provider is unknown, not a confirmed zero.
@@ -2128,11 +2145,6 @@ impl Entry {
         // 3. Poll the exact typed Store query for live counts on every tab.
         let store_rows: Option<Projection<Vec<store::Item>>> =
             if !query_empty {
-                let live_owner = owner(bp, f);
-                let session = search_session(f);
-                let poll = self.visit.store_poll(
-                    &live_owner, session, &query, epoch, &bp.submitted, self.editor_fenced,
-                );
                 // Observe the existing provider poll; never dispatch a second QA request.
                 use crate::bigpicture::qa_state::{self, SearchStoreStage as Stage};
                 let mut stage = Stage::Unavailable;
@@ -2496,7 +2508,7 @@ impl Entry {
                                 self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
                                 self.visit.remember_focus(anchor);
                                 bp.open(Page::Game(id), f.now);
-                                self.save(ui);
+                                self.save_exit(ui, f);
                                 return grid.bottom - top + 24.0 * s;
                             }
                         }
@@ -2539,7 +2551,7 @@ impl Entry {
                             {
                                 self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
                                 self.visit.remember_focus(anchor);
-                                self.save(ui);
+                                self.save_exit(ui, f);
                                 return grid.bottom - top + 24.0 * s;
                             }
                         }
@@ -2619,7 +2631,7 @@ impl Entry {
                                     Page::Chat(ChatTarget::Friend(key.steam_id))
                                 };
                                 bp.open(page, f.now);
-                                self.save(ui);
+                                self.save_exit(ui, f);
                                 return grid.bottom - top + 24.0 * s;
                             }
                         }
@@ -2645,7 +2657,7 @@ impl Entry {
                                 if self.visit.session_current(search_session(f))
                                     && open_store_more(bp, &mut self.visit, key, &current_owner, f.now) {
                                     self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
-                                    self.save(ui);
+                                    self.save_exit(ui, f);
                                     return grid.bottom - top + 24.0 * s;
                                 }
                             }
@@ -2710,7 +2722,7 @@ impl Entry {
                                 self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
                                 self.visit.remember_focus(anchor);
                                 bp.open(Page::StoreApp(store_item.app_id), f.now);
-                                self.save(ui);
+                                self.save_exit(ui, f);
                                 return grid.bottom - top + 24.0 * s;
                             }
                         }
@@ -2935,6 +2947,11 @@ impl Entry {
         }
         self.save(ui);
         y - top + 20.0 * s
+    }
+
+    fn save_exit(&self, ui: &Ui, f: &mut Frame) {
+        with_store(f.app, f.actions, |st, _| st.retire_unpublished_native_search());
+        self.save(ui);
     }
 
     fn save(&self, ui: &Ui) {
