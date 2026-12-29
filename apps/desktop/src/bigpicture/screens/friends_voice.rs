@@ -370,9 +370,18 @@ impl AdmissionAwait {
             | RoomJoinStatus::Rejected(Some(owner))) if owner == call)
     }
 
-    fn poll_room(&self) -> bool {
-        matches!(self.room_status(), Some(RoomJoinStatus::Queued | RoomJoinStatus::Preparing(_) | RoomJoinStatus::Submitted(_)))
+    fn needs_room_wake(status: Option<RoomJoinStatus>) -> bool {
+        // The sender may finish after reconciliation but before painting. Even after the
+        // timeout text appeared, a definitive result needs a fresh reconciliation frame.
+        status.is_some() && !matches!(status, Some(RoomJoinStatus::Unconfirmed(_)))
     }
+
+    fn owns_failure(status: Option<RoomJoinStatus>, call: VoiceCallScope) -> bool {
+        Self::owns_room_focus(status, call) || matches!(status,
+            Some(RoomJoinStatus::Unconfirmed(owner) | RoomJoinStatus::Retired(owner)) if owner == call)
+    }
+
+    fn poll_room(&self) -> bool { Self::needs_room_wake(self.room_status()) }
 
     fn terminal(&self, state: &State, status: Option<RoomJoinStatus>, left_locally: impl FnOnce(VoiceCallScope) -> bool) -> bool {
         if let Some(status) = status {
@@ -506,9 +515,13 @@ impl VoiceRequests {
 
     fn reconcile_presentation(&mut self, state: &State, live_room: impl Fn(VoiceRoomTicket) -> bool) {
         self.reconcile(state);
-        if self.refused_room.as_ref().is_some_and(|a| !a.target_current(state, &live_room)
-            || call_scope(state).is_some_and(|current| a.room_status() != Some(RoomJoinStatus::Rejected(Some(current))))) {
+        if self.refused_room.as_ref().is_some_and(|a|
+            call_scope(state).is_some_and(|current| a.room_status() != Some(RoomJoinStatus::Rejected(Some(current))))) {
             self.refused_room = None;
+        } else if let Some(a) = self.refused_room.as_mut() && !a.target_current(state, &live_room) {
+            // Retire the named presentation but keep enough provenance to avoid repeating
+            // this exact room's failure as an anonymous group-wide retry recommendation.
+            a.place = None;
         }
         if let Some(admission) = self.admission.as_mut()
             && !admission.target_current(state, live_room)
@@ -3280,8 +3293,16 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         panel.text(ui, t!("Voice request rejected. Check the current session and retry."), false);
     }
     if let Some(ended) = ended {
-        panel.text(ui, ended.label_after_leave(prior.and_then(|p| p.call),
-            |scope| controls.requests.leave_receipt.as_ref()?.status_for(scope)), false);
+        let call = prior.and_then(|p| p.call);
+        let leave = |scope| controls.requests.leave_receipt.as_ref()?.status_for(scope);
+        let room_reporting = call.is_some_and(|scope|
+            [controls.requests.admission.as_ref(), controls.requests.refused_room.as_ref()].into_iter().flatten()
+                .any(|a| AdmissionAwait::owns_failure(a.room_status(), scope)));
+        // Do not promote a private denial (or opaque RPC loss) into a generic "try again"
+        // for every room. The original row or the unknown-status readout below owns it.
+        if ended != EndNotice::Failed || !room_reporting || call.and_then(leave) == Some(LeaveStatus::ProcessedLocally) {
+            panel.text(ui, ended.label_after_leave(call, leave), false);
+        }
     }
     let visible_admission = controls.feedback_place().and_then(|place| controls.requests.visible_admission(
         place, state, |ticket| current_room_ticket(state, &f.app.client, ticket)));
@@ -5755,6 +5776,11 @@ mod tests {
         assert!(!AdmissionAwait::owns_room_focus(Some(RoomJoinStatus::Rejected(Some(original))),
             VoiceCallScope { generation: original.generation + 1, ..original }));
         assert!(!AdmissionAwait::owns_room_focus(Some(RoomJoinStatus::Unconfirmed(original)), original));
+        assert!(AdmissionAwait::owns_failure(Some(RoomJoinStatus::Unconfirmed(original)), original));
+        assert!(!AdmissionAwait::owns_failure(Some(RoomJoinStatus::Rejected(Some(original))),
+            VoiceCallScope { generation: original.generation + 1, ..original }));
+        assert!(AdmissionAwait::needs_room_wake(Some(RoomJoinStatus::Rejected(None))));
+        assert!(!AdmissionAwait::needs_room_wake(Some(RoomJoinStatus::Unconfirmed(original))));
         state.voice.call = None;
         state.voice_call_scope = None;
         let mut requests = VoiceRequests::default();
