@@ -2758,6 +2758,37 @@ impl RunningDrawerReturn {
             && state.phase == client::state::Phase::LoggedIn && state.launching.is_none()
             && RunningCardScope::current(state, self.scope.app) == Some(self.scope)
     }
+
+    fn recording_current(&self, bp: &BigPicture, state: &client::State, owner: Option<SteamId>) -> bool {
+        self.signed_scope_current(state) && owner == Some(self.scope.owner)
+            && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+            && !bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings)
+    }
+
+    fn open_recording_settings(&self, bp: &mut BigPicture, state: &client::State,
+        owner: Option<SteamId>, now: f64) -> bool {
+        if bp.recording_drawer_blocked() || !self.recording_current(bp, state, owner) {
+            return false;
+        }
+        // Navigation only. The Settings surface independently owns the real
+        // review/confirm/save controls, including sealed manual tickets when
+        // the covered game's running capture scope is absent.
+        bp.open_settings_at(super::settings::GAME_RECORDING, now);
+        self.child_current(bp)
+    }
+
+    fn make_menu(&self, row: Id, now: f64) -> Menu {
+        let mut menu = Menu::restored_running_card(now, self.scope, row, self.parent_focus);
+        if self.child.source_view(self.scope.app) == View::Main {
+            // Media started at the root left row. Do not open the right pane on return.
+            menu.set_view(View::Main);
+            menu.focus.current = Some(row);
+        }
+        if row == self.row {
+            (menu.scroll.pos, menu.scroll.target) = self.scroll;
+        }
+        menu
+    }
 }
 
 fn open_running_drawer_child(
@@ -2783,12 +2814,13 @@ fn open_running_drawer_child(
     };
     let key = RunningDrawerReturn::key(ui.ctx());
     ui.ctx().data_mut(|data| data.remove::<RunningDrawerReturn>(key));
-    if matches!(child, RunningDrawerChild::RecordingSettings) {
-        bp.open_settings_at(super::settings::GAME_RECORDING, f.now);
+    let opened = if matches!(child, RunningDrawerChild::RecordingSettings) {
+        origin.open_recording_settings(bp, &f.app.state, super::signed_recording_owner(f.app), f.now)
     } else {
         bp.open(child.page(app), f.now);
-    }
-    if !origin.child_current(bp) {
+        origin.child_current(bp)
+    };
+    if !opened {
         return false;
     }
     if origin.signed_scope_current(&f.app.state) {
@@ -2804,7 +2836,9 @@ fn sync_running_drawer_child_return(bp: &mut BigPicture, app: &super::SteamApp, 
     let valid = bp.active && bp.is_steam_skin() && !app.demo && !app.exiting
         && super::handoff::focused(ctx) && bp.menu.is_none() && bp.quick_access.is_none()
         && !bp.pin_modal_open() && !bp.is_lock_screen_active()
-        && origin.epochs == app.qam_identity_epochs() && origin.signed_scope_current(&app.state);
+        && origin.epochs == app.qam_identity_epochs() && origin.signed_scope_current(&app.state)
+        && (!matches!(origin.child, RunningDrawerChild::RecordingSettings)
+            || origin.recording_current(bp, &app.state, super::signed_recording_owner(app)));
     if valid && origin.child_current(bp) {
         return false;
     }
@@ -2838,15 +2872,7 @@ fn sync_running_drawer_child_return(bp: &mut BigPicture, app: &super::SteamApp, 
         let Some(row) = restore else { return false; };
         row.id
     };
-    let mut menu = Menu::restored_running_card(now, origin.scope, row, origin.parent_focus);
-    if source_view == View::Main {
-        // Media started at the root left row. Do not open the right pane on return.
-        menu.set_view(View::Main);
-        menu.focus.current = Some(row);
-    }
-    if row == origin.row {
-        (menu.scroll.pos, menu.scroll.target) = origin.scroll;
-    }
+    let menu = origin.make_menu(row, now);
     bp.surface = origin.surface;
     bp.focus.current = origin.parent_focus;
     bp.focus.by_pointer = false;
@@ -3058,6 +3084,124 @@ fn w38_running_child_return_distinguishes_the_direct_pop_from_new_navigation() {
     }
     state.launch_epoch += 1;
     assert!(!origin.signed_scope_current(&state));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_guide_recording_covered_settings_route_keeps_seal_and_review_unspent() {
+    use crate::app::client_lifecycle::{RecordingUiLifecycle, RecordingSurface};
+    use super::system::recording::{RecordingMode, RecordingScope};
+    use super::PictureSurface;
+    use steam_ui::main_menu::{MainMenuRunningGame, MainMenuTarget, build_running_game_rows};
+
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.steam_id = 101;
+    state.launch_epoch = 9;
+    state.playing = Some(42);
+    state.playing_revision = 7;
+    let scope = RunningCardScope::current(&state, 42).unwrap();
+    let identity = (scope.owner, scope.app, scope.revision);
+    let capture = RecordingScope { account: scope.owner, app_id: scope.app,
+        session: scope.revision, output: "fixture-covered-game".into() };
+    let now = std::time::Instant::now();
+
+    for surface in [PictureSurface::Launcher, PictureSurface::Drawer, PictureSurface::Pages] {
+        assert_eq!(running_recording_destination(surface, true, identity, None),
+            Some(RunningRecordingDestination::Overlay), "real live overlay still wins");
+        assert_eq!(running_recording_destination(surface, false, identity, Some(identity)),
+            Some(RunningRecordingDestination::Settings));
+        if surface != PictureSurface::Launcher {
+            for missing in [None, Some((scope.owner, 43, scope.revision)),
+                Some((102, scope.app, scope.revision)), Some((scope.owner, scope.app, 8))] {
+                assert_eq!(running_recording_destination(surface, false, identity, missing), None);
+            }
+        } else {
+            assert_eq!(running_recording_destination(surface, false, identity, None),
+                Some(RunningRecordingDestination::Settings));
+        }
+
+        // No manager is initialized and no running capture scope exists in
+        // this fixture. Only the same-game, covered UI lifecycle is observed.
+        for manual_sealed in [false, true] {
+            let mut lifecycle = RecordingUiLifecycle::default();
+            lifecycle.bind_session(Some(scope.owner), scope.login, Some(identity));
+            lifecycle.observe(&capture);
+            if manual_sealed {
+                lifecycle.remember_manual_seal(capture.clone(), 17, now);
+            } else {
+                assert!(lifecycle.review(Some(identity), RecordingMode::Manual,
+                    RecordingSurface::Settings, now));
+            }
+
+            let mut bp = BigPicture { active: true, surface, ..Default::default() };
+            let parent = bp.page();
+            let mut game = MainMenuRunningGame {
+                app_id: scope.app, name: "Fixture game".into(), icon_uri: None,
+                in_game: true, can_resume: true, notes_available: false,
+                recording_available: true, recording: None, can_switch_windows: false,
+            };
+            game.recording_available = running_recording_destination(surface, false, identity, Some(identity)).is_some();
+            let rows = build_running_game_rows(&game);
+            let row = rows.iter().find(|row| row.target == MainMenuTarget::GameRecording(scope.app)).unwrap();
+            assert!(matches!(map_main_menu_target(row.target, &state),
+                MenuAction::RunningRecording(42)));
+            let origin = RunningDrawerReturn {
+                scope, epochs: (3, 4), surface, tab: bp.tab, stack: bp.stack.clone(),
+                visit: bp.page_focus_epoch, child: RunningDrawerChild::RecordingSettings,
+                row: row.id, parent_focus: Some(menu_id("home")), scroll: (48.0, 52.0),
+            };
+            assert_eq!(origin.row, menu_id("running-recording"));
+            assert!(origin.open_recording_settings(&mut bp, &state, Some(scope.owner), 1.0));
+            assert_eq!(bp.page(), Page::Settings);
+            assert!(bp.settings.is_section(super::settings::GAME_RECORDING));
+            assert!(origin.child_current(&bp) && !origin.returned_to_source(&bp));
+            // The navigation itself must not grant capture, confirm an open
+            // review, spend the sealed manual ticket, or promote it to replay.
+            assert!(!lifecycle.awaiting_return());
+            if manual_sealed {
+                assert!(!lifecycle.has_review());
+                assert_eq!(lifecycle.sealed_manual(Some(identity), now), Some((&capture, 17)));
+                assert!(lifecycle.sealed_for_save(Some(identity), now).is_none());
+            } else {
+                assert!(lifecycle.is_reviewing(RecordingSurface::Settings));
+            }
+
+            bp.back(2.0);
+            assert_eq!(bp.page(), parent);
+            assert!(origin.returned_to_source(&bp) && origin.recording_current(&bp, &state, Some(scope.owner)));
+            let restored = origin.make_menu(row.id, 2.0);
+            assert_eq!(restored.view, View::RunningGame(scope.app));
+            assert_eq!(restored.focus.current, Some(row.id));
+            assert_eq!(restored.parent_focus, Some(menu_id("home")));
+            assert_eq!((restored.scroll.pos, restored.scroll.target), (48.0, 52.0));
+            assert!(restored.wait_pointer_up && restored.cancelled && !restored.press);
+
+            for changed in 0..5 {
+                let mut stale = state.clone();
+                match changed {
+                    0 => stale.playing = None,
+                    1 => stale.playing = Some(43),
+                    2 => stale.playing_revision += 1,
+                    3 => stale.launch_epoch += 1,
+                    _ => stale.steam_id += 1,
+                }
+                assert!(!origin.recording_current(&bp, &stale, Some(stale.steam_id)));
+            }
+            assert!(!origin.recording_current(&bp, &state, None));
+
+            // Family PIN lock is synthetic and never verified here. An
+            // apparently identical page cannot authorize a return or reopen.
+            use super::system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
+            let fixture_code = PinCode::from_digits("1234").unwrap();
+            bp.pin_controller = Some(PinLockController::from_record(PinLockRecord::with_salt(
+                &fixture_code, "abcdef0123456789", LockScreenPolicy::default())));
+            assert!(bp.is_lock_screen_active());
+            assert!(!origin.recording_current(&bp, &state, Some(scope.owner)));
+            assert!(!origin.open_recording_settings(&mut bp, &state, Some(scope.owner), 3.0));
+            assert_eq!(bp.page(), parent);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3944,26 +4088,24 @@ pub(super) fn show_with_picture_scale(
                 && id != 0 && identity.2 != 0 && f.app.state.playing == Some(id)
                 && f.app.state.launching.is_none() && !bp.recording_drawer_blocked()
             {
-                if has_running_overlay(f.app, id) {
-                    f.app.overlay.open_for_game_request(ui.ctx());
-                    f.app.overlay.open_ingame_panel(super::steam_skin_overlay::OverlayMenuItem::GameRecording, id);
-                    menu.closing = Some(now);
-                } else if bp.surface == super::PictureSurface::Launcher {
-                    if bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings) {
-                        bp.open(Page::Settings, now);
-                        ui.ctx().request_repaint();
-                        return;
+                match running_recording_destination(bp.surface, has_running_overlay(f.app, id),
+                    identity, super::recording_identity(f.app)) {
+                    Some(RunningRecordingDestination::Overlay) => {
+                        f.app.overlay.open_for_game_request(ui.ctx());
+                        f.app.overlay.open_ingame_panel(super::steam_skin_overlay::OverlayMenuItem::GameRecording, id);
+                        menu.closing = Some(now);
                     }
-                    if open_running_drawer_child(&menu, bp, ui, f, id, RunningDrawerChild::RecordingSettings) {
-                        return;
+                    Some(RunningRecordingDestination::Settings) => {
+                        if bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings) {
+                            bp.open(Page::Settings, now);
+                            ui.ctx().request_repaint();
+                            return;
+                        }
+                        if open_running_drawer_child(&menu, bp, ui, f, id, RunningDrawerChild::RecordingSettings) {
+                            return;
+                        }
                     }
-                } else if super::recording_identity(f.app) == Some(identity) {
-                    // The managed native drawer's scope-bound review remains
-                    // reachable without a live Vulkan overlay.
-                    menu.set_view(View::RunningRecording(id));
-                    menu.running_recorder.identity = Some(identity);
-                } else {
-                    f.actions.push(Action::Toast(t!("Unavailable").into()));
+                    None => f.actions.push(Action::Toast(t!("Unavailable").into())),
                 }
             }
             ui.ctx().request_repaint();
@@ -4999,6 +5141,26 @@ pub(super) fn paint_vertical_scroll_fades(
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunningRecordingDestination { Overlay, Settings }
+
+fn running_recording_destination(
+    surface: super::PictureSurface, live_overlay: bool,
+    identity: crate::app::client_lifecycle::RecordingIdentity,
+    native_identity: Option<crate::app::client_lifecycle::RecordingIdentity>,
+) -> Option<RunningRecordingDestination> {
+    if live_overlay {
+        Some(RunningRecordingDestination::Overlay)
+    } else if surface == super::PictureSurface::Launcher || native_identity == Some(identity) {
+        // Opening the native Guide fences the running capture scope even for
+        // a valid sealed ticket. Use the existing covered Settings route; it
+        // does not require a running capture or create recording authority.
+        Some(RunningRecordingDestination::Settings)
+    } else {
+        None
+    }
+}
+
 fn has_running_overlay(app: &super::SteamApp, id: AppId) -> bool {
     app.state.playing == Some(id) && app.overlay.accepts_game_request(id)
         && app.overlay.ingame.as_ref().is_some_and(|r| r.conn.app_id == id && r.is_alive())
@@ -5079,15 +5241,13 @@ fn build_main_menu_model(
         in_game: bp.in_game(),
         can_resume: running_resume_scope(state, bp.playback, bp.in_game(), app_id).is_some(),
         notes_available: !app.demo && state.steam_id != 0 && app_id != 0,
-        // The overlay, the root Settings consent page and the native drawer
-        // all navigate without granting capture. A managed native game need
-        // not have a Vulkan hook to reach its generation-scoped review.
+        // Both destinations navigate without granting capture. The native
+        // covered Settings review remains reachable without a Vulkan hook.
         recording_available: super::signed_recording_owner(app) == Some(state.steam_id)
             && app_id != 0 && state.playing_revision != 0 && state.launching.is_none()
             && !bp.recording_drawer_blocked()
-            && (has_running_overlay(app, app_id)
-                || bp.surface == super::PictureSurface::Launcher
-                || super::recording_identity(app) == Some((state.steam_id, app_id, state.playing_revision))),
+            && running_recording_destination(bp.surface, has_running_overlay(app, app_id),
+                (state.steam_id, app_id, state.playing_revision), super::recording_identity(app)).is_some(),
         recording: super::recording_identity(app)
             .filter(|launch| {
                 !app.demo

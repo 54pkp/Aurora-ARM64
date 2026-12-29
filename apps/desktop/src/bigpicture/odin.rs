@@ -3590,6 +3590,75 @@ fn has_visible_feedback_toasts(toasts: &[crate::app::Toast], main_now: f64) -> b
     toasts.iter().any(|toast| toast.until > main_now && toast.is_feedback())
 }
 
+// A feedback receipt is not a capture grant. Only the passive layer
+// admission below may ignore a self-generated recording card, and only
+// while the existing ROOT/native recording authority is live and uncovered.
+fn recording_feedback_target(app: &SteamApp, now: f64) -> Option<super::ReplayQueueTarget> {
+    // Ordinary/empty frames need neither a manager read nor a recording
+    // identity lookup. The queued-card method is the existing typed owner.
+    if !now.is_finite() || app.overlay.ingame.is_some()
+        || !app.toasts.iter().any(|toast| toast.until > now
+            && (toast.replay_feedback_key().is_some()
+                || app.bigpicture.manual_transition_toast.as_ref().is_some_and(|card|
+                    card.started && card.is_queued_card(toast))))
+    {
+        return None;
+    }
+    let target = super::replay_queue_target(app)?;
+    if !super::recording_uncovered(app, &app.bigpicture, target.scope.app_id, now) {
+        return None;
+    }
+    // Passive only: never initialize the manager or wait on its worker.
+    // active_scope already verifies the actual active capture, consent and
+    // fresh observed (account, app, session, exclusive output) lease.
+    let manager = super::RecordingManager::try_global()?.try_lock().ok()?;
+    (manager.active_scope().as_ref() == Some(&target.scope)).then_some(target)
+}
+
+fn same_recording_feedback_target<'a>(
+    before: Option<&'a super::ReplayQueueTarget>,
+    after: Option<&super::ReplayQueueTarget>,
+) -> Option<&'a super::ReplayQueueTarget> {
+    before.filter(|target| after == Some(*target))
+}
+
+// These are independent reasons to create a *new* passive layer, not a
+// filtered notification queue. Existing hook/ROOT/drawer/native renderers,
+// notification sound, expiry and verified Media navigation keep the originals.
+// A normal card (including errors, screenshots and unrelated feedback) must
+// still make the same admission decision it would without these receipts.
+fn standalone_toast_candidates(
+    toasts: &[crate::app::Toast],
+    now: f64,
+    state: &client::State,
+    target: Option<&super::ReplayQueueTarget>,
+    manual: Option<&super::ManualTransitionToast>,
+) -> (bool, bool) {
+    let target = target.filter(|target| {
+        now.is_finite() && state.online() && state.phase == client::state::Phase::LoggedIn
+            && target.scope.account == state.steam_id && target.scope.account != 0
+            && target.scope.app_id != 0 && state.playing == Some(target.scope.app_id)
+            && target.scope.session != 0 && target.scope.session == state.playing_revision
+            && !target.scope.output.is_empty() && state.launching.is_none()
+            && target.launch_epoch != 0 && target.launch_epoch == state.launch_epoch
+    });
+    let manual = target.and_then(|target| manual.filter(|card|
+        card.started && card.current(Some(&target.scope), target.launch_epoch, true, now)));
+    let mut visible = false;
+    let mut feedback = false;
+    for toast in toasts {
+        let own = target.is_some() && toast.until.is_finite() && toast.until > now
+            && (manual.is_some_and(|card| card.is_queued_card(toast))
+                || toast.replay_feedback_key().is_some_and(|key| key.native_target(state, false)));
+        if !own {
+            let item = std::slice::from_ref(toast);
+            visible |= has_visible_toasts(item, now);
+            feedback |= has_visible_feedback_toasts(item, now);
+        }
+    }
+    (visible, feedback)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_show_ingame_toast_layer(
     active: bool,
@@ -4741,7 +4810,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         else { app.toasts.retain(|t| t.until.is_finite() && t.until > notice_now); }
     }
     let toast_suppressed_for_scanout = direct_scanout_toast_suppressed();
-    let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, notice_now);
+    let early_recording_feedback = recording_feedback_target(app, main_now);
+    let (has_toasts, has_feedback_toasts) = standalone_toast_candidates(
+        &app.toasts, notice_now, &app.state, early_recording_feedback.as_ref(),
+        app.bigpicture.manual_transition_toast.as_ref());
     let game_levels = active && playing != Playback::Idle && odin_session && !probe && !app.bigpicture.odin.paused;
     if game_levels {
         main.request_repaint_after_for(Duration::from_secs(4), ViewportId::ROOT);
@@ -4769,7 +4841,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         app.bigpicture.odin.paused,
         probe,
         app.overlay.ingame.is_some(),
-        has_visible_toasts(&app.toasts, notice_now),
+        has_toasts,
         has_feedback_toasts,
         odin_session,
         toast_suppressed_for_scanout,
@@ -5045,6 +5117,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         crate::overlay::revoke_pending_screenshot();
         app.overlay.request_screenshot(); // denied intent/feedback only
     }
+    // Snapshot the live recording identity while ROOT and the native layer
+    // still have their real value. The drawing path below temporarily takes
+    // both out of app; the default replacements must never supply this proof.
+    let before_recording_feedback = recording_feedback_target(app, main_now);
     let mut bp = std::mem::take(&mut app.bigpicture);
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
@@ -5402,7 +5478,22 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             }
         }
     }
-    let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, notice_now);
+    // Input/drawer work can have revoked or replaced the scope above.
+    // Recheck using the actual ROOT/layer, as the synchronous cover fence
+    // does above. A same-batch opener is not an uncovered recording frame.
+    let after_recording_feedback = if before_recording_feedback.is_some() && !opening {
+        std::mem::swap(&mut bp.odin, &mut layer);
+        std::mem::swap(&mut app.bigpicture, &mut bp);
+        let target = recording_feedback_target(app, main_now);
+        std::mem::swap(&mut app.bigpicture, &mut bp);
+        std::mem::swap(&mut bp.odin, &mut layer);
+        target
+    } else { None };
+    let recording_feedback = same_recording_feedback_target(
+        before_recording_feedback.as_ref(), after_recording_feedback.as_ref());
+    let (has_toasts, has_feedback_toasts) = standalone_toast_candidates(
+        &app.toasts, notice_now, &app.state, recording_feedback,
+        bp.manual_transition_toast.as_ref());
     let show_hud = game_levels && layer.drawer.is_none() && bp.level_hud.alive(bp.level_hud.presentation_time(main_now));
     let show_battery = game_levels && layer.drawer.is_none() && app.native_critical_battery_remaining().is_some();
     let managed_foreground = game_levels && !opening && !layer.paused && layer.drawer.is_none()
@@ -5422,7 +5513,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             layer.paused,
             probe,
             app.overlay.ingame.is_some(),
-            has_visible_toasts(&app.toasts, notice_now),
+            has_toasts,
             has_feedback_toasts,
             odin_session,
             toast_suppressed_for_scanout,
@@ -6748,6 +6839,104 @@ mod tests {
         assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, false, false, true, false));
         assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, true, true, false, false));
         assert!(!should_show_ingame_toast_layer(false, Playback::Steam(553420), false, false, false, true, true, true, false));
+    }
+
+    #[test]
+    fn w52_recording_feedback_does_not_create_its_own_cover_or_block_next_replay() {
+        use crate::app::{ReplayFeedbackKey, Toast};
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 11;
+        state.launch_epoch = 44;
+        state.playing = Some(22);
+        state.playing_revision = 33;
+        let target = super::super::ReplayQueueTarget {
+            scope: super::super::RecordingScope {
+                account: 11, app_id: 22, session: 33, output: "synthetic-output".into(),
+            },
+            launch_epoch: 44, login_generation: 55, game_instance: 66,
+        };
+        let manual = super::super::ManualTransitionToast {
+            scope: target.scope.clone(), login_epoch: 44, started: true,
+            title: "Synthetic first frame", until: 10.0,
+        };
+        let first = Toast::feedback_for_test(manual.title, "", manual.until);
+        let saved = Toast::replay_feedback_for_test(
+            ReplayFeedbackKey::new(11, 22, 33, 44, 77), "Synthetic saved", "1500 ms", 10.0);
+        let next = Toast::replay_feedback_for_test(
+            ReplayFeedbackKey::new(11, 22, 33, 44, 78), "Synthetic saved", "1700 ms", 11.0);
+        let candidates = |items: &[Toast], now, target| standalone_toast_candidates(
+            items, now, &state, target, Some(&manual));
+        let map_layer = |(visible, feedback), scanout| should_show_ingame_toast_layer(
+            true, Playback::Steam(22), false, false, false, visible, feedback, true, scanout);
+        for items in [&[first][..], &[saved, next][..]] {
+            for scanout in [false, true] {
+                assert!(!map_layer(candidates(items, 6.0, Some(&target)), scanout));
+                // Losing the live capture scope is not permission to hide a
+                // card; the original independent passive-layer route returns.
+                assert!(map_layer(candidates(items, 6.0, None), scanout));
+            }
+            // Nothing consumes, retimes or changes the original notification.
+            assert!(items.iter().all(|item| item.until >= 10.0));
+        }
+        // A subsequent real queue edge remains admissible while the same
+        // uncovered native state and actual producer identity stay live.
+        // The existing queue rejects it once a true cover retires the scope.
+        let mut native = GameMenu::default();
+        let mut queue = super::super::ReplayQueueOwner::default();
+        queue.publish(Some(target.clone()));
+        let t0 = Instant::now();
+        let initial = queue.stamp(t0).unwrap();
+        assert!(queue.admit(&initial, Some(&target), t0));
+        let later = t0 + Duration::from_secs(2);
+        assert!(native.recording_uncovered());
+        queue.publish(Some(target.clone()));
+        let fresh = queue.stamp(later).unwrap();
+        assert!(queue.admit(&fresh, Some(&target), later));
+        let later = later + Duration::from_secs(2);
+        let obstructed = queue.stamp(later).unwrap();
+        native.paused = true;
+        assert!(!native.recording_uncovered());
+        queue.publish(None);
+        assert!(!queue.admit(&obstructed, None, later));
+        let saved = Toast::replay_feedback_for_test(
+            ReplayFeedbackKey::new(11, 22, 33, 44, 79), "Synthetic saved", "", 10.0);
+        let unrelated = Toast::feedback_for_test("Synthetic other feedback", "", 10.0);
+        assert!(map_layer(candidates(&[saved, unrelated], 6.0, Some(&target)), true));
+        let ordinary = Toast::chat_for_test("Synthetic ordinary notice", "", 10.0);
+        assert!(map_layer(candidates(&[ordinary], 6.0, Some(&target)), false));
+        let lookalike = Toast::feedback_for_test(manual.title, "", 10.1);
+        assert!(map_layer(candidates(&[lookalike], 6.0, Some(&target)), true));
+        // Expiry, a replaced owner/login/game/output or lost live scope
+        // cannot carry the pre-move exception into the post-draw decision.
+        let mut changed = target.clone();
+        changed.scope.output = "other-output".into();
+        assert!(same_recording_feedback_target(Some(&target), Some(&changed)).is_none());
+        changed = target.clone();
+        changed.login_generation += 1;
+        assert!(same_recording_feedback_target(Some(&target), Some(&changed)).is_none());
+        changed = target.clone();
+        changed.game_instance += 1;
+        assert!(same_recording_feedback_target(Some(&target), Some(&changed)).is_none());
+        assert!(same_recording_feedback_target(Some(&target), None).is_none());
+        assert_eq!(same_recording_feedback_target(Some(&target), Some(&target)), Some(&target));
+        for key in [
+            ReplayFeedbackKey::new(11, 22, 32, 44, 77),
+            ReplayFeedbackKey::new(11, 22, 33, 43, 77),
+            ReplayFeedbackKey::new(12, 22, 33, 44, 77),
+            ReplayFeedbackKey::new(11, 23, 33, 44, 77),
+        ] {
+            let stale = Toast::replay_feedback_for_test(key, "Synthetic old save", "", 10.0);
+            assert!(map_layer(candidates(&[stale], 6.0, Some(&target)), true));
+        }
+        let expired = Toast::feedback_for_test(manual.title, "", 10.0);
+        assert!(!map_layer(candidates(&[expired], 10.0, Some(&target)), true));
+        let mut closed = manual;
+        closed.started = false;
+        let stop = Toast::feedback_for_test(closed.title, "", closed.until);
+        assert_eq!(standalone_toast_candidates(&[stop], 6.0, &state, Some(&target),
+            Some(&closed)), (true, true));
     }
 
     #[test]

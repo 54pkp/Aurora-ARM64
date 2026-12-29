@@ -517,6 +517,43 @@ fn token(entry: &Registered, revision: u64) -> String {
         TOKEN_A.hash_one(identity), TOKEN_B.hash_one(identity), entry.ext)
 }
 
+// Internal, exact app-art candidates already selected by a trusted resolver.
+// These helpers neither register paths nor accept an external URI. Reuse the
+// same platform no-follow open and same-handle/path identity checks as custom
+// art, with a smaller caller-supplied bound for the album worker.
+pub(crate) fn read_verified_art_source(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    if max_bytes == 0 || max_bytes > MAX_BYTES { return None; }
+    let file = secure_open(path).ok()?;
+    let before = fingerprint(&file).ok()?;
+    if before.len > max_bytes { return None; }
+    let mut bytes = Vec::with_capacity(before.len as usize);
+    (&file).take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != before.len || fingerprint(&file).ok()? != before
+        || fingerprint(&secure_open(path).ok()?).ok()? != before
+    { return None; }
+    Some(bytes)
+}
+
+pub(crate) fn verified_art_dimensions(path: &Path, max_bytes: u64) -> Option<(u32,u32)> {
+    const HEADER_BYTES: u64 = 256 * 1024;
+    if max_bytes == 0 || max_bytes > MAX_BYTES { return None; }
+    let file = secure_open(path).ok()?;
+    let before = fingerprint(&file).ok()?;
+    if before.len > max_bytes { return None; }
+    let limit = before.len.min(HEADER_BYTES);
+    let mut header = Vec::with_capacity(limit as usize);
+    (&file).take(limit).read_to_end(&mut header).ok()?;
+    if header.len() as u64 != limit || fingerprint(&file).ok()? != before
+        || fingerprint(&secure_open(path).ok()?).ok()? != before
+    { return None; }
+    let reader = image::ImageReader::new(std::io::Cursor::new(header)).with_guessed_format().ok()?;
+    match reader.format()? {
+        image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP =>
+            reader.into_dimensions().ok(),
+        _ => None,
+    }
+}
+
 // Disk, full bytes, and decoder header validation belong to the source worker.
 // Preserve all original local-only and same-file checks on that exact handle.
 fn read_source(root: &Path, app: model::AppId, kind: &str, ext: &str, revision: u64) -> Option<Source> {

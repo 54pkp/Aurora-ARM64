@@ -674,7 +674,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
             | Event::CloudPendingOwned { .. } | Event::Wallet { .. } | Event::AccountInfo { .. }
             | Event::Licenses { .. } | Event::Wishlist(_) | Event::Cart(_)
             | Event::FollowedApps(_) | Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. }
-            | Event::Apps(_) => return Deferred,
+            | Event::Apps(_) | Event::StoreOsCoverage(_) => return Deferred,
             _ => {}
         }
     }
@@ -688,7 +688,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::GroupMessageDeleted { .. } | Event::GroupMessageReaction { .. }
         | Event::GroupJoined(_) | Event::GroupHistory { .. } => C::Group,
         Event::Friends(_) | Event::Personas(_) | Event::FamilyRunningApps { .. } => C::Presence,
-        Event::Apps(_) | Event::Licenses { .. } | Event::AppNames(_) | Event::Achievements { .. } | Event::AchievementProgress(_)
+        Event::Apps(_) | Event::StoreOsCoverage(_) | Event::Licenses { .. } | Event::AppNames(_) | Event::Achievements { .. } | Event::AchievementProgress(_)
         | Event::AchievementUnlocks { .. } | Event::Wishlist(_) | Event::Cart(_) | Event::FollowedApps(_)
         | Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. } => C::Catalog,
         Event::Wallet { .. } | Event::AccountInfo { .. } | Event::FeeRules(_) | Event::Regions(_)
@@ -1059,6 +1059,14 @@ impl ChatFontSize {
     }
 }
 
+/// Local received-media layout preference; a revision invalidates old
+/// reveal/lightbox receipts even in a viewport that missed intervening frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ChatInlinePolicy {
+    pub(crate) enabled: bool,
+    pub(crate) revision: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -1078,6 +1086,9 @@ pub struct Prefs {
     pub friends_nickname_parens: bool,
     pub qam_friends_compact: bool,
     pub(crate) chat_font_size: ChatFontSize,
+    chat_disable_inline_media: bool,
+    #[serde(skip)]
+    chat_inline_policy_revision: u64,
     pub overlay_enabled: bool,
     #[serde(default)]
     pub fps_counter: crate::builtin::settings::FpsCorner,
@@ -2068,6 +2079,21 @@ impl Prefs {
     }
 }
 
+impl Prefs {
+    pub(crate) fn chat_inline_policy(&self) -> ChatInlinePolicy {
+        ChatInlinePolicy { enabled: !self.chat_disable_inline_media, revision: self.chat_inline_policy_revision }
+    }
+
+    pub(crate) fn set_chat_inline_policy(&mut self, before: ChatInlinePolicy, enabled: bool) -> bool {
+        if self.chat_inline_policy() != before || before.enabled == enabled { return false; }
+        // Never wrap an authorization revision. At exhaustion, do not renew.
+        let Some(revision) = before.revision.checked_add(1) else { return false };
+        self.chat_disable_inline_media = !enabled;
+        self.chat_inline_policy_revision = revision;
+        true
+    }
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -2084,6 +2110,8 @@ impl Default for Prefs {
             friends_nickname_parens: false,
             qam_friends_compact: false,
             chat_font_size: ChatFontSize::default(),
+            chat_disable_inline_media: false,
+            chat_inline_policy_revision: 0,
             overlay_enabled: true,
             fps_counter: crate::builtin::settings::FpsCorner::Off,
             fps_high_contrast: false,
@@ -8024,10 +8052,23 @@ impl SteamApp {
         if !self.demo && client::store::preview_root().is_none()
             && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
         {
+            let login = if self.state.phase == client::state::Phase::LoggedIn
+                && !self.login.cancelling && self.login.signing_in.is_none() {
+                self.state.launch_epoch
+            } else { 0 };
             crate::bigpicture::system::armada_power::observe_tuning_context(
-                self.state.steam_id, self.state.playing, self.state.playing_revision,
+                self.state.steam_id, login, self.state.playing, self.state.playing_revision,
             );
         }
+    }
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(crate) fn ambient_root_foreground(&self,ctx:&egui::Context)->bool{
+        !self.hidden && !self.demo && !self.exiting && !self.confirm_exit
+            && ctx.viewport_id()==egui::ViewportId::ROOT
+            && !ctx.input(|i|i.viewport().minimized==Some(true))
+            && handoff::focused(ctx) && !self.login.cancelling && self.login.signing_in.is_none()
+            && !self.resume.as_ref().is_some_and(|m|m.has_pending())
     }
 
     pub(crate) fn qam_identity_epochs(&self) -> (u64, u64) {
@@ -10766,6 +10807,8 @@ impl eframe::App for SteamApp {
     /// (minimized or behind a fullscreen game on Wayland). This drives the
     /// in-game overlay and handles the window overlay's shortcut.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Retire previews even when ROOT is minimized and receives no paint.
+        crate::builtin::chat_render::sync_inline_policy(ctx, self.prefs.chat_inline_policy());
         // Hidden ROOT still routes queued launches and Steam links.
         self.sync_overlay_launch_preference();
         if ctx.viewport_id() == egui::ViewportId::ROOT && !self.demo && !self.exiting {
@@ -10784,6 +10827,12 @@ impl eframe::App for SteamApp {
             chrome::sync_footer_session(ctx,&mut self.bigpicture,(self.state.steam_id,login,game));
         }
         self.handle_tray(ctx, frame, &mut actions);
+        // Hidden/windowless ROOT may no longer paint. Revoke only the
+        // ambient session at this lifecycle boundary; never issue writes here.
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        if !frame.is_window_attached() || self.bigpicture.ambient_owner(self,ctx).is_none(){
+            self.bigpicture.system.retire_ambient_session();
+        }
         self.sync_header_controller_observer(ctx, frame);
         #[cfg(target_os = "linux")]
         self.reconcile_root_voice_ptt(ctx, frame.is_window_attached());
@@ -10839,6 +10888,10 @@ impl eframe::App for SteamApp {
         }
         self.apply_actions(ctx, actions);
         self.reconcile_launch_foreground(ctx, frame.is_window_attached());
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        if !frame.is_window_attached() || self.bigpicture.ambient_owner(self,ctx).is_none(){
+            self.bigpicture.system.retire_ambient_session();
+        }
         let visible = !self.hidden && frame.is_window_attached();
         let show = crate::bigpicture::poll(self, ctx, visible);
         // The poll above fills the controller queue. Give the visible countdown first
@@ -11060,6 +11113,7 @@ impl eframe::App for SteamApp {
             return;
         }
         let ctx = ui.ctx().clone();
+        crate::builtin::chat_render::sync_inline_policy(&ctx, self.prefs.chat_inline_policy());
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.quiet_game_root(&ctx) && !ctx.input(|i| i.viewport().close_requested()) {
             // Logic still drives lifecycle and independent overlay input. Do
@@ -11587,6 +11641,7 @@ impl eframe::App for SteamApp {
                 self, &ctx, toast_bottom_inset, toast_scale, toast_steam_skin, notice_rect,
             );
         }
+        crate::builtin::chat_render::sync_inline_policy(&ctx, self.prefs.chat_inline_policy());
         crate::builtin::chat_render::show_lightbox(&ctx, &self.prefs.theme);
         if !big_picture || self.bigpicture.is_windowed() {
             if signed_in || self.bigpicture.is_windowed() {
@@ -12381,6 +12436,11 @@ mod tests {
 
         super::bump_state_revs(&Event::Apps(Vec::new()), 42, &mut apps_rev, &mut pg_rev);
         assert_eq!((apps_rev, pg_rev), (1, 0));
+        let coverage=Event::StoreOsCoverage(client::StoreOsCoveragePublication{
+            owner:42,epoch:7,generation:2,turn:1,status:client::StoreOsCoverage::Incomplete});
+        super::bump_state_revs(&coverage,42,&mut apps_rev,&mut pg_rev);
+        assert_eq!((apps_rev,pg_rev),(1,0)); // only the Library coverage fingerprint changes
+
 
         super::bump_state_revs(
             &Event::PlayerGames { steam_id: 42, result: Ok(Vec::new()) },

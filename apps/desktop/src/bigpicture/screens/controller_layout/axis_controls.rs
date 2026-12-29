@@ -1,0 +1,388 @@
+//! Separate saved stick override and native trigger command/axis presentation.
+use super::{cfg_paint, paint, w, GameControllerConfig, GameControllerConfigStore, STICK_DEADZONES};
+use client::pads::{NativeActivator, NativeCommandProgram, NativeSource, NativeTarget};
+use egui::{Align2, Color32, Painter, Rect};
+use i18n::t;
+use model::AppId;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeadzoneReadback {
+    Inherited,
+    Explicit(u8),
+    Unavailable,
+}
+impl DeadzoneReadback {
+    pub(super) fn label(self) -> String {
+        match self {
+            Self::Inherited => t!("Inherit").into(),
+            Self::Explicit(pct) => format!("{pct}%"),
+            Self::Unavailable => t!("Unavailable").into(),
+        }
+    }
+    pub(super) fn selected(self) -> usize {
+        match self {
+            Self::Explicit(pct) => STICK_DEADZONES.iter().position(|v| *v == pct).unwrap_or(usize::MAX),
+            _ => usize::MAX,
+        }
+    }
+}
+
+pub(super) fn deadzone_readback(store: &GameControllerConfigStore, app: AppId) -> DeadzoneReadback {
+    if app == 0 || store.readback_failed { return DeadzoneReadback::Unavailable; }
+    let Some(cfg) = store.games.get(&app) else { return DeadzoneReadback::Inherited; };
+    match cfg.stick_deadzone_override_pct {
+        Some(pct) if pct <= 50 => DeadzoneReadback::Explicit(pct),
+        Some(_) => DeadzoneReadback::Unavailable,
+        None if cfg.action_set_only => DeadzoneReadback::Inherited,
+        // Legacy full records have always applied their clamped stored value.
+        None => DeadzoneReadback::Explicit(cfg.stick_deadzone_pct.min(50)),
+    }
+}
+
+pub(super) fn stick_deadzone_edit(
+    store: &GameControllerConfigStore, app: AppId, expected: &GameControllerConfig,
+    shown: DeadzoneReadback, pct: u8,
+) -> Option<GameControllerConfigStore> {
+    if !STICK_DEADZONES.contains(&pct) || shown == DeadzoneReadback::Unavailable
+        || deadzone_readback(store, app) != shown || store.get(app) != *expected
+    { return None; }
+    let mut cfg = expected.clone();
+    if !store.games.contains_key(&app) { cfg.action_set_only = true; }
+    // Even selecting 10% against an inherited placeholder must create the
+    // independent typed field. Do not clear the sparse record marker.
+    cfg.stick_deadzone_override_pct = Some(pct);
+    if !cfg.action_set_only { cfg.stick_deadzone_pct = pct; }
+    let mut next = store.clone();
+    next.set(app, cfg).then_some(next)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TriggerGroup {
+    pub axis: &'static str,
+    pub right: bool,
+    pub full: usize,
+    pub soft: usize,
+}
+// Display order only. NativeSource::ROWS and origin IDs are unchanged.
+pub(super) const TRIGGER_GROUPS: [TriggerGroup; 2] = [
+    TriggerGroup { axis: "RT", right: true, full: 2, soft: 3 },
+    TriggerGroup { axis: "LT", right: false, full: 0, soft: 1 },
+];
+
+pub(super) fn command_inherited_label(source: NativeSource) -> &'static str {
+    match source {
+        NativeSource::RtFull | NativeSource::RtSoft | NativeSource::LtFull | NativeSource::LtSoft => t!("Inherit"),
+        _ => source.inherited_label(),
+    }
+}
+pub(super) fn command_label(source: NativeSource, target: Option<NativeTarget>, program: Option<&NativeCommandProgram>) -> String {
+    let trigger = matches!(source, NativeSource::RtFull | NativeSource::RtSoft | NativeSource::LtFull | NativeSource::LtSoft);
+    if !trigger {
+        return program.map(|p| format!("{} ({})", t!("Commands"), p.commands.len()))
+            .unwrap_or_else(|| target.map_or_else(|| source.inherited_label(), NativeTarget::label).into());
+    }
+    if let Some(program) = program {
+        if !program.valid() { return t!("Unavailable").into(); }
+        if let [cmd] = program.commands.as_slice()
+            && cmd.activator == NativeActivator::Press && cmd.subcommands.is_empty()
+        {
+            return cmd.target.label().into();
+        }
+        return format!("{} ({})", t!("Commands"), program.commands.len());
+    }
+    match target {
+        Some(NativeTarget::Unbound) => "Unbound".into(),
+        Some(target) => target.label().into(),
+        None => t!("Inherit").into(),
+    }
+}
+
+pub(super) fn paint_trigger_axis(p: &Painter, card: Rect, s: f32, axis: &str, available: bool, ink: Color32) {
+    let controls = cfg_paint::BindingRowControlLayout::compute(card, s);
+    let pad = cfg_paint::EDITOR_CARD_PAD_CSS * s;
+    let left = Rect::from_min_max(card.left_top() + egui::vec2(pad, 0.0),
+        egui::pos2(controls.standalone_dropdown.left() - pad, card.bottom()));
+    let right = controls.standalone_dropdown;
+    let p = p.with_clip_rect(p.clip_rect().intersect(card));
+    p.rect_filled(card, paint::radius(cfg_paint::EDITOR_CARD_RADIUS_CSS*s), cfg_paint::CARD_IDLE_BG);
+    if left.is_positive() {
+        paint::line(&p.with_clip_rect(p.clip_rect().intersect(left)), left.left_center(), Align2::LEFT_CENTER,
+            t!("Analog output trigger"), w::font(16.0*s), ink, left.width());
+    }
+    let value = if available { format!("{axis} · {}", t!("Read-only")) } else { t!("Unavailable").into() };
+    if right.is_positive() {
+        paint::line(&p.with_clip_rect(p.clip_rect().intersect(right)), right.right_center(), Align2::RIGHT_CENTER,
+            &value, w::font(16.0*s), ink, right.width());
+    }
+}
+
+// Each gear expands only its own physical source. All proposals travel
+// through the same immutable native-axis CAS ticket as the legacy controls.
+use client::pads::{NativeStickMode, NativeStickSide, ScopedAxisTuning};
+use client::pads::haptics::StickResponseCurve;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StickField {
+    Mode(NativeStickSide), Deadzone(NativeStickSide), Curve(NativeStickSide),
+    Gain(NativeStickSide), InvertX(NativeStickSide), InvertY(NativeStickSide),
+}
+impl StickField {
+    pub(super) fn parameters(side: NativeStickSide) -> [Self;5] {
+        [Self::Deadzone(side),Self::Curve(side),Self::Gain(side),Self::InvertX(side),Self::InvertY(side)]
+    }
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Mode(_) => t!("Behavior"),
+            Self::Deadzone(_) => t!("Stick deadzone"),
+            Self::Curve(_) => t!("Response curve"),
+            Self::Gain(_) => t!("Sensitivity"),
+            Self::InvertX(_) => t!("Invert X"),
+            Self::InvertY(_) => t!("Invert Y"),
+        }
+    }
+    fn side(self) -> NativeStickSide {
+        match self { Self::Mode(s)|Self::Deadzone(s)|Self::Curve(s)|Self::Gain(s)|Self::InvertX(s)|Self::InvertY(s)=>s }
+    }
+    fn curve_label(curve:StickResponseCurve)->&'static str{
+        match curve{
+            StickResponseCurve::Linear=>t!("Linear"),StickResponseCurve::Relaxed=>t!("Relaxed"),
+            StickResponseCurve::Aggressive=>t!("Aggressive"),StickResponseCurve::Wide=>t!("Wide"),
+            StickResponseCurve::ExtraWide=>t!("Extra Wide"),
+        }
+    }
+    pub(super) fn current(self,t:ScopedAxisTuning)->String {
+        let side=self.side();let v=t.stick(side);
+        match self {
+            Self::Mode(_) => match v.mode{
+                NativeStickMode::Inherit=>t!("Inherit").into(),NativeStickMode::Disabled=>t!("Off").into(),
+                NativeStickMode::OtherStick=>t!("Other stick").into(),
+            },
+            Self::Deadzone(_) => v.deadzone_pct.map_or_else(||t!("Inherit").into(),|p|format!("{p}%")),
+            Self::Curve(_) => v.curve.map_or_else(||t!("Inherit").into(),|c|Self::curve_label(c).into()),
+            Self::Gain(_) => format!("{}%",t.stick_gain(side)),
+            Self::InvertX(_) => if v.invert_x{t!("On")}else{t!("Off")}.into(),
+            Self::InvertY(_) => if t.stick_invert_y(side){t!("On")}else{t!("Off")}.into(),
+        }
+    }
+    fn choices(self,t:ScopedAxisTuning)->Vec<(String,ScopedAxisTuning)> {
+        let side=self.side();
+        let mut out=Vec::new();
+        let mut push=|label:String,change:ScopedAxisTuning|{if change.valid(){out.push((label,change));}};
+        match self {
+            Self::Mode(_) => {
+                for (label,mode) in [(t!("Inherit"),NativeStickMode::Inherit),(t!("Off"),NativeStickMode::Disabled),
+                    (t!("Other stick"),NativeStickMode::OtherStick)] {
+                    let mut n=t;n.stick_mut(side).mode=mode;push(label.into(),n);
+                }
+                // A second source may already own that output. Never merge
+                // vectors or silently rewrite the other source: the pair swap
+                // is an explicitly labelled, atomic two-source proposal.
+                let mut n=t;
+                n.left_stick.mode=NativeStickMode::OtherStick;n.right_stick.mode=NativeStickMode::OtherStick;
+                push(t!("Swap sticks").into(),n);
+                let mut n=t;n.left_stick.mode=NativeStickMode::Inherit;n.right_stick.mode=NativeStickMode::Inherit;
+                push(t!("Restore both sticks").into(),n);
+            }
+            Self::Deadzone(_) => {
+                let mut n=t;n.stick_mut(side).deadzone_pct=None;push(t!("Inherit").into(),n);
+                for v in 0..=50 {let mut n=t;n.stick_mut(side).deadzone_pct=Some(v);push(format!("{v}%"),n);}
+            }
+            Self::Curve(_) => {
+                let mut n=t;n.stick_mut(side).curve=None;push(t!("Inherit").into(),n);
+                for c in StickResponseCurve::ALL{let mut n=t;n.stick_mut(side).curve=Some(c);push(Self::curve_label(c).into(),n);}
+            }
+            Self::Gain(_) => for v in 25..=200 {let mut n=t;n.set_stick_gain(side,v);push(format!("{v}%"),n);},
+            Self::InvertX(_) | Self::InvertY(_) => for inv in [false,true] {
+                let mut n=t;
+                if matches!(self,Self::InvertX(_)){n.stick_mut(side).invert_x=inv;}else{n.set_stick_invert_y(side,inv);}
+                push(if inv{t!("On")}else{t!("Off")}.into(),n);
+            },
+        }
+        out
+    }
+    pub(super) fn options(self,t:ScopedAxisTuning)->(Vec<String>,usize) {
+        let rows=self.choices(t);
+        let selected=rows.iter().position(|(_,n)|*n==t).unwrap_or(usize::MAX);
+        (rows.into_iter().map(|(label,_)|label).collect(),selected)
+    }
+    pub(super) fn next(self,t:ScopedAxisTuning,index:usize)->Option<ScopedAxisTuning> {
+        self.choices(t).get(index).map(|(_,n)|*n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{read_controller_config_strict, save_controller_config_to_path,
+        commit_controller_config_at, native_card, cfg_paint::ConfiguratorNavTab, Picker, View, Visit,
+        ConfigReview, ReviewKind, BindingChoice, ReviewOrigin};
+    use client::pads::NativeCommand;
+
+    #[test]
+    fn w52_analog_sparse_readback_real_config_cas() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("synthetic-controller-config.json");
+        let old=GameControllerConfigStore::default();
+        let mut candidate=old.clone();
+        let app=42;let mut cfg=candidate.get(app);
+        cfg.action_set_only=true;
+        let scope=serde_json::json!({"scope_version":2,"owner":76561197960265729u64,"login_epoch":7,
+            "account":1,"game":42,"choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64),
+            "copy_sha256":"b".repeat(64),"device":{"id":"sdl-fixture","backend":"SDL3",
+            "vendor":1,"product":2,"generation":7,"epoch":"fixture"}});
+        let prior=ScopedAxisTuning::default();
+        let next=StickField::Deadzone(NativeStickSide::Left).next(prior,11).unwrap();
+        assert!(client::pads::NativeAxisGroup::set(app,&mut cfg.native_axes,&scope,prior,next));
+        assert!(candidate.set(app,cfg));
+        save_controller_config_to_path(&path,&old).unwrap();
+        commit_controller_config_at(&path,&old,&candidate).unwrap();
+        let observed=read_controller_config_strict(&path).unwrap();
+        assert_eq!(observed,candidate);
+        assert_eq!(client::pads::NativeAxisGroup::desired(app,&observed.get(app).native_axes,&scope),Some(next));
+        let raw:serde_json::Value=serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry=&raw["games"]["42"];
+        assert_eq!(entry["native_axes"][0]["tuning"]["left_stick"]["deadzone_pct"],10);
+        assert!(entry["native_axes"][0]["tuning"].get("right_stick").is_none());
+        for field in ["stick_deadzone_pct","gyro_behavior","trigger_curve","back_paddles"]{assert!(entry.get(field).is_none(),"{field}");}
+        assert!(commit_controller_config_at(&path,&old,&old).is_err());
+    }
+
+    #[test]
+    fn w52_analog_stick_choices_exact_sides_and_distinct_controls() {
+        use NativeStickSide::{Left,Right};
+        let old=ScopedAxisTuning{right_stick_gain_pct:150,right_stick_invert_y:true,..Default::default()};
+        let field=StickField::Mode(Left);
+        let (labels,selected)=field.options(old);
+        assert_eq!(labels[selected],t!("Inherit"));
+        assert!(!labels.iter().any(|v|v==t!("Other stick"))); // occupied
+        let swap=field.next(old,labels.iter().position(|v|v==t!("Swap sticks")).unwrap()).unwrap();
+        assert_eq!(swap.left_stick.mode,NativeStickMode::OtherStick);
+        assert_eq!(swap.right_stick.mode,NativeStickMode::OtherStick);
+        assert_eq!(swap.right_stick_gain_pct,150);
+        let off=StickField::Mode(Right);
+        let (labels,_)=off.options(swap);
+        let only_left=off.next(swap,labels.iter().position(|v|v==t!("Off")).unwrap()).unwrap();
+        assert_eq!(only_left.left_stick,swap.left_stick);
+        assert_eq!(only_left.right_stick.mode,NativeStickMode::Disabled);
+        let edited=StickField::Deadzone(Left).next(only_left,11).unwrap();
+        assert_eq!(edited.left_stick.deadzone_pct,Some(10));
+        assert_eq!(edited.right_stick,only_left.right_stick);
+        assert_eq!(edited.right_stick_gain_pct,150);
+        assert_eq!(StickField::Deadzone(Left).next(edited,0).unwrap(),only_left);
+        assert!(StickField::Gain(Right).next(old,176).is_none());
+        for scale in [1.0,1.25,1.42,1.5] {
+            let card=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1007.0*scale,64.0*scale));
+            let controls=cfg_paint::BindingRowControlLayout::compute(card,scale);
+            assert!(card.contains_rect(controls.primary_btn) && card.contains_rect(controls.gear_btn));
+            assert!(controls.primary_btn.right() < controls.gear_btn.left());
+        }
+    }
+
+    #[test]
+    fn w52_stick_override_same_ten_does_not_materialize_other_inheritance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-controller-config.json");
+        let mut store = GameControllerConfigStore::default();
+        let mut sparse = store.get(42);
+        sparse.action_set_only = true;
+        sparse.active_action_set = 2;
+        assert!(store.set(42, sparse));
+        save_controller_config_to_path(&path, &store).unwrap();
+        assert_eq!(deadzone_readback(&store, 41), DeadzoneReadback::Inherited);
+        assert_eq!(deadzone_readback(&store, 42), DeadzoneReadback::Inherited);
+        assert_eq!(DeadzoneReadback::Inherited.selected(), usize::MAX);
+        let original = store.get(42);
+        let next = stick_deadzone_edit(&store,42,&original,DeadzoneReadback::Inherited,10).unwrap();
+        assert_ne!(next, store);
+        assert!(next.get(42).action_set_only);
+        assert_eq!(next.get(42).active_action_set,2);
+        commit_controller_config_at(&path,&store,&next).unwrap();
+        let observed = read_controller_config_strict(&path).unwrap();
+        assert_eq!(observed, next);
+        assert_eq!(deadzone_readback(&observed,42),DeadzoneReadback::Explicit(10));
+        assert_eq!(deadzone_readback(&observed,42).selected(),1);
+        assert!(stick_deadzone_edit(&observed,42,&original,DeadzoneReadback::Inherited,10).is_none());
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &raw["games"]["42"];
+        assert_eq!(entry["stick_deadzone_override_pct"],10);
+        for key in ["stick_deadzone_pct","gyro_behavior","trigger_curve","back_paddles","extended_buttons_enabled","radial_menu"] {
+            assert!(entry.get(key).is_none(),"{key}");
+        }
+        let first = stick_deadzone_edit(&observed,41,&observed.get(41),DeadzoneReadback::Inherited,10).unwrap();
+        assert!(first.get(41).action_set_only);
+        assert_eq!(deadzone_readback(&first,41),DeadzoneReadback::Explicit(10));
+        let mut legacy = first.get(43);
+        legacy.stick_deadzone_pct = 20;
+        let mut first = first;
+        first.set(43,legacy);
+        assert_eq!(deadzone_readback(&first,43),DeadzoneReadback::Explicit(20));
+        let edited=stick_deadzone_edit(&first,43,&first.get(43),DeadzoneReadback::Explicit(20),10).unwrap();
+        assert!(!edited.get(43).action_set_only);
+        assert_eq!(deadzone_readback(&edited,43),DeadzoneReadback::Explicit(10));
+        let mut unavailable=edited;
+        unavailable.readback_failed=true;
+        assert_eq!(deadzone_readback(&unavailable,43),DeadzoneReadback::Unavailable);
+        assert!(stick_deadzone_edit(&unavailable,43,&unavailable.get(43),DeadzoneReadback::Explicit(10),10).is_none());
+    }
+
+    #[test]
+    fn w52_trigger_groups_keep_sources_ordinary_commands_and_axis_geometry() {
+        let [rt,lt]=TRIGGER_GROUPS;
+        assert_eq!((rt.axis,rt.full,rt.soft),("RT",2,3));
+        assert_eq!((lt.axis,lt.full,lt.soft),("LT",0,1));
+        let tab=ConfiguratorNavTab::Triggers;
+        let visit=Visit{owner:7,game:42,opened:3};
+        let mut ids=std::collections::HashSet::new();
+        for (idx,source) in [(rt.full,NativeSource::RtFull),(rt.soft,NativeSource::RtSoft),
+            (lt.full,NativeSource::LtFull),(lt.soft,NativeSource::LtSoft)] {
+            for gear in [false,true] {
+                let (actual,origin)=native_card(tab,idx,gear).unwrap();
+                assert_eq!(actual,source);
+                assert!(ids.insert(origin.id(visit,9)));
+                let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+                    kind:ReviewKind::Native(source,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
+                    expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
+                    axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
+                }),..Default::default()};
+                assert!(picker.back());
+                assert!(picker.config_review.is_none());
+                assert_eq!(picker.config_return.unwrap().id(visit,9),origin.id(visit,9));
+            }
+        }
+        let single = |target| NativeCommandProgram{commands:vec![NativeCommand{id:1,target,
+            activator:NativeActivator::Press,subcommands:vec![]}]};
+        assert_eq!(command_label(NativeSource::RtFull,None,Some(&single(NativeTarget::A))),"A");
+        assert_eq!(command_label(NativeSource::RtSoft,Some(NativeTarget::X),None),"X");
+        assert_eq!(command_label(NativeSource::RtFull,Some(NativeTarget::Unbound),None),"Unbound");
+        assert_eq!(command_label(NativeSource::RtFull,None,None),t!("Inherit"));
+        assert_eq!(TRIGGER_GROUPS[0].axis,"RT"); // clearing click command cannot change the fixed analog projection
+        let origin=ReviewOrigin::Card(3,"drop",0);
+        let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+            kind:ReviewKind::Deadzone,origin,scope:visit,saved:BindingChoice::Auto,revision:0,
+            expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
+            axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Inherited,trigger_committed:false,
+        }),..Default::default()};
+        assert!(picker.back()); assert!(picker.config_review.is_none());
+        assert_eq!(picker.config_return.unwrap().id(visit,9),origin.id(visit,9));
+        for s in [1.0,1.42,1.5] {
+            let card=Rect::from_min_size(egui::pos2(438.0,200.0),egui::vec2(1007.0*s,64.0*s));
+            let controls=cfg_paint::BindingRowControlLayout::compute(card,s);
+            assert!(card.contains_rect(controls.primary_btn));
+            assert!(card.contains_rect(controls.gear_btn));
+            assert!(controls.primary_btn.right() <= controls.gear_btn.left());
+            assert!(card.contains_rect(controls.standalone_dropdown));
+            // Render the actual read-only continuous axis card. No synthetic
+            // dropdown face, hit target or arrow is registered by this path.
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(2500.0,1000.0))),
+                ..Default::default()
+            }, |ui| paint_trigger_axis(ui.painter(),card,s,rt.axis,true,Color32::WHITE));
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r) if r.fill == cfg_paint::CARD_IDLE_BG && r.rect == card)));
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r) if r.rect == controls.standalone_dropdown)));
+        }
+    }
+}

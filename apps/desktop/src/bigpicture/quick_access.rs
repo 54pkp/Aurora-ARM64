@@ -74,6 +74,7 @@ mod perf_status;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod hud_state;
 mod help_report;
+mod lobby_invites;
 
 const OPEN_SECS: f32 = 0.24;
 const STOP_CONFIRM_SECS: f64 = 4.0;
@@ -1710,6 +1711,7 @@ fn qam_friend_row(state: &client::State, id: SteamId) -> Option<QamFriendRow<'_>
 
 #[derive(Default)]
 struct FriendRowsCache {
+    lobby: lobby_invites::Picker,
     legacy_owner_epoch: Option<(SteamId, u64)>,
     owner_epoch: Option<(SteamId, u64)>,
     fingerprint: u64,
@@ -1995,6 +1997,7 @@ struct PendingInput {
     perf_help_back: bool,
     perf_gpu_back: bool,
     perf_battery_back: bool,
+    lobby_back: bool,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     recording_back: bool,
     // Focus-only handoff after changing tabs; never carry the A press.
@@ -3655,6 +3658,13 @@ impl QuickAccess {
     }
 
     pub fn close(&mut self, now: f64) {
+        if self.friend_cache.lobby.retire() {
+            let friends=&mut self.sections[Section::Friends.index()];
+            friends.focus.current=Some(qa_id("friends-page"));
+            friends.focus.by_pointer=false;
+            friends.scroll=Scroller::default();
+            friends.steam_manual_row=None;
+        }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
             self.native_recall = None;
@@ -4006,6 +4016,13 @@ impl QuickAccess {
     }
 
     fn leave_current_section(&mut self) {
+        if self.friend_cache.lobby.retire() {
+            let friends=&mut self.sections[Section::Friends.index()];
+            friends.focus.current=Some(qa_id("friends-page"));
+            friends.focus.by_pointer=false;
+            friends.scroll=Scroller::default();
+            friends.steam_manual_row=None;
+        }
         self.visit = self.visit.wrapping_add(1).max(1);
         self.report.leave();
         self.stop.0 = None;
@@ -4463,6 +4480,31 @@ impl QuickAccess {
                     self.pending = PendingInput { recording_back: true, block_activate: true, ..Default::default() };
                     return;
                 }
+            }
+        }
+        // The native Friends child retires its exact actor ticket on Back;
+        // shield the whole input drain, including separately queued suffixes.
+        if self.pending.lobby_back {
+            if presses.iter().any(|&(p,_)| p==Press::QuickAccess) { self.close(now); }
+            return;
+        }
+        if self.steam_mode && !self.help_active && !self.voice_active
+            && self.section==Section::Friends && self.friend_cache.lobby.is_open() {
+            if presses.iter().any(|&(p,_)| p==Press::QuickAccess) { self.close(now); return; }
+            if presses.iter().any(|&(p,_)| p==Press::B) {
+                if let Some(nav)=self.friend_cache.lobby.back() {
+                    let friends=&mut self.sections[Section::Friends.index()];
+                    friends.focus.current=Some(nav.focus);
+                    friends.focus.by_pointer=false;
+                    friends.focus.take_press();
+                    friends.focus.retire_drawer_pointer_for_repaint();
+                    friends.scroll.pos=nav.scroll;
+                    friends.scroll.target=nav.scroll;
+                    friends.steam_manual_row=None;
+                }
+                self.pending=PendingInput{lobby_back:true,block_activate:true,..Default::default()};
+                self.pending_sound=Some(Cue::Back);
+                return;
             }
         }
         if self.pending.help_back || self.pending.perf_help_back || self.pending.perf_gpu_back || self.pending.perf_battery_back {
@@ -6378,6 +6420,11 @@ fn show_with_geometry(
         (repeated, fresh)
     });
     if native_odin && repeat_confirm && !fresh_confirm { input.press = false; }
+    if input.lobby_back {
+        section.focus.retire_drawer_pointer_for_repaint();
+        input.suppress_body_actions();
+        ui.ctx().request_repaint();
+    }
     if input.preset_back || input.perf_help_back || input.perf_gpu_back || input.perf_battery_back {
         ui.ctx().request_repaint();
     }
@@ -7028,6 +7075,59 @@ fn show_with_geometry(
                 }
             }
             Section::Friends => {
+                // Only the true native in-game Steam drawer can own a lobby
+                // review; the launcher/generic Friends path is unchanged.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let lobby_resume_clear=!f.app.resume.as_ref().is_some_and(|manager| manager.has_pending());
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let lobby_resume_clear=false;
+                let lobby_scope=if native_odin && steam_skin && drawer_surface && source_active
+                    && active && rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
+                    && rows.ui.opacity()>=0.99 && !rows.ui.is_sizing_pass()
+                    && !close && !animating && modal_clear && !body_input_blocked
+                    && !editing && !native_recalling && !bluetooth_recalling && drawer.stop.0.is_none()
+                    && !f.app.demo && !f.app.exiting && logged_in && lobby_resume_clear
+                    && client::store::preview_root().is_none()
+                    && std::env::var("AURORA_ISOLATED_PROBE").as_deref()!=Ok("1")
+                    && let super::Playback::Steam(app)=bp.playback
+                {
+                    lobby_invites::Scope::from_state(&f.app.state,app,lobby_invites::Visit {
+                        drawer:drawer.instance,visit:drawer.visit,page:bp.page_focus_epoch,
+                        login,game_instance,wake:wake_epoch,viewport:rows.ui.ctx().viewport_id(),
+                    })
+                }else{None};
+                let candidates=if lobby_scope.is_some() {
+                    lobby_invite_candidates(&f.app.state,&f.app.prefs)
+                }else{Vec::new()};
+                let game=if lobby_scope.is_some() {
+                    playing.map(|id|game_name(&f.app.state,id)).unwrap_or_default()
+                }else{String::new()};
+                let neutral=!input.press && input.dir.is_none() && input.stick==0.0
+                    && !manual_scroll && rows.ui.input(|i| !i.pointer.any_down()
+                        && !i.pointer.any_pressed() && !i.pointer.any_released()
+                        && !i.key_down(egui::Key::Enter) && !i.key_down(egui::Key::Space));
+                let (lobby_owns,nav)=drawer.friend_cache.lobby.show(&mut rows,&f.app.state,
+                    &f.app.client,lobby_scope,&candidates,&game,section.scroll.pos,
+                    !input.block_activate && !manual_scroll && !repeat_confirm && !input.lobby_back,neutral);
+                if let Some(nav)=nav {
+                    rows.focus.take_press();
+                    rows.focus.retire_drawer_pointer_for_repaint();
+                    rows.focus.redirect_direction(nav.focus);
+                    section.scroll.pos=nav.scroll;
+                    section.scroll.target=nav.scroll;
+                    section.steam_manual_row=None;
+                }
+                if lobby_owns {
+                    false
+                } else if nav.is_some() || input.lobby_back {
+                    // The return frame registers the real ordinary focus
+                    // rows without allowing any old press to activate them.
+                    let was_active=rows.active;
+                    rows.active=false;
+                    let _=friend_rows(&mut rows,bp,f,&mut drawer.friend_cache,gap12);
+                    rows.active=was_active;
+                    false
+                } else {
                 if steam_skin && !f.app.demo && !f.app.exiting && !close && !animating && modal_clear {
                     if let Some(route) = qam_voice_row(&mut rows, bp, f, drawer.instance, drawer.visit,
                         &mut drawer.voice_gesture) {
@@ -7038,6 +7138,7 @@ fn show_with_geometry(
                 }
                 if voice_origin.is_some() { true }
                 else { friend_rows(&mut rows, bp, f, &mut drawer.friend_cache, gap12) }
+                }
             },
             #[cfg(target_os = "linux")]
             Section::Decky => {
@@ -16306,6 +16407,23 @@ fn qam_friend_destination(
         }
         _ => None,
     }
+}
+
+// Account-specific favorites and the existing privacy-aware current
+// presence projector, never the old unscoped favorite preference.
+fn lobby_invite_candidates(state: &client::State, prefs: &crate::app::Prefs) -> Vec<lobby_invites::Candidate> {
+    let favorites=prefs.favorite_friends_by_account.get(&state.steam_id);
+    let mut candidates:Vec<_>=state.friends.keys().filter_map(|&id|{
+        if !lobby_invites::allowed_friend(state,id) {return None;}
+        let persona=state.personas.get(&id)?;
+        let presence=crate::shell::remote_friend_presence(state,persona);
+        Some(lobby_invites::Candidate{id,
+            name:super::steam_skin_views::friend_display_name(persona,true,prefs.friends_nickname_parens),
+            presence:presence.text(state,persona),online:presence.online(),
+            favorite:favorites.is_some_and(|ids|ids.contains(&id))})
+    }).collect();
+    candidates.sort_by_cached_key(|a|(a.name.to_lowercase(),a.id));
+    candidates
 }
 
 fn steam_friend_rows(

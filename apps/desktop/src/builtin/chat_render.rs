@@ -40,6 +40,7 @@ impl std::fmt::Debug for GroupPreviewScope {
 pub(super) struct GroupPreviewVisit {
     scope: GroupPreviewScope,
     generation: u64,
+    policy: Option<crate::app::ChatInlinePolicy>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +53,7 @@ struct GroupMediaWitness {
 struct GroupPreviewState {
     visit: Option<GroupPreviewVisit>,
     generation: u64,
+    policy: Option<crate::app::ChatInlinePolicy>,
     paint: Option<(u64, u64)>,
     presented: HashSet<(egui::Id, String)>,
     revealed: HashSet<(egui::Id, String)>,
@@ -66,7 +68,7 @@ impl GroupPreviewState {
             self.visit = None;
             if let Some(scope) = scope && let Some(generation) = self.generation.checked_add(1) {
                 self.generation = generation;
-                self.visit = Some(GroupPreviewVisit { scope, generation });
+                self.visit = Some(GroupPreviewVisit { scope, generation, policy: self.policy });
             }
         }
         if self.paint != Some((frame, pass)) { self.presented.clear(); }
@@ -94,12 +96,38 @@ pub(super) fn observe_group_preview(ctx: &egui::Context, scope: Option<GroupPrev
     let (frame, pass) = preview_paint(ctx);
     let scope = scope.filter(|s| s.viewport == viewport && s.owner != 0 && s.login != 0
         && s.group != 0 && s.room != 0);
+    observe_preview_scope(ctx, scope, key, frame, pass)
+}
+
+/// Direct conversations occupy the same viewport lease but never use a
+/// nonzero group ID. This prevents a same-URL reveal crossing into a room.
+pub(super) fn observe_direct_preview(ctx: &egui::Context, owner: u64, login: u64, peer: u64,
+    current: bool) -> Option<GroupPreviewVisit> {
+    let viewport = ctx.viewport_id();
+    let (frame, pass) = preview_paint(ctx);
+    let scope = (current && owner != 0 && login != 0 && peer != 0 && peer != owner)
+        .then_some(GroupPreviewScope { owner, login, group: 0, room: peer, viewport });
+    observe_preview_scope(ctx, scope, group_preview_key(viewport), frame, pass)
+}
+
+fn observe_preview_scope(ctx: &egui::Context, scope: Option<GroupPreviewScope>,
+    key: egui::Id, frame: u64, pass: u64) -> Option<GroupPreviewVisit>
+{
+    let policy = inline_policy(ctx);
     ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<GroupPreviewState>(key).observe(scope, frame, pass)
+        let state = d.get_temp_mut_or_default::<GroupPreviewState>(key);
+        if state.policy != policy {
+            state.visit = None;
+            state.presented.clear();
+            state.revealed.clear();
+            state.policy = policy;
+        }
+        state.observe(scope, frame, pass)
     })
 }
 
 fn present_group_image(ctx: &egui::Context, witness: GroupMediaWitness, url: &str) -> bool {
+    if !inline_enabled(ctx) { return false; }
     let key = group_preview_key(ctx.viewport_id());
     let paint = preview_paint(ctx);
     ctx.data_mut(|d| {
@@ -111,12 +139,14 @@ fn present_group_image(ctx: &egui::Context, witness: GroupMediaWitness, url: &st
 }
 
 fn group_image_current(ctx: &egui::Context, witness: GroupMediaWitness, url: &str) -> bool {
+    if !inline_enabled(ctx) { return false; }
     let key = group_preview_key(ctx.viewport_id());
     let paint = preview_paint(ctx);
     ctx.data_mut(|d| d.get_temp_mut_or_default::<GroupPreviewState>(key).current(witness, paint, url))
 }
 
 fn reveal_group_image(ctx: &egui::Context, witness: GroupMediaWitness, url: &str) {
+    if !inline_enabled(ctx) { return; }
     let key = group_preview_key(ctx.viewport_id());
     let paint = preview_paint(ctx);
     ctx.data_mut(|d| {
@@ -157,7 +187,34 @@ fn lightbox_id(viewport: egui::ViewportId) -> egui::Id {
 }
 
 fn revealed_id() -> egui::Id {
+    // Remove old unscoped consent from a previously painted context.
     egui::Id::unique("aurora_chat_revealed_images")
+}
+
+fn inline_policy_id() -> egui::Id {
+    egui::Id::unique("aurora_chat_inline_policy")
+}
+
+fn inline_policy(ctx: &egui::Context) -> Option<crate::app::ChatInlinePolicy> {
+    ctx.data(|d| d.get_temp(inline_policy_id()))
+}
+
+/// Called with actual current preferences before each ROOT, detached and
+/// overlay paint. Revision changes also retire hidden viewports which
+/// skipped the disabled frame; no old lightbox or consent can revive.
+pub(crate) fn sync_inline_policy(ctx: &egui::Context, policy: crate::app::ChatInlinePolicy) {
+    ctx.data_mut(|d| {
+        if d.get_temp::<crate::app::ChatInlinePolicy>(inline_policy_id()) != Some(policy) {
+            d.remove_by_type::<Option<ChatLightbox>>();
+            d.remove_by_type::<GroupPreviewState>();
+            d.remove::<HashSet<String>>(revealed_id());
+            d.insert_temp(inline_policy_id(), policy);
+        }
+    });
+}
+
+fn inline_enabled(ctx: &egui::Context) -> bool {
+    inline_policy(ctx).is_some_and(|policy| policy.enabled)
 }
 
 pub(crate) fn clear_account_ui(ctx: &egui::Context) {
@@ -321,13 +378,14 @@ pub fn collect_urls(text: &str, media: &[ChatMedia]) -> Vec<String> {
     urls
 }
 
+#[cfg(test)]
 fn open_lightbox(ctx: &egui::Context, url: String, label: Option<String>) {
     let id = lightbox_id(ctx.viewport_id());
     ctx.data_mut(|d| d.insert_temp(id, Some(ChatLightbox { url, label, group: None })));
 }
 
 fn open_group_lightbox(ctx: &egui::Context, witness: GroupMediaWitness, url: String, label: Option<String>) {
-    if group_image_current(ctx, witness, &url) {
+    if inline_enabled(ctx) && group_image_current(ctx, witness, &url) {
         let id = lightbox_id(ctx.viewport_id());
         ctx.data_mut(|d| d.insert_temp(id, Some(ChatLightbox { url, label, group: Some(witness) })));
     }
@@ -504,23 +562,22 @@ pub fn context_menu_items(ui: &mut Ui, _t: &Theme, text: &str, media: &[ChatMedi
 
 /// Render inline media previews (trusted images, click-to-load external images,
 /// YouTube video cards, and masked `[url=...]` link chips) below message text.
-pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
-    render_media_with_scope(ui, t, text, media, None);
+pub(super) fn render_direct_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia],
+    visit: Option<GroupPreviewVisit>, message: egui::Id)
+{
+    render_media_with_scope(ui, t, text, media, visit.map(|visit| GroupMediaWitness { visit, message }));
 }
 
 pub(super) fn render_group_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia],
-    visit: GroupPreviewVisit, message: egui::Id) {
-    render_media_with_scope(ui, t, text, media, Some(GroupMediaWitness { visit, message }));
+    visit: Option<GroupPreviewVisit>, message: egui::Id, live: bool) {
+    render_media_with_scope(ui, t, text, media, visit.filter(|_| live).map(|visit| GroupMediaWitness { visit, message }));
 }
 
 fn render_media_with_scope(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia], group: Option<GroupMediaWitness>) {
     if media.is_empty() {
         return;
     }
-    let revealed = ui
-        .ctx()
-        .data(|d| d.get_temp::<HashSet<String>>(revealed_id()))
-        .unwrap_or_default();
+    let enabled = inline_enabled(ui.ctx());
     let ppp = ui.ctx().pixels_per_point();
 
     for m in media {
@@ -534,15 +591,16 @@ fn render_media_with_scope(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedi
             // an Image. Do not let that stale classification enter HTTP/lightbox.
             ChatMediaKind::Image if model::chat::is_sticker_resource_url(&m.url) => {},
             ChatMediaKind::Image => {
-                ui.add_space(4.0);
-                let revealed_here = if let Some(witness) = group {
-                    present_group_image(ui.ctx(), witness, &m.url)
-                } else {
-                    revealed.contains(&m.url)
-                };
-                if group.is_some_and(|witness| !group_image_current(ui.ctx(), witness, &m.url)) {
+                // No loader, preview or reveal affordance on disabled or
+                // unbound visits. Only the existing validated link action.
+                if !enabled || group.is_none() {
+                    media_link_fallback(ui, t, m);
                     continue;
                 }
+                let witness = group.expect("checked visit");
+                ui.add_space(4.0);
+                let revealed_here = present_group_image(ui.ctx(), witness, &m.url);
+                if !group_image_current(ui.ctx(), witness, &m.url) { continue; }
                 if m.trusted || revealed_here {
                     let width = ui.available_width().clamp(1.0, 320.0);
                     let sized = sized_images::inline_url(&m.url, width, 240.0, ppp);
@@ -553,11 +611,7 @@ fn render_media_with_scope(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedi
                         .on_hover_text(&m.url)
                         .clicked();
                     if clicked {
-                        if let Some(witness) = group {
-                            open_group_lightbox(ui.ctx(), witness, m.url.clone(), m.label.clone());
-                        } else {
-                            open_lightbox(ui.ctx(), m.url.clone(), m.label.clone());
-                        }
+                        open_group_lightbox(ui.ctx(), witness, m.url.clone(), m.label.clone());
                     }
                     media_context_menu(r, &m.url);
                 } else {
@@ -578,14 +632,8 @@ fn render_media_with_scope(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedi
                                     ui.add(egui::Label::new(w::text_medium(host, 13.0, t.text)).truncate());
                                     ui.horizontal_wrapped(|ui| {
                                         if w::button(ui, t, None, t!("Load image"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                            if let Some(witness) = group {
+                                            if inline_enabled(ui.ctx()) {
                                                 reveal_group_image(ui.ctx(), witness, &m.url);
-                                            } else {
-                                                ui.ctx().data_mut(|d| {
-                                                    let mut set = d.get_temp::<HashSet<String>>(revealed_id()).unwrap_or_default();
-                                                    set.insert(m.url.clone());
-                                                    d.insert_temp(revealed_id(), set);
-                                                });
                                             }
                                         }
                                         if w::button(ui, t, Some(icons::EXTERNAL), t!("Open in browser"), w::Kind::Ghost, w::Size::Sm).clicked() {
@@ -598,6 +646,16 @@ fn render_media_with_scope(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedi
                 }
             }
             ChatMediaKind::Video => {
+                // Preserve the original supported video host/ID admission.
+                let Some(video_id) = model::chat::youtube_id_from_url(&m.url) else { continue };
+                if links::valid_youtube_id(&video_id).is_none() { continue; }
+                if !enabled || group.is_none() {
+                    media_link_fallback(ui, t, m);
+                    continue;
+                }
+                let witness = group.expect("checked visit");
+                present_group_image(ui.ctx(), witness, &m.url);
+                if !group_image_current(ui.ctx(), witness, &m.url) { continue; }
                 if let Some(id) = model::chat::youtube_id_from_url(&m.url) {
                     if links::valid_youtube_id(&id).is_some() {
                         ui.add_space(4.0);
@@ -657,7 +715,30 @@ fn render_media_with_scope(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedi
     }
 }
 
+fn media_link_fallback(ui: &mut Ui, t: &Theme, media: &ChatMedia) {
+    if links::validate_http_url(&media.url).is_none() { return; }
+    ui.add_space(3.0);
+    let label = media.label.as_deref().map(clean_inline_label)
+        .filter(|s| !s.is_empty()).unwrap_or_else(|| short_url_label(&media.url));
+    ui.horizontal_wrapped(|ui| {
+        let response = ui.add(egui::Label::new(w::text(format!("{}  {label}", icons::LINK), 12.5, t.accent))
+            .wrap().sense(Sense::click()))
+            .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&media.url);
+        if response.clicked() {
+            if media.kind == ChatMediaKind::Video
+                && let Some(id) = model::chat::youtube_id_from_url(&media.url)
+                && links::valid_youtube_id(&id).is_some() {
+                links::open_youtube(&id);
+            } else {
+                links::open_http(&media.url);
+            }
+        }
+        media_context_menu(response, &media.url);
+    });
+}
+
 pub(super) fn lightbox_open(ctx: &egui::Context) -> bool {
+    if !inline_enabled(ctx) { return false; }
     let id = lightbox_id(ctx.viewport_id());
     ctx.data(|d| d.get_temp::<Option<ChatLightbox>>(id)).flatten()
         .is_some_and(|lb| lb.group.is_none_or(|witness| group_image_current(ctx, witness, &lb.url)))
@@ -674,6 +755,10 @@ fn lightbox_card_size(screen: egui::Vec2) -> egui::Vec2 {
 /// Render the active chat image lightbox, if one was opened in this viewport context.
 pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
     let id = lightbox_id(ctx.viewport_id());
+    if !inline_enabled(ctx) {
+        ctx.data_mut(|d| d.remove::<Option<ChatLightbox>>(id));
+        return;
+    }
     let Some(lb) = ctx
         .data(|d| d.get_temp::<Option<ChatLightbox>>(id))
         .flatten()
@@ -826,6 +911,7 @@ mod tests {
         let scope = GroupPreviewScope {owner: 7, login: 9, group: 42, room: 2, viewport: egui::ViewportId::ROOT};
         let url = "https://example.invalid/group-fixture.png";
         let mut out = ctx.run_ui(Default::default(), |ui| {
+            sync_inline_policy(ui.ctx(), crate::app::Prefs::default().chat_inline_policy());
             let visit = observe_group_preview(ui.ctx(), Some(scope)).unwrap();
             let witness = GroupMediaWitness {visit, message: egui::Id::new("fixture-msg")};
             assert!(!present_group_image(ui.ctx(), witness, url));
@@ -842,6 +928,161 @@ mod tests {
             show_lightbox(ui.ctx(), &t);
             assert!(!lightbox_open(ui.ctx()));
             assert!(ui.ctx().data(|d| d.get_temp::<Option<ChatLightbox>>(lightbox_id(ui.ctx().viewport_id()))).is_none());
+        });
+        out.textures_delta.clear();
+    }
+
+    #[derive(Default)]
+    struct InlineLoadWitness {
+        bytes: std::sync::atomic::AtomicUsize,
+        image: std::sync::atomic::AtomicUsize,
+        texture: std::sync::atomic::AtomicUsize,
+    }
+    impl InlineLoadWitness {
+        fn counts(&self) -> [usize; 3] {
+            use std::sync::atomic::Ordering::Relaxed;
+            [self.bytes.load(Relaxed), self.image.load(Relaxed), self.texture.load(Relaxed)]
+        }
+    }
+    impl egui::load::BytesLoader for InlineLoadWitness {
+        fn id(&self) -> &str { "w52-chat-inline-fixture-bytes" }
+        fn load(&self, _: &egui::Context, _: &str) -> egui::load::BytesLoadResult {
+            self.bytes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(egui::load::LoadError::NotSupported)
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+    impl egui::load::ImageLoader for InlineLoadWitness {
+        fn id(&self) -> &str { "w52-chat-inline-fixture-image" }
+        fn load(&self, _: &egui::Context, _: &str, _: egui::load::SizeHint) -> egui::load::ImageLoadResult {
+            self.image.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(egui::load::ImagePoll::Pending { size: None })
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+    impl egui::load::TextureLoader for InlineLoadWitness {
+        fn id(&self) -> &str { "w52-chat-inline-fixture-texture" }
+        fn load(&self, _: &egui::Context, _: &str, _: egui::TextureOptions,
+            _: egui::load::SizeHint) -> egui::load::TextureLoadResult {
+            self.texture.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(egui::load::TexturePoll::Pending { size: None })
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    #[test]
+    fn w52_chat_inline_preference_defaults_and_persists_without_runtime_receipts() {
+        let mut prefs: crate::app::Prefs = serde_json::from_str("{}").unwrap();
+        let original = prefs.chat_inline_policy();
+        assert!(original.enabled);
+        assert!(prefs.set_chat_inline_policy(original, false));
+        let encoded = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(encoded.get("chat_disable_inline_media").and_then(|v| v.as_bool()), Some(true));
+        assert!(encoded.get("chat_inline_policy_revision").is_none());
+        let restored: crate::app::Prefs = serde_json::from_value(encoded).unwrap();
+        assert!(!restored.chat_inline_policy().enabled);
+        assert_eq!(restored.chat_inline_policy().revision, original.revision);
+    }
+
+    #[test]
+    fn w52_chat_inline_policy_stops_loaders_and_retires_hidden_context_consent() {
+        let mut prefs = crate::app::Prefs::default();
+        let first = prefs.chat_inline_policy();
+        assert!(first.enabled);
+        let ctx = egui::Context::default();
+        let hidden = egui::Context::default();
+        let loader = std::sync::Arc::new(InlineLoadWitness::default());
+        for c in [&ctx, &hidden] {
+            c.add_bytes_loader(loader.clone());
+            c.add_image_loader(loader.clone());
+            c.add_texture_loader(loader.clone());
+            sync_inline_policy(c, first);
+        }
+        let t = Theme::default();
+        let image = ChatMedia { kind: ChatMediaKind::Image,
+            url: "https://example.invalid/offline-fixture.png".into(), label: Some("Synthetic long media label 中文".repeat(5)), trusted: false };
+        let trusted = ChatMedia { trusted: true, ..image.clone() };
+        let video = ChatMedia { kind: ChatMediaKind::Video,
+            url: "https://youtu.be/aaaaaaaaaaa".into(), label: None, trusted: true };
+        let message = egui::Id::new("synthetic-msg");
+        let mut old = None;
+        for c in [&ctx, &hidden] {
+            let mut out = c.run_ui(Default::default(), |ui| {
+                if ui.ctx().current_pass_index() != 0 { return; }
+                let visit = observe_direct_preview(ui.ctx(), 7, 9, 42, true).unwrap();
+                let witness = GroupMediaWitness { visit, message };
+                assert!(!present_group_image(ui.ctx(), witness, &image.url));
+                let before = loader.counts();
+                render_direct_media(ui, &t, "", std::slice::from_ref(&image), Some(visit), message);
+                assert_eq!(loader.counts(), before); // no prior untrusted consent
+                reveal_group_image(ui.ctx(), witness, &image.url);
+                assert!(present_group_image(ui.ctx(), witness, &image.url));
+                open_group_lightbox(ui.ctx(), witness, image.url.clone(), None);
+                assert!(lightbox_open(ui.ctx()));
+                if std::ptr::eq(c, &ctx) { old = Some(witness); }
+            });
+            out.textures_delta.clear();
+        }
+        let before = loader.counts();
+        assert!(prefs.set_chat_inline_policy(first, false));
+        let disabled = prefs.chat_inline_policy();
+        assert!(!disabled.enabled);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            sync_inline_policy(ui.ctx(), disabled);
+            let visit = observe_direct_preview(ui.ctx(), 7, 9, 42, true).unwrap();
+            render_direct_media(ui, &t, "", &[trusted.clone(), image.clone(), video.clone()], Some(visit), message);
+            assert!(!lightbox_open(ui.ctx()));
+            show_lightbox(ui.ctx(), &t);
+            assert!(!group_image_current(ui.ctx(), old.unwrap(), &image.url));
+        });
+        out.textures_delta.clear();
+        assert_eq!(loader.counts(), before);
+        assert!(prefs.set_chat_inline_policy(disabled, true));
+        let reopened = prefs.chat_inline_policy();
+        assert_ne!(first, reopened);
+        assert!(!prefs.set_chat_inline_policy(first, false)); // stale setting receipt
+        for c in [&ctx, &hidden] {
+            let mut out = c.run_ui(Default::default(), |ui| {
+                if ui.ctx().current_pass_index() != 0 { return; }
+                // Hidden context never observed the disabled frame.
+                sync_inline_policy(ui.ctx(), reopened);
+                let visit = observe_direct_preview(ui.ctx(), 7, 9, 42, true).unwrap();
+                let witness = GroupMediaWitness { visit, message };
+                assert!(!lightbox_open(ui.ctx()));
+                assert!(!present_group_image(ui.ctx(), witness, &image.url));
+                render_direct_media(ui, &t, "", std::slice::from_ref(&image), Some(visit), message);
+                assert_eq!(loader.counts(), before);
+                reveal_group_image(ui.ctx(), witness, &image.url);
+                assert!(present_group_image(ui.ctx(), witness, &image.url));
+                let changed = observe_direct_preview(ui.ctx(), 7, 9, 43, true).unwrap();
+                assert_ne!(visit, changed);
+                assert!(!group_image_current(ui.ctx(), witness, &image.url));
+                assert!(!present_group_image(ui.ctx(), GroupMediaWitness {visit: changed, message}, &image.url));
+                assert!(observe_direct_preview(ui.ctx(), 7, 9, 43, false).is_none());
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(loader.counts(), before);
+        // A fresh trusted image and supported video can still request via
+        // the original renderer; this is an offline synthetic loader only.
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            let scope = GroupPreviewScope { owner:7, login:9, group:42, room:2, viewport:ui.ctx().viewport_id() };
+            let visit = observe_group_preview(ui.ctx(), Some(scope)).unwrap();
+            render_group_media(ui, &t, "", &[trusted.clone(), video.clone()], Some(visit), message, true);
+            assert!(loader.counts()[0] > before[0] || loader.counts()[2] > before[2]);
+            let calls = loader.counts();
+            render_group_media(ui, &t, "", &[trusted.clone(), video.clone()], None, message, false);
+            assert_eq!(loader.counts(), calls);
+            observe_group_preview(ui.ctx(), None);
+            assert!(!group_image_current(ui.ctx(), GroupMediaWitness {visit, message}, &image.url));
         });
         out.textures_delta.clear();
     }
@@ -890,6 +1131,7 @@ mod tests {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 if ui.ctx().current_pass_index() != 0 { return; }
+                sync_inline_policy(ui.ctx(), crate::app::Prefs::default().chat_inline_policy());
                 if open { open_lightbox(ui.ctx(), "fixture".into(), None); }
                 show_lightbox(ui.ctx(), &theme);
                 assert!(!lightbox_open(ui.ctx()));
@@ -970,6 +1212,7 @@ mod tests {
             label: Some("Store page".into()),
             trusted: true,
         }];
+        sync_inline_policy(&ctx, crate::app::Prefs::default().chat_inline_policy());
         open_lightbox(&ctx, "https://images.steamusercontent.com/ugc/1/shot.png".into(), None);
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
@@ -980,7 +1223,8 @@ mod tests {
             r.context_menu(|ui| context_menu_items(ui, &t, "see https://example.com/a for info", &media));
             let emo = render_message_text(ui, &t, "你好:steamhappy::steamsad: test https://example.com/b", &[], t.text);
             assert!(emo.rect.width() > 0.0 && emo.rect.height() > 0.0);
-            render_media(ui, &t, "see https://example.com/a for info", &media);
+            render_direct_media(ui, &t, "see https://example.com/a for info", &media,
+                None, egui::Id::new("fixture-link"));
             show_lightbox(ui.ctx(), &t);
         });
         out.textures_delta.clear();

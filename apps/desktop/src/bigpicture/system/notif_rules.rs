@@ -101,8 +101,8 @@ impl FeedbackPriority {
 /// Screen corner where Game Mode notification toasts are anchored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ToastCorner {
-    #[default]
     BottomRight,
+    #[default]
     TopRight,
     BottomLeft,
     TopLeft,
@@ -613,7 +613,7 @@ pub struct NotificationPolicy {
     pub hide_chat_previews: bool,
     /// Defaults to `true` so low-battery safety warnings still surface during DND.
     pub critical_battery_bypasses_dnd: bool,
-    /// Toast anchor corner (defaults to `ToastCorner::BottomRight` matching SteamOS).
+    /// New or missing preference defaults to TopRight; explicit saved corners are unchanged.
     pub corner: ToastCorner,
     /// Per-category toast, sound, and in-game visibility overrides.
     pub rules: BTreeMap<NotificationCategory, CategoryNotifRule>,
@@ -630,7 +630,7 @@ impl Default for NotificationPolicy {
             play_popup_sounds: true,
             hide_chat_previews: false,
             critical_battery_bypasses_dnd: true,
-            corner: ToastCorner::BottomRight,
+            corner: ToastCorner::default(),
             rules: default_rules(),
             app_rules: BTreeMap::new(),
         }
@@ -860,6 +860,10 @@ struct LivePolicyCache {
     edit_witnesses: Arc<PolicyEditWitnesses>,
     loaded_once: bool,
     read: PolicyReadState,
+    #[cfg(test)]
+    refreshes: usize,
+    #[cfg(test)]
+    policy_copies: std::cell::Cell<usize>,
 }
 
 impl Default for LivePolicyCache {
@@ -873,6 +877,10 @@ impl Default for LivePolicyCache {
             edit_witnesses: Arc::new(PolicyEditWitnesses::new()),
             loaded_once: false,
             read: PolicyReadState::FirstUse,
+            #[cfg(test)]
+            refreshes: 0,
+            #[cfg(test)]
+            policy_copies: std::cell::Cell::new(0),
         }
     }
 }
@@ -1230,35 +1238,39 @@ pub(crate) fn load_policy_from_path(path: &Path) -> NotificationPolicy {
     LivePolicyCache::default().refresh(path)
 }
 
-/// Return the live cached `NotificationPolicy` from `$XDG_CONFIG_HOME/aurora/notif_rules.json`,
+// Keep the verified writer fence and cache lock in their original order.
+// Resolve the current profile on every request, without creating its directory.
+// The poll updates state; only the caller's chosen projection copies anything.
+fn with_live_policy<R>(project: impl FnOnce(&LivePolicyCache) -> R) -> R {
+    let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
+    let path = client::store::config_dir_for_read().join(NOTIF_RULES_FILENAME);
+    let mut cache = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    cache.read_at(&path, Instant::now(), project)
+}
+
+/// Return the live cached `NotificationPolicy` from the current config path,
 /// picking up verified Settings changes immediately and outside edits on poll.
 #[must_use]
 pub(crate) fn live_policy() -> NotificationPolicy {
-    let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
-    let lock = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()));
-    let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
-    cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME));
-    cache.presentation_policy()
+    with_live_policy(LivePolicyCache::presentation_policy)
+}
+
+/// Toast placement only needs the effective corner, not a copy of the maps.
+#[must_use]
+pub(crate) fn live_policy_corner() -> ToastCorner {
+    with_live_policy(LivePolicyCache::presentation_corner)
 }
 
 /// The bounded cache tracks the last actual disk read separately from
 /// the last valid active policy. A warm settings view uses both.
 pub(crate) fn live_policy_readback() -> (NotificationPolicy, PolicyReadState) {
-    let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
-    let mut cache = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()))
-        .lock().unwrap_or_else(|e| e.into_inner());
-    cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME));
-    (cache.presentation_policy(), cache.read)
+    with_live_policy(|cache| (cache.presentation_policy(), cache.read))
 }
 
 /// Snapshot the actual cached read and its exact identity for row callbacks.
 pub(crate) fn live_policy_observation() -> (NotificationPolicy, PolicyReadState, Option<PolicyObservation>) {
-    let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
-    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
-    let mut cache = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()))
-        .lock().unwrap_or_else(|e| e.into_inner());
-    cache.get(&path);
-    cache.observation()
+    with_live_policy(LivePolicyCache::observation)
 }
 
 pub(crate) fn invalidate_live_policy_readback() {
@@ -1284,16 +1296,27 @@ pub(crate) fn read_policy_revision(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 impl LivePolicyCache {
+    fn copy_policy(&self) -> NotificationPolicy {
+        #[cfg(test)]
+        self.policy_copies.set(self.policy_copies.get() + 1);
+        self.policy.clone()
+    }
+
     // A known-good prior preference remains the edit/recovery baseline, not
     // current authorization to disclose a preview or play a routine sound.
     // Dispatch and public readback use this effective projection on a failed
     // read. No preference bits or last-good revision are overwritten.
     fn presentation_policy(&self) -> NotificationPolicy {
-        let policy = self.policy.clone();
+        let policy = self.copy_policy();
         match self.read {
             PolicyReadState::Invalid | PolicyReadState::Unreadable => policy.protected_presentation(),
             PolicyReadState::Saved | PolicyReadState::FirstUse => policy,
         }
+    }
+
+    fn presentation_corner(&self) -> ToastCorner {
+        // protected_presentation retains the last valid corner on a fault.
+        self.policy.corner
     }
 
     fn observation(&self) -> (NotificationPolicy, PolicyReadState, Option<PolicyObservation>) {
@@ -1303,14 +1326,14 @@ impl LivePolicyCache {
                 revision: Some(bytes),
                 generation: Some(self.generation.clone()),
                 edit_witnesses: Some(self.edit_witnesses.clone()),
-                policy: self.policy.clone(),
+                policy: self.copy_policy(),
             }),
             PolicyReadState::FirstUse => Some(PolicyObservation {
                 path: self.path.clone(),
                 revision: None,
                 generation: Some(self.generation.clone()),
                 edit_witnesses: Some(self.edit_witnesses.clone()),
-                policy: self.policy.clone(),
+                policy: self.copy_policy(),
             }),
             PolicyReadState::Invalid | PolicyReadState::Unreadable => None,
         };
@@ -1329,18 +1352,37 @@ impl LivePolicyCache {
         self.read = PolicyReadState::Saved;
     }
 
-    fn get(&mut self, path: &Path) -> NotificationPolicy {
+    fn read_at<R>(&mut self, path: &Path, now: Instant,
+        project: impl FnOnce(&Self) -> R) -> R
+    {
         // A profile switch invalidates immediately, even inside the poll window.
-        if self.path == path && self.loaded_once && self.last_check.elapsed() < LIVE_POLICY_POLL_INTERVAL {
-            return self.policy.clone();
+        if self.path != path || !self.loaded_once
+            || now.saturating_duration_since(self.last_check) >= LIVE_POLICY_POLL_INTERVAL
+        {
+            self.refresh_at(path, now);
         }
-        self.refresh(path)
+        project(self)
     }
 
+    // The historical fixture accessors deliberately return the retained
+    // preference baseline; production always takes an effective projection.
+    #[cfg(test)]
+    fn get(&mut self, path: &Path) -> NotificationPolicy {
+        self.read_at(path, Instant::now(), Self::copy_policy)
+    }
+
+    #[cfg(test)]
     fn refresh(&mut self, path: &Path) -> NotificationPolicy {
-        self.last_check = Instant::now();
+        self.refresh_at(path, Instant::now());
+        self.copy_policy()
+    }
+
+    fn refresh_at(&mut self, path: &Path, now: Instant) {
+        #[cfg(test)]
+        { self.refreshes += 1; }
+        self.last_check = now;
         let old_read = self.read;
-        let old_policy = self.policy.clone();
+        let old_policy = self.copy_policy();
         let path_changed = self.path != path;
         let mut revision_changed = path_changed;
         if revision_changed {
@@ -1399,7 +1441,6 @@ impl LivePolicyCache {
             Arc::make_mut(&mut self.edit_witnesses).changed(&old_policy, &self.policy);
         }
         self.loaded_once = true;
-        self.policy.clone()
     }
 }
 
@@ -1905,6 +1946,70 @@ mod tests {
     }
 
     #[test]
+    fn w52_warm_notification_reads_copy_only_requested_snapshot_and_never_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("not-created");
+        let path = absent.join(NOTIF_RULES_FILENAME);
+        let now = Instant::now();
+        let mut cache = LivePolicyCache::default();
+        let first = cache.read_at(&path, now, LivePolicyCache::presentation_policy);
+        assert_eq!(first, NotificationPolicy::default());
+        assert!(cache.read == PolicyReadState::FirstUse);
+        assert_eq!(cache.refreshes, 1);
+        cache.policy_copies.set(0);
+        for tick in 0..120 {
+            let at = now + Duration::from_millis(tick);
+            let before = cache.policy_copies.get();
+            assert_eq!(cache.read_at(&path, at, LivePolicyCache::presentation_corner), first.corner);
+            assert_eq!(cache.policy_copies.get(), before);
+            assert_eq!(cache.read_at(&path, at, LivePolicyCache::presentation_policy), first);
+            assert_eq!(cache.policy_copies.get(), before + 1);
+        }
+        assert_eq!(cache.refreshes, 1, "warm reads must not poll disk");
+        assert_eq!(cache.policy_copies.get(), 120, "only the requested full snapshots copy");
+        let (policy, state) = cache.read_at(&path, now, |c| (c.presentation_policy(), c.read));
+        assert_eq!(policy, first);
+        assert!(state == PolicyReadState::FirstUse);
+        assert_eq!(cache.policy_copies.get(), 121, "readback needs one snapshot");
+        let (policy, state, receipt) = cache.read_at(&path, now, LivePolicyCache::observation);
+        assert_eq!(policy, first);
+        assert!(state == PolicyReadState::FirstUse);
+        let receipt = receipt.expect("verified first-use observation");
+        assert_eq!(receipt.policy, first);
+        assert!(receipt.revision.is_none());
+        assert_eq!(cache.policy_copies.get(), 123, "observation needs public and receipt snapshots only");
+        assert_eq!(cache.refreshes, 1);
+        assert!(!absent.exists(), "read-only path must not create a config directory");
+
+        // A different path must retire the old profile even within the poll.
+        let other = dir.path().join("other.json");
+        let saved = NotificationPolicy { corner: ToastCorner::BottomLeft, hide_chat_previews: true,
+            ..Default::default() };
+        std::fs::write(&other, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let at = now + Duration::from_millis(120);
+        assert_eq!(cache.read_at(&other, at, LivePolicyCache::presentation_policy), saved);
+        assert_eq!(cache.refreshes, 2);
+        let external = NotificationPolicy { corner: ToastCorner::BottomRight, ..saved.clone() };
+        std::fs::write(&other, serde_json::to_vec(&external).unwrap()).unwrap();
+        assert_eq!(cache.read_at(&other, at + Duration::from_millis(1), LivePolicyCache::presentation_policy), saved);
+        let poll = at + LIVE_POLICY_POLL_INTERVAL;
+        assert_eq!(cache.read_at(&other, poll, LivePolicyCache::presentation_policy), external);
+        assert_eq!(cache.refreshes, 3);
+        std::fs::write(&other, b"{").unwrap();
+        let fault = poll + LIVE_POLICY_POLL_INTERVAL;
+        let (effective, state, receipt) = cache.read_at(&other, fault, LivePolicyCache::observation);
+        assert!(state == PolicyReadState::Invalid && receipt.is_none());
+        assert!(effective.hide_chat_previews && effective.do_not_disturb);
+        assert_eq!(effective.corner, external.corner);
+        assert_eq!(cache.policy, external);
+        let before = cache.policy_copies.get();
+        assert_eq!(cache.read_at(&other, fault, LivePolicyCache::presentation_corner), effective.corner);
+        assert_eq!(cache.policy_copies.get(), before, "corner projection must not copy even on a fault");
+        assert_eq!(cache.refreshes, 4);
+        assert!(!absent.exists());
+    }
+
+    #[test]
     fn w52_verified_edit_reaches_warm_dispatch_before_the_next_poll() {
         use NotificationCategory::*;
         use PresentationChannel::Sound;
@@ -1923,6 +2028,12 @@ mod tests {
             let shown = cache.observation().2.unwrap();
             let saved = transact_policy_with_cache(&path, &shown, edit,
                 |p, json| std::fs::write(p, json), Some(&mut cache)).unwrap();
+            // The warm dispatcher must see the verified edit without a disk
+            // refresh that could hide a stale cache.
+            let at = cache.last_check;
+            let refreshes = cache.refreshes;
+            assert_eq!(cache.read_at(&path, at, LivePolicyCache::presentation_policy), saved);
+            assert_eq!(cache.refreshes, refreshes);
             // Observation consumes the in-memory dispatcher projection, not an
             // explicit refresh that could mask a stale cache.
             let (live, _, receipt) = cache.observation();
@@ -2499,7 +2610,8 @@ mod tests {
         assert!(!policy.auto_dnd_in_game);
         assert!(!policy.hide_chat_previews);
         assert!(policy.critical_battery_bypasses_dnd);
-        assert_eq!(policy.corner, ToastCorner::BottomRight);
+        assert_eq!(policy.corner, ToastCorner::TopRight);
+        assert_eq!(ToastCorner::default(), ToastCorner::TopRight);
         assert_eq!(policy.rules.len(), NotificationCategory::ALL.len());
     }
 
@@ -2534,7 +2646,10 @@ mod tests {
         assert_eq!(from_empty, NotificationPolicy::default());
         assert!(from_empty.play_popup_sounds);
         assert!(from_empty.critical_battery_bypasses_dnd);
-        assert_eq!(from_empty.corner, ToastCorner::BottomRight);
+        assert_eq!(from_empty.corner, ToastCorner::TopRight);
+        let partial: NotificationPolicy = serde_json::from_str(r#"{"auto_dnd_in_game":true}"#).unwrap();
+        assert!(partial.auto_dnd_in_game);
+        assert_eq!(partial.corner, ToastCorner::TopRight);
     }
 
     #[test]
@@ -2642,7 +2757,7 @@ mod tests {
         std::fs::write(&other, b"{").unwrap();
         let changed = cache.get(&other);
         assert!(changed.hide_chat_previews && changed.do_not_disturb);
-        assert_eq!(changed.corner, ToastCorner::BottomRight);
+        assert_eq!(changed.corner, ToastCorner::TopRight);
         let first_use = dir.path().join("first-use.json");
         assert_eq!(cache.get(&first_use), NotificationPolicy::default());
         std::fs::write(&first_use, b"{").unwrap();
@@ -2711,13 +2826,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notif_rules.json");
         assert_eq!(load_policy_from_path(&path), NotificationPolicy::default());
+        assert_eq!(load_policy_from_path(&path).corner, ToastCorner::TopRight);
+        assert!(!path.exists(), "a default read must not create a policy");
 
         let mut custom = NotificationPolicy::default();
         custom.auto_dnd_in_game = true;
-        custom.corner = ToastCorner::BottomLeft;
-        std::fs::write(&path, serde_json::to_string(&custom).unwrap()).unwrap();
+        for corner in [ToastCorner::BottomLeft, ToastCorner::BottomRight, ToastCorner::TopLeft, ToastCorner::TopRight] {
+            custom.corner = corner;
+            let original = serde_json::to_vec(&custom).unwrap();
+            std::fs::write(&path, &original).unwrap();
+            assert_eq!(load_policy_from_path(&path), custom);
+            assert_eq!(std::fs::read(&path).unwrap(), original, "explicit stored corner must not migrate");
+        }
+        let partial = br#"{"auto_dnd_in_game":true}"#;
+        std::fs::write(&path, partial).unwrap();
         let loaded = load_policy_from_path(&path);
-        assert_eq!(loaded, custom);
+        assert!(loaded.auto_dnd_in_game);
+        assert_eq!(loaded.corner, ToastCorner::TopRight);
+        assert_eq!(std::fs::read(&path).unwrap(), partial);
     }
 }
 

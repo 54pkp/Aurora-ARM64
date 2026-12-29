@@ -63,6 +63,8 @@ use super::primitives::{self, SpButtonKind, SpTabAddon, SpTabItem};
 mod qa_tool_detail;
 #[path = "detail_status_thread.rs"]
 mod status_thread;
+#[path = "thread_action_card.rs"]
+pub(in crate::bigpicture) mod thread_action_card;
 
 const HEADER_FADE_SCROLL_PX: f32 = 140.0;
 // ---------- Official Lower 4-Tab Enumeration ----------
@@ -5228,6 +5230,17 @@ pub(in crate::bigpicture) fn consume_friend_overflow_back(
 /// of unrelated appended content while a reader owns the body.
 pub(in crate::bigpicture) fn retire_status_reader_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> Option<f32> {
     status_thread::retire_elsewhere(bp, ui, f)
+}
+
+pub(in crate::bigpicture) fn status_reader_editor_open(ctx: &egui::Context) -> bool {
+    status_thread::editor_open(ctx)
+}
+
+pub(in crate::bigpicture) fn capture_status_reader_editor(
+    bp: &mut BigPicture, ctx: &egui::Context, app: &crate::app::SteamApp,
+    presses: &mut Vec<(crate::bigpicture::input::Press, bool)>, allowed: bool,
+) {
+    status_thread::capture_editor(bp, ctx, app, presses, allowed);
 }
 
 pub(in crate::bigpicture) fn status_reader_open(bp: &BigPicture, ctx: &egui::Context) -> bool {

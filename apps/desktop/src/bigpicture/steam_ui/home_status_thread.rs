@@ -60,6 +60,17 @@ pub(in crate::bigpicture) fn draw(
 pub(in crate::bigpicture) fn draw_scoped(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
     stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool,
+    activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+) -> (f32, Option<Action>) {
+    draw_scoped_with_prefix(bp, ui, f, top, scope, revision, stage, rows, has_next, active,
+        |_, _, _, _, _, y, _| y, activate)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn draw_scoped_with_prefix(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
+    stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool,
+    prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     mut activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
 ) -> (f32, Option<Action>) {
     let s = f.s;
@@ -75,7 +86,7 @@ pub(in crate::bigpicture) fn draw_scoped(
         w::font_bold(32.0 * s), Color32::WHITE, width, usize::MAX);
     reader_stop(bp, ui, id, Rect::from_min_max(header.min, pos2(left + width, header.bottom())));
     bp.preferred = Some(id);
-    let mut y = header.bottom() + 24.0 * s;
+    let mut y = prefix(bp, ui, f, left, width, header.bottom() + 24.0 * s, bounds);
     for row in rows {
         // Literal text only: no rich markup, URLs, images, actions or writes.
         let text = paint::wrapped(&p, pos2(left, y), &row.text, w::font(22.0 * s),

@@ -2084,8 +2084,11 @@ pub fn toasts(
         let localized = crate::builtin::library::format_generic_io_error(&message);
         app.toast(now, localized, "");
     }
+    // A page link failure above may have added feedback. Only then can an
+    // actually empty stack skip the policy read and remaining paint work.
+    let Some(corner) = toast_corner_if_present(&app.toasts,
+        crate::bigpicture::system::notif_rules::live_policy_corner) else { return; };
     let hide_chat_previews = app.prefs.hide_chat_previews;
-    let corner = crate::bigpicture::system::notif_rules::live_policy().corner;
     let t = app.prefs.theme.clone();
     let reduced = steam_skin && !app.toasts.is_empty()
         && crate::bigpicture::steam_skin_overlay::toast_reduced_motion(&mut app.bigpicture, &app.prefs);
@@ -2102,6 +2105,31 @@ pub fn toasts(
         now,
         notice_rect,
     );
+}
+
+fn toast_corner_if_present(toasts: &[crate::app::Toast],
+    read: impl FnOnce() -> crate::bigpicture::system::notif_rules::ToastCorner)
+    -> Option<crate::bigpicture::system::notif_rules::ToastCorner>
+{
+    (!toasts.is_empty()).then(read)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_empty_toast_stack_skips_policy_lookup_until_feedback_exists() {
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let calls = std::cell::Cell::new(0);
+    let read = || { calls.set(calls.get() + 1); ToastCorner::BottomLeft };
+    let mut cards = Vec::new();
+    for _ in 0..120 {
+        assert_eq!(toast_corner_if_present(&cards, read), None);
+    }
+    assert_eq!(calls.get(), 0);
+    // A synthetic feedback row (including one produced by a link error) must
+    // still request the current corner before painting.
+    cards.push(crate::app::Toast::feedback_for_test("Fixture", "", 10.0));
+    assert_eq!(toast_corner_if_present(&cards, read), Some(ToastCorner::BottomLeft));
+    assert_eq!(calls.get(), 1);
 }
 
 fn toast_top_inset_key(ctx: &egui::Context) -> egui::Id {
@@ -2246,16 +2274,13 @@ pub(crate) fn coalesce_feedback(toasts: &mut Vec<crate::app::Toast>, now: f64) {
     });
 }
 
-fn preferred_notice_corner(
-    corner: crate::bigpicture::system::notif_rules::ToastCorner,
-    protect_leading: bool,
-) -> crate::bigpicture::system::notif_rules::ToastCorner {
-    use crate::bigpicture::system::notif_rules::ToastCorner::*;
-    if !protect_leading { return corner; }
-    match corner {
-        TopLeft | BottomLeft => BottomLeft,
-        TopRight | BottomRight => BottomRight,
-    }
+/// The requested corner never changes with the page. The current header
+/// receipt (or a protected page's existing header hint) sets the top floor.
+fn notice_header_inset(viewport: Rect, header: Option<Rect>, hint: Option<f32>, gap: f32) -> Option<f32> {
+    header.filter(|r| r.is_finite() && r.is_positive()).map(|r| r.intersect(viewport))
+        .filter(|r| r.is_finite() && r.is_positive())
+        .map(|r| (r.bottom() - viewport.top() + gap).max(4.0))
+        .or_else(|| hint.filter(|n| n.is_finite() && *n >= 0.0))
 }
 
 fn protected_notice_slot(
@@ -2277,48 +2302,41 @@ fn protected_notice_slot(
         y.clamp(safe.top(), (safe.bottom() - preferred.height()).max(safe.top())),
     ), preferred.size());
     let first = pin(preferred.left(), preferred.top());
-    let candidates = std::iter::once(first).chain(blocked.iter().copied().flat_map(|r| {
-        [
-            pin(r.left() - gap - preferred.width(), first.top()),
-            pin(r.right() + gap, first.top()),
-            pin(first.left(), r.top() - gap - preferred.height()),
-            pin(first.left(), r.bottom() + gap),
-        ]
-    }));
-    candidates.filter(|r| blocked.iter().all(|b| !r.shrink(0.01).intersects(b.expand(gap))))
-        .min_by(|a, b| a.min.distance_sq(first.min).total_cmp(&b.min.distance_sq(first.min)))
-}
-
-// Storage labels are disjoint. The ordinary single-axis search can miss
-// a full slot that requires moving both axes; preserve gaps between labels.
-fn protected_storage_notice_slot(
-    viewport: Rect, lower: f32, leading_floor: f32, preferred: Rect,
-    blocked: &[Rect], gap: f32,
-) -> Option<Rect> {
-    if let Some(slot) = protected_notice_slot(viewport, lower, leading_floor, preferred, blocked, gap) {
-        return Some(slot);
+    let blocked: Vec<_> = blocked.iter().copied().filter(|r| r.is_finite() && r.is_positive())
+        .map(|r| r.expand(gap)).filter(|r| r.intersects(safe)).collect();
+    let clear = |r: Rect| blocked.iter().all(|b| !r.shrink(0.01).intersects(*b));
+    if clear(first) { return Some(first); }
+    // Split the usable bounds at the actual obstacles. The closest clear
+    // position can require both axes, not just moving out of one row.
+    let mut xs = vec![first.left(), safe.left(), safe.right() - preferred.width()];
+    let mut ys = vec![first.top(), safe.top(), safe.bottom() - preferred.height()];
+    for r in &blocked {
+        xs.extend([pin(r.left() - preferred.width(), first.top()).left(), pin(r.right(), first.top()).left()]);
+        ys.extend([pin(first.left(), r.top() - preferred.height()).top(), pin(first.left(), r.bottom()).top()]);
     }
-    let safe = Rect::from_min_max(egui::pos2(viewport.left() + 4.0, leading_floor),
-        egui::pos2(viewport.right() - 4.0, lower));
-    if !safe.is_positive() || preferred.width() > safe.width() || preferred.height() > safe.height() {
-        return None;
+    xs.sort_by(f32::total_cmp); xs.dedup();
+    ys.sort_by(f32::total_cmp); ys.dedup();
+    let dx = |x: f32| (x - first.left()).powi(2);
+    let dy = |y: f32| (y - first.top()).powi(2);
+    xs.sort_by(|a,b| dx(*a).total_cmp(&dx(*b)));
+    ys.sort_by(|a,b| dy(*a).total_cmp(&dy(*b)));
+    let mut best = None;
+    let mut distance = f32::INFINITY;
+    for x in xs {
+        let x_distance = dx(x);
+        if x_distance >= distance { break; }
+        for &y in &ys {
+            let d = x_distance + dy(y);
+            if d >= distance { break; }
+            let r = pin(x, y);
+            if clear(r) {
+                distance = d;
+                best = Some(r);
+                break;
+            }
+        }
     }
-    let x_max = (safe.right() - preferred.width()).max(safe.left());
-    let y_max = (safe.bottom() - preferred.height()).max(safe.top());
-    let first = egui::pos2(preferred.left().clamp(safe.left(), x_max),
-        preferred.top().clamp(safe.top(), y_max));
-    let mut xs = vec![first.x, safe.left(), x_max];
-    let mut ys = vec![first.y, safe.top(), y_max];
-    for r in blocked {
-        xs.extend([(r.left() - gap - preferred.width()).clamp(safe.left(), x_max),
-            (r.right() + gap).clamp(safe.left(), x_max)]);
-        ys.extend([(r.top() - gap - preferred.height()).clamp(safe.top(), y_max),
-            (r.bottom() + gap).clamp(safe.top(), y_max)]);
-    }
-    xs.into_iter().flat_map(|x| ys.iter().map(move |&y| {
-        Rect::from_min_size(egui::pos2(x, y), preferred.size())
-    })).filter(|r| blocked.iter().all(|b| !r.shrink(0.01).intersects(b.expand(gap))))
-        .min_by(|a, b| a.min.distance_sq(first).total_cmp(&b.min.distance_sq(first)))
+    best
 }
 
 /// ROOT and shell publish/use a same-viewport, same-frame rectangle only.
@@ -2421,12 +2439,13 @@ impl ToastVisuals {
         let outer_padding = (22.0 * ts).round() + (16.0 * ts).round() + 4.0;
         let max_w = (viewport_width - 40.0 * ts - outer_padding).max(1.0);
         let width = (320.0 * ts).min(max_w);
-        let (anchor, x_off, y_off) = match (corner, top_inset.filter(|_| steam_skin)) {
-            (ToastCorner::BottomRight, Some(inset)) => (Align2::RIGHT_TOP, -20.0 * ts, inset),
-            (ToastCorner::BottomRight, None) => (Align2::RIGHT_BOTTOM, -20.0 * ts, -(48.0 * ts).max(bottom_inset)),
-            (ToastCorner::TopRight, _) => (Align2::RIGHT_TOP, -20.0 * ts, (48.0 * ts).max(20.0 * ts)),
-            (ToastCorner::TopLeft, _) => (Align2::LEFT_TOP, 20.0 * ts, (48.0 * ts).max(20.0 * ts)),
-            (ToastCorner::BottomLeft, _) => (Align2::LEFT_BOTTOM, 20.0 * ts, -(48.0 * ts).max(bottom_inset)),
+        let top = top_inset.filter(|n| steam_skin && n.is_finite() && *n >= 0.0)
+            .unwrap_or(48.0 * ts);
+        let (anchor, x_off, y_off) = match corner {
+            ToastCorner::BottomRight => (Align2::RIGHT_BOTTOM, -20.0 * ts, -(48.0 * ts).max(bottom_inset)),
+            ToastCorner::TopRight => (Align2::RIGHT_TOP, -20.0 * ts, top),
+            ToastCorner::TopLeft => (Align2::LEFT_TOP, 20.0 * ts, top),
+            ToastCorner::BottomLeft => (Align2::LEFT_BOTTOM, 20.0 * ts, -(48.0 * ts).max(bottom_inset)),
         };
         let margin = Margin {
             left: (22.0 * ts).round().clamp(1.0, 120.0) as i8,
@@ -2518,6 +2537,22 @@ struct ToastStorageCapacity {
     rects: Vec<Rect>,
 }
 
+#[derive(Clone)]
+struct ToastFormFootprint {
+    frame: u64,
+    pass: u64,
+    first: Option<Rect>,
+    switches: Vec<Rect>,
+}
+
+fn notice_header_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("launcher-notice-header", viewport))
+}
+
+fn notice_form_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("launcher-notice-form", viewport))
+}
+
 fn storage_capacity_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w52-protected-storage-capacity", viewport))
 }
@@ -2545,10 +2580,14 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
         let qam = qam_panel_key(input.viewport_id);
         let controller = controller_notice_key(input.viewport_id);
         let storage = storage_capacity_key(input.viewport_id);
+        let header = notice_header_key(input.viewport_id);
+        let form = notice_form_key(input.viewport_id);
         ctx.data_mut(|data| {
             data.remove::<ToastPaintFootprint>(qam);
             data.remove::<ToastPaintFootprint>(controller);
             data.remove::<ToastStorageCapacity>(storage);
+            data.remove::<ToastPaintFootprint>(header);
+            data.remove::<ToastFormFootprint>(form);
         });
     }
 }
@@ -2578,6 +2617,59 @@ fn current_toast_paint_rect(ctx: &egui::Context, key: egui::Id) -> Option<Rect> 
     ctx.data(|d| d.get_temp::<ToastPaintFootprint>(key))
         .filter(|stamp| stamp.frame == frame && stamp.pass == pass)
         .map(|stamp| stamp.rect)
+}
+
+/// Only the actual clipped launcher chrome painter publishes this receipt.
+pub(crate) fn set_launcher_notice_header(ctx: &egui::Context, rect: Rect) {
+    reserve_toast_paint_rect(ctx, notice_header_key(ctx.viewport_id()), rect);
+}
+
+fn painted_launcher_notice_header(ctx: &egui::Context) -> Option<Rect> {
+    current_toast_paint_rect(ctx, notice_header_key(ctx.viewport_id()))
+}
+
+/// Geometry only: first real visible card and individually painted switches.
+/// No focus/item registration, action or policy changes.
+pub(crate) fn protect_visible_form_field(ctx: &egui::Context, first: Option<Rect>, switch: Option<Rect>) {
+    let viewport = ctx.content_rect();
+    let clipped = |r: Rect| {
+        if !r.is_finite() { return None; }
+        let r = r.intersect(viewport);
+        (r.is_finite() && r.is_positive()).then_some(r)
+    };
+    let first = first.and_then(clipped);
+    let switch = switch.and_then(clipped);
+    if first.is_none() && switch.is_none() { return; }
+    if ctx.plugin_opt::<ToastPaintLifecycle>().is_none() {
+        ctx.add_plugin(ToastPaintLifecycle);
+    }
+    let key = notice_form_key(ctx.viewport_id());
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let mut stamp = d.get_temp::<ToastFormFootprint>(key)
+            .filter(|old| old.frame == frame && old.pass == pass)
+            .unwrap_or(ToastFormFootprint { frame, pass, first: None, switches: Vec::new() });
+        if stamp.first.is_none() { stamp.first = first; }
+        if let Some(rect) = switch.filter(|r| !stamp.switches.contains(r)) {
+            // Visible tracks only; if pathological geometry produces an
+            // excess, conservatively protect their union in the last slot.
+            if stamp.switches.len() < 32 {
+                stamp.switches.push(rect);
+            } else if let Some(last) = stamp.switches.last_mut() {
+                *last = last.union(rect);
+            }
+        }
+        d.insert_temp(key, stamp);
+    });
+}
+
+fn painted_notice_form(ctx: &egui::Context) -> Option<ToastFormFootprint> {
+    let key = notice_form_key(ctx.viewport_id());
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<ToastFormFootprint>(key))
+        .filter(|stamp| stamp.frame == frame && stamp.pass == pass)
 }
 
 pub(crate) fn reserve_qam_panel_rect(ctx: &egui::Context, rect: Rect) {
@@ -2811,10 +2903,11 @@ fn render_toasts(
     let (keyboard_top_floor, keyboard_bottom_limit) = keyboard_notice_bounds(viewport, keyboard);
     let limit_bottom = (viewport.bottom() - bottom_inset).min(footer_top.unwrap_or(viewport.bottom()))
         .min(keyboard_bottom_limit);
-    let corner = preferred_notice_corner(corner, leading.is_some());
+    let header = steam_skin.then(|| painted_launcher_notice_header(ctx)).flatten();
+    let header_inset = notice_header_inset(viewport, header, leading, 8.0 * toast_scale.clamp(1.0, 2.2));
     let mut v = ToastVisuals::compute(
         t, viewport.width(), bottom_inset.max(viewport.bottom() - limit_bottom),
-        toast_scale, steam_skin, corner, None,
+        toast_scale, steam_skin, corner, header_inset,
     );
     let text_factor = if steam_skin { steam_notice_text_factor(ctx) } else { 1.0 };
     v.title_size *= text_factor;
@@ -2838,6 +2931,11 @@ fn render_toasts(
     let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
     let clock = steam_skin.then(|| painted_clock_toggle(ctx)).flatten();
     let storage = if steam_skin { painted_storage_capacity_rects(ctx) } else { Vec::new() };
+    let form = steam_skin.then(|| painted_notice_form(ctx)).flatten();
+    let form_first = form.as_ref().and_then(|f| f.first);
+    let switches = form.as_ref().map_or(&[][..], |f| f.switches.as_slice());
+    let focused = chrome.and_then(|c| c.focused).map(|r| r.intersect(viewport))
+        .filter(|r| r.is_finite() && r.is_positive());
     let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some();
     let preferred_stack = |v: &ToastVisuals, count| {
         let height = ctx.fonts_mut(|fonts| {
@@ -2858,7 +2956,8 @@ fn render_toasts(
     let notice_pose = |toast: &crate::app::Toast| steam_notice_elapsed_ms(toast, now)
         .and_then(|elapsed| crate::bigpicture::steam_skin_overlay::SteamToastPose::for_frame(
             ctx, elapsed, crate::app::Toast::DURATION_MS, anchor, reduced));
-    let motion = (!base_scoped && (controller.is_some() || clock.is_some() || !storage.is_empty())).then(|| {
+    let motion = (!base_scoped && (controller.is_some() || clock.is_some() || !storage.is_empty()
+        || form_first.is_some() || !switches.is_empty() || focused.is_some())).then(|| {
         let preferred = preferred_stack(&v, 4);
         let limit = Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), limit_bottom));
         let placed = hud.and_then(|hud| avoid_level_hud(limit, preferred, hud, v.card_gap))
@@ -2867,24 +2966,21 @@ fn render_toasts(
             .fold(placed, |bounds, pose| bounds.union(placed.translate(vec2(pose.dx, 0.0))))
             .expand(v.card_gap)
     });
-    let row_collision = motion.is_some_and(|motion|
-        controller.into_iter().chain(clock).any(|row| motion.intersects(row)));
+    let row_collision = motion.is_some_and(|motion| controller.into_iter().chain(clock)
+        .chain(form_first).chain(focused).chain(switches.iter().copied()).any(|row| motion.intersects(row)));
     let storage_collision = motion.is_some_and(|motion| storage.iter().any(|rect| motion.intersects(*rect)));
     let scoped_slot = base_scoped || row_collision || storage_collision;
     let mut count = if scoped_slot { 1 } else { 4 };
     // Solve the animated position once for all visible paint constraints.
-    let scoped_motion = scoped_slot && (qam.is_some() || controller.is_some() || clock.is_some() || !storage.is_empty());
+    let scoped_motion = scoped_slot && steam_skin;
     let scoped_pose = scoped_motion.then(|| toasts.last()).flatten().and_then(notice_pose);
     let offset = vec2(scoped_pose.as_ref().map_or(0.0, |pose| pose.dx), 0.0);
     let mut moved = None;
     if scoped_slot {
-        let leading_floor = leading.map_or(viewport.top() + 4.0, |header|
-            viewport.top() + (header + 100.0 * text_factor).max(viewport.height() * 0.42))
-            .max(keyboard_top_floor);
-        let focused = chrome.filter(|_| protected || notice.is_some() || qam.is_some()
-            || row_collision || storage_collision).and_then(|c| c.focused);
+        let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
         let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard)
-            .chain(qam).chain(controller).chain(clock).chain(storage.iter().copied()).collect();
+            .chain(qam).chain(controller).chain(clock).chain(form_first)
+            .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
         let slot_viewport = match qam {
             Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap),
             None => Some(viewport),
@@ -2892,18 +2988,13 @@ fn render_toasts(
         if let Some(slot_viewport) = slot_viewport {
             let fit = |visual: &ToastVisuals| {
                 let preferred = preferred_stack(visual, count).translate(offset);
-                if storage.is_empty() {
-                    protected_notice_slot(slot_viewport, limit_bottom, leading_floor,
-                        preferred, &blocked, visual.card_gap)
-                } else {
-                    protected_storage_notice_slot(slot_viewport, limit_bottom, leading_floor,
-                        preferred, &blocked, visual.card_gap)
-                }
+                protected_notice_slot(slot_viewport, limit_bottom, leading_floor,
+                    preferred, &blocked, visual.card_gap)
             };
             moved = fit(&v);
-            if moved.is_none() && !storage.is_empty() {
-                // Re-measure the full card at bounded widths from the actual
-                // clear sides of the amount column. Font sizes and TTL stay.
+            if moved.is_none() && (!storage.is_empty() || protected) {
+                // Preserve the complete label/body and font sizes: try a
+                // bounded set of narrower cards, re-measuring at each width.
                 let padding = f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
                 let min_width = (120.0 * v.scale).min(v.width);
                 let left = storage.iter().map(|r| r.left()).fold(slot_viewport.right(), f32::min)
@@ -2927,7 +3018,7 @@ fn render_toasts(
         }
     } else if let Some(hud) = hud {
         let limit = Rect::from_min_max(
-            egui::pos2(viewport.left(), keyboard_top_floor),
+            egui::pos2(viewport.left(), keyboard_top_floor.max(viewport.top() + header_inset.unwrap_or(0.0))),
             egui::pos2(viewport.right(), limit_bottom));
         // Keep a measured newest-first prefix of complete cards. When the
         // old full stack exceeds available room, do not clip the last card
@@ -3014,6 +3105,124 @@ fn render_toasts(
     if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(count).map(|toast| toast.until), now) {
         crate::perf_trace::wake(crate::perf_trace::Wake::Toast);
         ctx.request_repaint_after(delay);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner::{self, BottomLeft, BottomRight, TopLeft, TopRight};
+    let theme = Theme::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0));
+    let rect = |l, t, r, b| Rect::from_min_max(egui::pos2(l, t), egui::pos2(r, b));
+    let header = rect(0.0, 0.0, 1600.0, 80.0);
+    let first_row = rect(420.0, 104.0, 1580.0, 174.0);
+    let hud = rect(1160.0, 85.0, 1580.0, 143.0);
+    let clock = rect(1440.0, 842.0, 1550.0, 922.0);
+    let other_switch = rect(1360.0, 510.0, 1550.0, 568.0);
+    let footer = rect(0.0, 940.0, 1600.0, 1000.0);
+    let title = "W52 synthetic notice";
+    let body = "Long anonymous synthetic status text must still be fully visible without covering the current controls.";
+    for (scale, corner) in [1.0, 1.25, 1.42, 1.5].into_iter().flat_map(|s|
+        [ToastCorner::default(), BottomRight, TopLeft, BottomLeft].map(move |c| (s, c)))
+    {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut cards = vec![Toast::feedback_for_test(title, body, 5.0)];
+        let focus_id = egui::Id::unique("w52-synthetic-toast-form-focus");
+        let mut draft = String::new();
+        let mut frame = |now: f64, cover: bool| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                assert!(painted_launcher_notice_header(ui.ctx()).is_none());
+                assert!(painted_notice_form(ui.ctx()).is_none());
+                let focus = ui.put(rect(460.0, 460.0, 900.0, 500.0),
+                    egui::TextEdit::singleline(&mut draft).id(focus_id));
+                focus.request_focus();
+                set_toast_top_inset(ui.ctx(), Some(40.0)); // older hint is not actual header
+                set_launcher_notice_header(ui.ctx(), header);
+                protect_visible_form_field(ui.ctx(), Some(first_row), None);
+                protect_visible_form_field(ui.ctx(), Some(other_switch), Some(other_switch)); // subsequent visible row
+                protect_visible_clock_toggle(ui.ctx(), clock);
+                set_level_hud_exclusion(ui.ctx(), Some(hud));
+                set_steam_chrome_footprint(ui.ctx(), footer, scale, Some(focus.rect), false);
+                let stamp = painted_notice_form(ui.ctx()).unwrap();
+                assert_eq!(stamp.first, Some(first_row));
+                assert_eq!(stamp.switches, vec![other_switch]);
+                render_toasts(&mut cards, ui.ctx(), &theme, 48.0, scale, true, true, true,
+                    corner, now, cover.then_some(screen));
+                assert_eq!(ui.ctx().memory(|m| m.focused()), Some(focus_id));
+            });
+            let mut seen_title = None;
+            let mut seen_body = false;
+            for shape in &out.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    if text.galley.job.text == title || text.galley.job.text == body {
+                        assert!(!text.galley.elided);
+                        let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                        assert!(shape.clip_rect.expand(0.01).contains_rect(ink));
+                        for blocked in [header, first_row, hud, clock, other_switch, footer] {
+                            assert!(!shape.clip_rect.shrink(0.01).intersects(blocked));
+                        }
+                        assert!(shape.clip_rect.top() >= header.bottom() + 8.0 * scale - 0.02);
+                        assert!(shape.clip_rect.bottom() <= footer.top() - 8.0 + 0.02);
+                        if text.galley.job.text == title {
+                            seen_title = Some(shape.clip_rect);
+                        } else {
+                            seen_body = true;
+                        }
+                    }
+                }
+            }
+            out.textures_delta.clear();
+            seen_title.filter(|_| seen_body)
+        };
+        let _ = frame(0.5, false);
+        let clip = frame(1.0, false).expect("a complete clear slot must be painted");
+        if matches!(corner, TopLeft | TopRight) {
+            assert!(clip.center().y < screen.center().y, "upper choice is not forced to bottom");
+        } else {
+            assert!(clip.center().y > screen.center().y, "explicit bottom choice stays nearest bottom");
+        }
+        assert!(frame(2.0, true).is_none()); // no room; never draw above a full cover
+        assert!(frame(3.0, false).is_some());
+        assert!(frame(5.0, false).is_none()); // no deadline extension
+        drop(frame);
+        assert!(cards.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
+    let ctx = egui::Context::default();
+    let root = egui::ViewportId::ROOT;
+    let child = egui::ViewportId::from_hash_of("toast-header-form-isolated");
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
+    let header = Rect::from_min_max(screen.min, egui::pos2(960.0, 65.0));
+    let row = Rect::from_min_max(egui::pos2(400.0, 90.0), egui::pos2(920.0, 135.0));
+    for (vp, paint) in [(root, true), (child, false), (child, true), (root, false), (child, false)] {
+        let mut raw = egui::RawInput { viewport_id: vp, screen_rect: Some(screen),
+            time: Some(1.0), ..Default::default() };
+        if vp != root {
+            raw.viewports.insert(vp, egui::ViewportInfo { parent: Some(root), ..Default::default() });
+        }
+        let mut out = ctx.run_ui(raw, |ui| {
+            assert!(painted_launcher_notice_header(ui.ctx()).is_none());
+            assert!(painted_notice_form(ui.ctx()).is_none());
+            if paint {
+                set_launcher_notice_header(ui.ctx(), header);
+                protect_visible_form_field(ui.ctx(), Some(row), Some(row));
+                protect_visible_form_field(ui.ctx(), Some(Rect::NOTHING), Some(Rect::NOTHING));
+                assert_eq!(painted_launcher_notice_header(ui.ctx()), Some(header));
+                let f = painted_notice_form(ui.ctx()).unwrap();
+                assert_eq!(f.first, Some(row));
+                assert_eq!(f.switches, vec![row]);
+            }
+        });
+        out.textures_delta.clear();
     }
 }
 
@@ -3484,9 +3693,16 @@ fn w12_properties_notice_does_not_cover_leading_rows_footer_or_hud() {
     assert!(shown.top() >= 250.0 && shown.bottom() <= 520.0);
     assert!(!shown.intersects(focus));
     assert!(protected_notice_slot(viewport, 290.0, 250.0, preferred, &[], 8.0).is_none());
-    assert_eq!(preferred_notice_corner(TopRight, true), BottomRight);
-    assert_eq!(preferred_notice_corner(TopLeft, true), BottomLeft);
-    assert_eq!(preferred_notice_corner(TopLeft, false), TopLeft);
+    let header = Rect::from_min_max(viewport.min, pos2(viewport.right(), viewport.top() + 74.0));
+    let inset = notice_header_inset(viewport, Some(header), Some(40.0), 8.0).unwrap();
+    assert_eq!(inset, 82.0);
+    assert_eq!(notice_header_inset(viewport, None, Some(74.0), 8.0), Some(74.0));
+    for (corner, anchor) in [(TopRight, Align2::RIGHT_TOP), (TopLeft, Align2::LEFT_TOP),
+        (BottomRight, Align2::RIGHT_BOTTOM), (BottomLeft, Align2::LEFT_BOTTOM)] {
+        let v = ToastVisuals::compute(&Theme::default(), viewport.width(), 48.0, 1.0, true, corner, Some(inset));
+        assert_eq!(v.anchor, anchor);
+        if matches!(corner, TopRight | TopLeft) { assert_eq!(v.anchor_offset.y, inset); }
+    }
 }
 
 /// Dialogs opened from a friend's menu.
@@ -4375,7 +4591,7 @@ mod tests {
             let layout = |steam, corner, hint| {
                 ToastVisuals::compute(&theme, width, 48.0 * scale, scale, steam, corner, hint)
             };
-            let auto = layout(true, BottomRight, Some(inset));
+            let auto = layout(true, crate::bigpicture::system::notif_rules::ToastCorner::default(), Some(inset));
             assert_eq!(auto.anchor, Align2::RIGHT_TOP);
             let toast = auto.anchor.anchor_size(screen.right_top() + auto.anchor_offset, vec2(auto.width, 64.0 * scale));
             assert_eq!(toast.top(), inset);
@@ -4385,10 +4601,18 @@ mod tests {
             assert!(!toast.intersects(slider));
             assert_eq!(layout(true, BottomRight, None).anchor, Align2::RIGHT_BOTTOM);
             assert_eq!(layout(false, BottomRight, Some(inset)).anchor, Align2::RIGHT_BOTTOM);
-            for corner in [TopRight, BottomLeft, TopLeft] {
+            for (corner, anchor) in [(TopRight, Align2::RIGHT_TOP), (BottomLeft, Align2::LEFT_BOTTOM),
+                (TopLeft, Align2::LEFT_TOP), (BottomRight, Align2::RIGHT_BOTTOM)] {
                 let custom = layout(true, corner, Some(inset));
                 let original = layout(true, corner, None);
-                assert_eq!((custom.anchor, custom.anchor_offset), (original.anchor, original.anchor_offset));
+                assert_eq!(custom.anchor, anchor);
+                assert_eq!(custom.anchor, original.anchor);
+                assert_eq!(custom.anchor_offset.x, original.anchor_offset.x);
+                if matches!(corner, TopRight | TopLeft) {
+                    assert_eq!(custom.anchor_offset.y, inset);
+                } else {
+                    assert_eq!(custom.anchor_offset.y, original.anchor_offset.y);
+                }
             }
         }
     }
@@ -4444,7 +4668,7 @@ mod tests {
         for steam in [false, true] {
             let top_left = ToastVisuals::compute(&theme, 1280.0, 180.0, 2.0, steam, ToastCorner::TopLeft, Some(200.0));
             assert_eq!(top_left.anchor, Align2::LEFT_TOP);
-            assert_eq!(top_left.anchor_offset, vec2(40.0, 96.0));
+            assert_eq!(top_left.anchor_offset, vec2(40.0, if steam { 200.0 } else { 96.0 }));
         }
 
         let bottom_left = ToastVisuals::compute(&theme, 1280.0, 48.0, 1.0, false, ToastCorner::BottomLeft, None);

@@ -347,6 +347,21 @@ pub(crate) fn open_device_preferences(
     bp: &mut BigPicture, ui: &mut Ui, owner: model::SteamId, id: AppId,
     target: DeviceTarget, now: f64,
 ) {
+    open_device_preferences_with_opener(bp,ui,owner,id,target,now,None);
+}
+
+/// A native Controller Overview context menu keeps its real opener instead
+/// of restoring a different quick row. The ordinary callers are unchanged.
+pub(crate) fn open_device_preferences_from_controller(
+    bp:&mut BigPicture,ui:&mut Ui,owner:model::SteamId,id:AppId,target:DeviceTarget,now:f64,opener:Id,
+){
+    if bp.page()!=Page::Controller(id) || opener!=super::controller::settings_id(id) {return;}
+    open_device_preferences_with_opener(bp,ui,owner,id,target,now,Some(opener));
+}
+
+fn open_device_preferences_with_opener(
+    bp:&mut BigPicture,ui:&mut Ui,owner:model::SteamId,id:AppId,target:DeviceTarget,now:f64,opener:Option<Id>,
+){
     if !cfg!(any(test, all(target_os = "linux", target_arch = "aarch64")))
         || owner == 0 || id == 0 || !ui.is_enabled() || !bp.is_steam_skin()
         || bp.in_game() || !super::super::handoff::focused(ui.ctx())
@@ -357,7 +372,7 @@ pub(crate) fn open_device_preferences(
     let origin = match bp.page() {
         Page::Controller(app) if app == id => {
             let key = match target { DeviceTarget::Face => "face-layout", DeviceTarget::Preset => "device-preset" };
-            let row = Id::unique(("bp-controller-quick", id, key));
+            let row = opener.unwrap_or_else(||Id::unique(("bp-controller-quick", id, key)));
             // Remember the native opener even on an exact pointer activation.
             bp.focus.current = Some(row);
             bp.open(Page::GameManage(id), now);
@@ -4714,6 +4729,154 @@ fn installed_back_current(
         && (receipt.frame..=receipt.frame.saturating_add(1)).contains(&frame)
 }
 
+// Ordinary installed games retain the official two large action cards.
+// The existing Manage child is still one distinct native button, now a
+// secondary option beside the size readout. Tools and exceptional states
+// retain their original root actions, including their disabled reasons.
+fn installed_compact_manage(steam: bool, primary: bool, kind: Option<&str>,
+    normal: bool, tool_fixture: bool) -> bool {
+    steam && primary && normal && !tool_fixture
+        && kind.is_some_and(|kind| kind.eq_ignore_ascii_case("game"))
+}
+
+fn installed_manage_option_width(width: f32, text_width: f32, s: f32, hit_floor: f32) -> (f32, bool) {
+    let desired = (text_width + 24.0 * s).max(88.0 * s).max(hit_floor);
+    let option = desired.min(width);
+    let alongside = desired <= width * 0.44 && width - option - 12.0 * s >= 120.0 * s;
+    (option, alongside)
+}
+
+fn paint_installed_manage_option(ui: &Ui, focus: &mut Focus, row: Id, rect: Rect, clip: Rect,
+    galley: std::sync::Arc<egui::Galley>, scope: Option<Id>, s: f32) -> bool {
+    let scope = scope.filter(|_| ui.is_visible() && !ui.ctx().will_discard()
+        && ui.ctx().current_pass_index() == 0).map(|key| key.with("installed-secondary-manage"));
+    if scope.is_some() && focus.controller_press_on(row)
+        && (!complete_row_clip(rect, clip) || !complete_row_clip(rect, ui.clip_rect())) {
+        // The secondary option is above the primary cards; a clipped A
+        // may reveal it but never open the management child.
+        focus.take_press();
+        focus.moved = true;
+        ui.ctx().request_repaint();
+    }
+    let gesture = begin_complete_property_row(ui, focus, row, rect, clip, scope);
+    let hit = focus.item(ui, row, rect, clip, Place::Page);
+    let label = t!("Manage installed files");
+    record_qa_focus_label(row, rect, clip, hit.focused, label);
+    if let Some(response) = hit.response {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, scope.is_some(), label));
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label);
+    }
+    if hit.focused { focus.hide_ring(); }
+    let shown = rect.intersect(clip);
+    if shown.is_positive() {
+        let p = ui.painter().with_clip_rect(shown);
+        let (fill, ink) = if hit.focused {
+            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+        } else {
+            (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::FIELD_LABEL)
+        };
+        p.rect_filled(rect, primitives::corner_radius(2.0 * s), fill);
+        paint::line_galley(&p, rect.center(), Align2::CENTER_CENTER, t!("Manage"), galley, ink);
+        paint::qa_record_control(&p, shown, label);
+    }
+    gesture.accept(ui, row, hit.activated)
+        && complete_row_clip(rect, clip) && complete_row_clip(rect, ui.clip_rect())
+}
+
+#[test]
+fn w52_installed_secondary_manage_preserves_real_option_and_same_visit_back() {
+    assert!(installed_compact_manage(true, true, Some("Game"), true, false));
+    for rejected in [
+        installed_compact_manage(false, true, Some("Game"), true, false),
+        installed_compact_manage(true, false, Some("Game"), true, false),
+        installed_compact_manage(true, true, Some("Tool"), true, false),
+        installed_compact_manage(true, true, None, true, false),
+        installed_compact_manage(true, true, Some("Game"), false, false),
+        installed_compact_manage(true, true, Some("Game"), true, true),
+    ] { assert!(!rejected); }
+    for scale in [1.0, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0) * scale);
+        let row = Id::unique(("bp-installed-manage-picker", 42_u32));
+        let copy = Id::new((7_u64, 3_u64, 42_u32, "fixture-copy"));
+        let replacement = copy.with("new-login");
+        let mut focus = Focus::default();
+        focus.current = Some(row);
+        let mut ix = 0;
+        let (button_w, inline) = installed_manage_option_width(600.0 * scale,
+            70.0 * scale, scale, 44.0);
+        assert!(inline && button_w >= 44.0 && 600.0 * scale - button_w - 12.0 * scale >= 120.0 * scale);
+        let (narrow, inline) = installed_manage_option_width(180.0 * scale,
+            250.0 * scale, scale, 44.0);
+        assert!(!inline && narrow <= 180.0 * scale);
+        let rect = Rect::from_min_size(pos2(680.0, 80.0) * scale, vec2(button_w, 44.0 * scale));
+        let clipped = Rect::from_min_max(screen.min, pos2(screen.right(), rect.center().y));
+        let mut tick = |scope: Option<Id>, press: bool, events: Vec<egui::Event>, clip: Rect| {
+            let mut activated = false;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                time: Some(ix as f64 * 0.1), events, ..Default::default() }, |ui| {
+                // A/Enter share the existing root focus press. Use the actual
+                // secondary painter and geometry for both that and pointer/touch.
+                if press { focus.by_pointer = false; }
+                focus.begin(ui, None, press);
+                let g = ui.painter().layout_no_wrap(t!("Manage").to_owned(),
+                    w::font(SpTypography::FIELD_LABEL * scale), Color32::WHITE);
+                activated = paint_installed_manage_option(ui, &mut focus, row, rect, clip, g, scope, scale);
+                focus.end(&[row], row);
+                assert!(focus.exists(row));
+            }).textures_delta.clear();
+            ix += 1;
+            activated
+        };
+        assert!(!tick(Some(copy), true, vec![], screen), "first paint is not authority");
+        assert!(!tick(Some(copy), false, vec![], screen));
+        assert!(tick(Some(copy), true, vec![], screen));
+        assert!(!tick(Some(copy), true, vec![], clipped), "clipped A only reveals");
+        assert!(!tick(Some(copy), false, vec![], screen));
+        assert!(tick(Some(copy), true, vec![], screen));
+        assert!(!tick(None, true, vec![], screen), "retired authority is not a click");
+        assert!(!tick(Some(copy), false, vec![], screen));
+        assert!(!tick(Some(copy), false, vec![], screen));
+
+        let at = rect.center();
+        let primary = |pressed| egui::Event::PointerButton {
+            pos: at, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+            phase, pos: at, force: None };
+        assert!(!tick(Some(copy), false, vec![egui::Event::PointerMoved(at), primary(true)], screen));
+        assert!(!tick(Some(replacement), false, vec![primary(false)], screen), "different login cannot inherit a tap");
+        assert!(!tick(Some(replacement), false, vec![], screen));
+        assert!(!tick(Some(replacement), false, vec![egui::Event::PointerMoved(at), primary(true)], screen));
+        assert!(tick(Some(replacement), false, vec![primary(false)], screen));
+        assert!(!tick(Some(replacement), false, vec![], screen));
+        assert!(!tick(Some(replacement), false, vec![touch(egui::TouchPhase::Start), primary(true)], screen));
+        assert!(tick(Some(replacement), false, vec![touch(egui::TouchPhase::End), primary(false)], screen));
+        assert!(!tick(Some(replacement), false, vec![], screen), "one action per release");
+
+        // Existing real B route restores the same semantic opener (not a
+        // removed third card, offset index, or cleanup action).
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+        let key = installed_back_key(&ctx);
+        let receipt = InstalledBackReceipt { owner: 7, app: 42,
+            visit: (bp.page_focus_epoch, bp.page_since.to_bits()), frame: ctx.cumulative_frame_nr(),
+            opener: row };
+        ctx.data_mut(|d| d.insert_temp(key, receipt));
+        assert!(consume_properties_physical_back(&mut bp, &ctx, Some(7)));
+        assert_eq!(bp.page(), Page::GameManage(42));
+        assert_eq!(bp.focus.current, Some(row));
+        assert!(!bp.focus.take_press());
+        assert!(take_installed_back_receipt(&ctx, key).is_none());
+        assert_eq!(take_installed_back_receipt(&ctx, key.with("retired")).unwrap().opener, row);
+        ctx.data_mut(|d| d.insert_temp(key, receipt));
+        assert!(!consume_properties_physical_back(&mut bp, &ctx, Some(8)));
+        assert!(take_installed_back_receipt(&ctx, key).is_none());
+    }
+}
+
 #[test]
 fn w15_installed_back_receipt_cannot_pop_an_other_visit() {
     let receipt = InstalledBackReceipt {
@@ -6146,6 +6309,10 @@ fn paint_properties_card_toggle_mode(
             paint::line(&p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER,
                 label, w::font(SpTypography::FIELD_LABEL * s), ink, text_w);
         }
+        if ui.is_visible() {
+            crate::shell::protect_visible_form_field(ui.ctx(),
+                Some(visible.intersect(p.clip_rect())), Some(track.intersect(p.clip_rect())));
+        }
     }
     hit.activated
 }
@@ -6292,6 +6459,9 @@ fn paint_properties_card_dropdown_mode(
         paint::line(&p, pos2(well.left() + inner_pad, well.center().y), Align2::LEFT_CENTER,
             value, w::font(SpTypography::FIELD_LABEL * s), well_ink,
             (well_w - 2.0 * inner_pad - 3.0 * glyph).max(1.0));
+        if ui.is_visible() {
+            crate::shell::protect_visible_form_field(ui.ctx(), Some(visible.intersect(p.clip_rect())), None);
+        }
     }
     hit.activated
 }
@@ -6313,6 +6483,9 @@ fn paint_properties_card_action(
     }
     paint_properties_action_face(ui, rect, clip, label, sub, btn_label.unwrap_or(label),
         danger, hit.focused, true, true, s);
+    if ui.is_visible() {
+        crate::shell::protect_visible_form_field(ui.ctx(), Some(rect.intersect(clip).intersect(ui.clip_rect())), None);
+    }
     hit.activated
 }
 

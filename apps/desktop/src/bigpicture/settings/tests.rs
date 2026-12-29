@@ -2825,6 +2825,27 @@ fn w52_friends_chat_master_readback_preserves_independent_categories_mute_and_pr
 }
 
 #[test]
+fn w52_chat_filter_manage_inserts_before_font_without_changing_existing_chat_rows() {
+    let prefs=crate::app::Prefs::default();
+    let flags=AppFlags{toast_messages:true,hide_chat_previews:true,..Default::default()};
+    let keys=|rows:&[Row]|rows.iter().filter_map(|row|match row{
+        Row::Toggle{key,..}|Row::Button{key,..}=>Some(key.clone()),
+        Row::Radio{key,..}=>Some((*key).to_owned()),
+        _=>None,
+    }).collect::<Vec<_>>();
+    let mut rows=account::friends_chat_rows(&prefs,flags);
+    let original=keys(&rows);
+    account::insert_chat_filter_before_font(&mut rows,action_row(
+        account::chat_filter::MANAGE,icons::GEAR,&account::chat_filter::title(),
+        act(|_,_,_|{})));
+    let actual=keys(&rows);
+    let at=actual.iter().position(|key|key==account::chat_filter::MANAGE).unwrap();
+    assert_eq!(actual[at+1],"friends-chat-font-size");
+    assert_eq!(actual.into_iter().filter(|key|key!=account::chat_filter::MANAGE).collect::<Vec<_>>(),original);
+    assert!(rows.iter().any(|r|matches!(r,Row::Toggle{key,on:true,..}if key=="notif-chat")));
+}
+
+#[test]
 fn w52_friends_chat_master_long_note_uses_native_wrapping_and_separate_switch_at_scale() {
     use crate::app::Prefs;
     use crate::bigpicture::{steam_skin_settings, steam_ui::settings_paint};

@@ -3065,7 +3065,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         if paint_layout.search_rect.is_positive() {
             header = header.union(paint_layout.search_rect);
         }
-        publish_launcher_toast_header(ui.ctx(), header.intersect(ui.clip_rect()));
+        let clipped = header.intersect(ui.clip_rect());
+        publish_launcher_toast_header(ui.ctx(), clipped);
+        crate::shell::set_launcher_notice_header(ui.ctx(), clipped);
     }
     let animate_activity = !reduced_motion && !high_contrast && !suppressed && ui.is_visible() && ui.is_enabled();
     if paint_header_activity_badges(&p, &paint_layout, cloud, recording_save,

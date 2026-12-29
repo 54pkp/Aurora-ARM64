@@ -7,6 +7,43 @@ mod broadcasts;
 pub(crate) mod community_news;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod feed_thread;
+
+// ROOT ownership hooks are inert on platforms that never have the native
+// Home status reader. Do not expose other Home feed pages as thread editors.
+pub(super) fn home_thread_page(bp:&BigPicture)->bool {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {feed_thread::owns_page(bp)}
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    {let _=bp;false}
+}
+pub(super) fn home_thread_editor_open(ctx:&egui::Context)->bool {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {feed_thread::editor_open(ctx)}
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    {let _=ctx;false}
+}
+pub(super) fn home_thread_private(ctx:&egui::Context)->bool {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {feed_thread::private_surface(ctx)}
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    {let _=ctx;false}
+}
+pub(super) fn capture_home_thread_editor(bp:&mut BigPicture,ctx:&egui::Context,app:&crate::app::SteamApp,
+    presses:&mut Vec<(super::input::Press,bool)>,allowed:bool)
+{
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    feed_thread::capture_editor(bp,ctx,app,presses,allowed);
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let _=(bp,ctx,app,presses,allowed);
+}
+pub(super) fn consume_home_thread_back(bp:&mut BigPicture, ctx:&egui::Context, app:&crate::app::SteamApp,
+    from_keys:bool)->Option<super::steam_ui::detail::FriendOverflowBack>
+{
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {feed_thread::consume_back(bp,ctx,app,from_keys)}
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    {let _=(bp,ctx,app,from_keys);None}
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod hub_reader;
 pub(super) mod library_search;
@@ -30,6 +67,8 @@ pub(super) mod controller_layout;
 pub(super) mod controller_view;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) mod controller_templates_preview;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) mod controller_device_menu;
 
 // Summary captions come from the already verified local document.
 // Explicit unassignment and absent/unparsed bindings remain distinct.
@@ -1781,6 +1820,10 @@ fn library_steamos_rating(category: u8) -> Option<u8> {
 }
 
 /// The SteamOS tab and its count use the same rating as the SteamOS facet.
+fn visible_steamos_compatible(app:Option<&model::OwnedApp>,hidden:bool)->bool{
+    !hidden && app.is_some_and(is_steamos_compatible_app)
+}
+
 fn is_steamos_compatible_app(app: &model::OwnedApp) -> bool {
     library_search::SteamOsFilter::Compatible.includes(library_steamos_rating(app.steamos_compat))
 }
@@ -7442,6 +7485,9 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     (steam_source_fingerprint(f.app, &inputs.folders), bp.library_cache_rev, bp.in_game(),
         bp.steam_library_tab, &bp.steam_library_collection, bp.library_search_open, &bp.library_query,
         inputs.draw_deck_badges, collect_languages).hash(&mut h);
+    // Coverage can change even with an identical catalogue length and Apps
+    // revision. Only this Library presentation cache depends on the status.
+    f.app.state.store_os_coverage().hash(&mut h);
     hash_steam_filter(&inputs.steam_filter, &mut h);
     hash_library_search_sort(inputs.explicit_search_sort, f.app.state.launch_epoch, &mut h);
     // The owning Prefs supplies one monotonic owner-local revision. No map or
@@ -7882,6 +7928,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
 
     // Counts, top genre tags, and active tab items.
     let mut counts = LibraryTabCounts {
+        steamos_coverage:f.app.state.store_os_coverage(),
         collections: collections.len(),
         non_steam: non_steam_count,
         ..Default::default()
@@ -7910,9 +7957,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let mut eligible_collection_members=BTreeSet::new();
 
     for e in &entries {
-        if hidden.contains(&e.app_id) {
-            continue;
-        }
+        let is_hidden=hidden.contains(&e.app_id);
+        if is_hidden {continue;}
+        let compatible=visible_steamos_compatible(e.owned,is_hidden);
         let kind = e.owned.map(|o| o.kind.as_str()).filter(|k| !k.is_empty());
         let soundtrack = kind.map_or_else(|| local_music.contains(&e.app_id), local::is_music_kind);
         let game = !soundtrack && game_kind(kind);
@@ -7934,7 +7981,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             if favorites.contains(&e.app_id) {
                 counts.favorites += 1;
             }
-            if e.owned.is_some_and(is_steamos_compatible_app) {
+            if compatible {
                 counts.great_on_deck += 1;
             }
             if remote_apps.contains(&e.app_id) {
@@ -7956,7 +8003,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         // Determine tab membership.
         let in_tab = match active_tab {
             LibraryTab::GreatOnDeck => {
-                game && e.owned.is_some_and(is_steamos_compatible_app)
+                game && compatible
             }
             LibraryTab::AllGames => game,
             LibraryTab::Installed => game && game_installed,
@@ -12815,6 +12862,16 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         stable.then(||(*seen).clone())
     };
     let observed=observed_snapshot.as_ref();
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    let gear_origin=controller_device_menu::origin(bp,ui,f,id,observed,can_edit);
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if let Some(height)=controller_device_menu::page(bp,ui,f,top,id,gear_origin.as_ref()){
+        return height;
+    }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    let gear_proof=controller_device_menu::present(bp,gear_origin.as_ref());
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    let gear_proof=None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let quick=can_edit.then(||controller_layout::overview_summary_scoped(bp,ui,f,id,observed));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -12835,9 +12892,17 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         can_open_calibration: calibration_owner.is_some(),
         rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
     };
-    let (height, action, view_layout_rect) = controller::draw_controller_overview_mode(ui, &mut bp.focus, f.view, top, f.s, &model, overview_mode);
+    let (height, action, view_layout_rect) = controller::draw_controller_overview_mode_with_device_gear(
+        ui,&mut bp.focus,f.view,top,f.s,&model,overview_mode,gear_proof);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
+        Some(Intent::OpenControllerDeviceGear(proof)) => {
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            if let (Some(proof),Some(origin))=(proof,gear_origin) {
+                if controller_device_menu::open(bp,ui,f,origin,proof) {return height;}
+            }
+            f.actions.push(extensions::Action::Toast(t!("Input unavailable").into()));
+        }
         Some(Intent::OpenCalibrationReadback)
             if !bp.focus.moved && controller_calibration_uncovered(bp, ui) =>
         {
@@ -13109,15 +13174,25 @@ fn m5_controller_host_only_navigates_to_the_original_controller_section_when_vis
         });
         out.textures_delta.clear();
         assert!(bp.focus.exists(settings_id(id)), "offscreen CTA must register for target reveal");
-        assert_eq!(action, expected.then_some(ControllerOverviewAction::OpenControllerSettings));
-        if expected {
-            controller_settings_navigation(&mut bp, 1.0);
-            assert_eq!(bp.page(), Page::Settings);
-            assert_eq!(bp.settings.opened_section_for_test(), super::settings::CONTROLLER);
-            bp.back(2.0);
-        }
+        assert_eq!(action, expected.then_some(ControllerOverviewAction::OpenControllerDeviceGear(None)));
+        // The old gear is no longer a global navigation intent, including
+        // when a configured virtual controller has no actual live source.
         assert_eq!(bp.page(), Page::Controller(id));
     }
+    let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1280.0,1440.0));
+    let mut intent=None;
+    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+        bp.focus.current=Some(super::steam_ui::controller::global_controller_settings_id(id));
+        bp.focus.begin(ui,None,true);
+        intent=controller_overview_from_snapshot(ui,&mut bp.focus,screen,0.0,1.0,id,"Synthetic game",0,None,None).1;
+    });
+    out.textures_delta.clear();
+    assert_eq!(intent,Some(ControllerOverviewAction::OpenControllerSettings));
+    controller_settings_navigation(&mut bp,1.0);
+    assert_eq!(bp.page(),Page::Settings);
+    assert_eq!(bp.settings.opened_section_for_test(),super::settings::CONTROLLER);
+    bp.back(2.0);
+    assert_eq!(bp.page(),Page::Controller(id));
 }
 
 
@@ -29265,6 +29340,12 @@ mod steam_skin_screens_tests {
         assert_eq!(read(&state, &favorites), (vec![], vec![], 0, None));
         publish(&mut state, [make(10, 3, 2), make(20, 3, 1), make(30, 4, 2)]);
         assert_eq!(read(&state, &favorites), (vec![10], vec![10], 2, Some((1, vec![10]))));
+        let hidden=BTreeSet::from([10]);
+        let known=state.apps.as_ref().unwrap();
+        assert_eq!(known.values().filter(|a|visible_steamos_compatible(Some(*a),hidden.contains(&a.app_id)))
+            .map(|a|a.app_id).collect::<Vec<_>>(),[30]); // hide does not alter any verdict
+        assert_eq!(known.len(),3);
+
         publish(&mut state, [make(10, 0, 2), make(20, 3, 1), make(30, 2, 2)]);
         assert_eq!(read(&state, &favorites), (vec![30], vec![30], 2, Some((1, vec![30]))));
 

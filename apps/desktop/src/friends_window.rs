@@ -192,6 +192,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
 }
 
 fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    crate::builtin::chat_render::sync_inline_policy(ui.ctx(), app.prefs.chat_inline_policy());
     app.friends_window.retire_notice();
     app.friends_window.notice_visit = ui.ctx().cumulative_frame_nr();
     let viewport = ui.ctx().viewport_id();

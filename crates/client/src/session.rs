@@ -1295,6 +1295,7 @@ pub(super) mod notifications;
 pub(super) mod private_apps;
 mod discovery_preferences;
 mod store_preferences;
+mod chat_policy;
 mod workshop_search;
 pub use store_preferences::compat_feedback as compatibility_feedback;
 mod cart_scope;
@@ -3188,6 +3189,7 @@ impl Cmds {
                             continue;
                         }
                         Command::PrivateApps(request) => { request.reject(); continue; }
+                        Command::ReadChatPolicy(request) => { request.reject(crate::chat_policy::ChatPolicyStatus::SessionChanged); continue; }
                         Command::NotificationPreferences(request) => {
                             request.reject();
                             continue;
@@ -4491,6 +4493,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             // explicit account-independent device enumeration below.
             Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) | Command::VoiceRoomJoinScoped(_) => continue,
             Command::PrivateApps(request) => { request.reject(); continue; }
+            Command::ReadChatPolicy(request) => { request.reject(crate::chat_policy::ChatPolicyStatus::SessionChanged); continue; }
             Command::NotificationPreferences(request) => {
                 request.reject();
                 continue;
@@ -5690,6 +5693,7 @@ async fn guard_flow(
                 Some(Command::StoreAccountPreferences { reply, .. }) => {
                     reply.reject(discovery_preferences::EXPIRED);
                 }
+                Some(Command::ReadChatPolicy(request)) => { request.reject(crate::chat_policy::ChatPolicyStatus::Offline); }
                 Some(_) => {}
             }
         }
@@ -7272,6 +7276,7 @@ struct Online {
     profile_events: login_events::LoginEvents,
     profile_read: Option<login_events::LoginEvents>,
     discovery_reads:crate::discovery::QueueReadLane,
+    chat_policy_reads: crate::chat_policy::Lane,
     // Revoke even same-account family replies at the connection boundary.
     family_events: login_events::LoginEvents,
     family_launch: crate::family::FamilyLaunchSnapshot,
@@ -9832,6 +9837,7 @@ async fn online(
         profile_events: login_events::LoginEvents::new(sink),
         profile_read: None,
         discovery_reads:Default::default(),
+        chat_policy_reads: Default::default(),
         family_events: login_events::LoginEvents::new(sink),
         family_launch: Default::default(),
         home_thread_family: Default::default(),
@@ -12340,6 +12346,10 @@ async fn online(
                     let scope = st.private_app_scope(request.app_id());
                     st.private_apps.submit(request, scope, &st.conn);
                 }
+                Some(Command::ReadChatPolicy(request)) => {
+                    chat_policy::submit(st.conn.clone(), &st.chat_policy_reads, request, st.me,
+                        st.launch_epoch, st.link == Link::Online, st.account != "demo");
+                }
                 Some(Command::NotificationPreferences(request)) => {
                     let scope = st.notification_preferences_scope();
                     st.notification_preferences.submit(request, scope, &st.conn);
@@ -13105,10 +13115,11 @@ async fn online(
                         owner: st.me, generation: st.generation, epoch: st.launch_epoch,
                         turn: st.catalog_retry.personal_turn,
                     };
-                    if let Some(view) = st.store_os.accept(live, receipt, &st.apps) {
-                        // Same event as normal library refresh, without modifying either cache,
-                        // ownership, install authority, or the PICS checkpoint.
-                        sink(Event::Apps(view));
+                    if let Some(update) = st.store_os.accept_update(live, receipt, &st.apps) {
+                        // Actual accepted rows display immediately; a no-row terminal still
+                        // publishes its distinct coverage and never replaces the catalogue.
+                        if let Some(view)=update.view{sink(Event::Apps(view));}
+                        sink(Event::StoreOsCoverage(live.publication(update.coverage)));
                     }
                 }
             }
@@ -13142,6 +13153,8 @@ async fn online(
                         continue;
                     }
                     CatalogAcceptOutcome::IncompleteNeedsRetry => {
+                        let scope=library::StoreOsScope{owner:st.me,generation:st.generation,epoch:st.launch_epoch,turn:license_turn};
+                        sink(Event::StoreOsCoverage(scope.publication(crate::StoreOsCoverage::Incomplete)));
                         st.schedule_catalog_retry(&catalog_retry_tx);
                         continue;
                     }
@@ -13151,6 +13164,8 @@ async fn online(
                     Ok(catalog) => catalog,
                     Err(e) => {
                         sink(Event::Error(format!("Could not load library: {e}")));
+                        let scope=library::StoreOsScope{owner:st.me,generation:st.generation,epoch:st.launch_epoch,turn:license_turn};
+                        sink(Event::StoreOsCoverage(scope.publication(crate::StoreOsCoverage::Incomplete)));
                         st.schedule_catalog_retry(&catalog_retry_tx);
                         continue;
                     }
@@ -13196,8 +13211,9 @@ async fn online(
                 });
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let priority = None;
-                st.store_os.start(scope, st.conn.clone(), &apps, priority, store_os_tx.clone());
+                let coverage=st.store_os.start(scope,st.conn.clone(),&apps,priority,store_os_tx.clone());
                 sink(Event::Apps(apps));
+                if let Some(coverage)=coverage{sink(Event::StoreOsCoverage(scope.publication(coverage)));}
                 st.language_licenses=None;
                 if let Some(apps) = personal_license_apps {
                     let license=crate::CurrentCatalogLicense {
@@ -14258,6 +14274,9 @@ impl Online {
                         self.catalog_retry.personal_packages.clear();
                         self.language_licenses=None;
                         if self.catalog_retry.personal_turn != 0 {
+                            let scope=library::StoreOsScope{owner:self.me,generation:self.generation,epoch:self.launch_epoch,
+                                turn:self.catalog_retry.personal_turn};
+                            if let Some(view)=self.store_os.retire_exact(scope,&self.apps){sink(Event::Apps(view));}
                             sink(Event::CurrentCatalogLicense(crate::CurrentCatalogLicense {
                                 owner: self.me, epoch: self.launch_epoch,
                                 turn: self.catalog_retry.personal_turn, apps: None,
@@ -14300,6 +14319,8 @@ impl Online {
                 if !accepted {
                     // An error is not an authoritative empty catalog. Keep the
                     // last view and wait for a successful list before restoring.
+                    let scope=library::StoreOsScope{owner:self.me,generation:self.generation,epoch:self.launch_epoch,turn};
+                    sink(Event::StoreOsCoverage(scope.publication(crate::StoreOsCoverage::Incomplete)));
                     sink(Event::Error("Could not load library".into()));
                     return Ok(None);
                 }
@@ -14608,6 +14629,12 @@ impl Online {
                     && crate::profile_edit::private_apps::list_changed_hint(&p, self.me)
                 {
                     self.private_apps.changed_hint();
+                } else if self.live_social() && self.account != "demo"
+                    && chat_policy::changed_hint(&p, self.me)
+                {
+                    // Same current authenticated transport; never consume the
+                    // push's preferences or automatically requery on a hint.
+                    self.chat_policy_reads.changed();
                 } else if matches!(name.as_str(), "SteamNotificationClient.PreferencesUpdated#1" | "SteamNotificationClient.PreferencesUpdated") {
                     let scope = self.notification_preferences_scope();
                     self.notification_preferences.preferences_updated(&p, scope, &self.conn);
@@ -18335,6 +18362,7 @@ impl Online {
                 self.network_privacy_login.retire();
                 self.retire_store_os(sink);
                 self.discovery_reads.retire();
+                self.chat_policy_reads.retire();
                 self.family_launch.retire();
                 self.family_launch = Default::default();
                 self.store_recs_attempt = 0;
@@ -18392,6 +18420,7 @@ impl Online {
         self.profile_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);
         self.discovery_reads.retire();
+        self.chat_policy_reads.retire();
         self.family_events = login_events::LoginEvents::new(sink);
         self.family_launch.retire();
         self.family_launch = Default::default();
@@ -18482,6 +18511,7 @@ impl Online {
         self.profile_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);
         self.discovery_reads.retire();
+        self.chat_policy_reads.retire();
         self.set_link(Link::Online, sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }

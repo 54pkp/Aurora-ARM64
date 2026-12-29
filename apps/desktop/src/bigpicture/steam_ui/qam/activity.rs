@@ -675,6 +675,7 @@ enum PreviewKind {
 enum ActivityPressDomain {
     Notice,
     Friend,
+    Lobby,
     Soundtrack,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     AudioOutput,
@@ -1390,6 +1391,84 @@ pub(crate) fn draw_notifications(
     (rows.y, action)
 }
 
+// Dedicated lobby intents never route through ordinary chat/page actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LobbyAction { Open, Online, Favorites, Choose(SteamId), Confirm(SteamId), Back }
+pub(crate) fn lobby_action_id(action: LobbyAction) -> Id {
+    match action {
+        LobbyAction::Open => qa_id("lobby-invite-entry"),
+        LobbyAction::Online => qa_id("lobby-invite-online"),
+        LobbyAction::Favorites => qa_id("lobby-invite-favorites"),
+        LobbyAction::Back => qa_id("lobby-invite-back"),
+        LobbyAction::Choose(id) => Id::unique(("bp-qa-lobby-candidate",id)),
+        LobbyAction::Confirm(id) => Id::unique(("bp-qa-lobby-confirm",id)),
+    }
+}
+pub(crate) struct LobbyRow { action: Option<LobbyAction>, text: String }
+impl LobbyRow {
+    pub(crate) fn action(action:LobbyAction,text:impl Into<String>)->Self{
+        Self{action:Some(action),text:text.into()}
+    }
+    pub(crate) fn note(text:impl Into<String>)->Self{
+        Self{action:None,text:text.into()}
+    }
+}
+pub(crate) struct LobbyPaint {
+    pub end:f32,pub hit:Option<LobbyAction>,pub visible:Vec<(LobbyAction,Rect)>,
+}
+pub(crate) fn retire_lobby_contact(ui:&Ui){
+    let key=activity_press_key(ui,ActivityPressDomain::Lobby);
+    ui.ctx().data_mut(|data| data.remove::<NoticePress>(key));
+}
+/// Wrapped cards use measured geometry, not a substring as identity. A
+/// clipped target/confirmation never activates; offscreen rows only reveal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_lobby_rows(ui:&Ui,focus:&mut Focus,clip:Rect,span:Rangef,
+    start_y:f32,scale:f32,active:bool,place:Place,serial:u64,model:&[LobbyRow])->LobbyPaint {
+    let mut painted=LobbyPaint{end:start_y,hit:None,visible:Vec::new()};
+    let s=primitives::sanitize_scale(scale);
+    let viewport=clip.intersect(ui.clip_rect());
+    let pad=14.0*s;let width=span.span()-2.0*pad;
+    if !width.is_finite()||width<=0.0{return painted;}
+    let p=ui.painter();
+    for row in model{
+        let color=if row.action.is_some(){SpPalette::HIGH_EMPHASIS}else{SpPalette::FIELD_LABEL};
+        let mut job=egui::text::LayoutJob::simple(row.text.clone(),
+            w::font_medium(SpTypography::FIELD_LABEL*s),color,width);
+        job.wrap.break_anywhere=true;
+        let text=p.layout_job(job);
+        let height=paint::row_height(36.0,s).max(text.size().y+16.0*s);
+        let rect=Rect::from_min_size(pos2(span.min,painted.end),vec2(span.span(),height));
+        painted.end=rect.bottom();
+        let whole=super::rail::complete_activity_row(rect,viewport);
+        let visible=rect.intersect(viewport);
+        if let Some(action)=row.action{
+            let id=lobby_action_id(action);
+            let contact=id.with(serial);
+            let eligible=whole.is_some()&&visible==rect&&ui.is_visible()&&ui.is_enabled();
+            let hit=focus.item(ui,id,rect,if active&&eligible{rect}else{Rect::NOTHING},place);
+            let pointer_ok=activity_pointer_allows(ui,ActivityPressDomain::Lobby,contact,
+                if eligible{rect}else{Rect::NOTHING},active&&eligible,hit.response.as_ref());
+            if eligible{
+                painted.visible.push((action,rect));
+                let pointer_busy=ui.input(|i|i.pointer.any_down()||i.pointer.any_pressed()||i.pointer.any_released());
+                let fresh_click=hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+                if active&&hit.activated&&pointer_ok&&(!pointer_busy||fresh_click)&&painted.hit.is_none(){
+                    painted.hit=Some(action);
+                }
+                if hit.focused{p.rect_filled(rect,CornerRadius::same(4),SpPalette::GREYNEUTRAL_8);}
+            }else if hit.focused{focus.hide_ring();}
+        }
+        if visible.is_positive(){
+            let p=p.with_clip_rect(visible);
+            p.galley(pos2(rect.left()+pad,rect.center().y-text.size().y*0.5),text,color);
+            p.line_segment([pos2(rect.left(),rect.bottom()),pos2(rect.right(),rect.bottom())],
+                Stroke::new(s.max(1.0),SpPalette::FIELD_SEPARATOR));
+        }
+    }
+    painted
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_friends(
     ui: &Ui,
@@ -1459,6 +1538,49 @@ pub(crate) fn draw_friends(
 mod tests {
     use super::*;
     use egui::{Pos2, Shape};
+
+    #[test]
+    fn w52_lobby_wrapped_confirmation_real_geometry_and_fresh_pointer() {
+        use egui::{Event,Modifiers,PointerButton};
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1000.0,750.0));
+        let pane=Rect::from_min_max(pos2(550.0,40.0),pos2(960.0,700.0));
+        let span=Rangef::new(566.0,944.0);
+        let action=LobbyAction::Confirm(20);
+        let model=[LobbyRow::action(action,
+            "Confirm invitation\nLong synthetic friend display name in a synthetic current game with a longer localized title")];
+        for scale in [1.0,1.25,1.5] {
+            let ctx=egui::Context::default();ui::install_fonts(&ctx);
+            let mut focus=Focus::default();focus.current=Some(lobby_action_id(action));
+            let frame=|focus:&mut Focus,clip,events,serial,pressed|{
+                let mut result=None;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+                    if result.is_some(){return;}
+                    focus.begin(ui,None,pressed);
+                    result=Some(draw_lobby_rows(ui,focus,clip,span,80.0,scale,true,Place::Page,serial,&model));
+                });
+                out.textures_delta.clear();
+                result.unwrap()
+            };
+            let first=frame(&mut focus,pane,vec![],1,false);
+            assert_eq!(first.visible.len(),1);
+            let rect=first.visible[0].1;
+            assert_eq!(first.visible[0].0,action);
+            assert!(rect.height()>paint::row_height(36.0,scale));
+            assert!(pane.contains(rect.min)&&pane.contains(rect.max));
+            let sliced=Rect::from_min_max(pane.min,pos2(pane.right(),rect.center().y));
+            let clipped=frame(&mut focus,sliced,vec![],1,true);
+            assert!(clipped.visible.is_empty());assert_eq!(clipped.hit,None);
+            assert_eq!(frame(&mut focus,pane,vec![],1,false).hit,None);
+            assert_eq!(frame(&mut focus,pane,vec![],1,true).hit,Some(action));
+            let pos=rect.center();
+            let button=|pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+            assert_eq!(frame(&mut focus,pane,vec![Event::PointerMoved(pos)],1,false).hit,None);
+            assert_eq!(frame(&mut focus,pane,vec![button(true)],1,false).hit,None);
+            assert_eq!(frame(&mut focus,pane,vec![button(false)],2,false).hit,None);
+            assert_eq!(frame(&mut focus,pane,vec![button(true)],2,false).hit,None);
+            assert_eq!(frame(&mut focus,pane,vec![button(false)],2,false).hit,Some(action));
+        }
+    }
 
     fn w52_long_notice_fixture(count: usize) -> NotificationsModel {
         let mut model = w27_live_notice_fixture();

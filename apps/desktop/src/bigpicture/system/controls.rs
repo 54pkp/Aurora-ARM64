@@ -64,6 +64,7 @@ const BT_SETTLE_MAX_POLLS: u8 = 12;
 const BT_POWER_ON_MAX_RETRIES: u8 = 2;
 
 mod host;
+mod adaptive;
 #[cfg(test)]
 mod tests;
 
@@ -1305,6 +1306,7 @@ struct Job {
     audio: Option<Request>,
     light: Option<(Backlight, u8)>,
     light_seen_raw: Option<u32>,
+    adaptive_light: Option<adaptive::WriteTicket>,
     radio: Option<RadioRequest>,
     qam_radio_id: Option<u64>,
     mixer: Option<MixerRequest>,
@@ -1322,6 +1324,7 @@ struct Job {
     read_ethernet: bool,
     read_default_interfaces: bool,
     read_ambient: Option<u64>,
+    ambient_permit: Option<adaptive::ReadPermit>,
     require_muted: bool,
     audio_queued_at: Option<Instant>,
     light_queued_at: Option<Instant>,
@@ -1417,6 +1420,8 @@ trait Backend {
         Err(AmbientIssue::NoSensor)
     }
     fn set_light(&mut self, light: &Backlight, raw: u32) -> bool;
+    fn adaptive_panel(&mut self)->Option<adaptive::Panel>{None}
+    fn set_adaptive_light(&mut self,_ticket:&adaptive::WriteTicket,_valid:&dyn Fn()->bool)->bool{false}
     fn telemetry(&mut self) -> Health;
     fn radios(&mut self) -> Radios {
         Radios::default()
@@ -1517,6 +1522,7 @@ struct Report {
     ethernet_readback: Option<(Option<EthernetReadback>, NetworkObservation)>,
     default_route_interfaces: Option<([Option<String>; 2], NetworkObservation)>,
     ambient: Option<(u64, Instant, Result<ambient_light::Sample, AmbientIssue>)>,
+    adaptive_panel: Option<adaptive::Panel>,
     // Worker completion of an attempted Wi-Fi read; scheduling throttle,
     // never authority for the scoped detail payload's own timestamp.
     wifi_read_finished: Option<Instant>,
@@ -2368,6 +2374,23 @@ fn execute<B: Backend>(backend: &mut B, job: &Job, running: impl Fn() -> bool) -
     execute_with_audio(backend, job, running, adjust_audio)
 }
 
+// Pure backend adapter: the caller supplies the exact scoped current
+// permission check. Tests can exercise wrong-readback and refusal with
+// in-memory IO; production supplies only WriteTicket::live plus job timing.
+fn execute_adaptive_light<B:Backend>(backend:&mut B,job:&Job,ticket:&adaptive::WriteTicket,
+    key:&Backlight,raw:u32,before:Option<&Light>,valid:&dyn Fn()->bool,running:&dyn Fn()->bool)
+    ->(Option<Light>,bool)
+{
+    let wrote=key.max>0 && &ticket.panel.key==key && ticket.desired==raw
+        && job.light_seen_raw==Some(ticket.panel.raw)
+        && before.is_some_and(|l|l.matches_write(key,Some(ticket.panel.raw)))
+        && valid() && backend.set_adaptive_light(ticket,valid);
+    if !running(){return (None,true);}
+    let after=backend.light();
+    let error=!wrote || !valid() || !after.as_ref().is_some_and(|l|l.id==*key && l.raw==raw);
+    (after,error)
+}
+
 fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn() -> bool,
     apply_audio: impl Fn(&mut B, &Request, bool, &dyn Fn() -> bool) -> (Option<Audio>, bool)) -> Report {
     let started = Instant::now();
@@ -2382,7 +2405,14 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         let fresh = || running() && queued.elapsed() < Duration::from_secs(2);
         let raw = key.raw_target(*pct);
         let before = backend.light();
-        if key.max > 0
+        if let Some(ticket)=job.adaptive_light.as_ref() {
+            let valid=||fresh() && ticket.live();
+            // Never use the generic path/name fallback for automatic intent.
+            // Revoking only this ticket does not revoke audio in this job.
+            (report.light,report.light_error)=execute_adaptive_light(backend,job,ticket,key,raw,
+                before.as_ref(),&valid,&running);
+            if !running(){return report;}
+        } else if key.max > 0
             && before.as_ref().is_some_and(|l| l.matches_write(key, job.light_seen_raw))
             && fresh()
         {
@@ -2607,8 +2637,11 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         && running()
     {
         let at = Instant::now();
-        let valid = || Instant::now() < at + ambient_light::PROBE_BUDGET && running();
-        report.ambient = Some((ticket, at, backend.ambient_lux(&valid)));
+        let valid = || Instant::now() < at + ambient_light::PROBE_BUDGET && running()
+            && job.ambient_permit.as_ref().is_some_and(|permit|permit.live());
+        let observed=backend.ambient_lux(&valid);
+        if observed.is_ok() && valid(){report.adaptive_panel=backend.adaptive_panel();}
+        report.ambient = Some((ticket, at, if valid(){observed}else{Err(AmbientIssue::Stale)}));
     }
     report
 }
@@ -2616,6 +2649,7 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
 #[derive(Default)]
 struct State {
     ambient: ambient_light::Cache,
+    adaptive: adaptive::Adaptive,
     resume: Option<(crate::odin_resume::Input, crate::odin_resume::InputStamp)>,
     queued: Job,
     active: Job,
@@ -3195,6 +3229,7 @@ impl State {
                 audio: self.queued.audio.take(),
                 light: self.queued.light.take(),
                 light_seen_raw: self.queued.light_seen_raw.take(),
+                adaptive_light: self.queued.adaptive_light.take(),
                 mixer: self.queued.mixer.take(),
                 qam_mixer_ticket: self.queued.qam_mixer_ticket.take(),
                 require_muted: std::mem::take(&mut self.queued.require_muted),
@@ -3226,6 +3261,7 @@ impl State {
             read_ethernet: std::mem::take(&mut self.queued.read_ethernet),
             read_default_interfaces: std::mem::take(&mut self.queued.read_default_interfaces),
             read_ambient: self.queued.read_ambient.take(),
+            ambient_permit:self.queued.ambient_permit.take(),
             radio_queued_at: self.queued.radio_queued_at.take(),
             wifi_queued_at: self.queued.wifi_queued_at.take(),
             read_sysfs: std::mem::take(&mut self.queued.read_sysfs),
@@ -3380,7 +3416,18 @@ impl State {
             let (at, sample) = report.ambient.take()
                 .filter(|(owner, _, _)| *owner == ticket)
                 .map_or((now, Err(AmbientIssue::Stale)), |(_, at, sample)| (at, sample));
+            let admitted=self.ambient.pending_matches(ticket);
+            let source=sample.as_ref().ok().map(|sample|sample.source);
             self.ambient.complete(ticket, at, now, sample);
+            if admitted {
+                self.adaptive.probe=source.zip(report.adaptive_panel.take()).and_then(|(source,panel)|
+                    self.ambient.adaptive_sample(now).filter(|(actual,sample,_)|
+                        *actual==source && sample.sampled_at==at)
+                        .map(|_|adaptive::Probe{sampled:at,source,panel}));
+                if self.adaptive.probe.is_none() && self.adaptive.has_session(){
+                    self.revoke_adaptive();
+                }
+            }
         }
         let prior_levels = self.level_fields();
         if job.read_sysfs && job.independent_health {
@@ -3632,7 +3679,14 @@ impl State {
             let expected = job.light.as_ref().map(|(key, pct)| key.raw_target(*pct))
                 .or_else(|| self.report.light.as_ref().map(|l| l.raw));
             let raw_light_present = report.light.is_some();
+            if job.adaptive_light.is_none() && self.report.light.as_ref().zip(report.light.as_ref())
+                .is_some_and(|(before,after)|before.raw!=after.raw) {
+                self.revoke_adaptive();
+            }
+            let adaptive_confirmed=!report.light_error;
             self.publish_light(report.light.filter(|l| l.id.max > 0 && l.raw <= l.id.max));
+            if let Some(ticket)=job.adaptive_light.as_ref(){self.adaptive.complete(ticket,adaptive_confirmed);}
+
             let invalid_light = raw_light_present && self.report.light.is_none();
             // A panel may return at the same path before the next preflight.
             // Once absence or loss of access is observed, retire its old step.
@@ -3646,6 +3700,7 @@ impl State {
                 self.queued.light = None;
                 self.queued.light_seen_raw = None;
                 self.queued.light_queued_at = None;
+                self.queued.adaptive_light=None;
             }
             if job.light.is_some() || report.light_error || invalid_light || revoked {
                 self.report.light_error = report.light_error || invalid_light || revoked;
@@ -3979,6 +4034,28 @@ impl State {
         }
     }
 
+    fn has_light_work(&self)->bool{
+        self.queued.light.is_some() || self.active.light.is_some() || self.active_fast.light.is_some()
+    }
+    fn cancel_queued_adaptive(&mut self){
+        if self.queued.adaptive_light.take().is_some(){
+            self.queued.light=None;
+            self.queued.light_seen_raw=None;
+            self.queued.light_queued_at=None;
+        }
+    }
+    fn revoke_adaptive(&mut self){
+        self.adaptive.stop();
+        self.adaptive.probe=None;
+        self.cancel_queued_adaptive();
+    }
+    fn retire_ambient(&mut self){
+        self.adaptive.clear_owner();
+        self.cancel_queued_adaptive();
+        self.ambient.invalidate();
+        self.queued.read_ambient=None;
+        self.queued.ambient_permit=None;
+    }
     fn publish_light(&mut self, latest: Option<Light>) {
         if self.report.light != latest {
             self.light_observation_revision = self.light_observation_revision.wrapping_add(1);
@@ -3988,6 +4065,7 @@ impl State {
             };
             if route_changed {
                 self.light_route_revision = self.light_route_revision.wrapping_add(1);
+                self.revoke_adaptive();
             }
         }
         self.report.light = latest;
@@ -4451,7 +4529,7 @@ impl Drop for SystemMonitor {
         state.shutdown = true;
         state.queued = Job::default();
         state.active_fast = Job::default();
-        state.ambient.invalidate();
+        state.retire_ambient();
         state.wifi_live_queued = false;
         state.wifi_live_active = None;
         state.battery_live.revoke(false);
@@ -4647,9 +4725,13 @@ impl SystemMonitor {
     /// snapshot. Re-query rather than keeping an observation across frames.
     /// No ALS discovery or timer is enabled for existing callers by default.
     pub(crate) fn request_ambient_light(&mut self, ctx: &egui::Context) -> AmbientLightView {
+        let shared=Arc::downgrade(&self.shared);
         self.update(Some(ctx), |s| {
-            if let Some(ticket) = s.ambient.request(Instant::now()) {
+            let now=Instant::now();
+            let Some(owner)=s.adaptive.owner().filter(|owner|s.adaptive.owner_live(*owner,now)) else{return;};
+            if let Some(ticket) = s.ambient.request(now) {
                 s.queued.read_ambient = Some(ticket);
+                s.queued.ambient_permit=Some(adaptive::ReadPermit{owner,ticket,shared});
             }
         });
         let (view, retry) = {
@@ -4667,6 +4749,111 @@ impl SystemMonitor {
             ctx.request_repaint_after(delay);
         }
         view
+    }
+
+    /// Retire only ambient authority; any already-issued operation finishes
+    /// with a real readback and cannot renew its ticket. Ordinary audio and
+    /// manual brightness jobs are not canceled.
+    pub(crate) fn retire_ambient_session(&self) {
+        let mut s=self.shared.0.lock().unwrap_or_else(|e|e.into_inner());
+        if s.adaptive.owner().is_some() || s.adaptive.has_session(){s.retire_ambient();}
+    }
+
+    pub(in crate::bigpicture) fn ambient_view(&self,owner:adaptive::AmbientOwner,output:Option<u64>)->adaptive::View{
+        let s=self.shared.0.lock().unwrap_or_else(|e|e.into_inner());
+        s.adaptive.view(&s,owner,output,Instant::now())
+    }
+
+    pub(in crate::bigpicture) fn ambient_session_enabled(&self)->bool{
+        self.shared.0.lock().unwrap_or_else(|e|e.into_inner()).adaptive.has_session()
+    }
+
+    /// Explicit native toggle only; a transient missing readback is never
+    /// an implicit On. Recheck the live scope and source inside admission.
+    pub(in crate::bigpicture) fn set_ambient_session(&mut self,owner:adaptive::AmbientOwner,
+        output:Option<u64>,was_on:bool,ctx:&egui::Context)->bool
+    {
+        let mut changed=false;
+        self.update(Some(ctx),|s|{
+            let now=Instant::now();
+            if !s.adaptive.owner_live(owner,now){return;}
+            if was_on {
+                if s.adaptive.has_session(){
+                    s.revoke_adaptive();
+                    changed=true;
+                }
+            }else if !s.adaptive.has_session(){
+                let mut policy=std::mem::take(&mut s.adaptive);
+                changed=policy.begin(s,owner,output,now);
+                s.adaptive=policy;
+                if changed {
+                    // No pre-opt-in suggested value can issue a write. Burn
+                    // any old sample and require two fresh stable samples.
+                    s.ambient.invalidate();
+                    s.queued.read_ambient=None;
+                    s.queued.ambient_permit=None;
+                }
+            }
+        });
+        if changed{ctx.request_repaint();}
+        changed
+    }
+
+    /// The sole ordinary ROOT post-frame producer. Probe while the Display
+    /// page is active, or during the explicitly opted-in launcher session.
+    /// No independent device thread, timer or other UI writer.
+    pub(in crate::bigpicture) fn ambient_frame(&mut self,owner:Option<adaptive::AmbientOwner>,
+        output:Option<u64>,refreshing:bool,display_page:bool,ctx:&egui::Context)
+    {
+        let Some(owner)=owner else{self.retire_ambient_session();return;};
+        if !display_page && !self.ambient_session_enabled(){self.retire_ambient_session();return;}
+        let shared=self.shared.clone();
+        let mut request=false;
+        let mut floor=None;
+        self.update(Some(ctx),|s|{
+            let now=Instant::now();
+            let reset=s.adaptive.foreground(Some(owner),output,now);
+            if reset {
+                s.cancel_queued_adaptive();
+                if !s.adaptive.has_session(){
+                    s.ambient.invalidate();
+                    s.queued.read_ambient=None;
+                    s.queued.ambient_permit=None;
+                    s.adaptive.probe=None;
+                }
+            }
+            if !s.adaptive.route_matches(s.light_route_revision)
+                || output.is_none() && !refreshing && s.adaptive.has_session(){
+                // Real incompatible/unknown/expired output or guardian loss
+                // requires another explicit opt-in and fresh stable samples.
+                // Only bounded same-watch query refresh pauses in place.
+                s.revoke_adaptive();
+                s.ambient.invalidate();
+                s.queued.read_ambient=None;
+                s.queued.ambient_permit=None;
+            }
+            let mut policy=std::mem::take(&mut s.adaptive);
+            if let Some(ticket)=policy.ticket(s,&shared,now){
+                let seen=super::display_ergonomics::BacklightReadback{
+                    key:&ticket.panel.key,raw:ticket.panel.raw,
+                    percent:s.report.light.as_ref().map_or(0,|l|l.percent()),revision:s.light_observation_revision};
+                if s.admit_light_readback(seen,ticket.percent){s.queued.adaptive_light=Some(ticket);}
+            }
+            floor=policy.began();
+            request=display_page || policy.has_session();
+            s.adaptive=policy;
+        });
+        if request {
+            let _=self.request_ambient_light(ctx);
+            if let Some(after)=floor{
+                crate::odin_sway::feedback::schedule_nominal_output_feedback(ctx,owner.3,after);
+            }else{
+                crate::odin_sway::feedback::schedule_display_feedback(ctx,owner.3);
+            }
+            // Short renewable foreground lease; the existing sensor worker
+            // itself retains its 2s sampling and 30s failure throttle.
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
     }
 
     pub fn snapshot(&mut self, want_audio: bool, ctx: Option<&egui::Context>) -> SystemStatus {
@@ -4781,7 +4968,7 @@ impl SystemMonitor {
         state.light_gen = state.light_gen.wrapping_add(1);
         state.light_observation_revision = state.light_observation_revision.wrapping_add(1);
         state.light_route_revision = state.light_route_revision.wrapping_add(1);
-        state.ambient.invalidate();
+        state.retire_ambient();
         state.wifi_scan_epoch = state.wifi_scan_epoch.wrapping_add(1);
         state.audio_at = None;
         state.settings_output_attempt_at = None;
@@ -5351,13 +5538,20 @@ impl SystemMonitor {
         seen: super::display_ergonomics::BacklightReadback<&Backlight>, percent: u8, ctx: &egui::Context) -> bool
     {
         let mut admitted = false;
-        self.update(Some(ctx), |s| admitted = s.admit_light_readback(seen, percent));
+        self.update(Some(ctx), |s| {
+            let replacing=s.queued.adaptive_light.is_some();
+            s.revoke_adaptive();
+            admitted=s.admit_light_readback(seen, percent);
+            if admitted && replacing {s.queued.light_queued_at=Some(Instant::now());}
+        });
         admitted
     }
 
     pub fn set_light(&mut self, key: &Backlight, percent: u8, ctx: &egui::Context) {
         let shown = self.shown_brightness;
         self.update(Some(ctx), |s| {
+            let replacing=s.queued.adaptive_light.is_some();
+            s.revoke_adaptive();
             if s.queued.light.is_some() || s.active.light.is_some() || s.active_fast.light.is_some() {
                 return; // wait for actual readback; never replay a held step
             }
@@ -5368,6 +5562,7 @@ impl SystemMonitor {
                 }
                 s.queued.light = Some((key.clone(), percent.clamp(5, 100)));
                 s.queued.light_seen_raw = None; // existing physical-key path
+                if replacing {s.queued.light_queued_at=Some(Instant::now());}
             } else {
                 s.report.light_error = true;
             }

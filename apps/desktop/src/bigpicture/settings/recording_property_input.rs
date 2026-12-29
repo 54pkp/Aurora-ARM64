@@ -43,6 +43,28 @@ pub(in crate::bigpicture) fn try_recording_property_snapshot(app: &SteamApp)
     }).flatten()
 }
 
+/// Read-only presentation, not a grant. Only a current observed master Off
+/// is decisive without the independent per-game preference/runtime receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::bigpicture) enum RecordingPropertyPresentation {
+    MasterOff,
+    Unavailable,
+    GamePolicy,
+}
+
+pub(in crate::bigpicture) fn recording_property_presentation(
+    master: Option<RecordingMode>,
+    snapshot_available: bool,
+    policy: Option<Result<GameRecordingPolicy, &'static str>>,
+) -> RecordingPropertyPresentation {
+    match master {
+        Some(RecordingMode::Off) => RecordingPropertyPresentation::MasterOff,
+        Some(_) if snapshot_available && policy.is_some_and(|policy| policy.is_ok()) =>
+            RecordingPropertyPresentation::GamePolicy,
+        _ => RecordingPropertyPresentation::Unavailable,
+    }
+}
+
 /// Internal no-action projection only. A busy pane never displays Off/Idle
 /// or any of these absent values as a recording observation.
 pub(in crate::bigpicture) fn recording_property_unknown() -> RecordingControlSnapshot {
@@ -507,6 +529,98 @@ mod tests {
             "a previously ready paint is not a submit receipt while busy");
         drop(held);
         assert_eq!(observe(Some(&ready), |value| *value),Some((1,15)));
+    }
+
+    #[test]
+    fn w52_recording_property_known_master_off_is_independent_of_game_policy() {
+        use super::{GameRecordingPolicy as Policy, RecordingMode as Mode,
+            RecordingPropertyPresentation as Presentation, recording_property_presentation as present};
+        use super::recording_property_try_observe as observe;
+        use std::sync::{Mutex, OnceLock};
+        let cold = OnceLock::<Mutex<Mode>>::new();
+        let unknown_master = observe(cold.get(), |mode| *mode);
+        assert!(cold.get().is_none());
+        for policy in [None, Some(Err("policy read failed")), Some(Ok(Policy::Inherit)),
+                       Some(Ok(Policy::RequestBackground)), Some(Ok(Policy::Disabled))] {
+            assert_eq!(present(unknown_master, false, policy), Presentation::Unavailable);
+            assert_eq!(present(Some(Mode::Off), true, policy), Presentation::MasterOff);
+            // Even a cold/busy/failed runtime projection cannot erase a
+            // separately observed master ceiling. It still cannot edit.
+            assert_eq!(present(Some(Mode::Off), false, policy), Presentation::MasterOff);
+        }
+        for mode in [Mode::Manual, Mode::Background] {
+            for policy in [None, Some(Err("policy read failed"))] {
+                assert_eq!(present(Some(mode), true, policy), Presentation::Unavailable);
+            }
+            assert_eq!(present(Some(mode), false, Some(Ok(Policy::Inherit))), Presentation::Unavailable);
+            assert_eq!(present(Some(mode), true, Some(Ok(Policy::Inherit))), Presentation::GamePolicy);
+        }
+        // The proof is per paint, not a remembered last mode. A busy manager
+        // after an Off observation cannot inherit the previous disabled face.
+        let master = Mutex::new(Mode::Off);
+        assert_eq!(present(observe(Some(&master), |mode| *mode), false, None), Presentation::MasterOff);
+        let mut held = master.lock().unwrap();
+        assert_eq!(present(observe(Some(&master), |mode| *mode), false, None), Presentation::Unavailable);
+        *held = Mode::Manual;
+        drop(held);
+        assert_eq!(present(observe(Some(&master), |mode| *mode), true, None), Presentation::Unavailable);
+    }
+
+    #[test]
+    fn w52_recording_property_master_change_retires_picker_focus_and_old_press() {
+        use super::{GameRecordingPolicy as Policy, RecordingMode as Mode,
+            RecordingPropertyPresentation as Presentation, recording_property_presentation as present,
+            recording_property_exit_focus as exit_focus, RecordingPropertyAvailability as Gate,
+            RecordingPropertyPickerWitness as Witness};
+        use super::super::property_input::recording_preference_readout;
+        let opener = Id::new((21u64, 3u64, 42u32, 8u64));
+        let policy_id = Id::new("policy");
+        let settings_id = Id::new("manage");
+        let policy = Some(Ok(Policy::RequestBackground));
+        let project = |master: Option<Mode>, snapshot, policy: Option<Result<Policy, &'static str>>| {
+            let preference = recording_preference_readout(master.unwrap_or(Mode::Off),
+                policy.unwrap_or(Err("unobserved")));
+            let identity = preference.selected.map(|index| {
+                let code = match master.unwrap_or(Mode::Off) {
+                    Mode::Off => 0u8, Mode::Manual => 1, Mode::Background => 2,
+                };
+                opener.with((code, index))
+            });
+            (present(master, snapshot, policy) == Presentation::GamePolicy && preference.editable, identity)
+        };
+        let (on, identity) = project(Some(Mode::Background), true, policy);
+        assert!(on);
+        let picker = Witness::new(opener, identity.unwrap());
+        assert!(picker.is_current(Some(opener), identity));
+        assert_eq!(exit_focus(true, on, policy_id, settings_id), Some(policy_id));
+        for (master, snapshot, policy) in [
+            (Some(Mode::Off), true, policy),
+            (Some(Mode::Off), true, None),
+            (None, false, None),
+            (Some(Mode::Manual), true, None),
+        ] {
+            let (editable, identity) = project(master, snapshot, policy);
+            assert!(!editable);
+            assert!(!picker.is_current(Some(opener), identity));
+            assert_eq!(exit_focus(true, editable, policy_id, settings_id), Some(settings_id));
+            assert_eq!(exit_focus(false, editable, policy_id, settings_id), None);
+        }
+        let (on, new_identity) = project(Some(Mode::Manual), true, policy);
+        assert!(on);
+        assert!(!picker.is_current(Some(opener), new_identity));
+        assert!(!picker.owns_opener(Some(opener.with("other account"))));
+        // Separately exercise the actual availability gate: a lost snapshot
+        // or cold policy retires an old held contact even if master is known.
+        let (gate, _) = Gate::observe(None, opener, 1, true, false);
+        let (gate, ready) = Gate::observe(Some(gate), opener, 2, true, true);
+        assert!(ready);
+        let (gate, ready) = Gate::observe(Some(gate), opener, 3, false, true);
+        assert!(!ready);
+        let (gate, ready) = Gate::observe(Some(gate), opener, 4, true, true);
+        assert!(!ready, "old held input cannot act on recovered observation");
+        let (gate, ready) = Gate::observe(Some(gate), opener, 5, true, false);
+        assert!(!ready);
+        assert!(Gate::observe(Some(gate), opener, 6, true, true).1);
     }
 
     #[test]

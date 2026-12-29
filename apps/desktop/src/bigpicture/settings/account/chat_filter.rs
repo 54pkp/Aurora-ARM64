@@ -1,0 +1,515 @@
+//! Native read-only chat filtering review; only deliberate user input requests
+//! the current actor's typed policy. No words, messages or preference writes.
+use super::*;
+use client::chat_policy::{ChatFilterSetting, ChatPolicyFailure, ChatPolicyField, ChatPolicyScope,
+    ChatPolicyStatus, ChatPolicyVisit};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(in crate::bigpicture::settings) const MANAGE: &str = "chat-filter-manage";
+const BACK: &str = "chat-filter-back";
+const READ: &str = "chat-filter-read";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Origin {
+    owner: u64,
+    login: u64,
+    connection: Option<u64>,
+    online: bool,
+    page: u64,
+    since: u64,
+    viewport: egui::ViewportId,
+}
+
+fn root_scope(bp: &BigPicture, state: &client::State, demo: bool, exiting: bool,
+    ctx: &egui::Context) -> Option<Origin>
+{
+    if !bp.active || !bp.is_steam_skin() || bp.in_game() || bp.page()!=Page::Settings
+        || bp.settings.section!=FRIENDS_CHAT || ctx.viewport_id()!=egui::ViewportId::ROOT
+        || !listed_dropdown_root(bp) || settings_dropdown_visible(bp)
+        || bp.settings.steam_theme_nav.is_open() || bp.is_lock_screen_active()
+        || bp.launch_modal_owns_input() || bp.guide_chord_sheet || bp.shortcut_picker.is_some()
+        || bp.game_gear_menu.is_some() || bp.library_filter_drawer.is_some()
+        || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+        || !crate::bigpicture::handoff::focused(ctx)
+        || demo || exiting || state.account=="demo"
+        || state.phase!=client::state::Phase::LoggedIn || state.steam_id==0
+        || state.launch_epoch==0 || bp.page_focus_epoch==0
+    { return None; }
+    Some(Origin { owner:state.steam_id,login:state.launch_epoch,
+        connection:state.connection_attempt.filter(|c|*c!=0),online:state.online(),
+        page:bp.page_focus_epoch,since:bp.page_since.to_bits(),viewport:ctx.viewport_id() })
+}
+
+impl Origin {
+    fn ready(self) -> bool { self.online && self.connection.is_some() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Turn { origin: Origin, ui_generation: u64, visit: Option<u64> }
+
+#[derive(Clone, Copy)]
+struct Gesture {
+    turn: Turn,
+    frame: u64,
+    neutral: bool,
+    armed: bool,
+}
+
+fn observe(previous: Option<Gesture>, turn: Turn, frame: u64, neutral: bool) -> Gesture {
+    let same=previous.filter(|p|p.turn==turn&&(p.frame==frame||p.frame.checked_add(1)==Some(frame)));
+    let armed=same.is_some_and(|p|p.armed||(p.frame.checked_add(1)==Some(frame)&&p.neutral));
+    let neutral=neutral&&same.is_none_or(|p|p.frame!=frame||p.neutral);
+    Gesture{turn,frame,neutral,armed}
+}
+
+fn gesture_id(vp:egui::ViewportId)->Id { Id::unique(("w52-chat-filter-gesture",vp)) }
+fn visit_id(vp:egui::ViewportId)->Id { Id::unique(("w52-chat-filter-visit",vp)) }
+fn row_id(key:&str)->Id { Id::unique(("bp-set-row",FRIENDS_CHAT,key)) }
+
+fn consume(ctx:&egui::Context, turn:Turn)->bool {
+    let id=gesture_id(turn.origin.viewport);
+    let frame=ctx.cumulative_frame_nr();
+    if ctx.current_pass_index()!=0||ctx.will_discard(){return false;}
+    ctx.data_mut(|d|{
+        if d.get_temp::<Gesture>(id).is_some_and(|g|g.turn==turn&&g.frame==frame&&g.armed){
+            d.remove::<Gesture>(id);true
+        }else{false}
+    })
+}
+
+#[derive(Default)]
+pub(in crate::bigpicture::settings) struct UiState {
+    current: Option<Review>,
+    generation: u64,
+}
+
+struct Review {
+    origin: Origin,
+    visit: ChatPolicyVisit,
+    parent_scroll: (f32,f32),
+}
+
+static NEXT_VISIT: AtomicU64=AtomicU64::new(1);
+fn next_visit()->Option<u64>{
+    NEXT_VISIT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()
+}
+
+impl UiState {
+    pub(in crate::bigpicture::settings) fn retire(&mut self)->bool {
+        let had=self.current.take().map(|mut review|review.visit.revoke()).is_some();
+        self.generation=self.generation.saturating_add(1);
+        had
+    }
+
+    fn turn(&self,origin:Origin)->Turn{
+        Turn{origin,ui_generation:self.generation,visit:self.current.as_ref().map(|r|r.visit.scope().visit)}
+    }
+}
+
+fn context_matches(ui:&UiState,ctx:&egui::Context,origin:Option<Origin>)->bool{
+    let Some(review)=ui.current.as_ref() else{return true};
+    let id=visit_id(review.origin.viewport);
+    origin==Some(review.origin)&&ctx.data(|d|d.get_temp::<u64>(id))==Some(review.visit.scope().visit)
+}
+
+/// Called by the actual root even when Settings no longer paints or a
+/// different foreground owner has covered it. Never send from this path.
+pub(in crate::bigpicture::settings) fn prepare(bp:&mut BigPicture,state:&client::State,
+    demo:bool,exiting:bool,ctx:&egui::Context)
+{
+    let origin=root_scope(bp,state,demo,exiting,ctx);
+    let invalid=!context_matches(&bp.settings.chat_filter,ctx,origin);
+    if invalid{
+        bp.settings.retire_chat_filter_visit();
+        let id=visit_id(ctx.viewport_id());
+        ctx.data_mut(|d|d.remove::<u64>(id));
+    }
+    if origin.is_none()||invalid{
+        let id=gesture_id(ctx.viewport_id());
+        ctx.data_mut(|d|d.remove::<Gesture>(id));
+    }
+}
+
+/// Only a current visible native body projection may arm the next actual
+/// W21 controller/touch gesture. A replacement/covered view requires neutral.
+fn arm(bp:&BigPicture,ctx:&egui::Context,origin:Origin)->Turn{
+    let turn=bp.settings.chat_filter.turn(origin);
+    let id=gesture_id(origin.viewport);let frame=ctx.cumulative_frame_nr();
+    let neutral=!ctx.input(|i|i.pointer.primary_pressed()||i.pointer.primary_down()||i.pointer.primary_released()
+        ||i.key_down(egui::Key::Enter)||i.key_down(egui::Key::Space)
+        ||i.key_pressed(egui::Key::Enter)||i.key_pressed(egui::Key::Space)
+        ||i.key_released(egui::Key::Enter)||i.key_released(egui::Key::Space))
+        && !bp.focus.current.is_some_and(|id|bp.focus.controller_press_on(id));
+    if ctx.current_pass_index()==0&&!ctx.will_discard(){
+        ctx.data_mut(|d|{let next=observe(d.get_temp(id),turn,frame,neutral);d.insert_temp(id,next);});
+    }
+    turn
+}
+
+fn current_turn(bp:&BigPicture,f:&Frame,ctx:&egui::Context,turn:Turn)->bool{
+    root_scope(bp,&f.app.state,f.app.demo,f.app.exiting,ctx)==Some(turn.origin)
+        && bp.settings.chat_filter.turn(turn.origin)==turn
+        && context_matches(&bp.settings.chat_filter,ctx,Some(turn.origin))
+}
+
+fn set_body_focus(bp:&mut BigPicture,row:Id,scroll:(f32,f32)){
+    let sc=bp.scroller("rows");sc.pos=scroll.0;sc.target=scroll.1;
+    bp.focus.current=Some(row);bp.settings.last_focus=Some(row);
+    bp.settings.last_row_index=None;
+    bp.settings.root_row_ids.clear();bp.settings.root_rendered=false;
+    bp.settings.pending_step=None;bp.settings.rows_paused=None;
+    bp.preferred=Some(row);
+    bp.focus.take_press();bp.focus.retire_drawer_pointer_for_repaint();
+}
+
+fn status(visit:&mut ChatPolicyVisit, origin:Origin,state:&client::State)->ChatPolicyStatus{
+    if !origin.online {ChatPolicyStatus::Offline}
+    else if origin.connection.is_none(){ChatPolicyStatus::Failed(ChatPolicyFailure::Transport)}
+    else {visit.status(state)}
+}
+
+fn can_read(origin:Origin, observed:ChatPolicyStatus,current:ChatPolicyStatus)->bool {
+    origin.ready()&&observed==current&&!matches!(current,ChatPolicyStatus::Pending|ChatPolicyStatus::SessionChanged)
+}
+
+fn explicit_read(review:&mut Review,state:&client::State,observed:ChatPolicyStatus,
+    request:impl FnOnce(&mut ChatPolicyVisit)->bool)->bool
+{
+    let current=status(&mut review.visit,review.origin,state);
+    if !can_read(review.origin,observed,current){return false;}
+    request(&mut review.visit)
+}
+
+fn submit(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,observed:ChatPolicyStatus){
+    let Some(review)=bp.settings.chat_filter.current.as_mut()else{return;};
+    let wake=ctx.clone();
+    // The return is only queue admission. Never infer policy/success from it.
+    let _queued=explicit_read(review,&f.app.state,observed,|visit|
+        f.app.client.try_read_chat_policy(&f.app.state,visit,move||wake.request_repaint()));
+    ctx.request_repaint();
+}
+
+fn open(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn){
+    if turn.visit.is_some()||!current_turn(bp,f,ctx,turn)||!consume(ctx,turn){return;}
+    let Some(sequence)=next_visit()else{return;};
+    let Some(scope)=ChatPolicyScope::new(turn.origin.owner,turn.origin.login,sequence)else{return;};
+    let Some(visit)=ChatPolicyVisit::new(scope)else{return;};
+    let scroll=bp.scroller("rows");let parent_scroll=(scroll.pos,scroll.target);
+    bp.settings.chat_filter.current=Some(Review{origin:turn.origin,visit,parent_scroll});
+    let id=visit_id(turn.origin.viewport);
+    ctx.data_mut(|d|d.insert_temp(id,sequence));
+    set_body_focus(bp,row_id(BACK),(0.0,0.0));
+    // Manage is the deliberate Read gesture. Offline/no transport can
+    // show the genuine reason, but never send or automatically retry.
+    submit(bp,f,ctx,ChatPolicyStatus::NotRequested);
+}
+
+pub(in crate::bigpicture::settings) fn back(bp:&mut BigPicture)->bool{
+    if bp.page()!=Page::Settings||bp.settings.section!=FRIENDS_CHAT
+        || !listed_dropdown_root(bp)||settings_dropdown_visible(bp){return false;}
+    let Some(mut review)=bp.settings.chat_filter.current.take()else{return false;};
+    review.visit.revoke();
+    bp.settings.chat_filter.retire();
+    set_body_focus(bp,row_id(MANAGE),review.parent_scroll);
+    true
+}
+
+/// Measured compact official-style label/note + real Manage button. At
+/// narrow widths stack the button instead of clipping either text lane.
+pub(in crate::bigpicture::settings) struct ManageCard {
+    pub height:f32,
+    pad:f32,
+    button_w:f32,
+    button_h:f32,
+    text_h:f32,
+    stacked:bool,
+    title:std::sync::Arc<egui::Galley>,
+    note:std::sync::Arc<egui::Galley>,
+    caption:std::sync::Arc<egui::Galley>,
+}
+impl ManageCard {
+    pub(in crate::bigpicture::settings) fn measure(p:&egui::Painter,width:f32,u:f32,
+        label:&str,note:&str,caption:&str,label_font:egui::FontId,note_font:egui::FontId)->Self
+    {
+        let width=width.max(1.0);
+        let u=u.max(0.1);
+        let pad=(12.0*u).min(width*0.08);
+        let stacked=width<336.0*u;
+        let button_w=if stacked{(160.0*u).min(width-2.0*pad)}else{(160.0*u).min(width*0.42)}.max(1.0);
+        let text_w=if stacked{width-2.0*pad}else{width-button_w-3.0*pad}.max(1.0);
+        let title=p.layout(label.to_owned(),label_font.clone(),Color32::from_rgb(220,222,223),text_w);
+        let note=p.layout(note.to_owned(),note_font,Color32::from_rgb(184,188,191),text_w);
+        let caption=p.layout(caption.to_owned(),label_font,Color32::from_rgb(220,222,223),
+            (button_w-2.0*pad.min(button_w*0.12)).max(1.0));
+        let text_h=title.size().y+note.size().y+4.0*u;
+        let button_h=(40.0*u).max(caption.size().y+8.0*u).max(paint::MIN_HIT_TARGET_PX);
+        let height=if stacked{text_h+button_h+3.0*pad}else{(text_h.max(button_h)+2.0*pad).max(64.0*u)};
+        Self{height,pad,button_w,button_h,text_h,stacked,title,note,caption}
+    }
+
+    pub(in crate::bigpicture::settings) fn button(&self,row:Rect)->Rect{
+        let y=if self.stacked{row.top()+2.0*self.pad+self.text_h}else{row.center().y-self.button_h/2.0};
+        Rect::from_min_size(pos2(row.right()-self.pad-self.button_w,y),vec2(self.button_w,self.button_h))
+    }
+
+    fn text_bounds(&self,row:Rect)->Rect{
+        let button=self.button(row);
+        let right=if self.stacked{row.right()-self.pad}else{button.left()-self.pad};
+        let top=if self.stacked{row.top()+self.pad}else{row.center().y-self.text_h/2.0};
+        Rect::from_min_max(pos2(row.left()+self.pad,top),pos2(right,top+self.text_h))
+    }
+
+    pub(in crate::bigpicture::settings) fn paint(&self,p:&egui::Painter,row:Rect,focused:bool,u:f32)->Rect{
+        let text=self.text_bounds(row);let button=self.button(row);
+        let t=p.with_clip_rect(p.clip_rect().intersect(text));
+        t.galley(text.min,self.title.clone(),Color32::from_rgb(220,222,223));
+        t.galley(pos2(text.left(),text.bottom()-self.note.size().y),self.note.clone(),Color32::from_rgb(184,188,191));
+        let b=p.with_clip_rect(p.clip_rect().intersect(button));
+        let ink=crate::bigpicture::steam_ui::settings_paint::paint_action_button_face(&b,button,focused,u);
+        b.add(egui::Shape::galley_with_override_text_color(button.center()-self.caption.size()/2.0,
+            self.caption.clone(),ink));
+        button
+    }
+}
+
+pub(in crate::bigpicture::settings) fn title()->String{
+    i18n::steam_loc_or("#Settings_InGame_ChatFiltering","Chat Filtering")
+}
+
+pub(in crate::bigpicture::settings) fn manage_caption()->String{
+    i18n::steam_loc_or("#Button_Manage","Manage")
+}
+
+pub(in crate::bigpicture::settings) fn manage_note(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->String{
+    match root_scope(bp,&f.app.state,f.app.demo,f.app.exiting,ctx){
+        Some(origin) if !origin.online=>t!("Offline").into(),
+        Some(origin) if origin.connection.is_none()=>t!("Readback unavailable").into(),
+        Some(_)=>t!("Read current filtering preferences").into(),
+        None=>t!("Unavailable").into(),
+    }
+}
+
+fn status_text(status:ChatPolicyStatus)->&'static str{
+    match status{
+        ChatPolicyStatus::NotRequested=>t!("Not requested"),
+        ChatPolicyStatus::Pending=>t!("Loading…"),
+        ChatPolicyStatus::Reported(_)=>t!("Current readback"),
+        ChatPolicyStatus::MissingPreferences=>t!("Preferences not reported"),
+        ChatPolicyStatus::Restricted=>t!("Restricted"),
+        ChatPolicyStatus::Offline=>t!("Offline"),
+        ChatPolicyStatus::SessionChanged=>t!("Session changed"),
+        ChatPolicyStatus::Expired=>t!("Readback expired"),
+        ChatPolicyStatus::Busy=>t!("Busy"),
+        ChatPolicyStatus::Failed(ChatPolicyFailure::Timeout)=>t!("Request timed out"),
+        ChatPolicyStatus::Failed(ChatPolicyFailure::Transport)=>t!("Readback unavailable"),
+        ChatPolicyStatus::Failed(ChatPolicyFailure::InvalidReply)=>t!("Invalid response"),
+        ChatPolicyStatus::Failed(ChatPolicyFailure::ServerRejected)=>t!("Request rejected"),
+        ChatPolicyStatus::Failed(ChatPolicyFailure::RateLimited)=>t!("Try again later"),
+    }
+}
+
+fn field<T>(value:ChatPolicyField<T>,known:impl FnOnce(T)->String)->String{
+    match value{
+        ChatPolicyField::Missing=>t!("Not reported").into(),
+        ChatPolicyField::Unrecognized=>t!("Unknown").into(),
+        ChatPolicyField::Value(value)=>known(value),
+    }
+}
+
+fn mode_label(mode:ChatFilterSetting)->String{
+    match mode{
+        ChatFilterSetting::SteamLabOptedOut=>t!("Steam Labs opt-out").into(),
+        ChatFilterSetting::Enabled=>t!("Enabled").into(),
+        ChatFilterSetting::EnabledAllowProfanity=>t!("Enabled (profanity allowed)").into(),
+        ChatFilterSetting::Disabled=>i18n::steam_loc_or("#ChatFilterType_Disabled","Do not filter strong profanity or slurs"),
+    }
+}
+
+fn readout_rows(status:ChatPolicyStatus)->Vec<Row>{
+    let mut rows=vec![Row::Info{label:title(),value:t!("Read-only").into()},
+        Row::Info{label:t!("Status").into(),value:status_text(status).into()}];
+    if let ChatPolicyStatus::Reported(values)=status{
+        rows.push(Row::Info{label:t!("Text filter setting").into(),value:field(values.text_filter_setting,mode_label)});
+        rows.push(Row::Info{label:t!("Exclude friends from filtering").into(),
+            value:field(values.ignore_friends,|v|if v {t!("Yes").into()}else{t!("No").into()})});
+    }
+    rows
+}
+
+/// Return Some only while the actual policy subpage owns this section.
+/// Its data is never persisted or re-exposed on the parent.
+pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context)->Option<Vec<Row>>{
+    prepare(bp,&f.app.state,f.app.demo,f.app.exiting,ctx);
+    let origin=root_scope(bp,&f.app.state,f.app.demo,f.app.exiting,ctx)?;
+    let turn=arm(bp,ctx,origin);
+    if turn.visit.is_none(){return None;}
+    let review=bp.settings.chat_filter.current.as_mut()?;
+    let observed=status(&mut review.visit,origin,&f.app.state);
+    if let Some(after)=review.visit.repaint_after(){
+        ctx.request_repaint_after(after.max(std::time::Duration::from_millis(10)));
+    }
+    let mut rows=readout_rows(observed);
+    rows.push(action_row(BACK,icons::CARET_LEFT,t!("Back"),act(move|bp,f,ctx|{
+        if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){back(bp);ctx.request_repaint();}
+    })));
+    if can_read(origin,observed,observed){
+        let caption=match observed{
+            ChatPolicyStatus::NotRequested=>t!("Read"),
+            ChatPolicyStatus::Reported(_)=>t!("Refresh"),
+            _=>t!("Retry"),
+        };
+        rows.push(action_row(READ,icons::REFRESH,caption,act(move|bp,f,ctx|{
+            if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){submit(bp,f,ctx,observed);}
+        })));
+    }
+    Some(rows)
+}
+
+pub(in crate::bigpicture::settings) fn manage_row(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->Row{
+    if let Some(origin)=root_scope(bp,&f.app.state,f.app.demo,f.app.exiting,ctx){
+        let turn=arm(bp,ctx,origin);
+        action_row(MANAGE,icons::GEAR,&title(),act(move|bp,f,ctx|open(bp,f,ctx,turn)))
+    }else{
+        Row::Info{label:title(),value:manage_note(bp,f,ctx)}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use client::chat_policy::ChatPolicyValues;
+    fn origin()->Origin{Origin{owner:7,login:9,connection:Some(13),online:true,page:17,since:3,viewport:egui::ViewportId::ROOT}}
+    fn state(o:Origin)->client::State{
+        let mut s=client::State::default();s.steam_id=o.owner;s.launch_epoch=o.login;
+        s.connection_attempt=o.connection;s.phase=client::state::Phase::LoggedIn;s.link=client::Link::Online;
+        s.account="synthetic".into();s
+    }
+    fn review(o:Origin,id:u64)->Review{
+        Review{origin:o,visit:ChatPolicyVisit::new(ChatPolicyScope::new(o.owner,o.login,id).unwrap()).unwrap(),parent_scroll:(23.0,24.0)}
+    }
+    #[test]
+    fn w52_chat_filter_explicit_gate_one_gesture_and_current_visit(){
+        let ctx=egui::Context::default();
+        let o=origin();let turn=Turn{origin:o,ui_generation:1,visit:None};
+        let first=observe(None,turn,1,true);assert!(!first.armed);
+        let hold=observe(Some(first),turn,2,false);assert!(hold.armed);
+        let other=Turn{origin:Origin{login:10,..o},..turn};
+        let stale=observe(Some(hold),other,3,false);assert!(!stale.armed);
+        let neutral=observe(Some(stale),other,4,true);assert!(!neutral.armed);
+        let fresh=observe(Some(neutral),other,5,false);assert!(fresh.armed);
+        assert!(!observe(Some(fresh),other,7,false).armed);
+        let reopened=Turn{visit:Some(21),..other};
+        assert!(!observe(Some(fresh),reopened,6,false).armed);
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            let ctx=ui.ctx();let frame=ctx.cumulative_frame_nr();let id=gesture_id(o.viewport);
+            ctx.data_mut(|d|d.insert_temp(id,Gesture{frame,..fresh}));
+            assert!(!consume(ctx,turn));assert!(consume(ctx,other));assert!(!consume(ctx,other));
+        });out.textures_delta.clear();
+    }
+    #[test]
+    fn w52_chat_filter_read_only_projection_distinguishes_pending_missing_expiry_and_reported(){
+        for status in [ChatPolicyStatus::NotRequested,ChatPolicyStatus::Pending,ChatPolicyStatus::MissingPreferences,
+            ChatPolicyStatus::Restricted,ChatPolicyStatus::Offline,ChatPolicyStatus::SessionChanged,
+            ChatPolicyStatus::Expired,ChatPolicyStatus::Busy,ChatPolicyStatus::Failed(ChatPolicyFailure::Timeout)]{
+            let rows=readout_rows(status);assert_eq!(rows.len(),2);
+            assert!(rows.iter().all(|r|matches!(r,Row::Info{..})));
+        }
+        let values=ChatPolicyValues{text_filter_setting:ChatPolicyField::Value(ChatFilterSetting::SteamLabOptedOut),
+            ignore_friends:ChatPolicyField::Missing};
+        let rows=readout_rows(ChatPolicyStatus::Reported(values));
+        assert_eq!(rows.len(),4);
+        assert!(matches!(&rows[2],Row::Info{value,..} if *value==mode_label(ChatFilterSetting::SteamLabOptedOut)));
+        assert!(matches!(&rows[3],Row::Info{value,..} if value==t!("Not reported")));
+        assert_ne!(field(ChatPolicyField::Unrecognized,mode_label),mode_label(ChatFilterSetting::Disabled));
+        assert_ne!(field(ChatPolicyField::Missing,mode_label),mode_label(ChatFilterSetting::Disabled));
+        assert_ne!(mode_label(ChatFilterSetting::SteamLabOptedOut),mode_label(ChatFilterSetting::Disabled));
+    }
+    #[test]
+    fn w52_chat_filter_no_request_on_paint_stale_status_offline_or_retired_visit(){
+        let o=origin();let mut r=review(o,21);let s=state(o);let mut calls=0;
+        assert_eq!(status(&mut r.visit,o,&s),ChatPolicyStatus::NotRequested);
+        assert_eq!(calls,0);
+        assert!(!explicit_read(&mut r,&s,ChatPolicyStatus::Pending,|_|{calls+=1;true}));
+        assert!(explicit_read(&mut r,&s,ChatPolicyStatus::NotRequested,|_|{calls+=1;true}));
+        assert_eq!(calls,1,"mock queue admits, not a policy receipt");
+        assert_eq!(status(&mut r.visit,o,&s),ChatPolicyStatus::NotRequested);
+        assert!(!can_read(o,ChatPolicyStatus::Reported(ChatPolicyValues{text_filter_setting:ChatPolicyField::Missing,
+            ignore_friends:ChatPolicyField::Missing}),ChatPolicyStatus::Expired));
+        r.visit.revoke();
+        assert!(!explicit_read(&mut r,&s,ChatPolicyStatus::NotRequested,|_|{calls+=1;true}));
+        let offline=Origin{online:false,..o};let mut r=review(offline,22);
+        assert!(!explicit_read(&mut r,&s,ChatPolicyStatus::Offline,|_|{calls+=1;true}));assert_eq!(calls,1);
+    }
+    #[test]
+    fn w52_chat_filter_manage_card_real_geometry_scale_and_narrow_wrap(){
+        let ctx=egui::Context::default();
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            for u in [1.0,1.25,1.42,1.5]{
+                for width in [1429.9,370.0,180.0]{
+                    let face=ManageCard::measure(ui.painter(),width,u,
+                        "Long synthetic filtering preference heading with wrapping",
+                        "Unknown current policy; explicit read only, repeated long description for wrapping",
+                        "Manage current filtering preferences",
+                        egui::FontId::proportional(16.0*u),egui::FontId::proportional(12.0*u));
+                    let row=Rect::from_min_size(egui::Pos2::ZERO,vec2(width,face.height));
+                    let button=face.button(row);let text=face.text_bounds(row);
+                    assert!(row.contains_rect(button)&&row.contains_rect(text));
+                    assert!(!button.intersects(text));
+                    let painted=face.paint(ui.painter(),row,false,u);
+                    assert_eq!(painted,button);
+                }
+            }
+        });out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_chat_filter_back_retires_visit_and_restores_exact_manage_row(){
+        let mut bp=BigPicture::default();
+        bp.active=true;bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.open(Page::Settings,1.0);bp.settings.section=FRIENDS_CHAT;
+        let mut o=origin();o.page=bp.page_focus_epoch;o.since=bp.page_since.to_bits();
+        bp.settings.chat_filter.current=Some(review(o,24));
+        // Exercise the same root Back chain as physical B, before body-to-rail.
+        assert!(crate::bigpicture::settings::consume_active_settings_back(&mut bp));
+        assert!(bp.settings.chat_filter.current.is_none());
+        assert_eq!(bp.focus.current,Some(row_id(MANAGE)));
+        let sc=bp.scroller("rows");assert_eq!((sc.pos,sc.target),(23.0,24.0));
+        assert!(!back(&mut bp));
+    }
+
+    #[test]
+    fn w52_chat_filter_custom_transport_cannot_send_and_new_visit_is_not_old_reply(){
+        let o=origin();let s=state(o);let mut r=review(o,31);
+        // The public client rejects custom/demo sender admission without
+        // emitting even a read command. No real actor or network is constructed.
+        let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+        let client=client::Client::from_sender(tx);
+        assert!(!explicit_read(&mut r,&s,ChatPolicyStatus::NotRequested,
+            |visit|client.try_read_chat_policy(&s,visit,||{})));
+        assert_eq!(status(&mut r.visit,o,&s),ChatPolicyStatus::Restricted);
+        assert!(rx.try_recv().is_err());
+        r.visit.revoke();
+        assert_eq!(status(&mut r.visit,o,&s),ChatPolicyStatus::SessionChanged);
+        let mut replacement=review(o,32);
+        assert_ne!(replacement.visit.scope(),r.visit.scope());
+        assert_eq!(status(&mut replacement.visit,o,&s),ChatPolicyStatus::NotRequested);
+        assert!(!can_read(o,ChatPolicyStatus::Pending,ChatPolicyStatus::Pending));
+        assert!(can_read(o,ChatPolicyStatus::Expired,ChatPolicyStatus::Expired));
+        // A delayed old-generation completion cannot be passed to this UI:
+        // only status() on the new real visit is observed, which has no receipt.
+        assert_eq!(readout_rows(status(&mut replacement.visit,o,&s)).len(),2);
+    }
+
+    #[test]
+    fn w52_chat_filter_context_receipt_and_retire_scope(){
+        let ctx=egui::Context::default();let o=origin();let mut ui=UiState{current:Some(review(o,24)),generation:0};
+        assert!(!context_matches(&ui,&ctx,Some(o)));
+        let id=visit_id(o.viewport);ctx.data_mut(|d|d.insert_temp(id,24_u64));
+        assert!(context_matches(&ui,&ctx,Some(o)));
+        assert!(!context_matches(&ui,&ctx,Some(Origin{connection:Some(14),..o})));
+        assert!(!context_matches(&ui,&ctx,Some(Origin{owner:8,..o})));
+        assert!(!context_matches(&ui,&ctx,None));
+        assert!(ui.retire());assert!(ui.current.is_none());assert_eq!(ui.generation,1);
+        assert_ne!(next_visit(),next_visit());
+    }
+}

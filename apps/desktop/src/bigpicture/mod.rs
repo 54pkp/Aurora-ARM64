@@ -2328,7 +2328,7 @@ impl BigPicture {
             || matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
                 | client::Event::LoginFailed(_) | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
                 | client::Event::GameStarted { .. })
-        { self.clear_controller_property_returns(); }
+        { self.clear_controller_property_returns(); self.settings.retire_chat_filter_visit(); }
         if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
             | client::Event::LoginFailed(_) | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
             | client::Event::GameStarted { .. })
@@ -3025,6 +3025,7 @@ impl BigPicture {
     }
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
+        self.settings.retire_chat_filter_visit();
         steam_ui::compat_feedback::retire(self);
         dispatch_accessibility_reader(focus::reader::revoke_frame(ctx));
         self.startup_movie.leave(ctx);
@@ -3872,6 +3873,7 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        self.settings.retire_chat_filter_visit();
         // A different page visit cannot retain even a local microphone test.
         client::voice::local_monitor::revoke_all();
         // Only the exact direct Media detail visit can restore its QAM row.
@@ -4313,7 +4315,8 @@ impl BigPicture {
             return;
         }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        if screens::controller_view::handle_direct_back(self)
+        if screens::controller_device_menu::handle_direct_back(self)
+            || screens::controller_view::handle_direct_back(self)
             || screens::controller_templates_preview::handle_direct_back(self)
         {
             return;
@@ -5295,7 +5298,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         bp.dock_worker = None;
     }
     if !app.demo && (!focused || playing || !signed_in) {
-        bp.settings.stop_input_test();
+        if !bp.finish_input_test_boundary(ctx) {
+            bp.settings.stop_input_test();
+        }
     }
     if !focused || !bp.active || bp.in_game() {
         bp.guide_chord_sheet = false;
@@ -5317,7 +5322,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let horizontal = |press: &Press| matches!(press, Press::Move(Dir::Left | Dir::Right));
     input::begin_qam_fps_pad_drain(ctx,
         bp.queued.iter().any(horizontal) || bp.pointer_hint.as_ref().is_some_and(horizontal));
-    let events: Vec<_> = rx.try_iter().collect();
+    let events: Vec<_> = rx.try_iter()
+        .filter_map(|event| input::quicktest_current_event(ctx, event)).collect();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut replay_requests = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5515,7 +5521,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
             }
-            PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::QamFpsMove(..) => {}
+            PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::QamFpsMove(..)
+            | PadEvent::QuickTestStamped(..) => {}
         }
     }
     bp.pad = Some(rx);
@@ -5591,7 +5598,7 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
         | PadEvent::Connected(_)
         | PadEvent::ForceQuitWitness(_)
         | PadEvent::CancelTouchpads
-        | PadEvent::CancelOskXHold => false,
+        | PadEvent::CancelOskXHold | PadEvent::QuickTestStamped(..) => false,
     }
 }
 
@@ -5748,6 +5755,19 @@ pub(crate) fn set_game_recording_policy(app: &mut SteamApp, expected_owner: u64,
     // render, focus, startup, or observation.
     let path = game_recording_policy_path(expected_owner)?;
     if next != expected && app.state.playing == Some(app_id) {
+        // Use the same manager preflight as the global mode dropdown before
+        // the original hard revocation. A changed per-game preference can
+        // revoke even when its effective non-Off mode equals the old mode.
+        let launch = recording_identity(app).filter(|&launch|
+            app.recording_ui.matches_session(launch.0, app.state.launch_epoch, Some(launch)));
+        if next != GameRecordingPolicy::Disabled && let Some(launch) = launch {
+            let manager = RecordingManager::global().lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let global = manager.config().mode;
+            // An actual retained source is stronger than a possibly old
+            // preference. A stale Disabled value cannot bypass its preflight.
+            manager.preflight_non_off_mode_change(global, next.resolve(global), Some(launch))?;
+        }
         // Stop first even if the preference subsequently fails to persist.
         // A changed preference never continues/starts the old permission.
         revoke_capture_for_mode_change(app);
@@ -9093,6 +9113,24 @@ mod reader_boundary_tests {
     }
 }
 
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn ambient_frame_key()->Id{Id::unique("ambient-root-foreground-frame")}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+impl BigPicture {
+    pub(crate) fn ambient_owner(&self,app:&SteamApp,ctx:&egui::Context)->Option<(u64,u64,u64,u64)>{
+        let owner=signed_recording_owner(app)?;
+        let login=app.qam_identity_epochs().0;
+        if !app.ambient_root_foreground(ctx) || login==0 || !self.active || !self.is_steam_skin()
+            || self.in_game() || self.playback!=Playback::Idle || app.state.playing.is_some()
+            || app.state.launching.is_some() || self.is_shortcut_running() || self.magnifier_active
+            || self.menu.is_some() || self.quick_access.is_some() || self.reader_private_owner(ctx,app)
+            || app.recording_private_surface() || qa_state::ui_enabled(ctx)
+        {return None;}
+        Some((owner,app.state.launch_epoch,login,crate::odin_resume::recovery::global_wake_epoch()))
+    }
+}
+
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     install_accessibility_reader_retained_pass(ui.ctx());
@@ -9112,6 +9150,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let saver_pin_scope=system::family_pin::PinSessionScope::new(
         crate::offline_ui::session_owner(&app.state),app.state.launch_epoch);
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        app.bigpicture.system.retire_ambient_session();
         client::voice::local_monitor::revoke_all();
         // Do not let an already-open decoder keep playing under another
         // successful full-frame owner. The saver does not own real power.
@@ -9164,6 +9204,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     if !night_at_start {
         color_pass::retire_root_night(ui.ctx());
     }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    ui.ctx().data_mut(|d|d.remove::<(u64,u64)>(ambient_frame_key()));
     bp.frame(app, ui, actions);
     client::voice::local_monitor::retain_scope(bp.local_mic_test_scope(app, ui.ctx()).as_ref());
     bp.observe_reader_privacy(ui.ctx(), app);
@@ -9196,6 +9238,19 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             app.restore_desktop_page();
         }
         screens::with_store(app, actions, |store, _| store.stop_trailer());
+    }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {
+        let ctx=ui.ctx();
+        let stamp=(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
+        let retained=ui.is_visible() && ctx.current_pass_index()==0 && !ctx.will_discard()
+            && ctx.data(|d|d.get_temp::<(u64,u64)>(ambient_frame_key()))==Some(stamp);
+        let owner=if retained {bp.ambient_owner(app,ctx)} else {None};
+        let display_page=matches!(bp.page(),Page::Settings) && bp.settings.is_section(settings::DISPLAY);
+        let (output,refreshing)=if owner.is_some() && (display_page || bp.system.ambient_session_enabled()){
+            bp.ambient_output_status(ctx)
+        }else{(None,false)};
+        bp.system.ambient_frame(owner,output,refreshing,display_page,ctx);
     }
     // Keep anything that arrived meanwhile (it's empty unless Guide re-entered).
     bp.queued.append(&mut app.bigpicture.queued);
@@ -10198,6 +10253,8 @@ impl BigPicture {
         self.reader_sensitive_cover(ctx) || app.launch_popup.is_some()
             || settings::quick_chat_host::private_surface(self, ctx)
             || input::menu_chords::modal_fenced(ctx)
+            || steam_ui::detail::status_reader_editor_open(ctx)
+            || screens::home_thread_private(ctx)
     }
 
     fn observe_reader_privacy(&self, ctx: &egui::Context, app: &SteamApp) {
@@ -10335,8 +10392,15 @@ impl BigPicture {
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
         self.sync_modal_focus_arbitration();
+        // The actual winning modal must paint this frame; the old tester
+        // cannot early-return before PIN/Cloud/Activation/Launch arbitration.
+        self.preempt_input_test_for_modal(&ctx);
+        if input::quicktest_boundary_frame(&ctx) {
+            input::clear_quicktest_frame_input(self, &ctx);
+        }
         client::voice::local_monitor::retain_scope(self.local_mic_test_scope(app, &ctx).as_ref());
         steam_ui::compat_feedback::reconcile(self, app, &ctx);
+        settings::prepare_chat_filter_root(self,&app.state,app.demo,app.exiting,&ctx);
         let quick_chat_owned = settings::quick_chat_host::prepare_root(self,&app.state,app.demo,app.exiting,&ctx);
         // The real view is on this stack, not app.bigpicture's temporary
         // placeholder. Retire the worker before private rows can paint.
@@ -10355,7 +10419,10 @@ impl BigPicture {
         let pin_open = self.pin_modal.is_some();
         // A sensitive owner present at the start of this paint may close on
         // this very input edge; never speak its underlying pre-reveal frame.
-        let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some();
+        let home_thread_private_at_start=screens::home_thread_private(&ctx);
+        if home_thread_private_at_start {crate::overlay::revoke_pending_screenshot();}
+        let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some()
+            || steam_ui::detail::status_reader_editor_open(&ctx) || home_thread_private_at_start;
         self.observe_reader_privacy(&ctx, app);
         // A sensitive owner can close midway through a pass. Require the
         // same public launcher page on both sides of all input handling.
@@ -10371,6 +10438,11 @@ impl BigPicture {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         osk::set_launcher_caret_scope(&ctx, None, screen, s);
         self.sys_status = self.system.snapshot(self.quick_access.is_some() || self.level_hud.needs_audio_refresh(now), Some(&ctx));
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {
+            let stamp=(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
+            ctx.data_mut(|d|d.insert_temp(ambient_frame_key(),stamp));
+        }
         self.level_hud.observe(&self.sys_status, now, self.quick_access.is_some());
         let signed_private_owner = (app.state.phase == client::state::Phase::LoggedIn
             && app.state.online() && app.state.steam_id != 0 && app.state.launch_epoch != 0)
@@ -10563,6 +10635,8 @@ impl BigPicture {
                 || status_typing || achievement_typing)
                 && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
+        let detail_editor_owned = steam_ui::detail::status_reader_editor_open(&ctx);
+        let home_thread_editor_owned = screens::home_thread_editor_open(&ctx);
         let chinese_ui = i18n::language() == i18n::Lang::SimplifiedChinese;
         let ordinary_chat_pinyin = typing && !activate_open && !local_keyboard
             && !app.demo && !app.exiting && self.launcher_chat_pinyin(&app.state, &ctx, &page);
@@ -10751,7 +10825,7 @@ impl BigPicture {
         // Require a B already in the real pad queue, not a synthesized hint.
         let physical_note_back = self.queued.iter().any(|p| *p == Press::B);
         let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
-            && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced;
+            && !detail_editor_owned && !home_thread_editor_owned && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced;
         // Revalidate the actual host immediately before keyboard routing:
         // a private Settings row alone is not a live editor, and a cover or
         // ROOT return pass must not inherit an old draft's Home edge.
@@ -10795,12 +10869,12 @@ impl BigPicture {
                 }
                 quick_access::web_input_guard::KeyboardRouteMode::Normal => {
                     self.drain_presses(input::keyboard_root(
-                        &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned, quick_chat_home), now)
+                        &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned, quick_chat_home), now)
                 }
             };
             #[cfg(not(target_os = "linux"))]
             let presses = self.drain_presses(input::keyboard_root(
-                &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned, quick_chat_home), now);
+                &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned, quick_chat_home), now);
             presses
         };
         if let Some(shortcut)=menu_shortcut {
@@ -10813,6 +10887,17 @@ impl BigPicture {
             // edge. Drain, but never replay the old batch into a second owner.
             presses.clear();
             retire_root_return_events(&ctx);
+        }
+        let detail_editor_allowed = !root_return_replay && !drawer_open && !osk_active
+            && !conflict_open && !activate_open && !pin_open && !self.launch_dialog
+            && !self.launch_modal_owns_input() && !menu_fenced && !family_owns_input
+            && !embedded_typing && !private_beta_owned && !private_beta_fenced && !quick_chat_owned;
+        steam_ui::detail::capture_status_reader_editor(self,&ctx,app,&mut presses,detail_editor_allowed);
+        screens::capture_home_thread_editor(self,&ctx,app,&mut presses,detail_editor_allowed&&!detail_editor_owned);
+        // Even a draft that closed on this edge cannot hand a capture key to
+        // its revealed underlying page. The actual Home action uses no capture.
+        if home_thread_private_at_start || screens::home_thread_private(&ctx) {
+            presses.retain(|(p,_)|!matches!(p,Press::Screenshot|Press::SaveClip));
         }
         settings::quick_chat_host::route_root(self,&ctx,&mut presses);
         if quick_chat_home && (!settings::quick_chat::is_editing(self, &ctx)
@@ -10917,6 +11002,11 @@ impl BigPicture {
             presses.clear();
             presses.push(edge);
         }
+        self.preempt_input_test_for_modal(&ctx);
+        if input::quicktest_boundary_frame(&ctx) {
+            presses.clear();
+            input::clear_quicktest_frame_input(self, &ctx);
+        }
         if settings::input_test(self, ui, &t, s, &presses, app.prefs.bigpicture_swap_ab) {
             dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));
             return;
@@ -10975,7 +11065,8 @@ impl BigPicture {
             }));
         }
         isolate_force_quit_opening(&mut presses);
-        let native_reader = self.is_steam_skin() && !self.in_game() && direct_reader_page(&page);
+        let native_reader = self.is_steam_skin() && !self.in_game()
+            && (direct_reader_page(&page) || screens::home_thread_page(self));
         let native_hidden = self.is_steam_skin() && !self.in_game() && matches!(page, Page::HiddenGames(_));
         // The hidden card list accepts only one fresh confirm/options edge.
         // A direction or X/Y filter/sort in the same batch cannot open a new card.
@@ -11080,7 +11171,9 @@ impl BigPicture {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         let view_layout_frame = {
             let foreground = !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog;
-            screens::controller_view::capture(self, &ctx, &mut presses, foreground)
+            let gear_foreground=foreground && !self.guide_chord_sheet && !self.launch_modal_owns_input();
+            screens::controller_device_menu::capture(self,&ctx,app,&mut presses,gear_foreground)
+                || screens::controller_view::capture(self, &ctx, &mut presses, foreground)
                 || screens::controller_templates_preview::capture(self, &ctx, &mut presses, foreground)
         };
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
@@ -11341,6 +11434,30 @@ impl BigPicture {
                             ctx.request_repaint();
                             // The exact old drawer becomes interactive only in a later pass.
                             return;
+                        }
+                        // The current Home status thread owns its draft/review
+                        // Back before the ordinary page pop. Unengaged Home
+                        // threads keep the existing exact Home origin return.
+                        if ((physical_note_back && !from_keys) || from_keys)
+                            && steam_launcher && self.active && screens::home_thread_page(self)
+                            && !reader_cover_at_start && !private_beta_owned && !private_beta_fenced
+                            && !typing && !top_input.pointer && !top_input.unsettled
+                            && !settings_dropdown_frame.blocks_background && !view_layout_frame
+                            && !self.chat_input_blocked && handoff::focused(&ctx)
+                            && self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::LauncherBase
+                            && self.page_focus_frame_current(&page,input_page_epoch)
+                            && !ctx.input(|i|i.pointer.any_down()||i.pointer.any_pressed()||i.pointer.any_released())
+                            && let Some(back)=screens::consume_home_thread_back(self,&ctx,app,from_keys)
+                        {
+                            press=false; dir=None; submit=false;
+                            (x,y,lt,rt,lb,rb,start)=(false,false,false,false,false,false,false);
+                            stick_scroll=0.0;
+                            if let steam_ui::detail::FriendOverflowBack::Collapsed(row)=back {
+                                self.focus.current=Some(row); self.focus.by_pointer=false;
+                                nav_sound::play_with_policy(nav_sound::Cue::Back,nav_sounds);
+                                ctx.request_repaint();
+                            }
+                            break;
                         }
                         // Read-only Activity friend disclosure owns a real
                         // Back only with the same uncovered live page and
@@ -12168,7 +12285,8 @@ impl BigPicture {
         }
 
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        let view_layout_live = screens::controller_view::is_open(self)
+        let view_layout_live = screens::controller_device_menu::is_open(self)
+            || screens::controller_view::is_open(self)
             || screens::controller_templates_preview::is_open(self);
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_live = false;

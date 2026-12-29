@@ -75,6 +75,7 @@ mod input_config;
 pub mod account;
 pub mod family;
 pub mod chat_delivery;
+pub mod chat_policy;
 pub mod chat_groups;
 // MIT SteamInRust contributors (2026); source SteamInRust-MIT-voice@0d2061090d99a61d97d78e4ccf6a89ab32a0ffc8.
 pub mod voice;
@@ -1483,6 +1484,8 @@ pub enum Command {
     NotificationPreferences(NotificationPreferencesRequest),
     #[doc(hidden)]
     PrivateApps(PrivateAppRequest),
+    #[doc(hidden)]
+    ReadChatPolicy(chat_policy::ChatPolicyRequest),
     /// Mark only these explicitly observed notification IDs as read.
     MarkNotificationsRead { ticket: std::sync::Weak<()>, ids: Vec<u64>, read: NotificationReadRequest },
     /// Your Steam Support requests.
@@ -1975,6 +1978,7 @@ impl std::fmt::Debug for Command {
             Command::LoadNotifications => f.write_str("LoadNotifications"),
             Command::NotificationPreferences(_) => f.write_str("NotificationPreferences"),
             Command::PrivateApps(_) => f.write_str("PrivateApps(<redacted>)"),
+            Command::ReadChatPolicy(_) => f.write_str("ReadChatPolicy(<scoped read>)"),
             Command::MarkNotificationsRead { ids, .. } => f.debug_struct("MarkNotificationsRead").field("count", &ids.len()).finish(),
             Command::LoadSupportTickets => f.write_str("LoadSupportTickets"),
             Command::LoadSupportTicket { id, url } => f.debug_struct("LoadSupportTicket").field("id", id).field("url", url).finish(),
@@ -2453,6 +2457,32 @@ impl std::fmt::Debug for LaunchPreparationReceipt {
     }
 }
 
+/// Coverage of the exact current PICS catalogue, not a compatibility verdict
+/// for any individual app. Unknown/incomplete never certify an empty tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StoreOsCoverage {
+    #[default]
+    Unknown,
+    Loading,
+    Incomplete,
+    Complete,
+    Stale,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StoreOsCoveragePublication {
+    pub owner: SteamId,
+    pub epoch: u64,
+    pub generation: u64,
+    pub turn: u64,
+    pub status: StoreOsCoverage,
+}
+impl std::fmt::Debug for StoreOsCoveragePublication {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("StoreOsCoveragePublication").field("epoch",&self.epoch)
+            .field("turn",&self.turn).field("status",&self.status).finish_non_exhaustive()
+    }
+}
+
 /// Current transport's catalogue membership readout. A new turn with no apps
 /// begins and revokes the old proof; no apps on the same turn retires it.
 /// Only matched complete personal license membership publishes a confirmed set.
@@ -2556,6 +2586,8 @@ pub enum Event {
     Licenses { count: usize },
     CurrentCatalogLicense(CurrentCatalogLicense),
     Apps(Vec<OwnedApp>),
+    /// Current authenticated StoreOS coverage, independent of cached Apps.
+    StoreOsCoverage(StoreOsCoveragePublication),
     /// Full friends list (replaces any earlier one).
     Friends(Vec<(SteamId, Relationship)>),
     /// Authenticated request directions, independent of cached display data.
@@ -4553,6 +4585,19 @@ impl Client {
         Some(rx)
     }
 
+    /// Explicit user Read/Retry of chat filtering settings, never a write or
+    /// startup/default fetch. Keep the same visit and poll its typed status;
+    /// drop/revoke it on navigation. Only the real engine is admitted.
+    pub fn try_read_chat_policy(&self, state: &State, visit: &mut chat_policy::ChatPolicyVisit,
+        wake: impl Fn() + Send + Sync + 'static) -> bool {
+        let Some(request) = visit.begin(state, Arc::new(wake)) else { return false; };
+        let ClientTx::Engine(tx, inbox) = &self.tx else {
+            request.reject(chat_policy::ChatPolicyStatus::Restricted);
+            return false;
+        };
+        tx.send(session::Queued::new(Command::ReadChatPolicy(request), inbox)).is_ok()
+    }
+
     pub fn try_download_settings(&self, owner: SteamId, epoch: u64, request_id: u64, settings: DownloadSettings) -> bool {
         owner != 0 && epoch != 0 && request_id != 0 && matches!(&self.tx, ClientTx::Engine(..))
             && self.send_with_review(Command::ApplyDownloadSettings { owner, epoch, request_id, settings }, None)
@@ -4761,7 +4806,7 @@ impl Client {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
         if matches!(&cmd, Command::DecideFriendRequest(_)) { return; }
-        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::PrivateApps(_)) { return; } // use deliberate scoped APIs above
+        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::PrivateApps(_) | Command::ReadChatPolicy(_)) { return; } // use deliberate scoped APIs above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. })
             || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&cmd, Command::GoOffline)

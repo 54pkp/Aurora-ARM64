@@ -19,6 +19,8 @@ mod storage;
 mod cursor_sets;
 mod title_handoff;
 mod action_set_editor;
+mod axis_controls;
+pub use axis_controls::{NativeStickMode, NativeStickOptions, NativeStickSide};
 pub(crate) mod community;
 pub(crate) mod current;
 pub use community::{CommunityCursor, CommunityDownload, CommunityLayout, CommunityPage, LayoutRequest};
@@ -2412,6 +2414,14 @@ impl NativeDpadMode {
 pub struct ScopedAxisTuning{
     pub right_stick_gain_pct:u16,pub right_pad_gain_pct:u16,
     pub right_stick_invert_y:bool,pub right_pad_invert_y:bool,
+    #[serde(default,skip_serializing_if="NativeStickOptions::is_default")]
+    pub left_stick:NativeStickOptions,
+    #[serde(default,skip_serializing_if="NativeStickOptions::is_default")]
+    pub right_stick:NativeStickOptions,
+    #[serde(default="axis_controls::unity_gain",skip_serializing_if="axis_controls::is_unity_gain")]
+    pub left_stick_gain_pct:u16,
+    #[serde(default,skip_serializing_if="axis_controls::is_false")]
+    pub left_stick_invert_y:bool,
     #[serde(default,skip_serializing_if="NativeDpadMode::is_unchanged")]
     pub dpad_mode:NativeDpadMode,
     // Separate proven physical IMU route. Missing or explicit inherit retains
@@ -2476,13 +2486,13 @@ pub fn selected_gyro_scope(base:&serde_json::Value,document:&LayoutDocument,
     result["set"]=serde_json::json!(name);result["index"]=serde_json::json!(i);Some(result)
 }
 impl Default for ScopedAxisTuning{
-    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,gyro_mode:GyroBehaviorMode::Inherit,gyro_gate:None}}
+    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,left_stick:Default::default(),right_stick:Default::default(),left_stick_gain_pct:100,left_stick_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,gyro_mode:GyroBehaviorMode::Inherit,gyro_gate:None}}
 }
 impl ScopedAxisTuning{
     pub fn valid(self)->bool{(25..=200).contains(&self.right_stick_gain_pct) && (25..=200).contains(&self.right_pad_gain_pct)
-        && self.gyro_gate.is_none_or(ScopedGyroGate::valid)}
+        && self.gyro_gate.is_none_or(ScopedGyroGate::valid) && self.sticks_valid()}
     pub(crate) fn axis_adjusted(self)->bool{
-        self.right_stick_gain_pct!=100 || self.right_pad_gain_pct!=100 || self.right_stick_invert_y || self.right_pad_invert_y
+        self.right_stick_gain_pct!=100 || self.right_pad_gain_pct!=100 || self.right_stick_invert_y || self.right_pad_invert_y || self.stick_adjusted()
     }
 }
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
@@ -2715,6 +2725,9 @@ pub struct GameControllerRuntimeConfig {
     pub active_action_set: usize,
     pub gyro_behavior: GyroBehaviorMode,
     pub stick_deadzone_pct: u8,
+    /// Explicit stick-only override; sparse action-set records retain all other inheritance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stick_deadzone_override_pct: Option<u8>,
     pub trigger_curve: TriggerCurvePreset,
     /// Per-title extended inputs; old documents retain their previous behavior.
     pub extended_buttons_enabled: bool,
@@ -2733,6 +2746,7 @@ impl Default for GameControllerRuntimeConfig {
             active_action_set: 0,
             gyro_behavior: GyroBehaviorMode::Inherit,
             stick_deadzone_pct: 10,
+            stick_deadzone_override_pct: None,
             trigger_curve: TriggerCurvePreset::Linear,
             extended_buttons_enabled: true,
             back_paddles: BackPaddleBindings::default(),
@@ -2780,6 +2794,15 @@ impl GameControllerRuntimeConfig {
     /// Clamped radial stick deadzone in `0.0..=0.50`.
     pub fn stick_deadzone_f32(&self) -> f32 {
         f32::from(self.stick_deadzone_pct.min(50)) / 100.0
+    }
+
+    fn effective_stick_deadzone(&self, action_only: bool) -> Option<f32> {
+        match self.stick_deadzone_override_pct {
+            Some(pct) if pct <= 50 => Some(f32::from(pct) / 100.0),
+            Some(_) => None,
+            None if action_only => None,
+            None => Some(f32::from(self.stick_deadzone_pct.min(50)) / 100.0),
+        }
     }
 }
 
@@ -3057,22 +3080,36 @@ pub fn active_game_app_id() -> AppId {
 
 /// Look up per-game controller runtime overrides with bounded content-checked reload.
 pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConfig> {
+    game_controller_config_with_deadzone(app_id).0
+}
+
+/// Same bounded cache read as the legacy runtime configuration. A sparse
+/// stick-only override must not materialize a trigger, gyro or rear mapping.
+/// The separate stick value is valid only for the current activation.
+pub(crate) fn game_controller_config_with_deadzone(app_id: AppId)
+    -> (Option<GameControllerRuntimeConfig>, Option<f32>)
+{
     if app_id == 0 {
-        return None;
+        return (None, None);
     }
     let epoch = ACTIVE_ACTIVATION.load(Acquire);
     let path = game_controller_config_path();
     let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.refresh_if_stale(&path, false);
-    if !guard.verified_current() || guard.action_only_games.contains(&app_id) { return None; }
-    let mut config = guard.store.games.get(&app_id)?.with_rear_scope(app_id, None);
+    if !guard.verified_current() { return (None, None); }
+    let action_only = guard.action_only_games.contains(&app_id);
+    let Some(saved) = guard.store.games.get(&app_id) else { return (None, None); };
+    let current = active_game_app_id() == app_id && ACTIVE_ACTIVATION.load(Acquire) == epoch;
+    let deadzone = current.then(|| saved.effective_stick_deadzone(action_only)).flatten();
+    if action_only { return (None, deadzone); }
+    let mut config = saved.with_rear_scope(app_id, None);
     // Legacy callers do not carry current account/device/document proof. Keep
     // their unrelated settings but do not consume the scoped action-set index.
     if guard.scoped_games.contains(&app_id) { config.active_action_set = 0; }
-    if active_game_app_id() == app_id && ACTIVE_ACTIVATION.load(Acquire) == epoch {
+    if current {
         guard.paddle_poll = Some((app_id, epoch, Instant::now()));
     }
-    Some(config)
+    (Some(config), deadzone)
 }
 
 /// Current scoped SDL handoff, not a physical button or receiver receipt. Use
@@ -3943,6 +3980,21 @@ pub fn active_game_controller_config() -> Option<GameControllerRuntimeConfig> {
 #[cfg(test)]
 mod w25_native_scope_tests {
     use super::*;
+
+    #[test]
+    fn w52_stick_only_override_preserves_legacy_inheritance() {
+        let legacy: GameControllerRuntimeConfig = serde_json::from_str(r#"{"stick_deadzone_pct":20}"#).unwrap();
+        assert_eq!(legacy.effective_stick_deadzone(false), Some(0.20));
+        assert_eq!(legacy.effective_stick_deadzone(true), None);
+        let sparse: GameControllerRuntimeConfig = serde_json::from_str(r#"{"stick_deadzone_override_pct":10}"#).unwrap();
+        assert_eq!(sparse.effective_stick_deadzone(true), Some(0.10));
+        assert_eq!(sparse.effective_stick_deadzone(false), Some(0.10));
+        assert_eq!(sparse.trigger_curve, GameControllerRuntimeConfig::default().trigger_curve);
+        let bad: GameControllerRuntimeConfig = serde_json::from_str(r#"{"stick_deadzone_override_pct":51}"#).unwrap();
+        assert_eq!(bad.effective_stick_deadzone(true), None);
+        assert_eq!(bad.effective_stick_deadzone(false), None);
+    }
+
     #[test]
     fn source_slot_roundtrip_clear_without_crossing_device_or_layout() {
         let scope=serde_json::json!({"account":7,"game":42,"choice":BindingChoice::Auto,"layout_sha256":"b".repeat(64),
@@ -5391,6 +5443,95 @@ impl ActionSetSummary {
         Self::edit_custom_set(account,app_id,expected_revision,
             choice,expected_digest,|doc| {doc.set_legacy_startup_set(set_key)?; Ok(String::new())})
             .map(|(revision,digest,_)|(revision,digest))
+    }
+
+    /// Worker-only guarded private edit. The captured scope is (owner, login,
+    /// app, selection revision, preferences revision). The callback may only
+    /// read nonblocking lease/generation evidence; no UI or device side effect.
+    fn guarded_private_edit(
+        scope: (u64,u64,AppId,u64,u64), choice: &BindingChoice, digest: &str,
+        live: impl Fn() -> bool, edit: impl FnOnce(&mut LayoutDocument) -> Result<String,&'static str>,
+    ) -> Result<(u64,String,String),String> {
+        let (owner, login, app, revision, preferences) = scope;
+        let account = model::account_id(owner);
+        if owner == 0 || login == 0 || account == 0 || app == 0 {
+            return Err("private action edit scope unavailable".into());
+        }
+        let current = || live() && crate::preferences_revision() == preferences
+            && inspection_book().try_lock().is_ok_and(|book| book.display_session_not_retired(owner, login));
+        if !current() { return Err("private action edit retired".into()); }
+        let (dir,name) = cursor_sets::custom_file(&crate::store::config_dir(), account, app, choice)?;
+        let result = Self::edit_custom_set_cas(bindings_lock(), account, app, revision, choice, digest,
+            &current, || dir.read(&name).map_err(|e| e.to_string()),
+            |before,after| dir.replace_checked_guarded(&name,before,after,&current).map_err(|e| e.to_string()),
+            edit)?;
+        if result.0 == revision && !current() { return Err("private action edit retired".into()); }
+        if result.0 != revision { crate::preferences_changed(); }
+        Ok(result)
+    }
+
+    /// Match the captured native endpoint against its independently current
+    /// producer route using the existing nonblocking native generation read.
+    pub fn private_action_native_current(device:&serde_json::Value)->bool{
+        crate::pads::native_action_generation(device).is_some()
+    }
+
+    /// Fresh nonblocking scoped selection check for an already-confirmed
+    /// private edit/readback, never permission to select another document.
+    pub fn private_action_selection_current(
+        owner:u64, login:u64, app:AppId, revision:u64, choice:&BindingChoice,
+    ) -> bool {
+        owner != 0 && login != 0 && model::account_id(owner) != 0 && app != 0
+            && inspection_book().try_lock().is_ok_and(|book| book.display_session_not_retired(owner,login))
+            && bindings_lock().try_lock().is_ok_and(|s|
+                s.revisions.get(&app).copied().unwrap_or(0)==revision && s.choices.get(&app)==Some(choice))
+    }
+
+    /// The same existing constrained base-add/base-rename operation, with a
+    /// final publication guard for a retained launcher confirmation.
+    pub fn guarded_private_set_title(
+        scope:(u64,u64,AppId,u64,u64), choice:&BindingChoice, digest:&str,
+        key:Option<&str>, title:&str, live:impl Fn()->bool,
+    ) -> Result<(u64,String,String),String> {
+        Self::guarded_private_edit(scope,choice,digest,live,|doc| match key {
+            Some(key)=>{doc.rename_action_set(key,title)?;Ok(key.into())},
+            None=>doc.add_action_set(title),
+        })
+    }
+
+    /// Same constrained layer add/rename/delete operations as the old editor.
+    pub fn guarded_private_layer(
+        scope:(u64,u64,AppId,u64,u64), choice:&BindingChoice, digest:&str,
+        parent:&str, key:Option<&str>, title:Option<&str>, live:impl Fn()->bool,
+    ) -> Result<(u64,String,String),String> {
+        Self::guarded_private_edit(scope,choice,digest,live,|doc| match (key,title) {
+            (None,Some(title))=>doc.add_authored_layer(parent,title),
+            (Some(key),Some(title))=>{doc.rename_authored_layer(parent,key,title)?;Ok(key.into())},
+            (Some(key),None)=>{doc.remove_authored_layer(parent,key)?;Ok(key.into())},
+            (None,None)=>Err("invalid layer operation"),
+        })
+    }
+
+    /// Same validated ordinary binding authoring, with final guard.
+    pub fn guarded_private_ordinary(
+        scope:(u64,u64,AppId,u64,u64), choice:&BindingChoice, digest:&str,
+        parent:&str, layer:Option<&str>, control:Control, output:Option<&Output>,
+        live:impl Fn()->bool,
+    ) -> Result<(u64,String,String),String> {
+        Self::guarded_private_edit(scope,choice,digest,live,|doc| {
+            doc.set_authored_ordinary_binding(parent,layer,control,output)?;
+            Ok(layer.unwrap_or(parent).into())
+        })
+    }
+
+    /// Same private legacy startup operation, no live activation.
+    pub fn guarded_private_startup(
+        scope:(u64,u64,AppId,u64,u64), choice:&BindingChoice,digest:&str,
+        key:Option<&str>, live:impl Fn()->bool,
+    ) -> Result<(u64,String,String),String> {
+        Self::guarded_private_edit(scope,choice,digest,live,|doc|{
+            doc.set_legacy_startup_set(key)?;Ok(String::new())
+        })
     }
 
     fn edit_custom_set(account: u32, app_id: AppId, expected_revision: u64,

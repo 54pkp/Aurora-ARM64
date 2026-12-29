@@ -619,9 +619,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session() {
         live_output_rows(&mut out, f, ctx);
         if steam_skin {
-            // Having a writable backlight does not establish that Aurora can
-            // observe ambient light. Keep manual levels usable until an
-            // actual sensor source is integrated and verified.
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            out.push(ambient_brightness_row(bp,f,ctx));
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             out.push(toggle_enabled("disp-adaptive-brightness", t!("Enable Adaptive Brightness"),
                 t!("Ambient light sensor not verified"), false, false, act(|_, _, _| {})));
             out.push(automatic_image_row(&plan, f, ctx));
@@ -787,6 +787,107 @@ impl SettingsBacklightInput {
 }
 
 /// Same reported backlight and platform receiver as QAM; no implicit writes.
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+impl BigPicture {
+    pub(in crate::bigpicture) fn ambient_output_generation(&self,ctx:&egui::Context)->Option<u64>{
+        self.ambient_output_status(ctx).0
+    }
+    pub(in crate::bigpicture) fn ambient_output_status(&self,_ctx:&egui::Context)->(Option<u64>,bool){
+        let wake=current_wake_epoch();
+        if self.settings.independent_display_hdr_protection(){return (None,false);}
+        // Use only the existing managed guard publication, never change an
+        // HDR setting or LUT. A missing joint proof is not SDR.
+        crate::odin_sway::feedback::publish_live_display_protection(wake);
+        let (generation,refreshing)=crate::odin_sway::feedback::ambient_sdr_status(wake,None);
+        if color_pass::live_output_hdr_active(){(None,refreshing && generation.is_none())}
+        else{(generation,refreshing)}
+    }
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn ambient_brightness_note(sample:display_ergonomics::AmbientLightView,output_proven:bool,
+    pending:bool,unconfirmed:bool,panel_proven:bool,panel_observed:bool,on:bool)->String{
+    use display_ergonomics::{AmbientIssue,AmbientLightView};
+    let sensor=match sample{
+        AmbientLightView::Pending=>t!("Checking ambient light…").to_owned(),
+        AmbientLightView::Unavailable(AmbientIssue::NoSensor)=>t!("Ambient light sensor not found").to_owned(),
+        AmbientLightView::Unavailable(AmbientIssue::Ambiguous)=>t!("Multiple ambient light sensors").to_owned(),
+        AmbientLightView::Unavailable(AmbientIssue::ReadFailed)=>t!("Ambient light reading failed").to_owned(),
+        AmbientLightView::Unavailable(AmbientIssue::Stale)=>t!("Ambient light reading unavailable").to_owned(),
+        AmbientLightView::Observed(sample)=>format!("{:.1} lx",sample.lux),
+    };
+    let state=if !output_proven {t!("Verified internal SDR display required")}
+        else if pending {t!("Brightness change pending.")}
+        else if unconfirmed {t!("Brightness change not confirmed")}
+        else if !panel_proven && matches!(sample,AmbientLightView::Observed(_)){
+            if panel_observed {t!("Waiting for fresh backlight readback")}
+            else {t!("Direct backlight control unavailable")}
+        }else if on {t!("Current launcher session only")}else{""};
+    if state.is_empty(){sensor}else{format!("{sensor} · {state}")}
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn ambient_toggle(on:bool,enabled:bool,note:&str,action:Act)->Row{
+    toggle_enabled("disp-adaptive-brightness",t!("Enable Adaptive Brightness"),note,on,enabled,action)
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn ambient_brightness_row(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context)->Row {
+    let owner=bp.ambient_owner(f.app,ctx);
+    let output=owner.and_then(|_|bp.ambient_output_generation(ctx));
+    let view=owner.map(|owner|bp.system.ambient_view(owner,output));
+    let on=view.is_some_and(|v|v.on);
+    let enabled=view.is_some_and(|v|v.enabled);
+    let note=view.map_or_else(||t!("Not verified for this session").to_owned(),|view|
+        ambient_brightness_note(view.sample,view.output_proven,view.pending,view.unconfirmed,
+            view.panel_proven,view.panel_observed,on));
+    ambient_toggle(on,enabled,&note,
+        act(move |bp,f,ctx| {
+            if !enabled || ctx.will_discard() || ctx.current_pass_index()!=0
+                || !matches!(bp.page(),Page::Settings) || !bp.settings.is_section(DISPLAY)
+                || bp.ambient_owner(f.app,ctx)!=owner {return;}
+            let Some(owner)=owner else{return;};
+            let live_output=bp.ambient_output_generation(ctx);
+            if !on && (live_output.is_none() || live_output!=output){return;}
+            let _=bp.system.set_ambient_session(owner,live_output,on,ctx);
+        }))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_ambient_native_row_uses_real_lux_pending_and_disabled_cause() {
+    use display_ergonomics::{AmbientIssue,AmbientLightView,AmbientSnapshot};
+    let lux=AmbientLightView::Observed(AmbientSnapshot{lux:0.0,sampled_at:std::time::Instant::now(),
+        source_generation:1,suggested_percent:None});
+    for (sample,output,pending,failed,panel,observed,on,enabled,expected) in [
+        (AmbientLightView::Pending,true,false,false,false,false,false,false,t!("Checking ambient light…")),
+        (AmbientLightView::Unavailable(AmbientIssue::NoSensor),true,false,false,false,false,false,false,t!("Ambient light sensor not found")),
+        (AmbientLightView::Unavailable(AmbientIssue::Ambiguous),true,false,false,false,false,false,false,t!("Multiple ambient light sensors")),
+        (AmbientLightView::Unavailable(AmbientIssue::ReadFailed),true,false,false,false,false,false,false,t!("Ambient light reading failed")),
+        (AmbientLightView::Unavailable(AmbientIssue::Stale),false,false,false,false,false,false,false,t!("Verified internal SDR display required")),
+        (lux,true,false,false,false,false,false,false,t!("Direct backlight control unavailable")),
+        (lux,true,false,false,false,true,false,false,t!("Waiting for fresh backlight readback")),
+        (lux,true,false,false,true,true,false,true,"0.0 lx"),
+        (lux,true,true,false,true,true,true,true,t!("Brightness change pending.")),
+        (lux,true,false,true,true,true,true,true,t!("Brightness change not confirmed")),
+        (lux,true,false,false,true,true,true,true,t!("Current launcher session only")),
+    ] {
+        let note=ambient_brightness_note(sample,output,pending,failed,panel,observed,on);
+        assert!(note.contains(expected));
+        let Row::Toggle{key,note:actual,on:shown,enabled:editable,act,..}=
+            ambient_toggle(on,enabled,&note,act(|_,_,_|panic!("synthetic must never invoke a real effect")))
+        else{panic!("missing native ambient toggle")};
+        assert_eq!(key,"disp-adaptive-brightness");
+        assert_eq!(actual,note);
+        assert_eq!((shown,editable),(on,enabled));
+        let mut picked=None;let mut actions=Vec::new();
+        route_settings_action(&mut picked,&mut actions,true,(!editable).then_some(actual.as_str()),act);
+        assert_eq!(picked.is_some(),editable);
+        if !editable {assert!(matches!(&actions[..],[Action::Toast(text)] if text==&actual));}
+        else{assert!(actions.is_empty());}
+    }
+}
+
 pub(super) fn settings_brightness_row(bp: &BigPicture, ctx: &egui::Context, demo: bool) -> Row {
     let snapshot = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2712,6 +2813,169 @@ mod w09_st04_scale_tests {
         assert!(ScaleRowPaint::capture(&bp, &ctx).current(&bp, &ctx));
     }
 
+    fn w52_display_anchor_scope(visit: u64) -> DisplayScaleAnchorScope {
+        DisplayScaleAnchorScope {
+            owner: 42, login: 3, connection: Some(4), visit, opened: 5, wake: 6,
+            viewport: egui::ViewportId::ROOT,
+            bounds: Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)),
+            pixels_per_point: 1.0,
+        }
+    }
+
+    #[test]
+    fn w52_display_cancel_anchor_keeps_first_scroll_and_owner_across_tiers() {
+        let ctx = egui::Context::default();
+        let scope = w52_display_anchor_scope(7);
+        let auto = ViewScalePreference::Auto { restore: 1.0 };
+        for initial in [(0.0, 0.0), (47.0, 51.0), (413.0, 427.0), (970.0, 990.0)] {
+            let draft = sc_scale_01_seed_preview(&ctx, DISPLAY, ScaleFocusOwner::Auto,
+                ScaleEdit::View { expected: auto, next: ViewScalePreference::Manual(1.0) });
+            let mut preview = draft;
+            let mut anchor = DisplayScaleAnchor::advance(None, None, Some(scope), initial, preview).unwrap();
+            for (i, tier) in [0.85, 1.0, 1.15, 1.25, 1.5].into_iter().enumerate() {
+                let next = SettingsScalePreview { frame: preview.frame + 1,
+                    owner: ScaleFocusOwner::ManualView,
+                    edit: ScaleEdit::View { expected: auto, next: ViewScalePreference::Manual(tier) },
+                    ..preview };
+                // Reflow can completely change the parent's scroll ruler.
+                anchor = DisplayScaleAnchor::advance(Some(preview), Some(anchor), Some(scope),
+                    (600.0 + 70.0 * i as f32, 800.0), next).unwrap();
+                assert_eq!(anchor.scroll, initial);
+                assert_eq!(anchor.first_owner, ScaleFocusOwner::Auto);
+                preview = next;
+            }
+            assert!(anchor.matches(preview));
+            assert!(anchor.restore_if_current(Some(scope), Some(auto)).is_some());
+            // Once retired for a real pointer/directional departure, a fresh
+            // tier cannot regenerate the old origin from the preview viewport.
+            assert!(DisplayScaleAnchor::advance(Some(preview), None, Some(scope),
+                (27.0, 53.0), preview).is_none());
+            for changed in [
+                DisplayScaleAnchorScope { owner: 43, ..scope },
+                DisplayScaleAnchorScope { login: 4, ..scope },
+                DisplayScaleAnchorScope { connection: Some(5), ..scope },
+                DisplayScaleAnchorScope { visit: 8, ..scope },
+                DisplayScaleAnchorScope { opened: 99, ..scope },
+                DisplayScaleAnchorScope { wake: 7, ..scope },
+                DisplayScaleAnchorScope { bounds: Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)), ..scope },
+                DisplayScaleAnchorScope { pixels_per_point: 1.5, ..scope },
+            ] {
+                assert!(anchor.restore_if_current(Some(changed), Some(auto)).is_none());
+                let retired = DisplayScaleAnchor::advance(Some(preview), Some(anchor), Some(changed),
+                    (27.0, 53.0), preview).unwrap();
+                assert!(retired.retired && retired.restore_if_current(Some(scope), Some(auto)).is_none());
+            }
+            assert!(anchor.restore_if_current(None, Some(auto)).is_none());
+            assert!(anchor.restore_if_current(Some(scope), Some(ViewScalePreference::Manual(1.25))).is_none());
+            let mut bp = BigPicture::default();
+            bp.settings.section = DISPLAY;
+            bp.scroller("rows").pos = 730.0;
+            bp.scroller("rows").target = 740.0;
+            let owner = anchor.restore(&mut bp);
+            assert_eq!(owner, ScaleFocusOwner::Auto);
+            assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), initial);
+            // Use the genuine parent scroller's legal clamp and reveal on the
+            // restored row geometry, rather than a new preview/estimated ruler.
+            for (content, view, row_a, row_b) in [
+                (1600.0, 800.0, 500.0, 590.0),
+                (950.0, 500.0, 310.0, 400.0),
+                (600.0, 330.0, 230.0, 300.0),
+            ] {
+                anchor.restore(&mut bp);
+                let scroller = bp.scroller("rows");
+                scroller.reveal(row_a, row_b, view, 20.0);
+                scroller.clamp(content, view);
+                assert!((0.0..=(content - view)).contains(&scroller.pos));
+                assert!((0.0..=(content - view)).contains(&scroller.target));
+                assert!(row_a >= scroller.target && row_b <= scroller.target + view);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_display_cancel_anchor_is_one_use_and_never_replays_on_save_or_departure() {
+        let ctx = egui::Context::default();
+        let scope = w52_display_anchor_scope(7);
+        let auto = ViewScalePreference::Auto { restore: 1.0 };
+        let edit = ScaleEdit::View { expected: auto, next: ViewScalePreference::Manual(1.25) };
+        let seed = |deadline| {
+            let preview = SettingsScalePreview { deadline, ..sc_scale_01_seed_preview(
+                &ctx, DISPLAY, ScaleFocusOwner::Auto, edit) };
+            let anchor = DisplayScaleAnchor::advance(None, None, Some(scope), (41.0, 51.0), preview).unwrap();
+            let preview_id = scale_preview_id(&ctx);
+            let anchor_id = display_scale_anchor_id(&ctx);
+            ctx.data_mut(|d| { d.insert_temp(preview_id, preview); d.insert_temp(anchor_id, anchor); });
+            preview
+        };
+        for expiry in [false, true] {
+            let draft = seed(expiry.then(|| Instant::now()));
+            assert!(refresh_scale_preview(&ctx, DISPLAY, 7, expiry).is_none());
+            let retired = take_retired_display_scale_focus(&ctx).unwrap();
+            assert!(retired.anchor.is_some());
+            assert!(display_scale_anchor(&ctx).is_none());
+            assert!(take_retired_display_scale_focus(&ctx).is_none());
+            assert!(take_scale_preview(&ctx, DISPLAY, 7, draft).is_none());
+            let mut bp = BigPicture::default();
+            bp.settings.section = DISPLAY;
+            bp.page_focus_epoch = 7;
+            let focus = if expiry { ScaleFocusOwner::Auto.row(DISPLAY) } else { nav_id(DISPLAY) };
+            bp.focus.current = Some(focus);
+            bp.settings.last_focus = Some(focus);
+            bp.settings.last_row_index = None;
+            bp.scroller("rows").pos = 730.0;
+            bp.scroller("rows").target = 740.0;
+            apply_retired_scale_focus(&mut bp, &ctx, retired);
+            assert_eq!(bp.focus.current, Some(ScaleFocusOwner::Auto.row(DISPLAY)));
+            assert_eq!((bp.scroller("rows").pos,bp.scroller("rows").target), (41.0,51.0));
+        }
+        for pointer in [false, true] {
+            seed(None);
+            assert!(refresh_scale_preview(&ctx, DISPLAY, 7, false).is_none());
+            let retired = take_retired_display_scale_focus(&ctx).unwrap();
+            let mut bp = BigPicture::default();
+            bp.settings.section = DISPLAY;
+            bp.page_focus_epoch = 7;
+            bp.focus.current = Some(nav_id(DISPLAY));
+            bp.settings.last_focus = bp.focus.current;
+            bp.focus.by_pointer = pointer;
+            bp.focus.last_dir = (!pointer).then_some(Dir::Left);
+            bp.scroller("rows").pos = 211.0;
+            bp.scroller("rows").target = 223.0;
+            apply_retired_scale_focus(&mut bp, &ctx, retired);
+            assert_eq!(bp.focus.current, Some(nav_id(DISPLAY)));
+            assert_eq!((bp.scroller("rows").pos,bp.scroller("rows").target), (211.0,223.0));
+        }
+        // Explicit Cancel shares the actual one-use consumer with its row
+        // callback, including rejection of stale visit/other shown draft.
+        let draft = seed(None);
+        assert!(take_cancelled_scale_preview(&ctx, DISPLAY, 8, draft, Some(scope), Some(auto)).is_none());
+        assert!(display_scale_anchor(&ctx).is_some());
+        let (_, origin) = take_cancelled_scale_preview(&ctx, DISPLAY, 7, draft, Some(scope), Some(auto)).unwrap();
+        assert_eq!(origin.unwrap().scroll, (41.0, 51.0));
+        assert!(take_cancelled_scale_preview(&ctx, DISPLAY, 7, draft, Some(scope), Some(auto)).is_none());
+        assert!(display_scale_anchor(&ctx).is_none());
+        // Explicit Save takes the same exact ticket, but never restores scroll;
+        // stale callbacks and a second B can't recreate the retired anchor.
+        let draft = seed(None);
+        assert!(take_scale_preview(&ctx, DISPLAY, 7, draft).is_some());
+        assert!(display_scale_anchor(&ctx).is_none());
+        assert!(take_scale_preview(&ctx, DISPLAY, 7, draft).is_none());
+        assert!(refresh_scale_preview(&ctx, DISPLAY, 7, false).is_none());
+        assert!(take_retired_display_scale_focus(&ctx).is_none());
+        let draft = seed(None);
+        retire_display_scale_anchor(&ctx);
+        let retired = display_scale_anchor(&ctx).unwrap();
+        assert!(retired.retired);
+        assert!(DisplayScaleAnchor::advance(Some(draft), Some(retired), Some(scope),
+            (730.0, 740.0), draft).unwrap().retired);
+        assert!(refresh_scale_preview(&ctx, DISPLAY, 7, false).is_none());
+        assert!(take_retired_display_scale_focus(&ctx).unwrap().anchor.unwrap().retired);
+        seed(None);
+        assert!(refresh_scale_preview(&ctx, DISPLAY, 8, true).is_none());
+        assert!(display_scale_anchor(&ctx).is_none());
+        assert!(take_retired_display_scale_focus(&ctx).is_none());
+    }
+
     #[test]
     fn w47_display_manual_picker_bounds_at_100_to_150_and_calibrated_auto() {
         use super::super::dropdowns::settings_compat_picker_surface;
@@ -4339,6 +4603,117 @@ impl ScaleRowPaint {
     }
 }
 
+/// First entry into a native Display view-scale review, independent of the
+/// temporary tier. A new window, login, wake or viewport geometry cannot
+/// inherit the old scroll coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DisplayScaleAnchorScope {
+    owner: model::SteamId,
+    login: u64,
+    connection: Option<u64>,
+    visit: u64,
+    opened: u64,
+    wake: u64,
+    viewport: egui::ViewportId,
+    bounds: Rect,
+    pixels_per_point: f32,
+}
+
+impl DisplayScaleAnchorScope {
+    fn live(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Self> {
+        let owner = crate::offline_ui::session_owner(&f.app.state)?;
+        let bounds = ctx.content_rect();
+        let pixels_per_point = ctx.pixels_per_point();
+        (bp.active && !bp.in_game() && bp.settings.section == DISPLAY
+            && scale_changes_allowed(bp, f, ctx) && listed_dropdown_root(bp)
+            && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+            && f.app.state.launch_epoch != 0 && !f.app.login.cancelling
+            && f.app.login.signing_in.is_none()
+            && ctx.viewport_id() == egui::ViewportId::ROOT && !ctx.will_discard()
+            && bounds.is_finite() && bounds.is_positive()
+            && pixels_per_point.is_finite() && pixels_per_point > 0.0)
+            .then_some(Self {
+                owner, login: f.app.state.launch_epoch, connection: f.app.state.connection_attempt,
+                visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(),
+                wake: crate::bigpicture::screen_saver::saver_wake_epoch(),
+                viewport: ctx.viewport_id(), bounds, pixels_per_point,
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DisplayScaleAnchor {
+    scope: DisplayScaleAnchorScope,
+    first_owner: ScaleFocusOwner,
+    scroll: (f32, f32),
+    preview: SettingsScalePreview,
+    retired: bool,
+}
+
+impl DisplayScaleAnchor {
+    fn matches(self, preview: SettingsScalePreview) -> bool {
+        self.preview.matches_review(self.scope.visit, preview)
+    }
+
+    fn advance(
+        prior: Option<SettingsScalePreview>, stored: Option<Self>,
+        scope: Option<DisplayScaleAnchorScope>, scroll: (f32, f32),
+        next: SettingsScalePreview,
+    ) -> Option<Self> {
+        let (expected, _) = next.view()?;
+        if !next.owner.returns_to_display(next.section) { return None; }
+        if let Some(prior) = prior {
+            // The original anchor, not a preview-tier viewport, owns Back.
+            // A retired anchor cannot be recaptured midway through a review.
+            let origin = stored.filter(|a| a.matches(prior)
+                && prior.view().is_some_and(|(old, _)| old == expected))?;
+            let retired = origin.retired || scope != Some(origin.scope) || next.visit != origin.scope.visit;
+            return Some(Self { preview: next, retired, ..origin });
+        }
+        let scope = scope.filter(|scope| next.visit == scope.visit)?;
+        (scroll.0.is_finite() && scroll.1.is_finite() && scroll.0 >= 0.0 && scroll.1 >= 0.0)
+            .then_some(Self { scope, first_owner: next.owner, scroll, preview: next, retired: false })
+    }
+
+    fn restore_if_current(
+        self, scope: Option<DisplayScaleAnchorScope>, saved: Option<ViewScalePreference>,
+    ) -> Option<Self> {
+        (!self.retired && scope == Some(self.scope) && self.preview.view().is_some_and(|(expected, _)|
+            saved == Some(expected))).then_some(self)
+    }
+
+    fn restore(self, bp: &mut BigPicture) -> ScaleFocusOwner {
+        if self.retired { return self.preview.owner; }
+        let scroller = bp.scroller("rows");
+        // Do not substitute the preview's geometry or clamp against its
+        // height. The real restored rows subsequently reveal this owner and
+        // Scroller::clamp(height, view) applies the current legal endpoints.
+        scroller.pos = self.scroll.0;
+        scroller.target = self.scroll.1;
+        self.first_owner
+    }
+}
+
+fn display_scale_anchor_id(ctx: &egui::Context) -> Id {
+    Id::new(("aurora-display-scale-origin-anchor", ctx.viewport_id()))
+}
+
+fn display_scale_anchor(ctx: &egui::Context) -> Option<DisplayScaleAnchor> {
+    let id = display_scale_anchor_id(ctx);
+    ctx.data(|d| d.get_temp::<DisplayScaleAnchor>(id))
+}
+
+fn retire_display_scale_anchor(ctx: &egui::Context) {
+    let id = display_scale_anchor_id(ctx);
+    ctx.data_mut(|d| {
+        // Keep a tombstone only until this draft ends. A later tier or B
+        // cannot reinterpret a real navigation departure as a fresh origin.
+        if let Some(anchor) = d.get_temp::<DisplayScaleAnchor>(id) {
+            d.insert_temp(id, DisplayScaleAnchor { retired: true, ..anchor });
+        }
+    });
+}
+
 #[derive(Clone, Copy)]
 struct RetiredDisplayScaleFocus {
     visit: u64,
@@ -4347,12 +4722,15 @@ struct RetiredDisplayScaleFocus {
     // On expiration redirect only a control that belonged to that preview.
     // When Back went to the rail, the existing rail handoff is the witness.
     expired_in_body: bool,
+    anchor: Option<DisplayScaleAnchor>,
 }
 
 impl RetiredDisplayScaleFocus {
     fn target(self, visit: u64, frame: u64, current: Option<Id>, returned_to_rail: bool) -> Option<ScaleFocusOwner> {
         (self.visit == visit && self.frame == frame
-            && if self.expired_in_body { self.owner.owns_display_preview_focus(current) }
+            && if self.expired_in_body { self.owner.owns_display_preview_focus(current)
+                || self.anchor.is_some_and(|anchor| !anchor.retired
+                    && anchor.first_owner.owns_display_preview_focus(current)) }
                 else { returned_to_rail })
             .then_some(self.owner)
     }
@@ -4365,9 +4743,11 @@ fn retired_display_scale_focus_id(ctx: &egui::Context) -> Id {
 fn clear_scale_preview(ctx: &egui::Context) {
     let preview_id = scale_preview_id(ctx);
     let return_id = retired_display_scale_focus_id(ctx);
+    let anchor_id = display_scale_anchor_id(ctx);
     ctx.data_mut(|d| {
         d.remove::<SettingsScalePreview>(preview_id);
         d.remove::<RetiredDisplayScaleFocus>(return_id);
+        d.remove::<DisplayScaleAnchor>(anchor_id);
     });
 }
 
@@ -4378,6 +4758,16 @@ fn take_scale_preview(
     if !preview.matches_review(visit, shown) { return None; }
     clear_scale_preview(ctx);
     Some(preview)
+}
+
+fn take_cancelled_scale_preview(
+    ctx: &egui::Context, section: usize, visit: u64, shown: SettingsScalePreview,
+    scope: Option<DisplayScaleAnchorScope>, saved: Option<ViewScalePreference>,
+) -> Option<(SettingsScalePreview, Option<DisplayScaleAnchor>)> {
+    let anchor = display_scale_anchor(ctx).filter(|a| a.matches(shown))
+        .and_then(|a| a.restore_if_current(scope, saved));
+    let preview = take_scale_preview(ctx, section, visit, shown)?;
+    Some((preview, anchor))
 }
 
 fn take_retired_display_scale_focus(ctx: &egui::Context) -> Option<RetiredDisplayScaleFocus> {
@@ -4417,6 +4807,7 @@ pub(super) fn refresh_scale_preview(
     let frame = ctx.cumulative_frame_nr();
     let id = scale_preview_id(ctx);
     let return_id = retired_display_scale_focus_id(ctx);
+    let anchor_id = display_scale_anchor_id(ctx);
     let now = Instant::now();
     let live = ctx.data_mut(|d| {
         // Navigation can restore the same section and row on the next frame.
@@ -4425,6 +4816,7 @@ pub(super) fn refresh_scale_preview(
         if prior.is_some_and(|p| p.visit != visit) {
             d.remove::<SettingsScalePreview>(id);
             d.remove::<RetiredDisplayScaleFocus>(return_id);
+            d.remove::<DisplayScaleAnchor>(anchor_id);
             return None;
         }
         if let Some(p) = prior.filter(|p| keep && p.is_current(section, frame, now)) {
@@ -4433,6 +4825,8 @@ pub(super) fn refresh_scale_preview(
             return Some(p);
         }
         d.remove::<SettingsScalePreview>(id);
+        let anchor = d.get_temp::<DisplayScaleAnchor>(anchor_id);
+        d.remove::<DisplayScaleAnchor>(anchor_id);
         if let Some(p) = prior {
             d.remove::<RetiredDisplayScaleFocus>(return_id);
             if p.section == section && p.owner.returns_to_display(section) && p.frame <= frame
@@ -4442,6 +4836,10 @@ pub(super) fn refresh_scale_preview(
                     frame,
                     owner: p.owner,
                     expired_in_body: keep,
+                    anchor: anchor.filter(|a| a.matches(p)).map(|a| DisplayScaleAnchor {
+                        retired: a.retired || !frame.checked_sub(p.frame).is_some_and(|age| age <= 1),
+                        ..a
+                    }),
                 });
             }
         } else if section != DISPLAY {
@@ -4462,8 +4860,8 @@ fn focus_scale_row(bp: &mut BigPicture, section: usize, owner: ScaleFocusOwner) 
     }
     bp.focus.redirect_direction(row);
     bp.settings.last_focus = Some(row);
-    // Let the native row-follow use the new layout to reveal this semantic row.
-    // Do not restore old pixel coordinates or reset the scroll position.
+    // The caller may restore the first preview's scroll; native row-follow
+    // then uses the actual current layout to reveal this semantic row.
     bp.settings.rows_paused = None;
     bp.settings.pending_step = None;
 }
@@ -4474,14 +4872,27 @@ fn restore_retired_display_scale_focus(bp: &mut BigPicture, f: &Frame, ctx: &egu
     let directional_or_pointer = bp.focus.last_dir.is_some() || bp.focus.by_pointer;
     // A directional/pointer departure can occur after the layout's refresh.
     // Retire it now so a quiet next frame cannot mistake it for Back.
-    if current == Some(rail) && directional_or_pointer
+    if current == Some(rail) && directional_or_pointer && !scale_preview_in_body(bp)
         && scale_preview(ctx, DISPLAY).is_some_and(|p| p.owner.returns_to_display(DISPLAY))
     {
         clear_scale_preview(ctx);
         ctx.request_repaint();
         return;
     }
-    let Some(return_focus) = take_retired_display_scale_focus(ctx) else { return; };
+    if ctx.will_discard() { return; }
+    let scope = DisplayScaleAnchorScope::live(bp, f, ctx);
+    let saved = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+    if let Some(anchor) = display_scale_anchor(ctx) {
+        let related = [ScaleFocusOwner::Auto, ScaleFocusOwner::ManualView].into_iter()
+            .any(|owner| owner.owns_display_preview_focus(current))
+            || (current == Some(rail) && scale_preview_in_body(bp));
+        // Genuine navigation to another row or another scope invalidates only
+        // this origin. Another tier must not manufacture a fresh origin.
+        if anchor.restore_if_current(scope, saved).is_none() || !related {
+            retire_display_scale_anchor(ctx);
+        }
+    }
+    let Some(mut return_focus) = take_retired_display_scale_focus(ctx) else { return; };
     if !scale_changes_allowed(bp, f, ctx) || bp.settings.section != DISPLAY
         || !listed_dropdown_root(bp) || settings_dropdown_open(bp)
         || settings_dropdown_closed_this_frame(bp, ctx)
@@ -4489,10 +4900,17 @@ fn restore_retired_display_scale_focus(bp: &mut BigPicture, f: &Frame, ctx: &egu
     {
         return;
     }
+    if let Some(anchor) = return_focus.anchor {
+        // A real origin was once present, but a different owner, page,
+        // geometry, saved baseline or departure must not restore even focus.
+        return_focus.anchor = anchor.restore_if_current(scope, saved);
+        if return_focus.anchor.is_none() { return; }
+    }
     apply_retired_scale_focus(bp, ctx, return_focus);
 }
 
 fn apply_retired_scale_focus(bp: &mut BigPicture, ctx: &egui::Context, return_focus: RetiredDisplayScaleFocus) {
+    if return_focus.anchor.is_some_and(|a| a.retired) { return; }
     let rail = nav_id(DISPLAY);
     let current = bp.focus.current.or(bp.settings.last_focus);
     let owner_row = return_focus.owner.row(DISPLAY);
@@ -4512,6 +4930,7 @@ fn apply_retired_scale_focus(bp: &mut BigPicture, ctx: &egui::Context, return_fo
     if let Some(owner) = return_focus.target(bp.page_focus_epoch, ctx.cumulative_frame_nr(), current, returned_to_rail) {
         // Back/expiry can never also trigger Save or another control.
         bp.focus.take_press();
+        let owner = return_focus.anchor.map_or(owner, |anchor| anchor.restore(bp));
         focus_scale_row(bp, DISPLAY, owner);
         ctx.request_repaint();
     }
@@ -4525,6 +4944,13 @@ fn scale_changes_allowed(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> boo
 fn stage_scale(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, edit: ScaleEdit, owner: ScaleFocusOwner) {
     if !scale_changes_allowed(bp, f, ctx) { return; }
     let section = bp.settings.section;
+    let prior = scale_preview(ctx, section);
+    let stored = display_scale_anchor(ctx);
+    let scope = DisplayScaleAnchorScope::live(bp, f, ctx);
+    let scroll = {
+        let scroller = bp.scroller("rows");
+        (scroller.pos, scroller.target)
+    };
     clear_scale_preview(ctx);
     if !edit.unchanged() {
         let deadline = owner.returns_to_display(section)
@@ -4533,8 +4959,13 @@ fn stage_scale(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, edit: Sc
             section, frame: ctx.cumulative_frame_nr(), visit: bp.page_focus_epoch, owner, edit, deadline,
         };
         let id = scale_preview_id(ctx);
+        let anchor_id = display_scale_anchor_id(ctx);
+        let anchor = DisplayScaleAnchor::advance(prior, stored, scope, scroll, preview);
         if deadline.is_some() { ctx.request_repaint_after(DISPLAY_VIEW_SCALE_PREVIEW_TTL); }
-        ctx.data_mut(|d| d.insert_temp(id, preview));
+        ctx.data_mut(|d| {
+            d.insert_temp(id, preview);
+            if let Some(anchor) = anchor { d.insert_temp(anchor_id, anchor); }
+        });
     }
     focus_scale_row(bp, section, owner);
     ctx.request_repaint();
@@ -4667,8 +5098,14 @@ pub(super) fn scale_preview_actions(bp: &BigPicture, ctx: &egui::Context) -> Vec
         })),
         action_row("disp-scale-cancel", icons::X, t!("Cancel preview"), act(move |bp, f, ctx| {
             if !scale_changes_allowed(bp, f, ctx) { return; }
-            if let Some(preview) = take_scale_preview(ctx, bp.settings.section, bp.page_focus_epoch, preview) {
-                focus_scale_row(bp, preview.section, preview.owner);
+            let scope = DisplayScaleAnchorScope::live(bp, f, ctx);
+            let saved = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+            if let Some((preview, anchor)) = take_cancelled_scale_preview(
+                ctx, bp.settings.section, bp.page_focus_epoch, preview, scope, saved)
+            {
+                bp.focus.take_press();
+                let owner = anchor.map_or(preview.owner, |a| a.restore(bp));
+                focus_scale_row(bp, preview.section, owner);
             }
             ctx.request_repaint();
         })),

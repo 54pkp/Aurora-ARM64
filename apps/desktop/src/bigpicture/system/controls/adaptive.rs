@@ -1,0 +1,829 @@
+//! Session-only automatic backlight admission. No device access here.
+use super::*;
+use std::sync::Weak;
+
+// Account, actor login, native UI login generation, wake. Output generation
+// is independently measured by the authenticated display broker.
+pub(in crate::bigpicture) type AmbientOwner = (u64, u64, u64, u64);
+const HEARTBEAT: Duration = Duration::from_millis(750);
+const DELTA: u8 = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PanelIdentity(pub(super) [(u64, u64); 4]);
+
+#[derive(Clone)]
+pub(super) struct Panel {
+    pub(super) key: Backlight,
+    pub(super) raw: u32,
+    pub(super) identity: PanelIdentity,
+    pub(super) native: Option<Arc<host::PinnedAdaptivePanel>>,
+}
+impl Panel {
+    fn agrees(&self, light: Option<&Light>) -> bool {
+        light.is_some_and(|l| {
+            l.id == self.key
+                && l.raw == self.raw
+                && l.writable
+                && self.raw > 0
+                && self.raw <= self.key.max
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Probe {
+    pub(super) sampled: Instant,
+    pub(super) source: ambient_light::Source,
+    pub(super) panel: Panel,
+}
+#[derive(Clone)]
+struct Session {
+    owner: AmbientOwner,
+    output: u64,
+    route: u64,
+    panel: PanelIdentity,
+    // Keep the original directly-open authorized object pinned for the
+    // whole session. A same-number inode cannot be recycled after removal
+    // while this FD is held. Later probes may only confirm this identity.
+    pinned: Panel,
+    source: ambient_light::Source,
+    serial: u64,
+    // Proof starts before a future accepted broker observation, not on every
+    // repaint. Missing or pending broker data never grants a write.
+    began: Instant,
+    last_sample: Option<Instant>,
+    source_generation: Option<u64>,
+}
+#[derive(Clone)]
+pub(super) struct ReadPermit {
+    pub(super) owner: AmbientOwner,
+    pub(super) ticket: u64,
+    pub(super) shared: Weak<(Mutex<super::State>, Condvar)>,
+}
+impl ReadPermit {
+    pub(super) fn live(&self) -> bool {
+        let Some(shared) = self.shared.upgrade() else {
+            return false;
+        };
+        let Ok(s) = shared.0.try_lock() else {
+            return false;
+        };
+        !s.shutdown
+            && !s.unavailable
+            && s.current()
+            && s.adaptive.owner_live(self.owner, Instant::now())
+            && s.ambient.pending_matches(self.ticket)
+    }
+}
+#[derive(Clone)]
+pub(super) struct WriteTicket {
+    pub(super) panel: Panel,
+    pub(super) desired: u32,
+    pub(super) percent: u8,
+    owner: AmbientOwner,
+    output: u64,
+    route: u64,
+    observation: u64,
+    session: u64,
+    fence: u64,
+    source_generation: u64,
+    source: ambient_light::Source,
+    sampled: Instant,
+    began: Instant,
+    shared: Weak<(Mutex<super::State>, Condvar)>,
+}
+impl WriteTicket {
+    // Called by the actual worker immediately before the pinned FD write
+    // and again before considering the readback a confirmed outcome. The
+    // controls lock joins the active job, original observation/raw and
+    // revocable session. The broker independently joins color/mode under
+    // its own read lock. Never hold either across device I/O.
+    pub(super) fn live(&self) -> bool {
+        self.live_with(Instant::now(), || {
+            crate::odin_sway::feedback::live_ambient_sdr_generation(self.owner.3, Some(self.began))
+                .filter(|_| !crate::bigpicture::color_pass::live_output_hdr_active())
+        })
+    }
+    fn live_with(&self, now: Instant, display: impl FnOnce() -> Option<u64>) -> bool {
+        let Some(shared) = self.shared.upgrade() else {
+            return false;
+        };
+        let Ok(s) = shared.0.try_lock() else {
+            return false;
+        };
+        let Some(session) = s.adaptive.session.as_ref() else {
+            return false;
+        };
+        let active = s
+            .active_fast
+            .adaptive_light
+            .as_ref()
+            .or(s.active.adaptive_light.as_ref());
+        !s.shutdown
+            && !s.unavailable
+            && s.current()
+            && active.is_some_and(|t| t.session == self.session && t.sampled == self.sampled)
+            && session.serial == self.session
+            && session.owner == self.owner
+            && s.adaptive.fence == self.fence
+            && session.output == self.output
+            && session.route == self.route
+            && session.panel == self.panel.identity
+            && session.source == self.source
+            && session.source_generation == Some(self.source_generation)
+            && s.adaptive.owner_live(self.owner, now)
+            && s.adaptive.output == Some(self.output)
+            && s.light_route_revision == self.route
+            && s.light_observation_revision == self.observation
+            && self.panel.agrees(s.report.light.as_ref())
+            && s.ambient
+                .adaptive_sample(now)
+                .is_some_and(|(source, sample, stable)| {
+                    stable
+                        && source == self.source
+                        && sample.sampled_at == self.sampled
+                        && sample.source_generation == self.source_generation
+                })
+            && display() == Some(self.output)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Adaptive {
+    owner: Option<(AmbientOwner, Instant)>,
+    output: Option<u64>,
+    session: Option<Session>,
+    serial: u64,
+    fence: u64,
+    pub(super) probe: Option<Probe>,
+    pub(super) unconfirmed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) struct View {
+    pub(in crate::bigpicture) on: bool,
+    pub(in crate::bigpicture) enabled: bool,
+    pub(in crate::bigpicture) pending: bool,
+    pub(in crate::bigpicture) unconfirmed: bool,
+    pub(in crate::bigpicture) panel_proven: bool,
+    pub(in crate::bigpicture) panel_observed: bool,
+    pub(in crate::bigpicture) output_proven: bool,
+    pub(in crate::bigpicture) sample: AmbientLightView,
+}
+impl Adaptive {
+    pub(super) fn owner_live(&self, owner: AmbientOwner, now: Instant) -> bool {
+        owner.0 != 0
+            && owner.1 != 0
+            && owner.2 != 0
+            && self
+                .owner
+                .is_some_and(|(current, until)| current == owner && now < until)
+    }
+    pub(super) fn has_session(&self) -> bool {
+        self.session.is_some()
+    }
+    pub(super) fn owner(&self) -> Option<AmbientOwner> {
+        self.owner.map(|(owner, _)| owner)
+    }
+    pub(super) fn began(&self) -> Option<Instant> {
+        self.session.as_ref().map(|s| s.began)
+    }
+    pub(super) fn clear_owner(&mut self) {
+        self.retire();
+        self.owner = None;
+        self.output = None;
+    }
+    pub(super) fn route_matches(&self, route: u64) -> bool {
+        self.session.as_ref().is_none_or(|s| s.route == route)
+    }
+    // No implicit resume on actual owner/focus/wake or output-generation
+    // replacement. Unknown output temporarily prevents all writes; a fresh
+    // same-generation proof and newly stable samples must recover.
+    pub(super) fn foreground(
+        &mut self,
+        owner: Option<AmbientOwner>,
+        output: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        let previous = self.owner.map(|(owner, _)| owner);
+        if owner.is_none()
+            || owner != previous
+            || self.owner.is_some_and(|(_, until)| now >= until)
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|s| output.is_some_and(|g| g != s.output))
+        {
+            self.retire();
+            self.owner = None;
+            self.output = None;
+            if let Some(owner) = owner {
+                self.owner = Some((owner, now + HEARTBEAT));
+                self.output = output;
+            }
+            return true;
+        }
+        self.owner = owner.map(|o| (o, now + HEARTBEAT));
+        let lost = self.output.is_some() && output.is_none();
+        self.output = output;
+        if lost {
+            self.fence = self.fence.saturating_add(1);
+        }
+        lost
+    }
+    pub(super) fn retire(&mut self) {
+        self.session = None;
+        self.fence = self.fence.saturating_add(1);
+        self.probe = None;
+        self.unconfirmed = false;
+    }
+    pub(super) fn stop(&mut self) {
+        self.session = None;
+        self.fence = self.fence.saturating_add(1);
+        self.unconfirmed = false;
+    }
+    fn ready(
+        &self,
+        s: &super::State,
+        owner: AmbientOwner,
+        output: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        self.owner_live(owner, now)
+            && output.is_some_and(|g| g != 0 && Some(g) == self.output)
+            && self.probe.as_ref().is_some_and(|p| {
+                p.panel.agrees(s.report.light.as_ref())
+                    && s.ambient
+                        .adaptive_sample(now)
+                        .is_some_and(|(src, sample, _)| {
+                            src == p.source && sample.sampled_at == p.sampled
+                        })
+            })
+            && s.light_route_revision != 0
+            && s.light_observation_revision != 0
+            && !s.has_light_work()
+            && !s.shutdown
+            && !s.unavailable
+            && s.current()
+    }
+    pub(super) fn view(
+        &self,
+        s: &super::State,
+        owner: AmbientOwner,
+        output: Option<u64>,
+        now: Instant,
+    ) -> View {
+        let on =
+            self.owner_live(owner, now) && self.session.as_ref().is_some_and(|v| v.owner == owner);
+        let sample = if s.unavailable {
+            AmbientLightView::Unavailable(AmbientIssue::ReadFailed)
+        } else if self.owner_live(owner, now) && s.current() && !s.shutdown {
+            s.ambient.view(now)
+        } else {
+            AmbientLightView::Unavailable(AmbientIssue::Stale)
+        };
+        View {
+            on,
+            enabled: on || self.ready(s, owner, output, now),
+            pending: on && s.has_light_work(),
+            unconfirmed: on && self.unconfirmed,
+            panel_proven: self
+                .probe
+                .as_ref()
+                .is_some_and(|p| p.panel.agrees(s.report.light.as_ref())),
+            panel_observed: self.probe.is_some(),
+            output_proven: output.is_some(),
+            sample,
+        }
+    }
+    pub(super) fn begin(
+        &mut self,
+        s: &super::State,
+        owner: AmbientOwner,
+        output: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        let proof = crate::odin_sway::feedback::live_ambient_sdr_generation(owner.3, None)
+            .filter(|_| !crate::bigpicture::color_pass::live_output_hdr_active());
+        self.begin_with(s, owner, output, now, proof)
+    }
+    fn begin_with(
+        &mut self,
+        s: &super::State,
+        owner: AmbientOwner,
+        output: Option<u64>,
+        now: Instant,
+        proof: Option<u64>,
+    ) -> bool {
+        if !self.ready(s, owner, output, now) || proof != output {
+            return false;
+        }
+        let Some(serial) = self.serial.checked_add(1) else {
+            return false;
+        };
+        let Some(p) = self.probe.as_ref() else {
+            return false;
+        };
+        self.serial = serial;
+        self.session = Some(Session {
+            owner,
+            output: output.unwrap(),
+            route: s.light_route_revision,
+            panel: p.panel.identity,
+            pinned: p.panel.clone(),
+            source: p.source,
+            serial,
+            began: now,
+            last_sample: None,
+            source_generation: None,
+        });
+        self.probe = None;
+        self.unconfirmed = false;
+        true
+    }
+    pub(super) fn ticket(
+        &mut self,
+        s: &super::State,
+        shared: &Shared,
+        now: Instant,
+    ) -> Option<WriteTicket> {
+        let session = self.session.as_ref()?;
+        let proof = crate::odin_sway::feedback::live_ambient_sdr_generation(
+            session.owner.3,
+            Some(session.began),
+        )
+        .filter(|_| !crate::bigpicture::color_pass::live_output_hdr_active());
+        self.ticket_with(s, shared, now, proof)
+    }
+    fn ticket_with(
+        &mut self,
+        s: &super::State,
+        shared: &Shared,
+        now: Instant,
+        proof: Option<u64>,
+    ) -> Option<WriteTicket> {
+        let mut session = self.session.clone()?;
+        if !self.owner_live(session.owner, now)
+            || self.output != Some(session.output)
+            || s.has_light_work()
+            || s.light_route_revision != session.route
+            || !s.current()
+            || s.shutdown
+            || s.unavailable
+        {
+            return None;
+        }
+        let (source, sample, stable) = s.ambient.adaptive_sample(now)?;
+        let p = self.probe.as_ref()?;
+        if source != session.source
+            || p.source != source
+            || p.panel.identity != session.panel
+            || s.light_route_revision != session.route
+        {
+            self.retire();
+            return None;
+        }
+        if session
+            .source_generation
+            .is_some_and(|g| g != sample.source_generation)
+            || self.fence == u64::MAX
+        {
+            self.retire();
+            return None;
+        }
+        if sample.sampled_at >= session.began && session.source_generation.is_none() {
+            session.source_generation = Some(sample.source_generation);
+            self.session = Some(session.clone());
+        }
+        if sample.sampled_at != p.sampled
+            || sample.sampled_at < session.began
+            || !stable
+            || session.last_sample == Some(sample.sampled_at)
+            || !p.panel.agrees(s.report.light.as_ref())
+            || proof != Some(session.output)
+        {
+            return None;
+        }
+        let percent = sample.suggested_percent?;
+        session.last_sample = Some(sample.sampled_at);
+        self.session = Some(session.clone());
+        let current = s.report.light.as_ref()?.percent();
+        if current.abs_diff(percent) < DELTA {
+            return None;
+        }
+        let desired = p.panel.key.raw_target(percent);
+        if desired == p.panel.raw {
+            return None;
+        }
+        let mut pinned = session.pinned.clone();
+        pinned.raw = p.panel.raw;
+        Some(WriteTicket {
+            panel: pinned,
+            desired,
+            percent,
+            owner: session.owner,
+            output: session.output,
+            route: session.route,
+            observation: s.light_observation_revision,
+            session: session.serial,
+            fence: self.fence,
+            source_generation: sample.source_generation,
+            source,
+            sampled: sample.sampled_at,
+            began: session.began,
+            shared: Arc::downgrade(shared),
+        })
+    }
+    pub(super) fn complete(&mut self, t: &WriteTicket, confirmed: bool) {
+        if self.fence == t.fence && self.session.as_ref().is_some_and(|s| s.serial == t.session) {
+            self.unconfirmed = !confirmed;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const OWNER: AmbientOwner = (7, 11, 13, 17);
+    const SOURCE: ambient_light::Source = ambient_light::Source {
+        directory: (2, 3),
+        attribute: (2, 4),
+    };
+    const OUTPUT: u64 = 19;
+
+    fn fake_panel() -> Panel {
+        Panel {
+            key: Backlight {
+                path: PathBuf::from("synthetic-dsi"),
+                max: 100,
+            },
+            raw: 50,
+            identity: PanelIdentity([(1, 2), (1, 3), (1, 4), (1, 5)]),
+            native: None,
+        }
+    }
+    fn light(panel: &Panel) -> Light {
+        Light {
+            id: panel.key.clone(),
+            raw: panel.raw,
+            writable: true,
+        }
+    }
+    fn sample(
+        s: &mut super::super::State,
+        at: Instant,
+        source: ambient_light::Source,
+        lux: f64,
+        panel: &Panel,
+    ) {
+        let id = s.ambient.request(at).unwrap();
+        s.ambient.complete(
+            id,
+            at,
+            at + Duration::from_millis(1),
+            Ok(ambient_light::Sample { source, lux }),
+        );
+        s.adaptive.probe = Some(Probe {
+            sampled: at,
+            source,
+            panel: panel.clone(),
+        });
+    }
+    fn admit(s: &mut super::super::State, now: Instant, proof: Option<u64>) -> bool {
+        let mut policy = std::mem::take(&mut s.adaptive);
+        let ok = policy.begin_with(s, OWNER, Some(OUTPUT), now, proof);
+        s.adaptive = policy;
+        if ok {
+            s.ambient.invalidate();
+        }
+        ok
+    }
+    fn ticket(
+        s: &mut super::super::State,
+        shared: &Shared,
+        now: Instant,
+        proof: Option<u64>,
+    ) -> Option<WriteTicket> {
+        let mut policy = std::mem::take(&mut s.adaptive);
+        let result = policy.ticket_with(s, shared, now, proof);
+        s.adaptive = policy;
+        result
+    }
+    fn renew(s: &mut super::super::State, start: Instant, end: Instant) {
+        let mut now = start;
+        while now < end {
+            now = (now + Duration::from_millis(400)).min(end);
+            assert!(!s.adaptive.foreground(Some(OWNER), Some(OUTPUT), now));
+        }
+    }
+    fn fixture() -> (Shared, Instant, Panel) {
+        let shared = Shared::default();
+        let now = Instant::now();
+        let panel = fake_panel();
+        let mut s = shared.0.lock().unwrap();
+        s.report.light = Some(light(&panel));
+        s.light_observation_revision = 1;
+        s.light_route_revision = 2;
+        assert!(s.adaptive.foreground(Some(OWNER), Some(OUTPUT), now));
+        sample(&mut s, now, SOURCE, 0.0, &panel);
+        let observed = s
+            .adaptive
+            .view(&s, OWNER, Some(OUTPUT), now + Duration::from_millis(2));
+        assert!(!observed.on && observed.enabled);
+        assert!(matches!(observed.sample,AmbientLightView::Observed(v) if v.lux==0.0));
+        assert!(
+            ticket(
+                &mut s,
+                &shared,
+                now + Duration::from_millis(2),
+                Some(OUTPUT)
+            )
+            .is_none()
+        );
+        drop(s);
+        (shared, now, panel)
+    }
+    fn stable_ticket(shared: &Shared, t0: Instant, panel: &Panel) -> (WriteTicket, Instant) {
+        let mut s = shared.0.lock().unwrap();
+        let start = t0 + Duration::from_millis(2);
+        assert!(!admit(&mut s, start, None));
+        assert!(admit(&mut s, start, Some(OUTPUT)));
+        assert!(s.adaptive.has_session());
+        let a = start + Duration::from_millis(10);
+        renew(&mut s, t0, a);
+        sample(&mut s, a, SOURCE, 0.0, panel);
+        assert!(ticket(&mut s, shared, a + Duration::from_millis(2), Some(OUTPUT)).is_none());
+        let b = a + Duration::from_secs(2);
+        renew(&mut s, a, b);
+        sample(&mut s, b, SOURCE, 0.0, panel);
+        let now = b + Duration::from_millis(2);
+        assert!(ticket(&mut s, shared, now, None).is_none());
+        let latest = ticket(&mut s, shared, now, Some(OUTPUT)).unwrap();
+        assert_eq!(latest.desired, 12);
+        assert!(ticket(&mut s, shared, now, Some(OUTPUT)).is_none());
+        (latest, now)
+    }
+    fn queue(s: &mut super::super::State, t: &WriteTicket, now: Instant) {
+        s.queued.light = Some((t.panel.key.clone(), t.percent));
+        s.queued.light_seen_raw = Some(t.panel.raw);
+        s.queued.light_queued_at = Some(now);
+        s.queued.adaptive_light = Some(t.clone());
+    }
+
+    struct Fake {
+        light: Light,
+        writes: usize,
+        wrong_readback: bool,
+    }
+    impl Backend for Fake {
+        fn audio(&mut self) -> Option<Audio> {
+            None
+        }
+        fn set_volume(&mut self, _: &Target, _: u8) -> bool {
+            false
+        }
+        fn set_mute(&mut self, _: &Target, _: bool) -> bool {
+            false
+        }
+        fn select(&mut self, _: &Target) -> bool {
+            false
+        }
+        fn light(&mut self) -> Option<Light> {
+            Some(self.light.clone())
+        }
+        fn set_light(&mut self, _: &Backlight, _: u32) -> bool {
+            panic!("adaptive may not fall back to manual/path write")
+        }
+        fn set_adaptive_light(&mut self, t: &WriteTicket, valid: &dyn Fn() -> bool) -> bool {
+            if !valid() {
+                return false;
+            }
+            self.writes += 1;
+            if !self.wrong_readback {
+                self.light.raw = t.desired;
+            }
+            true
+        }
+        fn telemetry(&mut self) -> Health {
+            Health::default()
+        }
+    }
+
+    #[test]
+    fn w52_ambient_explicit_session_two_samples_and_real_readback() {
+        let (shared, t0, panel) = fixture();
+        let (ticket, now) = stable_ticket(&shared, t0, &panel);
+        let mut s = shared.0.lock().unwrap();
+        queue(&mut s, &ticket, now);
+        let job = s.next_fast();
+        drop(s);
+        assert!(ticket.live_with(now, || Some(OUTPUT)));
+        let mut host = Fake {
+            light: light(&panel),
+            writes: 0,
+            wrong_readback: false,
+        };
+        let before = host.light();
+        let valid = || ticket.live_with(now, || Some(OUTPUT));
+        let (after, error) = execute_adaptive_light(
+            &mut host,
+            &job,
+            &ticket,
+            &panel.key,
+            ticket.desired,
+            before.as_ref(),
+            &valid,
+            &|| true,
+        );
+        assert_eq!(host.writes, 1);
+        assert!(!error);
+        assert_eq!(after.unwrap().raw, 12);
+        let mut host = Fake {
+            light: light(&panel),
+            writes: 0,
+            wrong_readback: true,
+        };
+        let before = host.light();
+        let (after, error) = execute_adaptive_light(
+            &mut host,
+            &job,
+            &ticket,
+            &panel.key,
+            ticket.desired,
+            before.as_ref(),
+            &valid,
+            &|| true,
+        );
+        assert_eq!(host.writes, 1);
+        assert!(error);
+        assert_eq!(after.unwrap().raw, 50);
+        let mut changed = panel.clone();
+        changed.raw = 51;
+        let mut host = Fake {
+            light: light(&changed),
+            writes: 0,
+            wrong_readback: false,
+        };
+        let before = host.light();
+        let (_, error) = execute_adaptive_light(
+            &mut host,
+            &job,
+            &ticket,
+            &panel.key,
+            ticket.desired,
+            before.as_ref(),
+            &valid,
+            &|| true,
+        );
+        assert!(error && host.writes == 0); // fresh route but unexpected physical raw
+    }
+
+    #[test]
+    fn w52_ambient_revocation_preserves_audio_and_never_revives_old_write() {
+        let (shared, t0, panel) = fixture();
+        let (ticket, now) = stable_ticket(&shared, t0, &panel);
+        let mut s = shared.0.lock().unwrap();
+        queue(&mut s, &ticket, now);
+        s.queued.audio = Some(Request::Levels {
+            target: Target::Pulse {
+                name: "synthetic".into(),
+                index: 1,
+            },
+            volume: Some(30),
+            mute: false,
+        });
+        let job = s.next_fast();
+        assert!(s.running_fast());
+        drop(s);
+        assert!(ticket.live_with(now, || Some(OUTPUT)));
+        assert!(!ticket.live_with(now, || None)); // unknown/HDR/other output veto
+        assert!(!ticket.live_with(now, || Some(OUTPUT + 1)));
+        assert!(!ticket.live_with(now + Duration::from_secs(1), || Some(OUTPUT)));
+        let mut s = shared.0.lock().unwrap();
+        s.light_observation_revision += 1;
+        drop(s);
+        assert!(!ticket.live_with(now, || Some(OUTPUT)));
+        let mut s = shared.0.lock().unwrap();
+        // The broker may transiently wait and then return the same output:
+        // the old per-write fence is irreversible.
+        assert!(s.adaptive.foreground(Some(OWNER), None, now));
+        assert!(!s.adaptive.foreground(Some(OWNER), Some(OUTPUT), now));
+        assert_ne!(s.adaptive.fence, ticket.fence);
+        s.revoke_adaptive();
+        assert!(s.running_fast() && s.active_fast.audio.is_some());
+        drop(s);
+        assert!(!ticket.live_with(now, || Some(OUTPUT)));
+        let mut host = Fake {
+            light: light(&panel),
+            writes: 0,
+            wrong_readback: false,
+        };
+        let before = host.light();
+        let (_, error) = execute_adaptive_light(
+            &mut host,
+            &job,
+            &ticket,
+            &panel.key,
+            ticket.desired,
+            before.as_ref(),
+            &|| ticket.live_with(now, || Some(OUTPUT)),
+            &|| true,
+        );
+        assert!(error && host.writes == 0);
+        let mut s = shared.0.lock().unwrap();
+        queue(&mut s, &ticket, now);
+        s.queued.audio = job.audio.clone();
+        s.revoke_adaptive();
+        assert!(
+            s.queued.adaptive_light.is_none()
+                && s.queued.light.is_none()
+                && s.queued.audio.is_some()
+        );
+        assert!(s.active_fast.audio.is_some());
+    }
+
+    #[test]
+    fn w52_ambient_changed_source_panel_and_owner_require_new_permission() {
+        let (shared, t0, panel) = fixture();
+        let (old, now) = stable_ticket(&shared, t0, &panel);
+        let mut s = shared.0.lock().unwrap();
+        let next = now + Duration::from_millis(2100);
+        renew(&mut s, now, next);
+        let mut replaced = panel.clone();
+        replaced.identity = PanelIdentity([(1, 2), (1, 9), (1, 4), (1, 5)]);
+        sample(&mut s, next, SOURCE, 0.0, &replaced);
+        assert!(
+            ticket(
+                &mut s,
+                &shared,
+                next + Duration::from_millis(2),
+                Some(OUTPUT)
+            )
+            .is_none()
+        );
+        assert!(!s.adaptive.has_session());
+        assert!(s.adaptive.foreground(
+            Some((OWNER.0, OWNER.1 + 1, OWNER.2, OWNER.3)),
+            Some(OUTPUT),
+            next
+        ));
+        assert!(!s.adaptive.has_session());
+        assert!(!s.adaptive.owner_live(OWNER, next));
+        drop(s);
+        assert!(!old.live_with(next, || Some(OUTPUT)));
+    }
+
+    #[test]
+    fn w52_ambient_stability_deadband_source_retirement_and_read_permit() {
+        let (shared, t0, mut panel) = fixture();
+        let mut s = shared.0.lock().unwrap();
+        // Set the observed level near the stable zero-lux suggestion (12).
+        panel.raw = 14;
+        s.report.light = Some(light(&panel));
+        s.light_observation_revision += 1;
+        s.adaptive.probe.as_mut().unwrap().panel = panel.clone();
+        let start = t0 + Duration::from_millis(2);
+        assert!(admit(&mut s, start, Some(OUTPUT)));
+        let a = start + Duration::from_millis(10);
+        renew(&mut s, t0, a);
+        sample(&mut s, a, SOURCE, 0.0, &panel);
+        assert!(ticket(&mut s, &shared, a + Duration::from_millis(2), Some(OUTPUT)).is_none());
+        let b = a + Duration::from_secs(2);
+        renew(&mut s, a, b);
+        sample(&mut s, b, SOURCE, 0.0, &panel);
+        assert!(ticket(&mut s, &shared, b + Duration::from_millis(2), Some(OUTPUT)).is_none());
+        assert!(s.adaptive.has_session());
+        let next = b + Duration::from_secs(2);
+        renew(&mut s, b, next);
+        let replacement = ambient_light::Source {
+            directory: (2, 3),
+            attribute: (2, 5),
+        };
+        sample(&mut s, next, replacement, 0.0, &panel);
+        assert!(
+            ticket(
+                &mut s,
+                &shared,
+                next + Duration::from_millis(2),
+                Some(OUTPUT)
+            )
+            .is_none()
+        );
+        assert!(!s.adaptive.has_session());
+        let later = next + Duration::from_secs(2);
+        renew(&mut s, next, later);
+        let id = s.ambient.request(later).unwrap();
+        let permit = ReadPermit {
+            owner: OWNER,
+            ticket: id,
+            shared: Arc::downgrade(&shared),
+        };
+        assert!(s.adaptive.owner_live(OWNER, later));
+        // No real worker or IIO read: a retired actual ticket cannot accept
+        // the old sample even if the owner returns.
+        s.retire_ambient();
+        assert!(!s.ambient.pending_matches(id));
+        drop(s);
+        assert!(!permit.live());
+    }
+}

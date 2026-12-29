@@ -1,0 +1,478 @@
+//! Retained private action-set confirmation. The Input watch lock protects
+//! only a bounded enqueue. Disk preparation/publication/readback runs on the
+//! existing application blocking executor, never with a UI or Input lock.
+use super::*;
+use std::cell::{Cell,RefCell};
+use std::sync::{Arc, Weak, atomic::{AtomicBool, AtomicU8, Ordering}};
+use std::time::{Duration, Instant};
+
+const HOLD:u8=0;
+const OPEN:u8=1;
+const RETIRED:u8=2;
+const LIMIT:Duration=Duration::from_secs(8);
+static BUSY:AtomicBool=AtomicBool::new(false);
+struct Worker;
+impl Worker {
+    fn acquire()->Option<Self>{
+        BUSY.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).ok().map(|_|Self)
+    }
+}
+impl Drop for Worker { fn drop(&mut self){BUSY.store(false,Ordering::Release);} }
+pub(super) fn busy()->bool{BUSY.load(Ordering::Acquire)}
+
+struct Lease {
+    state:AtomicU8, until:Instant, input:Option<(Input,InputStamp)>,
+    // Only the already-qualified native endpoint (if this private document
+    // had one). No device polling/initialization from the worker.
+    native:Option<serde_json::Value>,
+}
+impl Lease {
+    fn new(input:Option<(Input,InputStamp)>,native:Option<serde_json::Value>)->Self{
+        Self{state:AtomicU8::new(HOLD),until:Instant::now()+LIMIT,input,native}
+    }
+    fn hold(&self){let _=self.state.compare_exchange(OPEN,HOLD,Ordering::AcqRel,Ordering::Acquire);}
+    fn allow(&self){let _=self.state.compare_exchange(HOLD,OPEN,Ordering::AcqRel,Ordering::Acquire);}
+    fn retire(&self){self.state.store(RETIRED,Ordering::Release);}
+    fn current(&self)->bool{
+        self.state.load(Ordering::Acquire)==OPEN && Instant::now()<self.until
+            && self.input.as_ref().is_none_or(|(input,stamp)|input.accepts(*stamp))
+            && self.native.as_ref().is_none_or(client::ActionSetSummary::private_action_native_current)
+            && self.state.load(Ordering::Acquire)==OPEN
+    }
+}
+
+struct Witness {
+    lease:Weak<Lease>, authorize:mpsc::SyncSender<()>, viewport:egui::ViewportId,
+    origin_frame:u64, origin_proven:bool, frame:u64, pass:u64,
+}
+thread_local!{static ACTIVE:RefCell<Option<Witness>>=const{RefCell::new(None)};}
+fn install(ctx:&egui::Context){
+    if ctx.data_mut(|d|std::mem::replace(d.get_temp_mut_or_default::<bool>(
+        Id::new("w52-private-action-save-hooks")),true)){return;}
+    ctx.on_begin_pass("w52-private-action-save-hold",Arc::new(|ui|ACTIVE.with(|slot|{
+        if let Some(w)=slot.borrow().as_ref().filter(|w|w.viewport==ui.ctx().viewport_id())
+            && let Some(lease)=w.lease.upgrade(){lease.hold();}
+    })));
+    ctx.on_end_pass("w52-private-action-save-authorize",Arc::new(|ui|ACTIVE.with(|slot|{
+        let ctx=ui.ctx();let mut slot=slot.borrow_mut();
+        let Some(w)=slot.as_ref().filter(|w|w.viewport==ctx.viewport_id())else{return;};
+        let Some(lease)=w.lease.upgrade()else{slot.take();return;};
+        if ctx.will_discard(){
+            // The originating confirmation must itself have been retained.
+            if w.origin_frame==ctx.cumulative_frame_nr(){lease.retire();slot.take();}
+            return;
+        }
+        if w.frame!=ctx.cumulative_frame_nr() || w.pass!=ctx.cumulative_pass_nr(){
+            lease.retire();slot.take();return;
+        }
+        // Do not release on the origin end hook alone; a later hook may
+        // discard it. UI observes the actual completed frame/pass counters
+        // at the next visit before any worker may touch storage.
+        if w.origin_proven{
+            lease.allow();
+            if lease.current(){let _=w.authorize.try_send(());}
+        }
+    })));
+}
+
+#[derive(Clone)]
+struct Request {
+    proof:DisplayKey, source:ActionSetContext, op:PrivateSetOperation, draft:String,
+    startup:Option<String>,
+}
+impl Request {
+    fn capture(edit:&PrivateSetEdit)->Self{
+        Self{proof:edit.proof.clone(),source:edit.source.clone(),op:edit.op.clone(),
+            draft:edit.draft.clone(),startup:edit.startup_choice.clone()}
+    }
+    fn read(&self, revision:u64)->Option<ActionSetContext>{
+        let p=&self.proof;
+        if !client::ActionSetSummary::private_action_selection_current(
+            p.visit.owner,p.actor_login,p.visit.game,revision,&p.choice){return None;}
+        let install=p.copy.as_ref().map(|copy|copy.path.as_path()).unwrap_or(Path::new(""));
+        let (document,sets,digest)=client::ActionSetSummary::selected_display_scoped(
+            &p.choice,&p.root,p.visit.owner,p.actor_login,p.visit.game,install).ok()??;
+        if !client::ActionSetSummary::private_action_selection_current(
+            p.visit.owner,p.actor_login,p.visit.game,revision,&p.choice){return None;}
+        let mut out=self.source.clone();
+        out.document=document;out.sets=sets;out.scope["layout_sha256"]=serde_json::json!(&digest);
+        out.digest=digest;out.revision=revision;out.preferences=client::preferences_revision();
+        Some(out)
+    }
+    fn selection_current(&self,revision:u64,lease:&Lease)->bool{
+        lease.current() && client::ActionSetSummary::private_action_selection_current(
+            self.proof.visit.owner,self.proof.actor_login,self.proof.visit.game,revision,&self.proof.choice)
+    }
+    fn commit(&self,lease:&Lease)->Result<(u64,String,String),String>{
+        use client::ActionSetSummary as A;
+        let p=&self.proof;
+        let scope=(p.visit.owner,p.actor_login,p.visit.game,self.source.revision,self.source.preferences);
+        let choice=&self.source.choice;let digest=&self.source.digest;let live=||lease.current();
+        match &self.op{
+            PrivateSetOperation::Add=>A::guarded_private_set_title(scope,choice,digest,None,&self.draft,live),
+            PrivateSetOperation::Rename(key)=>A::guarded_private_set_title(scope,choice,digest,Some(key),&self.draft,live),
+            PrivateSetOperation::LegacyStartup=>A::guarded_private_startup(scope,choice,digest,self.startup.as_deref(),live),
+            PrivateSetOperation::Author(author)=>match author{
+                action_set_editor::Operation::AddLayer{parent}=>
+                    A::guarded_private_layer(scope,choice,digest,parent,None,Some(&self.draft),live),
+                action_set_editor::Operation::RenameLayer{parent,key}=>
+                    A::guarded_private_layer(scope,choice,digest,parent,Some(key),Some(&self.draft),live),
+                action_set_editor::Operation::DeleteLayer{parent,key}=>
+                    A::guarded_private_layer(scope,choice,digest,parent,Some(key),None,live),
+                action_set_editor::Operation::Ordinary{parent,layer,control}=>{
+                    // The original pure author validator below binds the exact
+                    // existing accepted output vocabulary before this parse.
+                    let output=if self.draft.is_empty(){None}else{Some(client::Output::parse(&self.draft)
+                        .ok_or("unsupported ordinary choice")?)};
+                    A::guarded_private_ordinary(scope,choice,digest,parent,layer.as_deref(),*control,output.as_ref(),live)
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct Receipt { pub result:PrivateSetResult, pub revision:Option<u64> }
+impl Receipt {
+    fn rejected()->Self{Self{result:PrivateSetResult::Rejected,revision:None}}
+    fn unconfirmed(revision:u64)->Self{Self{result:PrivateSetResult::Unconfirmed,revision:Some(revision)}}
+}
+fn snapshot_config()->Option<GameControllerConfigStore>{
+    controller_config_store().try_lock().ok().map(|store|store.clone())
+}
+fn save_native_groups(app:AppId, expected:&GameControllerConfig, groups:Vec<NativeBindingGroup>,
+    current:impl Fn()->bool)->bool{
+    let Ok(mut store)=controller_config_store().try_lock()else{return false;};
+    if !current() || store.get(app)!=*expected{return false;}
+    let mut cfg=expected.clone();cfg.native_bindings=groups;
+    if !store.games.contains_key(&app){
+        if cfg.native_bindings.is_empty(){return true;}
+        cfg.action_set_only=true;
+    }
+    let mut next=store.clone();
+    if !next.set(app,cfg){return false;}
+    let path=controller_config_path();
+    if commit_controller_config_guarded_at(&path,&store,&next,&current).is_err(){return false;}
+    if !NativeBindingGroup::readback(&path,app,&next.games[&app].native_bindings){
+        // Restore only our exact write, never overwrite another writer.
+        let _=commit_controller_config_at(&path,&next,&store);return false;
+    }
+    *store=next;true
+}
+fn save_selection(request:&Request, observed:&ActionSetContext, index:usize,lease:&Lease)->bool{
+    let app=request.proof.visit.game;
+    let current=||request.selection_current(observed.revision,lease)
+        && client::preferences_revision()==observed.preferences;
+    let Some(identity)=observed.identity(index)else{return false;};
+    let Some(readback)=request.read(observed.revision)else{return false;};
+    if !private_set_same_source(observed,&readback) || readback.identity(index).as_ref()!=Some(&identity)
+        || !current(){return false;}
+    let path=controller_config_path();
+    let Ok(mut store)=controller_config_store().try_lock()else{return false;};
+    let mut next=store.clone();let mut cfg=next.get(app);
+    if !next.games.contains_key(&app){cfg.action_set_only=true;}
+    cfg.active_action_set=index;
+    cfg.action_set_history.retain(|old|{
+        let mut base=old.clone();
+        if let Some(fields)=base.as_object_mut(){fields.remove("set");fields.remove("index");}
+        base!=observed.scope
+    });
+    if cfg.action_set_history.len()>=128{return false;}
+    cfg.action_set_history.push(identity.clone());cfg.action_set_scope=Some(identity.clone());
+    if !next.set(app,cfg) || commit_controller_config_guarded_at(&path,&store,&next,&current).is_err(){return false;}
+    if load_controller_config_from_path(&path)!=next
+        || !client::ActionSetSummary::runtime_selection_readback(&path,app,&identity,index){return false;}
+    *store=next;true
+}
+
+fn work(request:&Request,lease:&Lease)->Receipt{
+    let scope=request.proof.visit;
+    if !lease.current(){return Receipt::rejected();}
+    let Some(current)=request.read(request.source.revision)else{return Receipt::rejected();};
+    if !private_set_same_source(&current,&request.source){return Receipt::rejected();}
+    if request.op==PrivateSetOperation::LegacyStartup{
+        if !private_startup_valid(&current,request.startup.as_deref()){return Receipt::rejected();}
+        let Ok((revision,digest,_))=request.commit(lease)else{return Receipt::rejected();};
+        let Some(readback)=request.read(revision)else{return Receipt::unconfirmed(revision);};
+        return if request.selection_current(revision,lease)
+            && private_startup_receipt(&readback,revision,&digest,request.startup.as_deref()){
+            Receipt{result:PrivateSetResult::StartupSaved,revision:Some(revision)}
+        }else{Receipt::unconfirmed(revision)};
+    }
+    if !private_set_draft_valid(&current,&request.op,&request.draft){return Receipt::rejected();}
+    let author_before=if matches!(&request.op,PrivateSetOperation::Author(_)){
+        let Some(store)=snapshot_config()else{return Receipt::rejected();};Some(store.get(scope.game))
+    }else{None};
+    let author_selected=author_before.as_ref().and_then(|cfg|current.selected(cfg))
+        .and_then(|i|current.sets.get(i)).map(|set|set.name.clone());
+    let author_plan=if let PrivateSetOperation::Author(author)=&request.op{
+        let mut draft=current.document.clone();
+        let Ok(key)=author.edit(&mut draft,&request.draft)else{return Receipt::rejected();};
+        Some((draft,key))
+    }else{None};
+    let rename_key=match &request.op{
+        PrivateSetOperation::Rename(key)=>Some(key.as_str()),
+        PrivateSetOperation::Author(author)=>author.rename_key(),_=>None,
+    };
+    let title_handoff=if let Some(key)=rename_key{
+        use sha2::{Digest,Sha256};
+        let draft=if let Some((draft,_))=&author_plan{draft.clone()}else{
+            let mut draft=current.document.clone();
+            if draft.rename_action_set(key,&request.draft).is_err(){return Receipt::rejected();}
+            draft
+        };
+        let mut prospective=current.scope.clone();
+        prospective["layout_sha256"]=format!("{:x}",Sha256::digest(draft.write().as_bytes())).into();
+        let Some(store)=snapshot_config()else{return Receipt::rejected();};
+        let path=controller_config_path();
+        if read_controller_config_strict(&path).ok().as_ref()!=Some(&store){return Receipt::rejected();}
+        let cfg=store.get(scope.game);
+        if !cfg.native_bindings.is_empty() && !NativeBindingGroup::readback(&path,scope.game,&cfg.native_bindings){
+            return Receipt::rejected();
+        }
+        let Ok(groups)=client::ActionSetSummary::title_rename_native_groups(scope.game,key,&request.draft,
+            &current.document,&draft,&current.scope,&prospective,&cfg.native_bindings)else{return Receipt::rejected();};
+        Some((cfg,draft,prospective,groups))
+    }else{None};
+    if !request.selection_current(current.revision,lease){return Receipt::rejected();}
+    let Ok((revision,digest,key))=request.commit(lease)else{return Receipt::rejected();};
+    let unconfirmed=||Receipt::unconfirmed(revision);
+    if rename_key.is_some_and(|expected|expected!=key.as_str())
+        || !request.selection_current(revision,lease){return unconfirmed();}
+    let Some(readback)=request.read(revision)else{return unconfirmed();};
+    let post=||request.selection_current(revision,lease)
+        && client::preferences_revision()==readback.preferences;
+    let base_index=if let Some((draft,planned_key))=author_plan{
+        if readback.document!=draft || readback.revision!=revision || readback.digest!=digest || planned_key!=key{
+            return unconfirmed();
+        }None
+    }else{
+        let Some(index)=private_set_receipt_index(&readback,revision,&digest,&key,&request.draft)else{return unconfirmed();};
+        Some(index)
+    };
+    if !post(){return unconfirmed();}
+    if let Some((before,draft,prospective,groups))=title_handoff{
+        let Some(renamed)=rename_key else{return unconfirmed();};
+        if readback.document!=draft || readback.scope!=prospective
+            || client::ActionSetSummary::title_rename_native_groups(scope.game,renamed,&request.draft,
+                &current.document,&readback.document,&current.scope,&readback.scope,&before.native_bindings).ok().as_ref()!=Some(&groups)
+            || !post(){return unconfirmed();}
+        if groups!=before.native_bindings && !save_native_groups(scope.game,&before,groups,&post){return unconfirmed();}
+    }
+    let result=if let Some(index)=base_index{
+        PrivateSetResult::Saved{key,selected:post() && save_selection(request,&readback,index,lease)}
+    }else{
+        if let Some(name)=author_selected{
+            let Some(before)=author_before else{return unconfirmed();};
+            let Some(store)=snapshot_config()else{return unconfirmed();};
+            let now=store.get(scope.game);
+            if now.action_set_scope!=before.action_set_scope || now.action_set_history!=before.action_set_history
+                || now.active_action_set!=before.active_action_set{return unconfirmed();}
+            let mut indices=readback.sets.iter().enumerate().filter(|(i,s)|s.name==name&&readback.selectable(*i));
+            let Some((index,_))=indices.next()else{return unconfirmed();};
+            if indices.next().is_some() || !post() || !save_selection(request,&readback,index,lease){return unconfirmed();}
+        }
+        PrivateSetResult::AuthorSaved
+    };
+    if !post(){return unconfirmed();}
+    Receipt{result,revision:Some(revision)}
+}
+
+pub(super) struct Pending {
+    lease:Arc<Lease>, reply:mpsc::Receiver<Receipt>, authorize:mpsc::SyncSender<()>,
+    proof:DisplayKey, epoch:u64, viewport:egui::ViewportId, origin_frame:u64,
+    origin_pass:u64, origin_proven:Cell<bool>, roster:Option<EditorDeviceRoster>,
+}
+impl Drop for Pending{
+    fn drop(&mut self){
+        self.lease.retire();
+        let _=ACTIVE.try_with(|slot|{
+            if let Ok(mut slot)=slot.try_borrow_mut()
+                && slot.as_ref().and_then(|w|w.lease.upgrade()).is_some_and(|lease|Arc::ptr_eq(&lease,&self.lease)){
+                slot.take();
+            }
+        });
+    }
+}
+impl Pending {
+    pub(super) fn begin(edit:&PrivateSetEdit,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,
+        endpoint:Option<&NativeEndpoint>,epoch:u64,roster:Option<&EditorDeviceRoster>,
+        input:Option<&Input>,wake:Option<InputStamp>)->Option<Self>{
+        if !private_set_surface(bp,ui,f,scope) || ui.ctx().current_pass_index()!=0 || ui.ctx().will_discard()
+            || display_key(bp,f,scope,saved,endpoint).as_ref()!=Some(&edit.proof)
+            || !(if edit.op==PrivateSetOperation::LegacyStartup{private_startup_valid(&edit.source,edit.startup_choice.as_deref())}
+                else{private_set_draft_valid(&edit.source,&edit.op,&edit.draft)}){return None;}
+        let worker=Worker::acquire()?;
+        let input_pair=match(input,wake){(Some(input),Some(stamp))=>Some((input.clone(),stamp)),(None,None)=>None,_=>return None};
+        let request=Request::capture(edit);
+        // Same-count device generation changes are as significant as a
+        // different visible endpoint; keep the existing editor roster proof.
+        let roster=roster.cloned();
+        if editor_input_roster(&client::poll_controllers())!=roster{return None;}
+        // The real existing scoped_native_editor_scope produced this
+        // complete JSON. With no installation/qualified native scope there
+        // is no native write authorization to borrow for a private title.
+        let native=edit.source.scope.get("device").filter(|device|
+            edit.proof.endpoint.is_some() && device.get("generation").is_some()).cloned();
+        let lease=Arc::new(Lease::new(input_pair,native));
+        let (tx,rx)=mpsc::sync_channel(1);
+        // All cloning/allocation/worker admission happened before the watch
+        // read lock. The only protected operation is this bounded try_send.
+        let accepted=match(input,wake){
+            (Some(source),Some(stamp))=>source.if_current(stamp,||tx.try_send(request).is_ok()).unwrap_or(false),
+            (None,None)=>tx.try_send(request).is_ok(),_=>false,
+        };
+        if !accepted{return None;}
+        let (send,reply)=mpsc::sync_channel(1);let (authorize,gate)=mpsc::sync_channel(1);
+        let check=lease.clone();
+        // App already uses shutdown_timeout(2s). One process-wide job; no
+        // join, new unbounded queue, or egui Context on the worker.
+        let _worker=f.app._rt.spawn_blocking(move||{
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                let Ok(request)=rx.try_recv()else{return Receipt::rejected();};
+                if gate.recv_timeout(check.until.saturating_duration_since(Instant::now())).is_err()
+                    || !check.current(){return Receipt::rejected();}
+                work(&request,&check)
+            })).unwrap_or(Receipt{result:PrivateSetResult::Unconfirmed,revision:None});
+            let _=send.try_send(result);drop(worker);
+        });
+        let ctx=ui.ctx();let origin_frame=ctx.cumulative_frame_nr();
+        let out=Self{lease,reply,authorize,proof:edit.proof.clone(),epoch,viewport:ctx.viewport_id(),origin_frame,
+            origin_pass:ctx.cumulative_pass_nr(),origin_proven:Cell::new(false),roster};
+        out.observe(ctx);Some(out)
+    }
+    fn observe(&self,ctx:&egui::Context){
+        install(ctx);
+        if !self.origin_proven.get() && ctx.cumulative_frame_nr()!=self.origin_frame{
+            if self.origin_frame.checked_add(1)==Some(ctx.cumulative_frame_nr())
+                && self.origin_pass.checked_add(1)==Some(ctx.cumulative_pass_nr())
+                && ctx.current_pass_index()==0{
+                self.origin_proven.set(true);
+            }else{self.lease.retire();}
+        }
+        ACTIVE.with(|slot|{
+            let mut slot=slot.borrow_mut();
+            if let Some(previous)=slot.as_ref().and_then(|v|v.lease.upgrade())
+                && !Arc::ptr_eq(&previous,&self.lease){previous.retire();}
+            *slot=Some(Witness{lease:Arc::downgrade(&self.lease),authorize:self.authorize.clone(),
+                viewport:self.viewport,origin_frame:self.origin_frame,origin_proven:self.origin_proven.get(),
+                frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr()});
+        });
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+    pub(super) fn current(&self,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,picker:&Picker)->bool{
+        let p=&self.proof;
+        if picker.epoch!=self.epoch || ui.ctx().viewport_id()!=self.viewport || scope!=p.visit
+            || !private_set_surface(bp,ui,f,scope) || f.app.state.launch_epoch!=p.actor_login
+            || f.app.qam_identity_epochs().0!=p.ui_login || f.app.local.steam_root!=p.root
+            || super::super::controller_view::selected_installation(bp,f,scope.game)!=p.copy
+            || picker.native_endpoint!=p.selected{return false;}
+        let snap=client::poll_controllers();
+        snap.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>().as_ref()==Some(&p.roster)
+            && editor_input_roster(&snap)==self.roster
+            && selected_endpoint(&snap,picker.native_endpoint.as_ref())==p.endpoint
+            && self.lease.input.as_ref().is_none_or(|(input,stamp)|input.accepts(*stamp))
+    }
+    pub(super) fn poll(&self,ctx:&egui::Context)->Option<Receipt>{
+        if Instant::now()>=self.lease.until || self.lease.state.load(Ordering::Acquire)==RETIRED{
+            self.lease.retire();return Some(Receipt{result:PrivateSetResult::Unconfirmed,revision:None});
+        }
+        self.observe(ctx);
+        match self.reply.try_recv(){
+            Ok(receipt)=>Some(receipt),Err(mpsc::TryRecvError::Empty)=>None,
+            Err(mpsc::TryRecvError::Disconnected)=>Some(Receipt{result:PrivateSetResult::Unconfirmed,revision:None}),
+        }
+    }
+    pub(super) fn receipt_current(&self,receipt:&Receipt)->bool{
+        receipt.revision.is_some_and(|revision|client::ActionSetSummary::private_action_selection_current(
+            self.proof.visit.owner,self.proof.actor_login,self.proof.visit.game,revision,&self.proof.choice))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn w52_private_action_input_invalidation_does_not_wait_for_fake_storage(){
+        use std::sync::Barrier;
+        let (input,invalidate)=Input::test_pair();let stamp=input.stamp();
+        let lease=Arc::new(Lease::new(Some((input.clone(),stamp)),None));
+        let (send,recv)=mpsc::sync_channel::<Arc<Lease>>(1);
+        let entered=Arc::new(Barrier::new(2));let release=Arc::new(Barrier::new(2));
+        let writes=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (e,r,w)=(entered.clone(),release.clone(),writes.clone());
+        let worker=std::thread::spawn(move||{
+            let job=recv.recv().unwrap();e.wait();r.wait(); // deliberately slow stage
+            if job.current(){w.fetch_add(1,Ordering::Relaxed);}
+        });
+        assert!(input.if_current(stamp,||send.try_send(lease.clone()).is_ok()).unwrap());
+        // UI returns before fake storage, then grants retained pass.
+        lease.allow();entered.wait();
+        invalidate(crate::odin_resume::Action::PrepareForSleep);
+        assert!(!lease.current());release.wait();worker.join().unwrap();
+        assert_eq!(writes.load(Ordering::Relaxed),0);
+        assert!(input.if_current::<()>(stamp,||panic!("stale confirmation must not enqueue")).is_none());
+    }
+    #[test]
+    fn w52_private_action_discarded_origin_never_releases_fake_worker(){
+        let ctx=egui::Context::default();install(&ctx);
+        ctx.options_mut(|o|o.max_passes=std::num::NonZeroUsize::new(2).unwrap());
+        let retired=Arc::new(Lease::new(None,None));
+        let (tx,rx)=mpsc::sync_channel(1);
+        let mut out=ctx.run_ui(Default::default(),|ui|{
+            let ctx=ui.ctx();
+            if ctx.current_pass_index()==0{
+                ACTIVE.with(|slot|*slot.borrow_mut()=Some(Witness{
+                    lease:Arc::downgrade(&retired),authorize:tx.clone(),viewport:ctx.viewport_id(),
+                    origin_frame:ctx.cumulative_frame_nr(),origin_proven:false,
+                    frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr(),
+                }));
+                ctx.request_discard("synthetic stale confirmation");
+            }
+        });
+        out.textures_delta.clear();assert_eq!(out.platform_output.num_completed_passes,2);
+        assert!(!retired.current());assert!(rx.try_recv().is_err());
+        let accepted=Arc::new(Lease::new(None,None));
+        let (tx,rx)=mpsc::sync_channel(1);
+        let (mut origin_frame,mut origin_pass)=(0,0);
+        let mut out=ctx.run_ui(Default::default(),|ui|{
+            let ctx=ui.ctx();origin_frame=ctx.cumulative_frame_nr();origin_pass=ctx.cumulative_pass_nr();
+            ACTIVE.with(|slot|*slot.borrow_mut()=Some(Witness{
+                lease:Arc::downgrade(&accepted),authorize:tx.clone(),viewport:ctx.viewport_id(),
+                origin_frame,origin_proven:false,frame:origin_frame,pass:origin_pass,
+            }));
+        });
+        out.textures_delta.clear();assert!(!accepted.current());assert!(rx.try_recv().is_err());
+        let mut out=ctx.run_ui(Default::default(),|ui|{
+            let ctx=ui.ctx();
+            assert_eq!(origin_frame.checked_add(1),Some(ctx.cumulative_frame_nr()));
+            assert_eq!(origin_pass.checked_add(1),Some(ctx.cumulative_pass_nr()));
+            ACTIVE.with(|slot|*slot.borrow_mut()=Some(Witness{
+                lease:Arc::downgrade(&accepted),authorize:tx.clone(),viewport:ctx.viewport_id(),
+                origin_frame,origin_proven:true,frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr(),
+            }));
+        });
+        out.textures_delta.clear();assert!(accepted.current());assert!(rx.try_recv().is_ok());
+        // An actual next frame without the private owner immediately retires
+        // the pending authorization, not merely after the safety deadline.
+        let mut out=ctx.run_ui(Default::default(),|_|{});out.textures_delta.clear();
+        assert!(!accepted.current());assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn w52_private_action_single_flight_and_retained_pass_lease(){
+        let (input,invalidate)=Input::test_pair();
+        let old=Arc::new(Lease::new(Some((input.clone(),input.stamp())),None));
+        assert!(!old.current());old.allow();assert!(old.current());old.hold();assert!(!old.current());
+        old.retire();old.allow();assert!(!old.current());
+        invalidate(crate::odin_resume::Action::Resume);
+        let fresh=Arc::new(Lease::new(Some((input.clone(),input.stamp())),None));
+        let token=Worker::acquire().unwrap();assert!(Worker::acquire().is_none());
+        fresh.allow();assert!(fresh.current());
+        let mut writes=0;let (tx,rx)=mpsc::sync_channel(1);
+        assert!(input.if_current(input.stamp(),||tx.try_send(fresh.clone()).is_ok()).unwrap());
+        assert!(tx.try_send(fresh).is_err());
+        if rx.try_recv().unwrap().current(){writes+=1;}
+        assert!(rx.try_recv().is_err());assert_eq!(writes,1);
+        drop(token);assert!(Worker::acquire().is_some());
+    }
+}

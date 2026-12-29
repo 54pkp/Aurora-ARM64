@@ -243,6 +243,8 @@ pub struct State {
     #[doc(hidden)] pub current_catalog_license: Option<crate::CurrentCatalogLicense>,
     /// `None` until PICS has answered.
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
+    // Ephemeral coverage of the exact admitted catalogue; cached Apps never grant it.
+    store_os_coverage: Option<crate::StoreOsCoveragePublication>,
     pub friends: HashMap<SteamId, Relationship>,
     // Cached/raw Friends cannot authorize scoped decisions.
     friend_request_epoch: Option<(SteamId, u64)>,
@@ -1130,6 +1132,7 @@ impl State {
     fn apply_event(&mut self, e: &Event) {
         self.apply_cloud_pending_readout(e);
         self.apply_current_catalog_license(e);
+        self.apply_store_os_coverage(e);
         self.apply_friend_request_roster(e);
         if matches!(e, Event::ConnectionError { .. }) { self.retire_notification_reads(); }
         if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
@@ -1685,7 +1688,7 @@ impl State {
                 }
             }
             Event::Licenses { count } => self.license_count = *count,
-            Event::CurrentCatalogLicense(_) => {} // scoped reducer above
+            Event::CurrentCatalogLicense(_) | Event::StoreOsCoverage(_) => {} // scoped reducers above
             Event::Apps(apps) => {
                 model::art::replace_catalog(
                     apps.iter().map(|a| (a.app_id, a.artwork.as_slice())),
@@ -3068,6 +3071,49 @@ impl State {
             }
             _ => {}
         }
+    }
+
+    fn apply_store_os_coverage(&mut self,event:&Event) {
+        use crate::StoreOsCoverage as Coverage;
+        match event {
+            Event::Connecting | Event::LoggedIn{..} | Event::LoggedOut{..}
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError{..} =>
+                self.store_os_coverage=None,
+            Event::LaunchEpoch{owner,epoch} if *owner==self.steam_id && *epoch>self.launch_epoch =>
+                self.store_os_coverage=None,
+            Event::Link(link) if *link!=crate::Link::Online=>self.store_os_coverage=None,
+            Event::CurrentCatalogLicense(_) => {
+                if self.store_os_coverage.is_some_and(|old|!self.store_os_scope_current(old)){
+                    self.store_os_coverage=None;
+                }
+            }
+            Event::StoreOsCoverage(p) if self.store_os_scope_current(*p) => {
+                if !matches!(p.status,Coverage::Loading|Coverage::Incomplete|Coverage::Complete){return;}
+                if self.store_os_coverage.is_some_and(|old|old.turn==p.turn && old.epoch==p.epoch
+                    && (old.generation!=p.generation || (old.status==Coverage::Complete && p.status!=Coverage::Complete))){
+                    return;
+                }
+                self.store_os_coverage=Some(*p);
+            }
+            _=>{}
+        }
+    }
+    fn store_os_scope_current(&self,p:crate::StoreOsCoveragePublication)->bool{
+        self.online() && self.phase==Phase::LoggedIn && self.account!="demo"
+            && self.steam_id!=0 && p.owner==self.steam_id && p.epoch!=0
+            && p.epoch==self.launch_epoch && p.epoch==self.catalog_license_epoch
+            && p.turn!=0 && p.turn!=self.catalog_license_retired_turn
+            && self.current_catalog_license.as_ref().is_some_and(|c|c.owner==p.owner && c.epoch==p.epoch && c.turn==p.turn)
+    }
+    /// Truthful coverage, independent of the number/length of visible Apps.
+    /// Stale cached rows may remain visible; they cannot certify an empty tab.
+    pub fn store_os_coverage(&self)->crate::StoreOsCoverage{
+        use crate::StoreOsCoverage as Coverage;
+        if !self.online(){return Coverage::Stale;}
+        if let Some(p)=self.store_os_coverage.filter(|p|self.store_os_scope_current(*p)){return p.status;}
+        if let Some(c)=self.current_catalog_license.as_ref().filter(|c|c.owner==self.steam_id && c.epoch==self.launch_epoch){
+            if c.turn==self.catalog_license_retired_turn{Coverage::Stale}else{Coverage::Loading}
+        }else{Coverage::Unknown}
     }
 
     /// Membership for this exact owner, authenticated epoch, and accepted
@@ -4804,6 +4850,41 @@ mod group_tests {
         s.apply(&login);
         s.apply(&Event::LaunchEpoch { owner: 7, epoch: 2 });
         assert!(s.private_app_selection(42).is_none());
+    }
+
+    #[test]
+    fn w52_steamos_coverage_exact_turn_offline_late_and_same_length_rows() {
+        use crate::StoreOsCoverage as C;
+        let mut s=State::default();
+        s.apply(&Event::LoggedIn{steam_id:7,account:"fixture".into()});
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::LaunchEpoch{owner:7,epoch:1});
+        let app=|id,category| model::OwnedApp{app_id:id,kind:"game".into(),steamos_compat:category,..Default::default()};
+        s.apply(&Event::Apps(vec![app(1,0),app(2,0)]));
+        assert_eq!(s.store_os_coverage(),C::Unknown);
+        let begin=|owner,epoch,turn|Event::CurrentCatalogLicense(crate::CurrentCatalogLicense{owner,epoch,turn,apps:None});
+        let report=|owner,epoch,generation,turn,status|Event::StoreOsCoverage(crate::StoreOsCoveragePublication{owner,epoch,generation,turn,status});
+        s.apply(&report(7,1,0,1,C::Complete));assert_eq!(s.store_os_coverage(),C::Unknown);
+        s.apply(&begin(7,1,1));assert_eq!(s.store_os_coverage(),C::Loading);
+        s.apply(&report(7,1,0,1,C::Incomplete));assert_eq!(s.store_os_coverage(),C::Incomplete);
+        s.apply(&report(7,1,1,1,C::Complete));assert_eq!(s.store_os_coverage(),C::Incomplete);
+        s.apply(&report(7,1,0,1,C::Loading));assert_eq!(s.store_os_coverage(),C::Loading);
+        s.apply(&Event::Apps(vec![app(1,2),app(2,2)]));
+        assert_eq!(s.apps.as_ref().unwrap().len(),2);assert_eq!(s.store_os_coverage(),C::Loading);
+        s.apply(&report(7,1,0,1,C::Complete));assert_eq!(s.store_os_coverage(),C::Complete);
+        s.apply(&report(7,1,0,1,C::Loading));assert_eq!(s.store_os_coverage(),C::Complete);
+        s.apply(&begin(7,1,2));assert_eq!(s.store_os_coverage(),C::Loading);
+        s.apply(&report(7,1,0,1,C::Complete));assert_eq!(s.store_os_coverage(),C::Loading);
+        s.apply(&report(8,1,0,2,C::Complete));assert_eq!(s.store_os_coverage(),C::Loading);
+        s.apply(&begin(7,1,2)); // same-turn malformed read retires the admitted turn
+        assert_eq!(s.store_os_coverage(),C::Stale);
+        s.apply(&report(7,1,0,2,C::Complete));assert_eq!(s.store_os_coverage(),C::Stale);
+        s.apply(&Event::Link(crate::Link::Offline));
+        s.apply(&report(7,1,0,2,C::Complete));assert_eq!(s.store_os_coverage(),C::Stale);
+        s.apply(&Event::LoggedIn{steam_id:8,account:"fixture-two".into()});
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::LaunchEpoch{owner:8,epoch:2});
+        s.apply(&report(7,1,0,2,C::Complete));assert_eq!(s.store_os_coverage(),C::Unknown);
     }
 
     #[test]

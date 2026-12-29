@@ -2900,6 +2900,70 @@ fn cached_light() -> Option<Light> {
     )
 }
 
+// Automatic brightness never uses the generic backlight chooser or
+// brightnessctl name fallback. Pin the pre-existing exact DSI objects
+// with the caller's own direct permission; there is no new path/service.
+pub(super) struct PinnedAdaptivePanel {
+    brightness: std::fs::File,
+    actual: std::fs::File,
+    max: std::fs::File,
+    identity: super::adaptive::PanelIdentity,
+}
+fn adaptive_fd_identity(meta: std::fs::Metadata)->(u64,u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(),meta.ino())
+}
+fn adaptive_number(file:&std::fs::File)->Option<u32> {
+    use std::os::unix::fs::FileExt;
+    let mut bytes=[0u8;64];
+    let n=file.read_at(&mut bytes,0).ok()?;
+    if n==0 || n==bytes.len(){return None;}
+    std::str::from_utf8(&bytes[..n]).ok()?.trim().parse().ok()
+}
+impl PinnedAdaptivePanel {
+    fn current(&self)->bool {
+        let path=Path::new(ODIN3_BACKLIGHT_PATH);
+        let fd=[&self.brightness,&self.actual,&self.max];
+        let names=["brightness","actual_brightness","max_brightness"];
+        std::fs::metadata(path).ok().map(adaptive_fd_identity)==Some(self.identity.0[0])
+            && fd.iter().zip(names).enumerate().all(|(i,(file,name))|
+                file.metadata().ok().map(adaptive_fd_identity)==Some(self.identity.0[i+1])
+                    && std::fs::metadata(path.join(name)).ok().map(adaptive_fd_identity)==Some(self.identity.0[i+1]))
+    }
+    fn raw(&self,max:u32)->Option<u32> {
+        if !self.current() || adaptive_number(&self.max)!=Some(max){return None;}
+        let raw=adaptive_number(&self.actual)?;
+        (raw>0 && raw<=max && self.current()).then_some(raw)
+    }
+    fn write_checked(&self, expected:u32,max:u32,target:u32,valid:&dyn Fn()->bool)->bool {
+        use std::os::unix::fs::FileExt;
+        if !(1..=max).contains(&target) || target==expected
+            || self.raw(max)!=Some(expected) || !valid()
+            || self.raw(max)!=Some(expected) || !valid() {return false;}
+        // Direct pinned FD, not a name/path reopen. A rejected or partial
+        // write is unconfirmed; there is no second write and no rollback.
+        let bytes=target.to_string();
+        if self.brightness.write_at(bytes.as_bytes(),0).ok()!=Some(bytes.len()){return false;}
+        self.raw(max)==Some(target) && valid()
+    }
+}
+fn probe_adaptive_panel()->Option<super::adaptive::Panel> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path=Path::new(ODIN3_BACKLIGHT_PATH);
+    let directory=adaptive_fd_identity(std::fs::metadata(path).ok()?);
+    let brightness=std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(path.join("brightness")).ok()?;
+    let actual=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path.join("actual_brightness")).ok()?;
+    let max=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path.join("max_brightness")).ok()?;
+    let identity=super::adaptive::PanelIdentity([directory,
+        adaptive_fd_identity(brightness.metadata().ok()?),adaptive_fd_identity(actual.metadata().ok()?),
+        adaptive_fd_identity(max.metadata().ok()?)]);
+    let pinned=PinnedAdaptivePanel{brightness,actual,max,identity};
+    let max=adaptive_number(&pinned.max).filter(|n|*n>0)?;
+    let raw=pinned.raw(max)?;
+    Some(super::adaptive::Panel{key:Backlight{path:path.to_owned(),max},raw,identity,
+        native:Some(std::sync::Arc::new(pinned))})
+}
+
 /// Read only the standard *processed* IIO channel, already expressed in lux
 /// per Linux Documentation/ABI/testing/sysfs-bus-iio. No units are inferred
 /// from IIO counts, a device name, or the panel's backlight.
@@ -3100,6 +3164,13 @@ impl<E: Executor> Backend for Host<E> {
     }
     fn light(&mut self) -> Option<Light> {
         cached_light()
+    }
+    fn adaptive_panel(&mut self)->Option<super::adaptive::Panel> {probe_adaptive_panel()}
+    fn set_adaptive_light(&mut self,ticket:&super::adaptive::WriteTicket,valid:&dyn Fn()->bool)->bool {
+        ticket.panel.native.as_ref().is_some_and(|panel|
+            ticket.panel.key.path==Path::new(ODIN3_BACKLIGHT_PATH)
+                && panel.identity==ticket.panel.identity
+                && panel.write_checked(ticket.panel.raw,ticket.panel.key.max,ticket.desired,valid))
     }
     fn set_light(&mut self, light: &Backlight, raw: u32) -> bool {
         use std::io::Write;
