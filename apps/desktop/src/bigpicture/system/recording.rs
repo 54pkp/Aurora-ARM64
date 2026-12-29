@@ -1316,6 +1316,87 @@ impl ReplayReadTicket {
         Ok(Some(segments))
     }
 }
+// An offer owns a pin on exactly the ledger ranges closed at the synchronous
+// ordinary-cover edge. It owns no producer and cannot mint a second read.
+#[cfg(target_os="linux")]
+struct CoveredReplayOffer {
+    scope: RecordingScope,
+    expires: Instant,
+    configured_mode: RecordingMode,
+    ceiling: u64,
+    budget: u64,
+    audio: bool,
+    permit: PublicationPermit,
+    source: Option<(ReplayReadLease, Arc<tempfile::TempDir>)>,
+}
+
+#[cfg(any(target_os="linux",test))]
+impl ReplayLedger {
+    fn pin_covered_tail(self: &Arc<Self>, state: &mut ReplayLedgerState, cutoff: Instant,
+        expires: Instant) -> Option<ReplayReadLease> {
+        if !state.source_stopped || state.ended || state.error.is_some() || !state.capture_wake_current()
+            || state.source_pts.is_none() || state.readers >= 4 || cutoff >= expires { return None; }
+        let end = proved_closed_replay_end(state)?;
+        // A recorder can be feeding new frames while its close receipts stall.
+        // A much older clip is not the recent tail the user asked to save.
+        if state.latest_ms.saturating_sub(end) > u64::from(LIVE_SEGMENT_SECS)*1000 + MAX_CAPTURE_GAP_MS {
+            return None;
+        }
+        // The overlay edge is synchronous. Copy only the closed suffix needed
+        // for 30s, not the configured multi-hour ring or any media bytes.
+        let requested=u64::from(DEFAULT_CLIP_DURATION_SECS)*1000;
+        let last=state.closed.back()?;
+        if state.saved_replay_segments.contains(&last.seq) {return None;}
+        let mut spans=std::collections::VecDeque::new();
+        let mut floor=end;let mut next=None;
+        for (index,raw) in state.closed.iter().enumerate().rev() {
+            let proved_end=proved_replay_segment_end(state,index);
+            if raw.start_ms>=floor || proved_end<floor || raw.closed_at>cutoff
+                || next.is_some_and(|seq|raw.seq.checked_add(1)!=Some(seq))
+                || (next.is_some() && proved_end.abs_diff(floor)>SEGMENT_GAP_TOL_MS) {break;}
+            let mut segment=raw.clone();segment.end_ms=proved_end;
+            spans.push_front(segment);floor=raw.start_ms;next=Some(raw.seq);
+            if end-floor>=requested {break;}
+        }
+        if spans.is_empty() {return None;}
+        let begin=floor.max(end.saturating_sub(requested));
+        let segments=spans.into_iter().collect();
+        let coverage = replay_source_coverage(state,begin,end)?;
+        let seal = ReplayReadSeal { sealed_at:cutoff, segments };
+        let ticket = Arc::new(ReplayReadTicket { source:Arc::downgrade(self),begin,end,
+            deadline:OnceLock::from(expires),seal:Mutex::new(Some(seal)) });
+        state.readers += 1;
+        Some(ReplayReadLease { ledger:Arc::clone(self),begin,end,ticket:Some(ticket),
+            coverage:Some(coverage),#[cfg(test)] sealed:None })
+    }
+}
+
+#[cfg(any(target_os="linux",test))]
+impl ReplayReadLease {
+    // A shorter explicit duration may only narrow this *same* frozen prefix.
+    fn restrict_cover_tail(&mut self, seconds:u32) -> Result<(), &'static str> {
+        if seconds==0 {return Err("Empty replay interval");}
+        let begin=self.begin.max(self.end.saturating_sub(u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS))*1000));
+        if begin==self.begin {return Ok(());}
+        let old=self.ticket.as_ref().ok_or("No sealed replay offer")?;
+        let expires=*old.deadline.get().ok_or("No sealed replay offer")?;
+        let state=self.ledger.state.lock().map_err(|_|"Replay ledger unavailable")?;
+        if !state.source_stopped || state.error.is_some() || !state.capture_wake_current()
+            || Instant::now()>=expires {return Err("Sealed replay offer expired");}
+        let seal=old.seal.lock().map_err(|_|"Replay seal unavailable")?;
+        let old=seal.as_ref().ok_or("No sealed replay offer")?;
+        let segments=select_replay_span(&old.segments.iter().cloned().collect(),begin,self.end)?
+            .ok_or("Replay interval has not closed")?;
+        let coverage=replay_source_coverage(&state,begin,self.end).ok_or("Replay source coverage expired")?;
+        let sealed_at=old.sealed_at;
+        drop(seal);
+        self.begin=begin;self.coverage=Some(coverage);
+        self.ticket=Some(Arc::new(ReplayReadTicket{source:Arc::downgrade(&self.ledger),begin,end:self.end,
+            deadline:OnceLock::from(expires),seal:Mutex::new(Some(ReplayReadSeal{sealed_at,segments}))}));
+        Ok(())
+    }
+}
+
 #[cfg(target_os="linux")]
 struct SealedManual {
     scope:RecordingScope, ticket:u64, expires:Instant,
@@ -2634,6 +2715,8 @@ pub(crate) struct RecordingManager {
     ring: Option<RingCapture>,
     #[cfg(target_os = "linux")]
     sealed_manual:Option<SealedManual>,
+    #[cfg(target_os="linux")]
+    cover_offer:Option<CoveredReplayOffer>,
     #[cfg(target_os = "linux")]
     covered:Option<CoveredRecordingScope>,
     #[cfg(target_os = "linux")]
@@ -2726,6 +2809,8 @@ impl RecordingManager {
             ring: None,
             #[cfg(target_os = "linux")]
             sealed_manual:None,
+            #[cfg(target_os="linux")]
+            cover_offer:None,
             #[cfg(target_os = "linux")]
             covered:None,
             #[cfg(target_os = "linux")]
@@ -2781,6 +2866,8 @@ impl RecordingManager {
             ring: None,
             #[cfg(target_os = "linux")]
             sealed_manual:None,
+            #[cfg(target_os="linux")]
+            cover_offer:None,
             #[cfg(target_os = "linux")]
             covered:None,
             #[cfg(target_os = "linux")]
@@ -2816,6 +2903,12 @@ impl RecordingManager {
         #[cfg(target_os="linux")]
         if next.is_none() || self.covered.as_ref().is_some_and(|cover|
             now>=cover.expires || next.as_ref()!=Some(&cover.scope)) { self.clear_sealed_replay(); }
+        // Returning to the game retires an unused QAM offer, not a job that
+        // was already admitted for this same owner before the return.
+        #[cfg(target_os="linux")]
+        if next.is_some() && self.cover_offer.as_ref().is_some_and(|o|o.source.is_some()) {
+            self.cancel_cover_offer();
+        }
         let same = self.observed.as_ref().is_some_and(|(old, seen)| next.as_ref()==Some(old)
             && now.saturating_duration_since(*seen).as_millis() <= CAPTURE_LEASE_MS as u128);
         if same && self.consent.as_ref().is_none_or(|g| g.renew(now)) {
@@ -3245,6 +3338,8 @@ impl RecordingManager {
 
     /// Explicit stop or a hard boundary also cancels pending publication.
     pub(crate) fn stop_background_capture(&mut self) {
+        #[cfg(target_os="linux")]
+        self.cancel_cover_offer();
         if self.background_armed { self.revoke_save_permits(); }
         self.stop_background_capture_source();
     }
@@ -3431,6 +3526,8 @@ impl RecordingManager {
         // Background arms only this current process; the dedicated explicit
         // start action is available after a cold launch.
         if clamped.mode != old_mode {
+            #[cfg(target_os="linux")]
+            self.cancel_cover_offer();
             self.revoke_save_permits();
             if self.background_armed {self.stop_background_capture();}
         }
@@ -3474,7 +3571,13 @@ impl RecordingManager {
             limit.0=limit.0.min(live_segment_limit(&self.config));
             limit.1=limit.1.min(self.consent.as_ref().map_or(0,CaptureGrant::budget));
         }
-        if self.effective_capture_mode() != RecordingMode::Background { self.stop_background_capture(); }
+        if self.effective_capture_mode() != RecordingMode::Background {
+            // A per-game background grant may have been fenced while the
+            // global preference stayed Manual. An unrelated settings save is
+            // not an explicit Stop, nor a reason to cancel its accepted clip.
+            if self.background_armed { self.stop_background_capture(); }
+            else { self.stop_background_capture_source(); }
+        }
         Ok(())
     }
 
@@ -3927,40 +4030,108 @@ impl RecordingManager {
             let read=ring.ledger.admit(duration_secs.min(DEFAULT_CLIP_DURATION_SECS))?;
             let directory=ring.directory.clone();
             let expected_audio=ring.expected_audio;
-            self.enqueue_replay(scope,read,directory,expected_audio)
+            let grant=self.consent.as_ref().filter(|grant| &grant.scope==scope)
+                .ok_or("Recording scope changed or expired")?;
+            let limits=(grant.storage_ceiling(),grant.budget());
+            self.enqueue_replay(scope,read,directory,expected_audio,limits,PublicationPermit::new())
         }
     }
     /// Only the trusted, synchronous ordinary-cover edge may reach this
     /// transition. It creates no ticket and never resumes the capture.
     pub(crate) fn fence_replay_for_cover(&mut self, scope: &RecordingScope) {
+        self.fence_background_edge(scope,false);
+    }
+
+    /// An explicit, trusted pre-presentation edge only; a covered poll cannot
+    /// construct this capability. Existing callers retain their job-only fence.
+    pub(crate) fn fence_replay_offer_for_cover(&mut self, scope:&RecordingScope) {
+        self.fence_background_edge(scope,true);
+    }
+
+    fn fence_background_edge(&mut self,scope:&RecordingScope,offer:bool) {
         #[cfg(target_os="linux")]
         {
+            if offer && !self.background_armed && self.covered_replay_scope()==Some(scope) {
+                return; // repeated drawer edge neither refreshes nor recreates
+            }
             self.poll_ring_start();
-            if self.background_armed && self.active_scope().as_ref() == Some(scope)
-                && self.effective_capture_mode() == RecordingMode::Background
-            {
-                let carried = self.ring.as_ref().zip(self.consent.as_ref()).and_then(|(ring, grant)| {
-                    let (now, frozen) = grant.fence_background_cover(scope, &ring.ledger, Instant::now)?;
-                    self.async_save.lock().ok()?
-                        .carry_precover_replays(scope, &ring.ledger, &frozen, now)
+            if self.background_armed && self.active_scope().as_ref()==Some(scope)
+                && self.effective_capture_mode()==RecordingMode::Background {
+                let fenced=self.ring.as_ref().zip(self.consent.as_ref()).and_then(|(ring,grant)|{
+                    let (cutoff,mut state)=grant.fence_background_cover(scope,&ring.ledger,Instant::now)?;
+                    let jobs=self.async_save.lock().ok()?;
+                    let carried=jobs.carry_precover_replays(scope,&ring.ledger,&state,cutoff);
+                    let expires=cutoff+Duration::from_secs(20);
+                    // An already-admitted job owns its prior cut. Do not mint
+                    // an alternative right even when that job is now draining.
+                    let new_offer=if offer && jobs.in_flight==0 && jobs.scoped_pending.is_empty()
+                        && jobs.save_permits.is_empty() && grant.budget()>0 {
+                        ring.ledger.pin_covered_tail(&mut state,cutoff,expires).map(|read|CoveredReplayOffer {
+                            scope:scope.clone(), expires, configured_mode:self.config.mode,
+                            ceiling:grant.storage_ceiling(), budget:grant.budget(),audio:ring.expected_audio,
+                            permit:PublicationPermit::through(Some(expires)),source:Some((read,ring.directory.clone())),
+                        })
+                    } else {None};
+                    Some((carried,new_offer))
                 });
-                self.covered = carried.map(|expires| CoveredRecordingScope {
-                    scope:scope.clone(), expires, background_replay:true,
-                });
-                self.observed = None;
-                if carried.is_some() {
-                    self.stop_background_capture_source();
-                    return;
+                // Even failure to pin/fence removes this pre-cover observation.
+                self.observed=None;
+                if let Some((carried,new_offer))=fenced {
+                    let until=carried.or_else(||new_offer.as_ref().map(|o|o.expires));
+                    self.cover_offer=new_offer;
+                    self.covered=until.map(|expires|CoveredRecordingScope{scope:scope.clone(),expires,background_replay:true});
+                    if until.is_some() { self.stop_background_capture_source(); return; }
                 }
             }
             self.clear_sealed_replay();
             self.stop_background_capture();
         }
         #[cfg(not(target_os="linux"))]
-        let _ = scope;
+        let _=(scope,offer);
     }
 
-    /// Observation of this bounded old job is not a save UI capability.
+    pub(crate) fn covered_replay_offer_ms(&self,scope:&RecordingScope)->Option<u64> {
+        #[cfg(target_os="linux")]
+        {
+            let offer=self.cover_offer.as_ref()?;
+            if &offer.scope!=scope || self.covered_replay_scope()!=Some(scope) || self.observed.is_some()
+                || self.capture_scope.is_some() || self.background_armed || self.config.mode==RecordingMode::Off
+                || self.config.mode!=offer.configured_mode || !offer.permit.not_expired() {return None;}
+            let (read,_)=offer.source.as_ref()?;
+            let state=read.ledger.state.try_lock().ok()?;
+            if !state.source_stopped || state.error.is_some() || !state.capture_wake_current() {return None;}
+            read.end.checked_sub(read.begin).filter(|ms|*ms>0)
+        }
+        #[cfg(not(target_os="linux"))]
+        { let _=scope;None }
+    }
+
+    pub(crate) fn save_covered_replay_scoped(&mut self,scope:&RecordingScope,duration_secs:u32)
+        ->Result<RecordingSaveAdmission,&'static str> {
+        #[cfg(target_os="linux")]
+        {
+            if duration_secs==0 {return Err("Empty replay interval");}
+            self.covered_replay_offer_ms(scope).ok_or("No current sealed replay offer")?;
+            let offer=self.cover_offer.as_mut().ok_or("No current sealed replay offer")?;
+            let (mut read,directory)=offer.source.take().ok_or("Sealed replay offer already consumed")?;
+            read.restrict_cover_tail(duration_secs)?;
+            let (audio,limits,permit)=(offer.audio,(offer.ceiling,offer.budget),offer.permit.clone());
+            self.enqueue_replay(scope,read,directory,audio,limits,permit)
+        }
+        #[cfg(not(target_os="linux"))]
+        {let _=(scope,duration_secs);Err(unavailable_reason())}
+    }
+
+    #[cfg(target_os="linux")]
+    fn cancel_cover_offer(&mut self) {
+        if let Some(offer)=self.cover_offer.take() {
+            offer.permit.revoke();
+            self.covered=None; // an offer never coexists with a carried prior job
+        }
+    }
+
+    /// A covered scope can also belong solely to an already-admitted job.
+    /// This observation alone is never a save UI capability.
     pub(crate) fn covered_replay_scope(&self) -> Option<&RecordingScope> {
         #[cfg(target_os="linux")]
         { self.covered.as_ref().filter(|cover| cover.background_replay && Instant::now() < cover.expires)
@@ -4072,11 +4243,11 @@ impl RecordingManager {
     /// Call on logout/handoff even if visual observation remains None.
     pub(crate) fn clear_sealed_replay(&mut self){
         #[cfg(target_os="linux")]
-        { self.sealed_manual=None;self.covered=None;self.revoke_save_permits(); }
+        { self.cancel_cover_offer();self.sealed_manual=None;self.covered=None;self.revoke_save_permits(); }
     }
     #[cfg(target_os="linux")]
     fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>,
-        expected_audio:bool)->Result<RecordingSaveAdmission,&'static str>{
+        expected_audio:bool, limits:(u64,u64), permit:PublicationPermit)->Result<RecordingSaveAdmission,&'static str>{
         let ticket = read.ticket.clone().ok_or("No live replay read ticket")?;
         let (caps, probe) = match &self.backend_override {
             Some(caps) => (caps.clone(), find_executable_in_path("ffprobe")
@@ -4090,9 +4261,7 @@ impl RecordingManager {
         let Some(RecorderBackend::NativeGameCaptureFfmpeg{ffmpeg,encoder})=caps.recorder
             else{return Err("Scoped clip export requires the native recording backend");};
         let dir=self.recordings_dir.clone().ok_or(unavailable_reason())?;
-        let grant=self.consent.as_ref().filter(|grant| &grant.scope==scope)
-            .ok_or("Recording scope changed or expired")?;
-        let quota=self.publication_quota(&dir,grant.storage_ceiling(),grant.budget());
+        let quota=self.publication_quota(&dir,limits.0,limits.1);
         // No disk inventory on the admission/UI lane. The worker checks
         // available capacity before encoding and the exact size at publish.
         if quota.admitted_clip==0{return Err("Recording storage limit reached");}
@@ -4101,9 +4270,9 @@ impl RecordingManager {
         let admission=RecordingSaveAdmission{job_id,expected_path:expected.clone(),scope:scope.clone()};
         let shared=self.async_save.clone();let worker_shared=shared.clone();
         let worker_scope=scope.clone();let worker_path=expected.clone();
-        let permit=PublicationPermit::new();
         {
             let mut status=shared.lock().unwrap_or_else(|e|e.into_inner());
+            if !permit.valid(){return Err("Recording publication authorization revoked");}
             if status.replay_interval_pending(scope, &ticket) { return Err(REPLAY_SEGMENT_REQUESTED); }
             if status.in_flight>=2{return Err("Replay save is busy");}
             status.in_flight+=1;status.scoped_pending.insert(job_id,scope.clone());
@@ -7504,6 +7673,170 @@ mod ui_w10_rolling_replay_tests{
         for i in first..=last {
             l.note_source_frame(at + Duration::from_millis(i * 100), 1_000_000 + i * 100_000_000)
                 .unwrap();
+        }
+    }
+
+    // Only synthetic timestamps and temporary files; no compositor, account,
+    // audio stream, real recording or network access is involved.
+    #[test]
+    fn w50_cover_offer_pins_the_closed_tail_at_the_edge_not_the_open_segment() {
+        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let now=Instant::now();
+        for i in 0..=336 {l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();
+            if i>0 && i%20==0 {closed(&l,i/20-1,(i-20)*100,i*100);}}
+        let cutoff=Instant::now();let expires=cutoff+Duration::from_secs(20);
+        let mut s=l.state.lock().unwrap();
+        assert!(l.pin_covered_tail(&mut s,cutoff,expires).is_none(),"poll alone is never a fence");
+        s.source_stopped=true;
+        let mut r=l.pin_covered_tail(&mut s,cutoff,expires).unwrap();
+        assert_eq!((r.begin,r.end),(2000,32_000));assert_eq!(s.readers,1);drop(s);
+        assert_eq!(r.wait_closed().unwrap().last().unwrap().seq,15);
+        assert!(r.restrict_cover_tail(0).is_err());
+        r.restrict_cover_tail(1).unwrap();assert_eq!((r.begin,r.end),(31_000,32_000));
+        assert_eq!(r.coverage.unwrap().frames,10);
+        l.note_source_frame(Instant::now(),99_000_000_000).unwrap();
+        let late=closed_row(&l,16,32_000,34_000);
+        assert_eq!(l.append_closed_until(&late,Instant::now()),Err(REPLAY_SOURCE_STOPPED));
+        assert_eq!(r.wait_closed().unwrap().len(),1);
+        assert_eq!(r.ticket.as_ref().unwrap().deadline.get(),Some(&expires));
+        drop(r);assert_eq!(l.state.lock().unwrap().readers,0);
+    }
+
+    #[test]
+    fn w50_cover_offer_rejects_empty_late_unproved_or_spent_fragments() {
+        for case in ["empty","late","stale-clock","stalled-closes","spent","error","expiry","already-ended"] {
+            let d=tempfile::tempdir().unwrap();let l=ledger(d.path());let now=Instant::now();
+            source_range(&l,now,0,35);
+            if case!="empty"{closed(&l,0,0,2000);}
+            if case=="stalled-closes"{source_range(&l,now,36,100);}
+            let cutoff=Instant::now();let mut expires=cutoff+Duration::from_secs(20);
+            let mut state=l.state.lock().unwrap();state.source_stopped=true;
+            match case {
+                "late"=>state.closed.back_mut().unwrap().closed_at=cutoff+Duration::from_millis(1),
+                "stale-clock"=>state.source_pts=None,
+                "spent"=>{state.saved_replay_segments.insert(0);},
+                "error"=>state.error=Some("synthetic failure"),
+                "expiry"=>expires=cutoff,
+                "already-ended"=>state.ended=true,
+                _=>{},
+            }
+            assert!(l.pin_covered_tail(&mut state,cutoff,expires).is_none(),"{case}");
+            assert_eq!(state.readers,0);
+        }
+    }
+
+    #[cfg(target_os="linux")]
+    fn w50_cover_setup(root:&Path,bytes:Option<&[u8]>)->(RecordingManager,RecordingScope,Arc<ReplayLedger>,CaptureGrant) {
+        let owner=scope(7,42,3,"synthetic");let mut m=manager(root);
+        m.config.mode=RecordingMode::Background;
+        let out=root.join("recordings");let ringroot=out.join(RING_SUBDIR_NAME);
+        fs::create_dir_all(&ringroot).unwrap();
+        let dir=Arc::new(tempfile::Builder::new().prefix("session-").tempdir_in(ringroot).unwrap());
+        let l=ledger(dir.path());let now=Instant::now();
+        for i in 0..=25 {l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();}
+        if let Some(data)=bytes {
+            let name=format!("{PREFIX}000000.ts");fs::write(dir.path().join(&name),data).unwrap();
+            l.append_closed(&format!("{name},0.000,2.000")).unwrap();
+        }
+        m.observe_running_scope(Some(owner.clone()));
+        let grant=m.authorize_scope(&owner).unwrap();grant.bind_replay_source(&l).unwrap();
+        m.ring=Some(RingCapture{limits:Arc::new(Mutex::new((20,1<<20))),
+            stop_flag:Arc::new(AtomicBool::new(false)),quality:m.config.quality,expected_audio:false,
+            started_unix_secs:1,worker:None,directory:dir,children:Arc::new(Mutex::new(vec![Capture::FrozenFixture])),
+            ledger:l.clone()});m.background_armed=true;
+        (m,owner,l,grant)
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w50_cover_offer_requires_original_edge_one_owner_and_live_window() {
+        for boundary in ["private","focus","account","launch","output","app","mode","cancel","expiry","return","legacy","empty","inflight"] {
+            let root=tempfile::tempdir().unwrap();
+            let (mut m,owner,l,grant)=w50_cover_setup(root.path(),(boundary!="empty").then_some(b"fixture".as_slice()));
+            if boundary=="inflight" {
+                let mut jobs=m.async_save.lock().unwrap();jobs.in_flight=1;jobs.scoped_pending.insert(7,owner.clone());
+                jobs.save_permits.insert(7,PublicationPermit::new());
+            }
+            if boundary=="legacy"{m.fence_replay_for_cover(&owner);}else{m.fence_replay_offer_for_cover(&owner);}
+            assert!(!grant.valid());assert!(m.ring.is_none());assert!(!m.background_armed);
+            assert!(grant.submit_if_current::<()>(||panic!("new capture after cover")).is_err());
+            if matches!(boundary,"legacy"|"empty"|"inflight") {
+                assert_eq!(m.covered_replay_offer_ms(&owner),None,"{boundary}");
+                assert!(m.save_covered_replay_scoped(&owner,30).is_err());
+                continue;
+            }
+            assert_eq!(m.covered_replay_offer_ms(&owner),Some(2000));
+            let original_deadline=m.cover_offer.as_ref().unwrap().expires;
+            m.fence_replay_offer_for_cover(&owner);m.observe_covered_scope(&owner);
+            assert_eq!(m.cover_offer.as_ref().unwrap().expires,original_deadline);
+            let mut foreign=owner.clone();
+            match boundary {
+                "private"=>m.clear_sealed_replay(), "focus"=>m.observe_running_scope(None),
+                "return"=>m.observe_running_scope(Some(owner.clone())),
+                "mode"=>{let mut cfg=m.config.clone();cfg.mode=RecordingMode::Manual;m.update_config(cfg).unwrap();},
+                "cancel"=>m.stop_background_capture(),
+                "expiry"=>{m.covered.as_mut().unwrap().expires=Instant::now();m.observe_covered_scope(&owner);},
+                _=>{match boundary {"account"=>foreign.account+=1,"launch"=>foreign.session+=1,
+                    "output"=>foreign.output.push_str("2"),_=>foreign.app_id+=1,}
+                    assert_eq!(m.covered_replay_offer_ms(&foreign),None);
+                    assert!(m.save_covered_replay_scoped(&foreign,30).is_err());m.observe_covered_scope(&foreign);}
+            }
+            assert_eq!(m.covered_replay_offer_ms(&owner),None,"{boundary}");
+            assert!(m.save_covered_replay_scoped(&owner,30).is_err(),"{boundary}");
+            assert_eq!(l.state.lock().unwrap().readers,0);
+            assert!(m.async_save.lock().unwrap().scoped_pending.is_empty());
+        }
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w50_cover_offer_keeps_preexisting_eligible_job_without_minting_a_second_one() {
+        let tmp=tempfile::tempdir().unwrap();let (mut m,owner,l,_)=w50_cover_setup(tmp.path(),Some(b"part"));
+        for i in 26..=300 {l.note_source_frame(Instant::now(),1_000_000+i*100_000_000).unwrap();
+            if i%20==0 {closed(&l,i/20-1,(i-20)*100,i*100);}}
+        let read=l.admit(DEFAULT_CLIP_DURATION_SECS).unwrap();assert_eq!(read.wait_closed().unwrap().len(),15);
+        let permit=PublicationPermit::new();
+        {
+            let mut jobs=m.async_save.lock().unwrap();jobs.in_flight=1;
+            jobs.scoped_pending.insert(123,owner.clone());jobs.save_permits.insert(123,permit.clone());
+            jobs.replay_reads.insert(123,read.ticket.as_ref().unwrap().clone());
+        }
+        m.fence_replay_offer_for_cover(&owner);
+        assert_eq!(m.covered_replay_scope(),Some(&owner));assert!(permit.valid());
+        assert_eq!(m.covered_replay_offer_ms(&owner),None);
+        assert!(m.save_covered_replay_scoped(&owner,30).is_err());
+        assert_eq!(m.async_save.lock().unwrap().in_flight,1);
+        m.clear_sealed_replay();assert!(!permit.valid());
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w50_cover_offer_single_explicit_press_uses_one_actual_job_receipt() {
+        let ffmpeg=find_executable_in_path("ffmpeg").expect("B4 needs ffmpeg");
+        assert!(find_executable_in_path("ffprobe").is_some(),"B4 needs ffprobe");
+        let root=tempfile::tempdir().unwrap();let fixture=root.path().join("public-synthetic.ts");
+        assert!(media_command(&ffmpeg).args(["-nostdin","-v","error","-f","lavfi","-i",
+            "color=c=blue:s=32x32:r=10:d=2","-an","-c:v","mpeg2video","-bf","0","-g","10",
+            "-muxdelay","0","-muxpreload","0","-f","mpegts"]).arg(&fixture).status().unwrap().success());
+        for good in [true,false] {
+            let sub=root.path().join(if good{"closed"}else{"invalid"});
+            let data=if good{fs::read(&fixture).unwrap()}else{b"not a media segment".to_vec()};
+            let (mut m,owner,_,_)=w50_cover_setup(&sub,Some(&data));
+            m.backend_override.as_mut().unwrap().recorder=Some(RecorderBackend::NativeGameCaptureFfmpeg{
+                ffmpeg:ffmpeg.clone(),encoder:VideoEncoder::Mpeg4});
+            m.fence_replay_offer_for_cover(&owner);m.observe_covered_scope(&owner);
+            assert_eq!(m.covered_replay_offer_ms(&owner),Some(2000));
+            assert!(m.save_covered_replay_scoped(&owner,0).is_err());
+            let admission=m.save_covered_replay_scoped(&owner,30).unwrap();
+            assert_eq!(admission.scope,owner);assert_ne!(admission.job_id,0);
+            assert_eq!(m.covered_replay_offer_ms(&owner),None);
+            assert!(m.save_covered_replay_scoped(&owner,30).is_err());
+            m.wait_for_save_for_test(Duration::from_secs(22));
+            let receipt=m.save_receipt(&owner,admission.job_id).expect("the original job must finish");
+            assert_eq!(receipt.scope.as_ref(),Some(&owner));assert_eq!(receipt.result.is_ok(),good,"{receipt:?}");
+            if good {
+                let asset=m.published_asset(owner.account,admission.job_id).expect("verified owner asset");
+                assert_eq!(receipt.result.unwrap(),asset.path);assert_eq!(Some(asset.path),receipt.expected_path);
+            } else {assert!(m.published_asset(owner.account,admission.job_id).is_none());}
         }
     }
 
