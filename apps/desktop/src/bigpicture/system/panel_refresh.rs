@@ -697,12 +697,38 @@ pub(super) fn unique_active_sway_output<'a>(outputs: &'a [Value], name: &str) ->
 fn parse_sway_get_outputs_mhz(raw: &str, output_name: &str) -> Option<u32> {
     let root: Value = serde_json::from_str(raw).ok()?;
     let out = unique_active_sway_output(root.as_array()?, output_name)?;
-    let mode = out["current_mode"].as_object()?;
-    if output_name == ODIN3_SWAY_OUTPUT &&
-        (mode.get("width")?.as_u64()? != u64::from(ODIN3_NATIVE_WIDTH)
-        || mode.get("height")?.as_u64()? != u64::from(ODIN3_NATIVE_HEIGHT)) { return None; }
+    sway_mode_mhz(&out["current_mode"], output_name)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn sway_mode_mhz(mode: &Value, output_name: &str) -> Option<u32> {
+    let mode = mode.as_object()?;
+    if output_name == ODIN3_SWAY_OUTPUT
+        && (mode.get("width")?.as_u64()? != u64::from(ODIN3_NATIVE_WIDTH)
+            || mode.get("height")?.as_u64()? != u64::from(ODIN3_NATIVE_HEIGHT))
+    {
+        return None;
+    }
     let mhz = u32::try_from(mode.get("refresh")?.as_u64()?).ok()?;
     OdinRefreshRate::from_mhz(mhz).map(|_| mhz)
+}
+
+/// Read-only native timing witness from this same compositor observation.
+/// An advertised roster, when present, may contradict a retained current
+/// mode while the output topology is settling. Match exact mHz, not labels.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn observed_native_panel_mhz(outputs: &Value) -> Option<u32> {
+    let panel = unique_active_sway_output(outputs.as_array()?, ODIN3_SWAY_OUTPUT)?;
+    let current = sway_mode_mhz(&panel["current_mode"], ODIN3_SWAY_OUTPUT)?;
+    if let Some(modes) = panel.get("modes")
+        && !modes
+            .as_array()?
+            .iter()
+            .any(|mode| sway_mode_mhz(mode, ODIN3_SWAY_OUTPUT) == Some(current))
+    {
+        return None;
+    }
+    Some(current)
 }
 
 /// Strip ANSI CSI escape sequences (`\x1b[...m`) emitted by `kscreen-doctor -o`.
@@ -1222,7 +1248,8 @@ impl BoundRefresh {
         let path = self.path.as_ref()?;
         let out = build_sway_get_outputs_command(&resolve_swaymsg_bin(), Some(path)).output().ok()?;
         if !out.status.success() { return None; }
-        let mhz = parse_sway_get_outputs_mhz(std::str::from_utf8(&out.stdout).ok()?, ODIN3_SWAY_OUTPUT)?;
+        let outputs = serde_json::from_slice(&out.stdout).ok()?;
+        let mhz = observed_native_panel_mhz(&outputs)?;
         self.valid().then_some(mhz)
     }
     fn probe(&self) -> Option<OdinRefreshRate> {
@@ -1672,6 +1699,37 @@ mod tests {
             invalid["power"] = power;
             assert_eq!(parse(serde_json::json!([invalid])), None);
         }
+    }
+
+    #[test]
+    fn w52_read_only_panel_timing_uses_the_exact_current_native_roster() {
+        use serde_json::json;
+        let panel = json!({"name":"DSI-1","active":true,"power":true,
+            "current_mode":{"width":1080,"height":1920,"refresh":59940},
+            "modes":[{"width":1080,"height":1920,"refresh":120000},
+                     {"width":1080,"height":1920,"refresh":59940}]});
+        let tv = json!({"name":"DP-1","active":true,
+            "current_mode":{"width":1080,"height":1920,"refresh":120000}});
+        assert_eq!(observed_native_panel_mhz(&json!([tv, panel])), Some(59940));
+        assert_eq!(observed_native_panel_mhz(&json!([panel])), Some(59940));
+        assert_eq!(observed_native_panel_mhz(&json!([tv])), None);
+        assert_eq!(
+            observed_native_panel_mhz(&json!([panel, {"name":"DSI-1","active":false}])),
+            None
+        );
+        for modes in [
+            json!([{"width":1080,"height":1920,"refresh":60000}]),
+            json!([{"width":1920,"height":1080,"refresh":59940}]),
+            json!([]),
+            Value::Null,
+        ] {
+            let mut stale = panel.clone();
+            stale["modes"] = modes;
+            assert_eq!(observed_native_panel_mhz(&json!([tv, stale])), None);
+        }
+        let mut dark = panel;
+        dark["power"] = Value::Bool(false);
+        assert_eq!(observed_native_panel_mhz(&json!([dark])), None);
     }
 
     #[test]
