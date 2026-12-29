@@ -2293,14 +2293,58 @@ fn w48_storage_date_requires_current_owner_and_exact_copy_without_future_or_ambi
     assert_eq!(copy_played_date(&cached,&root,&[&game,&changed],true,Some(2000)),None);
 }
 
-// Only already-observed, current-owner exact-copy dates are available to
-// either renderer. No new manifest query is made for the first screen.
-fn storage_played_dates(f: &Frame, entry: &StorageEntry, current: StorageCardScope)
-    -> std::collections::BTreeMap<model::AppId, u64>
+#[derive(Clone, Copy)]
+enum PlayedPhase { First, Ready, Retained }
+
+// Reuse the scope/receipt already admitted by update_storage_probe in this
+// frame. No new mount sample, disk scan, or date query is permitted here.
+fn played_receipt_current(
+    scan: &StorageProbe, current: StorageCardScope, volume: &storage_details::VolumeKey,
+    phase: PlayedPhase, now: Instant,
+) -> bool {
+    let scope = &scan.scope;
+    if scope.demo || current.owner == 0 || current.login == 0 || current.inventory == 0
+        || scope.owner != current.owner || scope.session_owner != Some(current.owner)
+        || scope.login != current.login || scope.inventory_rev != current.inventory
+        || scope.visit != current.visit || scope.mounts.is_none()
+        || scope.libraries.iter().filter(|(root, _)| root == &volume.root).count() != 1
+        || now.checked_duration_since(volume.receipt).is_none_or(|age| age > STORAGE_DETAILS_MAX_AGE)
+    {
+        return false;
+    }
+    let matches = |observed: &RetainedVolume| observed.receipt == volume.receipt
+        && observed.identities.get(&volume.root) == Some(&volume.mount);
+    match phase {
+        PlayedPhase::First => first_scope_eligible(scope) && scan.retained.is_none()
+            && matches!(&scan.phase, ProbePhase::Idle | ProbePhase::Scanning(_))
+            && scan.first.visible(now).is_some_and(matches),
+        PlayedPhase::Ready => scan.ticket == volume.receipt
+            && matches!(&scan.phase, ProbePhase::Ready { identities, .. }
+                if identities.get(&volume.root) == Some(&volume.mount)),
+        // Ordinary same-scope refresh may keep the current readout within
+        // its original age bound, but it cannot resurrect an expired date.
+        PlayedPhase::Retained => matches!(&scan.phase, ProbePhase::Idle | ProbePhase::Scanning(_))
+            && scan.retained.as_ref().is_some_and(matches),
+    }
+}
+
+// The *same map* determines ranked order and dates shown on both types of
+// cards; nothing is cached or emitted under another owner or copy.
+fn storage_played_dates(bp: &BigPicture, f: &Frame, ctx: &egui::Context, entry: &StorageEntry,
+    volume: Option<&storage_details::VolumeKey>, phase: PlayedPhase) -> storage_top_apps::PlayedDates
 {
+    if !bp.is_steam_skin() || f.app.demo { return Default::default(); }
+    let Some(volume) = volume.filter(|v| v.root == entry.path) else { return Default::default(); };
+    let current = StorageCardScope::current(bp, f, ctx);
+    let witnessed = storage_probe_state(ctx).is_some_and(|state| {
+        let scan = state.lock().unwrap_or_else(|e| e.into_inner());
+        played_receipt_current(&scan, current, volume, phase, Instant::now())
+    });
+    if !witnessed { return Default::default(); }
     let local_usage_owner = f.app.local.accounts.iter().find(|a| a.most_recent)
         .or(f.app.local.accounts.first()).map(|a| a.steam_id);
-    let matching_owner = current.login != 0 && crate::offline_ui::session_owner(&f.app.state)
+    let matching_owner = current.login != 0 && current.login == f.app.state.launch_epoch
+        && current.inventory == f.app.local_rev && crate::offline_ui::session_owner(&f.app.state)
         .is_some_and(|owner| Some(owner) == local_usage_owner && owner == current.owner);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|t| t.as_secs());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2321,11 +2365,10 @@ fn storage_played_dates(f: &Frame, entry: &StorageEntry, current: StorageCardSco
 }
 
 fn publish_storage_first_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
-    entry: &StorageEntry, cards: Vec<storage_details::StorageFirstCard>)
+    cards: Vec<storage_details::StorageFirstCard>, dates: &storage_top_apps::PlayedDates)
 {
     if !bp.is_steam_skin() || f.app.demo { return; }
     let current = StorageCardScope::current(bp, f, ctx);
-    let dates = storage_played_dates(f, entry, current);
     let mut map = std::collections::BTreeMap::new();
     for mut card in cards {
         card.observe_played(dates.get(&card.app_id).copied());
@@ -2336,12 +2379,11 @@ fn publish_storage_first_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
 
 fn publish_storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     entry: &StorageEntry, selected: &storage_details::ReadOnlyLibrarySelection, rows: &[Row],
-    titles: storage_top_apps::VolumeTitles<'_>)
+    titles: storage_top_apps::VolumeTitles<'_>, dates: &storage_top_apps::PlayedDates)
 {
     if !bp.is_steam_skin() || f.app.demo || selected.volume().is_none() { return; }
     // Still the same Ready scan; first-screen readouts use a separate cache.
     let current = StorageCardScope::current(bp, f, ctx);
-    let dates = storage_played_dates(f, entry, current);
     let mut cards = std::collections::HashMap::new();
     for row in rows {
         let Row::Button { act: Act::InspectStorageCopy(copy), .. } = row else { continue };
@@ -2807,8 +2849,9 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
         return;
     }
     let titles = storage_top_apps::VolumeTitles::current(&f.app.state, bp.is_steam_skin() && !f.app.demo);
-    let cards = storage_details::append_first_observed_rows(out, ctx, selected, &entries[*index], bp.is_steam_skin(), titles);
-    publish_storage_first_cards(bp, f, ctx, &entries[*index], cards);
+    let played = storage_played_dates(bp, f, ctx, &entries[*index], Some(selected), PlayedPhase::First);
+    let cards = storage_details::append_first_observed_rows(out, ctx, selected, &entries[*index], bp.is_steam_skin(), titles, &played);
+    publish_storage_first_cards(bp, f, ctx, cards, &played);
 }
 
 fn accounted_volume_title(label: &str, row: Option<&AccountedVolume>) -> String {
@@ -2901,12 +2944,14 @@ fn append_storage_volume(
         storage_media_rows(bp, f, ctx, &selected)
     } else { Vec::new() };
     let titles = storage_top_apps::VolumeTitles::current(&f.app.state, bp.is_steam_skin() && !f.app.demo);
+    let played = storage_played_dates(bp, f, ctx, entry, key.as_ref(),
+        if retained.is_some() { PlayedPhase::Retained } else { PlayedPhase::Ready });
     let valid = if retained.is_some() {
         storage_details::append_retained_rows(out, ctx, &selected, snapshot,
-            |copy| Act::InspectStorageCopy(copy.clone()), titles)
+            |copy| Act::InspectStorageCopy(copy.clone()), titles, &played)
     } else {
         storage_details::append_measured_rows(out, ctx, &selected, snapshot, &media,
-            |copy| Act::InspectStorageCopy(copy.clone()), titles)
+            |copy| Act::InspectStorageCopy(copy.clone()), titles, &played)
     };
     if !valid {
         if retained.is_some() { out.push(unavailable_install_drive(t!("Scanning…"), t!("Scanning…").into())); }
@@ -2915,7 +2960,7 @@ fn append_storage_volume(
     }
     let drive_label = entry.mount_summary.kind.label(locale);
     if bp.is_steam_skin() {
-        publish_storage_copy_cards(bp, f, ctx, entry, &selected, out, titles);
+        publish_storage_copy_cards(bp, f, ctx, entry, &selected, out, titles, &played);
         if retained.is_some() {
             for action in StorageMediaAction::BROWSE {
                 out.push(Row::Info { label: action.label().into(), value: t!("Scanning…").into() });
@@ -6359,6 +6404,57 @@ mod volume_snapshot_tests {
         assert_eq!(sampled_volume(&old, receipt + Duration::from_nanos(1), &old_b), None);
         let remounted = storage_details::VolumeKey { mount: after[&b].clone(), ..old_b };
         assert_eq!(sampled_volume(&old, receipt, &remounted), None);
+    }
+
+    #[test]
+    fn w52_played_dates_accept_only_current_phase_owner_login_inventory_and_exact_mount() {
+        let now = Instant::now();
+        let root = PathBuf::from("/fixture/recent");
+        let scope = ScanScope { visit: 1, owner: 7, login: 2, session_owner: Some(7), demo: false,
+            inventory_rev: 3, libraries: vec![(root.clone(), Default::default())],
+            mounts: Some(Arc::from("fixture mount")) };
+        let mount = sample_mount_fixture(&root, 4, "fixture mount");
+        let identities = VolumeIdentities::from([(root.clone(), mount.clone())]);
+        let key = storage_details::VolumeKey { root: root.clone(), mount, receipt: now };
+        let current = StorageCardScope { viewport: egui::ViewportId::ROOT, frame: 1, pass: 1,
+            visit: scope.visit, owner: scope.owner, login: scope.login, inventory: scope.inventory_rev };
+        let mut scan = StorageProbe { scope: scope.clone(), ticket: now, retained: None,
+            first: FirstVolumeProbe::new(now), phase: ProbePhase::Ready { cache_size: None,
+                identities: identities.clone(), installable: Default::default(), readouts: Default::default() } };
+        assert!(played_receipt_current(&scan, current, &key, PlayedPhase::Ready, now));
+        for stale in [
+            StorageCardScope { owner: 8, ..current },
+            StorageCardScope { login: 0, ..current },
+            StorageCardScope { login: 9, ..current },
+            StorageCardScope { inventory: 4, ..current },
+            StorageCardScope { visit: 3, ..current },
+        ] {
+            assert!(!played_receipt_current(&scan, stale, &key, PlayedPhase::Ready, now));
+        }
+        let new_mount = storage_details::VolumeKey {
+            mount: sample_mount_fixture(&root, 5, "fixture mount"), ..key.clone() };
+        assert!(!played_receipt_current(&scan, current, &new_mount, PlayedPhase::Ready, now));
+        let future = storage_details::VolumeKey { receipt: now + Duration::from_secs(1), ..key.clone() };
+        assert!(!played_receipt_current(&scan, current, &future, PlayedPhase::Ready, now));
+        assert!(!played_receipt_current(&scan, current, &key, PlayedPhase::Ready,
+            now + STORAGE_DETAILS_MAX_AGE + Duration::from_nanos(1)));
+        assert!(!played_receipt_current(&scan, current, &key, PlayedPhase::First, now));
+        scan.scope.session_owner = None;
+        assert!(!played_receipt_current(&scan, current, &key, PlayedPhase::Ready, now));
+        scan.scope = scope.clone();
+        let observed = RetainedVolume { receipt: now, entries: Arc::new(vec![entry(&root)]),
+            identities, readouts: Default::default() };
+        scan.phase = ProbePhase::Idle;
+        scan.first.phase = FirstVolumePhase::Ready(observed.clone());
+        assert!(played_receipt_current(&scan, current, &key, PlayedPhase::First, now));
+        assert!(!played_receipt_current(&scan, current, &key, PlayedPhase::First, now + STORAGE_REFRESH_AGE));
+        scan.retained = Some(observed);
+        assert!(!played_receipt_current(&scan, current, &key, PlayedPhase::First, now));
+        assert!(played_receipt_current(&scan, current, &key, PlayedPhase::Retained, now + STORAGE_REFRESH_AGE));
+        assert!(!played_receipt_current(&scan, current, &key, PlayedPhase::Retained,
+            now + STORAGE_DETAILS_MAX_AGE + Duration::from_nanos(1)));
+        scan.scope.login += 1;
+        assert!(!played_receipt_current(&scan, current, &key, PlayedPhase::Retained, now + STORAGE_REFRESH_AGE));
     }
 
     #[test]
