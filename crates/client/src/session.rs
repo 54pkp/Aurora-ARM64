@@ -6339,12 +6339,16 @@ impl ActiveFrozenDlc {
 struct InspectionEpoch {
     live: std::sync::Arc<std::sync::Mutex<Option<(SteamId, u64, u64)>>>,
     latest_current_config: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    // A lifetime, not a reusable numeric identity. Only the active actor owns
+    // the strong witness, under the same lock used to admit and publish.
+    current_lifetime: std::sync::Mutex<std::sync::Arc<()>>,
 }
 
 impl InspectionEpoch {
     fn activate(&self, owner: SteamId, epoch: u64, generation: u64) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         if *live != Some((owner, epoch, generation)) {
+            *self.current_lifetime.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
             if let Some((old_owner, old_epoch, old_generation)) = live.take() {
                 crate::input_config::retire_inspections(old_owner, old_epoch, old_generation);
             }
@@ -6355,6 +6359,7 @@ impl InspectionEpoch {
     fn retire(&self) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((owner, epoch, generation)) = live.take() {
+            *self.current_lifetime.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
             crate::input_config::retire_inspections(owner, epoch, generation);
         }
     }
@@ -6362,9 +6367,11 @@ impl InspectionEpoch {
 
 // Keep rank updates and final replies under the existing login/transport
 // scope lock so a replacement cannot interleave with publishing an old preview.
+#[derive(Clone)]
 struct CurrentControllerGuard {
     live: std::sync::Arc<std::sync::Mutex<Option<(SteamId, u64, u64)>>>,
     latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    lifetime: std::sync::Weak<()>,
     scope: (SteamId, u64, u64),
     order: u64,
 }
@@ -6377,6 +6384,7 @@ impl InspectionEpoch {
         }
         Some(CurrentControllerGuard {
             live: self.live.clone(), latest: self.latest_current_config.clone(), scope, order,
+            lifetime: std::sync::Arc::downgrade(&*self.current_lifetime.lock().unwrap_or_else(|p| p.into_inner())),
         })
     }
 }
@@ -6384,7 +6392,7 @@ impl InspectionEpoch {
 impl CurrentControllerGuard {
     fn read<R>(&self, f: impl FnOnce(bool) -> R) -> R {
         let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        f(*live == Some(self.scope) && self.latest.load(std::sync::atomic::Ordering::Relaxed) == self.order)
+        f(*live == Some(self.scope) && self.lifetime.strong_count() > 0 && self.latest.load(std::sync::atomic::Ordering::Relaxed) == self.order)
     }
 }
 
@@ -6401,6 +6409,9 @@ fn w52_current_controller_guard_retires_on_replacement_and_transport_loss() {
     assert!(newer.read(|live| live));
     assert!(epoch.claim_current_controller(first, 2).is_none());
     epoch.retire();
+    assert!(!newer.read(|live| live));
+    // Re-activating an identical visible tuple cannot resurrect an old lease.
+    epoch.activate(first.0, first.1, first.2);
     assert!(!newer.read(|live| live));
     let next = (owner, 22, 1);
     epoch.activate(next.0, next.1, next.2);
@@ -10386,28 +10397,33 @@ async fn online(
                     });
                 }
                 Some(Command::InspectCurrentControllerConfig { lookup }) => {
+                    use crate::CurrentReadError as E;
                     let Some(reply) = lookup.take_reply() else { continue; };
                     if reply.is_closed() { continue; }
                     let scope = (st.me, st.launch_epoch, st.generation);
-                    if !lookup.admits(scope.0, scope.1) || st.link != Link::Online
-                        || st.account == "demo" || !st.conn.is_logged_on() || st.conn.steam_id() != scope.0 {
-                        let _ = reply.send(Err("Current controller lookup requires the original online session"));
-                        continue;
-                    }
+                    let denied = if !lookup.intent_live() || !lookup.admits(scope.0, scope.1) { Some(E::Revoked) }
+                        else if st.link != Link::Online || st.conn.is_closed() || !st.conn.is_logged_on() { Some(E::Offline) }
+                        else if st.account == "demo" || st.conn.steam_id() != scope.0 { Some(E::WrongOwner) } else { None };
+                    if let Some(e) = denied { reply.finish(Err(e)); continue; }
                     st.inspection_epoch.activate(scope.0, scope.1, scope.2);
                     let Some(guard) = st.inspection_epoch.claim_current_controller(scope, lookup.order()) else {
-                        let _ = reply.send(Err("Current controller request was replaced"));
-                        continue;
+                        reply.finish(Err(E::Revoked)); continue;
                     };
                     let conn = st.conn.clone();
+                    let (read_guard, original) = (guard.clone(), conn.clone());
+                    if !lookup.bind_transport(move || read_guard.read(|live| live) && !original.is_closed()
+                        && original.is_logged_on() && original.steam_id() == scope.0) {
+                        reply.finish(Err(E::Revoked)); continue;
+                    }
                     tokio::spawn(async move {
-                        let current = || !reply.is_closed() && guard.read(|live| live);
-                        let result = crate::input_config::community::inspect_current_controller(&conn, lookup, current).await;
+                        let authority = lookup.clone();
+                        let current = || !reply.is_closed() && authority.live();
+                        let result = crate::input_config::community::read_current_controller(&conn, lookup, current).await;
                         guard.read(|live| {
-                            let result = if live && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == scope.0 {
-                                result
-                            } else { Err("Current controller request was retired") };
-                            let _ = reply.send(result);
+                            // Do not re-enter the scope lock through authority.live().
+                            let current = live && authority.intent_live() && !conn.is_closed()
+                                && conn.is_logged_on() && conn.steam_id() == scope.0;
+                            reply.finish(if current { result } else { Err(E::Revoked) });
                         });
                     });
                 }
