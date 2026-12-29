@@ -1395,6 +1395,32 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
         ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| !a.is_unspecified())
     }
 
+    // Only IP4.ADDRESS uses this ranking; DNS and gateway still have their
+    // own validation. A useful local address is not a connectivity result.
+    fn ipv4_host_rank(value: &str) -> Option<u8> {
+        let (literal, prefix) = if let Some((literal, bits)) = value.split_once('/') {
+            if !bits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (literal, Some(bits.parse::<u8>().ok().filter(|&bits| bits <= 32)?))
+        } else {
+            (value, None)
+        };
+        let ip = literal.parse::<std::net::Ipv4Addr>().ok()?;
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+            return None;
+        }
+        // A prefix can establish a directed broadcast; /31 and /32 have no
+        // such host slot. Do not infer a subnet from a bare address.
+        if let Some(bits @ 0..=30) = prefix {
+            let host_mask = u32::MAX >> bits;
+            if u32::from(ip) & host_mask == host_mask {
+                return None;
+            }
+        }
+        Some(u8::from(!ip.is_link_local()))
+    }
+
     fn ipv6(value: &str, device: &str) -> Option<std::net::Ipv6Addr> {
         let (literal, zone) = value.split_once('%').map_or((value, None), |(ip, zone)| (ip, Some(zone)));
         let address = literal.parse::<std::net::Ipv6Addr>().ok()?;
@@ -1478,11 +1504,12 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
                     value.to_owned()
                 };
             }
-            _ if indexed(key, "IP4.ADDRESS")
-                && row.detail.ip4_address.is_empty()
-                && ipv4(value, true) =>
-            {
-                row.detail.ip4_address = value.to_owned();
+            _ if indexed(key, "IP4.ADDRESS") => {
+                if let Some(rank) = ipv4_host_rank(value)
+                    && ipv4_host_rank(&row.detail.ip4_address).is_none_or(|old| rank > old)
+                {
+                    row.detail.ip4_address = value.to_owned();
+                }
             }
             "IP4.GATEWAY" => {
                 row.detail.gateway = if ipv4(value, false) {
@@ -2102,6 +2129,84 @@ IP4.DNS[2]:8.8.8.8
         assert_eq!(detail.ip4_address, "192.168.1.42/24");
         assert_eq!(detail.gateway, "192.168.1.1");
         assert_eq!(detail.dns, vec!["1.1.1.1", "8.8.8.8"]);
+    }
+
+    #[test]
+    fn w52_ipv4_display_prefers_unicast_in_either_order_and_keeps_first_tie() {
+        let interface = concat!(
+            "GENERAL.DEVICE:fixture0\nGENERAL.STATE:100\n",
+            "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/4\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+            "GENERAL.IP4-CONNECTIVITY:1\n",
+        );
+        let local = "169.254.20.8/16";
+        let preferred = "192.0.2.42/24";
+        for (first, second) in [(local, preferred), (preferred, local)] {
+            let fields = format!(
+                "IP4.ADDRESS[1]:{first}\nIP4.ADDRESS[2]:{second}\n\
+                 IP4.ADDRESS[3]:198.51.100.8/24\nIP4.GATEWAY:192.0.2.1\nIP4.DNS[1]:192.0.2.53\n"
+            );
+            let wifi = format!("{interface}GENERAL.TYPE:wifi\n{fields}");
+            let WifiLinkReadback::NoInternet(detail) = parse_nmcli_wifi_readback(&wifi) else {
+                panic!("an address alone must not change reachability");
+            };
+            assert_eq!(detail.ip4_address, preferred);
+            assert_eq!(detail.gateway, "192.0.2.1");
+            assert_eq!(detail.dns, ["192.0.2.53"]);
+
+            let wired = format!("{interface}GENERAL.TYPE:ethernet\n{fields}");
+            let samples = ethernet_samples(&wired).expect("current wired record");
+            let [sample] = samples.as_slice() else { panic!("expected one wired sample") };
+            assert_eq!(sample.routes.ipv4, preferred);
+            assert_eq!(sample.routes.gateway4, "192.0.2.1");
+            assert_eq!(sample.routes.dns, ["192.0.2.53"]);
+        }
+    }
+
+    #[test]
+    fn w52_ipv4_display_preserves_single_address_and_first_link_local() {
+        let base = "GENERAL.DEVICE:wlan-fixture\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n";
+        for addr in ["192.0.2.31/24", "192.0.2.1/31", "192.0.2.255/32", "192.0.2.255"] {
+            let raw = format!("{base}IP4.ADDRESS[1]:{addr}\n");
+            assert_eq!(parse_nmcli_device_detail(&raw).unwrap().ip4_address, addr);
+        }
+        let local = format!("{base}IP4.ADDRESS[1]:169.254.2.9/16\nIP4.ADDRESS[2]:169.254.2.8/16\n");
+        assert_eq!(parse_nmcli_device_detail(&local).unwrap().ip4_address, "169.254.2.9/16");
+    }
+
+    #[test]
+    fn w52_ipv4_display_ignores_bad_hosts_and_bad_cidr() {
+        let base = "GENERAL.DEVICE:wlan-fixture\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n";
+        for bad in [
+            "0.0.0.0/0",
+            "127.8.0.1/8",
+            "239.0.0.1/24",
+            "255.255.255.255",
+            "192.0.2.127/25",
+            "192.0.2.42/33",
+            "192.0.2.42/+24",
+            "192.0.2.42/24/1",
+            "192.0.2.42/",
+            "192.0.2.256/24",
+        ] {
+            let raw = format!("{base}IP4.ADDRESS[1]:{bad}\n");
+            assert!(parse_nmcli_device_detail(&raw).unwrap().ip4_address.is_empty(), "{bad}");
+            let with_local = format!("{raw}IP4.ADDRESS[2]:169.254.8.9/16\n");
+            assert_eq!(parse_nmcli_device_detail(&with_local).unwrap().ip4_address, "169.254.8.9/16");
+        }
+    }
+
+    #[test]
+    fn w52_ipv4_display_never_ranks_an_address_from_a_retired_activation() {
+        let old = concat!(
+            "GENERAL.DEVICE:wlan-fixture\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/8\n",
+            "IP4.ADDRESS[1]:192.0.2.42/24\n",
+        );
+        let changed = format!("{old}GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n");
+        assert!(parse_nmcli_device_detail(&changed).unwrap().ip4_address.is_empty());
+        let with_local = format!("{changed}IP4.ADDRESS[1]:169.254.6.7/16\n");
+        assert_eq!(parse_nmcli_device_detail(&with_local).unwrap().ip4_address, "169.254.6.7/16");
     }
 
     #[test]
