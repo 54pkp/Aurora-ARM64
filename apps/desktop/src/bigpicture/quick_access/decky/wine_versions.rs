@@ -110,6 +110,21 @@ impl PendingRead {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteNotice {
+    Saved,
+    Unconfirmed,
+}
+
+impl WriteNotice {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Saved => t!("Saved"),
+            Self::Unconfirmed => t!("Wine version was not confirmed. Check the current selection."),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Picker {
     target: Option<Target>,
@@ -118,7 +133,8 @@ pub(super) struct Picker {
     snapshot: Option<WineVersionSnapshot>,
     custom_wrapper: Option<bool>,
     pending: Option<PendingRead>,
-    notice: Option<&'static str>,
+    read_failed: bool,
+    write_notice: Option<WriteNotice>,
     // An egui pointer release or controller A from one visit/read must never
     // activate a newly painted row with the same AppID and text.
     generation: u64,
@@ -215,13 +231,45 @@ impl Picker {
         None
     }
 
-    fn refresh(&mut self, f: &mut Frame<'_>, ctx: &egui::Context, app: u32) {
+    fn begin_read(&mut self, pending: PendingRead) {
         self.generation = self.generation.wrapping_add(1);
         self.focus_body = true;
         self.snapshot = None;
+        self.read_failed = false;
+        // A fresh read cannot prove what happened to the previous write.
+        // In particular, a failed save can be a failed readback after persistence.
+        if self.write_notice == Some(WriteNotice::Saved) {
+            self.write_notice = None;
+        }
+        self.pending = Some(pending);
+    }
+
+    fn poll_read(&mut self, now: Instant) -> Option<Duration> {
+        let pending = self.pending.as_ref()?;
+        match pending.poll_at(now) {
+            Ok(Ok(snapshot)) => {
+                self.pending = None;
+                self.snapshot = Some(snapshot);
+            }
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                self.pending = None;
+                self.read_failed = true;
+            }
+            Err(TryRecvError::Empty) => {
+                let elapsed = now.saturating_duration_since(pending.started);
+                return Some(READ_TIMEOUT.saturating_sub(elapsed));
+            }
+        }
+        None
+    }
+
+    fn refresh(&mut self, f: &mut Frame<'_>, ctx: &egui::Context, app: u32) {
         self.custom_wrapper = self.target.as_ref().and_then(|target| custom_wrapper(f, target));
         let (tx, rx) = mpsc::channel();
-        self.pending = Some(PendingRead { rx, started: Instant::now() });
+        self.begin_read(PendingRead {
+            rx,
+            started: Instant::now(),
+        });
         let ctx = ctx.clone();
         let _reader = f.app._rt.spawn_blocking(move || {
             if tx.send(wine_version_snapshot(app)).is_ok() {
@@ -292,27 +340,17 @@ impl Picker {
         }
         rows.heading(t!("Wine version"));
         rows.note(&name);
-        if let Some(pending) = &self.pending {
-            let now = Instant::now();
-            let elapsed = now.saturating_duration_since(pending.started);
-            match pending.poll_at(now) {
-                Ok(Ok(snapshot)) => {
-                    self.pending = None;
-                    self.snapshot = Some(snapshot);
-                }
-                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    self.notice = Some(t!("Wine version information is unavailable."));
-                }
-                Err(TryRecvError::Empty) => {
-                    rows.ui.ctx().request_repaint_after(READ_TIMEOUT.saturating_sub(elapsed));
-                    rows.note(t!("Loading…"));
-                    return true;
-                }
-            }
+        let wait = self.poll_read(Instant::now());
+        if let Some(notice) = self.write_notice {
+            rows.note(notice.text());
         }
-        if let Some(msg) = self.notice {
-            rows.note(msg);
+        if self.read_failed {
+            rows.note(t!("Wine version information is unavailable."));
+        }
+        if let Some(wait) = wait {
+            rows.ui.ctx().request_repaint_after(wait);
+            rows.note(t!("Loading…"));
+            return true;
         }
         if rows.button(
             self.row_id("wine-version-refresh"),
@@ -321,7 +359,6 @@ impl Picker {
             "",
             false,
         ) {
-            self.notice = None;
             self.refresh(f, rows.ui.ctx(), app);
             return true;
         }
@@ -338,7 +375,9 @@ impl Picker {
         ));
         let mut request = None;
         if let Some(saved) = snap.current.as_deref() {
-            if !snap.available.iter().any(|v| !v.is_empty() && v == saved) {
+            if self.write_notice != Some(WriteNotice::Unconfirmed)
+                && !snap.available.iter().any(|v| !v.is_empty() && v == saved)
+            {
                 // A saved constraint is not evidence that the updated carrier
                 // still provides it. Never present it as currently verified.
                 rows.note(t!("Wine version was not confirmed. Check the current selection."));
@@ -414,12 +453,10 @@ impl Picker {
             match set_wine_version_constraint(app, snap, value) {
                 Ok(new) if new.current.as_deref() == value => {
                     self.snapshot = Some(new);
-                    self.notice = Some(t!("Saved"));
+                    self.write_notice = Some(WriteNotice::Saved);
                 }
                 _ => {
-                    self.notice = Some(t!(
-                        "Wine version was not confirmed. Check the current selection."
-                    ));
+                    self.write_notice = Some(WriteNotice::Unconfirmed);
                     self.refresh(f, rows.ui.ctx(), app);
                 }
             }
@@ -499,6 +536,51 @@ mod tests {
         // no success is manufactured from a completion or from timeout.
         assert!(matches!(pending.poll_at(start + READ_TIMEOUT - Duration::from_millis(1)),
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted));
+    }
+
+    #[test]
+    fn w52_wine_picker_keeps_unconfirmed_write_during_refresh_error_and_timeout() {
+        let mut picker = Picker {
+            open: true,
+            write_notice: Some(WriteNotice::Unconfirmed),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        picker.begin_read(PendingRead { rx, started: now });
+        assert_eq!(picker.poll_read(now), Some(READ_TIMEOUT));
+        assert_eq!(picker.write_notice, Some(WriteNotice::Unconfirmed));
+
+        tx.send(Err(std::io::ErrorKind::Interrupted.into())).unwrap();
+        assert_eq!(picker.poll_read(now), None);
+        assert!(picker.read_failed);
+        assert!(picker.snapshot.is_none());
+        assert_eq!(picker.write_notice, Some(WriteNotice::Unconfirmed));
+
+        let (tx, rx) = mpsc::channel();
+        picker.begin_read(PendingRead { rx, started: now });
+        assert!(!picker.read_failed);
+        assert_eq!(picker.poll_read(now + READ_TIMEOUT), None);
+        assert!(picker.read_failed);
+        assert!(tx.send(Err(std::io::ErrorKind::Interrupted.into())).is_err());
+        assert_eq!(picker.write_notice, Some(WriteNotice::Unconfirmed));
+        assert_eq!(picker.input(Press::B, None), Some(true));
+        assert_eq!(picker.write_notice, None);
+        assert!(!picker.read_failed);
+        assert!(picker.return_pending);
+    }
+
+    #[test]
+    fn w52_wine_picker_refresh_does_not_claim_a_previous_save() {
+        let mut picker = Picker {
+            write_notice: Some(WriteNotice::Saved),
+            ..Default::default()
+        };
+        let (_tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        picker.begin_read(PendingRead { rx, started: now });
+        assert_eq!(picker.write_notice, None);
+        assert_eq!(picker.poll_read(now), Some(READ_TIMEOUT));
     }
 
     #[test]
