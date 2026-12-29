@@ -1407,6 +1407,36 @@ impl StorageCardScope {
     }
 }
 type StorageCards = std::sync::Arc<std::collections::HashMap<Id, storage_details::StorageCopyCard>>;
+type StorageFirstCards = std::sync::Arc<std::collections::BTreeMap<String, storage_details::StorageFirstCard>>;
+
+fn storage_first_cards_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w51-storage-first-readout-paint", ctx.viewport_id()))
+}
+
+pub(super) fn storage_first_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> StorageFirstCards {
+    let current = StorageCardScope::current(bp, f, ctx);
+    read_storage_first_cards(ctx, current)
+        .filter(|_| !f.app.demo && bp.is_steam_skin()
+            && bp.page() == Page::Settings && bp.settings.section == STORAGE)
+        .unwrap_or_default()
+}
+
+fn read_storage_first_cards(ctx: &egui::Context, current: StorageCardScope) -> Option<StorageFirstCards> {
+    let key = storage_first_cards_key(ctx);
+    ctx.data(|data| data.get_temp::<(StorageCardScope, StorageFirstCards)>(key))
+        .filter(|(scope, _)| *scope == current).map(|(_, cards)| cards)
+}
+
+fn store_storage_first_cards(ctx: &egui::Context, current: StorageCardScope, cards: StorageFirstCards) {
+    let key = storage_first_cards_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, (current, cards)));
+}
+
+fn clear_storage_first_cards(ctx: &egui::Context) {
+    let key = storage_first_cards_key(ctx);
+    ctx.data_mut(|data| data.remove::<(StorageCardScope, StorageFirstCards)>(key));
+}
+
 fn storage_cards_key(ctx: &egui::Context) -> Id {
     Id::unique(("w48-storage-copy-paint", ctx.viewport_id()))
 }
@@ -1446,7 +1476,12 @@ fn w50_storage_cards_real_context_read_publish_clear_and_scope() {
     let other_key = Id::unique(("w48-storage-copy-paint", egui::ViewportId::from_hash_of("w50-storage-other")));
     assert_ne!(storage_cards_key(&ctx), other_key);
     let cards: StorageCards = Default::default();
+    let first: StorageFirstCards = Default::default();
     clear_storage_cards(&ctx);
+    clear_storage_first_cards(&ctx);
+    assert!(read_storage_first_cards(&ctx, scope).is_none());
+    store_storage_first_cards(&ctx, scope, first.clone());
+    assert!(std::sync::Arc::ptr_eq(&read_storage_first_cards(&ctx, scope).unwrap(), &first));
     assert!(read_storage_cards(&ctx, scope).is_none());
     store_storage_cards(&ctx, scope, cards.clone());
     assert!(std::sync::Arc::ptr_eq(&read_storage_cards(&ctx, scope).unwrap(), &cards));
@@ -1460,7 +1495,11 @@ fn w50_storage_cards_real_context_read_publish_clear_and_scope() {
         StorageCardScope { viewport: egui::ViewportId::from_hash_of("w50-storage-other"), ..scope },
     ] {
         assert!(read_storage_cards(&ctx, stale).is_none());
+        assert!(read_storage_first_cards(&ctx, stale).is_none());
     }
+    clear_storage_first_cards(&ctx);
+    assert!(read_storage_first_cards(&ctx, scope).is_none());
+    assert!(read_storage_cards(&ctx, scope).is_some(), "first/readiness caches are independent");
     let other = StorageCardScope { viewport: egui::ViewportId::from_hash_of("w50-storage-other"), ..scope };
     ctx.data_mut(|data| data.insert_temp(other_key, (other, cards.clone())));
     clear_storage_cards(&ctx);
@@ -1504,13 +1543,11 @@ fn w48_storage_date_requires_current_owner_and_exact_copy_without_future_or_ambi
     assert_eq!(copy_played_date(&cached,&root,&[&game,&changed],true,Some(2000)),None);
 }
 
-fn publish_storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
-    entry: &StorageEntry, selected: &storage_details::ReadOnlyLibrarySelection, rows: &[Row])
+// Only already-observed, current-owner exact-copy dates are available to
+// either renderer. No new manifest query is made for the first screen.
+fn storage_played_dates(f: &Frame, entry: &StorageEntry, current: StorageCardScope)
+    -> std::collections::BTreeMap<model::AppId, u64>
 {
-    if !bp.is_steam_skin() || f.app.demo || selected.volume().is_none() { return; }
-    // This is the same Ready scan from storage_rows/update_storage_probe,
-    // not a fresh mount/manifest read at paint time.
-    let current = StorageCardScope::current(bp,f,ctx);
     let local_usage_owner = f.app.local.accounts.iter().find(|a| a.most_recent)
         .or(f.app.local.accounts.first()).map(|a| a.steam_id);
     let matching_owner = current.login != 0 && crate::offline_ui::session_owner(&f.app.state)
@@ -1526,14 +1563,39 @@ fn publish_storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
             current_games.entry(g.app_id).or_default().push(g);
         }
     }
+    current_games.into_iter().filter_map(|(app_id, games)| {
+        let cached = storage_top_apps::unambiguous_copy(entry, app_id)?;
+        let date = copy_played_date(cached, &entry.path, &games, matching_owner, now)?;
+        Some((app_id, date))
+    }).collect()
+}
+
+fn publish_storage_first_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    entry: &StorageEntry, cards: Vec<storage_details::StorageFirstCard>)
+{
+    if !bp.is_steam_skin() || f.app.demo { return; }
+    let current = StorageCardScope::current(bp, f, ctx);
+    let dates = storage_played_dates(f, entry, current);
+    let mut map = std::collections::BTreeMap::new();
+    for mut card in cards {
+        card.observe_played(dates.get(&card.app_id).copied());
+        map.insert(card.row_key(), card);
+    }
+    store_storage_first_cards(ctx, current, std::sync::Arc::new(map));
+}
+
+fn publish_storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    entry: &StorageEntry, selected: &storage_details::ReadOnlyLibrarySelection, rows: &[Row])
+{
+    if !bp.is_steam_skin() || f.app.demo || selected.volume().is_none() { return; }
+    // Still the same Ready scan; first-screen readouts use a separate cache.
+    let current = StorageCardScope::current(bp, f, ctx);
+    let dates = storage_played_dates(f, entry, current);
     let mut cards = std::collections::HashMap::new();
     for row in rows {
         let Row::Button { act: Act::InspectStorageCopy(copy), .. } = row else { continue };
         if &copy.volume != selected { continue; }
-        let Some(cached) = storage_top_apps::unambiguous_copy(entry,copy.app_id) else { continue };
-        let date = copy_played_date(cached, &entry.path,
-            current_games.get(&copy.app_id).map_or(&[],Vec::as_slice), matching_owner, now);
-        if let Some(card) = storage_details::storage_copy_card(entry, copy, date) {
+        if let Some(card) = storage_details::storage_copy_card(entry, copy, dates.get(&copy.app_id).copied()) {
             cards.insert(copy.row_id(), card);
         }
     }
@@ -1543,6 +1605,7 @@ fn publish_storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
 pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     // Scan transitions or a changed scope never re-use a prior rendered card.
     clear_storage_cards(ctx);
+    clear_storage_first_cards(ctx);
     storage_details::clear_root_capacity(ctx);
     if !bp.settings.storage_prefs_loaded {
         bp.settings.storage_prefs_loaded = true;
@@ -1563,7 +1626,7 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 state.lock().unwrap_or_else(|e| e.into_inner()).first.visible(Instant::now()).cloned()
             });
             if let Some(preview) = preview {
-                append_first_storage_volume(&mut out, bp, ctx, &preview);
+                append_first_storage_volume(&mut out, bp, f, ctx, &preview);
             } else {
                 out.push(Row::Info { label: t!("Library folders").into(), value: t!("Scanning…").into() });
             }
@@ -1804,10 +1867,15 @@ fn append_default_install_drive(
 }
 
 fn first_volume_keys(preview: &RetainedVolume) -> Vec<(usize, storage_details::VolumeKey)> {
+    let mut counts = std::collections::BTreeMap::new();
+    for entry in preview.entries.iter() {
+        *counts.entry(entry.path.as_path()).or_insert(0usize) += 1;
+    }
     volume_keys_from_identities(preview.receipt, &preview.entries, &preview.identities)
+        .into_iter().filter(|(_, key)| counts.get(key.root.as_path()) == Some(&1)).collect()
 }
 
-fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, ctx: &egui::Context,
+fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     preview: &RetainedVolume)
 {
     let locale = hardware_info::DisplayLocale::current();
@@ -1820,7 +1888,10 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, ctx: &egui::
         Some(path.as_str()) == bp.settings.storage_prefs.default_library_path.as_deref());
     let keys = first_volume_keys(preview);
     let Some((index, selected)) = choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), default)
-        else { return };
+        else {
+            out.push(Row::Info { label: t!("Storage volume").into(), value: t!("Scanning…").into() });
+            return;
+        };
     if bp.is_steam_skin() {
         let tabs = keys.iter().map(|(i, key)| storage_details::VolumeTab {
             key: key.clone(), title: options[*i].1.clone(), preferred: default == Some(*i),
@@ -1832,7 +1903,8 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, ctx: &egui::
         out.push(Row::Info { label: t!("Storage volume").into(),
             value: storage_details::volume_caption(&options[*index].1, &entries[*index]) });
     }
-    storage_details::append_first_observed_rows(out, ctx, selected, &entries[*index]);
+    let cards = storage_details::append_first_observed_rows(out, ctx, selected, &entries[*index], bp.is_steam_skin());
+    publish_storage_first_cards(bp, f, ctx, &entries[*index], cards);
 }
 
 fn append_storage_volume(
@@ -2497,7 +2569,7 @@ pub(super) fn choose_storage_tab(
     }
     // First-screen tabs are presentation only. They can move the view, not
     // publish a cache receipt, select a default install drive or authorize a copy.
-    if first_storage_tab_current(bp, f, ctx, &before, &after)
+    if first_storage_view_current(bp, f, ctx, &before, Some(&after))
         || retained_storage_view_current(bp, f, ctx, &before, Some(&after))
     {
         apply_storage_tab_transition(bp, after);
@@ -2521,22 +2593,47 @@ pub(super) fn choose_storage_tab(
     ctx.request_repaint();
 }
 
-fn first_storage_tab_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
-    before: &storage_details::VolumeKey, after: &storage_details::VolumeKey) -> bool
+// The first receipt is presentation-only. Sorting and switching share the
+// exact selected mount/generation/owner/visit fence; neither is an operation.
+fn first_storage_view_matches(scan: &StorageProbe, scope: &ScanScope, now: Instant,
+    current: Option<&storage_details::VolumeKey>, preferred_root: Option<&str>,
+    before: &storage_details::VolumeKey, after: Option<&storage_details::VolumeKey>) -> bool
 {
-    let now = Instant::now();
-    let Some(state) = storage_probe_state(ctx) else { return false };
-    let scan = state.lock().unwrap_or_else(|e| e.into_inner());
-    if !matches!(&scan.phase, ProbePhase::Idle | ProbePhase::Scanning(_))
-        || scan.scope != current_storage_scan_scope(bp, f, ctx, now, true)
+    if scan.scope != *scope || !first_scope_eligible(scope) || scan.retained.is_some()
+        || !matches!(&scan.phase, ProbePhase::Idle | ProbePhase::Scanning(_))
+        || now.checked_duration_since(scan.ticket).is_none_or(|age| age >= SCAN_TIMEOUT)
     { return false; }
     let Some(preview) = scan.first.visible(now) else { return false };
     let keys = first_volume_keys(preview);
-    let default = bp.settings.storage_prefs.default_library_path.as_deref()
-        .and_then(|pref| preview.entries.iter().position(|entry| entry.path.display().to_string() == pref));
-    choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), default)
-        .is_some_and(|(_, current)| current == before)
-        && keys.iter().any(|(_, key)| key == after)
+    let preferred = preferred_root.and_then(|pref|
+        preview.entries.iter().position(|entry| entry.path.display().to_string() == pref));
+    if !selected_volume_matches(&keys, current, preferred, before) { return false; }
+    if let Some(after) = after {
+        return after.receipt == before.receipt && keys.iter().filter(|(_, key)| key == after).count() == 1;
+    }
+    // Pure sort only exists for real recorded base items, and only when
+    // this scope's inventory is allowed to be shown.
+    first_inventory_visible(scope) && keys.iter().find(|(_, key)| key == before)
+        .is_some_and(|(index, _)| !storage_top_apps::first_volume_games(&preview.entries[*index]).is_empty())
+}
+
+fn first_storage_view_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    before: &storage_details::VolumeKey, after: Option<&storage_details::VolumeKey>) -> bool
+{
+    if !storage_details_scope(bp) || bp.settings.storage_detail_parent.is_some()
+        || bp.settings.cache_clearing || f.app.demo { return false; }
+    let now = Instant::now();
+    let scope = current_storage_scan_scope(bp, f, ctx, now, true);
+    let Some(state) = storage_probe_state(ctx) else { return false };
+    let scan = state.lock().unwrap_or_else(|e| e.into_inner());
+    first_storage_view_matches(&scan, &scope, now, bp.settings.storage_volume_view.as_ref(),
+        bp.settings.storage_prefs.default_library_path.as_deref(), before, after)
+}
+
+pub(super) fn storage_first_sort_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    before: &storage_details::VolumeKey) -> bool
+{
+    first_storage_view_current(bp, f, ctx, before, None)
 }
 
 // Only called after the two exact-volume receipt checks above. Change the
@@ -4706,6 +4803,60 @@ mod volume_snapshot_tests {
         ctx.data_mut(|data| data.insert_temp(Id::unique(STORAGE_SCAN), Arc::clone(&state)));
         assert!(!volume_key_observed(&ctx, &a));
         assert!(!volume_key_observed(&ctx, &b));
+    }
+
+    #[test]
+    fn w51_storage_first_switch_sort_is_exact_and_never_admits_copy() {
+        let now = Instant::now();
+        let a = test_volume_key("/fixture/one/Games", 1, now);
+        let b = test_volume_key("/fixture/two/Games", 2, now);
+        let make_entry = |key: &storage_details::VolumeKey| {
+            let mut observed = entry(&key.root);
+            observed.breakdown.library = key.root.clone();
+            observed.breakdown.free_space_bytes = Some(8);
+            observed.free_bytes = Some(8);
+            observed.mount_summary.total_bytes = 100;
+            observed.cached_copies = vec![storage_details::CachedCopy { app_id: 42,
+                name: "Same title".into(), base_bytes: 10, install_dir: key.root.join("fixture") }];
+            observed
+        };
+        let scope = ScanScope { visit: 1, owner: 7, login: 2, session_owner: Some(7), demo: false,
+            inventory_rev: 3, libraries: vec![(a.root.clone(), Default::default()), (b.root.clone(), Default::default())],
+            mounts: Some(Arc::from("fixture mount")) };
+        let identities = VolumeIdentities::from([(a.root.clone(), a.mount.clone()), (b.root.clone(), b.mount.clone())]);
+        let (_deep_tx, deep_rx) = mpsc::channel::<ScanOutput>();
+        let mut scan = StorageProbe { scope: scope.clone(), ticket: now,
+            phase: ProbePhase::Scanning(deep_rx), retained: None,
+            first: FirstVolumeProbe { started: now, phase: FirstVolumePhase::Ready(RetainedVolume {
+                receipt: now, entries: Arc::new(vec![make_entry(&a), make_entry(&b)]), identities,
+            }) } };
+        assert!(first_storage_view_matches(&scan, &scope, now, Some(&a), None, &a, Some(&b)));
+        assert!(first_storage_view_matches(&scan, &scope, now, Some(&b), None, &b, Some(&a)));
+        assert!(first_storage_view_matches(&scan, &scope, now, Some(&b), None, &b, None));
+        assert!(!first_storage_view_matches(&scan, &scope, now, Some(&b), None, &a, None));
+        let replacement = storage_details::VolumeKey { mount: storage_details::MountInstance {
+            inode: 99, ..b.mount.clone() }, ..b.clone() };
+        assert!(!first_storage_view_matches(&scan, &scope, now, Some(&a), None, &a, Some(&replacement)));
+        let new_receipt = storage_details::VolumeKey { receipt: now + Duration::from_millis(1), ..b.clone() };
+        assert!(!first_storage_view_matches(&scan, &scope, now, Some(&a), None, &a, Some(&new_receipt)));
+        assert!(!first_storage_view_matches(&scan, &scope, now + STORAGE_REFRESH_AGE, Some(&a), None, &a, None));
+        for changed in [
+            ScanScope { login: 9, ..scope.clone() },
+            ScanScope { inventory_rev: 9, ..scope.clone() },
+            ScanScope { visit: 9, ..scope.clone() },
+            ScanScope { mounts: Some(Arc::from("replacement")), ..scope.clone() },
+        ] {
+            assert!(!first_storage_view_matches(&scan, &changed, now, Some(&a), None, &a, Some(&b)));
+        }
+        if let FirstVolumePhase::Ready(preview) = &mut scan.first.phase {
+            let mut duplicate = preview.entries.as_ref().clone();
+            duplicate.push(make_entry(&b));
+            preview.entries = Arc::new(duplicate);
+        }
+        assert!(!first_storage_view_matches(&scan, &scope, now, Some(&a), None, &a, Some(&b)));
+        let ctx = egui::Context::default();
+        ctx.data_mut(|data| data.insert_temp(Id::unique(STORAGE_SCAN), Arc::new(Mutex::new(scan))));
+        assert!(!volume_key_observed(&ctx, &a) && !volume_key_observed(&ctx, &b));
     }
 
     #[test]
