@@ -754,6 +754,7 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
     let mut duplicate_serials = std::collections::HashSet::new();
     let mut seen_indices = std::collections::HashSet::new();
     let mut duplicate_indices = std::collections::HashSet::new();
+    let mut auxiliary = std::collections::BTreeMap::new();
     let input_index = |id: &str| id.parse::<u32>().ok().filter(|id| *id != u32::MAX);
 
     for block in split_pactl_blocks(raw, "Sink Input #") {
@@ -784,6 +785,7 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
         let mut serial = None;
         let mut explicit_game = None;
         let mut in_properties = false;
+        let (mut node_name, mut node_group) = (None, None);
 
         for line in block.body.lines() {
             let trimmed = line.trim();
@@ -808,6 +810,8 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
                     match k {
                         "application.name" => app_name = v.to_string(),
                         "media.name" => media_name = v.to_string(),
+                        "node.name" => observe(&mut node_name, Some(v)),
+                        "node.group" => observe(&mut node_group, Some(v)),
                         "application.process.binary" => binary_name = v.to_string(),
                         "application.process.id" => {
                             observe(&mut client_pid, v.parse::<u32>().ok().filter(|id| *id > 0));
@@ -865,7 +869,11 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
                 in_volume = true;
             }
         }
-        let mut observed_volume = (volume_fields == 1
+        // Internal mono playback is a routing stage, not a game or an
+        // independently mutable application. Keep its identity claims for
+        // ambiguity accounting even though it can never publish controls.
+        let internal = mono::auxiliary_outlet(node_name.flatten(), node_group.flatten());
+        let mut observed_volume = (!internal && volume_fields == 1
             && volume_buf.split(|c: char| c.is_whitespace() || c == ',' || c == '/')
                 .filter_map(|token| token.strip_suffix('%'))
                 .all(|pct| pct.parse::<u32>().is_ok()))
@@ -891,6 +899,9 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
 
         let resolved_name = first_non_empty(&[&app_name, &media_name, &binary_name, "Unknown App"]);
         let trusted_pid = secure_pid.map(|pid| pid.unwrap_or(0));
+        if internal {
+            auxiliary.insert(row, trusted_pid.or_else(|| client_pid.flatten()));
+        }
         streams.push(AppAudioStream {
             stream_id: stream_id.to_string(),
             app_name: resolved_name.to_string(),
@@ -905,7 +916,7 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
                     process_pid: secure_pid.unwrap_or_else(|| client_pid.flatten()),
                     secure_pid: trusted_pid.filter(|pid| *pid != 0),
                     observed_gain: observed_volume.is_some(),
-                    observed_mute: muted.flatten(),
+                    observed_mute: muted.flatten().filter(|_| !internal),
                     track_owner: None,
                 }),
             // Keep the legacy data shape for existing consumers; native
@@ -929,6 +940,22 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
             stream.pulse_receipt = None;
             gains.remove(id);
         }
+    }
+    if !auxiliary.is_empty() {
+        // Dropping a normal loopback is presentation-only. Never make a
+        // game/PID candidate newly unique by omitting a competing row; keep
+        // ambiguous entries inert. Index/serial conflicts were handled above.
+        let other_pids: std::collections::BTreeSet<_> = streams.iter().enumerate()
+            .filter(|(i, _)| !auxiliary.contains_key(i))
+            .filter_map(|(_, s)| s.secure_pid.or_else(|| s.pulse_receipt?.process_pid))
+            .collect();
+        let mut i = 0;
+        streams.retain(|s| {
+            let keep = auxiliary.get(&i).is_none_or(|pid| s.app_id.is_some()
+                || s.secure_pid == Some(0) || pid.is_some_and(|pid| other_pids.contains(&pid)));
+            i += 1;
+            keep
+        });
     }
     PulseStreamSample { streams, gains }
 }
@@ -2266,6 +2293,8 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
     }
     let values = serde_json::from_str::<Vec<serde_json::Value>>(raw).ok()?;
     let mut result = Vec::new();
+    let mut auxiliary_indices = std::collections::BTreeSet::new();
+    let mut auxiliary_serials = std::collections::BTreeSet::new();
     for row in values {
         let props = row.get("properties").unwrap_or(&serde_json::Value::Null);
         let name = row["name"].as_str().unwrap_or("");
@@ -2280,6 +2309,11 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
         // Retain unknown rows for presentation. Serial zero will never authorize
         // a write, including when the server exposes an app's name but no volume.
         let serial = props.get("object.serial").and_then(settings_audio_serial).unwrap_or(0);
+        if kind == SettingsAudioKind::Stream && mono::auxiliary_outlet(prop("node.name"), prop("node.group")) {
+            auxiliary_indices.insert(index);
+            if serial != 0 { auxiliary_serials.insert(serial); }
+            continue;
+        }
         let label = [row["description"].as_str(), prop("application.name"), prop("media.name"),
             prop("device.description"), row["name"].as_str()].into_iter().flatten()
             .find(|text| !text.trim().is_empty()).unwrap_or("").chars()
@@ -2310,6 +2344,14 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
             label, volume, mute: row["mute"].as_bool(),
             is_default: !name.is_empty() && default == Some(name), active_profile, profiles,
         });
+    }
+    // Do not let a torn auxiliary/game pair publish a fresh mute or gain by
+    // making its duplicate ID look unique. Unrelated app rows keep their levels.
+    for node in &mut result {
+        if auxiliary_indices.contains(&node.target.index) || auxiliary_serials.contains(&node.target.serial) {
+            node.volume = None;
+            node.mute = None;
+        }
     }
     Some(result)
 }
@@ -2925,6 +2967,74 @@ mod w47_pulse_track_tests {
             row.push_str(&format!("\t\tobject.serial = \"{serial}\"\n"));
         }
         row
+    }
+
+    #[test]
+    fn w52_auxiliary_playback_not_an_app_no_old_mute_on_reused_index() {
+        let group = "aurora.accessibility.mono.313-4";
+        let name = format!("{group}.out");
+        let game = input("40", 100, &["74"], false);
+        let media = input("41", 101, &["75"], true).replace("steam.app_id = \"101\"", "application.name = \"Aurora Mono Audio\"")
+            .replace("pipewire.sec.pid = \"19\"", "pipewire.sec.pid = \"27\"");
+        let helper = input("42", 102, &["76"], true)
+            .replace("steam.app_id = \"102\"", &format!("node.name = \"{name}\"\n\t\tnode.group = \"{group}\""))
+            .replace("pipewire.sec.pid = \"19\"", "pipewire.sec.pid = \"38\"");
+        let mixed = format!("{helper}{game}{media}");
+        let sample = parse_pulse_stream_sample(&mixed);
+        assert_eq!(sample.streams.iter().map(|s| s.stream_id.as_str()).collect::<Vec<_>>(), ["40", "41"]);
+        assert!(!sample.gains.contains_key("42"));
+        assert_eq!(sample.streams[0].observed_pulse_mute(), Some(false));
+        assert_eq!(sample.streams[1].observed_pulse_mute(), Some(true));
+        assert_eq!(sample.gains["40"].command("40",60,100).unwrap().0.args, ["set-sink-input-volume","40","19661","58983"]);
+        assert_eq!(sample.gains["41"].command("41",60,100).unwrap().0.args, ["set-sink-input-volume","41","58983","19661"]);
+        let legacy = parse_pactl_list_sink_inputs(&mixed);
+        assert_eq!(unique_game_playback_hint(&legacy,100).unwrap().serial, 74);
+
+        // A competing helper identity cannot be removed to grant authority.
+        let suspect = format!("{helper}\t\tsteam.app_id = \"100\"\n");
+        let ambiguous = parse_pactl_list_sink_inputs(&format!("{suspect}{game}"));
+        assert!(unique_game_playback_hint(&ambiguous,100).is_none());
+        assert!(ambiguous[0].observed_pulse_mute().is_none());
+        let pid_collision = helper.replace("pipewire.sec.pid = \"38\"", "pipewire.sec.pid = \"19\"");
+        let same_pid = parse_pulse_stream_sample(&format!("{pid_collision}{game}"));
+        assert_eq!(same_pid.streams.len(), 2);
+        assert!(same_pid.streams[0].observed_pulse_volume().is_none());
+        let torn = helper.replace("Sink Input #42", "Sink Input #40");
+        let sample = parse_pulse_stream_sample(&format!("{game}{torn}{media}"));
+        assert!(sample.streams.iter().find(|s| s.stream_id == "40").unwrap().pulse_receipt.is_none());
+        assert_eq!(sample.gains.keys().map(String::as_str).collect::<Vec<_>>(), ["41"]);
+
+        // After teardown, a real game can reuse the old helper's index; only
+        // its current mute and channel vector survive, never the retired row.
+        let moved = game.replace("Sink Input #40","Sink Input #42").replace("Sink: 9","Sink: 17");
+        let latest = parse_pulse_stream_sample(&format!("{media}{moved}"));
+        let hint = unique_game_playback_hint(&latest.streams,100).unwrap();
+        assert_eq!((hint.stream,hint.sink,hint.serial), (42,17,74));
+        assert_eq!(latest.streams[1].observed_pulse_mute(), Some(false));
+
+    }
+
+    #[test]
+    fn w52_settings_mono_outlet_does_not_publish_gain_mute_or_hide_identity_collisions() {
+        let group = "aurora.accessibility.mono.313-4";
+        let name = format!("{group}.out");
+        let jsonrow = |index:u32, serial:u64, node:&str, group:&str, muted:bool| serde_json::json!({
+            "index":index,"mute":muted,"description":"Aurora Mono Audio",
+            "volume":{"front-left":{"value_percent":"25%"},"front-right":{"value_percent":"75%"}},
+            "properties":{"object.serial":serial,"node.name":node,"node.group":group}
+        });
+        let peer = SettingsAudioServer { cookie:7, socket_device:1, socket_inode:2 };
+        let parse = |v:serde_json::Value| settings_audio_nodes(&v.to_string(),SettingsAudioKind::Stream,peer,None).unwrap();
+        let g = jsonrow(40,74,"real.game","apps",false);
+        let m = jsonrow(41,75,&name,"unrelated.player",true); // same-looking name, different graph group
+        let aux = jsonrow(42,76,&name,group,true);
+        let settings = parse(serde_json::json!([aux,g,m]));
+        assert_eq!(settings.iter().map(|r|(r.target.index,r.mute)).collect::<Vec<_>>(),[(40,Some(false)),(41,Some(true))]);
+        for collision in [jsonrow(40,76,&name,group,true), jsonrow(42,74,&name,group,true)] {
+            let settings = parse(serde_json::json!([g,collision,m]));
+            assert_eq!((settings[0].volume,settings[0].mute),(None,None));
+            assert_eq!((settings[1].volume,settings[1].mute),(Some(75),Some(true)));
+        }
     }
 
     #[test]

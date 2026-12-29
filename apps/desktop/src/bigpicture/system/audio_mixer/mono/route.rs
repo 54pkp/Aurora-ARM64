@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-const PREFIX: &str = "aurora.accessibility.mono.";
+use super::NODE_PREFIX as PREFIX;
 const ROUTE_KEY: &str = "default.audio.sink";
 const CONFIGURED_KEY: &str = "default.configured.audio.sink";
 const TYPE_JSON: &str = "Spa:String:JSON";
@@ -185,9 +185,30 @@ impl Graph {
         // can still be wired directly to the physical speaker (e.g. an
         // explicit per-app override). Such a bypass is not mono confirmation.
         // Never take ownership of those external stream links or migrate them.
-        self.rows.iter().filter(|r| interface(r,"Link")
-            && integer(&r["info"]["input-node-id"]) == Some(target.node.id))
-            .all(|r| integer(&r["info"]["output-node-id"]) == Some(outlet.id))
+        // A live player can already be routed to a second hardware sink
+        // while both default interfaces still report our inlet. Other idle
+        // sinks and monitor/capture links are not a bypass. Inspect the graph
+        // already sampled; never open, move or mute an external stream.
+        let devices: BTreeSet<_> = self.rows.iter()
+            .filter(|r| interface(r, "Device")
+                && matches!(props(r)["device.api"].as_str(), Some("alsa" | "bluez5")))
+            .filter_map(id).collect();
+        let hardware: BTreeSet<_> = self.rows.iter()
+            .filter(|r| interface(r, "Node") && props(r)["media.class"] == "Audio/Sink"
+                && !flag(&props(r)["node.virtual"])
+                && integer(&props(r)["device.id"]).is_some_and(|d| devices.contains(&d)))
+            .filter_map(id).collect();
+        self.rows.iter().filter(|r| interface(r, "Link")).all(|link| {
+            let info = &link["info"];
+            let sink = integer(&info["input-node-id"]);
+            if sink == Some(target.node.id) {
+                integer(&info["output-node-id"]) == Some(outlet.id)
+            } else {
+                // An existing link need not already be audible; no affirmative
+                // system-wide receipt while it is paused, negotiating or torn.
+                !sink.is_some_and(|s| hardware.contains(&s))
+            }
+        })
     }
     fn any_mono(&self) -> bool {
         self.rows.iter().any(|r| interface(r,"Node")
@@ -728,6 +749,62 @@ mod tests {
         broken[7]["info"]["props"]["pipewire.sec.pid"] = json!(45);
         assert!(graph(&broken,&p.inlet).unwrap().pair(&p,44,&p.target).is_none());
     }
+    #[test]
+    fn w52_mono_receipt_retires_if_stereo_media_bypasses_to_another_physical_device() {
+        let mut rows = graph_rows();
+        let plan = Plan::new(&graph(&rows, "alsa_output.card.stereo").unwrap(), "test").unwrap();
+        create(&mut rows, &plan);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan, 44, &plan.target).unwrap();
+        let classify = |r: &[Value]| plan.readback(
+            graph(r, &plan.inlet).as_ref(), 44, Some(&inlet), Some(&outlet),
+        );
+        // A game still feeds the mono inlet; the media player's own stereo
+        // ports and gains are not ours. Only passive fixture edges change.
+        for (api, name) in [("bluez5", "bluez_output.headset"), ("alsa", "alsa_output.usb-dock")] {
+            let mut switched = rows.clone();
+            switched.extend([
+                json!({"id":20,"type":"PipeWire:Interface:Device","info":{"props":{"object.serial":200,"device.api":api}}}),
+                json!({"id":21,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":210,"media.class":"Audio/Sink","node.name":name,"device.id":20}}}),
+                port(22,21,"FL","in"), port(23,21,"FR","in"),
+                json!({"id":24,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":240,"node.name":"game","media.class":"Stream/Output/Audio"}}}),
+                json!({"id":25,"type":"PipeWire:Interface:Node","info":{"props":{"object.serial":250,"node.name":"player","media.class":"Stream/Output/Audio"}}}),
+                port(26,24,"FL","out"), port(27,24,"FR","out"),
+                port(28,25,"FL","out"), port(29,25,"FR","out"),
+            ]);
+            let edge = |id: u32, src: u32, op: u32, dst: u32, ip: u32, state: &str| json!({
+                "id":id,"type":"PipeWire:Interface:Link",
+                "info":{"output-node-id":src,"output-port-id":op,"input-node-id":dst,"input-port-id":ip,"state":state}
+            });
+            switched.extend([edge(30,24,26,9,11,"active"), edge(31,24,27,9,12,"active"),
+                edge(32,25,28,9,11,"active"), edge(33,25,29,9,12,"active")]);
+            assert_eq!(classify(&switched), Readback::Confirmed); // a second idle output is harmless
+            for state in ["active", "paused", "negotiating"] {
+                let mut split = switched.clone();
+                split.truncate(split.len() - 2);
+                split.extend([edge(32,25,28,21,22,state), edge(33,25,29,21,23,state)]);
+                let mut restore = RestoreAuthority::default();
+                restore.published();
+                assert_eq!(restore.observe(classify(&split)), Readback::Revoked);
+                assert!(!restore.permits_probe()); // no reselect, move or mute on recovery
+                assert!(restore.target(&plan,&active,44,Some(&inlet)).is_none());
+                let g = graph(&split, &plan.inlet).unwrap();
+                let mut saw = true;
+                assert_ne!(plan.activation_readback(Some(&g),44,Some(&inlet),Some(&outlet),&mut saw),
+                    Readback::Confirmed);
+            }
+            // After external policy settles and the old lease is gone, only
+            // a fresh explicit enable can construct a plan for the new device.
+            let mut clean = graph_rows();
+            clean.extend_from_slice(&switched[rows.len()..rows.len()+4]);
+            clean[2]["metadata"][0]["value"]["name"] = json!(name);
+            clean[2]["metadata"][1]["value"]["name"] = json!(name);
+            let fresh = Plan::new(&graph(&clean,name).unwrap(),"new-request").unwrap();
+            assert_eq!((fresh.target.node.id, fresh.target.device_serial), (21,200));
+            assert_ne!(fresh.inlet, plan.inlet);
+        }
+    }
+
     #[test]
     fn w52_mono_readback_distinguishes_torn_sample_from_route_revocation() {
         let mut rows = graph_rows();
