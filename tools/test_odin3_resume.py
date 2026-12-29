@@ -4,9 +4,11 @@ Use python tools/test_odin3_resume.py with Cargo and the cached dependencies
 available. Neither a running dbus-daemon nor a system/session bus is needed.
 """
 
+import json
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +37,22 @@ client = { path = "stubs/client" }
 [dev-dependencies]
 tempfile = "3"
 """
+
+def _resume_manifest() -> str:
+    # [patch] is workspace-root-only. The isolated probe intentionally
+    # declares its own workspace, so the main workspace's vendored epaint
+    # override is not inherited from the lockfile. Use its actual source
+    # directory (not a registry copy), preserving relative includes.
+    root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    patch = root_manifest["patch"]["crates-io"]["epaint"]
+    epaint = (ROOT / patch["path"]).resolve(strict=True)
+    if not epaint.is_relative_to(ROOT) or not (epaint / "Cargo.toml").is_file():
+        raise ValueError("resume probe epaint patch is not a repository crate")
+    # JSON basic-string quoting is valid TOML for ordinary filesystem paths;
+    # use forward slashes so Windows backslashes cannot turn into escapes.
+    path = json.dumps(epaint.as_posix(), ensure_ascii=False)
+    return MANIFEST + "\n[patch.crates-io]\nepaint = { path = " + path + " }\n"
+
 
 STUB_I18N_TOML = """\
 [package]
@@ -718,36 +736,40 @@ pub(crate) use const_label;
     shutil.copyfile(system_src / "display_ergonomics" / "saver.rs", saver_dst / "saver.rs")
 
 
+def _write_resume_project(project: Path) -> None:
+    src = project / "src"
+    src.mkdir()
+    (project / "Cargo.toml").write_text(_resume_manifest(), encoding="utf-8")
+    # Seed dependency resolution, including locked versions yanked upstream.
+    shutil.copyfile(ROOT / "Cargo.lock", project / "Cargo.lock")
+    shutil.copyfile(DESKTOP / "odin_resume.rs", src / "odin_resume.rs")
+    shutil.copytree(DESKTOP / "odin_resume", src / "odin_resume")
+    system_dst = src / "bigpicture" / "system"
+    system_dst.mkdir(parents=True)
+    for name in ("armada_power.rs", "panel_refresh.rs"):
+        shutil.copyfile(DESKTOP / "bigpicture" / "system" / name, system_dst / name)
+    armada_power_dst = system_dst / "armada_power"
+    armada_power_dst.mkdir()
+    shutil.copyfile(
+        DESKTOP / "bigpicture" / "system" / "armada_power" / "managed_limit.rs",
+        armada_power_dst / "managed_limit.rs",
+    )
+    _write_resume_policy_fixture(DESKTOP / "bigpicture" / "system", system_dst)
+    for stub_name, toml_text, lib_text in (
+        ("i18n", STUB_I18N_TOML, STUB_I18N_LIB),
+        ("client", STUB_CLIENT_TOML, STUB_CLIENT_LIB),
+    ):
+        stub_src = project / "stubs" / stub_name / "src"
+        stub_src.mkdir(parents=True)
+        (stub_src.parent / "Cargo.toml").write_text(toml_text, encoding="utf-8")
+        (stub_src / "lib.rs").write_text(lib_text, encoding="utf-8")
+    (src / "lib.rs").write_text(_resume_probe_source(DESKTOP), encoding="utf-8")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="odin3-resume-") as temp:
         project = Path(temp)
-        src = project / "src"
-        src.mkdir()
-        (project / "Cargo.toml").write_text(MANIFEST, encoding="utf-8")
-        # Seed dependency resolution, including locked versions yanked upstream.
-        shutil.copyfile(ROOT / "Cargo.lock", project / "Cargo.lock")
-        shutil.copyfile(DESKTOP / "odin_resume.rs", src / "odin_resume.rs")
-        shutil.copytree(DESKTOP / "odin_resume", src / "odin_resume")
-        system_dst = src / "bigpicture" / "system"
-        system_dst.mkdir(parents=True)
-        for name in ("armada_power.rs", "panel_refresh.rs"):
-            shutil.copyfile(DESKTOP / "bigpicture" / "system" / name, system_dst / name)
-        armada_power_dst = system_dst / "armada_power"
-        armada_power_dst.mkdir()
-        shutil.copyfile(
-            DESKTOP / "bigpicture" / "system" / "armada_power" / "managed_limit.rs",
-            armada_power_dst / "managed_limit.rs",
-        )
-        _write_resume_policy_fixture(DESKTOP / "bigpicture" / "system", system_dst)
-        for stub_name, toml_text, lib_text in (
-            ("i18n", STUB_I18N_TOML, STUB_I18N_LIB),
-            ("client", STUB_CLIENT_TOML, STUB_CLIENT_LIB),
-        ):
-            stub_src = project / "stubs" / stub_name / "src"
-            stub_src.mkdir(parents=True)
-            (stub_src.parent / "Cargo.toml").write_text(toml_text, encoding="utf-8")
-            (stub_src / "lib.rs").write_text(lib_text, encoding="utf-8")
-        (src / "lib.rs").write_text(_resume_probe_source(DESKTOP), encoding="utf-8")
+        _write_resume_project(project)
         subprocess.run(
             [
                 "cargo", "test", "--offline", "--lib", "--jobs", "2",
