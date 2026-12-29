@@ -61,6 +61,7 @@ fn apply_live_notif_change(
     current: &mut notif_rules::NotificationPolicy,
     observed: Option<&notif_rules::PolicyObservation>,
     edit: notif_rules::PolicyEdit,
+    ctx: &egui::Context,
 ) -> Option<Action> {
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
     let result = observed.ok_or(notif_rules::PolicyWriteError::Invalid)
@@ -76,11 +77,13 @@ fn apply_live_notif_change(
                 Err(notif_rules::PolicyWriteError::ScopeChanged)
             } else { Ok(readback) }
         });
+    // The dispatcher now has verified readback before repaint. Wake the
+    // existing display path even when the edited setting is used in-game.
+    ctx.request_repaint();
     match result
     {
         Ok(observed) => {
             *current = observed;
-            notif_rules::invalidate_live_policy_readback();
             NOTIF_FILE_STATE.set((NotifRead::Saved, false));
             None
         }
@@ -449,15 +452,18 @@ fn local_notification_cell(
         };
     };
     let observed = observation.cloned();
-    toggle_enabled(
-        key, label, disabled.map_or(note, |reason| reason), on, disabled.is_none(),
-        act(move |bp, f, _| {
+    let action = if disabled.is_none() {
+        act(move |bp, f, ctx| {
             // The intended target is the original rendered value, not a toggle
             // of an asynchronously replaced policy. Storage rechecks sound gates.
             f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy,
-                observed.as_ref(), notif_rules::PolicyEdit::Cell(category, channel, !on)));
-        }),
-    )
+                observed.as_ref(), notif_rules::PolicyEdit::Cell(category, channel, !on), ctx));
+        })
+    } else {
+        // A disabled painted row has no edit, even if its callback is retained.
+        act(|_, _, _| {})
+    };
+    toggle_enabled(key, label, disabled.map_or(note, |reason| reason), on, disabled.is_none(), action)
 }
 
 fn controller_connection_title() -> String {
@@ -480,13 +486,13 @@ fn controller_connection_cell(
     };
     let on = connected && disconnected;
     let observed = observation.cloned();
-    let apply = act(move |bp, f, _| {
+    let apply = act(move |bp, f, ctx| {
         if let Some(reason) = disabled {
             f.actions.push(Action::Toast(reason.into()));
             return;
         }
         f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy,
-            observed.as_ref(), notif_rules::PolicyEdit::ControllerConnectionCell(channel, !on)));
+            observed.as_ref(), notif_rules::PolicyEdit::ControllerConnectionCell(channel, !on), ctx));
     });
     if connected == disconnected {
         return toggle_enabled(key, &format!("{} · {suffix}", controller_connection_title()),
@@ -532,10 +538,10 @@ fn local_chat_preview_privacy_row(
         t!("Hide sender and message text where local notification previews are shown.")
     };
     toggle_enabled("notif-local-hide-chat", t!("Hide direct chat previews"), note, hide, enabled,
-        act(move |bp, f, _| {
+        act(move |bp, f, ctx| {
             if let Some(observed) = &observed {
                 f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy,
-                    Some(observed), notif_rules::PolicyEdit::ChatPreviewPrivacy(!hide)));
+                    Some(observed), notif_rules::PolicyEdit::ChatPreviewPrivacy(!hide), ctx));
             }
         }))
 }
@@ -609,11 +615,12 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
     });
     rows.extend([
         local_notification_cell(policy, observation, readable, "notif-chat-message-toast",
-            t!("Direct chat message pop-ups"), EventCategory::ChatMessage, Channel::Popup,
+            &format!("{} · {}", t!("New chat messages"), t!("Pop-ups")), EventCategory::ChatMessage, Channel::Popup,
             t!("The shared chat, Steam inbox and quiet-mode settings still apply.")),
         local_notification_cell(policy, observation, readable, "notif-chat-message-sound",
             t!("Direct chat message sound"), EventCategory::ChatMessage, Channel::Sound,
-            t!("Play a sound for incoming messages without showing their contents.")),
+            &format!("{} · {}", t!("Direct chat message sound"),
+                t!("Play a sound for incoming messages without showing their contents."))),
         local_notification_cell(policy, observation, readable, "notif-chat-message-ingame",
             t!("Chat pop-ups while playing"), EventCategory::ChatMessage, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
@@ -663,7 +670,7 @@ fn event_matrix_title(index: usize) -> &'static str {
         5 => t!("Screenshot saved"),
         6 => t!("Friend starts a game"),
         7 => t!("Friend online"),
-        8 => t!("Direct chat message"),
+        8 => t!("New chat messages"),
         _ => unreachable!("validated event matrix index"),
     }
 }
@@ -850,11 +857,11 @@ fn persisted_notif_choice<T: Copy + PartialEq + 'static, const N: usize>(
     let selected = options.iter().position(|item| *item == value).unwrap_or(0);
     let enabled = observation.is_some();
     let step = match observation.cloned() {
-        Some(receipt) => menu_step(options.map(label_for), Some(selected), move |bp, f, _, change| {
+        Some(receipt) => menu_step(options.map(label_for), Some(selected), move |bp, f, ctx, change| {
             let target = change.item(&options, value);
             if target != value {
                 f.actions.extend(apply_live_notif_change(
-                    &mut bp.settings.notif_policy, Some(&receipt), edit(target),
+                    &mut bp.settings.notif_policy, Some(&receipt), edit(target), ctx,
                 ));
             }
         }),
@@ -878,10 +885,10 @@ fn persisted_notif_rows(
         Some(receipt) => (
             true,
             t!("Mute the app's toast sounds without changing individual event preferences."),
-            act(move |bp, f, _| {
+            act(move |bp, f, ctx| {
                 f.actions.extend(apply_live_notif_change(
                     &mut bp.settings.notif_policy, Some(&receipt),
-                    notif_rules::PolicyEdit::MasterSound(!sound),
+                    notif_rules::PolicyEdit::MasterSound(!sound), ctx,
                 ));
             }),
         ),

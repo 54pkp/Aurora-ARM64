@@ -618,19 +618,6 @@ pub(super) fn article_column(view: Rect, pad: f32, scale: f32) -> Option<Rect> {
     Some(Rect::from_min_max(pos2(left, view.top()), pos2(right, view.bottom())))
 }
 
-// Public Steam CDN image URLs from the current Post only. Use the existing
-// cache-only loader: never navigate, fetch a URL, or read unrelated assets.
-fn feed_cached_image(raw:&str)->Option<String>{
-    let u=crate::links::validate_http_url(raw)?;
-    if u.scheme()!="https"||!u.username().is_empty()||u.password().is_some()||u.port().is_some()
-        ||u.query().is_some()||u.fragment().is_some()||u.path()=="/"
-        ||!matches!(u.host_str(),Some("steamuserimages-a.akamaihd.net"|"images.steamusercontent.com"
-            |"cdn.akamai.steamstatic.com"|"clan.akamai.steamstatic.com"
-            |"shared.akamai.steamstatic.com"|"shared.fastly.steamstatic.com"|"shared.cloudflare.steamstatic.com")){
-        return None;
-    }
-    Some(format!("{}{}",crate::image_cache::CACHED_ART_PREFIX,raw))
-}
 fn feed_plain_text(raw:&str)->String{
     let limited=bounded(raw,32*1024);
     let mut text:String=limited.chars().filter(|&c|{
@@ -648,18 +635,219 @@ fn feed_read_stop(bp:&mut BigPicture,ui:&Ui,id:Id,rect:Rect){
         bp.focus.hide_ring();
     }
 }
+fn feed_attachments(event: Id, origin: Id, post: &client::feed::Post) -> Option<Vec<(Id, String)>> {
+    let images = super::home_feed_images(event, post);
+    // Keep canonical attachment order. The gallery separately chooses the
+    // exact clicked object rather than rotating the order under Next/Previous.
+    if images.iter().any(|(id, _)| *id == origin) {
+        return Some(images);
+    } else if post.file_id != 0 {
+        if origin != Id::unique((event, "file", post.file_id)) { return None; }
+    } else if !images.is_empty() || origin != Id::unique((event, "read-post")) {
+        return None;
+    }
+    Some(images)
+}
+
+fn feed_image_fit(rect: Rect, size: egui::Vec2) -> Option<Rect> {
+    if !rect.is_finite() || !rect.is_positive() || !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 { return None; }
+    let aspect = size.x / size.y;
+    let fitted = if aspect >= rect.width() / rect.height() {
+        vec2(rect.width(), rect.width() / aspect)
+    } else {
+        vec2(rect.height() * aspect, rect.height())
+    };
+    Some(Rect::from_center_size(rect.center(), fitted))
+}
+
+const FEED_ZOOM: [u32; 4] = [100, 125, 150, 200];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FeedGalleryAction { Previous, Next, Smaller, Larger }
+
+#[derive(Clone)]
+struct FeedGallery {
+    scope: Id,
+    selected: Id,
+    zoom: usize,
+    paint: Option<ReaderRowsPaint>,
+}
+
+impl FeedGallery {
+    fn current(old: Option<Self>, scope: Id, origin: Id, images: &[(Id, String)]) -> Option<Self> {
+        if let Some(old) = old.filter(|old| old.scope == scope) {
+            // Never replace a missing selected identity with a neighboring ordinal.
+            return images.iter().any(|(id, _)| *id == old.selected).then_some(old);
+        }
+        let selected = images.iter().find(|(id, _)| *id == origin).or_else(|| images.first())?.0;
+        Some(Self { scope, selected, zoom: 0, paint: None })
+    }
+    fn index(&self, images: &[(Id, String)]) -> Option<usize> {
+        images.iter().position(|(id, _)| *id == self.selected)
+    }
+    fn enabled(&self, action: FeedGalleryAction, images: &[(Id, String)], ready: bool) -> bool {
+        let Some(index) = self.index(images) else { return false };
+        match action {
+            FeedGalleryAction::Previous => index > 0,
+            FeedGalleryAction::Next => index + 1 < images.len(),
+            FeedGalleryAction::Smaller => ready && self.zoom > 0,
+            FeedGalleryAction::Larger => ready && self.zoom + 1 < FEED_ZOOM.len(),
+        }
+    }
+    fn apply(&mut self, action: FeedGalleryAction, images: &[(Id, String)], ready: bool) -> bool {
+        if !self.enabled(action, images, ready) { return false; }
+        let index = self.index(images).expect("current attachment");
+        match action {
+            FeedGalleryAction::Previous => { self.selected = images[index - 1].0; self.zoom = 0; }
+            FeedGalleryAction::Next => { self.selected = images[index + 1].0; self.zoom = 0; }
+            FeedGalleryAction::Smaller => self.zoom -= 1,
+            FeedGalleryAction::Larger => self.zoom += 1,
+        }
+        self.paint = None;
+        true
+    }
+}
+
+fn feed_zoom_rect(view: Rect, size: egui::Vec2, zoom: usize) -> Option<Rect> {
+    let fit = feed_image_fit(view, size)?;
+    let factor = *FEED_ZOOM.get(zoom)? as f32 / 100.0;
+    Some(Rect::from_center_size(fit.center(), fit.size() * factor))
+}
+
+// The cached-art capability is already scoped to a current, validated
+// attachment. Zoom a decoded texture in the same clipped viewport; never
+// fetch or manufacture a texture, and never report zoom when not ready.
+fn feed_picture(ui: &Ui, f: &Frame, rect: Rect, clip: Rect, uri: &str, zoom: usize) -> bool {
+    use egui::load::TexturePoll;
+    let p = ui.painter_at(rect.intersect(clip));
+    p.rect_filled(rect, paint::radius(4.0 * f.s), SpPalette::GREYNEUTRAL_5);
+    if uri.starts_with(crate::image_cache::CACHED_ART_PREFIX) {
+        match egui::Image::new(uri).load_for_size(ui.ctx(), rect.size()) {
+            Ok(TexturePoll::Ready { texture }) => {
+                if let Some(fit) = feed_zoom_rect(rect, texture.size, zoom) {
+                    p.image(texture.id, fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    return true;
+                }
+            }
+            Ok(TexturePoll::Pending { .. }) => {
+                paint::skeleton(ui, &f.t, rect, paint::radius(4.0 * f.s));
+                return false;
+            }
+            Err(_) => {}
+        }
+    }
+    paint::line(&p, rect.center(), Align2::CENTER_CENTER, t!("Image unavailable"),
+        w::font(15.0 * f.s), f.t.text_dim, (rect.width() - 16.0 * f.s).max(1.0));
+    false
+}
+
+fn feed_gallery(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, y: f32, column: Rect,
+    flow: &mut ArticleFlow, state: &mut FeedGallery, images: &[(Id, String)], active: bool,
+) -> (Id, f32) {
+    use FeedGalleryAction::*;
+    let Some(index) = state.index(images) else { return (state.scope.with("missing-image"), y) };
+    let scope = state.scope;
+    let photo = scope.with(("image", state.selected));
+    let width = column.width();
+    let left = column.left();
+    let s = f.s;
+    let clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect()).intersect(column);
+    let p = ui.painter().with_clip_rect(clip);
+    let labels = [
+        (Previous, t!("Previous").to_owned()),
+        (Next, t!("Next").to_owned()),
+        (Smaller, format!("- {}%", FEED_ZOOM[state.zoom.saturating_sub(1)])),
+        (Larger, format!("+ {}%", FEED_ZOOM[(state.zoom + 1).min(FEED_ZOOM.len() - 1)])),
+    ];
+    let gap = (8.0 * s).max(4.0);
+    let columns = if width >= 440.0 * s { 4 } else if width >= 88.0 + gap { 2 } else { 1 };
+    let button_w = ((width - (columns - 1) as f32 * gap) / columns as f32).max(1.0);
+    let status = format!("{} {}/{}", i18n::tr_dyn("Image"), index + 1, images.len());
+    let status = reader_galley(&p, &status, w::font_semibold(17.0 * s), SpPalette::HIGH_EMPHASIS, width);
+    p.galley(pos2(left, y), status.clone(), SpPalette::HIGH_EMPHASIS);
+    let mut next_y = y + status.size().y + gap;
+    let mut buttons = Vec::new();
+    for row in labels.chunks(columns) {
+        let galleys: Vec<_> = row.iter().map(|(_, label)| reader_galley(&p, label,
+            w::font_semibold(16.0 * s), SpPalette::HIGH_EMPHASIS, (button_w - 12.0 * s).max(1.0))).collect();
+        let h = galleys.iter().map(|g| g.size().y + 12.0 * s).fold(44.0_f32.max(38.0 * s), f32::max);
+        for (col, ((action, label), galley)) in row.iter().zip(galleys).enumerate() {
+            let rect = Rect::from_min_size(pos2(left + col as f32 * (button_w + gap), next_y), vec2(button_w, h));
+            buttons.push((*action, label, galley, rect));
+        }
+        next_y += h + gap;
+    }
+    let height = (width * 0.75).min(f.view.height() * 0.76).max(1.0);
+    let rect = Rect::from_min_size(pos2(left, next_y), vec2(width, height));
+    let ready = active && rect.intersects(clip) && feed_picture(ui, f, rect, clip, &images[index].1, state.zoom);
+    let paint_scope = scope.with(("gallery-current", state.selected, state.zoom, ready));
+    let mut painted = ReaderRowsPaint::new(paint_scope, ui.ctx().cumulative_frame_nr());
+    let (down, held, release) = reader_pointer_edges(ui.ctx());
+    let mut action = None;
+    for (control, label, galley, bounds) in buttons {
+        let id = scope.with(("gallery-control", control));
+        let enabled = state.enabled(control, images, ready);
+        let hit = (active && enabled).then(|| bp.focus.item(ui, id, bounds, clip, Place::Page));
+        let focused = hit.as_ref().is_some_and(|h| h.focused);
+        if focused { bp.focus.hide_ring(); }
+        if bounds.intersects(clip) {
+            let (fill, ink, _, border, _) = steam_row_colors(focused);
+            let ink = if enabled { ink } else { SpPalette::FIELD_LABEL };
+            let b = p.with_clip_rect(bounds.intersect(clip));
+            b.rect_filled(bounds, paint::radius(3.0 * s), fill);
+            b.rect_stroke(bounds, paint::radius(3.0 * s), Stroke::new(1.0, border), StrokeKind::Inside);
+            b.galley(bounds.center() - galley.size() * 0.5, galley, ink);
+        }
+        if let Some(hit) = hit {
+            if let Some(response) = &hit.response {
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+            }
+            let shown = bounds.is_positive() && clip.contains_rect(bounds);
+            let (stable, pointer) = if shown {
+                painted.record(state.paint.as_ref(), id, bounds, down, held, release)
+            } else { (false, false) };
+            let pointer_hit = hit.response.as_ref().is_some_and(|r| r.clicked());
+            if hit.activated && shown && stable && !bp.focus.moved && bp.focus.last_dir.is_none()
+                && (!pointer_hit || pointer) && action.is_none() {
+                action = Some(control);
+            } else if hit.activated && !shown {
+                bp.scroller("page").reveal(bounds.top() - top, bounds.bottom() - top, f.view.height(), gap);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    state.paint = active.then_some(painted);
+    if active && let Some(control) = action && state.apply(control, images, ready) {
+        // Preserve the stable button focus where possible. A newly disabled
+        // boundary moves to its opposite live control, not a different post.
+        if !state.enabled(control, images, ready) {
+            let alternate = match control { Previous => Next, Next => Previous, Smaller => Larger, Larger => Smaller };
+            bp.focus.current = Some(scope.with(("gallery-control", alternate)));
+            bp.focus.by_pointer = false;
+        }
+        ui.ctx().request_repaint();
+    }
+    flow.extent(scope.with("gallery-controls"), y - top, next_y - top);
+    flow.extent(photo, next_y - top, rect.bottom() - top);
+    feed_read_stop(bp, ui, photo, rect);
+    (photo, rect.bottom() + 16.0 * s)
+}
+
 fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,event:Id,origin:Id,
     launch:u64,login:u64,language:&str)->f32{
     let active=bp.active&&ui.is_enabled()&&ui.is_visible()
         &&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard()
         &&bp.menu.is_none()&&bp.quick_access.is_none()&&!bp.launch_dialog
+        &&!super::super::reader_frame_marked(ui.ctx(),"covered")
         &&super::super::handoff::focused(ui.ctx());
     let current=if !f.app.demo&&!f.app.exiting&&!bp.in_game()&&f.app.state.playing.is_none()
         &&super::super::identity::viewer(&f.app.state)==Some(owner)
         &&login!=0&&login==f.app.qam_identity_epochs().0&&language==i18n::language().steam_name(){
         super::current_home_shared_post(&f.app.state,owner,launch,language,event)
     }else{None};
-    let Some(post)=current else{
+    let Some((post, images)) = current.and_then(|post|
+        feed_attachments(event, origin, post).map(|images| (post, images))) else {
         // Revoke the reader and its input before exposing the original Home.
         // A deleted row may not be replaced by a neighboring ordinal.
         bp.focus.take_press();
@@ -683,17 +871,62 @@ fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,ev
     let scope=Id::new(("friend-feed-reader",owner,event,origin,launch,login,language,bp.page_focus_epoch,ui.ctx().viewport_id()));
     let mut flow=ArticleFlow::new(scope,ui.ctx().cumulative_frame_nr());
     let mut y=top+20.0*s;
+    let mut first = None;
+    let gallery_key = Id::new("friend-feed-gallery");
+    let old_gallery = ui.ctx().data(|d| d.get_temp::<FeedGallery>(gallery_key));
+    let mut gallery = FeedGallery::current(old_gallery, scope, origin, &images);
+    if !images.is_empty() && gallery.is_none() {
+        // Do not turn an invalid selected image into the first item on a
+        // later repaint. Return only to the currently verified original card.
+        bp.focus.take_press();
+        if active {
+            bp.back(f.now);
+            bp.focus.pause_frame();
+            ui.ctx().request_repaint();
+        }
+        return paint::wrapped(&painter, pos2(left, y), t!("Image unavailable"),
+            w::font(22.0 * s), f.t.text_dim, width, usize::MAX).bottom() - top;
+    }
+    let attachment_first = images.iter().any(|image| image.0 == origin);
+    if attachment_first && let Some(state) = gallery.as_mut() {
+        let (id, bottom) = feed_gallery(bp, ui, f, top, y, column, &mut flow, state, &images, active);
+        first = Some(id);
+        y = bottom;
+    }
     let action=post.action.trim();let title=post.title.trim();let text=post.text.trim();
-    let header=if title.is_empty(){if action.is_empty(){t!("Activity")}else{action}}else{title};
+    let header = if !title.is_empty() { title } else if !action.is_empty() { action } else {
+        match post.kind {
+            client::feed::PostKind::Artwork => t!("Artwork"),
+            client::feed::PostKind::Screenshot => t!("Screenshot"),
+            _ => t!("Activity"),
+        }
+    };
     let heading=feed_plain_text(header);
-    let mut sections:Vec<(&str,String,egui::FontId,Color32)>=vec![("title",heading,w::font_bold(30.0*s),SpPalette::HIGH_EMPHASIS)];
+    let mut sections: Vec<(&str, String, egui::FontId, Color32)> = Vec::new();
+    if post.file_id != 0 {
+        sections.push(("file", format!("{} #{}", i18n::tr_dyn("Shared file"), post.file_id),
+            w::font_medium(18.0 * s), SpPalette::HIGH_EMPHASIS));
+    }
+    let name = f.app.state.personas.get(&post.author).map(|p| p.name.trim())
+        .filter(|name| !name.is_empty()).unwrap_or_else(|| post.author_name.trim());
+    let date = if post.time == 0 { feed_plain_text(post.when.trim()) }
+        else { ui::date(super::news_local_wall_time(post.time).unwrap_or(post.time)) };
+    let meta = [feed_plain_text(name), date, feed_plain_text(post.game.trim())]
+        .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    sections.push(("meta", meta, w::font(17.0 * s), SpPalette::GREYNEUTRAL_12));
+    sections.push(("title", heading, w::font_bold(30.0 * s), SpPalette::HIGH_EMPHASIS));
     if !action.is_empty()&&action!=header{sections.push(("action",feed_plain_text(action),w::font(18.0*s),SpPalette::GREYNEUTRAL_12));}
     if !text.is_empty()&&text!=header&&text!=action{sections.push(("body",feed_plain_text(text),w::font(22.0*s),SpPalette::HIGH_EMPHASIS));}
     if let Some(comments) = post.comment_count() {
         sections.push(("comments", super::super::steam_ui::home::activity_comment_label(comments),
             w::font(17.0 * s), SpPalette::GREYNEUTRAL_12));
     }
-    let mut first=None;
+    if let Some(likes) = super::home_feed_likes(post) {
+        sections.push(("likes", likes, w::font(17.0 * s), SpPalette::GREYNEUTRAL_12));
+    }
+    if images.is_empty() && post.images.iter().any(|raw| !raw.trim().is_empty()) {
+        sections.push(("missing", t!("Image unavailable").into(), w::font(17.0 * s), SpPalette::GREYNEUTRAL_12));
+    }
     for (label,text,font,ink) in sections{
         if text.trim().is_empty(){continue;}
         let galley=reader_galley(&painter,&text,font,ink,width);
@@ -710,29 +943,111 @@ fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,ev
         }
         y+=galley.size().y+16.0*s;
     }
-    let mut seen=std::collections::HashSet::new();
-    for (i,raw) in post.images.iter().enumerate().filter(|(_,raw)|!raw.trim().is_empty()).take(32){
-        if !seen.insert(raw){continue;}
-        let id=scope.with(("image",i));
-        let start=y;
-        if let Some(uri)=feed_cached_image(raw){
-            // Only a visible current image can initiate the cache-only read.
-            let rect=Rect::from_min_size(pos2(left,y),vec2(width,(width*0.42).min(360.0*s)));
-            if active&&rect.intersects(painter.clip_rect()){
-                y=super::news_image(ui,&f.t,s,left,y,width,&uri,true);
-            }else{y=rect.bottom()+26.0*s;}
-        }else{
-            let g=reader_galley(&painter,t!("Image unavailable"),w::font(17.0*s),SpPalette::GREYNEUTRAL_12,width);
-            painter.galley(pos2(left,y),g.clone(),SpPalette::GREYNEUTRAL_12);
-            y+=g.size().y+16.0*s;
-        }
-        flow.extent(id,start-top,y-top);
+    if !attachment_first && let Some(state) = gallery.as_mut() {
+        let (id, bottom) = feed_gallery(bp, ui, f, top, y, column, &mut flow, state, &images, active);
         first.get_or_insert(id);
-        feed_read_stop(bp,ui,id,Rect::from_min_max(pos2(left,start),pos2(left+width,y)));
+        y = bottom;
+    }
+    if active {
+        if let Some(state) = gallery { ui.ctx().data_mut(|d| d.insert_temp(gallery_key, state)); }
+        else { ui.ctx().data_mut(|d| d.remove::<FeedGallery>(gallery_key)); }
     }
     if let Some(id)=first {bp.preferred=Some(id);}
     flow.apply(bp,ui.ctx(),Id::new("friend-feed-reader-flow"),active);
     (y-top+36.0*s).max(f.view.height())
+}
+
+#[cfg(test)]
+#[test]
+fn w52_friend_attachment_reader_starts_on_selected_photo_and_returns_to_origin() {
+    let post = client::feed::Post {
+        kind: client::feed::PostKind::Artwork, file_id: 123, time: 100, author: 9,
+        images: (1..=3).map(|n| format!("https://images.steamusercontent.com/ugc/{n}")).collect(),
+        text: "Multilingual text 中文 ".repeat(500), ..Default::default()
+    };
+    let event = super::home_activity_event_id(7, "english", &post);
+    let objects = super::home_activity_objects(event, &post, true);
+    let file = objects[0].focus_id;
+    let selected = objects[2].focus_id;
+    let gallery = feed_attachments(event, selected, &post).unwrap();
+    let mut state = FeedGallery::current(None, Id::new("synthetic-reader"), selected, &gallery).unwrap();
+    assert_eq!(state.selected, selected);
+    assert!(gallery[state.index(&gallery).unwrap()].1.ends_with("/ugc/2"));
+    assert_eq!(gallery[0].0, objects[1].focus_id);
+    assert_eq!(gallery[2].0, objects[3].focus_id);
+    assert!(state.apply(FeedGalleryAction::Next, &gallery, false));
+    assert_eq!(state.selected, objects[3].focus_id);
+    assert!(state.apply(FeedGalleryAction::Previous, &gallery, false));
+    assert_eq!(state.selected, selected);
+    assert_eq!(feed_attachments(event, file, &post).unwrap()[0].0, objects[1].focus_id);
+    assert!(feed_attachments(event, Id::unique("wrong-origin"), &post).is_none());
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0));
+    for size in [vec2(100.0, 400.0), vec2(640.0, 160.0)] {
+        let fit = feed_image_fit(view, size).unwrap();
+        assert!(view.contains_rect(fit));
+        assert_eq!(fit.width() / fit.height(), size.x / size.y);
+    }
+    assert!(feed_image_fit(view, egui::Vec2::ZERO).is_none());
+    let mut bp = BigPicture::default();
+    bp.steam_home_tab = super::super::steam_ui::home::HomeTab::Friends;
+    let before = bp.page();
+    bp.focus.current = Some(selected);
+    bp.scroller("page").pos = 220.0;
+    bp.open(Page::CommunityNews(7, View::feed(event, selected, 3, 4, "english")), 1.0);
+    assert!(matches!(bp.page(), Page::CommunityNews(7, View::Feed { origin, .. }) if origin == selected));
+    bp.back(2.0);
+    assert_eq!(bp.page(), before);
+    assert_eq!(bp.focus.current, Some(selected));
+    assert_eq!(bp.scroller("page").pos, 220.0);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_import_feed_image_only_zoom_and_scope_are_exact() {
+    use FeedGalleryAction::*;
+    let post = client::feed::Post {
+        kind: client::feed::PostKind::Screenshot, time: 200, author: 3,
+        images: (1..=3).map(|n| format!("https://images.steamusercontent.com/ugc/synthetic-{n}")).collect(),
+        ..Default::default()
+    };
+    let event = super::home_activity_event_id(7, "english", &post);
+    let objects = super::home_activity_objects(event, &post, true);
+    assert_eq!(objects.len(), 3);
+    let selected = objects[1].focus_id;
+    let images = feed_attachments(event, selected, &post).unwrap();
+    let scope = Id::new("scope-one");
+    let mut gallery = FeedGallery::current(None, scope, selected, &images).unwrap();
+    assert_eq!(gallery.index(&images), Some(1));
+    assert!(!gallery.apply(Larger, &images, false));
+    for _ in 0..8 { gallery.apply(Larger, &images, true); }
+    assert_eq!(FEED_ZOOM[gallery.zoom], 200);
+    let viewport = Rect::from_min_size(pos2(20.0, 40.0), vec2(320.0, 240.0));
+    let zoomed = feed_zoom_rect(viewport, vec2(640.0, 480.0), gallery.zoom).unwrap();
+    assert_eq!(zoomed.center(), viewport.center());
+    assert_eq!(zoomed.size(), viewport.size() * 2.0);
+    assert!(zoomed.contains_rect(viewport));
+    assert!(gallery.apply(Smaller, &images, true));
+    assert_eq!(FEED_ZOOM[gallery.zoom], 150);
+    let same_visit = FeedGallery::current(Some(gallery.clone()), scope, selected, &images).unwrap();
+    assert_eq!(same_visit.selected, selected);
+    assert_eq!(same_visit.zoom, gallery.zoom);
+    let control = scope.with(("gallery-control", Next));
+    let old_scope = scope.with(("gallery-current", gallery.selected, gallery.zoom, true));
+    let mut old_paint = ReaderRowsPaint::new(old_scope, 12);
+    old_paint.rows.push((control, viewport));
+    old_paint.contact = Some((control, viewport));
+    gallery.paint = Some(old_paint.clone());
+    assert!(gallery.apply(Next, &images, false));
+    assert!(gallery.paint.is_none());
+    let current = ReaderRowsPaint::new(scope.with(("gallery-current", gallery.selected, gallery.zoom, true)), 13);
+    assert!(!current.stable(Some(&old_paint), control, viewport));
+    assert_eq!(gallery.index(&images), Some(2));
+    assert_eq!(gallery.zoom, 0);
+    assert!(!gallery.apply(Next, &images, false));
+    assert!(FeedGallery::current(Some(gallery.clone()), scope, selected, &images[..2]).is_none());
+    let reopened = FeedGallery::current(Some(gallery), Id::new("new-visit"), selected, &images).unwrap();
+    assert_eq!(reopened.selected, selected);
+    assert_eq!(reopened.zoom, 0);
 }
 
 #[cfg(test)]
@@ -743,6 +1058,10 @@ fn w52_friend_reader_wraps_exact_comment_counts() {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         for s in [1.0, 1.25, 1.42, 1.5, 2.0] {
             for width in [110.0, 240.0, 720.0] {
+                let body = "汉字longword".repeat(20);
+                let long = reader_galley(ui.painter(), &body, w::font(22.0 * s), SpPalette::HIGH_EMPHASIS, width);
+                assert!(!long.elided && long.size().x <= width + 1.0);
+                assert_eq!(long.text(), body.as_str());
                 for count in [0, 1, u32::MAX] {
                     let label = super::super::steam_ui::home::activity_comment_label(count);
                     let g = reader_galley(ui.painter(), &label, w::font(17.0 * s), SpPalette::GREYNEUTRAL_12, width);

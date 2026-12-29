@@ -146,6 +146,132 @@ fn w34_device_witness_admits_only_exact_prewrite_and_same_object_readback() {
     assert!(before.select_current(vec![after], false).is_none());
 }
 
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy)]
+enum BtDeviceReadback {
+    Pair,
+    Connection(bool),
+}
+
+/// Read back the selected device after the sole mutation. An unsettled flag on
+/// the same object is retryable; loss of its witness is not.
+#[cfg(any(test, target_os = "linux"))]
+async fn confirm_bound_device_state<O, F>(
+    expected: &BtDeviceWitness,
+    readback: BtDeviceReadback,
+    mut observe: O,
+) -> Result<BtDeviceWitness, String>
+where
+    O: FnMut() -> F,
+    F: std::future::Future<Output = Result<BtDeviceWitness, String>>,
+{
+    for attempt in 0..4 {
+        let current = observe().await?;
+        if !expected.same_object(&current) {
+            return Err("Bluetooth device target changed".into());
+        }
+        let confirmed = match readback {
+            BtDeviceReadback::Pair => current.paired,
+            BtDeviceReadback::Connection(want) if current.paired == expected.paired => {
+                current.connected == want
+            }
+            BtDeviceReadback::Connection(_) => return Err("Bluetooth pairing state changed".into()),
+        };
+        if confirmed {
+            return Ok(current);
+        }
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+    Err("BlueZ did not confirm the selected device state".into())
+}
+
+#[cfg(test)]
+mod w52_bound_device_state_tests {
+    use super::*;
+    use std::{cell::Cell, future::ready};
+
+    fn witness(connected: bool) -> BtDeviceWitness {
+        BtDeviceWitness {
+            owner: ":1.7".into(),
+            adapter: "hci0".into(),
+            adapter_address: "02:00:00:00:00:01".into(),
+            path: "/org/bluez/hci0/dev_02_00_00_00_00_02".into(),
+            mac: "02:00:00:00:00:02".into(),
+            address_type: "public".into(),
+            paired: true,
+            connected,
+        }
+    }
+
+    #[tokio::test]
+    async fn waits_for_the_selected_device_not_its_neighbor() {
+        for connected in [true, false] {
+            let expected = witness(!connected);
+            let mut neighbor = witness(connected);
+            neighbor.mac = "02:00:00:00:00:03".into();
+            neighbor.path = "/org/bluez/hci0/dev_02_00_00_00_00_03".into();
+            let mut readings = [
+                vec![neighbor.clone(), expected.clone()],
+                vec![witness(connected), neighbor],
+            ].into_iter();
+
+            assert!(confirm_bound_device_state(&expected, BtDeviceReadback::Connection(connected), || {
+                ready(expected.select_current(readings.next().unwrap(), false)
+                    .ok_or_else(|| "Missing synthesized device".into()))
+            }).await.is_ok());
+            assert!(readings.next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn pairing_returns_the_latest_matching_connected_state() {
+        for connected in [true, false] {
+            let mut expected = witness(false);
+            expected.paired = false;
+            let paired = witness(connected);
+            let mut readings = [expected.clone(), paired.clone()].into_iter();
+            let current = confirm_bound_device_state(&expected, BtDeviceReadback::Pair, || {
+                ready(Ok(readings.next().unwrap()))
+            }).await;
+            assert_eq!(current, Ok(paired));
+        }
+    }
+
+    #[tokio::test]
+    async fn immediately_rejects_replacement_removal_and_pairing_loss() {
+        let expected = witness(false);
+        let mut replacement = witness(true);
+        replacement.owner = ":1.8".into();
+        let mut unpaired = witness(true);
+        unpaired.paired = false;
+        for result in [
+            Ok(replacement),
+            Err("Missing synthesized device".into()),
+            Ok(unpaired),
+        ] {
+            let observed = Cell::new(0);
+            assert!(confirm_bound_device_state(&expected, BtDeviceReadback::Connection(true), || {
+                observed.set(observed.get() + 1);
+                ready(result.clone())
+            }).await.is_err());
+            assert_eq!(observed.get(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn does_not_accept_an_unsettled_selected_device() {
+        let expected = witness(false);
+        let observed = Cell::new(0);
+        assert!(confirm_bound_device_state(&expected, BtDeviceReadback::Connection(true), || {
+            observed.set(observed.get() + 1);
+            ready(Ok(expected.clone()))
+        }).await.is_err());
+        assert_eq!(observed.get(), 4);
+    }
+}
+
 /// One ObjectManager observation from the currently owned BlueZ service. A
 /// partial list can still be useful to draw rows, but cannot prove removal.
 #[cfg(any(test, target_os = "linux"))]
@@ -1926,18 +2052,20 @@ pub(crate) mod native {
             Some(MGR), "UnregisterAgent", &(&path,))).await;
         result?;
         unregister.map_err(|_| "Bluetooth agent cleanup timed out".to_owned())?.map_err(|e| e.to_string())?;
-        check_prop_from(&bus, owner.as_str(), &device, DEVICE, "Paired", true).await?;
-        let current = require_device(&bus, name, expected, false).await?;
-        if !current.paired { return Err("Bluetooth pairing target changed".into()); }
+        let current = confirm_bound_device_state(expected, BtDeviceReadback::Pair, || async {
+            if !session.active() { return Err("Pairing canceled".into()); }
+            require_device(&bus, name, expected, false).await
+        }).await?;
+        if !session.active() { return Err("Pairing canceled".into()); }
         cleanup.armed = false;
         Ok(current)
     }
 
     async fn require_device(bus: &Connection, name: &str, expected: &BtDeviceWitness,
         exact_state: bool) -> Result<BtDeviceWitness, String> {
-        let (adapter, _, witnesses) = bound_snapshot(bus, name).await?;
+        let (adapter, _, observation) = observe_inventory(bus, name, Some(expected)).await?;
         if !adapter.powered { return Err("Bluetooth controller unavailable".into()); }
-        expected.select_current(witnesses, exact_state)
+        expected.select_current(observation.witnesses, exact_state)
             .ok_or_else(|| "Bluetooth device target changed or unavailable".into())
     }
 
@@ -1962,12 +2090,8 @@ pub(crate) mod native {
         require_device(bus, name, expected, true).await?;
         bus.call_method(Some(expected.owner.as_str()), expected.path.as_str(), Some(DEVICE), method, &())
             .await.map_err(|e| e.to_string())?;
-        check_prop_from(bus, &expected.owner, &expected.path, DEVICE, "Connected", want).await?;
-        let current = require_device(bus, name, expected, false).await?;
-        if current.connected != want || current.paired != expected.paired {
-            return Err("BlueZ did not confirm the selected device state".into());
-        }
-        Ok(())
+        confirm_bound_device_state(expected, BtDeviceReadback::Connection(want),
+            || require_device(bus, name, expected, false)).await.map(|_| ())
     }
 
     /// Forget is separate from the compatibility dispatcher: an unbound

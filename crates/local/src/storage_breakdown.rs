@@ -26,6 +26,9 @@ pub struct LibraryStorageBreakdown {
     pub library: PathBuf,
     /// Bytes under `<library>/steamapps/common`.
     pub games_bytes: u64,
+    /// Verified subset of games_bytes. Never add this to used_bytes.
+    #[serde(default)]
+    pub dlc_bytes: Option<u64>,
     /// Bytes under `<library>/steamapps/music`.
     pub soundtracks_bytes: u64,
     /// Bytes under `<library>/steamapps/shadercache`.
@@ -70,14 +73,17 @@ impl LibraryStorageBreakdown {
 /// Missing category folders count as `0` bytes. Symlinks and Windows reparse
 /// points are never followed, including at `<library>` or `<library>/steamapps`.
 pub fn library_storage_breakdown(library: &Path) -> LibraryStorageBreakdown {
-    read_library_snapshot(library, |apps| measured_breakdown(library, apps))
+    read_library_snapshot(library, |apps| measured_breakdown(library, apps, &[]))
         .unwrap_or_else(|| LibraryStorageBreakdown { library: library.to_owned(), ..Default::default() })
 }
 
-fn measured_breakdown(library: &Path, apps: &Path) -> LibraryStorageBreakdown {
+fn measured_breakdown(library: &Path, apps: &Path, installed: &[AppId]) -> LibraryStorageBreakdown {
+    let common = apps.join("common");
+    let (games_bytes, dlc_bytes) = measure_games(&common, installed);
     LibraryStorageBreakdown {
         library: library.to_owned(),
-        games_bytes: dir_size_no_symlinks(&apps.join("common")),
+        games_bytes,
+        dlc_bytes,
         soundtracks_bytes: dir_size_no_symlinks(&apps.join("music")),
         shader_cache_bytes: dir_size_no_symlinks(&apps.join("shadercache")),
         compat_prefixes_bytes: dir_size_no_symlinks(&apps.join("compatdata")),
@@ -87,6 +93,105 @@ fn measured_breakdown(library: &Path, apps: &Path) -> LibraryStorageBreakdown {
         },
         free_space_bytes: fs4::available_space(apps).ok(),
     }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn measure_games(common: &Path, _: &[AppId]) -> (u64, Option<u64>) {
+    (dir_size_no_symlinks(common), None)
+}
+
+// The native library scan already counts each file in common. Reconcile
+// explicit depot ownership against that same walk, never a second size scan.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn measure_games(common: &Path, installed: &[AppId]) -> (u64, Option<u64>) {
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    if installed.is_empty() { return (dir_size_no_symlinks(common), None); }
+    let mut folders = std::collections::BTreeMap::<std::ffi::OsString, u64>::new();
+    let (games, complete) = measure_files(common, |path, size| {
+        if let Ok(rel) = path.strip_prefix(common)
+            && let Some(folder) = rel.iter().next().filter(|_| rel.components().nth(1).is_some())
+        {
+            if let Some(bytes) = folders.get_mut(folder) {
+                *bytes = bytes.saturating_add(size);
+            } else {
+                folders.insert(folder.to_owned(), size);
+            }
+        }
+    });
+    if !complete { return (games, None); }
+    let observed = (|| {
+        let parent = openat2(CWD, common.parent()?, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(), ResolveFlags::NO_SYMLINKS).ok()?;
+        let mut seen = HashSet::new();
+        let mut claimed = HashSet::new();
+        let mut total = 0_u64;
+        let mut matched = false;
+        for &id in installed {
+            if id == 0 || !seen.insert(id) { return None; }
+            let name = format!("appmanifest_{id}.acf");
+            let file = fs::File::from(openat2(&parent, name.as_str(),
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+                Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV).ok()?);
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.len() > 4 * 1024 * 1024 { return None; }
+            let mut text = String::new();
+            (&file).take(meta.len() + 1).read_to_string(&mut text).ok()?;
+            if text.len() as u64 != meta.len() || file.metadata().ok()?.modified().ok()? != meta.modified().ok()? {
+                return None;
+            }
+            let doc = vdf::parse(&text).ok()?;
+            if !single_key(&doc, "AppState") { return None; }
+            let app = doc.obj("AppState")?;
+            if !single_key(app, "appid") || !single_key(app, "installdir") { return None; }
+            let folder = app.str("installdir")?;
+            if !crate::is_valid_folder_name(folder) || app.u64("appid")? != u64::from(id) { return None; }
+            if crate::manifest_has_music_config(app) { continue; }
+            let Some(&bytes) = folders.get(std::ffi::OsStr::new(folder)) else { continue; };
+            if !claimed.insert(folder.to_owned()) { return None; }
+            // An untagged game (including externally modified content) is
+            // not evidence of zero DLC, nor a veto on another exact folder.
+            if !single_key(app, "InstalledDepots") { return None; }
+            if !app.obj("InstalledDepots").is_some_and(|depots| depots.iter().any(|(_, value)|
+                value.as_obj().is_some_and(|d| d.get("dlcappid").is_some()))) { continue; }
+            let part = installed_dlc_subset(app, bytes)?;
+            matched = true;
+            total = total.checked_add(part)?;
+        }
+        (matched && total <= games).then_some(total)
+    })();
+    (games, observed)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn single_key(o: &vdf::Obj, key: &str) -> bool {
+    o.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key)).count() == 1
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn installed_dlc_subset(app: &vdf::Obj, measured: u64) -> Option<u64> {
+    if measured == 0 || !single_key(app, "SizeOnDisk") || app.u64("SizeOnDisk")? != measured
+        || !single_key(app, "InstalledDepots") || !single_key(app, "StateFlags") || app.u64("StateFlags")? != 4 {
+        return None;
+    }
+    let mut tagged = false;
+    let mut seen = std::collections::HashSet::new();
+    let (mut total, mut dlc) = (0_u64, 0_u64);
+    for (id, value) in app.obj("InstalledDepots")?.iter() {
+        let id = id.parse::<u32>().ok()?;
+        let depot = value.as_obj()?;
+        if id == 0 || !seen.insert(id) || !single_key(depot, "manifest")
+            || depot.u64("manifest")? == 0 || !single_key(depot, "size") { return None; }
+        let size = depot.u64("size")?;
+        total = total.checked_add(size)?;
+        if depot.get("dlcappid").is_some() {
+            if !single_key(depot, "dlcappid") || u32::try_from(depot.u64("dlcappid")?).ok()? == 0 { return None; }
+            tagged = true;
+            dlc = dlc.checked_add(size)?;
+        }
+    }
+    (tagged && total == measured).then_some(dlc)
 }
 
 // Never present the underlying internal volume as a removed card just because
@@ -170,7 +275,7 @@ pub fn library_detailed_storage(
 }
 
 fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId]) -> LibraryDetailedStorage {
-    let breakdown = measured_breakdown(library, steamapps);
+    let breakdown = measured_breakdown(library, steamapps, installed_app_ids);
     let mut per_game: std::collections::BTreeMap<AppId, PerGameStorageBreakdown> =
         std::collections::BTreeMap::new();
     let mut orphaned = OrphanedStorageSummary::default();
@@ -272,6 +377,10 @@ pub fn dir_size_no_symlinks(root: &Path) -> u64 {
 // must distinguish that lower bound from a complete byte count (including
 // an honestly empty directory). No interrupted/denied scan estimates zero.
 fn directory_measurement(root: &Path) -> (u64, bool) {
+    measure_files(root, |_, _| {})
+}
+
+fn measure_files(root: &Path, mut observe: impl FnMut(&Path, u64)) -> (u64, bool) {
     if !is_real_dir(root) { return (0, false); }
     let mut complete = true;
     let mut total = 0u64;
@@ -295,6 +404,7 @@ fn directory_measurement(root: &Path) -> (u64, bool) {
             if crate::is_symlink_or_reparse(&meta) {
                 complete = false;
             } else if meta.is_file() {
+                observe(&path, meta.len());
                 match total.checked_add(meta.len()) {
                     Some(next) => total = next,
                     None => { total = u64::MAX; complete = false; }
@@ -812,6 +922,23 @@ mod tests {
         assert!(matches!(run(true, Some(32), None), Err(MovePreflightError::InsufficientSpace { .. })));
         assert!(matches!(run(false, Some(32), Some(32)), Err(MovePreflightError::TargetReadOnly(_))));
         assert!(matches!(run(true, None, Some(32)), Err(MovePreflightError::FreeSpaceUnknown(_))));
+    }
+
+    #[test]
+    fn w52_storage_dlc_is_only_a_verified_subset_of_common() {
+        let text = r#""StateFlags" "4" "SizeOnDisk" "100" "InstalledDepots" {
+            "11" { "manifest" "88" "size" "72" }
+            "12" { "manifest" "89" "size" "28" "dlcappid" "17" }
+        }"#;
+        let check = |text: &str, bytes| installed_dlc_subset(&vdf::parse(text).unwrap(), bytes);
+        assert_eq!(check(text, 100), Some(28));
+        assert_eq!(check(text, 99), None);
+        assert_eq!(check(&text.replace("dlcappid", "unrelated"), 100), None);
+        assert_eq!(check(&text.replace("\"12\"", "\"11\""), 100), None);
+        assert_eq!(check(&text.replace("\"28\"", "\"29\""), 100), None);
+        assert_eq!(check(&text.replace("\"17\"", "\"17\" \"DlcAppID\" \"18\""), 100), None);
+        let sample = LibraryStorageBreakdown { games_bytes: 100, dlc_bytes: Some(28), ..Default::default() };
+        assert_eq!(sample.used_bytes(), 100);
     }
 
     #[test]

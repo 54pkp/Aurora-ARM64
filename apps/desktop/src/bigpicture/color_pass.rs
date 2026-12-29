@@ -24,6 +24,12 @@ use egui::{Color32, CornerRadius, Id, LayerId, Order, Rect, Stroke, StrokeKind, 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod advanced_night;
+pub(crate) use advanced_night::{
+    advanced_night_applied, advanced_night_available, advanced_night_sample,
+    paint_root_color_pass, retire_root_night, with_advanced_night,
+};
+
 /// Process-wide live output HDR state reported by Sway `OutputSummary` (`hdr == Some(true)`).
 static LIVE_OUTPUT_HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Process-wide live fullscreen DRM direct-scanout state reported by compositor feedback.
@@ -580,6 +586,7 @@ pub enum ColorPassPlan {
     Tier2ViewportOverlay {
         /// Unmultiplied `[R, G, B, A]` tint color (`A <= MAX_TIER2_TINT_ALPHA`).
         tint_rgba: [u8; 4],
+        night: Option<advanced_night::NightPass>,
         /// Effective saturation hint combining `vibrancy` and `color_profile`.
         #[cfg(test)]
         saturation_hint: f32,
@@ -905,6 +912,7 @@ pub fn evaluate_color_pipeline_for_scanout(
 
     ColorPassPlan::Tier2ViewportOverlay {
         tint_rgba,
+        night: None,
         #[cfg(test)]
         saturation_hint,
     }
@@ -1855,6 +1863,7 @@ mod tests {
         // Defense-in-depth: even a manually forged 255-alpha plan is capped during painting.
         let forged = ColorPassPlan::Tier2ViewportOverlay {
             tint_rgba: [255, 140, 40, 255],
+            night: None,
             saturation_hint: 1.0,
         };
         let ctx = egui::Context::default();
@@ -2270,7 +2279,7 @@ mod tests {
         assert!(ctm.iter().flatten().all(|v| v.is_finite()));
         assert!(matches!(
             evaluate_color_pipeline(&dirty, false, false),
-            ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], saturation_hint }
+            ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], saturation_hint, .. }
                 if a <= MAX_TIER2_TINT_ALPHA && saturation_hint.is_finite()
         ));
     }
@@ -2305,7 +2314,7 @@ mod tests {
         assert!(tier1.is_noop());
     }
 
-    static CTM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static CTM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn live_hdr_and_direct_scanout_state_round_trip() {

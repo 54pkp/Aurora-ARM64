@@ -352,6 +352,12 @@ impl StorageRootFocusRows {
         if requested.is_some() && requested==self.selected_tab() {return requested;}
         if let Some(old)=old {
             if let Some(id)=requested {
+                // A preferred volume can become visible only in the full scan.
+                // If focus followed the old selected tab, take it to the new
+                // selection, not the same now-inactive fallback at a new receipt.
+                if old.selected_tab() == Some(id) && !self.same_selected_mount(old) {
+                    return self.selected_tab();
+                }
                 let mut old_tabs=old.tabs.iter().filter(|v|v.tab_id()==id);
                 if let Some(volume)=old_tabs.next().filter(|_|old_tabs.next().is_none()) {
                     let mut tabs=self.tabs.iter().filter(|v|v.same_instance(volume));
@@ -443,6 +449,17 @@ pub(super) struct StorageCopyCard {
     pub(super) facts: Vec<StorageFact>,
 }
 
+// Reuse the measured legend's units and precision for MB+ list amounts.
+// The compact list drops insignificant fractional zeros (e.g. 2 GB).
+// Keep the existing byte/KB and oversized lower-bound conventions.
+fn list_amount(bytes: u128) -> String {
+    let Ok(n) = u64::try_from(bytes) else { return storage_top_apps::recorded_bytes_label(bytes); };
+    if n < 1024 * 1024 { return ui::bytes(n); }
+    let (value, unit) = usage_amount(n);
+    let digits = format!("{value:.2}");
+    format!("{} {unit}", digits.trim_end_matches('0').trim_end_matches('.'))
+}
+
 pub(super) fn storage_copy_card(entry: &StorageEntry, copy: &StorageCopyRow,
     last_played: Option<u64>) -> Option<StorageCopyCard>
 {
@@ -454,9 +471,9 @@ pub(super) fn storage_copy_card(entry: &StorageEntry, copy: &StorageCopyRow,
     let auxiliary = entry.per_game.get(&copy.app_id).filter(|a| a.app_id == copy.app_id);
     let mut facts = Vec::new();
     if let Some(a) = auxiliary {
-        if a.shader_cache_bytes > 0 { facts.push(StorageFact::Shader(ui::bytes(a.shader_cache_bytes))); }
-        if a.compatdata_bytes > 0 { facts.push(StorageFact::Compat(ui::bytes(a.compatdata_bytes))); }
-        if a.workshop_bytes > 0 { facts.push(StorageFact::Workshop(ui::bytes(a.workshop_bytes))); }
+        if a.shader_cache_bytes > 0 { facts.push(StorageFact::Shader(list_amount(u128::from(a.shader_cache_bytes)))); }
+        if a.compatdata_bytes > 0 { facts.push(StorageFact::Compat(list_amount(u128::from(a.compatdata_bytes)))); }
+        if a.workshop_bytes > 0 { facts.push(StorageFact::Workshop(list_amount(u128::from(a.workshop_bytes)))); }
     }
     if let Some(date) = last_played.filter(|&date| date > 0) {
         facts.push(StorageFact::Played(ui::date(date)));
@@ -466,7 +483,7 @@ pub(super) fn storage_copy_card(entry: &StorageEntry, copy: &StorageCopyRow,
     let bytes = auxiliary.map_or(u128::from(cached.base_bytes), |a|
         u128::from(cached.base_bytes) + u128::from(a.shader_cache_bytes)
             + u128::from(a.compatdata_bytes) + u128::from(a.workshop_bytes));
-    let recorded = storage_top_apps::recorded_bytes_label(bytes);
+    let recorded = list_amount(bytes);
     let total = if auxiliary.is_none() { format!("≥ {recorded}") } else { recorded };
     Some(StorageCopyCard { copy: copy.clone(), title: cached.name.clone(),
         total, facts })
@@ -600,6 +617,7 @@ impl FactLine {
 pub(super) struct StorageCopyLayout {
     pub height: f32,
     art_size: egui::Vec2,
+    art_pad: f32,
     text_x: f32,
     pad: f32,
     title: Arc<Galley>,
@@ -613,13 +631,27 @@ impl StorageCopyLayout {
     pub(super) fn new(p: &Painter, width: f32, scale: f32, title: &str,
         facts: &[StorageFact], total: &str, label_font: FontId, value_font: FontId) -> Self
     {
-        let pad = (8.0 * scale).min(width * 0.06);
-        let inner = (width - 2.0 * pad).max(1.0);
+        // settings.storage.default #122-132: artwork starts 8 CSS px
+        // inside the row, but the right-aligned amount ends 16 px in.
+        let art_pad = (8.0 * scale).min(width * 0.06);
+        let pad = (16.0 * scale).min(width * 0.06);
+        let inner = (width - art_pad - pad).max(1.0);
         let art_w = (98.0 * scale).min(inner * 0.28);
         let art_size = egui::vec2(art_w, art_w * 46.0/98.0);
         let gap = (16.0 * scale).min(inner * 0.06);
-        let text_x = pad + art_w + gap;
+        let text_x = art_pad + art_w + gap;
         let available = (width - text_x - pad).max(1.0);
+        // Keep the supplied text scale and fall back to the caller's font
+        // in contexts without the Steam weight families.
+        let (label_font, value_font) = p.ctx().fonts(|fonts| {
+            let family = |font: FontId, fallback| {
+                if fonts.definitions().families.get(&font.family).is_some_and(|faces| !faces.is_empty()) {
+                    font
+                } else { fallback }
+            };
+            (family(w::font_medium(label_font.size), label_font),
+             family(w::font_bold(value_font.size), value_font))
+        });
         let natural_total = p.layout_no_wrap(total.to_owned(), value_font.clone(), Color32::PLACEHOLDER);
         let inline = natural_total.size().x + gap + 80.0 * scale <= available;
         let title_width = if inline { (available-natural_total.size().x-gap).max(1.0) } else { available };
@@ -631,16 +663,17 @@ impl StorageCopyLayout {
         let total = if inline { natural_total } else {
             storage_text_galley(p, total, value_font, available)
         };
-        let detail_h = details.as_ref().map_or(0.0, |g| g.size().y + 3.0*scale);
+        let line_gap = 4.0 * scale;
+        let detail_h = details.as_ref().map_or(0.0, |g| g.size().y + line_gap);
         let text_h = title.size().y + detail_h;
-        let height = if inline { text_h.max(total.size().y) } else { text_h + 3.0*scale + total.size().y };
+        let height = if inline { text_h.max(total.size().y) } else { text_h + line_gap + total.size().y };
         let height = (height + 6.0*scale).max(art_size.y + 6.0*scale)
             .max(52.0*scale).max(paint::MIN_HIT_TARGET_PX);
-        Self { height, art_size, text_x, pad, title, details, total, inline, gap: 3.0*scale }
+        Self { height, art_size, art_pad, text_x, pad, title, details, total, inline, gap: line_gap }
     }
 
     pub(super) fn art_rect(&self, row: Rect) -> Rect {
-        Rect::from_min_size(pos2(row.left()+self.pad, row.center().y-self.art_size.y*0.5), self.art_size)
+        Rect::from_min_size(pos2(row.left()+self.art_pad, row.center().y-self.art_size.y*0.5), self.art_size)
     }
 
     fn text_rects(&self, row: Rect) -> (Rect, Option<Rect>, Rect) {
@@ -725,6 +758,7 @@ pub(super) struct StorageMediaRow {
 
 impl StorageMediaRow {
     pub(super) fn value(&self) -> String {
+        if !self.enabled { return self.reason.to_owned(); }
         self.measured.map_or_else(|| self.reason.to_owned(), |(count, bytes)| {
             format!("{count} · {}", ui::bytes(bytes))
         })
@@ -760,6 +794,8 @@ pub(super) enum VolumeSnapshot<'a> {
 struct VolumeUsage {
     // Games, shaders, compatdata, Workshop, other on this volume, free.
     observed: [Option<u64>; 6],
+    dlc: Option<u64>,
+    music: u64,
     omitted_copies: usize,
 }
 
@@ -784,8 +820,32 @@ impl VolumeUsage {
         });
         Self {
             observed: [Some(occupied[0]), Some(occupied[1]), Some(occupied[2]), Some(occupied[3]), other, free],
+            dlc: b.dlc_bytes.filter(|&n| n <= b.games_bytes),
+            music: b.soundtracks_bytes,
             omitted_copies,
         }
+    }
+
+    fn categories(self, media: &[StorageMediaRow], grouped: bool) -> [Option<u64>; 6] {
+        let [common, shaders, compat, workshop, residual, free] = self.observed;
+        let mut games = common.and_then(|n| n.checked_sub(self.dlc.unwrap_or(0)));
+        // The root groups game support files; the details page itemizes
+        // these same bytes separately instead of adding them a second time.
+        if grouped {
+            games = games.and_then(|n| n.checked_add(compat?)?.checked_add(workshop?));
+        }
+        // The owner-scoped index already deduplicates files in each tree.
+        // Background is a state of the recording store, not another payload.
+        let indexed = |kind| {
+            let mut rows = media.iter().filter(|r| r.action == kind);
+            let bytes = rows.next()?.measured?.1;
+            rows.next().is_none().then_some(bytes)
+        };
+        let amount = indexed(StorageMediaAction::Screenshots)
+            .and_then(|n| n.checked_add(indexed(StorageMediaAction::Recordings)?)?.checked_add(self.music))
+            .filter(|&n| residual.is_none_or(|remaining| n <= remaining));
+        let other = residual.and_then(|n| n.checked_sub(amount?));
+        [games, self.dlc, shaders, amount, other, free]
     }
 }
 
@@ -888,16 +948,38 @@ pub(super) fn volume_caption(label: &str, entry: &StorageEntry) -> String {
 
 const USAGE_COLORS: [egui::Color32; 6] = [
     egui::Color32::from_rgb(0x1a, 0x9f, 0xff),
+    egui::Color32::from_rgb(0x53, 0x3e, 0xa5),
     egui::Color32::from_rgb(0xae, 0x6c, 0xc5),
-    egui::Color32::from_rgb(0x5b, 0x4c, 0xaa),
-    egui::Color32::from_rgb(0x3b, 0x8b, 0x61),
+    egui::Color32::from_rgb(0x1c, 0x6d, 0x3b),
     egui::Color32::from_rgb(0xff, 0xc9, 0x2f),
     egui::Color32::from_rgb(0x3e, 0x46, 0x51),
 ];
 
-fn usage_labels() -> [&'static str; 6] {
-    [t!("Games"), t!("Shader cache"), t!("Compatdata"), t!("Workshop"),
-        t!("Other"), t!("Free space")]
+fn usage_labels() -> [String; 6] {
+    [t!("Games").to_owned(), t!("DLC").to_owned(),
+        i18n::steam_loc_or("#ContentManagement_UsedByShaders", t!("Shader cache")),
+        i18n::steam_loc_or("#ContentManagement_Media", t!("Media")),
+        i18n::steam_loc_or("#ContentManagement_UsedByOther", t!("Non-Steam")),
+        i18n::steam_loc_or("#ContentManagement_FreeSpace", t!("Free space"))]
+}
+
+// Match the storage legend's two decimal places without rounding any input
+// to the segment calculations or changing capacity captions elsewhere.
+fn usage_bytes(n: u64) -> String {
+    if n < 1024 { return ui::bytes(n); }
+    let (value, unit) = usage_amount(n);
+    format!("{value:.2} {unit}")
+}
+
+fn usage_amount(n: u64) -> (f64, &'static str) {
+    let units = [t!("KB"), t!("MB"), t!("GB"), t!("TB")];
+    let mut value = n as f64 / 1024.0;
+    let mut index = 0;
+    while value >= 1024.0 && index + 1 < units.len() {
+        value /= 1024.0;
+        index += 1;
+    }
+    (value, units[index])
 }
 
 fn volume_segments(values: [Option<u64>; 6], total: u64) -> Vec<(f32, egui::Color32)> {
@@ -1033,7 +1115,7 @@ pub(super) fn paint_root_capacity(
     let before_text = dot + (4.0 * s).min(inner * 0.12);
     let galleys: Vec<_> = usage_labels().into_iter().zip(model.values)
         .map(|(title, measured)| {
-            let size = measured.map(|n| ui::bytes(n).to_string())
+            let size = measured.map(usage_bytes)
                 .unwrap_or_else(|| t!("Unknown").to_owned());
             storage_text_galley(p, &format!("{title} {size}"), font.clone(), inner - before_text)
         }).collect();
@@ -1168,7 +1250,8 @@ pub(super) fn clear_root_capacity(ctx: &egui::Context) {
 // shares the normal sort and card geometry, but the cards are pure Info
 // readouts; no copy-action ticket is produced.
 pub(super) fn append_first_observed_rows(out: &mut Vec<super::Row>, ctx: &egui::Context,
-    selected: &VolumeKey, entry: &StorageEntry, steam: bool) -> Vec<StorageFirstCard>
+    selected: &VolumeKey, entry: &StorageEntry, steam: bool,
+    titles: storage_top_apps::VolumeTitles<'_>) -> Vec<StorageFirstCard>
 {
     use super::Row;
     clear_root_capacity(ctx);
@@ -1180,7 +1263,7 @@ pub(super) fn append_first_observed_rows(out: &mut Vec<super::Row>, ctx: &egui::
         values, total,
     });
     let description = usage_labels().into_iter().zip(values).map(|(label, size)| {
-        let size = size.map(ui::bytes).unwrap_or_else(|| t!("Unknown").into());
+        let size = size.map(usage_bytes).unwrap_or_else(|| t!("Unknown").into());
         format!("{label} {size}")
     }).collect::<Vec<_>>().join(" · ");
     out.push(Row::StorageBar { label: entry.path.display().to_string(), detail: description,
@@ -1195,14 +1278,14 @@ pub(super) fn append_first_observed_rows(out: &mut Vec<super::Row>, ctx: &egui::
         out.push(Row::Info { label: t!("Items").into(), value: t!("Scanning…").into() });
         storage_top_apps::RootOrder::Largest
     };
-    storage_top_apps::sort_volume_games(&mut games, order);
+    titles.sort(&mut games, order);
     let mut cards = Vec::new();
     for game in games {
         if steam {
             let Some(copy) = storage_top_apps::unambiguous_copy(entry, game.app_id) else { continue };
             let card = StorageFirstCard { volume: selected.clone(), app_id: game.app_id,
                 install_dir: copy.install_dir.clone(), title: game.name,
-                total: format!("≥ {}", storage_top_apps::recorded_bytes_label(game.bytes)),
+                total: format!("≥ {}", list_amount(game.bytes)),
                 facts: vec![StorageFact::Status(t!("Scanning…").into())] };
             out.push(Row::Info { label: card.title.clone(), value: card.row_key() });
             cards.push(card);
@@ -1240,7 +1323,7 @@ fn w50_first_volume_paints_measured_free_and_passive_base_list_only() {
     let ctx = egui::Context::default();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         let mut rows = Vec::new();
-        let cards = append_first_observed_rows(&mut rows, ui.ctx(), &key, &entry, true);
+        let cards = append_first_observed_rows(&mut rows, ui.ctx(), &key, &entry, true, Default::default());
         let capacity = root_capacity(ui.ctx(), &key).expect("first measured capacity");
         assert_eq!(capacity.values, [None, None, None, None, None, Some(40)]);
         assert_eq!(capacity.total, Some(100));
@@ -1257,30 +1340,42 @@ fn w50_first_volume_paints_measured_free_and_passive_base_list_only() {
         assert!(rows.iter().all(|r| !matches!(r, Row::Button{..})));
         let mut wrong = key.clone();
         wrong.root = PathBuf::from("/fixture/replacement");
-        assert!(append_first_observed_rows(&mut Vec::new(), ui.ctx(), &wrong, &entry, true).is_empty());
+        assert!(append_first_observed_rows(&mut Vec::new(), ui.ctx(), &wrong, &entry, true, Default::default()).is_empty());
         assert!(root_capacity(ui.ctx(), &key).is_none(), "wrong selected root retires same-pass paint");
     });
     output.textures_delta.clear();
 }
 
+#[cfg(test)]
 pub(super) fn append_observed_rows(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>,
     copy_row: fn(&StorageCopyRow) -> super::Act,
 ) -> bool {
-    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, false)
+    append_measured_rows(out, ctx, selected, snapshot, &[], copy_row, Default::default())
+}
+
+pub(super) fn append_measured_rows(
+    out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
+    snapshot: VolumeSnapshot<'_>, media: &[StorageMediaRow], copy_row: fn(&StorageCopyRow) -> super::Act,
+    titles: storage_top_apps::VolumeTitles<'_>,
+) -> bool {
+    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, titles, false, media)
 }
 
 pub(super) fn append_retained_rows(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>, copy_row: fn(&StorageCopyRow) -> super::Act,
+    titles: storage_top_apps::VolumeTitles<'_>,
 ) -> bool {
-    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, true)
+    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, titles, true, &[])
 }
 
 fn append_observed_rows_phase(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
-    snapshot: VolumeSnapshot<'_>, copy_row: fn(&StorageCopyRow) -> super::Act, retained: bool,
+    snapshot: VolumeSnapshot<'_>, copy_row: fn(&StorageCopyRow) -> super::Act,
+    titles: storage_top_apps::VolumeTitles<'_>, retained: bool,
+    media: &[StorageMediaRow],
 ) -> bool {
     use super::Row;
 
@@ -1299,27 +1394,28 @@ fn append_observed_rows_phase(
         }
     };
     let (view, usage) = volume_detail(entry, |_| String::new());
+    let values = usage.categories(media, true);
     if let Some(volume) = selected.volume() {
         let capacity = RootCapacity {
             volume: volume.clone(), frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
-            values: usage.observed, total: observed_capacity(entry).and_then(|(_, total)| total),
+            values, total: observed_capacity(entry).and_then(|(_, total)| total),
         };
         store_root_capacity(ctx, capacity);
     }
-    let description = usage_labels().into_iter().zip(usage.observed).map(|(label, size)| {
-        let size = size.map(ui::bytes).unwrap_or_else(|| t!("Unknown").into());
+    let description = usage_labels().into_iter().zip(values).map(|(label, size)| {
+        let size = size.map(usage_bytes).unwrap_or_else(|| t!("Unknown").into());
         format!("{label} {size}")
     }).collect::<Vec<_>>().join(" · ");
     out.push(Row::StorageBar {
         label: view.library, detail: description,
         segments: if observed_capacity(entry).is_some() {
-            volume_segments(usage.observed, entry.mount_summary.total_bytes)
+            volume_segments(values, entry.mount_summary.total_bytes)
         } else { Vec::new() },
     });
 
     let order = append_root_order(out, ctx, selected, view.games.len(), usage.omitted_copies, retained, false);
     let mut games = view.games;
-    storage_top_apps::sort_volume_games(&mut games, order);
+    titles.sort(&mut games, order);
     for game in games {
         let Some(copy) = storage_top_apps::unambiguous_copy(entry, game.app_id) else { continue };
         let target = StorageCopyRow {
@@ -1327,7 +1423,7 @@ fn append_observed_rows_phase(
         };
         out.push(Row::Button {
             key: target.row_key(), icon: icons::DRIVES,
-            label: format!("{} · {}", game.name, storage_top_apps::recorded_bytes_label(game.bytes)),
+            label: format!("{} · {}", game.name, list_amount(game.bytes)),
             danger: false, checked: false,
             act: copy_row(&target),
         });
@@ -1777,10 +1873,14 @@ fn draw_detail(
     }
     if let Some(view) = view {
         if let Some(usage) = usage {
-            for (label, bytes) in usage_labels().into_iter().zip(usage.observed) {
-                let value = bytes.map(|n| ui::bytes(n).to_string())
+            let categories = usage.categories(media.map_or(&[][..], |(_, rows)| rows), false);
+            let mut fields = usage_labels().into_iter().zip(categories).collect::<Vec<_>>();
+            fields.insert(3, (t!("Compatdata").to_owned(), usage.observed[2]));
+            fields.insert(4, (t!("Workshop").to_owned(), usage.observed[3]));
+            for (label, bytes) in fields {
+                let value = bytes.map(usage_bytes)
                     .unwrap_or_else(|| t!("Unknown").to_owned());
-                let field = layout(label, &value, None);
+                let field = layout(&label, &value, None);
                 let rect = row(y, field.height(43.0, s));
                 info(&field, project(rect));
                 y = rect.bottom();
@@ -1975,6 +2075,25 @@ mod tests {
     }
 
     #[test]
+    fn w52_storage_preferred_tab_handoff_does_not_restore_old_volume_focus() {
+        let at = Instant::now();
+        let fallback = root_focus_volume("/fixture/internal", 12, at);
+        let unrelated = root_focus_volume("/fixture/other", 14, at);
+        let old = root_focus_rows(&fallback, &[fallback.clone(), unrelated.clone()], &[]);
+        let ready = at + Duration::from_millis(1);
+        let refreshed = VolumeKey { receipt: ready, ..fallback.clone() };
+        let other = VolumeKey { receipt: ready, ..unrelated.clone() };
+        let preferred = root_focus_volume("/fixture/preferred", 17, ready);
+        let next = root_focus_rows(&preferred, &[refreshed, other.clone(), preferred.clone()], &[]);
+
+        assert_eq!(next.focus_after_change(Some(&old), Some(fallback.tab_id())), Some(preferred.tab_id()));
+        assert_eq!(next.focus_after_change(Some(&old), Some(unrelated.tab_id())), Some(other.tab_id()));
+        assert_eq!(next.focus_after_change(Some(&old), None), Some(preferred.tab_id()));
+        assert_eq!(next.rendered_focus(Some(fallback.tab_id()), &[other.tab_id(), preferred.tab_id()]),
+            Some(preferred.tab_id()));
+    }
+
+    #[test]
     fn w50_storage_root_focus_rebinds_only_exact_same_card_not_ordinal_or_remount() {
         let at=Instant::now();
         let a=root_focus_volume("/synth/a",12,at);
@@ -2048,6 +2167,39 @@ mod tests {
 
     fn root(lib: &Library) -> &Path {
         lib.path.as_path()
+    }
+
+    #[test]
+    fn w52_storage_root_and_details_partition_the_same_volume_once() {
+        use StorageMediaAction::*;
+        assert_eq!(usage_bytes(1536), format!("1.50 {}", t!("KB")));
+        let mut entry = w37_observed_entry("/fixture/library", 50, 0);
+        entry.mount_summary.total_bytes = 200;
+        entry.breakdown.games_bytes = 100;
+        entry.breakdown.dlc_bytes = Some(25);
+        entry.breakdown.shader_cache_bytes = 10;
+        entry.breakdown.compat_prefixes_bytes = 5;
+        entry.breakdown.workshop_bytes = 4;
+        entry.breakdown.soundtracks_bytes = 2;
+        let quantities = [(Screenshots, 1, 3), (Recordings, 1, 5), (Background, 1, 5)];
+        let rows = StorageMediaAction::BROWSE.map(|kind| storage_media_row(kind, &quantities, true, ""));
+        let usage = VolumeUsage::from_entry(&entry, 0);
+        let root = usage.categories(&rows, true);
+        assert_eq!(root, [84, 25, 10, 10, 21, 50].map(Some));
+        assert_eq!(root.into_iter().flatten().sum::<u64>(), 200);
+        let detail = usage.categories(&rows, false);
+        assert_eq!(detail[0], Some(75));
+        assert_eq!(detail.into_iter().flatten().sum::<u64>() + 5 + 4, 200);
+        for invalid in [&rows[..1], &[rows[0].clone(), rows[1].clone(), rows[0].clone()][..]] {
+            assert_eq!(usage.categories(invalid, true)[3..5], [None, None]);
+        }
+        let mut overflow = rows.clone();
+        overflow[0].measured = Some((1, u64::MAX));
+        assert_eq!(usage.categories(&overflow, true)[3..5], [None, None]);
+        entry.breakdown.dlc_bytes = Some(101);
+        entry.mount_summary.total_bytes = 175;
+        let stale = VolumeUsage::from_entry(&entry, 0).categories(&rows, true);
+        assert_eq!(stale, [Some(109), None, Some(10), None, None, Some(50)]);
     }
 
     #[test]
@@ -2154,7 +2306,8 @@ mod tests {
             StorageMediaRow { action: StorageMediaAction::Recordings,
                 measured: None, reason: "Unknown recording inventory for this storage volume", enabled: false },
         ];
-        let usage = VolumeUsage { observed: [Some(300), None, None, Some(0), None, Some(10)], omitted_copies: 1 };
+        let usage = VolumeUsage { observed: [Some(300), None, None, Some(0), None, Some(10)],
+            omitted_copies: 1, ..Default::default() };
         let media_id = media[0].action.detail_id(&selected);
         let count = media[0].value();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(950.0, 720.0));
@@ -2588,6 +2741,7 @@ mod tests {
             summary: Default::default(),
             breakdown: local::storage_breakdown::LibraryStorageBreakdown {
                 library: root.clone(), games_bytes: 10, soundtracks_bytes: 2, shader_cache_bytes: 3,
+                dlc_bytes: None,
                 compat_prefixes_bytes: 4, workshop_bytes: 1, free_space_bytes: Some(50),
             },
             per_game: Default::default(), cached_copies: vec![], orphaned: Default::default(),
@@ -2812,6 +2966,52 @@ mod tests {
     }
 
     #[test]
+    fn w52_storage_list_precision_keeps_small_units_and_overflow_witnesses() {
+        let mb = 1024_u128 * 1024;
+        assert_eq!(list_amount(3085), ui::bytes(3085));
+        assert_eq!(list_amount(mb * 510 + mb * 9 / 100), format!("510.09 {}", t!("MB")));
+        assert_eq!(list_amount(mb * 374 + mb * 4 / 10), format!("374.4 {}", t!("MB")));
+        assert_eq!(list_amount(mb * 2048), format!("2 {}", t!("GB")));
+        assert_eq!(list_amount(u128::MAX), storage_top_apps::recorded_bytes_label(u128::MAX));
+    }
+
+    #[test]
+    fn w52_storage_list_columns_and_last_wrapped_copy_reveal_use_the_same_bounds() {
+        use crate::bigpicture::focus::Scroller;
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.42, 1.5] {
+                let facts = [StorageFact::Shader("510.09 MB".into()), StorageFact::Played("2026-11-29".into())];
+                let layout = |name: &str| StorageCopyLayout::new(ui.painter(), 1007.0 * scale, scale,
+                    name, &facts, "43.65 GB", FontId::proportional(16.0 * scale), FontId::proportional(12.0 * scale));
+                let first = layout("Fixture");
+                let row = Rect::from_min_size(Pos2::ZERO, egui::vec2(1007.0 * scale, first.height));
+                let (name, details, amount) = first.text_rects(row);
+                let art = first.art_rect(row);
+                assert!((art.left() - 8.0 * scale).abs() < 0.01);
+                assert!((art.width() - 98.0 * scale).abs() < 0.01);
+                assert!((name.left() - 122.0 * scale).abs() < 0.01);
+                assert_eq!(details.unwrap().left(), name.left());
+                assert!((row.right() - amount.right() - 16.0 * scale).abs() < 0.01);
+                let last = layout(&"Long title ".repeat(30));
+                assert!(last.height > first.height);
+                let top = (first.height + 6.0 * scale) * 108.0;
+                let bottom = top + last.height;
+                let view = (412.0 * scale).floor();
+                let mut scroll = Scroller::default();
+                scroll.reveal(top, bottom, view, 20.0 * scale);
+                scroll.clamp(bottom, view);
+                let shown = Rect::from_min_max(pos2(0., top - scroll.target), pos2(row.right(), bottom - scroll.target));
+                let clip = Rect::from_min_size(Pos2::ZERO, egui::vec2(row.width(), view));
+                assert!(clip.contains_rect(shown));
+                let (title, meta, total) = last.text_rects(shown);
+                assert!(clip.contains_rect(title) && clip.contains_rect(meta.unwrap()) && clip.contains_rect(total));
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn w48_storage_copy_layout_keeps_cover_title_details_and_total_disjoint() {
         let ctx = egui::Context::default();
         let title = "A synthetic storage title with many words ".repeat(10);
@@ -2957,7 +3157,7 @@ mod tests {
             } if copy.app_id == 17)));
 
             rows.clear();
-            assert!(append_retained_rows(&mut rows, ctx, &selected_b, ready(), copy_act));
+            assert!(append_retained_rows(&mut rows, ctx, &selected_b, ready(), copy_act, Default::default()));
             assert!(rows.iter().any(|row| match row {
                 super::super::Row::Info { label, .. } => label.contains(t!("Scanning…")),
                 super::super::Row::Choice { key, note, .. } =>

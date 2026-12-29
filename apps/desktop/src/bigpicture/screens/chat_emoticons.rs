@@ -455,6 +455,14 @@ fn apply_cell_focus_ring(bp: &mut BigPicture, cell: Rect, s: f32, steam_skin: bo
 /// Move across the whole collection, not just the rows visible on this frame.
 /// Horizontal movement follows reading order; vertical movement wraps in the
 /// same column. B/Y still close the picker in the host.
+// A picker returns focus without resetting the physical/OSK caret or selection.
+pub(super) fn return_to_composer(bp: &mut BigPicture) {
+    let id = super::chat_input_id();
+    let _ = bp.focus.take_press();
+    bp.focus.redirect_direction(id);
+    bp.preferred = Some(id);
+}
+
 fn tray_next(index: usize, count: usize, cols: usize, dir: Dir) -> Option<usize> {
     if index >= count || cols == 0 { return None; }
     let col = index % cols;
@@ -1013,8 +1021,7 @@ pub(super) fn draw_tray(
             if active {
                 bp.chat_emoticon_picker = false;
                 if owned_focus {
-                    let _ = bp.focus.take_press();
-                    bp.focus.redirect_direction(super::chat_input_id());
+                    return_to_composer(bp);
                 }
             }
         }
@@ -1453,6 +1460,7 @@ pub(super) fn draw_tray(
         keyboard.selected_all = bp.osk.selected_all;
         if insert_token(&mut keyboard, &mut projected, token) {
             bp.drafts.remember_picker_caret(target, &projected, keyboard.caret);
+            return_to_composer(bp);
         }
     }
     (outer_bottom - tray.top() + 10.0 * s, picked)
@@ -1634,6 +1642,26 @@ mod tests {
             let empty_tray = tray_fixed_height(s, true) + 52.0 * s;
             assert!(layout.bounds.height() - empty_tray >= 40.0 * s);
         }
+    }
+
+    #[test]
+    fn w52_picker_returns_focus_to_composer_without_resetting_edit_state() {
+        let mut bp = BigPicture::default();
+        bp.drafts.text = "synthetic draft".into();
+        bp.osk.caret = 4;
+        bp.osk.selected_all = true;
+        bp.focus.current = Some(first_item_id());
+        bp.focus.by_pointer = true;
+
+        return_to_composer(&mut bp);
+
+        assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
+        assert_eq!(bp.preferred, bp.focus.current);
+        assert!(!bp.focus.by_pointer);
+        assert!(bp.focus.moved);
+        assert_eq!(bp.drafts.text, "synthetic draft");
+        assert_eq!(bp.osk.caret, 4);
+        assert!(bp.osk.selected_all);
     }
 
     #[test]

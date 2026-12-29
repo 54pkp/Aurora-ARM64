@@ -65,14 +65,22 @@ fn queue_scope(state:&client::State)->Option<(u64,u64)> {
 pub(super) struct QueueRequest {
     owner:u64,
     epoch:u64,
+    connection_attempt: Option<u64>,
+    country: String,
     native:bool,
     token:std::sync::Arc<()>,
     reply:Option<Result<Vec<AppId>,String>>,
 }
 
 impl QueueRequest {
+    fn scope_is_current(&self, state: &client::State) -> bool {
+        queue_scope(state) == Some((self.owner, self.epoch))
+            && self.connection_attempt == state.connection_attempt
+            && self.country.trim().eq_ignore_ascii_case(state.country.trim())
+    }
+
     fn matches(&self, owner:u64, epoch:u64, request:&std::sync::Weak<()>, state:&client::State)->bool {
-        queue_scope(state)==Some((self.owner,self.epoch))
+        self.scope_is_current(state)
             && (self.owner,self.epoch)==(owner,epoch)
             && request.ptr_eq(&std::sync::Arc::downgrade(&self.token))
     }
@@ -134,7 +142,10 @@ impl Store {
         self.discovery_cache_scope = None;
         let token=std::sync::Arc::new(());
         let request=std::sync::Arc::downgrade(&token);
-        self.discovery_request=Some(QueueRequest{owner,epoch,native,token,reply:None});
+        self.discovery_request = Some(QueueRequest {
+            owner, epoch, connection_attempt: ctx.state.connection_attempt,
+            country: country.clone(), native, token, reply: None,
+        });
         self.discovery_wait = true;
         self.discovery_late = false;
         self.discovery_asked = Some(std::time::Instant::now());
@@ -182,7 +193,9 @@ impl Store {
             self.replace_discovery_queue(None);
             self.discovery_cache_scope = None;
         }
-        if self.discovery_request.as_ref().is_some_and(|r|Some((r.owner,r.epoch))!=scope) {
+        // Region/connection can change after the read reply was staged but
+        // before the native queue draws. Do not publish it or replay rebuild.
+        if self.discovery_request.as_ref().is_some_and(|read| !read.scope_is_current(state)) {
             self.retire_discovery_read();
         }
     }
@@ -669,6 +682,62 @@ fn discovery_indices_agree_after_removing_invalid_entries() {
     let ids = sanitize_queue(vec![0, 1001, 1001, 0, 1002]);
     assert_eq!(ids, vec![1001, 1002]);
     assert!(sanitize_queue(vec![0, 0]).is_empty());
+}
+
+#[test]
+fn native_discovery_retires_prior_country_and_connection_reads() {
+    fn with_ctx<R>(
+        state: &client::State,
+        tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
+        run: impl FnOnce(&Ctx<'_>) -> R,
+    ) -> R {
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let client = client::Client::from_sender(tx.clone());
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        run(&Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions))
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut store = Store::new(rt.handle().clone(), egui::Context::default());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+    state.country = "us".into();
+    state.connection_attempt = Some(1);
+    store.bp_discovery_enter_visit(60);
+
+    let take_read = |command, expected: &str| {
+        match command {
+            client::Command::LoadDiscoveryQueueScoped {
+                country, rebuild: false, owner: 7, launch_epoch: 11, request,
+            } if country == expected => request,
+            _ => panic!("expected exact non-rebuild read"),
+        }
+    };
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+    let us = take_read(rx.try_recv().unwrap(), "us");
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &us, &Ok(vec![91]))));
+
+    state.country = "jp".into();
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+    assert!(us.upgrade().is_none()); // Discard staged data before the paint.
+    let previous_connection = take_read(rx.try_recv().unwrap(), "jp");
+    state.connection_attempt = Some(2);
+    assert!(!with_ctx(&state, &tx, |ctx| store.finish_queue_read(
+        ctx, 7, 11, &previous_connection, &Ok(vec![92]),
+    )));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+    assert!(previous_connection.upgrade().is_none());
+
+    let current = take_read(rx.try_recv().unwrap(), "jp");
+    assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &current, &Ok(vec![93]))));
+    assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![93])));
+    assert!(store.bp_discovery_card(0).is_some());
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

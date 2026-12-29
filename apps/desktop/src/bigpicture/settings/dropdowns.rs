@@ -142,6 +142,7 @@ pub(super) enum WideSliderKind {
     ColorVibrance,
     ColorTemperature,
     NightWarmth,
+    NightTint(u64, u64), // confirmed color revision and wake epoch
     Magnifier,
     Reader,
 }
@@ -308,7 +309,7 @@ pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f
         WideSliderKind::Brightness => 74.0,
         WideSliderKind::TextScale | WideSliderKind::ViewScale => 92.0,
         WideSliderKind::Reader => 48.0,
-        WideSliderKind::Magnifier => 52.0,
+        WideSliderKind::Magnifier | WideSliderKind::NightTint(..) => 52.0,
         WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth => 64.0,
     };
     logical * primitives::sanitize_scale(scale)
@@ -343,7 +344,7 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
     let s = primitives::sanitize_scale(scale);
     let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
     let interior = (rect.width() - 2.0 * pad).max(0.0);
-    if matches!(kind, WideSliderKind::Reader | WideSliderKind::Magnifier) {
+    if matches!(kind, WideSliderKind::Reader | WideSliderKind::Magnifier | WideSliderKind::NightTint(..)) {
         // Reader rows use the standard 250 x 24 right-aligned field inside
         // both card insets. Keep a real left-label allocation when narrow.
         if !rect.is_positive() || ![rect.left(), rect.right(), rect.top(), rect.bottom()].iter().all(|v| v.is_finite()) {
@@ -381,6 +382,9 @@ pub(super) fn settings_wide_slider_can_edit(slider: WideSlider, overlay: bool, f
 fn wide_slider_pointer_id(id: Id, kind: WideSliderKind, visit: u64, fraction: Option<f32>) -> Id {
     let range = id.with("settings-wide-range");
     // A later Display visit or changed draft cannot complete a previous drag.
+    if let WideSliderKind::NightTint(revision, wake) = kind {
+        return range.with((visit, revision, wake));
+    }
     if matches!(kind, WideSliderKind::ViewScale | WideSliderKind::Magnifier) {
         range.with((visit, fraction.map(f32::to_bits)))
     } else { range }
@@ -404,6 +408,26 @@ pub(super) fn settings_wide_slider_pick(slider: WideSlider, fraction: Option<f32
 }
 
 #[test]
+fn w52_night_drag_cannot_cross_receipts_wake_or_visits() {
+    let id = Id::unique("night-synthetic");
+    let key = |revision, wake, visit| wide_slider_pointer_id(id,
+        WideSliderKind::NightTint(revision, wake), visit, Some(0.5));
+    let held = key(1, 2, 3);
+    for newer in [key(2, 2, 3), key(1, 3, 3), key(1, 2, 4)] {
+        assert_ne!(held, newer);
+    }
+    for scale in [1.0, 1.5] {
+        let kind = WideSliderKind::NightTint(1, 2);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, settings_wide_slider_height(kind, scale)));
+        let (field, _) = settings_wide_slider_track(rect, kind, scale);
+        let slider = WideSlider { kind, steps: 201, enabled: true };
+        assert!(rect.contains_rect(field));
+        assert_eq!(settings_wide_slider_pick(slider, Some(0.5), field, scale, field.left()), Some(0));
+        assert_eq!(settings_wide_slider_pick(slider, Some(0.5), field, scale, field.right()), Some(200));
+    }
+}
+
+#[test]
 fn w52_magnifier_target_and_touch_steps_remain_inside_scaled_cards() {
     let slider = WideSlider { kind: WideSliderKind::Magnifier, steps: 3, enabled: true };
     let id = Id::new("synthetic-magnifier-range");
@@ -423,8 +447,8 @@ fn w52_magnifier_target_and_touch_steps_remain_inside_scaled_cards() {
     }
 }
 
-/// Reader and magnifier use the compact right-aligned field. Only the
-/// magnifier has a visible percentage between its label and track.
+/// Inline controls share a compact right-aligned field. Display controls
+/// reserve space for the current value between label and track.
 fn paint_settings_inline_slider(p: &Painter, rect: Rect, slider: WideSlider, fraction: Option<f32>,
     label: &str, value: &str, focused: bool, scale: f32, steam_launcher: bool,
     motion: Option<primitives::SpSliderFocus>) -> Rect {
@@ -440,7 +464,7 @@ fn paint_settings_inline_slider(p: &Painter, rect: Rect, slider: WideSlider, fra
         crate::bigpicture::steam_ui::settings_paint::text_scale_factor(
             crate::bigpicture::steam_ui::settings_paint::settings_text_scale_pct(p.ctx()))
     } else { 1.0 };
-    if slider.kind == WideSliderKind::Magnifier {
+    if matches!(slider.kind, WideSliderKind::Magnifier | WideSliderKind::NightTint(..)) {
         let font = w::font(16.0 * s * text_factor);
         let width = paint::text_width(&p, value, font.clone()).min(label_width);
         paint::line(&p, pos2(left + label_width, rect.center().y), Align2::RIGHT_CENTER,
@@ -506,7 +530,7 @@ fn paint_settings_wide_slider_with_focus(
     label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
     motion: Option<primitives::SpSliderFocus>,
 ) -> Rect {
-    if matches!(slider.kind, WideSliderKind::Reader | WideSliderKind::Magnifier) {
+    if matches!(slider.kind, WideSliderKind::Reader | WideSliderKind::Magnifier | WideSliderKind::NightTint(..)) {
         return paint_settings_inline_slider(p, rect, slider, fraction, label, value, focused, scale, steam_launcher, motion);
     }
     let s = primitives::sanitize_scale(scale);
@@ -515,6 +539,15 @@ fn paint_settings_wide_slider_with_focus(
     let left = rect.left() + pad;
     let right = rect.right() - pad;
     let inner = (right - left).max(0.0);
+    // Endpoint handles touch the card edge. Let their rim and focus pop use
+    // the Display pane's horizontal gutter, still clipped by its viewport.
+    // Labels, vertical clipping, thumb travel and hit targets stay unchanged.
+    let track_clip = if steam_launcher && matches!(slider.kind, WideSliderKind::ViewScale | WideSliderKind::TextScale) {
+        rect.expand2(vec2(12.0 * s, 0.0))
+    } else {
+        rect
+    };
+    let mut track_p = p.with_clip_rect(track_clip);
     let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
     let pos_y = rect.top() + 12.0 * s;
     let label_color = if slider.enabled {
@@ -545,7 +578,6 @@ fn paint_settings_wide_slider_with_focus(
         paint_settings_sun(&p, pos2(left + 9.5 * s, track.center().y), s, label_color);
     }
     if track.is_positive() {
-        let mut track_p = p.with_clip_rect(rect);
         if !slider.enabled && slider.kind == WideSliderKind::Brightness {
             let geometry = primitives::compute_sp_slider_geometry(track, fraction.unwrap_or(0.0), s);
             if geometry.track.is_positive() {
@@ -2196,6 +2228,49 @@ pub(super) struct ChoiceEntry {
     pub(super) step: StepAct,
 }
 
+#[cfg(test)]
+#[test]
+fn w52_display_scale_endpoint_halos_fit_the_pane_without_moving_the_thumb() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    for (kind, steps) in [
+        (WideSliderKind::ViewScale, SIZES.len()),
+        (WideSliderKind::TextScale, TEXT_SCALE_STEPS.len()),
+    ] {
+        let slider = WideSlider { kind, steps, enabled: true };
+        for (index, s) in [(0, 1.2), (steps - 1, 2.2)] {
+            let card = Rect::from_min_size(pos2(580.0, 300.0),
+                vec2(1286.0, settings_wide_slider_row_height(kind, s, true)));
+            let pane = steam_skin_settings::display_rows_viewport(screen, card.left(), card.width(), 57.0, s);
+            let fraction = index as f32 / (steps - 1) as f32;
+            let field = settings_wide_slider_track(card, kind, s).0;
+            let thumb = primitives::compute_sp_slider_geometry(field, fraction, s);
+            assert_eq!(settings_wide_slider_pick(slider, Some(0.4), field, s, thumb.handle_center.x), Some(index));
+            let id = Id::unique(("scale-halo", steps, index, kind == WideSliderKind::ViewScale));
+            for animate in [true, false] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let painted = paint_settings_wide_slider_with_focus(
+                        &ui.painter().with_clip_rect(pane), card, slider, Some(fraction),
+                        "Scale", "", "", true, s, true, Some(primitives::SpSliderFocus { id, animate }),
+                    );
+                    assert_eq!(painted, field);
+                });
+                out.textures_delta.clear();
+                let (clip, radius) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(c) if c.center == thumb.handle_center && c.stroke.width > 2.0 * s =>
+                        Some((shape.clip_rect, c.radius + c.stroke.width * 0.5)),
+                    _ => None,
+                }).expect("focused scale endpoint halo");
+                assert!(radius > thumb.handle_radius);
+                assert!(pane.contains_rect(clip));
+                assert!(clip.top() >= card.top() && clip.bottom() <= card.bottom());
+                assert!(clip.contains_rect(Rect::from_center_size(thumb.handle_center, vec2(2.0 * radius, 2.0 * radius))));
+            }
+        }
+    }
+}
+
 /// Register every interactive row in the same shell queue, including recording radios.
 #[cfg(test)]
 #[test]
@@ -3180,14 +3255,9 @@ pub(super) fn draw_choice(
             steam_skin_settings::paint_settings_field_card(q, band, false, control_scale);
             let strip = band.shrink(10.0 * control_scale);
             if strip.is_positive() && strip.intersects(q.clip_rect()) {
-                let params = color_pass::DisplayColorParams {
-                    temperature_k: u32::from(bp.settings.night_mode_config().clamped_kelvin()),
-                    ..Default::default()
-                };
-                let matrix = color_pass::compute_ctm_3x3(&params);
-                for i in 0..16 {
-                    let [red, green, blue] = color_pass::apply_ctm_to_srgb(&matrix, [i * 17; 3]);
-                    let x = strip.left() + strip.width() * f32::from(i) / 16.0;
+                let ramp = display::night_ramp(child.ctx(), bp.settings.night_mode_config());
+                for (i, [red, green, blue]) in ramp.into_iter().enumerate() {
+                    let x = strip.left() + strip.width() * i as f32 / 16.0;
                     q.rect_filled(Rect::from_min_size(pos2(x, strip.top()), vec2(strip.width()/16.0, strip.height())),
                         0, Color32::from_rgb(red, green, blue));
                 }

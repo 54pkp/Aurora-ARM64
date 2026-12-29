@@ -324,6 +324,32 @@ fn layout_conflict_banner(
     best
 }
 
+/// The performance pane has a compact mode. Keep the original list intact
+/// for Decky and its management page, which have no advanced view.
+#[cfg(any(test, target_os = "linux"))]
+fn performance_notices(mut notices: Vec<PluginConflictNotice>, advanced: bool,
+    app: Option<AppId>) -> Vec<PluginConflictNotice> {
+    use client::perf_profile::PluginConflictSeverity::{Info, Warning};
+    use PluginConflictKind::*;
+    // The same two inventory names can generate both an unconfirmed pair
+    // and a more specific profile overlap. Never collapse an explicit warning.
+    if let Some(pair) = notices.iter().position(|n| n.kind == DualFrameGen && n.severity == Info)
+        && notices.iter().any(|n| n.kind == FrameGenVsAuroraPerf && n.plugins == notices[pair].plugins)
+    {
+        notices.remove(pair);
+    }
+    if !advanced {
+        notices.retain(|notice| match notice.kind {
+            MangoHudContradiction => true,
+            DualFrameGen | FrameGenVsAuroraPerf | NpuReadOnlyInvariant => notice.severity == Warning,
+            // The no-app probe includes tweaks for unrelated games. A plugin
+            // name alone also gets Warning even without an effective override.
+            PowerProfileOverlap => app.is_some_and(|id| id != 0) && notice.armada_tweaks_active,
+        });
+    }
+    notices
+}
+
 /// Render compact, non-focusable (D-pad safe) read-only conflict & coexistence
 /// callout cards in QAM (`QAM -> Performance`, `QAM -> Decky`, `Manage plugins`).
 #[cfg(target_os = "linux")]
@@ -4434,7 +4460,9 @@ impl Panel {
             }));
             let options = saved.as_deref().or_else(|| active_app
                 .and_then(|app| f.app.local.steam_launch_options.get(&app).map(String::as_str)));
-            let notices = self.conflict_notices(final_profile, options, &decky_names);
+            let notices = performance_notices(
+                self.conflict_notices(final_profile, options, &decky_names), show_advanced, active_app,
+            );
             render_conflict_banners(rows, &notices);
         }
         if !isolated && let Some(app) = f.app.state.playing.filter(|id| Some(*id) == active_app) {
@@ -4522,8 +4550,8 @@ impl Panel {
                 ));
             }
         }
-        rows.separator();
         if show_advanced {
+            rows.separator();
             mark_steam_advanced_tail(rows);
         }
     }
@@ -6411,13 +6439,34 @@ fn armada_power_choice(rows: &mut DrawerRows<'_>, step: Step, value: &str) -> (i
 
 // egui's nearby-widget click radius may select a button outside its face.
 // This mode switch requires the real primary-button origin and release in
-// the clipped face, still owned by the same mode/geometry. Keep controller
-// activation independent, and never replay the same input in a second pass.
+// the clipped face, still owned by the same mode/geometry and current QAM
+// account/game/visit/profile scope. Keep controller activation independent,
+// and never replay the same input in a second pass.
+#[derive(Clone, Copy, PartialEq)]
+struct ViewModePointerScope {
+    owner: egui::Id,
+    profile: Option<(Option<AppId>, bool, bool)>,
+    viewport: egui::Rect,
+}
+
+fn view_mode_pointer_scope(gate: &super::QamPerfEditGate, number: u64) -> Option<ViewModePointerScope> {
+    let frame = gate.current.as_ref()?;
+    if frame.number != number || !frame.input.eligible || !frame.input.touch
+        || !frame.viewport.is_finite() || !frame.viewport.is_positive()
+        || gate.used_frame == Some(number)
+    { return None; }
+    // A genuinely loading profile has profile=None. It may still expand or
+    // collapse this presentation, but cannot donate a gesture to a loaded
+    // profile or another owner, even when the physical face is unchanged.
+    Some(ViewModePointerScope { owner: frame.owner, profile: frame.profile, viewport: frame.viewport })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct ViewModePointerBinding {
     face: egui::Rect,
     visible: egui::Rect,
     mode: egui::Id,
+    scope: ViewModePointerScope,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -6535,15 +6584,28 @@ fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
     let transform = ctx.layer_transform_to_global(rows.ui.layer_id()).unwrap_or_default();
     let face = transform * face;
     let visible = transform * visible;
-    let binding = (active && rows.ui.is_visible() && hit.response.is_some()
+    let scope = ctx.data(|data| data.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())
+        .and_then(|gate| view_mode_pointer_scope(&gate, frame)));
+    let binding = if active && rows.ui.is_visible() && hit.response.is_some()
         && super::super::handoff::focused(ctx) && face.is_finite()
-        && visible.is_finite() && visible.is_positive())
-        .then_some(ViewModePointerBinding { face, visible, mode });
+        && visible.is_finite() && visible.is_positive()
+    {
+        scope.map(|scope| ViewModePointerBinding { face, visible, mode, scope })
+    } else { None };
     let mut gesture = ctx.data(|d| d.get_temp::<ViewModeActivation>(key)).unwrap_or_default();
     let accepted = rows.ui.input(|i| gesture.observe(frame, binding, &i.events,
         i.pointer.primary_down(), pointer_click, non_pointer));
-    ctx.data_mut(|d| d.insert_temp(key, gesture));
-    accepted
+    ctx.data_mut(|d| {
+        d.insert_temp(key, gesture);
+        if !accepted || non_pointer { return accepted; }
+        let Some(binding) = binding else { return false; };
+        let gate = d.get_temp_mut_or_default::<super::QamPerfEditGate>(super::qam_perf_edit_key());
+        // A pointer release must consume only its own current, eligible
+        // presentation. Retire another row's edit or a new scope this pass.
+        if view_mode_pointer_scope(gate, frame) != Some(binding.scope) { return false; }
+        gate.used_frame = Some(frame);
+        true
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6983,6 +7045,7 @@ fn w17_view_mode_pointer_witness_is_single_use_and_mode_scoped() {
     let face = egui::Rect::from_min_max(pos2(10., 10.), pos2(60., 50.));
     let binding = ViewModePointerBinding {
         face, visible: face, mode: egui::Id::unique("basic"),
+        scope: ViewModePointerScope { owner: egui::Id::unique("game-a"), profile: Some((None, false, false)), viewport: face },
     };
     let other = ViewModePointerBinding { mode: egui::Id::unique("advanced"), ..binding };
     let primary = |pressed| egui::Event::PointerButton {
@@ -7003,6 +7066,91 @@ fn w17_view_mode_pointer_witness_is_single_use_and_mode_scoped() {
     assert!(!g.observe(11, Some(other), &[primary(true)], true, false, false));
     let moved = ViewModePointerBinding { face: other.face.translate(vec2(0., 1.)), ..other };
     assert!(!g.observe(12, Some(moved), &[primary(false)], false, true, false));
+    // Same visible coordinates and mode, but a different game/account/login,
+    // current profile, or viewport cannot inherit the held pointer.
+    for (i, scope) in [
+        ViewModePointerScope { owner: egui::Id::unique("game-b"), ..binding.scope },
+        ViewModePointerScope { profile: Some((Some(42), false, false)), ..binding.scope },
+        ViewModePointerScope { viewport: face.translate(vec2(1., 0.)), ..binding.scope },
+        ViewModePointerScope { profile: None, ..binding.scope },
+    ].into_iter().enumerate() {
+        let start = 20 + 4 * i as u64;
+        let replacement = ViewModePointerBinding { scope, ..binding };
+        assert!(!g.observe(start, Some(binding), &[primary(true)], true, false, false));
+        assert!(!g.observe(start + 1, Some(replacement), &[primary(false)], false, true, false));
+        assert!(!g.observe(start + 2, Some(replacement), &[primary(true)], true, false, false));
+        assert!(g.observe(start + 3, Some(replacement), &[primary(false)], false, true, false));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_view_mode_real_pointer_releases_only_current_profile_owner_and_viewport() {
+    use super::super::focus::Place;
+    use super::super::steam_ui::qam::performance;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    paint::set_reduced_motion_ctx(&ctx, true);
+    let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(800., 600.));
+    let row = egui::Rect::from_min_size(pos2(400., 140.), vec2(260., 60.));
+    let face = performance::view_mode_button_face(row, 1.).unwrap();
+    let theme = ui::Theme::daylight();
+    let id = qa_id("perf-advanced-view");
+    let mut focus = Focus::default();
+    focus.current = Some(id);
+    let mut time = 0.0;
+    let click = |pressed| vec![egui::Event::PointerMoved(face.center()), egui::Event::PointerButton {
+        pos: face.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE
+    }];
+    let mut frame = |owner: u8, profile: Option<ProfileScope>, viewport: egui::Rect,
+        eligible: bool, events: Vec<egui::Event>| {
+        time += 0.05;
+        let mut accepted = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+            focused: true, events, ..Default::default() }, |ui| {
+            let prior = focus.current;
+            focus.begin(ui, None, false);
+            let input = super::PendingInput::default();
+            super::begin_qam_perf_edits(ui.ctx(), egui::Id::new(owner), viewport,
+                super::QamPerfEditInput::from_pending(&input, eligible, prior, false));
+            if let Some(profile) = profile {
+                super::qam_perf_edit_profile(ui.ctx(), profile, false, false);
+            }
+            let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: egui::Rangef::new(row.left(), row.right()), y: row.top(), s: 1.,
+                active: true, place: Place::Page, open_style: true };
+            let activation = view_mode_button(&mut rows, t!("Basic View"));
+            assert!(!accepted || !activation, "one real pass may consume the gesture");
+            accepted |= activation;
+            let number = ui.ctx().cumulative_frame_nr();
+            let used = ui.ctx().data(|d| d.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())
+                .and_then(|g| g.used_frame));
+            if activation { assert_eq!(used, Some(number)); }
+            assert_eq!(rows.focus.focused(), Some((face, Place::Page)));
+            assert!(super::end_qam_perf_edits(ui.ctx()).is_none());
+        });
+        out.textures_delta.clear();
+        accepted
+    };
+    let global = Some(ProfileScope::Global);
+    let local = Some(ProfileScope::PerGame(42));
+    let alternate = screen.translate(vec2(0., 1.));
+    assert!(!frame(1, global, screen, true, vec![]));
+    assert!(!frame(1, global, screen, true, click(true)));
+    assert!(!frame(2, global, screen, true, click(false)));
+    assert!(!frame(2, global, screen, true, click(true)));
+    assert!(!frame(2, local, screen, true, click(false)));
+    assert!(!frame(2, local, screen, true, click(true)));
+    assert!(!frame(2, local, alternate, true, click(false)));
+    assert!(!frame(2, local, alternate, true, click(true)));
+    assert!(!frame(2, local, alternate, false, click(false)));
+    assert!(!frame(2, None, alternate, true, click(true)));
+    assert!(!frame(2, local, alternate, true, click(false)));
+    assert!(!frame(2, local, alternate, true, click(true)));
+    assert!(frame(2, local, alternate, true, click(false)));
+    assert!(!frame(2, local, alternate, true, vec![]));
+    assert!(!frame(2, None, alternate, true, click(true)));
+    assert!(frame(2, None, alternate, true, click(false)));
 }
 
 #[cfg(test)]
@@ -9489,6 +9637,51 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert_eq!((notices[0].kind, notices[0].severity), (PluginConflictKind::FrameGenVsAuroraPerf, Info));
         assert!(panel.conflict_notices(profile, None, &["Other plugin".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn w52_performance_basic_hides_inventory_and_keeps_current_conflicts() {
+        use client::perf_profile::{evaluate_plugin_overlaps, PluginOverlapInput, PluginConflictSeverity::Warning};
+        use PluginConflictKind::*;
+        let plugins = ["LSFG-VK + SGSR".into(), "Vela".into(), "Armada Control".into(), "Odin3 NPU Power".into()];
+        let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
+        let overlaps = |options: Option<&str>, tweaks| evaluate_plugin_overlaps(&PluginOverlapInput {
+            active_plugins: &plugins, launch_options: options, env: None, profile, armada_tweaks_active: tweaks,
+        });
+        let kinds = |notices: &[PluginConflictNotice]| notices.iter().map(|n| n.kind).collect::<Vec<_>>();
+        let inventory = overlaps(None, false);
+        assert_eq!(kinds(&inventory), [DualFrameGen, FrameGenVsAuroraPerf, PowerProfileOverlap, NpuReadOnlyInvariant]);
+        assert!(performance_notices(inventory.clone(), false, None).is_empty());
+        assert!(performance_notices(inventory.clone(), false, Some(42)).is_empty());
+        let advanced = performance_notices(inventory.clone(), true, None);
+        assert_eq!(kinds(&advanced), [FrameGenVsAuroraPerf, PowerProfileOverlap, NpuReadOnlyInvariant]);
+        assert_eq!(advanced[0].plugins, inventory[0].plugins);
+        assert!(format_conflict_notice(&advanced[2]).contains("/run/vela-npu/power/"));
+        // A global probe may reflect a different title. Keep a real scoped
+        // override visible and clear it when the current evidence disappears.
+        assert!(performance_notices(overlaps(None, true), false, None).is_empty());
+        let current = performance_notices(overlaps(Some("MANGOHUD=0 vela-launch %command%"), true), false, Some(42));
+        assert_eq!(kinds(&current), [FrameGenVsAuroraPerf, PowerProfileOverlap, MangoHudContradiction]);
+        assert!(current.iter().all(|n| n.severity == Warning));
+        let both = performance_notices(overlaps(Some("ENABLE_LSFG_VK=1 vela-launch %command%"), false), false, Some(42));
+        assert_eq!(kinds(&both), [DualFrameGen, FrameGenVsAuroraPerf]);
+        assert!(both.iter().all(|n| n.severity == Warning));
+        assert!(performance_notices(inventory, false, Some(42)).is_empty());
+    }
+
+    #[test]
+    fn w52_basic_and_advanced_keep_current_refresh_fault_until_scope_changes() {
+        let mut panel = Panel::default();
+        let view = RefreshEditView { app: Some(42), scope: ProfileScope::Global, visit: Some(2) };
+        panel.observe_refresh_edit_view(view);
+        panel.refresh_reply_view = Some(view);
+        panel.accept_refresh_reply(Err(PanelRefreshError::ApplyFailed("fixture")));
+        for basic in [true, false, true] {
+            panel.steam_basic_view = basic;
+            assert!(matches!(panel.visible_refresh_error(), Some(PanelRefreshError::ApplyFailed("fixture"))));
+        }
+        panel.observe_refresh_edit_view(RefreshEditView { visit: Some(3), ..view });
+        assert!(panel.visible_refresh_error().is_none());
     }
 
     #[test]

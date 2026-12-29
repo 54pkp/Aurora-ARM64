@@ -1,6 +1,6 @@
 //! Owner-local phrase chooser for the real friend and group composers.
 //! Shares the existing picker Back/input owner; no command or input injection.
-use super::*;
+use super::{chat_emoticons::{VisibleTap, current_popup_activation, popup_fully_visible}, *};
 use crate::bigpicture::osk_prefs::quick_chat::QuickSet;
 
 pub(super) fn button_id(target: ChatTarget) -> Id {
@@ -53,6 +53,25 @@ fn slot_layout(bounds: Rect, s: f32) -> Option<(Rect, Vec<Rect>)> {
     None
 }
 
+#[derive(Clone)]
+struct PaintedSlots {
+    scope: Id,
+    frame: u64,
+    targets: Vec<(Id, Rect)>,
+    tap: VisibleTap,
+}
+
+impl PaintedSlots {
+    fn continues(&self, scope: Id, frame: u64, targets: &[(Id, Rect)]) -> bool {
+        self.scope == scope && self.frame.checked_add(1) == Some(frame)
+            && self.targets.as_slice() == targets
+    }
+}
+
+fn picked_slot(current: Option<Id>, id: Id, activated: bool, stable: bool) -> bool {
+    stable && activated && current == Some(id)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     bp: &mut BigPicture, ui: &mut Ui, f: &Frame, target: ChatTarget, set: &QuickSet,
@@ -65,12 +84,18 @@ pub(super) fn draw(
         && bp.chat_visible(target, &ctx) && super::super::handoff::focused(&ctx)
         && !bp.chat_keys && !bp.osk.composing() && !BigPicture::chat_back_frame(&ctx)
         && bp.drafts.quick_chat_owner(&f.app.state, target);
+    let key = Id::unique(("bp-chat-quick-controls", bp.in_game(), ctx.viewport_id()));
+    let forget = || ctx.data_mut(|d| { d.remove::<PaintedSlots>(key); });
     if !active || (first && !bp.drafts.observe_quick_chat(&ctx, &f.app.state, target, set)) {
+        if first { forget(); }
         return None;
     }
     let bounds = Rect::from_min_max(pos2(left, top), pos2(right, bottom))
         .intersect(ui.clip_rect()).intersect(f.view);
-    let (header, slots) = slot_layout(bounds, f.s)?;
+    let Some((header, slots)) = slot_layout(bounds, f.s) else {
+        if first { forget(); }
+        return None;
+    };
     let p = ui.painter().with_clip_rect(bounds);
     let palette = super::super::steam_skin::SpPalette::GREYNEUTRAL_4;
     p.rect_filled(Rect::from_min_max(header.min, pos2(bounds.right(), bounds.bottom())),
@@ -81,22 +106,41 @@ pub(super) fn draw(
         t!("Quick Chat"), w::font_bold(17.0 * f.s),
         super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
         (header.width() - undo_width - 24.0 * f.s).max(1.0));
-    if !owns_focus(target, bp.focus.current)
-        || (!undo && bp.focus.current == Some(slot_id(target, 8))) {
-        bp.focus.redirect_direction(slot_id(target, 0));
-    }
-    let armed = first && bp.drafts.quick_chat_armed(frame)
-        && bp.drafts.accepts_picker_edge(target, frame);
-    let mut selected = None;
     let undo_rect = Rect::from_min_size(pos2(header.right() - undo_width, header.top()),
         vec2(undo_width, header.height()));
-    for (index, rect, label, enabled) in slots.iter().copied().enumerate()
+    let controls: Vec<_> = slots.into_iter().enumerate()
         .map(|(i, rect)| (i, rect, set.slots[i].as_str(), bp.drafts.quick_chat_fits(i)))
-        .chain(undo.then_some((8, undo_rect, t!("Undo"), true))) {
-        let visible = rect.is_positive() && rect.intersect(bounds) == rect;
-        if !visible { continue; }
-        let hit = bp.focus.item(ui, slot_id(target, index), rect, bounds, Place::Page);
-        let (bg, fg) = if hit.focused {
+        .chain(undo.then_some((8, undo_rect, t!("Undo"), true)))
+        .filter(|(_, rect, _, _)| popup_fully_visible(*rect, bounds))
+        .collect();
+    let current_visible = controls.iter().any(|(i, _, _, _)| bp.focus.current == Some(slot_id(target, *i)));
+    if !current_visible {
+        let _ = bp.focus.take_press();
+        bp.focus.redirect_direction(slot_id(target, 0));
+    }
+    let targets: Vec<_> = controls.iter().filter(|(_, _, _, enabled)| *enabled)
+        .map(|(i, rect, _, _)| (slot_id(target, *i), *rect)).collect();
+    let state = &f.app.state;
+    let scope = super::chat_history::reader_scope(state.steam_id, f.app.qam_identity_epochs().0,
+        state.launch_epoch, target).with(bp.page_focus_epoch);
+    let prior = ctx.data(|d| d.get_temp::<PaintedSlots>(key))
+        .filter(|previous| previous.continues(scope, frame, &targets));
+    let stable = first && current_visible && prior.is_some() && bp.focus.last_dir.is_none()
+        && bp.drafts.quick_chat_armed(frame) && bp.drafts.accepts_picker_edge(target, frame);
+    let mut tap = if stable { prior.map_or_else(VisibleTap::default, |previous| previous.tap) }
+        else { VisibleTap::default() };
+    let released = if stable { tap.release(ui, &targets) } else { None };
+    let registered = controls.into_iter().map(|(index, rect, label, enabled)| {
+        let id = slot_id(target, index);
+        let hit = bp.focus.item(ui, id, rect, bounds, Place::Page);
+        (index, id, rect, label, enabled, current_popup_activation(&hit, id, released))
+    }).collect::<Vec<_>>();
+    // A later hovered slot can change logical focus during registration.
+    // Paint and accept only the final owner, never two per-widget snapshots.
+    let current = bp.focus.current;
+    let mut selected = None;
+    for (index, id, rect, label, enabled, activated) in registered {
+        let (bg, fg) = if current == Some(id) {
             (super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
                 super::super::steam_skin::SpPalette::FOCUS_INK)
         } else {
@@ -115,14 +159,21 @@ pub(super) fn draw(
         paint::line(&p, pos2(left + indent, rect.center().y), Align2::LEFT_CENTER,
             label, w::font_semibold(15.0 * f.s), if enabled { fg } else { fg.gamma_multiply(0.48) },
             (rect.right() - left - indent - 8.0 * f.s).max(1.0));
-        if armed && enabled && hit.activated && selected.is_none() { selected = Some(index); }
+        if picked_slot(current, id, activated && enabled, stable) {
+            selected = Some(index);
+        }
     }
     if let Some(index) = selected {
         if bp.drafts.apply_quick_chat(&ctx, &f.app.state, target, set, index, &mut bp.osk) {
             bp.chat_emoticon_picker = false;
-            bp.focus.redirect_direction(super::chat_input_id());
+            super::chat_emoticons::return_to_composer(bp);
+            forget();
             ctx.request_repaint();
+            return Some(bottom - header.top() + 6.0 * f.s);
         }
+    }
+    if first {
+        ctx.data_mut(|d| d.insert_temp(key, PaintedSlots { scope, frame, targets, tap }));
     }
     Some(bottom - header.top() + 6.0 * f.s)
 }
@@ -130,6 +181,29 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_quick_chat_discards_old_geometry_and_uses_one_final_owner() {
+        let target = ChatTarget::Friend(101);
+        let other = ChatTarget::Group(102, 103);
+        let scope = Id::unique((1_u64, 2_u64, target));
+        let first = slot_id(target, 0);
+        let second = slot_id(target, 1);
+        let r = Rect::from_min_size(pos2(20.0, 30.0), vec2(150.0, 48.0));
+        let painted = PaintedSlots {
+            scope, frame: 7, targets: vec![(first, r)], tap: VisibleTap::default(),
+        };
+        assert!(painted.continues(scope, 8, &[(first, r)]));
+        assert!(!painted.continues(scope, 8, &[(first, r.translate(vec2(1.0, 0.0)))]));
+        assert!(!painted.continues(scope, 8, &[]));
+        assert!(!painted.continues(scope, 7, &[(first, r)]));
+        assert!(!painted.continues(scope, 9, &[(first, r)]));
+        assert!(!painted.continues(Id::unique((1_u64, 2_u64, other)), 8, &[(first, r)]));
+        assert!(!picked_slot(Some(second), first, true, true));
+        assert!(!picked_slot(Some(first), first, false, true));
+        assert!(!picked_slot(Some(first), first, true, false));
+        assert!(picked_slot(Some(first), first, true, true));
+    }
 
     #[test]
     fn composer_buttons_and_eight_slots_fit_at_scale() {

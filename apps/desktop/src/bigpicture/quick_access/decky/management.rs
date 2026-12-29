@@ -366,7 +366,7 @@ pub(super) enum PendingChange {
     Loader(Plan),
     /// User-reordered plugin order persisted in Aurora's config without
     /// overwriting Decky Loader's `settings.json`.
-    AuroraOrder(Vec<String>),
+    AuroraOrder { expected: Vec<String>, next: Vec<String> },
     ClearQuarantine(QuarantineReview),
 }
 
@@ -389,6 +389,7 @@ enum Notice {
     Ready,
     Expired,
     Verified,
+    OrderChanged,
     ReadbackMismatch,
     Queued,
     Unknown,
@@ -686,6 +687,7 @@ fn notice_slug(notice: Notice) -> &'static str {
         Notice::Ready => "ready",
         Notice::Expired => "expired",
         Notice::Verified => "verified",
+        Notice::OrderChanged => "order_changed",
         Notice::ReadbackMismatch => "readback_mismatch",
         Notice::Queued => "queued",
         Notice::Unknown => "unknown",
@@ -1216,6 +1218,12 @@ impl DetailRefresh {
     }
 }
 
+struct ReviewParent {
+    section: SectionState,
+    identity: Option<controls::RefreshPlugin>,
+    had_plugin: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Management {
     parent: Option<SectionState>,
@@ -1228,6 +1236,7 @@ pub(super) struct Management {
     refresh_catalog_return: Option<Id>,
     main_blocked_frame: Option<u64>,
     review: Option<Review>,
+    review_parent: Option<ReviewParent>,
     stage_review: Option<StageReview>,
     zip_picker: Option<ZipPicker>,
     store: StoreBrowser,
@@ -1245,7 +1254,7 @@ pub(super) struct Management {
     readback_mismatch: Option<manage::LiveMismatch>,
     verified_entry: Option<manage::Entry>,
     refresh_error: Option<Failure>,
-    moved_row: Option<Id>,
+    moved_row: Option<controls::RefreshPlugin>,
     suppress: bool,
     returned: bool,
 }
@@ -2422,7 +2431,13 @@ impl Management {
 
     // Called by Panel::navigate before it resets the drawer for a detail.
     pub(super) fn remember_list(&mut self, section: &mut SectionState) {
-        if self.grants.open && self.grants.review.is_some() && self.grants.saved_list.is_none() {
+        if self.review.is_some() && self.review_parent.is_none() {
+            let identity = self.selected.and_then(|selected| self.catalog.as_ref()
+                .and_then(|c| controls::RefreshPlugin::capture(c.entries(), &c.local, selected)));
+            self.review_parent = Some(ReviewParent {
+                section: std::mem::take(section), identity, had_plugin: self.selected.is_some(),
+            });
+        } else if self.grants.open && self.grants.review.is_some() && self.grants.saved_list.is_none() {
             self.grants.saved_list = Some(std::mem::take(section));
         } else if (self.selected.is_some() || self.grants.open || self.store.open)
             && self.review.is_none()
@@ -2443,6 +2458,70 @@ impl Management {
         section.steam_manual_row = None;
         section.scroll.target = section.scroll.pos;
         let _ = section.scroll.cancel_drawer_gesture();
+    }
+
+    fn review_origin_current(&self) -> bool {
+        self.review_parent.as_ref().is_none_or(|origin| !origin.had_plugin ||
+            self.catalog.as_ref().zip(origin.identity.as_ref()).is_some_and(|(catalog, identity)|
+                identity.resolve(catalog.entries(), &catalog.local).is_some_and(|current| Some(current) == self.selected)))
+    }
+
+    fn restore_review_parent(&mut self, section: &mut SectionState) {
+        let current = self.review_origin_current();
+        let previous = self.review_parent.take();
+        if !current {
+            let target = self.moved_catalog_target(previous.as_ref().and_then(|p| p.identity.as_ref()));
+            self.selected = None;
+            self.restore_catalog_list(section, target);
+            return;
+        }
+        let previous = previous.map(|p| p.section).unwrap_or_default();
+        let origin = if self.catalog.is_some() { previous.focus.current.unwrap_or_else(|| qa_id(BACK)) }
+            else { qa_id(BACK) };
+        *section = previous;
+        // Re-register the actual row on the return page. Never reuse review
+        // focus rectangles, an old press, or pointer/scroll motion.
+        section.focus = Default::default();
+        section.focus.current = Some(origin);
+        section.steam_manual_row = None;
+        section.scroll.target = section.scroll.pos;
+        let _ = section.scroll.cancel_drawer_gesture();
+    }
+
+    fn moved_catalog_target(&self, identity: Option<&controls::RefreshPlugin>) -> Id {
+        identity.and_then(|identity| {
+            let catalog = self.catalog.as_ref()?;
+            let selected = identity.resolve(catalog.entries(), &catalog.local)?;
+            catalog.visible_plugin_row(selected, &self.catalog_search.filter())
+        }).unwrap_or_else(controls::list_refresh_id)
+    }
+
+    // The only write here is Aurora's already-authorized local ordering
+    // preference, not a Loader change. Compare the full original saved order
+    // and recompute against the exact presently selected installed manifest.
+    fn confirm_local_order(&mut self, choice: Choice, expected: Vec<String>, next: Vec<String>,
+        current_order: &mut Vec<String>) -> Navigation {
+        let identity = self.selected.and_then(|selected| self.catalog.as_ref()
+            .and_then(|catalog| controls::RefreshPlugin::capture(catalog.entries(), &catalog.local, selected)));
+        let current_matches = identity.is_some() && *current_order == expected &&
+            self.catalog.as_ref().is_some_and(|catalog| matches!(
+                catalog.prepare(choice, self.selected.and_then(Selection::runtime), current_order),
+                Ok(PendingChange::AuroraOrder { expected: shown, next: proposed })
+                    if shown == expected && proposed == next));
+        if current_matches {
+            *current_order = next;
+            if let Some(catalog) = &mut self.catalog { catalog.apply_saved_order(current_order); }
+            self.notice = Notice::OrderChanged;
+        } else {
+            self.notice = Notice::Failed(Failure::Rejected);
+        }
+        self.selected = None;
+        self.review_parent = None;
+        self.moved_row = None;
+        self.refresh_error = None;
+        self.refresh_catalog_return = Some(self.moved_catalog_target(identity.as_ref()));
+        self.suppress = true;
+        Navigation::Back
     }
 
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
@@ -2466,7 +2545,9 @@ impl Management {
             // owns temporary staging cleanup. Never abandon a confirmed write.
             pending.task.abort();
         }
-        if self.review.take().is_some() || self.stage_review.take().is_some() {
+        if self.review.take().is_some() {
+            self.restore_review_parent(section);
+        } else if self.stage_review.take().is_some() {
             *section = SectionState::default();
             section.focus.current = Some(qa_id(BACK));
             section.focus.by_pointer = false;
@@ -2514,7 +2595,8 @@ impl Management {
         } else if let Some(selected) = self.selected.take() {
             let target = self.catalog.as_ref().and_then(|c| {
                 let plugin = controls::RefreshPlugin::capture(c.entries(), &c.local, selected)?;
-                plugin.resolve(c.entries(), &c.local)?.id(c)
+                let selected = plugin.resolve(c.entries(), &c.local)?;
+                c.visible_plugin_row(selected, &self.catalog_search.filter())
             }).unwrap_or_else(controls::list_refresh_id);
             self.restore_catalog_list(section, target);
         } else {
@@ -2534,6 +2616,7 @@ impl Management {
 
     pub(super) fn blur(&mut self) {
         self.review = None;
+        self.review_parent = None;
         self.stage_review = None;
         self.zip_picker = None;
         self.store.close();
@@ -2555,7 +2638,7 @@ impl Management {
         self.list = None;
         if matches!(
             self.notice,
-            Notice::Ready | Notice::Verified | Notice::StageApplied { .. }
+            Notice::Ready | Notice::Verified | Notice::OrderChanged | Notice::StageApplied { .. }
         ) {
             self.notice = Notice::Expired;
         }
@@ -2574,6 +2657,7 @@ impl Management {
 
     fn leave(&mut self) {
         self.review = None;
+        self.review_parent = None;
         self.stage_review = None;
         self.zip_picker = None;
         self.store.close();
@@ -2590,6 +2674,7 @@ impl Management {
         self.detail_refresh = None;
         self.refresh_catalog_return = None;
         self.main_blocked_frame = None;
+        self.review_parent = None;
         self.moved_row = None;
         self.store.abort();
         self.grants.abort();
@@ -2730,7 +2815,8 @@ impl Management {
         self.suppress = true;
         // An aborted read or a write must not republish old local metadata.
         self.catalog = None;
-        self.list = None;
+        self.review_parent = None;
+        if self.moved_row.is_none() { self.list = None; }
         let active_app = active_app_for(f, &ctx);
         let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
@@ -3848,6 +3934,15 @@ impl Management {
                 } else {
                     None
                 };
+                if loader_done && let Some(identity) = self.moved_row.take() {
+                    let target = if self.notice == Notice::Verified {
+                        self.moved_catalog_target(Some(&identity))
+                    } else { controls::list_refresh_id() };
+                    self.refresh_catalog_return = Some(target);
+                    self.selected = None;
+                    ctx.request_repaint();
+                    return Some(Navigation::Back);
+                }
                 if loader_done && let Some(refresh) = self.detail_refresh.take() {
                     let fresh = self.catalog.as_ref().map(|c| (c.entries(), &c.local));
                     match refresh.landing(fresh) {
@@ -3977,19 +4072,6 @@ impl Management {
                 }
             };
         }
-        if !protected
-            && !self.has_in_flight()
-            && let Some(id) = self.moved_row.take()
-            && self.notice == Notice::Verified
-            && self
-                .catalog
-                .as_ref()
-                .is_some_and(|c| controls::unique_row(c.entries(), id))
-        {
-            // Resolve the affected row against the new snapshot, never the old index.
-            rows.focus.current = Some(id);
-            rows.focus.by_pointer = false;
-        }
         if !protected && self.notice == Notice::Start && !self.has_in_flight() {
             let _ = self.launch_refresh(f, ctx.clone());
         }
@@ -3998,6 +4080,14 @@ impl Management {
                 let active_app = active_app_for(f, ctx);
                 (f.app._rt.handle().clone(), active_app, f.app.prefs.decky_plugin_order.clone())
             });
+        }
+        if self.review.is_some() && !self.review_origin_current() {
+            if protected { return None; }
+            // The selected ordinal no longer denotes the manifest whose
+            // operation was reviewed. Retire the plan, never repaint its
+            // confirmation as a different plugin and accept the old press.
+            self.suppress = true;
+            return Some(Navigation::Back);
         }
         if let Some(review) = &mut self.review {
             let outcome = review.show(rows, self.catalog.as_ref(), self.selected.and_then(Selection::runtime));
@@ -4012,17 +4102,16 @@ impl Management {
                     {
                         self.notice = Notice::QuarantineReviewChanged;
                     }
-                    self.review = None;
+                    // B and the visible Cancel use the same saved origin.
                     self.suppress = true;
-                    Some(Navigation::Focus(BACK))
+                    Some(Navigation::Back)
                 }
                 controls::Decision::Confirm => {
                     let review = self.review.take()?;
-                    if matches!(
-                        review.choice,
-                        Choice::Plugin(manage::Action::MoveUp | manage::Action::MoveDown | manage::Action::Hide | manage::Action::Show)
-                    ) {
-                        self.moved_row = self.selected?.id(self.catalog.as_ref()?);
+                    self.review_parent = None;
+                    if matches!(review.choice, Choice::Plugin(manage::Action::Hide | manage::Action::Show)) {
+                        self.moved_row = self.selected.and_then(|selected| self.catalog.as_ref()
+                            .and_then(|c| controls::RefreshPlugin::capture(c.entries(), &c.local, selected)));
                     }
                     match review.plan {
                         PendingChange::ClearQuarantine(ticket) => {
@@ -4033,17 +4122,11 @@ impl Management {
                         PendingChange::Loader(plan) => {
                             self.launch(f, ctx, plan);
                         }
-                        PendingChange::AuroraOrder(new_order) => {
-                            f.app.prefs.decky_plugin_order = new_order;
-                            if let Some(catalog) = &mut self.catalog {
-                                catalog.apply_saved_order(&f.app.prefs.decky_plugin_order);
-                            }
-                            self.selected = None;
-                            self.list = None;
-                            self.refresh_error = None;
-                            self.notice = Notice::Verified;
-                            self.suppress = true;
+                        PendingChange::AuroraOrder { expected, next } => {
+                            let navigation = self.confirm_local_order(review.choice, expected, next,
+                                &mut f.app.prefs.decky_plugin_order);
                             ctx.request_repaint();
+                            return Some(navigation);
                         }
                     }
                     Some(Navigation::Focus(BACK))

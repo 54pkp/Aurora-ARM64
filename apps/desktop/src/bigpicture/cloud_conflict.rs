@@ -443,8 +443,10 @@ fn same_live_report(a: &CloudReport, b: &CloudReport) -> bool {
 fn same_review_rows(a: &CloudReport, b: &CloudReport) -> bool {
     a.conflicts.iter().map(|c| (&c.name, c.local_time, c.local_size, c.cloud_time, c.cloud_size))
         .eq(b.conflicts.iter().map(|c| (&c.name, c.local_time, c.local_size, c.cloud_time, c.cloud_size)))
-        && a.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size))
-            .eq(b.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size)))
+        // A legacy/unknown size and a verified zero are different visible
+        // versions even when the numeric metadata and opaque token agree.
+        && a.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size, f.size_reported))
+            .eq(b.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size, f.size_reported)))
 }
 
 fn report_ready(report: &CloudReport) -> bool {
@@ -777,6 +779,7 @@ pub(crate) struct ReviewSession {
     hold_cancel_rejected: bool,
     opened_frame: u64,
     last_presented_frame: Option<u64>,
+    last_input_scope: Option<(u64, SteamId, u64)>,
     presentation_visit: u64,
     reading: ReviewReading,
     confirm_latched: bool,
@@ -814,6 +817,7 @@ impl ReviewSession {
             hold_cancel: None, hold_cancel_failed: false, hold_cancel_rejected: false,
             opened_frame: frame,
             last_presented_frame: None,
+            last_input_scope: None,
             presentation_visit: REVIEW_VISITS.fetch_add(1, Ordering::Relaxed),
             reading: ReviewReading::default(),
             confirm_latched: false,
@@ -1059,6 +1063,9 @@ impl ReviewSession {
         // cancellation fails and this review remains visible, Continue must
         // not retain an affirmative selection the user just abandoned.
         self.pending_source = None;
+        // A Cancel veto also retires a down contact on the old source, even
+        // when no choice was staged yet and a held-cancel send fails.
+        self.source_revision = self.source_revision.wrapping_add(1);
         // set_focus preserves the existing one-shot latch if A already
         // owned Cancel; repeated A isn't a new cancellation request.
         self.set_focus(ReviewControl::Action(ConflictAction::Cancel));
@@ -1075,6 +1082,18 @@ impl ReviewSession {
         self.last_presented_frame = visible.then_some(frame);
         if interrupted { self.reset_controls(frame); }
         interrupted
+    }
+
+    /// A contiguous render is not proof of the same input visit. The root
+    /// page can change without skipping this modal, for example during a
+    /// focus re-entry. Never carry the previous visit's staged source.
+    fn observe_input_scope(&mut self, frame: u64, page_visit: u64, owner: SteamId, epoch: u64) -> bool {
+        let scope = (page_visit, owner, epoch);
+        let changed = self.last_input_scope.replace(scope).is_some_and(|old| old != scope);
+        if changed {
+            self.reset_controls(frame);
+        }
+        changed
     }
 
     fn reset_controls(&mut self, frame: u64) {
@@ -1948,6 +1967,104 @@ fn review_scroller(
         });
 }
 
+struct ReviewFooterButton {
+    control: ReviewControl,
+    local: Rect,
+    steam_label: Option<Arc<egui::Galley>>,
+    label_complete: bool,
+}
+
+fn review_footer_ink(galley: &egui::Galley) -> Rect {
+    if galley.mesh_bounds.is_finite() && galley.mesh_bounds.is_positive() {
+        galley.rect.union(galley.mesh_bounds)
+    } else {
+        galley.rect
+    }
+}
+
+/// Measure the same regular-font glyphs (including the shortcut icon) that
+/// will be painted. A wrapped translation owns its full row height; the hit
+/// rectangle cannot outlive the shown text or borrow space from another row.
+fn measure_review_footer(
+    ui: &Ui, controls: &[(ReviewControl, &str)], width: f32, s: f32, steam: bool,
+) -> (Vec<ReviewFooterButton>, f32) {
+    let nominal = (if steam { zoo::BUTTON_HEIGHT_CSS * s } else { 54.0 * s }).max(44.0);
+    let gap = if steam { zoo::MODAL_BUTTON_ROW_GAP_CSS * s } else { 12.0 * s };
+    let mut buttons = Vec::with_capacity(controls.len());
+    let mut x = 0.0_f32;
+    let mut y = 0.0_f32;
+    let mut row_height = 0.0_f32;
+    for &(control, label) in controls {
+        let legacy_width = paint::pill_width(ui, true, label, s * 0.88);
+        let mut bw = legacy_width.min(width);
+        let mut height = nominal;
+        let mut galley = None;
+        let mut complete = true;
+        if steam {
+            let scale = s.clamp(0.5, 4.0);
+            let text = format!("{}  {label}", control.icon());
+            let font = w::font(16.0 * scale);
+            let no_wrap = ui.painter().layout_no_wrap(text.clone(), font.clone(), Color32::PLACEHOLDER);
+            bw = legacy_width.max(review_footer_ink(&no_wrap).width()
+                + 2.0 * zoo::BUTTON_PAD_X_CSS * scale).ceil().min(width);
+            let pad_x = (zoo::BUTTON_PAD_X_CSS * scale).min(bw * 0.25);
+            let pad_y = zoo::BUTTON_PAD_Y_CSS * scale;
+            let mut job = egui::text::LayoutJob::default();
+            job.halign = egui::Align::Center;
+            job.append(&text, 0.0, egui::TextFormat {
+                font_id: font, color: Color32::PLACEHOLDER,
+                line_height: Some(20.0 * scale), ..Default::default()
+            });
+            let room = (bw - 2.0 * pad_x).max(1.0);
+            job.wrap.max_width = (room - 1.0).max(1.0);
+            job.wrap.break_anywhere = true;
+            let measured = ui.painter().layout_job(job);
+            let ink = review_footer_ink(&measured);
+            height = nominal.max(ink.height() + 2.0 * pad_y).ceil();
+            // At pathological tiny sizes a glyph may itself exceed the
+            // available space. Never register an unseen affirmative action.
+            complete = !measured.elided && measured.text() == text.as_str()
+                && ink.is_finite() && ink.width() <= bw && ink.height() <= height;
+            galley = Some(measured);
+        }
+        if x > 0.0 && x + bw > width {
+            y += row_height + gap;
+            x = 0.0;
+            row_height = 0.0;
+        }
+        let local = Rect::from_min_size(pos2(x, y), vec2(bw, height));
+        buttons.push(ReviewFooterButton { control, local, steam_label: galley, label_complete: complete });
+        x += bw + gap;
+        row_height = row_height.max(height);
+    }
+    (buttons, y + row_height)
+}
+
+/// A physically too-short card retains the real Cancel rather than painting
+/// clipped affirmative controls above its reading/warning region.
+fn fit_review_footer(ui: &Ui, controls: &[(ReviewControl, &str)], width: f32, s: f32,
+    steam: bool, height_budget: f32) -> (Vec<ReviewFooterButton>, f32, bool) {
+    let (buttons, height) = measure_review_footer(ui, controls, width, s, steam);
+    if !steam || height <= height_budget {
+        return (buttons, height, false);
+    }
+    let cancel: Vec<_> = controls.iter().copied()
+        .filter(|(control, _)| *control == ReviewControl::Action(ConflictAction::Cancel)).collect();
+    let (buttons, height) = measure_review_footer(ui, &cancel, width, s, steam);
+    if height <= height_budget {
+        (buttons, height, true)
+    } else {
+        (Vec::new(), 0.0, true) // Existing owned fresh Back still cancels.
+    }
+}
+
+fn paint_review_footer_button(p: &egui::Painter, rect: Rect, galley: Arc<egui::Galley>,
+    state: zoo::ZooButtonState, s: f32) {
+    let ink = zoo::paint_zoo_button_face(p, rect, state, s);
+    let offset = rect.center() - review_footer_ink(&galley).center().to_vec2();
+    p.with_clip_rect(rect.intersect(p.clip_rect())).galley(offset, galley, ink);
+}
+
 /// The overwrite consequences share the footer's fixed layer, not the
 /// scrollable comparison, so they are visible when a choice can be submitted.
 fn review_warning_rect(inner: Rect, buttons_top: f32, text: &egui::Galley, s: f32) -> Rect {
@@ -1987,6 +2104,9 @@ pub(crate) fn show(
 
     let Some(session) = bp.cloud_conflict.session.as_mut() else { return };
     session.observe_presentation(frame, input_visible);
+    if session.observe_input_scope(frame, page_visit, f.app.state.steam_id, f.app.state.launch_epoch) {
+        ui.ctx().request_repaint();
+    }
     session.retire_stale_source(frame);
     let armed = session.armed(frame);
     if session.manual_retry.is_some() || session.active_held_retry().is_some_and(|r| !r.rejected) {
@@ -2053,30 +2173,19 @@ pub(crate) fn show(
 
     // Pre-measure action button rows so the card height and file-list clamp
     // reserve exact room and never overlap the bottom action buttons.
-    let btn_h = (if steam_skin { zoo::BUTTON_HEIGHT_CSS * s } else { 54.0 * s }).max(44.0);
-    let btn_gap = if steam_skin { zoo::MODAL_BUTTON_ROW_GAP_CSS * s } else { 12.0 * s };
-    let widths: Vec<f32> = footer
-        .iter()
-        .map(|control| {
-            let label = if *control == ReviewControl::Action(ConflictAction::Cancel) { session.cancel_label() } else { control.label() };
-            paint::pill_width(ui, true, label, s * 0.88).min(inner_w)
-        })
-        .collect();
-    let mut footer_origins = Vec::with_capacity(widths.len());
-    let mut row_x = 0.0f32;
-    let mut row_y = 0.0f32;
-    for &bw in &widths {
-        if row_x > 0.0 && row_x + bw > inner_w {
-            row_y += btn_h + btn_gap;
-            row_x = 0.0;
-        }
-        footer_origins.push(vec2(row_x, row_y));
-        row_x += bw + btn_gap;
-    }
-    let needed_btn_h = row_y + btn_h;
-
+    let footer_labels: Vec<_> = footer.iter().map(|&control| {
+        let label = if control == ReviewControl::Action(ConflictAction::Cancel) {
+            session.cancel_label()
+        } else { control.label() };
+        (control, label)
+    }).collect();
     // Compute card layout height cleanly for Deck (1280x800) and desktop monitors.
     let header_h = 66.0 * s;
+    let max_card_h = (screen.height() - 64.0 * s).max(400.0 * s);
+    let footer_budget = (max_card_h - 2.0 * inner_pad - header_h - 40.0 * s).max(0.0);
+    let (footer_buttons, needed_btn_h, footer_cancel_only) =
+        fit_review_footer(ui, &footer_labels, inner_w, s, steam_skin, footer_budget);
+
     let upload_warning = t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud.");
     let warning_text = if summary.can_use_cloud {
         let backup = if summary.cloud_file_count < summary.local_file_count {
@@ -2174,7 +2283,7 @@ pub(crate) fn show(
     let file_gap = if ideal_files > 0 { 6.0 * s } else { 0.0 };
     let fixed_read_h = compare_h + 14.0 * s + backup_note_h;
     let total_h = (inner_pad * 2.0 + header_h + fixed_read_h + files_block_h + file_gap
-        + 16.0 * s + warning_h + needed_btn_h).min((screen.height() - 64.0 * s).max(400.0 * s));
+        + 16.0 * s + warning_h + needed_btn_h).min(max_card_h);
 
     let mut card = Rect::from_center_size(
         pos2(screen.center().x, screen.center().y - 16.0 * s),
@@ -2221,7 +2330,13 @@ pub(crate) fn show(
     let modal_clip = card.intersect(screen).intersect(ui.clip_rect());
     let warning_visible = review_fully_visible(warning_rect, inner.intersect(modal_clip));
     let reading_visible = body.reading.height() >= 24.0 * s && review_fully_visible(body.reading, modal_clip);
-    let can_show_choice = warning_visible && reading_visible;
+    let can_show_choice = warning_visible && reading_visible && !footer_cancel_only;
+    // A reflow that hides the comparison or the overwrite warning cannot
+    // preserve the affirmative highlight for a later, newly visible visit.
+    if !can_show_choice && session.pending_source.is_some() {
+        session.reset_controls(frame);
+        ui.ctx().request_repaint();
+    }
     let scroll = if ready {
         presses.iter().filter_map(|&(press, _)| match press {
             Press::Scroll(n) => Some(i32::from(n)),
@@ -2392,12 +2507,13 @@ pub(crate) fn show(
     }
 
     // ---- Independent Continue / Cancel footer (Cancel focused by default) ----
-    for ((control, bw), offset) in footer.into_iter().zip(widths).zip(footer_origins) {
+    for button in footer_buttons {
+        let control = button.control;
         let cancel = control == ReviewControl::Action(ConflictAction::Cancel);
         let label = if cancel { session.cancel_label() } else { control.label() };
-        let enabled = session.control_enabled(control) && (cancel || can_show_choice);
-        let rect = Rect::from_min_size(pos2(inner.left(), buttons_top) + offset, vec2(bw, btn_h));
-        if !review_fully_visible(rect, modal_clip) { continue; }
+        let enabled = session.control_enabled(control) && (cancel || can_show_choice) && button.label_complete;
+        let rect = button.local.translate(vec2(inner.left(), buttons_top));
+        if !review_fully_visible(rect, inner.intersect(modal_clip)) { continue; }
         if enabled { visible_targets.push((control, rect)); }
         let response = (ready && enabled).then(|| {
             ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click())
@@ -2413,20 +2529,21 @@ pub(crate) fn show(
             glow: if is_focused { 1.0 } else if hovered { 0.45 } else { 0.0 },
             response: None,
         };
-        if !enabled {
-            ui.painter().rect_filled(rect, paint::radius(zoo::CARD_RADIUS_CSS * s), t.surface);
-            paint::line(ui.painter(), rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(17.0 * s),
-                t.text_dim.gamma_multiply(0.65), (bw - 14.0 * s).max(1.0));
-        } else if steam_skin {
-            let state = if is_focused {
+        if let Some(galley) = button.steam_label {
+            let state = if !enabled {
+                zoo::ZooButtonState::Disabled
+            } else if is_focused {
                 zoo::ZooButtonState::Focused
             } else if control == ReviewControl::Continue {
                 zoo::ZooButtonState::PrimaryBlue
             } else {
                 zoo::ZooButtonState::Idle
             };
-            let text = format!("{}  {label}", control.icon());
-            zoo::paint_zoo_button(ui.painter(), rect, &text, state, s);
+            paint_review_footer_button(ui.painter(), rect, galley, state, s);
+        } else if !enabled {
+            ui.painter().rect_filled(rect, paint::radius(zoo::CARD_RADIUS_CSS * s), t.surface);
+            paint::line(ui.painter(), rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(17.0 * s),
+                t.text_dim.gamma_multiply(0.65), (rect.width() - 14.0 * s).max(1.0));
         } else {
             let drawn = paint::pill(ui, t, rect, Some(control.icon()), label, control.kind(), &hit, s * 0.88, None);
             if is_focused {
@@ -3024,6 +3141,53 @@ mod tests {
         assert_ne!(first, s.presentation_identity(4, s.owner, s.login_epoch, card, 1.0, true));
         assert!(review_fully_visible(card, card));
         assert!(!review_fully_visible(card, card.shrink(1.0)));
+    }
+
+    #[test]
+    fn w52_cloud_footer_complete_text_and_hit_rect_share_wrapped_rows() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
+        for scale in [1.0, 1.25, 1.5] {
+            let mut witnessed = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let labels = [
+                    (ReviewControl::Action(ConflictAction::Cancel), "Cancel"),
+                    (ReviewControl::Continue, "Continue reviewing the selected local copy before replacing any cloud files"),
+                    (ReviewControl::Action(ConflictAction::CheckAgain), "Wait for the current synchronization check to be confirmed"),
+                ];
+                let (buttons, height) = measure_review_footer(ui, &labels, 285.0, scale, true);
+                assert_eq!(buttons.len(), labels.len());
+                assert!(buttons[1].local.height() > (zoo::BUTTON_HEIGHT_CSS * scale).max(44.0));
+                for (i, button) in buttons.iter().enumerate() {
+                    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(285.0, height));
+                    assert!(button.label_complete && review_fully_visible(button.local, clip));
+                    for prior in &buttons[..i] {
+                        assert!(!prior.local.intersect(button.local).is_positive());
+                    }
+                    let galley = button.steam_label.clone().unwrap();
+                    assert_eq!(galley.text(), format!("{}  {}", button.control.icon(), labels[i].1));
+                    let ink = review_footer_ink(&galley);
+                    let offset = button.local.center() - ink.center().to_vec2();
+                    assert!(review_fully_visible(ink.translate(offset.to_vec2()), button.local));
+                    paint_review_footer_button(ui.painter(), button.local, galley, zoo::ZooButtonState::Idle, scale);
+                }
+                let (cancel, cancel_height, restricted) =
+                    fit_review_footer(ui, &labels, 285.0, scale, true, 80.0);
+                assert!(restricted);
+                assert_eq!(cancel.len(), 1);
+                assert_eq!(cancel[0].control, ReviewControl::Action(ConflictAction::Cancel));
+                assert!(cancel[0].label_complete && cancel_height <= 80.0);
+                let (empty, height, restricted) =
+                    fit_review_footer(ui, &labels, 285.0, scale, true, 1.0);
+                assert!(restricted && empty.is_empty() && height == 0.0);
+                witnessed = true;
+            });
+            out.textures_delta.clear();
+            assert!(witnessed);
+        }
     }
 
     #[test]
@@ -3801,6 +3965,60 @@ mod tests {
         assert_eq!(session.click_control(Action(Cancel), 17), None);
         assert!(!session.observe_presentation(18, true));
         assert_eq!(session.click_control(Action(Cancel), 18), Some(Cancel));
+    }
+
+    #[test]
+    fn w52_cloud_consecutive_scope_change_retires_choice_and_cancel_contact() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        let scope = (41, 1, 9);
+        assert!(!session.observe_presentation(10, true));
+        assert!(!session.observe_input_scope(10, scope.0, scope.1, scope.2));
+        assert!(!session.observe_presentation(11, true));
+        assert!(!session.observe_input_scope(11, scope.0, scope.1, scope.2));
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 11), None);
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        // Same report, consecutive paints, but a new root focus visit.
+        assert!(!session.observe_presentation(12, true));
+        assert!(session.observe_input_scope(12, 42, scope.1, scope.2));
+        assert_eq!(session.focused_control(), Action(Cancel));
+        assert_eq!(session.selected_source(), None);
+        assert_eq!(session.click_control(Continue, 12), None);
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 12), None);
+        assert!(!session.observe_input_scope(13, 42, scope.1, scope.2));
+        assert_eq!(session.click_control(Continue, 13), None);
+        assert_eq!(session.click_control(Action(UseCloudWithBackup), 13), None);
+        assert_eq!(session.selected_source(), Some(UseCloudWithBackup));
+        assert_eq!(session.click_control(Continue, 14), Some(UseCloudWithBackup));
+        // Cancel with no staged source must still retire an old contact.
+        let rect = Rect::from_min_size(pos2(5.0, 5.0), vec2(200.0, 100.0));
+        let id = Id::new("synthetic-cloud-contact");
+        let old = session.pointer_control_id(id, Action(KeepLocalUpload), rect);
+        assert_eq!(session.handle_press(Press::B, 15), Some(Cancel));
+        session.hold_cancel_failed = true;
+        assert_ne!(old, session.pointer_control_id(id, Action(KeepLocalUpload), rect));
+        assert_eq!(session.selected_source(), None);
+    }
+
+    #[test]
+    fn w52_cloud_size_provenance_change_invalidates_even_same_arc_choice() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 11), None);
+        let mut newer = session.report.clone();
+        newer.files[0].size_reported = false;
+        assert!(Arc::ptr_eq(session.report.review.as_ref().unwrap(), newer.review.as_ref().unwrap()));
+        assert!(report_ready(&newer));
+        assert_ne!(ConflictSummary::from_report(&session.report, session.drive).cloud_size_label(),
+            ConflictSummary::from_report(&newer, session.drive).cloud_size_label());
+        assert!(!session.same_receipt(1, 440, &newer));
+        assert!(!session.admits_dispatch(KeepLocalUpload, 1, true, Some(&newer)));
+        modal.revalidate(12, 1, true, |_| false, None, None, |_| Some(&newer));
+        assert!(!modal.is_open());
     }
 
     #[test]

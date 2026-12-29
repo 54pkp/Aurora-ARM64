@@ -2,7 +2,7 @@
 use super::*;
 use color_pass::DISPLAY_VIBRANCY_STEPS;
 use super::system::{report_settings_save, save_settings_json};
-use display_ergonomics::{NightControl, NightWallTime};
+use display_ergonomics::{NightControl, NightTint, NightWallTime};
 
 #[path = "reader.rs"]
 mod reader_panel;
@@ -1019,7 +1019,8 @@ pub(super) fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row
 
 fn responsive_ui_row(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Row {
     let observed = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
-    let draft = scale_preview(ctx, bp.settings.section).and_then(|p| p.view());
+    let paint = ScaleRowPaint::capture(bp, ctx);
+    let draft = paint.preview.and_then(|p| p.view());
     let visible = draft.map(|(_, next)| next).or(observed);
     let active = visible.is_some_and(|value| value.is_auto());
     let note = match visible {
@@ -1035,7 +1036,7 @@ fn responsive_ui_row(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Row {
             let Some(expected) = observed else { return; };
             let Some(current) = visible else { return; };
             if let Some(next) = current.request_auto(!current.is_auto()) {
-                stage_view_scale_from(bp, f, ctx, expected, next, ScaleFocusOwner::Auto);
+                stage_view_scale_from(bp, f, ctx, expected, next, ScaleFocusOwner::Auto, paint);
             }
         }))
 }
@@ -1435,8 +1436,101 @@ fn focus_night_action(bp: &mut BigPicture, key: &str) {
     bp.settings.pending_step = None;
 }
 
-// Only the night tint is independently adjustable on this backend. Do
-// not map hue/saturation to the global SDR profile or reset the schedule.
+fn supports_night_tint(ctx: &egui::Context) -> bool {
+    !color_pass::live_compositor_supports_ctm()
+        && !direct_scanout_protected(scoped_output_feedback(), color_pass::live_direct_scanout_active())
+        && color_pass::advanced_night_available(ctx)
+}
+
+fn reset_night_tint(cfg: &mut display_ergonomics::NightModeConfig) {
+    cfg.color_temp_kelvin = display_ergonomics::DEFAULT_COLOR_TEMP_KELVIN;
+    cfg.advanced = None;
+}
+
+#[derive(Clone, Copy)]
+enum TintAxis { Hue, Peak, Shadow }
+
+impl TintAxis {
+    fn rail(self, tint: NightTint) -> (usize, usize) {
+        match self {
+            Self::Hue => (usize::from(tint.hue_deg), 61),
+            Self::Peak => (usize::from(tint.peak_pct) - 50, 51),
+            Self::Shadow => ((i16::from(tint.shadow_pct) + 100) as usize, 201),
+        }
+    }
+
+    fn update(self, mut tint: NightTint, change: ChoiceChange) -> NightTint {
+        let (current, steps) = self.rail(tint);
+        let index = change.index(steps, current);
+        match self {
+            Self::Hue => tint.hue_deg = index as u8,
+            Self::Peak => tint.peak_pct = 50 + index as u8,
+            Self::Shadow => tint.shadow_pct = (index as i16 - 100) as i8,
+        }
+        tint
+    }
+
+    fn row(self, painted: ColorEditWitness, visit: u64, wake: u64, enabled: bool) -> Row {
+        let tint = painted.night_mode.advanced.unwrap_or_default();
+        let (key, title, value) = match self {
+            Self::Hue => ("disp-night-hue", i18n::steam_loc_or("#Settings_Display_NightModeDominantHue",
+                t!("Dominant Hue")), format!("{}°", tint.hue_deg)),
+            Self::Peak => ("disp-night-peak", i18n::steam_loc_or("#Settings_Display_NightModePeakSaturation",
+                t!("Peak Saturation")), format!("{}%", tint.peak_pct)),
+            Self::Shadow => ("disp-night-shadow", i18n::steam_loc_or("#Settings_Display_NightModeShadowSaturation",
+                t!("Shadow Saturation")), format!("{:+}%", tint.shadow_pct)),
+        };
+        let (index, steps) = self.rail(tint);
+        let step = StepAct { menu: None, run: Box::new(move |bp, f, ctx, change| {
+            if !enabled || !advanced_action_current(bp, ctx, visit, true) { return; }
+            refresh_display_feedback(ctx);
+            if !supports_night_tint(ctx) || bp.settings.display_hdr_protected() { return; }
+            let next = self.update(tint, change);
+            if next != tint && edit_display_from_settings(bp, f, ctx, painted, Some(wake),
+                |_, cfg| cfg.advanced = Some(next)) {
+                ctx.request_repaint();
+            }
+        }) };
+        use_wide_slider(choice(key, &title, "", value, !enabled || index == 0,
+            !enabled || index + 1 == steps, step), WideSlider {
+                kind: WideSliderKind::NightTint(painted.revision(), wake), steps, enabled,
+            }, index as f32 / (steps - 1) as f32)
+    }
+}
+
+/// The live pass already covers the preview. Only model the saved
+/// target locally while the scheduled effect is off.
+pub(super) fn night_ramp(ctx: &egui::Context, cfg: display_ergonomics::NightModeConfig) -> [[u8; 3]; 16] {
+    let time = cfg.requires_wall_clock().then(|| night_wall_time(ctx, current_wake_epoch())).flatten();
+    let live = night_mode_strength_at(cfg, time).is_some();
+    let matrix = color_pass::compute_ctm_3x3(&color_pass::DisplayColorParams {
+        temperature_k: u32::from(cfg.clamped_kelvin()), ..Default::default()
+    });
+    std::array::from_fn(|i| {
+        let pixel = [i as u8 * 17; 3];
+        if live { return pixel; }
+        if let Some(tint) = cfg.advanced {
+            return color_pass::advanced_night_sample(pixel, tint, night_kelvin_strength(cfg));
+        }
+        color_pass::apply_ctm_to_srgb(&matrix, pixel)
+    })
+}
+
+fn night_tint_status(ctx: &egui::Context, cfg: display_ergonomics::NightModeConfig,
+    wake: u64, available: bool) -> &'static str {
+    if !available { return t!("Unavailable"); }
+    let Some(tint) = cfg.advanced else { return t!("Default"); };
+    let time = cfg.requires_wall_clock().then(|| night_wall_time(ctx, wake)).flatten();
+    let Some(strength) = night_mode_strength_at(cfg, time).filter(|s| *s > 0.0) else {
+        return t!("Saved · inactive");
+    };
+    if color_pass::advanced_night_applied(ctx, tint, strength) {
+        t!("Applied in this window")
+    } else {
+        t!("Saved · effect unconfirmed")
+    }
+}
+
 fn insert_night_advanced(rows: &mut Vec<Row>, visit: u64, ctx: &egui::Context,
     painted: ColorEditWitness, wake: u64, editable: bool) {
     let Some(index) = rows.iter().rposition(|row| matches!(row,
@@ -1477,11 +1571,24 @@ fn insert_night_advanced(rows: &mut Vec<Row>, visit: u64, ctx: &egui::Context,
                         |_, night| night.color_temp_kelvin = next);
                 }
             })));
-    if current != display_ergonomics::DEFAULT_COLOR_TEMP_KELVIN {
-        rows.insert(index + 2, action_row(NIGHT_RESET, "", t!("Reset to default"), act(move |bp, f, ctx| {
+    let available = supports_night_tint(ctx);
+    let mut at = index + 2;
+    if available || painted.night_mode.advanced.is_some() {
+        for axis in [TintAxis::Hue, TintAxis::Peak, TintAxis::Shadow] {
+            rows.insert(at, axis.row(painted, visit, wake, available));
+            at += 1;
+        }
+        rows.insert(at, Row::Info {
+            label: t!("Launcher night tint").into(),
+            value: night_tint_status(ctx, painted.night_mode, wake, available).into(),
+        });
+        at += 1;
+    }
+    if current != display_ergonomics::DEFAULT_COLOR_TEMP_KELVIN || painted.night_mode.advanced.is_some() {
+        rows.insert(at, action_row(NIGHT_RESET, "", t!("Reset to default"), act(move |bp, f, ctx| {
             if !advanced_action_current(bp, ctx, visit, true) { return; }
             if edit_display_from_settings(bp, f, ctx, painted, Some(wake),
-                |_, night| night.color_temp_kelvin = display_ergonomics::DEFAULT_COLOR_TEMP_KELVIN)
+                |_, night| reset_night_tint(night))
             {
                 focus_night_action(bp, NIGHT_KELVIN);
                 ctx.request_repaint();
@@ -1577,10 +1684,87 @@ mod w06_display_controls_tests {
     }
 
     #[test]
+    fn w52_tint_controls_keep_exact_endpoints_and_reset_only_night_color() {
+        let mut tint = NightTint::default();
+        for axis in [TintAxis::Hue, TintAxis::Peak, TintAxis::Shadow] {
+            let (i, count) = axis.rail(tint);
+            assert_eq!(axis.rail(axis.update(tint, ChoiceChange::Step(-1))).0, i - 1);
+            assert_eq!(axis.rail(axis.update(tint, ChoiceChange::Step(1))).0, i + 1);
+            assert_eq!(axis.update(tint, ChoiceChange::Pick(count)), tint);
+            tint = axis.update(tint, ChoiceChange::Pick(count - 1));
+        }
+        assert_eq!(<[i16; 3]>::from(tint), [60, 100, 100]);
+        let ctx = egui::Context::default();
+        let mut cfg = display_ergonomics::NightModeConfig {
+            enabled: true, use_schedule: false, color_temp_kelvin: 2700,
+            advanced: Some(tint), ..Default::default()
+        };
+        assert_eq!(night_tint_status(&ctx, cfg, 0, false), t!("Unavailable"));
+        assert_eq!(night_tint_status(&ctx, cfg, 0, true), t!("Saved · effect unconfirmed"));
+        assert_eq!(night_ramp(&ctx, cfg)[8], [136; 3], "do not double tint active samples");
+        cfg.enabled = false;
+        assert_eq!(night_tint_status(&ctx, cfg, 0, true), t!("Saved · inactive"));
+        assert_eq!(night_ramp(&ctx, cfg)[8], color_pass::advanced_night_sample([136; 3], tint, 1.0));
+        let before = cfg;
+        reset_night_tint(&mut cfg);
+        assert_eq!(cfg, display_ergonomics::NightModeConfig {
+            advanced: None, color_temp_kelvin: display_ergonomics::DEFAULT_COLOR_TEMP_KELVIN, ..before
+        });
+    }
+
+    #[test]
+    fn w52_saved_tint_is_read_only_without_output_and_hidden_when_folded() {
+        let ctx = egui::Context::default();
+        let mut painted = SettingsState::default().color_edit_witness();
+        painted.night_mode = display_ergonomics::NightModeConfig {
+            advanced: Some(NightTint { hue_deg: 4, peak_pct: 93, shadow_pct: -75 }),
+            ..Default::default()
+        };
+        let rows = |editable| {
+            let mut rows = vec![fixture_choice("disp-night-temp")];
+            insert_night_advanced(&mut rows, 11, &ctx, painted, 8, editable);
+            rows
+        };
+        assert_eq!(rows(true).len(), 2);
+        set_advanced_open(&ctx, 11, true);
+        let expanded = rows(true);
+        for (at, caption, count) in [(2, "4°", 61), (3, "93%", 51), (4, "-75%", 201)] {
+            let Row::Choice { value, wide_slider: Some(slider), .. } = &expanded[at] else { panic!() };
+            assert_eq!(value, caption);
+            assert_eq!(slider.steps, count);
+            assert!(!slider.enabled);
+        }
+        assert!(matches!(&expanded[6], Row::Button { key, .. } if key == NIGHT_RESET));
+        assert!(!rows(false).iter().any(|row| matches!(row, Row::Button { key, .. } if key == NIGHT_RESET)));
+        set_advanced_open(&ctx, 11, false);
+        assert_eq!(rows(true).len(), 2);
+    }
+
+    #[test]
+    fn w52_failed_night_tint_readback_cannot_drive_a_live_window() {
+        COLOR_PREFERENCE_RECEIPT.set(None);
+        let ctx = egui::Context::default();
+        let mut settings = SettingsState::default();
+        let before = settings.color_edit_witness();
+        let tint = NightTint { hue_deg: 40, ..Default::default() };
+        let set = |_: &mut color_pass::DisplayColorEngine, cfg: &mut display_ergonomics::NightModeConfig|
+            cfg.advanced = Some(tint);
+        assert!(commit_confirmed_display(&mut settings, &ctx, before, set, |old, _| Ok(*old)).is_err());
+        assert_eq!(settings.color_edit_witness(), before);
+        assert!(commit_confirmed_display(&mut settings, &ctx, before, set, |_, desired| Ok(*desired)).unwrap());
+        let current = settings.color_edit_witness();
+        assert_eq!(current.night_mode.advanced, Some(tint));
+        assert_eq!(current.settings, before.settings);
+        assert!(commit_confirmed_display(&mut settings, &ctx, before, set, |_, _| panic!("stale edit")).is_err());
+        COLOR_PREFERENCE_RECEIPT.set(None);
+    }
+
+    #[test]
     fn w52_night_detail_is_visit_local_and_keeps_the_ordinary_display_rows() {
         let ctx = egui::Context::default();
         let mut painted = SettingsState::default().color_edit_witness();
         painted.night_mode.color_temp_kelvin = 3625;
+        painted.night_mode.advanced = None;
         let rows = |visit, editable| {
             let mut rows = vec![fixture_choice("disp-night-temp"), fixture_choice("disp-refresh-rate")];
             insert_night_advanced(&mut rows, visit, &ctx, painted, 9, editable);
@@ -1995,6 +2179,84 @@ mod w09_st04_scale_tests {
     }
 
     #[test]
+    fn w52_expiry_consumes_old_slider_step_and_recovers_disappearing_review_focus() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.settings.section = DISPLAY;
+        bp.page_focus_epoch = 7;
+        let manual = ScaleFocusOwner::ManualView;
+        let slider = manual.row(DISPLAY);
+        let edit = ScaleEdit::View {
+            expected: ViewScalePreference::Manual(1.0), next: ViewScalePreference::Manual(1.25),
+        };
+        let expire = || {
+            let draft = sc_scale_01_seed_preview(&ctx, DISPLAY, manual, edit);
+            let id = scale_preview_id(&ctx);
+            ctx.data_mut(|d| d.insert_temp(id, SettingsScalePreview { deadline: Some(Instant::now()), ..draft }));
+            assert!(refresh_scale_preview(&ctx, DISPLAY, 7, true).is_none());
+            take_retired_display_scale_focus(&ctx).unwrap()
+        };
+        for (dir, delta) in [(Dir::Left, -1), (Dir::Right, 1)] {
+            bp.focus.current = Some(slider);
+            bp.focus.last_dir = Some(dir);
+            bp.settings.pending_step = Some((slider, delta));
+            apply_retired_scale_focus(&mut bp, &ctx, expire());
+            assert_eq!(bp.focus.current, Some(slider));
+            assert_eq!(bp.settings.pending_step, None);
+            assert!(scale_preview(&ctx, DISPLAY).is_none());
+        }
+        bp.focus.last_dir = None;
+        for key in ["disp-scale-save", "disp-scale-cancel"] {
+            bp.focus.current = Some(Id::unique(("bp-set-row", DISPLAY, key)));
+            bp.focus.by_pointer = true;
+            bp.settings.last_row_index = Some(8);
+            apply_retired_scale_focus(&mut bp, &ctx, expire());
+            assert_eq!(bp.focus.current, Some(slider));
+            assert_eq!(bp.settings.last_focus, Some(slider));
+            assert!(!bp.focus.by_pointer);
+            assert_eq!(bp.settings.last_row_index, None);
+        }
+        let unrelated = ScaleFocusOwner::Text.row(DISPLAY);
+        bp.focus.current = Some(unrelated);
+        bp.focus.last_dir = Some(Dir::Right);
+        bp.settings.pending_step = Some((unrelated, 1));
+        apply_retired_scale_focus(&mut bp, &ctx, expire());
+        assert_eq!(bp.focus.current, Some(unrelated));
+        assert_eq!(bp.settings.pending_step, Some((unrelated, 1)));
+    }
+
+    #[test]
+    fn w52_display_step_cannot_reopen_a_retired_or_replaced_preview() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.settings.section = DISPLAY;
+        bp.page_focus_epoch = 7;
+        let auto = ViewScalePreference::Auto { restore: 1.0 };
+        let edit = ScaleEdit::View { expected: auto, next: ViewScalePreference::Manual(1.25) };
+        let plain = ScaleRowPaint::capture(&bp, &ctx);
+        assert!(plain.current(&bp, &ctx));
+        let draft = sc_scale_01_seed_preview(&ctx, DISPLAY, ScaleFocusOwner::ManualView, edit);
+        let held = ScaleRowPaint::capture(&bp, &ctx);
+        assert!(!plain.current(&bp, &ctx));
+        assert!(held.current(&bp, &ctx));
+        bp.page_focus_epoch += 1;
+        assert!(!held.current(&bp, &ctx));
+        bp.page_focus_epoch -= 1;
+        bp.settings.section = INTERFACE;
+        assert!(!held.current(&bp, &ctx));
+        bp.settings.section = DISPLAY;
+        assert_eq!(take_scale_preview(&ctx, DISPLAY, 7, draft), Some(draft));
+        assert!(!held.current(&bp, &ctx));
+        let id = scale_preview_id(&ctx);
+        let expired = SettingsScalePreview { deadline: Some(Instant::now()), ..draft };
+        ctx.data_mut(|d| d.insert_temp(id, expired));
+        assert!(!ScaleRowPaint { preview: Some(expired), ..held }.current(&bp, &ctx));
+        assert!(!ScaleRowPaint::capture(&bp, &ctx).current(&bp, &ctx));
+        assert!(refresh_scale_preview(&ctx, DISPLAY, 7, true).is_none());
+        assert!(ScaleRowPaint::capture(&bp, &ctx).current(&bp, &ctx));
+    }
+
+    #[test]
     fn w47_display_manual_picker_bounds_at_100_to_150_and_calibrated_auto() {
         use super::super::dropdowns::settings_compat_picker_surface;
         let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
@@ -2402,9 +2664,13 @@ fn night_mode_strength_at(cfg: display_ergonomics::NightModeConfig, time: Option
     if cfg.configured_state_at(time) != Some(true) {
         return None;
     }
+    Some(night_kelvin_strength(cfg))
+}
+
+fn night_kelvin_strength(cfg: display_ergonomics::NightModeConfig) -> f32 {
     let k = f32::from(cfg.clamped_kelvin());
     let span = (color_pass::TEMPERATURE_DEFAULT_K - color_pass::TEMPERATURE_MIN_K) as f32;
-    Some(((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0))
+    ((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3366,6 +3632,36 @@ pub(super) fn scale_preview(ctx: &egui::Context, section: usize) -> Option<Setti
         .filter(|p| p.is_current(section, frame, now))
 }
 
+// Row actions run after layout. The saved preference alone cannot tell
+// whether the temporary value used to calculate a step is still current.
+#[derive(Clone, Copy)]
+pub(super) struct ScaleRowPaint {
+    section: usize,
+    visit: u64,
+    viewport: egui::ViewportId,
+    pub(super) preview: Option<SettingsScalePreview>,
+}
+
+impl ScaleRowPaint {
+    pub(super) fn capture(bp: &BigPicture, ctx: &egui::Context) -> Self {
+        let section = bp.settings.section;
+        Self { section, visit: bp.page_focus_epoch, viewport: ctx.viewport_id(), preview: scale_preview(ctx, section) }
+    }
+
+    fn current(self, bp: &BigPicture, ctx: &egui::Context) -> bool {
+        if self.section != bp.settings.section || self.visit != bp.page_focus_epoch
+            || self.viewport != ctx.viewport_id() { return false; }
+        let id = scale_preview_id(ctx);
+        let stored = ctx.data(|d| d.get_temp::<SettingsScalePreview>(id));
+        match (self.preview, stored) {
+            (None, None) => true,
+            (Some(shown), Some(live)) => live.matches_review(self.visit, shown)
+                && live.is_current(self.section, ctx.cumulative_frame_nr(), Instant::now()),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RetiredDisplayScaleFocus {
     visit: u64,
@@ -3489,9 +3785,25 @@ fn restore_retired_display_scale_focus(bp: &mut BigPicture, f: &Frame, ctx: &egu
     let Some(return_focus) = take_retired_display_scale_focus(ctx) else { return; };
     if !scale_changes_allowed(bp, f, ctx) || bp.settings.section != DISPLAY
         || !listed_dropdown_root(bp) || settings_dropdown_open(bp)
-        || settings_dropdown_closed_this_frame(bp, ctx) || directional_or_pointer
+        || settings_dropdown_closed_this_frame(bp, ctx)
         || bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale).is_none()
     {
+        return;
+    }
+    apply_retired_scale_focus(bp, ctx, return_focus);
+}
+
+fn apply_retired_scale_focus(bp: &mut BigPicture, ctx: &egui::Context, return_focus: RetiredDisplayScaleFocus) {
+    let rail = nav_id(DISPLAY);
+    let current = bp.focus.current.or(bp.settings.last_focus);
+    let owner_row = return_focus.owner.row(DISPLAY);
+    // Left/right came from the old slider before its preview expired.
+    // A hovered Save/Cancel is also about to disappear. Do not allow an
+    // old numeric row index to select an unrelated control in its place.
+    let queued_step = bp.settings.pending_step.is_some_and(|(id, _)| id == owner_row && current == Some(id));
+    let retired_action = current != Some(owner_row) && return_focus.owner.owns_display_preview_focus(current);
+    if (bp.focus.last_dir.is_some() || bp.focus.by_pointer)
+        && !(return_focus.expired_in_body && (queued_step || retired_action)) {
         return;
     }
     // Settings Back redirects both focus fields to this rail and clears the
@@ -3531,16 +3843,21 @@ fn stage_scale(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, edit: Sc
 
 fn stage_view_scale_from(
     bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, expected: ViewScalePreference,
-    next: ViewScalePreference, owner: ScaleFocusOwner,
+    next: ViewScalePreference, owner: ScaleFocusOwner, paint: ScaleRowPaint,
 ) {
+    if !paint.current(bp, ctx) {
+        ctx.request_repaint();
+        return;
+    }
     if bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale) != Some(expected) { return; }
     stage_scale(bp, f, ctx, ScaleEdit::View { expected, next }, owner);
 }
 
 pub(super) fn stage_view_scale(
     bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, expected: ViewScalePreference, next: ViewScalePreference,
+    paint: ScaleRowPaint,
 ) {
-    stage_view_scale_from(bp, f, ctx, expected, next, ScaleFocusOwner::ManualView);
+    stage_view_scale_from(bp, f, ctx, expected, next, ScaleFocusOwner::ManualView, paint);
 }
 
 use super::super::steam_ui::settings_paint::SettingsPaintPass;
@@ -4551,12 +4868,13 @@ impl SettingsState {
                 self.accessibility_cfg.colorblind_mode,
                 self.accessibility_cfg.colorblind_strength,
             );
-        color_pass::evaluate_color_pipeline_for_scanout(
+        let plan = color_pass::evaluate_color_pipeline_for_scanout(
             &params,
             hdr_or_auto_hdr_active,
             color_pass::live_compositor_supports_ctm(),
             direct_scanout_protected(feedback, color_pass::live_direct_scanout_active()),
-        )
+        );
+        color_pass::with_advanced_night(ctx, plan, cfg.advanced, strength, &params)
     }
 }
 
@@ -4770,6 +5088,7 @@ mod w27_night_mode_tests {
             enabled: true, use_schedule: true,
             schedule: display_ergonomics::NightModeSchedule::new(22 * 60, 6 * 60),
             color_temp_kelvin: 3400,
+            advanced: None,
         };
         let at_midnight = test_night_sample(0);
         for (minute, supported, hdr, ctm, direct, viewport, want) in [

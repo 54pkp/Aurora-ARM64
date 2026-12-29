@@ -1,5 +1,7 @@
 //! Create a new, visible choice. A Failed phase can also mean cancellation.
-use super::progress::{TransferLifecycle, is_cancelled_error, lifecycle_from_status};
+use super::progress::{
+    TransferLifecycle, current_download, downloads_recovery_id, is_cancelled_error, lifecycle_from_status,
+};
 use super::*;
 use crate::builtin::is_soundtrack_app;
 use model::{DownloadPhase, DownloadStatus, InstallState, InstalledGame};
@@ -249,15 +251,25 @@ impl RetryTracker {
             (until - now).ceil() as u64
         }
     }
-
-    fn note_retry_dispatched(&mut self) {
-        self.cooldown_until = None;
-        self.in_failure = false;
-    }
 }
 
 fn offline_retry(online: bool, failed: bool, unhealthy: bool) -> bool {
     !online && (failed || unhealthy)
+}
+
+fn focus_downloads_after_retry(bp: &mut BigPicture, ui: &Ui, focus_key: Id, downloads_key: Id) {
+    let previous = ui.ctx().data(|data| data.get_temp::<Id>(focus_key));
+    if previous.is_some() && bp.focus.current == previous && bp.focus.exists(downloads_key)
+        && ui.is_enabled() && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && super::super::handoff::focused(ui.ctx())
+        && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+    {
+        // This already presented row only navigates. Do not pass the retired
+        // Retry press through to it or to another actionable row.
+        bp.focus.take_press();
+        bp.focus.redirect_direction(downloads_key);
+        ui.ctx().request_repaint();
+    }
 }
 
 // A lost SD card is not proof that this was a new install. In particular,
@@ -298,6 +310,10 @@ fn route_choice(
         return Choice::CheckLocation;
     }
     checked_choice(choice, destination, libraries, incomplete)
+}
+
+fn retry_on_selected_copy(selected: Option<&Path>, status: &DownloadStatus) -> bool {
+    selected.is_none_or(|selected| status.install_dir.as_deref().is_none_or(|target| target == selected))
 }
 
 fn settled_failure(
@@ -393,16 +409,23 @@ pub(super) fn show(
     let st = &f.app.state;
     let download = st.downloads.get(&id);
     let queued = st.download_queue.contains(&id);
+    let held = st.download_held(id);
+    let transfer_worker = crate::builtin::downloads::held_ui::worker_active(st, id);
     let worker = super::progress::worker_active(st, id);
-    // A published queue or active worker can supersede an old terminal row.
-    let observed = download.filter(|d| !(queued || worker)
-        || !matches!(d.phase, DownloadPhase::Done | DownloadPhase::Failed));
-    let lifecycle = lifecycle_from_status(observed, queued, worker);
-    let failed = settled_failure(download, queued, worker);
+    let path = bp.installation(f.app, id);
+    let observed = current_download(download, queued, held, transfer_worker);
+    // Failed updates on another copy may be inspected in Downloads. They do
+    // not advertise Retry, a cooldown, or success on the selected copy.
+    let observed = observed.filter(|d| retry_on_selected_copy(path.map(|game| game.install_dir.as_path()), d));
+    let lifecycle = lifecycle_from_status(observed, queued || held, transfer_worker);
+    let failed = settled_failure(observed, queued || held, worker);
     let failure_kind = failed.map(|d| classify_failure(d.error.as_deref()));
 
-    let tracker_key = Id::unique(("bp-manage-retry-tracker", st.steam_id, st.launch_epoch, id));
-    let mut tracker = ui.ctx().data_mut(|data| {
+    let tracker_key = Id::unique((
+        "bp-manage-retry-tracker", st.steam_id, st.launch_epoch, id,
+        path.map(|game| (&game.library, &game.install_dir)),
+    ));
+    let tracker = ui.ctx().data_mut(|data| {
         let mut state = data.get_temp::<RetryTracker>(tracker_key).unwrap_or_default();
         state.observe(st.steam_id, lifecycle, failure_kind, f.now);
         data.insert_temp(tracker_key, state);
@@ -413,6 +436,9 @@ pub(super) fn show(
         return false;
     }
     let focus_key = Id::unique(("bp-manage-retry-row", st.steam_id, st.launch_epoch, id, bp.page_focus_epoch));
+    if !st.online() || queued || held || transfer_worker {
+        focus_downloads_after_retry(bp, ui, focus_key, downloads_recovery_id(st.steam_id, st.launch_epoch, id));
+    }
 
     let (c_text, c_away) = if f.is_steam_skin() {
         (
@@ -446,7 +472,7 @@ pub(super) fn show(
         focus_storage_recovery(bp, ui, f, id, focus_key);
         return super::progress::storage_row(bp, ui, f, id, y, width);
     }
-    if !busy && st.phase == client::state::Phase::LoggedIn && st.steam_id != 0
+    if !busy && !held && st.phase == client::state::Phase::LoggedIn && st.steam_id != 0
         && offline_retry(st.online(), failed.is_some(), reviewed)
     {
         *y = paint::wrapped(
@@ -471,7 +497,6 @@ pub(super) fn show(
             .as_ref()
             .and_then(|a| a.get(&id))
             .is_none_or(|a| a.is_dlc());
-    let path = bp.installation(f.app, id);
     let rows = if bp.slot.active(id) {
         path.map_or(&[][..], std::slice::from_ref)
     } else {
@@ -639,9 +664,8 @@ pub(super) fn show(
                 return true;
             }
             let library = game.library.clone();
-            tracker.note_retry_dispatched();
-            ui.ctx().data_mut(|data| data.insert_temp(tracker_key, tracker));
-            bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
+            // Dispatch is not acceptance. Keep the old failure and its focus
+            // until the engine publishes new work or a different outcome.
             with_library(f.app, f.actions, |lib, cx| {
                 lib.queue_update_game(cx, id, library)
             });
@@ -813,6 +837,41 @@ mod tests {
 
 #[cfg(test)]
 #[test]
+fn w52_move_queue_retry_rejects_another_copys_receipt() {
+    let library = PathBuf::from(if cfg!(windows) { "D:/fixture/sd" } else { "/fixture/sd" });
+    let game = InstalledGame {
+        app_id: 42,
+        install_dir: library.join("steamapps/common/Game"),
+        library,
+        name: String::new(),
+        size_on_disk: 10,
+        last_updated: None,
+        last_update_bytes: None,
+        last_played: None,
+        playtime_minutes: None,
+        state: InstallState::Installed,
+    };
+    let mut failed = DownloadStatus {
+        phase: DownloadPhase::Failed,
+        error: Some("network unavailable".into()),
+        install_dir: Some(game.library.with_file_name("internal").join("steamapps/common/Game")),
+        ..Default::default()
+    };
+    let rows = std::slice::from_ref(&game);
+    let selected = Some(game.install_dir.as_path());
+    assert!(!retry_on_selected_copy(selected, &failed));
+
+    failed.install_dir = Some(game.install_dir.clone());
+    assert!(retry_on_selected_copy(selected, &failed));
+    assert_eq!(choose(42, rows, Some(failed.install_dir.as_deref()), false, false), Some(Choice::Update));
+
+    failed.install_dir = None;
+    assert!(retry_on_selected_copy(selected, &failed));
+    assert_eq!(choose(42, rows, Some(None), false, false), Some(Choice::CheckLocation));
+}
+
+#[cfg(test)]
+#[test]
 fn offline_retry_notice_clears_on_reconnect() {
     assert!(offline_retry(false, false, true));
     assert!(!offline_retry(true, false, true));
@@ -926,7 +985,7 @@ fn deterministic_backoff_scales_and_caps_by_failure_kind() {
 
 #[cfg(test)]
 #[test]
-fn retry_tracker_backs_off_and_resets_cleanly_on_cancel_completion_or_account_switch() {
+fn w52_move_queue_retry_counts_engine_transitions_and_resets_on_completion() {
     let mut tracker = RetryTracker::default();
 
     // First transient network failure starts a 2s cooldown; re-observing on later frames does not escalate.
@@ -938,9 +997,13 @@ fn retry_tracker_backs_off_and_resets_cleanly_on_cancel_completion_or_account_sw
     assert_eq!(tracker.remaining_cooldown(11.0), 1);
     assert_eq!(tracker.remaining_cooldown(12.0), 0);
 
-    // Retry dispatched -> Active -> second failure escalates to 4s.
-    tracker.note_retry_dispatched();
-    assert_eq!(tracker.remaining_cooldown(12.0), 0);
+    // A button request may get rejected. An unchanged old report after
+    // dispatch must not become a second failure or a new cooldown.
+    tracker.observe(7, TransferLifecycle::Failed, Some(FailureKind::TransientNetwork), 12.25);
+    assert_eq!(tracker.attempts, 1);
+    assert_eq!(tracker.remaining_cooldown(12.25), 0);
+
+    // Only observed new work followed by another failure escalates to 4s.
     tracker.observe(7, TransferLifecycle::Active, None, 12.5);
     tracker.observe(7, TransferLifecycle::Failed, Some(FailureKind::TransientNetwork), 15.0);
     assert_eq!(tracker.attempts, 2);

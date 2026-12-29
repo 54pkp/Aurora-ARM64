@@ -114,6 +114,12 @@ pub(crate) enum Status {
     Failed { failure: Failure, retry_ready: Option<Ticket> },
 }
 
+fn unavailable_status(failure: Option<Failure>) -> Status {
+    failure.map_or(Status::ProviderUnavailable, |failure| Status::Failed {
+        failure, retry_ready: None,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Submission { Sent(Ticket), AlreadyApplied(Receipt) }
 
@@ -433,8 +439,13 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(now:Instant) -> Self {
-        Self { live:AtomicBool::new(true), last_root:Mutex::new(now), gate:Mutex::default(), resolution: Mutex::new(None) }
+    fn new(now: Instant, failure: Option<Failure>) -> Self {
+        Self {
+            live: AtomicBool::new(true),
+            last_root: Mutex::new(now),
+            gate: Mutex::new(Gate { failure, ..Gate::default() }),
+            resolution: Mutex::new(None),
+        }
     }
 
     fn available(&self) -> bool { self.available_at(Instant::now()) }
@@ -446,32 +457,30 @@ impl Shared {
         recent && self.live.load(Acquire)
     }
 
-    fn scale_status(&self, generation: u64, previous_failure: Option<Failure>, now: Instant) -> Status {
-        let failed = |failure| Status::Failed { failure, retry_ready: None };
-        let unavailable = |failure: Option<Failure>| {
-            failure.or(previous_failure).map_or(Status::ProviderUnavailable, failed)
-        };
+    fn scale_status(&self, generation: u64, now: Instant) -> Status {
         let Ok(gate) = self.gate.try_lock() else {
             // Checking preserves the last host UI state; never return it for
             // a dead/expired lease just because the wire still owns the gate.
-            return if self.available_at(now) { Status::Checking } else { unavailable(None) };
+            return if self.available_at(now) { Status::Checking } else { Status::ProviderUnavailable };
         };
-        if !self.available_at(now) { return unavailable(gate.retiring_failure()); }
-        if let Some(p) = gate.pending {
+        if !self.available_at(now) { return unavailable_status(gate.retiring_failure()); }
+        let ready = gate.ready_ticket(generation);
+        let status = if let Some(p) = gate.pending {
             // Only the wire that actually sent this command may declare a
             // response timeout. Until that disposition arrives, stay checking.
-            return if now < p.deadline { Status::Pending { ticket: p.ticket, mode: p.mode } }
-                else { Status::Checking };
-        }
-        let ready = gate.ready_ticket(generation);
-        if let Some(failure) = gate.failure.or(previous_failure) {
-            return Status::Failed { failure, retry_ready: ready };
-        }
-        if gate.limit_pending.is_some() { return Status::ResolutionPending; }
-        let Some(ready) = ready else { return Status::Checking; };
-        let status = gate.applied_for(ready).map_or(Status::Ready(ready), Status::Applied);
-        // A revoke/transport loss can race the geometry read itself.
-        if self.available_at(now) { status } else { unavailable(gate.retiring_failure()) }
+            if now < p.deadline { Status::Pending { ticket: p.ticket, mode: p.mode } }
+                else { Status::Checking }
+        } else if let Some(failure) = gate.failure {
+            Status::Failed { failure, retry_ready: ready }
+        } else if gate.limit_pending.is_some() {
+            Status::ResolutionPending
+        } else if let Some(ready) = ready {
+            gate.applied_for(ready).map_or(Status::Ready(ready), Status::Applied)
+        } else {
+            Status::Checking
+        };
+        // Revocation can race the read; this includes retry readiness.
+        if self.available_at(now) { status } else { unavailable_status(gate.retiring_failure()) }
     }
 
     fn touch(&self, now:Instant) {
@@ -507,13 +516,18 @@ impl Shared {
 }
 
 // QAM's native drawer is painted on the same UI thread with GameMenu
-// temporarily moved out of BigPicture. Expose a weak, exact-scope read view
-// of the *existing* worker; never cache receipts, keep a worker alive, poll
-// another provider, or confer control authority to the renderer.
+// temporarily moved out of BigPicture. Expose the same exact-scope status as
+// the controller: a weak live worker, or only historical failure while idle.
+// No retained worker, cached application receipt, or renderer authority.
+enum ScaleReadbackSource {
+    Active { generation: u64, shared: Weak<Shared> },
+    Idle { failure: Option<Failure> },
+}
+
 struct ScaleReadback {
     scope: Scope,
-    generation: u64,
-    shared: Weak<Shared>,
+    owner: Weak<()>,
+    source: ScaleReadbackSource,
 }
 
 thread_local! {
@@ -530,9 +544,13 @@ fn readback_at(scope: Scope, now: Instant) -> Status {
         let Some(view) = source.as_ref().filter(|view| view.scope == scope) else {
             return Status::NoManagedForeground;
         };
-        view.shared.upgrade().map_or(Status::ProviderUnavailable, |shared| {
-            shared.scale_status(view.generation, None, now)
-        })
+        let Some(_owner) = view.owner.upgrade() else { return Status::NoManagedForeground; };
+        match &view.source {
+            ScaleReadbackSource::Active { generation, shared } => {
+                shared.upgrade().map_or(Status::ProviderUnavailable, |shared| shared.scale_status(*generation, now))
+            }
+            ScaleReadbackSource::Idle { failure } => unavailable_status(*failure),
+        }
     })
 }
 
@@ -549,13 +567,13 @@ pub(crate) fn render_owner_is_live(
     let Some(scope) = Scope::new(i.owner, login, i.app_id, i.playing_revision) else { return false };
     SCALE_READBACK.with(|slot| {
         let source = slot.borrow();
-        let Some(view) = source.as_ref().filter(|v| {
-            v.scope == scope && v.generation == intent.foreground_lease.0
-        }) else { return false };
-        let Some(shared) = view.shared.upgrade().filter(|s| s.available_at(now))
-            else { return false };
+        let Some(view) = source.as_ref().filter(|v| v.scope == scope) else { return false };
+        let Some(_owner) = view.owner.upgrade() else { return false };
+        let ScaleReadbackSource::Active { generation, shared } = &view.source else { return false };
+        if *generation != intent.foreground_lease.0 { return false; }
+        let Some(shared) = shared.upgrade().filter(|s| s.available_at(now)) else { return false };
         let Ok(gate) = shared.gate.lock() else { return false };
-        gate.native_root(scope, view.generation, now).is_some_and(|root| {
+        gate.native_root(scope, *generation, now).is_some_and(|root| {
             root.render_scope() == i && root.render_lease() == intent.foreground_lease
         }) && shared.available()
     })
@@ -568,16 +586,9 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn expose_readback(&self, scope: Scope, generation: u64) {
-        SCALE_READBACK.with(|slot| {
-            *slot.borrow_mut() = Some(ScaleReadback {
-                scope, generation, shared: Arc::downgrade(&self.shared),
-            });
-        });
-    }
-
-    fn spawn(scope:Scope, generation:u64, now:Instant) -> io::Result<Self> {
-        let shared = Arc::new(Shared::new(now));
+    fn spawn(scope: Scope, generation: u64, now: Instant, failure: Option<Failure>) -> io::Result<Self> {
+        // Seed both readers before the thread can publish a fresh native root.
+        let shared = Arc::new(Shared::new(now, failure));
         let (send, commands) = mpsc::sync_channel(1);
         let other = shared.clone();
         thread::Builder::new().name("odin-game-scaling".into()).spawn(move || {
@@ -591,16 +602,44 @@ impl Worker {
 #[derive(Default)]
 pub(crate) struct Controller {
     scope:Option<Scope>, worker:Option<Worker>, generation:u64, next:Option<Instant>,
+    // Used while no worker exists; a replacement gate inherits only this outcome.
     failure: Option<Failure>,
+    readback_owner: Arc<()>,
 }
 
 impl Controller {
-    pub(crate) fn sync_foreground(&mut self, scope:Option<Scope>, now:Instant) {
+    fn expose_readback(&self) {
+        SCALE_READBACK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let owner = Arc::downgrade(&self.readback_owner);
+            if let Some(scope) = self.scope {
+                let source = match &self.worker {
+                    Some(worker) => ScaleReadbackSource::Active {
+                        generation: self.generation,
+                        shared: Arc::downgrade(&worker.shared),
+                    },
+                    None => ScaleReadbackSource::Idle { failure: self.failure },
+                };
+                *slot = Some(ScaleReadback { scope, owner, source });
+            } else if slot.as_ref().is_some_and(|view| view.owner.ptr_eq(&owner)) {
+                *slot = None;
+            }
+        });
+    }
+
+    pub(crate) fn sync_foreground(&mut self, scope: Option<Scope>, now: Instant) {
+        self.sync_foreground_with(scope, now, Worker::spawn);
+    }
+
+    fn sync_foreground_with(&mut self, scope: Option<Scope>, now: Instant,
+        spawn: impl FnOnce(Scope, u64, Instant, Option<Failure>) -> io::Result<Worker>,
+    ) {
         if self.scope != scope {
             self.worker = None;
             self.scope = scope;
             self.next = None;
             self.failure = None;
+            self.expose_readback();
         }
         let Some(scope) = scope else { return; };
         if let Some(w) = &self.worker {
@@ -618,15 +657,15 @@ impl Controller {
             }
             self.worker = None;
             self.next = now.checked_add(RETRY);
+            self.expose_readback();
         }
         if self.next.is_some_and(|n| n > now) { return; }
         self.next = now.checked_add(RETRY);
         let Some(generation) = self.generation.checked_add(1) else { return; };
         self.generation = generation;
-        self.worker = Worker::spawn(scope, generation, now).ok();
-        if let Some(worker) = &self.worker {
-            worker.expose_readback(scope, generation);
-        }
+        self.worker = spawn(scope, generation, now, self.failure).ok();
+        if self.worker.is_some() { self.failure = None; }
+        self.expose_readback();
     }
 
     pub(crate) fn revoke(&mut self) { self.sync_foreground(None, Instant::now()); }
@@ -638,11 +677,9 @@ impl Controller {
     fn status_at(&self, scope: Scope, now: Instant) -> Status {
         if self.scope != Some(scope) { return Status::NoManagedForeground; }
         let Some(w) = self.worker.as_ref() else {
-            return self.failure.map_or(Status::ProviderUnavailable, |failure| {
-                Status::Failed { failure, retry_ready: None }
-            });
+            return unavailable_status(self.failure);
         };
-        w.shared.scale_status(self.generation, self.failure, now)
+        w.shared.scale_status(self.generation, now)
     }
 
     // Only the current live worker can export its sealed foreground. This
@@ -683,14 +720,13 @@ impl Controller {
         if gate.pending.is_some() || gate.limit_pending.is_some() { return Err(Blocked::Busy); }
         let ready = gate.ready_ticket(self.generation).ok_or(Blocked::NoCurrentProof)?;
         if !w.shared.available_at(now) { return Err(Blocked::NoCurrentProof); }
-        if gate.failure.is_none() && self.failure.is_none()
+        if gate.failure.is_none()
             && let Some(a) = gate.applied_for(ready).filter(|a| a.mode == mode)
         {
             return if w.shared.available_at(now) { Ok(Submission::AlreadyApplied(a)) }
                 else { Err(Blocked::NoCurrentProof) };
         }
         let request = gate.begin(self.generation, mode, now)?;
-        self.failure = None;
         if w.send.try_send(request).is_err() {
             let _ = gate.failed(request, FailureKind::Unconfirmed);
             w.shared.retire();
@@ -1191,7 +1227,7 @@ mod tests {
 
     fn synthetic_worker(scope: Scope, generation: u64, target: Target, now: Instant)
         -> (Worker, mpsc::Receiver<Command>) {
-        let shared = Arc::new(Shared::new(now));
+        let shared = Arc::new(Shared::new(now, None));
         assert!(shared.gate.lock().unwrap().seal_ready(
             NativeForegroundProof::new(scope, generation, target, 71, 123).unwrap(), target));
         let (send, recv) = mpsc::sync_channel(1);
@@ -1211,17 +1247,20 @@ mod tests {
                 .unwrap()
         };
         let (first, _first_rx) = synthetic_worker(scope, 5, t, now);
-        first.expose_readback(scope, 5);
+        let mut controller = Controller { scope: Some(scope), worker: Some(first), generation: 5, ..Default::default() };
+        controller.expose_readback();
         let intent = snapshot(5, t);
         assert!(render_owner_is_live(2, intent, now));
         assert!(!render_owner_is_live(3, intent, now));
         assert!(!render_owner_is_live(2, snapshot(5, Target { epoch: t.epoch + 1, ..t }), now));
         assert!(!render_owner_is_live(2, intent, now + ROOT_TTL));
 
-        first.shared.retire();
+        controller.worker.as_ref().unwrap().shared.retire();
         assert!(!render_owner_is_live(2, intent, now));
         let (replacement, _replacement_rx) = synthetic_worker(scope, 6, t, now);
-        replacement.expose_readback(scope, 6);
+        controller.worker = Some(replacement);
+        controller.generation = 6;
+        controller.expose_readback();
         assert!(!render_owner_is_live(2, intent, now));
         assert!(render_owner_is_live(2, snapshot(6, t), now));
     }
@@ -1295,9 +1334,8 @@ mod tests {
         let now = Instant::now();
         let scope = Scope::new(1, 2, 3, 4).unwrap();
         let (worker, commands) = synthetic_worker(scope, 5, target(), now);
-        worker.expose_readback(scope, 5);
-        let mut c = Controller { scope: Some(scope), worker: Some(worker), generation: 5,
-            next: None, failure: None };
+        let mut c = Controller { scope: Some(scope), worker: Some(worker), generation: 5, ..Default::default() };
+        c.expose_readback();
         assert!(matches!(readback_at(scope, now), Status::Ready(_)));
         assert!(matches!(c.request_at(scope, Mode::Fit, now), Ok(Submission::Sent(_))));
         let q = commands.try_recv().unwrap();
@@ -1322,9 +1360,9 @@ mod tests {
         }
         let replacement = Target { epoch: 24, source: (800, 600), ..target() };
         let (new, next) = synthetic_worker(scope, 6, replacement, now);
-        new.expose_readback(scope, 6);
         c.worker = Some(new);
         c.generation = 6;
+        c.expose_readback();
         assert!(matches!(readback_at(scope, now), Status::Ready(Ticket { resource_generation: 24, .. })));
         assert!(matches!(c.request_at(scope, Mode::Fit, now), Ok(Submission::Sent(_))));
         let replacing = next.try_recv().unwrap();
@@ -1341,50 +1379,93 @@ mod tests {
         assert_eq!(readback_at(scope, now + ROOT_TTL), Status::ProviderUnavailable);
     }
 
-    #[test]
-    fn w29_scale_failed_lease_reattach_keeps_failure_and_only_new_ticket_can_succeed() {
+    fn assert_failed_lease_reattach(kind: FailureKind) {
         let now = Instant::now();
         let scope = Scope::new(1, 2, 3, 4).unwrap();
         let (worker, commands) = synthetic_worker(scope, 5, target(), now);
-        let mut c = Controller { scope: Some(scope), worker: Some(worker), generation: 5,
-            next: None, failure: None };
+        let mut c = Controller { scope: Some(scope), worker: Some(worker), generation: 5, ..Default::default() };
+        c.expose_readback();
         assert!(matches!(c.status_at(scope, now), Status::Ready(_)));
         let issued = c.request_at(scope, Mode::Fit, now).unwrap();
         let q = commands.try_recv().unwrap();
         assert_eq!(issued, Submission::Sent(q.ticket));
+        assert_eq!(readback_at(scope, now), Status::Pending { ticket: q.ticket, mode: q.mode });
+        let failed_at = if kind == FailureKind::TimedOut { q.deadline } else { now };
         {
             let worker = c.worker.as_ref().unwrap();
-            assert!(worker.shared.gate.lock().unwrap().failed(q, FailureKind::Rejected));
+            let mut gate = worker.shared.gate.lock().unwrap();
+            match kind {
+                FailureKind::Rejected => assert!(gate.failed(q, kind)),
+                FailureKind::TimedOut => {
+                    assert!(!gate.confirm(receipt(q, 2), failed_at));
+                    assert!(gate.timeout(q, failed_at));
+                }
+                FailureKind::Unconfirmed => {} // Connection lost with no disposition.
+            }
             worker.shared.retire();
         }
-        assert!(matches!(c.status_at(scope, now), Status::Failed { retry_ready: None, .. }));
-        // Old worker retired and cooldown prevents spawning. Explicitly install
-        // a second synthetic worker to model authenticated Ready on new output.
-        c.sync_foreground(Some(scope), now);
+        let failure = Failure { ticket: q.ticket, mode: q.mode, kind };
+        let unavailable = Status::Failed { failure, retry_ready: None };
+        assert_eq!(c.status_at(scope, failed_at), unavailable);
+        assert_eq!(readback_at(scope, failed_at), unavailable);
+        c.sync_foreground_with(Some(scope), failed_at, |_, _, _, _| panic!("spawned during cooldown"));
+        assert!(c.worker.is_none());
+        assert_eq!(c.status_at(scope, failed_at), unavailable);
+        assert_eq!(readback_at(scope, failed_at), unavailable);
+        assert_eq!(c.request_at(scope, q.mode, failed_at), Err(Blocked::NoCurrentProof));
+
+        let when = failed_at + RETRY;
         let rotated = Target { output: 8, epoch: 24, ..target() };
-        let (worker, next_commands) = synthetic_worker(scope, 6, rotated, now);
-        c.generation = 6;
-        c.worker = Some(worker);
-        let Status::Failed { failure, retry_ready: Some(ready) } = c.status_at(scope, now) else { panic!("lost failure") };
-        assert_eq!(failure.ticket, q.ticket);
-        assert_eq!(failure.kind, FailureKind::Rejected);
-        assert_eq!((ready.connection_generation, ready.output_generation, ready.resource_generation, ready.seq),
-            (6, 8, 24, 0));
-        assert!(next_commands.try_recv().is_err());
-        assert_eq!(c.status_at(Scope::new(1, 3, 3, 4).unwrap(), now), Status::NoManagedForeground);
-        let issued = c.request_at(scope, Mode::Fit, now).unwrap();
+        let (send, next_commands) = mpsc::sync_channel(1);
+        c.sync_foreground_with(Some(scope), when, |observed, generation, started, prior| {
+            assert_eq!((observed, generation, started, prior), (scope, 6, when, Some(failure)));
+            Ok(Worker { shared: Arc::new(Shared::new(started, prior)), send })
+        });
+        assert_eq!(c.status_at(scope, when), unavailable);
+        assert_eq!(readback_at(scope, when), unavailable);
+        assert_eq!(c.request_at(scope, q.mode, when), Err(Blocked::NoCurrentProof));
+        let worker = c.worker.as_ref().unwrap();
+        assert!(worker.shared.gate.lock().unwrap().seal_ready(
+            NativeForegroundProof::new(scope, 6, rotated, 71, 123).unwrap(), rotated));
+        let ready = Ticket { connection_generation: 6, output_generation: 8, resource_generation: 24, seq: 0 };
+        let retry_ready = Status::Failed { failure, retry_ready: Some(ready) };
+        assert_eq!(c.status_at(scope, when), retry_ready);
+        assert_eq!(readback_at(scope, when), retry_ready);
+        assert_eq!(next_commands.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let other = Scope::new(1, 3, 3, 4).unwrap();
+        assert_eq!(c.status_at(other, when), Status::NoManagedForeground);
+        assert_eq!(readback_at(other, when), Status::NoManagedForeground);
+
+        let issued = c.request_at(scope, Mode::Fit, when).unwrap();
         let retried = next_commands.try_recv().unwrap();
         assert_eq!(issued, Submission::Sent(retried.ticket));
         assert_ne!(retried.ticket, q.ticket);
+        let pending = Status::Pending { ticket: retried.ticket, mode: retried.mode };
+        assert_eq!(c.status_at(scope, when), pending);
+        assert_eq!(readback_at(scope, when), pending);
         let worker = c.worker.as_ref().unwrap();
         let mut gate = worker.shared.gate.lock().unwrap();
-        assert!(!gate.confirm(receipt(q, 2), now));
-        assert!(gate.confirm(receipt(retried, 1), now));
+        assert!(!gate.confirm(receipt(q, 2), when));
+        assert!(gate.confirm(receipt(retried, 1), when));
         drop(gate);
-        assert_eq!(c.status_at(scope, now), Status::Applied(receipt(retried, 1)));
-        c.sync_foreground(None, now);
-        assert_eq!(c.status_at(scope, now), Status::NoManagedForeground);
+        let success = Status::Applied(receipt(retried, 1));
+        assert_eq!(c.status_at(scope, when), success);
+        assert_eq!(readback_at(scope, when), success);
+        c.sync_foreground_with(None, when, |_, _, _, _| panic!("spawned with no foreground"));
+        assert_eq!(c.status_at(scope, when), Status::NoManagedForeground);
+        assert_eq!(readback_at(scope, when), Status::NoManagedForeground);
         assert!(c.failure.is_none());
+    }
+
+    #[test]
+    fn w29_scale_failed_lease_reattach_keeps_failure_and_only_new_ticket_can_succeed() {
+        assert_failed_lease_reattach(FailureKind::Rejected);
+    }
+
+    #[test]
+    fn w52_no_ack_scale_feedback_matches_during_cooldown_and_only_recovers_on_new_receipt() {
+        assert_failed_lease_reattach(FailureKind::TimedOut);
+        assert_failed_lease_reattach(FailureKind::Unconfirmed);
     }
 
     #[test]
@@ -1462,7 +1543,7 @@ mod tests {
         let s = Scope::new(1,2,3,4).unwrap();
         assert_eq!(c.status(s),Status::NoManagedForeground);
         assert_eq!(Scope::new(0,2,3,4),None);
-        let shared = Shared::new(Instant::now());
+        let shared = Shared::new(Instant::now(), None);
         shared.retire();
         shared.touch(Instant::now());
         assert!(!shared.available());

@@ -497,39 +497,48 @@ pub(crate) fn paint_discovery_card(
         }
     }
 
-    // Price & discount badge (#5c7e10 discount + #59bf40 price text).
-    if rect_is_valid(layout.price_badge) {
+    // The discount is only supplementary to a current price. Partial Details
+    // may retain discount metadata after the amount or currency is unavailable.
+    if rect_is_valid(layout.price_badge) && !spec.price_label.trim().is_empty() {
         let pr = paint::radius(4.0 * s);
         p.rect_filled(layout.price_badge, pr, pal.panel_bg);
         p.rect_stroke(layout.price_badge, pr, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
 
         let left_pad = (8.0 * s).min(layout.price_badge.width() * 0.10);
         let right_pad = (6.0 * s).min(layout.price_badge.width() * 0.08);
-        let mut price_left = layout.price_badge.left() + left_pad;
+        let amount_rect = |left| Rect::from_min_max(
+            pos2(left, layout.price_badge.top()),
+            pos2(layout.price_badge.right() - right_pad, layout.price_badge.bottom()),
+        ).intersect(layout.price_badge);
+        let mut amount = amount_rect(layout.price_badge.left() + left_pad);
         if let Some(pct) = discovery_discount(spec.discount_percent) {
             let disc_w = (46.0 * s).min(layout.price_badge.width() * 0.42);
             let disc_rect = Rect::from_min_size(
                 layout.price_badge.min,
                 vec2(disc_w, layout.price_badge.height()),
             );
-            p.rect_filled(disc_rect, pr, pal.discount_bg);
-            discovery_line(
-                p,
-                disc_rect,
-                disc_rect.center(),
-                Align2::CENTER_CENTER,
-                &format!("-{pct}%"),
-                w::font_bold(14.0 * s),
-                DISCOUNT_BADGE_TEXT,
-                (disc_rect.width() - 4.0 * s).max(1.0),
-            );
-            price_left = disc_rect.right() + left_pad;
+            let beside = amount_rect(disc_rect.right() + left_pad);
+            // Keep the real localized amount intact whenever it fits the badge
+            // without decoration; never let the chip take its width first.
+            if rect_is_valid(beside)
+                && paint::text_width(p, spec.price_label, discovery_font(w::font_semibold(14.5 * s), beside))
+                    <= beside.width()
+            {
+                amount = beside;
+                p.rect_filled(disc_rect, pr, pal.discount_bg);
+                discovery_line(
+                    p,
+                    disc_rect,
+                    disc_rect.center(),
+                    Align2::CENTER_CENTER,
+                    &format!("-{pct}%"),
+                    w::font_bold(14.0 * s),
+                    DISCOUNT_BADGE_TEXT,
+                    (disc_rect.width() - 4.0 * s).max(1.0),
+                );
+            }
         }
 
-        let amount = Rect::from_min_max(
-            pos2(price_left, layout.price_badge.top()),
-            pos2(layout.price_badge.right() - right_pad, layout.price_badge.bottom()),
-        ).intersect(layout.price_badge);
         if rect_is_valid(amount) {
             let font = discovery_font(w::font_semibold(14.5 * s), amount);
             let price_text = discovery_price_text(p, spec, font.clone(), amount.width());
@@ -1575,6 +1584,66 @@ mod tests {
                 }
             }
             assert!(price,"real current amount is painted");
+        }
+    }
+
+    #[test]
+    fn w52_discovery_discount_needs_a_current_amount_and_yields_its_width() {
+        let details = ::store::Details {
+            price: Some(::store::Price {
+                initial: Some(2600),
+                final_: Some(1950),
+                discount: 25,
+                currency: String::new(),
+            }),
+            ..Default::default()
+        };
+        let missing = crate::builtin::localized_details_price(&details);
+        assert!(missing.is_none(), "currency-less paid details are not a quote");
+        let scale = 1.5;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        for (quote, tight, show_discount) in [
+            (missing.as_deref().unwrap_or_default(), false, false),
+            ("US$ 19.50", true, false),
+            ("US$ 19.50", false, true),
+        ] {
+            let spec = DiscoveryQueueCardSpec {
+                queue_index: 1, queue_total: 2, title: "Fixture", tags: &[],
+                price_label: quote, original_price_label: None,
+                discount_percent: details.price.as_ref().map(|p| p.discount),
+                compat: CompatTier::Unknown, focused_action: None, wishlisted: false,
+            };
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut layout = compute_discovery_layout(screen, scale);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    if tight {
+                        let font = discovery_font(w::font_semibold(14.5 * scale), layout.price_badge);
+                        let width = paint::text_width(ui.painter(), quote, font) + 16.0 * scale;
+                        assert!(width < layout.price_badge.width());
+                        layout.price_badge.max.x = layout.price_badge.left() + width;
+                    }
+                    paint_discovery_card(ui.painter(), &layout, &spec, scale);
+                },
+            );
+            out.textures_delta.clear();
+            let texts = out.shapes.iter().filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) => Some(text),
+                _ => None,
+            });
+            assert_eq!(
+                texts.clone().any(|text| text.galley.text() == "-25%"),
+                show_discount,
+                "discount must not stand alone or crowd out the amount",
+            );
+            let amount = texts.clone().find(|text| text.fallback_color == STEAM_STORE_PALETTE.price_green);
+            assert_eq!(amount.is_some(), !quote.is_empty());
+            if let Some(amount) = amount {
+                assert_eq!(amount.galley.text(), quote);
+                assert!(!amount.galley.elided, "keep the complete amount in constrained card geometry");
+            }
         }
     }
 

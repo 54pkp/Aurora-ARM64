@@ -7,7 +7,7 @@ use client::chat_delivery::{Receipt, Status as SendStatus, Target as ReceiptTarg
 
 const PARKED: usize = 16;
 const MAX_UNRESOLVED_SENDS: usize = 16;
-const MAX_DRAFT_CHARS: usize = 4096;
+pub(super) const MAX_DRAFT_CHARS: usize = 4096;
 
 fn is_disallowed_control(ch: char) -> bool {
     (ch.is_control() && ch != '\n' && ch != '\t')
@@ -43,6 +43,17 @@ fn sanitize_draft(text: &str) -> std::borrow::Cow<'_, str> {
 /// Emit each retained scalar with the raw caret offset just after it. CRLF
 /// contributes once at CR, so a caret on either side of LF maps to one break.
 fn normalized_draft_chars(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    draft_scalars(text).take(MAX_DRAFT_CHARS)
+}
+
+// Retain one lookahead scalar so the OSK sees a continuation at the
+// limit and can reject the entire last cluster. Preserve its tab filter.
+pub(super) fn chat_paste_literal(text: &str) -> String {
+    draft_scalars(text).map(|(_, ch)| ch).filter(|&ch| ch != '\t')
+        .take(MAX_DRAFT_CHARS + 1).collect()
+}
+
+fn draft_scalars(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     let mut chars = text.chars().enumerate().peekable();
     std::iter::from_fn(move || {
         while let Some((index, ch)) = chars.next() {
@@ -57,7 +68,7 @@ fn normalized_draft_chars(text: &str) -> impl Iterator<Item = (usize, char)> + '
             }
         }
         None
-    }).take(MAX_DRAFT_CHARS)
+    })
 }
 
 fn normalized_draft_caret(text: &str, caret: usize) -> usize {
@@ -914,6 +925,10 @@ impl Drafts {
             && self.accepts_picker_owner(state)
     }
 
+    pub(super) fn accepts_editor_input_for(&self, state: &client::State, target: ChatTarget) -> bool {
+        self.target == Some(target) && self.accepts_editor_input(state)
+    }
+
     pub(super) fn accepts_picker_edge(&self, target: ChatTarget, frame: u64) -> bool {
         self.owner != 0
             && self.target == Some(target)
@@ -1305,6 +1320,45 @@ pub(super) fn caught_up(
 mod tests {
     use super::*;
     use ChatTarget::{Friend, Group};
+
+    #[test]
+    fn w52_chat_physical_paste_respects_conversation_caret_and_submit_fence() {
+        use super::super::osk::{OskState, edit_chat_physical};
+        use egui::{Event, Id, Key, Modifiers};
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        state.chat_groups.insert(3, model::ChatGroup {
+            id: 3, rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }],
+            ..Default::default()
+        });
+        for target in [Friend(2), Group(3, 4)] {
+            let mut d = Drafts { owner: 1, ..Drafts::default() };
+            d.select(Some(target));
+            assert!(d.accepts_editor_input_for(&state, target));
+            assert!(!d.accepts_editor_input_for(&state, Friend(5)));
+            state.steam_id = 9;
+            assert!(!d.accepts_editor_input_for(&state, target));
+            state.steam_id = 1;
+            let ctx = egui::Context::default();
+            let mut keyboard = OskState::default();
+            d.text = "甲乙".into();
+            keyboard.sync_target(Id::unique(("bp-osk-chat", &target)), &d.text);
+            keyboard.caret = 1;
+            ctx.input_mut(|i| i.events.extend([
+                Event::Paste("一\r\n二\n三\r四\u{200b}\u{202e}\u{2028}🙂".into()),
+                Event::Key { key: Key::Enter, physical_key: None, pressed: true,
+                    repeat: false, modifiers: Modifiers::NONE },
+            ]));
+            assert_eq!(edit_chat_physical(&mut keyboard, &mut d.text, &ctx, false, target), (true, 0));
+            assert!(ctx.input(|i| i.events.is_empty()));
+            assert_eq!(d.text, "甲一\n二\n三\n四\n🙂乙");
+            assert_eq!(keyboard.caret, 10);
+            ctx.input_mut(|i| i.events.push(Event::Text("续\n".into())));
+            edit_chat_physical(&mut keyboard, &mut d.text, &ctx, true, target);
+            assert_eq!(d.text, "甲一\n二\n三\n四\n🙂续乙");
+            assert_eq!(keyboard.caret, 11);
+        }
+    }
 
     #[test]
     fn w52_chat_sanitizes_paste_before_remembering_the_visible_caret() {

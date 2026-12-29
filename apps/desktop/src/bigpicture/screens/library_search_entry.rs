@@ -590,8 +590,15 @@ fn tab_focus_id(tab: SearchTab) -> Id {
 /// A shoulder edge owns this frame's tab action; an old pill cannot consume
 /// A and override the destination.
 fn begin_shoulder_tab(
-    bp: &mut BigPicture, tab: SearchTab, tabs: &[SearchTab], lb: bool, rb: bool,
+    bp: &mut BigPicture, ui: &Ui, tab: SearchTab, tabs: &[SearchTab], lb: bool, rb: bool,
 ) -> Option<SearchTab> {
+    // A shoulder bypasses the painted pill receipt: enforce the same
+    // physical input pass and foreground before taking or retargeting A.
+    if !ui.is_visible() || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+        || !crate::bigpicture::handoff::focused(ui.ctx())
+    {
+        return None;
+    }
     let next = tab.shoulder(lb, rb, tabs)?;
     if next == tab {
         return None;
@@ -1090,16 +1097,20 @@ fn read_idle_counts(owner: &Owner, ui: &Ui, f: &mut Frame, shortcuts: Option<usi
 }
 
 fn matching_shortcut_rows(mut rows: Vec<ShortcutRow>, raw: &str) -> Vec<ShortcutRow> {
-    let query = library_search::Query::new(raw);
     let mut seen = HashSet::new();
     let duplicates: HashSet<_> = rows.iter()
         .filter_map(|row| (!seen.insert(row.key)).then_some(row.key))
         .collect();
-    rows.retain(|row| !duplicates.contains(&row.key) && library_search::usable_title(&row.name)
-        && (query.is_empty() || query.matches(&row.name)));
+    rows.retain(|row| !duplicates.contains(&row.key) && library_search::usable_title(&row.name));
+    // Keep deterministic identity order for blank queries and rank equal
+    // names by stable key; typed queries use the shared Library/Pinyin tiers.
     rows.sort_by(|a, b| crate::bigpicture::search_rank::cmp_normalized(&a.name, &b.name)
         .then_with(|| a.key.value().cmp(&b.key.value())));
-    rows
+    if raw.trim().is_empty(){return rows;}
+    let ordered=crate::bigpicture::search_rank::ranked_shortcut_indices(raw,
+        rows.iter().enumerate().map(|(i,row)|(i,row.name.as_str(),"")));
+    let mut rows:Vec<_>=rows.into_iter().map(Some).collect();
+    ordered.into_iter().filter_map(|index|rows.get_mut(index).and_then(Option::take)).collect()
 }
 
 fn current_shortcut_rows(owner: &Owner, f: &mut Frame, query: &str) -> Option<Vec<ShortcutRow>> {
@@ -1135,6 +1146,31 @@ fn counted_store_projection(
     let rows = store_projection(response.map(|result| result.map(|page| page.items)),
         |item| item.app_id, shown);
     (rows, total)
+}
+
+// A Store answer can retire or change during a horizontal tab animation
+// without changing the submitted text or the owned-library visibility proof.
+// Fence outgoing paint by the current capped, visible Store projection. This
+// reads the already-polled result and never issues another request.
+fn store_motion_witness<T>(
+    rows: Option<&Projection<Vec<T>>>, total: Option<usize>, app_id: impl Fn(&T) -> AppId,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut stamp = std::collections::hash_map::DefaultHasher::new();
+    total.hash(&mut stamp);
+    if let Some(rows) = rows {
+        std::mem::discriminant(rows).hash(&mut stamp);
+        if let Projection::Partial(_, status) = rows {
+            matches!(status, PartialStatus::Loading).hash(&mut stamp);
+        }
+        if let Projection::Ready(items) | Projection::Partial(items, _) = rows {
+            items.len().hash(&mut stamp);
+            for item in items {
+                app_id(item).hash(&mut stamp);
+            }
+        }
+    }
+    stamp.finish()
 }
 
 fn search_friends(state: &client::State, raw_query: &str) -> Vec<FriendSearchHit> {
@@ -1984,6 +2020,97 @@ impl Entry {
         // unavailable owner/provider is unknown, not a confirmed zero.
         let shortcut_count = if self.owner.demo { Some(0) }
             else { shortcut_rows.as_ref().map(Vec::len) };
+        // The header and card grid must describe the same admitted paint.
+        // Reuse the one existing source poll and current cached Library
+        // partition, before pill measurement, not last frame's totals.
+        let mut counts_changed=false;
+        // 1. Evaluate verified Library & Tools partition (in-memory, fast).
+        let visibility_ready = visibility.is_some();
+        let catalog_complete = f.app.state.apps.is_some();
+        let lib_rows: Projection<LibraryHits> = library_projection(
+            visibility_ready,
+            catalog_complete,
+            self.owner.online,
+            || visibility.clone().and_then(|proof| if query_empty {
+                cached_idle_rows(&self.owner, ui, f, proof)
+            } else { global_library_hits_verified(bp, ui, f, &query, proof) }),
+            |hits| hits.is_empty(),
+        );
+        let lib_partial = lib_rows.partial_status();
+        let lib_unavailable = matches!(&lib_rows, Projection::Unavailable);
+        let partition_key = LibraryPartitionKey::new(
+            &self.visit, self.owner.account, f.app.state.launch_epoch,
+            f.app.apps_rev, catalog_complete,
+        );
+        let lib_partition = LibraryPartition::current(
+            &mut self.ext.library_partition, partition_key, &lib_rows,
+            |id, title| is_tool_app(&f.app.state, id, title),
+        );
+        let (lib_count, game_count, tool_count) = if let Some(p) = &lib_partition {
+            (Some(p.hits.len()), Some(p.games.len()), Some(p.tools.len()))
+        } else if matches!(&lib_rows, Projection::Empty) {
+            (Some(0), Some(0), Some(0))
+        } else {
+            (None, None, None)
+        };
+        counts_changed |= self.visit.set_source_count(Source::Library, lib_count);
+        let games_with_shortcuts = merge_library_count(game_count, shortcut_count);
+        if self.ext.library_games_count != games_with_shortcuts || self.ext.tools_count != tool_count {
+            self.ext.library_games_count = games_with_shortcuts;
+            self.ext.tools_count = tool_count;
+            counts_changed = true;
+        }
+
+        // 2. Evaluate real Friends matches from `f.app.state.friends` / `personas`.
+        let friend_ready = !self.owner.demo && self.owner.account == f.app.state.steam_id
+            && count_idle_friends(&f.app.state).is_some();
+        let friend_hits = if friend_ready {
+            if query_empty { search_friend_rows(&f.app.state, &query, true) }
+            else { search_friends(&f.app.state, &query) }
+        } else { Vec::new() };
+        let friend_count = friend_ready.then_some(friend_hits.len());
+        if self.ext.friends_count != friend_count {
+            self.ext.friends_count = friend_count;
+            counts_changed = true;
+        }
+
+        // 3. Poll the exact typed Store query for live counts on every tab.
+        let store_rows: Option<Projection<Vec<store::Item>>> =
+            if !query_empty {
+                let live_owner = owner(bp, f);
+                let session = search_session(f);
+                let poll = self.visit.store_poll(
+                    &live_owner, session, &query, epoch, &bp.submitted, self.editor_fenced,
+                );
+                // Observe the existing provider poll; never dispatch a second QA request.
+                use crate::bigpicture::qa_state::{self, SearchStoreStage as Stage};
+                let mut stage = Stage::Unavailable;
+                let mut total = None;
+                let (polled, rows) = store_source(self.owner.can_read_store()
+                    && self.visit.session_current(session) && self.owner == live_owner, || {
+                    with_store(f.app, f.actions, |st, cx| {
+                        let Some(fresh) = poll else {
+                            // Neither an editor-owned edge nor an old submission
+                            // can advance the Store slot. Short explicit queries
+                            // are still issued once their live submission matches.
+                            if super::store_auto_query(&query) { stage = Stage::Debounce; }
+                            return (false, store_before_poll(&query, self.editor_fenced));
+                        };
+                        let result = search_store(st, cx, &query, fresh);
+                        let waiting_for_locale = result.is_none() && self.owner.country.is_none();
+                        let (rows, server_total) = counted_store_projection(result, |id| st.shown(id));
+                        stage = projected_store_stage(waiting_for_locale, &rows);
+                        total = server_total;
+                        (true, rows)
+                    })
+                });
+                qa_state::record_search_store(bp, stage, total);
+                counts_changed |= self.visit.update_store_response(polled, &rows, total);
+                Some(rows)
+            } else {
+                None
+            };
+
         let pill_counts = search_pill_counts(
             query_empty,
             || read_idle_counts(&self.owner, ui, f, shortcut_count),
@@ -2027,7 +2154,7 @@ impl Entry {
             .map(|v| qa_tools::ScopeStamp::new(self.owner.clone(), v.clone(), bp.page_focus_epoch,
                 bp.page_since.to_bits(), epoch, self.visit.key(Source::Library, qa_tools::TARGET).generation));
         let shoulder_tab = if browse && self.accepts_inputs() {
-            begin_shoulder_tab(bp, self.ext.tab, tabs, f.lb, f.rb)
+            begin_shoulder_tab(bp, ui, self.ext.tab, tabs, f.lb, f.rb)
         } else {
             None
         };
@@ -2089,7 +2216,9 @@ impl Entry {
         let scope = uncovered.then(|| Id::new(("mt14-search", self.owner.account, search_session(f),
             self.owner.language, self.owner.country.as_deref(), self.owner.online, self.owner.demo,
             self.owner.store_allowed, bp.page_since.to_bits(), epoch, &query,
-            visibility.as_ref().map(|v| (v.owner, v.revision)))));
+            (visibility.as_ref().map(|v| (v.owner, v.revision)),
+                self.visit.key(Source::Store, 0),
+                store_motion_witness(store_rows.as_ref(), self.visit.pill_count(Scope::Store), |item| item.app_id)))));
         let interrupt = bp.focus.moved
             || bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
             || content_transition::pointer_or_key(ui.ctx())
@@ -2122,101 +2251,13 @@ impl Entry {
         let activate = browse && self.accepts_inputs();
         let previous_anchor = self.visit.focus_anchor();
         let mut focus_candidates: [Option<FocusAnchor>; 3] = [None, None, None];
-        let mut counts_changed = false;
         let mut y = origin_y + 104.0 * s;
 
         {
-            // 1. Evaluate verified Library & Tools partition (in-memory, fast).
-            let visibility_ready = visibility.is_some();
-            let catalog_complete = f.app.state.apps.is_some();
-            let lib_rows: Projection<LibraryHits> = library_projection(
-                visibility_ready,
-                catalog_complete,
-                self.owner.online,
-                || visibility.and_then(|proof| if query_empty {
-                    cached_idle_rows(&self.owner, ui, f, proof)
-                } else { global_library_hits_verified(bp, ui, f, &query, proof) }),
-                |hits| hits.is_empty(),
-            );
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             if let Some(q) = &mut qa_tool {
                 q.partition(owned_visible && matches!(&lib_rows, Projection::Ready(_) | Projection::Empty));
             }
-            let lib_partial = lib_rows.partial_status();
-            let lib_unavailable = matches!(&lib_rows, Projection::Unavailable);
-            let partition_key = LibraryPartitionKey::new(
-                &self.visit, self.owner.account, f.app.state.launch_epoch,
-                f.app.apps_rev, catalog_complete,
-            );
-            let lib_partition = LibraryPartition::current(
-                &mut self.ext.library_partition, partition_key, &lib_rows,
-                |id, title| is_tool_app(&f.app.state, id, title),
-            );
-            let (lib_count, game_count, tool_count) = if let Some(p) = &lib_partition {
-                (Some(p.hits.len()), Some(p.games.len()), Some(p.tools.len()))
-            } else if matches!(&lib_rows, Projection::Empty) {
-                (Some(0), Some(0), Some(0))
-            } else {
-                (None, None, None)
-            };
-            counts_changed |= self.visit.set_source_count(Source::Library, lib_count);
-            let games_with_shortcuts = merge_library_count(game_count, shortcut_count);
-            if self.ext.library_games_count != games_with_shortcuts || self.ext.tools_count != tool_count {
-                self.ext.library_games_count = games_with_shortcuts;
-                self.ext.tools_count = tool_count;
-                counts_changed = true;
-            }
-
-            // 2. Evaluate real Friends matches from `f.app.state.friends` / `personas`.
-            let friend_ready = !self.owner.demo && self.owner.account == f.app.state.steam_id
-                && count_idle_friends(&f.app.state).is_some();
-            let friend_hits = if friend_ready {
-                if query_empty { search_friend_rows(&f.app.state, &query, true) }
-                else { search_friends(&f.app.state, &query) }
-            } else { Vec::new() };
-            let friend_count = friend_ready.then_some(friend_hits.len());
-            if self.ext.friends_count != friend_count {
-                self.ext.friends_count = friend_count;
-                counts_changed = true;
-            }
-
-            // 3. Poll the exact typed Store query for live counts on every tab.
-            let store_rows: Option<Projection<Vec<store::Item>>> =
-                if !query_empty {
-                    let live_owner = owner(bp, f);
-                    let session = search_session(f);
-                    let poll = self.visit.store_poll(
-                        &live_owner, session, &query, epoch, &bp.submitted, self.editor_fenced,
-                    );
-                    // Observe the existing provider poll; never dispatch a second QA request.
-                    use crate::bigpicture::qa_state::{self, SearchStoreStage as Stage};
-                    let mut stage = Stage::Unavailable;
-                    let mut total = None;
-                    let (polled, rows) = store_source(self.owner.can_read_store()
-                        && self.visit.session_current(session) && self.owner == live_owner, || {
-                        with_store(f.app, f.actions, |st, cx| {
-                            let Some(fresh) = poll else {
-                                // Neither an editor-owned edge nor an old submission
-                                // can advance the Store slot. Short explicit queries
-                                // are still issued once their live submission matches.
-                                if super::store_auto_query(&query) { stage = Stage::Debounce; }
-                                return (false, store_before_poll(&query, self.editor_fenced));
-                            };
-                            let result = search_store(st, cx, &query, fresh);
-                            let waiting_for_locale = result.is_none() && self.owner.country.is_none();
-                            let (rows, server_total) = counted_store_projection(result, |id| st.shown(id));
-                            stage = projected_store_stage(waiting_for_locale, &rows);
-                            total = server_total;
-                            (true, rows)
-                        })
-                    });
-                    qa_state::record_search_store(bp, stage, total);
-                    counts_changed |= self.visit.update_store_response(polled, &rows, total);
-                    Some(rows)
-                } else {
-                    None
-                };
-
             // Store is not requested for the idle projection. For an active
             // query a missing answer is unknown, never an empty response.
             use projection::AllSourceState as All;
@@ -3406,6 +3447,16 @@ mod tests {
     }
 
     #[test]
+    fn w52_shortcut_query_uses_literal_before_pinyin_and_empty_keeps_deterministic_keys(){
+        let row=|id,name:&str|ShortcutRow{key:Id::new(id),name:name.into(),running:false,custom_cover:None};
+        let list=||vec![row(1,"夜晚星河"),row(2,"星河冒险"),row(3,"XH Classic"),row(4,"Other"),row(9,"XH"),row(9,"Duplicate")];
+        let rows=matching_shortcut_rows(list(),"xH");
+        assert_eq!(rows.iter().map(|r|r.key).collect::<Vec<_>>(),vec![Id::new(3),Id::new(2),Id::new(1)]);
+        assert_eq!(matching_shortcut_rows(list()," ").len(),4);
+        assert!(matching_shortcut_rows(list(),"no-match").is_empty());
+    }
+
+    #[test]
     fn w52_blank_bundle_value_keeps_current_locale_control_label() {
         for value in ["", " \t", "\u{3000}\u{a0}"] {
             assert_eq!(nonblank_search_label(value.into(), "Biblioth\u{e8}que"), "Biblioth\u{e8}que");
@@ -3463,7 +3514,7 @@ mod tests {
                 let rect = Rect::from_min_size(ui.min_rect().min, vec2(20.0, 20.0));
                 let next_rect = rect.translate(vec2(30.0, 0.0));
                 bp.focus.begin(ui, None, true);
-                let next = begin_shoulder_tab(&mut bp, tab, tabs, lb, rb).unwrap();
+                let next = begin_shoulder_tab(&mut bp, ui, tab, tabs, lb, rb).unwrap();
                 assert_eq!(next, expected);
                 assert!(!bp.focus.item(ui, tab_focus_id(tab), rect, rect, Place::Page).activated);
                 let next_id = tab_focus_id(next);
@@ -3474,6 +3525,65 @@ mod tests {
                 assert_eq!(bp.preferred, Some(next_id));
             }).textures_delta.clear();
             tab = expected;
+        }
+    }
+
+    #[test]
+    fn w52_search_shoulder_never_switches_on_discard_replay_or_focus_loss() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let current = SearchTab::All;
+        bp.focus.current = Some(tab_focus_id(current));
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let mut passes = 0;
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            passes += 1;
+            if ui.ctx().current_pass_index() == 0 {
+                ui.ctx().request_discard("search tab synthetic reflow");
+            }
+            assert_eq!(begin_shoulder_tab(&mut bp, ui, current, &SearchTab::ALL, false, true), None);
+            assert_eq!(bp.focus.current, Some(tab_focus_id(current)));
+        }).textures_delta.clear();
+        assert_eq!(passes, 2);
+        ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
+            assert_eq!(begin_shoulder_tab(&mut bp, ui, current, &SearchTab::ALL, false, true), None);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            assert_eq!(begin_shoulder_tab(&mut bp, ui, current, &SearchTab::ALL, false, true),
+                Some(SearchTab::Library));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_search_tab_motion_retires_changed_store_answer_even_at_equal_count() {
+        let id = |id: &u32| *id;
+        let ready = Projection::Ready(vec![11, 22]);
+        let first = store_motion_witness(Some(&ready), Some(22), id);
+        assert_eq!(first, store_motion_witness(Some(&Projection::Ready(vec![11, 22])), Some(22), id));
+        assert_ne!(first, store_motion_witness(Some(&Projection::Ready(vec![11, 33])), Some(22), id));
+        assert_ne!(first, store_motion_witness(Some(&Projection::Ready(vec![22, 11])), Some(22), id));
+        assert_ne!(first, store_motion_witness(Some(&Projection::Ready(vec![11, 22])), Some(18), id));
+        assert_ne!(first, store_motion_witness(Some(&Projection::Unavailable), None, id));
+        assert_ne!(store_motion_witness(None, None, id),
+            store_motion_witness(Some(&Projection::Empty), Some(0), id));
+
+        let ctx = egui::Context::default();
+        let key = Id::new("w52-search-store-motion-test");
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let retired = store_motion_witness(Some(&Projection::Unavailable), None, id);
+        for (now, tab, switch, witness, has_motion) in [
+            (1.0, SearchTab::All, Some((SearchTab::Store as u32, 1.0)), first, true),
+            (1.03, SearchTab::Store, None, first, true),
+            (1.05, SearchTab::Store, None, retired, false),
+        ] {
+            let frame = egui::RawInput { screen_rect: Some(area), time: Some(now), ..Default::default() };
+            ctx.run_ui(frame, |ui| {
+                let (motion, _) = BodyPaint::begin(ui, key, Some(Id::new(witness)), None,
+                    area, area, now, tab as u32, switch, false);
+                assert_eq!(motion.is_some(), has_motion);
+                ui.painter().rect_filled(area.shrink(30.0), 0.0, Color32::GREEN);
+                if let Some(motion) = motion { motion.finish(ui, false); }
+            }).textures_delta.clear();
         }
     }
 
@@ -3721,6 +3831,32 @@ mod search_idle_count_tests {
             [Some(3), Some(1), None, Some(2), Some(0)]);
         let unknown = search_pill_counts(true, || SearchCounts::idle(None, None, None), filtered);
         assert_eq!(unknown, [None, None, None, Some(0), None]);
+    }
+
+    #[test]
+    fn w52_current_store_withdrawal_replaces_pill_count_before_paint() {
+        let (mut visit, who)=super::tests::w19_friend_visit(42);
+        let session=(9,11);
+        visit.sync_session(session);
+        visit.sync(who.clone(),"fixture",1,1,false);
+        let mut ext=SearchTabExt::default();
+        ext.library_games_count=Some(2);
+        ext.friends_count=Some(1);
+        ext.tools_count=Some(0);
+        for tab in SearchTab::ALL {
+            visit.scope=tab.projection_scope();
+            let current=visit.store_poll(&who,session,"fixture",1,"fixture",false).is_some();
+            assert!(current);
+            assert!(visit.update_store_response(true,&Projection::Ready(vec![1u8]),Some(19)));
+            assert_eq!(search_pill_counts(false,||panic!("idle during active query"),
+                ||ext.filtered_counts(&visit,current)),[Some(22),Some(2),Some(1),Some(19),Some(0)]);
+            assert!(visit.update_store_response(false,&Projection::<Vec<u8>>::Unavailable,None));
+            // The same pass must display the remaining verified positive
+            // subtotal, not carry the retired Store answer to the header.
+            assert_eq!(search_pill_counts(false,||panic!("idle during active query"),
+                ||ext.filtered_counts(&visit,current)),[Some(3),Some(2),Some(1),None,Some(0)]);
+            assert!(visit.fresh_store_slot());
+        }
     }
 
     #[test]

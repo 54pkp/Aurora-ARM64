@@ -757,7 +757,7 @@ impl Queue {
         }
     }
 
-    // The caller durably commits a changed queue before dispatching the worker.
+    // True requests a durable commit; only a successful enqueue may dispatch.
     pub(crate) fn resolve(&mut self, key: u64, visit: u64, action: Action, ready: bool, queue: &mut VecDeque<InstallRequest>) -> bool {
         if self.visit() != visit { return false; }
         if let Some(skip) = self.dismissed.values_mut().find(|s| s.ticket == key) {
@@ -800,9 +800,6 @@ impl Queue {
             return true;
         }
         let Some(index) = self.rows.iter().position(|r| r.ticket == key) else { return false };
-        // Human action supersedes any pending automatic reconnection.
-        self.rows[index].network_ticket = None;
-        self.prune_reconnect();
         if matches!(action, Action::Review | Action::Confirm)
             && self.worker.as_ref().is_some_and(|w| w.app_id == self.rows[index].request.app_id)
         { return false; }
@@ -818,6 +815,7 @@ impl Queue {
             (Action::Remove, Step::Removing) => {
                 let removed = self.rows.remove(index);
                 self.dismiss(&removed.request);
+                self.prune_reconnect();
                 return true;
             }
             (Action::Review, Step::Idle) if row.request.target.is_some() => {
@@ -840,15 +838,21 @@ impl Queue {
                     queue.push_back(self.rows.remove(index).request);
                     // The caller commits this path without save_downloads.
                     self.refresh_queue_revision();
+                    self.prune_reconnect();
                     return true;
                 }
                 row.step = Step::Idle;
             }
             _ => return false,
         }
+        // An accepted human action supersedes this attempt's reconnect right.
+        // Commit its revocation even without enqueueing: otherwise a restart
+        // can restore the old retry_on_reconnect flag from the saved queue.
+        let revoked_reconnect = row.network_ticket.take().is_some();
         row.commit_failed = false;
         row.ticket = ticket();
-        false
+        if revoked_reconnect { self.prune_reconnect(); }
+        revoked_reconnect
     }
 }
 
@@ -1830,6 +1834,55 @@ mod tests {
         q.reject_commit(key_b);
         assert!(!q.admits_reconnect(generation, key_b));
         assert!(!q.has_reconnect_wake());
+    }
+
+    #[test]
+    fn w52_held_user_review_commits_only_its_reconnect_revocation() {
+        let net = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        for action in [Action::Review, Action::AskRemove] {
+            let mut q = live();
+            let mut first = request("public");
+            assert!(q.dispatch(&mut first, &app("public", 13)));
+            q.complete(17, Some(&first), Err(&net));
+
+            let mut sibling = request("public");
+            sibling.app_id = 42;
+            let mut second_app = app("public", 14);
+            second_app.app_id = 42;
+            assert!(q.dispatch(&mut sibling, &second_app));
+            q.complete(42, Some(&sibling), Err(&net));
+
+            let mut pending = VecDeque::new();
+            let before_review = restart(&q, &pending);
+            assert!(before_review.rows[0].reconnect_ticket().is_some());
+            q.disconnected(true);
+            q.recovered();
+            let generation = q.reconnect_generation().unwrap();
+            let key = q.rows[0].reconnect_ticket().unwrap();
+            let sibling_key = q.rows[1].reconnect_ticket().unwrap();
+            let review = q.rows[0].ticket;
+            let visit = q.visit();
+
+            // Neither an old view nor an unreviewed Confirm is user consent.
+            assert!(!q.resolve(review, visit.wrapping_sub(1), action, false, &mut pending));
+            assert!(!q.resolve(review, visit, Action::Confirm, false, &mut pending));
+            assert!(q.admits_reconnect(generation, key));
+
+            // The actor must persist the accepted review even when it cannot
+            // yet check storage, or when it merely opens the removal prompt.
+            assert!(q.resolve(review, visit, action, false, &mut pending));
+            assert!(pending.is_empty());
+            assert!(!q.admits_reconnect(generation, key));
+            assert!(q.admits_reconnect(generation, sibling_key));
+
+            let mut restored = restart(&q, &pending);
+            restored.disconnected(true);
+            restored.recovered();
+            let next_generation = restored.reconnect_generation().unwrap();
+            assert_eq!(restored.rows[0].request.app_id, 17);
+            assert!(restored.rows[0].reconnect_ticket().is_none());
+            assert!(restored.admits_reconnect(next_generation, restored.rows[1].reconnect_ticket().unwrap()));
+        }
     }
 
     #[test]

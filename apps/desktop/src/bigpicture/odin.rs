@@ -2899,7 +2899,7 @@ impl Drawer {
         // callback is only scheduled by the layer worker on submission.
         let idle = out.viewport_output.get(&ViewportId::ROOT)
             .is_none_or(|vp| vp.repaint_delay >= Duration::from_millis(40));
-        let scene = self.damage.prepare(primitives, ppp, &out.textures_delta, probe_label, idle);
+        let scene = self.damage.prepare_sized(primitives, ppp, [w, h], &out.textures_delta, probe_label, idle);
         if probe && idle {
             let causes = ctx.repaint_causes();
             let cause = causes.first().map(|c| (c.file.rsplit('/').next().unwrap_or("?"), c.line));
@@ -3881,7 +3881,7 @@ impl ToastOverlay {
         });
         let ppp = out.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
-        let Some(primitives) = self.damage.prepare(primitives, ppp, &out.textures_delta, None, true) else {
+        let Some(primitives) = self.damage.prepare_sized(primitives, ppp, [w, h], &out.textures_delta, None, true) else {
             return true;
         };
         self.slot = false;

@@ -250,6 +250,96 @@ async fn interrupted_refresh_cannot_erase_an_uncertain_change() {
 }
 
 #[test]
+fn w52_manual_order_confirmation_restores_exact_visible_plugin_and_rejects_stale_order() {
+    use super::super::inventory::Plugin;
+    fn catalog(order: &[String]) -> Catalog {
+        let specs = ["Alpha", "Beta", "Gamma"];
+        let entries = specs.iter().map(|&name| manage::Entry { name: name.into(),
+            version: Some("1.0".into()), hidden: false, disabled: false }).collect();
+        let plugins = specs.iter().map(|&name| Plugin { name: name.into(), version: Some("1.0".into()),
+            api_version: Some(1), root: false, status: Status::Loaded, loaded_version: Some("1.0".into()) }).collect();
+        Catalog::new(Inventory { plugins, ..Default::default() },
+            manage::Snapshot::test_snapshot("v3.3.1", entries, false), None, order)
+    }
+    for stale in [false, true] {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        let mut order: Vec<String> = ["Alpha", "Beta", "Gamma"].iter().map(|s| (*s).into()).collect();
+        page.catalog = Some(catalog(&order));
+        page.notice = Notice::Ready;
+        page.catalog_search = controls::PluginSearch::fixture("Gamma");
+        let select = Selection::Loader(2);
+        let target = select.id(page.catalog.as_ref().unwrap()).unwrap();
+        page.selected = Some(select);
+        section.focus.current = Some(target);
+        section.scroll.pos = 175.;
+        section.scroll.target = 190.;
+        page.remember_list(&mut section);
+        let action_id = target.with("move-up");
+        section.focus.current = Some(action_id);
+        section.scroll.pos = 52.;
+        let choice = Choice::Plugin(manage::Action::MoveUp);
+        let plan = page.catalog.as_ref().unwrap().prepare(choice, Some(2), &order).unwrap();
+        page.review = Some(Review { plan, choice, confirm_id: qa_id("fixture-confirm"),
+            until: Instant::now() + REVIEW_LIMIT, shown_at: None });
+        page.remember_list(&mut section);
+        section.focus.current = Some(qa_id(CANCEL));
+        assert!(page.back(&mut section));
+        assert!(page.review.is_none() && page.review_parent.is_none() && page.selected == Some(select));
+        assert_eq!(section.focus.current, Some(action_id));
+        assert_eq!(section.scroll.pos, 52.);
+        assert!(page.suppress && page.list.is_some());
+        // Fresh explicit review. The frozen saved order must still match on
+        // confirm; an external preference change is not overwritten.
+        let plan = page.catalog.as_ref().unwrap().prepare(choice, Some(2), &order).unwrap();
+        let PendingChange::AuroraOrder { expected, next } = plan else { panic!("local move must not use Loader") };
+        if stale { order.swap(0, 1); }
+        let before = order.clone();
+        assert!(matches!(page.confirm_local_order(choice, expected, next, &mut order), Navigation::Back));
+        assert!(page.selected.is_none() && page.list.is_some());
+        if stale {
+            assert_eq!(order, before);
+            assert_eq!(page.notice, Notice::Failed(Failure::Rejected));
+        } else {
+            assert_eq!(order, ["Alpha", "Gamma", "Beta"]);
+            assert_eq!(page.catalog.as_ref().unwrap().entries()[1].name, "Gamma");
+            assert_eq!(page.notice, Notice::OrderChanged);
+            assert_ne!(controls::message(page.notice), controls::message(Notice::Verified));
+        }
+        assert!(page.back(&mut section));
+        assert_eq!(section.focus.current, Some(target));
+        assert_eq!(section.scroll.pos, 175.);
+        assert_eq!(section.scroll.target, 175.);
+        assert!(page.selected.is_none() && page.list.is_none() && page.suppress);
+        // Filtered or replaced identity must land at Refresh, not another row.
+        let catalog = page.catalog.as_ref().unwrap();
+        let selected = catalog.entries().iter().position(|e| e.name == "Gamma").unwrap();
+        let identity = controls::RefreshPlugin::capture(catalog.entries(), &catalog.local, Selection::Loader(selected)).unwrap();
+        page.catalog_search = controls::PluginSearch::fixture("Alpha");
+        assert_eq!(page.moved_catalog_target(Some(&identity)), controls::list_refresh_id());
+        page.catalog_search = controls::PluginSearch::fixture("Gamma");
+        page.selected = Some(Selection::Loader(selected));
+        page.remember_list(&mut section);
+        section.focus.current = Some(target.with("move-up"));
+        let plan = page.catalog.as_ref().unwrap().prepare(choice, Some(selected), &order).unwrap();
+        page.review = Some(Review { plan, choice, confirm_id: qa_id("fixture-old-review"),
+            until: Instant::now() + REVIEW_LIMIT, shown_at: None });
+        page.remember_list(&mut section);
+        assert!(page.review_origin_current());
+        // Real manifest remains installed but its old ordinal now denotes
+        // another plugin. A stale review cannot be confirmed from that row.
+        page.catalog.as_mut().unwrap().entries.swap(0, selected);
+        assert!(!page.review_origin_current());
+        assert!(page.back(&mut section));
+        assert!(page.selected.is_none() && page.review.is_none());
+        assert_eq!(section.focus.current, Some(target));
+        page.catalog.as_mut().unwrap().entries[0].version = Some("2.0".into());
+        assert_eq!(page.moved_catalog_target(Some(&identity)), controls::list_refresh_id());
+    }
+}
+
+#[test]
 fn decky_plugin_order_persists_in_aurora_prefs_and_merges_new_plugins_at_end() {
     use super::super::inventory::{Plugin, apply_saved_order, reorder_saved_order};
 

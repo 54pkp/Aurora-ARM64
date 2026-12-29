@@ -327,7 +327,7 @@ impl CollectionIndex {
     }
 }
 
-#[derive(Clone, Copy, Debug, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ShortcutStop {
     Ready { owner: u64, launch_id: u64 },
     Pending,
@@ -1084,6 +1084,7 @@ pub(crate) struct LibraryFilterDrawerState {
     filter_scope: Option<FilterScope>,
     filter_draft: Option<FilterSession>,
     shortcut_draft: Option<(FilterScope,u64,ShortcutView,ShortcutView)>,
+    shortcut_options_anchor: Option<(Id, Option<ShortcutStop>)>,
     dir: Option<Dir>,
     press: bool,
 }
@@ -1115,6 +1116,7 @@ impl LibraryFilterDrawerState {
             filter_scope: None,
             filter_draft: None,
             shortcut_draft: None,
+            shortcut_options_anchor: None,
             dir: None,
             press: false,
         }
@@ -1205,6 +1207,7 @@ impl LibraryFilterDrawerState {
         self.reset_sort_choice();
         self.gap16=Default::default();self.scroll=Scroller::default();self.filter_draft=None;
         self.shortcut_draft=None;
+        self.shortcut_options_anchor=None;
         self.batch_filter_draft=None; self.filter_batch.clear(); self.w08_touch=W08Touch::default();
     }
 
@@ -1386,6 +1389,19 @@ impl LibraryFilterDrawerState {
                 LibraryOverlayView::Sort => matches!(press, Press::Y | Press::Start),
                 LibraryOverlayView::Options => press == Press::Start,
             }
+    }
+
+    pub(crate) fn handle_press_with_feedback(
+        &mut self, press: Press, now: f64, policy: crate::bigpicture::nav_sound::PlaybackPolicy,
+    ) -> bool {
+        use crate::bigpicture::nav_sound::{Cue, play_with_policy};
+        // Movement is resolved during layout, after the list filters directions.
+        if press == Press::A {
+            play_with_policy(Cue::Confirm, policy);
+        } else if self.cancels(press) {
+            play_with_policy(Cue::Back, policy);
+        }
+        self.handle_press(press, now)
     }
 
     /// Handle overlay-exclusive controller/keyboard presses and report cancellation.
@@ -1736,6 +1752,7 @@ struct LibraryDrawInput<'a> {
     theme: &'a Theme,
     // Frame-local UI intent: never leaks into another tab/identity or into the default skin.
     create_program: Option<&'a std::cell::Cell<bool>>,
+    shortcut_recent_options: bool,
     x: bool,
     y: bool,
     lb: bool,
@@ -2325,6 +2342,7 @@ pub(crate) fn draw(
             model_source: Some(model),
             theme: &f.t,
             create_program: Some(&create_program),
+            shortcut_recent_options: w08.is_some() && steam_layout,
             x: f.x,
             y: f.y,
             lb: f.lb,
@@ -2371,7 +2389,11 @@ pub(crate) fn draw(
             !moving_before_grid && !bp.focus.moved && !ui.ctx().will_discard(),
             before_grid, bp.focus.current)
     } else if keyboard_options && !bp.focus.moved {
-        painted_options_card(model, &bp.focus, ui.clip_rect()).map(LibraryAction::GameOptions)
+        if model.active_tab == LibraryTab::NonSteam && w08.is_some() {
+            Some(LibraryAction::LibraryOptions)
+        } else {
+            painted_options_card(model, &bp.focus, ui.clip_rect()).map(LibraryAction::GameOptions)
+        }
     } else { None };
     let mut action = options.or(action);
     if matches!(&action, Some(LibraryAction::ClearFilters)) && model.active_tab == LibraryTab::NonSteam {
@@ -2387,7 +2409,8 @@ pub(crate) fn draw(
         && matches!(&action, Some(LibraryAction::LibraryOptions)) && model.active_tab == LibraryTab::NonSteam
     {
         view.shortcut_opener = bp.focus.current.filter(|id| {
-            bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(ui.clip_rect()).is_positive())
+            bp.focus.focused().is_some_and(|(rect, place)| place == Place::Page
+                && rect.intersect(f.view).intersect(ui.clip_rect()).is_positive())
                 && model.shortcuts.iter().any(|shortcut| shortcut.focus_id == *id && shortcut.owner == view.owner)
         });
         w08_store_view(ui, view);
@@ -5248,22 +5271,74 @@ struct ShortcutGridPlan {
     tiles: Vec<ShortcutTile>,
     headings: Vec<(ShortcutHistoryGroup, f32)>,
     height: f32,
+    index: std::collections::HashMap<Id, usize>,
+    future_at: Option<u64>,
+}
+
+impl ShortcutGridPlan {
+    // Register every visible/preload row, plus the first row and the
+    // controller's retained row and its neighbours. Binary search uses the
+    // current offset on every frame, including an immediate far rewind.
+    fn registration_ranges(
+        &self, top: f32, clip: Rect, row_h: f32, header_h: f32, focus: Option<Id>,
+    ) -> [std::ops::Range<usize>; 4] {
+        let between = |low, high| self.tiles.partition_point(|tile| tile.top < low)
+            ..self.tiles.partition_point(|tile| tile.top <= high);
+        let visible = if clip.is_positive() && primitives::rect_is_finite(clip) {
+            between(clip.top() - top - row_h, clip.bottom() - top + row_h)
+        } else { 0..0 };
+        let first = self.tiles.first().map_or(0..0, |tile| between(tile.top, tile.top));
+        let focused = focus.and_then(|id| self.index.get(&id)).map_or(0..0, |&i| {
+            let tile = &self.tiles[i];
+            let reach = row_h + header_h;
+            between(tile.top - reach, tile.top + reach)
+        });
+        [visible, first, focused, 0..0]
+    }
+}
+
+struct ShortcutGridCache {
+    source: std::sync::Weak<LibraryModel>,
+    stamp: ShortcutGridStamp,
+    built_at: Option<u64>,
+    plan: std::sync::Arc<ShortcutGridPlan>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ShortcutGridStamp {
+    cols: usize,
+    row_h: u32,
+    header_h: u32,
+    owner: Option<u64>,
+    month: Option<(i32, u8)>,
+    tz: Option<std::ffi::OsString>,
+    host_zone: Option<String>,
 }
 
 fn shortcut_grid_plan(
     shortcuts: &[LibraryShortcutItem], sort: ShortcutSort, owner: Option<u64>, now: Option<u64>,
     cols: usize, row_h: f32, header_h: f32,
 ) -> ShortcutGridPlan {
+    use crate::bigpicture::shortcuts::NonSteamLaunchHistory as History;
+    let month = now.and_then(shortcut_year_month);
     let group = |fact| match fact {
         ShortcutHistoryFact::Last(unix) => ShortcutHistoryGroup::Played(gap15::dated_bucket(
-            shortcut_year_month(unix), now.and_then(shortcut_year_month), gap15::Section::Recent,
+            shortcut_year_month(unix), month, gap15::Section::Recent,
         )),
         ShortcutHistoryFact::Unrecorded => ShortcutHistoryGroup::Unrecorded,
         ShortcutHistoryFact::Unknown => ShortcutHistoryGroup::Unknown,
         ShortcutHistoryFact::Importable => ShortcutHistoryGroup::Importable,
     };
-    let mut ordered: Vec<_> = shortcuts.iter().enumerate()
-        .map(|(i, row)| (i, ShortcutHistoryFact::for_card(row, owner, now))).collect();
+    let mut future_at = None;
+    let mut ordered: Vec<_> = shortcuts.iter().enumerate().map(|(i, row)| {
+        if sort == ShortcutSort::Recent && owner == Some(row.owner) && row.owner != 0 && !row.needs_import
+            && let (Some(History::LastLaunch(next)), Some(limit)) = (row.history, now)
+            && next > limit
+        {
+            future_at = Some(future_at.map_or(next, |old: u64| old.min(next)));
+        }
+        (i, ShortcutHistoryFact::for_card(row, owner, now))
+    }).collect();
     // Stable ties retain library order. Other sort modes keep the host's order.
     if sort == ShortcutSort::Recent {
         ordered.sort_by_key(|(_, fact)| fact.sort_key());
@@ -5273,6 +5348,7 @@ fn shortcut_grid_plan(
     let mut top = 0.0;
     let mut headings = Vec::new();
     let mut tiles = Vec::with_capacity(ordered.len());
+    let mut index = std::collections::HashMap::with_capacity(ordered.len());
     for (source, fact) in ordered {
         if sort == ShortcutSort::Recent {
             let next = group(fact);
@@ -5283,6 +5359,7 @@ fn shortcut_grid_plan(
                 previous = Some(next);
             }
         }
+        index.entry(shortcuts[source].focus_id).or_insert(tiles.len());
         tiles.push(ShortcutTile { source, col, top, fact });
         col += 1;
         if col == cols {
@@ -5290,7 +5367,47 @@ fn shortcut_grid_plan(
             top += row_h;
         }
     }
-    ShortcutGridPlan { tiles, headings, height: if col == 0 { top } else { top + row_h } }
+    ShortcutGridPlan { tiles, headings, height: if col == 0 { top } else { top + row_h }, index, future_at }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn live_shortcut_grid_plan(
+    ui: &Ui, input: &LibraryDrawInput<'_>, model: &LibraryModel, owner: Option<u64>,
+    cols: usize, row_h: f32, header_h: f32,
+) -> std::sync::Arc<ShortcutGridPlan> {
+    let now = input.wall_unix;
+    let build = || std::sync::Arc::new(shortcut_grid_plan(
+        &model.shortcuts, model.shortcut_view.sort, owner, now, cols, row_h, header_h,
+    ));
+    // Reuse only the same immutable paint projection. Same-count filter or
+    // account replacements must not reuse source indices.
+    let Some(source) = input.model_source.filter(|source| std::ptr::eq(source.as_ref(), model))
+    else { return build(); };
+    // Recent is the sparse/cached path. Other sorts retain the original
+    // footer navigation and evaluate their captions at the live clock.
+    if model.shortcut_view.sort != ShortcutSort::Recent { return build(); }
+    let key = Id::unique(("bp-shortcut-grid-plan", ui.ctx().viewport_id()));
+    let stamp = ShortcutGridStamp {
+        cols, row_h: row_h.to_bits(), header_h: header_h.to_bits(), owner,
+        month: now.and_then(shortcut_year_month), tz: std::env::var_os("TZ"),
+        host_zone: dated_shelf_host_zone(),
+    };
+    if let Some(cache) = ui.data(|d| d.get_temp::<std::sync::Arc<ShortcutGridCache>>(key))
+        && cache.stamp == stamp
+        && cache.source.upgrade().is_some_and(|old| std::sync::Arc::ptr_eq(&old, source))
+        && match (cache.built_at, now) {
+            (None, None) => true,
+            (Some(built), Some(now)) => now >= built && cache.plan.future_at.is_none_or(|time| now < time),
+            _ => false,
+        }
+    {
+        return cache.plan.clone();
+    }
+    let plan = build();
+    ui.data_mut(|d| d.insert_temp(key, std::sync::Arc::new(ShortcutGridCache {
+        source: std::sync::Arc::downgrade(source), stamp, built_at: now, plan: plan.clone(),
+    })));
+    plan
 }
 
 #[derive(Clone, Copy)]
@@ -5322,41 +5439,58 @@ fn draw_non_steam_grid(
     let mut activation = LibraryCardActivation::begin(bp, ui, input, model, "non-steam", false);
     let import_action = |source| library_import_action(model, source);
 
-    // Clean SteamOS `Import from Steam` CTA.
-    let import_label = t!("Import from Steam");
-    let import_w = (paint::text_width(ui.painter(), import_label, w::font_semibold(14.0 * s)) + 56.0 * s)
-        .max(180.0 * s)
-        .min(width);
-    let import_h = paint::row_height(44.0, s);
-    let import_rect = Rect::from_min_size(pos2(left, y), vec2(import_w, import_h));
-    let import_hit = primitives::sp_button(
-        ui,
-        &mut bp.focus,
-        steam_import_id(),
-        import_rect,
-        clip,
-        Some(icons::DOWNLOAD),
-        import_label,
-        SpButtonKind::Neutral,
-        None,
-        s,
-    );
-    if activation.allow(bp, ui, steam_import_id(), import_rect, body_clip, &import_hit) {
-        action = import_action(ImportOrigin::Toolbar);
+    // Only hide inline actions when this native, signed-in Recent view can
+    // really open scoped Options. Empty, searching and fallback layouts keep
+    // their existing explicit controls.
+    let compact = input.shortcut_recent_options && !model.shortcuts.is_empty()
+        && !model.search_open && model.search_query.trim().is_empty()
+        && model.shortcut_view.sort == ShortcutSort::Recent
+        && import_action(ImportOrigin::Toolbar).is_some();
+
+    let import_label = if compact { t!("Options") } else { t!("Import from Steam") };
+    let add_full_label = t!("Add a non-Steam game");
+    let add_label = if compact { t!("Add") } else { add_full_label };
+    let label_width = |label, pad: f32, min: f32| {
+        (paint::text_width(ui.painter(), label, w::font_semibold(14.0 * s)) + pad * s)
+            .max(min * s).max(paint::MIN_HIT_TARGET_PX).min(width)
+    };
+    let import_w = if compact { label_width(import_label, 30.0, 80.0) }
+        else { label_width(import_label, 56.0, 180.0) };
+    let add_w = if compact { label_width(add_label, 52.0, 64.0) }
+        else { program_cta_width(ui.painter(), add_full_label, s, width) };
+    let control_h = paint::row_height(if compact { 38.0 } else { 44.0 }, s);
+    let control_gap = 10.0 * s;
+    let fits_row = import_w + control_gap + add_w <= width;
+    let in_heading = compact && import_w + control_gap + add_w + 90.0 * s <= width;
+    let header_right = if in_heading { width - import_w - 2.0 * control_gap - add_w } else { width };
+    let control_left = if in_heading { left + width - import_w - control_gap - add_w } else { left };
+    let import_rect = Rect::from_min_size(pos2(control_left, y), vec2(import_w, control_h));
+    let add_origin = if fits_row { pos2(import_rect.right() + control_gap, y) }
+        else { pos2(left, import_rect.bottom() + control_gap) };
+    let add_rect = Rect::from_min_size(add_origin, vec2(add_w, control_h));
+
+    // The picker already restores this exact toolbar ID. In the populated
+    // view that ID is the real Options opener, not a hidden focus sentinel.
+    let import_id = steam_import_id();
+    let import_hit = primitives::sp_button(ui, &mut bp.focus, import_id, import_rect, clip,
+        (!compact).then_some(icons::DOWNLOAD), import_label, SpButtonKind::Neutral, None, s);
+    if let Some(response) = &import_hit.response {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), import_label));
     }
-    let add_label = t!("Add a non-Steam game");
-    let add_w = program_cta_width(ui.painter(), add_label, s, width);
-    let gap = 10.0 * s;
-    let origin = if import_w + gap + add_w <= width { pos2(import_rect.right() + gap, y) }
-        else { pos2(left, import_rect.bottom() + gap) };
-    let add_rect = Rect::from_min_size(origin, vec2(add_w, import_h));
+    if activation.allow(bp, ui, import_id.with(compact), import_rect, body_clip, &import_hit) {
+        action = if compact { Some(LibraryAction::LibraryOptions) } else { import_action(ImportOrigin::Toolbar) };
+    }
     let add_id = super::super::shortcuts::add_program_id();
-    let add_hit = primitives::sp_button(ui, &mut bp.focus, add_id,
-        add_rect, clip, Some(icons::PLUS), add_label, SpButtonKind::Neutral, None, s);
+    let add_hit = primitives::sp_button(ui, &mut bp.focus, add_id, add_rect, clip,
+        Some(icons::PLUS), add_label, SpButtonKind::Neutral, None, s);
+    if let Some(response) = &add_hit.response {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), add_full_label));
+        if compact { let _ = response.clone().on_hover_text(add_full_label); }
+    }
     if activation.allow(bp, ui, add_id, add_rect, body_clip, &add_hit)
         && action.is_none() && let Some(request) = input.create_program
     { request.set(true); }
-    y = add_rect.bottom() + 16.0 * s;
+    if !in_heading { y = add_rect.bottom() + 16.0 * s; }
 
     if model.shortcuts.is_empty() {
         activation.finish(ui);
@@ -5371,15 +5505,17 @@ fn draw_non_steam_grid(
     let owner = model.filter_scope.map(|scope| scope.owner).filter(|&owner| owner != 0);
     let show_history = owner.is_some();
     let meta_h = if show_history { 20.0 * s } else { 0.0 };
-    let footer_h = 74.0 * s + meta_h;
+    let footer_h = (if compact { 29.0 } else { 74.0 }) * s + meta_h;
     let row_h = card_h + footer_h + gap;
-    let header_h = 42.0 * s;
+    let header_h = if in_heading { (42.0 * s).max(control_h + 6.0 * s) } else { 42.0 * s };
     let today = input.wall_unix.and_then(local_recent_day);
-    let plan = shortcut_grid_plan(&model.shortcuts, model.shortcut_view.sort, owner,
-        input.wall_unix, cols, row_h, header_h);
+    let plan = live_shortcut_grid_plan(ui, input, model, owner, cols, row_h, header_h);
 
-    for &(group, offset) in &plan.headings {
-        let band = Rect::from_min_size(pos2(left, y + offset), vec2(width, header_h - 6.0 * s));
+    let first_heading = plan.headings.partition_point(|&(_, offset)| y + offset + header_h <= body_clip.top());
+    let last_heading = plan.headings.partition_point(|&(_, offset)| y + offset < body_clip.bottom());
+    for (i, &(group, offset)) in plan.headings[first_heading.min(last_heading)..last_heading].iter().enumerate() {
+        let band = Rect::from_min_size(pos2(left, y + offset),
+            vec2(if first_heading == 0 && i == 0 { header_right } else { width }, header_h - 6.0 * s));
         if band.intersect(body_clip).is_positive() {
             paint_library_section_header(ui.painter(), band, &group.label(),
                 is_high_contrast_ctx(ui.ctx()), s, None);
@@ -5394,8 +5530,9 @@ fn draw_non_steam_grid(
     if ui.is_enabled() && ui.is_visible() && !model.search_open && !bp.focus.by_pointer
         && body_clip.is_positive()
         && let (Some(scope), Some(id)) = (model.filter_scope, bp.focus.current)
-        && let Some(tile) = plan.tiles.iter().find(|tile| model.shortcuts[tile.source].focus_id == id)
+        && let Some(&i) = plan.index.get(&id)
     {
+        let tile = &plan.tiles[i];
         let key = Id::unique(("bp-shortcut-grid-anchor", bp.in_game()));
         let content_top = y + tile.top;
         let sc = bp.scroller("page");
@@ -5417,17 +5554,34 @@ fn draw_non_steam_grid(
         }
     }
 
+    let ranges = if compact {
+        plan.registration_ranges(y, body_clip, row_h, header_h, bp.focus.current)
+    } else {
+        [0..plan.tiles.len(), 0..0, 0..0, 0..0]
+    };
     let mut visible_cards: Vec<(usize, Rect, Hit)> = Vec::new();
-    for tile in &plan.tiles {
+    for i in sparse_library_indices(ranges) {
+        let tile = &plan.tiles[i];
         let idx = tile.source;
         let sc = &model.shortcuts[idx];
         let cell_x = left + tile.col as f32 * (card_w + gap);
         let cell_y = y + tile.top;
         let cover_rect = Rect::from_min_size(pos2(cell_x, cell_y), vec2(card_w, card_h));
         let hit = bp.focus.item(ui, sc.focus_id, cover_rect, clip, Place::Page);
+        let compact_status = if compact {
+            match sc.stop {
+                Some(ShortcutStop::Ready { owner, .. }) if activation.accepts_owner(owner) => Some(t!("Options")),
+                Some(ShortcutStop::Pending) => Some(t!("Stopping…")),
+                _ => None,
+            }
+        } else { None };
         if let Some(resp) = &hit.response {
             resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &sc.name)
+                if let Some(status) = compact_status {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("{} · {status}", sc.name))
+                } else {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &sc.name)
+                }
             });
         }
         let qa_rect = cover_rect.intersect(clip);
@@ -5441,7 +5595,11 @@ fn draw_non_steam_grid(
         });
         let select_card = owner && activation.allow(bp, ui, sc.focus_id.with((sc.owner, show)),
             cover_rect, body_clip, &hit) && action.is_none();
-        if select_card && sc.stop.is_none() {
+        if compact && select_card && matches!(sc.stop,
+            Some(ShortcutStop::Ready { owner, .. }) if activation.accepts_owner(owner))
+        {
+            action = Some(LibraryAction::LibraryOptions);
+        } else if select_card && sc.stop.is_none() {
             action = if sc.needs_import {
                 sc.import_source
                     .filter(|_| model.import_scope.is_some_and(|scope| scope.parent.owner == sc.owner))
@@ -5451,7 +5609,8 @@ fn draw_non_steam_grid(
             };
         }
 
-        let near = cell_y + row_h > clip.top() && cell_y - row_h < clip.bottom();
+        let near = body_clip.is_positive() && cell_y + row_h > body_clip.top()
+            && cell_y - row_h < body_clip.bottom();
         let cover_id = Id::unique(("bp-steam-lib-shortcut-cover", sc.owner, sc.focus_id));
         let clear_id = Id::unique(("bp-steam-lib-shortcut-clear", sc.owner, sc.focus_id));
         let footer_focused = match sc.stop {
@@ -5462,8 +5621,8 @@ fn draw_non_steam_grid(
             None => bp.focus.current == Some(cover_id)
                 || (sc.has_custom_cover && bp.focus.current == Some(clear_id)),
         };
-        if near || footer_focused {
-            // Strictly BELOW the 2:3 cover rect: shortcut title + compact cover actions.
+        if near || (!compact && footer_focused) {
+            // Titles and history stay strictly below the 2:3 cover.
             let label_y = cover_rect.bottom() + 8.0 * s;
             if near {
                 visible_cards.push((idx, cover_rect, hit));
@@ -5476,15 +5635,19 @@ fn draw_non_steam_grid(
                     SpPalette::HIGH_EMPHASIS,
                     card_w,
                 );
-                if show_history && let Some(caption) = tile.fact.caption(today) {
+                let caption = if compact && matches!(sc.stop, Some(ShortcutStop::Pending)) {
+                    Some(std::borrow::Cow::Borrowed(t!("Stopping…")))
+                } else { tile.fact.caption(today) };
+                if show_history && let Some(caption) = caption {
                     paint::line(ui.painter(), pos2(cover_rect.left(), label_y + 19.0 * s),
                         Align2::LEFT_TOP, caption.as_ref(), w::font(SpTypography::ACTIVITY_META * s),
                         if is_high_contrast_ctx(ui.ctx()) { Color32::WHITE } else { Color32::from_rgb(174, 182, 194) }, card_w);
                 }
             }
 
-            // Discovery never launches or changes covers before explicit import.
-            if sc.needs_import { continue; }
+            // Compact Recent uses Options and the existing detail/Manage
+            // surface. Discovery never changes covers before explicit import.
+            if compact || sc.needs_import { continue; }
             let btn_y = label_y + 22.0 * s + meta_h;
             let btn_h = paint::row_height(44.0, s).min(44.0 * s);
             if let Some(stop) = sc.stop {
@@ -6740,14 +6903,14 @@ fn draw_library_options(
 }
 
 /// Re-resolve a drawer opener to one current, owner-scoped stable key.
-fn w11_shortcut_cover_target(items: &[LibraryShortcutItem], view: W08View) -> Option<&LibraryShortcutItem> {
+fn shortcut_options_target(items: &[LibraryShortcutItem], view: W08View) -> Option<&LibraryShortcutItem> {
     let opener = view.shortcut_opener?;
     if view.owner == 0 || view.tab != LibraryTab::NonSteam {
         return None;
     }
     let mut matches = items.iter().filter(|item| item.owner == view.owner && item.focus_id == opener);
     let item = matches.next()?;
-    if matches.next().is_some() || item.needs_import || item.stop.is_some() {
+    if matches.next().is_some() || item.needs_import {
         return None;
     }
     Some(item)
@@ -6766,20 +6929,37 @@ fn w11_drawer_cover_target_rejects_stale_foreign_or_duplicate_key() {
         owner: 7, needs_import: false, import_source: None, index: 4, focus_id: key, name: "fixture".into(),
         cover_path: None, has_custom_cover: false, stop: None, history: None,
     };
-    assert_eq!(w11_shortcut_cover_target(std::slice::from_ref(&row), view).map(|r| (r.owner, r.focus_id)), Some((7, key)));
+    assert_eq!(shortcut_options_target(std::slice::from_ref(&row), view).map(|r| (r.owner, r.focus_id)), Some((7, key)));
     let reordered = LibraryShortcutItem { index: 19, ..row.clone() };
-    assert_eq!(w11_shortcut_cover_target(std::slice::from_ref(&reordered), view).map(|r| (r.owner, r.focus_id)), Some((7, key)));
-    assert!(w11_shortcut_cover_target(&[row.clone(), reordered], view).is_none());
+    assert_eq!(shortcut_options_target(std::slice::from_ref(&reordered), view).map(|r| (r.owner, r.focus_id)), Some((7, key)));
+    assert!(shortcut_options_target(&[row.clone(), reordered], view).is_none());
     let foreign = LibraryShortcutItem { owner: 8, ..row.clone() };
-    assert!(w11_shortcut_cover_target(&[foreign], view).is_none());
+    assert!(shortcut_options_target(&[foreign], view).is_none());
     let source = super::super::shortcuts::discover_library_imports(vec![(local::shortcuts::Shortcut {
         app_id: 63, name: "fixture".into(), exe: "/synthetic/cover".into(), ..Default::default()
     }, true)]).remove(0).key;
     let import = LibraryShortcutItem { needs_import: true, import_source: Some(source), ..row.clone() };
-    assert!(w11_shortcut_cover_target(&[import], view).is_none());
-    assert!(w11_shortcut_cover_target(std::slice::from_ref(&row), W08View { owner: 8, ..view }).is_none());
-    assert!(w11_shortcut_cover_target(std::slice::from_ref(&row), W08View { shortcut_opener: None, ..view }).is_none());
-    assert!(w11_shortcut_cover_target(std::slice::from_ref(&row), W08View { tab: LibraryTab::AllGames, ..view }).is_none());
+    assert!(shortcut_options_target(&[import], view).is_none());
+    assert!(shortcut_options_target(std::slice::from_ref(&row), W08View { owner: 8, ..view }).is_none());
+    assert!(shortcut_options_target(std::slice::from_ref(&row), W08View { shortcut_opener: None, ..view }).is_none());
+    assert!(shortcut_options_target(std::slice::from_ref(&row), W08View { tab: LibraryTab::AllGames, ..view }).is_none());
+}
+
+#[derive(Clone, Copy, Hash)]
+enum ShortcutOptionsRow {
+    Search,
+    Filters,
+    Sort,
+    Import,
+    SetCover { owner: u64, key: Id, custom: bool },
+    ClearCover { owner: u64, key: Id },
+    Stop { owner: u64, key: Id, launch_id: u64 },
+    Stopping { owner: u64, key: Id },
+    Cancel,
+}
+
+impl ShortcutOptionsRow {
+    fn id(self) -> Id { Id::unique(("bp-w08-shortcut-modal", self)) }
 }
 
 fn draw_w08_nonsteam(
@@ -6790,21 +6970,49 @@ fn draw_w08_nonsteam(
         || !screen.is_positive() { return (None, true); }
     let import = model.import_scope.filter(|scope| scope.parent.owner == view.owner)
         .and_then(|_| library_import_action(model, super::super::shortcuts::ImportOrigin::Toolbar));
-    let import_available = import.is_some();
-    let mut entries = vec![
-        (t!("Search"), Some(LibraryAction::OpenSearch), true),
-        (t!("Filters"), Some(LibraryAction::ToggleFilterDrawer), true),
-        (t!("Sort by"), Some(LibraryAction::OpenSort), true),
-        (t!("Import from Steam"), import, import_available),
-    ];
-    if let Some(item) = w11_shortcut_cover_target(&model.shortcuts, view) {
-        let label = if item.has_custom_cover { t!("Change cover") } else { t!("Custom cover") };
-        entries.insert(0, (label, Some(LibraryAction::SetShortcutCover { owner: item.owner, key: item.focus_id }), true));
-        if item.has_custom_cover {
-            entries.insert(1, (t!("Clear"), Some(LibraryAction::ClearShortcutCover { owner: item.owner, key: item.focus_id }), true));
+    use ShortcutOptionsRow as Row;
+    let opening = !state.gap16.started;
+    if opening {
+        state.shortcut_options_anchor = shortcut_options_target(&model.shortcuts, view)
+            .map(|item| (item.focus_id, item.stop));
+    }
+    // The overlay owns this opener after its first paint. Revalidation on
+    // every paint may hide a retired action, never follow a later launch.
+    let target = state.shortcut_options_anchor.and_then(|(key, stop)| {
+        shortcut_options_target(&model.shortcuts, W08View { shortcut_opener: Some(key), ..view })
+            .filter(|row| row.stop == stop)
+    });
+    let mut entries = Vec::with_capacity(7);
+    if let Some(item) = target {
+        let (owner, key) = (item.owner, item.focus_id);
+        match item.stop {
+            Some(ShortcutStop::Ready { owner: running_owner, launch_id }) if running_owner == owner => {
+                entries.push((Row::Stop { owner, key, launch_id }, t!("Stop"),
+                    Some(LibraryAction::StopShortcut { owner, key, launch_id }), true, SpButtonKind::Danger));
+            }
+            Some(ShortcutStop::Pending) => entries.push((Row::Stopping { owner, key }, t!("Stopping…"),
+                None, false, SpButtonKind::Neutral)),
+            Some(ShortcutStop::Ready { .. }) => {}
+            None => {
+                let custom = item.has_custom_cover;
+                let label = if custom { t!("Change cover") } else { t!("Custom cover") };
+                entries.push((Row::SetCover { owner, key, custom }, label,
+                    Some(LibraryAction::SetShortcutCover { owner, key }), true, SpButtonKind::Neutral));
+                if custom {
+                    entries.push((Row::ClearCover { owner, key }, t!("Clear"),
+                        Some(LibraryAction::ClearShortcutCover { owner, key }), true, SpButtonKind::Neutral));
+                }
+            }
         }
     }
-    entries.push((t!("Cancel"), None, true));
+    let import_available = import.is_some();
+    entries.extend([
+        (Row::Search, t!("Search"), Some(LibraryAction::OpenSearch), true, SpButtonKind::Neutral),
+        (Row::Filters, t!("Filters"), Some(LibraryAction::ToggleFilterDrawer), true, SpButtonKind::Neutral),
+        (Row::Sort, t!("Sort by"), Some(LibraryAction::OpenSort), true, SpButtonKind::Neutral),
+        (Row::Import, t!("Import from Steam"), import, import_available, SpButtonKind::Neutral),
+        (Row::Cancel, t!("Cancel"), None, true, SpButtonKind::Neutral),
+    ]);
     let title = t!("Options");
     let s = primitives::sanitize_scale(scale);
     let row_h = paint::row_height(46.0, s);
@@ -6817,9 +7025,10 @@ fn draw_w08_nonsteam(
     if !clip.is_positive() { return (None, false); }
     let touch = state.w08_touch.read(ui, clip);
     if shell.dismissed_outside && !touch.blocks_tap { return (None, true); }
-    let modal = Id::unique(("bp-w08-shortcut-modal", title));
-    let initial = modal.with(0usize);
-    let opening = !state.gap16.started;
+    // Semantic IDs prevent a live row replacement from spending old input:
+    // most notably a same-shortcut Lepton relaunch has a different stop ID.
+    let initial = entries.iter().find(|(_, _, _, enabled, _)| *enabled)
+        .map_or(Row::Cancel.id(), |(row, _, _, _, _)| row.id());
     if opening { state.focus.current = Some(initial); state.gap16.started = true; }
     let dir = state.dir.take().filter(|d| matches!(d, Dir::Up | Dir::Down));
     let activate = std::mem::take(&mut state.press) && dir.is_none() && !opening && !touch.blocks_tap;
@@ -6828,12 +7037,12 @@ fn draw_w08_nonsteam(
     touch.apply(&mut state.scroll);
     state.scroll.clamp(content, clip.height());
     state.focus.begin_drawer(&body, dir, activate, |_| false, true);
-    let ids: Vec<_> = entries.iter().enumerate().filter(|(_, (_, _, enabled))| *enabled)
-        .map(|(i, _)| modal.with(i)).collect();
+    let ids: Vec<_> = entries.iter().filter(|(_, _, _, enabled, _)| *enabled)
+        .map(|(row, _, _, _, _)| row.id()).collect();
     let mut chosen = None;
-    for (i, (label, action, enabled)) in entries.into_iter().enumerate() {
+    for (i, (row, label, action, enabled, kind)) in entries.into_iter().enumerate() {
         let r = Rect::from_min_size(clip.min + vec2(0.0, i as f32 * row_h - state.scroll.pos), vec2(clip.width(), row_h));
-        let id = modal.with(i);
+        let id = row.id();
         if !enabled {
             let visible = r.intersect(clip);
             if visible.is_positive() {
@@ -6848,7 +7057,10 @@ fn draw_w08_nonsteam(
             continue;
         }
         let hit = primitives::sp_button(&body, &mut state.focus, id, r, clip,
-            None, label, SpButtonKind::Neutral, None, s);
+            None, label, kind, None, s);
+        if let Some(response) = &hit.response {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, body.is_enabled(), label));
+        }
         if hit.activated && clip.contains_rect(r) && !opening && !touch.blocks_tap
             && chosen.is_none() && !state.focus.moved { chosen = Some(action); }
     }
@@ -7016,7 +7228,19 @@ pub(crate) fn draw_library_overlay_with_filter_batch(
     state:&mut LibraryFilterDrawerState,ui:&mut Ui,screen:Rect,scale:f32,now:f64,
     model:&LibraryModel,allow_gap16:bool,
 )->(Option<LibraryAction>,bool,Vec<LibraryAction>){
+    use crate::bigpicture::nav_sound;
+    let requested = state.dir;
+    let before = state.focus.current;
     let (action,close)=draw_library_overlay(state,ui,screen,scale,now,model,allow_gap16);
+    // Lists reject horizontal edges, while the filter footer redirects them
+    // even when Apply is disabled. Only the final controller destination counts.
+    if !close && requested.is_some() && state.focus.last_dir == requested
+        && state.focus.moved && !state.focus.by_pointer
+        && before.is_some() && state.focus.current.is_some() && before != state.focus.current
+        && !ui.ctx().will_discard()
+    {
+        nav_sound::play_input_cue(ui.ctx(), nav_sound::Cue::FocusMove, true);
+    }
     (action,close,Vec::new())
 }
 
@@ -9865,6 +10089,7 @@ mod tests {
             model_source: None,
             theme,
             create_program: None,
+            shortcut_recent_options: false,
             x: false,
             y: false,
             lb: false,
@@ -10195,7 +10420,7 @@ mod tests {
         let parent = model.filter_scope.unwrap();
         let scope = LibraryImportScope { parent, login: 4, viewport: egui::ViewportId::ROOT };
         model.import_scope = Some(scope);
-        let modal = Id::unique(("bp-w08-shortcut-modal", t!("Options")));
+        let import_row = ShortcutOptionsRow::Import.id();
         let render = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
             let mut out = (None, false);
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -10205,7 +10430,7 @@ mod tests {
         };
         let mut drawer = LibraryFilterDrawerState::options_menu(0.0);
         assert_eq!(render(&mut drawer, &model), (None, false));
-        drawer.focus.current = Some(modal.with(3usize));
+        drawer.focus.current = Some(import_row);
         assert!(!drawer.handle_press(Press::A, 1.0));
         assert_eq!(render(&mut drawer, &model), (Some(LibraryAction::ScopedFilter {
             scope: parent, change: Box::new(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
@@ -10215,10 +10440,156 @@ mod tests {
 
         let mut stale = LibraryFilterDrawerState::options_menu(0.0);
         assert_eq!(render(&mut stale, &model), (None, false));
-        stale.focus.current = Some(modal.with(3usize));
+        stale.focus.current = Some(import_row);
         model.import_scope = None;
         assert!(!stale.handle_press(Press::A, 1.0));
         assert_eq!(render(&mut stale, &model), (None, false));
+    }
+
+    fn compact_shortcut_fixture() -> LibraryModel {
+        let mut model = sample_model(LibraryTab::NonSteam);
+        model.shortcut_view.sort = ShortcutSort::Recent;
+        model.shortcuts[0].cover_path = None;
+        model.import_scope = Some(crate::bigpicture::shortcuts::LibraryImportScope {
+            parent: model.filter_scope.unwrap(), login: 4, viewport: egui::ViewportId::ROOT,
+        });
+        model
+    }
+
+    fn compact_shortcut_frame(
+        ctx: &egui::Context, bp: &mut BigPicture, model: &std::sync::Arc<LibraryModel>,
+        offset: f32, press: bool,
+    ) -> (Option<LibraryAction>, bool, Vec<String>) {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = Theme::default();
+        let add = std::cell::Cell::new(false);
+        let mut action = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            bp.scroller("page").pos = offset;
+            bp.scroller("page").target = offset;
+            bp.focus.begin(ui, None, press);
+            let metrics = shortcut_grid_metrics(view, 1.0);
+            let mut input = base_draw_input(view, &theme);
+            input.model_source = Some(model);
+            input.shortcut_recent_options = true;
+            input.create_program = Some(&add);
+            action = draw_non_steam_grid(bp, ui, metrics.gutter, view.top() - offset,
+                view.width() - 2.0 * metrics.gutter, view, &input, &metrics, model, 1.0).1;
+        });
+        out.textures_delta.clear();
+        let text = flatten_clipped_shapes(&out.shapes).iter().filter_map(|shape| match shape {
+            Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        (action, add.get(), text)
+    }
+
+    #[test]
+    fn w52_nonsteam_recent_keeps_real_acquisition_routes_and_returns() {
+        use crate::bigpicture::shortcuts::{ImportOrigin, LibraryImportTicket, add_program_id, steam_import_id};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let model = std::sync::Arc::new(compact_shortcut_fixture());
+        let (_, _, labels) = compact_shortcut_frame(&ctx, &mut bp, &model, 0.0, false);
+        assert!(labels.iter().any(|t| t == t!("Options")));
+        assert!(labels.iter().any(|t| t == t!("Add")));
+        for hidden in [t!("Import from Steam"), t!("Custom cover"), t!("Change cover"), t!("Clear")] {
+            assert!(labels.iter().all(|t| t != hidden));
+        }
+        assert!(bp.focus.exists(steam_import_id()) && bp.focus.exists(add_program_id()));
+        bp.focus.current = Some(steam_import_id());
+        assert_eq!(compact_shortcut_frame(&ctx, &mut bp, &model, 0.0, true).0,
+            Some(LibraryAction::LibraryOptions));
+        bp.focus.current = Some(add_program_id());
+        assert!(compact_shortcut_frame(&ctx, &mut bp, &model, 0.0, true).1);
+
+        let mut empty = (*model).clone();
+        empty.shortcuts.clear();
+        let empty = std::sync::Arc::new(empty);
+        bp.focus.current = Some(steam_import_id());
+        let (_, _, labels) = compact_shortcut_frame(&ctx, &mut bp, &empty, 0.0, false);
+        assert!(labels.iter().any(|t| t == t!("Import from Steam")));
+        assert!(labels.iter().any(|t| t == t!("Add a non-Steam game")));
+        assert_eq!(compact_shortcut_frame(&ctx, &mut bp, &empty, 0.0, true).0,
+            Some(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+                scope: empty.import_scope.unwrap(), revision: empty.shortcut_revision,
+                source: ImportOrigin::Toolbar,
+            })));
+    }
+
+    #[test]
+    fn w52_nonsteam_recent_sparse_live_grid_rewinds_and_keeps_hidden_focus_only() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut big = compact_shortcut_fixture();
+        let prototype = big.shortcuts.remove(0);
+        big.shortcuts = (0..1200).map(|index| LibraryShortcutItem {
+            index, focus_id: Id::new(("w52-shortcut-live", index)), name: format!("Fixture {index}"),
+            ..prototype.clone()
+        }).collect();
+        let model = std::sync::Arc::new(big);
+        let (first, middle, far) = (model.shortcuts[0].focus_id, model.shortcuts[600].focus_id,
+            model.shortcuts[1199].focus_id);
+        bp.focus.current = Some(far);
+        compact_shortcut_frame(&ctx, &mut bp, &model, 0.0, false);
+        assert!(bp.focus.exists(first) && bp.focus.exists(far));
+        assert!(!bp.focus.exists(middle), "the live paint must not register an unrelated distant row");
+        assert_eq!(compact_shortcut_frame(&ctx, &mut bp, &model, 0.0, true).0, None,
+            "pressing retained off-screen focus may reveal it, not launch it");
+
+        let far_offset = bp.scroller("page").target;
+        assert!(far_offset > 1000.0);
+        compact_shortcut_frame(&ctx, &mut bp, &model, far_offset, false);
+        assert!(bp.focus.exists(far));
+        bp.focus.current = Some(first);
+        compact_shortcut_frame(&ctx, &mut bp, &model, 0.0, false);
+        assert!(bp.focus.exists(first) && !bp.focus.exists(far));
+        assert_eq!(compact_shortcut_frame(&ctx, &mut bp, &model, 0.0, true).0,
+            Some(LibraryAction::OpenShortcut { owner: 7, key: first }));
+    }
+
+    #[test]
+    fn w52_nonsteam_recent_stop_uses_scoped_options_and_rejects_relaunch() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut fixture = compact_shortcut_fixture();
+        let key = fixture.shortcuts[0].focus_id;
+        fixture.shortcuts[0].stop = Some(ShortcutStop::Ready { owner: 7, launch_id: 42 });
+        let model = std::sync::Arc::new(fixture);
+        bp.focus.current = Some(key);
+        compact_shortcut_frame(&ctx, &mut bp, &model, 0.0, false);
+        assert_eq!(compact_shortcut_frame(&ctx, &mut bp, &model, 0.0, true).0,
+            Some(LibraryAction::LibraryOptions));
+        assert_eq!(bp.focus.current, Some(key));
+
+        let scope = model.filter_scope.unwrap();
+        let panel = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let draw = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel, opener: Option<Id>| {
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(panel), focused: true, ..Default::default() }, |ui| {
+                w08_store_view(ui, W08View {
+                    owner: scope.owner, frame: ui.ctx().cumulative_frame_nr(), tab: LibraryTab::NonSteam,
+                    ready: false, shortcut_scope: model.shortcut_view.scope,
+                    shortcut_alphabetical: false, shortcut_opener: opener,
+                });
+                result = draw_library_overlay(drawer, ui, panel, 1.0, 0.0, model, true);
+            }).textures_delta.clear();
+            result
+        };
+        let mut drawer = LibraryFilterDrawerState::options_menu(0.0);
+        assert_eq!(draw(&mut drawer, &model, Some(key)), (None, false));
+        assert!(!drawer.handle_press(Press::A, 1.0));
+        assert_eq!(draw(&mut drawer, &model, None), (Some(LibraryAction::ScopedFilter {
+            scope, change: Box::new(LibraryAction::StopShortcut { key, owner: 7, launch_id: 42 }),
+        }), true));
+
+        let mut stale = LibraryFilterDrawerState::options_menu(0.0);
+        assert_eq!(draw(&mut stale, &model, Some(key)), (None, false));
+        let mut changed = (*model).clone();
+        changed.shortcuts[0].stop = Some(ShortcutStop::Ready { owner: 7, launch_id: 43 });
+        assert!(!stale.handle_press(Press::A, 1.0));
+        assert_eq!(draw(&mut stale, &changed, Some(key)), (None, false));
+        assert!(!stale.focus.exists(ShortcutOptionsRow::Stop { owner: 7, key, launch_id: 43 }.id()));
     }
 
     #[test]
@@ -12574,6 +12945,70 @@ mod tests {
         let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![btn(scrim, false)]);
         assert_eq!((action, close), (None, true));
         assert_eq!(model.sort_mode, LibrarySortMode::Title);
+    }
+
+    #[test]
+    fn w52_library_overlay_cues_follow_painted_focus_instead_of_raw_edges() {
+        use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let model = sample_model(LibraryTab::AllGames);
+        let policy = PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
+            system_muted: false, volume_percent: Some(60) };
+        let frame = |drawer: &mut LibraryFilterDrawerState, key: Option<Press>| {
+            let mut edge = key;
+            let (_, cues) = nav_sound::record_test_cues(|| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    let _owner = nav_sound::input_frame(ui.ctx());
+                    let policy = nav_sound::set_input_policy(ui.ctx(), policy);
+                    if edge == Some(Press::Move(Dir::Up)) {
+                        ui.ctx().request_discard("provisional library movement");
+                        assert!(ui.ctx().will_discard());
+                    }
+                    if let Some(press) = edge.take()
+                        && drawer.handle_press_with_feedback(press, 1.0, policy)
+                    {
+                        assert_eq!(press, Press::B);
+                        return;
+                    }
+                    assert_eq!(draw_library_overlay_with_filter_batch(
+                        drawer, ui, screen, 1.0, 1.0, &model, true,
+                    ), (None, false, vec![]));
+                });
+                out.textures_delta.clear();
+            });
+            cues
+        };
+        for mut drawer in [LibraryFilterDrawerState::sort_menu(0.0), LibraryFilterDrawerState::options_menu(0.0)] {
+            assert!(frame(&mut drawer, None).is_empty());
+            let initial = drawer.focus.current.unwrap();
+            for dir in [Dir::Left, Dir::Right] {
+                assert!(frame(&mut drawer, Some(Press::Move(dir))).is_empty());
+                assert_eq!(drawer.focus.current, Some(initial));
+            }
+            assert_eq!(frame(&mut drawer, Some(Press::Move(Dir::Down))), [Cue::FocusMove]);
+            assert_ne!(drawer.focus.current, Some(initial));
+            assert!(frame(&mut drawer, Some(Press::Move(Dir::Up))).is_empty());
+            assert_eq!(drawer.focus.current, Some(initial));
+            assert!(frame(&mut drawer, Some(Press::Scroll(1))).is_empty());
+            assert_eq!(frame(&mut drawer, Some(Press::B)), [Cue::Back]);
+        }
+        let mut drawer = LibraryFilterDrawerState::new(0.0);
+        assert!(frame(&mut drawer, None).is_empty());
+        assert!(frame(&mut drawer, None).is_empty());
+        let cancel = Id::unique("bp-filter-cancel");
+        drawer.focus.current = Some(cancel);
+        assert!(frame(&mut drawer, Some(Press::Move(Dir::Right))).is_empty());
+        assert_eq!(drawer.focus.current, Some(cancel));
+        drawer.stage_filter(LibraryAction::ToggleCategory(2));
+        assert!(frame(&mut drawer, None).is_empty());
+        assert_eq!(frame(&mut drawer, Some(Press::Move(Dir::Right))), [Cue::FocusMove]);
+        assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-apply")));
+        assert!(frame(&mut drawer, Some(Press::Move(Dir::Right))).is_empty());
+        assert_eq!(frame(&mut drawer, Some(Press::Move(Dir::Left))), [Cue::FocusMove]);
+        assert_eq!(drawer.focus.current, Some(cancel));
     }
 
     #[test]

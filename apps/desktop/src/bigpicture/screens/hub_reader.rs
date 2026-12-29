@@ -339,6 +339,22 @@ fn native_reader_scroll(presses: &[(Press, bool)], scale: f32) -> f32 {
     delta
 }
 
+// A deliberate scroll can take over from a return anchor that never came
+// back (for example, a refreshed guide list is now an error page). Keep the
+// anchor until the same body has actually painted and no other input owns it.
+fn admit_running_scroll(
+    delta: f32, body_input: bool, uninterrupted: bool, pointer_busy: bool,
+    focus_moved: bool, requested_focus: &mut Option<Id>,
+) -> f32 {
+    if !body_input || !uninterrupted || pointer_busy || focus_moved
+        || !delta.is_finite() || delta == 0.0
+    {
+        return 0.0;
+    }
+    *requested_focus = None;
+    delta
+}
+
 fn route_running_input(
     visit: Visit, ctx: &egui::Context, presses: &mut Vec<(Press, bool)>,
     reader: Option<&Arc<Mutex<Reader>>>, native_sheet: bool,
@@ -597,11 +613,10 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         (old.contact.is_some()||pointer_down.is_some_and(|p|old.rows.iter().any(|(_,r)|r.contains(p)))));
     let body_input = live && reader.keyboard.is_none() && pointer_safe
         && (!release || release_owned || (editing&&uninterrupted));
-    if !body_input || !uninterrupted || held || release || pointer_down.is_some()
-        || reader.requested_focus.is_some() || bp.focus.moved
-    {
-        scroll_delta = 0.0;
-    }
+    scroll_delta = admit_running_scroll(
+        scroll_delta, body_input, uninterrupted, held || release || pointer_down.is_some(),
+        bp.focus.moved, &mut reader.requested_focus,
+    );
     if !body_input {child.disable();}
     let physical_search_key=body_input && editing && uninterrupted && ctx.input(|i|i.events.iter().any(|e|
         matches!(e,egui::Event::Key{key:egui::Key::Enter|egui::Key::Escape,pressed:true,repeat:false,modifiers,..} if modifiers.is_none())));
@@ -880,6 +895,34 @@ mod tests {
         let mut other_login = ReaderRowsPaint::new(scope.with("different"), 9);
         let (stable, _) = other_login.record(Some(&painted), row, rect, new_press, true, false);
         assert!(!reader_pointer_replaces_anchor(Some(missing), row, rect, stable, new_press));
+    }
+
+    #[test]
+    fn w52_running_reader_scroll_releases_missing_anchor_after_error_repaint() {
+        let anchor = Id::new("synthetic-prior-guide");
+        let scope = Id::new("synthetic-running-guide-list");
+        let error_body = ReaderRowsPaint::new(scope, 8);
+        assert!(error_body.rows.is_empty()); // Retry is still below the viewport.
+        let next = ReaderRowsPaint::new(scope, 9);
+        let other = ReaderRowsPaint::new(scope.with("different"), 9);
+        let scroll = [(Press::Scroll(1), false)];
+        let competing = [(Press::B, false), scroll[0]];
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let delta = native_reader_scroll(&scroll, scale);
+            let mut pending = Some(anchor);
+            for (step, live, continuous, busy, moved) in [
+                (delta, false, next.follows(&error_body), false, false),
+                (delta, true, other.follows(&error_body), false, false),
+                (delta, true, next.follows(&error_body), true, false),
+                (delta, true, next.follows(&error_body), false, true),
+                (native_reader_scroll(&competing, scale), true, true, false, false),
+            ] {
+                assert_eq!(admit_running_scroll(step, live, continuous, busy, moved, &mut pending), 0.0);
+                assert_eq!(pending, Some(anchor));
+            }
+            assert_eq!(admit_running_scroll(delta, true, next.follows(&error_body), false, false, &mut pending), -110.0 * scale);
+            assert_eq!(pending, None);
+        }
     }
 
     #[test]

@@ -676,6 +676,10 @@ impl LaunchProgress {
                 let missing_executable = native_missing_executable(outcome, true);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let missing_executable = missing_executable && p.prefix_cleanup_scope.is_none();
+                // The cloud/offline card owns the exact actor terminal,
+                // not whatever turn of this AppID happens to be current later.
+                // This is display ownership only, never a retry entitlement.
+                p.review_failure = ReviewFailureOrigin::from_outcome(*scope,p.instance,outcome);
                 p.native_failure = (cfg!(all(target_os = "linux", target_arch = "aarch64"))
                     && matches!(outcome, client::LaunchOutcome::Failed(_))).then_some(NativeFailureOrigin {
                     scope: *scope, instance: p.instance, playing_revision: state.playing_revision,
@@ -807,6 +811,57 @@ impl NativeFailureOrigin {
             && state.playing_revision != 0 && state.playing_revision != self.playing_revision
             && state.launching != Some(app_id) && state.pending_launch_cancel_scope(app_id).is_none()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewFailureKind { Cloud, Offline }
+
+impl ReviewFailureKind {
+    fn from_outcome(outcome: &client::LaunchOutcome) -> Option<Self> {
+        match outcome {
+            client::LaunchOutcome::CloudFailed(_) => Some(Self::Cloud),
+            client::LaunchOutcome::Failed(reason) if reason == "Offline" => Some(Self::Offline),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReviewFailureOrigin {
+    scope: client::LaunchScope,
+    instance: u64,
+    kind: ReviewFailureKind,
+}
+
+impl ReviewFailureOrigin {
+    fn from_outcome(scope: client::LaunchScope, instance: u64, outcome: &client::LaunchOutcome) -> Option<Self> {
+        Some(Self { scope, instance, kind: ReviewFailureKind::from_outcome(outcome)? })
+    }
+
+    fn belongs_to(self, popup: &LaunchPopup) -> bool {
+        self.instance != 0 && self.instance == popup.instance && self.scope.app_id != 0
+            && self.scope.app_id == popup.app_id
+    }
+
+    fn current(self, popup: &LaunchPopup, state: &client::State) -> bool {
+        // Logged-in *offline* is a real current session too. This gate
+        // checks only UI ownership; online/launch admission remains with
+        // the existing policy and actor, notably CloudFailed is not Retry.
+        self.belongs_to(popup) && state.phase == client::state::Phase::LoggedIn
+            && self.scope.owner != 0 && self.scope.owner == state.steam_id
+            && self.scope.login_epoch != 0 && self.scope.login_epoch == state.launch_epoch
+            && self.scope.turn != 0 && state.launch_scope == Some(self.scope)
+            && state.launch_outcome.as_ref().and_then(ReviewFailureKind::from_outcome) == Some(self.kind)
+    }
+}
+
+fn retire_stale_review_failure(slot: &mut Option<LaunchPopup>, state: &client::State) -> bool {
+    // Do not dismiss a fresh Retry merely because it has not acquired its
+    // actor receipt yet. A queued retry retires this old presentation origin.
+    let stale = slot.as_ref().is_some_and(|p| matches!(p.stage, Stage::Failed { .. })
+        && p.review_failure.is_some_and(|origin| origin.belongs_to(p) && !origin.current(p,state)));
+    if stale { *slot=None; }
+    stale
 }
 
 fn scoped_failure_copy(outcome: &client::LaunchOutcome) -> Option<&'static str> {
@@ -1093,6 +1148,7 @@ pub struct LaunchPopup {
     focus: PopupFocus,
     failure_focus: FailureFocus,
     native_failure: Option<NativeFailureOrigin>,
+    review_failure: Option<ReviewFailureOrigin>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     verify_offer: Option<VerifyOffer>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1317,6 +1373,11 @@ impl LaunchPopup {
     fn note_retry_enqueue(&mut self, queued: bool) {
         if matches!(self.stage, Stage::Failed { .. }) {
             self.retry_not_queued = !queued;
+            if queued {
+                // An acknowledged channel enqueue is not a launch success,
+                // but the waiting card is a new attempt, not the old failure.
+                self.review_failure = None;
+            }
             if !queued {
                 self.failure_focus = FailureFocus::default();
             }
@@ -1330,6 +1391,7 @@ impl LaunchPopup {
         if !matches!(self.stage, Stage::Launching | Stage::Failed { .. }) { return false; }
         self.stage = Stage::Failed { message: failure.message().into(), preformatted: true };
         self.native_failure = None;
+        self.review_failure = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.verify_offer = None; self.recheck_offer = None; self.family_recheck = None; }
         self.since = now;
@@ -1376,6 +1438,7 @@ impl LaunchPopup {
             focus: PopupFocus::default(),
             failure_focus: FailureFocus::default(),
             native_failure: None,
+            review_failure: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             verify_offer: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2154,6 +2217,7 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         popup.copy_pending = None;
         popup.stage = Stage::Launching;
         popup.native_failure = None;
+        popup.review_failure = None;
         popup.verify_offer = None;
         popup.recheck_offer = None;
         popup.family_recheck = None;
@@ -2413,6 +2477,10 @@ fn exact_family_recheck_offer(app: &SteamApp, app_id: AppId) -> Option<client::f
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     settle_copy_admission(app, ctx.input(|i| i.time), None);
+    if retire_stale_review_failure(&mut app.launch_popup,&app.state) {
+        ctx.request_repaint();
+        return; // no old close/confirm/details edge reaches the replacement
+    }
     let Some(LaunchPopup {
         app_id,
         name,
@@ -2450,6 +2518,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let app_id = *app_id;
     let name = name.clone();
     let instance = app.launch_popup.as_ref().expect("checked failure popup").instance;
+    let review_origin = app.launch_popup.as_ref().and_then(|p|p.review_failure);
     let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
     let (mut headline, guidance) = if waiting {
         (t!("Waiting for confirmation").to_owned(),
@@ -2550,7 +2619,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 scope.app_id == app_id && scope.owner == app.state.steam_id
                     && scope.login_epoch == app.state.launch_epoch).map(|scope| scope.turn);
             let detail = modal_id.with((app.state.steam_id, app.state.launch_epoch, turn, p.since.to_bits(),
-                waiting, not_queued, &name, &headline, guidance.as_deref(), i18n::language().code()));
+                waiting, not_queued, &name, &headline, guidance.as_deref(), i18n::language().code()))
+                .with(review_origin.map(|origin| (origin.scope, origin.instance, origin.kind == ReviewFailureKind::Cloud)));
             let visit = failure.steam_read_visit(detail, frame);
             // A translated/reflowing or remapped footer must earn its own
             // presentation, independent of the position of the reading pane.
@@ -2743,6 +2813,11 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     };
     app.launch_popup.as_mut().expect("checked failure popup").failure_focus = failure;
     let Some(action) = action else { return };
+    if !app.launch_popup.as_ref().is_some_and(|p|
+        p.instance == instance && p.app_id == app_id && p.review_failure == review_origin
+            && review_origin.is_none_or(|origin| origin.current(p,&app.state))) {
+        return;
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !native_launch_surface_owned(app, ctx) || !app.launch_popup.as_ref()
         .is_some_and(|p| p.instance == instance && p.app_id == app_id
@@ -4177,6 +4252,67 @@ mod tests {
         assert!(!popup_allows_retry(popup.as_ref(),43));
         assert!(matches!(&popup.as_ref().unwrap().stage,Stage::Failed {message,preformatted:true}
             if !message.contains("synthetic private detail")));
+    }
+
+    #[test]
+    fn w52_scoped_cloud_offline_failure_never_borrows_a_new_same_app_attempt() {
+        use client::{Event, Link, LaunchOutcome, LaunchPhase, LaunchScope};
+        for (phase,outcome) in [
+            (LaunchPhase::Cloud,LaunchOutcome::CloudFailed("fixture cloud error".into())),
+            (LaunchPhase::Prepare,LaunchOutcome::Failed("Offline".into())),
+        ] {
+            let mut progress=LaunchProgress::default();
+            let mut state=client::State::default();
+            let mut popup=Some(LaunchPopup::new(42,"Fixture".into(),1.0));
+            for event in [odin_login(),Event::Link(Link::Online),Event::LaunchEpoch{owner:7,epoch:2}] {
+                odin_step(&mut progress,&mut state,popup.as_ref(),event);
+            }
+            let begin=LaunchScope{owner:7,login_epoch:2,app_id:42,turn:3,phase:LaunchPhase::Prepare};
+            scoped_step(&mut progress,&mut state,&mut popup,begin,LaunchOutcome::Begun);
+            let failed=LaunchScope{phase,..begin};
+            if failed!=begin {
+                scoped_step(&mut progress,&mut state,&mut popup,failed,LaunchOutcome::Advanced);
+            }
+            assert_eq!(scoped_step(&mut progress,&mut state,&mut popup,failed,outcome.clone()),Some(false));
+            let card=popup.as_ref().unwrap();
+            let origin=card.review_failure.unwrap();
+            assert!(origin.current(card,&state));
+            assert!(!retire_stale_review_failure(&mut popup,&state));
+            // New actor turn has the same AppId, same owner and login but
+            // must not inherit the previous failure/Close/Details affordance.
+            let next=LaunchScope{turn:4,..begin};
+            state.apply(&Event::LaunchScoped{scope:next,outcome:LaunchOutcome::Begun});
+            assert_eq!(state.launch_scope,Some(next));
+            assert!(!origin.current(popup.as_ref().unwrap(),&state));
+            assert!(retire_stale_review_failure(&mut popup,&state));
+            assert!(popup.is_none());
+            assert_eq!(state.launch_scope,Some(next));
+            let mut replacement=Some(LaunchPopup::new(42,"Fixture".into(),2.0));
+            assert!(!retire_stale_review_failure(&mut replacement,&state));
+        }
+    }
+
+    #[test]
+    fn w52_offline_review_failure_current_does_not_require_network_or_grant_retry() {
+        let mut state=client::State::default();
+        state.steam_id=7;
+        state.phase=client::state::Phase::LoggedIn;
+        state.launch_epoch=2;
+        let scope=client::LaunchScope{owner:7,login_epoch:2,app_id:42,turn:3,phase:client::LaunchPhase::Cloud};
+        let outcome=client::LaunchOutcome::CloudFailed("fixture".into());
+        state.launch_scope=Some(scope);
+        state.launch_outcome=Some(outcome.clone());
+        state.link=client::Link::Offline;
+        let mut p=LaunchPopup::new(42,"Fixture".into(),1.0);
+        p.stage=Stage::Failed{message:"fixture read-only reason".into(),preformatted:true};
+        p.retry_allowed=false;
+        p.review_failure=ReviewFailureOrigin::from_outcome(scope,p.instance,&outcome);
+        let mut popup=Some(p);
+        assert!(popup.as_ref().unwrap().review_failure.unwrap().current(popup.as_ref().unwrap(),&state));
+        assert!(!retire_stale_review_failure(&mut popup,&state));
+        assert!(!popup_allows_retry(popup.as_ref(),42));
+        state.launch_epoch=9;
+        assert!(retire_stale_review_failure(&mut popup,&state));
     }
 
     #[test]

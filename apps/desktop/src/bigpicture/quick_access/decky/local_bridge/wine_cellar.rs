@@ -1158,21 +1158,38 @@ pub(super) fn installed_tools(
     snapshot_tools: Option<&Value>,
     steam_root: Option<&Path>,
 ) -> Vec<CompatToolEntry> {
+    build_installed_tools(snapshot_tools, steam_root, false)
+}
+
+fn build_installed_tools(
+    snapshot_tools: Option<&Value>,
+    steam_root: Option<&Path>,
+    require_live_snapshot: bool,
+) -> Vec<CompatToolEntry> {
     let mut entries: Vec<CompatToolEntry> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut live_names: BTreeSet<String> = BTreeSet::new();
 
     if let Some(root) = steam_root {
-        for tool in local::compat::compat_tools(root)
-            .iter()
-            .map(CompatToolEntry::from)
-        {
+        for discovered in local::compat::compat_tools(root) {
             if entries.len() >= protocol::MAX_TOOLS {
                 break;
+            }
+            let tool = CompatToolEntry::from(&discovered);
+            let key = tool.name.to_ascii_lowercase();
+            if require_live_snapshot {
+                if !discovered.is_available_on_disk() {
+                    continue;
+                }
+                // The native registry also validates non-Proton commandlines;
+                // the legacy Proton-only catalog filter below must not strip
+                // their independently verified snapshot labels.
+                live_names.insert(key.clone());
             }
             if !is_valid_catalog_entry(&tool) {
                 continue;
             }
-            if seen.insert(tool.name.to_ascii_lowercase()) {
+            if seen.insert(key) {
                 entries.push(tool);
             }
         }
@@ -1195,7 +1212,11 @@ pub(super) fn installed_tools(
             {
                 continue;
             }
-            if seen.insert(name.to_ascii_lowercase()) {
+            let key = name.to_ascii_lowercase();
+            if require_live_snapshot && !live_names.contains(&key) {
+                continue;
+            }
+            if seen.insert(key) {
                 entries.push(CompatToolEntry {
                     name: name.to_owned(),
                     display: display.to_owned(),
@@ -1315,9 +1336,10 @@ pub(super) fn find_compat_vdf_tool_dir(
     None
 }
 
-/// Build a read-only `compatTools` JSON array for `RequestState` by combining
-/// verified `<steam_root>/compatibilitytools.d` discovery with any host
-/// snapshot entries, without ever mutating Steam config files.
+/// Build a read-only `compatTools` JSON array for `RequestState`.
+/// With a verified local root, a host snapshot may supply metadata, not
+/// evidence of installation. Only currently discoverable tools can appear
+/// in that case, including non-Proton entries with a real local commandline.
 ///
 /// Fails closed (`None`) when `snapshot_tools` is malformed or when neither a
 /// verified snapshot array nor a verified Steam root is available.
@@ -1341,7 +1363,7 @@ pub(super) fn compat_tools_snapshot(
     if !snapshot_verified && !root_verified {
         return None;
     }
-    let discovered = installed_tools(snapshot_tools, steam_root);
+    let discovered = build_installed_tools(snapshot_tools, steam_root, root_verified);
     let mut rows = Vec::with_capacity(discovered.len().min(protocol::MAX_TOOLS));
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for entry in discovered {
@@ -2735,7 +2757,7 @@ mod tests {
 
     #[test]
     fn compat_tools_snapshot_discovers_compatibilitytools_d_read_only_and_fails_closed() {
-        let (_tmp, root, _compat) = setup_root();
+        let (_tmp, root, compat) = setup_root();
         let cfg_dir = root.join("config");
         fs::create_dir_all(&cfg_dir).unwrap();
         let cfg_path = cfg_dir.join("config.vdf");
@@ -2751,10 +2773,26 @@ mod tests {
             .expect("discovered tools must serialize into a valid RequestState frame");
         assert!(frame.contains("GE-Proton10-34"));
 
-        // Merging snapshot entries deduplicates case-insensitively and preserves extra valid tools.
+        // Keep independently verified non-Proton tools and do not promote an
+        // interrupted install or a missing library's old snapshot entry.
+        let lux = compat.join("Luxtorpeda");
+        fs::create_dir_all(&lux).unwrap();
+        fs::write(lux.join("luxtorpeda"), b"synthetic fixture, not executed").unwrap();
+        fs::write(
+            lux.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "Luxtorpeda" { "install_path" "." "commandline" "/luxtorpeda %verb%" } } }"#,
+        ).unwrap();
+        let partial = compat.join("GE-Proton-interrupted");
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(
+            partial.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "GE-Proton-interrupted" { "install_path" "." } } }"#,
+        ).unwrap();
         let snapshot = json!([
             {"strToolName": "ge-proton10-34", "strDisplayName": "Duplicate"},
-            {"strToolName": "Luxtorpeda", "strDisplayName": "Luxtorpeda"}
+            {"strToolName": "Luxtorpeda", "strDisplayName": "Luxtorpeda"},
+            {"strToolName": "GE-Proton-interrupted", "strDisplayName": "Interrupted"},
+            {"strToolName": "GE-Proton-removed", "strDisplayName": "Removed"}
         ]);
         let merged = compat_tools_snapshot(Some(&snapshot), Some(&root)).unwrap();
         let merged_rows = merged.as_array().unwrap();
@@ -2766,6 +2804,8 @@ mod tests {
             1
         );
         assert!(merged_rows.iter().any(|r| r["strToolName"] == "Luxtorpeda"));
+        assert!(!merged_rows.iter().any(|r| r["strToolName"] == "GE-Proton-interrupted"));
+        assert!(!merged_rows.iter().any(|r| r["strToolName"] == "GE-Proton-removed"));
 
         // Missing both snapshot and verified root, or malformed snapshot, fails closed.
         assert!(compat_tools_snapshot(None, None).is_none());

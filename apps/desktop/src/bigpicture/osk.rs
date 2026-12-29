@@ -1995,6 +1995,7 @@ pub struct EditOutcome {
 
 enum PhysicalEdit {
     Insert(String),
+    ChatPaste(String),
     // A Key+Text pair already claimed by the frame's visible candidate
     // page remains a candidate (or a retired event), never literal text.
     Candidate { slot: usize, repeat: bool },
@@ -2045,6 +2046,24 @@ pub(super) fn edit_physical_segment(
         guard_code,
         copy_allowed,
         composition_allowed: !guard_code && copy_allowed,
+        chat_paste: false,
+    })
+}
+
+/// Only the current conversation owns multiline clipboard events. A modal
+/// field on the same page keeps the ordinary single-line policy.
+pub(super) fn edit_chat_physical(
+    state: &mut OskState, text: &mut String, ctx: &egui::Context,
+    arrows_navigate: bool, target: super::ChatTarget,
+) -> (bool, i8) {
+    if state.active_target != Some(Id::unique(("bp-osk-chat", target))) {
+        return (false, 0);
+    }
+    edit_physical_with_policy(state, text, ctx, arrows_navigate, false, PhysicalFieldPolicy {
+        guard_code: false,
+        copy_allowed: true,
+        composition_allowed: true,
+        chat_paste: true,
     })
 }
 
@@ -2061,6 +2080,7 @@ pub(super) fn edit_template_search_physical(
         guard_code: false,
         copy_allowed: false,
         composition_allowed: true,
+        chat_paste: false,
     });
 }
 
@@ -2068,6 +2088,7 @@ struct PhysicalFieldPolicy {
     guard_code: bool,
     copy_allowed: bool,
     composition_allowed: bool,
+    chat_paste: bool,
 }
 
 fn edit_physical_with_policy(
@@ -2076,7 +2097,7 @@ fn edit_physical_with_policy(
     ctx: &egui::Context,
     arrows_navigate: bool,
     split_tabs: bool,
-    PhysicalFieldPolicy { guard_code, copy_allowed, composition_allowed }: PhysicalFieldPolicy,
+    PhysicalFieldPolicy { guard_code, copy_allowed, composition_allowed, chat_paste }: PhysicalFieldPolicy,
 ) -> (bool, i8) {
     use egui::{Event, Key};
     // Retire the previous field's candidate page and held touch/controller actions
@@ -2133,6 +2154,7 @@ fn edit_physical_with_policy(
                 tab = if modifiers.shift { -1 } else { 1 };
                 return false;
             }
+            Event::Paste(text) if chat_paste => PhysicalEdit::ChatPaste(super::chat_drafts::chat_paste_literal(text)),
             Event::Text(text) | Event::Paste(text) => PhysicalEdit::Insert(text.clone()),
             // A refused clipboard shortcut is not an edit to the local preedit.
             Event::Copy | Event::Cut if composition_allowed && !copy_allowed => return false,
@@ -2224,7 +2246,7 @@ fn edit_physical_with_policy(
             // may retire every syllable; consume the remainder of that queue
             // instead of reinterpreting its already-consumed Key+Text pairs.
             // A correction or page turn wins; a held key cannot pick an
-            // unseen suffix. Genuine standalone Text/Paste is still Insert.
+            // unseen suffix. Standalone Text/Paste remains literal.
             if !state.pinyin.is_empty() && index == 0 && !navigating && !*repeat {
                 state.reset_preedit_keys();
                 if let Some(word) = state.pinyin.commit(*slot) {
@@ -2281,6 +2303,10 @@ fn edit_physical_with_policy(
         }
         handled = true;
         match edit {
+            PhysicalEdit::ChatPaste(literal) => {
+                insert_text_at_caret_with_linebreaks(state, text, &literal,
+                    Some(super::chat_drafts::MAX_DRAFT_CHARS), false, true);
+            }
             PhysicalEdit::Insert(insert) => {
                 insert_text_at_caret(state, text, &insert, max_chars, guard_code);
             }
@@ -8680,6 +8706,50 @@ mod tests {
         assert_eq!(text, "zab");
         assert_eq!(state.caret, 1);
         assert!(ctx.input(|input| input.events.is_empty()));
+    }
+
+    #[test]
+    fn w52_chat_paste_leaves_suffix_and_last_cluster_intact() {
+        use super::super::{ChatTarget, chat_drafts::MAX_DRAFT_CHARS};
+        let target = ChatTarget::Friend(2);
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = "ab".into();
+        state.sync_target(Id::unique(("bp-osk-chat", target)), &text);
+        state.caret = 1;
+        let paste = |value| ctx.input_mut(|i| i.events.push(egui::Event::Paste(value)));
+        let prefix = "x".repeat(MAX_DRAFT_CHARS - 4);
+        paste(format!("{prefix}\r\n👩‍💻"));
+        assert!(edit_chat_physical(&mut state, &mut text, &ctx, false, target).0);
+        assert_eq!(text, format!("a{prefix}\nb"));
+        assert_eq!(state.caret, MAX_DRAFT_CHARS - 2);
+        state.selected_all = true;
+        let prefix = "中".repeat(MAX_DRAFT_CHARS - 1);
+        paste(format!("{prefix}e\u{301}"));
+        edit_chat_physical(&mut state, &mut text, &ctx, false, target);
+        assert_eq!(text, prefix);
+        assert_eq!(state.caret, MAX_DRAFT_CHARS - 1);
+        assert!(!state.selected_all);
+        paste("\r\n".into());
+        edit_chat_physical(&mut state, &mut text, &ctx, false, target);
+        assert_eq!(text, format!("{prefix}\n"));
+        assert_eq!(state.caret, MAX_DRAFT_CHARS);
+    }
+
+    #[test]
+    fn w52_chat_policy_does_not_follow_background_page_into_single_line_fields() {
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = String::new();
+        state.sync_target(Id::unique("synthetic-overlay"), &text);
+        ctx.input_mut(|i| i.events.push(egui::Event::Paste("a\r\nb\nc".into())));
+        assert!(!edit_chat_physical(&mut state, &mut text, &ctx, false, super::super::ChatTarget::Friend(2)).0);
+        assert!(text.is_empty());
+        assert!(edit_physical(&mut state, &mut text, &ctx, false, false, false));
+        assert_eq!(text, "abc");
+        ctx.input_mut(|i| i.events.push(egui::Event::Paste("d\ne".into())));
+        assert!(edit_physical(&mut state, &mut text, &ctx, false, false, true));
+        assert_eq!(text, "abcde");
     }
 
     #[test]

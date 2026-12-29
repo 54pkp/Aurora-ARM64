@@ -2238,6 +2238,35 @@ mod w34_picker_write_tests {
     }
 }
 
+fn cover_breadcrumb_galley(
+    painter: &egui::Painter,
+    path: &Path,
+    width: f32,
+    scale: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let layout = |text: &str| {
+        let mut job = zoo::ZooTypeStyle::BodySmall.layout_job(text, width, scale);
+        job.wrap.break_anywhere = true;
+        painter.layout_job(job)
+    };
+    let full = layout(&path.to_string_lossy());
+    if !full.elided {
+        return full;
+    }
+    // A long common prefix can hide which folder the picker is in. Keep the
+    // actual leaf, plus its immediate parent if both fit. This is paint only.
+    let Some(leaf) = path.file_name() else { return full };
+    let leaf = leaf.to_string_lossy();
+    let sep = std::path::MAIN_SEPARATOR;
+    if let Some(parent) = path.parent().and_then(Path::file_name) {
+        let compact = layout(&format!("…{sep}{}{sep}{leaf}", parent.to_string_lossy()));
+        if !compact.elided {
+            return compact;
+        }
+    }
+    layout(&format!("…{sep}{leaf}"))
+}
+
 fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut picker: Picker) -> f32 {
     let mut browser = picker.cover_browser.take().expect("cover browser is open");
     let s = f.s;
@@ -2340,27 +2369,24 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
     }
 
     y += if steam_skin { btn_h + 16.0 * s } else { 88.0 * s };
-    let path_str = browser.current_dir.to_string_lossy().into_owned();
-    if !path_str.is_empty() {
+    if !browser.current_dir.as_os_str().is_empty() {
         if steam_skin {
             let path_card = Rect::from_min_size(pos2(left, y), vec2(width, 34.0 * s));
             zoo::paint_field_card(ui.painter(), path_card, false, s);
-            zoo::paint_zoo_line(
-                ui.painter(),
-                pos2(path_card.left() + zoo::CARD_PAD_CSS * s, path_card.center().y),
-                egui::Align2::LEFT_CENTER,
-                &path_str,
-                zoo::ZooTypeStyle::BodySmall,
-                (path_card.width() - zoo::CARD_PAD_CSS * 2.0 * s).max(1.0),
-                s,
-            );
+            let inner = path_card.shrink2(vec2(zoo::CARD_PAD_CSS * s, 0.0));
+            let painter = ui.painter().with_clip_rect(inner);
+            let galley = cover_breadcrumb_galley(&painter, &browser.current_dir, inner.width(), s);
+            let at = pos2(inner.left(), inner.center().y);
+            let text = egui::Align2::LEFT_CENTER.anchor_size(at, galley.size());
+            painter.galley(text.min - galley.rect.min.to_vec2(), galley,
+                zoo::ZooTypeStyle::BodySmall.spec().color);
             y = path_card.bottom() + 10.0 * s;
         } else {
             paint::line(
                 ui.painter(),
                 pos2(left, y + 14.0 * s),
                 egui::Align2::LEFT_CENTER,
-                &path_str,
+                &browser.current_dir.to_string_lossy(),
                 ui::widgets::font_medium(18.0 * s),
                 f.t.text_dim,
                 width,
@@ -3652,6 +3678,164 @@ struct ShortcutPropertiesEditor {
 
 fn shortcut_properties_editor_id() -> Id { Id::unique("bp-shortcut-property-editor") }
 
+// This keyboard is painted inside the properties page. Routing it through
+// split_osk_field would disable its own page and draw a second keyboard.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct PropertyKeyboard {
+    visit: ShortcutVisit,
+    epoch: u64,
+    slot: usize,
+    opened: u64,
+}
+
+impl PropertyKeyboard {
+    fn matches(&self, page: &Page, epoch: u64, owner: Option<u64>, login: u64, launch: u64) -> bool {
+        self.slot < 4 && self.epoch == epoch && owner == Some(self.visit.owner)
+            && self.visit.login == login && self.visit.launch_epoch == launch
+            && *page == self.visit.route("properties")
+    }
+}
+
+fn keyboard_key(ctx: &egui::Context) -> Id {
+    shortcut_properties_editor_id().with(ctx.viewport_id())
+}
+
+pub(super) fn property_keyboard(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context)
+    -> Option<PropertyKeyboard>
+{
+    if !bp.active || bp.in_game() || app.demo || app.exiting
+        || !matches!(bp.stack.last(), Some(Page::Embedded(route, _)) if route == DETAIL_ROUTE)
+    { return None; }
+    let key = keyboard_key(ctx);
+    let owner = ctx.data(|d| d.get_temp::<PropertyKeyboard>(key))?;
+    owner.matches(&bp.page(), bp.page_focus_epoch, super::identity::viewer(&app.state),
+        app.qam_identity_epochs().0, app.state.launch_epoch).then_some(owner)
+}
+
+type FieldInput = (PropertyKeyboard, u64, super::osk::OskInput);
+
+pub(super) fn route_property_keyboard(
+    ctx: &egui::Context, owner: PropertyKeyboard, presses: &mut Vec<(super::Press, bool)>,
+) {
+    use super::Press;
+    let mut nav = super::osk::OskInput::default();
+    // An egui owner may have retained the raw Escape instead of mapping it
+    // to B. One cancellation wins over any adjacent A/trigger or duplicate B.
+    nav.back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    presses.retain(|&(press, keys)| {
+        if matches!(press, Press::Move(_) | Press::A | Press::B | Press::ToggleOsk
+            | Press::X | Press::Y | Press::Lt | Press::Rt | Press::Lb | Press::Rb | Press::L3) {
+            nav.handle_press(press, keys);
+            false
+        } else { true }
+    });
+    if nav.back {
+        nav = super::osk::OskInput { back: true, ..Default::default() };
+        presses.clear();
+    }
+    if super::handoff::focused(ctx) && ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        let key = keyboard_key(ctx).with("input");
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| d.insert_temp(key, Some((owner, frame, nav))));
+    }
+}
+
+fn take_property_input(ctx: &egui::Context, owner: &PropertyKeyboard) -> Option<super::osk::OskInput> {
+    let key = keyboard_key(ctx).with("input");
+    let (shown, frame, nav) = ctx.data_mut(|d| d.remove_temp::<Option<FieldInput>>(key).flatten())?;
+    (shown == *owner && frame == ctx.cumulative_frame_nr() && ctx.current_pass_index() == 0
+        && !ctx.will_discard() && super::handoff::focused(ctx)).then_some(nav)
+}
+
+#[cfg(test)]
+mod property_keyboard_tests {
+    use super::*;
+    use super::super::{Press, osk, pinyin::Pinyin};
+
+    fn owner() -> PropertyKeyboard {
+        PropertyKeyboard {
+            visit: ShortcutVisit { owner: 7, key: Id::new("synthetic"), nonce: 8, login: 9, launch_epoch: 10 },
+            epoch: 11, slot: 2, opened: 12,
+        }
+    }
+
+    #[test]
+    fn w52_shortcut_keyboard_rejects_foreign_routes_and_replaced_fields() {
+        let field = owner();
+        let page = field.visit.route("properties");
+        assert!(field.matches(&page, 11, Some(7), 9, 10));
+        assert!(!field.matches(&field.visit.route("manage"), 11, Some(7), 9, 10));
+        for (visit, who, login, launch) in [
+            (12, 7, 9, 10), (11, 6, 9, 10), (11, 7, 8, 10), (11, 7, 9, 11),
+        ] {
+            assert!(!field.matches(&page, visit, Some(who), login, launch));
+        }
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |_| {
+            for other in [PropertyKeyboard { slot: 3, ..owner() }, PropertyKeyboard { opened: 13, ..owner() }] {
+                let mut edges = vec![(Press::B, false)];
+                route_property_keyboard(&ctx, owner(), &mut edges);
+                assert!(edges.is_empty());
+                assert!(take_property_input(&ctx, &other).is_none());
+                assert!(take_property_input(&ctx, &field).is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn w52_shortcut_pad_back_then_escape_cancel_preedit_then_hide_without_submit() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut state = osk::OskState::default();
+        state.nav_sounds = false;
+        state.instant_menus = true;
+        state.apply_preferences(Default::default());
+        state.configure_private_field_pinyin(true, true);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let field = owner();
+        let mut draft = "fixture".to_owned();
+        state.sync_target(field.visit.property_control(field.slot), &draft);
+        let mut spelling = Pinyin::default();
+        let _ = spelling.push('n');
+        let _ = spelling.push('i');
+        state.retry_rejected_word(spelling.spelling(), &[osk::OverlayAction::Char('字')]);
+        assert!(state.composing());
+        for escape in [false, true] {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            if escape {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run_ui(raw, |ui| {
+                if ctx.current_pass_index() != 0 { return; }
+                let mut edges = if escape { vec![] } else {
+                    vec![(Press::A, false), (Press::B, false), (Press::Rt, false)]
+                };
+                route_property_keyboard(&ctx, field.clone(), &mut edges);
+                assert!(edges.is_empty());
+                let input = take_property_input(&ctx, &field).unwrap();
+                assert!(input.back && !input.confirm && !input.rt);
+                assert!(take_property_input(&ctx, &field).is_none());
+                let actions = osk::draw_overlay(&mut state, ui, &ui::Theme::default(), 1.0,
+                    screen, if escape { 2.0 } else { 1.0 }, "Done", input);
+                if escape {
+                    assert_eq!(actions, [osk::OverlayAction::Hide]);
+                } else {
+                    assert!(actions.is_empty());
+                }
+                for action in actions {
+                    let result = osk::apply_overlay_action(&mut state, &mut draft, action, Some(4096), false);
+                    assert!(!result.submitted);
+                }
+                assert!(!state.composing());
+                assert_eq!(draft, "fixture");
+            });
+        }
+    }
+}
+
 fn shortcut_property_field(values: &mut crate::builtin::library::ShortcutPropertyValues, n: usize) -> &mut String {
     match n { 0 => &mut values.name, 1 => &mut values.exe, 2 => &mut values.start_dir, _ => &mut values.args }
 }
@@ -3737,6 +3921,11 @@ fn shortcut_properties_page(
     };
     let back_id = Id::unique(("shortcut-property-back", visit.owner, visit.key, visit.nonce));
     let keyboard_open = editor.as_ref().is_some_and(|editor| editor.keyboard.is_some());
+    let keyboard_id = keyboard_key(ui.ctx());
+    if bp.page() == visit.route("properties") {
+        ui.ctx().data_mut(|d| d.remove::<PropertyKeyboard>(keyboard_id));
+    }
+    if keyboard_open { bp.focus.pause_frame(); }
     let (_, back) = button(bp, ui, f, back_id, pos2(left, y),
         0.0, Some(icons::CARET_LEFT), t!("Cancel"), Kind::Secondary, None);
     if back.activated && !keyboard_open && detail_input_allowed(bp, ui, f) {
@@ -3863,14 +4052,18 @@ fn shortcut_properties_page(
         bp.focus.pause_frame();
     } else if let Some(slot) = editor.keyboard {
         let field_id = editor_id(slot);
-        let ready = ui.ctx().cumulative_frame_nr() > editor.keyboard_started;
-        let nav = super::osk::OskInput { dir: bp.focus.last_dir, confirm: ready && bp.focus.take_press(),
-            x: f.x, y: f.y, lt: f.lt, rt: f.rt, lb: f.lb, rb: f.rb, ..Default::default() };
-        bp.focus.pause_frame();
+        let owner = PropertyKeyboard { visit: visit.clone(), epoch: editor.page_epoch,
+            slot, opened: editor.keyboard_started };
+        let ready = ui.ctx().cumulative_frame_nr() > editor.keyboard_started
+            && shortcut_action_scope_open(bp, ui, f, &visit, "properties");
         let text = shortcut_property_field(&mut editor.values, slot);
-        bp.osk.sync_target(field_id, text);
         if ready {
-            super::osk::edit_physical_segment(&mut bp.osk, text, ui.ctx(), true, false, true, false);
+            let input = take_property_input(ui.ctx(), &owner);
+            let nav = input.unwrap_or_default();
+            bp.osk.sync_target(field_id, text);
+            if input.is_some() && !nav.back {
+                super::osk::edit_physical_segment(&mut bp.osk, text, ui.ctx(), true, false, true, false);
+            }
             let screen = ui.ctx().content_rect();
             let mut close = false;
             for action in super::osk::draw_overlay(&mut bp.osk, ui, &f.t, s, screen, f.now, t!("Done"), nav) {
@@ -3882,9 +4075,16 @@ fn shortcut_properties_page(
                 editor.keyboard = None;
                 bp.osk.reset_focus();
                 bp.focus.current = Some(field_id);
+                bp.focus.by_pointer = false;
             }
-        }
+        } else { bp.osk.discard_presses(); }
         ui.ctx().request_repaint();
+    }
+    if let Some(slot) = editor.keyboard && bp.page() == visit.route("properties")
+        && bp.page_focus_epoch == editor.page_epoch {
+        let owner = PropertyKeyboard { visit: visit.clone(), epoch: editor.page_epoch,
+            slot, opened: editor.keyboard_started };
+        ui.ctx().data_mut(|d| d.insert_temp(keyboard_id, owner));
     }
     ui.ctx().data_mut(|d| d.insert_temp(shortcut_properties_editor_id(), editor));
     y - top + 105.0 * s
@@ -3898,6 +4098,10 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     let Some((visit, stage, (row, target))) = sample_shortcut_visit(bp, ui, f, arg) else {
         // A detached or replaced row leaves only a route-local Back action.
         let active = shortcut_detail_active_pass(bp, ui, arg);
+        if active {
+            let key = keyboard_key(ui.ctx());
+            ui.ctx().data_mut(|d| d.remove::<PropertyKeyboard>(key));
+        }
         let back_id = Id::unique(("bp-shortcut-unavailable-back", arg));
         let (_, back) = button(bp, ui, f, back_id, pos2(left, y),
             0.0, Some(icons::CARET_LEFT), t!("Back"), Kind::Secondary, None);
@@ -3934,6 +4138,8 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     };
     let mut x = left;
     let mut action = None;
+    let mut cover_control = None;
+    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
     let mut add = |bp: &mut BigPicture, label: &str, icon: &str, name: &'static str, kind: Kind| {
         let wanted = paint::pill_width(ui, true, label, s);
         if x > left && x + wanted > left + width { x = left; y += 76.0 * s; }
@@ -3942,13 +4148,16 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
         let at = pos2(x, y);
         let (rect, hit) = button(bp, ui, f, id, at, 0.0, Some(icon), label, kind, None);
         x = rect.right() + 12.0 * s;
+        let hit_rect = shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx()));
+        if name == "cover" {
+            cover_control = Some((id, hit_rect));
+        }
         let activated = if name != "back" {
             let stamp = ShortcutLiveStamp {
                 visit: visit.clone(), page_epoch: bp.page_focus_epoch, stage, action: name, control: id,
                 online: f.app.state.online(), target: target.clone(), name: row.name.clone(),
                 cover: row.custom_cover.clone(),
-                rect: shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx())),
-                clip: f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect()),
+                rect: hit_rect, clip,
             };
             let live = shortcut_action_scope_open(bp, ui, f, &visit, stage);
             visible_shortcut_action(bp, ui, stamp, &hit, controller_before, settled, live)
@@ -4017,7 +4226,10 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
                         bp.focus.pause_frame();
                     }
                 }
-                "clear" if !fresh.running && fresh.custom_cover.is_some() => clear_shortcut_cover(bp, ui, f, fresh.key),
+                "clear" if !fresh.running && fresh.custom_cover.is_some() => {
+                    let receipt = commit_shortcut_cover_clear(f, fresh.key);
+                    focus_after_manage_cover_clear(bp, ui, cover_control, clip, receipt);
+                }
                 _ => {}
             }
         }
@@ -4240,19 +4452,39 @@ pub(crate) fn open_cover_browser(
 
 /// Clear a custom cover from an imported non-Steam shortcut row.
 pub(crate) fn clear_shortcut_cover(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Id) {
-    let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) else { return };
-    with_library(f.app, f.actions, |lib, ctx| {
-        if active_shortcut_count(lib, ctx.state, owner).is_none() { return; }
+    if commit_shortcut_cover_clear(f, key).is_some() {
+        // This entry is invoked from the Library: its card still exists on clear.
+        bp.focus.current = Some(key);
+        ui.ctx().request_repaint();
+    }
+}
+
+fn commit_shortcut_cover_clear(f: &mut Frame, key: Id) -> Option<bool> {
+    let owner = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo)?;
+    Some(with_library(f.app, f.actions, |lib, ctx| {
+        if active_shortcut_count(lib, ctx.state, owner).is_none() { return false; }
         match apply_cover_update(lib, key, None) {
-            Ok(_) => ctx.toast(t!("Custom cover cleared.")),
+            Ok(_) => {
+                ctx.toast(t!("Custom cover cleared."));
+                true
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to clear shortcut custom cover");
                 ctx.toast(crate::builtin::library::format_generic_io_error(err));
+                false
             }
         }
-    });
-    bp.focus.current = Some(key);
-    ui.ctx().request_repaint();
+    }).unwrap_or(false))
+}
+
+fn focus_after_manage_cover_clear(
+    bp: &mut BigPicture, ui: &Ui, cover: Option<(Id, Rect)>, clip: Rect, receipt: Option<bool>,
+) {
+    // A failed clear leaves the Clear control in this view. On success it
+    // disappears; the adjacent cover action is registered for this same visit.
+    if let (Some((id, rect)), Some(true)) = (cover, receipt) {
+        reveal_picker_control(bp, ui, id, rect, clip);
+    }
 }
 
 pub(super) fn games(
@@ -5253,6 +5485,65 @@ mod tests {
             assert!(long_shape.galley.size().x <= width + 1.0);
             assert!(clip.min.x >= inner.min.x && clip.max.x <= inner.max.x);
             assert!(!text("Short").1.galley.elided);
+        }
+    }
+
+    #[test]
+    fn w52_shortcut_manage_clear_reveals_its_surviving_control_only_on_success() {
+        let visit = ShortcutVisit {
+            owner: 7, key: Id::new("library fixture"), nonce: 11, login: 3, launch_epoch: 4,
+        };
+        let clear = visit.detail_control("manage", "clear");
+        let cover = visit.detail_control("manage", "cover");
+        let back = visit.detail_control("manage", "back");
+        let ctx = egui::Context::default();
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let clip = Rect::from_min_size(pos2(0.0, 110.0), vec2(300.0, 230.0));
+            let cover_rect = shortcut_button_hit_rect(pos2(20.0, 52.0), 132.0 * scale, scale, true);
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(clear);
+            bp.scroller("page").pos = 110.0;
+            bp.scroller("page").target = 110.0;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                for failure in [None, Some(false)] {
+                    focus_after_manage_cover_clear(&mut bp, ui, Some((cover, cover_rect)), clip, failure);
+                    assert_eq!(bp.focus.current, Some(clear));
+                    assert_eq!(bp.scroller("page").target, 110.0);
+                }
+                focus_after_manage_cover_clear(&mut bp, ui, Some((cover, cover_rect)), clip, Some(true));
+                assert_eq!(bp.focus.current, Some(cover));
+                assert!(bp.scroller("page").target < 110.0, "wrapped previous row is revealed");
+                // Only the surviving Manage controls exist on the next paint.
+                bp.focus.begin(ui, None, false);
+                bp.focus.item(ui, back, cover_rect.translate(vec2(0.0, -50.0)), clip, super::super::focus::Place::Page);
+                bp.focus.item(ui, cover, cover_rect, clip, super::super::focus::Place::Page);
+                assert!(!bp.focus.end(&[back], back));
+                assert_eq!(bp.focus.current, Some(cover));
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_shortcut_cover_breadcrumb_keeps_the_folder_tail_at_narrow_scales() {
+        let ctx = egui::Context::default();
+        let parent = PathBuf::from("Fixture").join("SharedLongDirectorySegment".repeat(8)).join("Images");
+        let paths = [parent.join("cover-a"), parent.join("cover-b"), PathBuf::from("Fixtures").join("Short")];
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let width = 220.0 - (scale - 1.0) * 90.0;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                for (path, tail) in paths.iter().zip(["cover-a", "cover-b", "Short"]) {
+                    let galley = cover_breadcrumb_galley(ui.painter(), path, width, scale);
+                    assert!(galley.job.text.ends_with(tail));
+                    assert!(galley.size().x <= width + 1.0);
+                    assert_eq!(galley.rows.len(), 1);
+                    assert!(!galley.elided);
+                    if tail == "Short" {
+                        assert_eq!(galley.job.text, path.to_string_lossy());
+                    } else {
+                        assert!(galley.job.text.starts_with('…'));
+                    }
+                }
+            }).textures_delta.clear();
         }
     }
 

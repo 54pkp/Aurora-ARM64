@@ -259,7 +259,7 @@ impl Window {
             let accepted = attempt.target.is_some_and(|target| target.acknowledges(owner, &event));
             // This is the isolated RPC sink, never an incoming-message subscription.
             // An unrelated echo cannot accept (or consume) the pending attempt.
-            if !accepted && !matches!(&event, Event::Error(_)) {
+            if !accepted && !matches!(&event, Event::Error(_) | Event::ChatTextUnconfirmed) {
                 return;
             }
             let status = if accepted { 1 } else { 2 };
@@ -393,6 +393,33 @@ mod tests {
         other(message(8, 5));
         assert_eq!(same_peer.status(), Status::Unconfirmed);
         assert!(matches!(rx.try_recv(), Ok(Event::ChatTextUnconfirmed)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn w52_local_group_refusal_is_reported_once_and_cannot_be_accepted_late() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |e| tx.send(e).unwrap());
+        let window = Window::new();
+        let wake = Arc::new(AtomicU8::new(0));
+        let woke = wake.clone();
+        let target = Some(Target::Group { group: 7, room: 8 });
+        let (attempt, receipt) = Attempt::new(5, target, move || { woke.fetch_add(1, Ordering::AcqRel); });
+        let output_for_send = window.sink(Some(attempt), 5, true, &output).unwrap();
+        output_for_send(Event::ChatTextUnconfirmed);
+        assert_eq!(receipt.status(), Status::Unconfirmed);
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatTextUnconfirmed)));
+
+        output_for_send(Event::ChatTextUnconfirmed);
+        output_for_send(Event::GroupMessage(model::GroupMessage {
+            group_id: 7, chat_id: 8, from: 5, text: "synthetic".into(), time: 1, ordinal: 1,
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: Vec::new(), mentioned_me: false, media: Vec::new(),
+        }));
+        window.disconnect(&output);
+        drop(output_for_send);
+        assert_eq!(receipt.status(), Status::Unconfirmed);
+        assert_eq!(wake.load(Ordering::Acquire), 1);
         assert!(rx.try_recv().is_err());
     }
 

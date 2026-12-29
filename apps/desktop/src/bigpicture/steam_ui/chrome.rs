@@ -576,19 +576,38 @@ fn steam_connection_badge(p: &Painter, layout: &TopBarLayout, text: &str)
     Some((r,galley))
 }
 
-fn paint_steam_connection_reason(p:&Painter,layout:&TopBarLayout,text:&str) {
-    let Some((r,galley))=steam_connection_badge(p,layout,text) else { return; };
+fn paint_steam_connection_reason(p: &Painter, layout: &TopBarLayout, text: &str) -> Option<Rect> {
+    let (r, galley) = steam_connection_badge(p, layout, text)?;
     let p=p.with_clip_rect(r);
     // Only actual transport/radio/voice messages reserve a cell. Preserve
     // their existing warning treatment, never paint a healthy-state badge.
     p.rect_filled(r,primitives::corner_radius(4.0*layout.status_unit),Color32::from_rgb(65,54,34));
     let at=r.center()-galley.size()*0.5;
     p.galley(at,galley,SpPalette::HIGH_EMPHASIS);
+    Some(r)
+}
+
+fn expose_passive_connection_reason(
+    ui: &Ui,
+    painted: Rect,
+    linked: Option<Rect>,
+    text: &str,
+) -> Option<egui::Response> {
+    // Long reasons can be ellipsized even when they are not navigation
+    // actions. Disclose the current full reason on exactly the painted pill,
+    // without a second widget over an existing gate or a new focus action.
+    if !ui.is_enabled() || !ui.is_visible() || linked == Some(painted) {
+        return None;
+    }
+    let rect = visible_header_target(painted, painted, ui.clip_rect())?;
+    let response = ui.interact(rect, Id::unique("bp-header-connection-reason"), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    Some(response.on_hover_text(text))
 }
 
 #[cfg(test)]
 fn paint_steam_connection(p:&Painter,layout:&TopBarLayout,text:&str) {
-    paint_steam_connection_reason(p,layout,text);
+    let _ = paint_steam_connection_reason(p,layout,text);
 }
 
 #[cfg(test)]
@@ -1711,6 +1730,11 @@ fn capsule_rate_detail(phase: CapsulePhase, rate: Option<&str>) -> Option<String
     })
 }
 
+fn capsule_link_label(phase: CapsulePhase, rate_detail: Option<&str>) -> String {
+    let detail = rate_detail.unwrap_or_else(|| capsule_status(phase));
+    format!("{} · {detail}", t!("Downloads"))
+}
+
 /// An inspected capsule may show a rate outside the measured header rail.
 /// This is passive paint, not an Area, response, focus item or second link.
 /// Its geometry cannot increase the capsule width or steal a pointer.
@@ -2357,6 +2381,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut avatar_focused = false;
     let mut voice_focused = None;
     let mut connection_focused = None;
+    let mut connection_link = None;
     let clip = layout.bar_rect.intersect(ui.clip_rect()).intersect(screen);
     let visible = |rect| visible_header_target(rect, layout.bar_rect, clip);
     let link = if interactive {
@@ -2454,6 +2479,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         if register_right && let Some(rect)=contacts.visible(Status::Connection) {
             let hit=bp.focus.item(ui,connection_id,rect,clip,Place::Bar);
             if let Some(response)=&hit.response {
+                connection_link = Some(rect);
                 let label=steam_status.label();
                 response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,label));
                 if contacts.stable(Status::Connection) {
@@ -2505,8 +2531,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
                 && gate.pointer == Some(worker) && contacts.pointer == Some(Status::Download);
             let focused_or_contact = stable && (dl_hit.focused || contact);
             if let Some(response) = &dl_hit.response {
-                let accessible = detail.as_ref().map(|detail| format!("{} · {detail}", t!("Downloads")))
-                    .unwrap_or_else(|| t!("Downloads").to_owned());
+                let accessible = capsule_link_label(phase, detail.as_deref());
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, accessible.clone()));
                 if stable && pointer_inside && (!focused_or_contact || detail.is_none()) {
                     let _ = response.clone().on_hover_text(detail.as_deref().unwrap_or_else(|| capsule_status(phase)));
@@ -2836,10 +2861,14 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             }
         }
     }
-    if !f.app.demo && !suppressed {
-        if let Some(label) = shell_label.as_deref() {
-            paint_steam_connection_reason(&p,&paint_layout,label);
-        }
+    if !f.app.demo && !suppressed
+        && let Some(label) = shell_label.as_deref()
+        && let Some(rect) = paint_steam_connection_reason(&p, &paint_layout, label)
+    {
+        let linked = connection_link.filter(|_| {
+            page == route_page && group == initial_group && bp.page_focus_epoch == visit
+        });
+        let _ = expose_passive_connection_reason(ui, rect, linked, label);
     }
     if let Some(rect) = focus_cell {
         let inset = (paint_layout.status_unit * 2.0).min(rect.width().min(rect.height()) * 0.15);
@@ -3923,6 +3952,13 @@ mod tests {
         let rate = "1.0 Mbps";
         let detail = capsule_rate_detail(CapsulePhase::Network, Some(rate)).unwrap();
         assert!(detail.contains(rate));
+        assert!(capsule_link_label(CapsulePhase::Network, Some(&detail)).ends_with(detail.as_str()));
+        for phase in [CapsulePhase::Network, CapsulePhase::Disk, CapsulePhase::Preparing] {
+            assert_eq!(
+                capsule_link_label(phase, None),
+                format!("{} · {}", t!("Downloads"), capsule_status(phase))
+            );
+        }
         assert!(capsule_rate_detail(CapsulePhase::Network, None).is_none());
         for phase in [CapsulePhase::Preparing, CapsulePhase::Disk, CapsulePhase::Checking,
             CapsulePhase::Finishing, CapsulePhase::Unknown, CapsulePhase::Paused,
@@ -6692,7 +6728,7 @@ mod tests {
                         for icon in [layout.search_rect,layout.wifi_rect,layout.bell_rect,layout.clock_rect,layout.avatar_rect] {
                             assert!(!icon.intersect(badge).is_positive());
                         }
-                        paint_steam_connection_reason(ui.painter(),&layout,label);
+                        let _ = paint_steam_connection_reason(ui.painter(),&layout,label);
                         for group in [covered,SteamHeaderGroup::Hidden] {
                             let hidden_width=header_reason_width(ui.ctx(),group,Some(label),scale);
                             assert!(hidden_width.is_none());
@@ -6710,6 +6746,47 @@ mod tests {
                         if reserved.contains_rect(shape.clip_rect) && !t.galley.job.text.is_empty())));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w52_passive_connection_reason_uses_only_its_painted_pill() {
+        let reason = SteamConnectionStatus::NetworkUnreachable;
+        assert!(!reason.settings_link(true));
+        for (scale, width) in [(1.42, 1353.5), (1.5, 440.0)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 761.5));
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let group = SteamHeaderGroup::for_route(&Page::Tab(Tab::Home));
+                    let layout = re5_header_layout_with_activity(
+                        screen, scale, Re5Left::Icon,
+                        Re5Indicators { download: true, bluetooth: true, battery: true,
+                            avatar: true, ..Default::default() },
+                        false, header_reason_width(ui.ctx(), group, reason.notice(), scale),
+                        Re5Activity { cloud_sync: true, ..Default::default() },
+                    );
+                    let label = reason.label();
+                    let rect = paint_steam_connection_reason(ui.painter(), &layout, label)
+                        .expect("painted current network reason");
+                    assert!(expose_passive_connection_reason(ui, rect, Some(rect), label).is_none());
+                    let response = expose_passive_connection_reason(ui, rect, None, label)
+                        .expect("visible passive reason has full-text disclosure");
+                    assert_eq!(response.rect, rect);
+                    assert_eq!(response.sense, Sense::hover());
+                    assert!(!response.clicked());
+                    let cells = layout.live.unwrap();
+                    for neighbor in [layout.download_rect, layout.bt_rect, Some(layout.wifi_rect),
+                        layout.battery_rect, cells.cloud_sync].into_iter().flatten() {
+                        assert!(!response.rect.intersect(neighbor).is_positive());
+                    }
+                    let clipped = ui.painter().with_clip_rect(Rect::NOTHING);
+                    assert!(paint_steam_connection_reason(&clipped, &layout, label).is_none());
+                },
+            );
+            out.textures_delta.clear();
         }
     }
 

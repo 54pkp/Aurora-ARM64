@@ -2711,13 +2711,47 @@ fn home_friend_roster<'a>(
     roster
 }
 
+// Public Steam CDN image URLs from the current Post only. Use the existing
+// cache-only loader: never navigate, fetch a URL, or read unrelated assets.
+fn feed_cached_image(raw:&str)->Option<String>{
+    if raw.len() > 4096 || raw.trim() != raw || !raw.starts_with("https://") { return None; }
+    let u=crate::links::validate_http_url(raw)?;
+    if u.scheme()!="https"||!u.username().is_empty()||u.password().is_some()||u.port().is_some()
+        ||u.query().is_some()||u.fragment().is_some()||u.path()=="/"
+        ||!matches!(u.host_str(),Some("steamuserimages-a.akamaihd.net"|"images.steamusercontent.com"
+            |"cdn.akamai.steamstatic.com"|"clan.akamai.steamstatic.com"
+            |"shared.akamai.steamstatic.com"|"shared.fastly.steamstatic.com"|"shared.cloudflare.steamstatic.com")){
+        return None;
+    }
+    Some(format!("{}{}",crate::image_cache::CACHED_ART_PREFIX,raw))
+}
+
+// Both the Home controls and reader consume the same bounded attachment set.
+// Never persist cache URIs in the page stack or use a list index as identity.
+fn home_feed_images(event: Id, post: &client::feed::Post) -> Vec<(Id, String)> {
+    let mut seen = std::collections::HashSet::new();
+    post.images.iter().filter(|raw| !raw.trim().is_empty()).take(32)
+        .filter(|raw| seen.insert(raw.as_str()))
+        .filter_map(|raw| Some((Id::unique((event, "image", raw)), feed_cached_image(raw)?)))
+        .collect()
+}
+
+fn home_feed_likes(post: &client::feed::Post) -> Option<String> {
+    let count = post.like_count()?;
+    Some(if matches!(post.kind, client::feed::PostKind::Review) {
+        t!("{n} people found this helpful", n = count).to_string()
+    } else {
+        format!("{} {count}", icons::THUMBS_UP)
+    })
+}
+
 fn ordinary_home_shared_post(post:&client::feed::Post)->bool {
     use client::feed::PostKind::*;
     matches!(post.kind,Status|Screenshot|Artwork|Other)
-        && (!post.title.trim().is_empty()||!post.text.trim().is_empty()||post.file_id!=0
-            ||post.images.iter().any(|image|!image.trim().is_empty()))
         && (post.time!=0||!post.when.trim().is_empty())
-        && (!post.action.trim().is_empty()||!post.title.trim().is_empty()||!post.text.trim().is_empty())
+        && (!post.title.trim().is_empty() || !post.text.trim().is_empty() || post.file_id!=0
+            || post.images.iter().filter(|raw| !raw.trim().is_empty()).take(32)
+                .any(|raw| feed_cached_image(raw).is_some()))
 }
 
 // Identity is the existing event occurrence projection, not a list position
@@ -2763,14 +2797,22 @@ fn home_activity_objects(event: Id, post: &client::feed::Post,reader_allowed:boo
         objects.push(HomeActivityObject { focus_id: Id::unique((event, "file", post.file_id)),
             label, target });
     }
-    let mut seen = std::collections::HashSet::new();
-    for image in post.images.iter().filter(|url| !url.trim().is_empty()) {
-        if seen.insert(image) {
-            // Ordinary shared pictures open their same post, not a generic
-            // URL, guide or Workshop item. Other image kinds stay unchanged.
-            let target=if ordinary{has_reader=true;HomeActivityTarget::Post}else{HomeActivityTarget::Image};
-            objects.push(HomeActivityObject { focus_id: Id::unique((event, "image", image)),
-                label: i18n::tr_dyn("Image"), target });
+    if ordinary {
+        let images = home_feed_images(event, post);
+        let total = images.len();
+        for (index, (focus_id, _)) in images.into_iter().enumerate() {
+            has_reader = true;
+            let mut label = i18n::tr_dyn("Image");
+            if total > 1 { label.push_str(&format!(" {}/{total}", index + 1)); }
+            objects.push(HomeActivityObject { focus_id, label, target: HomeActivityTarget::Post });
+        }
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        for image in post.images.iter().filter(|url| !url.trim().is_empty()).take(32) {
+            if seen.insert(image) {
+                objects.push(HomeActivityObject { focus_id: Id::unique((event, "image", image)),
+                    label: i18n::tr_dyn("Image"), target: HomeActivityTarget::Image });
+            }
         }
     }
     if ordinary&&!has_reader{
@@ -2830,7 +2872,7 @@ fn home_friends_activity(
         let action = post.action.trim();
         let title = post.title.trim();
         let body = post.text.trim();
-        if action.is_empty() && title.is_empty() && body.is_empty() {
+        if action.is_empty() && title.is_empty() && body.is_empty() && !ordinary_home_shared_post(post) {
             return None;
         }
         // A headline/caption or body can repeat the action verbatim; don't
@@ -2849,7 +2891,7 @@ fn home_friends_activity(
             focus_id, author: post.author, date, name: name.to_owned(),
             action: action.to_owned(), title: title.to_owned(), body: body.to_owned(),
             // Counts are mutable metadata, never part of the event or object IDs.
-            comments: post.comment_count(),
+            comments: post.comment_count(), likes: home_feed_likes(post),
             objects: home_activity_objects(focus_id, post,state.launch_epoch!=0&&reader_counts.get(&focus_id)==Some(&1)),
         })
     }).collect();
@@ -2938,6 +2980,45 @@ fn w52_shared_post_reader_revalidates_exact_unique_current_event() {
         assert_eq!(rows[0].comments, expected);
         assert!(rows[0].objects.iter().any(|o| o.target == super::steam_ui::home::HomeActivityTarget::Post));
     }
+    let media = Post {
+        author: 100, time: 1_700_000_000, kind: PostKind::Screenshot,
+        images: vec!["https://images.steamusercontent.com/ugc/1".into(),
+                     "https://images.steamusercontent.com/ugc/1".into(),
+                     "https://example.invalid/unknown".into(),
+                     "https://images.steamusercontent.com/ugc/2".into()],
+        ..Default::default()
+    };
+    let image_event = home_activity_event_id(41, "english", &media);
+    let image_id = Id::unique((image_event, "image", &media.images[3]));
+    for (votes_up, votes_up_reported, expected) in [
+        (7, false, Some(7)), (0, true, Some(0)), (0, false, None), (u32::MAX, true, Some(u32::MAX)),
+    ] {
+        let fresh = load(vec![Post { votes_up, votes_up_reported, ..media.clone() }]);
+        let super::steam_ui::home::HomeFriendActivity::Ready(rows) =
+            home_friends_activity(&fresh, Some(41), "english") else { panic!("image-only activity") };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].focus_id, image_event);
+        assert_eq!(rows[0].objects.len(), 2);
+        assert_eq!(rows[0].objects[1].focus_id, image_id);
+        assert!(rows[0].objects[1].label.ends_with("2/2"));
+        assert_eq!(rows[0].likes, expected.map(|n| format!("{} {n}", icons::THUMBS_UP)));
+        assert!(current_home_shared_post(&fresh, 41, 3, "english", image_event).is_some());
+        assert!(current_home_shared_post(&fresh, 41, 4, "english", image_event).is_none());
+    }
+    let mut changed = media.clone();
+    changed.images.pop();
+    assert!(current_home_shared_post(&load(vec![changed]), 41, 3, "english", image_event).is_none());
+    assert_eq!(home_feed_likes(&Post { kind: PostKind::Review, votes_up_reported: true, ..Default::default() }),
+        Some(t!("{n} people found this helpful", n = 0).to_string()));
+    let mut empty = media.clone();
+    empty.images = vec!["https://example.invalid/non-steam".into()];
+    assert!(!ordinary_home_shared_post(&empty));
+    empty.images.clear();
+    empty.file_id = 123;
+    assert!(ordinary_home_shared_post(&empty));
+    assert_eq!(home_activity_objects(image_event, &empty, true)[0].target, super::steam_ui::home::HomeActivityTarget::Post);
+    let many = Post { images: (0..40).map(|n| format!("https://images.steamusercontent.com/ugc/{n}")).collect(), ..media };
+    assert_eq!(home_activity_objects(image_event, &many, true).len(), 32);
     let duplicate=load(vec![post.clone(),post.clone()]);
     assert!(current_home_shared_post(&duplicate,41,3,"english",event).is_none());
     let deleted=load(vec![]);
@@ -23956,7 +24037,14 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let wheel = if ui.rect_contains_pointer(area) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
     let nudge = std::mem::take(&mut bp.chat_nudge);
     let mut follow = bp.chat_follow;
+    let prepend = chat_history::restore_prepend(bp, ui, f, target, area,
+        follow || wheel != 0.0 || nudge != 0.0);
     let sc = bp.scroller(&key);
+    if let Some(offset) = prepend {
+        sc.pos = offset;
+        sc.target = offset;
+        follow = false;
+    }
     if wheel != 0.0 {
         sc.target -= wheel;
         follow = false;
@@ -23978,6 +24066,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let edges = (sc.target <= 0.5, sc.target >= max - 0.5);
     bp.chat_follow = follow;
     bp.chat_edges = edges;
+    chat_history::record_prepend(bp, ui, f, target, area, pos, follow && max > 1.0);
     // The scroll target may reach the bottom before the animated viewport does.
     let visible = connected && !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
         && f.app.state.phase == client::state::Phase::LoggedIn;

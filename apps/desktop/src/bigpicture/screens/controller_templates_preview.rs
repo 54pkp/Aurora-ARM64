@@ -54,6 +54,28 @@ enum Screen { List, Preview(ControllerTemplateId) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Intent { Preview(ControllerTemplateId), Back }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewKind { BuiltIn, Unavailable }
+
+impl PreviewKind {
+    fn of(template: ControllerTemplateId) -> Self {
+        // The native-default entry defers to the game. The catalog does not
+        // prove that an official or current layout exists for this AppID.
+        if template == ControllerTemplateId::OfficialGameDefault {
+            Self::Unavailable
+        } else {
+            Self::BuiltIn
+        }
+    }
+
+    fn badge(self) -> &'static str {
+        match self {
+            Self::BuiltIn => t!("Read-only"),
+            Self::Unavailable => t!("Unavailable"),
+        }
+    }
+}
+
 struct Active {
     origin: Origin,
     screen: Screen,
@@ -237,7 +259,26 @@ pub(in crate::bigpicture) fn capture(
         update(bp, Intent::Back);
         presses.clear();
     } else {
-        presses.retain(|(press, _)| matches!(press, Press::A | Press::Move(Dir::Up | Dir::Down) | Press::Scroll(_)));
+        let preview = bp.settings.controller_templates.active.as_ref()
+            .is_some_and(|active| matches!(active.screen, Screen::Preview(_)));
+        if preview {
+            // Preview details are text, not buttons. Use the existing page
+            // scroller for direction keys rather than invent focus targets.
+            for (press, _) in presses.iter_mut() {
+                match *press {
+                    Press::Move(Dir::Up) => *press = Press::Scroll(-1),
+                    Press::Move(Dir::Down) => *press = Press::Scroll(1),
+                    _ => {}
+                }
+            }
+        }
+        let scrolling = preview && presses.iter().any(|(press, _)| matches!(press, Press::Scroll(_)));
+        presses.retain(|(press, _)| match press {
+            // A concurrent scroll is not a deliberate confirmation of Back.
+            Press::A => !scrolling,
+            Press::Move(Dir::Up | Dir::Down) | Press::Scroll(_) => true,
+            _ => false,
+        });
     }
     true
 }
@@ -312,13 +353,9 @@ fn binding_detail(binding: &InputBinding) -> String {
 
 fn preview_lines(template: ControllerTemplateId, game: AppId) -> Vec<String> {
     let title = format!("{} · #{}", i18n::tr(template.name_en()), game);
-    let mut lines = vec![title, i18n::tr(template.description_en()).to_owned()];
-    if template == ControllerTemplateId::OfficialGameDefault {
-        // The catalog's native-default placeholder defers to the game.
-        // Its generic binding modes/false flags cannot prove an actual
-        // developer layout or an installed/current mapping.
-        lines.push(t!("Unavailable").to_owned());
-    } else {
+    let kind = PreviewKind::of(template);
+    let mut lines = vec![title, i18n::tr(template.description_en()).to_owned(), kind.badge().to_owned()];
+    if kind == PreviewKind::BuiltIn {
         let data = template.template();
         lines.push(format!("{}: {}", t!("Gyro"), if data.gyro_enabled { t!("On") } else { t!("Off") }));
         lines.push(format!("{}: {}", t!("Nintendo ABXY"), if data.nintendo_face_swap { t!("On") } else { t!("Off") }));
@@ -356,7 +393,15 @@ fn template_option(
     let line_gap = if note_g.is_some() { 2.0 * s } else { 0.0 };
     let content_h = title_g.size().y + line_gap + note_g.as_ref().map_or(0.0, |g| g.size().y);
     let normal_h = (53.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    // At narrow widths our adaptive padding is smaller than the shared row's
+    // fixed padding. Only use the single-line painter if the text also fits
+    // the space that painter actually allocates.
+    let shared_pad = 14.0 * s;
+    let shared_icon = icon.size().x.min(((width - 2.0 * shared_pad) * 0.45).max(1.0));
+    let shared_label_w = width - 2.0 * shared_pad - shared_icon - 12.0 * s;
     if title_g.rows.len() <= 1 && note_g.as_ref().is_none_or(|g| g.rows.len() <= 1)
+        && title_g.size().x <= shared_label_w
+        && note_g.as_ref().is_none_or(|g| g.size().x <= shared_label_w)
         && content_h <= normal_h
     {
         let rect = Rect::from_min_size(pos2(left, top), vec2(width, normal_h));
@@ -423,8 +468,18 @@ fn draw(
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
     let hit_clip = if armed && clip.is_positive() { clip } else { Rect::NOTHING };
-    let p = ui.painter().with_clip_rect(clip);
     let Some((left, width)) = preview_column(left, width, clip) else { return Some(0.0) };
+    let back_h = (53.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let footer_h = back_h + 12.0 * s;
+    // The detail pane has just one action. Keep it fully visible while the
+    // body scrolls; the list retains its original inline Back and focus order.
+    let fixed_back = matches!(screen, Screen::Preview(_)) && clip.height() >= footer_h + 24.0 * s;
+    let body_clip = if fixed_back {
+        Rect::from_min_max(clip.min, pos2(clip.right(), clip.bottom() - footer_h))
+    } else {
+        clip
+    };
+    let p = ui.painter().with_clip_rect(body_clip);
     let mut y = top + 12.0 * s;
     let mut put = |label: &str, font| {
         let drawn = paint::wrapped(&p, pos2(left, y), label, font, text_color, width, usize::MAX);
@@ -432,22 +487,19 @@ fn draw(
     };
     put(t!("Templates"), w::font_bold(34.0 * s));
     put(t!("Preview only. No layout is read or changed."), w::font(18.0 * s));
-    let stepped = 59.0 * s;
-    let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, stepped - 6.0 * s));
-    let back_row = row(y);
+    let back_y = if fixed_back { clip.bottom() - back_h - 6.0 * s } else { y };
+    let back_row = Rect::from_min_size(pos2(left, back_y), vec2(width, back_h));
     let back = primitives::sp_row_action(ui, &mut bp.focus, back_id(game, screen), back_row,
         hit_clip, t!("Back"), None, Some(icons::CARET_LEFT), false, s);
-    y += stepped;
+    if !fixed_back { y += back_h + 6.0 * s; }
     let mut picked = (armed && !bp.focus.moved && back.activated && hit_clip.contains_rect(back_row))
         .then_some(Intent::Back);
     match screen {
         Screen::List => for option in ControllerTemplateId::ALL {
             let title = i18n::tr(option.name_en());
-            // "Official Game Default" is a policy placeholder, not a
-            // downloaded or verified layout. Do not mark it as installed.
-            let note = (option == ControllerTemplateId::OfficialGameDefault).then(|| t!("Unavailable"));
+            let badge = PreviewKind::of(option).badge();
             let (rect, activated) = template_option(bp,ui,template_id(game,option),left,y,width,
-                hit_clip,title,note,s);
+                hit_clip,title,Some(badge),s);
             y = rect.bottom() + 6.0*s;
             if armed && !bp.focus.moved && activated && hit_clip.contains_rect(rect) && picked.is_none() {
                 picked = Some(Intent::Preview(option));
@@ -461,17 +513,13 @@ fn draw(
                 job.wrap.break_anywhere = true;
                 let galley = p.layout_job(job);
                 let rect = paint::line_galley(&p, pos2(left, y), egui::Align2::LEFT_TOP, line, galley, text_color);
-                let info = Rect::from_min_max(pos2(left, y), pos2(left + width, rect.bottom() + 8.0 * s));
-                // Passive details register scroll geometry only; never a
-                // pointer button or a misleading Select/Apply target.
-                bp.focus.item(ui, Id::unique(("bp-controller-template-detail", game, template.as_str(), index)),
-                    info, Rect::NOTHING, Place::Page);
-                y = info.bottom();
+                y = rect.bottom() + 8.0 * s;
             }
         }
     }
     if let Some(intent) = picked { update(bp, intent); }
-    Some((y - top).max(0.0) + 24.0 * s)
+    let scroll_reserve = if fixed_back { footer_h } else { 0.0 };
+    Some((y - top).max(0.0) + 24.0 * s + scroll_reserve)
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, game: AppId) -> Option<f32> {
@@ -620,9 +668,10 @@ mod tests {
         for template in ControllerTemplateId::ALL.into_iter().filter(|id| *id != default) {
             let data = template.template();
             let lines = preview_lines(template, game);
-            assert_eq!(lines.len(), 4 + data.bindings.len());
+            assert_eq!(lines.len(), 5 + data.bindings.len());
             assert_eq!(lines[1], i18n::tr(template.description_en()));
-            for (line, binding) in lines[4..].iter().zip(data.bindings.iter()) {
+            assert_eq!(lines[2], t!("Read-only"));
+            for (line, binding) in lines[5..].iter().zip(data.bindings.iter()) {
                 assert_eq!(*line, binding_detail(binding));
             }
         }
@@ -674,6 +723,7 @@ mod tests {
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
         });
         assert!(ControllerTemplateId::ALL.iter().all(|template| has_text(&shapes, template.name("en"))));
+        assert!(has_text(&shapes, t!("Read-only")) && has_text(&shapes, t!("Unavailable")));
         assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::Preview(option));
         assert_eq!(get_scroll(&mut bp), (0.0, 0.0));
         let shapes = frame_input(&ctx, vec![enter_edge(false)], |ui| {
@@ -711,6 +761,69 @@ mod tests {
         assert_eq!(get_scroll(&mut bp), (29., 51.));
         frame(&ctx, |_| bp.back(2.0)); // separate deliberate gesture/frame
         assert_eq!(bp.page(), Page::Game(current.game));
+    }
+
+    #[test]
+    fn w52_scrolled_template_back_is_the_only_action_at_150_percent() {
+        let ctx = Context::default();
+        let current = origin(54321);
+        let mut bp = virtual_controller(&ctx, current.game);
+        let template = ControllerTemplateId::NintendoFaceLayout;
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        frame(&ctx, |_| {
+            set_scroll(&mut bp, (13., 37.));
+            assert!(update(&mut bp, Intent::Preview(template)));
+        });
+        let small = Rect::from_min_size(pos2(10., 10.), vec2(405., 330.));
+        let back = back_id(current.game, Screen::Preview(template));
+        frame(&ctx, |ui| {
+            let mut direction = vec![(Press::Move(Dir::Down), false), (Press::A, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut direction, true));
+            assert_eq!(direction, [(Press::Scroll(1), false)]);
+            bp.focus.begin(ui, None, false);
+            let extent = draw(&mut bp, ui, Some(&current), small, 30., -280., 360., 1.5,
+                egui::Color32::WHITE).unwrap();
+            assert!(extent > small.height());
+            let (rect, _) = bp.focus.focused().expect("visible Back");
+            assert!(small.intersect(ui.clip_rect()).contains_rect(rect));
+            assert!(bp.focus.exists(back));
+            assert!(!bp.focus.exists(Id::unique(("bp-controller-template-detail",
+                current.game, template.as_str(), 0usize))));
+        });
+        frame_input(&ctx, vec![enter_edge(true)], |ui| {
+            bp.focus.begin(ui, None, frame_confirm(ui, true));
+            assert!(draw(&mut bp, ui, Some(&current), small, 30., -280., 360., 1.5,
+                egui::Color32::WHITE).is_some());
+            assert!(handle_direct_back(&mut bp), "same-frame Back cannot leave this returned list");
+            assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
+        });
+        assert_eq!(bp.focus.current, Some(template_id(current.game, template)));
+        assert_eq!(get_scroll(&mut bp), (13., 37.));
+    }
+
+    #[test]
+    fn w52_unavailable_default_still_has_back_offline_but_no_layout_or_apply() {
+        let ctx = Context::default();
+        let current = Origin { actor_login: 0, online: false, ..origin(54321) };
+        let mut bp = virtual_controller(&ctx, current.game);
+        let template = ControllerTemplateId::OfficialGameDefault;
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        frame(&ctx, |_| assert!(update(&mut bp, Intent::Preview(template))));
+        let shapes = frame(&ctx, |ui| {
+            bp.focus.begin(ui, None, false);
+            assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1.,
+                egui::Color32::WHITE).is_some());
+            assert!(bp.focus.exists(back_id(current.game, Screen::Preview(template))));
+        });
+        assert!(has_text(&shapes, t!("Unavailable")) && has_text(&shapes, t!("Back")));
+        assert!(!has_text(&shapes, "Apply") && !has_text(&shapes, "Nintendo ABXY"));
+        frame(&ctx, |ui| {
+            let mut input = vec![(Press::B, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut input, true));
+            assert!(input.is_empty());
+            assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
+        });
+        assert_eq!(bp.focus.current, Some(template_id(current.game, template)));
     }
 
     #[test]
@@ -784,6 +897,7 @@ mod tests {
             Origin { owner: first.owner + 1, ..first.clone() },
             Origin { ui_login: first.ui_login + 1, ..first.clone() },
             Origin { actor_login: first.actor_login + 1, ..first.clone() },
+            Origin { actor_login: 0, online: false, ..first.clone() },
             Origin { game: first.game + 1, ..first.clone() },
             { wake(crate::odin_resume::Action::Resume); Origin { wake: Some(source.stamp()), ..first.clone() } },
         ] {

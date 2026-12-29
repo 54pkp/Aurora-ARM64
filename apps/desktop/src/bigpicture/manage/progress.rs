@@ -68,6 +68,24 @@ fn is_active_download(d: &DownloadStatus) -> bool {
     )
 }
 
+/// The queue/held row or a worker can take ownership before the new job's
+/// first progress tick. A verification is independent of the download queue.
+pub(super) fn current_download(
+    download: Option<&DownloadStatus>,
+    queued: bool,
+    held: bool,
+    worker: bool,
+) -> Option<&DownloadStatus> {
+    download.filter(|status| {
+        status.verifying()
+            || if queued || held {
+                worker && is_active_download(status)
+            } else {
+                !worker || is_active_download(status)
+            }
+    })
+}
+
 pub(super) fn lifecycle_from_status(
     download: Option<&DownloadStatus>,
     queued: bool,
@@ -268,12 +286,28 @@ impl Summary {
     }
 }
 
-// Downloads are keyed by AppId. Never label a different copy's bytes as local.
-fn other_copy<'a>(
-    selected: &std::path::Path,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptLocation<'a> {
+    CurrentOrAppWide,
+    Other(&'a std::path::Path),
+    Unknown,
+}
+
+// Downloads are keyed by AppId. With an exact copy selected, a receipt
+// without its destination is not proof that the bytes belong to that copy.
+fn receipt_location<'a>(
+    selected: Option<&std::path::Path>,
+    selection_unavailable: bool,
     target: Option<&'a std::path::Path>,
-) -> Option<&'a std::path::Path> {
-    target.filter(|path| *path != selected)
+) -> ReceiptLocation<'a> {
+    if selected.is_none() && !selection_unavailable {
+        return ReceiptLocation::CurrentOrAppWide;
+    }
+    match target {
+        Some(target) if Some(target) == selected => ReceiptLocation::CurrentOrAppWide,
+        Some(target) => ReceiptLocation::Other(target),
+        None => ReceiptLocation::Unknown,
+    }
 }
 
 // A worker can own the app after dequeue but before its first progress event.
@@ -295,6 +329,7 @@ fn can_act_in(
 ) -> bool {
     ui.is_enabled()
         && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard()
         && !bp.focus.moved
         && !f.app.exiting
         && bp.page() == page
@@ -347,8 +382,7 @@ fn storage_row_from(
         bp, ui, f, key, rect, icons::DRIVES, t!("Open storage settings"), "", false, false,
     );
     *y = rect.bottom() + 14.0 * f.s;
-    if !hit.activated || !can_act_in(bp, ui, f, page)
-        || (install && (!rect.is_positive() || !ui.clip_rect().intersect(f.view).contains_rect(rect)))
+    if !hit.activated || !can_act_in(bp, ui, f, page) || !recovery_row_visible(ui, f, rect)
     {
         return false;
     }
@@ -477,6 +511,33 @@ fn transfer_status_galley(p: &egui::Painter, text: &str, font: egui::FontId, wid
     p.layout_job(job)
 }
 
+fn recovery_row_visible(ui: &egui::Ui, f: &super::Frame, rect: egui::Rect) -> bool {
+    rect.is_positive() && ui.clip_rect().intersect(f.view).contains_rect(rect)
+}
+
+pub(super) fn downloads_recovery_id(
+    owner: model::SteamId,
+    epoch: u64,
+    id: model::AppId,
+) -> egui::Id {
+    egui::Id::unique(("bp-manage-downloads", owner, epoch, id))
+}
+
+fn open_downloads_recovery(bp: &mut super::BigPicture, now: f64) -> bool {
+    use super::super::{Page, Tab, tab_id};
+
+    let depth = bp.stack.len();
+    // A nested visit preserves the exact parent and resets old action
+    // geometry. Enter without inheriting any remembered transfer action.
+    bp.focus.pause_frame();
+    bp.open(Page::Tab(Tab::Downloads), now);
+    if bp.stack.len() <= depth || bp.page() != Page::Tab(Tab::Downloads) {
+        return false;
+    }
+    bp.focus.current = Some(tab_id(Tab::Downloads));
+    true
+}
+
 /// Return true when opening a review or leaving Manage so the old page stops registering actions.
 pub(super) fn show(
     bp: &mut super::BigPicture,
@@ -486,19 +547,18 @@ pub(super) fn show(
     y: &mut f32,
     width: f32,
 ) -> bool {
-    use super::super::{Tab, tab_id};
     use super::{icons, paint, w};
-    use egui::{Id, Rect, pos2, vec2};
+    use egui::{Rect, pos2, vec2};
     use i18n::t;
 
     let state = &f.app.state;
-    let download = state.downloads.get(&id);
     let held = state.held.rows.iter().find(|row| row.request.app_id == id);
     let storage = Summary::storage(state, id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let scoped_move = accepted_move(state, id);
     let queue_index = state.download_queue.iter().position(|app| *app == id);
-    let worker = worker_active(state, id);
+    let worker = crate::builtin::downloads::held_ui::worker_active(state, id);
+    let download = current_download(state.downloads.get(&id), queue_index.is_some(), held.is_some(), worker);
     let lifecycle = observe_lifecycle(ui.ctx(), state.steam_id, id, download, queue_index.is_some(), worker);
     let summary = Summary::read(
         storage,
@@ -515,6 +575,27 @@ pub(super) fn show(
         return false;
     };
 
+    let selected_copy = bp.installation(f.app, id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let missing_choice = bp.slot.active(id) && selected_copy.is_none();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let missing_choice = false;
+    let location = match summary {
+        Summary::Transfer(..) | Summary::Incomplete => receipt_location(
+            selected_copy.map(|game| game.install_dir.as_path()),
+            missing_choice,
+            download.and_then(|status| status.install_dir.as_deref()),
+        ),
+        Summary::Paused | Summary::PausedFailure | Summary::Waiting | Summary::Review | Summary::Unverified => {
+            receipt_location(
+                selected_copy.map(|game| game.library.as_path()),
+                missing_choice,
+                held.filter(|row| row.request.target.is_some()).map(|row| row.request.library.as_path()),
+            )
+        }
+        _ => ReceiptLocation::CurrentOrAppWide,
+    };
+    let same_copy = location == ReceiptLocation::CurrentOrAppWide;
     let mut text = match summary {
         Summary::BackingUp(_) => t!("Backing up game files…").to_owned(),
         Summary::Restoring(_) => t!("Restoring game files…").to_owned(),
@@ -552,6 +633,15 @@ pub(super) fn show(
             .map(crate::builtin::downloads::held_ui::failure_detail)
             .unwrap_or_else(|| t!("The last download did not finish.").to_owned()),
     };
+    match location {
+        ReceiptLocation::CurrentOrAppWide => {}
+        ReceiptLocation::Other(path) => {
+            text = t!("Another installation has a task in Downloads: {path}", path = path.display());
+        }
+        ReceiptLocation::Unknown => {
+            text = t!("Open Downloads to check which installation this task belongs to.").to_owned();
+        }
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(snapshot) = scoped_move {
         let ticket = &snapshot.ticket;
@@ -565,28 +655,16 @@ pub(super) fn show(
             let result = move_status_for_copy(label, ticket.source_path(), destination);
             if matches!(summary, Summary::MoveTerminal(..)) {
                 text = result;
-            } else if matches!(summary, Summary::Incomplete) {
+            } else if matches!(summary, Summary::Incomplete) && same_copy {
                 // A retained failure belongs to Downloads, not the newer or
                 // separately scoped Move receipt. Keep both reasons visible.
                 text = format!("{result}\n{}\n{text}", t!("The last download did not finish."));
             }
         }
     }
-    if let Some(game) = bp.installation(f.app, id) {
-        let target = match summary {
-            Summary::Transfer(..) | Summary::Incomplete =>
-                other_copy(&game.install_dir, download.and_then(|d| d.install_dir.as_deref())),
-            Summary::Paused | Summary::PausedFailure | Summary::Waiting | Summary::Review =>
-                other_copy(&game.library, held.filter(|r| r.request.target.is_some()).map(|r| r.request.library.as_path())),
-            _ => None,
-        };
-        if let Some(path) = target {
-            text.push_str(&format!("  ·  {}", path.display()));
-        }
-    }
     let s = f.s;
     let left = f.view.left() + f.pad;
-    let show_bar = storage.is_some() || lifecycle.shows_progress_bar();
+    let show_bar = same_copy && (storage.is_some() || lifecycle.shows_progress_bar());
     let bytes = show_bar.then(|| summary.bytes()).flatten();
     let fraction = show_bar.then(|| summary.progress_fraction()).flatten();
     if let Some((done, total)) = bytes {
@@ -637,7 +715,7 @@ pub(super) fn show(
         bp,
         ui,
         f,
-        Id::unique(("bp-manage-downloads", id)),
+        downloads_recovery_id(state.steam_id, state.launch_epoch, id),
         row,
         icons::DOWNLOAD,
         t!("Open Downloads"),
@@ -646,11 +724,9 @@ pub(super) fn show(
         false,
     );
     *y = row.bottom() + 14.0 * s;
-    if hit.activated && can_act(bp, ui, f, id) {
-        // Do not let a second A land on Cancel, Remove or a remembered Resume.
-        bp.focus.pause_frame();
-        bp.switch_tab(Tab::Downloads, f.now, true);
-        bp.focus.current = Some(tab_id(Tab::Downloads));
+    if hit.activated && can_act(bp, ui, f, id) && recovery_row_visible(ui, f, row)
+        && open_downloads_recovery(bp, f.now)
+    {
         return true;
     }
     let reason = held.filter(|_| matches!(summary, Summary::Review | Summary::PausedFailure))
@@ -659,6 +735,8 @@ pub(super) fn show(
         d.phase, DownloadPhase::Preparing | DownloadPhase::Checking | DownloadPhase::Downloading
     ))
         && state.held.paused.is_some_and(|(app, _)| app == id);
+    // Storage is a navigation-only escape for a real drive issue, even if
+    // the affected copy disappeared while paused.
     needs_storage(reason, paused_on_drive) && storage_row(bp, ui, f, id, y, width)
 }
 
@@ -837,11 +915,75 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn transfer_identifies_the_other_copy_after_switching() {
-    let sd = std::path::Path::new("/sd/common/Game");
-    let internal = std::path::Path::new("/internal/common/Game");
-    assert_eq!(other_copy(sd, Some(internal)), Some(internal));
-    assert_eq!(other_copy(internal, Some(internal)), None);
+fn w52_move_queue_receipt_only_belongs_to_the_exact_selected_copy() {
+    let sd = std::path::Path::new("/fixture/sd/steamapps/common/Game");
+    let internal = std::path::Path::new("/fixture/internal/steamapps/common/Game");
+    assert_eq!(receipt_location(Some(sd), false, Some(internal)), ReceiptLocation::Other(internal));
+    assert_eq!(receipt_location(Some(internal), false, Some(internal)), ReceiptLocation::CurrentOrAppWide);
+    assert_eq!(receipt_location(Some(sd), false, None), ReceiptLocation::Unknown);
+    assert_eq!(receipt_location(None, true, Some(internal)), ReceiptLocation::Other(internal));
+    assert_eq!(receipt_location(None, true, None), ReceiptLocation::Unknown);
+    assert_eq!(receipt_location(None, false, None), ReceiptLocation::CurrentOrAppWide);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_queue_ignores_retired_results_before_the_first_worker_tick() {
+    for phase in [DownloadPhase::Failed, DownloadPhase::Done, DownloadPhase::Queued] {
+        let old = DownloadStatus {
+            phase,
+            downloaded: 9,
+            download_total: 10,
+            error: Some("old fixture".into()),
+            ..Default::default()
+        };
+        for (queued, held, worker) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let download = current_download(Some(&old), queued, held, worker);
+            assert!(download.is_none());
+            assert_eq!(
+                lifecycle_from_status(download, queued || held, worker),
+                if worker { TransferLifecycle::Active } else { TransferLifecycle::Queued }
+            );
+        }
+    }
+
+    let mut active = DownloadStatus {
+        phase: DownloadPhase::Downloading,
+        paused: true,
+        ..Default::default()
+    };
+    assert!(current_download(Some(&active), true, false, false).is_none());
+    assert!(current_download(Some(&active), false, true, false).is_none());
+    assert_eq!(
+        lifecycle_from_status(current_download(Some(&active), false, false, true), false, true),
+        TransferLifecycle::Paused
+    );
+    active.phase = DownloadPhase::Verifying;
+    assert!(current_download(Some(&active), true, true, false).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_queue_downloads_back_restores_the_exact_manage_origin() {
+    use crate::bigpicture::{BigPicture, Page, Tab, tab_id};
+    let id = 72;
+    let mut bp = BigPicture { active: true, ..Default::default() };
+    bp.tab = Tab::Library;
+    bp.open(Page::Game(id), 1.0);
+    bp.open(Page::GameManage(id), 2.0);
+    let opener = downloads_recovery_id(8, 4, id);
+    bp.focus.current = Some(opener);
+
+    assert!(open_downloads_recovery(&mut bp, 3.0));
+    assert_eq!(bp.page(), Page::Tab(Tab::Downloads));
+    assert_eq!(bp.focus.current, Some(tab_id(Tab::Downloads)));
+    assert_eq!(bp.stack.len(), 3);
+
+    bp.back(4.0);
+    assert_eq!(bp.page(), Page::GameManage(id));
+    assert_eq!(bp.focus.current, Some(opener));
+    bp.back(5.0);
+    assert_eq!(bp.page(), Page::Game(id));
 }
 
 #[cfg(test)]

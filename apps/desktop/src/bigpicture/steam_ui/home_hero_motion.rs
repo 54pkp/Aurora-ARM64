@@ -114,6 +114,9 @@ struct Scene {
     // the slow push; newly ready art always enters from its first frame.
     focused_at: f64,
     focus_away_at: Option<f64>,
+    // An offscreen selection reversal cannot consume the clip's new clock
+    // anchor. Retire this marker only when that scene actually presents.
+    clip_reanchor: bool,
     active: Option<Art>,
     inactive: Option<Art>,
     transition_at: f64,
@@ -348,6 +351,7 @@ impl Scene {
         if self.active.as_ref().is_some_and(|art| art.app == id) {
             if let Some(away) = self.focus_away_at.take() {
                 self.focused_at += (now - away).max(0.0);
+                self.clip_reanchor = true;
             }
         } else if self.active.is_some() {
             self.focus_away_at.get_or_insert(now);
@@ -400,13 +404,19 @@ impl Scene {
         if !moving {
             return custom::Paint::Still;
         }
-        let continuing = self.active.as_ref().is_some_and(|a| a.app == app);
-        let elapsed = if continuing {
+        let same_layer = self.active.as_ref().is_some_and(|a| a.app == app);
+        let entering = !same_layer && self.active.is_some();
+        let invisible = same_layer && self.inactive.is_some()
+            && switch_layers(now - self.transition_at, self.transition_direction).0.alpha * 255.0 < 0.5;
+        if entering || invisible {
+            return custom::Paint::EntryPoster;
+        }
+        let elapsed = if same_layer {
             self.active_elapsed(now).min(2.0 * PERIOD)
         } else {
             0.0
         };
-        custom::Paint::Follow { elapsed, continuing }
+        custom::Paint::Follow { elapsed, continuing: same_layer && !self.clip_reanchor }
     }
 
     fn custom_keep(&self) -> [Option<AppId>; 2] {
@@ -530,12 +540,14 @@ impl Scene {
                 self.focus_away_at = None;
             }
             self.active = Some(next);
+            self.clip_reanchor = false;
         } else if !pending {
             // A real miss still clears. Pending input cannot blank the
             // resident image before valid replacement art is ready.
             self.active = None;
             self.inactive = None;
             self.focus_away_at = None;
+            self.clip_reanchor = false;
         }
     }
 }
@@ -763,6 +775,7 @@ pub(super) fn paint(
     } else if moving && !scene.sampled_motion && scene.active.as_ref().is_some_and(|art| art.app == app) {
         scene.focused_at = now;
         scene.focus_away_at = None;
+        scene.clip_reanchor = true;
     }
     // When reversing to the outgoing game, its last still can already be
     // the right source for the new viewport. Keep it as a one-pass lookup

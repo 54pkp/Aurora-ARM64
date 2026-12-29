@@ -261,7 +261,7 @@ fn showing_notification_page(bp: &BigPicture) -> bool {
 
 fn current_lease(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Lease> {
     let s = &f.app.state;
-    (showing_notification_page(bp) && bp.is_steam_skin() && !f.app.demo && !f.app.exiting
+    (showing_notification_page(bp) && bp.is_steam_skin() && !bp.in_game() && !f.app.demo && !f.app.exiting
         && s.phase == client::state::Phase::LoggedIn && s.online() && s.account != "demo"
         && s.steam_id != 0 && s.launch_epoch != 0)
         .then_some(Lease {
@@ -391,7 +391,9 @@ fn info(label: &'static str, value: &'static str) -> Row {
 fn activation_is_current(expected: Lease, bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
     !ctx.will_discard() && ctx.current_pass_index() == 0
         && crate::bigpicture::handoff::focused(ctx)
-        && !settings_dropdown_open(bp) && !bp.settings.steam_theme_nav.is_open()
+        && listed_dropdown_root(bp) && !settings_dropdown_open(bp)
+        && !settings_dropdown_closed_this_frame(bp, ctx) && !bp.settings.steam_theme_nav.is_open()
+        && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
         && current_lease(bp, f, ctx) == Some(expected)
 }
 

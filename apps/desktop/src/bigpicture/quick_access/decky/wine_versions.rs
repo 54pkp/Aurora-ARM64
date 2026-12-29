@@ -125,6 +125,13 @@ impl WriteNotice {
     }
 }
 
+// A picker row's identity, not its index in the next version list.
+enum ReadFocus {
+    Refresh,
+    Clear,
+    Version { host: String, version: String },
+}
+
 #[derive(Default)]
 pub(super) struct Picker {
     target: Option<Target>,
@@ -140,6 +147,7 @@ pub(super) struct Picker {
     generation: u64,
     return_pending: bool,
     focus_body: bool,
+    read_focus: Option<ReadFocus>,
 }
 
 fn allowed(
@@ -234,6 +242,7 @@ impl Picker {
     fn begin_read(&mut self, pending: PendingRead) {
         self.generation = self.generation.wrapping_add(1);
         self.focus_body = true;
+        self.read_focus = None;
         self.snapshot = None;
         self.read_failed = false;
         // A fresh read cannot prove what happened to the previous write.
@@ -263,13 +272,52 @@ impl Picker {
         None
     }
 
-    fn refresh(&mut self, f: &mut Frame<'_>, ctx: &egui::Context, app: u32) {
+    fn resolved_read_focus(
+        &self,
+        app: u32,
+        wanted: &ReadFocus,
+        host: Option<&str>,
+        versions: &[String],
+        current: Option<&str>,
+    ) -> Id {
+        match wanted {
+            ReadFocus::Clear if current.is_some() => self.row_id("wine-version-clear").with(app),
+            ReadFocus::Version { host: old_host, version }
+                if self.custom_wrapper == Some(false)
+                    && host == Some(old_host.as_str())
+                    && !old_host.is_empty()
+                    && !version.is_empty()
+                    && versions.iter().any(|candidate| candidate == version) =>
+            {
+                self.row_id("wine-version-select").with((app, version.as_str()))
+            }
+            _ => self.row_id("wine-version-refresh"),
+        }
+    }
+
+    fn take_read_focus(&mut self, app: u32) -> Option<Id> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let wanted = self.read_focus.take()?;
+        Some(match self.snapshot.as_ref() {
+            Some(snap) => self.resolved_read_focus(
+                app, &wanted, snap.host.as_deref(), &snap.available, snap.current.as_deref(),
+            ),
+            None => self.row_id("wine-version-refresh"),
+        })
+    }
+
+    fn refresh(
+        &mut self, f: &mut Frame<'_>, ctx: &egui::Context, app: u32, wanted: Option<ReadFocus>,
+    ) {
         self.custom_wrapper = self.target.as_ref().and_then(|target| custom_wrapper(f, target));
         let (tx, rx) = mpsc::channel();
         self.begin_read(PendingRead {
             rx,
             started: Instant::now(),
         });
+        self.read_focus = wanted;
         let ctx = ctx.clone();
         let _reader = f.app._rt.spawn_blocking(move || {
             if tx.send(wine_version_snapshot(app)).is_ok() {
@@ -324,12 +372,19 @@ impl Picker {
             }
             self.entry = P08Entry::default();
             self.open = true;
-            self.refresh(f, rows.ui.ctx(), app);
+            self.refresh(f, rows.ui.ctx(), app, None);
             rows.ui.ctx().request_repaint();
             return true;
         }
         let back_id = self.row_id("decky-back");
-        if std::mem::take(&mut self.focus_body) {
+        let wait = self.poll_read(Instant::now());
+        if let Some(id) = self.take_read_focus(app) {
+            self.focus_body = false;
+            // A press queued while the old list was visible or the new one
+            // was loading cannot activate a row on the restoration frame.
+            rows.focus.take_press();
+            rows.focus.redirect_direction(id);
+        } else if std::mem::take(&mut self.focus_body) {
             rows.focus.take_press();
             rows.focus.redirect_direction(back_id);
         }
@@ -340,7 +395,6 @@ impl Picker {
         }
         rows.heading(t!("Wine version"));
         rows.note(&name);
-        let wait = self.poll_read(Instant::now());
         if let Some(notice) = self.write_notice {
             rows.note(notice.text());
         }
@@ -359,7 +413,7 @@ impl Picker {
             "",
             false,
         ) {
-            self.refresh(f, rows.ui.ctx(), app);
+            self.refresh(f, rows.ui.ctx(), app, Some(ReadFocus::Refresh));
             return true;
         }
         let Some(snap) = self.snapshot.as_ref() else {
@@ -402,7 +456,7 @@ impl Picker {
                 let label = format!("Wine {}", version);
                 let hit = version_button(
                     rows,
-                    self.row_id("wine-version-select").with((app, version)),
+                    self.row_id("wine-version-select").with((app, version.as_str())),
                     &label,
                     selected,
                 );
@@ -455,10 +509,23 @@ impl Picker {
                 Ok(new) if new.current.as_deref() == value => {
                     self.snapshot = Some(new);
                     self.write_notice = Some(WriteNotice::Saved);
+                    if value.is_none() {
+                        // Clear disappeared; retire the old input IDs and
+                        // focus the unchanged recovery action, not a version.
+                        self.generation = self.generation.wrapping_add(1);
+                        self.read_focus = Some(ReadFocus::Refresh);
+                    }
                 }
                 _ => {
                     self.write_notice = Some(WriteNotice::Unconfirmed);
-                    self.refresh(f, rows.ui.ctx(), app);
+                    let wanted = match (value, snap.host.as_deref()) {
+                        (Some(version), Some(host)) => ReadFocus::Version {
+                            host: host.to_owned(), version: version.to_owned(),
+                        },
+                        (None, _) => ReadFocus::Clear,
+                        _ => ReadFocus::Refresh,
+                    };
+                    self.refresh(f, rows.ui.ctx(), app, Some(wanted));
                 }
             }
             rows.ui.ctx().request_repaint();
@@ -582,6 +649,41 @@ mod tests {
         picker.begin_read(PendingRead { rx, started: now });
         assert_eq!(picker.write_notice, None);
         assert_eq!(picker.poll_read(now), Some(READ_TIMEOUT));
+    }
+
+    #[test]
+    fn w52_wine_picker_restores_only_the_same_visible_host_and_version() {
+        let mut picker = Picker { custom_wrapper: Some(false), ..Default::default() };
+        let wanted = ReadFocus::Version { host: "host-a".into(), version: "11.0".into() };
+        let app = 17;
+        let versions = vec!["12.1".to_owned(), "11.0".to_owned()];
+        let retry_id = picker.row_id("wine-version-select").with((app, "11.0"));
+        let refresh = picker.row_id("wine-version-refresh");
+        let clear = picker.row_id("wine-version-clear").with(app);
+        assert_eq!(picker.resolved_read_focus(app, &wanted, Some("host-a"), &versions, None), retry_id);
+        assert_eq!(picker.resolved_read_focus(app, &wanted, Some("host-b"), &versions, None), refresh);
+        assert_eq!(picker.resolved_read_focus(app, &wanted, Some("host-a"), &versions[..1], None), refresh);
+        assert_eq!(picker.resolved_read_focus(app, &ReadFocus::Clear, None, &[], Some("saved")), clear);
+        assert_eq!(picker.resolved_read_focus(app, &ReadFocus::Clear, None, &[], None), refresh);
+        picker.custom_wrapper = Some(true);
+        assert_eq!(picker.resolved_read_focus(app, &wanted, Some("host-a"), &versions, None), refresh);
+    }
+
+    #[test]
+    fn w52_wine_picker_does_not_retarget_while_loading_or_preserve_a_failed_read() {
+        let mut picker = Picker::default();
+        let now = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let old = picker.row_id("wine-version-refresh");
+        picker.begin_read(PendingRead { rx, started: now });
+        picker.read_focus = Some(ReadFocus::Clear);
+        assert_eq!(picker.take_read_focus(17), None);
+        tx.send(Err(std::io::ErrorKind::Interrupted.into())).unwrap();
+        assert_eq!(picker.poll_read(now), None);
+        let refresh = picker.row_id("wine-version-refresh");
+        assert_ne!(old, refresh);
+        assert_eq!(picker.take_read_focus(17), Some(refresh));
+        assert_eq!(picker.take_read_focus(17), None);
     }
 
     #[test]

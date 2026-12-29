@@ -3651,8 +3651,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                     app.overlay.screenshot_receipts.record_failed(origin_app, origin_account, e.clone());
                 }
                 if notify {
-                    let detail = if app.refresh_popups().hide_chat_previews { String::new() } else { e };
-                    app.toast(now, t!("Couldn't save screenshot"), detail);
+                    app.toast_screenshot_result(now, false, &e);
                 }
             }
         }
@@ -3992,12 +3991,7 @@ fn play_local_event_sound(app: &SteamApp, event: crate::bigpicture::system::noti
 
 // Only a completed, scoped screenshot receipt reaches this function.
 fn present_saved_screenshot(app: &mut SteamApp, now: f64, source: &str) {
-    if !client::ingame::parent_screenshot_allowed() { return; }
-    let popup = app.refresh_popups();
-    play_local_event_sound(app, crate::bigpicture::system::notif_rules::NotificationCategory::ScreenshotSaved);
-    if popup.screenshots {
-        app.toast(now, t!("Screenshot saved"), if popup.hide_chat_previews { "" } else { source });
-    }
+    app.toast_screenshot_result(now, true, source);
 }
 
 fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, res: crate::ingame::PollResult) {
@@ -4061,7 +4055,7 @@ fn deliver_capture_owned(
             } else if app.overlay.claim_capture(key, Instant::now()) {
                 let reason = t!("Capture unavailable.");
                 app.overlay.screenshot_receipts.record_failed(origin_app, account_id, reason.clone());
-                app.toast(now, t!("Couldn't save screenshot"), reason);
+                app.toast_screenshot_result(now, false, reason);
             }
         }
     }
@@ -4192,7 +4186,7 @@ fn shot_unavailable(app: &mut SteamApp, ctx: &egui::Context) {
     if client::ingame::parent_screenshot_allowed() && !app.demo
         && app.state.phase == client::state::Phase::LoggedIn
     {
-        app.toast(ctx.input(|i| i.time), t!("Couldn't save screenshot"), t!("Capture unavailable."));
+        app.toast_screenshot_result(ctx.input(|i| i.time), false, t!("Capture unavailable."));
     }
 }
 
@@ -9028,6 +9022,19 @@ mod overlay_page_tests {
         assert!(!renderer_close_returns_focus(true, Some(8), 7));
         assert!(!renderer_close_returns_focus(true, None, 7));
         assert!(!renderer_close_returns_focus(true, Some(0), 0));
+    }
+
+    #[test]
+    fn w52_saved_screenshot_hud_signature_loses_source_under_privacy() {
+        let cards = [crate::app::Toast::saved_screenshot_for_test("Saved", "Fixture", 105.0)];
+        let quiet = HudQuiet::default();
+        let original = overlay_toast_signature(quiet.allowed(&cards), false, true);
+        let hidden = overlay_toast_signature(quiet.allowed(&cards), true, true);
+        assert_eq!(original[0].1, "Fixture");
+        assert_eq!(hidden[0].1, "");
+        assert_eq!(original[0].2, hidden[0].2);
+        assert_ne!(original, hidden);
+        assert!(overlay_toast_signature(quiet.allowed(&[]), true, true).is_empty());
     }
 
     #[test]

@@ -117,7 +117,13 @@ impl Directory {
     }
 
     pub fn commit(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        self.commit_inner(name, bytes, None)
+        self.commit_inner(name, bytes, None, false)
+    }
+
+    /// Publish a new immutable snapshot only if the destination was absent.
+    /// The staged file is complete before a no-replace link exposes it.
+    pub fn commit_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.commit_inner(name, bytes, None, true)
     }
 
     // Verify the staged bytes and the exact original before the one publish
@@ -127,7 +133,7 @@ impl Directory {
         // Serialize cooperating clients across processes, not only UI threads.
         // The claim disappears automatically; do not leave a stale lock on crash.
         let _claim = self.replacement_claim(name)?;
-        self.commit_inner(name, bytes, Some(original))
+        self.commit_inner(name, bytes, Some(original), false)
     }
 
     fn replacement_claim(&self, name: &str) -> io::Result<File> {
@@ -164,14 +170,14 @@ impl Directory {
         Ok(())
     }
 
-    fn commit_inner(&self, name: &str, bytes: &[u8], expected: Option<&str>) -> io::Result<()> {
+    fn commit_inner(&self, name: &str, bytes: &[u8], expected: Option<&str>, create_only: bool) -> io::Result<()> {
         if bytes.len() > MAX_BYTES {
             return Err(invalid("controller layout exceeds 4 MiB"));
         }
         let temp = format!(".{}.tmp", crate::ipc::os_random_hex(16));
         #[cfg(unix)]
         {
-            use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, statat, unlinkat};
+            use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, renameat, statat, unlinkat};
             let mut f = File::from(openat(
                 &self.fd, temp.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
                 Mode::from_bits_truncate(0o600),
@@ -187,7 +193,17 @@ impl Directory {
                 if let Some(original) = expected {
                     self.check_replace(name,original,bytes,self.read(&temp)?)?;
                 }
-                renameat(&self.fd, temp.as_str(), &self.fd, name)?;
+                if create_only {
+                    if self.read(&temp)?.as_bytes() != bytes {
+                        return Err(invalid("staged layout differs"));
+                    }
+                    // A same-directory hard link is atomic and cannot replace
+                    // a destination even if it appeared after statat.
+                    linkat(&self.fd, temp.as_str(), &self.fd, name, AtFlags::empty())?;
+                    let _ = unlinkat(&self.fd, temp.as_str(), AtFlags::empty());
+                } else {
+                    renameat(&self.fd, temp.as_str(), &self.fd, name)?;
+                }
                 Ok(())
             })();
             if result.is_err() {
@@ -212,7 +228,16 @@ impl Directory {
                 if let Some(original) = expected {
                     self.check_replace(name,original,bytes,read_file(&temp)?)?;
                 }
-                fs::rename(&temp, destination)
+                if create_only {
+                    if read_file(&temp)?.as_bytes() != bytes {
+                        return Err(invalid("staged layout differs"));
+                    }
+                    fs::hard_link(&temp, &destination)?;
+                    let _ = fs::remove_file(&temp);
+                    Ok(())
+                } else {
+                    fs::rename(&temp, destination)
+                }
             })();
             if result.is_err() {
                 let _ = fs::remove_file(temp);
@@ -237,6 +262,18 @@ fn lock_directory(path: &Path) -> io::Result<File> {
 #[cfg(all(test,any(unix,windows)))]
 mod w42_storage_tests {
     use super::*;
+    #[test]
+    fn w52_private_create_only_does_not_replace_a_newer_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Directory::open(root.path(), &["synthetic"], true).unwrap();
+        dir.commit_new("layout.vdf", b"first").unwrap();
+        assert!(dir.commit_new("layout.vdf", b"late create").is_err());
+        assert_eq!(dir.read("layout.vdf").unwrap(), "first");
+        dir.replace_checked("layout.vdf", "first", b"current").unwrap();
+        assert!(dir.replace_checked("layout.vdf", "first", b"late replace").is_err());
+        assert_eq!(dir.read("layout.vdf").unwrap(), "current");
+    }
+
     #[test]
     fn w42_contended_private_replace_fails_without_modifying_original() {
         let root = std::env::temp_dir().join(format!("w42-private-store-{}",crate::ipc::os_random_hex(16)));
