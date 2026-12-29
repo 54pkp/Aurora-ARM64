@@ -41,6 +41,7 @@ pub(super) enum Lookup {
     Platform,
     Paused,
     Checking,
+    WaitingForReader,
     Refused,
     TimedOut,
     Invalid,
@@ -271,7 +272,7 @@ impl Readbacks {
     }
 
     pub(super) fn can_recheck(&self, port: &NativePort, target: Target) -> bool {
-        self.lanes[target.index()].can_recheck(port.discovery_pending(target))
+        self.lanes[target.index()].can_recheck(port.pending_phase(target).is_some())
     }
 
     pub(super) fn recheck_native(&mut self, port: &mut NativePort, target: Target, now: Instant) {

@@ -306,7 +306,7 @@ impl UpdateState {
     }
 
     fn lookup(&self, target: Target) -> Lookup {
-        if self.native.discovery_pending(target) { Lookup::Checking } else { self.managed.lookup(target) }
+        self.native.pending_phase(target).unwrap_or_else(|| self.managed.lookup(target))
     }
 
     fn catalog_epoch(&self, target: Target) -> u64 { self.catalogs[target.index()].epoch }
@@ -505,6 +505,11 @@ fn lookup_note(lookup: Lookup) -> &'static str {
             "Checking managed status…", "Lecture de l’état géré…", "Consultando el estado gestionado…",
             "Проверка управляемого состояния…", "正在查询受管状态…",
         ),
+        Lookup::WaitingForReader => steam_system_text(
+            "Waiting for the previous status check to finish", "En attente de la fin de la vérification précédente",
+            "Esperando a que termine la comprobación anterior", "Ожидание завершения предыдущей проверки",
+            "正在等待上一次状态检查结束",
+        ),
         Lookup::Refused => steam_system_text(
             "Managed read refused; retry", "Lecture gérée refusée ; réessayer", "Lectura gestionada rechazada; reintentar",
             "Отказ в чтении; повторите попытку", "受管读取被拒绝；可重试",
@@ -528,12 +533,13 @@ fn lookup_note(lookup: Lookup) -> &'static str {
 fn channel_row(
     shared: &Shared, target: Target, epoch: u64, status: Option<ManagedStatus>, lookup: Lookup, now: Instant,
 ) -> Row {
+    let status = status.filter(|s| s.belongs_to(target));
     let current = status.as_ref().and_then(|s| s.current(now)).unwrap_or_default();
     let choices = status.as_ref().map(|s| s.allowed_choices(now)).unwrap_or_default();
     let selected = choices.iter().position(|value| *value == current);
-    let locked = current == Channel::Unknown || choices.is_empty();
+    let locked = selected.is_none();
     let note = match &status {
-        _ if lookup == Lookup::Checking => lookup_note(lookup),
+        _ if matches!(lookup, Lookup::Checking | Lookup::WaitingForReader) => lookup_note(lookup),
         None => lookup_note(lookup),
         Some(_) if locked => steam_system_text(
             "Channel status or choices unavailable", "État ou choix du canal indisponibles",
@@ -857,7 +863,7 @@ fn os_update_rows(state: &Shared, now: Instant, status: Option<&ManagedStatus>,
             info(verified_candidate_label(), version),
         ];
     }
-    let primary = if lookup == Lookup::Checking {
+    let primary = if matches!(lookup, Lookup::Checking | Lookup::WaitingForReader) {
         info(t!("Software Updates"), t!("Checking"))
     } else if retry {
         let action = if matches!(lookup, Lookup::Ready | Lookup::NoOsAdapter) {
@@ -911,8 +917,8 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
         }
         // The OS's live candidate/review is already represented by its
         // single primary row. Preserve Aurora's independent maintenance path.
-        if target == Target::Client
-            && let Some(reviewed) = snapshot
+        if target == Target::Client && client_lookup == Lookup::Ready
+            && let Some(reviewed) = snapshot.filter(|status| status.belongs_to(target))
             && let Some(version) = reviewed.candidate(now).map(str::to_owned)
         {
             out.maintenance.push(info(&format!("{} · {}", target.label(), verified_candidate_label()), version.clone()));
@@ -924,7 +930,7 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
                     let mut model = lock(&preview);
                     let now = Instant::now();
                     model.refresh_managed(now);
-                    if model.catalog_epoch(target) == epoch {
+                    if model.catalog_epoch(target) == epoch && model.lookup(target) == Lookup::Ready {
                         model.preview(target, &reviewed, Operation::Apply(version), now);
                     }
                     ctx.request_repaint();
@@ -1119,6 +1125,37 @@ mod tests {
         button(&rows[0], OS_CHECK_ROW, t!("Retry"));
         assert!(rows.iter().all(|row| !matches!(row, Row::Button { key, .. } if key == OS_REVIEW_ROW)));
         assert!(shared.lock().unwrap().preview.is_none(), "projection never executes any action");
+    }
+
+    #[test]
+    fn w52_update_channel_choices_require_the_lane_and_reported_current_option() {
+        let now = Instant::now();
+        let shared = Shared::default();
+        let mut client = status(Target::Client, now);
+        let mismatched = channel_row(&shared, Target::Os, 7, Some(client.clone()), Lookup::Ready, now);
+        assert!(matches!(mismatched, Row::Choice { at_start: true, at_end: true, step, .. }
+            if step.menu.is_none()));
+
+        client.allowed.value = vec![Channel::Stable];
+        let missing_current = channel_row(&shared, Target::Client, 8, Some(client.clone()), Lookup::Ready, now);
+        assert!(matches!(missing_current, Row::Choice { at_start: true, at_end: true, step, .. }
+            if step.menu.is_none()));
+
+        client.allowed.value.push(Channel::Beta);
+        let ready = channel_row(&shared, Target::Client, 8, Some(client.clone()), Lookup::Ready, now);
+        assert!(matches!(ready, Row::Choice { step, .. } if step.menu.is_some()));
+
+        let groups = project_rows(&shared, now, RowProjection {
+            os: None, client: Some(client), os_epoch: 0, client_epoch: 8,
+            os_lookup: Lookup::WaitingForReader, client_lookup: Lookup::Checking,
+            retry_os: false, retry_client: false, cache: t!("Unknown").into(),
+            running: None, seen_request: 0, preview: None, resolution: None,
+        });
+        assert!(matches!(&groups.updates[0], Row::Info { value, .. } if value == t!("Checking")));
+        assert!(matches!(&groups.updates[1], Row::Info { value, .. }
+            if value == lookup_note(Lookup::WaitingForReader)));
+        assert!(!groups.maintenance.iter().any(|row|
+            matches!(row, Row::Button { key, .. } if key == "sys-client-review-release")));
     }
 
     #[test]
