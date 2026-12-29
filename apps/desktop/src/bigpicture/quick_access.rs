@@ -6664,6 +6664,8 @@ struct QamPerfEditFrame {
     fps_pad_scope: Option<Id>,
     fps_pad_hold: Option<QamFpsPadHold>,
     color_revision: Option<u64>,
+    // Two independent color rails, not just their clipped grab rectangles.
+    color_rails: [Option<(Id, Rect, Rect)>; 2],
     gpu_proof: Option<perf_profile::GpuEditProof>,
     gpu_rail: Option<(Id, Rect, Rect)>,
 }
@@ -6688,7 +6690,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
             fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
-            color_revision: None, gpu_proof: None, gpu_rail: None,
+            color_revision: None, color_rails: [None; 2], gpu_proof: None, gpu_rail: None,
         });
     });
 }
@@ -6945,8 +6947,8 @@ fn qam_perf_fps_edit<T>(
 
 fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {
     qam_perf_row_edit(rows, step, item, rect, hit).unwrap_or_else(|| {
-        if is_steam_skin(rows.ui.ctx()) && is_gpu_perf_edit(item) {
-            return 0; // no current managed GPU proof, no input authority
+        if is_steam_skin(rows.ui.ctx()) && (is_gpu_perf_edit(item) || item == qa_id("display-color-preset")) {
+            return 0; // no current scoped edit witness, no input authority
         }
         if rows.active && (hit.activated || rect.intersect(rows.clip).is_positive()) {
             step.for_item(item, hit.activated)
@@ -7688,7 +7690,8 @@ fn qam_scoped_notch_rail_edit(
             let same_proof = color_revision.map_or_else(
                 || before.gpu_proof == frame.gpu_proof
                     && before.gpu_rail == Some((item, bar, visible)),
-                |revision| before.color_revision == Some(revision),
+                |revision| before.color_revision == Some(revision)
+                    && before.color_rails.contains(&Some((item, bar, visible))),
             );
             before.number.checked_add(1) == Some(frame.number)
                 && before.owner == frame.owner && before.profile == frame.profile
@@ -7698,6 +7701,11 @@ fn qam_scoped_notch_rail_edit(
         if eligible {
             frame.rows.push((item, grab));
             if color_revision.is_none() { frame.gpu_rail = Some((item, bar, visible)); }
+            else if let Some(slot) = frame.color_rails.iter_mut()
+                .find(|slot| slot.is_none() || slot.is_some_and(|(id, _, _)| id == item))
+            {
+                *slot = Some((item, bar, visible));
+            }
         }
         let delta = if focused && frame.input.focus == Some(item) {
             step.for_item(item, frame.input.a)
@@ -7772,6 +7780,106 @@ fn w40_qam_color_rail_requires_current_press_and_unchanged_readback_revision() {
     assert_eq!(run(8, vec![button(false)]), None, "one surface changed the global receipt during this gesture");
     assert_eq!(run(8, vec![button(true)]), None);
     assert_eq!(run(8, vec![button(false)]), Some(3), "a fresh owned gesture still controls the rail");
+}
+
+#[test]
+fn w52_qam_color_rail_retires_changed_geometry_even_if_clipped_grab_matches() {
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let theme = Theme::daylight();
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 180.0));
+    let old_bar = Rect::from_min_max(pos2(70.0, 75.0), pos2(280.0, 85.0));
+    let new_bar = Rect::from_min_max(pos2(90.0, 75.0), pos2(300.0, 85.0));
+    let visible = Rect::from_min_max(pos2(100.0, 60.0), pos2(260.0, 100.0));
+    let p = pos2(214.0, 80.0);
+    let item = qa_id("display-color-vibrancy");
+    let second = qa_id("display-color-temperature");
+    assert_eq!(old_bar.expand2(vec2(12.0, 15.0)).intersect(visible),
+        new_bar.expand2(vec2(12.0, 15.0)).intersect(visible));
+    let run = |bar, eligible, events: Vec<Event>| {
+        let mut focus = Focus::default();
+        let mut result = None;
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+            begin_qam_perf_edits(ui.ctx(), Id::new("w52-color-layout"), bounds,
+                QamPerfEditInput { eligible, focus: Some(item), touch: eligible, ..Default::default() });
+            ui.ctx().data_mut(|data| {
+                data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key())
+                    .current.as_mut().unwrap().color_revision = eligible.then_some(17);
+            });
+            let rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(100.0, 260.0), y: 60.0, s: 1.0,
+                active: true, place: Place::Page, open_style: true,
+            };
+            result = qam_color_rail_edit(&rows, Step { item: None, delta: 0 }, item, visible, bar,
+                true, 17, 5, 1);
+            // The other painted color rail has its own witness, not a shared
+            // last-row slot that would overwrite the first one.
+            let second_bar = bar.translate(vec2(0.0, 60.0));
+            let second_visible = visible.translate(vec2(0.0, 60.0));
+            assert_eq!(qam_color_rail_edit(&rows, Step { item: None, delta: 0 }, second,
+                second_visible, second_bar, false, 17, 5, 1), None);
+            let _ = end_qam_perf_edits(ui.ctx());
+        });
+        out.textures_delta.clear();
+        result
+    };
+    let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary,
+        pressed, modifiers: Modifiers::NONE };
+    assert_eq!(run(old_bar, true, vec![Event::PointerMoved(p)]), None);
+    assert_eq!(run(old_bar, true, vec![button(true)]), None);
+    assert_eq!(run(new_bar, true, vec![button(false)]), None,
+        "same clipped grab and revision cannot grant the old press a new notch mapping");
+    assert_eq!(run(new_bar, true, vec![button(true)]), None);
+    assert_eq!(run(new_bar, true, vec![button(false)]), Some(2), "fresh settled contact is still editable");
+    assert_eq!(run(new_bar, true, vec![button(true)]), None);
+    assert_eq!(run(new_bar, false, vec![]), None, "Back/quick switch revokes the uncommitted gesture");
+    assert_eq!(run(new_bar, true, vec![button(false)]), None);
+}
+
+#[test]
+fn w52_qam_color_preset_requires_current_readback_and_stable_focus() {
+    use egui::RawInput;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|data| data.insert_temp(Id::unique("aurora_active_skin"),
+        super::steam_skin_switch::ActiveSkin::SteamGameMode));
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 180.0));
+    let item = qa_id("display-color-preset");
+    let run = |scoped: bool, revision: Option<u64>, owner: u64, delta: i32| {
+        let theme = Theme::daylight();
+        let mut focus = Focus::default();
+        let mut result = 0;
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+            focus.current = Some(item);
+            focus.begin(ui, None, false);
+            if scoped {
+                begin_qam_perf_edits(ui.ctx(), Id::new(("w52-color-preset", owner)), bounds,
+                    QamPerfEditInput { eligible: true, focus: Some(item), ..Default::default() });
+                ui.ctx().data_mut(|d| {
+                    d.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key())
+                        .current.as_mut().unwrap().color_revision = revision;
+                });
+            }
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(40.0, 280.0), y: 50.0, s: 1.5,
+                active: true, place: Place::Page, open_style: true,
+            };
+            result = qa_choice(&mut rows, Step { item: Some(item), delta }, item,
+                icons::PALETTE, "Profile", "Custom");
+            if scoped { let _ = end_qam_perf_edits(ui.ctx()); }
+        });
+        out.textures_delta.clear();
+        result
+    };
+    assert_eq!(run(false, Some(7), 1, 1), 0, "generic value-step cannot bypass a missing color gate");
+    assert_eq!(run(true, None, 1, 1), 0, "unknown/blocked readback is not a write witness");
+    assert_eq!(run(true, Some(7), 1, 0), 0);
+    assert_eq!(run(true, Some(7), 1, 1), 1, "settled current color profile remains editable");
+    assert_eq!(run(true, Some(7), 2, 1), 0, "quick switch requires new owner paint");
+    assert_eq!(run(true, Some(8), 2, 1), 0, "stale readback revision cannot step");
+    assert_eq!(run(true, Some(8), 2, 1), 1);
 }
 
 fn toggle_value(on: bool) -> &'static str {
