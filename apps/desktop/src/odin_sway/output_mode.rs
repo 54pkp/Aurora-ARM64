@@ -335,14 +335,14 @@ impl Advertised {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HeadState {
-    proxy: Head, incarnation: u64, revision:u64, name: String, make: Option<String>,
+    proxy: Head, incarnation: u64, binding_revision: u64, revision:u64, name: String, make: Option<String>,
     model: Option<String>, serial: Option<String>, enabled: Option<bool>,
     cur: Option<WireMode>, modes: Vec<Advertised>, position: Option<(i32,i32)>,
     transform: Option<Transform>, scale256: Option<i32>, vrr: Option<Vrr>,
 }
 impl HeadState {
     fn new(proxy: Head, incarnation: u64) -> Self {
-        Self { proxy, incarnation, revision:0, name:String::new(), make:None, model:None, serial:None,
+        Self { proxy, incarnation, binding_revision:0, revision:0, name:String::new(), make:None, model:None, serial:None,
             enabled:None, cur:None, modes:Vec::new(), position:None,
             transform:None, scale256:None, vrr:None }
     }
@@ -364,11 +364,27 @@ impl HeadState {
             self.transform.is_some() && self.scale256.is_some() && self.vrr.is_some()
     }
 }
+// The first fresh Done must be captured when dispatched, even when the
+// matching config reply and several Done events are drained by one pump.
+#[derive(Debug)]
+struct ApplyOrder { source: u32, first: Option<u32>, ambiguous: bool }
+impl ApplyOrder {
+    fn new(source: u32) -> Self { Self { source, first: None, ambiguous: false } }
+    fn done(&mut self, seq: u32) {
+        match self.first {
+            None if seq != self.source => self.first = Some(seq),
+            Some(_) => self.ambiguous = true,
+            _ => {}
+        }
+    }
+    fn exact(&self, seq: u32) -> bool { self.first == Some(seq) && !self.ambiguous }
+}
 #[derive(Default)]
 struct Wire {
     global: Option<u32>, manager: Option<Manager>, seq: Option<u32>, heads: Vec<HeadState>,
     next_head: u64, dirty: bool, invalid: bool, pending: Option<Config>, reply: Option<bool>,
     retired: Option<Config>, barrier_cookie: u64, barrier_done: bool,
+    apply_order: Option<ApplyOrder>,
 }
 impl Dispatch<wl_registry::WlRegistry,()> for Wire {
     fn event(s:&mut Self,r:&wl_registry::WlRegistry,e:wl_registry::Event,_:&(),_:&Connection,q:&QueueHandle<Self>) {
@@ -391,7 +407,10 @@ impl Dispatch<Manager,()> for Wire {
                 let Some(next)=s.next_head.checked_add(1) else { s.invalid=true;return; };
                 s.next_head=next; s.heads.push(HeadState::new(head,next)); s.dirty=true;
             },
-            manager::Event::Done { serial } => { s.seq=Some(serial); s.dirty=false; },
+            manager::Event::Done { serial } => {
+                if let Some(order)=s.apply_order.as_mut() { order.done(serial); }
+                s.seq=Some(serial); s.dirty=false;
+            },
             manager::Event::Finished => s.invalid=true,
             _=>{}
         }
@@ -431,6 +450,14 @@ impl Dispatch<Head,()> for Wire {
             _=>{}
         }
         if *h!=before {
+            // A compositor can keep the same head object while disabling
+            // and re-enabling it. Retire continuity even if polls miss the
+            // disabled state or the old name/metadata is later repeated.
+            if before.enabled!=h.enabled || before.name!=h.name || before.make!=h.make ||
+                before.model!=h.model || before.serial!=h.serial {
+                if let Some(next)=h.binding_revision.checked_add(1) {h.binding_revision=next;}
+                else {s.invalid=true;}
+            }
             if let Some(next)=h.revision.checked_add(1){h.revision=next;} else {s.invalid=true;}
         }
     }
@@ -488,9 +515,25 @@ impl Dispatch<config_head::ZwlrOutputConfigurationHeadV1,()> for Wire {
         _:config_head::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestScope { lifetime: u64, generation: u64, ticket: u64, restore: bool }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnedApply {
+    scope: RequestScope, head: u64, revision: u64, serial: u32,
+}
+impl OwnedApply {
+    fn matches(self, scope: RequestScope, head: u64, revision: u64, serial: u32) -> bool {
+        self.scope == scope && (self.head, self.revision, self.serial) == (head, revision, serial)
+    }
+    fn current(self, native: Option<Self>, order: Option<&ApplyOrder>, scope: RequestScope,
+        head: u64, revision: u64, serial: u32) -> bool {
+        native == Some(self) && self.matches(scope,head,revision,serial) &&
+            order.is_some_and(|order|order.exact(serial))
+    }
+}
 struct Native { conn: Connection, queue: EventQueue<Wire>, wire: Wire,
     runtime: tokio::runtime::Runtime, sway: Stamp, supervisor: Stamp, ipc: String,
-    applied_witness:Option<(u64,u64)> }
+    applied_witness:Option<OwnedApply> }
 fn connect(runtime:&tokio::runtime::Runtime,path:&Path,sway:Stamp,supervisor:Stamp) -> io::Result<UnixStream> {
     if stamp(sway.pid)!=Some(sway) || stamp(supervisor.pid)!=Some(supervisor) { return Err(err("Sway identity changed")); }
     let socket=runtime.block_on(async { tokio::time::timeout(IO_WAIT,tokio::net::UnixStream::connect(path)).await })
@@ -595,7 +638,10 @@ impl Native {
             item.set_adaptive_sync(h.vrr.ok_or_else(||err("Missing output adaptive sync"))?);
         }
         self.wire.reply=None;self.wire.pending=Some(request.clone());
-        if apply {request.apply();} else {request.test();}
+        if apply {
+            self.wire.apply_order=Some(ApplyOrder::new(obs.seq));
+            request.apply();
+        } else {request.test();}
         let deadline=(Instant::now()+WIRE_WAIT).min(until);
         while Instant::now()<deadline {
             self.pump(10)?;
@@ -609,36 +655,30 @@ impl Native {
         self.barrier()?;
         Err(err("Output manager receipt timeout"))
     }
-    fn change(&mut self,original:&Observation,requested:&WireMode,until:Instant)->io::Result<Observation> {
+    fn owns_readback(&self, owned:Option<OwnedApply>, scope:RequestScope, obs:&Observation)->bool {
+        owned.is_some_and(|witness| witness.current(self.applied_witness,self.wire.apply_order.as_ref(),
+            scope,obs.target,obs.head().revision,obs.seq))
+    }
+    fn change(&mut self,original:&Observation,requested:&WireMode,scope:RequestScope,until:Instant)->io::Result<Observation> {
         self.applied_witness=None;
+        self.wire.apply_order=None;
+        let revision=original.head().revision.checked_add(1).ok_or_else(||err("Head revision exhausted"))?;
         self.submit(original,requested,false,until)?;
         let fresh=self.observe()?;
         if fresh!=*original {return Err(err("Output changed after test"));}
+        // submit returns success only for this configuration proxy's reply.
         self.submit(&fresh,requested,true,until)?;
         let deadline=(Instant::now()+WIRE_WAIT).min(until);
-        let mut first_done=None;
         while Instant::now()<deadline {
             self.pump(10)?;
             if self.wire.seq==Some(original.seq) || self.wire.dirty {continue;}
-            if first_done.is_none() {
-                first_done=self.wire.seq;
-                // Correlate the exact succeeded ticket with its first fresh
-                // atomic head revision. A changed-away-and-back head cannot
-                // become our owned trial even if its current pixels match.
-                if let Some(h)=self.wire.heads.iter().find(|h|h.incarnation==original.target) {
-                    let mut expected=original.head().clone();
-                    expected.cur=Some(requested.clone());
-                    if let Some(revision)=expected.revision.checked_add(1) {
-                        expected.revision=revision;
-                        if expected==*h {self.applied_witness=Some((h.incarnation,h.revision));}
-                    }
-                }
-            }
             if let Ok(actual)=self.observe() {
-                if first_done==Some(actual.seq) &&
-                    self.applied_witness==Some((actual.target,actual.head().revision)) &&
-                    original.matches_mode(&actual,requested) {return Ok(actual);}
-                return Err(err("Applied output did not match exact requested mode or unchanged heads"));
+                if self.wire.apply_order.as_ref().is_some_and(|order|order.exact(actual.seq)) &&
+                    actual.head().revision==revision && original.matches_mode(&actual,requested) {
+                    self.applied_witness=Some(OwnedApply{scope,head:actual.target,revision,serial:actual.seq});
+                    return Ok(actual);
+                }
+                return Err(err("Applied output did not match one exact owned transition"));
             }
         }
         Err(err("New output serial/readback not received"))
@@ -703,7 +743,9 @@ impl Observation {
     fn head(&self)->&HeadState {self.heads.iter().find(|h|h.incarnation==self.target).unwrap()}
     fn same_target(&self,other:&Self)->bool {
         self.target==other.target && self.physical==other.physical &&
-            self.head().proxy==other.head().proxy && self.head().name==other.head().name &&
+            self.head().proxy==other.head().proxy &&
+            self.head().binding_revision==other.head().binding_revision &&
+            self.head().name==other.head().name &&
             self.head().make==other.head().make && self.head().model==other.head().model &&
             self.head().serial==other.head().serial
     }
@@ -731,11 +773,31 @@ fn generation()->Option<u64> {
         |old|Some(old.checked_add(1)?.max(tick))).ok()?;
     Some(previous.checked_add(1)?.max(tick))
 }
+// A live Wayland head (including its incarnation and the verified physical
+// connector) can outlast many reviews. The review generation still retires
+// ANY change not attributable to our native configuration request, including
+// scale/scale_filter changes from the independent Sway IPC writer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Epoch { lifetime: u64, generation: u64 }
+impl Epoch {
+    fn refresh(&mut self, same_head: bool, same_review: bool,
+        mut next: impl FnMut()->Option<u64>) -> Option<bool> {
+        if same_head && same_review && self.lifetime!=0 && self.generation!=0 {
+            return Some(false);
+        }
+        let lifetime=if same_head && self.lifetime!=0 { self.lifetime } else { next()? };
+        *self=Self{lifetime,generation:next()?};
+        Some(true)
+    }
+    fn owns(self, scope:RequestScope) -> bool {
+        self.lifetime!=0 && self.generation!=0 && self.lifetime==scope.lifetime && self.generation==scope.generation
+    }
+}
 #[derive(Clone, Debug)]
 struct Trial {
-    ticket:u64, original:Observation, requested:WireMode, automatic:bool,
+    ticket:u64, scope:RequestScope, original:Observation, requested:WireMode, automatic:bool,
     original_automatic:bool, deadline:Instant, prepared:bool,
-    apply_may_have_landed:bool, owned_revision:Option<u64>,
+    apply_may_have_landed:bool, owned:Option<OwnedApply>,
 }
 impl Trial {
     fn expired(&self,now:Instant)->bool {now>=self.deadline}
@@ -756,7 +818,7 @@ fn finalizable(expected:u64,ticket:u64,prepared:bool,deadline:Instant,now:Instan
 struct Guard {
     native:Native, fd:OwnedFd, launcher:Stamp, stop:Arc<AtomicBool>,
     state:Snapshot, observation:Option<Observation>, trial:Option<Trial>,
-    last_ticket:u64, next_check:Instant,
+    last_ticket:u64, next_check:Instant, epoch:Epoch,
 }
 impl Guard {
     fn publish(&self) {
@@ -768,16 +830,22 @@ impl Guard {
         let Ok(obs)=self.native.observe() else {
             if self.trial.is_none() {
                 self.observation=None;
+                self.epoch=Epoch::default();
                 self.state.withdraw_observation();
             }
             return;
         };
         if self.trial.is_none() {
-            let same=self.observation.as_ref().is_some_and(|old|
-                old.same_target(&obs) && old.head()==obs.head() && old.guards==obs.guards);
-            if !same {
-                let Some(g)=generation() else {self.state=Snapshot::unavailable("Output generation unavailable");return;};
-                self.state=Snapshot{generation:g,connector:obs.head().name.clone(),current:obs.head().current(),
+            let same_head=self.observation.as_ref().is_some_and(|old|old.same_target(&obs));
+            let same_review=self.observation.as_ref().is_some_and(|old|
+                old.heads==obs.heads && old.guards==obs.guards);
+            let Some(changed)=self.epoch.refresh(same_head,same_review,generation) else {
+                self.observation=None;
+                self.epoch=Epoch::default();
+                self.state=Snapshot::unavailable("Output generation unavailable");return;
+            };
+            if changed {
+                self.state=Snapshot{generation:self.epoch.generation,connector:obs.head().name.clone(),current:obs.head().current(),
                     modes:obs.head().modes.iter().filter_map(Advertised::value).collect(),automatic:false,
                     ticket:None,phase:Phase::Idle,remaining_ms:0,detail:String::new()};
             }
@@ -799,9 +867,10 @@ impl Guard {
             self.reject(ticket,"Mode is already active; no physical change");return;
         }
         let deadline=Instant::now()+WINDOW;
-        self.trial=Some(Trial{ticket,original:original.clone(),requested:requested.clone(),
+        let scope=RequestScope{lifetime:self.epoch.lifetime,generation:g,ticket,restore:false};
+        self.trial=Some(Trial{ticket,scope,original:original.clone(),requested:requested.clone(),
             automatic:target.is_none(),original_automatic:self.state.automatic,deadline,prepared:false,
-            apply_may_have_landed:false,owned_revision:None});
+            apply_may_have_landed:false,owned:None});
         self.state.ticket=Some(ticket);self.state.phase=Phase::Applying;
         self.state.remaining_ms=WINDOW.as_millis() as u32;self.state.detail.clear();self.publish();
         // Test exact original before target apply; prove rollback representability.
@@ -813,27 +882,25 @@ impl Guard {
             self.trial=None;self.reject(ticket,"Exact rollback preflight failed");return;
         }
         self.trial.as_mut().unwrap().apply_may_have_landed=true;
-        match self.native.change(&original,&requested,deadline) {
+        match self.native.change(&original,&requested,scope,deadline) {
             Ok(actual) => {
-                self.trial.as_mut().unwrap().owned_revision=Some(actual.head().revision);
+                self.trial.as_mut().unwrap().owned=self.native.applied_witness;
                 if Instant::now()>=deadline {self.rollback("Preview timed out");return;}
                 self.state.current=actual.head().current();self.state.phase=Phase::Preview;
                 self.state.remaining_ms=self.trial.as_ref().unwrap().remaining(Instant::now());
                 self.state.automatic=self.trial.as_ref().unwrap().automatic;
                 self.observation=Some(actual);self.publish();
             },
-            Err(_)=>{
-                let native=self.native.applied_witness;
-                let trial=self.trial.as_mut().unwrap();
-                trial.owned_revision=native.and_then(|(head,revision)|(head==trial.original.target).then_some(revision));
-                self.rollback("Output apply failed or expired");
-            },
+            Err(_)=>self.rollback("Output apply failed or expired"),
         }
     }
     fn current_trial(&mut self)->bool {
         let Some(t)=self.trial.as_ref() else {return false;};
-        self.native.stable_observe().ok().is_some_and(|obs|
-            t.owned_revision==Some(obs.head().revision) && t.original.matches_mode(&obs,&t.requested))
+        let current=self.native.stable_observe();
+        let exact=current.is_ok_and(|obs|self.epoch.owns(t.scope) &&
+            self.native.owns_readback(t.owned,t.scope,&obs) && t.original.matches_mode(&obs,&t.requested));
+        if !exact { self.epoch=Epoch::default(); }
+        exact
     }
     fn rollback(&mut self,reason:&str) {
         let Some(t)=self.trial.take() else {return;};
@@ -844,17 +911,16 @@ impl Guard {
         let observed=if t.apply_may_have_landed { self.native.barrier().and_then(|_|self.native.stable_observe()) }
             else {self.native.stable_observe()};
         if let (Some(orig),Ok(current))=(original_mode,observed) {
-            if t.original.target_matches(&current,&orig) {
+            if self.epoch.owns(t.scope) && current==t.original {
                 restored=true; self.observation=Some(current);
-            } else if t.owned_revision==Some(current.head().revision) &&
-                t.original.target_matches(&current,&t.requested) {
-                // Fresh full snapshot preserves *current* unchanged other heads,
-                // never applies the old topology to a replacement output.
-                if current.head().mode(&orig).is_some() {
-                    if let Ok(after)=self.native.change(&current,&orig,Instant::now()+Duration::from_secs(3)) {
-                        restored=t.original.target_matches(&after,&orig);
-                        if restored {self.observation=Some(after);}
-                    }
+            } else if self.epoch.owns(t.scope) && self.native.owns_readback(t.owned,t.scope,&current) &&
+                t.original.matches_mode(&current,&t.requested) && current.head().mode(&orig).is_some() {
+                // Rollback is a separate native request, never an adoption of
+                // another head's output, a matching mode or a later serial.
+                let restore=RequestScope{restore:true,..t.scope};
+                if let Ok(after)=self.native.change(&current,&orig,restore,Instant::now()+Duration::from_secs(3)) {
+                    restored=t.original.matches_mode(&after,&orig);
+                    if restored {self.observation=Some(after);}
                 }
             }
         }
@@ -866,6 +932,7 @@ impl Guard {
             self.state.current=None;self.state.phase=Phase::Failed;
             self.state.detail="Original output could not be proven/restored; no substitute head written".into();
             self.observation=None;
+            self.epoch=Epoch::default();
             self.state.withdraw_observation();
         }
         self.publish();
@@ -934,7 +1001,7 @@ impl Guardian {
                 return;
             };
             Guard {native,fd,launcher,stop:alive,state:Snapshot::unavailable("Checking output manager"),
-                observation:None,trial:None,last_ticket:0,next_check:Instant::now()}.run();
+                observation:None,trial:None,last_ticket:0,next_check:Instant::now(),epoch:Epoch::default()}.run();
         }).ok()?;
         Some(Self{stop,worker:Some(worker)})
     }
@@ -998,6 +1065,82 @@ mod tests {
             s.withdraw_observation();
             assert_eq!(s, first);
         }
+    }
+
+    #[test]
+    fn w52_guardian_epoch_retires_unowned_scale_without_claiming_reconnect() {
+        let mut counter=40;
+        let mut next=|| { counter+=1;Some(counter) };
+        let mut epoch=Epoch::default();
+        assert_eq!(epoch.refresh(false,false,&mut next),Some(true));
+        let first=epoch;
+        let reviewed=RequestScope{lifetime:first.lifetime,generation:first.generation,ticket:7,restore:false};
+        assert!(epoch.owns(reviewed));
+        assert_eq!(epoch.refresh(true,true,&mut next),Some(false));
+
+        // An independently observed scale or filter change leaves the physical
+        // head in place but makes the old review unsafe for a write/readback.
+        assert_eq!(epoch.refresh(true,false,&mut next),Some(true));
+        assert_eq!(epoch.lifetime,first.lifetime);
+        assert_ne!(epoch.generation,first.generation);
+        assert!(!epoch.owns(reviewed));
+
+        // An unknown poll retires continuity; same connector details on return
+        // do not restore it. So does a different Wayland head/binding revision.
+        epoch=Epoch::default();
+        assert_eq!(epoch.refresh(true,true,&mut next),Some(true));
+        assert_ne!(epoch.lifetime,first.lifetime);
+        let recovered=epoch;
+        assert_eq!(epoch.refresh(false,true,&mut next),Some(true));
+        assert_ne!(epoch.lifetime,recovered.lifetime);
+        assert_ne!(epoch.generation,recovered.generation);
+        assert!(!epoch.owns(reviewed));
+    }
+
+    #[test]
+    fn w52_guardian_apply_order_rejects_coalesced_or_repeated_done() {
+        let mut order=ApplyOrder::new(17);
+        order.done(17);
+        assert!(!order.exact(17));
+        order.done(18);
+        assert!(order.exact(18));
+        // These could arrive together before the caller can poll the fixture.
+        order.done(19);
+        assert!(!order.exact(18));
+        assert!(!order.exact(19));
+
+        let mut same=ApplyOrder::new(17);
+        same.done(18);
+        same.done(18);
+        assert!(!same.exact(18));
+        let mut wrap=ApplyOrder::new(u32::MAX);
+        wrap.done(0);
+        assert!(wrap.exact(0));
+    }
+
+    #[test]
+    fn w52_guardian_owned_readback_requires_exact_ticket_head_and_revision() {
+        let scope=RequestScope{lifetime:11,generation:17,ticket:23,restore:false};
+        let witness=OwnedApply{scope,head:42,revision:9,serial:100};
+        assert!(witness.matches(scope,42,9,100));
+        let mut order=ApplyOrder::new(99);
+        order.done(100);
+        assert!(witness.current(Some(witness),Some(&order),scope,42,9,100));
+        // A separately observed scale/filter value does not carry a native
+        // configuration receipt. Matching state is not ownership.
+        assert!(!witness.current(None,Some(&order),scope,42,9,100));
+        assert!(!witness.current(Some(witness),None,scope,42,9,100));
+        order.done(101);
+        assert!(!witness.current(Some(witness),Some(&order),scope,42,9,100));
+        for wrong in [RequestScope{lifetime:12,..scope},RequestScope{generation:18,..scope},
+            RequestScope{ticket:24,..scope},RequestScope{restore:true,..scope}] {
+            assert!(!witness.matches(wrong,42,9,100));
+        }
+        // Same label/EDID/timing and even identical content cannot prove a
+        // substitute head, changed-away-and-back revision or another serial.
+        assert!(!witness.matches(scope,43,9,100));
+        assert!(!witness.matches(scope,42,11,100));
+        assert!(!witness.matches(scope,42,9,101));
     }
 
     #[test]
