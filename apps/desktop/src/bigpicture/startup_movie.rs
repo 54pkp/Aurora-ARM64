@@ -287,11 +287,11 @@ impl Runtime {
         }
     }
 
-    pub(super) fn frame(&mut self,app:&SteamApp,ui:&mut Ui,screen:Rect,cancel:bool,muted:bool)->FrameResult {
+    pub(super) fn frame(&mut self,app:&SteamApp,ui:&mut Ui,screen:Rect,cancel:bool,muted:bool,scale:f32)->FrameResult {
         let ctx=ui.ctx().clone();
         if self.active.is_none(){return FrameResult::Pass;}
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
-            playback::paint(ui,screen,self.active.as_ref().and_then(|a|a.player.as_ref()),None);
+            playback::paint(ui,screen,scale,self.active.as_ref().and_then(|a|a.player.as_ref()),None);
             return FrameResult::Covered;
         }
         if cancel {return self.finish(false);}
@@ -339,7 +339,7 @@ impl Runtime {
                 _=>{}
             }
         }
-        if playback::paint(ui,screen,a.player.as_ref(),Some(a.at)) {
+        if playback::paint(ui,screen,scale,a.player.as_ref(),Some(a.at)) {
             return self.finish(false);
         }
         ctx.request_repaint_after(Duration::from_millis(16));

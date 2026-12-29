@@ -64,6 +64,20 @@ fn axis_values(s: VirtualPadState) -> [i32; 8] {
     ]
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FeedbackRead { Record, Empty, Interrupted }
+
+fn feedback_read_result(n: isize, error: Option<io::Error>) -> Result<FeedbackRead, String> {
+    if n == size_of::<input_event>() as isize { return Ok(FeedbackRead::Record); }
+    if n >= 0 { return Err("incomplete virtual pad feedback record".into()); }
+    let error = error.ok_or_else(|| "virtual pad read failed without error".to_string())?;
+    match error.kind() {
+        io::ErrorKind::WouldBlock => Ok(FeedbackRead::Empty),
+        io::ErrorKind::Interrupted => Ok(FeedbackRead::Interrupted),
+        _ => Err(error.to_string()),
+    }
+}
+
 pub struct VirtualXboxPad {
     file: File,
     previous: Option<VirtualPadState>,
@@ -114,7 +128,7 @@ impl VirtualXboxPad {
         checked(unsafe { libc::ioctl(fd, _IO(U, 1)) })?;
         Ok(Self {
             file,
-            previous: Some(VirtualPadState::default()),
+            previous: None, // First observation must write a complete current state.
             effects: [(0, 0); 16],
         })
     }
@@ -162,63 +176,86 @@ impl VirtualXboxPad {
         self.update(VirtualPadState::default())
     }
     pub fn poll_rumble(&mut self) -> Option<(u16, u16)> {
-        let fd = self.file.as_raw_fd();
-        for _ in 0..32 {
-            let mut ev: input_event = unsafe { std::mem::zeroed() };
-            if unsafe { libc::read(fd, (&raw mut ev).cast(), size_of::<input_event>()) }
-                != size_of::<input_event>() as isize
-            {
-                return None;
-            }
-            match (ev.type_, ev.code) {
-                (EV_UINPUT, 1) => {
-                    let mut up: uinput_ff_upload = unsafe { std::mem::zeroed() };
-                    up.request_id = ev.value as u32;
-                    if unsafe { libc::ioctl(fd, _IOWR::<uinput_ff_upload>(U, 200), &raw mut up) }
-                        < 0
-                    {
-                        continue;
-                    }
-                    up.retval = -libc::EINVAL;
-                    if up.effect.type_ == FF_RUMBLE
-                        && let Some(entry) = self.effects.get_mut(up.effect.id as usize)
-                    {
-                        // libc represents the kernel union as a suitably aligned integer array.
-                        let effect =
-                            unsafe { &*up.effect.u.as_ptr().cast::<libc::ff_rumble_effect>() };
-                        *entry = (effect.strong_magnitude, effect.weak_magnitude);
-                        up.retval = 0;
-                    }
-                    unsafe { libc::ioctl(fd, _IOW::<uinput_ff_upload>(U, 201), &raw const up) };
-                }
-                (EV_UINPUT, 2) => {
-                    let mut erase: uinput_ff_erase = unsafe { std::mem::zeroed() };
-                    erase.request_id = ev.value as u32;
-                    if unsafe { libc::ioctl(fd, _IOWR::<uinput_ff_erase>(U, 202), &raw mut erase) }
-                        < 0
-                    {
-                        continue;
-                    }
-                    erase.retval =
-                        if let Some(entry) = self.effects.get_mut(erase.effect_id as usize) {
-                            *entry = (0, 0);
-                            0
-                        } else {
-                            -libc::EINVAL
-                        };
-                    unsafe { libc::ioctl(fd, _IOW::<uinput_ff_erase>(U, 203), &raw const erase) };
-                }
-                (EV_FF, id) if (id as usize) < self.effects.len() => {
-                    return Some(if ev.value > 0 {
-                        self.effects[id as usize]
-                    } else {
-                        (0, 0)
-                    });
-                }
-                _ => {}
+        self.poll_rumble_checked().ok().flatten()
+    }
+
+    // A nonblocking empty queue is normal; EOF, partial records and real
+    // backend errors are not. This check also detects loss while a repeated
+    // input sample is deduplicated and thus has no ordinary write.
+    fn read_feedback(&self) -> Result<Option<input_event>, String> {
+        let mut ev: input_event = unsafe { std::mem::zeroed() };
+        for _ in 0..4 {
+            let n = unsafe { libc::read(self.file.as_raw_fd(), (&raw mut ev).cast(), size_of::<input_event>()) };
+            match feedback_read_result(n, (n < 0).then(io::Error::last_os_error))? {
+                FeedbackRead::Record => return Ok(Some(ev)),
+                FeedbackRead::Empty => return Ok(None),
+                FeedbackRead::Interrupted => continue,
             }
         }
-        None
+        Err("virtual pad feedback interrupted repeatedly".into())
+    }
+
+    pub(crate) fn poll_rumble_checked(&mut self) -> Result<Option<(u16, u16)>, String> {
+        for _ in 0..32 {
+            let Some(ev) = self.read_feedback()? else { return Ok(None); };
+            if let Some(motors) = self.handle_feedback(ev)? { return Ok(Some(motors)); }
+        }
+        Ok(None)
+    }
+
+    /// Discard old connection effects without forwarding them. A grace-window
+    /// handle is reusable only after a bounded drain to an actual empty queue,
+    /// not after an arbitrary prefix of queued feedback.
+    pub(crate) fn reset_feedback(&mut self) -> Result<(), String> {
+        self.effects.fill((0, 0));
+        for _ in 0..128 {
+            let Some(ev) = self.read_feedback()? else {
+                self.effects.fill((0, 0));
+                return Ok(());
+            };
+            let _ = self.handle_feedback(ev)?;
+        }
+        Err("virtual pad feedback queue did not drain".into())
+    }
+
+    fn handle_feedback(&mut self, ev: input_event) -> Result<Option<(u16, u16)>, String> {
+        let fd = self.file.as_raw_fd();
+        match (ev.type_, ev.code) {
+            (EV_UINPUT, 1) => {
+                let mut up: uinput_ff_upload = unsafe { std::mem::zeroed() };
+                up.request_id = ev.value as u32;
+                checked(unsafe { libc::ioctl(fd, _IOWR::<uinput_ff_upload>(U, 200), &raw mut up) })
+                    .map_err(|e|e.to_string())?;
+                up.retval = -libc::EINVAL;
+                if up.effect.type_ == FF_RUMBLE
+                    && let Some(entry) = self.effects.get_mut(up.effect.id as usize)
+                {
+                    // libc represents the kernel union as a suitably aligned integer array.
+                    let effect = unsafe { &*up.effect.u.as_ptr().cast::<libc::ff_rumble_effect>() };
+                    *entry = (effect.strong_magnitude, effect.weak_magnitude);
+                    up.retval = 0;
+                }
+                checked(unsafe { libc::ioctl(fd, _IOW::<uinput_ff_upload>(U, 201), &raw const up) })
+                    .map_err(|e|e.to_string())?;
+            }
+            (EV_UINPUT, 2) => {
+                let mut erase: uinput_ff_erase = unsafe { std::mem::zeroed() };
+                erase.request_id = ev.value as u32;
+                checked(unsafe { libc::ioctl(fd, _IOWR::<uinput_ff_erase>(U, 202), &raw mut erase) })
+                    .map_err(|e|e.to_string())?;
+                erase.retval = if let Some(entry) = self.effects.get_mut(erase.effect_id as usize) {
+                    *entry = (0, 0);
+                    0
+                } else { -libc::EINVAL };
+                checked(unsafe { libc::ioctl(fd, _IOW::<uinput_ff_erase>(U, 203), &raw const erase) })
+                    .map_err(|e|e.to_string())?;
+            }
+            (EV_FF, id) if (id as usize) < self.effects.len() => {
+                return Ok(Some(if ev.value > 0 { self.effects[id as usize] } else { (0, 0) }));
+            }
+            _ => {}
+        }
+        Ok(None)
     }
 }
 
@@ -300,6 +337,17 @@ impl Drop for VirtualXboxPad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_vpad_feedback_empty_is_not_backend_loss() {
+        assert_eq!(feedback_read_result(size_of::<input_event>() as isize,None),Ok(FeedbackRead::Record));
+        assert_eq!(feedback_read_result(-1,Some(io::ErrorKind::WouldBlock.into())),Ok(FeedbackRead::Empty));
+        assert_eq!(feedback_read_result(-1,Some(io::ErrorKind::Interrupted.into())),Ok(FeedbackRead::Interrupted));
+        assert!(feedback_read_result(0,None).is_err());
+        assert!(feedback_read_result((size_of::<input_event>()-1) as isize,None).is_err());
+        assert!(feedback_read_result(-1,Some(io::Error::from_raw_os_error(libc::ENODEV))).is_err());
+        assert!(feedback_read_result(-1,Some(io::Error::from_raw_os_error(libc::EIO))).is_err());
+    }
+
     #[test]
     fn w08_k6_relative_records_have_only_axes_and_one_sync() {
         let (events, len) = relative_records(RelativeMotion { dx: -3, dy: 0 });

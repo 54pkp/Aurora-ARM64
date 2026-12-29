@@ -3399,11 +3399,40 @@ fn edit_accessibility_appearance(
     Ok(())
 }
 
-pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool, ctx: Option<&egui::Context>) -> Vec<Row> {
+// Both the native menus and the ROOT motion policy consume this action.
+// Do not overwrite a newer independent edit or publish a failed readback.
+fn toggle_accessibility_motion(
+    live: &mut accessibility::AccessibilityConfig,
+    instant: &mut bool,
+    shown: (bool, bool),
+    persist: impl FnOnce(&accessibility::AccessibilityConfig, &accessibility::AccessibilityConfig)
+        -> std::io::Result<accessibility::AccessibilityConfig>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if (*instant, live.reduced_motion) != shown {
+        return Err(Error::new(ErrorKind::WouldBlock, "motion settings changed"));
+    }
+    let expected = live.clone().sanitized();
+    let mut desired = expected.clone();
+    desired.reduced_motion = !(shown.0 || shown.1);
+    let actual = persist(&expected, &desired)?;
+    if actual.reduced_motion != desired.reduced_motion {
+        return Err(Error::new(ErrorKind::WouldBlock, "motion readback differed"));
+    }
+    *instant = actual.reduced_motion;
+    *live = actual;
+    Ok(())
+}
+
+pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam_ui: bool, ctx: Option<&egui::Context>) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
     if steam_ui && bp.settings.section == ACCESSIBILITY && let Some(ctx) = ctx {
         reader_panel::prepare(bp,ctx);
     }
+    // Match the ROOT motion policy after any panel refresh. A restored
+    // accessibility preference can still be active with instant menus off.
+    let motion_sources = (instant_menus, bp.settings.accessibility_cfg.reduced_motion);
+    let reduced_motion = motion_sources.0 || motion_sources.1;
     let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
     let cb_idx = accessibility::ColorblindFilterMode::ALL
         .iter()
@@ -3492,14 +3521,14 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
             if steam_ui { t!("Reduces interface animations and transitions.") }
             else { t!("Accessibility") },
             reduced_motion,
-            act(|bp, f, ctx| {
-                if let Err(error) = edit_accessibility_appearance(&mut bp.settings.accessibility_cfg, |candidate| {
-                    candidate.reduced_motion = !f.app.prefs.bigpicture_instant_menus;
-                }) {
+            act(move |bp, f, ctx| {
+                if let Err(error) = toggle_accessibility_motion(
+                    &mut bp.settings.accessibility_cfg, &mut f.app.prefs.bigpicture_instant_menus,
+                    motion_sources, display_ergonomics::commit_accessibility_appearance,
+                ) {
                     display_save_error(f.actions, t!("Could not save accessibility settings."), error);
                     return;
                 }
-                f.app.prefs.bigpicture_instant_menus = bp.settings.accessibility_cfg.reduced_motion;
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,
@@ -3546,6 +3575,55 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
         }
     }
     rows
+}
+
+#[cfg(test)]
+#[test]
+fn w52_accessibility_motion_row_matches_root_after_restoring_preferences() {
+    let mut bp = BigPicture::default();
+    let mut prefs = crate::app::Prefs::default();
+    for instant in [false, true] {
+        for saved in [false, true] {
+            prefs.bigpicture_instant_menus = instant;
+            let mut cfg = accessibility::AccessibilityConfig::default();
+            cfg.reduced_motion = saved;
+            cfg.high_contrast = true;
+            cfg.ui_text_scale_pct = 125;
+            cfg.ui_view_scale = Some(ViewScalePreference::Auto { restore: 1.42 });
+            cfg.set_reader_settings(accessibility::ReaderSettings { pitch: 63, ..Default::default() });
+            bp.settings.set_accessibility_for_test(cfg.clone());
+            let (effective, _, _) = crate::bigpicture::merged_decky_live_accessibility(&prefs, &cfg);
+            let rows = accessibility_rows(&mut bp, instant, true, None);
+            let shown = rows.iter().find_map(|row| match row {
+                Row::Toggle { key, on, .. } if key == "disp-acc-reduced-motion" => Some(*on),
+                _ => None,
+            });
+            assert_eq!(shown, Some(effective), "instant={instant} saved={saved}");
+            assert_eq!(bp.settings.accessibility_cfg, cfg);
+
+            let live = &mut bp.settings.accessibility_cfg;
+            let source = (instant, saved);
+            let menu = &mut prefs.bigpicture_instant_menus;
+            assert!(toggle_accessibility_motion(live, menu, (instant, !saved),
+                |_, _| panic!("stale accessibility setting")).is_err());
+            assert!(toggle_accessibility_motion(live, menu, (!instant, saved),
+                |_, _| panic!("stale menu setting")).is_err());
+            assert!(toggle_accessibility_motion(live, menu, source,
+                |_, _| Err(std::io::Error::other("synthetic rejection"))).is_err());
+            assert!(toggle_accessibility_motion(live, menu, source, |_, desired| {
+                let mut wrong = desired.clone();
+                wrong.reduced_motion = !desired.reduced_motion;
+                Ok(wrong)
+            }).is_err());
+            assert_eq!(*menu, instant);
+            assert_eq!(*live, cfg);
+            toggle_accessibility_motion(live, menu, source, |_, desired| Ok(desired.clone())).unwrap();
+            cfg.reduced_motion = !effective;
+            assert_eq!(*live, cfg);
+            assert_eq!(*menu, !effective);
+            assert_eq!(crate::bigpicture::merged_decky_live_accessibility(&prefs, live).0, !effective);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -40,6 +40,7 @@ struct Grant {
     catalog_turn: u64,
     app_id: u32,
     root: PathBuf,
+    installed: (u64, Option<u64>, Option<u64>),
 }
 
 fn permitted_row(row: &model::InstalledGame, app_id: u32, root: &Path) -> bool {
@@ -74,7 +75,11 @@ fn grant(app: &SteamApp, id: u32, root: &Path) -> Option<Grant> {
     let mut rows = app.local.games.iter();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut rows = rows.chain(app.local.installations.iter());
-    if !rows.any(|row| permitted_row(row, id, root) && app.local.libraries.contains(&row.library)) {
+    let row = rows.find(|row| {
+        permitted_row(row, id, root) && app.local.libraries.contains(&row.library)
+    })?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if app.local.incomplete_scans.contains(&row.library) {
         return None;
     }
     Some(Grant {
@@ -83,6 +88,7 @@ fn grant(app: &SteamApp, id: u32, root: &Path) -> Option<Grant> {
         catalog_turn: state.current_catalog_license.as_ref()?.turn,
         app_id: id,
         root: root.to_owned(),
+        installed: (row.size_on_disk, row.last_updated, row.last_update_bytes),
     })
 }
 
@@ -106,7 +112,7 @@ impl Active {
 }
 type Shared = Arc<Mutex<Option<Active>>>;
 enum Request {
-    Play(u64, Grant, PathBuf),
+    Play(u64, Grant, PathBuf, Arc<local::soundtrack::SoundtrackAlbum>),
     Command(u64, u64, Transport),
 }
 struct Service {
@@ -164,12 +170,17 @@ pub(super) fn observe(app: &SteamApp) -> bool {
     let Ok(mut v) = s.state.lock() else {
         return false;
     };
-    if v.as_ref()
-        .is_some_and(|a| grant(app, a.grant.app_id, &a.grant.root).as_ref() != Some(&a.grant))
-    {
-        *v = None;
-    }
+    retain_grant(&mut v, |old| grant(app, old.app_id, &old.root));
     v.is_some()
+}
+
+fn retain_grant(active: &mut Option<Active>, read: impl FnOnce(&Grant) -> Option<Grant>) {
+    if active
+        .as_ref()
+        .is_some_and(|a| read(&a.grant).as_ref() != Some(&a.grant))
+    {
+        *active = None;
+    }
 }
 pub(super) fn revoke() {
     if let Some(s) = SERVICE.get().and_then(Option::as_ref)
@@ -220,8 +231,14 @@ fn admitted(v: &Snapshot, g: u64, a: Transport) -> bool {
             Transport::Stop => true,
         }
 }
-pub(crate) fn play(app: &SteamApp, app_id: u32, root: &Path, track: &Path) -> bool {
+pub(crate) fn play(
+    app: &SteamApp,
+    app_id: u32,
+    album: &Arc<local::soundtrack::SoundtrackAlbum>,
+    track: &Path,
+) -> bool {
     observe(app);
+    let root = &album.root_dir;
     let Some(g) = grant(app, app_id, root) else {
         return false;
     };
@@ -242,7 +259,7 @@ pub(crate) fn play(app: &SteamApp, app_id: u32, root: &Path, track: &Path) -> bo
     };
     let Some(token) = next_id() else { return false };
     if s.tx
-        .try_send(Request::Play(token, g.clone(), rel.into()))
+        .try_send(Request::Play(token, g.clone(), rel.into(), Arc::clone(album)))
         .is_err()
     {
         return false;
@@ -272,6 +289,21 @@ mod tests {
         assert!(!admitted(&view, 3, Transport::Resume));
     }
     #[test]
+    fn w52_same_path_install_refresh_retires_the_old_soundtrack_grant() {
+        let grant = Grant {
+            owner: 4, epoch: 5, catalog_turn: 1, app_id: 9,
+            root: "fixture".into(), installed: (100, Some(1), None),
+        };
+        let mut active = Some(Active::new(grant.clone(), 8));
+        retain_grant(&mut active, |g| Some(g.clone()));
+        assert_eq!(active.as_ref().map(|a| a.token), Some(8));
+        retain_grant(&mut active, |g| Some(Grant { installed: (100, Some(2), None), ..g.clone() }));
+        assert!(active.is_none());
+        retain_grant(&mut active, |_| Some(grant));
+        assert!(active.is_none());
+    }
+
+    #[test]
     fn w44_old_worker_cannot_retire_new_account_grant() {
         let g = Grant {
             owner: 4,
@@ -279,6 +311,7 @@ mod tests {
             catalog_turn: 1,
             app_id: 9,
             root: "fixture".into(),
+            installed: (100, Some(1), None),
         };
         let s = Arc::new(Mutex::new(Some(Active::new(g, 8))));
         retire(&s, 7);
