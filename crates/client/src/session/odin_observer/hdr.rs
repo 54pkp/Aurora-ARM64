@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
-        Weak,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -44,6 +44,10 @@ fn tear_ack(bytes: &[u8], expected: u64) -> TearAck {
         Ok([Ack { success: false, ticket: None }]) => TearAck::Rejected,
         _ => TearAck::Unconfirmed,
     }
+}
+
+async fn wait_for_tearing_withdrawal(withdrawn: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = withdrawn.wait_for(|flag| *flag).await;
 }
 
 fn take_serial(last: &AtomicU64) -> Option<u64> {
@@ -154,11 +158,20 @@ impl Candidate {
 
     async fn tearing_lifetime(&self) {
         let Some(grant) = self.tearing else { return };
-        let opening = tokio::time::timeout(Duration::from_secs(15), self.open_tearing(grant));
+        // This is the original attempt's signal, not a policy subscription.
+        // Dropping this future only drops its own outstanding TEAR1 stream.
+        let (signal, mut withdrawn) = tokio::sync::watch::channel(false);
+        let signal = Arc::new(signal);
+        let opening = tokio::time::timeout(Duration::from_secs(15), self.open_tearing(grant, &signal));
         tokio::pin!(opening);
         let mut check = tokio::time::interval(Duration::from_millis(250));
         let opened = loop {
             tokio::select! {
+                biased;
+                _ = wait_for_tearing_withdrawal(&mut withdrawn) => {
+                    tracing::debug!(app_id=self.app, "original tearing attempt withdrawn before admission");
+                    return;
+                }
                 result = &mut opening => break result,
                 _ = check.tick() => {
                     if (!grant.pending() && !grant.active())
@@ -184,6 +197,7 @@ impl Candidate {
                 return;
             }
         };
+        if *withdrawn.borrow() { return; } // An admission racing with withdrawal is not live.
         tracing::info!(app_id=self.app, view=self.view, ticket=serial,
             "single-view tearing lease admitted; physical flip unconfirmed");
         // Sway owns the native root surface, focus and output generation. It
@@ -192,6 +206,8 @@ impl Candidate {
         let mut byte = [0u8; 1];
         let reason = loop {
             tokio::select! {
+                biased;
+                _ = wait_for_tearing_withdrawal(&mut withdrawn) => break "original tearing lease withdrawn",
                 _ = stream.read(&mut byte) => break "peer ended lease",
                 _ = check.tick() => {
                     if !grant.active() || !self.ticket.upgrade().is_some_and(|f| !f.load(Ordering::Acquire)) {
@@ -204,7 +220,9 @@ impl Candidate {
         tracing::debug!(app_id=self.app, ticket=serial, reason, "tearing lease closed; no restoration or flip inferred");
     }
 
-    async fn open_tearing(&self, grant: TearingLaunch) -> io::Result<(UnixStream, u64)> {
+    async fn open_tearing(
+        &self, grant: TearingLaunch, signal: &Arc<tokio::sync::watch::Sender<bool>>,
+    ) -> io::Result<(UnixStream, u64)> {
         // UI observation of the exact worker's accepted start may follow
         // confirm_play. Do not adopt another grant if that observation is late.
         while !grant.active() {
@@ -218,27 +236,44 @@ impl Candidate {
         // Keep tree replies separate. On the lease socket send one TEAR1,
         // never negotiate down to BIND, a raw Sway command or global policy.
         let mut tree_socket = sway_socket(&self.socket, self.sway, self.uid).await?;
+        let mut original_output = None;
+        let mut first = true;
         loop {
-            if !grant.active() || !self.current() { return Err(io::ErrorKind::NotFound.into()); }
+            if !grant.active() || !self.current() || *signal.borrow() { return Err(io::ErrorKind::NotFound.into()); }
             send_frame(&mut tree_socket, 4, &[]).await?;
             let tree = read_frame(&mut tree_socket, 4, 2 * 1024 * 1024).await?;
-            match focused_game_for(&tree, self.view, self.peer.pid, true) {
-                Some(true) => break,
-                Some(false) => events.wait(Duration::from_millis(250)).await,
-                None => return Err(io::ErrorKind::InvalidData.into()),
+            let (focused, output) = panel_game_for(&tree, self.view, self.peer.pid, true)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            if first {
+                first = false;
+                original_output = output;
+                if let Some(output) = output {
+                    if !self.current() || !grant.bind_withdrawal((self.peer.pid, self.peer.birth), (self.sway, self.uid),
+                        self.identity, self.view, output, signal) {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                }
+            } else if original_output.is_some() && original_output != output {
+                return Err(io::ErrorKind::NotFound.into()); // Never adopt a replacement output.
             }
+            if focused { break; }
+            events.wait(Duration::from_millis(250)).await;
         }
         drop(tree_socket);
         drop(events);
         let mut stream = sway_socket(&self.socket, self.sway, self.uid).await?;
-        if !self.current() || !grant.owns(self.peer.pid, self.peer.birth) { return Err(io::ErrorKind::NotFound.into()); }
+        if !self.current() || !grant.owns(self.peer.pid, self.peer.birth) || *signal.borrow() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         static LAST: AtomicU64 = AtomicU64::new(0);
         let serial = take_serial(&LAST).ok_or(io::ErrorKind::InvalidInput)?;
         let payload = tear_request(self.app, self.peer.pid, self.peer.birth, self.identity, self.view, serial)
             .ok_or(io::ErrorKind::InvalidInput)?;
         send_frame(&mut stream, REQUEST, payload.as_bytes()).await?;
         let reply = read_payload(&mut stream, REQUEST, 128).await?;
-        if !self.current() || !grant.owns(self.peer.pid, self.peer.birth) { return Err(io::ErrorKind::NotFound.into()); }
+        if !self.current() || !grant.owns(self.peer.pid, self.peer.birth) || *signal.borrow() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         match tear_ack(&reply, serial) {
             TearAck::Admitted => Ok((stream, serial)),
             TearAck::Rejected => Err(io::ErrorKind::PermissionDenied.into()),
@@ -286,6 +321,13 @@ fn focused_game(tree: &Value, view: u64, pid: u32) -> Option<bool> {
 }
 
 fn focused_game_for(tree: &Value, view: u64, pid: u32, xdg_only: bool) -> Option<bool> {
+    panel_game_for(tree, view, pid, xdg_only).map(|(focused, _)| focused)
+}
+
+// The output id is in the authenticated Sway tree namespace; it is not a
+// Wayland scaling generation or a DRM connector id. Missing id preserves
+// the pre-existing admission rules but cannot issue an Off edit handle.
+fn panel_game_for(tree: &Value, view: u64, pid: u32, xdg_only: bool) -> Option<(bool, Option<u64>)> {
     if tree["type"] != "root" || view == 0 || pid <= 1 {
         return None;
     }
@@ -322,7 +364,7 @@ fn focused_game_for(tree: &Value, view: u64, pid: u32, xdg_only: bool) -> Option
                     return None;
                 }
                 let rect = &node["rect"];
-                found = Some(
+                found = Some((
                     node["focused"].as_bool()?
                         && node["visible"].as_bool()?
                         && matches!(node["fullscreen_mode"].as_u64()?, 1 | 2)
@@ -330,7 +372,8 @@ fn focused_game_for(tree: &Value, view: u64, pid: u32, xdg_only: bool) -> Option
                         && rect["y"] == 0
                         && rect["width"] == 1920
                         && rect["height"] == 1080,
-                );
+                    out["id"].as_u64().filter(|id| *id != 0),
+                ));
             }
         }
     }
@@ -367,6 +410,34 @@ mod tests {
         }
         assert_eq!(request_mode(42, Some("42"), &consumed), " AUTO_SDR");
         assert_eq!(request_mode(42, Some("42"), &consumed), "");
+    }
+
+    #[tokio::test]
+    async fn tear_off_wakes_the_original_waiting_and_active_paths_only() {
+        let (original, mut waiting) = tokio::sync::watch::channel(false);
+        let mut active = original.subscribe();
+        let (_other, untouched) = tokio::sync::watch::channel(false);
+        assert!(!*waiting.borrow() && !*active.borrow());
+        assert!(original.send_if_modified(|flag| { *flag = true; true }));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(wait_for_tearing_withdrawal(&mut waiting), wait_for_tearing_withdrawal(&mut active));
+        }).await.expect("both original windows must wake");
+        assert!(!untouched.has_changed().unwrap() && !*untouched.borrow());
+    }
+
+    #[test]
+    fn tear_destination_has_the_same_panel_before_and_after_initial_focus() {
+        let leaf = json!({"type":"con","pid":42,"id":7,"shell":"xdg_shell","visible":true,
+            "focused":false,"fullscreen_mode":1,"rect":{"x":0,"y":0,"width":1920,"height":1080}});
+        let mut tree = json!({"type":"root","nodes":[{"type":"output","id":33,"active":true,
+            "name":"DSI-1","current_workspace":"1","nodes":[{"type":"workspace","name":"1",
+            "output":"DSI-1","nodes":[leaf]}]}]});
+        assert_eq!(panel_game_for(&tree, 7, 42, true), Some((false, Some(33))));
+        tree["nodes"][0]["nodes"][0]["nodes"][0]["focused"] = json!(true);
+        assert_eq!(panel_game_for(&tree, 7, 42, true), Some((true, Some(33))));
+        tree["nodes"][0]["id"] = json!(0);
+        assert_eq!(panel_game_for(&tree, 7, 42, true), Some((true, None)));
+        assert_eq!(focused_game(&tree, 7, 42), Some(true)); // HDR never consumes this identifier.
     }
 
     #[test]
