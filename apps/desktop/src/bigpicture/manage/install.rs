@@ -484,6 +484,76 @@ pub(crate) fn install_probe_force_allowed(bp: &BigPicture, ui: &Ui, f: &Frame,
     })
 }
 
+// One exact UTF-8 preference can guide focus only on a real admitted row.
+// Missing, duplicated, non-round-trippable or unusable roots yield Recheck,
+// never an ordinal or an approval token.
+fn saved_root_index<P>(saved: &str, entries: &[(PathBuf, P)],
+    usable: impl Fn(&PathBuf, &P) -> bool) -> Option<usize> {
+    let mut found = entries.iter().enumerate().filter(|(_, (path, _))| path.to_str() == Some(saved));
+    let (index, (path, probe)) = found.next()?;
+    (found.next().is_none() && usable(path, probe)).then_some(index)
+}
+
+fn preflight_space_if_observed(probe: &Probe, estimated_bytes: u64) -> bool {
+    probe.as_ref().is_ok_and(|(_, space)| preflight_space(*space, estimated_bytes).is_ok())
+}
+
+fn automatic_root_index<P>(entries: &[(PathBuf, P)],
+    usable: impl Fn(&PathBuf, &P) -> bool) -> Option<usize> {
+    let mut found = entries.iter().enumerate().filter(|(_, (path, probe))|
+        path.to_str().is_some() && usable(path, probe));
+    let (index, (root, _)) = found.next()?;
+    (found.next().is_none() && entries.iter().filter(|(path, _)| path == root).count() == 1)
+        .then_some(index)
+}
+
+#[test]
+fn w52_install_default_root_uses_only_one_exact_usable_candidate() {
+    let a = PathBuf::from("/fixture/main");
+    let b = PathBuf::from("/fixture/other");
+    let wanted = a.to_str().unwrap();
+    let usable = |_: &PathBuf, probe: &bool| *probe;
+    assert_eq!(saved_root_index(wanted, &[(b.clone(), true), (a.clone(), true)], usable), Some(1));
+    assert_eq!(saved_root_index(wanted, &[(a.clone(), false), (b.clone(), true)], usable), None);
+    assert_eq!(saved_root_index(wanted, &[(b.clone(), true)], usable), None);
+    assert_eq!(saved_root_index(wanted, &[(a.clone(), true), (a.clone(), true)], usable), None);
+    assert_eq!(saved_root_index(wanted, &[(a.clone(), true), (b.clone(), true)], usable), Some(0));
+    assert_eq!(automatic_root_index(&[(a.clone(), true), (b.clone(), true)], usable), None);
+    assert_eq!(automatic_root_index(&[(a.clone(), false), (b.clone(), true)], usable), Some(1));
+    assert_eq!(automatic_root_index(&[(a.clone(), true), (a.clone(), false)], usable), None);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = PathBuf::from(std::ffi::OsString::from_vec(b"/fixture/\xff".to_vec()));
+        let replacement = invalid.to_string_lossy().into_owned();
+        assert_eq!(saved_root_index(&replacement, &[(invalid,true)], usable), None);
+    }
+}
+
+#[derive(Clone)]
+struct DefaultRootFocus {
+    visit: InstallVisit,
+    settled: bool,
+    root: Option<(PathBuf, local::odin_storage::LibraryId)>,
+}
+
+fn same_preferred_volume<T: PartialEq>(old: Option<&(PathBuf, T)>, current: Option<&(PathBuf, T)>) -> bool {
+    old.zip(current).is_some_and(|(old, current)| old == current)
+}
+
+#[test]
+fn w52_install_default_root_never_retargets_after_replacement() {
+    let first = (PathBuf::from("/fixture/card"), 1u64);
+    let same = first.clone();
+    let replaced = (first.0.clone(), 2u64);
+    let other = (PathBuf::from("/fixture/other"), 1u64);
+    assert!(same_preferred_volume(Some(&first), Some(&same)));
+    assert!(!same_preferred_volume(Some(&first), Some(&replaced)));
+    assert!(!same_preferred_volume(Some(&first), Some(&other)));
+    assert!(!same_preferred_volume(Some(&first), None));
+    assert!(!same_preferred_volume(None, Some(&same)));
+}
+
 #[derive(Default)]
 struct Targets {
     first: Option<Id>,
@@ -1076,6 +1146,49 @@ pub(crate) fn locations(
     });
     let shown = frame != first;
     let had_choice = !chosen.as_os_str().is_empty();
+    let preference = if owner_view && signed_in && !had_choice {
+        super::super::settings::current_install_root_preference(bp, f, ui.ctx())
+    } else { None };
+    let preference_index = preference.as_ref().and_then(|saved| ready.and_then(|entries| {
+        let usable = |path: &PathBuf, probe: &Probe| !f.app.local.incomplete_scans.contains(path)
+            && preflight_space_if_observed(probe, estimated_bytes);
+        match saved {
+            Some(saved) => saved_root_index(saved, entries, usable),
+            None => automatic_root_index(entries, usable),
+        }
+    }));
+    let candidate = preference_index.and_then(|i| ready.and_then(|rows| rows.get(i)))
+        .and_then(|(path, probe)| probe.as_ref().ok().map(|(identity, _)| (path.clone(), identity.clone())));
+    // Initial focus alone follows a cold lookup. Pin the observed root identity
+    // for this visit; a later batch must never guide focus to a replacement.
+    let root_focus_key = Id::unique(("bp-install-default-root-focus", ui.ctx().viewport_id()));
+    let mut root_focus = ui.ctx().data(|data| data.get_temp::<DefaultRootFocus>(root_focus_key))
+        .filter(|focus| focus.visit == visit).unwrap_or(DefaultRootFocus { visit, settled: false, root: None });
+    let mut initial = false;
+    if retained_pass && !root_focus.settled && owner_view && signed_in {
+        if had_choice || bp.focus.moved || bp.focus.by_pointer
+            || bp.focus.current.is_some_and(|id| id != refresh) {
+            root_focus.settled = true;
+        } else if ready.is_some() && preference.is_some() && active {
+            root_focus.root = candidate.clone();
+            root_focus.settled = true;
+            initial = true;
+        }
+    }
+    let preferred_root = if same_preferred_volume(root_focus.root.as_ref(), candidate.as_ref()) {
+        candidate.as_ref().map(|(path, _)| Id::unique(("bp-install-lib", owner, id, first, path.as_path())))
+    } else {
+        // Once absent, even a returning identity needs a deliberate focus
+        // gesture, not revival of an earlier automatic preference.
+        if retained_pass && root_focus.settled && ready.is_some() && preference.is_some() {
+            root_focus.root = None;
+        }
+        None
+    };
+    if retained_pass && owner_view && signed_in {
+        if initial && let Some(key) = preferred_root { bp.focus.current = Some(key); }
+        ui.ctx().data_mut(|data| data.insert_temp(root_focus_key, root_focus));
+    }
     let mut targets = Targets::default();
     let mut changed = false;
     let mut details = Details::default();
@@ -1357,7 +1470,7 @@ pub(crate) fn locations(
             bp.install_plan_cache = None;
             return Location::Settings;
         }
-        let resolved_detail = details.resolve(had_choice);
+        let resolved_detail = details.resolve(true);
         if steam_skin {
             steam_detail = resolved_detail;
         } else if let Some(detail) = resolved_detail {
@@ -1510,7 +1623,13 @@ pub(crate) fn locations(
             ui.ctx().data_mut(|data| data.insert_temp(connection_key, InstallConnection::new(visit)));
         }
     }
-    bp.preferred = Some(targets.preferred(had_choice, refresh));
+    bp.preferred = Some(if had_choice {
+        targets.preferred(had_choice, refresh)
+    } else {
+        // A cold/failed read or a saved root that is no longer available must
+        // not silently focus another drive. This is not install approval.
+        preferred_root.unwrap_or(refresh)
+    });
     if !steam_skin && active && !shown && !bp.focus.moved && !bp.focus.by_pointer
         && bp.focus.current == Some(refresh)
     {
