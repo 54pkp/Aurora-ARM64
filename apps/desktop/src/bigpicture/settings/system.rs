@@ -3262,14 +3262,34 @@ struct BtPublication {
     parked: Option<BtPresentedRow>,
 }
 
+// Focus only: a Forget row can retain its owner after a link-state change.
+fn refreshed_bluetooth_forget_focus(
+    origin: &BtForgetDevice,
+    rows: &[BtPresentedRow],
+) -> Option<Id> {
+    let old = &origin.row;
+    let mut matches = rows.iter().filter_map(|row| match row {
+        BtPresentedRow::Forget(device) if device.row.target.mac == old.target.mac => Some(device),
+        _ => None,
+    });
+    let next = matches.next()?;
+    let new = &next.row;
+    (matches.next().is_none()
+        && new.observed_at > old.observed_at
+        && old.target.paired && new.target.paired
+        && old.controller == new.controller
+        && old.target.same_object(&new.target))
+        .then(|| next.id())
+}
+
 fn resumed_bluetooth_focus(origin: &BtPresentedRow, rows: &[BtPresentedRow]) -> Option<Id> {
+    if let BtPresentedRow::Forget(device) = origin {
+        return refreshed_bluetooth_forget_focus(device, rows);
+    }
     let mut matches = rows.iter().filter(|row| match (origin, *row) {
         // Completing Connect/Disconnect changes the verb on the same object.
         (BtPresentedRow::Device(a), BtPresentedRow::Device(b)) => {
             b.observed_at > a.observed_at && a.controller == b.controller && a.target.same_object(&b.target)
-        }
-        (BtPresentedRow::Forget(a), BtPresentedRow::Forget(b)) => {
-            b.row.observed_at > a.row.observed_at && a.row.same_state(&b.row)
         }
         _ => false,
     });
@@ -3287,8 +3307,13 @@ fn refreshed_bluetooth_device_focus(
     rows: &[BtPresentedRow],
 ) -> Option<Id> {
     let mut origins = old.iter().filter(|row| row.id() == current);
-    let BtPresentedRow::Device(origin) = origins.next()? else { return None; };
+    let origin = origins.next()?;
     if origins.next().is_some() { return None; }
+    let origin = match origin {
+        BtPresentedRow::Device(ticket) => ticket,
+        BtPresentedRow::Forget(device) => return refreshed_bluetooth_forget_focus(device, rows),
+        BtPresentedRow::Scan(_) => return None,
+    };
     let mut candidates = rows.iter().filter_map(|row| match row {
         BtPresentedRow::Device(ticket) if ticket.target.mac == origin.target.mac => Some(ticket),
         _ => None,
@@ -3503,6 +3528,87 @@ fn open_bt_forget(
     ctx.request_repaint();
 }
 
+struct BtForgetReviewLayout {
+    card: Rect,
+    title_box: Rect,
+    address_box: Rect,
+    buttons: [Rect; 2],
+    title: std::sync::Arc<egui::Galley>,
+    address: std::sync::Arc<egui::Galley>,
+    labels: [std::sync::Arc<egui::Galley>; 2],
+}
+
+fn bt_forget_review_layout(
+    p: &egui::Painter,
+    bounds: Rect,
+    s: f32,
+    text_scale: f32,
+    title: &str,
+    address: &str,
+    labels: [&str; 2],
+) -> BtForgetReviewLayout {
+    let card = Rect::from_center_size(bounds.center(),
+        vec2((560.0 * s).min(bounds.width()), (260.0 * s).min(bounds.height())));
+    let gap = (9.0 * s).min(card.width() * 0.06).min(card.height() * 0.045);
+    let edge_x = (18.0 * s).min(card.width() * 0.13);
+    let edge_y = (16.0 * s).min(card.height() * 0.065);
+    let left = card.left() + edge_x;
+    let right = card.right() - edge_x;
+    let y_bottom = card.bottom() - edge_y;
+    let button_h = (50.0 * s).max(27.0 * s * text_scale).min(card.height() * 0.40);
+    let button_top = y_bottom - button_h;
+    let buttons = [
+        Rect::from_min_max(pos2(left, button_top), pos2(card.center().x - gap * 0.5, y_bottom)),
+        Rect::from_min_max(pos2(card.center().x + gap * 0.5, button_top), pos2(right, y_bottom)),
+    ];
+    let address_bottom = button_top - gap;
+    let address_h = (25.0 * s * text_scale).min(card.height() * 0.22);
+    let address_box = Rect::from_min_max(pos2(left, address_bottom - address_h), pos2(right, address_bottom));
+    let title_box = Rect::from_min_max(pos2(left, card.top() + edge_y), pos2(right, address_box.top() - gap));
+
+    // Fit the complete identifier and translated actions in their own bands.
+    // Only these control texts shrink when the real compact viewport requires it.
+    let fit = |text: &str, mut font: egui::FontId, limit: egui::Vec2| {
+        let full = p.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
+        let k = (limit.x.max(1.0) / full.size().x.max(1.0))
+            .min(limit.y.max(1.0) / full.size().y.max(1.0));
+        if k < 1.0 {
+            font.size = (font.size * k * 0.94).max(1.0);
+            p.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+        } else {
+            full
+        }
+    };
+    let font = w::font_semibold(23.0 * s * text_scale);
+    let wrapped = |font: egui::FontId, max_rows| {
+        let mut job = egui::text::LayoutJob::simple(title.to_owned(), font,
+            Color32::PLACEHOLDER, title_box.width().max(1.0));
+        job.wrap.max_rows = max_rows;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        job.halign = egui::Align::Center;
+        p.layout_job(job)
+    };
+    let mut heading = wrapped(font.clone(), 4);
+    for rows in (1..4).rev() {
+        if heading.size().y <= title_box.height() {
+            break;
+        }
+        heading = wrapped(font.clone(), rows);
+    }
+    if heading.size().y > title_box.height() {
+        let mut tighter = font;
+        tighter.size = (tighter.size * (title_box.height() / heading.size().y.max(1.0)) * 0.94).max(1.0);
+        heading = wrapped(tighter, 1);
+    }
+    let address = fit(address, w::font(17.0 * s * text_scale), address_box.size());
+    let labels = std::array::from_fn(|i| {
+        let cap = buttons[i].size() - vec2(gap, gap);
+        fit(labels[i], w::font_semibold(19.0 * s * text_scale), cap)
+    });
+    BtForgetReviewLayout { card, title_box, address_box, buttons, title: heading, address, labels }
+}
+
 fn show_bt_forget_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool {
     let Some(mut modal) = bp.settings.bt_forget_confirm.take() else { return false };
     let ctx = ui.ctx();
@@ -3527,28 +3633,41 @@ fn show_bt_forget_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool
     bp.preferred = Some(cancel);
     let screen = ctx.content_rect();
     let s = f.s;
-    let card = Rect::from_center_size(screen.center(), vec2((560. * s).min(screen.width()), (260. * s).min(screen.height())));
     let p = ui.painter().clone();
-    let radius = paint::radius(10. * s);
-    let bg = if bp.is_steam_skin() { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
-    let fg = if bp.is_steam_skin() { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
-    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(185));
-    p.rect_filled(card, radius, bg);
-    let row = |frac: f32| pos2(card.center().x, card.top() + frac * card.height());
+    let bounds = screen.intersect(p.clip_rect());
+    if !bounds.is_positive() {
+        bp.settings.bt_forget_confirm = Some(modal);
+        return true;
+    }
+    let radius = paint::radius(10.0 * s);
+    let steam = bp.is_steam_skin();
+    let bg = if steam { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
+    let fg = if steam { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    let text_scale = if steam {
+        use crate::bigpicture::steam_ui::settings_paint::{settings_text_scale_pct, text_scale_factor};
+        text_scale_factor(settings_text_scale_pct(ctx))
+    } else { 1.0 };
     let title = format!("{} · {}", t!("Forget"), modal.device.name.chars().filter(|c| !c.is_control()).take(80).collect::<String>());
-    paint::line(&p, row(0.20), Align2::CENTER_CENTER, &title, w::font_semibold(23. * s), fg, card.width() * 0.92);
-    paint::line(&p, row(0.44), Align2::CENTER_CENTER, &modal.device.row.target.mac, w::font(17. * s), fg, card.width() * 0.92);
-    let button = |x: f32| Rect::from_center_size(pos2(card.left() + card.width() * x, row(0.77).y),
-        vec2(card.width() * 0.42, card.height() * 0.22));
-    let cancel_rect = button(0.26); let confirm_rect = button(0.74);
+    let layout = bt_forget_review_layout(&p, bounds, s, text_scale, &title,
+        &modal.device.row.target.mac, [t!("Cancel"), t!("Forget")]);
+    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(185));
+    p.rect_filled(layout.card, radius, bg);
+    for (galley, rect) in [(layout.title, layout.title_box), (layout.address, layout.address_box)] {
+        let label = galley.job.text.clone();
+        paint::line_galley(&p.with_clip_rect(rect), rect.center(), Align2::CENTER_CENTER,
+            &label, galley, fg);
+    }
+    let [cancel_rect, confirm_rect] = layout.buttons;
     let controller = bp.focus.controller_press_on(confirm);
-    let cancel_hit = bp.focus.item(ui, cancel, cancel_rect, screen, Place::Bar);
-    let confirm_hit = bp.focus.item(ui, confirm, confirm_rect, screen, Place::Bar);
-    for (rect, label, focused, destructive) in [(cancel_rect, t!("Cancel"), cancel_hit.focused, false),
-        (confirm_rect, t!("Forget"), confirm_hit.focused, true)] {
+    let cancel_hit = bp.focus.item(ui, cancel, cancel_rect, bounds, Place::Bar);
+    let confirm_hit = bp.focus.item(ui, confirm, confirm_rect, bounds, Place::Bar);
+    for (i, (galley, focused)) in layout.labels.into_iter().zip([cancel_hit.focused, confirm_hit.focused]).enumerate() {
+        let rect = layout.buttons[i];
+        let destructive = i == 1;
         p.rect_filled(rect, radius, if focused && destructive { f.t.danger } else if focused { f.t.accent } else { f.t.surface_hover });
-        p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(19. * s),
-            if focused && destructive { Color32::WHITE } else if focused { f.t.on_accent } else { fg });
+        let label = galley.job.text.clone();
+        paint::line_galley(&p.with_clip_rect(rect), rect.center(), Align2::CENTER_CENTER,
+            &label, galley, if focused && destructive { Color32::WHITE } else if focused { f.t.on_accent } else { fg });
     }
     let (pressed, down, released, inside, esc) = ui.input(|i| (i.pointer.primary_pressed(),
         i.pointer.primary_down(), i.pointer.primary_released(),
@@ -3557,7 +3676,7 @@ fn show_bt_forget_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool
     let submit = modal.input.confirm(confirm_hit.focused, controller && confirm_hit.activated,
         pressed, down, released, inside, clicked);
     if esc || (!fresh && cancel_hit.activated) {
-        restore_modal_origin(bp, modal.origin);
+        restore_bt_pair_origin(bp, modal.origin);
         return true;
     }
     if submit {
@@ -3780,6 +3899,104 @@ mod w25_bt_forget_tests {
             assert_eq!(bp.settings.last_focus, Some(expected), "{case}");
             assert!(!bp.focus.controller_press_on(expected), "{case}");
         }
+    }
+
+    #[test]
+    fn w52_bluetooth_forget_focus_rebounds_only_to_the_same_paired_object() {
+        const MAC: &str = "AA:BB:CC:DD:EE:FF";
+        let at = Instant::now();
+        let next = at + Duration::from_millis(1);
+        let old = bt_forget_device(&fixture(at), MAC, at).unwrap();
+        let mut disconnected = fixture(next);
+        disconnected.devices[0].connected = false;
+        disconnected.witnesses[0].connected = false;
+        let new = bt_forget_device(&disconnected, MAC, next).unwrap();
+        assert_ne!(old.id(), new.id());
+        assert!(!old.row.matches(Some(&(next, disconnected.clone())), next, BT_FORGET_TTL));
+        assert!(new.row.matches(Some(&(next, disconnected)), next, BT_FORGET_TTL));
+
+        let scope = RadioSettingsVisit { page_epoch: 1, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        for waiting in [false, true] {
+            for case in ["same", "gone", "duplicate", "replacement", "new_controller",
+                         "no_pair", "old_sample", "other_login", "navigation", "press"] {
+                let ctx = egui::Context::default();
+                let mut bp = BigPicture::default();
+                restore_modal_origin(&mut bp, old.id());
+                let paint = |bp: &mut BigPicture, visit: BtPresentedVisit, pending, dir, press| {
+                    let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                        bp.focus.begin(ui, dir, press);
+                        publish_bluetooth_rows(bp, &ctx, visit.clone(), pending);
+                    });
+                    output.textures_delta.clear();
+                };
+                paint(&mut bp, BtPresentedVisit { scope, rows: vec![BtPresentedRow::Forget(old.clone())] },
+                    false, None, false);
+                if waiting {
+                    paint(&mut bp, BtPresentedVisit { scope, rows: vec![] }, true, None, false);
+                    assert_eq!(bp.focus.current, Some(bt_forget_refresh_origin()));
+                }
+
+                let mut neighbor = new.clone(); // Identical display name, different exact object.
+                neighbor.row.target.mac = "AA:BB:CC:DD:EE:00".into();
+                neighbor.row.target.path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_00".into();
+                let mut visit = BtPresentedVisit { scope, rows: vec![BtPresentedRow::Forget(neighbor)] };
+                let mut candidate = new.clone();
+                match case {
+                    "replacement" => candidate.row.target.path.push_str("_replaced"),
+                    "new_controller" => candidate.row.controller = Some((9, "hci0".into())),
+                    "no_pair" => candidate.row.target.paired = false,
+                    "old_sample" => candidate.row.observed_at = at,
+                    "other_login" => visit.scope.login_epoch += 1,
+                    _ => {}
+                }
+                if case != "gone" {
+                    visit.rows.insert(0, BtPresentedRow::Forget(candidate));
+                }
+                if case == "duplicate" {
+                    visit.rows.push(BtPresentedRow::Forget(new.clone()));
+                }
+                paint(&mut bp, visit, false, (case == "navigation").then_some(Dir::Down),
+                    case == "press");
+                let expected = if case == "same" { new.id() } else { bt_forget_refresh_origin() };
+                assert_eq!(bp.focus.current, Some(expected), "{waiting} {case}");
+                assert!(!bp.focus.controller_press_on(new.id()), "{waiting} {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_bluetooth_forget_review_wraps_title_but_retains_address_and_action_hits() {
+        let ctx = egui::Context::default();
+        let title = "Forget · 合成控制器 A Long Display Name Для устройства sans lien";
+        let address = "02:00:00:00:00:42";
+        let labels = ["Annuler", "Dieses Gerät vergessen"];
+        let mut saw_wrapped = false;
+        for (viewport, unit) in [(vec2(250.0, 200.0), 1.5), (vec2(340.0, 260.0), 1.42),
+                                 (vec2(760.0, 440.0), 1.0)] {
+            for factor in [0.85, 1.0, 1.25, 1.5] {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, viewport);
+                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let r = bt_forget_review_layout(ui.painter(), screen, unit, factor, title, address, labels);
+                    assert!(screen.contains_rect(r.card));
+                    assert!(r.card.contains_rect(r.title_box) && r.card.contains_rect(r.address_box));
+                    assert!(r.title_box.bottom() < r.address_box.top());
+                    assert!(!r.buttons[0].intersects(r.buttons[1]));
+                    for (i, rect) in r.buttons.into_iter().enumerate() {
+                        assert!(r.card.contains_rect(rect) && rect.top() > r.address_box.bottom());
+                        assert!(rect.height() >= 44.0);
+                        let g = &r.labels[i];
+                        assert_eq!(g.job.text, labels[i]);
+                        assert!(!g.elided && g.size().x <= rect.width() && g.size().y <= rect.height());
+                    }
+                    assert_eq!(r.address.job.text, address);
+                    assert!(!r.address.elided && r.address.size().x <= r.address_box.width());
+                    saw_wrapped |= r.title.rows.len() > 1;
+                });
+                frame.textures_delta.clear();
+            }
+        }
+        assert!(saw_wrapped);
     }
 
     #[test]
