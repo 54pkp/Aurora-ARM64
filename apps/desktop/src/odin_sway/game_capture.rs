@@ -188,7 +188,32 @@ struct Observation {
     scope: RecordingScope,
     eligible: Eligible,
     candidate: Arc<VerifiedCandidate>,
+    // Time the two-snapshot witness began, not time the worker woke up to
+    // publish it. A slow observation cannot extend a previously expired lease.
     at: Instant,
+}
+
+impl Observation {
+    fn fresh_at(&self, now: Instant) -> bool {
+        self.candidate.geometry.is_some()
+            && now.checked_duration_since(self.at).is_some_and(|age| age <= LEASE)
+    }
+
+    fn matches_at(&self, scope: &RecordingScope, eligible: Eligible,
+        candidate: &Arc<VerifiedCandidate>, now: Instant) -> bool {
+        self.fresh_at(now) && &self.scope == scope && self.eligible == eligible
+            && Arc::ptr_eq(&self.candidate, candidate)
+    }
+
+    fn install_at(slot: &mut Option<Self>, next: Self, now: Instant) -> bool {
+        if !next.fresh_at(now) || slot.as_ref().is_some_and(|old|
+            next.at < old.at || !old.matches_at(&next.scope, next.eligible, &next.candidate, now))
+        {
+            return false;
+        }
+        *slot = Some(next);
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -214,8 +239,7 @@ impl CaptureBinding {
     fn is_current(&self) -> bool {
         self.is_live()
             && self.observed.lock().is_ok_and(|sample| sample.as_ref().is_some_and(|o|
-                o.at.elapsed() <= LEASE && o.scope == self.scope && o.eligible == self.eligible
-                    && Arc::ptr_eq(&o.candidate, &self.candidate)))
+                o.matches_at(&self.scope, self.eligible, &self.candidate, Instant::now())))
             && self.is_live()
     }
 }
@@ -293,7 +317,18 @@ impl Worker {
             audio_intended: AtomicBool::new(false), commands })
     }
     pub(super) fn live(&self) -> bool {
-        if is_live(&self.live,&self.heartbeat){true}else{self.inbox.retire();false}
+        if !is_live(&self.live, &self.heartbeat) {
+            self.inbox.retire();
+            return false;
+        }
+        // A new worker can have no observation while probing; after its first
+        // witness the observer must expose a dead worker, not a refreshable gap.
+        if !self.observed.lock().is_ok_and(|sample|
+            sample.as_ref().is_none_or(|o| o.fresh_at(Instant::now())))
+        {
+            self.lose_source();
+        }
+        self.live.active()
     }
     pub(super) fn touch(&self) {
         if self.live() {
@@ -302,7 +337,8 @@ impl Worker {
     }
     pub(super) fn scope(&self) -> Option<RecordingScope> {
         if !self.live() { return None; }
-        let scope=self.observed.lock().ok()?.as_ref().filter(|m| m.at.elapsed() <= LEASE).map(|m| m.scope.clone())?;
+        let scope = self.observed.lock().ok()?.as_ref()
+            .filter(|m| m.fresh_at(Instant::now())).map(|m| m.scope.clone())?;
         self.live().then_some(scope)
     }
     fn cancel(&self) { retire_stream(&self.live,&self.inbox,StreamStatus::Closed); }
@@ -317,7 +353,7 @@ impl Worker {
     fn binding(&self, scope: &RecordingScope) -> io::Result<CaptureBinding> {
         if !self.live() { return Err(invalid()); }
         let observed = self.observed.lock().map_err(|_| invalid())?;
-        let sample = observed.as_ref().filter(|o| o.at.elapsed() <= LEASE && &o.scope == scope)
+        let sample = observed.as_ref().filter(|o| o.fresh_at(Instant::now()) && &o.scope == scope)
             .ok_or_else(invalid)?;
         Ok(CaptureBinding { scope: sample.scope.clone(), eligible: sample.eligible,
             candidate: sample.candidate.clone(), live: self.live.clone(), heartbeat: self.heartbeat.clone(),
@@ -739,7 +775,8 @@ impl Work {
             pump(&conn, &mut queue, &mut s)?;
         }
         let eligible = s.eligible.ok_or_else(invalid)?;
-        let verify = |queue: &mut EventQueue<State>, s: &mut State| -> io::Result<()> {
+        let verify = |queue: &mut EventQueue<State>, s: &mut State| -> io::Result<Instant> {
+            let at = Instant::now();
             let next = rt.block_on(recording_scope::inspect_capture(self.key, &peer));
             if next.as_ref().is_some_and(|observed| observed != candidate.as_ref()) {
                 s.revoke();
@@ -749,30 +786,48 @@ impl Work {
             // compositor notice (ordinary occlusion has separate handling).
             // An actual replacement or geometry change above never renews.
             pump_ready(&conn, queue, s, Duration::ZERO)?;
-            if next.is_some() { Ok(()) } else { s.revoke(); Err(invalid()) }
+            if next.is_some() { Ok(at) } else { s.revoke(); Err(invalid()) }
         };
-        verify(&mut queue, &mut s)?;
-        let mut next = Instant::now();
+        let require_current = |s: &mut State| -> io::Result<()> {
+            if !self.observed.lock().is_ok_and(|observed| observed.as_ref().is_some_and(|o|
+                o.matches_at(&scope, eligible, &candidate, Instant::now())))
+            {
+                s.revoke();
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        let renew = |queue: &mut EventQueue<State>, s: &mut State| -> io::Result<Instant> {
+            let at = verify(queue, s)?;
+            if !is_live(&self.live, &self.heartbeat) { return Err(invalid()); }
+            let sample = Observation { scope: scope.clone(), eligible, candidate: candidate.clone(), at };
+            let mut observed = self.observed.lock().map_err(|_| invalid())?;
+            if !self.live.active() || !Observation::install_at(&mut observed, sample, Instant::now()) {
+                s.revoke();
+                return Err(invalid());
+            }
+            Ok(at)
+        };
+        let mut next = renew(&mut queue, &mut s)? + OBSERVE;
         let mut frames = None;
         let mut start_deadline = None;
         while is_live(&self.live, &self.heartbeat) {
             pump(&conn, &mut queue, &mut s)?;
             if Instant::now() >= next {
-                verify(&mut queue, &mut s)?;
-                if !is_live(&self.live, &self.heartbeat) { break; }
-                let now = Instant::now();
-                *self.observed.lock().map_err(|_| invalid())? = Some(Observation {
-                    scope: scope.clone(), eligible, candidate: candidate.clone(), at: now,
-                });
-                next = now + OBSERVE;
+                // Check the old witness both before and after the asynchronous
+                // verification. Do not repair an elapsed gap on this worker.
+                require_current(&mut s)?;
+                next = renew(&mut queue, &mut s)? + OBSERVE;
             }
             if !is_live(&self.live, &self.heartbeat) { break; }
             while let Ok(command) = self.incoming.try_recv() {
                 if !is_live(&self.live, &self.heartbeat) { break; }
                 match command {
                     Command::Start { epoch, frames: tx } if s.started_at_ns.is_none() && epoch == eligible.epoch => {
+                        require_current(&mut s)?;
                         verify(&mut queue, &mut s)?;
                         if !is_live(&self.live, &self.heartbeat) { break; }
+                        require_current(&mut s)?;
                         let (hi, lo) = pair(epoch);
                         // The compositor stamps actual buffer commits in
                         // CLOCK_MONOTONIC. Recheck this request's boundary
@@ -787,6 +842,7 @@ impl Work {
                         // acquisition. Don't send it past an already queued revoke.
                         pump_ready(&conn, &mut queue, &mut s, Duration::ZERO)?;
                         if !is_live(&self.live,&self.heartbeat){break;}
+                        require_current(&mut s)?;
                         if !s.sequence.release(seq) { s.revoke(); return Err(invalid()); }
                         let (hi, lo) = pair(seq);
                         proxy.release(hi, lo);
@@ -806,11 +862,7 @@ impl Work {
                 // expired/superseded geometry observation, even while the
                 // UI heartbeat is live. This is a local lock check, not IPC
                 // per frame; the private producer still validates each commit.
-                if !self.observed.lock().is_ok_and(|sample|sample.as_ref().is_some_and(|o|
-                    o.at.elapsed()<=LEASE && o.scope==scope && o.eligible==eligible
-                        && Arc::ptr_eq(&o.candidate,&candidate) && o.candidate.geometry.is_some())) {
-                    s.revoke(); return Err(invalid());
-                }
+                require_current(&mut s)?;
                 let Some(sender)=frames.as_ref() else {s.revoke();return Err(invalid());};
                 let frame = GameFrame { epoch: m.epoch, seq: m.seq, commit: m.commit,
                     pts_ns: m.pts_ns, width: m.width, height: m.height, stride: m.stride,
@@ -984,6 +1036,76 @@ mod tests {
         let (commands, _) = mpsc::channel();
         (Worker { live, inbox:Arc::new(FrameInbox::default()), heartbeat, observed, claimed: AtomicBool::new(false),
             audio_intended: AtomicBool::new(false), commands }, scope)
+    }
+
+    fn fixture_observation(binding: &CaptureBinding, at: Instant) -> Observation {
+        Observation { scope: binding.scope.clone(), eligible: binding.eligible,
+            candidate: binding.candidate.clone(), at }
+    }
+
+    #[test]
+    fn w52_capture_witness_cannot_renew_after_a_gap_or_from_the_future() {
+        let (worker, scope) = fixture_worker();
+        let binding = worker.binding(&scope).unwrap();
+        let start = Instant::now();
+        let on_time = start + LEASE;
+        let late = on_time + Duration::from_millis(1);
+        let mut slot = None;
+
+        assert!(!Observation::install_at(&mut slot, fixture_observation(&binding, late), on_time));
+        assert!(Observation::install_at(&mut slot, fixture_observation(&binding, start), start));
+        assert!(!Observation::install_at(&mut slot, fixture_observation(&binding, on_time), late));
+        assert!(!Observation::install_at(&mut slot, fixture_observation(&binding, late), late));
+        assert_eq!(slot.as_ref().unwrap().at, start);
+        let mut continuous = Some(fixture_observation(&binding, start));
+        assert!(Observation::install_at(&mut continuous, fixture_observation(&binding, on_time), on_time));
+        assert!(!Observation::install_at(&mut continuous, fixture_observation(&binding, start), on_time));
+        assert_eq!(continuous.as_ref().unwrap().at, on_time);
+    }
+
+    #[test]
+    fn w52_capture_witness_cannot_inherit_same_title_view_or_changed_output() {
+        let (worker, scope) = fixture_worker();
+        let binding = worker.binding(&scope).unwrap();
+        let now = Instant::now();
+        let mut slot = Some(fixture_observation(&binding, now));
+        for change in 0..7 {
+            let mut next = fixture_observation(&binding, now);
+            match change {
+                0 => next.scope.output.push_str("-replacement"),
+                1 => next.eligible.epoch += 1,
+                2 => next.eligible.width += 1,
+                3 => Arc::make_mut(&mut next.candidate).scene.view.id += 1,
+                4 => Arc::make_mut(&mut next.candidate).scene.mode.0 += 1,
+                5 => Arc::make_mut(&mut next.candidate).geometry = None,
+                _ => next.candidate = Arc::new(binding.candidate.as_ref().clone()),
+            }
+            assert!(!Observation::install_at(&mut slot, next, now), "change {change}");
+        }
+        assert!(slot.unwrap().matches_at(&binding.scope, binding.eligible, &binding.candidate, now));
+    }
+
+    #[test]
+    fn w52_expired_witness_retires_queued_frame_even_with_live_ui_heartbeat() {
+        let (mut worker, scope) = fixture_worker();
+        let (commands, incoming) = mpsc::channel();
+        worker.commands = commands;
+        let mut consumer = worker.open(&scope).unwrap();
+        let Command::Start { frames: sender, .. } = incoming.try_recv().unwrap() else {
+            panic!("expected one exclusive start");
+        };
+        let mut queued = fixture_frame(&consumer.binding);
+        queued.commands = worker.commands.clone();
+        sender.send(queued).unwrap();
+        worker.observed.lock().unwrap().as_mut().unwrap().at = Instant::now() - LEASE - TICK;
+        *worker.heartbeat.lock().unwrap() = Instant::now();
+        worker.touch();
+
+        assert_eq!(worker.live.status(), StreamStatus::Lost);
+        assert!(worker.inbox.receiver.lock().unwrap().is_none());
+        assert!(incoming.try_recv().is_err()); // No Release or second Start.
+        assert!(consumer.next_frame(Duration::ZERO).is_err());
+        assert!(worker.open(&scope).is_err());
     }
 
     fn fixture_inbox(rx:mpsc::Receiver<GameFrame>)->Arc<FrameInbox>{
