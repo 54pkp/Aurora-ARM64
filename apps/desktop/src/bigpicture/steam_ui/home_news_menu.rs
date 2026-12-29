@@ -276,7 +276,8 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel, 
 }
 
 pub(super) fn hidden_projection(ctx: &egui::Context, model: &HomeModel) -> Option<HomeModel> {
-    let hidden = ctx.data(|d| d.get_temp::<State>(state_id(ctx))).and_then(|state| state.prefs.value)?;
+    let id = state_id(ctx);
+    let hidden = ctx.data(|d| d.get_temp::<State>(id)).and_then(|state| state.prefs.value)?;
     let is_hidden = |card: &HomeNewsCard| hidden.entries.contains(&NewsKey(card.app_id, card.gid.clone()));
     if !model.news.iter().any(is_hidden) { return None; }
     let mut projected = model.clone();
@@ -284,14 +285,17 @@ pub(super) fn hidden_projection(ctx: &egui::Context, model: &HomeModel) -> Optio
     Some(projected)
 }
 pub(super) fn hidden_in_feed(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<State>(state_id(ctx))).is_some_and(|state| state.hidden_in_feed)
+    let id = state_id(ctx);
+    ctx.data(|d| d.get_temp::<State>(id)).is_some_and(|state| state.hidden_in_feed)
 }
 pub(super) fn restore_focus(ctx: &egui::Context) -> Option<Id> {
-    let state = ctx.data(|d| d.get_temp::<State>(state_id(ctx)))?;
+    let id = state_id(ctx);
+    let state = ctx.data(|d| d.get_temp::<State>(id))?;
     state.prefs.value.as_ref().is_some_and(|v| !v.entries.is_empty()).then(|| restore_id(&state.scope))
 }
 pub(super) fn blocking(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<State>(state_id(ctx))).is_some_and(|s| s.menu.is_some() || s.retired)
+    let id = state_id(ctx);
+    ctx.data(|d| d.get_temp::<State>(id)).is_some_and(|s| s.menu.is_some() || s.retired)
 }
 
 // Independently witness a settled, fully visible card on consecutive passes.
@@ -311,9 +315,11 @@ pub(super) fn offer(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNewsLive>,
     let secondary = hit.response.as_ref().is_some_and(|r| r.enabled() && r.secondary_clicked());
     let scroll = *bp.scroller("page");
     let rail = *bp.scroller("steam-home-news");
+    // viewport_id() itself reads egui's Context lock. Derive the menu key
+    // before data_mut, and keep it distinct from the exact card focus id.
+    let menu_state_id = state_id(ui.ctx());
     let opened = ui.ctx().data_mut(|d| {
-        let id = state_id(ui.ctx());
-        let Some(mut state) = take_home_temp::<State>(d, id) else { return false; };
+        let Some(mut state) = take_home_temp::<State>(d, menu_state_id) else { return false; };
         let mut opened = false;
         if state.frame == frame && state.menu.is_none() && !state.retired {
             let previous = state.prior.contains(&witness);
@@ -325,7 +331,7 @@ pub(super) fn offer(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNewsLive>,
                 opened = true;
             }
         }
-        d.insert_temp(id, state);
+        d.insert_temp(menu_state_id, state);
         opened
     });
     if opened {
@@ -340,7 +346,8 @@ pub(super) fn offer(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNewsLive>,
 }
 
 pub(super) fn option_focus(ctx: &egui::Context, focus: Option<Id>) -> Option<Id> {
-    let state = ctx.data(|d| d.get_temp::<State>(state_id(ctx)))?;
+    let menu_state_id = state_id(ctx);
+    let state = ctx.data(|d| d.get_temp::<State>(menu_state_id))?;
     let id = focus?;
     (!state.retired && state.menu.is_none() && state.drawn.iter().any(|w| w.id == id)).then_some(id)
 }
@@ -350,7 +357,8 @@ pub(super) fn option_focus(ctx: &egui::Context, focus: Option<Id>) -> Option<Id>
 pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32,
     clip: Rect, scale: f32) -> f32 {
     let ctx = ui.ctx();
-    let Some(state) = ctx.data(|d| d.get_temp::<State>(state_id(ctx))) else { return 0.0; };
+    let menu_state_id = state_id(ctx);
+    let Some(state) = ctx.data(|d| d.get_temp::<State>(menu_state_id)) else { return 0.0; };
     let Some(value) = state.prefs.value.filter(|v| !v.entries.is_empty()) else { return 0.0; };
     let active = !state.retired && state.menu.is_none() && ui.is_enabled();
     let id = restore_id(&state.scope);
@@ -369,14 +377,13 @@ pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, wid
     }
     if active && complete && home_art_interaction_allowed(bp, ui) && ctx.current_pass_index() == 0 && !ctx.will_discard() {
         ctx.data_mut(|d| {
-            let id = state_id(ctx);
-            if let Some(mut s) = take_home_temp::<State>(d, id) {
+            if let Some(mut s) = take_home_temp::<State>(d, menu_state_id) {
                 s.restore = Some((rect, s.frame));
                 if hit.as_ref().is_some_and(|h| h.activated) && s.previous_restore == Some(rect) && (!controller || s.fresh) {
                     s.pending = Some(PendingEdit { scope: s.scope.clone(), edit: Edit::RestoreAll, expected: value, order: None });
                     s.retired = true;
                 }
-                d.insert_temp(id, s);
+                d.insert_temp(menu_state_id, s);
             }
         });
     }
@@ -608,6 +615,89 @@ mod tests {
             assert!(take_home_temp::<State>(d, id).is_some());
             assert!(take_home_temp::<State>(d, id).is_none());
         });
+    }
+
+    #[test]
+    fn w52_m17h_news_menu_context_access_and_exact_card_key_do_not_reenter() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let rect = Rect::from_min_size(pos2(30.0, 90.0), vec2(128.0, 96.0));
+        let card_id = Id::unique("fixture-visible-news-card");
+        let menu_id = state_id(&ctx);
+        assert_ne!(card_id, menu_id);
+        let scope = Scope { owner: 42, login: 9, launch: 2, visit: 3,
+            country: "us".into(), language: "english" };
+        let live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
+            exhausted: false, owner: 42, login_epoch: 9, country: "us".into(), language: "english",
+            articles: vec![(7, 1, "fixture-visible".into()), (7, 2, "fixture-hidden".into())] };
+        let card = |post_index, gid: &str| HomeNewsCard {
+            app_id: 7, post_index, gid: gid.into(), title: "fixture".into(),
+            summary: String::new(), source_meta: String::new(), image_urls: vec![],
+        };
+        let model = HomeModel {
+            installed_ready: true, carousel: vec![], active_tab: HomeTab::WhatsNew,
+            show_whats_new: true, news_loading: false,
+            news: vec![card(1,"fixture-visible"), card(2,"fixture-hidden")],
+            updates: vec![], popular: vec![], specials: HomeSpecials::Inactive,
+            online_friends_count: 0, friends: vec![], friend_owner: None, friend_favorites: vec![],
+            friend_activity: HomeFriendActivity::Inactive, recommended: vec![],
+            store_scope: None, store_unconfirmed: false,
+        };
+        let hidden = Arc::new(Hidden::empty(scope.owner)
+            .edited(&Edit::Hide(NewsKey(7, "fixture-hidden".into()))).unwrap());
+        let hit = Hit { focused: true, activated: false, glow: 0.0, response: None };
+        for step in 0..2 {
+            let mut exercised = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(clip), focused: true, time: Some(1.0 + f64::from(step)), ..Default::default()
+            }, |ui| {
+                if ui.ctx().current_pass_index() != 0 { return; }
+                ui.set_clip_rect(clip);
+                assert!(home_art_interaction_allowed(&bp, ui));
+                bp.focus.begin(ui, None, false);
+                bp.focus.moved = false;
+                bp.focus.last_dir = None;
+                let frame = ui.ctx().cumulative_frame_nr();
+                let menu_id = state_id(ui.ctx());
+                let mut state = if step == 0 {
+                    State::new(scope.clone(), frame, Preference { root: PathBuf::new(), value: Some(hidden.clone()) })
+                } else {
+                    ui.ctx().data_mut(|d| take_home_temp::<State>(d, menu_id)).unwrap()
+                };
+                state.hidden_in_feed = true;
+                state.advance(frame, step == 1, true);
+                ui.ctx().data_mut(|d| d.insert_temp(menu_id, state));
+                assert!(hidden_in_feed(ui.ctx()));
+                let projected = hidden_projection(ui.ctx(), &model).unwrap();
+                assert_eq!(projected.news.len(), 1);
+                assert_eq!(projected.news[0].gid, "fixture-visible");
+                assert_eq!(restore_focus(ui.ctx()), Some(restore_id(&scope)));
+                assert!(!blocking(ui.ctx()));
+                if step == 0 {
+                    let height = restore_row(&mut bp, ui, 30.0, 250.0, 280.0, clip, 1.0);
+                    assert!(height > 0.0);
+                    let saved = ui.ctx().data(|d| d.get_temp::<State>(menu_id)).unwrap();
+                    assert!(saved.restore.is_some() && saved.pending.is_none());
+                }
+                assert_eq!(offer(&mut bp, ui, Some(&live), &model.news[0], 0, card_id,
+                    rect, clip, true, &hit), step == 1);
+                assert_eq!(blocking(ui.ctx()), step == 1);
+                assert_eq!(option_focus(ui.ctx(), Some(card_id)), (step == 0).then_some(card_id));
+                let saved = ui.ctx().data(|d| d.get_temp::<State>(menu_id)).unwrap();
+                assert_eq!(saved.drawn.len(), 1);
+                assert_eq!(saved.drawn[0].id, card_id);
+                assert!(saved.pending.is_none());
+                if step == 1 {
+                    let menu = saved.menu.as_ref().unwrap();
+                    assert_eq!(menu.card.id, card_id);
+                    assert_eq!(bp.focus.current, Some(card_id.with(("news-context-row", 0usize))));
+                }
+                exercised = true;
+            });
+            out.textures_delta.clear();
+            assert!(exercised);
+        }
     }
 
     #[test]
