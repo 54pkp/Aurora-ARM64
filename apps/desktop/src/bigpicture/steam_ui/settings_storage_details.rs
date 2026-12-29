@@ -967,7 +967,7 @@ fn w50_first_volume_paints_measured_free_and_passive_base_list_only() {
             app_id: 9, shader_cache_bytes: 1000, ..Default::default()
         })]),
         cached_copies: vec![copy.clone(), copy], orphaned: Default::default(),
-        mount_summary: hardware_info::StorageMountSummary { total_bytes: 100,
+        mount_summary: crate::bigpicture::system::hardware_info::StorageMountSummary { total_bytes: 100,
             available_bytes: 40, ..Default::default() },
         verified_removable_mount: None,
     };
