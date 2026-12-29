@@ -4901,19 +4901,18 @@ fn show_steam_modal(
                 confirm_label: if read_only_stop { t!("Back").to_owned() } else { label.to_owned() },
                 destructive: !read_only_stop,
             };
-            let outcome = steam_ui::modals::draw_confirm_modal(
-                ui,
-                &mut menu.focus,
-                &mut menu.scroll,
-                screen,
-                s,
-                e,
-                // The confirmation body owns both wheel events and inertia.
-                // Undo the common menu wheel term; keep the physical stick.
-                stick_delta + wheel,
-                active,
-                &spec,
-            );
+            let (outcome, stop_presentation_complete) = if matches!(view, View::ConfirmStop(_)) {
+                steam_ui::modals::draw_stop_confirm_modal(
+                    ui, &mut menu.focus, &mut menu.scroll, screen, s, e,
+                    // The modal owns wheel events and inertia. Keep the physical stick.
+                    stick_delta + wheel, active, &spec,
+                )
+            } else {
+                (steam_ui::modals::draw_confirm_modal(
+                    ui, &mut menu.focus, &mut menu.scroll, screen, s, e,
+                    stick_delta + wheel, active, &spec,
+                ), false)
+            };
             // Same deliberate-confirm gate as before: reviewed state, no
             // direction move this frame, and either a primary click or a
             // press that started on the confirm row.
@@ -4922,27 +4921,6 @@ fn show_steam_modal(
             if let View::ConfirmStop(id) = view {
                 let frame = ui.ctx().cumulative_frame_nr();
                 let live = StopScope::current(bp, f, id);
-                let complete_buttons = ui.ctx().read_response(menu_id("cancel"))
-                    .zip(ui.ctx().read_response(confirm_id))
-                    .filter(|(c, a)| screen.contains_rect(c.rect) && screen.contains_rect(a.rect)
-                        && ui.clip_rect().contains_rect(c.rect) && ui.clip_rect().contains_rect(a.rect)
-                        && c.rect.is_positive() && a.rect.is_positive());
-                // Estimate a conservative complete disclosure using the actual
-                // button bounds' inner width, never a stale screenshot/text size.
-                let complete = complete_buttons.is_some_and(|(c,a)| {
-                    let w = c.rect.union(a.rect).width().max(1.0);
-                    let text = ui.painter().layout(game_name(&f.app.state, id),
-                        w::font(20.0 * s), Color32::WHITE, w);
-                    let title = ui.painter().layout(t!("Stop game").to_owned(),
-                        w::font(24.0 * s), Color32::WHITE, w);
-                    let disclosure = if GameStopReview::native_ticket_required(&f.app.state, id) {
-                        ui.painter().layout(GameStopReview::status_text(&f.app.state, id,
-                            menu.stop_review.and_then(|r| r.route.information()).unwrap_or(false)).to_owned(),
-                            w::font(20.0 * s), Color32::WHITE, w).size().y
-                    } else { 0.0 };
-                    screen.height() >= text.size().y + title.size().y + disclosure + 200.0 * s
-                        && menu.scroll.pos.abs() < 0.01 && menu.scroll.target.abs() < 0.01
-                });
                 let neutral = !press && dir.is_none() && menu.key_down.is_none()
                     && menu.pad_target.is_none() && !outcome.cancel_activated
                     && !outcome.confirm_activated && !outcome.dismissed_outside
@@ -4954,7 +4932,7 @@ fn show_steam_modal(
                                 && !i.key_released(egui::Key::Enter) && !i.key_released(egui::Key::Space)
                         }));
                     let live = live.filter(|_| review.source_current(bp));
-                    review.observe(live, frame, now, complete && active && ready
+                    review.observe(live, frame, now, stop_presentation_complete && active && ready
                         && e >= 0.999 && now >= review.opened + 0.5, neutral);
                     reviewed_ready &= review.source_neutral(bp) && review.fresh(live, frame);
                 } else {

@@ -1159,7 +1159,7 @@ fn paint_cancel_confirm_pair(
     s: f32,
     presentation: ConfirmPresentation,
     pointer_blocked: bool,
-) -> SpConfirmOutcome {
+) -> (SpConfirmOutcome, bool) {
     let gap = (match presentation {
         ConfirmPresentation::Standard => 12.0,
         ConfirmPresentation::Uninstall => UNINSTALL_BUTTON_GAP,
@@ -1231,14 +1231,16 @@ fn paint_cancel_confirm_pair(
     if !confirm_ready || !labels_fit {
         focus.take_press();
     }
-    SpConfirmOutcome {
+    let both_actions_visible = active && labels_fit && !pointer_blocked
+        && fully_visible(cancel_rect) && fully_visible(confirm_rect);
+    (SpConfirmOutcome {
         cancel_activated: cancelled,
         confirm_activated,
         confirm_clicked_primary: confirm_activated
             && confirm_hit.response.as_ref().is_some_and(|r| r.clicked()),
         confirm_focused: confirm_hit.focused,
         dismissed_outside: false,
-    }
+    }, both_actions_visible)
 }
 
 /// Render a 1:1 `mod 2053` `660px` `#0e141b` + `2px #23262e` confirmation
@@ -1262,6 +1264,26 @@ pub(crate) fn draw_confirm_modal(
     )
 }
 
+
+/// The native Stop review additionally requires all of its current copy and both
+/// actions in the same rendered frame. It must not infer that from nominal height.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_stop_confirm_modal(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    spec: &SpConfirmModalSpec,
+) -> (SpConfirmOutcome, bool) {
+    draw_confirm_modal_frame(
+        ui, focus, scroll, screen, scale, extent, stick_delta, active, spec,
+        ConfirmPresentation::Standard, None, true,
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct UninstallTouchView {
@@ -1585,9 +1607,36 @@ fn draw_confirm_modal_with_style(
     presentation: ConfirmPresentation,
     review_scope: Option<Id>,
 ) -> SpConfirmOutcome {
+    draw_confirm_modal_frame(
+        ui, focus, scroll, screen, scale, extent, stick_delta, active, spec,
+        presentation, review_scope, false,
+    ).0
+}
+
+fn stop_copy_fully_visible(galley: &egui::Galley, pos: Pos2, clip: Rect) -> bool {
+    !galley.elided && clip.contains_rect(galley.rect.translate(pos.to_vec2()))
+        && (!galley.mesh_bounds.is_positive()
+            || clip.contains_rect(galley.mesh_bounds.translate(pos.to_vec2())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_confirm_modal_frame(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    spec: &SpConfirmModalSpec,
+    presentation: ConfirmPresentation,
+    review_scope: Option<Id>,
+    stop_review: bool,
+) -> (SpConfirmOutcome, bool) {
     let s = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) {
-        return SpConfirmOutcome::dismissed(false);
+        return (SpConfirmOutcome::dismissed(false), false);
     }
     let active = active && ui.is_enabled() && extent.is_finite() && extent > 0.0;
     // Invalid or missing focus must not inherit a destructive choice.
@@ -1611,7 +1660,7 @@ fn draw_confirm_modal_with_style(
     if !primitives::rect_is_finite(aperture) || aperture.width() < 1.0 || aperture.height() < 1.0 {
         focus.take_press();
         focus.pause_frame();
-        return SpConfirmOutcome::dismissed(false);
+        return (SpConfirmOutcome::dismissed(false), false);
     }
     let card_w = confirm_card_width(aperture, s);
     // The owner's screen can exclude the footer. CSS vw/vh use the whole viewport.
@@ -1747,20 +1796,28 @@ fn draw_confirm_modal_with_style(
     let offset = scroll_offset(scroll, delta, max_body_offset, 0.0);
     let p = ui.painter().with_clip_rect(body_clip);
     let mut y = card.top() - offset + pad_y;
-
-    p.galley(pos2(card.left() + pad_x, y), title, SpPalette::HIGH_EMPHASIS);
+    let left = card.left() + pad_x;
+    let title_pos = pos2(left, y);
+    let mut stop_disclosure_visible = stop_review && active && review_fits
+        && entrance.confirmation_allowed() && !replaced && !reading
+        && !touch.block_activation && offset.abs() < 0.01 && scroll.target.abs() < 0.01
+        && !ui.ctx().will_discard()
+        && stop_copy_fully_visible(&title, title_pos, p.clip_rect());
+    p.galley(title_pos, title, SpPalette::HIGH_EMPHASIS);
     y += title_h + 12.0 * s;
 
     for line in body {
         if let Some(line) = line {
             let h = line.size().y;
-            p.galley(pos2(card.left() + pad_x, y), line, body_ink);
+            let line_pos = pos2(left, y);
+            stop_disclosure_visible = stop_disclosure_visible
+                && stop_copy_fully_visible(&line, line_pos, p.clip_rect());
+            p.galley(line_pos, line, body_ink);
             y += h;
         }
         y += body_gap;
     }
     if let Some(warning) = warning {
-        let left = card.left() + pad_x;
         if uninstall {
             p.galley(pos2(left, y + 5.0 * s), warning, warning_ink);
         } else {
@@ -1768,7 +1825,10 @@ fn draw_confirm_modal_with_style(
             primitives::sp_warning_callout(&p, rect, "", spec.destructive, s);
             let anchor = pos2(left + warning_left, rect.center().y);
             let top = Align2::LEFT_CENTER.anchor_size(anchor, warning.size()).min;
-            p.with_clip_rect(rect.intersect(body_clip)).galley(top, warning, warning_ink);
+            let warning_painter = p.with_clip_rect(rect.intersect(body_clip));
+            stop_disclosure_visible = stop_disclosure_visible
+                && stop_copy_fully_visible(&warning, top, warning_painter.clip_rect());
+            warning_painter.galley(top, warning, warning_ink);
         }
     }
     let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
@@ -1779,7 +1839,7 @@ fn draw_confirm_modal_with_style(
     // narrowing the host backdrop or leaving a different clip to the caller.
     let host_clip = ui.clip_rect();
     ui.set_clip_rect(aperture);
-    let outcome = paint_cancel_confirm_pair(
+    let (outcome, both_actions_visible) = paint_cancel_confirm_pair(
         ui,
         focus,
         clip,
@@ -1792,7 +1852,8 @@ fn draw_confirm_modal_with_style(
         spec.destructive,
         active,
         // Reading a disclosure cannot also spend an affirmative edge.
-        entrance.confirmation_allowed() && review_fits && !input_blocked && !reading,
+        entrance.confirmation_allowed() && review_fits && !input_blocked && !reading
+            && (!stop_review || !spec.destructive || stop_disclosure_visible),
         s,
         presentation,
         input_blocked,
@@ -1807,9 +1868,9 @@ fn draw_confirm_modal_with_style(
     if active && chrome.dismissed_outside && !input_blocked {
         // Dismissal is not an approval, even if the controller activated
         // a focused confirm button in the same frame.
-        SpConfirmOutcome::dismissed(true)
+        (SpConfirmOutcome::dismissed(true), false)
     } else {
-        outcome
+        (outcome, stop_disclosure_visible && both_actions_visible && !ui.ctx().will_discard())
     }
 }
 
@@ -5867,6 +5928,55 @@ mod tests {
     }
 
     #[test]
+    fn w52_stop_review_requires_current_complete_copy_and_fixed_actions() {
+        for s in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+            let screen = Rect::from_min_size(pos2(22.0, 14.0), vec2(720.0, 247.0 * s));
+            let mut spec = restart_confirm_spec();
+            spec.title = "Stop game".into();
+            spec.confirm_label = "Stop game".into();
+            spec.body_lines = vec!["Fixture game".into(), "Normal exit is available.".into()];
+            spec.warning_callout = None;
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut run = |time, spec: &SpConfirmModalSpec, delta, press, cancel| {
+                let mut shown = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.current = Some(if cancel { spec.cancel_id } else { spec.confirm_id });
+                    focus.begin(ui, None, press);
+                    let result = draw_stop_confirm_modal(
+                        ui, &mut focus, &mut scroll, screen, s, 1.0, delta, true, spec,
+                    );
+                    if result.1 {
+                        let cancel = ui.ctx().read_response(spec.cancel_id).expect("live Cancel");
+                        let confirm = ui.ctx().read_response(spec.confirm_id).expect("live Stop");
+                        assert!(screen.contains_rect(cancel.rect) && screen.contains_rect(confirm.rect));
+                        assert_eq!(cancel.rect, cancel.interact_rect);
+                        assert_eq!(confirm.rect, confirm.interact_rect);
+                    }
+                    shown = Some(result);
+                });
+                out.textures_delta.clear();
+                shown.unwrap()
+            };
+            assert!(!run(1.0, &spec, 0.0, false, true).1);
+            assert!(run(1.55, &spec, 0.0, false, true).1, "fully shown compact review at {s}");
+            assert!(run(1.58, &spec, 0.0, true, false).0.confirm_activated);
+            let long = "Synthetic exit failure details. ".repeat(120) + "LAST";
+            spec.body_lines.push(long);
+            let replaced = run(1.60, &spec, 0.0, true, false);
+            assert!(!replaced.1 && !replaced.0.confirm_activated);
+            let scrolled = run(2.15, &spec, 80_000.0, true, false);
+            assert!(!scrolled.1 && !scrolled.0.confirm_activated);
+            let cancel = run(2.18, &spec, 0.0, true, true);
+            assert!(!cancel.1 && !cancel.0.confirm_activated && cancel.0.cancel_activated);
+        }
+    }
+
+    #[test]
     fn w52_compact_confirm_uses_live_clip_and_keyboard_without_cropping_actions() {
         for scale in [0.85, 1.0, 1.15, 1.25, 1.5] {
             for presentation in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
@@ -6158,7 +6268,7 @@ mod tests {
                     assert!((ui.ctx().pixels_per_point() - ppp).abs() < 0.01);
                     focus.current = Some(spec.cancel_id);
                     focus.begin(ui, None, false);
-                    let result = paint_cancel_confirm_pair(ui, &mut focus, screen, row,
+                    let (result, _) = paint_cancel_confirm_pair(ui, &mut focus, screen, row,
                         spec.cancel_id, &spec.cancel_label, spec.confirm_id, spec.confirm_icon, &spec.confirm_label,
                         true, true, true, s, ConfirmPresentation::Standard, false);
                     assert!(!result.confirm_activated);
@@ -6193,7 +6303,7 @@ mod tests {
             }, |ui| {
                 focus.current = Some(spec.confirm_id);
                 focus.begin(ui, None, pressed);
-                let result = paint_cancel_confirm_pair(ui, &mut focus, screen(), row,
+                let (result, _) = paint_cancel_confirm_pair(ui, &mut focus, screen(), row,
                     spec.cancel_id, &spec.cancel_label, spec.confirm_id, None, label, true, true, true,
                     1.5, ConfirmPresentation::Standard, false);
                 assert_eq!(result.confirm_activated, allowed);
@@ -6217,7 +6327,7 @@ mod tests {
                 ui.set_clip_rect(clip);
                 focus.current = Some(spec.cancel_id);
                 focus.begin(ui, None, press);
-                let hit = paint_cancel_confirm_pair(ui, &mut focus, bounds, row,
+                let (hit, _) = paint_cancel_confirm_pair(ui, &mut focus, bounds, row,
                     spec.cancel_id, &spec.cancel_label, spec.confirm_id, spec.confirm_icon, &spec.confirm_label,
                     spec.destructive, true, true, 1.0, ConfirmPresentation::Standard, false);
                 assert_eq!(hit.cancel_activated, allowed);
