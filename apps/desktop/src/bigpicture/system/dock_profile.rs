@@ -98,6 +98,9 @@ impl ConfirmedOutputMode {
 struct ModeTransaction {
     generation: u64, connector: String, ticket: u64,
     original: OutputMode, target: Option<OutputMode>,
+    /// The entire advertised roster at the start of this preview. A still
+    /// present original/target does not authorize a changed mode catalog.
+    modes: Vec<OutputMode>,
     deadline: std::time::Instant, confirm_requested: bool, cancelled: bool,
 }
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -114,6 +117,7 @@ impl ModeTransaction {
             return Err("Requested mode is not advertised on this output generation".into());
         }
         Ok(Self { generation, connector: snap.connector.clone(), ticket: 0, original, target,
+            modes: snap.modes.clone(),
             deadline: now + std::time::Duration::from_secs(15), confirm_requested: false, cancelled: false })
     }
     fn same_scope(&self, snap: &ModeSnapshot) -> bool {
@@ -121,7 +125,9 @@ impl ModeTransaction {
             && snap.connector == self.connector && is_external_connector_name(&snap.connector)
     }
     fn exact_target(&self, snap: &ModeSnapshot) -> Option<OutputMode> {
-        if !self.same_scope(snap) || snap.automatic != self.target.is_none() || !snap.modes.contains(&self.original) { return None; }
+        if !self.same_scope(snap) || snap.automatic != self.target.is_none()
+            || !snap.modes.contains(&self.original)
+            || !same_exact_mode_roster(&self.modes, &snap.modes) { return None; }
         let actual = snap.current?;
         (actual.width > 0 && actual.height > 0 && actual.mhz > 0 && snap.modes.contains(&actual)
             && self.target.is_none_or(|requested| requested == actual)).then_some(actual)
@@ -1284,9 +1290,27 @@ pub(crate) fn live_dock_session() -> bool {
 // old rounded-mode/enable route is never available on the managed target.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn exact_sway_mode(value: &serde_json::Value) -> Option<OutputMode> {
-    Some(OutputMode {width: u32::try_from(value["width"].as_u64()?).ok()?,
+    let mode = OutputMode {width: u32::try_from(value["width"].as_u64()?).ok()?,
         height: u32::try_from(value["height"].as_u64()?).ok()?,
-        mhz: u32::try_from(value["refresh"].as_u64()?).ok()?})
+        mhz: u32::try_from(value["refresh"].as_u64()?).ok()?};
+    // Match the existing managed mode protocol's bounds. Rounded legacy
+    // timings or incomplete current mode rows are never exact evidence.
+    (mode.width > 0 && mode.width <= 32768
+        && mode.height > 0 && mode.height <= 32768
+        && mode.mhz > 0 && mode.mhz <= 1_000_000).then_some(mode)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn same_exact_mode_roster(old: &[OutputMode], current: &[OutputMode]) -> bool {
+    if old.is_empty() || old.len() != current.len() { return false; }
+    let keys = |modes: &[OutputMode]| {
+        let mut exact: Vec<_> = modes.iter().map(|m| (m.width, m.height, m.mhz)).collect();
+        exact.sort_unstable();
+        exact
+    };
+    // Preserve duplicate multiplicity (ambiguous wire modes are not collapsed),
+    // but do not mistake independent enumeration order for a timing change.
+    keys(old) == keys(current)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1303,6 +1327,15 @@ fn exact_active_sway_output<'a>(
     }
     let output = super::panel_refresh::unique_active_sway_output(outputs.as_array()?, &snap.connector)?;
     if exact_sway_mode(&output["current_mode"]) != Some(mode) {
+        return None;
+    }
+    // The guardian snapshot and this later independent Sway read must
+    // describe the same advertised exact timings. A same-name reconnect or
+    // a changed EDID/mode list may leave current_mode numerically unchanged
+    // while the old selectable roster (or scale edit scope) is obsolete.
+    let observed = output["modes"].as_array()?.iter()
+        .map(exact_sway_mode).collect::<Option<Vec<_>>>()?;
+    if !same_exact_mode_roster(&snap.modes, &observed) {
         return None;
     }
     Some(output)
@@ -1679,7 +1712,11 @@ mod tests {
         let snap = mode_fixture(7, None, exact, ModePhase::Idle, false);
         let mut outputs = serde_json::json!([{
             "name": "DP-1", "active": true, "power": true,
-            "current_mode": { "width": 1920, "height": 1080, "refresh": 59_940 }
+            "current_mode": { "width": 1920, "height": 1080, "refresh": 59_940 },
+            "modes": [
+                {"width": 1920, "height": 1080, "refresh": 59_940},
+                {"width": 1920, "height": 1080, "refresh": 60_000}
+            ]
         }]);
         assert!(exact_active_sway_output(&outputs, &snap).is_some());
         outputs[0]["current_mode"]["refresh"] = 60_000.into();
@@ -1690,6 +1727,68 @@ mod tests {
         outputs[0]["power"] = true.into();
         let stale = ModeSnapshot { modes: vec![], ..snap };
         assert!(exact_active_sway_output(&outputs, &stale).is_none());
+    }
+
+    #[test]
+    fn w52_dock_live_roster_rejects_stale_same_timing_missing_or_changed_modes() {
+        let low = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let high = OutputMode { mhz: 60_000, ..low };
+        let snap = mode_fixture(7, None, low, ModePhase::Idle, false);
+        let row = |m: OutputMode| serde_json::json!({"width":m.width, "height":m.height, "refresh":m.mhz});
+        let active = |modes: serde_json::Value| serde_json::json!([{
+            "name":"DP-1","active":true,"power":true,
+            "current_mode":row(low),"modes":modes
+        }]);
+        // Independent enumeration order is fine; exact millihertz and every
+        // advertised timing must agree before a stale list can be presented.
+        assert!(exact_active_sway_output(&active(serde_json::json!([row(high),row(low)])), &snap).is_some());
+        for modes in [
+            serde_json::json!([row(low)]),
+            serde_json::json!([row(low), row(OutputMode { mhz: 60_001, ..high })]),
+            serde_json::json!([row(low), row(high), row(high)]),
+            serde_json::json!([row(low), row(high), {"width":1920,"height":1080}]),
+            serde_json::json!([row(low), row(OutputMode { mhz: 0, ..high })]),
+            serde_json::Value::Null,
+        ] {
+            assert!(exact_active_sway_output(&active(modes), &snap).is_none());
+        }
+        assert!(exact_active_sway_output(&serde_json::json!([]), &snap).is_none());
+        let replug = ModeSnapshot { generation: 8, ..snap.clone() };
+        let receipt = DockReceipt { modes: vec![DisplayMode::EXTERNAL_1080P_60], ..DockReceipt::for_source(&snap) };
+        assert!(receipt.for_current(&replug).modes.is_empty());
+        assert!(!same_managed_mode(&snap,&replug));
+    }
+
+    #[test]
+    fn w52_dock_preview_and_save_require_the_original_entire_exact_roster() {
+        let low = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let high = OutputMode { mhz: 60_000, ..low };
+        let extra = OutputMode { width: 1280, height: 720, mhz: 60_000 };
+        let mut idle = mode_fixture(7, None, low, ModePhase::Idle, false);
+        idle.modes.push(extra);
+        let now = std::time::Instant::now();
+        let mut txn = ModeTransaction::prepare(&idle, 7, Some(high), now).unwrap();
+        txn.ticket = 11;
+        let mut preview = mode_fixture(7, Some(11), high, ModePhase::Preview, false);
+        preview.modes.push(extra);
+        assert!(txn.may_confirm(&preview, now));
+        // Original and requested timings both survive, but another option
+        // was removed or changed. Do not confirm or store that old review.
+        for modes in [
+            vec![low, high],
+            vec![low, high, OutputMode {mhz:59_940,..extra}],
+            vec![low, high, extra, high],
+        ] {
+            let changed = ModeSnapshot { modes, ..preview.clone() };
+            assert!(!txn.may_confirm(&changed, now));
+        }
+        txn.confirm_requested = true;
+        let accepted = ModeSnapshot { phase: ModePhase::Confirmed, ..preview.clone() };
+        assert!(txn.confirmed_record(&accepted, now).is_some());
+        let changed = ModeSnapshot { modes: vec![low, high], ..accepted.clone() };
+        assert!(txn.confirmed_record(&changed, now).is_none());
+        let replug = ModeSnapshot { generation: 8, ..accepted };
+        assert!(txn.confirmed_record(&replug, now).is_none());
     }
 
     #[test]
