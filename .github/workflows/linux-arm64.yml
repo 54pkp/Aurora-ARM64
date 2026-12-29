@@ -722,6 +722,7 @@ jobs:
             storage_loss_is_not_a_first_run incomplete_folders_are_not_empty_results gaps_retry_without_turning \
             a_missing_package_is_retried migrate_only_old_negative_cache odin_binding:: \
             rescanned_sdl_instance_cannot_receive rumble_requires_the_original_input_device pads::odin_gyro::tests:: \
+            w52_properties_quota_ media_manager::tests::w52_recording_ media_manager::tests::scan_recordings_dir_indexes_clips_skips_ring_and_rejects_symlinks \
             arm_shortcut_prefixes_are_local malformed_ids_do_not_alias family_commands_are_stamped \
             exit_supersedes_only_its_game achievement_snapshots_survive_read_errors \
             install::owned_parts::tests:: finishing_keeps_files_that_move_between_depots rate_clock_shares_slots \
@@ -829,7 +830,7 @@ jobs:
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
           checked plugins -p plugins --lib -- failed_initialization_discards_uncommitted_work
-          checked video -p video --lib -- live::tests::broadcast_ checks_probe_exit empty_decode_cannot_loop requires_media_segments
+          checked video -p video --lib -- live::tests::broadcast_ checks_probe_exit empty_decode_cannot_loop requires_media_segments local_playback::tests::w52_retired_decode_error_cannot_fail_a_successor_seek
           checked steamclient-standalone -p steamclient --features odin-standalone --lib -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
       - name: Test the four pure Odin Play scope policies
         shell: bash
