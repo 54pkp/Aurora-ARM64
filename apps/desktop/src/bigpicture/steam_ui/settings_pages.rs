@@ -1244,8 +1244,40 @@ fn layout_rail_rows_with_gaps(
     (slots, rows as f32 * pitch + divider_extent)
 }
 
+fn chat_font_radio_neighbor(rows: &[egui::Id], current: egui::Id,
+    direction: crate::bigpicture::focus::Dir) -> Option<egui::Id>
+{
+    use crate::bigpicture::focus::Dir;
+    let ids=crate::app::ChatFontSize::ALL.map(|size|
+        egui::Id::unique(("bp-set-row",host::FRIENDS_CHAT,size.key())));
+    if !ids.iter().all(|id| rows.contains(id)) {return None;}
+    let i=ids.iter().position(|id| *id==current)?;
+    match direction {
+        Dir::Left if i>0 => Some(ids[i-1]),
+        Dir::Right => Some(ids[(i+1).min(ids.len()-1)]),
+        _ => None,
+    }
+}
+
+#[test]
+fn w52_chat_font_radio_direction_uses_actual_three_focus_ids_not_selection() {
+    use crate::bigpicture::focus::Dir;
+    let ids=crate::app::ChatFontSize::ALL.map(|size|
+        egui::Id::unique(("bp-set-row",host::FRIENDS_CHAT,size.key())));
+    assert_eq!(chat_font_radio_neighbor(&ids,ids[0],Dir::Right),Some(ids[1]));
+    assert_eq!(chat_font_radio_neighbor(&ids,ids[1],Dir::Right),Some(ids[2]));
+    assert_eq!(chat_font_radio_neighbor(&ids,ids[2],Dir::Right),Some(ids[2]));
+    assert_eq!(chat_font_radio_neighbor(&ids,ids[2],Dir::Left),Some(ids[1]));
+    assert_eq!(chat_font_radio_neighbor(&ids,ids[1],Dir::Left),Some(ids[0]));
+    assert_eq!(chat_font_radio_neighbor(&ids,ids[0],Dir::Left),None); // root Back/rail
+    assert_eq!(chat_font_radio_neighbor(&ids[..2],ids[1],Dir::Right),None);
+    assert_eq!(chat_font_radio_neighbor(&ids,egui::Id::new("foreign"),Dir::Right),None);
+    assert_eq!(chat_font_radio_neighbor(&ids,ids[1],Dir::Down),None);
+}
+
 fn row_key(row: &Row) -> Option<&str> {
     match row {
+        Row::Radio { key, .. } => Some(*key),
         Row::Toggle { key, .. } | Row::Choice { key, .. } | Row::Button { key, .. } => Some(key),
         Row::Info { .. } | Row::DownloadReadout { .. } | Row::StorageTabs { .. } | Row::StorageBar { .. } | Row::ColorPreview { .. } => None,
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -4812,6 +4844,53 @@ mod row_renderer {
                     y = paint_accessible_body_heading(&q, band, control_scale, text, group.title()).bottom();
                 }
                 match row {
+                    Row::Radio { key: _, label, options } => {
+                        // This native radiogroup is one paint-only heading and
+                        // three real focus/interaction rectangles. No generic
+                        // dropdown, hidden extra focus stop, or toggle semantics.
+                        if section != FRIENDS_CHAT {continue;}
+                        let title=layout_wrapped(&q,&label,field_label_font.clone(),
+                            steam_skin_settings::COLOR_SETTING_LABEL,width,usize::MAX);
+                        y+=18.0*control_scale;
+                        let title_rect=column.next(&mut y,title.size().y+6.0*control_scale,row_gap);
+                        q.with_clip_rect(title_rect.intersect(row_clip)).galley(
+                            pos2(title_rect.left(),title_rect.center().y-title.size().y*0.5),
+                            title,steam_skin_settings::COLOR_SETTING_LABEL);
+                        let Some(probe)=settings_paint::chat_font_radio_geometry(pos2(x,y),width,control_scale,0.0)
+                            else {continue;};
+                        let font=settings_paint::with_text_scale(w::font(14.0*control_scale),text);
+                        let labels:[std::sync::Arc<egui::Galley>;3]=std::array::from_fn(|i|
+                            layout_wrapped(&q,&options[i].label,font.clone(),Color32::PLACEHOLDER,
+                                (probe.cells[i].width()-8.0*control_scale).max(1.0),usize::MAX));
+                        let content_h=labels.iter().map(|label|label.size().y).fold(0.0,f32::max);
+                        let Some(geometry)=settings_paint::chat_font_radio_geometry(pos2(x,y),width,control_scale,content_h)
+                            else {continue;};
+                        y=geometry.row.bottom()+row_gap;
+                        let painter=q.with_clip_rect(geometry.row.intersect(row_clip));
+                        painter.rect_filled(geometry.row,paint::radius(2.0*control_scale),SpPalette::GREYNEUTRAL_6);
+                        for ((option,cell),galley) in options.into_iter().zip(geometry.cells).zip(labels) {
+                            let id=Id::unique(("bp-set-row",section,option.key));
+                            let bounds=(id,cell.top()-row_top,cell.bottom()-row_top);
+                            let row_index=rendered_rows.len();
+                            rendered_rows.push(bounds);
+                            first_row.get_or_insert(bounds);
+                            paint::qa_record_control(&q,cell.intersect(row_clip),&option.label);
+                            let hit=body_input.focus_item(&mut bp.focus,&child,id,cell,row_clip);
+                            if hit.focused {
+                                bp.settings.last_row_index=Some(row_index);
+                                reveal=Some(bounds);
+                            }
+                            let p=painter.with_clip_rect(cell.intersect(row_clip));
+                            let ink=settings_paint::paint_chat_font_radio_cell(&p,cell,option.selected,hit.focused,control_scale);
+                            p.galley(cell.center()-galley.size()*0.5,galley,ink);
+                            if let Some(response)=&hit.response {
+                                response.widget_info(||egui::WidgetInfo::selected(
+                                    egui::Role::RadioButton,child.is_enabled(),option.selected,&option.label));
+                            }
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,cell,Some(cell),
+                                !skin_overlay&&child.is_enabled()&&!child.ctx().will_discard(),None,option.act);
+                        }
+                    }
                     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
                     Row::SystemGroupHeading { group } => {
                         // In SteamOS settings.system.default, Updates has one 64 CSS px card
@@ -8026,8 +8105,12 @@ mod columns {
             let storage_tab_has_left = bp.settings.section == STORAGE
                 && source.and_then(|id| bp.settings.storage_volume_tab_ids.iter().position(|item| *item == id))
                     .is_some_and(|i| i > 0);
+            let radio_move=if root_owns_input && steam_launcher && section==FRIENDS_CHAT && bp.settings.root_rendered {
+                was.zip(dir).and_then(|(id,d)|super::chat_font_radio_neighbor(&bp.settings.root_row_ids,id,d))
+            } else { None };
             let column_move = SettingsPageLayout::settings_column_move(dir, was, is_nav(was), &bp.settings.root_row_ids,
-                storage_tab_has_left || was.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)), root_owns_input);
+                storage_tab_has_left || radio_move.is_some()
+                    || was.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)), root_owns_input);
 
             // Only the active System launcher root owns a single ordered
             // column across its visual headings. Start with the last actual
@@ -8044,7 +8127,13 @@ mod columns {
             // Intercept Left/Right on Choice rows so D-pad adjusts values directly instead of leaving rows.
             bp.settings.pending_step = None;
             let mut handled_choice_dir = false;
-            if let (Some(was_id), Some(d @ (Dir::Left | Dir::Right))) = (was, dir)
+            if let Some(next)=radio_move {
+                // Horizontal navigation selects a focus target, not a value.
+                // The same mixed edge cannot confirm the newly focused choice.
+                bp.focus.take_press();
+                bp.focus.redirect_direction(next);
+                handled_choice_dir=true;
+            } else if let (Some(was_id), Some(d @ (Dir::Left | Dir::Right))) = (was, dir)
                 && !skin_overlay && from_row
                 && bp.settings.choice_ids.contains(&was_id)
             {

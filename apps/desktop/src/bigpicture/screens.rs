@@ -25609,6 +25609,16 @@ fn chat_row_gaps(is_group: bool, meta: chat_history::BubbleGroupMeta, has_day: b
     let footer = if meta.show_timestamp { 30.0 } else { 4.0 };
     (day * scale, sender * scale, footer * scale)
 }
+fn chat_density_row_gaps(is_group:bool,meta:chat_history::BubbleGroupMeta,has_day:bool,
+    density:chat_history::ChatDensity)->(f32,f32,f32)
+{
+    let scale=density.font_scale();
+    if !density.compact { return chat_row_gaps(is_group,meta,has_day,scale); }
+    let day=if has_day {28.0} else {0.0};
+    let sender=if is_group&&meta.show_sender {22.0} else {0.0};
+    let footer=if meta.show_timestamp {24.0} else {3.0};
+    (day*scale,sender*scale,footer*scale)
+}
 
 /// A conversation over the whole page: the friend at the top, the history
 /// filling the middle (it scrolls), the message box at the bottom. The
@@ -25628,6 +25638,48 @@ fn chat_composer_widths(avail: f32, min_field: f32, emo: f32, send: f32, gap: f3
         (emo, row - emo)
     };
     (avail, emo, send, gap, true)
+}
+
+#[test]
+fn w52_chat_font_density_composer_and_transcript_use_the_actual_sized_content() {
+    use crate::app::ChatFontSize as Size;
+    let ctx=egui::Context::default();
+    let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+        for scale in [1.0,1.25,1.5] {
+            for size in Size::ALL {
+                for compact in [false,true] {
+                    let density=chat_history::ChatDensity::new(size,compact,scale,true);
+                    let font=egui::FontId::proportional(density.input_font());
+                    let line=ui.fonts_mut(|fonts|fonts.row_height(&font));
+                    let view=Rect::from_min_size(pos2(0.0,0.0),vec2(260.0*scale,240.0*scale));
+                    let budget=chat_composer_budget(30.0*scale,view.bottom(),line,12.0*scale,
+                        (42.0*scale).max(paint::MIN_HIT_TARGET_PX),10.0*scale,true).unwrap();
+                    assert!(budget.actions);
+                    let field=Rect::from_min_size(pos2(0.0,budget.field_bottom-70.0*scale),
+                        vec2(view.width(),70.0*scale));
+                    let pad=density.editor_inset();
+                    let inner=chat_editor_clip(field,view,chat_editor_hpad(field.width(),pad.x),pad.y,line);
+                    assert!(field.contains_rect(inner) && inner.height()>=line-0.01);
+                    let wrap=density.wrap_width(view.width());
+                    let pieces=ui::steam_text::parse_received_text("🙂🙂");
+                    assert!(chat_emoticons::has_preview_media(&pieces));
+                    // Same real body font feeds both media measurement and actual paint.
+                    let old_pad=vec2(36.0*scale,24.0*scale);
+                    let min=chat_emoticons::media_bubble_min_size(&pieces,density.body_font(),scale,wrap)
+                        -old_pad+density.bubble_inset()*2.0;
+                    assert!(min.x.min(wrap+2.0*density.bubble_inset().x)
+                        +2.0*density.outer_pad() <= view.width()+0.01);
+                    assert!(min.y>0.0);
+                    let (metadata,day)=chat_history::transcript_rows(&[(1,1)],1,0,i18n::Lang::English)
+                        .into_iter().next().unwrap();
+                    assert!(metadata.show_timestamp);
+                    let gaps=chat_density_row_gaps(true,metadata,day.is_some(),density);
+                    assert!(gaps.2>=15.0*density.font_scale());
+                }
+            }
+        }
+    });
+    out.textures_delta.clear();
 }
 
 #[test]
@@ -26106,6 +26158,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let left = f.view.left() + f.pad;
     let right = f.view.right() - f.pad;
     let steam_skin = is_steam_skin(ui.ctx());
+    let density=chat_history::ChatDensity::new(f.app.prefs.chat_font_size,
+        f.app.prefs.friends_compact,s,steam_skin);
     let (_, transcript_bg) = chat_history::pane_surfaces(steam_skin);
     if steam_skin {
         let vp_fill = Rect::from_min_size(pos2(f.view.left(), f.view.top()), vec2(f.view.width(), f.view.height()));
@@ -26171,7 +26225,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     ).min(f.view.bottom());
     let mut editor_view = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
     editor_view.max.y = editor_view.max.y.min(input_bottom);
-    let font = w::font_semibold(if steam_skin { 18.0 * s } else { 26.0 * s });
+    let font = w::font_semibold(density.input_font());
+    let editor_inset=density.editor_inset();
     let line_h = ui.fonts_mut(|fonts| fonts.row_height(&font)).max(1.0);
 
     // Who you're talking to. Preserve visit/login/composer handling in the
@@ -26338,7 +26393,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     ) else { return f.view.height(); };
     let actions_fit = budget.actions && available_width >= 1.0;
     let field_w = if actions_fit { field_w.min(available_width) } else { available_width };
-    let text_pad_x = chat_editor_hpad(field_w, if steam_skin { 16.0 * s } else { 32.0 * s });
+    let text_pad_x = chat_editor_hpad(field_w, editor_inset.x);
     let text_w = field_w - 2.0 * text_pad_x;
     let input_active_steam = steam_skin && (bp.focus.current == Some(input_id) || bp.chat_keys);
     let input_fg = if input_active_steam {
@@ -26351,9 +26406,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(egui::text::LayoutJob::simple(bp.drafts.text.clone(), font.clone(), input_fg, text_w)));
     let lines = (galley.size().y / line_h).round().clamp(1.0, 4.0);
     let field_h = if steam_skin {
-        (lines * line_h + 18.0 * s).max(steam_btn_h)
+        (lines * line_h + 2.0*editor_inset.y).max(steam_btn_h)
     } else {
-        (lines * line_h + 34.0 * s).max(72.0 * s)
+        (lines * line_h + 2.0*editor_inset.y).max(72.0 * s)
     };
     let bottom = budget.bottom;
     let field_h = field_h.min(budget.field_room);
@@ -26361,7 +26416,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         pos2(composer_left, (budget.field_bottom - field_h).max(head_bottom)),
         pos2((composer_left + field_w).min(composer_right), budget.field_bottom),
     );
-    let inner = chat_editor_clip(field, editor_view, text_pad_x, if steam_skin { 9.0 * s } else { 17.0 * s }, line_h);
+    let inner = chat_editor_clip(field, editor_view, text_pad_x, editor_inset.y, line_h);
     if !inner.is_positive() {
         return f.view.height();
     }
@@ -26441,7 +26496,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             pos2(inner.left(), inner.center().y),
             Align2::LEFT_CENTER,
             &t!("Message {name}", name = name),
-            w::font(if steam_skin { 17.0 * s } else { 26.0 * s }),
+            w::font(density.placeholder_font()),
             placeholder_col,
             inner.width(),
         );
@@ -26808,13 +26863,14 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             bp.focus.ring_around(area, 18.0 * s);
         }
     }
-    let pad = 22.0 * s;
-    // At large UI scale a narrow transcript must still contain its bubble,
-    // including the actual text inset. Keep normal-width layout unchanged.
-    let wrap = chat_history::transcript_wrap_width(area.width(), pad, s);
-    let sticker_wrap = wrap.min((area.width() - 2.0 * pad - 36.0 * s).max(1.0));
+    let pad=density.outer_pad();
+    let bubble_inset=density.bubble_inset();
+    let body_font=density.body_font();
+    // The measured and drawn bubble share exactly the same density/insets.
+    let wrap=density.wrap_width(area.width());
+    let sticker_wrap=wrap.min((area.width()-2.0*pad-2.0*bubble_inset.x).max(1.0));
     let wrap_tenths = (wrap * 10.0).round() as i32;
-    let font_tenths = (22.0 * s * 10.0).round() as i32;
+    let font_tenths = (body_font * 10.0).round() as i32;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |clock| clock.as_secs());
     let tz = chat_wall_offset(now);
@@ -26825,6 +26881,11 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (me, steam_skin, bubble_fg.to_array(), chat_layout_stamp(now, tz, lang, s, wrap, ui.ctx().pixels_per_point())).hash(&mut h);
+        density.cache_identity().hash(&mut h);
+        // Same measured history is not authority to reuse another login,
+        // connection or visit's layout, even for byte-identical messages.
+        chat_history::reader_scope(me,f.app.qam_identity_epochs().0,f.app.state.launch_epoch,target).hash(&mut h);
+        bp.page_focus_epoch.hash(&mut h);
         messages.len().hash(&mut h);
         sticker_wrap.to_bits().hash(&mut h);
         for (from, time, text, _, ticket, phase, index, structured, sticker) in &messages {
@@ -26856,11 +26917,11 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             && c.font_tenths == font_tenths
     });
     if !cache_valid {
-        let body = w::font(22.0 * s);
+        let body = w::font(body_font);
         let mut laid = Vec::with_capacity(messages.len());
         let mut total = pad;
         for ((from, time, text, _, _, _, _, _, sticker), (meta, separator)) in messages.iter().zip(rows.iter()) {
-            let (day_h, sender_h, footer_h) = chat_row_gaps(is_group, *meta, separator.is_some(), s);
+            let (day_h, sender_h, footer_h) = chat_density_row_gaps(is_group,*meta,separator.is_some(),density);
             total += day_h + sender_h;
             let display = sticker.body(text);
             let row_wrap = if sticker.0.is_empty() { wrap } else { sticker_wrap };
@@ -26868,16 +26929,23 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             let g = ui.fonts_mut(|fonts| fonts.layout_job(job));
             let pieces = ui::steam_text::parse_received_text(display);
             let mut size = if display.is_empty() && !sticker.0.is_empty() { egui::Vec2::ZERO } else { g.size() }
-                + vec2(36.0 * s, 24.0 * s);
+                + bubble_inset*2.0;
             if chat_emoticons::has_preview_media(&pieces) {
-                let min_size = chat_emoticons::media_bubble_min_size(&pieces, 22.0 * s, s, row_wrap);
+                // The legacy media helper includes the old outer insets;
+                // replace only those insets, not its measured content.
+                let measured=chat_emoticons::media_bubble_min_size(&pieces,body_font,s,row_wrap);
+                let min_size=if density.compact { measured-vec2(36.0*s,24.0*s)+bubble_inset*2.0 }
+                    else {measured};
                 size.x = size.x.max(min_size.x);
                 size.y = size.y.max(min_size.y);
             }
             if !sticker.0.is_empty() {
                 let (side, gap, stack) = sticker.geometry(sticker_wrap, s);
-                size.x = size.x.max(side + 36.0 * s).min(row_wrap + 36.0 * s);
+                size.x = size.x.max(side + 2.0*bubble_inset.x);
                 size.y += stack + if display.is_empty() { 0.0 } else { gap };
+            }
+            if !density.is_default() || !sticker.0.is_empty() {
+                size.x=size.x.min(row_wrap+2.0*bubble_inset.x);
             }
             laid.push((total, size, *from == me, g, *time));
             total += size.y + footer_h;
@@ -27010,7 +27078,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         rich_theme.border = super::steam_skin::SpPalette::GREYNEUTRAL_8;
     }
     if messages.is_empty() {
-        paint::line(&p, area.center(), Align2::CENTER_CENTER, empty_history, w::font(22.0 * s), chat_faint_col, area.width() - 24.0 * s);
+        paint::line(&p, area.center(), Align2::CENTER_CENTER, empty_history,w::font(body_font),chat_faint_col,area.width()-24.0*s);
     }
     // Borrow cache temporarily without cloning the entire layout vector.
     let cache = bp.chat_layout_cache.take();
@@ -27020,7 +27088,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         {
             let (at, size, mine, time) = (*at, *size, *mine, *time);
             let y = area.top() + at - pos;
-            let (day_h, sender_h, _) = chat_row_gaps(is_group, *meta, separator.is_some(), s);
+            let (day_h,sender_h,_)=chat_density_row_gaps(is_group,*meta,separator.is_some(),density);
             if y - sender_h - day_h > area.bottom() || y + size.y + 30.0 * s < area.top() {
                 continue;
             }
@@ -27028,12 +27096,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             let bubble = Rect::from_min_size(pos2(bx, y), size);
             if let Some(label) = separator {
                 paint::line(&clip, pos2(area.center().x, y - sender_h - day_h * 0.5),
-                    Align2::CENTER_CENTER, label, w::font(17.0 * s), chat_dim_col, area.width() - 2.0 * pad);
+                    Align2::CENTER_CENTER,label,w::font(17.0*density.font_scale()),chat_dim_col,area.width()-2.0*pad);
             }
             if sender_h > 0.0 {
                 let label = chat_history::sanitize_display_text(&f.app.state.persona(*from).display_name());
                 let (x, align) = if mine { (bubble.right(), Align2::RIGHT_BOTTOM) } else { (bx, Align2::LEFT_BOTTOM) };
-                paint::line(&clip, pos2(x, y - 2.0 * s), align, &label, w::font(16.0 * s), chat_sender_col, wrap);
+                paint::line(&clip,pos2(x,y-2.0*s),align,&label,w::font(16.0*density.font_scale()),chat_sender_col,wrap);
             }
             let link = if *invited { None } else { text.split_whitespace().find_map(|word| {
                 crate::builtin::hub::route(word.trim_matches(|ch| matches!(ch, '(' | ')' | '<' | '>' | ',' | '.')))
@@ -27126,7 +27194,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                     egui::StrokeKind::Inside,
                 );
             }
-            let inner = bubble.shrink2(vec2(18.0 * s, 12.0 * s));
+            let inner=bubble.shrink2(bubble_inset);
             let (side, gap, stack) = sticker.geometry(sticker_wrap, s);
             let mut text_rect = inner;
             if stack > 0.0 { text_rect.max.y = (inner.bottom() - stack - gap).max(inner.top()); }
@@ -27134,11 +27202,13 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 let inner = text_rect;
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
                 let outer = child.clip_rect().intersect(area.shrink(2.0));
-                child.set_clip_rect(if stack > 0.0 { outer.intersect(inner) } else { outer });
+                // Preserve the previous normal rich layout. Non-default
+                // density uses the same bounded measured bubble aperture.
+                child.set_clip_rect(if density.is_default() && stack<=0.0 {outer} else {outer.intersect(inner)});
                 if !chat_interactive {
                     child.disable();
                 }
-                if let Some(clicked_url) = ui::steam_text::show_pieces(&mut child, &rich_theme, &pieces, 22.0 * s, bubble_fg) {
+                if let Some(clicked_url) = ui::steam_text::show_pieces(&mut child,&rich_theme,&pieces,body_font,bubble_fg) {
                     if let Some(hub_link) = crate::builtin::hub::route(&clicked_url) {
                         let (page, arg) = hub_link.to_page();
                         f.actions.push(Action::Navigate { page, arg });
@@ -27150,8 +27220,10 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             } else if !display.is_empty() {
                 if stack > 0.0 {
                     clip.with_clip_rect(clip.clip_rect().intersect(text_rect)).galley(inner.min, g.clone(), bubble_fg);
+                } else if density.is_default() {
+                    clip.galley(inner.min,g.clone(),bubble_fg);
                 } else {
-                    clip.galley(inner.min, g.clone(), bubble_fg);
+                    clip.with_clip_rect(clip.clip_rect().intersect(inner)).galley(inner.min,g.clone(),bubble_fg);
                 }
             }
             if stack > 0.0 {
@@ -27160,12 +27232,19 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 for (i, key) in sticker.0.iter().enumerate() {
                     let y = inner.bottom() - stack + i as f32 * (side + gap);
                     let frame = Rect::from_min_size(pos2(inner.left(), y), vec2(side, side));
-                    ui::steam_text::paint_received_sticker(&media_ui, frame, key, 22.0 * s, bubble_fg);
+                    ui::steam_text::paint_received_sticker(&media_ui,frame,key,body_font,bubble_fg);
                 }
             }
             let (anchor, align) = if mine { (bubble.right_bottom() + vec2(-4.0 * s, 4.0 * s), Align2::RIGHT_TOP) } else { (bubble.left_bottom() + vec2(4.0 * s, 4.0 * s), Align2::LEFT_TOP) };
             if meta.show_timestamp && time != 0 {
-                clip.text(anchor, align, chat_history::format_message_timestamp(time, tz), w::font(15.0 * s), chat_faint_col);
+                let stamp=chat_history::format_message_timestamp(time,tz);
+                let font=w::font(15.0*density.font_scale());
+                let available=(area.width()-2.0*pad-8.0*s).max(1.0);
+                if density.is_default() && paint::text_width(&clip,&stamp,font.clone())<=available {
+                    clip.text(anchor,align,stamp,font,chat_faint_col);
+                } else {
+                    paint::line(&clip,anchor,align,&stamp,font,chat_faint_col,available);
+                }
             }
         }
         bp.chat_layout_cache = Some(cache);
