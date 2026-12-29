@@ -361,9 +361,11 @@ mod tests {
     fn generation_login_and_turn_fence_terminal_and_offline_revert() {
         let current = scope();
         let apps = HashMap::from([(9, game(9, 0))]);
-        let mut lane = StoreOsLane {
-            pending: Some(current), requested: Some(current), order: vec![9], ..Default::default()
-        };
+        let mut lane = StoreOsLane::default();
+        lane.pending = Some(current);
+        lane.requested = Some(current);
+        lane.order = vec![9];
+        assert!(lane.task.is_none() && lane.rows.is_empty() && !lane.projected);
         let receipt = |scope| StoreOsReceipt { scope, rows: HashMap::from([(9, 2)]), finished: true };
         for stale in [
             StoreOsScope { owner: 1, ..current }, StoreOsScope { generation: 1, ..current },
@@ -387,9 +389,11 @@ mod tests {
         let apps = HashMap::from([
             (8, game(8, 0)), (2, game(2, 2)), (4, game(4, 0)), (9, game(9, 0)), (10, game(10, 0)),
         ]);
-        let mut lane = StoreOsLane {
-            pending: Some(live), requested: Some(live), order, ..Default::default()
-        };
+        let mut lane = StoreOsLane::default();
+        lane.pending = Some(live);
+        lane.requested = Some(live);
+        lane.order = order;
+        assert!(lane.task.is_none() && lane.rows.is_empty() && !lane.projected);
         let delta = |scope, rows, finished| StoreOsReceipt { scope, rows, finished };
         let values = |view: Vec<OwnedApp>| view.into_iter().map(|a| a.steamos_compat).collect::<Vec<_>>();
         let first = lane.accept(live, delta(live, HashMap::from([(8, 2), (2, 1)]), false), &apps).unwrap();
