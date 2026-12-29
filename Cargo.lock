@@ -3916,6 +3916,7 @@ name = "model"
 version = "1.0.0-rc7"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
