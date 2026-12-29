@@ -2950,6 +2950,9 @@ mod tests {
             let geometry = panel_paint::qam_slider_geometry(live_layout.rows[2].unwrap().rect,
                 span, QamRowIcon::Microphone, s);
             let point = geometry.thumb_center(0.8);
+            assert!(geometry.is_adjustable());
+            assert!((geometry.fraction_at(point.x) - 0.8).abs() < 0.001);
+            assert!(geometry.contains(point, 0.41, 1.0));
             let touch = |phase, pos| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
                 phase, pos, force: None };
             let primary = |pressed, pos| Event::PointerButton {

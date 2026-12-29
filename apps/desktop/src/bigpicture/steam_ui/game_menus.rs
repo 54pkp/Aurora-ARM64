@@ -11449,7 +11449,10 @@ mod tests {
             let tabs = visible_property_tabs(true, false);
             let layout = compute_properties_layout(screen, 1.0);
             let profile = RailProfile::for_view(screen.size().into(), screen.size().into(), 1.0,
-                ctx.pixels_per_point(), false);
+                ctx.pixels_per_point(), Some(false));
+            assert_eq!(profile, RailProfile::OdinWide);
+            assert_eq!(RailProfile::for_view(screen.size().into(), screen.size().into(), 1.0,
+                ctx.pixels_per_point(), None), RailProfile::Existing);
             assert!(paint_properties_left_rail(ui, &mut bp.focus, layout, (app, "Fixture"),
                 bp.manage.property_tab, tabs, false, (1.0, 1.0), profile).is_none());
         }).textures_delta.clear();

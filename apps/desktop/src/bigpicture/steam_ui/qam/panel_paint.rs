@@ -1208,7 +1208,7 @@ impl QuickSliderGeometry {
         Self { track, ink_bounds, thumb_r, travel_min, travel_max }
     }
 
-    fn thumb_center(self, fraction: f32) -> Pos2 {
+    pub(super) fn thumb_center(self, fraction: f32) -> Pos2 {
         pos2(
             self.travel_min + fraction * (self.travel_max - self.travel_min),
             self.track.center().y,
