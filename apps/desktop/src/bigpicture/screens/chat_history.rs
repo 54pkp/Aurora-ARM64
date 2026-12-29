@@ -457,10 +457,51 @@ struct History {
     requested: Option<Instant>,
     initial: Option<Cursor>,
     older: Option<(Cursor, Instant)>,
+    prepend: Option<PrependPosition>,
     interrupted_reading: bool,
 }
 
 type Cursor = (u32, u32);
+type RowKey = (Cursor, model::SteamId);
+
+#[derive(Clone, Copy)]
+struct AnchorRow {
+    key: Option<RowKey>,
+    top: f32,
+    height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VisibleAnchor {
+    row: RowKey,
+    inset: f32,
+}
+
+#[derive(Clone, Copy)]
+enum PrependPosition {
+    Waiting(Option<VisibleAnchor>),
+    Ready { frame: u64, anchor: VisibleAnchor },
+}
+
+fn first_visible_anchor(
+    mut rows: impl Iterator<Item = AnchorRow>, pos: f32, clip: (f32, f32),
+) -> Option<VisibleAnchor> {
+    let top = pos + clip.0;
+    let bottom = pos + clip.1;
+    if !top.is_finite() || !bottom.is_finite() || top >= bottom { return None; }
+    let row = rows.find(|row| row.top.is_finite() && row.height.is_finite()
+        && row.height > 0.0 && row.top < bottom && row.top + row.height > top)?;
+    Some(VisibleAnchor { row: row.key?, inset: row.top - top })
+}
+
+fn relocated_scroll(
+    rows: impl Iterator<Item = AnchorRow>, anchor: VisibleAnchor, clip_top: f32,
+) -> Option<f32> {
+    let mut matches = rows.filter(|row| row.key == Some(anchor.row));
+    let row = matches.next()?;
+    let offset = row.top - clip_top - anchor.inset;
+    (matches.next().is_none() && offset.is_finite()).then_some(offset)
+}
 
 fn oldest_cursor(group: u64, room: u64, m: &model::GroupMessage) -> Option<Cursor> {
     if (m.group_id, m.chat_id) != (group, room) || m.time == 0 {
@@ -522,6 +563,46 @@ enum Step {
 }
 
 impl History {
+    fn begin_prepend(&mut self, before: Cursor, now: Instant) {
+        self.older = Some((before, now));
+        self.prepend = Some(PrependPosition::Waiting(None));
+    }
+
+    fn reconcile_prepend(
+        &mut self, current: bool, pending: Option<(Cursor, Instant)>,
+        cursor: Option<Cursor>, now: Instant, frame: u64,
+    ) {
+        if !current {
+            self.prepend = None;
+            return;
+        }
+        match self.prepend {
+            Some(PrependPosition::Waiting(anchor)) => {
+                let advanced = pending.is_some_and(|(before, at)|
+                    now.saturating_duration_since(at) <= RETRY_AFTER && older_cursor_advanced(before, cursor));
+                if advanced {
+                    self.prepend = anchor.map(|anchor| PrependPosition::Ready { frame, anchor });
+                } else if self.older.is_none() {
+                    self.prepend = None;
+                }
+            }
+            Some(PrependPosition::Ready { frame: old, .. }) if old != frame => self.prepend = None,
+            _ => {}
+        }
+    }
+
+    fn remember_prepend(&mut self, anchor: Option<VisibleAnchor>) {
+        if matches!(self.prepend, Some(PrependPosition::Waiting(_))) {
+            self.prepend = Some(PrependPosition::Waiting(anchor));
+        }
+    }
+
+    fn take_prepend(&mut self, frame: u64, keep_input: bool) -> Option<VisibleAnchor> {
+        let Some(PrependPosition::Ready { frame: ready, anchor }) = self.prepend else { return None; };
+        self.prepend = None;
+        (frame == ready && !keep_input).then_some(anchor)
+    }
+
     fn interrupt(&mut self, scope: Option<super::Id>, was_reading: bool) {
         let interrupted_reading = scope.is_some() && self.scope == scope
             && (self.interrupted_reading || was_reading);
@@ -598,6 +679,77 @@ fn request(target: super::ChatTarget) -> client::Command {
     }
 }
 
+fn history_key(bp: &super::BigPicture, ctx: &egui::Context) -> super::Id {
+    super::Id::unique(("bp-chat-history-request", bp.in_game(), ctx.viewport_id()))
+}
+
+fn visit_scope(bp: &super::BigPicture, f: &super::Frame, target: super::ChatTarget) -> super::Id {
+    let state = &f.app.state;
+    let scope = reader_scope(state.steam_id, f.app.qam_identity_epochs().0, state.launch_epoch, target);
+    super::Id::unique((scope, bp.page_focus_epoch))
+}
+
+// Use exactly the same visible room sequence that the native transcript lays out.
+// Server order keys survive a prepend; vector indices and rendered text do not.
+fn laid_room_rows<'a>(
+    bp: &'a super::BigPicture, state: &'a client::State, target: super::ChatTarget,
+) -> Option<impl Iterator<Item = AnchorRow> + 'a> {
+    let super::ChatTarget::Group(group, room) = target else { return None; };
+    let layout = bp.chat_layout_cache.as_ref().filter(|layout| layout.target == target)?;
+    let messages = state.group_messages.get(&(group, room))?;
+    Some(messages.iter().filter(|m| super::chat_invites::visible(m)).zip(layout.laid.iter())
+        .map(move |(m, (top, size, _, _, time))| AnchorRow {
+            key: oldest_cursor(group, room, m).filter(|_| *time == m.time).map(|id| (id, m.from)),
+            top: *top,
+            height: size.y,
+        }))
+}
+
+fn transcript_clip(ui: &super::Ui, area: egui::Rect) -> Option<(f32, f32)> {
+    let clip = area.shrink(2.0).intersect(ui.clip_rect());
+    clip.is_positive().then(|| (clip.top() - area.top(), clip.bottom() - area.top()))
+}
+
+pub(super) fn restore_prepend(
+    bp: &super::BigPicture, ui: &super::Ui, f: &super::Frame, target: super::ChatTarget,
+    area: egui::Rect, keep_input: bool,
+) -> Option<f32> {
+    if f.app.demo || !matches!(target, super::ChatTarget::Group(..)) { return None; }
+    let ctx = ui.ctx();
+    let key = history_key(bp, ctx);
+    let scope = visit_scope(bp, f, target);
+    let frame = ctx.cumulative_frame_nr();
+    let anchor = ctx.data_mut(|d| {
+        let mut history = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope))?;
+        let anchor = history.take_prepend(frame, keep_input);
+        d.insert_temp(key, history);
+        anchor
+    })?;
+    let clip = transcript_clip(ui, area)?;
+    relocated_scroll(laid_room_rows(bp, &f.app.state, target)?, anchor, clip.0)
+}
+
+pub(super) fn record_prepend(
+    bp: &super::BigPicture, ui: &super::Ui, f: &super::Frame, target: super::ChatTarget,
+    area: egui::Rect, pos: f32, follow_overflowing_tail: bool,
+) {
+    if f.app.demo || !matches!(target, super::ChatTarget::Group(..)) { return; }
+    let ctx = ui.ctx();
+    let key = history_key(bp, ctx);
+    let scope = visit_scope(bp, f, target);
+    let Some(mut history) = ctx.data(|d| d.get_temp::<History>(key)).filter(|h|
+        h.scope == Some(scope) && matches!(h.prepend, Some(PrependPosition::Waiting(_))))
+    else { return; };
+    let anchor = if follow_overflowing_tail {
+        None
+    } else {
+        transcript_clip(ui, area).and_then(|clip|
+            first_visible_anchor(laid_room_rows(bp, &f.app.state, target)?, pos, clip))
+    };
+    history.remember_prepend(anchor);
+    ctx.data_mut(|d| d.insert_temp(key, history));
+}
+
 fn retire_pending_url(ctx: &egui::Context, target: super::ChatTarget) {
     // Do not read or transfer the old message or URL out of its visit.
     ctx.data_mut(|d| d.remove::<Option<String>>(super::Id::unique(("bp-chat-pending-url", target))));
@@ -611,13 +763,10 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
     }
     let state = &f.app.state;
     let visit_scope = if !f.app.demo && is_signed_in(state) {
-        bp.page().chat_target().map(|target| {
-            let scope = reader_scope(state.steam_id, f.app.qam_identity_epochs().0, state.launch_epoch, target);
-            Id::unique((scope, bp.page_focus_epoch))
-        })
+        bp.page().chat_target().map(|target| visit_scope(bp, f, target))
     } else { None };
     let was_reading = bp.chat_for.is_some() && bp.chat_for == bp.page().chat_target() && !bp.chat_follow;
-    let history_key = Id::unique(("bp-chat-history-request", bp.in_game()));
+    let history_key = history_key(bp, ui.ctx());
     ui.ctx().data_mut(|d| {
         let mut history = d.get_temp::<History>(history_key).unwrap_or_default();
         history.interrupt(visit_scope, was_reading);
@@ -840,7 +989,7 @@ pub(super) fn header(
     let state = &f.app.state;
     let login = f.app.qam_identity_epochs().0;
     let scope = reader_scope(state.steam_id, login, state.launch_epoch, target);
-    let visit_scope = Id::unique((scope, bp.page_focus_epoch));
+    let visit_scope = visit_scope(bp, f, target);
     bind_draft_view(bp, state);
     if opened {
         enter_draft_target(bp, target);
@@ -885,7 +1034,7 @@ pub(super) fn header(
             (current, messages.and_then(|items| page_cursor(group, room, items)), more)
         }
     };
-    let key = Id::unique(("bp-chat-history-request", bp.in_game()));
+    let key = history_key(bp, ui.ctx());
     let now = Instant::now();
     // arrive() and bind_chat_account() clear chat_for. A new view resets
     // timing and cursor data. No raw account, room or text lives in this timer.
@@ -910,6 +1059,11 @@ pub(super) fn header(
     let rejected = bp.drafts.not_sent(target);
     let pending = history.older;
     let earlier = history.earlier(now, &step, cursor, more);
+    history.reconcile_prepend(
+        !fresh_view && online && !matches!(step, Step::Load | Step::Offline)
+            && bp.chat_visible(target, ui.ctx()) && super::super::handoff::focused(ui.ctx()),
+        pending, cursor, now, ui.ctx().cumulative_frame_nr(),
+    );
     let mut right = f.view.right() - f.pad;
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
@@ -1066,13 +1220,14 @@ pub(super) fn header(
             {
                 if older {
                     if let (ChatTarget::Group(group_id, chat_id), Earlier::Available(before)) = (target, earlier) {
-                        history.older = Some((before, now));
+                        history.begin_prepend(before, now);
                         f.app.client.send(client::Command::LoadGroupHistory { group_id, chat_id, before: Some(before) });
                     }
                 } else {
                     step = history.step(now, false, online, true);
                     history.initial = cursor;
                     history.older = None;
+                    history.prepend = None;
                 }
                 // Retire the button press with this page, never on Send.
                 bp.drafts.cancel_confirmation();
@@ -1309,6 +1464,67 @@ mod tests {
         h.older = Some((cursor, t));
         assert_eq!(h.earlier(t + RETRY_AFTER, &Step::Ready, Some(cursor), true), Earlier::Available(cursor));
         assert!(h.older.is_none());
+    }
+
+    #[test]
+    fn w52_prepend_keeps_the_same_partially_visible_room_row_at_its_clip_offset() {
+        let row = |time, ordinal, top, height| AnchorRow {
+            key: Some(((time, ordinal), 7)), top, height,
+        };
+        let a = row(30, 1, 10.0, 35.0);
+        let b = row(30, 2, 51.0, 55.0);
+        let c = row(31, 1, 112.0, 40.0);
+        let anchor = first_visible_anchor([a, b, c].into_iter(), 54.0, (2.0, 94.0)).unwrap();
+        assert_eq!(anchor, VisibleAnchor { row: ((30, 2), 7), inset: -5.0 });
+
+        // Different height, different ordinal in the same second, and a new
+        // clip inset: only the old visible identity and its signed offset win.
+        let page = [row(29, 3, 10.0, 75.0), row(30, 1, 95.0, 54.0),
+            row(30, 2, 159.0, 70.0), row(31, 1, 246.0, 40.0)];
+        assert_eq!(relocated_scroll(page.into_iter(), anchor, 7.0), Some(157.0));
+        assert_eq!(relocated_scroll(page.into_iter().filter(|r| r.key != Some(anchor.row)), anchor, 7.0), None);
+        assert_eq!(relocated_scroll(page.into_iter().chain([b]), anchor, 7.0), None);
+    }
+
+    #[test]
+    fn w52_prepend_anchor_is_once_per_live_request_not_a_scroll_or_room_override() {
+        let now = Instant::now();
+        let anchor = VisibleAnchor { row: ((30, 2), 7), inset: -5.0 };
+        let before = (30, 1);
+        let older = Some((20, 5));
+        let visit = super::super::Id::unique("synthetic-room-a-visit");
+        let mut history = History::default();
+        history.bind_scope(visit);
+        let ready = |h: &mut History, hint| {
+            h.begin_prepend(before, now);
+            h.remember_prepend(hint);
+            let pending = h.older;
+            let _ = h.earlier(now, &Step::Ready, older, false);
+            h.reconcile_prepend(true, pending, older, now, 9);
+        };
+        ready(&mut history, Some(anchor));
+        assert_eq!(history.take_prepend(9, false), Some(anchor));
+        assert_eq!(history.take_prepend(9, false), None);
+
+        // Explicit wheel/stick movement or tail following owns this pass.
+        ready(&mut history, Some(anchor));
+        assert_eq!(history.take_prepend(9, true), None);
+        assert_eq!(history.take_prepend(9, false), None);
+        ready(&mut history, None);
+        assert_eq!(history.take_prepend(9, false), None);
+
+        ready(&mut history, Some(anchor));
+        assert_eq!(history.take_prepend(10, false), None);
+        ready(&mut history, Some(anchor));
+        history.bind_scope(super::super::Id::unique("synthetic-room-b-visit"));
+        assert_eq!(history.take_prepend(9, false), None);
+
+        history.begin_prepend(before, now);
+        history.remember_prepend(Some(anchor));
+        let pending = history.older;
+        let _ = history.earlier(now, &Step::Ready, Some(before), false);
+        history.reconcile_prepend(true, pending, Some(before), now, 9);
+        assert_eq!(history.take_prepend(9, false), None);
     }
 
     #[test]
