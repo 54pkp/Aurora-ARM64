@@ -1367,6 +1367,11 @@ impl State {
             Event::CloudReport { report, held_launch } => {
                 let id = report.app_id;
                 if id == 0 || self.steam_id == 0 || (!self.online() && self.account != "demo") || self.phase != Phase::LoggedIn { return; }
+                if self.account != "demo" && held_launch.is_some() && self.current_cloud_launch_review_scope(report).is_none() {
+                    // A held terminal from another login or launch turn must not
+                    // complete a newer sync for the same AppID.
+                    return;
+                }
                 let origin = self.cloud_review_origins.get(&id).is_some_and(|(key, _)|
                     report.review.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(key, r)));
                 let paired = self.cloud_readouts.get(&id).is_some_and(|s| self.cloud_stamp_current(s) && !s.finished)
@@ -1383,7 +1388,9 @@ impl State {
                     stamp.finished = true;
                     stamp.issue = crate::cloud::CloudIssue::from_report(report);
                 }
-                if held_launch.is_some() && self.launching == Some(id) {
+                // The matching LaunchScoped::HeldCloudReview retires a live
+                // launch; a report alone must not expose Play between events.
+                if self.account == "demo" && held_launch.is_some() && self.launching == Some(id) {
                     self.launching = None;
                 }
                 self.cloud.insert(id, report.clone());
@@ -2442,6 +2449,24 @@ impl State {
         self.online() && self.phase == Phase::LoggedIn && self.steam_id != 0
             && self.launch_epoch != 0
             && self.properties_quota_epoch == Some((self.steam_id, self.launch_epoch))
+    }
+
+    /// Match a launch-bound review to the actor-issued token and current turn,
+    /// not just the app or the ongoing sync. This doesn't authorize a choice.
+    pub fn current_cloud_launch_review_scope(&self, report: &model::CloudReport) -> Option<crate::LaunchScope> {
+        use crate::LaunchOutcome::{Advanced, Begun, HeldCloudReview};
+        if !self.cloud_presentation_epoch_current() || report.app_id == 0 {
+            return None;
+        }
+        let (token, scope) = self.cloud_review_origins.get(&report.app_id)?;
+        let scope = (*scope)?;
+        (scope.app_id == report.app_id
+            && scope.phase == crate::LaunchPhase::Cloud
+            && self.launch_scope == Some(scope)
+            && self.matches_launch_receipt(&scope)
+            && matches!(self.launch_outcome, Some(Begun | Advanced | HeldCloudReview))
+            && std::sync::Arc::ptr_eq(token, report.review.as_ref()?))
+            .then_some(scope)
     }
 
     fn cloud_success_turn_unretired(&self, stamp: &CloudReadoutStamp) -> bool {
@@ -6087,6 +6112,69 @@ mod w50_current_cloud_presentation_tests {
         finish(&mut s, success(42));
         assert_eq!(s.current_cloud_presentation(42), Some(Synchronized));
         assert_eq!(s.header_cloud_presentation(), None);
+    }
+
+    #[test]
+    fn w52_held_cloud_terminal_requires_current_review_and_launch_turn() {
+        use crate::{LaunchArgs, LaunchOutcome, LaunchPhase, LaunchScope};
+
+        let mut s = State::default();
+        let old = LaunchScope { owner: 7, login_epoch: 9, app_id: 42, turn: 1, phase: LaunchPhase::Cloud };
+        let start = |scope| Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun };
+        let make_report = || model::CloudReport { review: Some(std::sync::Arc::new(())), ..conflict(42) };
+        let origin = |scope: LaunchScope, report: &model::CloudReport, held| Event::CloudReviewOrigin {
+            owner: scope.owner, epoch: scope.login_epoch, app_id: scope.app_id,
+            report: report.review.as_ref().unwrap().clone(), origin: held,
+        };
+        let held = |report: &model::CloudReport| Event::CloudReport {
+            report: report.clone(), held_launch: Some(LaunchArgs::user(String::new())),
+        };
+        let obsolete = make_report();
+        login(&mut s, 7, 9);
+        s.apply(&start(old));
+        begin(&mut s, 42);
+        s.apply(&origin(old, &obsolete, Some(old)));
+        assert_eq!(s.current_cloud_launch_review_scope(&obsolete), Some(old));
+
+        // The earlier token may still be cached when a new same-app launch
+        // begins in the same authenticated epoch.
+        let successor = LaunchScope { turn: 2, ..old };
+        s.apply(&start(successor));
+        s.apply(&held(&obsolete));
+        assert_eq!(s.current_cloud_presentation(42), Some(Syncing));
+        assert_eq!(s.launching, Some(42));
+        assert!(s.cloud.get(&42).is_none());
+
+        login(&mut s, 7, 10);
+        let current = LaunchScope { login_epoch: 10, ..old };
+        s.apply(&start(current));
+        begin(&mut s, 42);
+        s.apply(&origin(old, &obsolete, Some(old)));
+        s.apply(&held(&obsolete));
+        assert_eq!(s.current_cloud_presentation(42), Some(Syncing));
+        assert_eq!(s.launching, Some(42));
+
+        let fresh = make_report();
+        s.apply(&origin(current, &fresh, None)); // a manual review is not a launch origin
+        s.apply(&held(&fresh));
+        assert_eq!(s.current_cloud_presentation(42), Some(Syncing));
+        s.apply(&origin(current, &fresh, Some(current)));
+        s.apply(&held(&fresh));
+        assert_eq!(s.current_cloud_presentation(42), Some(Conflict));
+        assert_eq!(s.launching, Some(42)); // report alone is not a launch transition
+        s.apply(&Event::LaunchScoped { scope: current, outcome: LaunchOutcome::HeldCloudReview });
+        assert_eq!(s.launching, None);
+        assert_eq!(s.current_cloud_launch_review_scope(&fresh), Some(current));
+
+        // A read-only refresh can replace the live held review in the same
+        // scope. Exactly that new token, not a delayed prior report, wins.
+        begin(&mut s, 42);
+        let refreshed = make_report();
+        s.apply(&origin(current, &refreshed, Some(current)));
+        s.apply(&held(&fresh));
+        assert_eq!(s.current_cloud_presentation(42), Some(Syncing));
+        s.apply(&held(&refreshed));
+        assert_eq!(s.current_cloud_presentation(42), Some(Conflict));
     }
 
     #[test]

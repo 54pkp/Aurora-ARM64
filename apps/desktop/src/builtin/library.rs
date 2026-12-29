@@ -3290,7 +3290,8 @@ impl Extension for Library {
                 }
                 if let Some(args) = held_launch {
                     if self.cloud_enabled(report.app_id)
-                        && let Some(Some(scope)) = crate::bigpicture::cloud_conflict::verified_origin(ctx.state, report)
+                        && let Some(scope) = ctx.state.current_cloud_launch_review_scope(report)
+                        && crate::bigpicture::cloud_conflict::verified_origin(ctx.state, report) == Some(Some(scope))
                     {
                         let same = self.cloud_hold.as_ref().is_some_and(|hold|
                             hold.scope == scope && matches!((&hold.report.review, &report.review),
@@ -11455,6 +11456,64 @@ mod themed_library_tests {
         assert!(!shows_current_cloud_sync(&state, app_id));
         state.apply(&Event::CloudSyncing { app_id });
         assert!(shows_current_cloud_sync(&state, app_id));
+    }
+
+    #[test]
+    fn w52_cloud_cta_rejects_prior_epoch_held_result_during_fresh_sync() {
+        use client::state::CurrentCloudPresentation::{Failed, Syncing, Synchronized};
+        use client::{Event, LaunchArgs, LaunchOutcome, LaunchPhase, LaunchScope, Link, State};
+
+        let mut state = State::default();
+        let game = cloud_stage_fixture(42);
+        let app_id = game.app_id;
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id, turn: 1, phase: LaunchPhase::Cloud };
+        let login = || Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+        let epoch = |epoch| Event::LaunchEpoch { owner: 7, epoch };
+        let begin = Event::CloudSyncing { app_id };
+        let token = std::sync::Arc::new(());
+        let old_origin = Event::CloudReviewOrigin {
+            owner: 7, epoch: 9, app_id, report: token.clone(), origin: Some(scope),
+        };
+        let old = Event::CloudReport {
+            report: model::CloudReport { app_id, review: Some(token), finished: 10,
+                conflicts: vec![model::CloudConflict { name: "fixture".into(),
+                    local_size: 4, local_time: 1, cloud_time: 2, cloud_size: 8 }], ..Default::default() },
+            held_launch: Some(LaunchArgs::user(String::new())),
+        };
+
+        state.apply(&login());
+        state.apply(&epoch(9));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+        state.apply(&begin);
+        state.apply(&old_origin);
+        state.apply(&old);
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::HeldCloudReview });
+
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&login());
+        state.apply(&epoch(10));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&begin);
+        state.apply(&old_origin);
+        state.apply(&old);
+        assert_eq!(state.current_cloud_presentation(app_id), Some(Syncing));
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Syncing);
+        assert_eq!(installed_action(&state, &cloud_stage_fixture(43), || false), MainAction::Play);
+
+        state.apply(&Event::CloudReport { report: model::CloudReport {
+            app_id, finished: 11, errors: vec![(String::new(), "Cloud read failed.".into())],
+            ..Default::default()
+        }, held_launch: None });
+        assert_eq!(state.current_cloud_presentation(app_id), Some(Failed));
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Play);
+        state.apply(&begin);
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Syncing);
+        state.apply(&Event::CloudReport { report: model::CloudReport {
+            app_id, finished: 12, up_to_date: 1, ..Default::default()
+        }, held_launch: None });
+        assert_eq!(state.current_cloud_presentation(app_id), Some(Synchronized));
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Play);
     }
 
     #[test]
