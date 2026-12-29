@@ -13430,6 +13430,41 @@ mod tests {
                 let mut input = PropertiesDropdownInput::default();
                 let options = ["Previously saved verified option", "Another supported option with a deliberately long label"];
                 let title = "Deliberately long localized option-sheet title";
+                let paint_parent_field = |ui: &Ui, focus: &mut Focus| {
+                    let layout = compute_properties_layout(picker_view, scale);
+                    paint_properties_left_rail(
+                        ui, focus, layout,
+                        (42, "A very long synthetic game title with enough words to require ellipsis at every scale"),
+                        tab, &GamePropertiesTab::ALL, false, (scale, scale), RailProfile::Existing,
+                    );
+                    let row = Rect::from_min_size(
+                        layout.content_rect.min + vec2(12.0, 130.0 * scale), vec2(410.0, 64.0 * scale),
+                    );
+                    let activated = match menu {
+                        Menu::Language => paint_property_language_entry(
+                            ui, focus, opener, row, layout.content_rect, "Installed", None,
+                            scale, PropertyLanguageAccess::Select, true,
+                        ),
+                        _ => paint_properties_card_dropdown(
+                            ui, focus, opener, row, layout.content_rect, "Current preference",
+                            None, "Previously saved verified option", scale,
+                        ),
+                    };
+                    (row, activated)
+                };
+                // Page arrival retires old pointer geometry. Paint the live
+                // opener before opening its picker, just as the real route does.
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    bp.focus.current = Some(opener);
+                    bp.focus.begin(ui, None, false);
+                    let (row, activated) = paint_parent_field(ui, &mut bp.focus);
+                    assert!(!activated, "the initial parent frame is neutral");
+                    bp.focus.end(&[tab.id()], tab.id());
+                    assert_eq!(bp.focus.current, Some(opener));
+                    assert_eq!(bp.focus.focused(), Some((row, Place::Page)));
+                }).textures_delta.clear();
                 for step in 0..3 {
                     ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), focused: true, ..Default::default()
@@ -13447,8 +13482,15 @@ mod tests {
                             assert_eq!(outcome, SpDropdownOutcome::Open);
                             // The actual response, including at 150%, never bleeds
                             // under the adjacent header or footer.
-                            let r = ui.ctx().read_response(id.with(0_usize)).unwrap().interact_rect;
+                            let first = id.with(0_usize);
+                            let response = ui.ctx().read_response(first)
+                                .expect("the painted saved option has a real pointer target");
+                            let r = response.interact_rect;
                             assert!(r.is_positive() && picker_view.contains_rect(r));
+                            assert!(response.enabled() && response.sense.senses_click());
+                            assert!(r.height() + 0.01 >= paint::MIN_HIT_TARGET_PX);
+                            assert_eq!(bp.focus.current, Some(first));
+                            assert_eq!(bp.focus.focused(), Some((r, Place::Page)));
                             return;
                         }
                         assert_eq!(outcome, SpDropdownOutcome::Cancelled);
@@ -13479,25 +13521,7 @@ mod tests {
                     let actual = properties_picker_return_opener(&bp, ui.ctx(), Some(scope), 3);
                     assert_eq!(actual, Some(opener));
                     restore_properties_picker_opener(&mut bp.focus, actual.unwrap());
-                    let layout = compute_properties_layout(picker_view, scale);
-                    paint_properties_left_rail(
-                        ui, &mut bp.focus, layout,
-                        (42, "A very long synthetic game title with enough words to require ellipsis at every scale"),
-                        tab, &GamePropertiesTab::ALL, false, (scale, scale), RailProfile::Existing,
-                    );
-                    let row = Rect::from_min_size(
-                        layout.content_rect.min + vec2(12.0, 130.0 * scale), vec2(410.0, 64.0 * scale),
-                    );
-                    let activated = match menu {
-                        Menu::Language => paint_property_language_entry(
-                            ui, &mut bp.focus, opener, row, layout.content_rect, "Installed", None,
-                            scale, PropertyLanguageAccess::Select, true,
-                        ),
-                        _ => paint_properties_card_dropdown(
-                            ui, &mut bp.focus, opener, row, layout.content_rect, "Current preference",
-                            None, "Previously saved verified option", scale,
-                        ),
-                    };
+                    let (row, activated) = paint_parent_field(ui, &mut bp.focus);
                     assert!(!activated, "the closing action must not enter or write the parent field");
                     assert_eq!(bp.focus.last_dir, None);
                     bp.focus.end(&[tab.id()], tab.id());
