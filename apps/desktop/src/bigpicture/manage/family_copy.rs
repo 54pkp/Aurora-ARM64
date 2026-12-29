@@ -2088,26 +2088,87 @@ mod tests {
         let catalogue = Event::Family { steam_id: key.0, result: Ok(model::FamilyStatus {
             family: Some(group), role: model::FamilyRole::Adult, ..Default::default()
         }) };
-        manage.family_event(&catalogue, key.0);
-        w47_copy_running(&mut state, key.1, vec![]);
-        manage.family_copy.catalog = Catalog::read(&state, key);
-        manage.family_copy.select(9, 10, None);
-        assert!(manage.family_copy.review.is_some());
-
+        // Establish the initial actor incarnation (LaunchEpoch retires any
+        // previous catalogue). A real nonempty holder on copy 8 allows an
+        // unused copy 9 to be reviewed without assuming a whole pool is idle.
+        let old_epoch = state.launch_epoch + 1;
+        let old_connection = state.inventory_access.as_ref().unwrap().clone();
+        let old_access = Event::InventoryAccess { owner: key.0, key: old_connection.clone() };
         for event in [
-            Event::Link(client::Link::Offline),
-            Event::LoggedIn { steam_id: key.0, account: "fixture".into() },
-            Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) },
-            catalogue,
+            Event::LaunchEpoch { owner: key.0, epoch: old_epoch },
+            old_access.clone(),
+            catalogue.clone(),
         ] {
             state.apply(&event);
             manage.family_event(&event, key.0);
         }
+        let old_holder = model::FamilyPlayingMember { member: 8, owner: 8 };
+        w47_copy_running(&mut state, key.1, vec![old_holder]);
+        let previous = Catalog::read(&state, key).expect("initial signed catalogue and connection");
+        assert_eq!(previous.copy_use(8), CopyUse::InUse);
+        assert_eq!(previous.occupancy.as_ref().unwrap().reported_holder(8), Some(8));
+        assert_eq!(previous.copy_use(9), CopyUse::NotInUseByOther);
+        manage.family_copy.catalog = Some(previous.clone());
+        manage.family_copy.select(9, 10, None);
+        assert!(manage.family_copy.review.is_some());
+
+        // LoggedIn alone does not move Link from Offline to Online. A late
+        // prior-generation credential/catalogue delivered while offline must
+        // not be admitted by State, even though the SteamID has not changed.
+        for event in [
+            Event::Link(client::Link::Offline),
+            Event::LoggedIn { steam_id: key.0, account: "fixture".into() },
+            old_access,
+            catalogue.clone(),
+        ] {
+            state.apply(&event);
+            manage.family_event(&event, key.0);
+        }
+        assert!(!state.online());
+        assert!(state.family.is_none() && state.inventory_access.is_none());
+        assert!(Catalog::read(&state, key).is_none());
+        assert!(family::copy_occupancy(&state, key.1).is_none());
+        assert!(previous.authority.as_ref().unwrap().get(&state).is_none());
+        assert!(manage.family_details.is_none());
+        assert!(manage.family_copy.return_focus.is_none() && manage.family_copy.retired_input);
+        assert!(manage.family_copy.review.is_none() && manage.family_copy.pending.is_none());
+
+        // The real reconnect actor publishes Online, same-account LoggedIn,
+        // a new LaunchEpoch, then connected() issues a fresh InventoryAccess
+        // and reloads Family. None of the pre-catalogue steps authorizes a copy.
+        for event in [
+            Event::Link(client::Link::Online),
+            Event::LoggedIn { steam_id: key.0, account: "fixture".into() },
+            Event::LaunchEpoch { owner: key.0, epoch: old_epoch + 1 },
+        ] {
+            state.apply(&event);
+            manage.family_event(&event, key.0);
+            assert!(Catalog::read(&state, key).is_none());
+            assert!(family::copy_occupancy(&state, key.1).is_none());
+        }
+        assert!(state.online() && state.launch_epoch > old_epoch);
+        let connection = std::sync::Arc::new(());
+        assert!(!std::sync::Arc::ptr_eq(&old_connection, &connection));
+        let access = Event::InventoryAccess { owner: key.0, key: connection.clone() };
+        state.apply(&access);
+        manage.family_event(&access, key.0);
+        assert!(state.inventory_access.as_ref().is_some_and(|key| std::sync::Arc::ptr_eq(key, &connection)));
+        assert!(Catalog::read(&state, key).is_none(), "fresh credential alone is not a catalogue");
+        // Before the authoritative roster arrives, even an exact app row
+        // cannot seed a provisional occupancy for this new connection.
+        w47_copy_running(&mut state, key.1, vec![old_holder]);
+        assert!(family::copy_occupancy(&state, key.1).is_none());
+        state.apply(&catalogue);
+        manage.family_event(&catalogue, key.0);
         assert!(manage.family_details.is_none());
         assert!(manage.family_copy.return_focus.is_none() && manage.family_copy.retired_input);
         manage.family_details = Some(key);
-        let reconnected = Catalog::read(&state, key).unwrap();
+        let reconnected = Catalog::read(&state, key).expect("fresh Online credential and successful current catalogue");
+        assert!(previous.scope != reconnected.scope && previous.launch_epoch != reconnected.launch_epoch);
+        assert!(previous.authority.as_ref().unwrap().get(&state).is_none());
+        assert!(reconnected.occupancy.is_none(), "catalogue is not the first exact running report");
         assert_eq!(reconnected.preferred, Some(8));
+        assert_eq!(reconnected.copy_use(8), CopyUse::Unknown);
         assert_eq!(reconnected.copy_use(9), CopyUse::Unknown);
         assert!(reconnected.waiting_for_exact_copy_use());
         manage.family_copy.catalog = Some(reconnected.clone());
