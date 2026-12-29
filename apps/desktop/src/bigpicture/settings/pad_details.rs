@@ -541,14 +541,15 @@ pub(super) fn inventory_devices(pads: &[DetectedController]) -> impl Iterator<It
 }
 
 pub(super) fn inventory_label(pad: &DetectedController) -> String {
-    let label = controller_label(pad);
-    if label.starts_with("/dev/") || label.starts_with("/sys/")
-        || label.starts_with(r"\\?\") || label == pad.id.trim()
-    {
-        if pad.family == ControllerFamily::Generic { t!("Controller").into() }
-        else { family_label(pad).into() }
+    if let Some(label) = visible_device_name(&pad.name, &pad.id) {
+        return bounded_device_text(label);
+    }
+    // An absent name retains its known family, while a raw source token is
+    // not a user-facing name. Check the full token before the 80-char cap.
+    if pad.family == ControllerFamily::Generic && !clean_device_text(&pad.name).is_empty() {
+        t!("Controller").into()
     } else {
-        label
+        family_label(pad).into()
     }
 }
 
@@ -610,7 +611,18 @@ pub(super) fn controller_label(pad: &DetectedController) -> String {
     if clean.is_empty() { family_label(pad).to_owned() } else { clean }
 }
 
-fn clean_device_text(raw: &str) -> String {
+// A single display-only name boundary for inventory, detail and test
+// header. Do not rewrite the reader token or the actual matching identity.
+pub(super) fn visible_device_name(raw: &str, reader_id: &str) -> Option<String> {
+    let label = normalized_device_text(raw);
+    (!label.is_empty()
+        && !label.starts_with("/dev/") && !label.starts_with("/sys/")
+        && !label.starts_with(r"\\?\")
+        && label != normalized_device_text(reader_id))
+        .then_some(label)
+}
+
+fn normalized_device_text(raw: &str) -> String {
     raw
         .chars()
         .filter(|c| !matches!(
@@ -622,11 +634,14 @@ fn clean_device_text(raw: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .chars()
-        .take(80)
-        .collect::<String>()
-        .trim_end()
-        .to_owned()
+}
+
+fn bounded_device_text(label: String) -> String {
+    label.chars().take(80).collect::<String>().trim_end().to_owned()
+}
+
+fn clean_device_text(raw: &str) -> String {
+    bounded_device_text(normalized_device_text(raw))
 }
 
 fn safe_transport(pad: &DetectedController) -> String {
@@ -942,7 +957,7 @@ pub(super) fn personalized_label(ctx: &Context, pad: &DetectedController, pads: 
 pub(super) fn detail_readout(pad: &DetectedController) -> Vec<Row> {
     let (capabilities, note) = capabilities_page(pad, true);
     vec![
-        Row::Info { label: controller_label(pad), value: safe_transport(pad) },
+        Row::Info { label: inventory_label(pad), value: safe_transport(pad) },
         Row::Info { label: capabilities, value: note },
     ]
 }
@@ -1240,7 +1255,7 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
     };
     let transport = safe_transport(pad);
     let (caps_value, caps_note) = capabilities_page(pad, unique);
-    let name = controller_label(pad);
+    let name = inventory_label(pad);
     // Keep stable IDs across order changes. Ambiguous rows use a separate namespace.
     let key = if unique { format!("ctrl-detail-{}", pad.id.trim()) } else { format!("ctrl-info-{index}") };
     let order_value = format!("#{}", index + 1);
@@ -1353,6 +1368,27 @@ mod tests {
         let Row::Choice { key, label, .. } = device(&ctx, 0, &pads, &cfg) else { panic!() };
         assert_eq!(key, b);
         assert_eq!(label, "#1 · Twin");
+    }
+
+    #[test]
+    fn w52_player_info_inventory_and_detail_never_reexpose_reader_name() {
+        let token = "synthetic-reader-identifier-".repeat(8);
+        let mut selected = pad(&token);
+        selected.family = ControllerFamily::Generic;
+        selected.name = token.clone();
+        let label = inventory_label(&selected);
+        assert_eq!(label, t!("Controller"));
+        let rows = detail_readout(&selected);
+        assert!(matches!(&rows[0], Row::Info { label: detail, .. } if detail == &label));
+        assert!(!label.contains("synthetic-reader"));
+        selected.name = "/dev/input/event99".into();
+        assert_eq!(inventory_label(&selected), t!("Controller"));
+        assert!(matches!(&detail_readout(&selected)[0], Row::Info { label, .. } if label == t!("Controller")));
+        selected.name = "\u{202e}Twin\tPad".into();
+        assert_eq!(inventory_label(&selected), "Twin Pad");
+        assert!(matches!(&detail_readout(&selected)[0], Row::Info { label, .. } if label == "Twin Pad"));
+        assert_eq!(visible_device_name(&selected.name, &selected.id).as_deref(), Some("Twin Pad"));
+        assert_eq!(selected.id, token, "display sanitization must never rewrite source identity");
     }
 
     #[test]
