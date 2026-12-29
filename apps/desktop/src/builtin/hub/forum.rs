@@ -451,7 +451,7 @@ mod tests {
                 ctx.set_zoom_factor(zoom);
                 let state = client::State::default();
                 let theme = Theme::default();
-                let out = ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 400.0))),
                     ..Default::default()
                 }, |ui| {
@@ -463,6 +463,7 @@ mod tests {
                         });
                     });
                 });
+                out.textures_delta.clear();
                 let drawn = |label: &str| {
                     out.shapes.iter().find_map(|s| match &s.shape {
                         egui::Shape::Text(text) if text.galley.text() == label => Some((text, s.clip_rect)),
