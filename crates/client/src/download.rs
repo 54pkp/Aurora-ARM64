@@ -1588,6 +1588,20 @@ async fn request_code_tracked(
     manifest_code_for_download(reply, depot, gid)
 }
 
+// A successful refresh that returns the same code does not supersede the
+// actual CDN refusal. A failed refresh is a newer, independent receipt:
+// preserve its cancellation, denial, or interruption without inventing retry
+// authority from the preceding HTTP response.
+fn refreshed_manifest_code(
+    attempted: u64, previous: Failure, refreshed: Result<u64, depot::Error>,
+) -> Result<u64, Failure> {
+    match refreshed {
+        Ok(code) if code != attempted => Ok(code),
+        Ok(_) => Err(previous),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) async fn request_code(
     conn: &Connection,
     app: AppId,
@@ -2310,27 +2324,15 @@ pub(crate) async fn run_tracked_frozen(
                     }
                 })
                 .await;
-                match fresh_code {
-                    Ok(fresh_code) if fresh_code != code => {
-                        let retry_attempt = std::sync::atomic::AtomicU32::new(0);
-                        run_pausable(&progress, || {
-                            if retry_attempt.fetch_add(1, Ordering::Relaxed) > 0 {
-                                cdn.reset_http_pool();
-                            }
-                            cdn.manifest(d.id, gid, fresh_code)
-                        })
-                        .await?
+                let fresh_code = refreshed_manifest_code(code, err.into(), fresh_code)?;
+                let retry_attempt = std::sync::atomic::AtomicU32::new(0);
+                run_pausable(&progress, || {
+                    if retry_attempt.fetch_add(1, Ordering::Relaxed) > 0 {
+                        cdn.reset_http_pool();
                     }
-                    Err(depot::Error::Cancelled) => return Err(depot::Error::Cancelled.into()),
-                    Err(refresh_err) => {
-                        let refresh_failure = Failure::from(refresh_err);
-                        if refresh_failure.is_transient_network() {
-                            return Err(refresh_failure);
-                        }
-                        return Err(err.into());
-                    }
-                    _ => return Err(err.into()),
-                }
+                    cdn.manifest(d.id, gid, fresh_code)
+                })
+                .await?
             }
             Err(err) => return Err(err.into()),
         };
@@ -2811,6 +2813,39 @@ mod tests {
         }
         let ok_reply = CContentServerDirectoryGetManifestRequestCodeResponse { manifest_request_code: Some(u64::MAX) };
         assert_eq!(manifest_code(Ok(ok_reply), 42, 99).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn w52_refresh_receipt_supersedes_old_cdn_failure_without_inventing_retry_authority() {
+        use failure::FailureKind;
+        use std::io::ErrorKind;
+        let previous = || Failure {
+            message: depot::cdn::CDN_AUTH_TERMINAL_NOTICE.to_owned(),
+            kind: FailureKind::CdnAuth,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            storage: None,
+        };
+        assert_eq!(refreshed_manifest_code(17, previous(), Ok(18)).unwrap(), 18);
+        let same = refreshed_manifest_code(17, previous(), Ok(17)).unwrap_err();
+        assert_eq!(same.kind, FailureKind::CdnAuth);
+        assert!(!same.is_transient_network());
+
+        for (receipt, kind, may_reconnect) in [
+            (depot::Error::Cancelled, FailureKind::Cancelled, false),
+            (depot::Error::ManifestRequestCodeDenied { depot: 1, gid: 2, eresult: 15 },
+                FailureKind::ManifestRequestCodeDenied, false),
+            (depot::Error::Io(ErrorKind::Interrupted.into()), FailureKind::InterruptedTransfer, false),
+            (depot::Error::Io(ErrorKind::ConnectionReset.into()), FailureKind::Network, true),
+        ] {
+            let current = refreshed_manifest_code(17, previous(), Err(receipt)).unwrap_err();
+            assert_eq!(current.kind, kind);
+            assert_eq!(current.is_transient_network(), may_reconnect);
+            if kind == FailureKind::Cancelled {
+                assert_eq!(crate::DownloadFinishError::from(current), crate::DownloadFinishError::Cancelled);
+            } else {
+                assert!(current.is_resumable_hold());
+            }
+        }
     }
 
     #[test]
