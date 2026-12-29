@@ -490,29 +490,52 @@ fn draw_status_composer_scoped(
     let state = draft.map(|d| (d.serial, d.revision, d.editing, d.reviewed, d.feedback, d.can_confirm(), d.submission_len()));
     let (serial, revision) = state.map_or((0,0), |d| (d.0,d.1));
     let mut next = None;
+    let detail = app_id.is_some();
+    let parked = scope.is_some_and(|scope| bp.status_parked.contains_key(&scope.draft_key()));
     let layout = |text: String, font, ink, width: f32| {
-        if app_id.is_some() { detail_wrapped_galley(&p, text, font, ink, width) }
+        if detail { detail_wrapped_galley(&p, text, font, ink, width) }
         else { p.layout(text, font, ink, width) }
     };
     let mut button = |bp: &mut BigPicture, id: Id, label: &str, top: f32, action: StatusAction, enabled: bool| {
         let enabled = enabled && scope.is_some();
-        let ink = if enabled { Color32::WHITE } else { SpPalette::FIELD_LABEL };
-        let label = layout(label.to_owned(), w::font(15.0*s), ink, (width-24.0*s).max(1.0));
-        // Keep the stock 44px row for one line; a long locale grows the same
-        // paint, focus and pointer rectangle and advances every following row.
-        let rect = Rect::from_min_size(pos2(left, top), vec2(width, (44.0*s).max(label.size().y + 16.0*s)));
+        // The native detail opener is a textarea-shaped control that opens the
+        // existing scoped OSK. Review and Publish are separate controls.
+        let entry = detail && id == opener;
+        let inset = if entry { (10.0 * s).min((width - paint::MIN_HIT_TARGET_PX).max(0.0) * 0.5) } else { 0.0 };
+        let row_width = width - 2.0 * inset;
+        let placeholder = entry && state.is_none() && !parked;
+        let ink = if !enabled || placeholder { SpPalette::FIELD_LABEL } else { Color32::WHITE };
+        let font_size = (if entry { 14.0 } else { 15.0 }) * s;
+        let galley = layout(label.to_owned(), w::font(font_size), ink, (row_width - 24.0 * s).max(1.0));
+        // Grow the same paint, focus and pointer rectangle for a wrapped locale.
+        let min_height = if entry { paint::row_height(37.5, s) } else { 44.0 * s };
+        let rect = Rect::from_min_size(pos2(left + inset, top),
+            vec2(row_width, min_height.max(galley.size().y + 16.0 * s)));
         let full = interactive && enabled && ui.is_enabled() && ui.is_visible()
             && ui.opacity() >= 0.99 && super::super::handoff::focused(ui.ctx())
             && !ui.ctx().will_discard() && clip.contains_rect(rect) && ui.clip_rect().contains_rect(rect);
         // item() consumes the A edge. Inspect its provenance before registering the row.
         let controller = detail_secondary_controller(bp, id);
-        let hit = bp.focus.item(ui, id, rect, if full { clip } else { Rect::NOTHING }, super::super::focus::Place::Page);
+        let hit = if !detail || enabled {
+            bp.focus.item(ui, id, rect, if full { clip } else { Rect::NOTHING }, super::super::focus::Place::Page)
+        } else {
+            // A disabled native control is not a D-pad destination. Retire
+            // an edge from its previously focused frame instead of passing it on.
+            if bp.focus.current == Some(id) { bp.focus.take_press(); }
+            super::super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
+        };
+        if entry && let Some(response) = &hit.response {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        }
         if rect.intersects(clip) {
-            p.rect_filled(rect, CornerRadius::ZERO, if hit.focused && enabled { SpPalette::GREYNEUTRAL_7 }
-                else { SpPalette::GREYNEUTRAL_6 });
-            let label_top = rect.center().y - label.size().y * 0.5;
-            p.galley(pos2(left + 12.0*s, label_top), label, ink);
-            if hit.focused && enabled { bp.focus.ring_around(rect, 0.0); }
+            let focused = hit.focused && enabled;
+            let radius = if entry { paint::radius(4.0 * s) } else { CornerRadius::ZERO };
+            let fill = if entry { Color32::from_white_alpha(if focused { 44 } else { 25 }) }
+                else if focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 };
+            p.rect_filled(rect, radius, fill);
+            let label_top = rect.center().y - galley.size().y * 0.5;
+            p.galley(pos2(rect.left() + 12.0 * s, label_top), galley, ink);
+            if focused { bp.focus.ring_around(rect, if entry { 4.0 * s } else { 0.0 }); }
         }
         let binding = scope.map(|scope| Id::new((scope, serial, revision, id)));
         // A newly revealed row, old pointer press, focus move, occlusion or
@@ -525,7 +548,6 @@ fn draw_status_composer_scoped(
         rect.height() + 8.0*s
     };
     let editable = state.is_none_or(|d| !d.2 && d.4 != StatusFeedback::Sending && d.4 != StatusFeedback::Unknown);
-    let parked = scope.is_some_and(|scope| bp.status_parked.contains_key(&scope.draft_key()));
     let label = if state.is_some() || parked { t!("Edit draft") } else if scope.is_none() {
         t!("Sign in or go online to post")
     } else { entry_label };
@@ -652,6 +674,13 @@ fn recent_playtime_minutes(minutes:u64) -> String {
     i18n::steam_loc_args("#Playtime_TwoWeeks_Minutes","%1$s mins played recently",&[&minutes.to_string()])
 }
 
+fn bounded_activity_status(text: &str, max_chars: usize) -> String {
+    let Some((end, _)) = text.char_indices().nth(max_chars) else { return text.to_owned(); };
+    let mut preview = text[..end].to_owned();
+    preview.push('…');
+    preview
+}
+
 fn activity_title(kind:&model::detail_social::AppUserNewsKind, game:&str,time:u64)->String {
     use model::detail_social::AppUserNewsKind::*;
     match kind {
@@ -669,7 +698,8 @@ fn activity_title(kind:&model::detail_social::AppUserNewsKind, game:&str,time:u6
         UserStatus(text)=>{
             let wall=local_activity_time(time)%86400;
             let label=i18n::steam_loc_args("#AppActivity_UserStatus_Time","posted a status update at %1$s",&[&format!("{:02}:{:02}",wall/3600,wall/60%60)]);
-            format!("{} · {}",label,text)
+            format!("{} · {}", label,
+                bounded_activity_status(text, DetailStatusDraft::MAX_CHARS))
         }
     }
 }
@@ -677,7 +707,13 @@ fn activity_title(kind:&model::detail_social::AppUserNewsKind, game:&str,time:u6
 fn activity_row_title(kind:&model::detail_social::AppUserNewsKind, name:&str, game:&str,time:u64) -> (String,Option<usize>) {
     use model::detail_social::AppUserNewsKind::*;
     let action=activity_title(kind,game,time);
-    let title=format!("{} {}",name,action.trim()).chars().take(1100).collect::<String>();
+    // The author's display name and the localized action must not eat into
+    // the valid status body budget. Cap each separately for the offline reader.
+    let title = if matches!(kind, UserStatus(_)) {
+        format!("{} {}", bounded_activity_status(name, 128), action.trim())
+    } else {
+        format!("{} {}", name, action.trim()).chars().take(1100).collect()
+    };
     // Only events with a real game-name parameter can have inline game art.
     // Locate the parameter using the very same localized template; do not
     // mistake an actor/name or user-supplied status mentioning the game for it.
@@ -4852,10 +4888,8 @@ fn re5_tab_edge_shoulders(p: &Painter, strip: Rect, view: Rect, clip: Rect, fami
 /// Preserve the complete supplied status text on the Activity page. The
 /// profile action does not open a post reader, so truncation would lose it.
 fn activity_status_galley(ui: &Ui, title: &str, width: f32, s: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple(title.to_owned(), w::font(15.0 * s),
-        Color32::PLACEHOLDER, (width - 24.0 * s).max(1.0));
-    job.wrap.break_anywhere = true;
-    ui.painter().layout_job(job)
+    detail_wrapped_galley(ui.painter(), title, w::font(15.0 * s), Color32::PLACEHOLDER,
+        width - 24.0 * s)
 }
 
 fn activity_status_needs_wrap(ui: &Ui, title: &str, width: f32, s: f32, avatar: bool) -> bool {
@@ -5097,6 +5131,7 @@ fn draw_activity_tab_observed(
         let label = i18n::steam_loc_or(if social.is_some_and(|s|s.software) {
             "#AppActivity_StatusUpdate_Software_Post"
         } else {"#AppActivity_StatusUpdate_Post"}, "Say something about this game to your friends...");
+        if stock_friends_heading { y += 10.0 * s; }
         let (height, opened) = draw_status_composer_scoped(bp, ui,
             Rect::from_min_size(pos2(left,y),vec2(width,1.0)), clip, Some(model.app_id), scope, &label, s,
             navigation.interactive && action.is_none());
@@ -6899,6 +6934,84 @@ mod tests {
             out.textures_delta.clear();
             assert!(height>300.0 && bp.detail_status.as_ref().unwrap().submission_len()==1000);
         }
+    }
+
+    #[test]
+    fn w52_friend_status_entry_matches_field_and_retires_unreviewed_publish_focus() {
+        use super::super::super::focus::Place;
+        let app = 12;
+        let page = Page::Game(app);
+        let scope = status_fixture(Some(app));
+        let opener = status_editor_id(app);
+        let publish = Id::unique(("status-confirm", Some(app)));
+        let discard = Id::unique(("status-discard", Some(app)));
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let mut bp = BigPicture::default();
+            bp.stack.push(page.clone());
+            bp.page_focus_epoch = scope.visit;
+            bp.steam_detail_tab = DetailTab::Activity;
+            bp.focus.current = Some(opener);
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 720.0));
+            let area = Rect::from_min_size(pos2(20.0, 30.0), vec2(620.0, 1.0));
+            let input = || egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+            let mut field_rect = Rect::NOTHING;
+            let mut output = ctx.run_ui(input(), |ui| {
+                ui.set_clip_rect(screen);
+                bp.focus.begin(ui, None, false);
+                let (_, opened) = draw_status_composer(&mut bp, ui, area, screen,
+                    Some(app), Some(scope), "Fixture entry · 界", scale);
+                assert!(!opened && bp.status_intent.is_none());
+                let (rect, place) = bp.focus.focused().expect("registered native field");
+                assert!(matches!(place, Place::Page));
+                assert!((rect.left() - (area.left() + 10.0 * scale)).abs() < 0.01);
+                assert!((rect.right() - (area.right() - 10.0 * scale)).abs() < 0.01);
+                assert!(rect.height() >= paint::MIN_HIT_TARGET_PX);
+                field_rect = rect;
+                bp.focus.end(&[opener], opener);
+            });
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                if r.rect == field_rect && r.corner_radius == paint::radius(4.0 * scale))));
+            output.textures_delta.clear();
+
+            assert!(bp.open_status_draft(scope));
+            bp.detail_status.as_mut().unwrap().text = "Synthetic draft 界".into();
+            assert!(bp.close_osk());
+            assert_eq!(bp.focus.current, Some(opener));
+            assert!(bp.status_osk_target(&page).is_none());
+            assert!(!bp.detail_status.as_ref().unwrap().can_confirm());
+            // An A edge aimed at the previous Publish focus must not act
+            // on the disabled row, open the OSK, or escape to another row.
+            bp.focus.current = Some(publish);
+            bp.recording_fresh_a = true;
+            let mut output = ctx.run_ui(input(), |ui| {
+                ui.set_clip_rect(screen);
+                bp.focus.begin(ui, None, true);
+                draw_status_composer(&mut bp, ui, area, screen, Some(app), Some(scope), "Fixture entry", scale);
+                assert!(!bp.focus.exists(publish));
+                assert!(bp.focus.exists(opener) && bp.focus.exists(discard));
+                assert!(bp.status_intent.is_none() && !bp.focus.take_press());
+                bp.focus.end(&[opener], opener);
+            });
+            output.textures_delta.clear();
+            assert_eq!(bp.detail_status.as_ref().unwrap().text, "Synthetic draft 界");
+        }
+    }
+
+    #[test]
+    fn w52_friend_status_preserves_mixed_body_budget_independent_of_display_name() {
+        use model::detail_social::AppUserNewsKind::UserStatus;
+        let body = format!("{}末尾⚙界", "界A🦀é".repeat(249));
+        assert_eq!(body.chars().count(), DetailStatusDraft::MAX_CHARS);
+        let name = "Synthetic名".repeat(20);
+        let (shown, inline_game) = activity_row_title(&UserStatus(body.clone()), &name, "Club", 1_000);
+        assert!(shown.ends_with(&body));
+        assert!(shown.starts_with(&bounded_activity_status(&name, 128)));
+        assert_eq!(inline_game, None);
+
+        let (bounded, _) = activity_row_title(&UserStatus(format!("{body}界")), &name, "Club", 1_000);
+        assert!(bounded.ends_with(&format!("{body}…")));
     }
 
     #[test]
