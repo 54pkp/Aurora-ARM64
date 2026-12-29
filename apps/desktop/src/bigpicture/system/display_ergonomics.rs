@@ -17,6 +17,80 @@ use std::time::{Duration, Instant, SystemTime};
 pub(crate) mod saver;
 pub(crate) use saver::saver_minutes;
 
+// These are UI coordinates only. The platform keeps its existing hardware
+// curve, minimum write floor, quantization and permission checks.
+pub(crate) const BACKLIGHT_TRACK_POINTS: usize = 101;
+
+pub(crate) fn backlight_track_fraction(percent: u8) -> f32 {
+    f32::from(percent.min(100)) / 100.0
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BacklightReadback<K> {
+    pub(crate) key: K,
+    pub(crate) raw: u32,
+    pub(crate) percent: u8,
+    pub(crate) revision: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl<K> BacklightReadback<K> {
+    fn observed(key: Option<K>, raw: Option<u32>, percent: Option<u8>, revision: u64, unsettled: bool) -> Option<Self> {
+        if unsettled { return None; }
+        Some(Self { key: key?, raw: raw?, percent: percent.filter(|v| *v <= 100)?, revision })
+    }
+
+    pub(crate) fn borrowed(&self) -> BacklightReadback<&K> {
+        BacklightReadback { key: &self.key, raw: self.raw, percent: self.percent, revision: self.revision }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl<K: Clone> BacklightReadback<&K> {
+    pub(crate) fn owned(self) -> BacklightReadback<K> {
+        BacklightReadback { key: self.key.clone(), raw: self.raw, percent: self.percent, revision: self.revision }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn handheld_backlight(status: &super::SystemStatus, masked: bool)
+    -> Option<BacklightReadback<&super::Backlight>>
+{
+    let controls = &status.controls;
+    BacklightReadback::observed(
+        controls.light.as_ref(), controls.light_raw, status.brightness_percent,
+        controls.light_observation_revision, masked || controls.unavailable || controls.pending_light,
+    )
+}
+
+// The input endpoint stays stable during a real same-panel drag, but an
+// observed disconnect, wake, range or write-authority change retires it.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn handheld_backlight_endpoint(status: &super::SystemStatus) -> Option<(u64, super::Backlight)> {
+    let c = &status.controls;
+    if c.loading || c.unavailable || c.light_raw.is_none() { return None; }
+    Some((c.light_route_revision, c.light.clone()?))
+}
+
+#[test]
+fn w52_handheld_brightness_witness_retires_raw_range_and_pending_edges() {
+    let seen = |key, raw, pct, unsettled| BacklightReadback::observed(key, raw, pct, 7, unsettled);
+    let panel = ("panel-a", 4095);
+    let first = seen(Some(panel), Some(628), Some(43), false).unwrap();
+    assert_eq!(backlight_track_fraction(first.percent), 0.43);
+    assert_eq!(first.borrowed().revision, 7);
+    assert_ne!(BacklightReadback::observed(Some(panel), Some(628), Some(43), 8, false), Some(first));
+    assert_ne!(seen(Some(panel), Some(629), Some(43), false), Some(first));
+    assert_ne!(seen(Some(("panel-a", 2047)), Some(628), Some(43), false), Some(first));
+    assert_ne!(seen(Some(("panel-b", 4095)), Some(628), Some(43), false), Some(first));
+    assert_eq!(seen(Some(panel), Some(628), Some(43), true), None);
+    assert_eq!(seen(None, Some(628), Some(43), false), None);
+    assert_eq!(seen(Some(panel), None, Some(43), false), None);
+    assert_eq!(seen(Some(panel), Some(628), Some(101), false), None);
+    assert_eq!(seen(Some(panel), Some(0), Some(0), false).unwrap().percent, 0);
+}
+
 /// Default hardware `max_brightness` for the AYN Odin 3 DSI panel.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) const ODIN3_MAX_BRIGHTNESS: u32 = 4095;

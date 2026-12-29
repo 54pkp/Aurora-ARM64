@@ -173,7 +173,7 @@ impl Backlight {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Light {
     id: Backlight,
     raw: u32,
@@ -181,6 +181,10 @@ struct Light {
 }
 
 impl Light {
+    fn matches_write(&self, key: &Backlight, seen_raw: Option<u32>) -> bool {
+        self.id == *key && self.writable && seen_raw.is_none_or(|raw| self.raw == raw)
+    }
+
     fn percent(&self) -> u8 {
         if self.id.uses_perceptual_curve() {
             self.id.curve().raw_to_percent(self.raw)
@@ -446,6 +450,8 @@ pub struct Controls {
     pub outputs: Vec<Output>,
     pub light: Option<Backlight>,
     pub light_raw: Option<u32>,
+    pub(crate) light_observation_revision: u64,
+    pub(crate) light_route_revision: u64,
     pub raw_volume: Option<u16>,
     qam_observed_output_muted: Option<bool>,
     pub pending_audio: bool,
@@ -778,6 +784,7 @@ enum Request {
 struct Job {
     audio: Option<Request>,
     light: Option<(Backlight, u8)>,
+    light_seen_raw: Option<u32>,
     radio: Option<RadioRequest>,
     qam_radio_id: Option<u64>,
     mixer: Option<MixerRequest>,
@@ -1764,7 +1771,10 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         let fresh = || running() && queued.elapsed() < Duration::from_secs(2);
         let raw = key.raw_target(*pct);
         let before = backend.light();
-        if key.max > 0 && before.as_ref().is_some_and(|l| l.id == *key && l.writable) && fresh() {
+        if key.max > 0
+            && before.as_ref().is_some_and(|l| l.matches_write(key, job.light_seen_raw))
+            && fresh()
+        {
             let wrote = backend.set_light(key, raw);
             if !running() {
                 return report;
@@ -1964,6 +1974,8 @@ struct State {
     active_fast: Job,
     audio_gen: u64,
     light_gen: u64,
+    light_observation_revision: u64,
+    light_route_revision: u64,
     wifi_scan_epoch: u64,
     wifi_receipt_epoch: u64,
     report: Report,
@@ -2474,6 +2486,7 @@ impl State {
             let job = Job {
                 audio: self.queued.audio.take(),
                 light: self.queued.light.take(),
+                light_seen_raw: self.queued.light_seen_raw.take(),
                 mixer: self.queued.mixer.take(),
                 qam_mixer_ticket: self.queued.qam_mixer_ticket.take(),
                 require_muted: std::mem::take(&mut self.queued.require_muted),
@@ -2797,17 +2810,19 @@ impl State {
             let expected = job.light.as_ref().map(|(key, pct)| key.raw_target(*pct))
                 .or_else(|| self.report.light.as_ref().map(|l| l.raw));
             let raw_light_present = report.light.is_some();
-            self.report.light = report.light.filter(|l| l.id.max > 0 && l.raw <= l.id.max);
+            self.publish_light(report.light.filter(|l| l.id.max > 0 && l.raw <= l.id.max));
             let invalid_light = raw_light_present && self.report.light.is_none();
             // A panel may return at the same path before the next preflight.
             // Once absence or loss of access is observed, retire its old step.
             let revoked = self.queued.light.as_ref().is_some_and(|(key, _)| {
                 report.light_error
                     || invalid_light
-                    || !self.report.light.as_ref().is_some_and(|l| l.id == *key && l.writable && expected == Some(l.raw))
+                    || !self.report.light.as_ref().is_some_and(|l| l.id == *key && l.writable
+                        && expected == Some(l.raw) && self.queued.light_seen_raw.is_none_or(|seen| seen == l.raw))
             });
             if revoked {
                 self.queued.light = None;
+                self.queued.light_seen_raw = None;
                 self.queued.light_queued_at = None;
             }
             if job.light.is_some() || report.light_error || invalid_light || revoked {
@@ -3114,6 +3129,44 @@ impl State {
         }
     }
 
+    fn publish_light(&mut self, latest: Option<Light>) {
+        if self.report.light != latest {
+            self.light_observation_revision = self.light_observation_revision.wrapping_add(1);
+            let route_changed = match (&self.report.light, &latest) {
+                (Some(previous), Some(now)) => previous.id != now.id || previous.writable != now.writable,
+                _ => true, // equality above already excluded two missing samples
+            };
+            if route_changed {
+                self.light_route_revision = self.light_route_revision.wrapping_add(1);
+            }
+        }
+        self.report.light = latest;
+    }
+
+    fn admit_light_readback(&mut self, seen: super::display_ergonomics::BacklightReadback<&Backlight>,
+        percent: u8) -> bool
+    {
+        if self.queued.light.is_some() || self.active.light.is_some() || self.active_fast.light.is_some() {
+            return false;
+        }
+        // A read/authorize/queue transaction against the same observed raw
+        // sample. Equal rounded percentages are not proof of continuity.
+        if self.shutdown || self.unavailable || !self.current() || seen.revision != self.light_observation_revision
+            || !self.report.light.as_ref().is_some_and(|l| l.id.max > 0
+                && l.matches_write(seen.key, Some(seen.raw)) && l.percent() == seen.percent)
+        {
+            self.report.light_error = true;
+            return false;
+        }
+        let requested = percent.clamp(5, 100);
+        if seen.key.raw_target(requested) == seen.raw {
+            return false; // one coarse hardware step can cover several UI picks
+        }
+        self.queued.light = Some((seen.key.clone(), requested));
+        self.queued.light_seen_raw = Some(seen.raw);
+        true
+    }
+
     fn cached(&self) -> SystemStatus {
         self.cached_at(Instant::now())
     }
@@ -3134,6 +3187,8 @@ impl State {
                 || self.queued.read_levels || self.active.read_levels || self.active_fast.read_levels));
         state.audio_error = self.report.audio_error || self.report.mixer_error.unwrap_or(false);
         state.light_error = self.report.light_error;
+        state.light_observation_revision = self.light_observation_revision;
+        state.light_route_revision = self.light_route_revision;
         state.switching = self.switching();
         state.qam_route_generation = self.qam_route_generation;
         state.qam_output_receipt = self.qam_output_receipt.clone();
@@ -3788,6 +3843,8 @@ impl SystemMonitor {
         state.queued = Job::default();
         state.audio_gen = state.audio_gen.wrapping_add(1);
         state.light_gen = state.light_gen.wrapping_add(1);
+        state.light_observation_revision = state.light_observation_revision.wrapping_add(1);
+        state.light_route_revision = state.light_route_revision.wrapping_add(1);
         state.wifi_scan_epoch = state.wifi_scan_epoch.wrapping_add(1);
         state.audio_at = None;
         state.audio_retry = None;
@@ -4372,6 +4429,14 @@ impl SystemMonitor {
         });
     }
 
+    pub(crate) fn set_light_from_readback(&mut self,
+        seen: super::display_ergonomics::BacklightReadback<&Backlight>, percent: u8, ctx: &egui::Context) -> bool
+    {
+        let mut admitted = false;
+        self.update(Some(ctx), |s| admitted = s.admit_light_readback(seen, percent));
+        admitted
+    }
+
     pub fn set_light(&mut self, key: &Backlight, percent: u8, ctx: &egui::Context) {
         let shown = self.shown_brightness;
         self.update(Some(ctx), |s| {
@@ -4384,6 +4449,7 @@ impl SystemMonitor {
                     return;
                 }
                 s.queued.light = Some((key.clone(), percent.clamp(5, 100)));
+                s.queued.light_seen_raw = None; // existing physical-key path
             } else {
                 s.report.light_error = true;
             }
@@ -4500,6 +4566,62 @@ pub(crate) fn build_hci_quick_connect_cmd(
     let cmd = bluez_manager::build_connect_cmd(mac)?;
     bluez_manager::validate_safe_radio_command(&cmd, &[])?;
     Ok(cmd)
+}
+
+#[test]
+fn w52_handheld_brightness_queued_write_compares_raw_range_and_route() {
+    use super::display_ergonomics::{BacklightReadback, handheld_backlight};
+    let panel = Backlight { path: "panel".into(), max: ODIN3_MAX_BRIGHTNESS };
+    let sample = |key: Backlight, raw| Some(Light { id: key, raw, writable: true });
+    let (a, b) = (1000, 1001);
+    let mut state = State::default();
+    state.publish_light(sample(panel.clone(), a));
+    let before = state.cached();
+    let old = handheld_backlight(&before, false).unwrap().owned();
+    let seen = old.borrowed();
+    let route = before.controls.light_route_revision;
+    state.publish_light(sample(panel.clone(), a));
+    assert_eq!(state.light_observation_revision, seen.revision, "identical probes do not age the intent");
+    state.publish_light(sample(panel.clone(), b));
+    assert_eq!(state.report.light.as_ref().unwrap().percent(), seen.percent,
+        "fixture must exercise equal rounded levels with distinct hardware readings");
+    assert_eq!(state.light_route_revision, route, "same screen retains its drag route");
+    assert!(!state.admit_light_readback(seen, 70));
+    let current = state.cached();
+    let current = handheld_backlight(&current, false).unwrap().owned();
+    assert!(!state.admit_light_readback(BacklightReadback { revision: current.revision, ..seen }, 70));
+    state.publish_light(None);
+    assert!(handheld_backlight(&state.cached(), false).is_none());
+    state.publish_light(sample(panel.clone(), a));
+    assert_ne!(state.light_route_revision, route, "same path and range after observed loss is a new route");
+    assert!(!state.admit_light_readback(seen, 70));
+    state.publish_light(sample(Backlight { path: panel.path.clone(), max: 2047 }, a));
+    assert!(!state.admit_light_readback(seen, 70));
+    let snapshot = state.cached();
+    let renewed = handheld_backlight(&snapshot, false).unwrap();
+    assert!(state.admit_light_readback(renewed, 70));
+    assert!(handheld_backlight(&state.cached(), false).is_none(), "pending is not a projected value");
+    assert!(!state.admit_light_readback(renewed, 80));
+    let job = state.next_fast();
+    let (key, _) = job.light.as_ref().unwrap();
+    assert_eq!(job.light_seen_raw, Some(a));
+    assert!(!sample(key.clone(), b).unwrap().matches_write(key, job.light_seen_raw),
+        "the same physical proof is required at worker preflight");
+}
+
+#[test]
+fn w52_handheld_brightness_coarse_panel_same_physical_position_is_not_reapplied() {
+    use super::display_ergonomics::handheld_backlight;
+    let key = Backlight { path: "coarse-panel".into(), max: 7 };
+    let mut state = State::default();
+    state.publish_light(Some(Light { id: key, raw: 4, writable: true }));
+    let snapshot = state.cached();
+    let seen = handheld_backlight(&snapshot, false).unwrap();
+    assert_eq!(seen.percent, 57);
+    assert!(!state.admit_light_readback(seen, 55), "55% maps to the already measured raw level 4");
+    assert!(state.queued.light.is_none());
+    assert!(!state.report.light_error);
+    assert!(state.admit_light_readback(seen, 70), "a real new physical level remains actionable");
 }
 
 #[test]

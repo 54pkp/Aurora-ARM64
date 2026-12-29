@@ -1,6 +1,7 @@
 use super::super::nav_sound::Cue;
 use super::super::steam_skin_panels::SteamSkinPalette;
-use super::super::system::{Backlight, Output, RadioError, SystemMonitor, SystemStatus};
+use super::super::system::{Backlight, Output, RadioError, SystemMonitor, SystemStatus,
+    display_ergonomics::{backlight_track_fraction, handheld_backlight}};
 use super::{
     BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_button, qa_caption, qa_id,
     qa_tile, qa_toggle, t,
@@ -54,7 +55,7 @@ fn host_level(
     let rail = if current.is_some() && glyph.is_some() { super::QamSliderRail::KnownHostLevel }
         else { super::QamSliderRail::Standard };
     let bar = super::paint_steam_sp_slider_row_with_focus(rows.ui.painter(), rect, glyph, None, label, value_text,
-        f32::from(current.unwrap_or(0)) / 100.0, hit.as_ref().is_some_and(|h| h.focused),
+        backlight_track_fraction(current.unwrap_or(0)), hit.as_ref().is_some_and(|h| h.focused),
         rows.s, &SteamSkinPalette::steam_deck_dark(), rail,
         (rows.active && rows.ui.is_enabled()).then_some(super::primitives::SpSliderFocus {
             id: item, animate: hit.is_some() && rect.intersects(rows.clip),
@@ -700,7 +701,7 @@ pub(super) struct Panel {
     mic_mute_request: Option<u64>,
     last_bluetooth: Option<(Option<bool>, bool)>,
     last_airplane: Option<bool>,
-    last_brightness: Option<u8>,
+    last_brightness: Option<(u8, u32, u64)>,
     last_light: Option<Backlight>,
     airplane_ssh_blocked: bool,
     suspend: bool,
@@ -713,6 +714,8 @@ impl Panel {
         self.reset_app_volume();
         self.settle = true;
         self.last_airplane = None;
+        self.last_brightness = None;
+        self.last_light = None;
     }
 
     pub(super) fn focus(&mut self, focused: bool) {
@@ -1202,14 +1205,12 @@ impl Panel {
         let controls = &sys.controls;
         let ctx = rows.ui.ctx().clone();
         let volume = sys.volume_percent.map(clamp_percent);
-        let brightness = sys.brightness_percent.map(clamp_percent);
+        let reading = handheld_backlight(sys, f.app.demo);
+        let brightness = reading.map(|seen| seen.percent);
         let volume_ready = self.volume_ready(sys);
-        let brightness_ready = Self::level_ready(
-            &mut self.last_brightness,
-            brightness,
-            controls.pending_light,
-            sys.can_set_brightness,
-        );
+        let shown = reading.filter(|_| sys.can_set_brightness).map(|seen| (seen.percent, seen.raw, seen.revision));
+        let previous = std::mem::replace(&mut self.last_brightness, shown);
+        let brightness_ready = shown.is_some() && shown == previous;
         let (same_output, same_mute, same_light) = self.observe(sys);
         let same_bluetooth = self.observe_bluetooth(sys);
         if host_snapshot_needs_settle(same_output, same_light, same_mute, same_bluetooth) {
@@ -1244,10 +1245,11 @@ impl Panel {
                 t!("Brightness"),
                 brightness,
                 5,
-                sys.can_set_brightness && !controls.pending_light,
-                special_level_readout(is_steam_skin, false, brightness, controls.light_raw),
+                sys.can_set_brightness && reading.is_some(),
+                special_level_readout(is_steam_skin, false, brightness, reading.map(|seen| seen.raw)),
             ).filter(|_| same_light && brightness_ready && Self::directed_at(rows, step, "brightness"))
-                .and_then(|value| key.level_target(brightness, value, pointer_active));
+                .and_then(|value| key.level_target(brightness, value, pointer_active))
+                .filter(|value| Some(*value) != brightness);
             if controls.pending_light {
                 rows.note(t!("Brightness change pending."));
             } else if !sys.can_set_brightness {
@@ -1258,9 +1260,11 @@ impl Panel {
         // The first row already labels Brightness. Avoid painting a second
         // heading over it; Audio groups Volume before the device/status rows.
         if brightness_first && let Some(key) = &controls.light {
-            if let Some(value) = brightness_intent(rows, key) {
+            if let Some(value) = brightness_intent(rows, key)
+                && let Some(seen) = reading
+                && bp.system.set_light_from_readback(seen, value, &ctx)
+            {
                 play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
-                bp.system.set_light(key, value.clamp(5, 100), &ctx);
                 ctx.request_repaint();
             }
             rhythm.after_brightness(rows);
@@ -1555,9 +1559,11 @@ impl Panel {
         }
         if !brightness_first {
             if let Some(key) = &controls.light {
-                if let Some(value) = brightness_intent(rows, key) {
+                if let Some(value) = brightness_intent(rows, key)
+                    && let Some(seen) = reading
+                    && bp.system.set_light_from_readback(seen, value, &ctx)
+                {
                     play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
-                    bp.system.set_light(key, value.clamp(5, 100), &ctx);
                     ctx.request_repaint();
                 }
             } else if !controls.loading {
