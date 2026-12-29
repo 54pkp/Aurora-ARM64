@@ -369,6 +369,33 @@ fn read_audio_footer(ctx: &egui::Context, row: egui::Id, visit: u64, opened: u64
     } else { (false, false) })
 }
 
+// Only the known empty-valued reader section row, not a failed readback.
+fn native_reader_group_heading(steam_skin: bool, steam_launcher: bool, section: usize,
+    label: &str, value: &str) -> bool
+{
+    steam_skin && steam_launcher && section == host::ACCESSIBILITY && value.is_empty()
+        && label == i18n::steam_loc_or("#Settings_ScreenReader_Section","Screen Reader")
+}
+
+#[test]
+fn w52_native_reader_heading_is_paint_only_but_unavailable_readback_is_not() {
+    let label = i18n::steam_loc_or("#Settings_ScreenReader_Section","Screen Reader");
+    assert!(native_reader_group_heading(true,true,host::ACCESSIBILITY,&label,""));
+    assert!(!native_reader_group_heading(true,true,host::ACCESSIBILITY,&label,
+        t!("Screen reader settings unavailable.")));
+    assert!(!native_reader_group_heading(true,true,host::ACCESSIBILITY,t!("Retry"),""));
+    assert!(!native_reader_group_heading(true,true,host::DISPLAY,&label,""));
+    assert!(!native_reader_group_heading(false,true,host::ACCESSIBILITY,&label,""));
+    assert!(!native_reader_group_heading(true,false,host::ACCESSIBILITY,&label,""));
+}
+
+fn settings_final_scroll_paint_scope(display_pane: bool, root: bool, steam_launcher: bool,
+    section: usize) -> bool
+{
+    display_pane || (root && steam_launcher
+        && matches!(section,host::SYSTEM | host::POWER | host::NOTIFICATIONS | host::FRIENDS_CHAT))
+}
+
 // Reader controls are range/reveal-only, never an A/Select action.
 // Keep their current-pass proof independent of the V/T and audio stamps.
 const READER_FOOTER_ROWS:[&str;3]=["disp-reader-volume","disp-reader-rate","disp-reader-pitch"];
@@ -1734,6 +1761,20 @@ mod tests {
         assert!(repaint(144.75, 145.0, false)); // eased terminal snap
         assert!(!repaint(120.0, 130.0, true)); // Scroller already requested it
         assert!(!repaint(145.0, 145.0, false)); // no idle repaint loop
+        for section in [host::NOTIFICATIONS,host::FRIENDS_CHAT] {
+            let wake = |root,launcher,painted,next,animating| {
+                super::settings_final_scroll_paint_scope(false,root,launcher,section)
+                    && repaint(painted,next,animating)
+            };
+            assert!(wake(true,true,0.0,145.0,false));
+            assert!(wake(true,true,145.0,0.0,false)); // first/last entry reversal
+            assert!(!wake(true,true,145.0,145.0,false));
+            assert!(!wake(true,true,0.0,145.0,true));
+            assert!(!wake(false,true,0.0,145.0,false));
+            assert!(!wake(true,false,0.0,145.0,false));
+        }
+        assert!(super::settings_final_scroll_paint_scope(true,false,false,host::DISPLAY));
+        assert!(!super::settings_final_scroll_paint_scope(false,true,true,host::LIBRARY));
     }
 
     #[test]
@@ -3911,6 +3952,26 @@ mod row_renderer {
         frame.textures_delta.clear();
     }
 
+    fn notification_matrix_track(cell: Rect, scale: f32) -> Rect {
+        let track = primitives::toggle_track_rect(cell,scale);
+        track.translate(vec2(cell.center().x-track.center().x,0.0))
+    }
+
+    #[test]
+    fn w52_native_notification_matrix_ink_uses_the_same_tail_centers_as_hit_lanes() {
+        for scale in [1.0,1.25,1.42,1.5,1.725,2.07] {
+            let row=Rect::from_min_size(pos2(53.25*scale,7.0),vec2(1007.0*scale,46.0*scale));
+            let geom=settings_paint::notification_matrix_geometry(row,scale).unwrap();
+            for cell in geom.cells {
+                let track=notification_matrix_track(cell,scale);
+                assert!(cell.contains_rect(track));
+                assert!((track.center().x-cell.center().x).abs()<0.01);
+                assert!((track.width()-38.0*scale).abs()<0.01);
+                assert!((track.height()-22.0*scale).abs()<0.01);
+            }
+        }
+    }
+
     #[test]
     fn w46_notification_matrix_wrapped_text_at_150_percent_does_not_cover_either_hit() {
         let ctx=egui::Context::default();
@@ -4422,9 +4483,12 @@ mod row_renderer {
                         let ink = steam_skin_settings::COLOR_SETTING_LABEL;
                         let title_width = if columns { geom.label.width() } else { width };
                         let title = layout_wrapped(&q,&label,field_label_font.clone(),ink,title_width,usize::MAX);
-                        let headings = columns.then(|| [t!("Pop-ups"), t!("Play sound")].map(|label|
-                            layout_wrapped(&q,label,field_note_font.clone(),SpPalette::HIGH_EMPHASIS,
-                                geom.cells[0].width(),usize::MAX)));
+                        let headings = columns.then(|| [
+                            i18n::steam_loc_or("#NotificationsSettings_Column_Notification","Show pop-up"),
+                            i18n::steam_loc_or("#NotificationsSettings_Column_Sound","Play sound"),
+                        ].map(|label| layout_wrapped(&q,&label,
+                            settings_paint::with_text_scale(w::font_bold(10.0 * control_scale),text),
+                            SpPalette::HIGH_EMPHASIS,geom.cells[0].width(),usize::MAX)));
                         let text_height = headings.as_ref().map_or(title.size().y, |headings|
                             headings.iter().map(|g| g.size().y).fold(title.size().y,f32::max));
                         let rect = column.next(&mut y,text_height + 12.0*control_scale,row_gap);
@@ -4592,8 +4656,7 @@ mod row_renderer {
                                 reveal = Some(bounds);
                                 steam_skin_settings::paint_settings_field_card(&q,rect,true,row_scale);
                             }
-                            let track = primitives::toggle_track_rect(rect,control_scale);
-                            let track = track.translate(vec2(rect.center().x-track.center().x,0.0));
+                            let track = notification_matrix_track(rect,control_scale);
                             if cell.mixed {
                                 // An indeterminate action, never an Off switch. The
                                 // wrapped label above and the reader give both saved bits.
@@ -4848,6 +4911,16 @@ mod row_renderer {
                             // borrows another card's art, or admits interaction.
                             t!("Scanning…").to_owned()
                         } else { value };
+                        if super::native_reader_group_heading(steam_skin,steam_launcher,section,&label,&value) {
+                            // Same native group band as adjacent settings: no
+                            // background, focus, or action. Nonempty error
+                            // readback and the original Retry fall through.
+                            let r = settings_paint::section_subheader_rect(pos2(x,y),width,control_scale,false);
+                            settings_paint::paint_section_subheader(&q,r,&label,
+                                settings_paint::with_text_scale(w::font_medium(16.0*control_scale),text),control_scale);
+                            y = r.bottom();
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section == BLUETOOTH
                             && system::bluetooth_group_heading(&label, &value)
                         {
@@ -7435,7 +7508,7 @@ mod columns {
     ) -> bool {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference::Manual;
         matches!(section, DISPLAY | ACCESSIBILITY | INTERFACE)
-            || (section == SYSTEM && current_root.is_some()
+            || (matches!(section, SYSTEM | NOTIFICATIONS | FRIENDS_CHAT) && current_root.is_some()
                 && matches!(explicit_saved, Some(Manual(value)) if (value - 1.0).abs() > f32::EPSILON))
     }
 
@@ -7457,6 +7530,17 @@ mod columns {
             let a = steam_settings_paint_layout(view, system, true, None);
             let b = steam_settings_paint_layout(view, display, true, None);
             assert_eq!(a.rail, b.rail);
+            for section in [NOTIFICATIONS,FRIENDS_CHAT] {
+                let actual = settings_layout_from_view(1.0,
+                    settings_uses_view_layout(section,manual,root).then_some(user),compute);
+                assert_eq!(actual,system);
+                let layout = steam_settings_paint_layout(view,actual,true,None);
+                assert_eq!(layout.rail,a.rail);
+                assert_eq!((layout.content_x,layout.content_w),(a.content_x,a.content_w));
+                assert_eq!(layout.list,a.list);
+                assert!((layout.rail.width()-1920.0*0.1325*actual).abs()<0.2);
+                assert!((layout.content_x-layout.rail.right()-1920.0*0.028).abs()<0.1);
+            }
             if user == 1.5 {
                 // The observed 384 vs 527 split must not merely become
                 // equally capped: the committed manual width must win.
@@ -7481,10 +7565,15 @@ mod columns {
         // Stock 100%, Auto, invalid/missing committed evidence and child
         // scale previews retain their distinct pre-existing paths.
         for saved in [None, Some(View::Manual(1.0)), Some(View::Auto { restore: 1.5 })] {
-            assert!(!settings_uses_view_layout(SYSTEM, saved, Some(1.42)));
+            for section in [SYSTEM,NOTIFICATIONS,FRIENDS_CHAT] {
+                assert!(!settings_uses_view_layout(section,saved,Some(1.42)));
+            }
             assert!(settings_uses_view_layout(DISPLAY, saved, Some(1.42)));
         }
-        assert!(!settings_uses_view_layout(SYSTEM, Some(View::Manual(1.5)), None));
+        for section in [SYSTEM,NOTIFICATIONS,FRIENDS_CHAT] {
+            assert!(!settings_uses_view_layout(section,Some(View::Manual(1.5)),None));
+        }
+        assert!(!settings_uses_view_layout(LIBRARY,Some(View::Manual(1.5)),Some(2.07)));
     }
 
     #[test]
@@ -8296,6 +8385,7 @@ mod columns {
             );
             let reveal = if reveal_only.is_some() { reveal }
                 else { Self::adjust_first_row_reveal(reveal, bp.focus.current, first_row, view) };
+            let final_section = bp.settings.section;
             let sc = bp.scroller("rows");
             let painted_scroll_pos = sc.pos;
             if !storage_block_input {
@@ -8321,7 +8411,7 @@ mod columns {
                 sc.pos = sc.target;
             }
             let animating = sc.step(ui);
-            if (display_pane || (root_owns_input && steam_launcher && matches!(section, SYSTEM | POWER)))
+            if super::settings_final_scroll_paint_scope(display_pane,root_owns_input,steam_launcher,final_section)
                 && Self::display_needs_final_scroll_paint(painted_scroll_pos, sc.pos, animating) {
                 ui.ctx().request_repaint();
             }

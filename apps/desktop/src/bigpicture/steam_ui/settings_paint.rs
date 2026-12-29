@@ -720,13 +720,24 @@ pub(crate) fn notification_matrix_geometry(row: Rect, scale: f32) -> Option<Noti
     let gap = (8.0 * scale).min(width * 0.025);
     let min_label = (48.0 * scale).max(32.0);
     let min_cell = (44.0 * scale).max(44.0);
-    let cell_width = ((width - 2.0 * inset - 2.0 * gap - min_label) * 0.5)
-        .min((122.0 * scale).max(min_cell));
+    // Official #096/#100: 122 CSS center pitch, last center 35 CSS
+    // from the row tail. The ink is 38x22 CSS; hit lanes stay larger.
+    // Compress the pitch/lanes together only when the actual pane needs it.
+    let sound_center = row.right() - (35.0 * scale).max(min_cell * 0.5);
+    let label_min_right = row.left() + inset + min_label;
+    let lane_space = sound_center - label_min_right - 2.0 * gap;
+    let cell_width = (70.0 * scale).max(min_cell).min(lane_space / 1.5);
     if !cell_width.is_finite() || cell_width < min_cell { return None; }
-    let right = row.right() - inset;
-    let sound = Rect::from_min_max(pos2(right - cell_width,row.top()),pos2(right,row.bottom()));
-    let popup = Rect::from_min_max(pos2(sound.left() - gap - cell_width,row.top()),
-        pos2(sound.left() - gap,row.bottom()));
+    let half = cell_width * 0.5;
+    let max_pitch = sound_center - label_min_right - gap - half;
+    let min_pitch = cell_width + gap;
+    if max_pitch + 0.01 < min_pitch { return None; }
+    let pitch = (122.0 * scale).max(min_pitch).min(max_pitch);
+    let sound = Rect::from_min_max(pos2(sound_center - half,row.top()),
+        pos2(sound_center + half,row.bottom()));
+    let popup_center = sound_center - pitch;
+    let popup = Rect::from_min_max(pos2(popup_center - half,row.top()),
+        pos2(popup_center + half,row.bottom()));
     let label = Rect::from_min_max(pos2(row.left() + inset,row.top()),
         pos2(popup.left() - gap,row.bottom()));
     (label.is_positive() && label.width() >= min_label - 0.01
@@ -824,6 +835,22 @@ fn w46_notification_matrix_columns_are_distinct_touch_targets_at_supported_width
         assert!(popup.width() >= 44.0 && sound.width() >= 44.0);
         assert_eq!(popup.height(),row.height());
         assert_eq!(sound.height(),row.height());
+    }
+    // Header and row use the same measured CSS centers at every viewport.
+    for scale in [1.0,1.25,1.42,1.5,1.725,2.07] {
+        let row = Rect::from_min_size(pos2(53.25 * scale,7.0),vec2(1007.0 * scale,46.0 * scale));
+        let heading = notification_matrix_geometry(
+            Rect::from_min_size(row.min,vec2(row.width(),1.0)),scale).unwrap();
+        let geometry = notification_matrix_geometry(row,scale).unwrap();
+        let [popup,sound] = geometry.cells;
+        assert!((sound.center().x - popup.center().x - 122.0 * scale).abs() < 0.01);
+        assert!((row.right() - sound.center().x - 35.0 * scale).abs() < 0.01);
+        for (head,cell) in heading.cells.into_iter().zip(geometry.cells) {
+            assert!((head.center().x - cell.center().x).abs() < 0.01);
+            assert!(cell.width() >= (44.0 * scale).max(44.0) - 0.01);
+            // Native track ink is verified by the caller's own test;
+            // this shared fixture has no desktop crate root.
+        }
     }
     let narrow = Rect::from_min_size(Pos2::ZERO,vec2(90.0,48.0));
     assert!(notification_matrix_geometry(narrow,1.0).is_none());

@@ -1066,6 +1066,14 @@ fn persisted_notif_choice<T: Copy + PartialEq + 'static, const N: usize>(
     )
 }
 
+fn master_sound_note(available: bool) -> &'static str {
+    if available {
+        t!("When turned off, notification pop-ups will no longer play sounds. Individual event sound settings are kept.")
+    } else {
+        t!("Notifications unavailable")
+    }
+}
+
 fn persisted_notif_rows(
     policy: &notif_rules::NotificationPolicy,
     observation: Option<&notif_rules::PolicyObservation>,
@@ -1074,7 +1082,7 @@ fn persisted_notif_rows(
     let (enabled, note, sound_action) = match observation.cloned() {
         Some(receipt) => (
             true,
-            t!("Mute the app's toast sounds without changing individual event preferences."),
+            master_sound_note(true),
             act(move |bp, f, ctx| {
                 f.actions.extend(apply_live_notif_change(
                     &mut bp.settings.notif_policy, Some(&receipt),
@@ -1082,7 +1090,7 @@ fn persisted_notif_rows(
                 ));
             }),
         ),
-        None => (false, t!("Notifications unavailable"), act(|_, _, _| {})),
+        None => (false, master_sound_note(false), act(|_, _, _| {})),
     };
     [
         persisted_notif_choice(
@@ -3088,6 +3096,23 @@ mod notif_persist_tests {
         assert!(notification_catalog_game(&state, 11).is_none());
         state.apply(&login(8));
         assert!(notification_catalog_game(&state, 10).is_none());
+    }
+
+    #[test]
+    fn w52_master_sound_note_describes_turning_the_positive_switch_off() {
+        assert_eq!(master_sound_note(true),
+            t!("When turned off, notification pop-ups will no longer play sounds. Individual event sound settings are kept."));
+        assert_ne!(master_sound_note(true), master_sound_note(false));
+        assert_eq!(master_sound_note(false), t!("Notifications unavailable"));
+        let mut policy = notif_rules::NotificationPolicy::default();
+        for on in [true,false] {
+            policy.play_popup_sounds = on;
+            let before = policy.clone();
+            let [_,sound,_] = persisted_notif_rows(&policy,None);
+            assert!(matches!(sound, Row::Toggle {key,note,on: stored,enabled:false,..}
+                if key == "notif-master-sound" && note == master_sound_note(false) && stored == on));
+            assert_eq!(policy,before);
+        }
     }
 
     #[test]
