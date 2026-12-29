@@ -422,10 +422,11 @@ fn six_band_stack(start: f32, end: f32, center: f32, preferred: f32) -> (f32, f3
 }
 
 /// Mirrored inner-left rail horizontal D-pad arbitration:
-/// - On rail (`prev_is_rail_tab`): `Dir::Right` requests content entry;
+/// - On the selected rail tab: `Dir::Right` requests content entry;
 ///   `begin_focus` uses the first actual page row, not geometric proximity.
-///   `Dir::Left`
-///   stays on the rail (`(None, 0, None)`); `Up`/`Down` pass through.
+/// - On an unselected (for example, hovered) tab, Right first reanchors to
+///   the displayed page's tab instead of entering a different tab's body.
+///   Left stays on the rail; Up/Down pass through.
 /// - On a steppable slider/choice in the content pane: `Dir::Left`/
 ///   `Dir::Right` steps the value (`(None, ±1, None)`).
 /// - On a non-steppable row in the content pane: `Dir::Left` jumps directly
@@ -440,8 +441,8 @@ fn resolve_qam_horizontal_nav(
 ) -> (Option<Dir>, i32, Option<Id>) {
     if prev_is_rail_tab {
         return match dir {
-            Some(Dir::Right) => (Some(Dir::Right), 0, None),
-            Some(Dir::Left) => (None, 0, None),
+            Some(Dir::Right) if prev_focus != Some(active_tab_id) => (None, 0, Some(active_tab_id)),
+            Some(Dir::Left | Dir::Right) => (None, 0, None),
             other => (other, 0, None),
         };
     }
@@ -489,7 +490,8 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
     let revealing = super::quick_settings::observe_reveal_rail(
         ui, input.active_tab, input.active && !input.decky_subpage,
     );
-    let entering = !input.decky_subpage && was_rail && dir == Some(Dir::Right);
+    let entering = !input.decky_subpage && was_rail && dir == Some(Dir::Right)
+        && previous_focus == Some(input.active_tab);
     let first_page = entering.then(|| focus.preferred_drawer_page_item(input.preferred_entry)).flatten();
     let (nav, horizontal, direct) = if input.decky_subpage {
         // Keep the special Decky values route; never jump back to an outer tab.
@@ -508,7 +510,7 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
 
     focus.begin_drawer(
         ui,
-        if entering { None } else { nav },
+        nav,
         input.active && input.pressed && dir.is_none() && !revealing,
         |id| {
             // The prior frame may still contain AuroraDefault's Close when
@@ -534,6 +536,11 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
         focus.moved = false;
     }
     if let Some(target) = first_page.or_else(|| direct.filter(|id| input.visible_tabs.contains(id))) {
+        if was_rail && !entering {
+            // Keep a concurrent pointer move from stealing the corrected
+            // rail focus, but register today's slot for the next fresh tap.
+            focus.retire_drawer_pointer_for_repaint();
+        }
         focus.current = Some(target);
         focus.by_pointer = false;
         focus.moved = true;
@@ -684,6 +691,95 @@ mod tests {
                 .textures_delta
                 .clear();
             observed.expect("headless QAM rendered")
+        }
+    }
+
+
+    #[test]
+    fn w52_qam_rail_right_reanchors_after_hover_before_entering_the_active_body() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let body = Rect::from_min_max(pos2(0.0, 56.8), pos2(1920.0, 1021.0));
+        let [notifications, friends, settings, performance, help, decky] = keys();
+        let media = Id::unique(("bp-qa-tab", "w52-media"));
+        let tabs = [notifications, friends, settings, performance, media, help, decky];
+        let row = Id::unique(("w52-qam", "settings-button"));
+
+        for ingame in [false, true] {
+            let (layout, scale) = if ingame {
+                compute_calibrated_qam_layout(full, 1.42, 1.0, 100, false, 1.0, true)
+            } else {
+                LauncherQamFrame { full, body, picture_scale: 1.42, auto_view: true }
+                    .layout(1.0, 100, false, 1.0)
+            };
+            if ingame {
+                assert!((layout.panel_rect.width() - 660.0).abs() < 0.01);
+            } else {
+                assert_eq!(layout.bounds, body);
+                assert!(layout.panel_rect.width() < 660.0);
+            }
+            let slots = compute_calibrated_rail_slots(layout.rail_rect, &tabs, scale);
+            let dock_rect = slots.last().unwrap().rect;
+            assert!(layout.bounds.contains_rect(dock_rect));
+            let hover = dock_rect.center();
+            let row_rect = Rect::from_min_size(
+                layout.viewport.left_top() + vec2(24.0, 24.0),
+                vec2(200.0, 48.0),
+            );
+            assert!(layout.viewport.contains_rect(row_rect));
+
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(settings);
+            let render = |focus: &mut Focus, time: f64, dir: Option<Dir>, events: Vec<egui::Event>| {
+                let mut state = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(full), time: Some(time), events, focused: true, ..Default::default() },
+                    |ui| {
+                        begin_focus(ui, focus, RailInput {
+                            preferred_entry: &[row],
+                            visible_tabs: &tabs,
+                            active_tab: settings,
+                            decky_subpage: false,
+                            dir,
+                            pressed: false,
+                            active: true,
+                        });
+                        let mut activated_tab = None;
+                        for slot in &slots {
+                            let hit = focus.item(ui, slot.tab, slot.rect, layout.bounds, Place::Bar);
+                            if hit.activated {
+                                activated_tab = Some(slot.tab);
+                            }
+                        }
+                        let body_hit = focus.item(ui, row, row_rect, layout.viewport, Place::Page);
+                        focus.end(&[settings], settings);
+                        state = Some((focus.current, focus.by_pointer, activated_tab, body_hit.activated));
+                    },
+                );
+                out.textures_delta.clear(); // This fixture does not consume renderer uploads.
+                state.expect("calibrated rail rendered")
+            };
+
+            let outside = egui::Event::PointerMoved(pos2(24.0, 200.0));
+            assert_eq!(render(&mut focus, 1.0, None, vec![outside]), (Some(settings), false, None, false));
+            assert_eq!(render(&mut focus, 1.8, None, vec![egui::Event::PointerMoved(hover)]),
+                (Some(decky), true, None, false));
+
+            // The cursor stays over the unselected Decky band even when it
+            // moves on the handoff frame. Right cannot enter Settings from it.
+            let inside = hover + vec2(4.0, 0.0);
+            assert_eq!(render(&mut focus, 2.0, Some(Dir::Right), vec![egui::Event::PointerMoved(inside)]),
+                (Some(settings), false, None, false));
+            assert_eq!(render(&mut focus, 2.2, Some(Dir::Right), vec![]),
+                (Some(row), false, None, false));
+
+            // The correction retires only its own pointer frame, never the
+            // last slot's real touch/mouse hit area.
+            let tap = |pressed| egui::Event::PointerButton {
+                pos: inside, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(render(&mut focus, 2.4, None, vec![tap(true)]).2, None);
+            assert_eq!(render(&mut focus, 2.5, None, vec![tap(false)]).2, Some(decky));
         }
     }
 
