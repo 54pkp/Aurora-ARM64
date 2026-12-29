@@ -442,6 +442,16 @@ fn body(blocks: &[Block], links: &[String], reveal: bool) -> (String, bool) {
 }
 
 fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
+    items_preferring(list,None)
+}
+
+fn items_preferring(list:&[News],preferred:Option<u64>)->impl Iterator<Item=(u64,&News)> {
+    // Reposts sharing title/time already collapse into one row. While the
+    // exact selected GID still exists, retain that representative rather
+    // than letting an earlier alias steal the return after feed reordering.
+    let preferred=preferred.and_then(|gid|list.iter().find(|post|gid!=0&&post.id.parse::<u64>().ok()==Some(gid))
+        .map(|post|(gid,post.title.trim(),post.time)))
+        .filter(|(_,title,time)|!title.is_empty()&&*time!=0);
     let mut seen = std::collections::HashSet::new();
     // Steam republishes one announcement under several feeds with distinct
     // gids; show it once when title and timestamp both match.
@@ -452,6 +462,9 @@ fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
             return None;
         }
         let title = news.title.trim();
+        if preferred.is_some_and(|(selected,key,time)|gid!=selected&&title==key&&news.time==time) {
+            return None;
+        }
         if !title.is_empty() && news.time != 0 && !same.insert((title.to_owned(), news.time)) {
             return None;
         }
@@ -460,10 +473,13 @@ fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
 }
 
 fn headline_rows(read: &client::hub::NewsRead) -> Vec<(u64, &News)> {
+    headline_rows_preferring(read,None)
+}
+fn headline_rows_preferring(read:&client::hub::NewsRead,preferred:Option<u64>)->Vec<(u64,&News)> {
     // A scoped refresh leaves its preceding answer in the same read book.
     // Keep real rows (and their focus/scroll range) until the book replaces them.
     match read.result.as_deref() {
-        Some(Ok(rows)) if !read.region => items(rows).collect(),
+        Some(Ok(rows)) if !read.region => items_preferring(rows,preferred).collect(),
         _ => Vec::new(),
     }
 }
@@ -936,6 +952,7 @@ fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,ev
         // A deleted row may not be replaced by a neighboring ordinal.
         bp.focus.take_press();
         if active {
+            super::super::steam_ui::home::observe_friend_reader(ui.ctx(),owner,launch,login,language,event,origin,bp.page_focus_epoch,false);
             bp.back(f.now);
             bp.focus.current=None;
             bp.preferred=None;
@@ -964,12 +981,16 @@ fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,ev
         // later repaint. Return only to the currently verified original card.
         bp.focus.take_press();
         if active {
+            super::super::steam_ui::home::observe_friend_reader(ui.ctx(),owner,launch,login,language,event,origin,bp.page_focus_epoch,false);
             bp.back(f.now);
             bp.focus.pause_frame();
             ui.ctx().request_repaint();
         }
         return paint::wrapped(&painter, pos2(left, y), t!("Image unavailable"),
             w::font(22.0 * s), f.t.text_dim, width, usize::MAX).bottom() - top;
+    }
+    if active {
+        super::super::steam_ui::home::observe_friend_reader(ui.ctx(),owner,launch,login,language,event,origin,bp.page_focus_epoch,true);
     }
     let attachment_first = images.iter().any(|image| image.0 == origin);
     if attachment_first && let Some(state) = gallery.as_mut() {
@@ -1494,7 +1515,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 ui.ctx().request_repaint_after(delay.min(std::time::Duration::from_secs(60)));
             }
             let cached = read.result.as_deref();
-            let posts = headline_rows(&read);
+            let preferred=session.post_return.filter(|(o,a,v,..)|(*o,*a,*v)==(owner,app,visit))
+                .map(|(_,_,_,gid,_)|gid).or_else(||session.post_anchor
+                    .filter(|(o,a,gid,_)|(*o,*a)==(owner,app)&&bp.focus.current==Some(post_row_id(owner,app,*gid)))
+                    .map(|(_,_,gid,_)|gid));
+            let posts = headline_rows_preferring(&read,preferred);
             let has_valid = !posts.is_empty();
             if !has_valid && wait.is_some() {
                 let loading_id = Id::unique(("pending-news", owner, app));
@@ -1644,6 +1669,17 @@ mod tests {
         assert_eq!(items(&list).map(|(id, _)| id).collect::<Vec<_>>(), [7, 8]);
         list.swap(0, 2);
         assert_eq!(items(&list).map(|(id, _)| id).collect::<Vec<_>>(), [8, 7]);
+    }
+
+    #[test]
+    fn w52_news_repost_alias_cannot_replace_the_actual_return_gid() {
+        let post=|gid:u64|News{id:gid.to_string(),title:"Synthetic repost".into(),time:12,..Default::default()};
+        let list=[post(32),post(31),News{id:"34".into(),..Default::default()}];
+        assert_eq!(items(&list).map(|(gid,_)|gid).collect::<Vec<_>>(),[32,34]);
+        assert_eq!(items_preferring(&list,Some(31)).map(|(gid,_)|gid).collect::<Vec<_>>(),[31,34]);
+        let changed=[post(31),post(32),News{id:"34".into(),..Default::default()}];
+        assert_eq!(items_preferring(&changed,Some(31)).map(|(gid,_)|gid).collect::<Vec<_>>(),[31,34]);
+        assert_eq!(items_preferring(&list[..1],Some(31)).map(|(gid,_)|gid).collect::<Vec<_>>(),[32]);
     }
 
     #[test]
