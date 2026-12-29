@@ -53,7 +53,7 @@ use i18n::t;
 use model::AppId;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -1511,6 +1511,168 @@ pub(crate) struct NativeScalingView {
     pub(crate) retry: Option<NativeScaleRetry>,
     pub(crate) previous_success: Option<ScalingMode>,
     pub(crate) unconfirmed: bool,
+    pub(crate) sampled_filter: Option<NativeFilterCommit>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NativeFilterCommit {
+    ticket: NativePerfTicket,
+    mode: ScalingMode,
+    filter: ScalingFilter,
+    commit: u32,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn texture_route_available(version: u32, permission: Option<bool>) -> bool {
+    version >= 3 && permission == Some(true)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn confirmed_texture_selection(
+    requested: client::perf_profile::NativeTextureFilter,
+    configured: Option<client::perf_profile::NativeTextureFilter>,
+    sampled: Option<client::perf_profile::NativeTextureFilter>,
+) -> Option<ScalingFilter> {
+    use client::perf_profile::NativeTextureFilter as Filter;
+    if configured != Some(requested) || sampled != Some(requested) { return None; }
+    match requested {
+        Filter::Linear => Some(ScalingFilter::Linear),
+        Filter::Nearest => Some(ScalingFilter::Nearest),
+        Filter::Native => None,
+    }
+}
+
+impl NativeFilterCommit {
+    fn is_current(self, context: NativePerfContext, mode: ScalingMode, filter: ScalingFilter) -> bool {
+        self.ticket.context == context && self.mode == mode && self.filter == filter
+            && self.ticket.connection_generation != 0 && self.ticket.output_generation != 0
+            && self.ticket.resource_generation != 0 && self.ticket.request_id != 0 && self.commit != 0
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn from_applied(context: NativePerfContext, receipt: crate::odin_sway::game_scaling::Receipt) -> Option<Self> {
+        use crate::odin_sway::game_scaling::Mode;
+        let filter = receipt.filter?;
+        let filter = confirmed_texture_selection(filter.requested, filter.configured, filter.sampled)?;
+        let mode = match receipt.mode {
+            Mode::Auto => ScalingMode::Auto,
+            Mode::Integer => ScalingMode::Integer,
+            Mode::Fit => ScalingMode::Fit,
+            Mode::Stretch => ScalingMode::Stretch,
+            Mode::Fill => ScalingMode::Fill,
+        };
+        let proof = Self { ticket: filter_ticket(context, receipt.ticket), mode, filter, commit: receipt.commit };
+        proof.is_current(context, mode, filter).then_some(proof)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn filter_ticket(context: NativePerfContext, ticket: crate::odin_sway::game_scaling::Ticket) -> NativePerfTicket {
+    NativePerfTicket {
+        context, connection_generation: ticket.connection_generation,
+        output_generation: u64::from(ticket.output_generation),
+        resource_generation: u64::from(ticket.resource_generation),
+        request_id: u64::from(ticket.seq),
+    }
+}
+
+#[derive(Default)]
+struct QamNativeFilter {
+    lease: Option<NativePerfTicket>,
+    live: Option<NativeFilterCommit>,
+}
+
+impl QamNativeFilter {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn read(context: NativePerfContext, login: u64, ui: NativePerfUi) -> Self {
+        use crate::odin_sway::game_scaling::{self, Status};
+        if ui.context != Some(context) || ui.login != Some(login) || ui.drawer_visit.is_none() {
+            return Self::default();
+        }
+        let Some(scope) = game_scaling::Scope::new(context.owner, login, context.app, context.playing_revision)
+            else { return Self::default() };
+        let ((version, allowed), status) = game_scaling::filter_readback(scope);
+        if !texture_route_available(version, allowed) { return Self::default(); }
+        let ticket = match status {
+            Status::Ready(ticket) | Status::Pending { ticket, .. } => ticket,
+            Status::Applied(receipt) => receipt.ticket,
+            Status::Failed { retry_ready: Some(ticket), .. } => ticket,
+            _ => return Self::default(),
+        };
+        let mut lease = filter_ticket(context, ticket);
+        if lease.connection_generation == 0 || lease.output_generation == 0 || lease.resource_generation == 0 {
+            return Self::default();
+        }
+        lease.request_id = 0; // The capability belongs to the lease; the sample does not.
+        Self {
+            lease: Some(lease),
+            live: match status {
+                Status::Applied(receipt) => NativeFilterCommit::from_applied(context, receipt),
+                _ => None,
+            },
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    fn read(_context: NativePerfContext, _login: u64, _ui: NativePerfUi) -> Self { Self::default() }
+
+    fn confirmed_commit(&self, reported: Option<NativeFilterCommit>, context: NativePerfContext,
+        mode: ScalingMode, filter: ScalingFilter) -> Option<u64> {
+        // Both the latest locally issued attempt and the current compositor
+        // readback must agree in full. Keep the lease and accepted commit
+        // distinct from the user's selected (persistable) preference.
+        reported.zip(self.live).filter(|(attempt, current)|
+            self.lease == Some(NativePerfTicket { request_id: 0, ..current.ticket })
+                && attempt == current && current.is_current(context, mode, filter))
+            .map(|(_, sample)| u64::from(sample.commit))
+    }
+}
+
+#[test]
+fn w52_native_qam_accepts_only_the_current_positive_filter_commit() {
+    use client::perf_profile::NativeTextureFilter as Filter;
+    let context = NativePerfContext { owner: 7, app: 11, playing_revision: 13 };
+    let ticket = NativePerfTicket { context, connection_generation: 17, output_generation: 19,
+        resource_generation: 23, request_id: 29 };
+    let mut live = NativeFilterCommit { ticket, mode: ScalingMode::Fit, filter: ScalingFilter::Nearest, commit: 31 };
+    let key = NativePerfTicket { request_id: 0, ..ticket };
+    let qam = QamNativeFilter { lease: Some(key), live: Some(live) };
+    let sample = Some(live);
+    assert_eq!(qam.confirmed_commit(sample, context, ScalingMode::Fit, ScalingFilter::Nearest), Some(31));
+    for mismatch in [
+        NativePerfTicket { context: NativePerfContext { app: 47, ..context }, ..ticket },
+        NativePerfTicket { context: NativePerfContext { owner: 47, ..context }, ..ticket },
+        NativePerfTicket { context: NativePerfContext { playing_revision: 47, ..context }, ..ticket },
+        NativePerfTicket { connection_generation: 41, ..ticket },
+        NativePerfTicket { output_generation: 41, ..ticket },
+        NativePerfTicket { resource_generation: 41, ..ticket },
+        NativePerfTicket { request_id: 0, ..ticket },
+        NativePerfTicket { request_id: 37, ..ticket },
+    ] {
+        live.ticket = mismatch;
+        assert_eq!(qam.confirmed_commit(Some(live), context, ScalingMode::Fit, ScalingFilter::Nearest), None);
+    }
+    assert_eq!(qam.confirmed_commit(sample, context, ScalingMode::Fill, ScalingFilter::Nearest), None);
+    assert_eq!(qam.confirmed_commit(sample, context, ScalingMode::Fit, ScalingFilter::Linear), None);
+    assert_eq!(qam.confirmed_commit(sample.map(|a| NativeFilterCommit { commit: 0, ..a }),
+        context, ScalingMode::Fit, ScalingFilter::Nearest), None);
+    assert_eq!(QamNativeFilter { lease: Some(key), live: None }
+        .confirmed_commit(sample, context, ScalingMode::Fit, ScalingFilter::Nearest), None);
+    assert_eq!(QamNativeFilter { lease: None, live: sample }
+        .confirmed_commit(sample, context, ScalingMode::Fit, ScalingFilter::Nearest), None);
+    for (version, permitted, allowed) in [(0, Some(true), false), (2, Some(true), false),
+        (3, None, false), (3, Some(false), false), (3, Some(true), true)]
+    {
+        assert_eq!(texture_route_available(version, permitted), allowed);
+        assert_eq!(qam_filter_mask(&ScalingFilter::PRIMARY_FILTERS, None, allowed) & 0b010 != 0, allowed);
+    }
+    for filter in [Filter::Linear, Filter::Nearest] {
+        assert!(confirmed_texture_selection(filter, Some(filter), Some(filter)).is_some());
+        assert_eq!(confirmed_texture_selection(filter, Some(filter), None), None);
+        assert_eq!(confirmed_texture_selection(filter, None, Some(filter)), None);
+        assert_eq!(confirmed_texture_selection(filter, Some(filter), Some(Filter::Native)), None);
+    }
+    assert_eq!(confirmed_texture_selection(Filter::Native, Some(Filter::Native), Some(Filter::Native)), None);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1549,6 +1711,7 @@ struct NativePerfUi {
     half_rate_wake_ticket_floor: Option<NativePerfTicket>,
     scaling: NativePerfLane<ScalingMode>,
     scaling_view: NativeScalingView,
+    filter_revision: u64,
     scaling_retry_requested: Option<NativeScaleRetry>,
     frame_pacing: NativePerfLane<FpsLimit>,
     frame_limit_launch: Option<NativeFrameLimitSample>,
@@ -1570,7 +1733,12 @@ impl NativePerfUi {
                 // Selection caption, never as a new edit ticket.
                 self.half_rate_epoch = self.half_rate_epoch.wrapping_add(1);
             }
+            if old.scaling_filter != new.scaling_filter {
+                self.filter_revision = self.filter_revision.wrapping_add(1).max(1);
+                self.scaling_view.sampled_filter = None;
+            }
             if old.scaling_mode != new.scaling_mode {
+                self.scaling_view.sampled_filter = None;
                 self.scaling.retire(true);
                 self.scaling_view.retry = None;
                 self.scaling_view.unconfirmed = false;
@@ -1706,6 +1874,7 @@ fn native_perf_selection(ctx: &egui::Context, context: NativePerfContext) -> Opt
 /// A warm egui Context may be reused, but not its retired visit's UI data.
 /// A valid late subscriber instead gets new delivery of the original live ticket.
 pub(crate) fn begin_native_perf_drawer(ctx: &egui::Context, visit: u64) {
+    retire_native_refresh_retry(ctx);
     let wake = super::current_wake_epoch();
     let now = Instant::now();
     ctx.data_mut(|d| {
@@ -1739,6 +1908,15 @@ pub(crate) fn native_perf_selection_for_login(
     (state.context == Some(context) && state.login == login && state.drawer_visit == visit)
         .then_some(state.selected)
         .flatten()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn native_drawer_filter_revision(
+    ctx: &egui::Context, context: NativePerfContext, login: u64, visit: u64,
+) -> Option<u64> {
+    let state = native_perf_state(ctx);
+    (state.context == Some(context) && state.login == Some(login) && state.drawer_visit == Some(visit))
+        .then_some(state.filter_revision)
 }
 
 fn publish_native_perf<T: Copy + Eq>(
@@ -1843,7 +2021,7 @@ fn scaling_ui_matches(state: &NativePerfUi, context: NativePerfContext, login: u
 /// ready, until the user explicitly requests a new ticket.
 pub(crate) fn publish_native_scaling_view(
     ctx: &egui::Context, context: NativePerfContext, login: u64, visit: Option<u64>,
-    desired: ScalingMode, feedback: Option<NativePerfFeedback<ScalingMode>>, view: NativeScalingView,
+    desired: ScalingMode, feedback: Option<NativePerfFeedback<ScalingMode>>, mut view: NativeScalingView,
 ) -> bool {
     let accepted = ctx.data_mut(|d| {
         let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
@@ -1858,6 +2036,10 @@ pub(crate) fn publish_native_scaling_view(
                 return None;
             }
         }
+        view.sampled_filter = view.sampled_filter.filter(|p|
+            state.selected.is_some_and(|s| p.is_current(context, desired, s.scaling_filter))
+                && feedback.is_some_and(|f| f.ticket == p.ticket
+                    && f.phase == (NativePerfPhase::Applied { sequence: u64::from(p.commit) })));
         let view_changed = state.scaling_view != view;
         if state.scaling_view.retry != view.retry {
             state.scaling_retry_requested = None;
@@ -2826,6 +3008,150 @@ struct RefreshEditView {
     visit: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RefreshRetryKey {
+    ui: RefreshEditView,
+    live: LiveProfileContext,
+    identity_epochs: (u64, u64),
+    configure: u64,
+    selected: RefreshTarget,
+}
+
+#[derive(Clone, Copy)]
+struct RefreshRetryOffer {
+    key: RefreshRetryKey,
+    plan: PanelRefreshSyncPlan,
+    attempt: u64,
+}
+
+impl RefreshRetryOffer {
+    fn matches(self, key: RefreshRetryKey, running_has_override: bool) -> bool {
+        if self.key != key || !self.plan.apply_hardware || !self.key.live.running.is_some_and(|app| app != 0)
+            || self.key.ui.app != self.key.live.running || self.attempt == 0 {
+            return false;
+        }
+        let same_request = self.plan.request == panel_refresh_request_from_target(key.selected);
+        match (self.plan.scope, key.ui.scope) {
+            (PanelRefreshScope::Global, ProfileScope::Global) => same_request && !running_has_override,
+            (PanelRefreshScope::PerGame(target), ProfileScope::PerGame(shown)) =>
+                Some(target) == key.live.running && target == shown && same_request,
+            // A genuine same-game Reset/disable can remove the override and
+            // leave an inherited Global profile visible. Retry that precise
+            // clear, never substitute the currently visible global target.
+            (PanelRefreshScope::PerGame(target), ProfileScope::Global) =>
+                Some(target) == key.live.running && !running_has_override && self.plan.request == PanelRefreshRequest::Auto,
+            _ => false,
+        }
+    }
+}
+
+fn retryable_panel_failure(err: &PanelRefreshError) -> bool {
+    matches!(err, PanelRefreshError::ReadbackMismatch { .. } | PanelRefreshError::PersistFailed(_))
+        || matches!(err, PanelRefreshError::ApplyFailed(detail) if !matches!(*detail,
+            "panel refresh worker cancelled" | "panel refresh worker panicked" |
+            "superseded by newer refresh selection" | "refresh selection superseded" |
+            "refresh superseded; previous mode could not be verified"))
+}
+
+const REFRESH_RETRY_INPUT: &str = "native-panel-refresh-retry-input";
+const REFRESH_RETRY_FRAME: &str = "native-panel-refresh-retry-frame";
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn finish_native_refresh_retry_frame(ctx: &egui::Context, current: bool) {
+    if ctx.will_discard() { return; }
+    let frame = ctx.cumulative_frame_nr();
+    if !current || ctx.data(|d| d.get_temp::<u64>(egui::Id::unique(REFRESH_RETRY_FRAME))) != Some(frame) {
+        retire_native_refresh_retry(ctx);
+    }
+}
+
+#[derive(Default)]
+struct RefreshRetryFence(Option<Arc<AtomicBool>>);
+
+impl Drop for RefreshRetryFence {
+    fn drop(&mut self) {
+        if let Some(current) = self.0.take() { current.store(false, Ordering::SeqCst); }
+    }
+}
+
+pub(crate) fn retire_native_refresh_retry(ctx: &egui::Context) {
+    let id = egui::Id::unique(REFRESH_RETRY_INPUT);
+    ctx.data_mut(|data| {
+        if let Some(current) = data.get_temp::<Arc<AtomicBool>>(id) {
+            current.store(false, Ordering::SeqCst);
+            data.remove::<Arc<AtomicBool>>(id);
+        }
+    });
+}
+
+#[test]
+fn w52_refresh_retry_keeps_the_original_reset_target_and_consumes_one_live_attempt() {
+    let app = Some(42);
+    let view = RefreshEditView { app, scope: ProfileScope::Global, visit: Some(7) };
+    let live = LiveProfileContext::new(11, 13, app, 17);
+    let key = RefreshRetryKey { ui: view, live, identity_epochs: (19, 23), configure: 29,
+        selected: RefreshTarget::Hz120 };
+    let offer = RefreshRetryOffer { key, plan: PanelRefreshSyncPlan {
+        scope: PanelRefreshScope::PerGame(42), request: PanelRefreshRequest::Auto, apply_hardware: true,
+    }, attempt: 31 };
+    assert!(offer.matches(key, false));
+    assert!(!offer.matches(key, true));
+    assert!(!RefreshRetryOffer { plan: PanelRefreshSyncPlan { apply_hardware: false, ..offer.plan }, ..offer }.matches(key, false));
+    assert!(!RefreshRetryOffer { plan: PanelRefreshSyncPlan { scope: PanelRefreshScope::PerGame(43), ..offer.plan },
+        ..offer }.matches(key, false));
+    for mismatch in [
+        RefreshRetryKey { ui: RefreshEditView { visit: Some(8), ..view }, ..key },
+        RefreshRetryKey { ui: RefreshEditView { scope: ProfileScope::PerGame(42), ..view }, ..key },
+        RefreshRetryKey { ui: RefreshEditView { app: Some(43), ..view }, ..key },
+        RefreshRetryKey { live: LiveProfileContext { owner: 47, ..live }, ..key },
+        RefreshRetryKey { live: LiveProfileContext { login: 47, ..live }, ..key },
+        RefreshRetryKey { live: LiveProfileContext { revision: 47, ..live }, ..key },
+        RefreshRetryKey { identity_epochs: (47, 23), ..key },
+        RefreshRetryKey { configure: 47, ..key },
+        RefreshRetryKey { selected: RefreshTarget::Hz60, ..key },
+    ] { assert!(!offer.matches(mismatch, false)); }
+    let mut panel = Panel::default();
+    panel.observe_refresh_edit_view(view);
+    panel.refresh_reply_view = Some(view);
+    panel.refresh_retry = Some(offer);
+    let gate = Arc::new(AtomicBool::new(true));
+    panel.refresh_retry_fence.0 = Some(Arc::clone(&gate));
+    panel.accept_refresh_reply(Err(PanelRefreshError::ReadbackMismatch {
+        requested: OdinRefreshRate::Hz120, observed: Some(OdinRefreshRate::Hz60),
+    }));
+    assert_eq!(panel.current_refresh_retry(Some(key)).map(|o| o.plan.request), Some(PanelRefreshRequest::Auto));
+    let (send, receive) = oneshot::channel();
+    panel.refresh_apply_pending = Some(receive);
+    assert!(panel.current_refresh_retry(Some(key)).is_none());
+    drop(send);
+    panel.refresh_apply_pending = None;
+    let ctx = egui::Context::default();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(REFRESH_RETRY_INPUT), Arc::clone(&gate)));
+    retire_native_refresh_retry(&ctx);
+    assert!(panel.current_refresh_retry(Some(key)).is_none());
+    assert!(!gate.load(Ordering::SeqCst));
+    assert!(!retryable_panel_failure(&PanelRefreshError::ApplyFailed("refresh selection superseded")));
+    assert!(retryable_panel_failure(&PanelRefreshError::PersistFailed(String::new())));
+}
+
+fn refresh_retry_row(rows: &mut DrawerRows<'_>, offer: RefreshRetryOffer) -> bool {
+    let id = qa_id("perf-profile-refresh-retry").with(offer.attempt);
+    let rect = super::steam_qam_field_rect(rows, 48.0);
+    let hit = rows.focus.item(rows.ui, id, rect, rows.clip, rows.place);
+    let target = match offer.plan.request {
+        PanelRefreshRequest::Auto => RefreshTarget::Auto,
+        PanelRefreshRequest::Explicit(OdinRefreshRate::Hz60) => RefreshTarget::Hz60,
+        PanelRefreshRequest::Explicit(OdinRefreshRate::Hz120) => RefreshTarget::Hz120,
+    };
+    super::super::steam_skin_panels::paint_qam_action_row(rows.ui.painter(), rect, icons::REFRESH,
+        t!("Retry"), refresh_target_label(target), hit.focused, false, rows.s,
+        &SteamSkinPalette::steam_deck_dark());
+    // Reuse the native row's full-visible previous frame, owner/profile/focus
+    // check and held pointer witness. A reveal/Back/hidden row cannot retry.
+    super::qam_perf_row_edit(rows, Step { item: None, delta: 0 }, id, rect, &hit)
+        .is_some_and(|edge| edge > 1)
+}
+
 type ArmadaTuning = (Option<u16>, Option<bool>);
 
 // A verified toggle for the *running* title switches between saved policy
@@ -2961,6 +3287,9 @@ pub(super) struct Panel {
     #[cfg(test)]
     refresh_receipt: Option<PanelRefreshReceipt>,
     refresh_error: Option<PanelRefreshError>,
+    refresh_retry: Option<RefreshRetryOffer>,
+    refresh_retry_fence: RefreshRetryFence,
+    refresh_retry_inflight: bool,
     refresh_view: Option<RefreshEditView>,
     refresh_reply_view: Option<RefreshEditView>,
     #[cfg(target_os = "linux")]
@@ -3133,6 +3462,7 @@ impl Panel {
         self.armada_unconfirmed = None;
         self.refresh_write_seq.fetch_add(1, Ordering::SeqCst);
         self.refresh_apply_pending = None;
+        self.retire_refresh_retry();
         self.refresh_view = None;
         self.refresh_reply_view = None;
         #[cfg(test)]
@@ -3204,6 +3534,7 @@ impl Panel {
                 self.armada_unconfirmed = None;
                 self.refresh_write_seq.fetch_add(1, Ordering::SeqCst);
                 self.refresh_apply_pending = None;
+                self.retire_refresh_retry();
                 self.refresh_error = None;
                 self.refresh_reply_view = None;
                 #[cfg(test)]
@@ -3279,6 +3610,38 @@ impl Panel {
         }
     }
 
+    fn retire_refresh_retry(&mut self) {
+        self.refresh_retry = None;
+        self.refresh_retry_fence = RefreshRetryFence::default();
+    }
+
+    fn current_refresh_retry_key(
+        &self, rows: &DrawerRows<'_>, frame: &Frame<'_>, native: bool, active: Option<AppId>,
+    ) -> Option<RefreshRetryKey> {
+        let ctx = rows.ui.ctx();
+        let app = &*frame.app;
+        let live = LiveProfileContext::from_state(&app.state);
+        let ui = self.refresh_view?;
+        let identity_epochs = app.qam_identity_epochs();
+        let configure = super::super::qam_visible_configure_generation(ctx, true)?;
+        (native && !app.exiting
+            && app.state.phase == client::state::Phase::LoggedIn && app.state.online() && app.state.launching.is_none()
+            && live.owner != 0 && live.login != 0 && live.revision != 0
+            && active.is_some() && active == live.running && ui.app == active && ui.visit.is_some_and(|v| v != 0)
+            && identity_epochs.0 != 0 && identity_epochs.1 != 0 && configure != 0)
+            .then(|| RefreshRetryKey { ui, live, identity_epochs, configure,
+                selected: self.store.active_profile(active).refresh_target })
+    }
+
+    fn current_refresh_retry(&self, key: Option<RefreshRetryKey>) -> Option<RefreshRetryOffer> {
+        let key = key?;
+        self.refresh_retry.filter(|offer|
+            self.refresh_apply_pending.is_none()
+                && self.visible_refresh_error().is_some_and(retryable_panel_failure)
+                && self.refresh_retry_fence.0.as_ref().is_some_and(|p| p.load(Ordering::SeqCst))
+                && offer.matches(key, running_game_has_refresh_override(&self.store, key.live.running)))
+    }
+
     fn observe_refresh_edit_view(&mut self, view: RefreshEditView) {
         if self.refresh_view != Some(view) {
             // The worker retains its captured storage scope. Only its right
@@ -3289,6 +3652,7 @@ impl Panel {
             self.refresh_view = Some(view);
             self.refresh_reply_view = None;
             self.refresh_error = None;
+            self.retire_refresh_retry();
         }
     }
 
@@ -3303,6 +3667,7 @@ impl Panel {
         self.panel_mode.invalidate(Instant::now());
         match reply {
             Ok(receipt) => {
+                self.retire_refresh_retry();
                 tracing::info!(
                     target: "aurora-perf",
                     target_hz = receipt.target.as_hz(),
@@ -3317,6 +3682,7 @@ impl Panel {
                 self.refresh_error = None;
             }
             Err(err) => {
+                if !retryable_panel_failure(&err) { self.retire_refresh_retry(); }
                 tracing::warn!(target: "aurora-perf", error = %err, "panel refresh change failed");
                 self.refresh_error = Some(err);
             }
@@ -3338,7 +3704,15 @@ impl Panel {
             };
             if let Some(reply) = receipt {
                 self.refresh_apply_pending = None;
-                self.accept_refresh_reply(reply);
+                let retry_inflight = std::mem::take(&mut self.refresh_retry_inflight);
+                if retry_inflight && !self.refresh_retry_fence.0.as_ref().is_some_and(|p| p.load(Ordering::SeqCst)) {
+                    self.refresh_reply_view = None;
+                    self.refresh_error = None;
+                    self.retire_refresh_retry();
+                    self.panel_mode.invalidate(Instant::now());
+                } else {
+                    self.accept_refresh_reply(reply);
+                }
             }
         }
         self.poll_save_receipts();
@@ -3690,28 +4064,47 @@ impl Panel {
         isolated: bool,
         frame: &Frame<'_>,
         ctx: egui::Context,
+        retry_key: Option<RefreshRetryKey>,
+        explicit_retry: bool,
     ) {
         if isolated || client::store::preview_root().is_some() {
             return;
         }
+        let retry_permit = if explicit_retry {
+            let Some(permit) = self.refresh_retry_fence.0.as_ref().filter(|p| p.load(Ordering::SeqCst)) else { return };
+            Some(Arc::clone(permit))
+        } else {
+            self.retire_refresh_retry();
+            None
+        };
         self.refresh_error = None;
         self.panel_mode.invalidate(Instant::now());
         let seq = Arc::clone(&self.refresh_write_seq);
         let ticket = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.refresh_retry = retry_key.map(|key| RefreshRetryOffer { key, plan, attempt: ticket })
+            .filter(|offer| offer.matches(offer.key, running_game_has_refresh_override(&self.store, offer.key.live.running)));
+        if !explicit_retry && self.refresh_retry.is_some() {
+            retire_native_refresh_retry(&ctx);
+            let permit = Arc::new(AtomicBool::new(true));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(REFRESH_RETRY_INPUT), Arc::clone(&permit)));
+            self.refresh_retry_fence = RefreshRetryFence(Some(permit));
+        }
         let (tx, rx) = oneshot::channel();
+        self.refresh_retry_inflight = explicit_retry;
         self.refresh_apply_pending = Some(rx);
         self.refresh_reply_view = self.refresh_view;
         let apply_hardware = plan.apply_hardware && cfg!(target_os = "linux");
         frame.app._rt.spawn(async move {
             let reply = tokio::task::spawn_blocking(move || {
-                if seq.load(Ordering::SeqCst) != ticket {
+                let current = || seq.load(Ordering::SeqCst) == ticket
+                    && retry_permit.as_ref().is_none_or(|p| p.load(Ordering::SeqCst));
+                if !current() {
                     return Err(PanelRefreshError::ApplyFailed(
                         "superseded by newer refresh selection",
                     ));
                 }
                 panel_refresh::apply_and_persist_refresh_global_checked(
-                    plan.scope, plan.request, apply_hardware,
-                    || seq.load(Ordering::SeqCst) == ticket,
+                    plan.scope, plan.request, apply_hardware, current,
                 )
             })
             .await
@@ -4523,12 +4916,16 @@ impl Panel {
             }
             publish_hud(rows, self.store.active_profile(active_app).overlay_level, shortcut_hud);
 
-            // The existing filter and sharpness exporters are game launch
-            // policies. Do not present these edits as Sway scanout readback.
+            // Only the active Steam native drawer may edit Pixel against a
+            // live texture lease. The launcher/non-native paths stay launch-only.
+            let filter_context = (steam_skin && native_system_power && !scope_changed)
+                .then_some(rate_context).flatten();
+            let live_filter = filter_context.map_or_else(QamNativeFilter::default,
+                |context| QamNativeFilter::read(context, login, native));
             let next_filter = if steam_skin {
                 let filters = ScalingFilter::PRIMARY_FILTERS;
                 let integer = profile.scaling_filter == ScalingFilter::Integer;
-                let allowed = qam_filter_mask(&filters, launch.options.as_deref());
+                let allowed = qam_filter_mask(&filters, launch.options.as_deref(), live_filter.lease.is_some());
                 let primary = if filters.contains(&profile.scaling_filter) {
                     profile_rail(rows, step, "perf-profile-scaling", icons::SPARKLE, t!("Scaling filter"),
                         filters, profile.scaling_filter, primary_filter_label, allowed)
@@ -4557,11 +4954,18 @@ impl Panel {
                     t!("Scaling filter"), scaling_filter_label(profile.scaling_filter));
                 (delta != 0).then(|| stepped(&filters, profile.scaling_filter, delta))
             };
-            // These remain profile preferences, not active Sway scanout
-            // receipts. Non-FSR sharpness may be saved for later FSR use.
-            if let Some(filter) = next_filter {
-                changed |= self.store.update_active(active_app, |p| p.scaling_filter = filter);
-            }
+            // A genuine row event alone is not a write authority. The lease
+            // must still match when the Pixel notch action is consumed.
+            let next_filter = next_filter.filter(|&filter| {
+                !steam_skin || filter != ScalingFilter::Nearest
+                    || (rows.active && !rows.ui.ctx().will_discard() && filter_context.is_some_and(|context| {
+                        live_filter.lease.is_some() && live_filter.lease
+                            == QamNativeFilter::read(context, login, native_perf_state(rows.ui.ctx())).lease
+                    }))
+            });
+            let filter_edited = next_filter.is_some_and(|filter|
+                self.store.update_active(active_app, |p| p.scaling_filter = filter));
+            changed |= filter_edited;
             let sharpness = clamp_sharpness(profile.sharpness);
             let sharpness_delta = sharpness_step(rows, step, sharpness);
             if sharpness_delta != 0 {
@@ -4569,8 +4973,25 @@ impl Panel {
                 changed |= self.store.update_active(active_app, |p| p.sharpness = next);
             }
             let selected_filter = self.store.active_profile(active_app).scaling_filter;
-            for note in scaling_launch_notes(selected_filter, launch) {
+            for note in scaling_launch_notes(selected_filter, launch, live_filter.lease.is_some()) {
                 rows.note(&note);
+            }
+            if let Some(context) = filter_context
+                && matches!(selected_filter, ScalingFilter::Linear | ScalingFilter::Nearest)
+                && live_filter.lease.is_some()
+            {
+                let confirmed = (!filter_edited && !scaling_edited).then(|| {
+                    let now = QamNativeFilter::read(context, login, native_perf_state(rows.ui.ctx()));
+                    now.confirmed_commit(scaling_view.sampled_filter, context, scale_desired, selected_filter)
+                }).flatten();
+                let phase = if let Some(sequence) = confirmed {
+                    native_phase_caption(NativePerfPhase::Applied { sequence })
+                } else if filter_edited {
+                    native_phase_caption(NativePerfPhase::Selected)
+                } else {
+                    t!("Not confirmed")
+                };
+                rows.note(&format!("{} · {}: {phase}", t!("Scaling filter"), primary_filter_label(selected_filter)));
             }
 
             if steam_skin {
@@ -4783,8 +5204,19 @@ impl Panel {
         self.observe_refresh_edit_view(RefreshEditView {
             app: active_app, scope: self.store.active_scope(active_app), visit: drawer_visit,
         });
+        let native_refresh_ui = steam_skin && native_system_power && !isolated;
+        let refresh_key = self.current_refresh_retry_key(rows, f, native_refresh_ui, active_app);
+        let retry_input = rows.active && rows.ui.is_enabled() && !rows.ui.ctx().will_discard();
+        if retry_input && refresh_key.is_some() {
+            let frame = rows.ui.ctx().cumulative_frame_nr();
+            rows.ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(REFRESH_RETRY_FRAME), frame));
+        }
+        if self.refresh_retry.is_some_and(|offer| Some(offer.key) != refresh_key) {
+            self.retire_refresh_retry();
+        }
         if let Some(plan) = pending_refresh_sync {
-            self.apply_panel_refresh(plan, isolated, f, rows.ui.ctx().clone());
+            self.apply_panel_refresh(plan, isolated, f, rows.ui.ctx().clone(),
+                refresh_key.filter(|_| retry_input), false);
         }
 
         #[cfg(target_os = "linux")]
@@ -4885,6 +5317,15 @@ impl Panel {
         }
         if let Some(err) = self.visible_refresh_error() {
             rows.note(&format_refresh_error_note(err));
+            if retry_input && let Some(offer) = self.current_refresh_retry(refresh_key)
+                && refresh_retry_row(rows, offer)
+                && self.current_refresh_retry(self.current_refresh_retry_key(rows, f, native_refresh_ui, active_app))
+                    .is_some_and(|now| now.attempt == offer.attempt)
+            {
+                // The other profile-save path is above this row. This is
+                // only the explicit same-plan checked panel transaction.
+                self.apply_panel_refresh(offer.plan, isolated, f, rows.ui.ctx().clone(), Some(offer.key), true);
+            }
         }
         if !steam_skin || self.diagnostics_open() {
             if !env_overrides.is_empty() {
@@ -4939,20 +5380,21 @@ fn pipeline_request_note(intent: PipelineIntent) -> String {
     format!("{}: {}", t!("Per-game pipeline request"), intent.saved_label())
 }
 
-fn qam_filter_mask(filters: &[ScalingFilter], launch_options: Option<&str>) -> u8 {
+fn qam_filter_mask(filters: &[ScalingFilter], launch_options: Option<&str>, native_pixel: bool) -> u8 {
     use client::perf_profile::{ScalingLaunchRoute, scaling_launch_route_for_options};
-    let pixel_available = scaling_launch_route_for_options(ScalingFilter::Nearest, launch_options)
+    let pixel_available = native_pixel || scaling_launch_route_for_options(ScalingFilter::Nearest, launch_options)
         != ScalingLaunchRoute::NearestUnavailable;
     filters.iter().enumerate().take(8).fold(0u8, |mask, (i, &f)| {
         if f == ScalingFilter::Nearest && !pixel_available { mask } else { mask | (1 << i) }
     })
 }
 
-fn scaling_launch_notes(filter: ScalingFilter, launch: &LaunchPreference) -> Vec<String> {
+fn scaling_launch_notes(filter: ScalingFilter, launch: &LaunchPreference, native_pixel: bool) -> Vec<String> {
     use client::perf_profile::{ScalingLaunchRoute as Route, scaling_launch_route_for_options};
     let route = scaling_launch_route_for_options(filter, launch.options.as_deref());
     let mut notes = Vec::new();
     match route {
+        Route::NearestUnavailable if native_pixel => {}
         Route::NearestUnavailable => notes.push(format!("{} · {}: {}",
             t!("Scaling filter"), primary_filter_label(filter), t!("Unavailable"))),
         Route::FrameGeneration => {
@@ -6412,7 +6854,7 @@ mod uiw07_native_performance_tests {
             resource_generation: 4, request_id: 0, ..attempt };
         let offer = NativeScaleRetry { ready, attempt, desired: ScalingMode::Fit };
         let failed = NativePerfFeedback { ticket: attempt, desired: ScalingMode::Fit, phase: Rejected };
-        let view = NativeScalingView { retry: Some(offer), previous_success: Some(ScalingMode::Auto), unconfirmed: false };
+        let view = NativeScalingView { retry: Some(offer), previous_success: Some(ScalingMode::Auto), ..Default::default() };
         assert!(publish_native_scaling_view(&ui, context, 2, visit, ScalingMode::Fit, Some(failed), view));
         assert_eq!(native_perf_state(&ui).scaling.view(ScalingMode::Fit), (true, Rejected));
         assert_eq!(native_perf_state(&ui).scaling_view.previous_success, Some(ScalingMode::Auto));
@@ -8291,7 +8733,7 @@ mod tests {
         use super::super::qam_profile_notch_target;
         let filters = ScalingFilter::PRIMARY_FILTERS;
         for raw in [None, Some("WINE_FULLSCREEN_FSR=1 %command%"), Some("ENABLE_LSFG=1 %command%")] {
-            let allowed = qam_filter_mask(&filters, raw);
+            let allowed = qam_filter_mask(&filters, raw, false);
             let pixel = client::perf_profile::scaling_launch_route_for_options(ScalingFilter::Nearest, raw)
                 != client::perf_profile::ScalingLaunchRoute::NearestUnavailable;
             assert_eq!(allowed & 0b101, 0b101);
@@ -9947,20 +10389,20 @@ mod tests {
     fn w24_scaling_notes_distinguish_pixel_integer_and_fsr_without_runtime_receipt() {
         let ctx = egui::Context::default();
         let preview = |options: Option<&str>| refresh_launch_preference(&ctx, None, options.map(str::to_owned), Instant::now());
-        let pixel = scaling_launch_notes(ScalingFilter::Nearest, &preview(None));
+        let pixel = scaling_launch_notes(ScalingFilter::Nearest, &preview(None), false);
         assert!(pixel.iter().any(|s| s.contains(primary_filter_label(ScalingFilter::Nearest))
             && s.contains(t!("Unavailable"))));
         assert!(!pixel.iter().any(|s| s.contains(t!("Integer scaling filter"))));
-        let integer = scaling_launch_notes(ScalingFilter::Integer, &preview(None));
+        let integer = scaling_launch_notes(ScalingFilter::Integer, &preview(None), false);
         assert!(integer.iter().any(|s| s.contains(t!("Integer scaling filter"))));
         for filter in [ScalingFilter::Linear, ScalingFilter::Nearest, ScalingFilter::Integer] {
-            assert!(scaling_launch_notes(filter, &preview(None)).iter()
+            assert!(scaling_launch_notes(filter, &preview(None), false).iter()
                 .any(|s| s.contains(t!("Sharpness")) && s.contains(t!("Unavailable"))));
         }
-        let fsr = scaling_launch_notes(ScalingFilter::Fsr, &preview(None));
+        let fsr = scaling_launch_notes(ScalingFilter::Fsr, &preview(None), false);
         assert!(fsr.iter().any(|s| s == t!("FSR is a launch filter; native sharpening is unavailable.")));
         for options in ["WINE_FULLSCREEN_FSR=0 %command%", "lsfg-vk %command%"] {
-            let deferred = scaling_launch_notes(ScalingFilter::Fsr, &preview(Some(options)));
+            let deferred = scaling_launch_notes(ScalingFilter::Fsr, &preview(Some(options)), false);
             assert!(deferred.iter().any(|s| s.contains(t!("Sharpness")) && s.contains(t!("Unavailable"))));
             assert!(!deferred.iter().any(|s| s == t!("Applies the next time this game starts.")));
         }
@@ -10646,7 +11088,7 @@ mod tests {
         }
         let launch = refresh_launch_preference(&egui::Context::default(), None,
             Some("ENABLE_LSFG_VK=1 %command%".into()), Instant::now());
-        let request = scaling_launch_notes(ScalingFilter::Fsr, &launch);
+        let request = scaling_launch_notes(ScalingFilter::Fsr, &launch, false);
         assert!(request.iter().any(|note| note.starts_with(t!("Per-game pipeline request"))));
         assert!(request.iter().all(|note| !note.contains(t!("Not measured"))));
     }
@@ -10722,7 +11164,7 @@ mod tests {
         read(Some(scope), Some("ENABLE_LSFG_VK=1 %command%"));
         let idle = read(None, Some("WINE_FULLSCREEN_FSR=0 MANGOHUD=0 %command%"));
         assert!(current_pipeline_preference(&ctx, scope, now).is_none());
-        assert!(scaling_launch_notes(ScalingFilter::Fsr, &idle).iter().any(|n| n.contains(t!("Launch options"))));
+        assert!(scaling_launch_notes(ScalingFilter::Fsr, &idle, false).iter().any(|n| n.contains(t!("Launch options"))));
         let conflicts = client::perf_profile::evaluate_plugin_overlaps(&client::perf_profile::PluginOverlapInput {
             active_plugins: &[], launch_options: idle.options.as_deref(), env: None,
             profile: PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() },
