@@ -348,6 +348,7 @@ pub(super) struct StorageRootFocusRows {
     tabs: Vec<VolumeKey>,
     copies: Vec<StorageFocusCopy>,
     ids: Vec<Id>,
+    layout: Vec<Id>,
 }
 impl StorageRootFocusRows {
     pub(super) fn from_rows(rows: &[super::Row]) -> Self {
@@ -366,6 +367,25 @@ impl StorageRootFocusRows {
             }
         }
         for row in rows {
+            // Anonymous geometry witness only; not a storage action identity.
+            let geometry = match row {
+                Row::StorageTabs { tabs, selected } => Id::unique(("tabs", selected,
+                    tabs.iter().map(|t| (t.key.tab_id(), &t.title, &t.capacity,
+                        t.preferred, std::mem::discriminant(&t.kind))).collect::<Vec<_>>())),
+                Row::StorageBar { label, detail, segments } => Id::unique(("bar", label, detail,
+                    segments.iter().map(|(fraction, color)| (fraction.to_bits(), color.to_array()))
+                        .collect::<Vec<_>>())),
+                Row::Info { label, value } => Id::unique(("info", label, value)),
+                Row::Button { key, icon, label, danger, checked, .. } =>
+                    Id::unique(("button", key, icon, label, danger, checked)),
+                Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, .. } =>
+                    Id::unique(("choice", key, label, note, value, at_start, at_end,
+                        slider_fraction.map(f32::to_bits))),
+                Row::Toggle { key, label, note, on, enabled, .. } =>
+                    Id::unique(("toggle", key, label, note, on, enabled)),
+                _ => Id::unique("other"),
+            };
+            out.layout.push(geometry);
             match row {
                 Row::StorageTabs{tabs,..} => out.ids.extend(tabs.iter().map(|tab|tab.key.tab_id())),
                 Row::Button{key,act:Act::InspectStorageCopy(copy),..} => {
@@ -395,8 +415,28 @@ impl StorageRootFocusRows {
                 else { continue };
             let id = card.row_id();
             self.ids.push(id);
+            self.layout.push(Id::unique(("first", id, &card.title, &card.total, &card.facts)));
             self.copies.push(StorageFocusCopy { row: id, volume: card.volume.clone(),
                 app_id: card.app_id, install_dir: card.install_dir.clone() });
+        }
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_current_layout(mut self, cards: &std::collections::HashMap<Id, StorageCopyCard>,
+        clip: Rect, x: f32, width: f32, rows_top: f32, scale: f32, control_scale: f32,
+        text_pct: u8, header_scrolls: bool, ppp: f32) -> Self
+    {
+        self.layout.push(Id::unique(("view", [clip.left().to_bits(), clip.top().to_bits(),
+            clip.right().to_bits(), clip.bottom().to_bits(), x.to_bits(), width.to_bits(),
+            rows_top.to_bits(), scale.to_bits(), control_scale.to_bits(), ppp.to_bits()],
+            text_pct, header_scrolls)));
+        for copy in &self.copies {
+            let current = cards.get(&copy.row).filter(|card| card.copy.row_id() == copy.row
+                && card.copy.volume.volume() == Some(&copy.volume)
+                && card.copy.app_id == copy.app_id && card.copy.install_dir == copy.install_dir);
+            self.layout.push(Id::unique(("mature", copy.row,
+                current.map(|card| (&card.title, &card.total, &card.facts)))));
         }
         self
     }
@@ -458,18 +498,27 @@ pub(super) struct StorageRootFocusScope {
 #[derive(Clone,Debug)]
 pub(super) struct StorageRootFocusVisit {
     pub(super) frame:u64, pub(super) scope:StorageRootFocusScope, pub(super) rows:StorageRootFocusRows,
-    blocked_frame:Option<u64>, held_pointer:bool,
+    blocked_frame:Option<u64>, held_pointer:bool, scroll_bits:u32,
 }
 impl StorageRootFocusVisit {
+    #[cfg(test)]
     pub(super) fn advance(prior:Option<&Self>, frame:u64,scope:StorageRootFocusScope,
         rows:StorageRootFocusRows, primary_down:bool, primary_edge:bool)->(Self,bool,bool) {
+        Self::advance_at_scroll(prior, frame, scope, rows, 0.0, primary_down, primary_edge)
+    }
+    pub(super) fn advance_at_scroll(prior:Option<&Self>, frame:u64,scope:StorageRootFocusScope,
+        rows:StorageRootFocusRows, scroll:f32, primary_down:bool, primary_edge:bool)->(Self,bool,bool) {
         let adjacent=prior.filter(|p|p.scope==scope && frame>=p.frame && frame<=p.frame.saturating_add(1));
         let changed=adjacent.is_none_or(|p|p.rows!=rows);
-        let mut held=prior.is_some_and(|p|p.held_pointer)||(changed&&(primary_down||primary_edge));
-        let blocked=changed||prior.is_some_and(|p|p.blocked_frame==Some(frame))
+        let scroll_bits=scroll.to_bits();
+        let pointer_motion = (primary_down || primary_edge)
+            && adjacent.is_some_and(|p| p.scroll_bits != scroll_bits);
+        let mut held=prior.is_some_and(|p|p.held_pointer)
+            ||((changed||pointer_motion)&&(primary_down||primary_edge));
+        let blocked=changed||pointer_motion||prior.is_some_and(|p|p.blocked_frame==Some(frame))
             ||(held&&(primary_down||primary_edge));
         if !primary_down&&!primary_edge{held=false;}
-        (Self{frame,scope,rows,blocked_frame:blocked.then_some(frame),held_pointer:held},blocked,changed)
+        (Self{frame,scope,rows,blocked_frame:blocked.then_some(frame),held_pointer:held,scroll_bits},blocked,changed)
     }
     pub(super) fn prior_rows(&self,scope:StorageRootFocusScope,frame:u64)->Option<&StorageRootFocusRows>{
         (self.scope==scope && scope.owner.is_some() && scope.login!=0
@@ -489,7 +538,7 @@ pub(super) struct CachedCopy {
     pub install_dir: PathBuf,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) struct GameLine {
     pub app_id: model::AppId,
     pub name: String,
@@ -555,7 +604,7 @@ pub(super) fn storage_copy_card(entry: &StorageEntry, copy: &StorageCopyRow,
 
 // No DLC/download amount is supplied by this inventory. Keep each real
 // category distinct in both the glyph and the accessible description.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) enum StorageFact {
     Status(String),
     Shader(String),
@@ -842,7 +891,7 @@ pub(super) struct BodyResult {
 
 /// Media quantities are independently received, not subtracted from "Other"
 /// or added to physical capacity. Unknown and a measured empty directory differ.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum StorageMediaAction {
     Screenshots, Recordings, Background, RecordingSettings,
 }
@@ -920,7 +969,7 @@ pub(super) enum VolumeSnapshot<'a> {
     Ready { receipt: Instant, entries: &'a [StorageEntry] },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct VolumeUsage {
     // Games, shaders, compatdata, Workshop, other on this volume, free.
     observed: [Option<u64>; 6],
@@ -979,7 +1028,7 @@ impl VolumeUsage {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum VolumeIssue {
     Scanning,
     Expired,
@@ -1618,9 +1667,10 @@ pub(super) fn append_first_observed_rows(out: &mut Vec<super::Row>, ctx: &egui::
     };
     titles.sort(&mut games, order);
     let mut cards = Vec::new();
+    let copies = steam.then(|| storage_top_apps::copy_by_app(entry));
     for game in games {
         if steam {
-            let Some(copy) = storage_top_apps::unambiguous_copy(entry, game.app_id) else { continue };
+            let Some(copy) = copies.as_ref().and_then(|copies| copies.get(&game.app_id)) else { continue };
             let card = StorageFirstCard { volume: selected.clone(), app_id: game.app_id,
                 install_dir: copy.install_dir.clone(), title: game.name,
                 total: format!("≥ {}", list_amount(game.bytes)),
@@ -1754,8 +1804,9 @@ fn append_observed_rows_phase(
     let order = append_root_order(out, ctx, selected, view.games.len(), usage.omitted_copies, retained, false);
     let mut games = view.games;
     titles.sort(&mut games, order);
+    let copies = storage_top_apps::copy_by_app(entry);
     for game in games {
-        let Some(copy) = storage_top_apps::unambiguous_copy(entry, game.app_id) else { continue };
+        let Some(copy) = copies.get(&game.app_id) else { continue };
         let target = StorageCopyRow {
             volume: selected.clone(), app_id: copy.app_id, install_dir: copy.install_dir.clone(),
         };
@@ -1903,8 +1954,9 @@ fn sort_id(root: &Path) -> Id {
     Id::unique(("bp-storage-details-sort", entry_key(root)))
 }
 
-fn game_focus_id(root: &Path, game: &GameLine, source_index: usize) -> Id {
-    Id::unique(("bp-storage-details-game", entry_key(root), game.app_id, source_index))
+fn game_focus_id(root: &Path, game: &GameLine, _source_index: usize) -> Id {
+    // The index is a paint locator, never the identity of a read-only copy.
+    Id::unique(("bp-storage-details-game", entry_key(root), game.app_id))
 }
 
 fn remembered_order(ui: &Ui, id: Id, frame: u64) -> DetailOrder {
@@ -2070,23 +2122,40 @@ struct StorageDetailPaint {
     text: f32,
     resumed: bool,
     reflowed: bool,
+    layout: Id,
+    origin: f32,
+    blocked: bool,
+    held_pointer: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn storage_detail_paint(
     ctx: &egui::Context, scope: Id, recovery: bool, clip: Rect, scale: f32, text: f32,
-) -> (bool, bool) {
+    layout: Id, origin: f32, down: bool, edge: bool,
+) -> (bool, bool, bool) {
     let frame = ctx.cumulative_frame_nr();
     let id = Id::unique(("storage-details-paint", ctx.viewport_id()));
     ctx.data_mut(|data| {
-        let previous = data.get_temp::<StorageDetailPaint>(id)
-            .filter(|p| p.scope == scope && frame.saturating_sub(p.frame) <= 1);
-        let resumed = !recovery && previous.is_some_and(|p|
-            p.recovery || (p.frame == frame && p.resumed));
+        let last = data.get_temp::<StorageDetailPaint>(id);
+        let adjacent = last.filter(|p| frame >= p.frame && frame.saturating_sub(p.frame) <= 1);
+        let previous = adjacent.filter(|p| p.scope == scope);
+        // A covered or absent pass does not keep old contact evidence alive.
+        let replaced = last.is_some() && previous.is_none();
+        let resumed = replaced || (!recovery && previous.is_some_and(|p|
+            p.recovery || (p.frame == frame && p.resumed)));
+        let changed = replaced || previous.is_some_and(|p| p.recovery != recovery
+            || p.clip != clip || p.scale != scale || p.text != text || p.layout != layout);
         let reflowed = !recovery && previous.is_some_and(|p| !p.recovery &&
-            (p.clip != clip || p.scale != scale || p.text != text
-                || (p.frame == frame && p.reflowed)));
-        data.insert_temp(id, StorageDetailPaint { frame, scope, recovery, clip, scale, text, resumed, reflowed });
-        (resumed, reflowed)
+            (changed || (p.frame == frame && p.reflowed)));
+        let pointer_motion = (down || edge) && adjacent.is_some_and(|p| p.origin != origin);
+        let mut held_pointer = last.is_some_and(|p| p.held_pointer)
+            || ((changed || pointer_motion) && (down || edge));
+        let blocked = changed || pointer_motion || (held_pointer && (down || edge))
+            || adjacent.is_some_and(|p| p.frame == frame && p.blocked);
+        if !down && !edge { held_pointer = false; }
+        data.insert_temp(id, StorageDetailPaint { frame, scope, recovery, clip, scale, text,
+            resumed, reflowed, layout, origin, blocked, held_pointer });
+        (resumed, reflowed, blocked)
     })
 }
 
@@ -2105,10 +2174,18 @@ fn draw_detail(
     let span = clip.x_range();
     let painter = ui.painter().with_clip_rect(clip);
     let active = active && ui.is_enabled();
-    let (resumed, reflowed) = if active {
-        receipt_scope.map_or((false, false), |scope|
-            storage_detail_paint(ui.ctx(), scope, view.is_none(), clip, s, text))
-    } else { (false, false) };
+    let (resumed, reflowed, blocked) = if active {
+        receipt_scope.map_or((false, false, false), |scope| {
+            let contents = Id::unique((view.map(|v| (&v.library, &v.summary, &v.games)),
+                usage, issue, management.map(StorageCopyRow::row_id),
+                media.map(|(selected, rows)| (selected.row_id(), rows.iter().map(|r|
+                    (r.action, r.measured, r.reason, r.enabled)).collect::<Vec<_>>()))));
+            let (down, edge) = ui.input(|i| (i.pointer.primary_down(),
+                i.pointer.primary_pressed() || i.pointer.primary_released()));
+            storage_detail_paint(ui.ctx(), scope, view.is_none(), clip, s, text,
+                contents, origin, down, edge)
+        })
+    } else { (false, false, false) };
     let mut passive = Focus::default();
     let focus = if active { focus } else { &mut passive };
     if resumed {
@@ -2118,7 +2195,11 @@ fn draw_detail(
         focus.take_press();
         focus.redirect_direction(back_id());
     }
-    let input_active = active && !resumed;
+    if blocked {
+        focus.take_press();
+        focus.suppress_drawer_pointer();
+    }
+    let input_active = active && !resumed && !blocked;
     let hit_clip = if input_active { clip } else { Rect::NOTHING };
     // Row measurements live in content coordinates. Project a completed row
     // only once: summing heights from an already scrolled origin can round a
@@ -2147,7 +2228,7 @@ fn draw_detail(
         }
         let crumb = row(0.0, crumb_height);
         let painted_crumb = crumb.translate(egui::vec2(0.0, clip.top()));
-        let whole = active && clip.contains_rect(painted_crumb);
+        let whole = input_active && clip.contains_rect(painted_crumb);
         let back = crumb_layout.action(ui, focus, &painter, back_id(), painted_crumb,
             if whole { hit_clip } else { Rect::NOTHING }, s);
         let reason = issue.map_or(t!("Unavailable"), storage_issue_label);
@@ -2316,6 +2397,8 @@ fn draw_detail(
             info(&field, project(rect));
             y = rect.bottom();
         }
+        let mut game_counts = std::collections::BTreeMap::new();
+        for game in &view.games { *game_counts.entry(game.app_id).or_insert(0usize) += 1; }
         for source_index in ordered_games(&view.games, order) {
             let game = &view.games[source_index];
             let field = layout(&game.name, &storage_top_apps::recorded_bytes_label(game.bytes), None);
@@ -2324,11 +2407,13 @@ fn draw_detail(
             let rect = project(rect);
             // Read-only keyboard/DPAD inspection stops for scrolling, not
             // clickable pseudo-buttons; the parent retains Manage actions.
-            let id = scope(game_focus_id(requested_root, game, source_index));
-            let item = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
-            if item.focused {
-                focus.hide_ring();
-                painter.rect_filled(rect, primitives::corner_radius(4.0 * s), SpPalette::GREYNEUTRAL_8);
+            if game.app_id != 0 && game_counts.get(&game.app_id) == Some(&1) {
+                let id = scope(game_focus_id(requested_root, game, source_index));
+                let item = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+                if item.focused {
+                    focus.hide_ring();
+                    painter.rect_filled(rect, primitives::corner_radius(4.0 * s), SpPalette::GREYNEUTRAL_8);
+                }
             }
             info(&field, rect);
         }
@@ -2370,6 +2455,103 @@ mod tests {
             key:copy.row_key(), icon:icons::DRIVES, label:"Fixture".into(), danger:false,
             checked:false, act:super::super::Act::InspectStorageCopy(copy.clone()) }));
         StorageRootFocusRows::from_rows(&rows)
+    }
+
+    #[test]
+    fn w52_storage_same_receipt_expansion_and_scroll_retire_old_contact() {
+        let at=Instant::now();
+        let a=root_focus_volume("/fixture/a/Games",1,at);
+        let b=root_focus_volume("/fixture/b/Games",2,at);
+        let copy=root_focus_copy(&a,42,"same");
+        let id=copy.row_id();
+        let scope=StorageRootFocusScope {visit:1,opened:2,owner:Some(76561198000000001),
+            login:3,connection:Some(4),viewport:egui::ViewportId::ROOT};
+        let clip=Rect::from_min_size(Pos2::ZERO,egui::vec2(800.0,440.0));
+        let mut cards=std::collections::HashMap::new();
+        cards.insert(id,StorageCopyCard {copy:copy.clone(),title:"Fixture".into(),
+            total:"2 GB".into(),facts:vec![]});
+        let project=|cards:&std::collections::HashMap<Id,StorageCopyCard>,scale|
+            root_focus_rows(&a,&[a.clone(),b.clone()],&[copy.clone()])
+                .with_current_layout(cards,clip,0.0,800.0,0.0,scale,scale,100,false,1.0);
+        let before=project(&cards,1.0);
+        cards.get_mut(&id).unwrap().facts.push(StorageFact::Shader("long synthetic amount".repeat(20)));
+        let after=project(&cards,1.0);
+        assert_ne!(before,after);
+        assert_eq!(after.focus_after_change(Some(&before),Some(id)),Some(id));
+        let (old,_,_)=StorageRootFocusVisit::advance_at_scroll(None,1,scope,before,0.0,false,false);
+        let (old,blocked,changed)=StorageRootFocusVisit::advance_at_scroll(Some(&old),2,scope,after.clone(),0.0,true,true);
+        assert!(blocked&&changed);
+        let (old,blocked,_)=StorageRootFocusVisit::advance_at_scroll(Some(&old),3,scope,after.clone(),60.0,false,true);
+        assert!(blocked);
+        let (old,blocked,_)=StorageRootFocusVisit::advance_at_scroll(Some(&old),4,scope,after.clone(),60.0,false,false);
+        assert!(!blocked);
+        let (old,blocked,changed)=StorageRootFocusVisit::advance_at_scroll(Some(&old),5,scope,after.clone(),90.0,true,true);
+        assert!(blocked&&!changed);
+        let (old,blocked,_)=StorageRootFocusVisit::advance_at_scroll(Some(&old),6,scope,after.clone(),90.0,false,true);
+        assert!(blocked);
+        let (old,blocked,_)=StorageRootFocusVisit::advance_at_scroll(Some(&old),7,scope,after.clone(),90.0,false,false);
+        assert!(!blocked);
+        let (_,blocked,_)=StorageRootFocusVisit::advance_at_scroll(Some(&old),8,scope,after,90.0,true,true);
+        assert!(!blocked);
+        for scale in [0.85,1.15,1.25,1.30,1.42,1.50] {
+            assert_ne!(project(&cards,scale),project(&cards,1.0));
+        }
+    }
+
+    #[test]
+    fn w52_storage_detail_reflow_or_replacement_needs_fresh_contact() {
+        let ctx=egui::Context::default();
+        let clip=Rect::from_min_size(Pos2::ZERO,egui::vec2(800.0,440.0));
+        let first=Id::unique("receipt-one");
+        let next=Id::unique("receipt-two");
+        let a=Id::unique("initial");
+        let b=Id::unique("expanded");
+        let sample=|scope,layout,origin,down,edge| {
+            let mut observed=None;
+            let mut output=ctx.run_ui(egui::RawInput::default(), |ui| {
+                observed=Some(storage_detail_paint(ui.ctx(),scope,false,clip,1.0,1.0,
+                    layout,origin,down,edge));
+            });
+            output.textures_delta.clear();
+            observed.expect("actual frame")
+        };
+        assert_eq!(sample(first,a,0.0,false,false),(false,false,false));
+        assert_eq!(sample(first,b,0.0,true,true),(false,true,true));
+        assert!(sample(first,b,-20.0,false,true).2);
+        assert!(!sample(first,b,-20.0,false,false).2);
+        assert!(!sample(first,b,-20.0,true,true).2);
+        assert_eq!(sample(next,b,-20.0,true,false),(true,false,true));
+        assert!(sample(next,b,-20.0,false,true).2);
+        assert!(!sample(next,b,-20.0,false,false).2);
+        assert!(!sample(next,b,-20.0,true,true).2);
+    }
+
+    #[test]
+    fn w52_storage_large_projection_stays_exact_and_does_not_bind_duplicate_app() {
+        let mut entry=w37_observed_entry("/fixture/a/Games",100,0);
+        assert!(storage_top_apps::copy_by_app(&entry).is_empty());
+        for app_id in 1..=1000 {
+            entry.cached_copies.push(CachedCopy {app_id,name:format!("Fixture {app_id}"),
+                base_bytes:u64::from(app_id),install_dir:entry.path.join(format!("{app_id}"))});
+        }
+        let first=storage_top_apps::first_volume_games(&entry);
+        let indexed=storage_top_apps::copy_by_app(&entry);
+        assert_eq!(first.len(),1000);
+        assert_eq!(indexed.len(),1000);
+        for game in &first { assert_eq!(indexed.get(&game.app_id).copied(),
+            storage_top_apps::unambiguous_copy(&entry,game.app_id)); }
+        let keep=game_focus_id(&entry.path,&first[500],500);
+        let previous: Vec<_>=indexed.keys().copied().collect();
+        drop(indexed);
+        entry.cached_copies.reverse();
+        assert_eq!(storage_top_apps::copy_by_app(&entry).keys().copied().collect::<Vec<_>>(),previous);
+        assert_eq!(game_focus_id(&entry.path,&first[500],20),keep);
+        assert_ne!(game_focus_id(Path::new("/fixture/b/Games"),&first[500],20),keep);
+        let mut ambiguous=entry.cached_copies[0].clone(); ambiguous.install_dir=entry.path.join("other");
+        let ambiguous_id=ambiguous.app_id;
+        entry.cached_copies.push(ambiguous);
+        assert_eq!(storage_top_apps::copy_by_app(&entry).len(),999);
+        assert!(storage_top_apps::unambiguous_copy(&entry,ambiguous_id).is_none());
     }
 
     #[test]
@@ -3509,7 +3691,7 @@ mod tests {
         use crate::bigpicture::focus::Scroller;
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            for scale in [1.0, 1.42, 1.5] {
+            for scale in [0.85, 1.0, 1.15, 1.25, 1.30, 1.42, 1.5] {
                 let facts = [StorageFact::Shader("510.09 MB".into()), StorageFact::Played("2026-11-29".into())];
                 let layout = |name: &str| StorageCopyLayout::new(ui.painter(), 1007.0 * scale, scale,
                     name, &facts, "43.65 GB", FontId::proportional(16.0 * scale), FontId::proportional(12.0 * scale));
