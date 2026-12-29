@@ -2837,11 +2837,12 @@ mod chrome_footer_material_tests {
             (Rect::from_center_size(cloud.center(), vec2(0.01, 0.01)), 0),
             (Rect::from_center_size(save.center(), vec2(0.01, 0.01)), 0)]
         {
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let wake = paint_header_activity_badges(&ui.painter().with_clip_rect(clip),
                     &layout, HeaderCloud::Syncing, true, 1.0, true, false);
                 assert_eq!(wake, count != 0);
             });
+            out.textures_delta.clear();
             let drawn = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t)
                 if t.galley.job.text == icons::REFRESH || t.galley.job.text == icons::CLOCK)).count();
             assert_eq!(drawn, count);
@@ -2864,11 +2865,12 @@ mod chrome_footer_material_tests {
             let bar = Rect::from_min_max(pos2(view.left(), view.bottom() - h), view.max);
             let draw = |clip: Rect| {
                 let mut hits = Vec::new();
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     hits = paint_footer_chrome_with_text(&ui.painter().with_clip_rect(clip), bar,
                         &prompts, GlyphFamily::Keyboard, scale, false, false, Some(PageChrome::Settings),
                         None, 1.0);
                 });
+                out.textures_delta.clear();
                 (hits, out.shapes)
             };
             let (hits, shapes) = draw(view);

@@ -2468,12 +2468,13 @@ mod tests {
                     };
                     let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
                     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
-                    let out = ctx.run_ui(raw, |ui| {
+                    let mut out = ctx.run_ui(raw, |ui| {
                         let layout = paint_perf_hud_with_observation(ui.ctx(), level, &snap,
                             HudCorner::BottomRight, HudLocale::En, present.then_some(receipt), true).unwrap();
                         assert!(viewport.contains_rect(layout.panel_rect));
                         assert_eq!(layout.sparkline_rect.is_some(), present && level != PerfOverlayLevel::FpsOnly);
                     });
+                    out.textures_delta.clear();
                     let texts: Vec<_> = out.shapes.iter().filter_map(|shape| {
                         if let Shape::Text(text) = &shape.shape {
                             let ink = text.galley.rect.translate(text.pos.to_vec2());
