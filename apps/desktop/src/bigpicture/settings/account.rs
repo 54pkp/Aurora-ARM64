@@ -718,7 +718,10 @@ pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame, steam_launcher: boo
             use store_discovery::Pane;
             match panel.pane {
                 Pane::Mature|Pane::Platform=>{
-                    if f.app.demo {
+                    if !panel.authenticated || f.app.demo {
+                        // The local filter extension remains local, but the
+                        // disclosed visit must have a current authenticated
+                        // owner before its editable rows can be registered.
                         panel.rows.push(Row::Info{label:t!("Store preferences").into(),value:t!("Unavailable").into()});
                         return panel.rows;
                     }
@@ -773,7 +776,7 @@ fn store_descriptor_rows(descriptors:Vec<(u32,&'static str,bool)>,panel:Option<u
         panel.map_or_else(||format!("store-content-{id}"),|v|format!("store-content-{v}-{id}")),
         &i18n::tr_dyn(label),t!("Allow this kind of content in the Aurora store."),on,
         act(move|bp,f,ctx|{
-            if panel.is_some_and(|serial|!store_discovery::panel_current(serial,bp,f,ctx)){return;}
+            if panel.is_some_and(|serial|!store_discovery::panel_local_current(serial,bp,f,ctx)){return;}
             if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
                 crate::bigpicture::screens::with_store(f.app,f.actions,|store,_|{
                     let current=store.bp_descriptor_rows();
@@ -810,7 +813,7 @@ fn store_platform_rows_scoped(platforms: Vec<(u8, &'static str, bool)>,panel:Opt
         panel.map_or_else(||format!("store-platform-{id}"),|(serial,_)|format!("store-platform-{serial}-{id}")),
         &label, t!("No selection shows all platforms."), on,
         act(move |bp, f, ctx| {
-            if panel.is_some_and(|(serial,_)|!store_discovery::panel_current(serial,bp,f,ctx)){return;}
+            if panel.is_some_and(|(serial,_)|!store_discovery::panel_local_current(serial,bp,f,ctx)){return;}
             // Recheck both the live Store PIN gate and the rendered selection.
             // Do not invert a changed row or substitute another platform.
             if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store)

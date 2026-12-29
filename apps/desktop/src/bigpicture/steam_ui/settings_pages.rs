@@ -2668,6 +2668,40 @@ mod row_renderer {
     }
 
     #[test]
+    fn w52_store_typed_existing_native_info_wraps_all_four_scales_without_losing_text() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.run_ui(egui::RawInput::default(),|ui| {
+            for pct in [100,120,140,150] {
+                let scale=settings_paint::text_scale_factor(pct);
+                let font=|size| settings_paint::with_text_scale(egui::FontId::proportional(size),scale);
+                let width=232.0;
+                let pad=steam_skin_settings::settings_field_inset(width,1.0);
+                let inner=(width-2.0*pad).max(1.0);
+                for (label,value) in [
+                    ("Steam account","Synthetic long description: check the currently signed-in Steam account before changing preferences."),
+                    ("商店账号偏好","合成测试：修改前请检查浏览器中的当前账号，读回未核实不能假报成功。"),
+                    ("Настройки магазина","Синтетический длинный текст: проверьте текущую учетную запись перед изменением параметров магазина."),
+                    ("Préférences du magasin","Texte synthétique : vérifiez le compte actuellement connecté avant toute modification des préférences."),
+                    ("Preferencias de la tienda","Texto sintético: comprueba la cuenta conectada antes de realizar cambios en las preferencias."),
+                ] {
+                    let (label_g,val_g)=native_wrapped_info(ui.painter(),label,value,font(16.0),font(15.0),inner);
+                    assert_eq!(label_g.job.text,label);assert_eq!(val_g.job.text,value);
+                    assert!(!label_g.elided && !val_g.elided);
+                    let height=SettingsPageLayout::steam_wrapped_info_row_height(label_g.size().y,val_g.size().y,1.0);
+                    let row=Rect::from_min_size(pos2(16.0,16.0),vec2(width,height));
+                    let stack=label_g.size().y+6.0+val_g.size().y;
+                    assert!(height>=stack+24.0);
+                    let top=row.center().y-stack*0.5;
+                    assert!(row.contains_rect(Rect::from_min_size(pos2(row.left()+pad,top),label_g.size())));
+                    assert!(row.contains_rect(Rect::from_min_size(pos2(row.left()+pad,top+label_g.size().y+6.0),val_g.size())));
+                    steam_skin_settings::paint_wrapped_settings_info(ui.painter(),row,pad,label_g,val_g,1.0);
+                }
+            }
+        }).textures_delta.clear();
+    }
+
+    #[test]
     fn w46_notification_matrix_wrapped_text_at_150_percent_does_not_cover_either_hit() {
         let ctx=egui::Context::default();
         let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
