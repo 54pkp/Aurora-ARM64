@@ -75,7 +75,9 @@ pub(super) enum Paint {
     // The stage is returning from a terminal miss. Only the exact cached
     // surface may inherit its logical elapsed anchor; a new decode starts cold.
     ResumeAfterMiss { elapsed: f64, texture: egui::TextureId },
-    Follow { elapsed: f64, continuing: bool },
+    // When there is an admitted layer for this same AppID, bind elapsed to
+    // its exact texture. A new same-path version must not inherit its clock.
+    Follow { elapsed: f64, continuing: bool, source: Option<egui::TextureId> },
 }
 impl Paint {
     fn wants_animation(self) -> bool {
@@ -225,7 +227,7 @@ fn frame_with_decoder(
     load: impl FnOnce(&Key, bool, &dyn Fn() -> bool) -> Option<Asset> + Send + 'static,
 ) -> Result<Option<(String, egui::TextureHandle)>, ()> {
     let paint = if animate {
-        Paint::Follow { elapsed, continuing: true }
+        Paint::Follow { elapsed, continuing: true, source: None }
     } else {
         Paint::Still
     };
@@ -460,8 +462,18 @@ fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, paint: Paint)
         return asset.gpu.as_ref().map(|(_, handle)| Some((asset.uri.clone(), handle.clone()))).ok_or(());
     }
     let cursor = match paint {
-        Paint::Follow { elapsed, continuing } if asset.clip.samples.len() > 1 =>
-            asset.phase.follow(elapsed, continuing),
+        Paint::Follow { elapsed, continuing, source } if asset.clip.samples.len() > 1 => {
+            if source.is_some_and(|id| !asset.gpu.as_ref().is_some_and(|(_, handle)| handle.id() == id)) {
+                // New same-app artwork is admitted this very frame. Set the
+                // first-sample anchor to zero to agree with Scene::present.
+                // A later frame advances immediately from that anchor, not
+                // from the prior source's possibly saturated 50-second clock.
+                asset.phase = Phase::default();
+                asset.phase.follow(0.0, false)
+            } else {
+                asset.phase.follow(elapsed, continuing)
+            }
+        },
         Paint::ResumeAfterMiss { elapsed, texture }
             if asset.clip.samples.len() > 1
                 && asset.gpu.as_ref().is_some_and(|(_, handle)| handle.id() == texture) =>
@@ -994,7 +1006,7 @@ mod tests {
         let render = |elapsed| {
             let (reads, posters) = (reads.clone(), posters.clone());
             let observer = ctx.clone();
-            frame_with_refresh(&ctx, key.clone(), Paint::Follow { elapsed, continuing: true },
+            frame_with_refresh(&ctx, key.clone(), Paint::Follow { elapsed, continuing: true, source: None },
                 [None; 2], &POOL, |job| job(), move |k, play, live, post, prior| {
                     reads.fetch_add(1, Ordering::SeqCst);
                     read_version(&k.0, k.1, k.2, play, live, &|a| {
@@ -1067,7 +1079,7 @@ mod tests {
             let (first_tx, first_rx) = mpsc::channel();
             let (resume_tx, resume_rx) = mpsc::channel();
             let next = RefCell::new(None::<Box<dyn FnOnce() + Send>>);
-            let follow = |elapsed| Paint::Follow { elapsed, continuing: true };
+            let follow = |elapsed| Paint::Follow { elapsed, continuing: true, source: None };
             let paint = |mode| frame_with_staged_decoder(
                 &ctx, key.clone(), mode, [None; 2], &POOL,
                 |_| panic!("the same result cell should be reused"),
@@ -1330,7 +1342,7 @@ mod tests {
                     cell
                 })
             };
-            let follow = Paint::Follow { elapsed: 0.0, continuing: false };
+            let follow = Paint::Follow { elapsed: 0.0, continuing: false, source: None };
 
             // A decode-only warm job creates no demand; it may be adopted in place.
             assert!(paint(41, Paint::Preload { animate: true }).is_err());
@@ -1401,7 +1413,7 @@ mod tests {
             assert!(paint(Paint::Preload { animate: false }).is_err());
             run();
             let (_, poster) = paint(Paint::Still).unwrap().unwrap();
-            let follow = |elapsed| Paint::Follow { elapsed, continuing: true };
+            let follow = |elapsed| Paint::Follow { elapsed, continuing: true, source: None };
             assert_eq!(paint(follow(8.0)).unwrap().unwrap().1.id(), poster.id());
             assert_eq!(uploaded_frame(&ctx, &key), Some(0));
             run();
@@ -1733,14 +1745,14 @@ mod tests {
             clip: decode(bytes, true, &|| true).unwrap(), phase: Phase::default(), gpu: None,
         };
         let state = Arc::new(Mutex::new(State::Ready(Some(make(APNG)))));
-        render_state(&ctx, &state, Paint::Follow { elapsed: 0.0, continuing: false }).unwrap().unwrap();
-        let (_, old) = render_state(&ctx, &state, Paint::Follow { elapsed: 0.15, continuing: true }).unwrap().unwrap();
+        render_state(&ctx, &state, Paint::Follow { elapsed: 0.0, continuing: false, source: None }).unwrap().unwrap();
+        let (_, old) = render_state(&ctx, &state, Paint::Follow { elapsed: 0.15, continuing: true, source: None }).unwrap().unwrap();
         // Same source re-decoded may preserve the old texture and phase.
         {
             let mut slot = state.lock().unwrap();
             let _ = replace_ready(&mut slot, Some(make(APNG)));
         }
-        let (_, same) = render_state(&ctx, &state, Paint::Follow { elapsed: 20.0, continuing: true }).unwrap().unwrap();
+        let (_, same) = render_state(&ctx, &state, Paint::Follow { elapsed: 20.0, continuing: true, source: None }).unwrap().unwrap();
         assert_eq!(same.id(), old.id());
         // Same path and app, but new encoded bytes are a new clip. Its
         // first ready frame gets a fresh handle; the old drawn Art is intact.
@@ -1748,12 +1760,70 @@ mod tests {
             let mut slot = state.lock().unwrap();
             let _ = replace_ready(&mut slot, Some(make(WEBP)));
         }
-        let (_, next) = render_state(&ctx, &state, Paint::Follow { elapsed: 40.0, continuing: true }).unwrap().unwrap();
+        let (_, next) = render_state(&ctx, &state, Paint::Follow { elapsed: 40.0, continuing: true, source: None }).unwrap().unwrap();
         assert_ne!(next.id(), old.id());
         let slot = state.lock().unwrap();
         let State::Ready(Some(asset)) = &*slot else { panic!("missing replacement") };
         assert_eq!(asset.phase.played, 0.0);
         assert_eq!(asset.gpu.as_ref().unwrap().0, Some(0));
+    }
+
+    #[test]
+    fn w52_hero_same_app_replacement_after_settlement_starts_new_pts_at_first_frame() {
+        use super::super::{Art, Scene};
+        let ctx = Context::default();
+        let make = |bytes: &[u8]| Asset {
+            uri: "fixture:same-path".into(), source_digest: Sha256::digest(bytes).into(),
+            clip: decode(bytes, true, &|| true).unwrap(), phase: Phase::default(), gpu: None,
+        };
+        let state = Arc::new(Mutex::new(State::Ready(Some(make(APNG)))));
+        let sample = |scene: &Scene, time: f64| {
+            let (uri, handle) = render_state(&ctx, &state, scene.custom_paint(41, time, true))
+                .unwrap().unwrap();
+            let slot = state.lock().unwrap();
+            let State::Ready(Some(asset)) = &*slot else { panic!("missing art"); };
+            (Art { app: 41, uri, texture: egui::load::SizedTexture::from_handle(&handle), _owner: Some(handle) },
+                asset.gpu.as_ref().unwrap().0.unwrap(), asset.phase.played, asset.phase.last_scene_elapsed)
+        };
+        let mut scene = Scene::default();
+        scene.select(41, 0, 0.0);
+        let (first, index, pts, anchor) = sample(&scene, 0.0);
+        assert_eq!((index, pts, anchor), (0, 0.0, Some(0.0)));
+        scene.present(Some(first), false, 0.0, true);
+        scene.sampled_motion = true;
+        let (old, _, _, _) = sample(&scene, 60.0);
+        let old_id = old.texture.id;
+        scene.present(Some(old.clone()), false, 60.0, true);
+
+        // Re-decode the identical source, e.g. refreshing a poster into an
+        // animated clip: it keeps exactly the same handle and geometry clock.
+        {
+            let _ = replace_ready(&mut state.lock().unwrap(), Some(make(APNG)));
+        }
+        let (same, _, _, _) = sample(&scene, 60.05);
+        assert_eq!(same.texture.id, old_id);
+        scene.present(Some(same), false, 60.05, true);
+        assert!(scene.active_elapsed(60.05) > 60.0);
+
+        // Changed encoded bytes at the same path/app own a new surface.
+        {
+            let _ = replace_ready(&mut state.lock().unwrap(), Some(make(WEBP)));
+        }
+        let (replacement, index, pts, anchor) = sample(&scene, 60.10);
+        let new_id = replacement.texture.id;
+        assert_ne!(new_id, old_id);
+        assert_eq!((index, pts, anchor), (0, 0.0, Some(0.0)));
+        scene.present(Some(replacement), false, 60.10, true);
+        assert_eq!(scene.active_elapsed(60.10), 0.0);
+        assert_eq!(scene.active_zoom(60.10), 1.0);
+        assert!(scene.inactive.is_none(), "same app artwork refresh is not a carousel switch");
+
+        // The old 50s clamp no longer stalls the new clip or repaint period.
+        let (next, index, pts, _) = sample(&scene, 60.25);
+        assert_eq!((next.texture.id, index), (new_id, 1));
+        assert!((pts - 0.15).abs() < 0.00001);
+        assert!(ctx.tex_manager().read().meta(old.texture.id).is_some(),
+            "old handle remains intact while the prior Art is retained");
     }
 
     #[test]
@@ -1804,9 +1874,9 @@ fn home_neighbor_warm_does_not_rewind_visible_shared_texture() {
         gpu: None,
     };
     let state = Arc::new(Mutex::new(State::Ready(Some(asset()))));
-    render_state(&ctx, &state, Paint::Follow { elapsed: 0.0, continuing: false })
+    render_state(&ctx, &state, Paint::Follow { elapsed: 0.0, continuing: false, source: None })
         .unwrap().unwrap();
-    let (_, handle) = render_state(&ctx, &state, Paint::Follow { elapsed: 0.15, continuing: true })
+    let (_, handle) = render_state(&ctx, &state, Paint::Follow { elapsed: 0.15, continuing: true, source: None })
         .unwrap().unwrap();
     let (_, warm) = render_state(&ctx, &state, Paint::Preload { animate: false }).unwrap().unwrap();
     assert_eq!(handle.id(), warm.id());
