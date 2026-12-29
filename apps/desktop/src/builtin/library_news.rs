@@ -33,7 +33,7 @@ enum EventPhase {
     Queued(u8),
     InFlight(NewsRequest),
     Ready,
-    Failed { attempt: u8, retry_at: Option<Instant> },
+    Failed { attempt: u8, generation: u64, retry_at: Option<Instant> },
 }
 
 // Last trusted data remain separate from its current authority. Keeping a
@@ -106,7 +106,7 @@ impl EventState {
                 if let Some(last) = &mut self.last { last.prune_ended(unix); }
                 let attempt = request.attempt;
                 self.phase = EventPhase::Failed {
-                    attempt,
+                    attempt, generation: request.generation,
                     retry_at: (attempt < MAX_NEWS_ATTEMPTS).then(|| {
                         now + Duration::from_secs(match attempt { 1 => 2, 2 => 5, _ => 15 })
                     }),
@@ -125,7 +125,7 @@ impl EventState {
                 return true;
             }
         }
-        if let EventPhase::Failed { attempt, retry_at: Some(at) } = self.phase
+        if let EventPhase::Failed { attempt, retry_at: Some(at), .. } = self.phase
             && now >= at && attempt < MAX_NEWS_ATTEMPTS
         {
             self.phase = EventPhase::Queued(attempt + 1);
@@ -170,7 +170,84 @@ impl EventState {
 
     #[cfg(test)]
     fn exhausted() -> Self {
-        Self { phase: EventPhase::Failed { attempt: MAX_NEWS_ATTEMPTS, retry_at: None }, last: None }
+        Self { phase: EventPhase::Failed { attempt: MAX_NEWS_ATTEMPTS,
+            generation: NEWS_GENERATION.fetch_add(1, Ordering::Relaxed), retry_at: None }, last: None }
+    }
+}
+
+// Reader state is deliberately not the aggregate Home feed's Option/booleans.
+// In particular a known failure may wait for automatic retry, or may require
+// a new explicit gesture. Missing/ambiguous GIDs and lost scope never retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenArticlePhase {
+    Checking,
+    Queued,
+    InFlight,
+    AutomaticRetry,
+    Exhausted(u64),
+    Missing,
+    Stale,
+    Ready,
+}
+
+pub(crate) struct OpenArticleRead {
+    phase: OpenArticlePhase,
+    pub(crate) article: Option<(usize, GameEvent)>,
+}
+
+impl OpenArticleRead {
+    fn status(phase: OpenArticlePhase) -> Self { Self { phase, article: None } }
+
+    pub(crate) fn retry_generation(&self) -> Option<u64> {
+        match self.phase { OpenArticlePhase::Exhausted(generation) => Some(generation), _ => None }
+    }
+
+    pub(crate) fn retire_body(&self) -> bool {
+        matches!(self.phase, OpenArticlePhase::Missing | OpenArticlePhase::Stale)
+    }
+
+    pub(crate) fn labels(&self) -> (&'static str, &'static str) {
+        match self.phase {
+            OpenArticlePhase::Checking => (t!("Checking…"), ""),
+            OpenArticlePhase::Queued => (t!("Queued"), ""),
+            OpenArticlePhase::InFlight => (t!("Loading…"), ""),
+            OpenArticlePhase::AutomaticRetry => (t!("Couldn't load news"), t!("Retrying automatically…")),
+            OpenArticlePhase::Exhausted(_) => (t!("Couldn't load news"), t!("Check back later.")),
+            OpenArticlePhase::Missing => (t!("Article unavailable"), t!("Check back later.")),
+            OpenArticlePhase::Stale => (t!("Article unavailable"), t!("Open the article again.")),
+            OpenArticlePhase::Ready => (t!("Article unavailable"), ""),
+        }
+    }
+}
+
+impl EventState {
+    fn open_article_read(&self, gid: &str) -> OpenArticleRead {
+        // Retained bytes establish only which GID the current slot used to
+        // authorize. Do not show them until Ready uniquely proves it again.
+        let Some(last) = &self.last else { return OpenArticleRead::status(OpenArticlePhase::Stale); };
+        let Some(index) = unique_reader_index(&last.events, gid) else {
+            return OpenArticleRead::status(OpenArticlePhase::Missing);
+        };
+        match self.phase {
+            EventPhase::Ready => OpenArticleRead {
+                phase: OpenArticlePhase::Ready,
+                article: Some((index, last.events[index].clone())),
+            },
+            EventPhase::Queued(_) => OpenArticleRead::status(OpenArticlePhase::Queued),
+            EventPhase::InFlight(_) => OpenArticleRead::status(OpenArticlePhase::InFlight),
+            EventPhase::Failed { retry_at: Some(_), .. } => OpenArticleRead::status(OpenArticlePhase::AutomaticRetry),
+            EventPhase::Failed { generation, retry_at: None, .. } =>
+                OpenArticleRead::status(OpenArticlePhase::Exhausted(generation)),
+        }
+    }
+
+    fn retry_open_article(&mut self, gid: &str, generation: u64) -> bool {
+        if !matches!(self.phase, EventPhase::Failed { generation: failed, retry_at: None, .. } if failed == generation)
+            || self.last.as_ref().is_none_or(|last| unique_reader_index(&last.events, gid).is_none()) {
+            return false;
+        }
+        self.phase = EventPhase::Queued(1);
+        true
     }
 }
 
@@ -542,6 +619,48 @@ impl Library {
             }
         }
         (true, pending, failed, exhausted, articles)
+    }
+
+    // This reader already has an exact visit/GID from a verified click. Read
+    // only its existing app slot. No other Home/Detail read can authorize its
+    // error or retry, and a missing/evicted slot must not silently start over.
+    // The page separately binds login epoch, owner, country, locale and visit.
+    pub(crate) fn read_open_news_article(&mut self, state: &client::State, app: AppId, gid: &str) -> OpenArticleRead {
+        if !state.online() || !self.live_news_scope(state) || app == 0 || gid.trim().is_empty() {
+            return OpenArticleRead::status(OpenArticlePhase::Stale);
+        }
+        let Some(slot) = self.events.get(&app).cloned() else {
+            return OpenArticleRead::status(OpenArticlePhase::Stale);
+        };
+        let Ok(mut current) = slot.try_lock() else {
+            if let Some(ctx) = &self.egui { ctx.request_repaint_after(Duration::from_millis(16)); }
+            return OpenArticleRead::status(OpenArticlePhase::Checking);
+        };
+        let (now, unix) = (Instant::now(), news_unix_now());
+        current.advance(now, unix);
+        let read = current.open_article_read(gid);
+        let queued = read.phase == OpenArticlePhase::Queued;
+        let wake = current.next_wake(now, unix);
+        drop(current);
+        if queued { self.queue_news(app, &slot); }
+        if let Some(delay) = wake && let Some(ctx) = &self.egui {
+            ctx.request_repaint_after(delay);
+        }
+        read
+    }
+
+    // Reset only the exact exhausted request that this article's live visit
+    // presented. No backoff bypass, implicit resends or fallback to another
+    // app/GID; queued/in-flight/ready/superseded generations cannot pass.
+    pub(crate) fn retry_open_news_article(&mut self, state: &client::State, app: AppId, gid: &str, generation: u64) -> bool {
+        if !state.online() || !self.live_news_scope(state) || app == 0 || gid.trim().is_empty() { return false; }
+        let Some(slot) = self.events.get(&app).cloned() else { return false; };
+        let Ok(mut current) = slot.try_lock() else { return false; };
+        current.advance(Instant::now(), news_unix_now());
+        if !current.retry_open_article(gid, generation) { return false; }
+        drop(current);
+        self.queue_news(app, &slot);
+        true
     }
 
     /// Explicit retry is bound to this current Home read set and owner.
@@ -1196,6 +1315,101 @@ fn news_home_observation_separates_empty_failed_and_scope_changes() {
     assert!(matches!(lib.events[&12].lock().unwrap().phase, EventPhase::Queued(1)));
     assert!(lib.events[&13].lock().unwrap().failed());
     assert!(!lib.retry_home_news(&state)); // a double click cannot queue again
+}
+
+#[test]
+fn w52_open_news_article_discriminates_failures_and_retries_exact_generation() {
+    let now = Instant::now();
+    let mut state = EventState::default();
+    let original = state.begin().unwrap();
+    state.finish(original, Some(EventRead { events: vec![sample_news_event("known", "Original", 100)],
+        verified: true, ..Default::default() }), now, 0);
+    let gid = "known";
+    assert_eq!(state.open_article_read(gid).phase, OpenArticlePhase::Ready);
+    assert_eq!(state.open_article_read("other").phase, OpenArticlePhase::Missing);
+    assert_eq!(EventState::default().open_article_read(gid).phase, OpenArticlePhase::Stale);
+    // Expired authority retains a target witness, not a publishable body.
+    state.advance(now + NEWS_TTL + Duration::from_secs(1), 0);
+    assert_eq!(state.open_article_read(gid).phase, OpenArticlePhase::Queued);
+    assert!(state.open_article_read(gid).article.is_none());
+    let mut exhausted = 0;
+    for attempt in 1..=MAX_NEWS_ATTEMPTS {
+        let request = state.begin().unwrap();
+        assert_eq!(request.attempt, attempt);
+        assert_eq!(state.open_article_read(gid).phase, OpenArticlePhase::InFlight);
+        assert!(!state.retry_open_article(gid, request.generation));
+        state.finish(request, None, now, 0);
+        if attempt < MAX_NEWS_ATTEMPTS {
+            assert_eq!(state.open_article_read(gid).phase, OpenArticlePhase::AutomaticRetry);
+            assert!(!state.retry_open_article(gid, request.generation));
+            state.advance(now + Duration::from_secs(16), 0);
+        } else { exhausted = request.generation; }
+    }
+    assert_eq!(state.open_article_read(gid).retry_generation(), Some(exhausted));
+    assert!(state.open_article_read(gid).article.is_none());
+    // A retained target that has reached its own visibility end cannot be
+    // revived merely because the app's failure budget remains exhausted.
+    let mut ended = state.clone();
+    ended.last.as_mut().unwrap().visibility_ends.push((gid.to_owned(), 30));
+    ended.advance(now, 30);
+    assert_eq!(ended.open_article_read(gid).phase, OpenArticlePhase::Missing);
+    assert!(!ended.retry_open_article(gid, exhausted));
+    assert!(!state.retry_open_article("other", exhausted));
+    assert!(!state.retry_open_article(gid, exhausted.wrapping_add(1)));
+    assert!(state.retry_open_article(gid, exhausted));
+    assert!(!state.retry_open_article(gid, exhausted));
+    let retry = state.begin().unwrap();
+    assert_eq!(retry.attempt, 1);
+    assert_ne!(retry.generation, exhausted);
+    state.finish(NewsRequest { attempt: MAX_NEWS_ATTEMPTS, generation: exhausted },
+        Some(EventRead { events: vec![sample_news_event(gid, "Stale", 100)], verified: true, ..Default::default() }), now, 0);
+    assert_eq!(state.open_article_read(gid).phase, OpenArticlePhase::InFlight);
+    state.finish(retry, Some(EventRead { events: vec![sample_news_event("other", "Other", 101),
+        sample_news_event(gid, "Fresh", 102)], verified: true, ..Default::default() }), now, 0);
+    let (index, event) = state.open_article_read(gid).article.unwrap();
+    assert_eq!((index, event.title.as_str()), (1, "Fresh"));
+    for items in [vec![], vec![sample_news_event(gid, "A", 100), sample_news_event(gid, "B", 101)]] {
+        let removed = EventState::ready(items);
+        assert_eq!(removed.open_article_read(gid).phase, OpenArticlePhase::Missing);
+        assert!(removed.open_article_read(gid).retry_generation().is_none());
+    }
+}
+
+#[test]
+fn w52_open_news_article_retry_does_not_touch_unrelated_or_stale_slots() {
+    let ctx = egui::Context::default();
+    let mut lib = Library { egui: Some(ctx.clone()), ..Default::default() };
+    lib.bind_news_language(i18n::language().steam_name());
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.account = "fixture".into();
+    state.steam_id = 76561198000000001;
+    state.country = "FR".into();
+    state.link = client::Link::Online;
+    ctx.data_mut(|d| d.insert_temp(news_scope_id(), (state.steam_id, "FR".to_owned())));
+    let mut failed = EventState::ready(vec![sample_news_event("gid", "Fixture", 100)]);
+    failed.phase = EventPhase::Failed { attempt: MAX_NEWS_ATTEMPTS, generation: 900, retry_at: None };
+    lib.events.insert(11, Arc::new(Mutex::new(failed.clone())));
+    lib.events.insert(12, Arc::new(Mutex::new(EventState::exhausted())));
+    assert_eq!(lib.read_open_news_article(&state, 11, "gid").retry_generation(), Some(900));
+    assert_eq!(lib.read_open_news_article(&state, 12, "gid").phase, OpenArticlePhase::Stale);
+    assert_eq!(lib.read_open_news_article(&state, 13, "gid").phase, OpenArticlePhase::Stale);
+    assert!(!lib.events.contains_key(&13));
+    assert!(!lib.retry_open_news_article(&state, 12, "gid", 900));
+    assert!(!lib.retry_open_news_article(&state, 11, "wrong", 900));
+    state.steam_id += 1;
+    assert!(!lib.retry_open_news_article(&state, 11, "gid", 900));
+    state.steam_id -= 1;
+    state.country = "US".into();
+    assert!(!lib.retry_open_news_article(&state, 11, "gid", 900));
+    state.country = "FR".into();
+    assert!(lib.retry_open_news_article(&state, 11, "gid", 900));
+    assert!(!lib.retry_open_news_article(&state, 11, "gid", 900));
+    assert!(lib.events[&12].lock().unwrap().retryable());
+    let queued = ctx.data(|d| d.get_temp::<NewsRequests>(news_requests_id())).unwrap();
+    assert_eq!(queued.events.len(), 1);
+    assert_eq!(queued.events[0].0, 11);
+    assert!(Arc::ptr_eq(&queued.events[0].1, &lib.events[&11]));
 }
 
 #[test]
