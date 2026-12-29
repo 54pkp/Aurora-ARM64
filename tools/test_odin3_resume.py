@@ -258,7 +258,13 @@ mod bigpicture {
         pub(crate) mod accessibility;
         pub(crate) mod armada_power;
         pub(crate) mod display_ergonomics;
+        pub(crate) mod hardware_info;
         pub(crate) mod panel_refresh;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        mod controls;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub use controls::Backlight;
+__RESUME_SYSTEM_STATUS__
     }
 }
 mod odin_resume;
@@ -697,6 +703,34 @@ def _policy_span(source: Path, first: str, last: str) -> str:
     return text[begin:end]
 
 
+def _snapshot_fields(block: str, *fields: str) -> str:
+    # Copy the declaration/derives and exactly the requested data fields,
+    # preserving field visibility, type, order and any cfg attributes.
+    header, split, body = block.rstrip().partition(" {\n")
+    if not split or not body.endswith("\n}"):
+        raise ValueError("resume fixture snapshot struct boundary changed")
+    found, attrs, selected = set(), [], []
+    for line in body.splitlines()[:-1]:
+        if line.lstrip().startswith("#["):
+            attrs.append(line)
+            continue
+        if not line.strip() or line.lstrip().startswith("//"):
+            continue
+        prefix, colon, ty = line.strip().partition(": ")
+        if not colon or not ty.endswith(","):
+            raise ValueError(f"resume fixture snapshot field boundary changed: {line}")
+        field = prefix.split()[-1]
+        if field in fields:
+            if field in found:
+                raise ValueError(f"duplicate resume fixture snapshot field: {field}")
+            found.add(field)
+            selected.extend([*attrs, line])
+        attrs.clear()
+    if found != set(fields):
+        raise ValueError(f"missing resume fixture snapshot fields: {sorted(set(fields) - found)}")
+    return header + " {\n" + "\n".join(selected) + "\n}\n"
+
+
 def _resume_probe_source(desktop_src: Path) -> str:
     # display_ergonomics exercises crate-root QA persistence, including
     # directory/file identity and fail-closed permission checks. Compile
@@ -707,7 +741,89 @@ def _resume_probe_source(desktop_src: Path) -> str:
         '#[cfg(target_os = "linux")]\nstruct OdinQaAccessibilityRoot {',
         "\nfn should_skip_boot_window_icon(",
     )
-    return PROBE + "\n" + qa_persistence
+    status = _snapshot_fields(
+        _policy_span(
+            desktop_src / "bigpicture" / "system.rs",
+            "/// Read-only snapshot rendered by the top bar, Quick Access drawer, and System settings.",
+            '\n#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]\n#[derive(Default)]\nstruct SharedAudio',
+        ),
+        "controls", "brightness_percent",
+    )
+    status = "\n".join("        " + line for line in status.rstrip().splitlines())
+    return PROBE.replace("__RESUME_SYSTEM_STATUS__", status, 1) + "\n" + qa_persistence
+
+
+def _write_resume_snapshot_fixture(system_src: Path, system_dst: Path) -> None:
+    # Armada needs the real status enum and parser, not the localization,
+    # other telemetry types or an independent parser that could drift.
+    battery = _policy_span(
+        system_src / "hardware_info.rs",
+        "/// Battery charge state reported by Linux",
+        "/// Detailed battery health and power telemetry",
+    )
+    label = "\n    /// Catalog label for the explicitly requested UI language."
+    parse, boundary, _ = battery.partition(label)
+    if not boundary or not parse.rstrip().endswith("\n    }"):
+        raise ValueError("resume fixture battery parser boundary changed")
+    (system_dst / "hardware_info.rs").write_text(parse.rstrip() + "\n}\n", encoding="utf-8")
+
+    # The ARM-only display adapters consume cached readback data. Copy only
+    # the real endpoint identity and snapshot fields, not the system worker.
+    source = system_src / "controls.rs"
+    backlight = _policy_span(
+        source,
+        "#[derive(Clone, Debug, Eq, PartialEq)]\npub struct Backlight {",
+        "\nimpl Backlight {",
+    )
+    controls = _snapshot_fields(
+        _policy_span(
+            source,
+            "#[derive(Clone, Default, Debug, PartialEq)]\npub struct Controls {",
+            "\nimpl Controls {",
+        ),
+        "light", "light_raw", "light_observation_revision", "light_route_revision",
+        "pending_light", "unavailable", "loading",
+    )
+    check = r'''
+#[cfg(test)]
+#[test]
+fn native_backlight_snapshot_contract_is_offline() {
+    use super::display_ergonomics::{handheld_backlight, handheld_backlight_endpoint};
+
+    let mut status = super::SystemStatus::default();
+    assert!(handheld_backlight(&status, false).is_none());
+    assert!(handheld_backlight_endpoint(&status).is_none());
+
+    let key = Backlight { path: PathBuf::from("fixture-panel"), max: 4095 };
+    status.brightness_percent = Some(43);
+    status.controls.light = Some(key.clone());
+    status.controls.light_raw = Some(628);
+    status.controls.light_observation_revision = 19;
+    status.controls.light_route_revision = 7;
+    let observed = handheld_backlight(&status, false).unwrap();
+    assert_eq!((observed.key, observed.raw, observed.percent, observed.revision), (&key, 628, 43, 19));
+    assert_eq!(handheld_backlight_endpoint(&status), Some((7, key)));
+    assert!(handheld_backlight(&status, true).is_none());
+
+    status.controls.pending_light = true;
+    assert!(handheld_backlight(&status, false).is_none());
+    status.controls.pending_light = false;
+    status.controls.loading = true;
+    assert!(handheld_backlight_endpoint(&status).is_none());
+    status.controls.loading = false;
+    status.controls.unavailable = true;
+    assert!(handheld_backlight(&status, false).is_none());
+    assert!(handheld_backlight_endpoint(&status).is_none());
+    status.controls.unavailable = false;
+    status.controls.light_raw = None;
+    assert!(handheld_backlight(&status, false).is_none());
+    assert!(handheld_backlight_endpoint(&status).is_none());
+}
+'''
+    (system_dst / "controls.rs").write_text(
+        "use std::path::PathBuf;\n\n" + backlight + "\n" + controls + check,
+        encoding="utf-8",
+    )
 
 
 def _write_resume_policy_fixture(system_src: Path, system_dst: Path) -> None:
@@ -804,7 +920,9 @@ def _write_resume_project(project: Path) -> None:
         DESKTOP / "bigpicture" / "system" / "armada_power" / "managed_limit.rs",
         armada_power_dst / "managed_limit.rs",
     )
-    _write_resume_policy_fixture(DESKTOP / "bigpicture" / "system", system_dst)
+    system_src = DESKTOP / "bigpicture" / "system"
+    _write_resume_policy_fixture(system_src, system_dst)
+    _write_resume_snapshot_fixture(system_src, system_dst)
     for stub_name, toml_text, lib_text in (
         ("i18n", STUB_I18N_TOML, _resume_i18n_stub()),
         ("client", STUB_CLIENT_TOML, STUB_CLIENT_LIB),
