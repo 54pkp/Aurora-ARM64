@@ -369,8 +369,20 @@ fn valid_phrase(text: &str) -> bool {
             '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
-fn new_keyboard() -> Arc<Mutex<osk::OskState>> {
-    Arc::new(Mutex::new(osk::OskState::local_draft()))
+/// Reject the whole edit, but keep the exact local caret, selection and OSK
+/// navigation state. Replacing OskState here reopens at the wrong end of a
+/// long multilingual phrase and loses the control the user just touched.
+fn reject_invalid_edit(
+    state: &mut osk::OskState, text: &mut String, prior: &str, cursor: (usize, bool),
+) -> bool {
+    if valid_phrase(text) { return false; }
+    prior.clone_into(text);
+    // Cancel candidate/confirmation state and any pending pointer release.
+    // A rejected edit must never become the next frame's Save or Emoji Recent.
+    state.retire_for_physical_text();
+    state.clear_emoji_recent();
+    (state.caret, state.selected_all) = cursor;
+    true
 }
 
 fn save_draft(view: &Visit, draft: &Draft) -> std::io::Result<()> {
@@ -466,6 +478,7 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     let prior = draft.text.clone();
     state.configure_private_field_pinyin(true, i18n::language() == i18n::Lang::SimplifiedChinese);
     state.sync_target(field_id(draft.slot), &draft.text);
+    let prior_cursor = (state.caret, state.selected_all);
     let can_input = !preedit_back_draining && view.pass.frame > draft.opened_frame
         && draft.preedit_back_frame != Some(view.pass.frame)
         && !ctx.will_discard() && ctx.current_pass_index() == 0;
@@ -506,20 +519,14 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     // Entire attempted edit is rejected rather than truncating a Unicode
     // sequence or accepting a prefix. Do not submit it in the same frame.
-    if !valid_phrase(&draft.text) {
-        draft.text = prior.clone();
+    if reject_invalid_edit(&mut state, &mut draft.text, &prior, prior_cursor) {
         draft.failed = true;
         submit = false;
-        drop(state);
-        draft.keyboard = new_keyboard();
-        paint_draft_card(ui, f, screen, keyboard, top, draft.slot, &draft.text,
-            draft.text.chars().count(), false);
-    } else {
-        let caret = state.caret;
-        let selected_all = state.selected_all;
-        drop(state);
-        paint_draft_card(ui, f, screen, keyboard, top, draft.slot, &draft.text, caret, selected_all);
+        state.reserve_physical_draft_frame(ctx);
     }
+    let (caret, selected_all) = (state.caret, state.selected_all);
+    drop(state);
+    paint_draft_card(ui, f, screen, keyboard, top, draft.slot, &draft.text, caret, selected_all);
     if submit {
         // Recheck the actual live owner and pass after the local edit. The
         // PREFS CAS also revalidates the private version witness and returns
@@ -631,6 +638,35 @@ mod tests {
             assert!(apply_draft_actions(&mut state, &mut text, ui.ctx(), vec![Submit]));
         });
         frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_quick_chat_rejected_mixed_script_edit_keeps_caret_and_selection() {
+        use osk::OverlayAction::{Char, Submit};
+        let ctx = egui::Context::default();
+        let slot = field_id(6);
+        let key = Id::unique("synthetic-emoji-key");
+        let prefix = "合成👩\u{200d}💻 e\u{301} العربية";
+        let before = format!("{prefix}{}", "x".repeat(MAX_CHARS - prefix.chars().count()));
+        assert!(valid_phrase(&before));
+        let mut state = osk::OskState::local_draft();
+        let mut text = before.clone();
+        state.sync_target(slot, &text);
+        state.focus.current = Some(key);
+
+        for (cursor, rejected) in [((5, false), '🙂'), ((MAX_CHARS, true), '\u{202e}')] {
+            (state.caret, state.selected_all) = cursor;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(!apply_draft_actions(&mut state, &mut text, ui.ctx(), vec![Char(rejected), Submit]));
+                assert!(!valid_phrase(&text));
+                assert!(reject_invalid_edit(&mut state, &mut text, &before, cursor));
+                state.sync_target(slot, &text);
+                assert_eq!(text, before);
+                assert_eq!((state.caret, state.selected_all), cursor);
+                assert_eq!(state.focus.current, Some(key));
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]
