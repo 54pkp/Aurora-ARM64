@@ -217,6 +217,11 @@ pub struct State {
     /// `None` until PICS has answered.
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
     pub friends: HashMap<SteamId, Relationship>,
+    // Cached/raw Friends cannot authorize scoped decisions.
+    friend_request_epoch: Option<(SteamId, u64)>,
+    friend_request_epoch_floor: u64,
+    friend_request_roster_revision: u64,
+    friend_request_roster: Option<crate::FriendRequestRoster>,
     pub personas: HashMap<SteamId, Persona>,
     /// Conversations by friend, oldest message first.
     pub chats: crate::read_cache::ReadCache<SteamId, Vec<ChatMessage>, 128>,
@@ -964,9 +969,11 @@ impl State {
         let Some(projected) = self.project_login_event(e) else { return; };
         let floor = self.connection_attempt_floor;
         let startup_floor = self.startup_movies_epoch_floor;
+        let friend_request_floor = self.friend_request_epoch_floor;
         let prior = self.connection_attempt;
         self.apply_projected(&projected);
         self.startup_movies_epoch_floor = self.startup_movies_epoch_floor.max(startup_floor);
+        self.friend_request_epoch_floor = self.friend_request_epoch_floor.max(friend_request_floor);
         // Reducer resets use State::default(); never reset the attempt floor.
         self.connection_attempt_floor = self.connection_attempt_floor.max(floor);
         self.connection_attempt = match e {
@@ -1043,6 +1050,7 @@ impl State {
     fn apply_event(&mut self, e: &Event) {
         self.apply_cloud_pending_readout(e);
         self.apply_current_catalog_license(e);
+        self.apply_friend_request_roster(e);
         if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
         {
@@ -1596,6 +1604,7 @@ impl State {
                     self.retire_properties_quota();
                 }
             }
+            Event::FriendRequestRoster(_) => {} // scoped witness applied above
             Event::Friends(list) => {
                 let next=list.iter().copied().collect();
                 if self.friends!=next {
@@ -2794,6 +2803,59 @@ impl State {
         }
         Some(crate::Command::CloudSync { app_id: app, install_dir, mode: crate::cloud::Mode::Check,
             keep_local: Vec::new(), keep_cloud: Vec::new(), then_launch: None })
+    }
+
+    // A raw population event never restores a retired decision witness.
+    fn apply_friend_request_roster(&mut self, event: &Event) {
+        match event {
+            Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+                | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. } => {
+                    self.friend_request_epoch = None;
+                    self.friend_request_roster = None;
+                    self.friend_request_roster_revision = 0;
+                }
+            Event::Link(link) if *link != crate::Link::Online => {
+                self.friend_request_epoch = None;
+                self.friend_request_roster = None;
+                self.friend_request_roster_revision = 0;
+            }
+            Event::LaunchEpoch { owner, epoch } if self.phase == Phase::LoggedIn
+                && *owner != 0 && *owner == self.steam_id && self.account != "demo"
+                && *epoch > self.launch_epoch && *epoch > self.friend_request_epoch_floor => {
+                    self.friend_request_epoch_floor = *epoch;
+                    self.friend_request_epoch = Some((*owner, *epoch));
+                    self.friend_request_roster = None;
+                    self.friend_request_roster_revision = 0;
+                }
+            Event::Friends(_) => self.friend_request_roster = None,
+            Event::FriendRequestRoster(roster) if self.online() && self.phase == Phase::LoggedIn
+                && self.account != "demo" && self.friend_request_epoch == Some((roster.scope.owner, roster.scope.login))
+                && self.steam_id == roster.scope.owner && self.launch_epoch == roster.scope.login
+                && roster.revision > self.friend_request_roster_revision => {
+                    self.friend_request_roster_revision = roster.revision;
+                    self.friend_request_roster = Some(roster.clone());
+                }
+            _ => {}
+        }
+    }
+
+    pub fn friend_request_login_current(&self, witness: crate::FriendRequestWitness) -> bool {
+        self.phase == Phase::LoggedIn && self.online() && self.account != "demo"
+            && self.friend_request_epoch == Some((self.steam_id, self.launch_epoch))
+            && witness.matches_login(self.steam_id, self.launch_epoch)
+    }
+
+    /// Only current provider-attested rows can authorize a new decision.
+    pub fn friend_request_witness(&self, target: SteamId) -> Option<crate::FriendRequestWitness> {
+        let witness = self.friend_request_roster.as_ref()?.witness(target)?;
+        (self.friend_request_login_current(witness)
+            && witness.matches_relation(self.friends.get(&target).copied())).then_some(witness)
+    }
+
+    pub fn friend_request_roster_ready(&self) -> bool {
+        self.online() && self.phase == Phase::LoggedIn && self.account != "demo"
+            && self.friend_request_epoch == Some((self.steam_id, self.launch_epoch))
+            && self.friend_request_roster.is_some()
     }
 
     // Current authenticated catalogue readout, separate from the display list.
