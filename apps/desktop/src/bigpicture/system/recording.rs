@@ -657,6 +657,114 @@ pub(crate) enum RecordingState {
     },
 }
 
+
+/// Fixed product copy for the recording/replay status surface. Only these
+/// known reasons can become translation keys. Backend diagnostics and path
+/// text stay in the original receipt/state; they never reach the main view.
+const CAPTURE_STATUS_KEYS: &[&str] = &[
+    "Approved game recording backend is unavailable",
+    "Game audio authorization unavailable",
+    "Game audio recording failed",
+    "No first approved recording frame",
+    "Recording source unavailable",
+    "Recording storage limit reached",
+    "Replay capture ended unsuccessfully",
+    "Replay has no live frame timeline yet",
+    "Replay source crossed suspend or wake generation",
+    "Replay stopped: storage quota or segment integrity error",
+    "Unable to start replay capture worker",
+    "Unable to start replay stop worker",
+    // Existing explicit capability, permission, storage and save classes.
+    "Checking recording support",
+    "Recording backend unavailable on this device",
+    "A portal-selected screen is required",
+    "Recording unavailable: GStreamer pipewiresrc plugin not installed",
+    "Recording unavailable: compositor lacks Wayland screencopy & pipewiresrc",
+    "Recording process exited unexpectedly",
+    "Recording authorization cancelled or expired",
+    "Recording scope changed or expired",
+    "No authorized game recording session",
+    "Recording requires confirmation of the currently running game and exclusive output",
+    "Recording is busy",
+    "Enable recording in Settings first",
+    "Enable background recording in Settings first",
+    "Stop background recording first",
+    "Stop the manual recording first",
+    "Recording encoder unavailable",
+    "Replay buffer requires ffmpeg for bounded segments",
+    "No replay segments have been recorded yet",
+    "Local recording directory is unavailable",
+    "Recording directory changed",
+    "Unsafe recordings directory",
+    "Recording destination volume is full",
+    "Recording destination filesystem quota exceeded",
+    "Recording storage limit reached; review saved recordings in Media.",
+    "Recording writeback failed",
+    "Recording export failed",
+    "Clip export requires ffmpeg",
+    "FFmpeg could not export the clip",
+    "Clip source changed before export",
+    "Clip source changed during export",
+    "Could not publish clip without overwriting media",
+    "Recording save not confirmed",
+    "Replay capture stopped unexpectedly",
+    "Recording state changed",
+];
+
+#[derive(Clone, Copy)]
+enum CaptureStatusKind { Unavailable, SaveFailure, ReplayFailure }
+
+fn capture_reason_key(reason: &str, kind: CaptureStatusKind) -> &'static str {
+    if let Some(&key) = CAPTURE_STATUS_KEYS.iter().find(|&&key| key == reason) {
+        return key;
+    }
+    // These are exact, stable legacy internal reasons, not user data.
+    match reason {
+        "Recording authorization expired" => return "Recording authorization cancelled or expired",
+        "Waiting for the approved game stream" => return "No first approved recording frame",
+        "Recording requires the approved Sway game stream" => return "Approved game recording backend is unavailable",
+        "Replay start cancelled" => return "Recording state changed",
+        "Recording produced no video data" => return "Recording save not confirmed",
+        _ => {}
+    }
+    // Some original state constructors already localized a fixed capability
+    // reason at creation time. Recognize ONLY immutable catalog matches, even
+    // across a language switch; never reuse the incoming text as a key.
+    // If two known keys translate identically, do not guess their meaning.
+    let mut matched = None;
+    for &key in CAPTURE_STATUS_KEYS {
+        if i18n::Lang::ALL.into_iter().any(|lang| i18n::tr_for_language(lang, key) == reason) {
+            if matched.is_some_and(|previous| previous != key) {
+                matched = None;
+                break;
+            }
+            matched = Some(key);
+        }
+    }
+    matched.unwrap_or(match kind {
+        CaptureStatusKind::Unavailable => "Recording source unavailable",
+        CaptureStatusKind::SaveFailure => "Recording save not confirmed",
+        CaptureStatusKind::ReplayFailure => "Replay capture ended unsuccessfully",
+    })
+}
+
+fn capture_reason_for_language(reason: &str, kind: CaptureStatusKind, lang: i18n::Lang) -> &'static str {
+    i18n::tr_for_language(lang, capture_reason_key(reason, kind))
+}
+
+pub(crate) fn capture_unavailable_label(reason: &str) -> &'static str {
+    capture_reason_for_language(reason, CaptureStatusKind::Unavailable, i18n::language())
+}
+
+fn recording_state_label(state: &RecordingState, lang: i18n::Lang) -> &'static str {
+    match state {
+        RecordingState::Recording { .. } => i18n::tr_for_language(lang, "Recording"),
+        RecordingState::Saving => i18n::tr_for_language(lang, "Saving"),
+        RecordingState::Idle => i18n::tr_for_language(lang, "Idle"),
+        RecordingState::Unavailable { reason } => capture_reason_for_language(reason, CaptureStatusKind::Unavailable, lang),
+    }
+}
+
 /// Current backend evidence, not a new entitlement to record or publish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecordingReadbackPhase {
@@ -4253,13 +4361,11 @@ impl RecordingManager {
         self.sync_async_state();
         let state = self.state();
         let info = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-        let mut lines = vec![match state {
-            RecordingState::Recording { .. } => i18n::t!("Recording").to_string(),
-            RecordingState::Saving => i18n::t!("Saving").to_string(),
-            RecordingState::Idle => i18n::t!("Idle").to_string(),
-            RecordingState::Unavailable { reason } => reason.to_string(),
-        }];
-        if let Some(err) = info.last_error { lines.push(err.to_string()); }
+        let lang = i18n::language();
+        let mut lines = vec![recording_state_label(&state, lang).to_owned()];
+        if let Some(err) = info.last_error {
+            lines.push(capture_reason_for_language(err, CaptureStatusKind::SaveFailure, lang).to_owned());
+        }
         if self.config.mode == RecordingMode::Background {
             if !self.background_armed { lines.push(i18n::t!("Background recording is not active in this session").to_string()); }
             #[cfg(target_os = "linux")]
@@ -4272,7 +4378,7 @@ impl RecordingManager {
                 }
             }
             if let Some(issue) = self.ring_issue.as_ref().filter(|issue| self.running_scope().as_ref() == Some(&issue.scope)) {
-                lines.push(issue.reason.to_string());
+                lines.push(capture_reason_for_language(issue.reason, CaptureStatusKind::ReplayFailure, lang).to_owned());
             }
             #[cfg(target_os = "linux")]
             if let Some(ring) = self.ring.as_mut() {
@@ -8043,7 +8149,9 @@ mod tests {
             BackendCaps::default());
         { let mut s = mgr.async_save.lock().unwrap(); s.last_error = Some("export failed");
           s.pending_delivery.push_back(RecordingSaveReceipt { job_id: 1, requested_app_id: None, expected_path: None, result: Err("export failed"),scope:None,duration_ms:None,recovery_path:None }); }
-        assert!(mgr.display_status().contains("export failed"));
+        let shown = mgr.display_status();
+        assert!(shown.contains(i18n::t!("Recording save not confirmed")));
+        assert!(!shown.contains("export failed")); // raw diagnostic stays with the receipt
         assert_eq!(mgr.take_completed_save(), Some(Err("export failed")));
     }
 
@@ -8761,6 +8869,64 @@ mod tests {
             assert!(validate_trim_source(root, &source).is_err());
         }
         assert!(!is_supported_clip_extension(Path::new("clip.ts")), "do not broaden quota pruning");
+    }
+
+
+    #[test]
+    fn w52_capture_status_local_fixed_reasons_and_private_unknown_are_separate() {
+        let expected = [
+            "Approved game recording backend is unavailable",
+            "Game audio authorization unavailable",
+            "Game audio recording failed",
+            "No first approved recording frame",
+            "Recording source unavailable",
+            "Recording storage limit reached",
+            "Replay capture ended unsuccessfully",
+            "Replay has no live frame timeline yet",
+            "Replay source crossed suspend or wake generation",
+            "Replay stopped: storage quota or segment integrity error",
+            "Unable to start replay capture worker",
+            "Unable to start replay stop worker",
+        ];
+        for lang in i18n::Lang::ALL {
+            for key in expected {
+                for kind in [CaptureStatusKind::Unavailable, CaptureStatusKind::SaveFailure, CaptureStatusKind::ReplayFailure] {
+                    assert_eq!(capture_reason_key(key, kind), key);
+                    let shown = capture_reason_for_language(key, kind, lang);
+                    assert_eq!(shown, i18n::tr_for_language(lang, key));
+                    if lang != i18n::Lang::English { assert_ne!(shown, key, "missing signed translation: {key}"); }
+                }
+                let state = RecordingState::Unavailable { reason: key };
+                let before = state.clone();
+                assert_eq!(recording_state_label(&state, lang), i18n::tr_for_language(lang, key));
+                assert_eq!(state, before);
+            }
+            // Unknown backend diagnostic containing a known phrase remains
+            // unknown; neither the path nor the raw remainder is UI copy.
+            let private = "Recording storage limit reached: fixture/private/account/path";
+            for (kind, key) in [
+                (CaptureStatusKind::Unavailable, "Recording source unavailable"),
+                (CaptureStatusKind::SaveFailure, "Recording save not confirmed"),
+                (CaptureStatusKind::ReplayFailure, "Replay capture ended unsuccessfully"),
+            ] {
+                let shown = capture_reason_for_language(private, kind, lang);
+                assert_eq!(shown, i18n::tr_for_language(lang, key));
+                assert!(!shown.contains("fixture/private"));
+            }
+            let already_localized = i18n::tr_for_language(i18n::Lang::Spanish, "Checking recording support");
+            assert_eq!(capture_reason_for_language(already_localized, CaptureStatusKind::Unavailable, lang),
+                i18n::tr_for_language(lang, "Checking recording support"));
+            assert_eq!(capture_reason_for_language("Recording authorization expired", CaptureStatusKind::Unavailable, lang),
+                i18n::tr_for_language(lang, "Recording authorization cancelled or expired"));
+            assert_eq!(capture_reason_for_language("Waiting for the approved game stream", CaptureStatusKind::Unavailable, lang),
+                i18n::tr_for_language(lang, "No first approved recording frame"));
+            for (state, key) in [(RecordingState::Idle, "Idle"), (RecordingState::Saving, "Saving"),
+                (RecordingState::Recording { started_unix_secs: 12, app_id: Some(5) }, "Recording")] {
+                let before = state.clone();
+                assert_eq!(recording_state_label(&state, lang), i18n::tr_for_language(lang, key));
+                assert_eq!(state, before);
+            }
+        }
     }
 
     #[test]

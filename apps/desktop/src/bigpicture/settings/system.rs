@@ -6292,7 +6292,16 @@ fn recording_mode_feedback(
     display_status: impl FnOnce() -> String,
 ) -> Option<String> {
     match result {
-        Err(e) => Some(e.to_string()),
+        Err(e) => {
+            // The error kind is diagnostic; never put arbitrary IO/path
+            // text in a user-facing translated configuration notice.
+            tracing::warn!(kind = ?e.kind(), "Recording preference write failed");
+            Some(match e.kind() {
+                std::io::ErrorKind::StorageFull => t!("Recording destination volume is full"),
+                std::io::ErrorKind::QuotaExceeded => t!("Recording destination filesystem quota exceeded"),
+                _ => t!("Could not save settings."),
+            }.to_owned())
+        }
         Ok(()) if mode == recording::RecordingMode::Off => None,
         Ok(()) => Some(display_status()),
     }
@@ -10422,8 +10431,16 @@ mod wave8_settings_tests {
         for mode in [Manual, Background] {
             assert_eq!(recording_mode_feedback(mode, Ok(()), || "active".into()).as_deref(), Some("active"));
         }
-        let err = std::io::Error::other("write failed");
-        assert_eq!(recording_mode_feedback(Off, Err(err), || unreachable!()).as_deref(), Some("write failed"));
+        let err = std::io::Error::other("write failed: fixture/private/path");
+        let shown = recording_mode_feedback(Off, Err(err), || unreachable!()).unwrap();
+        assert_eq!(shown, t!("Could not save settings."));
+        assert!(!shown.contains("fixture/private"));
+        for (kind, expected) in [
+            (std::io::ErrorKind::StorageFull, t!("Recording destination volume is full")),
+            (std::io::ErrorKind::QuotaExceeded, t!("Recording destination filesystem quota exceeded")),
+        ] {
+            assert_eq!(recording_mode_feedback(Off, Err(kind.into()), || unreachable!()).as_deref(), Some(expected));
+        }
     }
 
     #[test]
