@@ -2241,17 +2241,31 @@ impl NativeReplayView {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ScreenshotNoticeScope {
+// A native request uses the producer's actual nonzero serial. Older named
+// workers have already passed receipt-log deduplication; an anonymous renderer
+// acknowledgement has no stable identity and retains the legacy coalescing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ScreenshotNoticeReceipt {
+    Ticket(std::num::NonZeroU64),
+    AdmittedNamed,
+    Anonymous,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScreenshotNoticeScope {
     owner: model::SteamId,
     app: model::AppId,
     epoch: u64,
+    login_generation: u64,
     launch: std::time::Instant,
+    receipt: ScreenshotNoticeReceipt,
 }
 
 impl ScreenshotNoticeScope {
-    fn remains_current(self, state: &client::State, game: Option<(model::AppId, std::time::Instant)>) -> bool {
+    fn remains_current(self, state: &client::State, game: Option<(model::AppId, std::time::Instant)>,
+        login_generation: u64) -> bool {
         notification_owner(state) == Some(self.owner) && state.launch_epoch == self.epoch
+            && login_generation == self.login_generation
             && state.launching.is_none()
             && ((game == Some((self.app, self.launch)) && state.playing == Some(self.app))
                 || (game.is_none() && state.playing.is_none()))
@@ -2635,6 +2649,23 @@ impl Toast {
         self.is_screenshot() || matches!(self.kind, ToastKind::Feedback | ToastKind::ReplayFeedback(_))
     }
 
+    pub(crate) fn screenshot_feedback_key(&self) -> Option<ScreenshotNoticeScope> {
+        match self.kind {
+            ToastKind::ScopedScreenshotSaved(scope)
+                if matches!(scope.receipt, ScreenshotNoticeReceipt::Ticket(_)) => Some(scope),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_admitted_named_screenshot(&self) -> bool {
+        matches!(self.kind, ToastKind::ScopedScreenshotSaved(scope)
+            if scope.receipt == ScreenshotNoticeReceipt::AdmittedNamed)
+    }
+
+    pub(crate) fn is_download_complete(&self) -> bool {
+        matches!(self.kind, ToastKind::DownloadComplete)
+    }
+
     pub(crate) fn replay_feedback_key(&self) -> Option<ReplayFeedbackKey> {
         match self.kind {
             ToastKind::ReplayFeedback(key) => Some(key),
@@ -2676,6 +2707,20 @@ impl Toast {
     #[cfg(test)]
     pub(crate) fn saved_screenshot_for_test(title: &str, body: &str, until: f64) -> Self {
         Self { kind: ToastKind::Screenshot { saved: true }, title: title.into(), body: body.into(), until }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scoped_screenshot_for_test(owner: model::SteamId, epoch: u64,
+        login_generation: u64, launch: std::time::Instant, receipt: ScreenshotNoticeReceipt,
+        title: &str, body: &str, until: f64) -> Self {
+        Self { kind: ToastKind::ScopedScreenshotSaved(ScreenshotNoticeScope {
+            owner, app: 12, epoch, login_generation, launch, receipt,
+        }), title: title.into(), body: body.into(), until }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn download_complete_for_test(title: &str, body: &str, until: f64) -> Self {
+        Self { kind: ToastKind::DownloadComplete, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
@@ -3524,7 +3569,8 @@ mod popup_policy_tests {
         let global = make_policy(None);
         let replay = ToastKind::ReplayFeedback(ReplayFeedbackKey::new(7, 12, 1, 1, 9));
         let launch = std::time::Instant::now();
-        let scope = ScreenshotNoticeScope { owner: 7, app: 12, epoch: 1, launch };
+        let scope = ScreenshotNoticeScope { owner: 7, app: 12, epoch: 1, login_generation: 4, launch,
+            receipt: super::ScreenshotNoticeReceipt::Ticket(std::num::NonZeroU64::new(1).unwrap()) };
         let capture = ToastKind::ScopedScreenshotSaved(scope);
         for unscoped in [ToastKind::DownloadComplete, ToastKind::Chat,
             ToastKind::Screenshot { saved: true }, ToastKind::Steam(13, 1)]
@@ -3552,19 +3598,21 @@ mod popup_policy_tests {
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 1 });
         state.playing = Some(12);
-        assert!(scope.remains_current(&state, Some((12, launch))));
-        assert!(!scope.remains_current(&state, None));
-        assert!(!scope.remains_current(&state, Some((12, launch + std::time::Duration::from_millis(1)))));
+        assert!(scope.remains_current(&state, Some((12, launch)), 4));
+        // A same-owner relogin can retire the receipt even before game/epoch changes.
+        assert!(!scope.remains_current(&state, Some((12, launch)), 5));
+        assert!(!scope.remains_current(&state, None, 4));
+        assert!(!scope.remains_current(&state, Some((12, launch + std::time::Duration::from_millis(1))), 4));
         state.playing = Some(13);
-        assert!(!scope.remains_current(&state, Some((12, launch))));
+        assert!(!scope.remains_current(&state, Some((12, launch)), 4));
         state.playing = None;
-        assert!(!scope.remains_current(&state, Some((12, launch))));
-        assert!(scope.remains_current(&state, None));
+        assert!(!scope.remains_current(&state, Some((12, launch)), 4));
+        assert!(scope.remains_current(&state, None, 4));
         state.launching = Some(12);
-        assert!(!scope.remains_current(&state, None));
+        assert!(!scope.remains_current(&state, None, 4));
         state.launching = None;
         state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture".into() });
-        assert!(!scope.remains_current(&state, None));
+        assert!(!scope.remains_current(&state, None, 4));
     }
 
     #[test]
@@ -5880,7 +5928,8 @@ impl SteamApp {
     // The overlay already verified an exact owner, app, launch and active/ended receipt.
     // Launcher-only screenshots stay on the unscoped route.
     pub(crate) fn toast_verified_screenshot(
-        &mut self, now: f64, app: model::AppId, launch: std::time::Instant, detail: &str,
+        &mut self, now: f64, app: model::AppId, launch: std::time::Instant,
+        receipt: ScreenshotNoticeReceipt, detail: &str,
     ) {
         if !self.screenshot_feedback_allowed() { return; }
         let Some(owner) = notification_owner(&self.state) else { return; };
@@ -5888,8 +5937,15 @@ impl SteamApp {
             self.toast_screenshot_result(now, true, detail);
             return;
         }
-        let proof = ScreenshotNoticeScope { owner, app, epoch: self.state.launch_epoch, launch };
-        if !proof.remains_current(&self.state, self.overlay.game) { return; }
+        let login_generation = self.qam_identity_epochs().0;
+        let proof = ScreenshotNoticeScope { owner, app, epoch: self.state.launch_epoch,
+            login_generation, launch, receipt };
+        if !proof.remains_current(&self.state, self.overlay.game, login_generation) { return; }
+        // A repeated admitted native ticket cannot extend a visible notice or
+        // replay its sound. Upstream one-shot/receipt gates remain authoritative
+        // for replays after expiry, including sound-only notices.
+        if matches!(receipt, ScreenshotNoticeReceipt::Ticket(_)) && self.toasts.iter()
+            .any(|toast| toast.screenshot_feedback_key() == Some(proof)) { return; }
         let global = self.refresh_popups();
         let policy = self.live_event_popup_policy(Some(app), global);
         let body = if policy.hide_chat_previews { "" } else { detail };
@@ -6100,7 +6156,7 @@ impl SteamApp {
         let now = std::time::Instant::now();
         self.toasts.retain(|toast| match toast.kind {
             ToastKind::FriendPresence(notice) => presence.keeps_visible(state, notice),
-            ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game),
+            ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game, login),
             ToastKind::Controller(notice) => controller.is_some_and(|observer| observer.keeps_notice(notice, now)),
             _ => true,
         });

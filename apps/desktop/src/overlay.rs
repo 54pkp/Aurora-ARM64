@@ -2134,7 +2134,7 @@ pub struct Overlay {
     /// Steam Game Recording compact `#AppOverlay_GR` toolbar state (Contract B6).
     recording_toolbar_open: bool,
     /// Last rendered in-game toast signature, used to wake `ingame::Session` when toasts change.
-    last_toast_sig: Vec<(String, String, u64)>,
+    last_toast_sig: Vec<(String, String, u64, bool)>,
     last_achievement_visible: bool,
     achievement_cues: AchievementCueGate,
     hud_quiet: HudQuiet,
@@ -3696,7 +3696,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                 // For an Odin game-only save, Media auto-open is a separate
                 // preference from announcing this worker's terminal success.
                 // The original launch lease still owns both decisions.
-                let native_late_saved = matches!(source, ShotOrigin::NativeGameFrame) && late.notify;
+                let native_late_saved = matches!(source, ShotOrigin::NativeGameFrame { .. }) && late.notify;
                 // Post-game management has its own opt-in lease; it must not
                 // repopulate the retired in-game receipt log. A known duplicate
                 // named success must not replay a toast or overwrite newer feedback.
@@ -3713,7 +3713,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                     app.bigpicture.open_post_game_screenshots(origin_app, now);
                 }
                 app.overlay.screenshots_dirty |= current;
-                let source = if current {
+                let detail = if current {
                     String::new()
                 } else if origin_app == 0 {
                     t!("Big Picture").into()
@@ -3721,7 +3721,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
                 if newly_saved || late.open_gallery || native_late_saved {
-                    present_saved_screenshot(app, key, now, &source);
+                    present_saved_screenshot(app, key, source, now, &detail);
                 }
             }
             Err(e) => {
@@ -4088,11 +4088,29 @@ fn play_local_achievement_sound(app: &SteamApp) {
 }
 
 // Only a completed, owner/launch-validated screenshot receipt reaches this function.
-fn present_saved_screenshot(app: &mut SteamApp, key: screenshot_receipts::CaptureKey, now: f64, source: &str) {
+fn present_saved_screenshot(app: &mut SteamApp, key: screenshot_receipts::CaptureKey,
+    origin: ShotOrigin, now: f64, detail: &str) {
+    use crate::app::ScreenshotNoticeReceipt;
     if key.game == 0 {
-        app.toast_screenshot_result(now, true, source);
+        app.toast_screenshot_result(now, true, detail);
     } else if let Some(launch) = key.launch {
-        app.toast_verified_screenshot(now, key.game, launch, source);
+        let receipt = match origin {
+            ShotOrigin::NativeGameFrame { ticket } | ShotOrigin::PublicPerformanceHud { ticket, .. } => {
+                // Carry the real request serial through the same save worker.
+                // Completion is not a new ticket and never authenticates a
+                // different account/login, even after a permitted game exit.
+                let identity = ticket.identity;
+                if identity.owner != app.state.steam_id || identity.app != key.game
+                    || identity.login != app.state.launch_epoch
+                    || identity.login_generation != app.qam_identity_epochs().0
+                { return; }
+                let Some(serial) = std::num::NonZeroU64::new(ticket.request_id()) else { return; };
+                ScreenshotNoticeReceipt::Ticket(serial)
+            }
+            ShotOrigin::RendererFrame | ShotOrigin::ComposedOutput => ScreenshotNoticeReceipt::AdmittedNamed,
+            ShotOrigin::RendererReceipt => ScreenshotNoticeReceipt::Anonymous,
+        };
+        app.toast_verified_screenshot(now, key.game, launch, receipt, detail);
     }
 }
 
@@ -4144,7 +4162,7 @@ fn deliver_capture_owned(
                 app.overlay.post_game_shots.record(origin_app, account_id, since);
             }
             app.overlay.last_shot_origin = Some((key, ShotOrigin::RendererReceipt));
-            present_saved_screenshot(app, key, now, "");
+            present_saved_screenshot(app, key, ShotOrigin::RendererReceipt, now, "");
         } else {
             #[cfg(target_os = "linux")]
             let fell_back = spawn_wayland_screenshot_capture(app, ctx, origin_app);
@@ -4649,7 +4667,7 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
     let wake = LinuxWake::new(ctx);
     let (job, tx) = screenshot_receipts::CaptureWorker::new(key, now);
     let deadline = job.deadline;
-    app.overlay.screenshot_saves.push((job, ShotOrigin::NativeGameFrame));
+    app.overlay.screenshot_saves.push((job, ShotOrigin::NativeGameFrame { ticket }));
     ctx.request_repaint_after_for(shot_route::ROOT_TICK, egui::ViewportId::ROOT);
     app._rt.spawn_blocking(move || {
         let allowed = || !tx.is_closed() && Instant::now() < deadline
@@ -4964,17 +4982,22 @@ fn hud_candidates<'a>(view: HudView<'a>, feedback_only: bool) -> impl Iterator<I
 }
 
 fn hud_copy(toast: &crate::app::Toast, hide_chat_previews: bool) -> (String, String) {
+    if toast.is_download_complete() && hide_chat_previews {
+        // The completion itself is public feedback, not a friend preview.
+        // Never send the game title or any old subtitle under privacy.
+        return (t!("Download complete").into(), String::new());
+    }
     // Typed chat (including Steam kind 13) is redacted before the renderer
     // receives it. The title guard also covers legacy feedback-style previews.
     let (title, body) = toast.display_parts(hide_chat_previews);
     achievement_notifications::format_hud_toast(&title, &body, hide_chat_previews)
 }
 
-fn overlay_toast_signature(toasts: HudView<'_>, hide_chat_previews: bool, feedback_only: bool) -> Vec<(String, String, u64)> {
+fn overlay_toast_signature(toasts: HudView<'_>, hide_chat_previews: bool, feedback_only: bool) -> Vec<(String, String, u64, bool)> {
     hud_candidates(toasts, feedback_only)
         .map(|toast| {
             let (title, body) = hud_copy(toast, hide_chat_previews);
-            (title, body, toast.until.to_bits())
+            (title, body, toast.until.to_bits(), toast.is_download_complete())
         })
         .collect()
 }
@@ -7348,7 +7371,8 @@ fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 /// that the renderer excluded every UI layer. Never show source from a prior launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShotOrigin {
-    RendererReceipt, RendererFrame, ComposedOutput, NativeGameFrame,
+    RendererReceipt, RendererFrame, ComposedOutput,
+    NativeGameFrame { ticket: shot_route::Ticket },
     PublicPerformanceHud { ticket: shot_route::Ticket, proof: shot_route::PublicProof },
 }
 
@@ -7358,7 +7382,7 @@ impl ShotOrigin {
     fn label(self) -> &'static str {
         match self {
             Self::ComposedOutput => t!("Display capture: visible interface elements may be included."),
-            Self::NativeGameFrame => t!("Game-only screenshot."),
+            Self::NativeGameFrame { .. } => t!("Game-only screenshot."),
             Self::PublicPerformanceHud { .. } => t!("Game frame with public performance overlay."),
             Self::RendererFrame => t!("Game renderer frame: overlay inclusion was not reported."),
             Self::RendererReceipt => t!("Game renderer confirmed a save; included layers were not reported."),
@@ -7917,12 +7941,14 @@ fn steam_hud_toast_spec(
 ) -> Option<crate::bigpicture::steam_skin_overlay::SteamToastSpec> {
     use crate::bigpicture::steam_skin_overlay::{SteamToastKind, SteamToastSpec};
     let elapsed_ms = hud_elapsed_ms(toast.until, main_now)?;
-    let is_feedback = toast.is_feedback();
+    // Download completion is a non-social card, but remains routine for
+    // all admission, quiet-mode and priority/budget decisions.
+    let non_social = toast.is_feedback() || toast.is_download_complete();
     let (title, body) = hud_copy(toast, hide_chat_previews);
     if title.is_empty() && body.is_empty() {
         return None;
     }
-    let (kind, hide_preview) = if is_feedback {
+    let (kind, hide_preview) = if non_social {
         (
             SteamToastKind::SystemFeedback {
                 title,
@@ -9164,11 +9190,11 @@ mod overlay_page_tests {
         let mut cards = vec![Toast::feedback_for_test("Receipt", "ok", 105.0)];
         for _ in 0..4 { cards.push(Toast::chat_for_test("private name", "secret body", 105.0)); }
         assert_eq!(overlay_toast_signature(HudQuiet::default().allowed(&cards), true, true),
-            vec![("Receipt".to_string(), "ok".to_string(), 105.0_f64.to_bits())]);
+            vec![("Receipt".to_string(), "ok".to_string(), 105.0_f64.to_bits(), false)]);
         let previews = overlay_toast_signature(HudQuiet::default().allowed(&cards), true, false);
         assert_eq!(previews.len(), 3);
         assert_eq!((&previews[0].0, &previews[0].1), (&"Receipt".to_string(), &"ok".to_string()));
-        assert!(previews[1..].iter().all(|(title, body, _)| !title.contains("private name") && body.is_empty()));
+        assert!(previews[1..].iter().all(|(title, body, _, _)| !title.contains("private name") && body.is_empty()));
         assert!(overlay_toast_signature(HudQuiet::default().allowed(&cards[1..]), false, true).is_empty());
         let legacy = Toast::feedback_for_test("New message", "secret body", 105.0);
         assert!(hud_copy(&legacy, true).1.is_empty());
@@ -9252,6 +9278,42 @@ mod overlay_page_tests {
         assert_eq!(chat_body, i18n::t!("Notification content hidden"));
         assert!(!chat_title.contains("Alice_Secret"));
         assert!(!chat_body.contains("Secret message"));
+    }
+
+    #[test]
+    fn w52_download_complete_hud_has_non_social_copy_and_original_routine_gate() {
+        use crate::app::Toast;
+        use crate::bigpicture::steam_skin_overlay::SteamToastKind;
+        let download = Toast::download_complete_for_test("fixture game is ready to play", "fixture detail", 105.0);
+        let friend = Toast::chat_for_test("fixture friend", "fixture chat", 105.0);
+        assert!(!download.is_feedback());
+        for privacy in [false, true] {
+            let spec = steam_hud_toast_spec(&download, privacy, 101.0).unwrap();
+            assert!(matches!(spec.kind, SteamToastKind::SystemFeedback { .. }));
+            let (tag, title, body) = spec.resolved_copy();
+            assert_eq!(tag, t!("Notifications"));
+            assert_ne!(tag, t!("Friends"));
+            if privacy {
+                assert_eq!(title, t!("Download complete"));
+                assert!(body.is_empty());
+            } else {
+                assert_eq!(title, "fixture game is ready to play");
+                assert_eq!(body, "fixture detail");
+            }
+            let friend_spec = steam_hud_toast_spec(&friend, privacy, 101.0).unwrap();
+            assert!(matches!(friend_spec.kind, SteamToastKind::FriendStatus { .. }));
+            assert_eq!(friend_spec.resolved_copy().0, t!("Friends"));
+        }
+        let same_words = Toast::chat_for_test("fixture game is ready to play", "fixture detail", 105.0);
+        let quiet = HudQuiet::default();
+        assert_ne!(overlay_toast_signature(quiet.allowed(std::slice::from_ref(&download)), false, false),
+            overlay_toast_signature(quiet.allowed(std::slice::from_ref(&same_words)), false, false));
+        let hidden = overlay_toast_signature(quiet.allowed(std::slice::from_ref(&download)), true, false);
+        assert_eq!(hidden, vec![(t!("Download complete").to_owned(), String::new(), 105.0_f64.to_bits(), true)]);
+        let queue = [download, friend];
+        assert_eq!(hud_candidates(quiet.allowed(&queue), false).count(), 2);
+        assert!(hud_candidates(quiet.allowed(&queue), true).next().is_none());
+        assert!(hud_candidates(HudQuiet { muted: true, ..HudQuiet::default() }.allowed(&queue), false).next().is_none());
     }
 
     #[test]
