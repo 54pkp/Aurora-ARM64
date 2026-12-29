@@ -15,7 +15,7 @@ use ui::{icons, widgets as w};
 use super::super::focus::{Focus, Place};
 use super::super::paint;
 use super::super::steam_skin::{SpPalette, SpTypography};
-use super::super::system::net_diag::{EthernetReadback, EthernetStatus};
+use super::super::system::net_diag::{EthernetReadback, EthernetStatus, WifiLinkRates};
 use super::super::steam_ui::{primitives, settings_paint};
 use super::INTERNET;
 
@@ -330,11 +330,42 @@ fn link_rate_text(kbps: Option<u64>) -> Option<String> {
     }
 }
 
-fn wifi_rate_readout(input: &CachedNetwork<'_>, kbps: Option<u64>) -> Readout {
-    // The presentation never resurrects a cached rate on disconnect, an
-    // operation in flight, a mismatched association or an expired receipt.
-    let rate = current_routes(input).and(kbps);
-    route_readout(t!("Wi-Fi"), "wifi-rate", t!("Link speed"), link_rate_text(rate).as_deref())
+fn wifi_direction_labels(lang: i18n::Lang) -> (&'static str, &'static str) {
+    use i18n::Lang::*;
+    match lang {
+        English => ("Transmit", "Receive"),
+        SimplifiedChinese => ("发送", "接收"),
+        Russian => ("Передача", "Приём"),
+        French => ("Émission", "Réception"),
+        Spanish => ("Envío", "Recepción"),
+    }
+}
+
+fn wifi_rate_readout(
+    input: &CachedNetwork<'_>,
+    kbps: Option<u64>,
+    directional: Option<WifiLinkRates>,
+) -> Readout {
+    // Keep one stable read-only focus/row; do not resurrect data on a
+    // disconnect, operation in flight, changed association or stale receipt.
+    let value = current_routes(input).and_then(|_| {
+        let legacy = link_rate_text(kbps);
+        let directional = directional.unwrap_or_default();
+        let (tx_label, rx_label) = wifi_direction_labels(i18n::language());
+        let tx = link_rate_text(directional.tx_kbps).map(|rate| format!("{tx_label}: {rate}"));
+        let rx = link_rate_text(directional.rx_kbps).map(|rate| format!("{rx_label}: {rate}"));
+        match (tx, rx, legacy) {
+            (Some(tx), Some(rx), _) => Some(format!("{tx} · {rx}")),
+            (Some(value), None, Some(legacy)) | (None, Some(value), Some(legacy)) => {
+                // The scalar has no proved direction. Keep it separately
+                // under the existing link-speed label, never put it in RX/TX.
+                Some(format!("{legacy} · {value}"))
+            }
+            (Some(value), None, None) | (None, Some(value), None) => Some(value),
+            (None, None, legacy) => legacy,
+        }
+    });
+    route_readout(t!("Wi-Fi"), "wifi-rate", t!("Link speed"), value.as_deref())
 }
 
 fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
@@ -662,7 +693,7 @@ pub(super) fn draw_with_ipv6(
 ) -> BodyResult {
     draw_with_default_route_interfaces(
         ui, focus, clip, span, start_y, scale, active, place,
-        snapshot, ipv6, ethernet, wifi_rate_kbps, None,
+        snapshot, ipv6, ethernet, wifi_rate_kbps, None, None,
     )
 }
 
@@ -680,6 +711,7 @@ pub(super) fn draw_with_default_route_interfaces(
     ipv6: Option<CachedIpv6>,
     ethernet: Option<&EthernetReadback>,
     wifi_rate_kbps: Option<u64>,
+    wifi_directional_rates: Option<WifiLinkRates>,
     default_interfaces: Option<[Option<&str>; 2]>,
 ) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
@@ -709,7 +741,8 @@ pub(super) fn draw_with_default_route_interfaces(
     let [status, ssid, ipv4, gateway, dns, clock] = project(snapshot);
     let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
     for readout in [status, ssid, ipv4, gateway].into_iter()
-        .chain(extended.into_iter().flatten()).chain([dns, wifi_rate_readout(snapshot, wifi_rate_kbps)])
+        .chain(extended.into_iter().flatten())
+        .chain([dns, wifi_rate_readout(snapshot, wifi_rate_kbps, wifi_directional_rates)])
         .chain(ethernet.into_iter().flat_map(ethernet_readouts))
         .chain(default_interfaces.into_iter().flat_map(default_route_readouts))
         .chain([clock])
@@ -1018,21 +1051,49 @@ mod tests {
     }
 
     #[test]
+    fn w52_wifi_link_detail_renders_only_fresh_proved_directions_and_keeps_the_row() {
+        let mut cached = fixture(&[]);
+        let legacy = Some(866_700);
+        let directional = WifiLinkRates { tx_kbps: Some(1_201_000), rx_kbps: Some(600_000) };
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let (tx, rx) = wifi_direction_labels(lang);
+                let both = wifi_rate_readout(&cached, legacy, Some(directional));
+                assert_eq!(both.key, "wifi-rate");
+                assert_eq!(both.value, format!("{tx}: 1201 Mbit/s · {rx}: 600 Mbit/s"));
+                let one = wifi_rate_readout(&cached, legacy,
+                    Some(WifiLinkRates { tx_kbps: None, ..directional }));
+                assert_eq!(one.key, both.key);
+                assert_eq!(one.value, format!("866.7 Mbit/s · {rx}: 600 Mbit/s"));
+                assert_eq!(wifi_rate_readout(&cached, legacy, Some(WifiLinkRates::default())).value,
+                    "866.7 Mbit/s");
+            });
+        }
+        cached.cache_unsettled = true;
+        let retired = wifi_rate_readout(&cached, legacy, Some(directional));
+        assert_eq!(retired.key, "wifi-rate");
+        assert_eq!(retired.value, t!("Unknown"));
+        cached.cache_unsettled = false;
+        cached.observed_ssid = Some("New station");
+        assert_eq!(wifi_rate_readout(&cached, legacy, Some(directional)).value, t!("Unknown"));
+    }
+
+    #[test]
     fn w52_link_rates_are_scoped_read_only_and_retire_without_stale_values() {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         let dns = Vec::new();
         let mut cached = fixture(&dns);
-        assert_eq!(wifi_rate_readout(&cached, Some(866_700)).value, "866.7 Mbit/s");
-        assert_eq!(wifi_rate_readout(&cached, Some(1)).value, "0.001 Mbit/s");
-        assert_eq!(wifi_rate_readout(&cached, None).value, t!("Unknown"));
+        assert_eq!(wifi_rate_readout(&cached, Some(866_700), None).value, "866.7 Mbit/s");
+        assert_eq!(wifi_rate_readout(&cached, Some(1), None).value, "0.001 Mbit/s");
+        assert_eq!(wifi_rate_readout(&cached, None, None).value, t!("Unknown"));
         cached.cache_active_ssid = Some("Other AP");
-        assert_eq!(wifi_rate_readout(&cached, Some(866_700)).value, t!("Unknown"));
+        assert_eq!(wifi_rate_readout(&cached, Some(866_700), None).value, t!("Unknown"));
         cached.cache_active_ssid = cached.observed_ssid;
         cached.address_receipt_current = false;
-        assert_eq!(wifi_rate_readout(&cached, Some(866_700)).value, t!("Unknown"));
+        assert_eq!(wifi_rate_readout(&cached, Some(866_700), None).value, t!("Unknown"));
         cached.address_receipt_current = true;
         cached.link = Link::Disconnected;
-        assert_eq!(wifi_rate_readout(&cached, Some(866_700)).value, t!("Unknown"));
+        assert_eq!(wifi_rate_readout(&cached, Some(866_700), None).value, t!("Unknown"));
         let wired = EthernetReadback {
             status: EthernetStatus::Connected,
             routes: Some(EthernetRoutes { link_rate_kbps: Some(2_500_000), ..Default::default() }),

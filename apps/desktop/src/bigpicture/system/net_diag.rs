@@ -399,6 +399,14 @@ pub(crate) struct SavedWifiNetwork {
     pub(crate) active: bool,
 }
 
+/// Independent local-station PHY rates (decimal kbit/s), not throughput,
+/// advertised AP caps or the single NetworkManager Bitrate observation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WifiLinkRates {
+    pub(crate) tx_kbps: Option<u64>,
+    pub(crate) rx_kbps: Option<u64>,
+}
+
 /// Active Wi-Fi interface IP/gateway/DNS details from `nmcli device show`.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -408,6 +416,9 @@ pub(crate) struct WifiConnectionDetail {
     pub(crate) ip4_address: String,
     pub(crate) gateway: String,
     pub(crate) dns: Vec<String>,
+    /// Only the scoped worker may populate this. The legacy nmcli parser,
+    /// profile/picker paths, and test defaults never supply directional rates.
+    pub(crate) directional_link_rates: Option<WifiLinkRates>,
 }
 
 /// Only the NetworkManager profile's declared proxy mode. Automatic is not
@@ -523,6 +534,7 @@ impl WifiRouteWitness {
     ) -> ScopedWifiReadback {
         // GENERAL.CONNECTION is a saved-profile alias, never a broadcast name.
         detail.ssid.clear();
+        detail.directional_link_rates = None;
         if self.ip4.is_none() {
             detail.ip4_address.clear();
         }
@@ -605,6 +617,14 @@ pub(super) fn decode_nm_object<'a>(raw: &'a str, prefix: &str) -> Option<Option<
     } else {
         nm_object_path(path, prefix).then_some(Some(path))
     }
+}
+
+/// The owner-bound AccessPoint.HwAddress D-Bus property. Kept on the
+/// worker only; not candidate selection by display name or scanned data.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn nm_station_peer(raw: &str) -> Option<&str> {
+    let value = raw.trim().strip_prefix("s \"")?.strip_suffix('"')?;
+    default_network_details::station_peer(value)
 }
 
 /// NetworkManager exposes Device.Wireless.Bitrate (kbit/s) and

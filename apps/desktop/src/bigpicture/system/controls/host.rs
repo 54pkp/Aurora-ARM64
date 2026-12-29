@@ -8,6 +8,7 @@ use super::super::audio_mixer::{
 };
 use super::super::net_diag::{
     self, WifiNetworkDetails, WifiSecurity, build_nmcli_add_profile_args, build_nmcli_connect_open_args,
+    WifiLinkRates, default_network_details::parse_station_rates,
     build_nmcli_delete_uuid_args, build_nmcli_disconnect_device_args, build_nmcli_saved_wifi_args,
     build_nmcli_up_uuid_args, build_nmcli_wifi_scan_args, extract_nmcli_added_uuid,
     format_nmcli_passwd_file, parse_nmcli_device_detail, parse_nmcli_saved_wifi,
@@ -198,6 +199,41 @@ fn resolve_tool_path(tool: &str) -> &str {
         "brightnessctl" => cached(&BRIGHTNESSCTL, "brightnessctl", "/usr/bin/brightnessctl"),
         other => other,
     }
+}
+
+/// A second local witness for the selected netdevice. The same display
+/// name after removal/rename does not identify the same kernel link.
+#[derive(Debug, PartialEq, Eq)]
+struct KernelLinkPort {
+    ifindex: u32,
+    address: Option<String>,
+    permanent_address: Option<String>,
+}
+
+fn kernel_link_port(raw: &str, device: &str) -> Option<KernelLinkPort> {
+    use serde_json::Value;
+    let rows = serde_json::from_str::<Vec<Value>>(raw).ok()?;
+    let [row] = rows.as_slice() else { return None };
+    if row["ifname"].as_str()? != device {
+        return None;
+    }
+    let ifindex = u32::try_from(row["ifindex"].as_u64()?).ok().filter(|index| *index != 0)?;
+    let flags = row["flags"].as_array()?;
+    for required in ["UP", "LOWER_UP"] {
+        if !flags.iter().any(|flag| flag.as_str() == Some(required)) {
+            return None;
+        }
+    }
+    // Link addresses stay on the worker and are useful corroboration,
+    // not labels or an excuse to match a different interface.
+    let address = |field: &str| -> Option<Option<String>> {
+        let Some(value) = row.get(field) else { return Some(None) };
+        let text = value.as_str()?;
+        (!text.is_empty() && text.len() <= 64 && text.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b':'))
+            .then(|| Some(text.to_ascii_lowercase()))
+    };
+    Some(KernelLinkPort { ifindex, address: address("address")?, permanent_address: address("permaddr")? })
 }
 
 #[derive(Debug, PartialEq)]
@@ -1699,17 +1735,49 @@ impl<E: Executor> Host<E> {
         kernel_default_route(&self.ip_route_observation(&route)?, ipv6)
     }
 
+    fn kernel_link_observation(&mut self, device: &str) -> Option<String> {
+        if !net_diag::is_valid_net_device(device) {
+            return None;
+        }
+        // Read only this exact selected port. Never broadcast, scan or probe
+        // a destination. Run through the same bounded executor as route reads.
+        self.ip_route_observation(&["-j", "link", "show", "dev", device])
+    }
+
+    fn read_kernel_link_port(&mut self, device: &str) -> Option<KernelLinkPort> {
+        kernel_link_port(&self.kernel_link_observation(device)?, device)
+    }
+
+    fn read_default_port(&mut self, ipv6: bool, closing: bool)
+        -> Option<(KernelDefaultRoute, KernelLinkPort)>
+    {
+        let route = self.read_kernel_default(ipv6, closing)?;
+        let port = self.read_kernel_link_port(&route.device)?;
+        Some((route, port))
+    }
+
     fn read_bound_default_interfaces(&mut self) -> [Option<String>; 2] {
-        let v4 = self.read_kernel_default(false, false);
-        let v6 = self.read_kernel_default(true, false);
-        // Bracket the two families in one bounded read. Each family must have
-        // its own repeatable witness; split defaults are not collapsed.
-        let v6_after = self.read_kernel_default(true, true);
-        let v4_after = self.read_kernel_default(false, true);
-        let keep = |before: Option<KernelDefaultRoute>, after: Option<KernelDefaultRoute>| {
-            before.filter(|candidate| after.as_ref() == Some(candidate)).map(|r| r.device)
+        let v4 = self.read_default_port(false, false);
+        let v6 = self.read_default_port(true, false);
+        // Bracket the two families in one bounded read. A disappeared or
+        // replaced port invalidates only its family; split defaults remain
+        // distinct and are display-only (never a speed-source selector).
+        let v6_after = self.read_default_port(true, true);
+        let v4_after = self.read_default_port(false, true);
+        type Witness = Option<(KernelDefaultRoute, KernelLinkPort)>;
+        let keep = |before: Witness, after: Witness| {
+            before.filter(|candidate| after.as_ref() == Some(candidate))
         };
-        [keep(v4, v4_after), keep(v6, v6_after)]
+        let (v4, v6) = (keep(v4, v4_after), keep(v6, v6_after));
+        if let (Some((r4, p4)), Some((r6, p6))) = (&v4, &v6)
+            && ((r4.device == r6.device) != (p4.ifindex == p6.ifindex)
+                || (p4.ifindex == p6.ifindex && p4 != p6))
+        {
+            // Same name with two ifindices or one ifindex renamed between
+            // family reads: there is no coherent joint observation.
+            return [None, None];
+        }
+        [v4.map(|(r, _)| r.device), v6.map(|(r, _)| r.device)]
     }
 
     fn read_bound_ethernet(&mut self) -> Option<net_diag::EthernetReadback> {
@@ -1792,6 +1860,71 @@ impl<E: Executor> Host<E> {
         Some(net_diag::WifiRouteWitness { ap, ip4, ip6, default4, default6, connectivity })
     }
 
+    /// Optional nl80211 station readback. An unavailable optional command
+    /// never becomes a fake directional sample. A positively observed
+    /// replacement retires this Wi-Fi group without touching wired/default
+    /// evidence. Call after proving the independent legacy sample so a
+    /// missing iw/driver feature cannot consume its proof budget.
+    fn read_wifi_station_rates(
+        &mut self,
+        owner: &str,
+        link: &net_diag::WifiLinkIdentity,
+        ap: &str,
+        identity_args: &[&str],
+    ) -> Result<Option<WifiLinkRates>, ()> {
+        let ap_iface = "org.freedesktop.NetworkManager.AccessPoint";
+        let Some(raw) = self.nm_wifi_properties(owner, ap, ap_iface, &["HwAddress"]) else {
+            return Ok(None);
+        };
+        let Some(peer) = net_diag::nm_station_peer(&raw) else { return Ok(None) };
+        let Some(port) = self.read_kernel_link_port(&link.device) else { return Ok(None) };
+        let args = ["dev", link.device.as_str(), "station", "get", peer];
+        // GET for exactly the verified station. No scan, active probe,
+        // interface writes, global station dump, shell or PATH resolution.
+        let raw_rates = self.exec.command("/usr/sbin/iw", &args)
+            .or_else(|| self.exec.command("/usr/bin/iw", &args));
+        let Some(rates) = raw_rates.as_deref()
+            .and_then(|raw| parse_station_rates(raw, &link.device, peer))
+        else {
+            return Ok(None);
+        };
+        let Some(raw_port) = self.kernel_link_observation(&link.device) else { return Ok(None) };
+        if kernel_link_port(&raw_port, &link.device).as_ref() != Some(&port) {
+            return Err(());
+        }
+        let Some(raw_identity) = self.exec.command("/usr/bin/nmcli", identity_args) else {
+            return Ok(None);
+        };
+        if net_diag::active_wifi_identity(&raw_identity).as_ref() != Some(link) {
+            return Err(());
+        }
+        let Some(raw_ap) = self.nm_wifi_properties(owner, &link.device_path,
+            "org.freedesktop.NetworkManager.Device.Wireless", &["ActiveAccessPoint"])
+        else {
+            return Ok(None);
+        };
+        let Some(current_ap) = net_diag::decode_nm_object(
+            &raw_ap, "/org/freedesktop/NetworkManager/AccessPoint/")
+        else {
+            return Ok(None);
+        };
+        if current_ap != Some(ap) {
+            return Err(());
+        }
+        let Some(closing_peer) = self.nm_wifi_properties(owner, ap, ap_iface, &["HwAddress"]) else {
+            return Ok(None);
+        };
+        let Some(closing_peer) = net_diag::nm_station_peer(&closing_peer) else { return Ok(None) };
+        if !closing_peer.eq_ignore_ascii_case(peer) {
+            return Err(());
+        }
+        match self.nm_service_owner().as_deref() {
+            Some(current) if current == owner => Ok(Some(rates)),
+            Some(_) => Err(()),
+            None => Ok(None),
+        }
+    }
+
     fn read_bound_wifi_details(
         &mut self,
     ) -> (Option<net_diag::WifiConnectionDetail>, Option<(net_diag::ScopedWifiReadback, Instant)>) {
@@ -1849,6 +1982,10 @@ impl<E: Executor> Host<E> {
             // A reachability-only change invalidates that part, not the
             // otherwise stable witnessed local association.
             group.reachability = witness.stable_reachability(&closing);
+            if let Some(ap_path) = witness.ap.as_deref() {
+                group.network.detail.directional_link_rates =
+                    self.read_wifi_station_rates(owner, before, ap_path, IDENTITY).ok()?;
+            }
             Some((group, observed_at))
         })();
         (detail, readback)
@@ -2458,7 +2595,13 @@ impl<E: Executor> Backend for Host<E> {
         let mut snap = self.read_wifi_picker_snapshot(false);
         let (detail, readback) = self.read_bound_wifi_details();
         snap.detail = detail;
-        snap.scoped_details = readback.as_ref().map(|(group, at)| (group.network.clone(), *at));
+        snap.scoped_details = readback.as_ref().map(|(group, at)| {
+            let mut legacy = group.network.clone();
+            // Directional observations belong only to the fresh source-
+            // bound Details receipt, not to the older picker cache.
+            legacy.detail.directional_link_rates = None;
+            (legacy, *at)
+        });
         (snap, readback)
     }
     fn wifi_connect(
@@ -2640,6 +2783,16 @@ mod w41_bound_wifi_tests {
     const DEFAULTS: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/ActiveConnection/9 org.freedesktop.NetworkManager.Connection.Active Default Default6";
     const AP: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/AccessPoint/6 org.freedesktop.NetworkManager.AccessPoint Ssid Strength";
     const BITRATE: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/4 org.freedesktop.NetworkManager.Device.Wireless Bitrate";
+    const PEER: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/AccessPoint/6 org.freedesktop.NetworkManager.AccessPoint HwAddress";
+    const PORT: &str = "/usr/sbin/ip -j link show dev wlan-fixture";
+    const STATION: &str = "/usr/sbin/iw dev wlan-fixture station get 02:11:22:33:44:55";
+    const PEER_VALUE: &str = "s \"02:11:22:33:44:55\"";
+    const LINK_PORT: &str = r#"[{"ifindex":7,"ifname":"wlan-fixture","flags":["UP","LOWER_UP"],"address":"02:00:00:00:12:34"}]"#;
+    const STATION_SAMPLE: &str = concat!(
+        "Station 02:11:22:33:44:55 (on wlan-fixture)\n",
+        "\tsignal:\t-47 dBm\n\ttx bytes:\t987654\n",
+        "\trx bitrate:\t600.0 MBit/s HE-MCS 8\n\ttx bitrate:\t866.7 MBit/s VHT-MCS 9\n",
+    );
     const UUID: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/ActiveConnection/9 org.freedesktop.NetworkManager.Connection.Active Uuid";
 
     const LINK: &str = concat!(
@@ -2746,7 +2899,13 @@ mod w41_bound_wifi_tests {
         script.push(DEFAULTS, format!("b false\nb {after_default6}\n"));
         if after_ap == AP6 && after_default6 {
             script.push(IDENTITY, LINK);
-            script.push(OWNER, final_owner.expect("stable preflight reaches final owner check"));
+            let final_owner = final_owner.expect("stable preflight reaches final owner check");
+            script.push(OWNER, final_owner);
+            if final_owner == "s \":1.22\"" {
+                // Existing AP/route/Bitrate fixture is unchanged even if
+                // directional evidence is absent from the managed service.
+                script.0.push_back((PEER, None));
+            }
         }
         Host { exec: script }
     }
@@ -2826,6 +2985,45 @@ mod w41_bound_wifi_tests {
     }
 
     #[test]
+    fn w52_wifi_link_detail_real_station_reply_and_physical_retirement() {
+        for (port_after, ap_after, station, accepted) in [
+            (LINK_PORT.to_owned(), AP6, STATION_SAMPLE, true),
+            (LINK_PORT.replace("\"ifindex\":7", "\"ifindex\":21"), AP6, STATION_SAMPLE, false),
+            (LINK_PORT.to_owned(), AP7, STATION_SAMPLE, false),
+            (LINK_PORT.to_owned(), AP6, "Station 02:aa:22:33:44:55 (on wlan-fixture)\n", true),
+        ] {
+            let mut host = fixture(AP6, true, Some("s \":1.22\""));
+            let (_, reply) = host.exec.0.back_mut().unwrap();
+            *reply = Some(PEER_VALUE.into());
+            host.exec.push(PORT, LINK_PORT);
+            host.exec.push(STATION, station);
+            if station == STATION_SAMPLE {
+                host.exec.push(PORT, port_after.as_str());
+                if port_after == LINK_PORT {
+                    host.exec.push(IDENTITY, LINK);
+                    host.exec.push(ACTIVE_AP, ap_after);
+                    if ap_after == AP6 {
+                        host.exec.push(PEER, PEER_VALUE);
+                        host.exec.push(OWNER, "s \":1.22\"");
+                    }
+                }
+            }
+            let (legacy, scoped) = host.read_bound_wifi_details();
+            assert!(legacy.unwrap().directional_link_rates.is_none());
+            assert_eq!(scoped.is_some(), accepted);
+            if let Some((group, _)) = scoped {
+                assert_eq!(group.network.detail.directional_link_rates,
+                    (station == STATION_SAMPLE).then_some(WifiLinkRates {
+                        tx_kbps: Some(866_700), rx_kbps: Some(600_000),
+                    }));
+                assert_eq!(group.link_rate_kbps, Some(866_700));
+                assert!(group.ipv6.address.is_some());
+            }
+            assert!(host.exec.0.is_empty());
+        }
+    }
+
+    #[test]
     fn replaced_ap_route_owner_or_service_cannot_publish_any_part_of_old_group() {
         for (ap, default6, owner) in [
             (AP7, true, None), // The other AP could broadcast exactly the same SSID.
@@ -2878,6 +3076,7 @@ mod w52_cold_route_tests {
             let (family, what, raw) = self.replies.pop_front().expect("no unplanned command");
             match (family, what) {
                 (family, "rule") => assert_eq!(args, ["-j", family, "rule", "show"]),
+                (device, "link") => assert_eq!(args, ["-j", "link", "show", "dev", device]),
                 ("-4", "route") => assert_eq!(args, ["-j", "-4", "route", "show", "table", "all", "exact", "0.0.0.0/0"]),
                 ("-6", "route") => assert_eq!(args, ["-j", "-6", "route", "show", "table", "all", "exact", "::/0"]),
                 _ => unreachable!(),
@@ -2886,20 +3085,53 @@ mod w52_cold_route_tests {
         }
     }
 
-    fn observed(after4: &str, after6: &str) -> [Option<String>; 2] {
+    const PORT_A: &str = r#"[{"ifindex":3,"ifname":"a-one","flags":["UP","LOWER_UP"],"address":"02:00:00:00:11:11"}]"#;
+    const PORT_B: &str = r#"[{"ifindex":4,"ifname":"b-two","flags":["UP","LOWER_UP"],"address":"02:00:00:00:22:22"}]"#;
+
+    fn observed_ports(after4: &str, after6: &str, port4: Option<&str>, port6: Option<&str>)
+        -> [Option<String>; 2]
+    {
         let mut exec = Fixture::default();
-        for (family, what, raw) in [
-            ("-4", "rule", RULE4), ("-4", "route", MIX),
-            ("-6", "rule", RULE6), ("-6", "route", V6),
-            ("-6", "route", after6), ("-6", "rule", RULE6),
-            ("-4", "route", after4), ("-4", "rule", RULE4),
-        ] {
-            exec.replies.push_back((family, what, Some(raw.into())));
+        let mut push = |name, what, raw: &str| {
+            exec.replies.push_back((name, what, Some(raw.into())));
+        };
+        push("-4", "rule", RULE4);
+        push("-4", "route", MIX);
+        push("b-two", "link", PORT_B);
+        push("-6", "rule", RULE6);
+        push("-6", "route", V6);
+        push("a-one", "link", PORT_A);
+        push("-6", "route", after6);
+        push("-6", "rule", RULE6);
+        if let Some(port) = port6 { push("a-one", "link", port); }
+        push("-4", "route", after4);
+        push("-4", "rule", RULE4);
+        if let Some(port) = port4 {
+            let name = if port.contains("a-one") { "a-one" } else { "b-two" };
+            push(name, "link", port);
         }
         let mut host = Host { exec };
         let routes = host.read_bound_default_interfaces();
         assert!(host.exec.replies.is_empty());
         routes
+    }
+
+    fn observed(after4: &str, after6: &str) -> [Option<String>; 2] {
+        let port4 = if after4.contains("\"metric\":50") { PORT_A } else { PORT_B };
+        observed_ports(after4, after6, Some(port4), (after6 != "[]").then_some(PORT_A))
+    }
+
+    #[test]
+    fn w52_wifi_link_detail_replaced_same_name_port_retires_only_its_family() {
+        let replaced = PORT_B.replace("\"ifindex\":4", "\"ifindex\":14");
+        let down = PORT_A.replace(",\"LOWER_UP\"", "");
+        assert_eq!(observed_ports(MIX, V6, Some(&replaced), Some(PORT_A)),
+            [None, Some("a-one".into())]);
+        assert_eq!(observed_ports(MIX, V6, Some(PORT_B), Some(&down)),
+            [Some("b-two".into()), None]);
+        let duplicate = format!("[{},{}]", &PORT_A[1..PORT_A.len()-1], &PORT_A[1..PORT_A.len()-1]);
+        assert_eq!(observed_ports(MIX, V6, Some(PORT_B), Some(&duplicate)),
+            [Some("b-two".into()), None]);
     }
 
     #[test]
