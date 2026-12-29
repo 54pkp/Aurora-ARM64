@@ -246,6 +246,12 @@ impl LayoutDocument {
                     }
                 }
             }
+            if let Some(ordinary)=value.as_obj().and_then(|p|p.obj(ORDINARY_BINDINGS)){
+                let local=Count{bindings:ordinary.0.len(),actions:ordinary.0.len()};
+                count.add(local);
+                definitions.add(local);
+                definitions.check(MAX_BINDINGS)?;
+            }
             count.check(MAX_BINDINGS_PER_SET)?;
             expanded.add(count);
         }
@@ -324,13 +330,21 @@ impl LayoutDocument {
         };
 
         let mut active = base_preset.map_or_else(Vec::new, |p| legacy_group_links(p, &groups));
-        if base_preset.is_some() {
+        let mut ordinary=base_preset.and_then(|p|p.str("name"))
+            .map(|parent|scoped_ordinary(self,parent,None)).unwrap_or_default();
+        if let Some(base)=base_preset {
             for name in layers {
                 let Some(layer) = is_layer(name).then(|| named(name)).flatten() else { continue };
+                // The parent field is only our private authored contract. Old
+                // imports retain the existing explicit-layer projection.
+                let authored=self.authored_layer_marker(name);
+                if authored && self.authored_layer_parent(name).is_none_or(|parent|Some(parent.as_str())!=base.str("name")){continue;}
                 let links = legacy_group_links(layer, &groups);
                 let sources: std::collections::HashSet<_> = links.iter().map(|(source, _)| *source).collect();
                 active.retain(|(source, _)| !sources.contains(source));
+                ordinary.retain(|control,_|!sources.contains(control.steam().0));
                 active.extend(links);
+                if authored && let Some(parent)=base.str("name") {ordinary.extend(scoped_ordinary(self,parent,Some(name)));}
             }
         }
         for (source, group) in active {
@@ -360,6 +374,9 @@ impl LayoutDocument {
         for (input, output) in self.overrides() {
             map.0.insert(input, vec![output]);
         }
+        // Private ordinary overrides are scoped to the exact compiled base
+        // and admitted active layers, never the document-level binding bank.
+        for (input,output) in ordinary {map.0.insert(input,vec![output]);}
         Some(map)
     }
 }
@@ -838,6 +855,237 @@ impl LayoutDocument {
 
 
 
+// Private authored layer metadata. Imported action_layers remain readable;
+// only layers made with this explicit parent/key contract are editable.
+const LAYER_PARENT: &str = "aurora_parent_set_key";
+const LAYER_COUNTER: &str = "aurora_layer_serial";
+const LAYER_VERSION: &str = "aurora_layer_author_version";
+const ORDINARY_BINDINGS: &str = "aurora_ordinary_bindings";
+
+impl LayoutDocument {
+    pub fn editable_action_layers(&self) -> SetEditResult<Vec<(String, String, String)>> {
+        let bases = self.editable_action_sets()?;
+        let m = self.mappings();
+        let Some(defs) = set_obj(m, "action_layers")? else { return Ok(vec![]); };
+        let mut out = Vec::new();
+        let counter = set_str(m, LAYER_COUNTER)?.map(|v| v.parse::<u32>().ok()
+            .filter(|n| n.to_string() == v).ok_or("invalid layer serial")).transpose()?.unwrap_or(0);
+        for (_, value) in m.iter().filter(|(k,_)| *k=="preset") {
+            let p = value.as_obj().ok_or("invalid preset")?;
+            let key = set_str(p,"name")?.ok_or("missing stable preset key")?;
+            let Some(def) = defs.get(key).and_then(Value::as_obj) else { continue; };
+            let Some(version) = set_str(def,LAYER_VERSION)? else { continue; };
+            let parent = set_str(def,LAYER_PARENT)?.ok_or("missing private layer parent")?;
+            let serial = key.strip_prefix("AuroraLayer_").and_then(|n|n.parse::<u32>().ok())
+                .filter(|n| *n>0 && *n<=counter && format!("AuroraLayer_{n}")==key);
+            if version!="1" || serial.is_none() || !bases.iter().any(|(id,_)| id==parent) {
+                return Err("unverified private layer ownership");
+            }
+            out.push((key.to_owned(),set_str(def,"title")?.unwrap_or(key).to_owned(),parent.to_owned()));
+        }
+        Ok(out)
+    }
+
+    fn with_authored_layer_edit<T>(&mut self, edit: impl FnOnce(&mut Obj)->SetEditResult<T>) -> SetEditResult<T> {
+        let mut draft=self.clone();
+        let value=draft.with_set_edit(edit)?;
+        draft.editable_action_layers()?;
+        *self=draft;
+        Ok(value)
+    }
+
+    fn authored_layer_marker(&self, key: &str) -> bool {
+        self.mappings().obj("action_layers").and_then(|defs| defs.obj(key)).is_some_and(|d|
+            d.get(LAYER_VERSION).is_some() || d.get(LAYER_PARENT).is_some())
+    }
+
+    fn authored_layer_parent(&self, key: &str) -> Option<String> {
+        self.editable_action_layers().ok()?.into_iter().find(|(id,_,_)| id==key).map(|(_,_,p)|p)
+    }
+
+    fn layer_title_ok(&self, target: Option<&str>, title: &str) -> SetEditResult<()> {
+        if !set_title_valid(title) { return Err("invalid layer title"); }
+        if self.editable_action_sets()?.iter().any(|(_,t)|t.eq_ignore_ascii_case(title))
+            || self.mappings().obj("action_layers").into_iter().flat_map(Obj::iter).any(|(key,v)|
+                target!=Some(key) && v.as_obj().and_then(|o|o.str("title")).unwrap_or(key).eq_ignore_ascii_case(title))
+        { return Err("duplicate layer title"); }
+        Ok(())
+    }
+
+    /// Allocate a never-reused local layer key. The monotonic serial remains
+    /// in the document after removal; neither a caption nor a row is identity.
+    pub fn add_authored_layer(&mut self, parent: &str, title: &str) -> SetEditResult<String> {
+        self.editable_action_layers()?;
+        if !self.editable_action_sets()?.iter().any(|(id,_)|id==parent) { return Err("unknown layer parent"); }
+        self.layer_title_ok(None,title)?;
+        let key = self.with_authored_layer_edit(|m| {
+            let presets: Vec<_> = m.iter().filter(|(k,_)| *k=="preset").filter_map(|(_,v)|v.as_obj()).collect();
+            if presets.len() >= MAX_SETS { return Err("too many presets"); }
+            let serial = set_str(m,LAYER_COUNTER)?.map(|s|s.parse::<u32>().ok()
+                .filter(|n|n.to_string()==s).ok_or("invalid layer serial")).transpose()?.unwrap_or(0);
+            let mut n = serial;
+            let key = loop {
+                n = n.checked_add(1).ok_or("layer keys exhausted")?;
+                let key = format!("AuroraLayer_{n}");
+                if !presets.iter().any(|p|p.str("name").is_some_and(|v|v.eq_ignore_ascii_case(&key)))
+                    && !["actions","action_layers"].iter().any(|k|m.obj(k).is_some_and(|o|o.get(&key).is_some()))
+                { break key; }
+            };
+            let id = presets.iter().filter_map(|p|p.u64("id")).max().unwrap_or(0).checked_add(1)
+                .filter(|n|*n<=u64::from(u32::MAX)).ok_or("preset ids exhausted")?;
+            edit_text(m,LAYER_COUNTER,&n.to_string());
+            edit_obj(m,"action_layers")?.0.push((key.clone(),Value::Obj(Obj::default()
+                .with("title",title).with(LAYER_VERSION,"1").with(LAYER_PARENT,parent))));
+            m.0.push(("preset".into(),Value::Obj(Obj::default().with("id",id.to_string())
+                .with("name",key.as_str()).with_obj("group_source_bindings",Obj::default()))));
+            Ok(key)
+        })?;
+        Ok(key)
+    }
+
+    pub fn rename_authored_layer(&mut self, parent: &str, key: &str, title: &str) -> SetEditResult<()> {
+        if self.authored_layer_parent(key).as_deref()!=Some(parent) { return Err("layer ownership changed"); }
+        self.layer_title_ok(Some(key),title)?;
+        if self.editable_action_layers()?.iter().any(|(id,t,p)|id==key && t==title && p==parent){return Ok(());}
+        self.with_authored_layer_edit(|m| {
+            edit_text(edit_obj(edit_obj(m,"action_layers")?,key)?,"title",title);
+            Ok(())
+        })
+    }
+
+    /// Only the original author-owned definition and preset can disappear.
+    /// A reference or unknown field leaves the entire document unchanged.
+    pub fn remove_authored_layer(&mut self, parent: &str, key: &str) -> SetEditResult<()> {
+        if self.authored_layer_parent(key).as_deref()!=Some(parent) { return Err("layer ownership changed"); }
+        let m = self.mappings();
+        let def = m.obj("action_layers").and_then(|defs|defs.obj(key)).ok_or("missing layer definition")?;
+        let preset = m.iter().filter(|(k,_)|*k=="preset").filter_map(|(_,v)|v.as_obj())
+            .find(|p|p.str("name")==Some(key)).ok_or("missing layer preset")?;
+        if def.iter().any(|(k,_)| !["title",LAYER_VERSION,LAYER_PARENT].contains(&k))
+            || preset.iter().any(|(k,_)| !["name","id","group_source_bindings",ORDINARY_BINDINGS].contains(&k))
+            || set_obj(preset,"group_source_bindings")?.is_some_and(|o|!o.0.is_empty())
+            || set_obj(preset,ORDINARY_BINDINGS)?.is_some_and(|o|o.iter().any(|(k,v)|
+                Control::named(k).is_none_or(|c|!is_ordinary_control(c) || o.iter().filter(|(name,_)|Control::named(name)==Some(c)).count()!=1)
+                    || v.as_str().and_then(Output::parse).is_none_or(|out|!is_ordinary_output(&out))))
+        { return Err("layer contains imported or unknown data"); }
+        // Inspect all surviving keys/values, including opaque commands. Do not
+        // delete a layer that another action source might still reference.
+        let mut draft = self.clone();
+        let dm = edit_obj(&mut draft.0,"controller_mappings")?;
+        edit_obj(dm,"action_layers")?.0.retain(|(k,_)|k!=key);
+        dm.0.retain(|(k,v)| !(k=="preset" && v.as_obj().is_some_and(|p|p.str("name")==Some(key))));
+        fn refers(o:&Obj,key:&str)->bool {
+            fn token(s:&str,key:&str)->bool { s.split(|c:char| !c.is_ascii_alphanumeric() && c!='_')
+                .any(|part|part.eq_ignore_ascii_case(key)) }
+            o.iter().any(|(k,v)| token(k,key) || match v {
+                Value::Str(s)=>token(s,key), Value::Obj(o)=>refers(o,key),
+            })
+        }
+        if refers(&draft.0,key) { return Err("layer is still referenced"); }
+        self.with_authored_layer_edit(|m| {
+            edit_obj(m,"action_layers")?.0.retain(|(k,_)|k!=key);
+            m.0.retain(|(k,v)| !(k=="preset" && v.as_obj().is_some_and(|p|p.str("name")==Some(key))));
+            Ok(())
+        })
+    }
+
+    fn ordinary_target(&self, parent:&str, layer:Option<&str>) -> SetEditResult<&Obj> {
+        if !self.editable_action_sets()?.iter().any(|(id,_)|id==parent) { return Err("unknown base set"); }
+        if let Some(key)=layer && self.authored_layer_parent(key).as_deref()!=Some(parent) {
+            return Err("layer ownership changed");
+        }
+        self.mappings().iter().filter(|(k,_)|*k=="preset").filter_map(|(_,v)|v.as_obj())
+            .find(|p| p.str("name")==Some(layer.unwrap_or(parent))).ok_or("missing preset")
+    }
+
+    /// Inspect only the actual chosen preset and its parent source. Opaque,
+    /// multiple or timed activators stay read-only, never reinterpreted as Pad.
+    pub fn authored_ordinary_binding(&self,parent:&str,layer:Option<&str>,control:Control)
+        -> Result<Option<Output>, &'static str>
+    {
+        if !is_ordinary_control(control) { return Err("unsupported ordinary control"); }
+        let target=self.ordinary_target(parent,layer)?;
+        let base=self.ordinary_target(parent,None)?;
+        let m=self.mappings();
+        let source=control.steam().0;
+        let input=control.steam().1;
+        for preset in [base,target] {
+            let links=set_obj(preset,"group_source_bindings")?;
+            let mut matching=links.into_iter().flat_map(Obj::iter).filter(|(_,v)|
+                v.as_str().is_some_and(|s|s.split_whitespace().next()==Some(source)));
+            if let Some((id,link))=matching.next() {
+                if matching.next().is_some() || link.as_str()!=Some(format!("{source} active").as_str()) {
+                    return Err("ambiguous ordinary source");
+                }
+                let mut groups=m.iter().filter(|(k,_)|*k=="group").filter_map(|(_,v)|v.as_obj()).filter(|g|g.str("id")==Some(id));
+                let group=groups.next().ok_or("unresolved ordinary source")?;
+                if groups.next().is_some() || group.get("gameactions").is_some() { return Err("native or ambiguous ordinary source"); }
+                if let Some(raw)=set_obj(group,"inputs")?.map(|o|set_value(o,input)).transpose()?.flatten() {
+                    let row=raw.as_obj().ok_or("unknown ordinary source")?;
+                    let activators=set_obj(row,"activators")?.ok_or("unknown activator")?;
+                    if row.iter().any(|(k,_)|k!="activators"){return Err("unknown ordinary input properties");}
+                    if activators.0.len()!=1 || activators.0[0].0!="Full_Press" { return Err("advanced activator is read-only"); }
+                    let activator=activators.0[0].1.as_obj().ok_or("invalid activator")?;
+                    let bindings=set_obj(activator,"bindings")?.ok_or("unknown bindings")?;
+                    if activator.iter().any(|(k,_)|k!="bindings"){return Err("advanced activator properties are read-only");}
+                    if bindings.0.len()!=1 || bindings.0[0].0!="binding"
+                        || bindings.0[0].1.as_str().and_then(Output::parse).is_none_or(|out| !is_ordinary_output(&out)) {
+                        return Err("unsupported ordinary command");
+                    }
+                }
+            }
+        }
+        let read = |obj:Option<&Obj>| -> SetEditResult<Option<Output>> {
+            let Some(obj)=obj else {return Ok(None);};
+            let mut matching=obj.iter().filter(|(k,_)|Control::named(k)==Some(control));
+            let Some((_,v))=matching.next() else {return Ok(None);};
+            if matching.next().is_some() {return Err("ambiguous ordinary override");}
+            let out=v.as_str().and_then(Output::parse).filter(is_ordinary_output).ok_or("unsupported ordinary override")?;
+            Ok(Some(out))
+        };
+        read(set_obj(m,"aurora_bindings")?)?;
+        read(set_obj(base,ORDINARY_BINDINGS)?)?;
+        read(set_obj(target,ORDINARY_BINDINGS)?)
+    }
+
+    pub fn set_authored_ordinary_binding(&mut self,parent:&str,layer:Option<&str>,control:Control,output:Option<&Output>) -> SetEditResult<()> {
+        let previous=self.authored_ordinary_binding(parent,layer,control)?;
+        if output.is_some_and(|o|!is_ordinary_output(o)) {return Err("unsupported ordinary output");}
+        if previous.as_ref()==output {return Ok(());}
+        let key=layer.unwrap_or(parent);
+        self.with_authored_layer_edit(|m|{
+            let preset=m.0.iter_mut().filter(|(k,_)|k.as_str()=="preset").filter_map(|(_,v)|match v{Value::Obj(o)=>Some(o),_=>None})
+                .find(|p|p.str("name")==Some(key)).ok_or("missing preset")?;
+            let bindings=edit_obj(preset,ORDINARY_BINDINGS)?;
+            if let Some(out)=output {
+                if let Some((_,v))=bindings.0.iter_mut().find(|(k,_)|Control::named(k)==Some(control)) {
+                    *v=Value::Str(out.encode());
+                }else{bindings.0.push((control.name().into(),Value::Str(out.encode())));}
+            }
+            else {bindings.0.retain(|(k,_)|Control::named(k)!=Some(control));}
+            Ok(())
+        })
+    }
+}
+
+fn is_ordinary_control(c:Control)->bool {
+    matches!(c,Control::A|Control::B|Control::X|Control::Y|Control::LB|Control::RB)
+}
+fn is_ordinary_output(out:&Output)->bool {
+    match out { Output::Unassigned=>true, Output::Pad(c)=>c.button()!=0, _=>false }
+}
+fn scoped_ordinary(doc:&LayoutDocument,parent:&str,layer:Option<&str>)->std::collections::BTreeMap<Control,Output>{
+    let mut out=std::collections::BTreeMap::new();
+    let Ok(preset)=doc.ordinary_target(parent,layer) else {return out;};
+    let Some(bindings)=preset.obj(ORDINARY_BINDINGS) else {return out;};
+    for (key,_) in bindings.iter() {
+        let Some(control)=Control::named(key).filter(|c|is_ordinary_control(*c)) else {continue;};
+        if bindings.iter().filter(|(k,_)|Control::named(k)==Some(control)).count()!=1 {continue;}
+        if let Ok(Some(target))=doc.authored_ordinary_binding(parent,layer,control){out.insert(control,target);}
+    }
+    out
+}
+
 /// Stable base-preset keys in this local document. Not the legacy startup
 /// selection, a Steam account setting, or evidence of a live controller switch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1123,5 +1371,74 @@ mod w42_action_set_edit_tests {
             assert!(doc.add_action_set("Vehicle").is_err());
             assert_eq!(doc.write(),before);
         }
+    }
+}
+
+#[cfg(test)]
+mod w52_authored_layer_tests {
+    use super::*;
+    use Control::*;
+    const FIXTURE:&str=r#""controller_mappings" {
+        "action_layers" { "Imported" { "title" "Original layer" } }
+        "preset" { "id" "0" "name" "Walk" "group_source_bindings" { "1" "button_diamond active" } }
+        "preset" { "id" "1" "name" "Drive" "group_source_bindings" { "2" "button_diamond active" } }
+        "preset" { "id" "2" "name" "Imported" "unknown" "a" "unknown" "b" }
+        "group" { "id" "1" "inputs" {
+            "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button B" } } } }
+            "button_b" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button A" } } } }
+        } }
+        "group" { "id" "2" "inputs" {
+            "button_a" { "activators" { "Full_Press" { "bindings" { "binding" "xinput_button X" } } } }
+            "button_y" { "activators" { "Long_Press" { "bindings" { "binding" "xinput_button A" } } } }
+        } }
+        "aurora_bindings" { "RB" "pad LB" }
+        "vendor" { "field" "1" "field" "2" }
+    }"#;
+
+    #[test]
+    fn w52_private_layer_parent_and_ordinary_scope_roundtrip(){
+        let mut doc=LayoutDocument::parse(FIXTURE).unwrap();
+        let original=doc.clone();
+        let aux=doc.add_authored_layer("Walk","Overlay").unwrap();
+        assert_eq!(doc.editable_action_layers().unwrap(),vec![(aux.clone(),"Overlay".into(),"Walk".into())]);
+        assert!(doc.rename_authored_layer("Drive",&aux,"New").is_err());
+        assert!(doc.rename_authored_layer("Walk","Imported","New").is_err());
+        doc.set_authored_ordinary_binding("Drive",None,A,Some(&Output::Pad(Y))).unwrap();
+        doc.set_authored_ordinary_binding("Walk",Some(&aux),A,Some(&Output::Pad(X))).unwrap();
+        let mut doc=LayoutDocument::parse(&doc.write()).unwrap();
+        assert_eq!(doc.legacy_map_for_set(Some("Walk"),&[]).unwrap().0[&A],vec![Output::Pad(B)]);
+        let active=doc.legacy_map_for_set(Some("Walk"),&[&aux]).unwrap();
+        assert_eq!(active.0[&A],vec![Output::Pad(X)]);
+        assert_eq!(active.0[&B],vec![Output::Pad(A)]);
+        assert_eq!(active.0[&RB],vec![Output::Pad(LB)]);
+        assert_eq!(doc.legacy_map_for_set(Some("Drive"),&[&aux]).unwrap().0[&A],vec![Output::Pad(Y)]);
+        assert!(doc.set_authored_ordinary_binding("Drive",Some(&aux),A,Some(&Output::Pad(B))).is_err());
+        assert!(doc.set_authored_ordinary_binding("Drive",None,Y,Some(&Output::Pad(B))).is_err());
+        assert_eq!(doc.mappings().get("vendor"),original.mappings().get("vendor"));
+        assert_eq!(doc.mappings().get("aurora_bindings"),original.mappings().get("aurora_bindings"));
+        assert_eq!(doc.mappings().obj("action_layers").unwrap().get("Imported"),original.mappings().obj("action_layers").unwrap().get("Imported"));
+        doc.rename_authored_layer("Walk",&aux,"Overlay Renamed").unwrap();
+        doc.remove_authored_layer("Walk",&aux).unwrap();
+        assert!(doc.editable_action_layers().unwrap().is_empty());
+        let next=doc.add_authored_layer("Walk","Next").unwrap();
+        assert_ne!(aux,next);
+        assert_eq!(doc.legacy_map_for_set(Some("Walk"),&[&aux]).unwrap(),original.legacy_map_for_set(Some("Walk"),&[]).unwrap());
+    }
+
+    #[test]
+    fn w52_private_layer_delete_rejects_references_and_unknown_fields(){
+        let mut doc=LayoutDocument::parse(FIXTURE).unwrap();
+        let key=doc.add_authored_layer("Walk","Overlay").unwrap();
+        let m=edit_obj(&mut doc.0,"controller_mappings").unwrap();
+        edit_text(edit_obj(m,"vendor").unwrap(),"binding",&format!("hold_action_set_layer {key}"));
+        let before=doc.write();
+        assert!(doc.remove_authored_layer("Walk",&key).is_err());
+        assert_eq!(doc.write(),before);
+        let m=edit_obj(&mut doc.0,"controller_mappings").unwrap();
+        edit_obj(m,"vendor").unwrap().0.retain(|(k,_)|k!="binding");
+        edit_text(edit_obj(edit_obj(m,"action_layers").unwrap(),&key).unwrap(),"foreign_field","unknown");
+        let before=doc.write();
+        assert!(doc.remove_authored_layer("Walk",&key).is_err());
+        assert_eq!(doc.write(),before);
     }
 }
