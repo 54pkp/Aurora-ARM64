@@ -29,6 +29,8 @@ impl FamilyReceiptStamp {
 pub(super) struct FamilyReadout {
     receipt: Option<Receipt>,
     last_refresh: Option<(SteamId, u64, FamilyReceiptStamp)>,
+    // Reason only: never keep or expose the expired roster or copy data.
+    expired_receipt: Option<(SteamId, u64)>,
 }
 
 struct Receipt {
@@ -119,6 +121,7 @@ impl FamilyReadout {
     pub(super) fn revoke(&mut self) {
         self.receipt = None;
         self.last_refresh = None;
+        self.expired_receipt = None;
     }
 
     pub(super) fn manual_wait(&self, owner: SteamId, now: FamilyReceiptStamp) -> Option<Duration> {
@@ -131,7 +134,8 @@ impl FamilyReadout {
     /// Passive redraws cannot flood a failed request; the user may retry sooner.
     pub(super) fn begin_refresh(&mut self, state: &State, now: FamilyReceiptStamp, manual: bool) -> bool {
         let Some(owner) = active_account(state) else { return false };
-        if !manual && self.current(state, now).is_some() { return false; }
+        let has_current = self.current(state, now).is_some();
+        if !manual && has_current { return false; }
         let interval = if manual { MANUAL_RETRY } else { MAX_AGE };
         if self.last_refresh.is_some_and(|(who, epoch, at)| who == owner && epoch == state.launch_epoch
             && wait_left(at, now, interval).is_some()) {
@@ -199,6 +203,9 @@ impl FamilyReadout {
                     let authority=client::family::ScopedValue::new(state, ());
                     Some(Receipt { owner: *steam_id, epoch: state.launch_epoch, received, snapshot, occupancy_scope, authority })
                 });
+            if self.receipt.is_some() || result.is_err() {
+                self.expired_receipt = None;
+            }
         }
     }
 
@@ -219,6 +226,8 @@ impl FamilyReadout {
             t!("Connect to Steam to manage your family.")
         } else if state.family.as_ref().is_some_and(Result::is_err) {
             t!("Could not verify your Steam Family.")
+        } else if self.expired_receipt.is_some() {
+            t!("Family data expired. Refresh Steam Family to check again.")
         } else {
             t!("Not verified for this session")
         };
@@ -226,9 +235,17 @@ impl FamilyReadout {
     }
 
     fn current(&mut self, state: &State, now: FamilyReceiptStamp) -> Option<(&Snapshot, Duration)> {
-        let fresh = self.receipt.as_ref().and_then(|r| {
-            let live = state.family.as_ref()?.as_ref().ok()?;
-            (active_account(state) == Some(r.owner)
+        let active = active_account(state);
+        if self.expired_receipt.is_some_and(|(owner, epoch)| {
+            active != Some(owner) || epoch != state.launch_epoch
+        }) {
+            self.expired_receipt = None;
+        }
+        let scoped = self.receipt.as_ref().filter(|r| {
+            let Some(live) = state.family.as_ref().and_then(|family| family.as_ref().ok()) else {
+                return false;
+            };
+            active == Some(r.owner)
                 && r.epoch == state.launch_epoch
                 // A late roster from a LoadFamily already in flight can
                 // arrive after the viewer has left or deleted the family.
@@ -245,11 +262,13 @@ impl FamilyReadout {
                     // actual compared readout; normal paint uses the witness.
                     None=>client::family::ScopedValue::new(state,()).is_none()
                         && r.snapshot.matches_unscoped_catalog(live),
-                })
-                .then(|| remaining(r.received, now))
-                .flatten()
+                }
         });
+        let fresh = scoped.and_then(|r| remaining(r.received, now));
         if fresh.is_none() {
+            if let Some(r) = scoped {
+                self.expired_receipt = Some((r.owner, r.epoch));
+            }
             self.receipt = None;
         }
         Some((&self.receipt.as_ref()?.snapshot, fresh?))
@@ -377,10 +396,16 @@ impl Snapshot {
             // display name/status arrives later. A missing receipt is not
             // Offline; the role-only readout remains honest.
             let value = personas.get(&member).filter(|p| remaining(p.received, now).is_some())
-                .map(|p| if p.name.is_empty() {
-                    format!("{value} · {}", p.visible_status())
-                } else {
-                    format!("{value} · {} · {}", p.name, p.visible_status())
+                .map(|p| {
+                    let status = p.visible_status();
+                    if p.name.is_empty() {
+                        format!("{value} · {status}")
+                    } else {
+                        // The measured row wraps at large text sizes. Keep
+                        // the role and presence before the bounded alias so
+                        // wrapping or ellipsis cannot mask either status.
+                        format!("{value} · {status}\n{}", p.name)
+                    }
                 })
                 .unwrap_or_else(|| value.to_owned());
             rows.push(info(label, value));
@@ -916,11 +941,11 @@ mod tests {
             persona(7, "", PersonaState::Invisible),
         ]), None, now);
         let rows = english(|| page.rows(&ctx, &state, now));
-        assert!(rows.contains(&("Member 2".into(), "Child · Fixture name · Away".into())));
+        assert!(rows.contains(&("Member 2".into(), "Child · Away\nFixture name".into())));
         assert!(rows.contains(&("You".into(), "Adult · Offline".into())));
         assert!(!rows.iter().any(|(_, value)| value.contains("Stale") || value.contains("Unrelated") || value.contains("Invisible")));
         assert!(crate::builtin::with_language(i18n::Lang::English,
-            || is_role_row("Member 2", "Child · Fixture name · Away")));
+            || is_role_row("Member 2", "Child · Away\nFixture name")));
         assert!(!crate::builtin::with_language(i18n::Lang::English,
             || is_role_row("Shared library", "Adult · Fixture name · Away")));
         apply(&mut page, &mut state, login(7), None, now);
@@ -966,6 +991,86 @@ mod tests {
             result: Ok(fixture("Original", 7)) }, Some(now), now);
         page.revoke();
         assert!(page.current(&state, now).is_none());
+    }
+
+    #[test]
+    fn w52_expired_family_readout_explains_refresh_without_retaining_old_data() {
+        let ctx = egui::Context::default();
+        let at = FamilyReceiptStamp::now();
+        let expired = advance(at, MAX_AGE);
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let read = |page: &mut FamilyReadout, state: &State, now| {
+            english(|| page.rows(&ctx, state, now))
+        };
+        let single = |value: &str| vec![("Family data".to_owned(), value.to_owned())];
+
+        apply(&mut page, &mut state, login(7), None, at);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, at);
+        assert_eq!(read(&mut page, &state, at), single("Not verified for this session"));
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(fixture("Fixture title", 7)),
+        }, Some(at), at);
+        assert!(read(&mut page, &state, at).iter().any(|(label, _)| label == "Fixture title"));
+
+        // Production checks automatic refresh before building the rows.
+        assert!(page.begin_refresh(&state, expired, false));
+        assert!(page.receipt.is_none());
+        assert_eq!(read(&mut page, &state, expired),
+            single("Family data expired. Refresh Steam Family to check again."));
+
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Err("fixture failure".into()),
+        }, Some(expired), expired);
+        assert_eq!(read(&mut page, &state, expired), single("Could not verify your Steam Family."));
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(FamilyStatus::default()),
+        }, Some(expired), expired);
+        assert!(read(&mut page, &state, expired)
+            .contains(&("Steam Family".into(), "Not a member".into())));
+
+        let later = advance(expired, MAX_AGE);
+        assert!(page.begin_refresh(&state, later, false));
+        apply(&mut page, &mut state, Event::Link(Link::Offline), None, later);
+        assert_eq!(read(&mut page, &state, later), single("Connect to Steam to manage your family."));
+        apply(&mut page, &mut state, login(8), None, later);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, later);
+        assert_eq!(read(&mut page, &state, later), single("Not verified for this session"));
+    }
+
+    #[test]
+    fn w52_long_family_alias_follows_role_and_presence_on_its_own_line() {
+        let at = FamilyReceiptStamp::now();
+        let mut snapshot = Snapshot::verified(7, &fixture("Fixture title", 7)).unwrap();
+        let Snapshot::Family { personas, .. } = &mut snapshot else { unreachable!() };
+        let alias = format!("{}\n{}", "长".repeat(71), "long");
+        personas.insert(9, MemberPresentation::observed(&model::Persona {
+            steam_id: 9, name: alias, state: PersonaState::Away, ..Default::default()
+        }, at));
+        let rows = english(|| snapshot.rows_at(at, None));
+        let (_, value) = rows.iter().find(|(label, _)| label == "Member 2").unwrap();
+        let (status, alias) = value.split_once('\n').unwrap();
+        assert_eq!(status, "Child · Away");
+        assert_eq!(alias.chars().count(), 73);
+        assert!(alias.ends_with('…') && !alias.contains('\n'));
+        assert!(crate::builtin::with_language(i18n::Lang::English, || is_role_row("Member 2", value)));
+
+        // Exercise the SteamGameMode readout painter at a narrow 150% pane.
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(510.0, 850.0));
+        let mut row = egui::Rect::NOTHING;
+        let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            row = super::super::gap1a::Reference { unit: 1.5 }.readout(
+                ui.painter(), egui::pos2(10.0, 20.0), 450.0, "Member 2", value, true, false, false,
+            );
+        });
+        let painted = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text.as_str() == value.as_str() => Some(text),
+            _ => None,
+        }).expect("painted member text");
+        assert!(painted.galley.rows.len() > 1);
+        assert!(painted.pos.y + painted.galley.size().y <= row.bottom());
+        assert_eq!(row.right(), 460.0);
     }
 
     #[test]
